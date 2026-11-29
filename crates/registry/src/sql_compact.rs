@@ -32,6 +32,8 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
@@ -49,6 +51,31 @@ pub(crate) const COMPACT_DIR: &str = "sql-compact";
 /// that cannot land is not paid for again every reap interval.
 const FAILED_PAUSE: Duration = Duration::from_hours(1);
 
+/// Minimum interval between successful compactions of one workspace, so hot
+/// append-only logs cannot trigger unbounded cold rebuilds per day (while
+/// `view::store`'s per-thread decompression guard keeps queries safe in
+/// between).
+const COMPACT_COOLDOWN: Duration = Duration::from_hours(6);
+
+/// Minimum interval between `BLOAT_SQL` scans of one active workspace when its
+/// `hist.pin` generation keeps advancing; idle caches (unchanged generation)
+/// are not re-scanned at all.
+const MEASURE_INTERVAL: Duration = Duration::from_mins(10);
+
+/// Consecutive memory-limit refusals from `BLOAT_SQL` on one workspace before
+/// treating it as due for compaction (a transient OOM from a concurrent query
+/// retries once; a persistent OOM means `hist.*` itself outgrew `L`).
+const PROBE_OOM_DUE_THRESHOLD: u32 = 2;
+
+/// Cached bloat measurement for one workspace at a specific `hist.pin`
+/// generation.
+#[derive(Debug, Clone, Copy)]
+struct LastMeasure {
+    pin_gen: i64,
+    at: u64,
+    bloat: CacheBloat,
+}
+
 /// The daemon's compaction state, held by the registry.
 #[derive(Debug, Default)]
 pub(crate) struct State {
@@ -57,6 +84,18 @@ pub(crate) struct State {
     /// The caches a failed rebuild left out of the looks, each with the Unix
     /// second it comes back.
     paused: Mutex<HashMap<PathBuf, u64>>,
+    /// The caches a successful compaction placed on cooldown, each with the
+    /// Unix second it becomes eligible again.
+    cooldown: Mutex<HashMap<PathBuf, u64>>,
+    /// Most recent bloat probe per workspace, gated by `hist.pin` generation
+    /// and [`MEASURE_INTERVAL`] so idle and recently-probed caches do not run
+    /// `BLOAT_SQL` every reap tick.
+    last_measured: Mutex<HashMap<PathBuf, LastMeasure>>,
+    /// Consecutive memory-limit refusals on `BLOAT_SQL` per workspace.
+    probe_ooms: Mutex<HashMap<PathBuf, u32>>,
+    /// Test-only counter of `BLOAT_SQL` executions performed by [`most_due_with`].
+    #[cfg(test)]
+    bloat_probes: AtomicUsize,
 }
 
 impl State {
@@ -72,6 +111,71 @@ impl State {
         let mut paused = self.paused.lock().unwrap_or_else(PoisonError::into_inner);
         paused.retain(|_, until| *until > now);
         paused.contains_key(ws)
+    }
+
+    fn cool_down(&self, ws: &Path) {
+        self.cool_down_for(ws, COMPACT_COOLDOWN);
+    }
+
+    fn cool_down_for(&self, ws: &Path, duration: Duration) {
+        if duration.is_zero() {
+            return;
+        }
+        self.cooldown
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(ws.to_path_buf(), now_secs() + duration.as_secs());
+    }
+
+    fn is_cooling_down(&self, ws: &Path) -> bool {
+        let now = now_secs();
+        let mut cooldown = self.cooldown.lock().unwrap_or_else(PoisonError::into_inner);
+        cooldown.retain(|_, until| *until > now);
+        cooldown.contains_key(ws)
+    }
+
+    fn cached_measure(&self, ws: &Path) -> Option<LastMeasure> {
+        self.last_measured
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(ws)
+            .copied()
+    }
+
+    fn record_measure(&self, ws: &Path, pin_gen: i64, at: u64, bloat: CacheBloat) {
+        self.last_measured
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(ws.to_path_buf(), LastMeasure { pin_gen, at, bloat });
+        self.probe_ooms
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(ws);
+    }
+
+    fn clear_after_compact(&self, ws: &Path) {
+        self.last_measured
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(ws);
+        self.probe_ooms
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(ws);
+    }
+
+    fn record_probe_oom(&self, ws: &Path) -> u32 {
+        let mut map = self
+            .probe_ooms
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let entry = map.entry(ws.to_path_buf()).or_insert(0);
+        *entry = entry.saturating_add(1);
+        let count = *entry;
+        if count >= PROBE_OOM_DUE_THRESHOLD {
+            map.remove(ws);
+        }
+        count
     }
 }
 
@@ -105,8 +209,10 @@ const CATCH_UP: usize = 3;
 /// packs consecutive dead versions into one 2,048-row ZSTD group long before
 /// total history doubles a large corpus's live bytes. Measuring DEAD bytes
 /// alone ensures static large files (`dead_bytes == 0`) never thrash
-/// compaction, while firing at 64 MiB keeps every row group well below the
-/// 128–275 MiB regime that triggers 256–512 MiB per-thread ZSTD allocations.
+/// compaction, while firing at 64 MiB triggers reclamation of dead history
+/// (total row-group decompression headroom — dead plus live bytes, including
+/// growth during cooldown or rebuild — is bounded by `view::store`'s
+/// per-thread memory policy).
 pub(crate) const BODY_RG_DEAD_LIMIT: u64 = 64 << 20;
 
 /// Bloat metrics for one open sql cache, read without touching or decompressing
@@ -121,10 +227,23 @@ pub(crate) struct CacheBloat {
 }
 
 impl CacheBloat {
+    /// Synthetic high-priority bloat record used when `BLOAT_SQL` itself fails
+    /// for memory [`PROBE_OOM_DUE_THRESHOLD`] times consecutively.
+    const fn probe_oom() -> Self {
+        Self {
+            fm_hist: 0,
+            fm_live: 0,
+            body_hist_bytes: 0,
+            body_live_bytes: 0,
+            max_rg_dead_bytes: u64::MAX,
+        }
+    }
+
     /// Whether this cache is due a rebuild at ratio `multiple` or single
     /// row-group dead-byte bound `max_rg_dead_limit`.
     pub(crate) fn is_due(self, multiple: u64, max_rg_dead_limit: u64) -> bool {
-        due(self.fm_hist, self.fm_live, multiple)
+        self.max_rg_dead_bytes == u64::MAX
+            || due(self.fm_hist, self.fm_live, multiple)
             || due(self.body_hist_bytes, self.body_live_bytes, multiple)
             || (max_rg_dead_limit > 0 && self.max_rg_dead_bytes >= max_rg_dead_limit)
     }
@@ -262,36 +381,79 @@ pub(crate) fn tick(registry: &Arc<Registry>, multiple: u64) {
     }
 }
 
-/// One look: rebuild the open cache most due at `multiple` and
-/// [`BODY_RG_DEAD_LIMIT`], if any; a failed rebuild leaves its cache out of
-/// the looks for [`FAILED_PAUSE`].
-fn look(registry: &Registry, multiple: u64) {
-    look_with(registry, multiple, BODY_RG_DEAD_LIMIT);
+fn is_memory_limit_text(why: &str) -> bool {
+    why.contains("Out of Memory")
+        || why.contains("failed to pin block of size")
+        || why.contains("could not allocate block of size")
+        || why.contains("failed to allocate data of size")
 }
 
-fn look_with(registry: &Registry, multiple: u64, max_rg_dead_limit: u64) {
+/// Read `store`'s current `hist.pin` generation without blocking on an active
+/// append (`try_lock`) and without touching a retired instance. Returns `None`
+/// when busy, retired, or unreadable.
+fn current_pin_gen(store: &Arc<Mutex<SqlStore>>) -> Option<i64> {
+    let guard = match store.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    if guard.is_retired() {
+        return None;
+    }
+    guard.pin().ok().map(|pin| pin.map_or(0, |p| p.generation))
+}
+
+/// One look: rebuild the open cache most due at `multiple` and
+/// [`BODY_RG_DEAD_LIMIT`], if any; a successful rebuild places the cache on
+/// [`COMPACT_COOLDOWN`], and a failed rebuild leaves it out of the looks for
+/// [`FAILED_PAUSE`].
+fn look(registry: &Registry, multiple: u64) {
+    look_with(registry, multiple, BODY_RG_DEAD_LIMIT, MEASURE_INTERVAL);
+}
+
+fn look_with(
+    registry: &Registry,
+    multiple: u64,
+    max_rg_dead_limit: u64,
+    measure_interval: Duration,
+) {
     clear_leftovers(registry);
-    let Some((ws, bloat)) = most_due_with(registry, multiple, max_rg_dead_limit) else {
+    let Some((ws, bloat)) = most_due_with(registry, multiple, max_rg_dead_limit, measure_interval)
+    else {
         return;
     };
-    timing::say!(
-        "sql compaction: {} holds {}/{} frontmatter rows, {}/{} body bytes, \
-         max_rg_dead={} bytes; rebuilding",
-        ws.display(),
-        bloat.fm_hist,
-        bloat.fm_live,
-        bloat.body_hist_bytes,
-        bloat.body_live_bytes,
-        bloat.max_rg_dead_bytes
-    );
-    match compact(registry, &ws) {
-        Ok(done) => timing::say!(
-            "sql compaction: {} rebuilt in {:.1}s, the swap {:.3}s of it, {} bytes",
+    if bloat.max_rg_dead_bytes == u64::MAX {
+        timing::say!(
+            "sql compaction: {} bloat probe OOMed repeatedly; rebuilding",
+            ws.display()
+        );
+    } else {
+        timing::say!(
+            "sql compaction: {} holds {}/{} frontmatter rows, {}/{} body bytes, \
+             max_rg_dead={} bytes; rebuilding",
             ws.display(),
-            done.took.as_secs_f64(),
-            done.swap.as_secs_f64(),
-            done.bytes
-        ),
+            bloat.fm_hist,
+            bloat.fm_live,
+            bloat.body_hist_bytes,
+            bloat.body_live_bytes,
+            bloat.max_rg_dead_bytes
+        );
+    }
+    match compact(registry, &ws) {
+        Ok(done) => {
+            let state = registry.sql_compaction();
+            state.clear_after_compact(&ws);
+            state.cool_down(&ws);
+            timing::say!(
+                "sql compaction: {} rebuilt in {:.1}s, the swap {:.3}s of it, {} bytes; \
+                 next eligible after {}s",
+                ws.display(),
+                done.took.as_secs_f64(),
+                done.swap.as_secs_f64(),
+                done.bytes,
+                COMPACT_COOLDOWN.as_secs()
+            );
+        }
         Err(Stopped::Gone(why)) => {
             timing::say!("sql compaction: {} keeps its cache: {why}", ws.display());
         }
@@ -326,29 +488,68 @@ fn clear_leftovers(registry: &Registry) {
 }
 
 /// The open cache most due at `multiple` and [`BODY_RG_DEAD_LIMIT`], among
-/// workspaces still registered and not paused, with its bloat metrics. Each
-/// handle is held for its own count alone, so the rest stay free for a close.
+/// workspaces still registered and not paused or cooling down, with its bloat
+/// metrics. Each handle is held for its own count alone, so the rest stay free
+/// for a close.
 #[cfg(test)]
 fn most_due(registry: &Registry, multiple: u64) -> Option<(PathBuf, CacheBloat)> {
-    most_due_with(registry, multiple, BODY_RG_DEAD_LIMIT)
+    most_due_with(registry, multiple, BODY_RG_DEAD_LIMIT, Duration::ZERO)
 }
 
 fn most_due_with(
     registry: &Registry,
     multiple: u64,
     max_rg_dead_limit: u64,
+    measure_interval: Duration,
 ) -> Option<(PathBuf, CacheBloat)> {
     let state = registry.sql_compaction();
+    let now = now_secs();
+    let interval_secs = measure_interval.as_secs();
     registry
         .open_sql_workspaces()
         .into_iter()
-        .filter(|ws| !state.is_paused(ws) && registry.is_registered(ws))
+        .filter(|ws| {
+            !state.is_paused(ws) && !state.is_cooling_down(ws) && registry.is_registered(ws)
+        })
         .filter_map(|ws| {
             let store = registry.open_sql_store(&ws)?;
-            match cache_bloat(&store) {
-                Ok(bloat) => bloat
+            let pin_gen = current_pin_gen(&store)?;
+            if let Some(last) = state.cached_measure(&ws)
+                && (pin_gen == last.pin_gen || now.saturating_sub(last.at) < interval_secs)
+            {
+                return last
+                    .bloat
                     .is_due(multiple, max_rg_dead_limit)
-                    .then_some((ws, bloat)),
+                    .then_some((ws, last.bloat));
+            }
+            #[cfg(test)]
+            state.bloat_probes.fetch_add(1, Ordering::Relaxed);
+            match cache_bloat(&store) {
+                Ok(bloat) => {
+                    state.record_measure(&ws, pin_gen, now, bloat);
+                    bloat
+                        .is_due(multiple, max_rg_dead_limit)
+                        .then_some((ws, bloat))
+                }
+                Err(why) if is_memory_limit_text(&why) => {
+                    let count = state.record_probe_oom(&ws);
+                    if count >= PROBE_OOM_DUE_THRESHOLD {
+                        timing::say!(
+                            "sql compaction: {} bloat probe failed for memory {} times \
+                             consecutively; treating as due for rebuild ({why})",
+                            ws.display(),
+                            count
+                        );
+                        Some((ws, CacheBloat::probe_oom()))
+                    } else {
+                        timing::say!(
+                            "sql compaction: cannot measure {} (memory refusal {count}/{PROBE_OOM_DUE_THRESHOLD}, \
+                             will retry): {why}",
+                            ws.display()
+                        );
+                        None
+                    }
+                }
                 Err(why) => {
                     timing::say!("sql compaction: cannot measure {}: {why}", ws.display());
                     None
@@ -1081,7 +1282,7 @@ mod tests {
         // Static large file alone has zero dead bytes: never due.
         let clean = bloat_of(&reg, &ws);
         assert_eq!(clean.max_rg_dead_bytes, 0);
-        assert!(most_due_with(&reg, 2, TEST_RG_DEAD_LIMIT).is_none());
+        assert!(most_due_with(&reg, 2, TEST_RG_DEAD_LIMIT, Duration::ZERO).is_none());
 
         // 4 edits leave 4 dead ~5 KiB versions (~20 KiB > 16 KiB) in one
         // 2,048-row group while total body bytes (~145 KiB) stay well under
@@ -1102,20 +1303,119 @@ mod tests {
             "single row group must exceed dead-byte bound: {bloated:?}"
         );
         assert_eq!(
-            most_due_with(&reg, 2, TEST_RG_DEAD_LIMIT).map(|(p, _)| p),
+            most_due_with(&reg, 2, TEST_RG_DEAD_LIMIT, Duration::ZERO).map(|(p, _)| p),
             Some(ws.clone())
         );
 
         let before_surface = surface(&reg, &ws);
-        look_with(&reg, 2, TEST_RG_DEAD_LIMIT);
+        look_with(&reg, 2, TEST_RG_DEAD_LIMIT, Duration::ZERO);
 
         let compacted = bloat_of(&reg, &ws);
         assert_eq!(compacted.max_rg_dead_bytes, 0);
         assert_eq!(compacted.body_hist_bytes, compacted.body_live_bytes);
         assert_eq!(surface(&reg, &ws), before_surface);
         assert!(
-            most_due_with(&reg, 2, TEST_RG_DEAD_LIMIT).is_none(),
+            most_due_with(&reg, 2, TEST_RG_DEAD_LIMIT, Duration::ZERO).is_none(),
             "static large file must not re-trigger compaction after swap"
+        );
+    }
+
+    /// Review-457 M1: a successful compaction puts that workspace on
+    /// [`COMPACT_COOLDOWN`], so further hot edits do not trigger another cold
+    /// rebuild until the cooldown expires.
+    #[test]
+    fn successful_compaction_enforces_cooldown_before_next_rebuild() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = registry_in(home.path());
+        let ws = churned(&reg, home.path(), 6);
+        let (_, live) = counts(&reg, &ws);
+
+        look(&reg, 2);
+        assert_eq!(counts(&reg, &ws), (live, live));
+        assert!(reg.sql_compaction().is_cooling_down(&ws));
+
+        // Churn past 2x again while still in cooldown: look must skip it.
+        for i in 7..=12 {
+            fs::write(ws.join("cards/c.md"), card(i)).unwrap();
+            reg.warm_or_build(&ws).unwrap();
+            rows(&reg, &ws, "SELECT count(*) FROM record");
+        }
+        let bloated = counts(&reg, &ws);
+        assert!(due(bloated.0, bloated.1, 2));
+        look(&reg, 2);
+        assert_eq!(
+            counts(&reg, &ws),
+            bloated,
+            "workspace in cooldown must not rebuild again"
+        );
+
+        // Once cooldown expires, the next look rebuilds it.
+        reg.sql_compaction().cooldown.lock().unwrap().clear();
+        look(&reg, 2);
+        assert_eq!(counts(&reg, &ws), (live, live));
+    }
+
+    /// Review-457 M2: `most_due_with` skips `BLOAT_SQL` on idle caches
+    /// (unchanged `hist.pin` gen) and on active caches inside
+    /// [`MEASURE_INTERVAL`], re-probing only once `gen` moves and the interval
+    /// elapses.
+    #[test]
+    fn bloat_probe_is_gated_by_pin_gen_and_measure_interval() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = registry_in(home.path());
+        let ws = churned(&reg, home.path(), 1);
+        let probes = || reg.sql_compaction().bloat_probes.load(Ordering::Relaxed);
+
+        assert_eq!(probes(), 0);
+        assert!(most_due_with(&reg, 10, BODY_RG_DEAD_LIMIT, MEASURE_INTERVAL).is_none());
+        assert_eq!(probes(), 1, "first look probes once");
+
+        // Same generation: zero extra probes even with zero measure_interval.
+        assert!(most_due_with(&reg, 10, BODY_RG_DEAD_LIMIT, Duration::ZERO).is_none());
+        assert_eq!(probes(), 1, "unchanged pin gen must not re-run BLOAT_SQL");
+
+        // Advance pin gen, but stay inside MEASURE_INTERVAL: still no probe.
+        fs::write(ws.join("cards/c.md"), card(2)).unwrap();
+        reg.warm_or_build(&ws).unwrap();
+        rows(&reg, &ws, "SELECT count(*) FROM record");
+        assert!(most_due_with(&reg, 10, BODY_RG_DEAD_LIMIT, MEASURE_INTERVAL).is_none());
+        assert_eq!(
+            probes(),
+            1,
+            "inside MEASURE_INTERVAL must not re-run BLOAT_SQL"
+        );
+
+        // Once the interval elapses (or measure_interval == 0), gen motion re-probes.
+        assert!(most_due_with(&reg, 10, BODY_RG_DEAD_LIMIT, Duration::ZERO).is_none());
+        assert_eq!(probes(), 2, "new gen past interval re-runs BLOAT_SQL");
+    }
+
+    /// Review-457 M2: repeated memory-limit refusals on `BLOAT_SQL` promote
+    /// the cache to due rather than leaving it permanently uncompacted.
+    #[test]
+    fn repeated_bloat_probe_oom_marks_cache_due_for_compaction() {
+        let state = State::default();
+        let ws = PathBuf::from("/tmp/oom-cache");
+        assert!(is_memory_limit_text(
+            "Out of Memory Error: failed to allocate data of size 128.0 MiB"
+        ));
+        assert!(!is_memory_limit_text("Binder Error: table not found"));
+
+        // First OOM retries; second consecutive OOM reaches threshold and resets.
+        assert_eq!(state.record_probe_oom(&ws), 1);
+        assert_eq!(state.record_probe_oom(&ws), PROBE_OOM_DUE_THRESHOLD);
+        assert!(CacheBloat::probe_oom().is_due(2, BODY_RG_DEAD_LIMIT));
+        // Priority: probe_oom beats any ordinary ratio.
+        let ratio_bloat = CacheBloat {
+            fm_hist: 10_000,
+            fm_live: 100,
+            body_hist_bytes: 10_000,
+            body_live_bytes: 100,
+            max_rg_dead_bytes: 0,
+        };
+        assert_eq!(
+            CacheBloat::probe_oom().cmp_priority(ratio_bloat, BODY_RG_DEAD_LIMIT),
+            std::cmp::Ordering::Greater
         );
     }
 }
