@@ -41,6 +41,10 @@ model = { workspace = true }
 # the `meridian-lock` block format — ONE owner for the lock grammar (`lock::find`
 # parses it; this crate only projects its `pins:` into the read face)
 lock = { workspace = true }
+# stderr diagnostic lines (`timing::say!`, drops on closed pipe/full disk;
+# docs/laws.md `timing`) — used when a bloated cache clamps to 1 thread below
+# its per-thread decompression headroom.
+timing = { workspace = true }
 # the DuckDB sink. `bundled` compiles the vendored amalgamation, so the gate SQL
 # (generated columns, UNION ALL BY NAME, no statement_timeout, READ_ONLY INSERT
 # refusal) is pinned to one DuckDB version, never the host's libduckdb.

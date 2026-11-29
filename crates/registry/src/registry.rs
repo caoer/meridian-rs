@@ -1845,6 +1845,27 @@ impl Registry {
             .is_empty()
     }
 
+    /// Begin a drain scope on every currently open sql cache's bloated-cache
+    /// read gate so reads queued waiting for an execution permit exit
+    /// immediately with `WorkspaceBusy` while already-executing reads finish.
+    /// Copies handles out before calling `try_lock` to preserve the
+    /// `store -> sql_stores` lock order, and holds no `Arc<Mutex<SqlStore>>`
+    /// in the returned guards so [`Self::close_sql_stores`] still sees exact
+    /// outstanding-handle counts.
+    pub(crate) fn begin_sql_read_drain(&self) -> Vec<view::store::ReadDrainGuard> {
+        let stores: Vec<Arc<Mutex<view::store::SqlStore>>> = self
+            .sql_stores
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .map(|handle| Arc::clone(&handle.store))
+            .collect();
+        stores
+            .into_iter()
+            .filter_map(|store| store.try_lock().ok().map(|guard| guard.begin_read_drain()))
+            .collect()
+    }
+
     /// Close every open sql cache, so another process can open the files.
     /// `false`, closing nothing, while a query or a compaction holds one.
     pub(crate) fn close_sql_stores(&self) -> bool {
@@ -7098,6 +7119,67 @@ mod engine_tests {
             None,
             "reopened steady-limit append must not carry the retired instance's rung"
         );
+    }
+
+    /// Review-458 M2: `begin_sql_read_drain` turns away queued reads on a
+    /// bloated cache without pinning `Arc<Mutex<SqlStore>>`, so
+    /// `close_sql_stores` succeeds promptly once executing reads end.
+    #[test]
+    fn begin_sql_read_drain_aborts_queued_reads_and_lets_close_sql_stores_succeed() {
+        use std::fmt::Write as _;
+
+        let home = tempfile::tempdir().unwrap();
+        let cache_root = home.path().join("cache");
+        fs::create_dir_all(&cache_root).unwrap();
+        let host = Arc::new(crate::residency::Host::new(
+            crate::residency::controller::Controller::new(2 << 30),
+            crate::raw_store::RawStore::new(&home.path().join("backing")).unwrap(),
+        ));
+        let reg = Registry::new(
+            StateStore::new(home.path().join("state.json")),
+            cache_root,
+            Vec::new(),
+        )
+        .with_residency(Some(host));
+        let ws = home.path().join("bloated-ws");
+        fs::create_dir_all(&ws).unwrap();
+        let pad = "abcdefgh1234567\n".repeat(65_536); // 1 MiB
+        let mut raw = String::with_capacity(36 * 1024 * 1024);
+        for i in 0..34 {
+            let _ = writeln!(raw, "## chunk_{i}\nc={i}");
+            raw.push_str(&pad);
+        }
+        fs::write(ws.join("hot.md"), &raw).unwrap();
+        let ws = workspace::canonicalize(&ws).unwrap();
+        reg.register(&ws);
+
+        let resp = crate::sql_op::serve_warm(&reg, &ws, "SELECT count(*) FROM doc")
+            .expect("initial serve warms and syncs bloated cache");
+        assert!(matches!(resp, wire::ResponseBody::Sql { error: None, .. }));
+
+        let store = reg.open_sql_store(&ws).expect("open sql store");
+        assert!(
+            store.lock().unwrap().serializes_reads(),
+            "34 MiB row group under 256 MiB limit must enable read gate"
+        );
+        let read = store
+            .lock()
+            .unwrap()
+            .begin_held_read(&store)
+            .expect("open held read");
+        drop(store);
+
+        let drain_guards = reg.begin_sql_read_drain();
+        assert_eq!(drain_guards.len(), 1);
+        let err = read
+            .run("SELECT 1")
+            .expect_err("draining gate must reject queued read with Busy");
+        assert!(matches!(err, view::ViewError::Busy(_)), "{err:?}");
+        assert!(
+            reg.close_sql_stores(),
+            "close_sql_stores must succeed while ReadDrainGuard is held"
+        );
+        drop(drain_guards);
     }
 
     /// The suspicious-only door piggybacks on the next borrow: a named
