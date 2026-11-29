@@ -4051,7 +4051,6 @@ fn is_corrupt_or_schema_error(e: &duckdb::Error) -> bool {
     text.contains("Catalog Error")
         || text.contains("Binder Error")
         || text.contains("Serialization Error")
-        || text.contains("Invalid Input Error")
         || text.contains("corrupt")
         || text.contains("Corrupt")
         || text.contains("checksum")
