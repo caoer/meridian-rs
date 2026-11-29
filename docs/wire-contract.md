@@ -3387,13 +3387,32 @@ one borrow; per-row `rev` and `revs_read` carry falsifiability.
   unmeasured. The answer, a `sql` body
   with the engine's interrupt words in `error`, goes to no one. The append and the
   store-mutex wait before the statement run to their end either way.
-- **History compaction** (off unless the daemon's environment sets
-  `MRD_SQL_COMPACTION` to a whole number m ≥ 2; `0` or unset never compacts):
-  once a reap interval the daemon counts, on a read of each open cache of a
-  registered workspace, `hist.frontmatter` rows against the rows `main.frontmatter` serves, and
-  rebuilds the cache whose history is the largest multiple of its live rows,
-  if that is at least m — one rebuild at a time per daemon, on a thread of its
-  own. The rebuild is a cold build of a fresh file in the drawer's
+- **History compaction** (on by default at multiple `2`;
+  `MRD_SQL_COMPACTION` sets a whole number m ≥ 2, or `0` to disable):
+  once a reap interval the daemon checks each open cache of a registered
+  workspace that is neither paused nor in post-compaction cooldown. Before
+  running the bloat query, it reads `hist.pin`'s current generation (skipping
+  busy or retired stores): a cache whose generation has not moved reuses its
+  last measurement without querying DuckDB, and active caches are re-measured
+  at most once every 10 minutes. When it measures (on a read without
+  decompressing `hist.body_text.text`), it reads `hist.frontmatter` rows
+  against `main.frontmatter`, `hist.body_text` uncompressed bytes against live
+  `main.body` bytes, and the maximum dead uncompressed bytes packed into any
+  single 2,048-row group of `hist.body_text`. A cache is due when either ratio
+  reaches m, when any single row group holds at least 64 MiB of dead bytes, or
+  when the bloat query itself fails for memory at least twice across a span of
+  at least 10 minutes (prioritizing probe-OOM and dead-row-group caches first,
+  then largest ratio; if a probe-OOM-promoted rebuild still refuses to measure,
+  probe-OOM promotion backs off until `hist.pin` advances by 100 generations so
+  a clean cache is not rebuilt every cooldown),
+  and the most due cache is rebuilt — one rebuild at a time per daemon, on a
+  thread of its own. After a successful rebuild, that cache sits out compaction
+  looks for a 6-hour cooldown so hot append-only records do not trigger
+  repeated cold rebuilds while `view::store`'s per-thread headroom guard and
+  bloated-cache read gate keep queries safe in between; a hard ceiling (256 MiB
+  of dead bytes in one row group, or a row group whose per-thread decompression
+  headroom exceeds `memory_limit` with at least 64 MiB of dead bytes to
+  reclaim) overrides the cooldown. The rebuild is a cold build of a fresh file in the drawer's
   `sql-compact/` through the same append a call makes, then catch-up appends
   to the newest generation; calls keep answering from the old file
   throughout, and the rebuild holds no handle on the cache, so a close, reap or
@@ -3406,9 +3425,11 @@ one borrow; per-row `rev` and `revs_read` carry falsifiability.
   latest views answer the same rows from either file, save where the old file
   carried the cache lane's disclosed non-md exclusion approximation
   (`base-projection.md` §7): the rebuild resolves every link against the tree
-  as it is, the rows a deleted cache's cold build answers; `hist.*` keeps each
-  page's latest version alone, generations counted from 1 again, and a
-  superseded version is read from git instead. A rebuild that fails before the
+  as it is, the rows a deleted cache's cold build answers; because compaction
+  is on by default, `hist.*` depth is bounded by compaction (keeping each
+  page's latest version alone), `hist.pin` `max(gen)` resets to `1` and moves
+  backwards across a compaction, and superseded versions are read from git
+  instead. A rebuild that fails before the
   rename, or a close of the old instance that leaves its WAL behind, leaves the
   old file serving, and that cache is not picked again for an hour. A workspace
   that was unregistered during its rebuild, or whose engine is gone at the swap,

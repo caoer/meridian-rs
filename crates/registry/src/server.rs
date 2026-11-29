@@ -304,9 +304,12 @@ pub struct Config {
     /// when [`Config::residency`] is `None`.
     pub residency_host_bytes: u64,
     /// History compaction of the sql caches ([`SQL_COMPACTION_ENV`],
-    /// `wire-contract.md` § A.11): `Some(m)` rebuilds a cache whose
-    /// `hist.frontmatter` holds at least `m` times the rows its latest view
-    /// serves; `None`, the default, never compacts.
+    /// `wire-contract.md` § A.11): `Some(m)` rebuilds a cache when
+    /// `hist.frontmatter` rows or `hist.body_text` uncompressed bytes reach at
+    /// least `m` times their live values, or when any single 2,048-row group
+    /// of `hist.body_text` holds at least [`crate::sql_compact::BODY_RG_DEAD_LIMIT`]
+    /// of dead bytes; defaults to `Some(DEFAULT_SQL_COMPACTION)` (`2`), and
+    /// `None` (`MRD_SQL_COMPACTION=0`) disables compaction.
     pub sql_compaction: Option<u64>,
 }
 
@@ -338,7 +341,7 @@ impl Config {
             max_resident_bytes: crate::DEFAULT_MAX_RESIDENT_BYTES,
             residency: None,
             residency_host_bytes: 0,
-            sql_compaction: None,
+            sql_compaction: Some(DEFAULT_SQL_COMPACTION),
         }
     }
 
@@ -551,10 +554,14 @@ fn parse_idle_exit(raw: &std::ffi::OsStr) -> io::Result<Option<Duration>> {
         })
 }
 
+/// Default [`Config::sql_compaction`] ratio multiple when
+/// [`SQL_COMPACTION_ENV`] is unset (`wire-contract.md` § A.11).
+pub(crate) const DEFAULT_SQL_COMPACTION: u64 = 2;
+
 /// The environment variable that sets [`Config::sql_compaction`]: the multiple
-/// of its live frontmatter rows at which a sql cache's history is compacted
-/// (`wire-contract.md` § A.11). Unset or `0` never compacts; the designed
-/// value is `2`.
+/// of its live frontmatter rows or body-text bytes at which a sql cache's
+/// history is compacted (`wire-contract.md` § A.11). Unset uses
+/// [`DEFAULT_SQL_COMPACTION`] (`2`); `0` disables compaction.
 ///
 /// Read at exactly one site, [`Config::resolve`].
 pub(crate) const SQL_COMPACTION_ENV: &str = "MRD_SQL_COMPACTION";
@@ -572,7 +579,7 @@ fn parse_sql_compaction(raw: &std::ffi::OsStr) -> io::Result<Option<u64>> {
             io::ErrorKind::InvalidInput,
             format!(
                 "{SQL_COMPACTION_ENV} must be 0 (off) or a whole number of at least 2, got {raw:?} \
-                 — unset it to never compact"
+                 — unset it for the default ({DEFAULT_SQL_COMPACTION})"
             ),
         )),
     }
@@ -5092,15 +5099,18 @@ mod socket_placement_tests {
         );
     }
 
-    /// History compaction is off unless the host sets the knob: `0` is off, a
-    /// whole number of at least 2 is the multiple, and anything else refuses
-    /// and names what it saw.
+    /// History compaction defaults to multiple 2: `0` turns it off, a whole
+    /// number of at least 2 sets the multiple, and anything else refuses and
+    /// names what it saw.
     #[test]
-    fn the_sql_compaction_knob_is_off_unless_set_to_two_or_more() {
-        use super::{SQL_COMPACTION_ENV, parse_sql_compaction};
+    fn the_sql_compaction_knob_defaults_to_two_and_accepts_zero_to_disable() {
+        use super::{DEFAULT_SQL_COMPACTION, SQL_COMPACTION_ENV, parse_sql_compaction};
         use std::ffi::OsStr;
 
-        assert_eq!(Config::for_cache_root("/c".into()).sql_compaction, None);
+        assert_eq!(
+            Config::for_cache_root("/c".into()).sql_compaction,
+            Some(DEFAULT_SQL_COMPACTION)
+        );
         assert_eq!(parse_sql_compaction(OsStr::new("0")).unwrap(), None);
         assert_eq!(parse_sql_compaction(OsStr::new("2")).unwrap(), Some(2));
         assert_eq!(parse_sql_compaction(OsStr::new(" 10\n")).unwrap(), Some(10));
