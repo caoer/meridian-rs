@@ -732,9 +732,11 @@ decompression buffer (a 2,048-row `hist.body_text` group allocates
 caches, while clean/compacted caches with groups ≤ 32 MiB stay at
 64 MiB/thread); without an L, T is P. On open, `max_body_rg_bytes` is
 measured after pin and schema validation from `pragma_storage_info('hist.body_text')`
-physical row-group boundaries joined to `hist.body` spans without decompressing
-`text` (corrupt or unreadable cache tables recreate empty; a memory refusal
-clamps conservatively to T = 1), set with L before the restore baseline, and
+cumulative physical row-group row counts (`start` is row-group-relative) joined
+by range to `hist.body_text.rowid` and `hist.body` spans without decompressing
+`text` (corrupt or missing-schema cache tables recreate empty; memory refusals
+and transient IO/unknown probe errors keep the file intact and clamp
+conservatively to T = 1 gated), set with L before the restore baseline, and
 updated on append commit across both aligned and transaction-local row-group
 boundaries so misaligned bulk appends after a partial tail do not
 under-estimate; tightening patches only `threads` and `worker_threads` in the
@@ -743,11 +745,20 @@ restore baseline so concurrent caller `SET`s never leak into it. Because
 statement also scans on its own client thread, a cache with a finite L and
 oversized row groups (M > 64 MiB) serializes statement execution to one
 active read at a time (snapshots still pin under the store mutex, and queued
-reads honor retirement and `caller_left`), while clean caches remain
-unserialized. Whenever L ≥ M, simultaneous decompression therefore stays at
-or below L/2 and a bloated cache runs slower rather than OOMing; when M > L,
-T clamps at 1, the engine logs a warning naming the cache and headroom
-deficit, and history compaction is required to avoid OOM. A caller's own
+reads honor retirement, `caller_left`, and swap/handover drain — waking
+immediately with `workspace_busy` during compaction swap or succession drain
+so drain waits only for the executing read rather than the sum of the queue),
+while clean caches remain unserialized. Keeping execution concurrency at 1
+preserves full intra-query parallelism T = floor(L / M) within L/2
+decompression headroom (allowing C > 1 alongside T would let T − 1 + C threads
+decompress toward L); the throughput cost is that any limited cache with a
+`> 32 MiB` row group — including a live-only cache that compaction does not
+rewrite, or a hot cache waiting out compaction cooldown — executes concurrent
+statements serially until the group shrinks or compaction runs. Whenever
+L ≥ M, simultaneous decompression therefore stays at or below L/2 and a bloated
+cache runs slower rather than OOMing; when M > L, T clamps at 1, the engine
+logs a warning naming the cache and headroom deficit, and history compaction is
+required to avoid OOM. A caller's own
 `SET threads` still lasts only that call; an escalation raises L and leaves T. `DuckDB`'s own default is the machine's
 core count whatever the process may run on, and a statement's working
 memory grows with its threads (below), so under the 256 MiB floor the

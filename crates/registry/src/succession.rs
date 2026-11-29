@@ -641,6 +641,11 @@ fn drain<'a>(
     primed: Option<&[PathBuf]>,
 ) -> Result<std::sync::RwLockWriteGuard<'a, ()>, Undrained> {
     let deadline = Instant::now() + DRAIN_BOUND;
+    // Wake any reads queued behind a bloated cache's execution gate so drain
+    // waits only for already-executing reads rather than the sum of a
+    // serialized queue (merkle-spec §6.4). Dropping the guards on abandon
+    // restores normal queueing.
+    let _sql_read_drain = registry.begin_sql_read_drain();
     let reading = {
         let readers = succession.live();
         let (readers, _) = succession
