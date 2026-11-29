@@ -3362,6 +3362,7 @@ dependencies = [
  "serde_json",
  "syntax",
  "tempfile",
+ "timing",
  "toml",
  "wire-map",
  "yaml_serde",

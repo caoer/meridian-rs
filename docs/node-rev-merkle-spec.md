@@ -729,14 +729,26 @@ M = max(64 MiB, 2 × next_pow2(max_body_rg_bytes)) accounts for both baseline
 per-thread working memory and `DuckDB` 2.0's ZSTD string row-group
 decompression buffer (a 2,048-row `hist.body_text` group allocates
 `next_pow2(rg_bytes)` per scanning thread, reaching 256–512 MiB on bloated
-caches; requiring 2× that per thread keeps worst-case simultaneous
-decompression at or below L/2 while keeping clean/compacted caches at
-64 MiB/thread); without an L, T is P. T is measured on open from `hist.body`
-and `hist.body_text` without decompressing `text`, set with L before the
-restore baseline, and tightened on append commit if a new `hist.body_text`
-row group grows past the current headroom, so a bloated cache runs slower
-rather than OOMing and a caller's own `SET threads` still lasts only that
-call; an escalation raises L and leaves T. `DuckDB`'s own default is the machine's
+caches, while clean/compacted caches with groups ≤ 32 MiB stay at
+64 MiB/thread); without an L, T is P. On open, `max_body_rg_bytes` is
+measured after pin and schema validation from `pragma_storage_info('hist.body_text')`
+physical row-group boundaries joined to `hist.body` spans without decompressing
+`text` (corrupt or unreadable cache tables recreate empty; a memory refusal
+clamps conservatively to T = 1), set with L before the restore baseline, and
+updated on append commit across both aligned and transaction-local row-group
+boundaries so misaligned bulk appends after a partial tail do not
+under-estimate; tightening patches only `threads` and `worker_threads` in the
+restore baseline so concurrent caller `SET`s never leak into it. Because
+`DuckDB`'s `threads` bounds the worker pool while each concurrent executing
+statement also scans on its own client thread, a cache with a finite L and
+oversized row groups (M > 64 MiB) serializes statement execution to one
+active read at a time (snapshots still pin under the store mutex, and queued
+reads honor retirement and `caller_left`), while clean caches remain
+unserialized. Whenever L ≥ M, simultaneous decompression therefore stays at
+or below L/2 and a bloated cache runs slower rather than OOMing; when M > L,
+T clamps at 1, the engine logs a warning naming the cache and headroom
+deficit, and history compaction is required to avoid OOM. A caller's own
+`SET threads` still lasts only that call; an escalation raises L and leaves T. `DuckDB`'s own default is the machine's
 core count whatever the process may run on, and a statement's working
 memory grows with its threads (below), so under the 256 MiB floor the
 default starved each thread instead of bounding the pool: on a 47 GiB,
