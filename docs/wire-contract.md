@@ -3400,13 +3400,19 @@ one borrow; per-row `rev` and `revs_read` carry falsifiability.
   `main.body` bytes, and the maximum dead uncompressed bytes packed into any
   single 2,048-row group of `hist.body_text`. A cache is due when either ratio
   reaches m, when any single row group holds at least 64 MiB of dead bytes, or
-  when the bloat query itself fails for memory twice consecutively
-  (prioritizing probe-OOM and dead-row-group caches first, then largest ratio),
+  when the bloat query itself fails for memory at least twice across a span of
+  at least 10 minutes (prioritizing probe-OOM and dead-row-group caches first,
+  then largest ratio; if a probe-OOM-promoted rebuild still refuses to measure,
+  probe-OOM promotion backs off until `hist.pin` advances by 100 generations so
+  a clean cache is not rebuilt every cooldown),
   and the most due cache is rebuilt — one rebuild at a time per daemon, on a
   thread of its own. After a successful rebuild, that cache sits out compaction
   looks for a 6-hour cooldown so hot append-only records do not trigger
-  repeated cold rebuilds while `view::store`'s per-thread headroom guard keeps
-  queries safe in between. The rebuild is a cold build of a fresh file in the drawer's
+  repeated cold rebuilds while `view::store`'s per-thread headroom guard and
+  bloated-cache read gate keep queries safe in between; a hard ceiling (256 MiB
+  of dead bytes in one row group, or a row group whose per-thread decompression
+  headroom exceeds `memory_limit` with at least 64 MiB of dead bytes to
+  reclaim) overrides the cooldown. The rebuild is a cold build of a fresh file in the drawer's
   `sql-compact/` through the same append a call makes, then catch-up appends
   to the newest generation; calls keep answering from the old file
   throughout, and the rebuild holds no handle on the cache, so a close, reap or
