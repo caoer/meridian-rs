@@ -6618,7 +6618,7 @@ mod config_scope_tests {
                      GROUP BY row_group_id \
                  ), \
                  per_rg AS ( \
-                     SELECT b.row_group_id, sum(octet_length(t.text))::UBIGINT AS rg_bytes \
+                     SELECT b.row_group_id, sum(strlen(t.text))::UBIGINT AS rg_bytes \
                      FROM hist.body_text t \
                      JOIN bounds b ON t.rowid >= b.rg_start AND t.rowid < b.rg_end \
                      GROUP BY b.row_group_id \
