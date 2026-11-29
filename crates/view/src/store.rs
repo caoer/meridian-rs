@@ -1283,6 +1283,12 @@ pub struct SqlStore {
     /// `DuckDB`'s default (merkle-spec §6.4, the SQL memory policy). Every
     /// reopen of this store's file sets it again.
     memory_limit: Option<u64>,
+    /// The steady `threads` value currently enforced on this instance.
+    threads: u64,
+    /// Running geometry of `hist.body_text`'s physical 2,048-row groups, used
+    /// to tighten `threads` when a bloated row group would exceed per-thread
+    /// ZSTD decompression headroom.
+    body_text_rg: BodyTextRg,
     /// The rung: the raised `memory_limit` this instance's last escalated
     /// append succeeded under, in bytes (merkle-spec §6.4, the SQL memory
     /// policy). `None` while every append has fit the steady limit, and on
@@ -1291,6 +1297,32 @@ pub struct SqlStore {
     /// The file's `doc(path, file_rev)` map as of its last append (module
     /// docs § Delta grain); `None` until a sync reads it.
     manifest: Option<Box<Manifest>>,
+}
+
+/// Running geometry of `hist.body_text`'s 2,048-row physical groups.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct BodyTextRg {
+    /// Largest uncompressed byte total of any 2,048-row group in `hist.body_text`.
+    max_rg_bytes: u64,
+    /// Total rows committed to `hist.body_text`.
+    rows: u64,
+    /// Uncompressed byte total accumulated in the open partial tail group
+    /// (`0` whenever `rows` is a multiple of [`SQL_ROW_GROUP_SIZE`]).
+    tail_rg_bytes: u64,
+}
+
+impl BodyTextRg {
+    fn push(&mut self, text_bytes: u64) {
+        if self.rows.is_multiple_of(SQL_ROW_GROUP_SIZE) {
+            self.tail_rg_bytes = 0;
+        }
+        self.tail_rg_bytes = self.tail_rg_bytes.saturating_add(text_bytes);
+        self.rows = self.rows.saturating_add(1);
+        self.max_rg_bytes = self.max_rg_bytes.max(self.tail_rg_bytes);
+        if self.rows.is_multiple_of(SQL_ROW_GROUP_SIZE) {
+            self.tail_rg_bytes = 0;
+        }
+    }
 }
 
 /// The latest live `doc(path, file_rev)` map at pin generation `generation`.
@@ -1378,6 +1410,11 @@ struct InstancePolicy {
     retirement: Mutex<Option<RetirementInfo>>,
     next_read_id: AtomicU64,
     reads: Mutex<BTreeMap<u64, ActiveRead>>,
+    /// The engine's steady GLOBAL-scope baseline, shared with every open read
+    /// so tightening `threads` after a bloated append takes effect for reads
+    /// already in flight as well. Always locked AFTER `raised` when both are
+    /// held.
+    baseline: Mutex<Arc<Settings>>,
     /// While an append runs escalated ([`SqlStore::raise_memory_limit`]): the
     /// configuration a read ending meanwhile restores, the open-time one with
     /// the raised limit. Its lock orders each read's restore against the
@@ -1644,19 +1681,24 @@ impl InstancePolicy {
     }
 
     /// A read's end-of-call restore: toward the raised configuration while an
-    /// escalation runs, else toward `baseline`.
-    fn restore_read(
-        this: &Arc<Self>,
-        conn: &Connection,
-        baseline: &[(String, String)],
-    ) -> Result<(), ViewError> {
+    /// escalation runs, else toward the instance's current steady baseline.
+    fn restore_read(this: &Arc<Self>, conn: &Connection) -> Result<(), ViewError> {
         let raised = this
             .raised
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let target = match raised.as_ref() {
+            Some(raised) => Arc::clone(raised),
+            None => Arc::clone(
+                &this
+                    .baseline
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            ),
+        };
         #[cfg(test)]
         this.maybe_pause_in_restore();
-        let result = Self::restore_inner(conn, raised.as_deref().map_or(baseline, Vec::as_slice));
+        let result = Self::restore_inner(conn, &target);
         drop(raised);
         if let Err((names, err)) = result {
             Self::retire(this, format!("configuration restoration failed: {names}"));
@@ -1760,21 +1802,57 @@ impl fmt::Debug for SqlStore {
     }
 }
 
-/// The `memory_limit` each SQL thread is given (merkle-spec §6.4, the SQL
-/// memory policy): a cache under L runs at most ⌊L / this⌋ threads.
+/// The physical `ROW_GROUP_SIZE` the cache attaches with (`body-projection.md` §4).
+const SQL_ROW_GROUP_SIZE: u64 = 2048;
+
+/// The `memory_limit` each SQL thread is given on a clean cache (merkle-spec
+/// §6.4, the SQL memory policy): a cache under L runs at most ⌊L / this⌋
+/// threads when no `hist.body_text` row group needs more decompression
+/// headroom.
 pub const SQL_THREAD_MEMORY: u64 = 64 << 20;
 
-/// The steady thread count T of a cache under `memory_limit` (merkle-spec
-/// §6.4): the process's available parallelism — its CPU affinity and cgroup
-/// quota, where `DuckDB`'s default is the machine's core count — held to
-/// [`SQL_THREAD_MEMORY`] per thread under a limit.
+/// The per-thread `memory_limit` floor required to scan a `hist.body_text` row
+/// group of `max_body_rg_bytes` uncompressed bytes without running out of memory.
+///
+/// `DuckDB` 2.0's default ZSTD string compression decompresses a 2,048-row
+/// vector into a contiguous buffer rounded up to the next power of two
+/// (`next_power_of_two(rg_bytes)` — 256–512 MiB on bloated caches). Requiring
+/// twice that allocation per thread keeps worst-case simultaneous decompression
+/// at or below `L / 2`, leaving the other half of `memory_limit` for join hash
+/// tables and buffer-pool pages, while clean/compacted caches
+/// (`max_body_rg_bytes <= 32 MiB`) stay at [`SQL_THREAD_MEMORY`].
 #[must_use]
-pub fn sql_threads(memory_limit: Option<u64>) -> u64 {
+pub fn sql_thread_memory_for(max_body_rg_bytes: u64) -> u64 {
+    let decompress = if max_body_rg_bytes == 0 {
+        0
+    } else {
+        max_body_rg_bytes
+            .checked_next_power_of_two()
+            .unwrap_or(u64::MAX)
+    };
+    SQL_THREAD_MEMORY.max(decompress.saturating_mul(2))
+}
+
+/// The steady thread count T of a cache under `memory_limit` whose largest
+/// `hist.body_text` row group holds `max_body_rg_bytes` uncompressed bytes
+/// (merkle-spec §6.4): available parallelism, bounded so every thread has at
+/// least [`sql_thread_memory_for`]`(max_body_rg_bytes)` of `memory_limit`, and
+/// always at least 1 thread.
+#[must_use]
+pub fn sql_threads_for(memory_limit: Option<u64>, max_body_rg_bytes: u64) -> u64 {
     let parallelism = std::thread::available_parallelism()
         .map_or(1, |n| u64::try_from(n.get()).unwrap_or(u64::MAX));
+    let per_thread = sql_thread_memory_for(max_body_rg_bytes);
     memory_limit.map_or(parallelism, |limit| {
-        parallelism.min((limit / SQL_THREAD_MEMORY).max(1))
+        parallelism.min((limit / per_thread).max(1))
     })
+}
+
+/// The steady thread count T of a clean cache under `memory_limit` (merkle-spec
+/// §6.4): equivalent to [`sql_threads_for`]`(memory_limit, 0)`.
+#[must_use]
+pub fn sql_threads(memory_limit: Option<u64>) -> u64 {
+    sql_threads_for(memory_limit, 0)
 }
 
 // The prior direct-file opener exposed `current_database() = 'sql'`; keep that
@@ -1788,9 +1866,74 @@ fn open_sql_cache(file: &Path) -> duckdb::Result<Connection> {
     let conn = Connection::open_in_memory()?;
     let escaped = file.display().to_string().replace('\'', "''");
     conn.execute_batch(&format!(
-        "ATTACH '{escaped}' AS {SQL_CACHE_CATALOG} (ROW_GROUP_SIZE 2048); USE {SQL_CACHE_CATALOG}"
+        "ATTACH '{escaped}' AS {SQL_CACHE_CATALOG} (ROW_GROUP_SIZE {SQL_ROW_GROUP_SIZE}); USE {SQL_CACHE_CATALOG}"
     ))?;
     Ok(conn)
+}
+
+/// Measure the existing `hist.body_text` 2,048-row group byte geometry without
+/// reading or decompressing `hist.body_text.text`. Joins `hist.body_text.body_key`
+/// to `hist.body`'s narrow `(span_end - span_start)` lengths.
+///
+/// Called with `threads=1` on open so the probe itself never triggers parallel
+/// ZSTD decompression. Missing tables (fresh or foreign file) answer empty; a
+/// memory refusal on an extreme limit answers `max_rg_bytes = u64::MAX` so the
+/// store stays safely at 1 thread.
+fn measure_body_text_rg(conn: &Connection) -> Result<BodyTextRg, ViewError> {
+    let sql = format!(
+        "WITH key_bytes AS ( \
+             SELECT body_key, \
+                    any_value(CASE WHEN span_end > span_start THEN span_end - span_start ELSE 0 END) AS bytes \
+             FROM hist.body \
+             GROUP BY body_key \
+         ), \
+         rgs AS ( \
+             SELECT (t.rowid // {SQL_ROW_GROUP_SIZE}) AS rg, \
+                    count(*)::UBIGINT AS cnt, \
+                    coalesce(sum(b.bytes), 0)::UBIGINT AS rg_bytes \
+             FROM hist.body_text t \
+             LEFT JOIN key_bytes b USING (body_key) \
+             GROUP BY 1 \
+         ) \
+         SELECT \
+             coalesce(max(rg_bytes), 0)::UBIGINT, \
+             coalesce(sum(cnt), 0)::UBIGINT, \
+             coalesce(arg_max(rg_bytes, rg), 0)::UBIGINT \
+         FROM rgs"
+    );
+    match conn.query_row(&sql, [], |row| {
+        Ok((
+            row.get::<_, u64>(0)?,
+            row.get::<_, u64>(1)?,
+            row.get::<_, u64>(2)?,
+        ))
+    }) {
+        Ok((max_rg_bytes, rows, last_rg_bytes)) => {
+            let tail_rg_bytes = if rows.is_multiple_of(SQL_ROW_GROUP_SIZE) {
+                0
+            } else {
+                last_rg_bytes
+            };
+            Ok(BodyTextRg {
+                max_rg_bytes,
+                rows,
+                tail_rg_bytes,
+            })
+        }
+        Err(e) if is_memory_limit_error(&e) => Ok(BodyTextRg {
+            max_rg_bytes: u64::MAX,
+            rows: 0,
+            tail_rg_bytes: 0,
+        }),
+        Err(e) => {
+            let msg = e.to_string();
+            if msg.contains("does not exist") || msg.contains("Catalog Error") {
+                Ok(BodyTextRg::default())
+            } else {
+                Err(ViewError::Duckdb(e))
+            }
+        }
+    }
 }
 
 impl SqlStore {
@@ -1876,6 +2019,8 @@ impl SqlStore {
             baseline: Arc::new(Vec::new()),
             policy: Arc::default(),
             memory_limit,
+            threads: 1,
+            body_text_rg: BodyTextRg::default(),
             rung: None,
             manifest: None,
         };
@@ -1892,10 +2037,23 @@ impl SqlStore {
                 .conn
                 .execute_batch(&format!("SET memory_limit='{}KiB';", bytes.div_ceil(1024)))?;
         }
+        // Probe existing row-group sizes at 1 thread so opening a bloated
+        // cache cannot OOM before threads are bounded.
+        store.conn.execute_batch("SET threads=1;")?;
+        let body_text_rg = measure_body_text_rg(&store.conn)?;
+        let threads = sql_threads_for(memory_limit, body_text_rg.max_rg_bytes);
         store
             .conn
-            .execute_batch(&format!("SET threads={};", sql_threads(memory_limit)))?;
-        store.baseline = Arc::new(global_config_snapshot(&store.conn)?);
+            .execute_batch(&format!("SET threads={threads};"))?;
+        let baseline = Arc::new(global_config_snapshot(&store.conn)?);
+        *store
+            .policy
+            .baseline
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::clone(&baseline);
+        store.baseline = baseline;
+        store.threads = threads;
+        store.body_text_rg = body_text_rg;
         Ok(store)
     }
 
@@ -2130,7 +2288,7 @@ impl SqlStore {
         let mut reproject: BTreeSet<String> = added.iter().map(|p| (*p).to_owned()).collect();
         reproject.extend(changed.iter().map(|p| (*p).to_owned()));
         reproject.extend(affected.iter().cloned());
-        self.append_batched(AppendPlan {
+        let body_text_rg = self.append_batched(AppendPlan {
             docs,
             reproject: &reproject,
             index: docs.index(),
@@ -2144,6 +2302,8 @@ impl SqlStore {
             fingerprint,
             base_fold,
         })?;
+        self.body_text_rg = body_text_rg;
+        self.tighten_threads_if_needed()?;
         let removed: Vec<String> = removed.iter().map(|p| (*p).to_owned()).collect();
         for path in &reproject {
             if let Some(revision) = docs.revision(path) {
@@ -2178,7 +2338,7 @@ impl SqlStore {
 
     /// Write every bounded batch under one generation transaction. The plan
     /// is decided against the committed cache before this method begins.
-    fn append_batched(&self, plan: AppendPlan<'_>) -> Result<(), ViewError> {
+    fn append_batched(&self, plan: AppendPlan<'_>) -> Result<BodyTextRg, ViewError> {
         let AppendPlan {
             docs,
             reproject,
@@ -2206,6 +2366,7 @@ impl SqlStore {
             .collect();
         InstancePolicy::restore(&self.policy, &self.conn, &required)?;
 
+        let mut body_text_rg = self.body_text_rg;
         self.conn.execute_batch("BEGIN")?;
         let appended = (|| {
             let generation = Value::BigInt(counts.generation);
@@ -2223,7 +2384,7 @@ impl SqlStore {
                 fill_exclusions(rows, exclusion);
                 #[cfg(test)]
                 note_staged_body_bytes(rows);
-                self.append_batch_rows(rows, &generation, &mut body_keys)?;
+                self.append_batch_rows(rows, &generation, &mut body_keys, &mut body_text_rg)?;
                 #[cfg(test)]
                 FLUSHED_BATCHES.with(|n| n.set(n.get() + 1));
                 *rows = Rows::default();
@@ -2270,6 +2431,60 @@ impl SqlStore {
                 return Err(e);
             }
         }
+        Ok(body_text_rg)
+    }
+
+    /// Lower `threads` (and update the steady and any active raised restore
+    /// baselines) when committed `hist.body_text` row-group growth drops the
+    /// safe thread count below the currently configured one.
+    fn tighten_threads_if_needed(&mut self) -> Result<(), ViewError> {
+        let target = sql_threads_for(self.memory_limit, self.body_text_rg.max_rg_bytes);
+        if target >= self.threads {
+            return Ok(());
+        }
+        let mut raised = self
+            .policy
+            .raised
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = global_config_snapshot(&self.conn)?;
+        self.conn.execute_batch(&format!("SET threads={target};"))?;
+        let after = global_config_snapshot(&self.conn)?;
+        let patch = |base: &Settings| -> Arc<Settings> {
+            Arc::new(
+                base.iter()
+                    .map(|(name, was)| {
+                        let then = before.iter().find(|(seen, _)| seen == name);
+                        let now = after.iter().find(|(seen, _)| seen == name);
+                        match (then, now) {
+                            (_, Some((_, now)))
+                                if matches!(name.as_str(), "threads" | "worker_threads") =>
+                            {
+                                (name.clone(), now.clone())
+                            }
+                            (Some((_, then)), Some((_, now))) if then != now => {
+                                (name.clone(), now.clone())
+                            }
+                            _ => (name.clone(), was.clone()),
+                        }
+                    })
+                    .collect(),
+            )
+        };
+        let mut steady = self
+            .policy
+            .baseline
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let updated = patch(&steady);
+        *steady = Arc::clone(&updated);
+        self.baseline = updated;
+        if let Some(current_raised) = raised.as_ref() {
+            *raised = Some(patch(current_raised));
+        }
+        drop(steady);
+        drop(raised);
+        self.threads = target;
         Ok(())
     }
 
@@ -2559,6 +2774,7 @@ impl SqlStore {
         rows: &Rows,
         generation: &Value,
         body_keys: &mut BodyKeys,
+        body_text_rg: &mut BodyTextRg,
     ) -> Result<(), ViewError> {
         // doc: path, generation, tombstone, rest.
         if !rows.doc.is_empty() {
@@ -2606,7 +2822,7 @@ impl SqlStore {
             generation,
         )?;
         self.append_rendered(rows.task.len(), |i| rows.task_row(i), "task", generation)?;
-        self.append_body_chunks(rows, generation, body_keys)?;
+        self.append_body_chunks(rows, generation, body_keys, body_text_rg)?;
 
         // base: path, generation, tombstone, rest — the hist.doc shape.
         if !rows.base.is_empty() {
@@ -2710,6 +2926,7 @@ impl SqlStore {
         rows: &Rows,
         generation: &Value,
         keys: &mut BodyKeys,
+        body_text_rg: &mut BodyTextRg,
     ) -> Result<(), ViewError> {
         if rows.body.is_empty() {
             return Ok(());
@@ -2746,8 +2963,10 @@ impl SqlStore {
             ];
             narrow.append_row(duckdb::appender_params_from_iter(r.iter()))?;
             if !stored.contains(&key) && keys.inserted.insert(key.clone()) {
+                let text_bytes = u64::try_from(text.len()).unwrap_or(u64::MAX);
                 let t = [Value::Text(key), Value::Text(text.clone())];
                 texts.append_row(duckdb::appender_params_from_iter(t.iter()))?;
+                body_text_rg.push(text_bytes);
             }
         }
         narrow.flush()?;
@@ -2885,7 +3104,6 @@ impl SqlStore {
         let read = SqlRead {
             conn: Some(conn),
             read_id,
-            baseline: Arc::clone(&self.baseline),
             policy: Arc::clone(&self.policy),
             hold: None,
         };
@@ -3044,6 +3262,13 @@ impl SqlStore {
         self.memory_limit
     }
 
+    /// Uncompressed byte total of the largest 2,048-row group in
+    /// `hist.body_text` observed so far by this store.
+    #[must_use]
+    pub fn max_body_rg_bytes(&self) -> u64 {
+        self.body_text_rg.max_rg_bytes
+    }
+
     /// The rung: the raised `memory_limit` this instance's last escalated
     /// append succeeded under, in bytes; `None` while every append has fit
     /// the steady limit (merkle-spec §6.4, the SQL memory policy).
@@ -3152,7 +3377,6 @@ impl SqlStore {
 pub struct SqlRead {
     conn: Option<Connection>,
     read_id: u64,
-    baseline: Arc<Vec<(String, String)>>,
     policy: Arc<InstancePolicy>,
     /// The shared store this read was opened on
     /// ([`SqlStore::begin_held_read`]); declared after `conn`, so the read's
@@ -3275,7 +3499,7 @@ impl SqlRead {
         // a ROLLBACK that itself failed is no reason to leave the next caller
         // with this caller's `memory_limit`. Restore first, then answer for
         // the rollback.
-        let restored = InstancePolicy::restore_read(&self.policy, conn, &self.baseline);
+        let restored = InstancePolicy::restore_read(&self.policy, conn);
         rolled_back?;
         restored?;
         self.policy.check()?;
@@ -3727,7 +3951,9 @@ pub(crate) mod tests {
     /// host whose values already are fixed points, this is a no-op.
     pub(crate) fn open_settled(file: &Path) -> Result<SqlStore, ViewError> {
         let mut store = SqlStore::open(file)?;
-        store.baseline = Arc::new(settle_global_config(store.connection()));
+        let settled = Arc::new(settle_global_config(store.connection()));
+        *store.policy.baseline.lock().unwrap() = Arc::clone(&settled);
+        store.baseline = settled;
         Ok(store)
     }
 
@@ -5210,10 +5436,12 @@ pub(crate) mod tests {
     /// Inject an impossible restore target without relying on caller SQL to
     /// damage an instance. This exercises the real restore failure result.
     fn inject_restore_failure(store: &mut SqlStore) {
-        store.baseline = Arc::new(vec![(
+        let broken = Arc::new(vec![(
             "write_buffer_row_group_count".to_owned(),
             "not-a-count".to_owned(),
         )]);
+        *store.policy.baseline.lock().unwrap() = Arc::clone(&broken);
+        store.baseline = broken;
     }
 
     #[test]
@@ -5221,10 +5449,12 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().expect("tmpdir");
         let mut store = SqlStore::open(&tmp_store(&dir)).expect("open");
         sync_ambient(&mut store, &fixture_v1(), "b3b:v1").expect("cold");
-        store.baseline = Arc::new(vec![(
+        let broken = Arc::new(vec![(
             "allocator_flush_threshold".to_owned(),
             "not-a-size".to_owned(),
         )]);
+        *store.policy.baseline.lock().unwrap() = Arc::clone(&broken);
+        store.baseline = broken;
         let error = store
             .query("SELECT 1")
             .expect_err("allocator maintenance restore must be checked");
@@ -5880,7 +6110,7 @@ mod spill_tests {
 /// daemon's whole life).
 #[cfg(test)]
 mod config_scope_tests {
-    use super::tests::{fixture_v1, open_settled, sync_ambient, tmp_store};
+    use super::tests::{corpus, fixture_v1, open_settled, sync_ambient, tmp_store};
     use super::*;
 
     /// One setting as the NEXT caller would find it — through the query lane,
@@ -5940,6 +6170,116 @@ mod config_scope_tests {
             steady,
             "the caller's SET outlived its call"
         );
+    }
+
+    #[test]
+    fn sql_threads_for_scales_down_with_oversized_body_text_row_groups() {
+        let p = std::thread::available_parallelism()
+            .map_or(1, |n| u64::try_from(n.get()).expect("usize fits u64"));
+        // Clean and compacted caches (<= 32 MiB row groups) keep 64 MiB/thread.
+        assert_eq!(sql_thread_memory_for(0), 64 << 20);
+        assert_eq!(sql_thread_memory_for(17 << 20), 64 << 20);
+        assert_eq!(sql_thread_memory_for(32 << 20), 64 << 20);
+        assert_eq!(sql_threads_for(Some(1 << 30), 17 << 20), p.min(16));
+        // 72 MiB -> 128 MiB ZSTD decompression -> 256 MiB/thread headroom.
+        assert_eq!(sql_thread_memory_for(72 << 20), 256 << 20);
+        assert_eq!(sql_threads_for(Some(256 << 20), 72 << 20), 1);
+        assert_eq!(sql_threads_for(Some(1 << 30), 72 << 20), p.min(4));
+        // 200 MiB -> 256 MiB ZSTD decompression -> 512 MiB/thread -> 2t at 1 GiB.
+        assert_eq!(sql_threads_for(Some(1 << 30), 200 << 20), p.min(2));
+        // 275 MiB (nyc-1 uncompacted) -> 512 MiB ZSTD decompression -> 1t at 1 GiB.
+        assert_eq!(sql_threads_for(Some(1 << 30), 275 << 20), 1);
+        // Never drops below 1 thread; unlimited stores keep full parallelism.
+        assert_eq!(sql_threads_for(Some(256 << 20), u64::MAX), 1);
+        assert_eq!(sql_threads_for(None, 275 << 20), p);
+    }
+
+    /// Build one generation of a hot document occupying a full 2,048-row
+    /// `hist.body_text` group (~72 MiB uncompressed, ZSTD-compressible).
+    fn bloated_generation_doc(gen_idx: usize, needle: Option<&str>) -> String {
+        use std::fmt::Write as _;
+        let pad_block = "abcdefgh1234567\n".repeat(65_536); // 1 MiB
+        let mut doc = String::with_capacity(73 * 1024 * 1024);
+        for i in 0..72 {
+            let _ = writeln!(doc, "## b{gen_idx}_{i}");
+            let _ = writeln!(doc, "gen={gen_idx} chunk={i}");
+            if i == 0
+                && let Some(tag) = needle
+            {
+                let _ = writeln!(doc, "{tag}");
+            }
+            doc.push_str(&pad_block);
+        }
+        for i in 0..1_976 {
+            let _ = writeln!(doc, "## p{gen_idx}_{i}");
+            let _ = writeln!(doc, "g{gen_idx}p{i}");
+        }
+        doc
+    }
+
+    /// Red before / green after for nyc-1's `DuckDB` 2.0 ZSTD decompression OOM:
+    /// a cache whose `hist.body_text` packs 72 MiB into each 2,048-row group
+    /// OOMs on a `zt-words`-shaped `contains`-OR + `regexp_matches` query at
+    /// the old 64 MiB/thread setting (4 threads under 256 MiB), and succeeds
+    /// both live after append and after reopen once threads are bounded by the
+    /// largest row group's decompression headroom.
+    #[test]
+    fn oversized_body_text_row_group_bounds_threads_and_avoids_oom() {
+        const LIMIT: u64 = 256 << 20;
+        const QUERY: &str = "SELECT path FROM body \
+            WHERE (contains(text, 'needle_alpha_match') OR contains(text, 'needle_beta_nomatch')) \
+              AND regexp_matches(text, 'needle_(alpha|beta)_match')";
+
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let file = tmp_store(&dir);
+        let mut store = SqlStore::open_limited(&file, Some(LIMIT)).expect("open");
+
+        for g in 0..4 {
+            let needle = (g == 3).then_some("needle_alpha_match");
+            let raw = bloated_generation_doc(g, needle);
+            let docs = corpus(&[("hot.md", &raw)]);
+            sync_ambient(&mut store, &docs, &format!("b3b:g{g}")).expect("sync");
+        }
+        assert!(
+            store.max_body_rg_bytes() >= 72 << 20,
+            "expected >= 72 MiB row group, got {}",
+            store.max_body_rg_bytes()
+        );
+        assert_eq!(next_caller_sees(&store, "threads"), "1");
+
+        // Green live (after append tightened threads without reopen).
+        let (_, rows) = store
+            .query(QUERY)
+            .expect("lane")
+            .expect("live query passes");
+        assert_eq!(rows, vec![vec![Json::from("hot.md")]]);
+
+        // Reopen existing bloated file (day-0 nyc-1 rollout): adopt measures
+        // row groups without decompressing body_text and sets threads=1.
+        drop(store);
+        let reopened = SqlStore::open_limited(&file, Some(LIMIT)).expect("reopen");
+        assert!(reopened.max_body_rg_bytes() >= 72 << 20);
+        assert_eq!(next_caller_sees(&reopened, "threads"), "1");
+
+        // Red before: the old 64 MiB/thread setting (4 threads at 256 MiB)
+        // OOMs on the same bloated file and query shape.
+        let oom = reopened
+            .query(&format!("SET threads=4; {QUERY}"))
+            .expect("lane")
+            .expect_err("4 threads at 256 MiB must OOM on 72 MiB ZSTD row groups");
+        assert!(
+            oom.contains("Out of Memory"),
+            "expected DuckDB OOM under old thread count, got: {oom}"
+        );
+        // Caller's SET threads=4 must still restore back to 1.
+        assert_eq!(next_caller_sees(&reopened, "threads"), "1");
+
+        // Green after reopen: bounded threads answer without OOM.
+        let (_, rows) = reopened
+            .query(QUERY)
+            .expect("lane")
+            .expect("reopened query passes");
+        assert_eq!(rows, vec![vec![Json::from("hot.md")]]);
     }
 
     /// A limited store keeps its limit whenever it reopens its file: when a
