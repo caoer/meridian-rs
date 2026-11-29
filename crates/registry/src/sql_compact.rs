@@ -1,13 +1,19 @@
 //! History compaction of the resident sql caches (`wire-contract.md` § A.11,
-//! history compaction; `view::store` § History compaction). Off unless the
-//! host sets [`crate::server::SQL_COMPACTION_ENV`].
+//! history compaction; `view::store` § History compaction). On by default at
+//! multiple [`crate::server::DEFAULT_SQL_COMPACTION`] (`2`); controlled by
+//! [`crate::server::SQL_COMPACTION_ENV`] (`0` disables).
 //!
 //! A cache's `hist` keeps every version of every page it ever appended, and
 //! every latest view first picks each page's newest version out of them. Once
 //! a reap interval the reaper starts one look ([`tick`]): over the open caches,
-//! the one whose `hist.frontmatter` holds at least the configured multiple of
-//! the rows `main.frontmatter` serves, the most such first, is rebuilt. One
-//! at a time per daemon, on a thread of its own.
+//! one is due when its `hist.frontmatter` holds at least `multiple` times the
+//! rows `main.frontmatter` serves, OR its `hist.body_text` holds at least
+//! `multiple` times the uncompressed bytes `main.body` serves, OR any single
+//! 2,048-row group of `hist.body_text` holds at least [`BODY_RG_DEAD_LIMIT`]
+//! of dead uncompressed bytes (so a hot record edited hundreds of times cannot
+//! pack hundreds of MiB into one ZSTD row group before the corpus-wide ratio
+//! fires). The most due cache is rebuilt — one at a time per daemon, on a
+//! thread of its own.
 //!
 //! The rebuild is a cold build of a fresh file in the drawer's
 //! [`COMPACT_DIR`] — its own directory, so its instance spills into its own
@@ -91,32 +97,144 @@ const SWAP_GIVE_UP: Duration = Duration::from_mins(10);
 /// `sql` call's append carries.
 const CATCH_UP: usize = 3;
 
-/// One cache's history and what its latest views serve, in frontmatter rows.
-const COUNT_SQL: &str =
-    "SELECT (SELECT count(*) FROM hist.frontmatter), (SELECT count(*) FROM main.frontmatter)";
+/// Dead uncompressed bytes inside any single 2,048-row group of
+/// `hist.body_text` that trigger compaction even before a corpus-wide ratio
+/// reaches `multiple`.
+///
+/// A hot append-only record (e.g. a 1.5 MiB desk log edited 200–535 times/day)
+/// packs consecutive dead versions into one 2,048-row ZSTD group long before
+/// total history doubles a large corpus's live bytes. Measuring DEAD bytes
+/// alone ensures static large files (`dead_bytes == 0`) never thrash
+/// compaction, while firing at 64 MiB keeps every row group well below the
+/// 128–275 MiB regime that triggers 256–512 MiB per-thread ZSTD allocations.
+pub(crate) const BODY_RG_DEAD_LIMIT: u64 = 64 << 20;
 
-/// Whether a cache whose `hist.frontmatter` holds `hist` rows, of which its
-/// latest view serves `live`, is due a rebuild at `multiple`.
+/// Bloat metrics for one open sql cache, read without touching or decompressing
+/// `hist.body_text.text`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CacheBloat {
+    pub(crate) fm_hist: u64,
+    pub(crate) fm_live: u64,
+    pub(crate) body_hist_bytes: u64,
+    pub(crate) body_live_bytes: u64,
+    pub(crate) max_rg_dead_bytes: u64,
+}
+
+impl CacheBloat {
+    /// Whether this cache is due a rebuild at ratio `multiple` or single
+    /// row-group dead-byte bound `max_rg_dead_limit`.
+    pub(crate) fn is_due(self, multiple: u64, max_rg_dead_limit: u64) -> bool {
+        due(self.fm_hist, self.fm_live, multiple)
+            || due(self.body_hist_bytes, self.body_live_bytes, multiple)
+            || (max_rg_dead_limit > 0 && self.max_rg_dead_bytes >= max_rg_dead_limit)
+    }
+
+    /// The cache's larger `(hist, live)` ratio pair across frontmatter rows
+    /// and body bytes, for exact cross-multiplied ranking in [`most_due_with`].
+    fn worst_ratio(self) -> (u64, u64) {
+        match (self.fm_live > 0, self.body_live_bytes > 0) {
+            (true, true) => {
+                let fm = u128::from(self.fm_hist) * u128::from(self.body_live_bytes);
+                let body = u128::from(self.body_hist_bytes) * u128::from(self.fm_live);
+                if body > fm {
+                    (self.body_hist_bytes, self.body_live_bytes)
+                } else {
+                    (self.fm_hist, self.fm_live)
+                }
+            }
+            (true, false) => (self.fm_hist, self.fm_live),
+            (false, true) => (self.body_hist_bytes, self.body_live_bytes),
+            (false, false) => (0, 1),
+        }
+    }
+
+    /// Priority ordering among due caches: any cache hitting the dead
+    /// row-group bound goes first (largest `max_rg_dead_bytes` first), then
+    /// largest ratio across frontmatter rows and body bytes.
+    fn cmp_priority(self, other: Self, max_rg_dead_limit: u64) -> std::cmp::Ordering {
+        let self_rg_due = max_rg_dead_limit > 0 && self.max_rg_dead_bytes >= max_rg_dead_limit;
+        let other_rg_due = max_rg_dead_limit > 0 && other.max_rg_dead_bytes >= max_rg_dead_limit;
+        self_rg_due
+            .cmp(&other_rg_due)
+            .then_with(|| {
+                if self_rg_due {
+                    self.max_rg_dead_bytes.cmp(&other.max_rg_dead_bytes)
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            .then_with(|| {
+                let (h1, l1) = self.worst_ratio();
+                let (h2, l2) = other.worst_ratio();
+                (u128::from(h1) * u128::from(l2)).cmp(&(u128::from(h2) * u128::from(l1)))
+            })
+    }
+}
+
+/// One cache's history vs live metrics across `frontmatter` rows, `body_text`
+/// uncompressed bytes, and worst single 2,048-row group dead bytes — without
+/// reading or decompressing `hist.body_text.text`.
+const BLOAT_SQL: &str = "\
+WITH key_bytes AS ( \
+    SELECT body_key, \
+           any_value(CASE WHEN span_end > span_start THEN span_end - span_start ELSE 0 END) AS bytes \
+    FROM hist.body \
+    GROUP BY body_key \
+), \
+live_keys AS ( \
+    SELECT DISTINCT b.body_key \
+    FROM hist.body b \
+    SEMI JOIN hist.doc_latest d ON b.path = d.path AND b.gen = d.gen \
+), \
+rg_dead AS ( \
+    SELECT (t.rowid // 2048) AS rg, \
+           coalesce(sum(CASE WHEN l.body_key IS NULL THEN k.bytes ELSE 0 END), 0)::UBIGINT AS dead_bytes \
+    FROM hist.body_text t \
+    LEFT JOIN key_bytes k USING (body_key) \
+    LEFT JOIN live_keys l USING (body_key) \
+    GROUP BY 1 \
+) \
+SELECT \
+    (SELECT count(*) FROM hist.frontmatter)::UBIGINT, \
+    (SELECT count(*) FROM main.frontmatter)::UBIGINT, \
+    coalesce((SELECT sum(bytes) FROM key_bytes), 0)::UBIGINT, \
+    coalesce((SELECT sum(k.bytes) FROM key_bytes k SEMI JOIN live_keys l USING (body_key)), 0)::UBIGINT, \
+    coalesce((SELECT max(dead_bytes) FROM rg_dead), 0)::UBIGINT";
+
+/// Whether a history metric `hist` against live metric `live` is due a rebuild
+/// at `multiple`.
 pub(crate) fn due(hist: u64, live: u64, multiple: u64) -> bool {
     live > 0 && hist >= live.saturating_mul(multiple)
 }
 
-/// `(hist, live)` frontmatter rows of `store`, read on a read of its own so
-/// no append waits on the count.
+/// Bloat metrics of `store`, read on a read of its own so no append waits on
+/// the count.
 ///
 /// # Errors
 /// The read could not open, or the count failed.
-pub(crate) fn frontmatter_rows(store: &Arc<Mutex<SqlStore>>) -> Result<(u64, u64), String> {
+pub(crate) fn cache_bloat(store: &Arc<Mutex<SqlStore>>) -> Result<CacheBloat, String> {
     let read = store
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .begin_held_read(store)
         .map_err(|e| e.to_string())?;
-    let (_, rows) = read.run(COUNT_SQL).map_err(|e| e.to_string())??;
+    let (_, rows) = read.run(BLOAT_SQL).map_err(|e| e.to_string())??;
     let count = |i: usize| rows.first().and_then(|row| row.get(i)?.as_u64());
-    match (count(0), count(1)) {
-        (Some(hist), Some(live)) => Ok((hist, live)),
-        _ => Err(format!("unexpected count rows: {rows:?}")),
+    match (count(0), count(1), count(2), count(3), count(4)) {
+        (
+            Some(fm_hist),
+            Some(fm_live),
+            Some(body_hist_bytes),
+            Some(body_live_bytes),
+            Some(max_rg_dead_bytes),
+        ) => Ok(CacheBloat {
+            fm_hist,
+            fm_live,
+            body_hist_bytes,
+            body_live_bytes,
+            max_rg_dead_bytes,
+        }),
+        _ => Err(format!("unexpected bloat rows: {rows:?}")),
     }
 }
 
@@ -144,16 +262,27 @@ pub(crate) fn tick(registry: &Arc<Registry>, multiple: u64) {
     }
 }
 
-/// One look: rebuild the open cache most due at `multiple`, if any; a failed
-/// rebuild leaves its cache out of the looks for [`FAILED_PAUSE`].
+/// One look: rebuild the open cache most due at `multiple` and
+/// [`BODY_RG_DEAD_LIMIT`], if any; a failed rebuild leaves its cache out of
+/// the looks for [`FAILED_PAUSE`].
 fn look(registry: &Registry, multiple: u64) {
+    look_with(registry, multiple, BODY_RG_DEAD_LIMIT);
+}
+
+fn look_with(registry: &Registry, multiple: u64, max_rg_dead_limit: u64) {
     clear_leftovers(registry);
-    let Some((ws, hist, live)) = most_due(registry, multiple) else {
+    let Some((ws, bloat)) = most_due_with(registry, multiple, max_rg_dead_limit) else {
         return;
     };
     timing::say!(
-        "sql compaction: {} holds {hist} frontmatter rows for {live} live; rebuilding",
-        ws.display()
+        "sql compaction: {} holds {}/{} frontmatter rows, {}/{} body bytes, \
+         max_rg_dead={} bytes; rebuilding",
+        ws.display(),
+        bloat.fm_hist,
+        bloat.fm_live,
+        bloat.body_hist_bytes,
+        bloat.body_live_bytes,
+        bloat.max_rg_dead_bytes
     );
     match compact(registry, &ws) {
         Ok(done) => timing::say!(
@@ -196,11 +325,19 @@ fn clear_leftovers(registry: &Registry) {
     }
 }
 
-/// The open cache whose history is the largest multiple of its live rows,
-/// among those due at `multiple` of workspaces still registered and not
-/// paused, with its counts. Each handle is held for its own count alone, so
-/// the rest stay free for a close.
-fn most_due(registry: &Registry, multiple: u64) -> Option<(PathBuf, u64, u64)> {
+/// The open cache most due at `multiple` and [`BODY_RG_DEAD_LIMIT`], among
+/// workspaces still registered and not paused, with its bloat metrics. Each
+/// handle is held for its own count alone, so the rest stay free for a close.
+#[cfg(test)]
+fn most_due(registry: &Registry, multiple: u64) -> Option<(PathBuf, CacheBloat)> {
+    most_due_with(registry, multiple, BODY_RG_DEAD_LIMIT)
+}
+
+fn most_due_with(
+    registry: &Registry,
+    multiple: u64,
+    max_rg_dead_limit: u64,
+) -> Option<(PathBuf, CacheBloat)> {
     let state = registry.sql_compaction();
     registry
         .open_sql_workspaces()
@@ -208,17 +345,17 @@ fn most_due(registry: &Registry, multiple: u64) -> Option<(PathBuf, u64, u64)> {
         .filter(|ws| !state.is_paused(ws) && registry.is_registered(ws))
         .filter_map(|ws| {
             let store = registry.open_sql_store(&ws)?;
-            match frontmatter_rows(&store) {
-                Ok((hist, live)) => due(hist, live, multiple).then_some((ws, hist, live)),
+            match cache_bloat(&store) {
+                Ok(bloat) => bloat
+                    .is_due(multiple, max_rg_dead_limit)
+                    .then_some((ws, bloat)),
                 Err(why) => {
-                    timing::say!("sql compaction: cannot count {}: {why}", ws.display());
+                    timing::say!("sql compaction: cannot measure {}: {why}", ws.display());
                     None
                 }
             }
         })
-        .max_by(|(_, h1, l1), (_, h2, l2)| {
-            (u128::from(*h1) * u128::from(*l2)).cmp(&(u128::from(*h2) * u128::from(*l1)))
-        })
+        .max_by(|(_, b1), (_, b2)| b1.cmp_priority(*b2, max_rg_dead_limit))
 }
 
 /// A finished rebuild.
@@ -483,7 +620,12 @@ mod tests {
     }
 
     fn counts(reg: &Registry, ws: &Path) -> (u64, u64) {
-        frontmatter_rows(&store_of(reg, ws)).unwrap()
+        let bloat = cache_bloat(&store_of(reg, ws)).unwrap();
+        (bloat.fm_hist, bloat.fm_live)
+    }
+
+    fn bloat_of(reg: &Registry, ws: &Path) -> CacheBloat {
+        cache_bloat(&store_of(reg, ws)).unwrap()
     }
 
     fn hook(run: impl FnOnce() -> Result<(), String> + 'static) {
@@ -857,5 +999,123 @@ mod tests {
         }
         assert_eq!(counts(&reg, &ws), (live, live));
         assert_eq!(surface(&reg, &ws), before);
+    }
+
+    /// `hist.body_text` byte bloat triggers compaction even when
+    /// `hist.frontmatter / main.frontmatter` stays well below `multiple`.
+    #[test]
+    fn body_text_byte_bloat_triggers_compaction_when_frontmatter_ratio_is_low() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = registry_in(home.path());
+        let ws = home.path().join("body-bloat");
+        fs::create_dir_all(&ws).unwrap();
+        for i in 0..10 {
+            fs::write(
+                ws.join(format!("static-{i}.md")),
+                format!("---\na: 1\nb: 2\nc: 3\nd: 4\n---\n# S{i}\nhi\n"),
+            )
+            .unwrap();
+        }
+        let log_body = |i: usize| format!("# Log\nv{i} {}\n", "x".repeat(4_000));
+        fs::write(ws.join("hot.md"), log_body(0)).unwrap();
+        let ws = workspace::canonicalize(&ws).unwrap();
+        reg.register(&ws);
+        reg.warm_or_build(&ws).unwrap();
+        rows(&reg, &ws, "SELECT 1");
+        for i in 1..=4 {
+            fs::write(ws.join("hot.md"), log_body(i)).unwrap();
+            reg.warm_or_build(&ws).unwrap();
+            rows(&reg, &ws, "SELECT count(*) FROM body");
+        }
+
+        let before_bloat = bloat_of(&reg, &ws);
+        assert!(
+            !due(before_bloat.fm_hist, before_bloat.fm_live, 2),
+            "frontmatter ratio must stay below 2x: {before_bloat:?}"
+        );
+        assert!(
+            due(
+                before_bloat.body_hist_bytes,
+                before_bloat.body_live_bytes,
+                2
+            ),
+            "body byte ratio must exceed 2x: {before_bloat:?}"
+        );
+        assert_eq!(most_due(&reg, 2).map(|(p, _)| p), Some(ws.clone()));
+
+        let before_surface = surface(&reg, &ws);
+        look(&reg, 2);
+
+        let after_bloat = bloat_of(&reg, &ws);
+        assert_eq!(after_bloat.body_hist_bytes, after_bloat.body_live_bytes);
+        assert_eq!(after_bloat.max_rg_dead_bytes, 0);
+        assert_eq!(surface(&reg, &ws), before_surface);
+        assert!(most_due(&reg, 2).is_none());
+    }
+
+    /// A hot record packing dead bytes into one 2,048-row group triggers
+    /// compaction before corpus-wide ratios reach `multiple`, while static
+    /// large live files (`max_rg_dead_bytes == 0`) never thrash compaction.
+    #[test]
+    fn hot_record_dead_row_group_triggers_before_ratio_without_thrashing_static_files() {
+        const TEST_RG_DEAD_LIMIT: u64 = 16 * 1024;
+        assert_eq!(BODY_RG_DEAD_LIMIT, 64 << 20);
+
+        let home = tempfile::tempdir().unwrap();
+        let reg = registry_in(home.path());
+        let ws = home.path().join("hot-rg");
+        fs::create_dir_all(&ws).unwrap();
+        // Large static live body so total body_hist_bytes stays < 2x live.
+        fs::write(
+            ws.join("static-big.md"),
+            format!("# Big\n{}\n", "s".repeat(120 * 1024)),
+        )
+        .unwrap();
+        let hot = |i: usize| format!("# Desk\nentry {i} {}\n", "d".repeat(5_000));
+        fs::write(ws.join("desk.md"), hot(0)).unwrap();
+        let ws = workspace::canonicalize(&ws).unwrap();
+        reg.register(&ws);
+        reg.warm_or_build(&ws).unwrap();
+        rows(&reg, &ws, "SELECT 1");
+
+        // Static large file alone has zero dead bytes: never due.
+        let clean = bloat_of(&reg, &ws);
+        assert_eq!(clean.max_rg_dead_bytes, 0);
+        assert!(most_due_with(&reg, 2, TEST_RG_DEAD_LIMIT).is_none());
+
+        // 4 edits leave 4 dead ~5 KiB versions (~20 KiB > 16 KiB) in one
+        // 2,048-row group while total body bytes (~145 KiB) stay well under
+        // 2x live (~125 KiB).
+        for i in 1..=4 {
+            fs::write(ws.join("desk.md"), hot(i)).unwrap();
+            reg.warm_or_build(&ws).unwrap();
+            rows(&reg, &ws, "SELECT count(*) FROM body");
+        }
+        let bloated = bloat_of(&reg, &ws);
+        assert!(!due(bloated.fm_hist, bloated.fm_live, 2));
+        assert!(
+            !due(bloated.body_hist_bytes, bloated.body_live_bytes, 2),
+            "corpus-wide body ratio must stay below 2x: {bloated:?}"
+        );
+        assert!(
+            bloated.max_rg_dead_bytes >= TEST_RG_DEAD_LIMIT,
+            "single row group must exceed dead-byte bound: {bloated:?}"
+        );
+        assert_eq!(
+            most_due_with(&reg, 2, TEST_RG_DEAD_LIMIT).map(|(p, _)| p),
+            Some(ws.clone())
+        );
+
+        let before_surface = surface(&reg, &ws);
+        look_with(&reg, 2, TEST_RG_DEAD_LIMIT);
+
+        let compacted = bloat_of(&reg, &ws);
+        assert_eq!(compacted.max_rg_dead_bytes, 0);
+        assert_eq!(compacted.body_hist_bytes, compacted.body_live_bytes);
+        assert_eq!(surface(&reg, &ws), before_surface);
+        assert!(
+            most_due_with(&reg, 2, TEST_RG_DEAD_LIMIT).is_none(),
+            "static large file must not re-trigger compaction after swap"
+        );
     }
 }

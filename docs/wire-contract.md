@@ -3387,13 +3387,17 @@ one borrow; per-row `rev` and `revs_read` carry falsifiability.
   unmeasured. The answer, a `sql` body
   with the engine's interrupt words in `error`, goes to no one. The append and the
   store-mutex wait before the statement run to their end either way.
-- **History compaction** (off unless the daemon's environment sets
-  `MRD_SQL_COMPACTION` to a whole number m ≥ 2; `0` or unset never compacts):
-  once a reap interval the daemon counts, on a read of each open cache of a
-  registered workspace, `hist.frontmatter` rows against the rows `main.frontmatter` serves, and
-  rebuilds the cache whose history is the largest multiple of its live rows,
-  if that is at least m — one rebuild at a time per daemon, on a thread of its
-  own. The rebuild is a cold build of a fresh file in the drawer's
+- **History compaction** (on by default at multiple `2`;
+  `MRD_SQL_COMPACTION` sets a whole number m ≥ 2, or `0` to disable):
+  once a reap interval the daemon measures, on a read of each open cache of a
+  registered workspace without decompressing `hist.body_text.text`,
+  `hist.frontmatter` rows against `main.frontmatter`, `hist.body_text`
+  uncompressed bytes against live `main.body` bytes, and the maximum dead
+  uncompressed bytes packed into any single 2,048-row group of `hist.body_text`.
+  A cache is due when either ratio reaches m or any single row group holds at
+  least 64 MiB of dead bytes (prioritizing dead-row-group caches first, then
+  largest ratio), and the most due cache is rebuilt — one rebuild at a time per
+  daemon, on a thread of its own. The rebuild is a cold build of a fresh file in the drawer's
   `sql-compact/` through the same append a call makes, then catch-up appends
   to the newest generation; calls keep answering from the old file
   throughout, and the rebuild holds no handle on the cache, so a close, reap or

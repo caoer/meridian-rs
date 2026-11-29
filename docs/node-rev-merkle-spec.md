@@ -822,7 +822,8 @@ reservation (the largest raise past L, without a host), when the last one was ta
 appends were refused for memory after all (`status.md` § The residency line).
 
 History compaction bounds that growth (`wire-contract.md` § A.11, history
-compaction), and is off unless the host sets `MRD_SQL_COMPACTION`. Its
+compaction), and is on by default at multiple `2` (`MRD_SQL_COMPACTION=0`
+disables it, or a whole number `m >= 2` sets the multiple). Its
 rebuild is the cold build a deleted cache gets, made in a second instance
 beside the serving one, under the same L and the same escalation, so the
 steady limits' sum above is passed by one L while it runs; it holds no handle
