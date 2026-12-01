@@ -1297,9 +1297,11 @@ mod tests {
 
     #[test]
     fn anchor_removals_from_nodes_and_binary_search_norm_v2_slice() {
+        use std::fmt::Write as _;
+
         let mut src = String::new();
         for i in 0..40 {
-            src.push_str(&format!("para {i} body ^id-{i}\n\n"));
+            let _ = write!(src, "para {i} body ^id-{i}\n\n");
         }
         let direct = anchor_removals(&src);
         let from_nodes = anchor_removals_from_nodes(&src, &parse(&src));

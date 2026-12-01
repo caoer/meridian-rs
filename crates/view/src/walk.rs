@@ -235,10 +235,7 @@ pub fn reachable_up_lock_roots(
 /// Eager-corpus twin of [`reachable_up_lock_roots`]: mount roots addressed by
 /// `root` and its reachable ambient [`Direction::Up`] ancestors.
 #[must_use]
-pub fn reachable_up_lock_roots_eager(
-    docs: &model::Docs,
-    root: &str,
-) -> BTreeSet<addr::MountName> {
+pub fn reachable_up_lock_roots_eager(docs: &model::Docs, root: &str) -> BTreeSet<addr::MountName> {
     #[derive(Debug)]
     struct EagerLocks<'a>(&'a model::Docs);
 
@@ -261,8 +258,7 @@ pub fn reachable_up_lock_roots_eager(
 
     let catalog = model::catalog::EagerCatalog::new(docs);
     let locks = EagerLocks(docs);
-    reachable_up_lock_roots(&catalog, &locks, root)
-        .unwrap_or_else(|_| lock_addressed_roots(docs))
+    reachable_up_lock_roots(&catalog, &locks, root).unwrap_or_else(|_| lock_addressed_roots(docs))
 }
 
 /// Why a walk over a fallible world stopped.

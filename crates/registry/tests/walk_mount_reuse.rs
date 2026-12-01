@@ -169,10 +169,13 @@ fn a_second_walk_folds_no_mounted_root() {
     }));
     assert_eq!(hi["ok"], json!(true), "v3 hello binds the workspace: {hi}");
 
-    // Walking a lock-free page up must not warm the mounted root `other` that
-    // only sibling `a.md` references.
+    // Warm the ambient workspace first so subsequent fold counts isolate
+    // mounted root `other` cleanly, then walk lock-free `plain.md` up and
+    // verify `other` (referenced only by sibling `a.md`) is NOT folded.
+    let warm = conn.call(&json!({"id": 0, "op": "read", "path": "plain.md"}));
+    assert_eq!(warm["ok"], json!(true), "warm read serves: {warm}");
     let before_plain = ::fs::fold_count();
-    let plain = conn.call(&json!({"id": 0, "op": "walk", "path": "plain.md"}));
+    let plain = conn.call(&json!({"id": 1, "op": "walk", "path": "plain.md"}));
     assert_eq!(plain["ok"], json!(true), "plain up walk serves: {plain}");
     assert_eq!(
         ::fs::fold_count(),
@@ -180,7 +183,7 @@ fn a_second_walk_folds_no_mounted_root() {
         "walking plain.md up must not fold mounted root `other` referenced only by a.md"
     );
 
-    let walk = json!({"id": 1, "op": "walk", "path": "a.md"});
+    let walk = json!({"id": 2, "op": "walk", "path": "a.md"});
 
     // The first walk may build the mounted root — once. The counter must be
     // seen to MOVE here, or a zero delta below would be the checkmark of a
