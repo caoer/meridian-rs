@@ -88,12 +88,19 @@ pub(crate) fn serve(
         Box::new(err)
     })?;
 
-    // The mount table, with a corpus for exactly the roots this corpus's own
-    // lock addresses name — the shared assembly, so this door and the CLI pin
-    // planes hand the colour computer the same corpus. Each corpus is this
-    // daemon's resident engine for that root: warmed once, refreshed O(dirty),
-    // never rebuilt from disk per call.
-    let mounts = wire_serve::mount_corpus::load_mounts_for_from(&locks.lock_roots(), &|root| {
+    // The mount table, with a corpus for exactly the roots this walk can
+    // reach — for `up`, only the mounts named by `page` and its reachable
+    // ancestors (O(reachable) via `page_lock_roots`, never scanning unrelated
+    // corpus lock holders); for `down`, every root named by the corpus's lock
+    // holders. Each corpus is this daemon's resident engine for that root:
+    // warmed once, refreshed O(dirty), never rebuilt from disk per call.
+    let needed_roots = if down {
+        locks.lock_roots()
+    } else {
+        walk::reachable_up_lock_roots(catalog, locks, page)
+            .map_err(wire_serve::read::member_fault)?
+    };
+    let mounts = wire_serve::mount_corpus::load_mounts_for_from(&needed_roots, &|root| {
         registry.mounted_corpus(root)
     });
     let corpus = mounts
@@ -231,5 +238,12 @@ impl LockFacts for Admitted<'_> {
                 .lock_holders()
                 .chain(walk::lock_fact(&self.doc).map(|_| self.path)),
         )
+    }
+    fn page_lock_roots(&self, page: &str) -> Option<BTreeSet<addr::MountName>> {
+        if page == self.path {
+            walk::lock_fact(&self.doc)
+        } else {
+            self.engine.page_lock_roots(page)
+        }
     }
 }

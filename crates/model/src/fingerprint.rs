@@ -85,13 +85,13 @@ pub struct FingerprintParts {
 pub struct EmptySpan;
 
 /// Mint the `span2` fingerprint of `node` in `doc` (spec §3):
-/// `b3(norm2(raw[span]))` under the whole-file anchor-removal law. For a batch,
-/// use [`fingerprint_with_removals`] and compute the removals once per document.
+/// `b3(norm2(raw[span]))` under the whole-file anchor-removal law, reading the
+/// document's cached [`removals_slice`].
 ///
 /// # Errors
 /// [`EmptySpan`] when the node's normalized span is empty — see that type.
 pub fn fingerprint(doc: &Document, node: &Node) -> Result<Fingerprint, EmptySpan> {
-    fingerprint_with_removals(doc, node, &removals(doc))
+    fingerprint_with_removals(doc, node, removals_slice(doc))
 }
 
 /// The document's anchor-removal ranges (spec §4.1/§4.3: file coordinates,
@@ -107,11 +107,22 @@ pub fn fingerprint(doc: &Document, node: &Node) -> Result<Fingerprint, EmptySpan
 /// token to one [`crate::NodeKind::Anchor`] node and drops none.
 #[must_use]
 pub fn removals(doc: &Document) -> Vec<ByteSpan> {
-    if has_anchor(&doc.root) {
-        syntax::anchor_removals(&doc.raw)
-    } else {
-        Vec::new()
-    }
+    removals_slice(doc).to_vec()
+}
+
+/// Borrow the document's cached anchor-removal ranges without cloning or
+/// re-parsing `doc.raw`. Populated from the dialect stream in
+/// [`crate::build_shared`] and computed at most once lazily for documents
+/// restored via [`Document::from_parts`].
+#[must_use]
+pub fn removals_slice(doc: &Document) -> &[ByteSpan] {
+    doc.anchor_removals.get_or_init(|| {
+        if has_anchor(&doc.root) {
+            syntax::anchor_removals(&doc.raw).into_boxed_slice()
+        } else {
+            Box::new([])
+        }
+    })
 }
 
 /// Whether the tree under `node` holds an anchor node.
@@ -272,7 +283,7 @@ pub fn verify_content_span(doc: &Document, span: &ByteSpan, pinned: &str) -> Con
     }
     // R31: the recompute is fallible, so `Green` is reachable only for a span
     // with canonical bytes; an empty one never reaches the compare.
-    let Ok(actual) = fingerprint_span(doc, span, &removals(doc)) else {
+    let Ok(actual) = fingerprint_span(doc, span, removals_slice(doc)) else {
         return ContentVerdict::EmptySpan;
     };
     if actual.0 == pinned {
@@ -724,5 +735,35 @@ mod tests {
         );
         // Domain separation is the first thing in the bytes.
         assert!(canonical_property_bytes(&one, &[]).starts_with(PROPS_DOMAIN));
+    }
+
+    #[test]
+    fn cached_removals_slice_matches_syntax_on_build_and_from_parts() {
+        let raw = "# Top\n\nfirst line ^a1\n\nsecond para\n^a2\n\n## Mid\n\nthird ^a3\n";
+        let expected = syntax::anchor_removals(raw);
+        assert_eq!(expected.len(), 3, "fixture carries three anchors");
+
+        let built = doc(raw);
+        assert_eq!(removals_slice(&built), expected.as_slice());
+
+        // Simulate a parse-cache decode (lazy OnceLock path).
+        let restored = Document::from_parts(built.raw.clone(), built.root.clone());
+        assert_eq!(removals_slice(&restored), expected.as_slice());
+        // Second read hits the populated OnceLock and returns the exact same slice.
+        assert_eq!(removals_slice(&restored), expected.as_slice());
+
+        // Verifying each anchor span against its minted fingerprint succeeds on both.
+        for id in ["a1", "a2", "a3"] {
+            let target = crate::resolve(&built, &crate::Ref::Anchor(id.to_owned())).unwrap();
+            let token = fingerprint_span(&built, &target.span, removals_slice(&built)).unwrap();
+            assert_eq!(
+                verify_content_span(&built, &target.span, token.as_str()),
+                ContentVerdict::Green
+            );
+            assert_eq!(
+                verify_content_span(&restored, &target.span, token.as_str()),
+                ContentVerdict::Green
+            );
+        }
     }
 }

@@ -17,7 +17,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, btree_map};
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use addr::{Addr, AddrError, MountName, MountSet};
 
@@ -208,6 +208,33 @@ pub struct Document {
     /// payload copy. The parsed tree's spans borrow this exact version.
     pub raw: Arc<String>,
     pub root: Node,
+    /// Cached file-level norm-v2 anchor removal ranges (`syntax::anchor_removals`),
+    /// precomputed from `nodes` in [`build_shared`] and populated lazily on first
+    /// fingerprint read for documents restored via [`Document::from_parts`].
+    /// Empty slices make no heap allocation.
+    pub(crate) anchor_removals: OnceLock<Box<[ByteSpan]>>,
+}
+
+impl Document {
+    /// Assemble a document from an already-validated raw body and root tree
+    /// (for instance when decoding from the parse cache). Anchor removals are
+    /// derived lazily on the first fingerprint read; callers that census a
+    /// retained document via [`allocation::document`] before fingerprinting it
+    /// should build via [`build_shared`] (which pre-populates the cache).
+    #[must_use]
+    pub fn from_parts(raw: Arc<String>, root: Node) -> Self {
+        Self {
+            raw,
+            root,
+            anchor_removals: OnceLock::new(),
+        }
+    }
+
+    /// Decompose into raw body and parsed root tree, dropping derived caches.
+    #[must_use]
+    pub fn into_parts(self) -> (Arc<String>, Node) {
+        (self.raw, self.root)
+    }
 }
 
 /// The parsed corpus: workspace-relative path → shared parsed document.
@@ -236,6 +263,12 @@ pub fn build(raw: String, nodes: Vec<syntax::DialectNode>) -> Document {
 #[must_use]
 pub fn build_shared(raw: Arc<String>, nodes: Vec<syntax::DialectNode>) -> Document {
     use syntax::DialectKind as D;
+
+    // Derive file-level anchor removal ranges once while the dialect stream is
+    // in hand, so later fingerprint mint/verify calls never re-parse `raw`.
+    let anchor_removals = OnceLock::new();
+    let _ =
+        anchor_removals.set(syntax::anchor_removals_from_nodes(&raw, &nodes).into_boxed_slice());
 
     // Host-candidate blocks for anchor attachment (F-R4 Obsidian parity):
     // heading lines plus the leaf dialect blocks, collected before the node
@@ -305,7 +338,11 @@ pub fn build_shared(raw: Arc<String>, nodes: Vec<syntax::DialectNode>) -> Docume
     sort_tree(&mut root);
     assign_hpath(&mut root);
 
-    Document { raw, root }
+    Document {
+        raw,
+        root,
+        anchor_removals,
+    }
 }
 
 /// The host block-leaf span for an anchor whose inline `^id` marker occupies

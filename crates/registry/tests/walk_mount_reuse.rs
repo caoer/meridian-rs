@@ -137,13 +137,15 @@ fn a_second_walk_folds_no_mounted_root() {
         "---\ntype: meridian-root\nversion: 1\nname: other\n---\n",
     );
 
-    // The ambient workspace: a.md pins c across roots (green).
+    // The ambient workspace: a.md pins c across roots (green); plain.md has no
+    // locks and must not warm the mounted root `other` when walked up.
     let ws = tmp.path().join("ws");
     let a_raw = format!(
         "# A\n\ndraws from c across roots\n\n{}\n",
         lock_block("other:c", &live_token(other_c))
     );
     write(&ws, "a.md", &a_raw);
+    write(&ws, "plain.md", "# Plain\n\nno locks here\n");
 
     // The machine's mount table binds exactly `other`. Process-global env,
     // one test fn in this binary by design (see module docs).
@@ -167,7 +169,21 @@ fn a_second_walk_folds_no_mounted_root() {
     }));
     assert_eq!(hi["ok"], json!(true), "v3 hello binds the workspace: {hi}");
 
-    let walk = json!({"id": 1, "op": "walk", "path": "a.md"});
+    // Warm the ambient workspace first so subsequent fold counts isolate
+    // mounted root `other` cleanly, then walk lock-free `plain.md` up and
+    // verify `other` (referenced only by sibling `a.md`) is NOT folded.
+    let warm = conn.call(&json!({"id": 0, "op": "read", "path": "plain.md"}));
+    assert_eq!(warm["ok"], json!(true), "warm read serves: {warm}");
+    let before_plain = ::fs::fold_count();
+    let plain = conn.call(&json!({"id": 1, "op": "walk", "path": "plain.md"}));
+    assert_eq!(plain["ok"], json!(true), "plain up walk serves: {plain}");
+    assert_eq!(
+        ::fs::fold_count(),
+        before_plain,
+        "walking plain.md up must not fold mounted root `other` referenced only by a.md"
+    );
+
+    let walk = json!({"id": 2, "op": "walk", "path": "a.md"});
 
     // The first walk may build the mounted root — once. The counter must be
     // seen to MOVE here, or a zero delta below would be the checkmark of a

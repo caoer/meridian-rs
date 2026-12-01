@@ -461,6 +461,12 @@ impl view::walk::LockFacts for Catalog {
                 .map(|(path, _)| path.as_str()),
         )
     }
+    fn page_lock_roots(&self, page: &str) -> Option<BTreeSet<addr::MountName>> {
+        self.entries
+            .get(page)
+            .and_then(|entry| entry.lock_roots.as_deref())
+            .map(|roots| roots.iter().cloned().collect())
+    }
 }
 impl DocumentLease for Pin {
     fn document(&self) -> io::Result<&model::Document> {

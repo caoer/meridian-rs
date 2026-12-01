@@ -52,10 +52,7 @@ pub fn decode(bytes: &[u8], digest: &[u8; 32]) -> Option<Document> {
     // Heading paths are a function of the sections, never stored: the same
     // assignment the parser runs shares each chain between the nodes it governs.
     model::assign_hpath(&mut root);
-    Some(Document {
-        raw: raw.into(),
-        root,
-    })
+    Some(Document::from_parts(raw.into(), root))
 }
 
 struct Encoder(Vec<u8>);
