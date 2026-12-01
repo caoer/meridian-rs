@@ -284,11 +284,8 @@ trait PinWorld {
     ) -> Result<BTreeMap<String, Vec<LockItem>>, Self::Fault>;
     /// One ambient page's pins, parsed once (shared parser), `to_path`
     /// resolved. Empty when the page carries no lock row or is absent.
-    fn page_edges(
-        &self,
-        page: &str,
-        mounts: &addr::MountSet,
-    ) -> Result<Vec<LockItem>, Self::Fault>;
+    fn page_edges(&self, page: &str, mounts: &addr::MountSet)
+    -> Result<Vec<LockItem>, Self::Fault>;
     /// Lend an edge's target (`None`: that root holds no such page) for the
     /// length of one classification. Bytes come from the resolved root —
     /// never ambient (wrong-bytes success).
@@ -336,11 +333,7 @@ impl PinWorld for Eager<'_> {
             })
             .collect())
     }
-    fn page_edges(
-        &self,
-        page: &str,
-        mounts: &addr::MountSet,
-    ) -> Result<Vec<LockItem>, Infallible> {
+    fn page_edges(&self, page: &str, mounts: &addr::MountSet) -> Result<Vec<LockItem>, Infallible> {
         let Some(doc) = self.corpus.ambient_docs().get(page) else {
             return Ok(Vec::new());
         };

@@ -265,8 +265,8 @@ pub fn build_shared(raw: Arc<String>, nodes: Vec<syntax::DialectNode>) -> Docume
     // Derive file-level anchor removal ranges once while the dialect stream is
     // in hand, so later fingerprint mint/verify calls never re-parse `raw`.
     let anchor_removals = OnceLock::new();
-    let _ = anchor_removals
-        .set(syntax::anchor_removals_from_nodes(&raw, &nodes).into_boxed_slice());
+    let _ =
+        anchor_removals.set(syntax::anchor_removals_from_nodes(&raw, &nodes).into_boxed_slice());
 
     // Host-candidate blocks for anchor attachment (F-R4 Obsidian parity):
     // heading lines plus the leaf dialect blocks, collected before the node
