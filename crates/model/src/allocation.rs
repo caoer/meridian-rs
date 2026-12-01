@@ -19,10 +19,17 @@ pub struct DocumentBytes {
 /// Count the capacities and shared allocation that this document owns.
 #[must_use]
 pub fn document(document: &Document) -> DocumentBytes {
-    let Document { raw, root } = document;
+    let Document {
+        raw,
+        root,
+        anchor_removals,
+    } = document;
+    let removals_bytes = anchor_removals
+        .get()
+        .map_or(0, |r| r.len().saturating_mul(size_of::<crate::ByteSpan>()));
     DocumentBytes {
         raw: arc_bytes::<String>().saturating_add(raw.capacity()),
-        tree: node_heap(root, None),
+        tree: node_heap(root, None).saturating_add(removals_bytes),
     }
 }
 

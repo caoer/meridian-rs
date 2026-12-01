@@ -1983,11 +1983,17 @@ reader.
 The pin plane's wire door (`walk`) reads the same generation catalog through
 `view::walk::walk_leased`. Which mounted roots a walk needs and which members
 can declare an edge are the generation's lock facts (`view::walk::LockFacts`,
-the union and the holders of the per-member facts of §6.4), so neither
-question pins a body. The walk scan-pins each lock holder once to read its
-pins and releases it before the next, then scan-pins an edge's target only
-while that one edge is classified: a walk holds one body at a time, and a
-member that carries no lock row and is no edge's target is never read.
+the per-member facts of §6.4), so neither question pins a body unless a page
+carries a lock row. For an `up` walk, the walk follows only the pages reachable
+from the walked root — querying per-page lock presence and mounted roots via
+`LockFacts::page_lock_roots` in O(log N) without scanning the corpus — so
+unreachable lock holders and mounted roots they alone address are never read or
+warmed; a `down` walk needs reverse edges across dependents, so it reads
+`LockFacts::lock_roots` and `LockFacts::lock_holders`. In both directions, the
+walk scan-pins each visited lock holder once to read its pins and releases it
+before the next, then scan-pins an edge's target only while that one edge is
+classified: a walk holds at most one body at a time, and a member that carries
+no lock row and is no edge's target is never read.
 Membership, name resolution and the rev citations come from metadata. A
 mounted root's target is leased from that root's catalog; the ambient hash
 domain and disk questions travel with `model::catalog::RootedCatalog`. A

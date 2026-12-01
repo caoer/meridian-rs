@@ -665,18 +665,26 @@ pub fn strip_fp(input: &str) -> std::borrow::Cow<'_, str> {
 ///   under own-line promotion at EOF.
 #[must_use]
 pub fn anchor_removals(input: &str) -> Vec<Range<usize>> {
-    let file = input.as_bytes();
     // An anchor token starts at a `^` byte, so a caret-free file has none and
     // is not parsed.
-    if !file.contains(&b'^') {
+    if !input.as_bytes().contains(&b'^') {
         return Vec::new();
     }
+    anchor_removals_from_nodes(input, &parse(input))
+}
+
+/// [`anchor_removals`] over an already-parsed [`DialectNode`] slice from
+/// `parse(input)` — avoids re-parsing the input when the caller holds the
+/// dialect stream (for instance `model::build_shared`).
+#[must_use]
+pub fn anchor_removals_from_nodes(input: &str, nodes: &[DialectNode]) -> Vec<Range<usize>> {
+    let file = input.as_bytes();
     let mut out: Vec<Range<usize>> = Vec::new();
-    for node in parse(input) {
+    for node in nodes {
         if !matches!(node.kind, DialectKind::Anchor { .. }) {
             continue;
         }
-        let m = node.span;
+        let m = &node.span;
         let line_start = file[..m.start]
             .iter()
             .rposition(|&b| b == b'\n')
@@ -714,15 +722,20 @@ pub fn anchor_removals(input: &str) -> Vec<Range<usize>> {
     merged
 }
 
-/// §4.3 — apply file-level `removals` to one node span: the span's bytes minus
-/// every removal∩span. Removals partially outside the span remove only the
+/// §4.3 — apply sorted, non-overlapping file-level `removals` (as
+/// [`anchor_removals`] returns) to one node span: the span's bytes minus every
+/// removal∩span. Removals partially outside the span remove only the
 /// intersection (determinism guard).
 #[must_use]
 pub fn norm_v2_slice(input: &str, span: &Range<usize>, removals: &[Range<usize>]) -> Vec<u8> {
     let file = input.as_bytes();
     let mut out = Vec::with_capacity(span.len());
     let mut pos = span.start;
-    for r in removals {
+    let first = removals.partition_point(|r| r.end <= span.start);
+    for r in &removals[first..] {
+        if r.start >= span.end {
+            break;
+        }
         let s = r.start.max(span.start);
         let e = r.end.min(span.end);
         if s >= e {
@@ -1280,6 +1293,31 @@ mod tests {
         let removals = anchor_removals(src);
         // [0,15) = `# A\nintro ^goal` (the terminator-exclusive line span).
         assert_eq!(norm_v2_slice(src, &(0..15), &removals), b"# A\nintro");
+    }
+
+    #[test]
+    fn anchor_removals_from_nodes_and_binary_search_norm_v2_slice() {
+        let mut src = String::new();
+        for i in 0..40 {
+            src.push_str(&format!("para {i} body ^id-{i}\n\n"));
+        }
+        let direct = anchor_removals(&src);
+        let from_nodes = anchor_removals_from_nodes(&src, &parse(&src));
+        assert_eq!(direct, from_nodes);
+        assert_eq!(direct.len(), 40);
+
+        // Slice covering middle paragraphs (anchors strictly before, inside, and after).
+        let start = src.find("para 18 ").unwrap();
+        let end = src.find("para 22 ").unwrap();
+        let got = norm_v2_slice(&src, &(start..end), &direct);
+        let expected = b"para 18 body\n\npara 19 body\n\npara 20 body\n\npara 21 body\n\n";
+        assert_eq!(got, expected);
+
+        // Slice ending mid-anchor (partial overlap at span end).
+        let p5 = src.find("para 5 ").unwrap();
+        let p5_anchor = src[p5..].find("^id-5").unwrap() + p5;
+        let partial = norm_v2_slice(&src, &(p5..p5_anchor + 2), &direct);
+        assert_eq!(partial, b"para 5 body");
     }
 }
 

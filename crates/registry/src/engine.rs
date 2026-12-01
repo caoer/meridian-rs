@@ -388,6 +388,12 @@ impl LockFacts for WorkspaceEngine {
             Bodies::Resident(catalog) => catalog.lock_holders(),
         }
     }
+    fn page_lock_roots(&self, page: &str) -> Option<BTreeSet<addr::MountName>> {
+        match &self.bodies {
+            Bodies::Eager(docs, _) => docs.get(page).and_then(|doc| view::walk::lock_fact(doc)),
+            Bodies::Resident(catalog) => catalog.page_lock_roots(page),
+        }
+    }
 }
 
 /// The resident engine IS a mounted root's served projection when a pin or

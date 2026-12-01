@@ -120,7 +120,11 @@ pub fn walk_rooted(
     direction: Direction,
     depth_bound: Option<u32>,
 ) -> Result<WalkReport, WalkError> {
-    match walk_world(corpus, mounts, root, direction, depth_bound) {
+    let world = Eager {
+        corpus,
+        index: corpus_index(corpus.ambient_docs()),
+    };
+    match walk_world(&world, mounts, root, direction, depth_bound) {
         Ok(report) => Ok(report),
         Err(WalkStop::Walk(error)) => Err(error),
         Err(WalkStop::Fault(never)) => match never {},
@@ -128,10 +132,12 @@ pub fn walk_rooted(
 }
 
 /// [`walk_rooted`] over a generation whose bodies are leased (merkle-spec
-/// §6.8). `locks` are the ambient generation's lock facts: only the members
-/// they name as lock holders are read for edges, one scan pin at a time, and
-/// an edge's target is scan-pinned for the length of its one classification.
-/// Membership, name resolution and the rev citations come from metadata.
+/// §6.8). `locks` are the ambient generation's lock facts: for
+/// [`Direction::Up`], only pages reachable from `root` that carry lock rows
+/// and the targets they pin are read; for [`Direction::Down`], every lock
+/// holder in the generation is read for reverse edges. At most one body is
+/// scan-pinned at a time; membership, name resolution and the rev citations
+/// come from metadata.
 ///
 /// # Errors
 /// [`WalkStop::Walk`] as [`walk`]. [`WalkStop::Fault`] names a member the
@@ -154,6 +160,72 @@ pub fn walk_leased(
     )
 }
 
+/// Mount roots named by the lock rows of `root` and every ambient page
+/// transitively reachable from it along [`Direction::Up`] edges.
+///
+/// Queries per-page lock presence via [`LockFacts::page_lock_roots`] without
+/// scanning the whole corpus, and never leases a page that carries no lock
+/// row. Returns an empty set when `root` is absent from `catalog` (so the
+/// subsequent [`walk_leased`] refuses `RootNotFound`).
+///
+/// # Errors
+/// [`MemberFault`] if a reachable lock holder cannot be leased from `catalog`.
+pub fn reachable_up_lock_roots(
+    catalog: &dyn DocumentCatalog,
+    locks: &dyn LockFacts,
+    root: &str,
+) -> Result<BTreeSet<addr::MountName>, MemberFault> {
+    let root_page = page_of(root);
+    if catalog.revision(root_page).is_none() {
+        return Ok(BTreeSet::new());
+    }
+    let ambient_only = RootedCatalog::ambient(catalog);
+    let empty_mounts = addr::MountSet::default();
+    let index = catalog.index();
+
+    let mut needed = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    let mut seen = BTreeSet::new();
+    queue.push_back(root_page.to_owned());
+    seen.insert(root_page.to_owned());
+
+    while let Some(page) = queue.pop_front() {
+        let Some(page_roots) = locks.page_lock_roots(&page) else {
+            continue;
+        };
+        needed.extend(page_roots);
+        let targets = model::catalog::scan(catalog, &page, |doc| {
+            let mut next = Vec::new();
+            for item in crate::read_face::page_lock_items(doc) {
+                if item.lock_refusal.is_some()
+                    || item
+                        .declared_addr
+                        .as_ref()
+                        .is_some_and(|addr| addr.root().is_some())
+                {
+                    continue;
+                }
+                if let model::RefResolution::Ambient(target) =
+                    index.resolve_ref(&item.to_path, &page, &ambient_only, &empty_mounts)
+                {
+                    next.push(target);
+                }
+            }
+            next
+        })?
+        .ok_or_else(|| MemberFault {
+            path: page.clone(),
+            cause: std::io::Error::other("a lock holder is not a member of its generation"),
+        })?;
+        for target in targets {
+            if catalog.revision(&target).is_some() && seen.insert(target.clone()) {
+                queue.push_back(target);
+            }
+        }
+    }
+    Ok(needed)
+}
+
 /// Why a walk over a fallible world stopped.
 #[derive(Debug)]
 pub enum WalkStop<F> {
@@ -171,6 +243,9 @@ pub trait LockFacts: std::fmt::Debug {
     fn lock_roots(&self) -> BTreeSet<addr::MountName>;
     /// Every member that carries a lock row, exactly once.
     fn lock_holders(&self) -> Box<dyn Iterator<Item = &str> + '_>;
+    /// The mount roots `page`'s own lock rows name: `None` when `page` carries
+    /// no lock row (or is absent), `Some(roots)` when it carries at least one.
+    fn page_lock_roots(&self, page: &str) -> Option<BTreeSet<addr::MountName>>;
 }
 
 /// One member's lock fact: `None` when the document carries no lock row (no
@@ -207,6 +282,13 @@ trait PinWorld {
         &self,
         mounts: &addr::MountSet,
     ) -> Result<BTreeMap<String, Vec<LockItem>>, Self::Fault>;
+    /// One ambient page's pins, parsed once (shared parser), `to_path`
+    /// resolved. Empty when the page carries no lock row or is absent.
+    fn page_edges(
+        &self,
+        page: &str,
+        mounts: &addr::MountSet,
+    ) -> Result<Vec<LockItem>, Self::Fault>;
     /// Lend an edge's target (`None`: that root holds no such page) for the
     /// length of one classification. Bytes come from the resolved root —
     /// never ambient (wrong-bytes success).
@@ -218,32 +300,57 @@ trait PinWorld {
     ) -> Result<(), Self::Fault>;
 }
 
-impl PinWorld for model::RootedCorpus<'_> {
+/// An eager rooted corpus paired with its pre-built ambient name index so
+/// single-page edge reads do not rebuild the index per hop.
+struct Eager<'a> {
+    corpus: &'a model::RootedCorpus<'a>,
+    index: model::CorpusIndex,
+}
+
+impl PinWorld for Eager<'_> {
     type Fault = Infallible;
     fn revision(&self, page: &str) -> Option<&model::NodeRev> {
-        self.ambient_docs().get(page).map(|doc| &doc.root.node_rev)
+        self.corpus
+            .ambient_docs()
+            .get(page)
+            .map(|doc| &doc.root.node_rev)
     }
     fn in_hash_domain(&self, root: Option<&addr::MountName>, path: &str) -> Option<bool> {
-        model::RootedCorpus::in_hash_domain(self, root, path)
+        self.corpus.in_hash_domain(root, path)
     }
     fn on_ambient_disk(&self, root: Option<&addr::MountName>, path: &str) -> Option<bool> {
-        model::RootedCorpus::on_ambient_disk(self, root, path)
+        self.corpus.on_ambient_disk(root, path)
     }
     fn forward_edges(
         &self,
         mounts: &addr::MountSet,
     ) -> Result<BTreeMap<String, Vec<LockItem>>, Infallible> {
-        let docs = self.ambient_docs();
-        let index = corpus_index(docs);
+        let docs = self.corpus.ambient_docs();
         Ok(docs
             .iter()
             .map(|(path, doc)| {
                 (
                     path.clone(),
-                    page_lock_items_in_rooted_corpus(path, doc, &index, self, mounts),
+                    page_lock_items_in_rooted_corpus(path, doc, &self.index, self.corpus, mounts),
                 )
             })
             .collect())
+    }
+    fn page_edges(
+        &self,
+        page: &str,
+        mounts: &addr::MountSet,
+    ) -> Result<Vec<LockItem>, Infallible> {
+        let Some(doc) = self.corpus.ambient_docs().get(page) else {
+            return Ok(Vec::new());
+        };
+        Ok(page_lock_items_in_rooted_corpus(
+            page,
+            doc,
+            &self.index,
+            self.corpus,
+            mounts,
+        ))
     }
     fn with_target(
         &self,
@@ -252,8 +359,11 @@ impl PinWorld for model::RootedCorpus<'_> {
         read: &mut dyn FnMut(Option<&model::Document>),
     ) -> Result<(), Infallible> {
         let target = match root {
-            Some(root) => self.root(root).and_then(|mounted| mounted.docs().get(path)),
-            None => self.ambient_docs().get(path),
+            Some(root) => self
+                .corpus
+                .root(root)
+                .and_then(|mounted| mounted.docs().get(path)),
+            None => self.corpus.ambient_docs().get(path),
         };
         read(target.map(|doc| &**doc));
         Ok(())
@@ -296,6 +406,24 @@ impl PinWorld for Leased<'_> {
         }
         Ok(forward)
     }
+    fn page_edges(
+        &self,
+        page: &str,
+        mounts: &addr::MountSet,
+    ) -> Result<Vec<LockItem>, MemberFault> {
+        if self.locks.page_lock_roots(page).is_none() {
+            return Ok(Vec::new());
+        }
+        let ambient = self.corpus.ambient_catalog();
+        let index = ambient.index();
+        model::catalog::scan(ambient, page, |doc| {
+            page_lock_items_in_rooted_corpus(page, doc, index, self.corpus, mounts)
+        })?
+        .ok_or_else(|| MemberFault {
+            path: page.to_owned(),
+            cause: std::io::Error::other("a lock holder is not a member of its generation"),
+        })
+    }
     fn with_target(
         &self,
         root: Option<&addr::MountName>,
@@ -329,6 +457,37 @@ impl PinWorld for Leased<'_> {
     }
 }
 
+/// Collect only the forward edges reachable from `root_page` along ambient
+/// [`Direction::Up`] hops, so an up-walk never reads unrelated lock holders.
+fn reachable_up_edges<W: PinWorld>(
+    world: &W,
+    mounts: &addr::MountSet,
+    root_page: &str,
+) -> Result<BTreeMap<String, Vec<LockItem>>, W::Fault> {
+    let mut forward = BTreeMap::new();
+    let mut queue = VecDeque::new();
+    let mut seen = BTreeSet::new();
+    queue.push_back(root_page.to_owned());
+    seen.insert(root_page.to_owned());
+    while let Some(page) = queue.pop_front() {
+        let items = world.page_edges(&page, mounts)?;
+        if !items.is_empty() {
+            for edge in &items {
+                if edge.to_root.is_none()
+                    && edge.root_refusal.is_none()
+                    && edge.lock_refusal.is_none()
+                    && world.revision(&edge.to_path).is_some()
+                    && seen.insert(edge.to_path.clone())
+                {
+                    queue.push_back(edge.to_path.clone());
+                }
+            }
+            forward.insert(page, items);
+        }
+    }
+    Ok(forward)
+}
+
 /// The one walk: BFS over the world's lock edges.
 fn walk_world<W: PinWorld>(
     world: &W,
@@ -342,8 +501,12 @@ fn walk_world<W: PinWorld>(
         return Err(WalkStop::Walk(WalkError::RootNotFound(root_page)));
     }
 
-    // Shared parser once — both directions read the same edge facts.
-    let forward = world.forward_edges(mounts).map_err(WalkStop::Fault)?;
+    // Shared parser once — Up expands only the reachable ancestor subgraph;
+    // Down needs reverse edges across every lock holder in the corpus.
+    let forward = match direction {
+        Direction::Up => reachable_up_edges(world, mounts, &root_page).map_err(WalkStop::Fault)?,
+        Direction::Down => world.forward_edges(mounts).map_err(WalkStop::Fault)?,
+    };
 
     // In-snapshot cycle is an error, not a silent stop (§2.4).
     if let Some(cycle) = find_cycle(&page_adjacency(&forward, world, direction), &root_page) {
@@ -499,11 +662,14 @@ pub fn lock_pin_colors_rooted_with_sources(
     extra_sources: &model::Docs,
 ) -> Vec<PinColor> {
     let docs = corpus.ambient_docs();
-    let index = corpus_index(docs);
+    let world = Eager {
+        corpus,
+        index: corpus_index(docs),
+    };
     let mut out = Vec::new();
     for (path, doc) in docs.iter().chain(extra_sources.iter()) {
-        let items = page_lock_items_in_rooted_corpus(path, doc, &index, corpus, mounts);
-        match holder_pin_colors(corpus, path, items, &mut out) {
+        let items = page_lock_items_in_rooted_corpus(path, doc, &world.index, corpus, mounts);
+        match holder_pin_colors(&world, path, items, &mut out) {
             Ok(()) => {}
             Err(never) => match never {},
         }
@@ -523,11 +689,14 @@ pub fn lock_pin_colors_for_holders<'a>(
     mounts: &addr::MountSet,
     holders: impl IntoIterator<Item = (&'a str, &'a model::Document)>,
 ) -> Vec<PinColor> {
-    let index = corpus_index(corpus.ambient_docs());
+    let world = Eager {
+        corpus,
+        index: corpus_index(corpus.ambient_docs()),
+    };
     let mut out = Vec::new();
     for (path, doc) in holders {
-        let items = page_lock_items_in_rooted_corpus(path, doc, &index, corpus, mounts);
-        match holder_pin_colors(corpus, path, items, &mut out) {
+        let items = page_lock_items_in_rooted_corpus(path, doc, &world.index, corpus, mounts);
+        match holder_pin_colors(&world, path, items, &mut out) {
             Ok(()) => {}
             Err(never) => match never {},
         }
@@ -859,8 +1028,8 @@ fn heading_segments(segments: &[String]) -> Vec<model::HpathSeg> {
         .collect()
 }
 
-/// Page-level adjacency for cycle check — corpus-present pages only (leaves
-/// never close a cycle).
+/// Page-level adjacency for cycle check — ambient corpus-present pages only
+/// (leaves, refused rows and cross-root pins never close an ambient cycle).
 fn page_adjacency<W: PinWorld>(
     forward: &BTreeMap<String, Vec<LockItem>>,
     world: &W,
@@ -869,7 +1038,11 @@ fn page_adjacency<W: PinWorld>(
     let mut adj: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (src, edges) in forward {
         for edge in edges {
-            if world.revision(&edge.to_path).is_none() {
+            if edge.to_root.is_some()
+                || edge.root_refusal.is_some()
+                || edge.lock_refusal.is_some()
+                || world.revision(&edge.to_path).is_none()
+            {
                 continue;
             }
             match direction {

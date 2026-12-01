@@ -200,8 +200,9 @@ fn main() {
     let mut raw_bytes = 0;
     let mut tree_bytes = 0;
     for (_, doc) in docs {
-        let model::Document { raw, root } =
-            Arc::try_unwrap(doc).unwrap_or_else(|_| panic!("sole document owner"));
+        let (raw, root) = Arc::try_unwrap(doc)
+            .unwrap_or_else(|_| panic!("sole document owner"))
+            .into_parts();
         raw_bytes += freed(raw);
         tree_bytes += freed(root);
     }

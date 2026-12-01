@@ -123,6 +123,9 @@ impl LockFacts for Counted<'_> {
                 .map(|(path, _)| path.as_str()),
         )
     }
+    fn page_lock_roots(&self, page: &str) -> Option<BTreeSet<addr::MountName>> {
+        self.docs.get(page).and_then(|doc| lock_fact(doc))
+    }
 }
 
 fn doc(raw: &str) -> Arc<model::Document> {
@@ -210,9 +213,22 @@ fn the_leased_walk_equals_the_eager_walk_and_reads_only_holders_and_targets() {
             !ambient.scanned().contains(&"plain.md".to_owned()),
             "{case}: a member with no lock row that is no edge's target is never read"
         );
-        assert_eq!(gauge.most.get(), 1, "{case}: one body at a time");
+        if root == "plain.md" && direction == Direction::Up {
+            assert!(
+                ambient.scanned().is_empty(),
+                "{case}: up-walk from a lock-free page leases no document at all, got {:?}",
+                ambient.scanned()
+            );
+            assert_eq!(gauge.most.get(), 0, "{case}: zero bodies leased");
+        } else {
+            assert_eq!(gauge.most.get(), 1, "{case}: one body at a time");
+        }
         assert_eq!(gauge.live.get(), 0, "{case}");
         if root == "a.md" {
+            assert!(
+                !ambient.scanned().contains(&"d.md".to_owned()),
+                "{case}: up-walk never reads unreachable lock holder d.md"
+            );
             assert_eq!(
                 got.entries.len(),
                 3,
@@ -345,5 +361,56 @@ fn a_pin_target_that_cannot_be_leased_refuses_the_pin_colours() {
     let refused = lock_pin_colors_leased(&corpus, &ambient, &mounts, &model::Docs::new())
         .expect_err("a cold target is not a red pin");
     assert_eq!(refused.path, "r:remote.md");
+    assert_eq!(gauge.live.get(), 0);
+}
+
+#[test]
+fn up_walk_and_reachable_lock_roots_skip_unreachable_holders() {
+    let (mut docs, remote) = worlds();
+    // Unreachable holder d.md also pins a second mount `unused:page`.
+    let b_raw = docs["b.md"].raw.to_string();
+    docs.insert(
+        "d.md".to_owned(),
+        doc(&pinning(
+            "D",
+            &[
+                ("b", &token(&b_raw)),
+                ("unused:page", "fp1.span2.b3.00000000"),
+            ],
+        )),
+    );
+    let mounts = addr::MountSet::new([mount()]);
+
+    let gauge = Gauge::default();
+    let mut ambient = Counted::new(&docs, &gauge);
+    // d.md faults if leased; an up-walk from a.md or plain.md must never touch it.
+    ambient.fault = Some(("d.md", Fault::Backing));
+    let mounted = Counted::new(&remote, &gauge);
+
+    let roots_plain = reachable_up_lock_roots(&ambient, &ambient, "plain.md").unwrap();
+    assert!(roots_plain.is_empty(), "plain.md needs no mounts");
+    assert!(
+        ambient.scanned().is_empty(),
+        "reachable_up_lock_roots leases nothing for a lock-free root"
+    );
+
+    let roots_a = reachable_up_lock_roots(&ambient, &ambient, "a.md").unwrap();
+    assert_eq!(
+        roots_a,
+        BTreeSet::from([mount()]),
+        "reachable_up_lock_roots excludes mounts addressed only by unreachable d.md"
+    );
+    assert!(
+        !ambient.scanned().contains(&"d.md".to_owned()),
+        "d.md was never leased during reachable_up_lock_roots"
+    );
+
+    let corpus = RootedCatalog::ambient(&ambient).with_root(mount(), &mounted);
+    let report = walk_leased(&corpus, &ambient, &mounts, "a.md", Direction::Up, None).unwrap();
+    assert_eq!(report.entries.len(), 3);
+    assert!(
+        !ambient.scanned().contains(&"d.md".to_owned()),
+        "d.md was never leased during up-walk from a.md"
+    );
     assert_eq!(gauge.live.get(), 0);
 }
