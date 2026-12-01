@@ -333,5 +333,25 @@ fn cold_catalog_names_lock_holders_and_lock_roots_without_reading_a_body() {
         ["a.md", "local.md", "n/c.md"],
         "which members carry a lock row is a descriptor fact"
     );
+    assert_eq!(
+        catalog.page_lock_roots("a.md"),
+        Some(BTreeSet::from([addr::MountName::parse("b").unwrap()])),
+        "per-page lock roots for a cross-root holder come from descriptors"
+    );
+    assert_eq!(
+        catalog.page_lock_roots("local.md"),
+        Some(BTreeSet::new()),
+        "per-page lock roots for an ambient-only holder are Some(empty)"
+    );
+    assert_eq!(
+        catalog.page_lock_roots("plain.md"),
+        None,
+        "a lock-free member reports None without reading a body"
+    );
+    assert_eq!(
+        catalog.page_lock_roots("missing.md"),
+        None,
+        "an absent path reports None without reading a body"
+    );
     assert_eq!(controller.report().bodies, 0);
 }

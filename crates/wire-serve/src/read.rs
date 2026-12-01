@@ -1390,7 +1390,7 @@ fn composed_sections(
     // is the § A.3 proof half: the section's own `fp1.…` token, computed with
     // the same anchor removals the pin door's live recompute uses, so the
     // token a read serves is the token a pin compare accepts.
-    let removals = model::fingerprint::removals(doc);
+    let removals = model::fingerprint::removals_slice(doc);
     let sections: Vec<wire::ReadSectionOut> = rows
         .iter()
         .map(|row| {
@@ -1399,7 +1399,7 @@ fn composed_sections(
             let words = wire_map::facts::section_words(row.fact, doc.raw.as_bytes());
             let span = usize::try_from(row.fact.span.0).unwrap_or(usize::MAX)
                 ..usize::try_from(row.fact.span.1).unwrap_or(usize::MAX);
-            let fingerprint = model::fingerprint::fingerprint_span(doc, &span, &removals)
+            let fingerprint = model::fingerprint::fingerprint_span(doc, &span, removals)
                 .map(model::fingerprint::Fingerprint::into_string)
                 .ok();
             wire::ReadSectionOut {

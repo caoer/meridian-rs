@@ -85,8 +85,8 @@ pub struct FingerprintParts {
 pub struct EmptySpan;
 
 /// Mint the `span2` fingerprint of `node` in `doc` (spec §3):
-/// `b3(norm2(raw[span]))` under the whole-file anchor-removal law. For a batch,
-/// use [`fingerprint_with_removals`] and compute the removals once per document.
+/// `b3(norm2(raw[span]))` under the whole-file anchor-removal law, reading the
+/// document's cached [`removals_slice`].
 ///
 /// # Errors
 /// [`EmptySpan`] when the node's normalized span is empty — see that type.

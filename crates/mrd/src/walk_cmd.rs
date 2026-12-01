@@ -270,9 +270,13 @@ fn walk_in_process(workspace: &Path, cwd: &Path, parsed: &Walk) -> Result<Listin
         crate::voice_excluded(&root, &docs);
     }
 
-    // The mount table, with a corpus for the roots this workspace's own lock addresses name and
+    // The mount table, with a corpus for the roots this walk can address and
     // no others. `mounts` owns the document maps; `corpus` borrows them — hence two bindings.
-    let mounts = load_mounts_for(&lock_addressed_roots(&docs));
+    let needed_roots = match parsed.direction {
+        Direction::Up => walk::reachable_up_lock_roots_eager(&docs, &parsed.page),
+        Direction::Down => lock_addressed_roots(&docs),
+    };
+    let mounts = load_mounts_for(&needed_roots);
     let domain = load_domain(workspace)?;
     // `root` is the one `build_corpus_in_process` returned above — the root this
     // corpus was BUILT from, and therefore the root its existence questions are

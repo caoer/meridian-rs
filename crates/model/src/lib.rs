@@ -218,7 +218,9 @@ pub struct Document {
 impl Document {
     /// Assemble a document from an already-validated raw body and root tree
     /// (for instance when decoding from the parse cache). Anchor removals are
-    /// derived lazily on the first fingerprint read.
+    /// derived lazily on the first fingerprint read; callers that census a
+    /// retained document via [`allocation::document`] before fingerprinting it
+    /// should build via [`build_shared`] (which pre-populates the cache).
     #[must_use]
     pub fn from_parts(raw: Arc<String>, root: Node) -> Self {
         Self {

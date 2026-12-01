@@ -205,10 +205,16 @@ pub fn reachable_up_lock_roots(
                 {
                     continue;
                 }
-                if let model::RefResolution::Ambient(target) =
-                    index.resolve_ref(&item.to_path, &page, &ambient_only, &empty_mounts)
-                {
-                    next.push(target);
+                match index.resolve_ref(&item.to_path, &page, &ambient_only, &empty_mounts) {
+                    model::RefResolution::Ambient(target) => next.push(target),
+                    // Match `page_lock_items_in_rooted_corpus`, which leaves
+                    // `to_path` untouched on `Malformed(_)`.
+                    model::RefResolution::Malformed(_)
+                        if catalog.revision(&item.to_path).is_some() =>
+                    {
+                        next.push(item.to_path);
+                    }
+                    _ => {}
                 }
             }
             next
@@ -224,6 +230,39 @@ pub fn reachable_up_lock_roots(
         }
     }
     Ok(needed)
+}
+
+/// Eager-corpus twin of [`reachable_up_lock_roots`]: mount roots addressed by
+/// `root` and its reachable ambient [`Direction::Up`] ancestors.
+#[must_use]
+pub fn reachable_up_lock_roots_eager(
+    docs: &model::Docs,
+    root: &str,
+) -> BTreeSet<addr::MountName> {
+    #[derive(Debug)]
+    struct EagerLocks<'a>(&'a model::Docs);
+
+    impl LockFacts for EagerLocks<'_> {
+        fn lock_roots(&self) -> BTreeSet<addr::MountName> {
+            lock_addressed_roots(self.0)
+        }
+        fn lock_holders(&self) -> Box<dyn Iterator<Item = &str> + '_> {
+            Box::new(
+                self.0
+                    .iter()
+                    .filter(|(_, doc)| lock_fact(doc).is_some())
+                    .map(|(path, _)| path.as_str()),
+            )
+        }
+        fn page_lock_roots(&self, page: &str) -> Option<BTreeSet<addr::MountName>> {
+            self.0.get(page).and_then(|doc| lock_fact(doc))
+        }
+    }
+
+    let catalog = model::catalog::EagerCatalog::new(docs);
+    let locks = EagerLocks(docs);
+    reachable_up_lock_roots(&catalog, &locks, root)
+        .unwrap_or_else(|_| lock_addressed_roots(docs))
 }
 
 /// Why a walk over a fallible world stopped.
