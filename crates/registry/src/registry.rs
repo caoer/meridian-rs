@@ -4180,7 +4180,7 @@ impl Registry {
         drop(save);
         self.charge_floor();
         if removed {
-            let _ = crate::trim_allocator();
+            crate::trim_allocator_throttled();
         }
         removed
     }
@@ -4329,7 +4329,7 @@ impl Registry {
         }
         if !demoted.is_empty() {
             self.charge_floor();
-            let _ = crate::trim_allocator();
+            crate::trim_allocator_throttled();
         }
         demoted.into_iter().collect()
     }
@@ -4666,7 +4666,7 @@ impl Registry {
         drop(caches);
         drop(feeds);
         if !victims.is_empty() {
-            let _ = crate::trim_allocator();
+            crate::trim_allocator_throttled();
         }
         self.charge_floor_as(alone);
     }

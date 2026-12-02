@@ -2207,7 +2207,7 @@ fn spawn_reaper(
             if let Some(multiple) = sql_compaction {
                 crate::sql_compact::tick(&registry, multiple);
             }
-            let _ = crate::trim_allocator();
+            crate::trim_allocator_throttled();
             // G11 idle exit. The reaper raises the flag only; the process's own
             // loop owns the teardown, because shutting the threads down from
             // inside one of them would join this thread to itself.
