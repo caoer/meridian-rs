@@ -884,12 +884,20 @@ transient peak of a load: while a page's rows are appended, `DuckDB` holds
 the rendered text outside its pool, so the peak grows with the stored rows
 whatever the limit. The first query over a 131,075-byte long-heading page
 raises the daemon's RSS high-water mark by 802 MiB under the default limit
-and by 830 MiB under L. The other is freed memory the allocator keeps: glibc can
-hold a finished load's pages on its free lists, so RSS after a load can stand
-above live memory. The daemon does not call `malloc_trim`. On the 76,000-page
-corpus the RSS kept after its queries is live memory under either limit, and
-a trim returns nothing measurable; what L removes there is the cached pages,
-928 MiB under the default and 12 MiB under L.
+and by 830 MiB under L. The other is freed memory the allocator keeps: glibc can hold a finished
+load's, shed body's, or incremental rebuild's pages on its per-arena free
+lists, so RSS after load peaks or workspace edits can stand far above live
+memory — especially when `DuckDB` 2.0's default `async_threads` (`4 * nproc`)
+spawns dozens of idle threads per open cache and drives glibc to allocate
+dozens of 64 MiB arenas. `SqlStore::adopt` bounds `async_threads` alongside
+`threads` (`SET async_threads = sql_threads(L)`), and on glibc Linux the daemon
+caps arenas (`mallopt(M_ARENA_MAX, 4)` when `MALLOC_ARENA_MAX` is unset) and
+calls `malloc_trim(0)` after workspace drops (`reap`, `evict`, `unregister`)
+and on each reaper pass. For immediate reclamation under host memory pressure
+without a daemon restart, the registry socket also serves `{"op":"trim"}`
+(`Request::Trim` → `Response::Trimmed`): it sheds unpinned cached bodies in the
+residency controller, closes idle `SqlStore` handles (active queries keep
+theirs), re-censuses the floor, and calls `malloc_trim(0)`.
 
 The allocation census is split at ownership boundaries. `model::allocation`
 counts raw buffers (including their shared-owner allocation) separately from

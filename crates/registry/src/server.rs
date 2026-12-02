@@ -2207,6 +2207,7 @@ fn spawn_reaper(
             if let Some(multiple) = sql_compaction {
                 crate::sql_compact::tick(&registry, multiple);
             }
+            crate::trim_allocator_throttled();
             // G11 idle exit. The reaper raises the flag only; the process's own
             // loop owns the teardown, because shutting the threads down from
             // inside one of them would join this thread to itself.
@@ -2813,7 +2814,7 @@ fn handle_line(
     // Owned tag so admin arm can consume `obj`. Base vocabulary for routing.
     let op = obj.get("op").and_then(Value::as_str).map(str::to_string);
     match op.as_deref() {
-        Some("ping" | "register" | "unregister" | "resolve_ws" | "list" | "residency") => {
+        Some("ping" | "register" | "unregister" | "resolve_ws" | "list" | "residency" | "trim") => {
             match serde_json::from_value::<Request>(Value::Object(obj)) {
                 Ok(request) => to_line(&dispatch_admin(registry, request)),
                 Err(e) => to_line(&Response::Error {
@@ -2932,6 +2933,9 @@ fn dispatch_admin(registry: &Registry, request: Request) -> Response {
             sql_escalations: registry
                 .sql_escalation()
                 .map(crate::residency::SqlEscalation::counters),
+        },
+        Request::Trim => Response::Trimmed {
+            report: registry.trim_memory(),
         },
     }
 }
@@ -5640,6 +5644,61 @@ mod residency_activation_tests {
             line,
             r#"{"status":"residency","report":null,"sql_escalations":null}"#
         );
+        server.shutdown();
+    }
+
+    /// `Request::Trim` sheds unpinned residency bodies even when under the
+    /// controller limit and closes idle SQL cache handles without dropping
+    /// registrations (merkle-spec §6.4).
+    #[test]
+    fn trim_sheds_unpinned_bodies_and_closes_idle_sql_stores() {
+        use crate::raw_store::RawStore;
+        use crate::residency::{Host, controller::Controller};
+        use model::catalog::DocumentCatalog as _;
+        use std::sync::Arc;
+
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.md"), "# A\n\nhello\n").unwrap();
+        let ws = workspace::canonicalize(&ws).unwrap();
+
+        let mut cfg = config(&tmp);
+        cfg.residency = Some(Arc::new(Host::new(
+            Controller::new(1 << 30),
+            RawStore::new(&tmp.path().join("backing")).unwrap(),
+        )));
+        let server = RunningServer::start(cfg).unwrap();
+        let client = crate::Client::new(server.socket_path().to_path_buf());
+        client.register(&ws).unwrap();
+        server.registry.warm_or_build(&ws).unwrap();
+        let engine = server.registry.engine_snapshot(&ws).unwrap();
+        // Pin and release a body so it sits hot in the controller under the 1 GiB limit.
+        let lease = engine.pin("a.md").unwrap().unwrap();
+        assert_eq!(lease.document().unwrap().raw.as_str(), "# A\n\nhello\n");
+        drop(lease);
+        drop(engine);
+        // Open an idle SQL store handle and release our local Arc.
+        drop(server.registry.sql_store(&ws).unwrap());
+        assert_eq!(server.registry.open_sql_workspaces().len(), 1);
+        let (before, _) = client.residency().unwrap();
+        assert!(before.unwrap().bodies > 0, "body should be hot before trim");
+
+        let report = client.trim().unwrap();
+        assert_eq!(report.shed_bodies, 1, "unpinned body must be shed");
+        assert_eq!(report.closed_sql, 1, "idle sql store must be closed");
+        assert!(
+            server.registry.open_sql_workspaces().is_empty(),
+            "idle sql store should no longer be open"
+        );
+        let (after, _) = client.residency().unwrap();
+        assert_eq!(after.unwrap().bodies, 0, "bodies must drop to 0 after trim");
+
+        // Second trim is a no-op on bodies and SQL stores; registration remains.
+        let second = client.trim().unwrap();
+        assert_eq!(second.shed_bodies, 0);
+        assert_eq!(second.closed_sql, 0);
+        assert_eq!(client.list().unwrap().len(), 1);
         server.shutdown();
     }
 

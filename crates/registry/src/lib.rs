@@ -66,6 +66,7 @@ pub mod test_support;
 mod walk_op;
 pub mod wedge;
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub use checkpoint::CheckpointReceipt;
@@ -73,7 +74,7 @@ pub use client::{Client, Liveness};
 pub use engine::{WarmOutcome, WorkspaceEngine};
 pub use feed::{FeedStats, RescanCause};
 pub use pins_op::pin_row;
-pub use protocol::{DenyKind, Request, Response, WorkspaceEntry};
+pub use protocol::{DenyKind, Request, Response, TrimReport, WorkspaceEntry};
 pub use registry::{RegisterOutcome, Registry, ResolveOutcome};
 pub use server::{
     Config, DRAIN_COLD_BUILDS_ENV, IDLE_EXIT_ENV, MAX_RESIDENT_BYTES_ENV, RESIDENCY_HOST_BYTES_ENV,
@@ -197,4 +198,42 @@ pub(crate) fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+/// Minimum interval between automatic allocator trims (reaper ticks and
+/// workspace drops) so bursts of evictions or fast test ticks do not repeatedly
+/// contend on glibc arena locks. Explicit [`Request::Trim`] bypasses this gate.
+const AUTO_TRIM_COOLDOWN_SECS: u64 = 30;
+static LAST_AUTO_TRIM_SECS: AtomicU64 = AtomicU64::new(0);
+
+/// Ask the C allocator to return free pages from its arenas to the OS.
+/// Returns `true` when glibc `malloc_trim(0)` released memory; no-op returning
+/// `false` on non-glibc targets.
+#[must_use]
+pub fn trim_allocator() -> bool {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        // SAFETY: `malloc_trim(0)` is thread-safe in glibc and takes no pointers.
+        unsafe { libc::malloc_trim(0) != 0 }
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    {
+        false
+    }
+}
+
+/// Rate-limited [`trim_allocator`] for automatic background paths (`spawn_reaper`,
+/// `reap`, `evict`, `unregister`).
+pub(crate) fn trim_allocator_throttled() {
+    let now = now_secs();
+    let last = LAST_AUTO_TRIM_SECS.load(Ordering::Relaxed);
+    if now.saturating_sub(last) < AUTO_TRIM_COOLDOWN_SECS {
+        return;
+    }
+    if LAST_AUTO_TRIM_SECS
+        .compare_exchange(last, now, Ordering::AcqRel, Ordering::Relaxed)
+        .is_ok()
+    {
+        let _ = trim_allocator();
+    }
 }

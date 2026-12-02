@@ -372,6 +372,18 @@ impl Controller {
         while self.shed_one(false) {}
     }
 
+    /// Shed every unpinned hot body currently cached, regardless of `limit`.
+    /// Active operation pins are untouched; shed bodies reload from required
+    /// backing on demand. Returns the number of bodies shed.
+    #[must_use]
+    pub fn shed_unpinned(&self) -> usize {
+        let mut shed = 0;
+        while self.shed_one(true) {
+            shed += 1;
+        }
+        shed
+    }
+
     fn shed_one(&self, for_admission: bool) -> bool {
         self.shed_one_with(for_admission, Resident::try_shed)
     }

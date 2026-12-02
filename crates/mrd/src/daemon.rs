@@ -128,6 +128,23 @@ fn open_file_ceiling(hard: libc::rlim_t) -> libc::rlim_t {
     hard
 }
 
+/// Cap glibc malloc arenas on Linux when `MALLOC_ARENA_MAX` is unset so
+/// short-lived connection threads and `DuckDB` workers do not scatter freed
+/// pages across `8 * nproc` 64 MiB arenas.
+fn tune_allocator() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        if std::env::var_os("MALLOC_ARENA_MAX").is_some() {
+            return;
+        }
+        // SAFETY: `mallopt` takes plain integer arguments and configures the
+        // process-wide glibc arena ceiling before worker threads are spawned.
+        if unsafe { libc::mallopt(libc::M_ARENA_MAX, 4) } == 0 {
+            timing::say!("allocator: mallopt(M_ARENA_MAX, 4) refused");
+        }
+    }
+}
+
 /// Run `mrd daemon`: raise the open-file limit, start the server (socket
 /// bound, pidfile written before the first request is served — the server
 /// owns that order and its mirror on shutdown), and block until a signal.
@@ -136,6 +153,7 @@ fn open_file_ceiling(hard: libc::rlim_t) -> libc::rlim_t {
 /// (`docs/wire-contract.md` §A.3, Succession) and then says `serving` on
 /// stdout, the one line this process ever writes there.
 pub(crate) fn run(successor: bool) -> Result<(), Fail> {
+    tune_allocator();
     raise_open_file_limit();
     let mut config = Config::resolve()
         .map_err(|e| Fail::tool(format!("cannot resolve the daemon layout: {e}")))?;
