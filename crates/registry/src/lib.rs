@@ -202,6 +202,7 @@ pub(crate) fn now_secs() -> u64 {
 /// Ask the C allocator to return free pages from its arenas to the OS.
 /// Returns `true` when glibc `malloc_trim(0)` released memory; no-op returning
 /// `false` on non-glibc targets.
+#[must_use]
 pub fn trim_allocator() -> bool {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {

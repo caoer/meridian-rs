@@ -2114,11 +2114,10 @@ const SQL_CACHE_CATALOG: &str = "sql";
 /// Attach the file with a physical row-group size before any cache table is
 /// created. `row_group_size` is an ATTACH option, not a runtime `SET` or a
 /// `Connection::open_with_flags` option on the vendored `DuckDB` version.
-fn open_sql_cache(file: &Path, memory_limit: Option<u64>) -> duckdb::Result<Connection> {
-    let threads = sql_threads(memory_limit).to_string();
+fn open_sql_cache(file: &Path) -> duckdb::Result<Connection> {
     let config = duckdb::Config::default()
-        .with("threads", &threads)?
-        .with("async_threads", &threads)?;
+        .with("threads", "1")?
+        .with("async_threads", "1")?;
     let conn = Connection::open_in_memory_with_flags(config)?;
     let escaped = file.display().to_string().replace('\'', "''");
     conn.execute_batch(&format!(
@@ -2266,7 +2265,7 @@ impl SqlStore {
             std::fs::create_dir_all(parent).map_err(ViewError::Io)?;
         }
         let fresh = !file.exists();
-        let conn = match open_sql_cache(file, memory_limit) {
+        let conn = match open_sql_cache(file) {
             Ok(conn) => conn,
             // Unopenable and absent-lock: a torn/corrupt file. The DuckDB
             // lock error must NOT be repaired by deletion (a live holder
@@ -2331,7 +2330,7 @@ impl SqlStore {
     fn recreate(file: &Path, memory_limit: Option<u64>) -> Result<SqlStore, ViewError> {
         let _ = std::fs::remove_file(file);
         let _ = std::fs::remove_file(wal_path(file));
-        let conn = open_sql_cache(file, memory_limit)?;
+        let conn = open_sql_cache(file)?;
         conn.execute_batch(CACHE_SCHEMA_SQL)?;
         let store = Self::adopt_base(conn, file, memory_limit)?;
         Self::finalize_open(store, BodyTextRg::default())
