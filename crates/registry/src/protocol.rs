@@ -61,6 +61,22 @@ pub enum Request {
     /// The residency host's controller report (merkle-spec §6.4, the
     /// report's door). Returns [`Response::Residency`].
     Residency,
+    /// Shed unpinned cached bodies, close idle SQL caches, and trim the
+    /// process allocator without dropping subscriptions or restarting the
+    /// daemon (merkle-spec §6.4). Returns [`Response::Trimmed`].
+    Trim,
+}
+
+/// Summary of what one [`Request::Trim`] reclaimed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrimReport {
+    /// Unpinned residency-controller bodies shed back to required backing.
+    pub shed_bodies: usize,
+    /// Idle `SqlStore` handles closed (active queries kept theirs).
+    pub closed_sql: usize,
+    /// `true` when the process allocator (`malloc_trim(0)` on Linux glibc)
+    /// released pages back to the OS.
+    pub trimmed_allocator: bool,
 }
 
 /// An RPC response, tagged by its `status` field.
@@ -107,6 +123,12 @@ pub enum Response {
         /// with no host, and from a daemon that predates them.
         #[serde(default)]
         sql_escalations: Option<crate::residency::SqlEscalations>,
+    },
+    /// Answer to [`Request::Trim`].
+    Trimmed {
+        /// What the trim reclaimed.
+        #[serde(flatten)]
+        report: TrimReport,
     },
     /// A [`Request::Register`] was refused by the deny ceiling — enforced in
     /// the daemon, not merely client-side (decision 0001 round 5, point 3).

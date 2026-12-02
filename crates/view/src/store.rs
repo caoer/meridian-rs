@@ -2114,8 +2114,12 @@ const SQL_CACHE_CATALOG: &str = "sql";
 /// Attach the file with a physical row-group size before any cache table is
 /// created. `row_group_size` is an ATTACH option, not a runtime `SET` or a
 /// `Connection::open_with_flags` option on the vendored `DuckDB` version.
-fn open_sql_cache(file: &Path) -> duckdb::Result<Connection> {
-    let conn = Connection::open_in_memory()?;
+fn open_sql_cache(file: &Path, memory_limit: Option<u64>) -> duckdb::Result<Connection> {
+    let threads = sql_threads(memory_limit).to_string();
+    let config = duckdb::Config::default()
+        .with("threads", &threads)?
+        .with("async_threads", &threads)?;
+    let conn = Connection::open_in_memory_with_flags(config)?;
     let escaped = file.display().to_string().replace('\'', "''");
     conn.execute_batch(&format!(
         "ATTACH '{escaped}' AS {SQL_CACHE_CATALOG} (ROW_GROUP_SIZE {SQL_ROW_GROUP_SIZE}); USE {SQL_CACHE_CATALOG}"
@@ -2262,7 +2266,7 @@ impl SqlStore {
             std::fs::create_dir_all(parent).map_err(ViewError::Io)?;
         }
         let fresh = !file.exists();
-        let conn = match open_sql_cache(file) {
+        let conn = match open_sql_cache(file, memory_limit) {
             Ok(conn) => conn,
             // Unopenable and absent-lock: a torn/corrupt file. The DuckDB
             // lock error must NOT be repaired by deletion (a live holder
@@ -2327,7 +2331,7 @@ impl SqlStore {
     fn recreate(file: &Path, memory_limit: Option<u64>) -> Result<SqlStore, ViewError> {
         let _ = std::fs::remove_file(file);
         let _ = std::fs::remove_file(wal_path(file));
-        let conn = open_sql_cache(file)?;
+        let conn = open_sql_cache(file, memory_limit)?;
         conn.execute_batch(CACHE_SCHEMA_SQL)?;
         let store = Self::adopt_base(conn, file, memory_limit)?;
         Self::finalize_open(store, BodyTextRg::default())
@@ -2365,21 +2369,23 @@ impl SqlStore {
                 .conn
                 .execute_batch(&format!("SET memory_limit='{}KiB';", bytes.div_ceil(1024)))?;
         }
-        // Keep threads=1 until the row-group probe runs so opening a bloated
-        // cache cannot OOM before threads are bounded.
-        store.conn.execute_batch("SET threads=1;")?;
+        // Keep threads=1 and async_threads=1 until the row-group probe runs so
+        // opening a bloated cache cannot OOM or spawn 4*nproc async threads.
+        store
+            .conn
+            .execute_batch("SET threads=1; SET async_threads=1;")?;
         Ok(store)
     }
 
-    /// Set steady `threads` from `body_text_rg`, configure the bloated-cache
-    /// read gate, and capture the open-time GLOBAL restore baseline before
-    /// publishing the store (see [`SqlStore::baseline`]).
+    /// Set steady `threads` and `async_threads` from `body_text_rg`, configure
+    /// the bloated-cache read gate, and capture the open-time GLOBAL restore
+    /// baseline before publishing the store (see [`SqlStore::baseline`]).
     fn finalize_open(mut store: SqlStore, body_text_rg: BodyTextRg) -> Result<SqlStore, ViewError> {
         warn_if_headroom_exceeds_limit(&store.file, store.memory_limit, body_text_rg.max_rg_bytes);
         let threads = sql_threads_for(store.memory_limit, body_text_rg.max_rg_bytes);
-        store
-            .conn
-            .execute_batch(&format!("SET threads={threads};"))?;
+        store.conn.execute_batch(&format!(
+            "SET threads={threads}; SET async_threads={threads};"
+        ))?;
         let baseline = Arc::new(global_config_snapshot(&store.conn)?);
         *store
             .policy
@@ -2793,10 +2799,12 @@ impl SqlStore {
             .raised
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.conn.execute_batch(&format!("SET threads={target};"))?;
+        self.conn.execute_batch(&format!(
+            "SET threads={target}; SET async_threads={target};"
+        ))?;
         let mut stmt = self.conn.prepare(
             "SELECT name, value FROM duckdb_settings() \
-             WHERE name IN ('threads', 'worker_threads')",
+             WHERE name IN ('threads', 'worker_threads', 'async_threads')",
         )?;
         let mut thread_vals: Vec<(String, String)> = Vec::new();
         let mut rows = stmt.query([])?;
@@ -6581,14 +6589,20 @@ mod config_scope_tests {
         sync_ambient(&mut store, &fixture_v1(), "b3b:v1").expect("cold");
         let steady = parallelism.min(4).to_string();
         assert_eq!(next_caller_sees(&store, "threads"), steady);
+        assert_eq!(next_caller_sees(&store, "async_threads"), steady);
         store
-            .query("SET threads=64")
+            .query("SET threads=64; SET async_threads=64")
             .expect("lane")
             .expect("the caller's own SET still succeeds");
         assert_eq!(
             next_caller_sees(&store, "threads"),
             steady,
             "the caller's SET outlived its call"
+        );
+        assert_eq!(
+            next_caller_sees(&store, "async_threads"),
+            steady,
+            "the caller's async_threads SET outlived its call"
         );
     }
 

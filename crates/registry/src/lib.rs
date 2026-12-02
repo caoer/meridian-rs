@@ -73,7 +73,7 @@ pub use client::{Client, Liveness};
 pub use engine::{WarmOutcome, WorkspaceEngine};
 pub use feed::{FeedStats, RescanCause};
 pub use pins_op::pin_row;
-pub use protocol::{DenyKind, Request, Response, WorkspaceEntry};
+pub use protocol::{DenyKind, Request, Response, TrimReport, WorkspaceEntry};
 pub use registry::{RegisterOutcome, Registry, ResolveOutcome};
 pub use server::{
     Config, DRAIN_COLD_BUILDS_ENV, IDLE_EXIT_ENV, MAX_RESIDENT_BYTES_ENV, RESIDENCY_HOST_BYTES_ENV,
@@ -197,4 +197,19 @@ pub(crate) fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+/// Ask the C allocator to return free pages from its arenas to the OS.
+/// Returns `true` when glibc `malloc_trim(0)` released memory; no-op returning
+/// `false` on non-glibc targets.
+pub fn trim_allocator() -> bool {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        // SAFETY: `malloc_trim(0)` is thread-safe in glibc and takes no pointers.
+        unsafe { libc::malloc_trim(0) != 0 }
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    {
+        false
+    }
 }

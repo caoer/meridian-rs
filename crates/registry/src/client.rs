@@ -248,6 +248,25 @@ impl Client {
             Err(err) => Err(io::Error::other(err)),
         }
     }
+
+    /// Ask the daemon to shed unpinned cached bodies, close idle SQL caches,
+    /// and trim the process allocator (`Request::Trim`, merkle-spec §6.4).
+    ///
+    /// # Errors
+    /// [`io::ErrorKind::Unsupported`] when an older daemon answers
+    /// `unknown_op`; otherwise propagates transport or decode failures.
+    pub fn trim(&self) -> io::Result<crate::protocol::TrimReport> {
+        let line = self.exchange(&Request::Trim, wedge::PROBE_TIMEOUT)?;
+        match serde_json::from_str(&line) {
+            Ok(Response::Trimmed { report }) => Ok(report),
+            Ok(other) => Err(unexpected("trim", &other)),
+            Err(_) if unknown_op(&line) => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "the daemon does not know the trim request (older build)",
+            )),
+            Err(err) => Err(io::Error::other(err)),
+        }
+    }
 }
 
 /// Whether `line` is the error frame a daemon sends for an op it does not

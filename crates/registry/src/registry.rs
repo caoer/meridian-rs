@@ -1883,6 +1883,50 @@ impl Registry {
         true
     }
 
+    /// Close every open sql cache that no query or compaction currently holds,
+    /// returning how many were closed. Active queries keep their handle; the
+    /// next `sql` call reopens the cache file from disk.
+    #[must_use]
+    pub fn close_idle_sql_stores(&self) -> usize {
+        let dropped: Vec<SqlHandle> = {
+            let mut stores = self
+                .sql_stores
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let idle: Vec<PathBuf> = stores
+                .iter()
+                .filter(|(_, handle)| Arc::strong_count(&handle.store) == 1)
+                .map(|(key, _)| key.clone())
+                .collect();
+            idle.into_iter()
+                .filter_map(|key| stores.remove(&key))
+                .collect()
+        };
+        let count = dropped.len();
+        drop(dropped);
+        count
+    }
+
+    /// Reclaim sheddable heap in place without dropping subscriptions or
+    /// restarting the daemon: shed all unpinned bodies in the residency
+    /// controller, close idle SQL caches, refresh the host floor, and trim the
+    /// process allocator.
+    #[must_use]
+    pub fn trim_memory(&self) -> crate::protocol::TrimReport {
+        let shed_bodies = self
+            .residency
+            .as_ref()
+            .map_or(0, |host| host.controller.shed_unpinned());
+        let closed_sql = self.close_idle_sql_stores();
+        self.charge_floor();
+        let trimmed_allocator = crate::trim_allocator();
+        crate::protocol::TrimReport {
+            shed_bodies,
+            closed_sql,
+            trimmed_allocator,
+        }
+    }
+
     /// Take in registrations another daemon wrote to the state file since
     /// this one loaded it: a successor does this when it takes over.
     pub(crate) fn adopt_entries(&self, entries: Vec<WorkspaceEntry>) {
@@ -4135,6 +4179,9 @@ impl Registry {
         // The census takes memo and ring locks: never under the saver's gate.
         drop(save);
         self.charge_floor();
+        if removed {
+            let _ = crate::trim_allocator();
+        }
         removed
     }
 
@@ -4282,6 +4329,7 @@ impl Registry {
         }
         if !demoted.is_empty() {
             self.charge_floor();
+            let _ = crate::trim_allocator();
         }
         demoted.into_iter().collect()
     }
@@ -4617,6 +4665,9 @@ impl Registry {
         }
         drop(caches);
         drop(feeds);
+        if !victims.is_empty() {
+            let _ = crate::trim_allocator();
+        }
         self.charge_floor_as(alone);
     }
 
