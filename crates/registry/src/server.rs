@@ -2814,7 +2814,7 @@ fn handle_line(
     // Owned tag so admin arm can consume `obj`. Base vocabulary for routing.
     let op = obj.get("op").and_then(Value::as_str).map(str::to_string);
     match op.as_deref() {
-        Some("ping" | "register" | "unregister" | "resolve_ws" | "list" | "residency") => {
+        Some("ping" | "register" | "unregister" | "resolve_ws" | "list" | "residency" | "trim") => {
             match serde_json::from_value::<Request>(Value::Object(obj)) {
                 Ok(request) => to_line(&dispatch_admin(registry, request)),
                 Err(e) => to_line(&Response::Error {
