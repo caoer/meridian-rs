@@ -129,7 +129,7 @@ fn open_file_ceiling(hard: libc::rlim_t) -> libc::rlim_t {
 }
 
 /// Cap glibc malloc arenas on Linux when `MALLOC_ARENA_MAX` is unset so
-/// short-lived connection threads and DuckDB workers do not scatter freed
+/// short-lived connection threads and `DuckDB` workers do not scatter freed
 /// pages across `8 * nproc` 64 MiB arenas.
 fn tune_allocator() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]

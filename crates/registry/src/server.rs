@@ -5655,6 +5655,7 @@ mod residency_activation_tests {
         use crate::raw_store::RawStore;
         use crate::residency::{Host, controller::Controller};
         use model::catalog::DocumentCatalog as _;
+        use std::sync::Arc;
 
         let tmp = TempDir::new().unwrap();
         let ws = tmp.path().join("ws");
@@ -5673,7 +5674,7 @@ mod residency_activation_tests {
         server.registry.warm_or_build(&ws).unwrap();
         let engine = server.registry.engine_snapshot(&ws).unwrap();
         // Pin and release a body so it sits hot in the controller under the 1 GiB limit.
-        let lease = engine.pin("a.md").unwrap();
+        let lease = engine.pin("a.md").unwrap().unwrap();
         assert_eq!(lease.document().unwrap().raw.as_str(), "# A\n\nhello\n");
         drop(lease);
         drop(engine);
