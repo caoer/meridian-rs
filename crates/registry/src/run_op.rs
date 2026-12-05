@@ -178,7 +178,9 @@ fn serve(registry: &Registry, ws: &Path, request: &RunArgs) -> Vec<Value> {
     // frame on the bound workspace's ring, inside the executor's flock. The
     // same sink implements `BirthDoor`, routing `md.create` births through
     // `DoorPlane` + `ResidentDoor` lazily when a target actually emits one.
-    let sink = timed("run.sink", || crate::delta_sink::RingSink::new(registry, ws));
+    let sink = timed("run.sink", || {
+        crate::delta_sink::RingSink::new(registry, ws)
+    });
     // Observation unification (engine-warm-cost design § 5): a LIVE task
     // target's bash bracket observes through the workspace's resident domain
     // memo — the same instrument every currency pass runs on. Borrowed for
