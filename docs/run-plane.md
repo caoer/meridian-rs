@@ -2109,8 +2109,21 @@ registry: slow op run duration_us=10310944 started_unix_ms=1792405850330 on /ws 
 | `memo.apply` | `Registry::patched_cache_within` | the feed's pending dirty set applied under the memo lock: O(dirty), or a whole re-baseline on a doubt collapse |
 | `cookie.wait` | `feed::WorkspaceFeed` barrier | the §6.4 cookie barrier: the wait for the watcher to deliver the sentinel event, at most `DOOR_COOKIE_TIMEOUT` (2 s) on the read plane |
 | `flock.wait` | `run::executor` (delta-mint bracket), `registry::ring` (priming) | waiting to take `.meridian/write.lock`; the hold after it is `flock.hold.<holder>` |
+| `warm.flight.wait` | `Registry::enter_warm_flight` | waiting for another caller's rebuild of the same `(workspace, fingerprint)` (the prewarm sweep's, after a batch moved the root) instead of running a second one |
+| `run.gate` | `registry::run_op` | a mode-bearing `run`'s § 3.2 cold gate: the workspace path's canonicalization and the engines-map read that finds the resident engine |
+| `run.sink` | `registry::run_op` | the workspace ring's lookup in the ring map, for the submission's frame mint |
+| `run.memo` | `registry::run_op` | the resident domain memo borrowed for a live task target: holds `memo.wait`, `memo.enter`, `memo.apply` and the stamp-plane bind to the ring; absent on a mode-only or dry-only submission |
 | `run.world` | `registry::run_op` | a `run`'s entry world: for a mode-bearing submission the freshen a `load` drives (`warm_or_build`) and the pin of the resident engine; near zero for a task-only one |
+| `run.modules` | `registry::run_op` | the workspace's module cache, looked up in the module map for a mode-bearing submission |
 | `run.row` | `registry::run_op` | one target's row, page copy to answer; a submission of N targets shows `xN` |
+| `run.release` | `registry::run_op` | releasing what the submission pinned, after its last row: the generation, the module cache, the memo and the ring. When the submission held the last pin on a generation that a rebuild replaced, the whole replaced corpus is freed here, on this thread |
+
+A `run` charges `run.gate`, `run.sink`, `run.memo`, `run.world`, `run.modules`,
+`run.row` and `run.release` one after another, so these phases do not overlap.
+Decoding the frame and rendering the answer are the only dispatch work they
+leave out. A `run` line whose duration is far above the sum of those phases
+lost the time outside the engine's own waits: in the allocator, in a page
+fault, or off the CPU.
 
 **Off the slow path it costs two clock reads per phase.** A ledger exists only
 while a served op is in dispatch (`timing::op::begin` in `serve_wire`,
