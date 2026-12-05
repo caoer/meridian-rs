@@ -178,9 +178,7 @@ fn serve(registry: &Registry, ws: &Path, request: &RunArgs) -> Vec<Value> {
     // frame on the bound workspace's ring, inside the executor's flock. The
     // same sink implements `BirthDoor`, routing `md.create` births through
     // `DoorPlane` + `ResidentDoor` lazily when a target actually emits one.
-    let ring = timing::op::phase("run.sink");
-    let sink = crate::delta_sink::RingSink::new(registry, ws);
-    ring.stop();
+    let sink = timed("run.sink", || crate::delta_sink::RingSink::new(registry, ws));
     // Observation unification (engine-warm-cost design § 5): a LIVE task
     // target's bash bracket observes through the workspace's resident domain
     // memo — the same instrument every currency pass runs on. Borrowed for
@@ -190,12 +188,7 @@ fn serve(registry: &Registry, ws: &Path, request: &RunArgs) -> Vec<Value> {
         .targets
         .iter()
         .any(|t| !modes::is_mode_target(t) && !t.dry.unwrap_or(false));
-    let cache = live_task.then(|| {
-        let borrow = timing::op::phase("run.memo");
-        let cache = registry.domain_cache(ws);
-        borrow.stop();
-        cache
-    });
+    let cache = live_task.then(|| timed("run.memo", || registry.domain_cache(ws)));
     let host = RunHost {
         sink: &sink,
         fields: &request.fields,
@@ -210,12 +203,7 @@ fn serve(registry: &Registry, ws: &Path, request: &RunArgs) -> Vec<Value> {
     // once per rev, so a warm fire is one function call. The CLI has no
     // equivalent and passes `None` — a fresh process per invocation has
     // nowhere to keep one.
-    let modules = any_mode.then(|| {
-        let lookup = timing::op::phase("run.modules");
-        let modules = registry.modules(ws);
-        lookup.stop();
-        modules
-    });
+    let modules = any_mode.then(|| timed("run.modules", || registry.modules(ws)));
     let mut rows = Vec::with_capacity(request.targets.len());
     for (index, target) in request.targets.iter().enumerate() {
         let invocation = format!("{}-t{index}", request.invocation);
@@ -299,13 +287,16 @@ fn serve(registry: &Registry, ws: &Path, request: &RunArgs) -> Vec<Value> {
     }
     // The pins go here, in the ledger: the last pin on a generation a rebuild
     // replaced frees that whole corpus on this thread.
-    let release = timing::op::phase("run.release");
-    drop(modules);
-    drop(pinned);
-    drop(cache);
-    drop(sink);
-    release.stop();
+    timed("run.release", move || drop((modules, pinned, cache, sink)));
     rows
+}
+
+/// `f`, charged to the slow-op ledger as `name`.
+fn timed<T>(name: &'static str, f: impl FnOnce() -> T) -> T {
+    let phase = timing::op::phase(name);
+    let value = f();
+    phase.stop();
+    value
 }
 
 /// One mode row over its page: what the row reads of it ([`modes::Page`]) is
@@ -1245,7 +1236,10 @@ declare(on = \"PreToolUse\", match = \"Bash\")
         // Every dispatch step of a mode submission is named, so a wait
         // outside the memo and the world still lands on a phase.
         for step in ["run.gate", "run.sink", "run.modules", "run.release"] {
-            assert!(line.contains(&format!("{step}=")), "{step} is named: {line}");
+            assert!(
+                line.contains(&format!("{step}=")),
+                "{step} is named: {line}"
+            );
         }
         // Started within the call, to the millisecond.
         let since_epoch = |t: std::time::SystemTime| {
