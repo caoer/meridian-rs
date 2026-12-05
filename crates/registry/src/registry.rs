@@ -2366,11 +2366,13 @@ impl Registry {
         let lead = if let Some(held) = held {
             #[cfg(test)]
             self.warm_flight_waits.fetch_add(1, Ordering::SeqCst);
+            let waiting = timing::op::phase("warm.flight.wait");
             drop(
                 self.warm_flights_done
                     .wait_while(flights, |flights| flights.live.get(&key) == Some(&held))
                     .unwrap_or_else(PoisonError::into_inner),
             );
+            waiting.stop();
             None
         } else {
             flights.last += 1;

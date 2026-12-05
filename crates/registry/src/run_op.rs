@@ -115,10 +115,13 @@ pub(crate) fn serve_line(
     // (`corpus_warming`, retry). A fire is not the read door, so § 3.2's
     // never-blocked promise does not cover it — it refuses, it does not wait,
     // and it does not bypass.
-    if request.targets.iter().any(modes::is_mode_target)
-        && let Err(error) = crate::server::cold_gate_wire(registry, ws)
-    {
-        return error_line(id, *error, rev);
+    if request.targets.iter().any(modes::is_mode_target) {
+        let gate = timing::op::phase("run.gate");
+        let gated = crate::server::cold_gate_wire(registry, ws);
+        gate.stop();
+        if let Err(error) = gated {
+            return error_line(id, *error, rev);
+        }
     }
     let rows = serve(registry, ws, &request);
     let elapsed = started.elapsed();
@@ -175,7 +178,9 @@ fn serve(registry: &Registry, ws: &Path, request: &RunArgs) -> Vec<Value> {
     // frame on the bound workspace's ring, inside the executor's flock. The
     // same sink implements `BirthDoor`, routing `md.create` births through
     // `DoorPlane` + `ResidentDoor` lazily when a target actually emits one.
+    let ring = timing::op::phase("run.sink");
     let sink = crate::delta_sink::RingSink::new(registry, ws);
+    ring.stop();
     // Observation unification (engine-warm-cost design § 5): a LIVE task
     // target's bash bracket observes through the workspace's resident domain
     // memo — the same instrument every currency pass runs on. Borrowed for
@@ -185,7 +190,12 @@ fn serve(registry: &Registry, ws: &Path, request: &RunArgs) -> Vec<Value> {
         .targets
         .iter()
         .any(|t| !modes::is_mode_target(t) && !t.dry.unwrap_or(false));
-    let cache = live_task.then(|| registry.domain_cache(ws));
+    let cache = live_task.then(|| {
+        let borrow = timing::op::phase("run.memo");
+        let cache = registry.domain_cache(ws);
+        borrow.stop();
+        cache
+    });
     let host = RunHost {
         sink: &sink,
         fields: &request.fields,
@@ -200,7 +210,12 @@ fn serve(registry: &Registry, ws: &Path, request: &RunArgs) -> Vec<Value> {
     // once per rev, so a warm fire is one function call. The CLI has no
     // equivalent and passes `None` — a fresh process per invocation has
     // nowhere to keep one.
-    let modules = any_mode.then(|| registry.modules(ws));
+    let modules = any_mode.then(|| {
+        let lookup = timing::op::phase("run.modules");
+        let modules = registry.modules(ws);
+        lookup.stop();
+        modules
+    });
     let mut rows = Vec::with_capacity(request.targets.len());
     for (index, target) in request.targets.iter().enumerate() {
         let invocation = format!("{}-t{index}", request.invocation);
@@ -282,6 +297,14 @@ fn serve(registry: &Registry, ws: &Path, request: &RunArgs) -> Vec<Value> {
         ));
         row.stop();
     }
+    // The pins go here, in the ledger: the last pin on a generation a rebuild
+    // replaced frees that whole corpus on this thread.
+    let release = timing::op::phase("run.release");
+    drop(modules);
+    drop(pinned);
+    drop(cache);
+    drop(sink);
+    release.stop();
     rows
 }
 
@@ -1219,6 +1242,11 @@ declare(on = \"PreToolUse\", match = \"Bash\")
             "the currency arm is named: {line}"
         );
         assert!(line.contains(" run.row="), "the row is named: {line}");
+        // Every dispatch step of a mode submission is named, so a wait
+        // outside the memo and the world still lands on a phase.
+        for step in ["run.gate", "run.sink", "run.modules", "run.release"] {
+            assert!(line.contains(&format!("{step}=")), "{step} is named: {line}");
+        }
         // Started within the call, to the millisecond.
         let since_epoch = |t: std::time::SystemTime| {
             u64::try_from(t.duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()).unwrap()
