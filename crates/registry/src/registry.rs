@@ -4044,22 +4044,10 @@ impl Registry {
     }
 
     /// The workspace's cached out-of-domain link fallback index
-    /// (`base-projection.md` §7), under `domain`: built and patched outside the
+    /// (`base-projection.md` §7), under `domain`, against a pre-taken
+    /// [`Self::cookie_barrier`] verdict: built and patched outside the
     /// `SqlStore` mutex with singleflight so `append_batched` never holds the
     /// store lock across a tree walk.
-    #[cfg(test)]
-    pub(crate) fn exclusion_index(
-        &self,
-        workspace: &Path,
-        domain: &fs::domain::Domain,
-        timeout: Duration,
-    ) -> Arc<fs::domain::FallbackIndex> {
-        let barrier = self.cookie_barrier(workspace, timeout);
-        self.exclusion_index_with_barrier(workspace, domain, barrier)
-    }
-
-    /// [`Self::exclusion_index`] against a pre-taken [`Self::cookie_barrier`]
-    /// verdict.
     pub(crate) fn exclusion_index_with_barrier(
         &self,
         workspace: &Path,
