@@ -569,21 +569,22 @@ pub(crate) fn verify_regular_file(
             }
         }
         prefix.push(seg);
-        let state = *cache.ancestors.entry(prefix.clone()).or_insert_with(|| {
-            match std::fs::symlink_metadata(root.0.join(&prefix)) {
-                Ok(meta) if meta.file_type().is_dir() => AncestorState::RealDir,
-                Ok(_) => AncestorState::NotRealDir,
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                    ) =>
-                {
-                    AncestorState::NotRealDir
-                }
-                Err(_) => AncestorState::Unreadable,
-            }
-        });
+        let state =
+            *cache.ancestors.entry(prefix.clone()).or_insert_with(
+                || match std::fs::symlink_metadata(root.0.join(&prefix)) {
+                    Ok(meta) if meta.file_type().is_dir() => AncestorState::RealDir,
+                    Ok(_) => AncestorState::NotRealDir,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                        ) =>
+                    {
+                        AncestorState::NotRealDir
+                    }
+                    Err(_) => AncestorState::Unreadable,
+                },
+            );
         match state {
             AncestorState::RealDir => {}
             AncestorState::NotRealDir => return VerifiedFile::Absent,
@@ -620,17 +621,19 @@ fn check_dir_contains(
     name: &str,
     dir_entries: &mut HashMap<PathBuf, Option<HashSet<String>>>,
 ) -> VerifiedFile {
-    let entry = dir_entries.entry(dir.to_path_buf()).or_insert_with_key(|d| {
-        let listing = std::fs::read_dir(d).ok()?;
-        let mut names = HashSet::new();
-        for item in listing {
-            let item = item.ok()?;
-            if let Ok(s) = item.file_name().into_string() {
-                names.insert(s);
+    let entry = dir_entries
+        .entry(dir.to_path_buf())
+        .or_insert_with_key(|d| {
+            let listing = std::fs::read_dir(d).ok()?;
+            let mut names = HashSet::new();
+            for item in listing {
+                let item = item.ok()?;
+                if let Ok(s) = item.file_name().into_string() {
+                    names.insert(s);
+                }
             }
-        }
-        Some(names)
-    });
+            Some(names)
+        });
     match entry {
         None => VerifiedFile::Unreadable,
         Some(names) if names.contains(name) => VerifiedFile::Present,
