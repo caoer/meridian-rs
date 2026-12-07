@@ -483,12 +483,16 @@ impl<T> Default for PlaneFlights<T> {
 }
 
 #[derive(Debug)]
+enum PlaneFlightOutcome<T> {
+    Running,
+    Ready(u64, Arc<T>),
+    Failed,
+}
+
+#[derive(Debug)]
 struct PlaneInFlight<T> {
     domain: fs::domain::Domain,
-    /// `None` while the leader is still running; `Some(Some((epoch, val)))` on
-    /// publish; `Some(None)` if the leader dropped without publishing (error
-    /// or panic).
-    result: Mutex<Option<Option<(u64, Arc<T>)>>>,
+    result: Mutex<PlaneFlightOutcome<T>>,
     done: Condvar,
 }
 
@@ -516,7 +520,7 @@ impl<T> PlaneFlightGuard<'_, T> {
                 .result
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            *result = Some(Some((epoch, value)));
+            *result = PlaneFlightOutcome::Ready(epoch, value);
         }
         {
             let mut live = self
@@ -546,8 +550,8 @@ impl<T> Drop for PlaneFlightGuard<'_, T> {
                 .result
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            if result.is_none() {
-                *result = Some(None);
+            if matches!(*result, PlaneFlightOutcome::Running) {
+                *result = PlaneFlightOutcome::Failed;
             }
         }
         {
@@ -581,7 +585,7 @@ impl<T> PlaneFlights<T> {
             } else {
                 let slot = Arc::new(PlaneInFlight {
                     domain: domain.clone(),
-                    result: Mutex::new(None),
+                    result: Mutex::new(PlaneFlightOutcome::Running),
                     done: Condvar::new(),
                 });
                 live.insert(workspace.to_path_buf(), Arc::clone(&slot));
@@ -604,9 +608,12 @@ impl<T> PlaneFlights<T> {
                 .unwrap_or_else(PoisonError::into_inner);
             let guard = existing
                 .done
-                .wait_while(guard, |res| res.is_none())
+                .wait_while(guard, |res| matches!(res, PlaneFlightOutcome::Running))
                 .unwrap_or_else(PoisonError::into_inner);
-            guard.as_ref().and_then(Clone::clone)
+            match &*guard {
+                PlaneFlightOutcome::Ready(epoch, val) => Some((*epoch, Arc::clone(val))),
+                PlaneFlightOutcome::Running | PlaneFlightOutcome::Failed => None,
+            }
         };
         waiting.stop();
         PlaneFlightEntry::Waited {

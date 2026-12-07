@@ -264,50 +264,7 @@ pub(crate) fn serve(
     // holder, while the same probe on a DIFFERENT workspace served in 70 ms
     // through the same daemon).
     let Some((store, read)) = with_appender(registry, ws, engine, |append| {
-        if caller_left() {
-            return Ok(None);
-        }
-        // The registry's least-recently-used close counts a query as holding
-        // the cache through this `Arc`. The read below takes its own clone of
-        // it (`begin_held_read_for`), so the cache stays held until the read
-        // ends (merkle-spec §6.4).
-        let store = registry
-            .sql_store(ws)
-            .map_err(|e| io_error(format!("cannot open the sql cache: {e}")))?;
-        let wait_span = timing::op::phase("sql.store.wait");
-        let mut guard = match lock_store_bounded(&store, ws, SQL_STORE_WAIT) {
-            Ok(guard) => {
-                wait_span.stop();
-                guard
-            }
-            Err(err) => {
-                wait_span.stop_as("sql.store.wait.timeout");
-                return Err(err);
-            }
-        };
-        if caller_left() {
-            return Ok(None);
-        }
-        let sync_span = timing::op::phase("sql.sync");
-        let read = (|| {
-            recover_retired_for_serve(&mut guard)?;
-            append_escalating(registry, &mut guard, append)?;
-            guard
-                .begin_held_read_for(&store, peer_pid)
-                .map_err(|e| store_error("cannot open a read on the sql cache", e))
-        })();
-        match read {
-            Ok(read) => {
-                sync_span.stop();
-                drop(guard);
-                Ok(Some((store, read)))
-            }
-            Err(err) => {
-                sync_span.stop_as("sql.sync.err");
-                drop(guard);
-                Err(err)
-            }
-        }
+        sync_and_open_read(registry, ws, append, caller_left, peer_pid)
     })?
     else {
         return Ok(ResponseBody::Sql {
@@ -388,6 +345,66 @@ pub(crate) fn serve(
                 row_count,
                 error: None,
             })
+        }
+    }
+}
+
+/// Acquire the workspace's `SqlStore` mutex, sync the catalog, and open a held
+/// read handle (`None` when the caller disconnected before the sync ran).
+type HeldReadPair = (
+    std::sync::Arc<Mutex<view::store::SqlStore>>,
+    view::store::SqlRead,
+);
+
+fn sync_and_open_read(
+    registry: &Registry,
+    ws: &Path,
+    append: &mut Append<'_>,
+    caller_left: &(dyn Fn() -> bool + Sync),
+    peer_pid: Option<u32>,
+) -> Result<Option<HeldReadPair>, Box<ErrorBody>> {
+    if caller_left() {
+        return Ok(None);
+    }
+    // The registry's least-recently-used close counts a query as holding
+    // the cache through this `Arc`. The read below takes its own clone of
+    // it (`begin_held_read_for`), so the cache stays held until the read
+    // ends (merkle-spec §6.4).
+    let store = registry
+        .sql_store(ws)
+        .map_err(|e| io_error(format!("cannot open the sql cache: {e}")))?;
+    let wait_span = timing::op::phase("sql.store.wait");
+    let mut guard = match lock_store_bounded(&store, ws, SQL_STORE_WAIT) {
+        Ok(guard) => {
+            wait_span.stop();
+            guard
+        }
+        Err(err) => {
+            wait_span.stop_as("sql.store.wait.timeout");
+            return Err(err);
+        }
+    };
+    if caller_left() {
+        return Ok(None);
+    }
+    let sync_span = timing::op::phase("sql.sync");
+    let read = (|| {
+        recover_retired_for_serve(&mut guard)?;
+        append_escalating(registry, &mut guard, append)?;
+        guard
+            .begin_held_read_for(&store, peer_pid)
+            .map_err(|e| store_error("cannot open a read on the sql cache", e))
+    })();
+    match read {
+        Ok(read) => {
+            sync_span.stop();
+            drop(guard);
+            Ok(Some((store, read)))
+        }
+        Err(err) => {
+            sync_span.stop_as("sql.sync.err");
+            drop(guard);
+            Err(err)
         }
     }
 }
