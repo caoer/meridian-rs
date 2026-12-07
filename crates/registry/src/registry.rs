@@ -3332,8 +3332,7 @@ impl Registry {
             .insert(workspace.to_path_buf(), FeedSlot::Failed);
     }
 
-    /// Test-only: this workspace's live feed, if it has one.
-    #[cfg(test)]
+    /// This workspace's live feed, if it has one.
     pub(crate) fn live_feed(&self, workspace: &Path) -> Option<Arc<feed::WorkspaceFeed>> {
         match self
             .feeds
