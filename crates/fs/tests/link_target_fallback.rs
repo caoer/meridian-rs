@@ -186,3 +186,61 @@ fn the_literal_arm_is_unchanged() {
         "a broken note link stays bare"
     );
 }
+
+#[test]
+fn fallback_index_patch_updates_tie_break_and_prefix_removals() {
+    use std::collections::BTreeSet;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    let tmp = tempfile::tempdir().unwrap();
+    write(tmp.path(), "a.md", "# A\n");
+    write(tmp.path(), "deep/sub/chart.svg", "<svg/>\n");
+    let root = WorkspaceRoot(tmp.path().to_path_buf());
+    let domain = Domain::from_config("ignore:\n  - \"archive/**\"\n");
+
+    let idx = fs::domain::build_fallback_index(&root, &domain);
+    assert!(idx.complete());
+    assert_eq!(idx.first_for_name("chart.svg"), Some("deep/sub/chart.svg"));
+
+    // An in-domain markdown dirty path triggers no clone and no change.
+    let md_only: BTreeSet<PathBuf> = [PathBuf::from("a.md")].into_iter().collect();
+    assert!(idx.patch(&root, &domain, &md_only, &BTreeSet::new()).is_none());
+
+    // Adding a shorter same-basename file wins the tie-break; adding a
+    // custom-ignored markdown file indexes it too.
+    write(tmp.path(), "a/chart.svg", "<svg/>\n");
+    write(tmp.path(), "archive/memo.md", "# Memo\n");
+    let dirty: BTreeSet<PathBuf> = [
+        PathBuf::from("a/chart.svg"),
+        PathBuf::from("archive/memo.md"),
+    ]
+    .into_iter()
+    .collect();
+    let idx2 = idx
+        .patch(&root, &domain, &dirty, &BTreeSet::new())
+        .expect("added excluded files must update index");
+    assert!(idx2.complete());
+    assert_eq!(idx2.first_for_name("chart.svg"), Some("a/chart.svg"));
+    assert_eq!(idx2.first_for_name("memo.md"), Some("archive/memo.md"));
+
+    // Removing the directory prefix `a` drops `a/chart.svg` and falls back to
+    // `deep/sub/chart.svg`.
+    std::fs::remove_dir_all(tmp.path().join("a")).unwrap();
+    let removed_prefixes: BTreeSet<PathBuf> = [PathBuf::from("a")].into_iter().collect();
+    let idx3 = idx2
+        .patch(&root, &domain, &BTreeSet::new(), &removed_prefixes)
+        .expect("prefix removal must drop a/chart.svg");
+    assert_eq!(idx3.first_for_name("chart.svg"), Some("deep/sub/chart.svg"));
+
+    // LinkTargetProbe::with_fallback_index resolves from the cached index.
+    let probe = LinkTargetProbe::with_fallback_index(&root, &domain, Arc::new(idx3));
+    assert_eq!(
+        probe.resolution("chart.svg"),
+        Some(("deep/sub/chart.svg".to_owned(), ExclusionReason::NonMarkdown))
+    );
+    assert_eq!(
+        probe.resolution("memo"),
+        Some(("archive/memo.md".to_owned(), ExclusionReason::CustomIgnore))
+    );
+}

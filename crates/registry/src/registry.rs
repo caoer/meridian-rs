@@ -258,6 +258,11 @@ pub struct Registry {
     warm_flights: Mutex<WarmFlights>,
     /// Signaled each time a flight leaves `warm_flights`.
     warm_flights_done: Condvar,
+    /// Singleflight flights for `.base` walks/patches per workspace.
+    base_flights: PlaneFlights<fs::base::BaseSnapshot>,
+    /// Singleflight flights for out-of-domain link fallback index walks/patches
+    /// per workspace.
+    exclusion_flights: PlaneFlights<fs::domain::FallbackIndex>,
     /// Self-handle for the background rebuild thread the cold gate spawns.
     /// Dead (`Weak::new()`) on a bare [`Registry::new`] — the in-process
     /// lane (`in_process_registry`: the CLI direct lane and fixtures), where
@@ -350,6 +355,14 @@ pub struct Registry {
     /// back. Same shape as `pause_in_feed_start`.
     #[cfg(test)]
     pub(crate) pause_in_restore: WorkspaceGate,
+    /// Test-only gate: the named workspace's `.base` flight leader announces
+    /// itself and parks before running the walk or patch.
+    #[cfg(test)]
+    pub(crate) pause_in_base_walk: WorkspaceGate,
+    /// Test-only gate: the named workspace's exclusion-index flight leader
+    /// announces itself and parks before running the walk or patch.
+    #[cfg(test)]
+    pub(crate) pause_in_exclusion_walk: WorkspaceGate,
     /// Test-only: what [`Self::stream_ordered`] answers. It starts at the
     /// platform's [`feed::STREAM_ORDERED`].
     #[cfg(test)]
@@ -447,6 +460,159 @@ impl Drop for WarmFlightGuard<'_> {
             .unwrap_or_else(PoisonError::into_inner);
         flights.live.remove(&self.key);
         self.registry.warm_flights_done.notify_all();
+    }
+}
+
+/// Singleflight coordinator for one feed-backed secondary plane (`.base`
+/// snapshot or out-of-domain link fallback index), keyed per workspace.
+#[derive(Debug)]
+struct PlaneFlights<T> {
+    live: Mutex<HashMap<PathBuf, Arc<PlaneInFlight<T>>>>,
+    #[cfg(test)]
+    waits: AtomicU64,
+}
+
+impl<T> Default for PlaneFlights<T> {
+    fn default() -> Self {
+        Self {
+            live: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            waits: AtomicU64::new(0),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct PlaneInFlight<T> {
+    domain: fs::domain::Domain,
+    /// `None` while the leader is still running; `Some(Some((epoch, val)))` on
+    /// publish; `Some(None)` if the leader dropped without publishing (error
+    /// or panic).
+    result: Mutex<Option<Option<(u64, Arc<T>)>>>,
+    done: Condvar,
+}
+
+enum PlaneFlightEntry<'a, T> {
+    Lead(PlaneFlightGuard<'a, T>),
+    Waited {
+        domain: fs::domain::Domain,
+        result: Option<(u64, Arc<T>)>,
+    },
+}
+
+struct PlaneFlightGuard<'a, T> {
+    flights: &'a PlaneFlights<T>,
+    workspace: PathBuf,
+    slot: Arc<PlaneInFlight<T>>,
+    finished: bool,
+}
+
+impl<T> PlaneFlightGuard<'_, T> {
+    fn finish(mut self, epoch: u64, value: Arc<T>) {
+        self.finished = true;
+        {
+            let mut result = self
+                .slot
+                .result
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            *result = Some(Some((epoch, value)));
+        }
+        {
+            let mut live = self
+                .flights
+                .live
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if live
+                .get(&self.workspace)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &self.slot))
+            {
+                live.remove(&self.workspace);
+            }
+        }
+        self.slot.done.notify_all();
+    }
+}
+
+impl<T> Drop for PlaneFlightGuard<'_, T> {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        {
+            let mut result = self
+                .slot
+                .result
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if result.is_none() {
+                *result = Some(None);
+            }
+        }
+        {
+            let mut live = self
+                .flights
+                .live
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if live
+                .get(&self.workspace)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &self.slot))
+            {
+                live.remove(&self.workspace);
+            }
+        }
+        self.slot.done.notify_all();
+    }
+}
+
+impl<T> PlaneFlights<T> {
+    fn enter_or_wait(
+        &self,
+        workspace: &Path,
+        domain: &fs::domain::Domain,
+        wait_phase: &'static str,
+    ) -> PlaneFlightEntry<'_, T> {
+        let existing = {
+            let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(existing) = live.get(workspace).cloned() {
+                Some(existing)
+            } else {
+                let slot = Arc::new(PlaneInFlight {
+                    domain: domain.clone(),
+                    result: Mutex::new(None),
+                    done: Condvar::new(),
+                });
+                live.insert(workspace.to_path_buf(), Arc::clone(&slot));
+                return PlaneFlightEntry::Lead(PlaneFlightGuard {
+                    flights: self,
+                    workspace: workspace.to_path_buf(),
+                    slot,
+                    finished: false,
+                });
+            }
+        };
+        let existing = existing.expect("checked Some above");
+        #[cfg(test)]
+        self.waits.fetch_add(1, Ordering::SeqCst);
+        let waiting = timing::op::phase(wait_phase);
+        let result = {
+            let guard = existing
+                .result
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let guard = existing
+                .done
+                .wait_while(guard, |res| res.is_none())
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.as_ref().and_then(Clone::clone)
+        };
+        waiting.stop();
+        PlaneFlightEntry::Waited {
+            domain: existing.domain.clone(),
+            result,
+        }
     }
 }
 
@@ -1291,6 +1457,8 @@ impl Registry {
             cold_builds_done: Condvar::new(),
             warm_flights: Mutex::new(WarmFlights::default()),
             warm_flights_done: Condvar::new(),
+            base_flights: PlaneFlights::default(),
+            exclusion_flights: PlaneFlights::default(),
             // Dead on the in-process lane; `new_shared` (the daemon) binds it.
             myself: Weak::new(),
             state,
@@ -1316,6 +1484,10 @@ impl Registry {
             pause_in_feed_start: Mutex::new(None),
             #[cfg(test)]
             pause_in_restore: Mutex::new(None),
+            #[cfg(test)]
+            pause_in_base_walk: Mutex::new(None),
+            #[cfg(test)]
+            pause_in_exclusion_walk: Mutex::new(None),
             #[cfg(test)]
             stream_ordered: AtomicBool::new(feed::STREAM_ORDERED),
         }
@@ -3748,47 +3920,233 @@ impl Registry {
         }
     }
 
-    /// The workspace's `.base` walk for one `sql` sync (`base-projection.md`
-    /// §7), under `domain`: the feed's kept walk while the feed vouches that
-    /// the base plane did not move, else a fresh walk, kept for the next call
-    /// and counted on [`feed::FeedStats::base_walks`]. No live feed: a fresh
-    /// walk on every call.
-    ///
-    /// The barrier comes FIRST: its `Seen` proves every earlier event is
-    /// already counted, so an unmoved count after it covers the whole span
-    /// since the kept walk began. A fresh walk reads the count BEFORE it
-    /// starts, so an event racing the walk moves the count past it and the
-    /// next call walks again. `timeout` bounds the barrier.
+    fn live_feed(&self, workspace: &Path) -> Option<Arc<feed::WorkspaceFeed>> {
+        let feeds = self.feeds.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(FeedSlot::Live(feed)) = feeds.get(workspace) {
+            Some(Arc::clone(feed))
+        } else {
+            None
+        }
+    }
+
+    /// Run one cookie barrier against `workspace`'s live feed (`None` when the
+    /// workspace has no live feed), so a single `sql` sync can share one
+    /// barrier verdict across both `.base` and exclusion planes.
+    pub(crate) fn cookie_barrier(
+        &self,
+        workspace: &Path,
+        timeout: Duration,
+    ) -> Option<feed::CookieOutcome> {
+        let feed = self.live_feed(workspace)?;
+        Some(feed.cookie_barrier(workspace, timeout))
+    }
+
+    /// The workspace's `.base` snapshot for one `sql` sync (`base-projection.md`
+    /// §7), under `domain`: reuses the feed's kept snapshot when quiet, patches
+    /// it incrementally for named `.base` edits, new directories, or removed
+    /// prefixes, deduplicates concurrent callers via singleflight, and pays a
+    /// full-tree walk only when no complete snapshot can be patched.
     ///
     /// # Errors
-    /// The fresh walk's own error.
+    /// The full walk's own error.
+    #[cfg(test)]
     pub(crate) fn base_walk(
         &self,
         workspace: &Path,
         domain: &fs::domain::Domain,
         timeout: Duration,
     ) -> io::Result<Arc<fs::base::BaseSnapshot>> {
+        let barrier = self.cookie_barrier(workspace, timeout);
+        self.base_walk_with_barrier(workspace, domain, barrier)
+    }
+
+    /// [`Self::base_walk`] against a pre-taken [`Self::cookie_barrier`]
+    /// verdict so a caller consulting multiple planes pays one barrier.
+    ///
+    /// # Errors
+    /// The full walk's own error.
+    pub(crate) fn base_walk_with_barrier(
+        &self,
+        workspace: &Path,
+        domain: &fs::domain::Domain,
+        barrier: Option<feed::CookieOutcome>,
+    ) -> io::Result<Arc<fs::base::BaseSnapshot>> {
         let root = fs::WorkspaceRoot(workspace.to_path_buf());
-        let feed = {
-            let feeds = self.feeds.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(FeedSlot::Live(feed)) = feeds.get(workspace) {
-                Some(Arc::clone(feed))
-            } else {
-                None
-            }
-        };
-        let Some(feed) = feed else {
+        let Some(feed) = self.live_feed(workspace) else {
             return fs::base::base_snapshot_under(&root, domain).map(Arc::new);
         };
-        if feed.cookie_barrier(workspace, timeout) == feed::CookieOutcome::Seen
-            && let Some(kept) = feed.kept_base_walk(domain)
-        {
-            return Ok(kept);
+        if barrier != Some(feed::CookieOutcome::Seen) {
+            let epoch = feed.base_epoch();
+            let walk = Arc::new(fs::base::base_snapshot_under(&root, domain)?);
+            feed.commit_base_full(epoch, domain.clone(), Arc::clone(&walk));
+            return Ok(walk);
+        }
+
+        let min_epoch = feed.base_epoch();
+        for _ in 0..2 {
+            if let feed::PlanePlan::Reuse(walk) = feed.plan_base_walk(domain) {
+                return Ok(walk);
+            }
+            match self
+                .base_flights
+                .enter_or_wait(workspace, domain, "base.flight.wait")
+            {
+                PlaneFlightEntry::Lead(guard) => {
+                    return match feed.plan_base_walk(domain) {
+                        feed::PlanePlan::Reuse(walk) => {
+                            let epoch = feed.base_epoch();
+                            guard.finish(epoch, Arc::clone(&walk));
+                            Ok(walk)
+                        }
+                        feed::PlanePlan::Patch {
+                            epoch,
+                            base,
+                            dirty,
+                            removed_prefixes,
+                        } => {
+                            #[cfg(test)]
+                            park_at(&self.pause_in_base_walk, workspace);
+                            let patch = timing::op::phase("base.walk.patch");
+                            let patched = fs::base::patch_base_snapshot(
+                                &root,
+                                domain,
+                                &base,
+                                &dirty,
+                                &removed_prefixes,
+                            )
+                            .map(Arc::new);
+                            patch.stop();
+                            let result = patched.clone().unwrap_or(base);
+                            feed.commit_base_patch(epoch, domain.clone(), patched);
+                            guard.finish(epoch, Arc::clone(&result));
+                            Ok(result)
+                        }
+                        feed::PlanePlan::FullWalk { epoch } => {
+                            #[cfg(test)]
+                            park_at(&self.pause_in_base_walk, workspace);
+                            let walk = Arc::new(fs::base::base_snapshot_under(&root, domain)?);
+                            feed.commit_base_full(epoch, domain.clone(), Arc::clone(&walk));
+                            guard.finish(epoch, Arc::clone(&walk));
+                            Ok(walk)
+                        }
+                    };
+                }
+                PlaneFlightEntry::Waited {
+                    domain: f_domain,
+                    result: Some((f_epoch, walk)),
+                } if f_domain == *domain && f_epoch >= min_epoch => {
+                    return Ok(walk);
+                }
+                PlaneFlightEntry::Waited { .. } => {}
+            }
         }
         let epoch = feed.base_epoch();
         let walk = Arc::new(fs::base::base_snapshot_under(&root, domain)?);
-        feed.keep_base_walk(epoch, domain.clone(), Arc::clone(&walk));
+        feed.commit_base_full(epoch, domain.clone(), Arc::clone(&walk));
         Ok(walk)
+    }
+
+    /// The workspace's cached out-of-domain link fallback index
+    /// (`base-projection.md` §7), under `domain`: built and patched outside the
+    /// `SqlStore` mutex with singleflight so `append_batched` never holds the
+    /// store lock across a tree walk.
+    #[cfg(test)]
+    pub(crate) fn exclusion_index(
+        &self,
+        workspace: &Path,
+        domain: &fs::domain::Domain,
+        timeout: Duration,
+    ) -> Arc<fs::domain::FallbackIndex> {
+        let barrier = self.cookie_barrier(workspace, timeout);
+        self.exclusion_index_with_barrier(workspace, domain, barrier)
+    }
+
+    /// [`Self::exclusion_index`] against a pre-taken [`Self::cookie_barrier`]
+    /// verdict.
+    pub(crate) fn exclusion_index_with_barrier(
+        &self,
+        workspace: &Path,
+        domain: &fs::domain::Domain,
+        barrier: Option<feed::CookieOutcome>,
+    ) -> Arc<fs::domain::FallbackIndex> {
+        let root = fs::WorkspaceRoot(workspace.to_path_buf());
+        let Some(feed) = self.live_feed(workspace) else {
+            return Arc::new(fs::domain::build_fallback_index(&root, domain));
+        };
+        if barrier != Some(feed::CookieOutcome::Seen) {
+            let epoch = feed.exclusion_epoch();
+            let index = Arc::new(fs::domain::build_fallback_index(&root, domain));
+            feed.commit_exclusion_full(epoch, domain.clone(), Arc::clone(&index));
+            return index;
+        }
+
+        let min_epoch = feed.exclusion_epoch();
+        for _ in 0..2 {
+            if let feed::PlanePlan::Reuse(index) = feed.plan_exclusion_index(domain) {
+                return index;
+            }
+            match self
+                .exclusion_flights
+                .enter_or_wait(workspace, domain, "exclusion.flight.wait")
+            {
+                PlaneFlightEntry::Lead(guard) => {
+                    return match feed.plan_exclusion_index(domain) {
+                        feed::PlanePlan::Reuse(index) => {
+                            let epoch = feed.exclusion_epoch();
+                            guard.finish(epoch, Arc::clone(&index));
+                            index
+                        }
+                        feed::PlanePlan::Patch {
+                            epoch,
+                            base,
+                            dirty,
+                            removed_prefixes,
+                        } => {
+                            #[cfg(test)]
+                            park_at(&self.pause_in_exclusion_walk, workspace);
+                            let patch = timing::op::phase("exclusion.patch");
+                            let patched = base
+                                .patch(&root, domain, &dirty, &removed_prefixes)
+                                .map(Arc::new);
+                            patch.stop();
+                            let result = patched.clone().unwrap_or(base);
+                            feed.commit_exclusion_patch(epoch, domain.clone(), patched);
+                            guard.finish(epoch, Arc::clone(&result));
+                            result
+                        }
+                        feed::PlanePlan::FullWalk { epoch } => {
+                            #[cfg(test)]
+                            park_at(&self.pause_in_exclusion_walk, workspace);
+                            let index = Arc::new(fs::domain::build_fallback_index(&root, domain));
+                            feed.commit_exclusion_full(epoch, domain.clone(), Arc::clone(&index));
+                            guard.finish(epoch, Arc::clone(&index));
+                            index
+                        }
+                    };
+                }
+                PlaneFlightEntry::Waited {
+                    domain: f_domain,
+                    result: Some((f_epoch, index)),
+                } if f_domain == *domain && f_epoch >= min_epoch => {
+                    return index;
+                }
+                PlaneFlightEntry::Waited { .. } => {}
+            }
+        }
+        let epoch = feed.exclusion_epoch();
+        let index = Arc::new(fs::domain::build_fallback_index(&root, domain));
+        feed.commit_exclusion_full(epoch, domain.clone(), Arc::clone(&index));
+        index
+    }
+
+    #[cfg(test)]
+    pub(crate) fn base_flight_waits(&self) -> u64 {
+        self.base_flights.waits.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn exclusion_flight_waits(&self) -> u64 {
+        self.exclusion_flights.waits.load(Ordering::SeqCst)
     }
 
     /// The suspicious-only trigger door (pre-merge ruling 3): mark a named
@@ -7737,11 +8095,11 @@ mod engine_tests {
     }
 
     /// `base-projection.md` §7: the kept `.base` walk follows base-plane
-    /// motion and nothing else. A markdown edit and a non-member file reuse
-    /// it; a member's bytes, a new directory carrying a member, and a
-    /// directory renamed out of the root (its member leaves with no event of
-    /// its own) each walk again, and the walk sees the change. Live kernel
-    /// stream; generous timeout for CI inotify.
+    /// motion incrementally without paying a full-tree walk for named edits,
+    /// new directories, `.tmp` renames, or removed directory prefixes. Only a
+    /// full-rescan event (doubt collapse, directory rename-in, domain change)
+    /// pays a second full-tree walk. Live kernel stream; generous timeout for
+    /// CI inotify.
     #[test]
     fn the_kept_base_walk_follows_base_motion_and_nothing_else() {
         let home = tempfile::tempdir().unwrap();
@@ -7756,6 +8114,7 @@ mod engine_tests {
         let timeout = Duration::from_secs(10);
         let walk = || reg.base_walk(&canonical, &domain, timeout).unwrap();
         let walks = || reg.feed_stats(&canonical).expect("live feed").base_walks;
+        let patches = || reg.feed_stats(&canonical).expect("live feed").base_patches;
         let paths = |w: &::fs::base::BaseSnapshot| -> Vec<String> {
             w.members.iter().map(|m| m.path.clone()).collect()
         };
@@ -7767,44 +8126,401 @@ mod engine_tests {
         let settled = walk();
         let paid = walks();
 
-        // Nothing on the base plane moves.
+        // Markdown edits, non-member files, empty mkdir, and atomic .tmp -> .md
+        // renames reuse the kept walk with zero full-tree walks.
         rewrite(&canonical, "a.md", "# A moved\n");
         rewrite(&canonical, "notes.txt", "scratch\n");
+        fs::create_dir_all(canonical.join("agents/new-seat")).unwrap();
+        fs::write(canonical.join("agents/new-seat/card.md.tmp"), "# Card\n").unwrap();
+        fs::rename(
+            canonical.join("agents/new-seat/card.md.tmp"),
+            canonical.join("agents/new-seat/card.md"),
+        )
+        .unwrap();
         let quiet = walk();
         assert!(
             Arc::ptr_eq(&settled, &quiet),
-            "a markdown edit and a non-member file reuse the kept walk"
+            "md edit, non-member file, empty mkdir, and .tmp rename reuse the kept walk"
         );
         assert_eq!(walks(), paid);
 
-        // A member's bytes move.
+        // A member's bytes move — patched incrementally, no full-tree walk.
         rewrite(&canonical, "bases/x.base", "views:\n  - type: table\n");
         let edited = walk();
-        assert!(walks() > paid, "a member edit walks again");
+        assert_eq!(walks(), paid, "a member edit patches without a full walk");
+        assert!(patches() >= 1, "patch counter increments on member edit");
         assert_eq!(
             edited.members[0].bytes.as_deref().unwrap(),
             b"views:\n  - type: table\n"
         );
         assert_ne!(edited.fold, first.fold);
 
-        // A new directory carrying a member.
+        // A new directory carrying a member — enumerated and patched incrementally.
         fs::create_dir_all(canonical.join("new")).unwrap();
         rewrite(&canonical, "new/y.base", "views: []\n");
         let grown = walk();
         assert_eq!(paths(&grown), ["bases/x.base", "new/y.base"]);
+        assert_eq!(
+            walks(),
+            paid,
+            "new dir + .base file patches without a full walk"
+        );
 
-        // Drain whatever the new directory left pending, so the rename below
-        // is caught by its own event, then confirm the reuse is back.
+        // Drain whatever the new directory left pending, then confirm reuse.
         reg.currency_refresh(&canonical, timeout).unwrap();
         let kept = walk();
         assert!(Arc::ptr_eq(&kept, &walk()), "a quiet call reuses again");
         let before = walks();
 
-        // That directory renamed out of the root.
+        // That directory renamed out of the root — removed prefix patches
+        // incrementally without a full-tree walk, and matches a fresh walk.
         fs::rename(canonical.join("new"), home.path().join("moved-out")).unwrap();
         let shrunk = walk();
-        assert!(walks() > before, "a directory renamed out walks again");
+        assert_eq!(
+            walks(),
+            before,
+            "a directory renamed out patches by prefix without a full walk"
+        );
         assert_eq!(paths(&shrunk), ["bases/x.base"]);
+        let fresh = ::fs::base::base_snapshot_under(
+            &::fs::WorkspaceRoot(canonical.clone()),
+            &domain,
+        )
+        .unwrap();
+        assert_eq!(shrunk.fold, fresh.fold);
+
+        // A doubt collapse forces a full-tree walk and recovers cleanly.
+        assert!(reg.rescan(&canonical, crate::RescanCause::Overflow));
+        reg.currency_refresh(&canonical, timeout).unwrap();
+        let after_collapse = walk();
+        assert!(
+            walks() > before,
+            "a doubt collapse forces a full-tree base walk"
+        );
+        assert_eq!(after_collapse.fold, fresh.fold);
+    }
+
+    /// Item 1: `sql_op` records ledger spans for mounts, `base_walk` /
+    /// `base.snapshot`, `exclusion` / `exclusion.walk`, store lock wait, sync,
+    /// and query — and on a warm follow-up call skips both full-tree walk spans.
+    #[test]
+    fn sql_op_ledger_names_walk_exclusion_sync_and_query_phases() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = registry_in(home.path());
+        let ws = write_ws(
+            home.path(),
+            &[
+                ("a.md", "# A\n\n[[x.base]] [[MISSING-BARE]]\n"),
+                ("bases/x.base", "views: []\n"),
+            ],
+        );
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        reg.warm_or_build(&canonical).unwrap();
+
+        let cold_line = {
+            let ledger = timing::op::begin();
+            let body = crate::sql_op::serve_warm(
+                &reg,
+                &canonical,
+                "SELECT target_raw, exclusion FROM link ORDER BY seq",
+            )
+            .unwrap();
+            assert!(matches!(body, wire::ResponseBody::Sql { error: None, .. }));
+            ledger.render()
+        };
+        for phase in [
+            "sql.mounts=",
+            "sql.base_walk=",
+            "base.snapshot=",
+            "sql.exclusion=",
+            "exclusion.walk=",
+            "sql.store.wait=",
+            "sql.sync=",
+            "sql.query=",
+        ] {
+            assert!(
+                cold_line.contains(phase),
+                "cold sql ledger must name {phase}: {cold_line}"
+            );
+        }
+
+        // Settle once, then verify a quiet warm call hits neither full walk.
+        let _ = crate::sql_op::serve_warm(&reg, &canonical, "SELECT 1").unwrap();
+        let warm_line = {
+            let ledger = timing::op::begin();
+            let body = crate::sql_op::serve_warm(&reg, &canonical, "SELECT 1").unwrap();
+            assert!(matches!(body, wire::ResponseBody::Sql { error: None, .. }));
+            ledger.render()
+        };
+        for phase in [
+            "sql.mounts=",
+            "sql.base_walk=",
+            "sql.exclusion=",
+            "sql.store.wait=",
+            "sql.sync=",
+            "sql.query=",
+        ] {
+            assert!(
+                warm_line.contains(phase),
+                "warm sql ledger must name {phase}: {warm_line}"
+            );
+        }
+        assert!(
+            !warm_line.contains("base.snapshot="),
+            "warm sql must not run a full base walk: {warm_line}"
+        );
+        assert!(
+            !warm_line.contains("exclusion.walk="),
+            "warm sql must not run a full exclusion walk: {warm_line}"
+        );
+
+        // The uncached CLI `LinkTargetProbe::new` path also charges `exclusion.walk`.
+        let probe_line = {
+            let ledger = timing::op::begin();
+            let root = ::fs::WorkspaceRoot(canonical);
+            let domain = ::fs::domain::Domain::load(&root).unwrap();
+            let probe = ::fs::domain::LinkTargetProbe::new(&root, &domain);
+            assert_eq!(probe.exclusion("MISSING-BARE"), None);
+            ledger.render()
+        };
+        assert!(
+            probe_line.contains("exclusion.walk="),
+            "uncached LinkTargetProbe fallback walk must charge exclusion.walk: {probe_line}"
+        );
+    }
+
+    /// Item 2 (singleflight): concurrent `base_walk` callers on the same
+    /// workspace share ONE full-tree walk and waiters charge `base.flight.wait`.
+    #[test]
+    fn concurrent_base_walks_share_one_flight() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = Arc::new(registry_in(home.path()));
+        let ws = write_ws(
+            home.path(),
+            &[("a.md", "# A\n"), ("bases/x.base", "views: []\n")],
+        );
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        reg.warm_or_build(&canonical).unwrap();
+        let domain = ::fs::domain::Domain::load(&::fs::WorkspaceRoot(canonical.clone())).unwrap();
+        let timeout = Duration::from_secs(10);
+
+        // Park the flight leader inside `base_walk`.
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *reg.pause_in_base_walk.lock().unwrap() =
+            Some((canonical.clone(), arrived_tx, release_rx));
+
+        let r1 = Arc::clone(&reg);
+        let c1 = canonical.clone();
+        let d1 = domain.clone();
+        let h1 = std::thread::spawn(move || r1.base_walk(&c1, &d1, timeout).unwrap());
+
+        arrived_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("leader arrived at base_walk gate");
+
+        let mut waiters = Vec::new();
+        for _ in 0..2 {
+            let r = Arc::clone(&reg);
+            let c = canonical.clone();
+            let d = domain.clone();
+            waiters.push(std::thread::spawn(move || {
+                let ledger = timing::op::begin();
+                let snap = r.base_walk(&c, &d, timeout).unwrap();
+                (snap, ledger.render())
+            }));
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while reg.base_flight_waits() < 2 {
+            assert!(Instant::now() < deadline, "waiters did not enter base_flights");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let _ = release_tx.send(());
+        let leader_snap = h1.join().unwrap();
+        for h in waiters {
+            let (snap, line) = h.join().unwrap();
+            assert!(
+                Arc::ptr_eq(&leader_snap, &snap),
+                "waiter must adopt leader's BaseSnapshot"
+            );
+            assert!(
+                line.contains("base.flight.wait="),
+                "waiter ledger must name base.flight.wait: {line}"
+            );
+            assert!(
+                !line.contains("base.snapshot="),
+                "waiter must not run its own full walk: {line}"
+            );
+        }
+        assert_eq!(
+            reg.feed_stats(&canonical).expect("live feed").base_walks,
+            1,
+            "all 3 concurrent callers must share 1 base walk"
+        );
+    }
+
+    /// Item 3: `LinkTargetProbe`'s fallback index is built outside the
+    /// `SqlStore` mutex, deduplicated across concurrent callers, cached, and
+    /// updated incrementally from the same feed change set with zero extra
+    /// full-tree walks.
+    #[test]
+    fn exclusion_index_is_cached_incremental_singleflight_and_built_outside_store_mutex() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = Arc::new(registry_in(home.path()));
+        let ws = write_ws(
+            home.path(),
+            &[
+                (
+                    "meridian/domain.md",
+                    "---\nignore:\n  - \"archive/**\"\n---\n# Domain\n",
+                ),
+                ("a.md", "# A\n\n[[x.base]] [[note]] [[MISSING-BARE]]\n"),
+                ("bases/x.base", "views: []\n"),
+                ("archive/note.md", "# Archived Note\n"),
+            ],
+        );
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        reg.warm_or_build(&canonical).unwrap();
+
+        // Arm the exclusion-walk gate so we can prove TWO facts deterministically
+        // while the fallback index is being built:
+        // 1. The `SqlStore` mutex is NOT held (try_lock succeeds immediately).
+        // 2. A concurrent `sql` caller shares the same flight.
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *reg.pause_in_exclusion_walk.lock().unwrap() =
+            Some((canonical.clone(), arrived_tx, release_rx));
+
+        let query = "SELECT target_raw, exclusion, exclusion_path FROM link ORDER BY seq";
+        let r1 = Arc::clone(&reg);
+        let c1 = canonical.clone();
+        let h1 = std::thread::spawn(move || crate::sql_op::serve_warm(&r1, &c1, query).unwrap());
+
+        arrived_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("leader arrived at exclusion_walk gate");
+
+        // While the exclusion index walk is paused, the SqlStore mutex MUST be free.
+        let store = reg.sql_store(&canonical).unwrap();
+        let lock_free = store.try_lock().is_ok();
+        assert!(
+            lock_free,
+            "SqlStore mutex must NOT be held while LinkTargetProbe's fallback index is built"
+        );
+        drop(store);
+
+        // Concurrent caller shares the in-flight exclusion walk.
+        let r2 = Arc::clone(&reg);
+        let c2 = canonical.clone();
+        let h2 = std::thread::spawn(move || {
+            let ledger = timing::op::begin();
+            let body = crate::sql_op::serve_warm(&r2, &c2, query).unwrap();
+            (body, ledger.render())
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while reg.exclusion_flight_waits() < 1 {
+            assert!(
+                Instant::now() < deadline,
+                "concurrent caller did not wait on exclusion_flights"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = release_tx.send(());
+
+        let extract_rows = |body: wire::ResponseBody| match body {
+            wire::ResponseBody::Sql { rows, error, .. } => {
+                assert!(error.is_none(), "sql error: {error:?}");
+                rows
+            }
+            other => panic!("not sql: {other:?}"),
+        };
+        let rows1 = extract_rows(h1.join().unwrap());
+        let (body2, line2) = h2.join().unwrap();
+        let rows2 = extract_rows(body2);
+        let expected_initial = vec![
+            vec![
+                serde_json::json!("x.base"),
+                serde_json::json!("non-md"),
+                serde_json::json!("bases/x.base"),
+            ],
+            vec![
+                serde_json::json!("note"),
+                serde_json::json!("custom-ignore"),
+                serde_json::json!("archive/note.md"),
+            ],
+            vec![
+                serde_json::json!("MISSING-BARE"),
+                serde_json::json!(null),
+                serde_json::json!(null),
+            ],
+        ];
+        assert_eq!(rows1, expected_initial);
+        assert_eq!(rows2, expected_initial);
+        assert!(
+            line2.contains("exclusion.flight.wait="),
+            "concurrent caller must wait on exclusion flight: {line2}"
+        );
+        assert_eq!(
+            reg.feed_stats(&canonical)
+                .expect("live feed")
+                .exclusion_walks,
+            1,
+            "concurrent callers must share 1 exclusion fallback walk"
+        );
+
+        // Settle once, then mutate workspace (empty mkdir, .tmp -> a.md rename,
+        // add archive/new-ignored.md, remove archive/note.md) and prove the
+        // fallback index updates incrementally with ZERO extra full-tree walks.
+        let _ = crate::sql_op::serve_warm(&reg, &canonical, "SELECT 1").unwrap();
+        let settled_walks = reg
+            .feed_stats(&canonical)
+            .expect("live feed")
+            .exclusion_walks;
+        fs::create_dir_all(canonical.join("agents/seat-1")).unwrap();
+        fs::write(canonical.join("archive/new-ignored.md"), "# New\n").unwrap();
+        fs::remove_file(canonical.join("archive/note.md")).unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+        fs::write(
+            canonical.join("a.md.tmp"),
+            "# A\n\n[[x.base]] [[note]] [[new-ignored]]\n",
+        )
+        .unwrap();
+        fs::rename(canonical.join("a.md.tmp"), canonical.join("a.md")).unwrap();
+
+        let rows_after =
+            extract_rows(crate::sql_op::serve_warm(&reg, &canonical, query).unwrap());
+        assert_eq!(
+            rows_after,
+            vec![
+                vec![
+                    serde_json::json!("x.base"),
+                    serde_json::json!("non-md"),
+                    serde_json::json!("bases/x.base"),
+                ],
+                vec![
+                    serde_json::json!("note"),
+                    serde_json::json!(null),
+                    serde_json::json!(null),
+                ],
+                vec![
+                    serde_json::json!("new-ignored"),
+                    serde_json::json!("custom-ignore"),
+                    serde_json::json!("archive/new-ignored.md"),
+                ],
+            ]
+        );
+        let stats_after = reg.feed_stats(&canonical).expect("live feed");
+        assert_eq!(
+            stats_after.exclusion_walks, settled_walks,
+            "incremental changes must not pay a full-tree exclusion walk"
+        );
+        assert!(
+            stats_after.exclusion_patches >= 1,
+            "incremental patch counter must advance"
+        );
     }
 
     /// Write `bytes` to `rel`, past the filesystem's timestamp granularity —

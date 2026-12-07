@@ -40,14 +40,14 @@
 //! every event before it was delivered, which is what makes the dirty set
 //! complete as of the write.
 //!
-//! # The base-plane count (merkle-spec §6.4)
-//! Beside the set, one counter of the events that can move a `.base` member
-//! (`base-projection.md` §7; [`base_motion`] names the classes), advanced by
-//! every doubt collapse too. It holds no paths and gates no md read. Its one
-//! consumer is the daemon's `.base` walk ([`crate::Registry::base_walk`]),
-//! kept only when it listed and read everything, and reused only under a
-//! `Seen` barrier and an unmoved count — so the count carries exactly the
-//! barrier's guarantee, capture gap included.
+//! # The `.base` and exclusion planes (merkle-spec §6.4, base-projection.md §7)
+//! Beside the md dirty set, two feed-maintained secondary-plane caches track
+//! `.base` members ([`crate::Registry::base_walk`]) and the out-of-domain link
+//! fallback index ([`crate::Registry::exclusion_index`]). Each records dirty
+//! paths and removed path prefixes on named file/directory events, and promotes
+//! to a full rescan on doubt collapses, directory renames in, unreadable paths,
+//! or cap breaches. A complete snapshot is kept and patched incrementally under
+//! a `Seen` cookie barrier and matching hash domain.
 //!
 //! # The rescan ladder — every cause NAMED, throttled (merkle-spec §6.4)
 //! Doubt — a kernel overflow, a watcher error, a new directory (or any
@@ -77,7 +77,7 @@
 //! as a cost saving only — overlay idempotence stays the correctness;
 //! masking is never load-bearing.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use std::sync::atomic::AtomicBool;
@@ -476,6 +476,203 @@ impl std::fmt::Debug for WorkspaceFeed {
     }
 }
 
+/// Kept snapshot + incremental dirty queue for one feed-tracked secondary plane
+/// (`.base` members, or the out-of-domain link fallback index).
+#[derive(Debug)]
+struct PlaneCache<T> {
+    /// Full-tree walks paid over the feed's life.
+    walks: u64,
+    /// Incremental patches applied over the feed's life (patches that produced
+    /// a new snapshot).
+    patches: u64,
+    /// Monotonic count bumped on every motion event on this plane.
+    epoch: u64,
+    /// Highest epoch at which a full-tree rescan became required (doubt
+    /// collapse, directory renamed in, unreadable path, dirty cap exceeded).
+    rescan_epoch: u64,
+    /// Individual paths touched since the kept snapshot, mapped to the latest
+    /// epoch at which each path moved.
+    dirty: HashMap<PathBuf, u64>,
+    /// Removed/renamed-away path prefixes, mapped to the latest epoch at which
+    /// each prefix moved.
+    removed_prefixes: HashMap<PathBuf, u64>,
+    /// Last complete snapshot kept for reuse.
+    kept: Option<KeptPlane<T>>,
+}
+
+impl<T> Default for PlaneCache<T> {
+    fn default() -> Self {
+        Self {
+            walks: 0,
+            patches: 0,
+            epoch: 0,
+            rescan_epoch: 0,
+            dirty: HashMap::new(),
+            removed_prefixes: HashMap::new(),
+            kept: None,
+        }
+    }
+}
+
+/// A kept secondary-plane snapshot: reusable while the plane count still reads
+/// `epoch` and the caller walks under the same hash domain.
+#[derive(Debug)]
+struct KeptPlane<T> {
+    epoch: u64,
+    domain: fs::domain::Domain,
+    value: Arc<T>,
+}
+
+/// What a caller should do for one secondary plane after a `Seen` cookie
+/// barrier.
+pub(crate) enum PlanePlan<T> {
+    /// Kept snapshot is already current for `(epoch, domain)` — O(1) reuse.
+    Reuse(Arc<T>),
+    /// Kept snapshot is valid as of an earlier epoch under `domain`, and no
+    /// full-rescan event occurred since: patch only `dirty` and
+    /// `removed_prefixes` up to `epoch`.
+    Patch {
+        epoch: u64,
+        base: Arc<T>,
+        dirty: BTreeSet<PathBuf>,
+        removed_prefixes: BTreeSet<PathBuf>,
+    },
+    /// No reusable snapshot (cold, domain changed, or full-rescan event): run
+    /// a full-tree walk starting at `epoch`.
+    FullWalk { epoch: u64 },
+}
+
+impl<T> PlaneCache<T> {
+    fn mark_dirty(&mut self, rel: &Path) {
+        self.epoch += 1;
+        self.dirty.insert(rel.to_path_buf(), self.epoch);
+        if self.dirty.len() + self.removed_prefixes.len() > DIRTY_CAP {
+            self.rescan_epoch = self.epoch;
+            self.dirty.clear();
+            self.removed_prefixes.clear();
+        }
+    }
+
+    fn mark_removed_prefix(&mut self, rel: &Path) {
+        self.epoch += 1;
+        self.removed_prefixes.insert(rel.to_path_buf(), self.epoch);
+        if self.dirty.len() + self.removed_prefixes.len() > DIRTY_CAP {
+            self.rescan_epoch = self.epoch;
+            self.dirty.clear();
+            self.removed_prefixes.clear();
+        }
+    }
+
+    fn mark_rescan(&mut self) {
+        self.epoch += 1;
+        self.rescan_epoch = self.epoch;
+        self.dirty.clear();
+        self.removed_prefixes.clear();
+    }
+
+    #[cfg(test)]
+    fn kept_exact(&self, domain: &fs::domain::Domain) -> Option<Arc<T>> {
+        self.kept
+            .as_ref()
+            .filter(|kept| {
+                kept.epoch == self.epoch
+                    && self.rescan_epoch <= kept.epoch
+                    && kept.domain == *domain
+            })
+            .map(|kept| Arc::clone(&kept.value))
+    }
+
+    fn plan(&self, domain: &fs::domain::Domain) -> PlanePlan<T> {
+        let Some(kept) = &self.kept else {
+            return PlanePlan::FullWalk { epoch: self.epoch };
+        };
+        if kept.domain != *domain || self.rescan_epoch > kept.epoch {
+            return PlanePlan::FullWalk { epoch: self.epoch };
+        }
+        if kept.epoch == self.epoch {
+            return PlanePlan::Reuse(Arc::clone(&kept.value));
+        }
+        let dirty: BTreeSet<PathBuf> = self
+            .dirty
+            .iter()
+            .filter(|(_, e)| **e > kept.epoch)
+            .map(|(p, _)| p.clone())
+            .collect();
+        let removed_prefixes: BTreeSet<PathBuf> = self
+            .removed_prefixes
+            .iter()
+            .filter(|(_, e)| **e > kept.epoch)
+            .map(|(p, _)| p.clone())
+            .collect();
+        if dirty.is_empty() && removed_prefixes.is_empty() {
+            return PlanePlan::Reuse(Arc::clone(&kept.value));
+        }
+        PlanePlan::Patch {
+            epoch: self.epoch,
+            base: Arc::clone(&kept.value),
+            dirty,
+            removed_prefixes,
+        }
+    }
+
+    fn commit_full(
+        &mut self,
+        epoch: u64,
+        domain: fs::domain::Domain,
+        value: Arc<T>,
+        complete: bool,
+    ) {
+        self.walks += 1;
+        if complete && self.kept.as_ref().is_none_or(|kept| kept.epoch <= epoch) {
+            self.dirty.retain(|_, e| *e > epoch);
+            self.removed_prefixes.retain(|_, e| *e > epoch);
+            self.kept = Some(KeptPlane {
+                epoch,
+                domain,
+                value,
+            });
+        }
+    }
+
+    fn commit_patch(
+        &mut self,
+        epoch: u64,
+        domain: fs::domain::Domain,
+        updated: Option<(Arc<T>, bool)>,
+    ) {
+        match updated {
+            None => {
+                if let Some(kept) = &mut self.kept
+                    && kept.domain == domain
+                    && kept.epoch <= epoch
+                    && self.rescan_epoch <= kept.epoch
+                {
+                    kept.epoch = epoch;
+                    self.dirty.retain(|_, e| *e > epoch);
+                    self.removed_prefixes.retain(|_, e| *e > epoch);
+                }
+            }
+            Some((value, complete)) => {
+                self.patches += 1;
+                if complete
+                    && self
+                        .kept
+                        .as_ref()
+                        .is_none_or(|kept| kept.epoch <= epoch && self.rescan_epoch <= kept.epoch)
+                {
+                    self.dirty.retain(|_, e| *e > epoch);
+                    self.removed_prefixes.retain(|_, e| *e > epoch);
+                    self.kept = Some(KeptPlane {
+                        epoch,
+                        domain,
+                        value,
+                    });
+                }
+            }
+        }
+    }
+}
+
 /// The registry-held dirty set plus its instrument counters.
 ///
 /// No timer, no deadline, no interval: a doubt is sticky until the next
@@ -497,15 +694,12 @@ struct FeedState {
     rescans_total: u64,
     /// Kernel events accepted into the set (post-filter), over the feed's life.
     events: u64,
-    /// `.base` walks paid for this feed's workspace, over the feed's life —
-    /// each a directory enumeration of the whole root (`base-projection.md`
-    /// §7, §9).
-    base_walks: u64,
-    /// The base-plane count (module doc): events that can move a `.base`
-    /// member, plus every doubt collapse. Only grows.
-    base_epoch: u64,
-    /// The last `.base` walk kept for reuse, with the count it began under.
-    base_kept: Option<KeptBaseWalk>,
+    /// The `.base` plane's kept snapshot, incremental dirty queue, and counters
+    /// (`base-projection.md` §7).
+    base: PlaneCache<fs::base::BaseSnapshot>,
+    /// The out-of-domain link fallback index's kept snapshot, incremental dirty
+    /// queue, and counters (`base-projection.md` §7).
+    exclusion: PlaneCache<fs::domain::FallbackIndex>,
     /// Doubt collapses over the feed's life (rescan flags, errors, cap,
     /// explicit triggers). Equal to [`Self::rescans_total`] by construction —
     /// asserted apart in the chaos gate so an anonymous doubt path cannot
@@ -533,15 +727,6 @@ struct FeedState {
     helper: bool,
 }
 
-/// A kept `.base` walk: reusable while the base-plane count still reads
-/// `epoch` and the caller walks under the same hash domain.
-#[derive(Debug)]
-struct KeptBaseWalk {
-    epoch: u64,
-    domain: fs::domain::Domain,
-    walk: Arc<fs::base::BaseSnapshot>,
-}
-
 /// Published feed counters (the card's "counter published" receipt, probe
 /// surface class): what arrived, what collapsed, what applied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -559,9 +744,15 @@ pub struct FeedStats {
     pub pending: usize,
     /// Whether the pending state is the all-dirty collapse.
     pub all_dirty: bool,
-    /// `.base` walks paid (`base-projection.md` §7): each one a directory
-    /// enumeration of the whole root.
+    /// Full-tree `.base` walks paid (`base-projection.md` §7): each one a
+    /// directory enumeration of the whole root.
     pub base_walks: u64,
+    /// Incremental `.base` patches applied (`base-projection.md` §7).
+    pub base_patches: u64,
+    /// Full-tree exclusion fallback index walks paid (`base-projection.md` §7).
+    pub exclusion_walks: u64,
+    /// Incremental exclusion fallback index patches applied (`base-projection.md` §7).
+    pub exclusion_patches: u64,
 }
 
 /// What a take found pending.
@@ -1212,86 +1403,138 @@ impl WorkspaceFeed {
             applied: s.applied,
             pending: s.dirty.len(),
             all_dirty: s.doubt.is_some(),
-            base_walks: s.base_walks,
+            base_walks: s.base.walks,
+            base_patches: s.base.patches,
+            exclusion_walks: s.exclusion.walks,
+            exclusion_patches: s.exclusion.patches,
         }
     }
 
     /// The base-plane count now (module doc).
     pub(crate) fn base_epoch(&self) -> u64 {
-        let s = self
-            .sync
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        s.base_epoch
-    }
-
-    /// The kept `.base` walk, when the base-plane count has not moved since
-    /// it began and it was walked under `domain`. Sound only after a `Seen`
-    /// barrier taken before this call: the barrier is what makes the count
-    /// complete (`base-projection.md` §7).
-    pub(crate) fn kept_base_walk(
-        &self,
-        domain: &fs::domain::Domain,
-    ) -> Option<Arc<fs::base::BaseSnapshot>> {
         self.sync
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .kept_base_walk(domain)
+            .base
+            .epoch
     }
 
-    /// Count one paid `.base` walk, begun at count `epoch` under `domain`,
-    /// and keep it when it is complete ([`FeedState::keep_base_walk`]).
-    pub(crate) fn keep_base_walk(
+    /// Decide reuse, incremental patch, or full walk for the `.base` plane
+    /// under `domain`. Sound only after a `Seen` cookie barrier taken before
+    /// this call (`base-projection.md` §7).
+    pub(crate) fn plan_base_walk(
+        &self,
+        domain: &fs::domain::Domain,
+    ) -> PlanePlan<fs::base::BaseSnapshot> {
+        self.sync
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .base
+            .plan(domain)
+    }
+
+    /// Record a full-tree `.base` walk begun at `epoch` under `domain`, and
+    /// keep it when it is complete.
+    pub(crate) fn commit_base_full(
         &self,
         epoch: u64,
         domain: fs::domain::Domain,
         walk: Arc<fs::base::BaseSnapshot>,
     ) {
+        let complete = walk.complete;
         self.sync
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .keep_base_walk(epoch, domain, walk);
+            .base
+            .commit_full(epoch, domain, walk, complete);
+    }
+
+    /// Record an incremental `.base` patch up to `epoch` under `domain`
+    /// (`None`: every probed path already matched the kept snapshot cleanly).
+    pub(crate) fn commit_base_patch(
+        &self,
+        epoch: u64,
+        domain: fs::domain::Domain,
+        updated: Option<Arc<fs::base::BaseSnapshot>>,
+    ) {
+        let updated = updated.map(|w| {
+            let complete = w.complete;
+            (w, complete)
+        });
+        self.sync
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .base
+            .commit_patch(epoch, domain, updated);
+    }
+
+    /// The exclusion-plane count now.
+    pub(crate) fn exclusion_epoch(&self) -> u64 {
+        self.sync
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .exclusion
+            .epoch
+    }
+
+    /// Decide reuse, incremental patch, or full walk for the out-of-domain
+    /// link fallback index under `domain`. Sound only after a `Seen` barrier.
+    pub(crate) fn plan_exclusion_index(
+        &self,
+        domain: &fs::domain::Domain,
+    ) -> PlanePlan<fs::domain::FallbackIndex> {
+        self.sync
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .exclusion
+            .plan(domain)
+    }
+
+    /// Record a full-tree exclusion fallback walk begun at `epoch` under
+    /// `domain`, and keep it when it is complete.
+    pub(crate) fn commit_exclusion_full(
+        &self,
+        epoch: u64,
+        domain: fs::domain::Domain,
+        index: Arc<fs::domain::FallbackIndex>,
+    ) {
+        let complete = index.complete();
+        self.sync
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .exclusion
+            .commit_full(epoch, domain, index, complete);
+    }
+
+    /// Record an incremental exclusion fallback patch up to `epoch` under
+    /// `domain` (`None`: every probed path already matched the kept index).
+    pub(crate) fn commit_exclusion_patch(
+        &self,
+        epoch: u64,
+        domain: fs::domain::Domain,
+        updated: Option<Arc<fs::domain::FallbackIndex>>,
+    ) {
+        let updated = updated.map(|idx| {
+            let complete = idx.complete();
+            (idx, complete)
+        });
+        self.sync
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .exclusion
+            .commit_patch(epoch, domain, updated);
     }
 }
 
 impl FeedState {
-    /// The kept walk, while the count still reads its epoch and `domain` is
-    /// the one it walked under.
-    fn kept_base_walk(&self, domain: &fs::domain::Domain) -> Option<Arc<fs::base::BaseSnapshot>> {
-        self.base_kept
-            .as_ref()
-            .filter(|kept| kept.epoch == self.base_epoch && kept.domain == *domain)
-            .map(|kept| Arc::clone(&kept.walk))
-    }
-
-    /// Count one paid walk and keep it — unless it is incomplete (a directory
-    /// that would not list or a member that would not read may be transient,
-    /// and no event would ever retire it), or a walk begun at a later count
-    /// is kept already (a concurrent caller's).
-    fn keep_base_walk(
-        &mut self,
-        epoch: u64,
-        domain: fs::domain::Domain,
-        walk: Arc<fs::base::BaseSnapshot>,
-    ) {
-        self.base_walks += 1;
-        if walk.complete
-            && self
-                .base_kept
-                .as_ref()
-                .is_none_or(|kept| kept.epoch <= epoch)
-        {
-            self.base_kept = Some(KeptBaseWalk {
-                epoch,
-                domain,
-                walk,
-            });
-        }
-    }
-
     /// Take whatever is pending, leaving the set clean.
     fn take(&mut self) -> Pending {
         if let Some(cause) = self.doubt.take() {
@@ -1304,26 +1547,96 @@ impl FeedState {
         Pending::Paths(std::mem::take(&mut self.dirty).into_iter().collect())
     }
 
-    /// Admit one kernel path: a member candidate dirties the set; a
-    /// hideable non-member (a new directory, a renamed-in directory)
-    /// collapses under [`RescanCause::MissedEvent`] so a later cookie
-    /// cannot `Seen` a capture gap.
+    /// Admit one kernel path across the md, `.base`, and exclusion planes:
+    /// named file events update each plane's dirty set incrementally; new
+    /// directories enumerate up to [`NEW_DIR_ENUM_CAP`]; hideable directories
+    /// that cannot be enumerated (renames in, unlistable dirs, cap breaches)
+    /// collapse under [`RescanCause::MissedEvent`] so a later cookie cannot
+    /// `Seen` a capture gap.
     fn admit(&mut self, rel: &Path, abs: &Path, kind: EventKind) {
-        if base_motion(rel, abs, kind) {
-            self.base_epoch += 1;
-        }
-        if member_candidate(rel) {
-            self.insert(rel);
+        if !hideable_prefix(rel) {
             return;
         }
-        if can_hide_members(rel, abs, kind) {
-            if let Some(children) = new_directory_members(rel, abs, kind) {
-                for child in &children {
+        let disk = probe_disk_state(abs);
+        if matches!(kind, EventKind::Create(CreateKind::Folder)) || matches!(disk, DiskState::Dir) {
+            if let Some(entries) = new_directory_entries(rel, abs, kind) {
+                for child in &entries.md {
                     self.insert(child);
+                    self.exclusion.mark_dirty(child);
+                }
+                for child in &entries.other_files {
+                    if is_base_candidate(child) {
+                        self.base.mark_dirty(child);
+                    }
+                    self.exclusion.mark_dirty(child);
                 }
                 return;
             }
             self.collapse(RescanCause::MissedEvent);
+            return;
+        }
+
+        let base_name = is_base_candidate(rel);
+        match kind {
+            EventKind::Access(_) => {}
+            EventKind::Modify(ModifyKind::Data(_)) => {
+                if base_name {
+                    self.base.mark_dirty(rel);
+                }
+            }
+            EventKind::Create(CreateKind::File) | EventKind::Remove(RemoveKind::File) => {
+                if base_name {
+                    self.base.mark_dirty(rel);
+                }
+                self.exclusion.mark_dirty(rel);
+            }
+            EventKind::Remove(RemoveKind::Folder) => {
+                self.base.mark_removed_prefix(rel);
+                self.exclusion.mark_removed_prefix(rel);
+            }
+            EventKind::Modify(ModifyKind::Metadata(_)) => match disk {
+                DiskState::File => {
+                    if base_name {
+                        self.base.mark_dirty(rel);
+                    }
+                }
+                DiskState::Missing | DiskState::Other => {
+                    if base_name {
+                        self.base.mark_dirty(rel);
+                    }
+                    self.base.mark_removed_prefix(rel);
+                    self.exclusion.mark_removed_prefix(rel);
+                }
+                DiskState::Unreadable => {
+                    self.base.mark_rescan();
+                    self.exclusion.mark_rescan();
+                }
+                DiskState::Dir => {}
+            },
+            _ => match disk {
+                DiskState::File => {
+                    if base_name {
+                        self.base.mark_dirty(rel);
+                    }
+                    self.exclusion.mark_dirty(rel);
+                }
+                DiskState::Missing | DiskState::Other => {
+                    if base_name {
+                        self.base.mark_dirty(rel);
+                    }
+                    self.base.mark_removed_prefix(rel);
+                    self.exclusion.mark_removed_prefix(rel);
+                }
+                DiskState::Unreadable => {
+                    self.base.mark_rescan();
+                    self.exclusion.mark_rescan();
+                }
+                DiskState::Dir => {}
+            },
+        }
+
+        if member_candidate(rel) {
+            self.insert(rel);
         }
     }
 
@@ -1356,7 +1669,8 @@ impl FeedState {
             _ => cause,
         });
         self.dirty.clear();
-        self.base_epoch += 1;
+        self.base.mark_rescan();
+        self.exclusion.mark_rescan();
         self.overflows += 1;
         self.rescans_total += 1;
         if self.rescans.len() == RESCAN_RECORD_CAP {
@@ -1374,57 +1688,50 @@ impl FeedState {
 /// engine is cold, so filtering by it here could drop the one event that
 /// mattered; a custom-ignored member's spoil is merely a no-op re-read.
 pub(crate) fn member_candidate(rel: &Path) -> bool {
-    let mut any_segment = false;
-    for component in rel.components() {
-        let Component::Normal(seg) = component else {
-            return false;
-        };
-        let Some(seg) = seg.to_str() else {
-            return false;
-        };
-        if fs::domain::dot_segment(seg) {
-            return false;
-        }
-        any_segment = true;
-    }
-    any_segment
+    hideable_prefix(rel)
         && rel
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("md"))
 }
 
-/// Can this event move a `.base` member (`base-projection.md` §7)? A
-/// conservative superset — a false yes costs one walk, a false no serves a
-/// stale base plane. Dot-prefixed trees hold no members (the §3 floor). Any
-/// event on a `.base` name (case-folded: the walk is case-exact, so this only
-/// over-counts) moves it. A plain file's create, delete or content write
-/// under any other name does not. A directory created or removed does; so
-/// does every rename except one that lands a markdown file (the name exists
-/// and is not a directory), because a directory renamed in or out carries its
-/// members with no event of their own, and by the time the event arrives a
-/// path renamed away is gone whatever it was — a directory may wear a
-/// markdown name. Any other change counts when the path is a directory now or
-/// exists no longer: a mode change can hide or reveal a directory's members.
-fn base_motion(rel: &Path, abs: &Path, kind: EventKind) -> bool {
-    if !hideable_prefix(rel) {
-        return false;
-    }
-    if rel
-        .extension()
+/// Could `rel` name a `.base` member (case-folded, so APFS case renames also
+/// land in the dirty set; the patcher verifies case-exact on disk)?
+fn is_base_candidate(rel: &Path) -> bool {
+    rel.extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("base"))
-    {
-        return true;
-    }
-    match kind {
-        EventKind::Create(CreateKind::File)
-        | EventKind::Remove(RemoveKind::File)
-        | EventKind::Modify(ModifyKind::Data(_))
-        | EventKind::Access(_) => false,
-        EventKind::Create(CreateKind::Folder) | EventKind::Remove(RemoveKind::Folder) => true,
-        EventKind::Modify(ModifyKind::Name(_)) => {
-            !member_candidate(rel) || abs.is_dir() || !abs.exists()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiskState {
+    File,
+    Dir,
+    /// Symlink or special file (neither a regular file nor a directory).
+    Other,
+    Missing,
+    Unreadable,
+}
+
+fn probe_disk_state(abs: &Path) -> DiskState {
+    match std::fs::symlink_metadata(abs) {
+        Ok(meta) => {
+            let ft = meta.file_type();
+            if ft.is_dir() {
+                DiskState::Dir
+            } else if ft.is_file() {
+                DiskState::File
+            } else {
+                DiskState::Other
+            }
         }
-        _ => abs.is_dir() || !abs.exists(),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            DiskState::Missing
+        }
+        Err(_) => DiskState::Unreadable,
     }
 }
 
@@ -1448,32 +1755,35 @@ fn hideable_prefix(rel: &Path) -> bool {
     any_segment
 }
 
-fn can_hide_members(rel: &Path, abs: &Path, kind: EventKind) -> bool {
-    hideable_prefix(rel) && (matches!(kind, EventKind::Create(CreateKind::Folder)) || abs.is_dir())
+/// Files discovered while enumerating a newly created directory up to
+/// [`NEW_DIR_ENUM_CAP`].
+#[derive(Debug, Default)]
+struct NewDirEntries {
+    md: Vec<PathBuf>,
+    other_files: Vec<PathBuf>,
 }
 
-/// How many entries a new directory may hold for [`new_directory_members`] to
+/// How many entries a new directory may hold for [`new_directory_entries`] to
 /// enumerate it rather than collapse. A fresh `mkdir` holds a handful; a
 /// cloned tree past this is cheaper to sweep than to walk in the watcher.
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
 const NEW_DIR_ENUM_CAP: usize = 1024;
 
-/// A new directory's member candidates, named NOW so its create need not
-/// collapse (merkle-spec §6.4 ladder, new-directory row). `FSEvents` watches
-/// one path-prefix stream with no per-directory arm, so a child written after
-/// this enumeration arrives as its own event; the enumeration covers children
-/// that arrived with no event of their own (a cloned tree, `cp -c`). Each is a
-/// hint the apply re-reads. A metadata change on a directory (mode, owner,
-/// xattr — `FSEvents` coalesces them onto nearly every new directory here)
-/// hides nothing while the directory stays listable: the stream reports its
-/// children whatever the mode, so it names no members. `None` collapses: a
-/// kind other than these (a rename lands a tree whose children raise nothing;
-/// a mount), or an enumeration that refuses ([`enumerate_new_directory`]).
+/// A new directory's entries, named NOW so its create need not collapse
+/// (merkle-spec §6.4 ladder, new-directory row). `FSEvents` watches one
+/// path-prefix stream with no per-directory arm, so a child written after this
+/// enumeration arrives as its own event; the enumeration covers children that
+/// arrived with no event of their own (a cloned tree, `cp -c`). A metadata
+/// change on a directory (mode, owner, xattr — `FSEvents` coalesces them onto
+/// nearly every new directory here) hides nothing while the directory stays
+/// listable. `None` collapses: a kind other than these (a rename lands a tree
+/// whose children raise nothing; a mount), or an enumeration that refuses
+/// ([`enumerate_new_directory`]).
 #[cfg(target_os = "macos")]
-fn new_directory_members(rel: &Path, abs: &Path, kind: EventKind) -> Option<Vec<PathBuf>> {
+fn new_directory_entries(rel: &Path, abs: &Path, kind: EventKind) -> Option<NewDirEntries> {
     use notify::event::ModifyKind;
     if matches!(kind, EventKind::Modify(ModifyKind::Metadata(_))) {
-        return walkable(abs).then(Vec::new);
+        return walkable(abs).then(NewDirEntries::default);
     }
     if !matches!(kind, EventKind::Create(CreateKind::Folder)) {
         return None;
@@ -1490,21 +1800,21 @@ fn new_directory_members(rel: &Path, abs: &Path, kind: EventKind) -> Option<Vec<
 /// inotify cannot arm a directory it cannot read, so a mode change can reveal
 /// children that raised nothing — and so does a rename, as on every backend.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn new_directory_members(rel: &Path, abs: &Path, kind: EventKind) -> Option<Vec<PathBuf>> {
+fn new_directory_entries(rel: &Path, abs: &Path, kind: EventKind) -> Option<NewDirEntries> {
     if !matches!(kind, EventKind::Create(CreateKind::Folder)) {
         return None;
     }
     enumerate_new_directory(rel, abs)
 }
 
-/// The member candidates under a new directory, listed now. `None` collapses:
+/// The non-dot files under a new directory, listed now. `None` collapses:
 /// an unlistable directory (a `chmod 000` or `mkdir -m 000` must still refuse
 /// the walk), or one past [`NEW_DIR_ENUM_CAP`]. A directory already gone hid
 /// nothing. On a busy sessions root, one collapse per `mkdir` was one full
 /// sweep for the next reader.
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
-fn enumerate_new_directory(rel: &Path, abs: &Path) -> Option<Vec<PathBuf>> {
-    let mut members = Vec::new();
+fn enumerate_new_directory(rel: &Path, abs: &Path) -> Option<NewDirEntries> {
+    let mut entries = NewDirEntries::default();
     let mut entries_seen = 0usize;
     let mut stack = vec![(abs.to_path_buf(), rel.to_path_buf())];
     while let Some((dir, rel_dir)) = stack.pop() {
@@ -1512,7 +1822,7 @@ fn enumerate_new_directory(rel: &Path, abs: &Path) -> Option<Vec<PathBuf>> {
             Ok(listing) => listing,
             // Gone before we looked: it hid nothing.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && dir == abs => {
-                return Some(members);
+                return Some(entries);
             }
             Err(_) => return None,
         };
@@ -1528,12 +1838,16 @@ fn enumerate_new_directory(rel: &Path, abs: &Path) -> Option<Vec<PathBuf>> {
                 if hideable_prefix(&child) {
                     stack.push((entry.path(), child));
                 }
-            } else if file_type.is_file() && member_candidate(&child) {
-                members.push(child);
+            } else if file_type.is_file() {
+                if member_candidate(&child) {
+                    entries.md.push(child);
+                } else if hideable_prefix(&child) {
+                    entries.other_files.push(child);
+                }
             }
         }
     }
-    Some(members)
+    Some(entries)
 }
 
 /// Can the domain walk pass through `abs` right now? Listing needs the read
@@ -1556,7 +1870,7 @@ fn walkable(abs: &Path) -> bool {
 /// Any other backend: no arm-before-deliver guarantee is known, so every
 /// hideable path collapses.
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
-fn new_directory_members(_rel: &Path, _abs: &Path, _kind: EventKind) -> Option<Vec<PathBuf>> {
+fn new_directory_entries(_rel: &Path, _abs: &Path, _kind: EventKind) -> Option<NewDirEntries> {
     None
 }
 
@@ -1870,65 +2184,102 @@ mod tests {
         assert!(!member_candidate(Path::new("")));
     }
 
-    /// The base-plane count's classes (`base-projection.md` §7): a `.base`
-    /// name, a directory's arrival or departure, a rename of anything but a
-    /// markdown file, and any other change on a directory or a vanished path
-    /// count; plain file traffic under other names and dot-prefixed trees do
-    /// not. Every doubt collapse counts too.
+    /// The base-plane and exclusion-plane incremental classification
+    /// (`base-projection.md` §7): `.base` edits dirty only the `.base` path
+    /// (never forcing a full rescan); empty `mkdir` moves neither plane; a
+    /// vanished `.tmp` rename records a removed prefix rather than a full
+    /// rescan; dot-prefixed trees move nothing; doubt collapses force a full
+    /// rescan on both planes.
     #[test]
     fn the_base_plane_count_follows_what_can_move_a_member() {
         use notify::event::{DataChange, MetadataKind, RenameMode};
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        std::fs::create_dir(root.join("d")).unwrap();
+        std::fs::create_dir(root.join("empty_dir")).unwrap();
+        std::fs::create_dir(root.join("dir_with_base")).unwrap();
+        std::fs::write(root.join("dir_with_base/y.base"), "views: []\n").unwrap();
         std::fs::write(root.join("f.txt"), "x\n").unwrap();
         std::fs::write(root.join("a.md"), "# A\n").unwrap();
-        let counts =
-            |rel: &str, kind: EventKind| base_motion(Path::new(rel), &root.join(rel), kind);
         let data = EventKind::Modify(ModifyKind::Data(DataChange::Content));
         let meta = EventKind::Modify(ModifyKind::Metadata(MetadataKind::Permissions));
         let rename = EventKind::Modify(ModifyKind::Name(RenameMode::From));
 
-        assert!(counts("x.base", EventKind::Create(CreateKind::File)));
-        assert!(counts("d/X.BASE", data));
-        assert!(counts("d", EventKind::Create(CreateKind::Folder)));
-        assert!(counts("gone", EventKind::Remove(RemoveKind::Folder)));
-        assert!(counts("d", meta), "a directory's mode can hide its members");
-        assert!(
-            counts("gone", rename),
-            "a directory renamed out carries its members"
-        );
-        assert!(counts("gone.txt", EventKind::Remove(RemoveKind::Any)));
-        assert!(
-            counts("gone.md", rename),
-            "a path renamed away may have been a directory with a markdown name"
-        );
-
-        assert!(!counts(
-            ".hidden/x.base",
-            EventKind::Create(CreateKind::File)
-        ));
-        assert!(!counts("a.md", data));
-        assert!(
-            !counts("a.md", rename),
-            "a markdown rename is the md plane's"
-        );
-        assert!(!counts("f.txt", EventKind::Create(CreateKind::File)));
-        assert!(!counts("f.txt", data));
-        assert!(!counts("f.txt", meta));
-        assert!(!counts(
-            "f.txt",
-            EventKind::Access(AccessKind::Close(AccessMode::Write))
-        ));
-
         let mut s = FeedState::default();
+        // Plain content edits and dot paths move neither base nor exclusion.
         s.admit(Path::new("f.txt"), &root.join("f.txt"), data);
         s.admit(Path::new("a.md"), &root.join("a.md"), data);
-        assert_eq!(s.base_epoch, 0, "no base-plane motion");
+        s.admit(
+            Path::new(".hidden/x.base"),
+            &root.join(".hidden/x.base"),
+            EventKind::Create(CreateKind::File),
+        );
+        s.admit(
+            Path::new("f.txt"),
+            &root.join("f.txt"),
+            EventKind::Access(AccessKind::Close(AccessMode::Write)),
+        );
+        assert_eq!(s.base.epoch, 0, "no base-plane motion");
+        assert_eq!(s.exclusion.epoch, 0, "content writes move no exclusion index");
+
+        // An empty new directory moves neither plane (no full rescan!).
+        s.admit(
+            Path::new("empty_dir"),
+            &root.join("empty_dir"),
+            EventKind::Create(CreateKind::Folder),
+        );
+        assert_eq!(s.base.epoch, 0, "empty mkdir moves no base plane");
+        assert_eq!(s.base.rescan_epoch, 0);
+        assert_eq!(s.exclusion.epoch, 0, "empty mkdir moves no exclusion plane");
+        assert_eq!(s.exclusion.rescan_epoch, 0);
+
+        // A new directory holding a `.base` file dirties only that child.
+        s.admit(
+            Path::new("dir_with_base"),
+            &root.join("dir_with_base"),
+            EventKind::Create(CreateKind::Folder),
+        );
+        assert!(s.base.dirty.contains_key(Path::new("dir_with_base/y.base")));
+        assert_eq!(s.base.rescan_epoch, 0, "enumerated mkdir never forces full rescan");
+        assert!(
+            s.exclusion
+                .dirty
+                .contains_key(Path::new("dir_with_base/y.base"))
+        );
+        assert_eq!(s.exclusion.rescan_epoch, 0);
+
+        // A `.base` content edit dirties that path without forcing a full rescan.
+        let before = s.base.epoch;
         s.admit(Path::new("x.base"), &root.join("x.base"), data);
-        assert_eq!(s.base_epoch, 1);
+        assert!(s.base.epoch > before);
+        assert!(s.base.dirty.contains_key(Path::new("x.base")));
+        assert_eq!(s.base.rescan_epoch, 0);
+
+        // A `.tmp` rename away records a removed prefix, never a full rescan.
+        s.admit(Path::new("a.md.tmp"), &root.join("a.md.tmp"), rename);
+        assert!(
+            s.base
+                .removed_prefixes
+                .contains_key(Path::new("a.md.tmp"))
+        );
+        assert_eq!(s.base.rescan_epoch, 0);
+        assert!(
+            s.exclusion
+                .removed_prefixes
+                .contains_key(Path::new("a.md.tmp"))
+        );
+        assert_eq!(s.exclusion.rescan_epoch, 0);
+
+        // Metadata on a plain non-base file moves neither plane.
+        let b_ep = s.base.epoch;
+        let e_ep = s.exclusion.epoch;
+        s.admit(Path::new("f.txt"), &root.join("f.txt"), meta);
+        assert_eq!(s.base.epoch, b_ep);
+        assert_eq!(s.exclusion.epoch, e_ep);
+
+        // A doubt collapse forces a full rescan on both planes.
         s.collapse(RescanCause::Overflow);
-        assert_eq!(s.base_epoch, 2, "a doubt collapse counts");
+        assert_eq!(s.base.rescan_epoch, s.base.epoch);
+        assert_eq!(s.exclusion.rescan_epoch, s.exclusion.epoch);
     }
 
     /// The keep rules (`base-projection.md` §7): a complete walk answers while
@@ -1946,34 +2297,41 @@ mod tests {
         let domain = fs::domain::Domain::default();
         let mut s = FeedState::default();
 
-        s.keep_base_walk(0, domain.clone(), snapshot(false));
+        s.base.commit_full(0, domain.clone(), snapshot(false), false);
         assert!(
-            s.kept_base_walk(&domain).is_none(),
+            s.base.kept_exact(&domain).is_none(),
             "an incomplete walk is never kept: its gaps may be transient"
         );
 
         let complete = snapshot(true);
-        s.keep_base_walk(0, domain.clone(), Arc::clone(&complete));
-        let kept = s.kept_base_walk(&domain).expect("a complete walk is kept");
+        s.base
+            .commit_full(0, domain.clone(), Arc::clone(&complete), true);
+        let kept = s
+            .base
+            .kept_exact(&domain)
+            .expect("a complete walk is kept");
         assert!(Arc::ptr_eq(&kept, &complete));
-        assert_eq!(s.base_walks, 2, "both walks were paid");
+        assert_eq!(s.base.walks, 2, "both walks were paid");
         let ignoring = fs::domain::Domain::from_config("ignore:\n  - \"archive/**\"\n");
         assert!(
-            s.kept_base_walk(&ignoring).is_none(),
+            s.base.kept_exact(&ignoring).is_none(),
             "a different domain walks again"
         );
 
         s.collapse(RescanCause::Overflow);
         assert!(
-            s.kept_base_walk(&domain).is_none(),
+            s.base.kept_exact(&domain).is_none(),
             "a moved count retires the kept walk"
         );
 
         let newer = snapshot(true);
-        s.keep_base_walk(s.base_epoch, domain.clone(), Arc::clone(&newer));
-        s.keep_base_walk(0, domain.clone(), snapshot(true));
+        let epoch = s.base.epoch;
+        s.base
+            .commit_full(epoch, domain.clone(), Arc::clone(&newer), true);
+        s.base.commit_full(0, domain.clone(), snapshot(true), true);
         let kept = s
-            .kept_base_walk(&domain)
+            .base
+            .kept_exact(&domain)
             .expect("the newer walk stays kept");
         assert!(
             Arc::ptr_eq(&kept, &newer),
