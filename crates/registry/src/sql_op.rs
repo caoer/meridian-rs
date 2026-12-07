@@ -263,27 +263,29 @@ pub(crate) fn serve(
     // queued behind the slowest one (measured: 350.6 s against a 351.6 s
     // holder, while the same probe on a DIFFERENT workspace served in 70 ms
     // through the same daemon).
-    let (store, read) = with_appender(registry, ws, engine, |append| {
-        // The registry's least-recently-used close counts a query as holding
-        // the cache through this `Arc`. The read below takes its own clone of
-        // it (`begin_held_read_for`), so the cache stays held until the read
-        // ends (merkle-spec §6.4).
-        let store = registry
-            .sql_store(ws)
-            .map_err(|e| io_error(format!("cannot open the sql cache: {e}")))?;
-        let mut guard = lock_store_bounded(&store, ws, SQL_STORE_WAIT)?;
-        recover_retired_for_serve(&mut guard)?;
-        append_escalating(registry, &mut guard, append)?;
-        let read = guard
-            .begin_held_read_for(&store, peer_pid)
-            .map_err(|e| store_error("cannot open a read on the sql cache", e))?;
-        drop(guard);
-        Ok((store, read))
-    })?;
+    let Some((store, read)) = with_appender(registry, ws, engine, |append| {
+        sync_and_open_read(registry, ws, append, caller_left, peer_pid)
+    })?
+    else {
+        return Ok(ResponseBody::Sql {
+            as_of_fingerprint: engine.at_fingerprint.0.clone(),
+            live: None,
+            state: "UNVERIFIED".to_owned(),
+            columns: Vec::new(),
+            rows: Vec::new(),
+            row_count: 0,
+            error: Some("Interrupt Error: Interrupted!".to_owned()),
+        });
+    };
 
+    let query_span = timing::op::phase("sql.query");
     let result = match read.run_until(query, caller_left) {
-        Ok(result) => result,
+        Ok(result) => {
+            query_span.stop();
+            result
+        }
         Err(error) => {
+            query_span.stop_as("sql.query.err");
             if let Ok(guard) = store.try_lock()
                 && let Some(state) = guard.take_retire_log()
             {
@@ -343,6 +345,66 @@ pub(crate) fn serve(
                 row_count,
                 error: None,
             })
+        }
+    }
+}
+
+/// Acquire the workspace's `SqlStore` mutex, sync the catalog, and open a held
+/// read handle (`None` when the caller disconnected before the sync ran).
+type HeldReadPair = (
+    std::sync::Arc<Mutex<view::store::SqlStore>>,
+    view::store::SqlRead,
+);
+
+fn sync_and_open_read(
+    registry: &Registry,
+    ws: &Path,
+    append: &mut Append<'_>,
+    caller_left: &(dyn Fn() -> bool + Sync),
+    peer_pid: Option<u32>,
+) -> Result<Option<HeldReadPair>, Box<ErrorBody>> {
+    if caller_left() {
+        return Ok(None);
+    }
+    // The registry's least-recently-used close counts a query as holding
+    // the cache through this `Arc`. The read below takes its own clone of
+    // it (`begin_held_read_for`), so the cache stays held until the read
+    // ends (merkle-spec §6.4).
+    let store = registry
+        .sql_store(ws)
+        .map_err(|e| io_error(format!("cannot open the sql cache: {e}")))?;
+    let wait_span = timing::op::phase("sql.store.wait");
+    let mut guard = match lock_store_bounded(&store, ws, SQL_STORE_WAIT) {
+        Ok(guard) => {
+            wait_span.stop();
+            guard
+        }
+        Err(err) => {
+            wait_span.stop_as("sql.store.wait.timeout");
+            return Err(err);
+        }
+    };
+    if caller_left() {
+        return Ok(None);
+    }
+    let sync_span = timing::op::phase("sql.sync");
+    let read = (|| {
+        recover_retired_for_serve(&mut guard)?;
+        append_escalating(registry, &mut guard, append)?;
+        guard
+            .begin_held_read_for(&store, peer_pid)
+            .map_err(|e| store_error("cannot open a read on the sql cache", e))
+    })();
+    match read {
+        Ok(read) => {
+            sync_span.stop();
+            drop(guard);
+            Ok(Some((store, read)))
+        }
+        Err(err) => {
+            sync_span.stop_as("sql.sync.err");
+            drop(guard);
+            Err(err)
         }
     }
 }
@@ -432,6 +494,7 @@ pub(crate) fn with_appender<T>(
 
     // An unreadable domain config FAILS the door (decision 0034 — degrading
     // to the default domain would claim every path is hashed).
+    let mounts_span = timing::op::phase("sql.mounts");
     let domain = fs::domain::Domain::load(&root)
         .map_err(|e| io_error(format!("cannot read the hash domain: {e}")))?;
 
@@ -453,21 +516,35 @@ pub(crate) fn with_appender<T>(
             registry.mounted_corpus(root)
         });
     let corpus = mounts.rooted_catalog(generation);
-    let probe = fs::domain::LinkTargetProbe::new(&root, &domain);
-    let exclusion = |target: &str| {
-        probe
-            .resolution(target)
-            .map(|(path, why)| (path, why.word().to_owned()))
-    };
+    mounts_span.stop();
+
+    // One cookie barrier shared by both feed-maintained secondary planes so a
+    // single sync pays one barrier round-trip.
+    let barrier = registry.cookie_barrier(ws, crate::registry::DOOR_COOKIE_TIMEOUT);
 
     // The `.base` plane's own walk, under the SAME domain (`base-projection.md`
     // §3). A walk that fails hands the build no members: the append then leaves
     // every base row where it is and the stamp says NOT ASKED — an absent walk
     // must never read as an empty one, or the next append would tombstone every
     // member the workspace still has.
-    let walk = registry
-        .base_walk(ws, &domain, crate::registry::DOOR_COOKIE_TIMEOUT)
-        .ok();
+    let base_span = timing::op::phase("sql.base_walk");
+    let walk = registry.base_walk_with_barrier(ws, &domain, barrier).ok();
+    base_span.stop();
+
+    // The out-of-domain link fallback index (`base-projection.md` §7), cached
+    // and patched incrementally outside the `SqlStore` mutex so `append_batched`
+    // never holds the store lock across a tree walk.
+    let exclusion_span = timing::op::phase("sql.exclusion");
+    let fallback_index = registry.exclusion_index_with_barrier(ws, &domain, barrier);
+    exclusion_span.stop();
+
+    let probe = fs::domain::LinkTargetProbe::with_fallback_index(&root, &domain, fallback_index);
+    let exclusion = |target: &str| {
+        probe
+            .resolution(target)
+            .map(|(path, why)| (path, why.word().to_owned()))
+    };
+
     let members: Vec<view::BaseMember> = walk
         .iter()
         .flat_map(|w| w.members.iter())

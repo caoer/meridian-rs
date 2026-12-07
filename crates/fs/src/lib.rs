@@ -725,7 +725,7 @@ pub(crate) fn walk_extension_dir(
 /// path, so the floor is skipped here and the other two rules — dot-segment and
 /// custom-ignore — are asked exactly as the hash domain asks them. Asking
 /// through the domain's own `exclusion` keeps ONE rule surface.
-fn in_extension_domain(domain: &domain::Domain, rel: &Path) -> bool {
+pub(crate) fn in_extension_domain(domain: &domain::Domain, rel: &Path) -> bool {
     !matches!(
         domain.exclusion(rel),
         Some(domain::ExclusionReason::DotSegment | domain::ExclusionReason::CustomIgnore)

@@ -370,28 +370,7 @@ other projection table:
   on its `exclusion_path` (full path or basename). These keys stay separate
   from the deliberately lowercased md affected-set keys (§3 and §5.1 forbid
   case-folding).
-- **The daemon walks again only after base motion.** The resident daemon
-  keeps its last walk and hands it to the next sync while its event feed
-  vouches that nothing on the base plane moved. The feed counts every event
-  that can move a member — any event on a `.base` name; a directory created
-  or removed; a rename, unless it lands a markdown file (a markdown name that
-  exists and is not a directory); any other change on a path that is a
-  directory or no longer exists — and every doubt collapse
-  (`node-rev-merkle-spec.md` §6.4). A walk is reused only when all three
-  hold: the call's own cookie barrier answers `Seen` (every earlier event
-  delivered, no capture-gap doubt open), the count has not moved since the
-  walk began, and the hash domain is the one it walked under. Any other call
-  walks. A walk that could not list a directory or read a member answers its
-  own call and is never kept: its gap may be transient, and no event would
-  retire it. The reuse inherits the md plane's capture gap and closes it the
-  same way: a new directory is a counted event, and a directory create the
-  feed cannot enumerate is a doubt collapse. Classification reads the path as it stands when the feed handles
-  the event, as the md plane's does, so one race stays open: a directory
-  with a markdown name renamed away, with a markdown file created at that
-  name before the feed handles the rename, moves no count. Counting every
-  rename would close it, but FSEvents reports the engine's own atomic writes
-  as renames, so every write would end the reuse. The CLI lane walks on
-  every call.
+- **The daemon keeps and patches the `.base` walk and exclusion index incrementally, with singleflight.** The resident daemon keeps its last complete `.base` snapshot and hands it to the next sync while its event feed vouches that nothing on the base plane moved. When named paths move — a `.base` file created, edited, removed, or renamed; a new directory enumerated up to the feed's new-directory cap; or a directory or temp file removed or renamed away — the feed records dirty `.base` paths and removed path prefixes instead of forcing a full-tree walk. On the next `sql` sync under a `Seen` cookie barrier and the same hash domain, the daemon patches only the touched members and members under removed prefixes (returning the kept snapshot untouched when no known `.base` member matches), and pays a full-tree walk only when no complete snapshot is kept, the domain changed, a doubt collapse or directory rename-in occurred, the dirty set outgrew its cap, or the barrier was unproven. Concurrent `sql` callers on the same workspace share one in-flight walk or patch instead of running parallel walks. A walk or patch that could not list a directory or read a member answers its own call and is never kept: its gap may be transient, and no event would retire it. `LinkTargetProbe`'s out-of-domain fallback index rides the same feed-maintained cache, incremental patch, and singleflight, and is prepared outside the `SqlStore` mutex before `sync_catalog` runs so `append_batched` never holds the store lock across a directory walk. Classification reads the path as it stands when the feed handles the event, as the md plane's does, so one race stays open: a directory with a markdown name renamed away, with a markdown file created at that name before the feed handles the rename, moves no count. The CLI lane walks on every call.
 - **The disclosed approximation narrows.** `.base` motion leaves the store's
   "moves no fingerprint, triggers no append" list; `link.exclusion` /
   `exclusion_path` are consistent with `base` as of the append's own two

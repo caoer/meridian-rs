@@ -17,9 +17,11 @@
 //! the walk that consumes it.
 
 use std::cell::{OnceCell, RefCell};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
+use std::ops::Bound;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use crate::WorkspaceRoot;
 
@@ -166,13 +168,154 @@ pub fn dot_segment(name: &str) -> bool {
 /// app's own index treats them, and the rule that keeps `.git` unwalked), and
 /// walk I/O errors read as absence, the same posture as the literal arm's
 /// `is_file`.
+/// Cached out-of-domain basename index for [`LinkTargetProbe`].
+///
+/// Exact basename → workspace-relative paths of non-dot-segment files excluded
+/// by the hash domain, each list sorted by the ratified tie-break (byte length,
+/// then lexicographic) so the pick is `first()` and determinism holds by
+/// construction. Built once per workspace domain and patched incrementally from
+/// the daemon's event feed so `sql` appends never walk the tree under the
+/// `SqlStore` mutex.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FallbackIndex {
+    /// Exact basename → tie-break-sorted rel paths (shared via `Arc<str>` with
+    /// `paths` so incremental patches clone references rather than path bytes).
+    by_name: BTreeMap<Arc<str>, Vec<Arc<str>>>,
+    /// Every indexed rel path, sorted, for O(log N + K) prefix-removal queries.
+    paths: BTreeSet<Arc<str>>,
+    /// Every directory listed and every entry identified during the build or
+    /// patch. An incomplete index answers its own call and is never kept for
+    /// reuse.
+    complete: bool,
+}
+
+impl FallbackIndex {
+    /// Whether every directory listed and every entry was identified cleanly.
+    #[must_use]
+    pub fn complete(&self) -> bool {
+        self.complete
+    }
+
+    /// Whether `rel` is currently present in the index (`O(log N)`).
+    #[must_use]
+    pub fn contains_path(&self, rel: &Path) -> bool {
+        normalized_non_dot_rel(rel).is_some_and(|s| self.paths.contains(s.as_str()))
+    }
+
+    /// The tie-break-winning path for an exact basename, if any.
+    #[must_use]
+    pub fn first_for_name(&self, name: &str) -> Option<&str> {
+        self.by_name
+            .get(name)
+            .and_then(|paths| paths.first())
+            .map(AsRef::as_ref)
+    }
+
+    /// Incrementally update a complete [`FallbackIndex`] from a feed's dirty
+    /// paths and removed path prefixes, under `domain`.
+    ///
+    /// Returns `None` when every probed path already matches `self` and every
+    /// probe completed cleanly, so the caller can keep the existing
+    /// `Arc<FallbackIndex>` without cloning. Returns `Some(updated)` when any
+    /// entry appeared, vanished, or could not be probed (`updated.complete == false`).
+    #[must_use]
+    pub fn patch(
+        &self,
+        root: &WorkspaceRoot,
+        domain: &Domain,
+        dirty: &BTreeSet<PathBuf>,
+        removed_prefixes: &BTreeSet<PathBuf>,
+    ) -> Option<Self> {
+        let mut to_check: BTreeSet<String> = BTreeSet::new();
+        for rel in dirty {
+            if let Some(s) = normalized_non_dot_rel(rel)
+                && domain.exclusion(Path::new(&s)).is_some()
+            {
+                to_check.insert(s);
+            }
+        }
+        for pref in removed_prefixes {
+            let Some(pref_str) = normalized_non_dot_rel(pref) else {
+                continue;
+            };
+            if self.paths.contains(pref_str.as_str()) {
+                to_check.insert(pref_str.clone());
+            }
+            // In UTF-8/ASCII, `'/'` is 0x2F and `'0'` is 0x30, so every path
+            // starting with `"{pref_str}/"` lies in `[start, end)`.
+            let start = format!("{pref_str}/");
+            let end = format!("{pref_str}0");
+            for path in self.paths.range::<str, _>((
+                Bound::Included(start.as_str()),
+                Bound::Excluded(end.as_str()),
+            )) {
+                to_check.insert(path.to_string());
+            }
+        }
+        if to_check.is_empty() {
+            return None;
+        }
+
+        let mut path_cache = PathVerifyCache::default();
+        let mut complete = self.complete;
+        let mut to_insert: Vec<String> = Vec::new();
+        let mut to_remove: Vec<String> = Vec::new();
+
+        for path_str in to_check {
+            let was_present = self.paths.contains(path_str.as_str());
+            let (present, entry_complete) =
+                probe_excluded_file(root, domain, &path_str, &mut path_cache);
+            complete &= entry_complete;
+            if present && !was_present {
+                to_insert.push(path_str);
+            } else if !present && was_present {
+                to_remove.push(path_str);
+            }
+        }
+
+        if to_insert.is_empty() && to_remove.is_empty() && complete {
+            return None;
+        }
+
+        let mut next = self.clone();
+        for path in to_remove {
+            next.paths.remove(path.as_str());
+            if let Some(name) = basename(&path)
+                && let Some(list) = next.by_name.get_mut(name)
+            {
+                list.retain(|p| p.as_ref() != path.as_str());
+                if list.is_empty() {
+                    next.by_name.remove(name);
+                }
+            }
+        }
+        for path in to_insert {
+            let arc: Arc<str> = Arc::from(path.as_str());
+            next.paths.insert(Arc::clone(&arc));
+            if let Some(name) = basename(&path) {
+                let list = if let Some(list) = next.by_name.get_mut(name) {
+                    list
+                } else {
+                    next.by_name.entry(Arc::from(name)).or_default()
+                };
+                if !list.iter().any(|p| p.as_ref() == path.as_str()) {
+                    list.push(arc);
+                    list.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+                }
+            }
+        }
+        next.complete = complete;
+        Some(next)
+    }
+}
+
 pub struct LinkTargetProbe<'a> {
     root: &'a WorkspaceRoot,
     domain: &'a Domain,
     /// Exact basename → out-of-domain rel paths, each list sorted by the
     /// ratified tie-break (byte length, then lexicographic) so the pick is
     /// `first()` and determinism holds by construction.
-    index: OnceCell<BTreeMap<String, Vec<String>>>,
+    index: OnceCell<Arc<FallbackIndex>>,
     /// Parent directory → the UTF-8 entry names [`Self::spelled_on_disk`]
     /// listed there, or `None` for a directory that could not be listed, so
     /// K probes in one directory cost one `read_dir`. A listing is taken on
@@ -190,6 +333,25 @@ impl<'a> LinkTargetProbe<'a> {
             root,
             domain,
             index: OnceCell::new(),
+            dir_entries: RefCell::new(HashMap::new()),
+        }
+    }
+
+    /// A probe over `root` under `domain` backed by an already-built fallback
+    /// index. Bare-name misses consult `index` in memory and never walk the
+    /// filesystem.
+    #[must_use]
+    pub fn with_fallback_index(
+        root: &'a WorkspaceRoot,
+        domain: &'a Domain,
+        index: Arc<FallbackIndex>,
+    ) -> Self {
+        let cell = OnceCell::new();
+        let _ = cell.set(index);
+        LinkTargetProbe {
+            root,
+            domain,
+            index: cell,
             dir_entries: RefCell::new(HashMap::new()),
         }
     }
@@ -222,10 +384,10 @@ impl<'a> LinkTargetProbe<'a> {
         let name = candidate.file_name()?.to_str()?.to_owned();
         let index = self
             .index
-            .get_or_init(|| build_fallback_index(self.root, self.domain));
-        let path = index.get(&name)?.first()?;
+            .get_or_init(|| Arc::new(build_fallback_index(self.root, self.domain)));
+        let path = index.first_for_name(&name)?;
         let why = self.domain.exclusion(Path::new(path))?;
-        Some((path.clone(), why))
+        Some((path.to_owned(), why))
     }
 
     /// Does `candidate`'s FINAL SEGMENT match the parent directory's entry
@@ -269,14 +431,24 @@ impl<'a> LinkTargetProbe<'a> {
 
 /// Walk `root` for the fallback index: every non-dot-segment file the domain
 /// excludes, keyed by exact basename, candidate lists in tie-break order.
-/// Per-entry I/O errors skip the entry (absence posture, as `is_file`).
-fn build_fallback_index(root: &WorkspaceRoot, domain: &Domain) -> BTreeMap<String, Vec<String>> {
-    fn walk(abs: &Path, rel_dir: &str, domain: &Domain, map: &mut BTreeMap<String, Vec<String>>) {
+/// Per-entry I/O errors skip the entry (absence posture, as `is_file`) and mark
+/// the index incomplete so a caching caller will not keep a partial snapshot.
+#[must_use]
+pub fn build_fallback_index(root: &WorkspaceRoot, domain: &Domain) -> FallbackIndex {
+    fn walk(
+        abs: &Path,
+        rel_dir: &str,
+        domain: &Domain,
+        by_name: &mut BTreeMap<Arc<str>, Vec<Arc<str>>>,
+        paths: &mut BTreeSet<Arc<str>>,
+    ) -> bool {
         let Ok(entries) = std::fs::read_dir(abs) else {
-            return;
+            return false;
         };
-        for entry in entries.flatten() {
-            let Ok(file_type) = entry.file_type() else {
+        let mut complete = true;
+        for entry in entries {
+            let Ok((entry, file_type)) = entry.and_then(|e| e.file_type().map(|t| (e, t))) else {
+                complete = false;
                 continue;
             };
             let name = entry.file_name();
@@ -293,18 +465,197 @@ fn build_fallback_index(root: &WorkspaceRoot, domain: &Domain) -> BTreeMap<Strin
             if file_type.is_dir() {
                 // No pruning of custom-ignored directories: their files are
                 // exactly what this index exists to find.
-                walk(&entry.path(), &rel, domain, map);
+                complete &= walk(&entry.path(), &rel, domain, by_name, paths);
             } else if file_type.is_file() && domain.exclusion(Path::new(&rel)).is_some() {
-                map.entry(name.to_owned()).or_default().push(rel);
+                let arc: Arc<str> = Arc::from(rel.as_str());
+                paths.insert(Arc::clone(&arc));
+                if let Some(list) = by_name.get_mut(name) {
+                    list.push(arc);
+                } else {
+                    by_name.insert(Arc::from(name), vec![arc]);
+                }
             }
         }
+        complete
     }
-    let mut map = BTreeMap::new();
-    walk(&root.0, "", domain, &mut map);
-    for paths in map.values_mut() {
-        paths.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+    let span = timing::op::phase("exclusion.walk");
+    let mut by_name = BTreeMap::new();
+    let mut paths = BTreeSet::new();
+    let complete = walk(&root.0, "", domain, &mut by_name, &mut paths);
+    for list in by_name.values_mut() {
+        list.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
     }
-    map
+    span.stop();
+    FallbackIndex {
+        by_name,
+        paths,
+        complete,
+    }
+}
+
+fn normalized_non_dot_rel(rel: &Path) -> Option<String> {
+    let mut out = String::new();
+    for comp in rel.components() {
+        let Component::Normal(seg) = comp else {
+            return None;
+        };
+        let seg = seg.to_str()?;
+        if dot_segment(seg) {
+            return None;
+        }
+        if !out.is_empty() {
+            out.push('/');
+        }
+        out.push_str(seg);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn basename(path: &str) -> Option<&str> {
+    path.rsplit('/').next().filter(|s| !s.is_empty())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VerifiedFile {
+    Present,
+    Absent,
+    Unreadable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AncestorState {
+    RealDir,
+    NotRealDir,
+    Unreadable,
+}
+
+/// Per-patch cache for ancestor directory verification (no intermediate
+/// symlinks, and exact on-disk casing for every segment on case-folding OSes).
+#[derive(Debug, Default)]
+pub(crate) struct PathVerifyCache {
+    ancestors: HashMap<PathBuf, AncestorState>,
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    dir_entries: HashMap<PathBuf, Option<HashSet<String>>>,
+}
+
+/// Verify that `rel` names a real file under `root` with no intermediate
+/// directory symlinks (matching full-tree walks that use `DirEntry::file_type`)
+/// and exact on-disk segment spelling on case-folding filesystems.
+pub(crate) fn verify_regular_file(
+    root: &WorkspaceRoot,
+    rel: &Path,
+    cache: &mut PathVerifyCache,
+) -> VerifiedFile {
+    let mut prefix = PathBuf::new();
+    let segments: Vec<&str> = rel
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => s.to_str(),
+            _ => None,
+        })
+        .collect();
+    if segments.is_empty() {
+        return VerifiedFile::Absent;
+    }
+
+    // Verify every ancestor directory is a real directory (not a symlink) and
+    // matches on-disk spelling on case-folding platforms.
+    for &seg in &segments[..segments.len() - 1] {
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        {
+            match check_dir_contains(&root.0.join(&prefix), seg, &mut cache.dir_entries) {
+                VerifiedFile::Present => {}
+                other => return other,
+            }
+        }
+        prefix.push(seg);
+        let state =
+            *cache.ancestors.entry(prefix.clone()).or_insert_with(
+                || match std::fs::symlink_metadata(root.0.join(&prefix)) {
+                    Ok(meta) if meta.file_type().is_dir() => AncestorState::RealDir,
+                    Ok(_) => AncestorState::NotRealDir,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                        ) =>
+                    {
+                        AncestorState::NotRealDir
+                    }
+                    Err(_) => AncestorState::Unreadable,
+                },
+            );
+        match state {
+            AncestorState::RealDir => {}
+            AncestorState::NotRealDir => return VerifiedFile::Absent,
+            AncestorState::Unreadable => return VerifiedFile::Unreadable,
+        }
+    }
+
+    let abs = root.0.join(rel);
+    match std::fs::symlink_metadata(&abs) {
+        Ok(meta) if meta.file_type().is_file() => {}
+        Ok(_) => return VerifiedFile::Absent,
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return VerifiedFile::Absent;
+        }
+        Err(_) => return VerifiedFile::Unreadable,
+    }
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        let final_seg = segments[segments.len() - 1];
+        return check_dir_contains(&root.0.join(&prefix), final_seg, &mut cache.dir_entries);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    VerifiedFile::Present
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn check_dir_contains(
+    dir: &Path,
+    name: &str,
+    dir_entries: &mut HashMap<PathBuf, Option<HashSet<String>>>,
+) -> VerifiedFile {
+    let entry = dir_entries
+        .entry(dir.to_path_buf())
+        .or_insert_with_key(|d| {
+            let listing = std::fs::read_dir(d).ok()?;
+            let mut names = HashSet::new();
+            for item in listing {
+                let item = item.ok()?;
+                if let Ok(s) = item.file_name().into_string() {
+                    names.insert(s);
+                }
+            }
+            Some(names)
+        });
+    match entry {
+        None => VerifiedFile::Unreadable,
+        Some(names) if names.contains(name) => VerifiedFile::Present,
+        Some(_) => VerifiedFile::Absent,
+    }
+}
+
+fn probe_excluded_file(
+    root: &WorkspaceRoot,
+    domain: &Domain,
+    path_str: &str,
+    cache: &mut PathVerifyCache,
+) -> (bool, bool) {
+    let rel = Path::new(path_str);
+    if domain.exclusion(rel).is_none() {
+        return (false, true);
+    }
+    match verify_regular_file(root, rel, cache) {
+        VerifiedFile::Present => (true, true),
+        VerifiedFile::Absent => (false, true),
+        VerifiedFile::Unreadable => (false, false),
+    }
 }
 
 impl Domain {
