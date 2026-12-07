@@ -11,13 +11,11 @@
 //! parses them beside its only consumer.
 
 use std::collections::{BTreeMap, BTreeSet};
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use crate::WorkspaceRoot;
-use crate::domain::{self, Domain};
+use crate::domain::{self, Domain, PathVerifyCache, VerifiedFile};
 
 /// One `.base` member as the walk found it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,19 +136,12 @@ pub fn patch_base_snapshot(
         return None;
     }
 
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    let mut dir_cache: HashMap<PathBuf, Option<HashSet<String>>> = HashMap::new();
+    let mut path_cache = PathVerifyCache::default();
     let mut complete = prev.complete;
     let mut updates: BTreeMap<String, Option<BaseMember>> = BTreeMap::new();
 
     for path_str in to_check {
-        let (probed, entry_complete) = probe_base_member(
-            root,
-            domain,
-            &path_str,
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
-            &mut dir_cache,
-        );
+        let (probed, entry_complete) = probe_base_member(root, domain, &path_str, &mut path_cache);
         complete &= entry_complete;
         let existing = prev
             .members
@@ -229,10 +220,7 @@ fn probe_base_member(
     root: &WorkspaceRoot,
     domain: &Domain,
     path_str: &str,
-    #[cfg(any(target_os = "macos", target_os = "windows"))] dir_cache: &mut HashMap<
-        PathBuf,
-        Option<HashSet<String>>,
-    >,
+    path_cache: &mut PathVerifyCache,
 ) -> (Option<BaseMember>, bool) {
     let rel = Path::new(path_str);
     let Some(name) = rel.file_name().and_then(|n| n.to_str()) else {
@@ -243,43 +231,12 @@ fn probe_base_member(
     {
         return (None, true);
     }
+    match domain::verify_regular_file(root, rel, path_cache) {
+        VerifiedFile::Present => {}
+        VerifiedFile::Absent => return (None, true),
+        VerifiedFile::Unreadable => return (None, false),
+    }
     let abs = root.0.join(rel);
-    match std::fs::symlink_metadata(&abs) {
-        Ok(meta) => {
-            if !meta.file_type().is_file() {
-                return (None, true);
-            }
-        }
-        Err(e)
-            if matches!(
-                e.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-            ) =>
-        {
-            return (None, true);
-        }
-        Err(_) => return (None, false),
-    }
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    {
-        let parent = root.0.join(rel.parent().unwrap_or(Path::new("")));
-        let entry = dir_cache.entry(parent).or_insert_with_key(|dir| {
-            let entries = std::fs::read_dir(dir).ok()?;
-            let mut names = HashSet::new();
-            for item in entries {
-                let item = item.ok()?;
-                if let Ok(s) = item.file_name().into_string() {
-                    names.insert(s);
-                }
-            }
-            Some(names)
-        });
-        match entry {
-            None => return (None, false),
-            Some(names) if !names.contains(name) => return (None, true),
-            Some(_) => {}
-        }
-    }
     match std::fs::read(&abs) {
         Ok(bytes) => (
             Some(BaseMember {

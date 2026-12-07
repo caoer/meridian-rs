@@ -2097,6 +2097,18 @@ impl Registry {
             .as_ref()
             .map_or(0, |host| host.controller.shed_unpinned());
         let closed_sql = self.close_idle_sql_stores();
+        let feeds: Vec<Arc<feed::WorkspaceFeed>> = {
+            let map = self.feeds.lock().unwrap_or_else(PoisonError::into_inner);
+            map.values()
+                .filter_map(|slot| match slot {
+                    FeedSlot::Live(feed) => Some(Arc::clone(feed)),
+                    FeedSlot::Failed => None,
+                })
+                .collect()
+        };
+        for feed in feeds {
+            feed.clear_secondary_caches();
+        }
         self.charge_floor();
         let trimmed_allocator = crate::trim_allocator();
         crate::protocol::TrimReport {
@@ -3981,7 +3993,7 @@ impl Registry {
 
         let min_epoch = feed.base_epoch();
         for _ in 0..2 {
-            if let feed::PlanePlan::Reuse(walk) = feed.plan_base_walk(domain) {
+            if let feed::PlanePlan::Reuse { value: walk, .. } = feed.plan_base_walk(domain) {
                 return Ok(walk);
             }
             match self
@@ -3990,8 +4002,7 @@ impl Registry {
             {
                 PlaneFlightEntry::Lead(guard) => {
                     return match feed.plan_base_walk(domain) {
-                        feed::PlanePlan::Reuse(walk) => {
-                            let epoch = feed.base_epoch();
+                        feed::PlanePlan::Reuse { epoch, value: walk } => {
                             guard.finish(epoch, Arc::clone(&walk));
                             Ok(walk)
                         }
@@ -4037,10 +4048,29 @@ impl Registry {
                 PlaneFlightEntry::Waited { .. } => {}
             }
         }
-        let epoch = feed.base_epoch();
-        let walk = Arc::new(fs::base::base_snapshot_under(&root, domain)?);
-        feed.commit_base_full(epoch, domain.clone(), Arc::clone(&walk));
-        Ok(walk)
+        match feed.plan_base_walk(domain) {
+            feed::PlanePlan::Reuse { value: walk, .. } => Ok(walk),
+            feed::PlanePlan::Patch {
+                epoch,
+                base,
+                dirty,
+                removed_prefixes,
+            } => {
+                let patch = timing::op::phase("base.walk.patch");
+                let patched =
+                    fs::base::patch_base_snapshot(&root, domain, &base, &dirty, &removed_prefixes)
+                        .map(Arc::new);
+                patch.stop();
+                let result = patched.clone().unwrap_or(base);
+                feed.commit_base_patch(epoch, domain.clone(), patched);
+                Ok(result)
+            }
+            feed::PlanePlan::FullWalk { epoch } => {
+                let walk = Arc::new(fs::base::base_snapshot_under(&root, domain)?);
+                feed.commit_base_full(epoch, domain.clone(), Arc::clone(&walk));
+                Ok(walk)
+            }
+        }
     }
 
     /// The workspace's cached out-of-domain link fallback index
@@ -4067,7 +4097,7 @@ impl Registry {
 
         let min_epoch = feed.exclusion_epoch();
         for _ in 0..2 {
-            if let feed::PlanePlan::Reuse(index) = feed.plan_exclusion_index(domain) {
+            if let feed::PlanePlan::Reuse { value: index, .. } = feed.plan_exclusion_index(domain) {
                 return index;
             }
             match self
@@ -4076,8 +4106,10 @@ impl Registry {
             {
                 PlaneFlightEntry::Lead(guard) => {
                     return match feed.plan_exclusion_index(domain) {
-                        feed::PlanePlan::Reuse(index) => {
-                            let epoch = feed.exclusion_epoch();
+                        feed::PlanePlan::Reuse {
+                            epoch,
+                            value: index,
+                        } => {
                             guard.finish(epoch, Arc::clone(&index));
                             index
                         }
@@ -4118,10 +4150,29 @@ impl Registry {
                 PlaneFlightEntry::Waited { .. } => {}
             }
         }
-        let epoch = feed.exclusion_epoch();
-        let index = Arc::new(fs::domain::build_fallback_index(&root, domain));
-        feed.commit_exclusion_full(epoch, domain.clone(), Arc::clone(&index));
-        index
+        match feed.plan_exclusion_index(domain) {
+            feed::PlanePlan::Reuse { value: index, .. } => index,
+            feed::PlanePlan::Patch {
+                epoch,
+                base,
+                dirty,
+                removed_prefixes,
+            } => {
+                let patch = timing::op::phase("exclusion.patch");
+                let patched = base
+                    .patch(&root, domain, &dirty, &removed_prefixes)
+                    .map(Arc::new);
+                patch.stop();
+                let result = patched.clone().unwrap_or(base);
+                feed.commit_exclusion_patch(epoch, domain.clone(), patched);
+                result
+            }
+            feed::PlanePlan::FullWalk { epoch } => {
+                let index = Arc::new(fs::domain::build_fallback_index(&root, domain));
+                feed.commit_exclusion_full(epoch, domain.clone(), Arc::clone(&index));
+                index
+            }
+        }
     }
 
     #[cfg(test)]

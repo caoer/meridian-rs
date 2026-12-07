@@ -85,7 +85,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use notify::event::{AccessKind, AccessMode, CreateKind, ModifyKind, RemoveKind};
+use notify::event::{AccessKind, AccessMode, CreateKind, ModifyKind, RemoveKind, RenameMode};
 use notify::{EventKind, RecursiveMode, Watcher as _};
 
 mod helper;
@@ -527,7 +527,9 @@ struct KeptPlane<T> {
 /// barrier.
 pub(crate) enum PlanePlan<T> {
     /// Kept snapshot is already current for `(epoch, domain)` — O(1) reuse.
-    Reuse(Arc<T>),
+    /// Carries the snapshot's actual `epoch` under the same lock so a flight
+    /// leader never stamps a stale snapshot with a later epoch.
+    Reuse { epoch: u64, value: Arc<T> },
     /// Kept snapshot is valid as of an earlier epoch under `domain`, and no
     /// full-rescan event occurred since: patch only `dirty` and
     /// `removed_prefixes` up to `epoch`.
@@ -590,7 +592,10 @@ impl<T> PlaneCache<T> {
             return PlanePlan::FullWalk { epoch: self.epoch };
         }
         if kept.epoch == self.epoch {
-            return PlanePlan::Reuse(Arc::clone(&kept.value));
+            return PlanePlan::Reuse {
+                epoch: kept.epoch,
+                value: Arc::clone(&kept.value),
+            };
         }
         let dirty: BTreeSet<PathBuf> = self
             .dirty
@@ -605,7 +610,10 @@ impl<T> PlaneCache<T> {
             .map(|(p, _)| p.clone())
             .collect();
         if dirty.is_empty() && removed_prefixes.is_empty() {
-            return PlanePlan::Reuse(Arc::clone(&kept.value));
+            return PlanePlan::Reuse {
+                epoch: kept.epoch,
+                value: Arc::clone(&kept.value),
+            };
         }
         PlanePlan::Patch {
             epoch: self.epoch,
@@ -615,31 +623,37 @@ impl<T> PlaneCache<T> {
         }
     }
 
+    /// Commit a full walk; returns any displaced snapshot so the caller drops
+    /// it outside the feed state mutex.
     fn commit_full(
         &mut self,
         epoch: u64,
         domain: fs::domain::Domain,
         value: Arc<T>,
         complete: bool,
-    ) {
+    ) -> Option<KeptPlane<T>> {
         self.walks += 1;
         if complete && self.kept.as_ref().is_none_or(|kept| kept.epoch <= epoch) {
             self.dirty.retain(|_, e| *e > epoch);
             self.removed_prefixes.retain(|_, e| *e > epoch);
-            self.kept = Some(KeptPlane {
+            self.kept.replace(KeptPlane {
                 epoch,
                 domain,
                 value,
-            });
+            })
+        } else {
+            None
         }
     }
 
+    /// Commit an incremental patch; returns any displaced snapshot so the
+    /// caller drops it outside the feed state mutex.
     fn commit_patch(
         &mut self,
         epoch: u64,
         domain: fs::domain::Domain,
         updated: Option<(Arc<T>, bool)>,
-    ) {
+    ) -> Option<KeptPlane<T>> {
         match updated {
             None => {
                 if let Some(kept) = &mut self.kept
@@ -651,25 +665,33 @@ impl<T> PlaneCache<T> {
                     self.dirty.retain(|_, e| *e > epoch);
                     self.removed_prefixes.retain(|_, e| *e > epoch);
                 }
+                None
             }
             Some((value, complete)) => {
                 self.patches += 1;
                 if complete
-                    && self
-                        .kept
-                        .as_ref()
-                        .is_none_or(|kept| kept.epoch <= epoch && self.rescan_epoch <= kept.epoch)
+                    && self.kept.as_ref().is_some_and(|kept| {
+                        kept.domain == domain
+                            && kept.epoch <= epoch
+                            && self.rescan_epoch <= kept.epoch
+                    })
                 {
                     self.dirty.retain(|_, e| *e > epoch);
                     self.removed_prefixes.retain(|_, e| *e > epoch);
-                    self.kept = Some(KeptPlane {
+                    self.kept.replace(KeptPlane {
                         epoch,
                         domain,
                         value,
-                    });
+                    })
+                } else {
+                    None
                 }
             }
         }
+    }
+
+    fn take_kept(&mut self) -> Option<KeptPlane<T>> {
+        self.kept.take()
     }
 }
 
@@ -1436,7 +1458,8 @@ impl WorkspaceFeed {
     }
 
     /// Record a full-tree `.base` walk begun at `epoch` under `domain`, and
-    /// keep it when it is complete.
+    /// keep it when it is complete. Drops any displaced snapshot outside the
+    /// feed lock.
     pub(crate) fn commit_base_full(
         &self,
         epoch: u64,
@@ -1444,16 +1467,19 @@ impl WorkspaceFeed {
         walk: Arc<fs::base::BaseSnapshot>,
     ) {
         let complete = walk.complete;
-        self.sync
+        let displaced = self
+            .sync
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .base
             .commit_full(epoch, domain, walk, complete);
+        drop(displaced);
     }
 
     /// Record an incremental `.base` patch up to `epoch` under `domain`
     /// (`None`: every probed path already matched the kept snapshot cleanly).
+    /// Drops any displaced snapshot outside the feed lock.
     pub(crate) fn commit_base_patch(
         &self,
         epoch: u64,
@@ -1464,12 +1490,14 @@ impl WorkspaceFeed {
             let complete = w.complete;
             (w, complete)
         });
-        self.sync
+        let displaced = self
+            .sync
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .base
             .commit_patch(epoch, domain, updated);
+        drop(displaced);
     }
 
     /// The exclusion-plane count now.
@@ -1497,7 +1525,8 @@ impl WorkspaceFeed {
     }
 
     /// Record a full-tree exclusion fallback walk begun at `epoch` under
-    /// `domain`, and keep it when it is complete.
+    /// `domain`, and keep it when it is complete. Drops any displaced index
+    /// outside the feed lock.
     pub(crate) fn commit_exclusion_full(
         &self,
         epoch: u64,
@@ -1505,16 +1534,19 @@ impl WorkspaceFeed {
         index: Arc<fs::domain::FallbackIndex>,
     ) {
         let complete = index.complete();
-        self.sync
+        let displaced = self
+            .sync
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .exclusion
             .commit_full(epoch, domain, index, complete);
+        drop(displaced);
     }
 
     /// Record an incremental exclusion fallback patch up to `epoch` under
     /// `domain` (`None`: every probed path already matched the kept index).
+    /// Drops any displaced index outside the feed lock.
     pub(crate) fn commit_exclusion_patch(
         &self,
         epoch: u64,
@@ -1525,12 +1557,30 @@ impl WorkspaceFeed {
             let complete = idx.complete();
             (idx, complete)
         });
-        self.sync
+        let displaced = self
+            .sync
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .exclusion
             .commit_patch(epoch, domain, updated);
+        drop(displaced);
+    }
+
+    /// Shed the kept `.base` snapshot and exclusion fallback index (dropping
+    /// them outside the feed lock) so an explicit memory trim releases their
+    /// heap bytes.
+    pub(crate) fn clear_secondary_caches(&self) {
+        let (old_base, old_exclusion) = {
+            let mut s = self
+                .sync
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            (s.base.take_kept(), s.exclusion.take_kept())
+        };
+        drop(old_base);
+        drop(old_exclusion);
     }
 }
 
@@ -1560,6 +1610,17 @@ impl FeedState {
         let disk = probe_disk_state(abs);
         if matches!(kind, EventKind::Create(CreateKind::Folder)) || matches!(disk, DiskState::Dir) {
             if let Some(entries) = new_directory_entries(rel, abs, kind) {
+                if is_base_candidate(rel) {
+                    self.base.mark_dirty(rel);
+                }
+                if self
+                    .exclusion
+                    .kept
+                    .as_ref()
+                    .is_some_and(|k| k.value.contains_path(rel))
+                {
+                    self.exclusion.mark_dirty(rel);
+                }
                 for child in &entries.md {
                     self.insert(child);
                     self.exclusion.mark_dirty(child);
@@ -1578,12 +1639,13 @@ impl FeedState {
 
         let base_name = is_base_candidate(rel);
         match kind {
-            EventKind::Access(_) => {}
-            EventKind::Modify(ModifyKind::Data(_)) => {
+            EventKind::Access(AccessKind::Close(AccessMode::Write))
+            | EventKind::Modify(ModifyKind::Data(_)) => {
                 if base_name {
                     self.base.mark_dirty(rel);
                 }
             }
+            EventKind::Access(_) => {}
             EventKind::Create(CreateKind::File) | EventKind::Remove(RemoveKind::File) => {
                 if base_name {
                     self.base.mark_dirty(rel);
@@ -1619,6 +1681,19 @@ impl FeedState {
                         self.base.mark_dirty(rel);
                     }
                     self.exclusion.mark_dirty(rel);
+                    // A rename-from/any or Remove(Any) where a regular file now
+                    // sits at `rel` may reflect a directory replaced by a file;
+                    // `RenameMode::To` onto a file cannot replace a directory
+                    // (POSIX EISDIR), so atomic `.tmp -> .md` writes stay cheap.
+                    if matches!(
+                        kind,
+                        EventKind::Modify(ModifyKind::Name(
+                            RenameMode::From | RenameMode::Any | RenameMode::Both
+                        )) | EventKind::Remove(RemoveKind::Any)
+                    ) {
+                        self.base.mark_removed_prefix(rel);
+                        self.exclusion.mark_removed_prefix(rel);
+                    }
                 }
                 DiskState::Missing | DiskState::Other => {
                     if base_name {

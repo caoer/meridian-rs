@@ -2118,17 +2118,17 @@ registry: slow op run duration_us=10310944 started_unix_ms=1792405850330 on /ws 
 | `run.row` | `registry::run_op` | one target's row, page copy to answer; a submission of N targets shows `xN` |
 | `run.release` | `registry::run_op` | releasing what the submission pinned, after its last row: the generation, the module cache, the memo and the ring. When the submission held the last pin on a generation that a rebuild replaced, the whole replaced corpus is freed here, on this thread |
 | `sql.mounts` | `registry::sql_op` | loading the hash domain and mounted root corpora for a `sql` sync |
-| `sql.base_walk` | `registry::sql_op` | obtaining the workspace's `.base` snapshot (`Registry::base_walk`); holds `cookie.wait`, `base.flight.wait`, `base.walk.patch`, or `base.snapshot` |
-| `base.flight.wait` | `Registry::base_walk` | waiting for another caller's in-flight `.base` walk or patch on the same workspace instead of running a second one |
-| `base.walk.patch` | `Registry::base_walk` | incrementally updating the kept `.base` snapshot from the feed's dirty set and removed prefixes |
+| `sql.base_walk` | `registry::sql_op` | obtaining the workspace's `.base` snapshot (`Registry::base_walk_with_barrier`); holds `base.flight.wait`, `base.walk.patch`, or `base.snapshot` (`cookie.wait` runs as a sibling ahead of both plane calls) |
+| `base.flight.wait` | `Registry::base_walk_with_barrier` | waiting for another caller's in-flight `.base` walk or patch on the same workspace instead of running a second one |
+| `base.walk.patch` | `Registry::base_walk_with_barrier` | incrementally updating the kept `.base` snapshot from the feed's dirty set and removed prefixes |
 | `base.snapshot` | `fs::base::base_snapshot_under` | full-tree `.base` directory walk, member reads, and `base_fold` |
-| `sql.exclusion` | `registry::sql_op` | obtaining the cached out-of-domain fallback index (`Registry::exclusion_index`) outside the `SqlStore` mutex; holds `exclusion.flight.wait`, `exclusion.patch`, or `exclusion.walk` |
-| `exclusion.flight.wait` | `Registry::exclusion_index` | waiting for another caller's in-flight exclusion fallback index walk or patch on the same workspace |
-| `exclusion.patch` | `Registry::exclusion_index` | incrementally updating the kept exclusion fallback index from the feed's dirty set and removed prefixes |
+| `sql.exclusion` | `registry::sql_op` | obtaining the cached out-of-domain fallback index (`Registry::exclusion_index_with_barrier`) outside the `SqlStore` mutex; holds `exclusion.flight.wait`, `exclusion.patch`, or `exclusion.walk` |
+| `exclusion.flight.wait` | `Registry::exclusion_index_with_barrier` | waiting for another caller's in-flight exclusion fallback index walk or patch on the same workspace |
+| `exclusion.patch` | `Registry::exclusion_index_with_barrier` | incrementally updating the kept exclusion fallback index from the feed's dirty set and removed prefixes |
 | `exclusion.walk` | `fs::domain::build_fallback_index` | full-tree out-of-domain directory walk for `LinkTargetProbe`'s fallback index |
 | `sql.store.wait` | `registry::sql_op` | waiting for the workspace's `SqlStore` mutex (`SQL_STORE_WAIT`); recorded as `sql.store.wait.timeout` when the wait expires |
-| `sql.sync` | `registry::sql_op` | the `SqlStore` mutex hold: retired-cache recovery, `sync_catalog` append, and `begin_held_read_for` |
-| `sql.query` | `registry::sql_op` | executing the caller's SQL statement on its held read connection outside the `SqlStore` mutex |
+| `sql.sync` | `registry::sql_op` | the `SqlStore` mutex hold: retired-cache recovery, `sync_catalog` append, and `begin_held_read_for`; recorded as `sql.sync.err` on failure |
+| `sql.query` | `registry::sql_op` | executing the caller's SQL statement on its held read connection outside the `SqlStore` mutex; recorded as `sql.query.err` on cache error |
 
 A `run` charges `run.gate`, `run.sink`, `run.memo`, `run.world`, `run.modules`,
 `run.row` and `run.release` one after another, so these phases do not overlap.
