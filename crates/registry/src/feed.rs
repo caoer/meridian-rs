@@ -1637,6 +1637,13 @@ impl FeedState {
             return;
         }
 
+        self.admit_non_dir_planes(rel, kind, disk);
+        if member_candidate(rel) {
+            self.insert(rel);
+        }
+    }
+
+    fn admit_non_dir_planes(&mut self, rel: &Path, kind: EventKind, disk: DiskState) {
         let base_name = is_base_candidate(rel);
         match kind {
             EventKind::Access(AccessKind::Close(AccessMode::Write))
@@ -1708,10 +1715,6 @@ impl FeedState {
                 }
                 DiskState::Dir => {}
             },
-        }
-
-        if member_candidate(rel) {
-            self.insert(rel);
         }
     }
 
