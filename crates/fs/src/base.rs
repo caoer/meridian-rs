@@ -125,7 +125,10 @@ pub fn patch_base_snapshot(
             .collect();
         if !prefixes.is_empty() {
             for member in &prev.members {
-                if prefixes.iter().any(|pref| matches_prefix(&member.path, pref)) {
+                if prefixes
+                    .iter()
+                    .any(|pref| matches_prefix(&member.path, pref))
+                {
                     to_check.insert(member.path.clone());
                 }
             }
@@ -219,8 +222,7 @@ fn normalized_rel(rel: &Path) -> Option<String> {
 }
 
 fn matches_prefix(path: &str, prefix: &str) -> bool {
-    path == prefix
-        || (path.starts_with(prefix) && path.as_bytes().get(prefix.len()) == Some(&b'/'))
+    path == prefix || (path.starts_with(prefix) && path.as_bytes().get(prefix.len()) == Some(&b'/'))
 }
 
 fn probe_base_member(
@@ -236,7 +238,7 @@ fn probe_base_member(
     let Some(name) = rel.file_name().and_then(|n| n.to_str()) else {
         return (None, true);
     };
-    if !Path::new(name).extension().is_some_and(|e| e == "base")
+    if Path::new(name).extension().is_none_or(|e| e != "base")
         || !crate::in_extension_domain(domain, rel)
     {
         return (None, true);
@@ -248,7 +250,12 @@ fn probe_base_member(
                 return (None, true);
             }
         }
-        Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => {
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
             return (None, true);
         }
         Err(_) => return (None, false),

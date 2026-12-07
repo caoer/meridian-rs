@@ -238,10 +238,10 @@ impl FallbackIndex {
             // starting with `"{pref_str}/"` lies in `[start, end)`.
             let start = format!("{pref_str}/");
             let end = format!("{pref_str}0");
-            for path in self
-                .paths
-                .range::<str, _>((Bound::Included(start.as_str()), Bound::Excluded(end.as_str())))
-            {
+            for path in self.paths.range::<str, _>((
+                Bound::Included(start.as_str()),
+                Bound::Excluded(end.as_str()),
+            )) {
                 to_check.insert(path.clone());
             }
         }
@@ -524,7 +524,12 @@ fn probe_excluded_file(
                 return (false, true);
             }
         }
-        Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => {
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
             return (false, true);
         }
         Err(_) => return (false, false),

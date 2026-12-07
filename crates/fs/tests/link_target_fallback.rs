@@ -205,7 +205,10 @@ fn fallback_index_patch_updates_tie_break_and_prefix_removals() {
 
     // An in-domain markdown dirty path triggers no clone and no change.
     let md_only: BTreeSet<PathBuf> = [PathBuf::from("a.md")].into_iter().collect();
-    assert!(idx.patch(&root, &domain, &md_only, &BTreeSet::new()).is_none());
+    assert!(
+        idx.patch(&root, &domain, &md_only, &BTreeSet::new())
+            .is_none()
+    );
 
     // Adding a shorter same-basename file wins the tie-break; adding a
     // custom-ignored markdown file indexes it too.
@@ -237,7 +240,10 @@ fn fallback_index_patch_updates_tie_break_and_prefix_removals() {
     let probe = LinkTargetProbe::with_fallback_index(&root, &domain, Arc::new(idx3));
     assert_eq!(
         probe.resolution("chart.svg"),
-        Some(("deep/sub/chart.svg".to_owned(), ExclusionReason::NonMarkdown))
+        Some((
+            "deep/sub/chart.svg".to_owned(),
+            ExclusionReason::NonMarkdown
+        ))
     );
     assert_eq!(
         probe.resolution("memo"),

@@ -2219,7 +2219,10 @@ mod tests {
             EventKind::Access(AccessKind::Close(AccessMode::Write)),
         );
         assert_eq!(s.base.epoch, 0, "no base-plane motion");
-        assert_eq!(s.exclusion.epoch, 0, "content writes move no exclusion index");
+        assert_eq!(
+            s.exclusion.epoch, 0,
+            "content writes move no exclusion index"
+        );
 
         // An empty new directory moves neither plane (no full rescan!).
         s.admit(
@@ -2239,7 +2242,10 @@ mod tests {
             EventKind::Create(CreateKind::Folder),
         );
         assert!(s.base.dirty.contains_key(Path::new("dir_with_base/y.base")));
-        assert_eq!(s.base.rescan_epoch, 0, "enumerated mkdir never forces full rescan");
+        assert_eq!(
+            s.base.rescan_epoch, 0,
+            "enumerated mkdir never forces full rescan"
+        );
         assert!(
             s.exclusion
                 .dirty
@@ -2256,11 +2262,7 @@ mod tests {
 
         // A `.tmp` rename away records a removed prefix, never a full rescan.
         s.admit(Path::new("a.md.tmp"), &root.join("a.md.tmp"), rename);
-        assert!(
-            s.base
-                .removed_prefixes
-                .contains_key(Path::new("a.md.tmp"))
-        );
+        assert!(s.base.removed_prefixes.contains_key(Path::new("a.md.tmp")));
         assert_eq!(s.base.rescan_epoch, 0);
         assert!(
             s.exclusion
@@ -2297,7 +2299,8 @@ mod tests {
         let domain = fs::domain::Domain::default();
         let mut s = FeedState::default();
 
-        s.base.commit_full(0, domain.clone(), snapshot(false), false);
+        s.base
+            .commit_full(0, domain.clone(), snapshot(false), false);
         assert!(
             s.base.kept_exact(&domain).is_none(),
             "an incomplete walk is never kept: its gaps may be transient"
@@ -2306,10 +2309,7 @@ mod tests {
         let complete = snapshot(true);
         s.base
             .commit_full(0, domain.clone(), Arc::clone(&complete), true);
-        let kept = s
-            .base
-            .kept_exact(&domain)
-            .expect("a complete walk is kept");
+        let kept = s.base.kept_exact(&domain).expect("a complete walk is kept");
         assert!(Arc::ptr_eq(&kept, &complete));
         assert_eq!(s.base.walks, 2, "both walks were paid");
         let ignoring = fs::domain::Domain::from_config("ignore:\n  - \"archive/**\"\n");

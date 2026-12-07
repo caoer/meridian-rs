@@ -3920,15 +3920,6 @@ impl Registry {
         }
     }
 
-    fn live_feed(&self, workspace: &Path) -> Option<Arc<feed::WorkspaceFeed>> {
-        let feeds = self.feeds.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(FeedSlot::Live(feed)) = feeds.get(workspace) {
-            Some(Arc::clone(feed))
-        } else {
-            None
-        }
-    }
-
     /// Run one cookie barrier against `workspace`'s live feed (`None` when the
     /// workspace has no live feed), so a single `sql` sync can share one
     /// barrier verdict across both `.base` and exclusion planes.
@@ -8182,11 +8173,9 @@ mod engine_tests {
             "a directory renamed out patches by prefix without a full walk"
         );
         assert_eq!(paths(&shrunk), ["bases/x.base"]);
-        let fresh = ::fs::base::base_snapshot_under(
-            &::fs::WorkspaceRoot(canonical.clone()),
-            &domain,
-        )
-        .unwrap();
+        let fresh =
+            ::fs::base::base_snapshot_under(&::fs::WorkspaceRoot(canonical.clone()), &domain)
+                .unwrap();
         assert_eq!(shrunk.fold, fresh.fold);
 
         // A doubt collapse forces a full-tree walk and recovers cleanly.
@@ -8307,8 +8296,7 @@ mod engine_tests {
         // Park the flight leader inside `base_walk`.
         let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
-        *reg.pause_in_base_walk.lock().unwrap() =
-            Some((canonical.clone(), arrived_tx, release_rx));
+        *reg.pause_in_base_walk.lock().unwrap() = Some((canonical.clone(), arrived_tx, release_rx));
 
         let r1 = Arc::clone(&reg);
         let c1 = canonical.clone();
@@ -8333,7 +8321,10 @@ mod engine_tests {
 
         let deadline = Instant::now() + Duration::from_secs(5);
         while reg.base_flight_waits() < 2 {
-            assert!(Instant::now() < deadline, "waiters did not enter base_flights");
+            assert!(
+                Instant::now() < deadline,
+                "waiters did not enter base_flights"
+            );
             std::thread::sleep(Duration::from_millis(5));
         }
 
@@ -8490,8 +8481,7 @@ mod engine_tests {
         .unwrap();
         fs::rename(canonical.join("a.md.tmp"), canonical.join("a.md")).unwrap();
 
-        let rows_after =
-            extract_rows(crate::sql_op::serve_warm(&reg, &canonical, query).unwrap());
+        let rows_after = extract_rows(crate::sql_op::serve_warm(&reg, &canonical, query).unwrap());
         assert_eq!(
             rows_after,
             vec![
