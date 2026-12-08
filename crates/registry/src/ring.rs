@@ -1691,7 +1691,7 @@ mod tests {
         drop(hold);
         worker.join().unwrap();
 
-        assert!(!instance.is_empty());
+        assert_ne!(instance, "");
         assert_eq!(instance, instance_str);
         assert_eq!(seq, 0);
         assert!(has_sub);

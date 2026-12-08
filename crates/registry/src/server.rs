@@ -6171,7 +6171,7 @@ mod read_during_batch_apply_tests {
 
         // Domain config change must also fall through instead of serving stale.
         let cache = server.registry().domain_cache(&ws);
-        let _hold = cache
+        let hold = cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         std::fs::create_dir_all(ws.join("meridian")).unwrap();
@@ -6183,7 +6183,7 @@ mod read_during_batch_apply_tests {
                 .is_none(),
             "domain config change must fall through to the full currency pass"
         );
-        drop(_hold);
+        drop(hold);
         server.shutdown();
     }
 
