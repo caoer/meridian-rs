@@ -2107,9 +2107,16 @@ registry: slow op run duration_us=10310944 started_unix_ms=1792405850330 on /ws 
 | `memo.wait` | `fs::lock_within`, `fs::lock_memo` | waiting for the workspace's resident domain memo: the borrow in `Registry::domain_cache`, the currency pass, the warm rebuild, the run bracket's three observations |
 | `memo.enter` | `Registry::patched_cache_within` | the workspace's cold entry (`node-rev-merkle-spec.md` §6.4): the watcher arm and the checkpoint restore when this op led it, the wait for them when another borrower did. Absent once the workspace has a memo |
 | `memo.apply` | `Registry::patched_cache_within` | the feed's pending dirty set applied under the memo lock: O(dirty), or a whole re-baseline on a doubt collapse |
+| `rings.wait` | `Registry::patched_cache_within` | waiting for the registry's workspace-rings map mutex during a memo borrow |
+| `memo.stamps` | `Registry::patched_cache_within` | binding or unbinding the memo's §6.3 stamp plane against the workspace ring epoch |
+| `ring.state.wait` | `WorkspaceRing::state` | waiting for a workspace ring's state mutex (held across watcher reconcile and delta classification) |
 | `cookie.wait` | `feed::WorkspaceFeed` barrier | the §6.4 cookie barrier: the wait for the watcher to deliver the sentinel event, at most `DOOR_COOKIE_TIMEOUT` (2 s) on the read plane |
 | `flock.wait` | `run::executor` (delta-mint bracket), `registry::ring` (priming) | waiting to take `.meridian/write.lock`; the hold after it is `flock.hold.<holder>` |
 | `warm.flight.wait` | `Registry::enter_warm_flight` | waiting for another caller's rebuild of the same `(workspace, fingerprint)` (the prewarm sweep's, after a batch moved the root) instead of running a second one |
+| `warm.build` | `Registry::warm_generation` | rebuilding the resident engine generation for a moved fingerprint (`resident_pass`, `fs::update_corpus`, or cold `fs::build_corpus`) |
+| `warm.release` | `Registry::warm_generation` | releasing the replaced engine generation and charging the residency host floor after publishing the new generation |
+| `read.last_vouched` | `server::warm_engine_read_named` | serving an untouched named-document read (`toc`, `cat`, `extract`, `read`) from the last vouched resident engine while a batch apply or corpus rebuild is active |
+| `read.serve` | `server::warm_engine_read`, `server::warm_engine_read_named` | hydrating and projecting the response from the selected engine generation |
 | `run.gate` | `registry::run_op` | a mode-bearing `run`'s § 3.2 cold gate: the workspace path's canonicalization and the engines-map read that finds the resident engine |
 | `run.sink` | `registry::run_op` | the workspace ring's lookup in the ring map, for the submission's frame mint |
 | `run.memo` | `registry::run_op` | the resident domain memo borrowed for a live task target: holds `memo.wait`, `memo.enter`, `memo.apply` and the stamp-plane bind to the ring; absent on a mode-only or dry-only submission |

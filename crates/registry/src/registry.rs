@@ -128,6 +128,77 @@ impl Slot {
     }
 }
 
+/// Minimum pending dirty paths on the live feed that classify an incoming
+/// foreign burst (sweep merge, git pull) as a batch apply for named reads.
+pub(crate) const BATCH_APPLY_THRESHOLD: usize = 32;
+
+/// True iff `rel` walks strictly through regular directories under `canonical`
+/// to a regular file (no `..`, no leading root, no symlink component).
+fn regular_file_without_symlinks(canonical: &Path, rel: &Path) -> bool {
+    let mut cursor = canonical.to_path_buf();
+    let mut components = rel.components().peekable();
+    if components.peek().is_none() {
+        return false;
+    }
+    while let Some(comp) = components.next() {
+        let std::path::Component::Normal(seg) = comp else {
+            return false;
+        };
+        cursor.push(seg);
+        let Ok(meta) = std::fs::symlink_metadata(&cursor) else {
+            return false;
+        };
+        let is_last = components.peek().is_none();
+        if is_last {
+            if !meta.file_type().is_file() {
+                return false;
+            }
+        } else if !meta.file_type().is_dir() {
+            return false;
+        }
+    }
+    true
+}
+
+/// True iff `rel` is a member of `engine`, its current regular-file bytes on
+/// disk match `engine.leaves[rel]` byte-for-byte, and the workspace's domain
+/// config has not changed relative to `engine.leaves`.
+fn named_doc_matches_engine(canonical: &Path, rel: &Path, engine: &WorkspaceEngine) -> bool {
+    let Some(expected_leaf) = engine.leaves.get(rel) else {
+        return false;
+    };
+    if !regular_file_without_symlinks(canonical, rel) {
+        return false;
+    }
+    let Ok(bytes) = std::fs::read(canonical.join(rel)) else {
+        return false;
+    };
+    if model::leaf_digest(&bytes) != *expected_leaf {
+        return false;
+    }
+    if canonical
+        .join(fs::domain::CONFIG_FILE_NAME)
+        .symlink_metadata()
+        .is_ok()
+    {
+        return false;
+    }
+    let config_rel = Path::new(fs::domain::DOMAIN_CONFIG_PATH);
+    let config_abs = canonical.join(config_rel);
+    match (
+        engine.leaves.get(config_rel),
+        std::fs::symlink_metadata(&config_abs),
+    ) {
+        (None, Err(e)) if e.kind() == io::ErrorKind::NotFound => true,
+        (Some(expected), Ok(meta)) if meta.file_type().is_file() => {
+            regular_file_without_symlinks(canonical, config_rel)
+                && std::fs::read(&config_abs)
+                    .is_ok_and(|bytes| model::leaf_digest(&bytes) == *expected)
+        }
+        _ => false,
+    }
+}
+
 /// One workspace's open SQL cache and the tick of its last use.
 #[derive(Debug)]
 struct SqlHandle {
@@ -250,6 +321,12 @@ pub struct Registry {
     /// Signaled by every background rebuild exit (landed, failed, or
     /// panicked) — what the kicking read's bounded wait parks on.
     cold_builds_done: Condvar,
+    /// Single-flight background refreshes kicked when a named read encounters
+    /// a large pending batch on a warm workspace and serves from the last
+    /// vouched generation.
+    batch_warms: Mutex<std::collections::HashSet<PathBuf>>,
+    /// Signaled each time a background batch refresh exits.
+    batch_warms_done: Condvar,
     /// The `(workspace, fingerprint)` rebuilds in flight in
     /// [`Registry::warm_generation`]: of the callers that miss at one
     /// fingerprint, the one holding the key rebuilds and the rest wait for
@@ -1462,6 +1539,8 @@ impl Registry {
             // Cold: no rebuild in flight, no recorded failure.
             cold_builds: Mutex::new(ColdBuilds::default()),
             cold_builds_done: Condvar::new(),
+            batch_warms: Mutex::new(std::collections::HashSet::new()),
+            batch_warms_done: Condvar::new(),
             warm_flights: Mutex::new(WarmFlights::default()),
             warm_flights_done: Condvar::new(),
             base_flights: PlaneFlights::default(),
@@ -2015,13 +2094,20 @@ impl Registry {
         }
     }
 
-    /// Is no background drawer rebuild in flight?
+    /// Is no background drawer rebuild or batch refresh in flight?
     pub(crate) fn cold_builds_idle(&self) -> bool {
-        self.cold_builds
+        let cold_idle = self
+            .cold_builds
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .in_flight
-            .is_empty()
+            .is_empty();
+        let batch_idle = self
+            .batch_warms
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty();
+        cold_idle && batch_idle
     }
 
     /// Begin a drain scope on every currently open sql cache's bloated-cache
@@ -2140,13 +2226,29 @@ impl Registry {
     /// Empty `in_flight` returns immediately.
     #[must_use]
     pub fn drain_cold_builds(&self, timeout: Duration) -> bool {
-        let builds = self
-            .cold_builds
+        let started = Instant::now();
+        let timed_out = {
+            let builds = self
+                .cold_builds
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let (_builds, timed) = self
+                .cold_builds_done
+                .wait_timeout_while(builds, timeout, |builds| !builds.in_flight.is_empty())
+                .unwrap_or_else(PoisonError::into_inner);
+            timed.timed_out()
+        };
+        if timed_out {
+            return false;
+        }
+        let left = timeout.saturating_sub(started.elapsed());
+        let warms = self
+            .batch_warms
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let (_builds, timed) = self
-            .cold_builds_done
-            .wait_timeout_while(builds, timeout, |builds| !builds.in_flight.is_empty())
+        let (_warms, timed) = self
+            .batch_warms_done
+            .wait_timeout_while(warms, left, |warms| !warms.is_empty())
             .unwrap_or_else(PoisonError::into_inner);
         !timed.timed_out()
     }
@@ -2434,6 +2536,7 @@ impl Registry {
             // (movers only — see the stamp law above); cold → the one
             // whole-corpus parse site. Leaf-set clones happen on this rebuild
             // path only, never per currency pass.
+            let building = timing::op::phase("warm.build");
             let cold = prior.is_none();
             let restored = if cold && self.residency.is_none() {
                 self.restore_parsed_prior(&canonical, &cache)
@@ -2480,6 +2583,7 @@ impl Registry {
             };
             drop(prior);
             drop(restored);
+            building.stop();
             let docs_parsed = parsed.unwrap_or(0);
 
             // Test-only: park here when the gate is armed (see the field docs).
@@ -2517,6 +2621,7 @@ impl Registry {
                     // `self.engines.write()` so readers never stall behind the
                     // drop).
                     drop(flight);
+                    let releasing = timing::op::phase("warm.release");
                     drop(replaced);
                     if let Some(host) = &self.residency {
                         // The host floor reaches this generation for as long
@@ -2524,6 +2629,7 @@ impl Registry {
                         host.published(&engine);
                         self.charge_floor();
                     }
+                    releasing.stop();
                     if cold {
                         self.queue_parsed_save(&canonical);
                     }
@@ -2614,6 +2720,136 @@ impl Registry {
     pub fn engine_snapshot(&self, canonical: &Path) -> Option<Arc<WorkspaceEngine>> {
         let engines = self.engines.read().unwrap_or_else(PoisonError::into_inner);
         engines.get(canonical).cloned()
+    }
+
+    /// Return the last vouched resident engine for a named-document read
+    /// (`toc`, `cat`, `extract`, `read`) while a batch apply or corpus rebuild
+    /// is active (or a large pending batch is queued on the live feed),
+    /// provided the named document and domain config still match that engine's
+    /// vouched leaf digests byte-for-byte on disk.
+    ///
+    /// Returns `None` whenever the read must see the apply:
+    /// - no resident engine (cold or reaped workspace)
+    /// - the live feed has an unabsorbed doubt collapse, or the memo's guard
+    ///   currency is untrusted when observable (so Law A-3c floor checks run)
+    /// - neither an active memo hold, an active warm flight, nor a large
+    ///   pending dirty-path batch (`>= BATCH_APPLY_THRESHOLD`)
+    /// - the named document is absent from `engine.leaves`, is no longer a
+    ///   regular file with no symlink ancestors, or its on-disk bytes differ
+    ///   from `engine.leaves[rel]`
+    /// - `meridian/domain.md` changed/appeared/vanished relative to
+    ///   `engine.leaves`, or a legacy `mdfs_config.yaml` is present on disk
+    ///
+    /// When a large batch is pending on the feed and no apply or rebuild is
+    /// already running, kicks a single-flight background warm so the apply
+    /// lands off this read's thread. If no background substrate is bound
+    /// (in-process lane), returns `None` so the caller runs the refresh.
+    pub(crate) fn vouched_engine_during_batch(
+        &self,
+        canonical: &Path,
+        rel: &Path,
+    ) -> Option<Arc<WorkspaceEngine>> {
+        let engine = self.engine_snapshot(canonical)?;
+        let (memo_busy, batch_pending) = match self.published_memo(canonical) {
+            Some((cache, feed)) => {
+                if feed.as_deref().is_some_and(feed::WorkspaceFeed::in_doubt) {
+                    return None;
+                }
+                let busy = match cache.try_lock() {
+                    Ok(memo) => {
+                        if !matches!(memo.guard_currency(), fs::stable::GuardCurrency::Trusted) {
+                            return None;
+                        }
+                        false
+                    }
+                    Err(std::sync::TryLockError::Poisoned(e)) => {
+                        let memo = e.into_inner();
+                        if !matches!(memo.guard_currency(), fs::stable::GuardCurrency::Trusted) {
+                            return None;
+                        }
+                        false
+                    }
+                    Err(std::sync::TryLockError::WouldBlock) => true,
+                };
+                let pending = feed
+                    .as_ref()
+                    .is_some_and(|f| f.has_batch_pending(BATCH_APPLY_THRESHOLD));
+                (busy, pending)
+            }
+            None => (false, false),
+        };
+        let rebuild_in_flight = {
+            let flights = self
+                .warm_flights
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            flights.live.keys().any(|(ws, _)| ws == canonical)
+        };
+        if !(memo_busy || rebuild_in_flight || batch_pending) {
+            return None;
+        }
+        if !named_doc_matches_engine(canonical, rel, &engine) {
+            return None;
+        }
+        if batch_pending && !memo_busy && !rebuild_in_flight && !self.kick_batch_warm(canonical) {
+            return None;
+        }
+        Some(engine)
+    }
+
+    /// Kick a single-flight background `warm_or_build` for `canonical` so a
+    /// large pending batch applies off the read's thread. Returns `true` when
+    /// a background refresh is running (newly spawned or already in flight),
+    /// `false` when no daemon self-handle is bound or thread spawn failed.
+    fn kick_batch_warm(&self, canonical: &Path) -> bool {
+        let Some(registry) = self.myself.upgrade() else {
+            return false;
+        };
+        {
+            let mut warms = self
+                .batch_warms
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !warms.insert(canonical.to_path_buf()) {
+                return true;
+            }
+        }
+        let ws = canonical.to_path_buf();
+        let spawned = std::thread::Builder::new()
+            .name("batch-warm".into())
+            .spawn(move || {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    registry.warm_or_build(&ws)
+                }));
+                {
+                    let mut warms = registry
+                        .batch_warms
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    warms.remove(&ws);
+                }
+                registry.batch_warms_done.notify_all();
+                match outcome {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => timing::say!(
+                        "registry: background batch warm failed for {} ({e})",
+                        ws.display()
+                    ),
+                    Err(_) => timing::say!(
+                        "registry: background batch warm panicked for {}",
+                        ws.display()
+                    ),
+                }
+            });
+        if spawned.is_err() {
+            self.batch_warms
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(canonical);
+            self.batch_warms_done.notify_all();
+            return false;
+        }
+        true
     }
 
     /// The resident engine's [`Arc`] for `canonical` — WITHOUT parking.
@@ -2930,15 +3166,17 @@ impl Registry {
             entered?
         };
         let ring = {
+            let rings_wait = timing::op::phase("rings.wait");
             let rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
+            rings_wait.stop();
             rings.get(workspace).cloned()
         };
         // Take-and-apply is ATOMIC under the memo lock: a take that could
         // sit un-applied while another borrower serves would let a §6.4
         // vouched answer miss events its cookie vouches for. Every map lock
         // above is released first; inside the memo lock only the feed's
-        // state mutex (take) and the ring's (clock, at stamp time) are
-        // touched — both leaf mutexes no path holds while acquiring a memo.
+        // state mutex (take) and lock-free ring epoch reads (instance / seq)
+        // are touched.
         let mut applied = None;
         {
             let mut memo = fs::lock_within(&cache, left())?;
@@ -2947,10 +3185,11 @@ impl Registry {
                 applied = apply_pending(workspace, &mut memo, feed);
                 applying.stop();
             }
+            let stamps = timing::op::phase("memo.stamps");
             match ring {
                 Some(ring) => {
-                    let instance = ring.instance();
-                    if memo.stamp_instance() != Some(instance.as_str()) {
+                    if memo.stamp_instance() != Some(ring.instance_str()) {
+                        let instance = ring.instance();
                         memo.bind_stamps(&instance, Arc::new(move || ring.seq()));
                     }
                 }
@@ -2960,6 +3199,7 @@ impl Registry {
                 // compare until a live epoch rebinds.
                 None => memo.unbind_stamps(),
             }
+            stamps.stop();
         }
         if let Some(feed) = feed.filter(|feed| feed.root_lost()) {
             self.retire_lost_feed(workspace, &feed, &cache);

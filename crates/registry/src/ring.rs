@@ -63,6 +63,17 @@ pub(crate) const HANDOVER_REDIAL_GRACE: Duration = Duration::from_secs(60);
 #[derive(Debug)]
 pub struct WorkspaceRing {
     state: Mutex<RingState>,
+    /// This epoch's immutable tree instance id (B-01), mirrored outside
+    /// `state` so cache borrows and stamp checks never park behind a long
+    /// `reconcile_delta` holding `state`.
+    instance: String,
+    /// Tip `seq` of `state.ring`, synced on every `state` guard release so
+    /// stamp-clock reads (`DomainCache::stamp_advance`) never lock `state`.
+    seq: AtomicU64,
+    /// Handover / unsubscribe grace timestamps, kept off `state` so
+    /// `Registry::subscribe` (under the global `rings` map lock) and
+    /// `SubGuard::drop` never block on an active reconcile.
+    handover: Mutex<HandoverTiming>,
     /// The cycle's single-flight token. `detect` try-locks it — a cycle in
     /// flight means this cadence's work is already being done, so the caller
     /// skips instead of starting a duplicate (the incident shape: N
@@ -113,6 +124,16 @@ pub struct WorkspaceRing {
 #[cfg(test)]
 type PauseGate = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
 
+#[derive(Debug, Default)]
+struct HandoverTiming {
+    /// Set when this ring adopted a subscribed baseline across warm succession,
+    /// cleared when a live subscriber attaches. Keeps back-to-back successions
+    /// inside the subscriber's redial floor from dropping Window B edits.
+    handover_pending_since: Option<Instant>,
+    /// When the last live subscriber disconnected from this ring.
+    last_unsubscribed: Option<Instant>,
+}
+
 #[derive(Debug)]
 struct RingState {
     ring: RootRing,
@@ -124,12 +145,33 @@ struct RingState {
     /// the [`DETECT_FLOOR_CADENCE`] fallback clock's anchor. `None` until
     /// the first cycle, so the backstop never pre-empts priming.
     last_floor: Option<Instant>,
-    /// Set when this ring adopted a subscribed baseline across warm succession,
-    /// cleared when a live subscriber attaches. Keeps back-to-back successions
-    /// inside the subscriber's redial floor from dropping Window B edits.
-    handover_pending_since: Option<Instant>,
-    /// When the last live subscriber disconnected from this ring.
-    last_unsubscribed: Option<Instant>,
+}
+
+/// Guard over [`RingState`] that mirrors `ring.seq()` into the lock-free
+/// atomic mirror before releasing the mutex.
+struct StateGuard<'a> {
+    guard: MutexGuard<'a, RingState>,
+    seq: &'a AtomicU64,
+}
+
+impl std::ops::Deref for StateGuard<'_> {
+    type Target = RingState;
+
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for StateGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl Drop for StateGuard<'_> {
+    fn drop(&mut self) {
+        self.seq.store(self.guard.ring.seq(), Ordering::Release);
+    }
 }
 
 /// Outcome of [`WorkspaceRing::sync_baseline_silent`].
@@ -163,7 +205,11 @@ impl SubGuard {
 impl Drop for SubGuard {
     fn drop(&mut self) {
         if self.ring.subscribers.fetch_sub(1, Ordering::SeqCst) == 1 {
-            self.ring.state().last_unsubscribed = Some(Instant::now());
+            self.ring
+                .handover
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .last_unsubscribed = Some(Instant::now());
         }
     }
 }
@@ -193,15 +239,19 @@ impl WorkspaceRing {
             || WatchState::new(root),
             |retention| WatchState::with_retention(root, retention.clone()),
         );
+        let ring = RootRing::new();
+        let instance = ring.instance().to_owned();
+        let seq = ring.seq();
         WorkspaceRing {
             state: Mutex::new(RingState {
-                ring: RootRing::new(),
+                ring,
                 watch,
                 last_detect: None,
                 last_floor: None,
-                handover_pending_since: None,
-                last_unsubscribed: None,
             }),
+            instance,
+            seq: AtomicU64::new(seq),
+            handover: Mutex::new(HandoverTiming::default()),
             cycle_gate: Mutex::new(()),
             retention,
             subscribers: AtomicUsize::new(0),
@@ -220,9 +270,23 @@ impl WorkspaceRing {
         }
     }
 
-    fn state(&self) -> MutexGuard<'_, RingState> {
+    fn state(&self) -> StateGuard<'_> {
         // Poisoned = detector panicked mid-cycle. `RootRing` invariants hold
         // (append + bounded evict); recover rather than leave the workspace dead.
+        // The wait is the slow-op ledger's `ring.state.wait` phase.
+        let wait = timing::op::phase("ring.state.wait");
+        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        wait.stop();
+        StateGuard {
+            guard,
+            seq: &self.seq,
+        }
+    }
+
+    /// Test seam: hold `self.state` as a long `reconcile_delta` does, without
+    /// exposing `RingState`.
+    #[cfg(test)]
+    pub(crate) fn hold_state_for_test(&self) -> impl Drop + '_ {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -257,16 +321,30 @@ impl WorkspaceRing {
     }
 
     /// Tip seq — position a `sub` with no catchup anchors at.
+    ///
+    /// Served lock-free from the atomic mirror updated on every state release
+    /// so `DomainCache::stamp_advance` under the memo lock never parks behind
+    /// a long `reconcile_delta`.
     #[must_use]
     pub fn seq(&self) -> u64 {
-        self.state().ring.seq()
+        self.seq.load(Ordering::Acquire)
     }
 
     /// This epoch's tree instance id (B-01) — taught on the `sub` ack, and
     /// the identity every resumption cursor must echo.
+    ///
+    /// Immutable for the ring's lifetime and served lock-free so
+    /// `Registry::patched_cache_within` never parks on `ring.state` while
+    /// holding the workspace memo lock.
     #[must_use]
     pub fn instance(&self) -> String {
-        self.state().ring.instance().to_string()
+        self.instance.clone()
+    }
+
+    /// Borrow this epoch's immutable tree instance id without allocating.
+    #[must_use]
+    pub(crate) fn instance_str(&self) -> &str {
+        &self.instance
     }
 
     /// §7.1 + B-01 anchor law, delegated to the shared ring: instance before
@@ -279,7 +357,10 @@ impl WorkspaceRing {
     /// Register a subscription. Guard lifetime is the subscription's.
     pub fn subscribe(self: &Arc<Self>) -> SubGuard {
         self.subscribers.fetch_add(1, Ordering::SeqCst);
-        self.state().handover_pending_since = None;
+        self.handover
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .handover_pending_since = None;
         SubGuard {
             ring: Arc::clone(self),
         }
@@ -300,7 +381,10 @@ impl WorkspaceRing {
     /// Mark this ring as carrying a subscribed baseline handed over from a
     /// predecessor daemon whose client has not redialed yet.
     pub(crate) fn mark_handover_pending(&self) {
-        self.state().handover_pending_since = Some(Instant::now());
+        self.handover
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .handover_pending_since = Some(Instant::now());
     }
 
     /// Should warm succession carry and flush this ring's baseline?
@@ -314,16 +398,16 @@ impl WorkspaceRing {
         if self.has_subscribers() {
             return true;
         }
-        let state = self.state();
-        if state.watch.root().is_none() {
-            return false;
-        }
-        state
-            .handover_pending_since
-            .is_some_and(|at| at.elapsed() < HANDOVER_REDIAL_GRACE)
-            || state
-                .last_unsubscribed
+        let in_grace = {
+            let handover = self.handover.lock().unwrap_or_else(PoisonError::into_inner);
+            handover
+                .handover_pending_since
                 .is_some_and(|at| at.elapsed() < HANDOVER_REDIAL_GRACE)
+                || handover
+                    .last_unsubscribed
+                    .is_some_and(|at| at.elapsed() < HANDOVER_REDIAL_GRACE)
+        };
+        in_grace && self.state().watch.root().is_some()
     }
 
     /// Undelivered frames retained on an un-redialed handover ring (empty when
@@ -1576,6 +1660,85 @@ mod tests {
                 ("d.md".to_owned(), wire::FileChange::Created),
                 ("e.md".to_owned(), wire::FileChange::Deleted),
             ]
+        );
+    }
+
+    /// `instance`, `seq`, and `subscribe` never park behind a long
+    /// `reconcile_delta` holding `ring.state`: cache borrows and stamp
+    /// advances run under the memo lock and must stay lock-free against the
+    /// ring state mutex.
+    #[test]
+    fn instance_seq_and_subscribe_do_not_block_while_ring_state_is_held() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = workspace(tmp.path(), &[("a.md", "# A\n")]);
+        let ring = Arc::new(WorkspaceRing::new(&ws));
+
+        let hold = ring.hold_state_for_test();
+        let (done_tx, done_rx) = mpsc::channel();
+        let other = Arc::clone(&ring);
+        let worker = std::thread::spawn(move || {
+            let instance = other.instance();
+            let instance_str = other.instance_str().to_owned();
+            let seq = other.seq();
+            let sub = other.subscribe();
+            let has_sub = other.has_subscribers();
+            drop(sub);
+            let _ = done_tx.send((instance, instance_str, seq, has_sub));
+        });
+        let (instance, instance_str, seq, has_sub) = done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("instance/seq/subscribe must not block while ring.state is held");
+        drop(hold);
+        worker.join().unwrap();
+
+        assert_ne!(instance, "");
+        assert_eq!(instance, instance_str);
+        assert_eq!(seq, 0);
+        assert!(has_sub);
+
+        let before = Root("b3a:before".to_owned());
+        let after = Root("b3a:after".to_owned());
+        let frame = batch_frame(&ring, &before, &after, &["a.md"]);
+        let expected_seq = frame.delta.seq;
+        ring.advance(frame);
+        assert_eq!(
+            ring.seq(),
+            expected_seq,
+            "the atomic seq mirror advances on state release"
+        );
+    }
+
+    /// Any served op that does wait on `ring.state` charges `ring.state.wait`
+    /// onto its slow-op ledger.
+    #[test]
+    fn ring_state_wait_is_charged_to_the_slow_op_ledger() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = workspace(tmp.path(), &[("a.md", "# A\n")]);
+        let ring = Arc::new(WorkspaceRing::new(&ws));
+
+        let (held_tx, held_rx) = mpsc::channel();
+        let holder_ring = Arc::clone(&ring);
+        let holder = std::thread::spawn(move || {
+            let _guard = holder_ring.hold_state_for_test();
+            held_tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(30));
+        });
+        held_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let ledger = timing::op::begin();
+        let _ = ring.heap_bytes();
+        let rendered = ledger.render();
+        holder.join().unwrap();
+
+        let wait_us: u64 = rendered
+            .split_whitespace()
+            .find_map(|tok| tok.strip_prefix("ring.state.wait="))
+            .and_then(|v| v.split('x').next())
+            .and_then(|v| v.parse().ok())
+            .unwrap_or_else(|| panic!("expected ring.state.wait in ledger: {rendered}"));
+        assert!(
+            wait_us >= 15_000,
+            "ring.state.wait={wait_us} us did not capture the 30 ms hold: {rendered}"
         );
     }
 }
