@@ -1412,6 +1412,18 @@ impl WorkspaceFeed {
     }
 
     /// The published counters.
+    /// Whether the feed has a pending batch large enough (or an all-dirty
+    /// collapse) that a read of an untouched document should serve at the last
+    /// vouched generation and kick the refresh in the background.
+    pub(crate) fn has_batch_pending(&self, min_paths: usize) -> bool {
+        let s = self
+            .sync
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        s.doubt.is_some() || s.dirty.len() >= min_paths
+    }
+
     pub(crate) fn stats(&self) -> FeedStats {
         let s = self
             .sync

@@ -3245,27 +3245,16 @@ fn dispatch_read(
             "no workspace bound — send `hello` with a `workspace` first",
         ));
     };
-    // The document a read names is checked against disk before its currency
-    // pass (merkle-spec §6.7, the named document).
-    match &op {
-        Op::Toc { path }
-        | Op::Cat { path, .. }
-        | Op::Extract { path, .. }
-        | Op::Read { path, .. } => {
-            registry.sight_named(ws, Path::new(&path.0));
-        }
-        _ => {}
-    }
     match op {
-        Op::Toc { path } => warm_engine_read(registry, ws, |engine| {
+        Op::Toc { path } => warm_engine_read_named(registry, ws, &path, |engine| {
             with_engine_document(engine, ws, &path, |doc| {
                 Ok(wire_serve::read::toc(doc, &path, &engine_root(engine)))
             })
         }),
-        Op::Cat { path, sec } => warm_engine_read(registry, ws, |engine| {
+        Op::Cat { path, sec } => warm_engine_read_named(registry, ws, &path, |engine| {
             with_engine_document(engine, ws, &path, |doc| wire_serve::read::cat(doc, sec))
         }),
-        Op::Extract { path, kinds } => warm_engine_read(registry, ws, |engine| {
+        Op::Extract { path, kinds } => warm_engine_read_named(registry, ws, &path, |engine| {
             with_engine_document(engine, ws, &path, |doc| {
                 Ok(wire_serve::read::extract(doc, &path, kinds, v3))
             })
@@ -3714,7 +3703,7 @@ fn composed_read_warm(
     path: &wire::Path,
     params: &wire_serve::read::ReadParams,
 ) -> Result<ResponseBody, Box<ErrorBody>> {
-    warm_engine_read(registry, ws, |engine| {
+    warm_engine_read_named(registry, ws, path, |engine| {
         with_engine_document(engine, ws, path, |doc| {
             // S10: claim-link colors from the same generation (D6).
             let decorations =
@@ -3787,7 +3776,37 @@ fn warm_engine_read<R>(
         .ok_or_else(reaped_between_warm_and_serve)?;
     // Hydration and projection can block; the selected generation outlives
     // publication/reap without retaining the global engine-map read lock.
-    f(&engine)
+    let serving = timing::op::phase("read.serve");
+    let answer = f(&engine);
+    serving.stop();
+    answer
+}
+
+/// Named-document read door (`toc`, `cat`, `extract`, `read`): while a batch
+/// apply or corpus rebuild is active (or a large pending batch is queued on
+/// the live feed), serve from the last vouched resident engine when the named
+/// document and domain config still match that engine's leaf digests on disk.
+/// Otherwise run the named-document sight check and full [`warm_engine_read`].
+fn warm_engine_read_named<R>(
+    registry: &Registry,
+    canonical: &Path,
+    path: &wire::Path,
+    f: impl FnOnce(&WorkspaceEngine) -> Result<R, Box<ErrorBody>>,
+) -> Result<R, Box<ErrorBody>> {
+    cold_gate_wire(registry, canonical)?;
+    let rel = Path::new(&path.0);
+    if let Some(engine) = registry.vouched_engine_during_batch(canonical, rel) {
+        let bypass = timing::op::phase("read.last_vouched");
+        let serving = timing::op::phase("read.serve");
+        let answer = f(&engine);
+        serving.stop();
+        bypass.stop();
+        return answer;
+    }
+    // The document a read names is checked against disk before its currency
+    // pass (merkle-spec §6.7, the named document).
+    registry.sight_named(canonical, rel);
+    warm_engine_read(registry, canonical, f)
 }
 
 /// [`warm_engine_read`]'s explicit-Arc form: the cold gate, the warm, then the
@@ -6003,5 +6022,312 @@ mod residency_activation_tests {
             "must never silently adopt DiskMoved baseline after MAX_ADOPT_RESYNCS (grants={grants}, aborts={aborts})"
         );
         assert_eq!(aborts, MAX_ADOPT_RESYNCS + 1);
+    }
+}
+
+#[cfg(test)]
+mod read_during_batch_apply_tests {
+    use super::{Config, RunningServer, serve_wire, slow_op_test};
+    use crate::registry::BATCH_APPLY_THRESHOLD;
+    use serde_json::{Map, Value, json};
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+    use std::path::{Path, PathBuf};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+    use wire_serve::rev::Rev;
+
+    #[allow(clippy::duration_suboptimal_units)]
+    fn test_config(tmp: &tempfile::TempDir) -> Config {
+        let forever = Duration::from_secs(365 * 24 * 60 * 60);
+        let dir = tmp.path().join("registry");
+        let mut config = Config::for_cache_root(tmp.path().join("cache"));
+        config.socket_path = dir.join("daemon.sock");
+        config.state_path = dir.join("state.json");
+        config.idle_threshold = forever;
+        config.reap_interval = forever;
+        config.prewarm_interval = forever;
+        config.prewarm_quiet_max = forever;
+        config.idle_exit = None;
+        config.drain_cold_builds = Duration::from_secs(30);
+        config
+    }
+
+    fn write_ws(tmp: &tempfile::TempDir, files: &[(&str, &str)]) -> PathBuf {
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        for (rel, content) in files {
+            let path = ws.join(rel);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(path, content).unwrap();
+        }
+        workspace::canonicalize(&ws).unwrap()
+    }
+
+    fn call(sock: &Path, ws: &Path, req: &Value) -> Value {
+        let stream = UnixStream::connect(sock).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut writer = stream.try_clone().unwrap();
+        let mut reader = BufReader::new(stream);
+        let hello = format!(
+            "{}\n",
+            json!({"op":"hello","proto":1,"contract":"v3","workspace":ws.to_str().unwrap()})
+        );
+        writer.write_all(hello.as_bytes()).unwrap();
+        writer.flush().unwrap();
+        let mut ack = String::new();
+        reader.read_line(&mut ack).unwrap();
+        let line = format!("{req}\n");
+        writer.write_all(line.as_bytes()).unwrap();
+        writer.flush().unwrap();
+        let mut resp = String::new();
+        reader.read_line(&mut resp).unwrap();
+        serde_json::from_str(&resp).unwrap()
+    }
+
+    /// While another caller holds the workspace memo lock (standing in for a
+    /// long batch `memo.apply`), `cat` and `read` for an untouched document
+    /// serve immediately from the last vouched generation; a read for a
+    /// document modified on disk falls through and observes the new bytes once
+    /// the memo lock releases.
+    #[test]
+    fn named_reads_serve_last_vouched_during_memo_hold_and_wait_for_modified_doc() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = write_ws(
+            &tmp,
+            &[
+                ("hooks.md", "# Hooks\n\nsteady body\n"),
+                ("changed.md", "# Changed\n\nold body\n"),
+            ],
+        );
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let sock = server.socket_path().to_path_buf();
+        server.registry().warm_or_build(&ws).unwrap();
+        let vouched_root = server
+            .registry()
+            .engine_snapshot(&ws)
+            .unwrap()
+            .at_fingerprint
+            .0
+            .clone();
+
+        // Hold the shared memo lock as a batch apply does.
+        let cache = server.registry().domain_cache(&ws);
+        let (held_tx, held_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _guard = cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            held_tx.send(()).unwrap();
+            let _ = release_rx.recv_timeout(Duration::from_secs(10));
+        });
+        held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // Untouched document serves immediately while memo is held.
+        let t0 = Instant::now();
+        let cat = call(&sock, &ws, &json!({"op":"cat","path":"hooks.md"}));
+        let read = call(&sock, &ws, &json!({"op":"read","path":"hooks.md"}));
+        let elapsed = t0.elapsed();
+        assert_eq!(cat["ok"], json!(true), "cat must succeed: {cat}");
+        assert_eq!(read["ok"], json!(true), "read must succeed: {read}");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "untouched reads must not park on memo hold: {elapsed:?}"
+        );
+        assert_eq!(read["body"]["root"], json!(vouched_root));
+
+        // Modify `changed.md` on disk while memo is still held: a read of
+        // `changed.md` must NOT serve the stale generation.
+        std::fs::write(ws.join("changed.md"), "# Changed\n\nnew body\n").unwrap();
+        let (ans_tx, ans_rx) = mpsc::channel();
+        let sock2 = sock.clone();
+        let ws2 = ws.clone();
+        let waiter = std::thread::spawn(move || {
+            let resp = call(&sock2, &ws2, &json!({"op":"cat","path":"changed.md"}));
+            let _ = ans_tx.send(resp);
+        });
+        assert!(
+            ans_rx.recv_timeout(Duration::from_millis(120)).is_err(),
+            "a read of a modified document must wait for the apply rather than serve stale bytes"
+        );
+
+        // Release memo hold: the waiting read observes the new bytes.
+        drop(release_tx);
+        holder.join().unwrap();
+        let resp = ans_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("modified read finishes once memo releases");
+        waiter.join().unwrap();
+        assert_eq!(resp["ok"], json!(true), "{resp}");
+        assert!(
+            resp.to_string().contains("new body"),
+            "must observe updated bytes: {resp}"
+        );
+
+        // Domain config change must also fall through instead of serving stale.
+        let cache = server.registry().domain_cache(&ws);
+        let _hold = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::fs::create_dir_all(ws.join("meridian")).unwrap();
+        std::fs::write(ws.join("meridian/domain.md"), "# Domain\n\nignore: []\n").unwrap();
+        assert!(
+            server
+                .registry()
+                .vouched_engine_during_batch(&ws, Path::new("hooks.md"))
+                .is_none(),
+            "domain config change must fall through to the full currency pass"
+        );
+        drop(_hold);
+        server.shutdown();
+    }
+
+    /// While a `WarmFlight::Build` rebuild is parked mid-flight, `cat` and
+    /// `read` for an untouched document serve immediately from the last
+    /// vouched generation instead of blocking in `warm.flight.wait`.
+    #[test]
+    fn named_reads_serve_last_vouched_during_in_flight_warm_rebuild() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = write_ws(
+            &tmp,
+            &[
+                ("hooks.md", "# Hooks\n\nsteady\n"),
+                ("other.md", "# Other\n\nv1\n"),
+            ],
+        );
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let sock = server.socket_path().to_path_buf();
+        server.registry().warm_or_build(&ws).unwrap();
+
+        std::fs::write(ws.join("other.md"), "# Other\n\nv2\n").unwrap();
+        let (arrived_tx, arrived_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        *server.registry().pause_before_insert.lock().unwrap() = Some((arrived_tx, release_rx));
+        let reg = server.registry();
+        let ws_bg = ws.clone();
+        let builder = std::thread::spawn(move || reg.warm_or_build(&ws_bg));
+        arrived_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("builder parked inside WarmFlight::Build");
+
+        let cat = call(&sock, &ws, &json!({"op":"cat","path":"hooks.md"}));
+        let read = call(&sock, &ws, &json!({"op":"read","path":"hooks.md"}));
+        assert_eq!(cat["ok"], json!(true), "{cat}");
+        assert_eq!(read["ok"], json!(true), "{read}");
+
+        release_tx.send(()).unwrap();
+        builder.join().unwrap().unwrap();
+        server.shutdown();
+    }
+
+    /// A large pending batch (`>= BATCH_APPLY_THRESHOLD` dirty members) on the
+    /// live feed lets an untouched read serve at the last vouched generation
+    /// immediately and kicks a single-flight background warm.
+    #[test]
+    fn large_pending_batch_serves_last_vouched_and_kicks_background_warm() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut files: Vec<(String, String)> = vec![("hooks.md".into(), "# Hooks\n\nsteady\n".into())];
+        for i in 0..(BATCH_APPLY_THRESHOLD + 8) {
+            files.push((format!("doc_{i:03}.md"), format!("# Doc {i}\n\nv1\n")));
+        }
+        let refs: Vec<(&str, &str)> = files.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let ws = write_ws(&tmp, &refs);
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let sock = server.socket_path().to_path_buf();
+        server.registry().warm_or_build(&ws).unwrap();
+        let before_root = server
+            .registry()
+            .engine_snapshot(&ws)
+            .unwrap()
+            .at_fingerprint
+            .0
+            .clone();
+
+        let mut dirty = Vec::new();
+        for i in 0..(BATCH_APPLY_THRESHOLD + 4) {
+            let rel = format!("doc_{i:03}.md");
+            std::fs::write(ws.join(&rel), format!("# Doc {i}\n\nv2\n")).unwrap();
+            dirty.push(PathBuf::from(rel));
+        }
+        let _ = server.registry().note_dirty(&ws, &dirty);
+
+        let read = call(&sock, &ws, &json!({"op":"read","path":"hooks.md"}));
+        assert_eq!(read["ok"], json!(true), "{read}");
+        assert_eq!(
+            read["body"]["root"],
+            json!(before_root),
+            "served from the last vouched generation"
+        );
+
+        // Wait for the background batch warm to land the new generation.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while server
+            .registry()
+            .engine_snapshot(&ws)
+            .unwrap()
+            .at_fingerprint
+            .0
+            == before_root
+        {
+            assert!(
+                Instant::now() < deadline,
+                "background batch warm did not publish the new generation"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(server.registry().drain_cold_builds(Duration::from_secs(10)));
+        server.shutdown();
+    }
+
+    /// The slow-op ledger names `rings.wait`, `memo.stamps`, `warm.build`,
+    /// `warm.release`, and `read.serve` on a slow `cat` that triggers an
+    /// incremental rebuild.
+    #[test]
+    fn slow_op_cat_ledger_accounts_for_build_release_stamps_and_serve() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = write_ws(&tmp, &[("hooks.md", "# Hooks\n\nv1\n")]);
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let reg = server.registry();
+        reg.warm_or_build(&ws).unwrap();
+        let _ = reg.ring(&ws);
+
+        // Move one member so the next `cat` runs an incremental rebuild.
+        std::fs::write(ws.join("hooks.md"), "# Hooks\n\nv2\n").unwrap();
+
+        slow_op_test::THRESHOLD.with(|t| t.set(Some(Duration::ZERO)));
+        slow_op_test::LINES.with(|l| l.borrow_mut().clear());
+        let mut armed = None;
+        let obj: Map<String, Value> = serde_json::from_value(json!({
+            "id": 1,
+            "op": "cat",
+            "path": "hooks.md",
+        }))
+        .unwrap();
+        let (resp, _) = serve_wire(&reg, Some(&ws), &mut armed, &obj, Rev::V3, None);
+        slow_op_test::THRESHOLD.with(|t| t.set(None));
+        let lines = slow_op_test::LINES.with(|l| l.borrow().clone());
+        assert!(resp.ok, "cat succeeded: {resp:?}");
+        let line = lines
+            .iter()
+            .find(|l| l.contains("slow op cat"))
+            .unwrap_or_else(|| panic!("expected slow op cat line: {lines:?}"));
+        for phase in [
+            "rings.wait=",
+            "memo.stamps=",
+            "warm.build=",
+            "warm.release=",
+            "read.serve=",
+        ] {
+            assert!(
+                line.contains(phase),
+                "slow op cat missing {phase}: {line}"
+            );
+        }
+        server.shutdown();
     }
 }
