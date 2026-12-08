@@ -6765,6 +6765,57 @@ mod engine_tests {
         assert_eq!(sql_memory_limit(&reg, &ws[2]), "256.0 MiB");
     }
 
+    /// A separate body-cache cap on the residency controller does not shrink
+    /// the `DuckDB` SQL pool: each cache still sizes L = clamp(B/32, 256 MiB,
+    /// 2 GiB) from the host budget B (`MRD_RESIDENCY_HOST_BYTES`) (merkle-spec
+    /// §6.4).
+    #[test]
+    fn body_cap_keeps_sql_pool_sized_from_host_budget() {
+        let home = tempfile::tempdir().unwrap();
+        let cache_root = home.path().join("cache");
+        fs::create_dir_all(&cache_root).unwrap();
+        let host_budget: usize = 32 << 30;
+        let body_cap: usize = 256 << 20;
+        let host = Arc::new(crate::residency::Host::new(
+            crate::residency::controller::Controller::with_body_cap(host_budget, body_cap),
+            crate::raw_store::RawStore::new(&home.path().join("backing")).unwrap(),
+        ));
+        let reg = Registry::new(
+            StateStore::new(home.path().join("state.json")),
+            cache_root,
+            Vec::new(),
+        )
+        .with_residency(Some(host));
+        let expected = crate::residency::SqlBudget::for_budget(host_budget).expect("a budget");
+        assert_eq!(expected.cache_limit, 1 << 30);
+        assert_eq!(reg.sql_budget, Some(expected));
+        assert_eq!(
+            reg.residency_controller().unwrap().report().body_cap,
+            body_cap
+        );
+        let ws = three_workspaces(&reg, home.path());
+        let store = reg.sql_store(&ws[0]).expect("the sql cache opens");
+        let store = store.lock().unwrap();
+        assert_eq!(store.memory_limit(), Some(1 << 30));
+        let setting: String = store
+            .connection()
+            .query_row("SELECT current_setting('memory_limit')::VARCHAR", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        store
+            .connection()
+            .execute_batch("SET memory_limit='1073741824B'")
+            .unwrap();
+        let expected_setting: String = store
+            .connection()
+            .query_row("SELECT current_setting('memory_limit')::VARCHAR", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(setting, expected_setting, "DuckDB pool stays B/32 (1 GiB)");
+    }
+
     /// Without a host B is the machine's physical memory: each SQL cache
     /// runs under that B's steady limit, never `DuckDB`'s default of 80% of
     /// RAM, and an append escalates up to half of it (merkle-spec §6.4, the

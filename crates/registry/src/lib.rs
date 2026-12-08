@@ -77,10 +77,10 @@ pub use pins_op::pin_row;
 pub use protocol::{DenyKind, Request, Response, TrimReport, WorkspaceEntry};
 pub use registry::{RegisterOutcome, Registry, ResolveOutcome};
 pub use server::{
-    Config, DRAIN_COLD_BUILDS_ENV, IDLE_EXIT_ENV, MAX_RESIDENT_BYTES_ENV, RESIDENCY_HOST_BYTES_ENV,
-    RunningServer, ServeOutcome, default_socket_path, in_process_registry, published_socket_path,
-    reachable_socket_path, serve_lines, socket_path_for_cache_root, socket_path_under_home,
-    socket_pointer_path,
+    Config, DRAIN_COLD_BUILDS_ENV, IDLE_EXIT_ENV, MAX_RESIDENT_BYTES_ENV,
+    RESIDENCY_BODY_CAP_BYTES_ENV, RESIDENCY_HOST_BYTES_ENV, RunningServer, ServeOutcome,
+    default_socket_path, in_process_registry, published_socket_path, reachable_socket_path,
+    serve_lines, socket_path_for_cache_root, socket_path_under_home, socket_pointer_path,
 };
 #[cfg(feature = "test-support")]
 pub use test_support::TestServer;

@@ -83,6 +83,10 @@ pub struct Floor {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Report {
     pub limit: usize,
+    /// Cap on reclaimable cached bodies (unpinned body + sole-owned raw), in
+    /// bytes; `0` disables the separate cap.
+    #[serde(default)]
+    pub body_cap: usize,
     pub floor: usize,
     pub raw: usize,
     pub bodies: usize,
@@ -190,8 +194,15 @@ impl Failure {
 impl Controller {
     #[must_use]
     pub fn new(limit: usize) -> Self {
+        Self::with_body_cap(limit, 0)
+    }
+
+    /// Construct a controller with total budget `limit` and a separate cap
+    /// `body_cap` on reclaimable cached bodies (`0` disables the separate cap).
+    #[must_use]
+    pub fn with_body_cap(limit: usize, body_cap: usize) -> Self {
         Self(Arc::new(Control {
-            ledger: Mutex::new(Ledger::new(limit)),
+            ledger: Mutex::new(Ledger::new(limit, body_cap)),
         }))
     }
 
@@ -256,6 +267,15 @@ impl Controller {
         let mut state = lock(&self.0.ledger);
         state.limit = limit;
         state.clear_transient_if_unused();
+        drop(state);
+        self.trim();
+    }
+
+    /// Update the cap on reclaimable cached bodies (`0` disables it) and shed
+    /// unpinned bodies above the new cap.
+    pub fn set_body_cap(&self, body_cap: usize) {
+        let mut state = lock(&self.0.ledger);
+        state.body_cap = body_cap;
         drop(state);
         self.trim();
     }
@@ -397,6 +417,7 @@ impl Controller {
             let mut state = lock(&self.0.ledger);
             state.clear_transient_if_unused();
             let over = state.limit != 0 && state.total_exact() > state.limit as u128;
+            let body_over = state.body_cap != 0 && state.reclaimable_bytes > state.body_cap as u128;
             let transient_ready = state.limit != 0
                 && state.transient.is_some_and(|key| {
                     state.rows.get(&key).is_some_and(|row| {
@@ -404,7 +425,11 @@ impl Controller {
                     })
                 });
             if state.reclaimable == 0
-                || (!over && !for_admission && !transient_ready && state.forced.is_empty())
+                || (!over
+                    && !body_over
+                    && !for_admission
+                    && !transient_ready
+                    && state.forced.is_empty())
             {
                 return false;
             }
@@ -430,7 +455,7 @@ impl Controller {
                 let forced =
                     row.force_shed || (state.limit != 0 && state.transient == Some(current));
                 if idle(row)
-                    && (over || for_admission || forced)
+                    && (over || body_over || for_admission || forced)
                     && let Some(ticket) = row.resident.eviction_ticket()
                 {
                     selected = Some((current, row.resident.clone(), ticket));

@@ -55,6 +55,7 @@ pub(super) struct Permit {
 #[derive(Debug)]
 pub(super) struct Ledger {
     pub(super) limit: usize,
+    pub(super) body_cap: usize,
     pub(super) rows: Table<Key, Row>,
     pub(super) raw: Table<usize, Raw>,
     // Canonical raw allocation and record count per retained byte identity.
@@ -91,9 +92,10 @@ pub(super) struct Ledger {
 }
 
 impl Ledger {
-    pub(super) fn new(limit: usize) -> Self {
+    pub(super) fn new(limit: usize, body_cap: usize) -> Self {
         Self {
             limit,
+            body_cap,
             rows: Table::with_hasher(RandomState::new()),
             raw: Table::with_hasher(RandomState::new()),
             raw_versions: Table::with_hasher(RandomState::new()),
@@ -548,6 +550,7 @@ impl Ledger {
         .saturating_add(self.detached_body);
         Report {
             limit: self.limit,
+            body_cap: self.body_cap,
             floor,
             raw,
             bodies,

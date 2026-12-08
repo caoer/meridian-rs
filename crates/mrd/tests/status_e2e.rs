@@ -929,6 +929,35 @@ fn status_residency_prints_a_running_daemons_controller_report() {
     );
 }
 
+#[test]
+fn status_residency_prints_body_cap_when_set() {
+    let sb = sandbox();
+    let ws = anchored(&sb, "body-cap");
+    let mut report = a_report();
+    report["body_cap"] = serde_json::json!(2_147_483_648_u64);
+    fake_daemon(&sb, report);
+
+    let out = sb.run(&ws, &["status", "--residency"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let so = stdout(&out);
+    assert!(
+        so.contains(
+            "  residency: floor 388972 / limit 2147483648 · bodies 1048576 / cap 2147483648 · \
+             pinned 5 · reserved 11 · overage 0 · floor-overage 0 · peak-overruns 3 \
+             (shortfall 4096)\n"
+        ),
+        "the residency line with body_cap: {so}"
+    );
+
+    let out = sb.run(&ws, &["status", "--residency", "--json"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let doc: serde_json::Value = serde_json::from_str(&stdout(&out)).expect("status json");
+    assert_eq!(
+        doc["residency"]["report"]["body_cap"],
+        serde_json::json!(2_147_483_648_u64)
+    );
+}
+
 /// `status --residency` reads the daemon alone: no summary is gathered (on a
 /// large root its corpus build held the reading past every caller's timeout),
 /// so neither face carries a summary axis, and `--cwd` is a bad invocation.
