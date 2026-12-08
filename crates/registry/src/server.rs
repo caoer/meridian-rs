@@ -6209,19 +6209,20 @@ mod read_during_batch_apply_tests {
         let (release_tx, release_rx) = mpsc::channel();
         *server.registry().pause_before_insert.lock().unwrap() = Some((arrived_tx, release_rx));
         let reg = server.registry();
-        let ws_bg = ws.clone();
-        let builder = std::thread::spawn(move || reg.warm_or_build(&ws_bg));
-        arrived_rx
-            .recv_timeout(Duration::from_secs(10))
-            .expect("builder parked inside WarmFlight::Build");
+        std::thread::scope(|scope| {
+            let builder = scope.spawn(|| reg.warm_or_build(&ws));
+            arrived_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("builder parked inside WarmFlight::Build");
 
-        let cat = call(&sock, &ws, &json!({"op":"cat","path":"hooks.md"}));
-        let read = call(&sock, &ws, &json!({"op":"read","path":"hooks.md"}));
-        assert_eq!(cat["ok"], json!(true), "{cat}");
-        assert_eq!(read["ok"], json!(true), "{read}");
+            let cat = call(&sock, &ws, &json!({"op":"cat","path":"hooks.md"}));
+            let read = call(&sock, &ws, &json!({"op":"read","path":"hooks.md"}));
+            assert_eq!(cat["ok"], json!(true), "{cat}");
+            assert_eq!(read["ok"], json!(true), "{read}");
 
-        release_tx.send(()).unwrap();
-        builder.join().unwrap().unwrap();
+            release_tx.send(()).unwrap();
+            builder.join().unwrap().unwrap();
+        });
         server.shutdown();
     }
 
@@ -6312,7 +6313,7 @@ mod read_during_batch_apply_tests {
             "path": "hooks.md",
         }))
         .unwrap();
-        let (resp, _) = serve_wire(&reg, Some(&ws), &mut armed, &obj, Rev::V3, None);
+        let (resp, _) = serve_wire(reg, Some(&ws), &mut armed, &obj, Rev::V3, None);
         slow_op_test::THRESHOLD.with(|t| t.set(None));
         let lines = slow_op_test::LINES.with(|l| l.borrow().clone());
         assert!(resp.ok, "cat succeeded: {resp:?}");
