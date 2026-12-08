@@ -3160,9 +3160,9 @@ impl Registry {
             let stamps = timing::op::phase("memo.stamps");
             match ring {
                 Some(ring) => {
-                    let instance = ring.instance_str();
-                    if memo.stamp_instance() != Some(instance) {
-                        memo.bind_stamps(instance, Arc::new(move || ring.seq()));
+                    if memo.stamp_instance() != Some(ring.instance_str()) {
+                        let instance = ring.instance();
+                        memo.bind_stamps(&instance, Arc::new(move || ring.seq()));
                     }
                 }
                 // No live ring: a binding left here would name a dead epoch

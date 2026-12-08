@@ -6231,11 +6231,15 @@ mod read_during_batch_apply_tests {
     #[test]
     fn large_pending_batch_serves_last_vouched_and_kicks_background_warm() {
         let tmp = tempfile::tempdir().unwrap();
-        let mut files: Vec<(String, String)> = vec![("hooks.md".into(), "# Hooks\n\nsteady\n".into())];
+        let mut files: Vec<(String, String)> =
+            vec![("hooks.md".into(), "# Hooks\n\nsteady\n".into())];
         for i in 0..(BATCH_APPLY_THRESHOLD + 8) {
             files.push((format!("doc_{i:03}.md"), format!("# Doc {i}\n\nv1\n")));
         }
-        let refs: Vec<(&str, &str)> = files.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let refs: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
         let ws = write_ws(&tmp, &refs);
         let server = RunningServer::start(test_config(&tmp)).unwrap();
         let sock = server.socket_path().to_path_buf();
@@ -6323,10 +6327,7 @@ mod read_during_batch_apply_tests {
             "warm.release=",
             "read.serve=",
         ] {
-            assert!(
-                line.contains(phase),
-                "slow op cat missing {phase}: {line}"
-            );
+            assert!(line.contains(phase), "slow op cat missing {phase}: {line}");
         }
         server.shutdown();
     }
