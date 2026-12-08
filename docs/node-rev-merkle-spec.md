@@ -1674,17 +1674,19 @@ collapse and `Trusted` guard currency when the memo lock is free), and a batch
 apply or corpus rebuild is in flight (the memo mutex is held, a `WarmFlight`
 rebuild is running, or the live feed holds a large pending dirty-path batch),
 a named-document read (`toc`, `cat`, `extract`, `read`) checks the named
-document and domain config directly against the resident engine's vouched
-`leaves` map on disk without waiting on the memo or warm flight. When both
-match byte-for-byte (regular files with no symlink ancestors), the read serves
-immediately from that last vouched generation (kicking a single-flight
-background warm if a large batch was only pending on the feed) — returning a
-mutually consistent D6 snapshot stamped with that generation's folded root.
-Any read whose named document was added, modified, deleted, whose domain config
-changed, or that arrives while the feed is in doubt or untrusted falls through
-to the full currency pass so it observes the apply and Law A-3c refusals.
-Corpus-wide reads (`root`, `diff`, `links`, `walk`, `pins`, `sql`,
-`check_write`) always run the full currency pass.
+document and `meridian/domain.md` directly against the resident engine's
+vouched `leaves` map on disk (and falls through whenever a legacy
+`mdfs_config.yaml` is present on disk) without waiting on the memo or warm
+flight. When both match byte-for-byte (regular files with no symlink
+ancestors), the read serves immediately from that last vouched generation
+(kicking a single-flight background warm if a large batch was only pending on
+the feed) — returning a mutually consistent D6 snapshot stamped with that
+generation's folded root. Any read whose named document was added, modified,
+deleted, whose `meridian/domain.md` changed, that sees a legacy
+`mdfs_config.yaml` on disk, or that arrives while the feed is in doubt or
+untrusted falls through to the full currency pass so it observes the apply and
+Law A-3c refusals. Corpus-wide reads (`root`, `diff`, `links`, `walk`, `pins`,
+`sql`, `check_write`) always run the full currency pass.
 
 **The cookie holdoff (posture, both doors).** A `CookieTimeout` collapse is
 sticky doubt until the next take, which converts it to a full sweep and clears

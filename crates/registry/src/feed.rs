@@ -1411,7 +1411,6 @@ impl WorkspaceFeed {
         s.rescans.clone()
     }
 
-    /// The published counters.
     /// Whether the feed is currently healthy (not in doubt) and has a pending
     /// batch of dirty paths large enough that a read of an untouched document
     /// should serve at the last vouched generation and kick the refresh in the
@@ -1436,6 +1435,7 @@ impl WorkspaceFeed {
             .is_some()
     }
 
+    /// The published counters.
     pub(crate) fn stats(&self) -> FeedStats {
         let s = self
             .sync

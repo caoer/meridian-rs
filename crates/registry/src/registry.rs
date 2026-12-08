@@ -2227,15 +2227,18 @@ impl Registry {
     #[must_use]
     pub fn drain_cold_builds(&self, timeout: Duration) -> bool {
         let started = Instant::now();
-        let builds = self
-            .cold_builds
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let (_builds, timed) = self
-            .cold_builds_done
-            .wait_timeout_while(builds, timeout, |builds| !builds.in_flight.is_empty())
-            .unwrap_or_else(PoisonError::into_inner);
-        if timed.timed_out() {
+        let timed_out = {
+            let builds = self
+                .cold_builds
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let (_builds, timed) = self
+                .cold_builds_done
+                .wait_timeout_while(builds, timeout, |builds| !builds.in_flight.is_empty())
+                .unwrap_or_else(PoisonError::into_inner);
+            timed.timed_out()
+        };
+        if timed_out {
             return false;
         }
         let left = timeout.saturating_sub(started.elapsed());
@@ -2826,11 +2829,16 @@ impl Registry {
                     warms.remove(&ws);
                 }
                 registry.batch_warms_done.notify_all();
-                if outcome.is_err() {
-                    timing::say!(
+                match outcome {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => timing::say!(
+                        "registry: background batch warm failed for {} ({e})",
+                        ws.display()
+                    ),
+                    Err(_) => timing::say!(
                         "registry: background batch warm panicked for {}",
                         ws.display()
-                    );
+                    ),
                 }
             });
         if spawned.is_err() {

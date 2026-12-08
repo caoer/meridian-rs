@@ -398,16 +398,16 @@ impl WorkspaceRing {
         if self.has_subscribers() {
             return true;
         }
-        if self.state().watch.root().is_none() {
-            return false;
-        }
-        let handover = self.handover.lock().unwrap_or_else(PoisonError::into_inner);
-        handover
-            .handover_pending_since
-            .is_some_and(|at| at.elapsed() < HANDOVER_REDIAL_GRACE)
-            || handover
-                .last_unsubscribed
+        let in_grace = {
+            let handover = self.handover.lock().unwrap_or_else(PoisonError::into_inner);
+            handover
+                .handover_pending_since
                 .is_some_and(|at| at.elapsed() < HANDOVER_REDIAL_GRACE)
+                || handover
+                    .last_unsubscribed
+                    .is_some_and(|at| at.elapsed() < HANDOVER_REDIAL_GRACE)
+        };
+        in_grace && self.state().watch.root().is_some()
     }
 
     /// Undelivered frames retained on an un-redialed handover ring (empty when

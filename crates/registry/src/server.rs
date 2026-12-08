@@ -3754,6 +3754,14 @@ fn warm_engine_read<R>(
     f: impl FnOnce(&WorkspaceEngine) -> Result<R, Box<ErrorBody>>,
 ) -> Result<R, Box<ErrorBody>> {
     cold_gate_wire(registry, canonical)?;
+    warm_engine_read_after_gate(registry, canonical, f)
+}
+
+fn warm_engine_read_after_gate<R>(
+    registry: &Registry,
+    canonical: &Path,
+    f: impl FnOnce(&WorkspaceEngine) -> Result<R, Box<ErrorBody>>,
+) -> Result<R, Box<ErrorBody>> {
     registry
         .warm_or_build(canonical)
         .map_err(|e| warm_err_to_wire(&e))?;
@@ -3786,7 +3794,8 @@ fn warm_engine_read<R>(
 /// apply or corpus rebuild is active (or a large pending batch is queued on
 /// the live feed), serve from the last vouched resident engine when the named
 /// document and domain config still match that engine's leaf digests on disk.
-/// Otherwise run the named-document sight check and full [`warm_engine_read`].
+/// Otherwise run the named-document sight check and full
+/// [`warm_engine_read_after_gate`].
 fn warm_engine_read_named<R>(
     registry: &Registry,
     canonical: &Path,
@@ -3795,8 +3804,8 @@ fn warm_engine_read_named<R>(
 ) -> Result<R, Box<ErrorBody>> {
     cold_gate_wire(registry, canonical)?;
     let rel = Path::new(&path.0);
+    let bypass = timing::op::phase("read.last_vouched");
     if let Some(engine) = registry.vouched_engine_during_batch(canonical, rel) {
-        let bypass = timing::op::phase("read.last_vouched");
         let serving = timing::op::phase("read.serve");
         let answer = f(&engine);
         serving.stop();
@@ -3806,7 +3815,7 @@ fn warm_engine_read_named<R>(
     // The document a read names is checked against disk before its currency
     // pass (merkle-spec §6.7, the named document).
     registry.sight_named(canonical, rel);
-    warm_engine_read(registry, canonical, f)
+    warm_engine_read_after_gate(registry, canonical, f)
 }
 
 /// [`warm_engine_read`]'s explicit-Arc form: the cold gate, the warm, then the
