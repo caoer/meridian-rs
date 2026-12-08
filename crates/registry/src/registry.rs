@@ -2752,7 +2752,7 @@ impl Registry {
         let engine = self.engine_snapshot(canonical)?;
         let (memo_busy, batch_pending) = match self.published_memo(canonical) {
             Some((cache, feed)) => {
-                if feed.as_ref().is_some_and(feed::WorkspaceFeed::in_doubt) {
+                if feed.as_deref().is_some_and(feed::WorkspaceFeed::in_doubt) {
                     return None;
                 }
                 let busy = match cache.try_lock() {
