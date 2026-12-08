@@ -303,6 +303,12 @@ pub struct Config {
     /// has [`RunningServer::start`] install one with that controller limit
     /// when [`Config::residency`] is `None`.
     pub residency_host_bytes: u64,
+    /// Optional override for the residency controller's cap on reclaimable
+    /// cached bodies in bytes (merkle-spec §6.4,
+    /// [`RESIDENCY_BODY_CAP_BYTES_ENV`]): `None` uses the per-host default
+    /// ([`crate::residency::default_body_cap`]), `Some(0)` disables the
+    /// separate cap, and `Some(n)` caps reclaimable bodies at `n` bytes.
+    pub residency_body_cap_bytes: Option<u64>,
     /// History compaction of the sql caches ([`SQL_COMPACTION_ENV`],
     /// `wire-contract.md` § A.11): `Some(m)` rebuilds a cache when
     /// `hist.frontmatter` rows or `hist.body_text` uncompressed bytes reach at
@@ -341,6 +347,7 @@ impl Config {
             max_resident_bytes: crate::DEFAULT_MAX_RESIDENT_BYTES,
             residency: None,
             residency_host_bytes: 0,
+            residency_body_cap_bytes: None,
             sql_compaction: Some(DEFAULT_SQL_COMPACTION),
         }
     }
@@ -381,6 +388,9 @@ impl Config {
         }
         if let Some(raw) = std::env::var_os(RESIDENCY_HOST_BYTES_ENV) {
             config.residency_host_bytes = parse_residency_host_bytes(&raw)?;
+        }
+        if let Some(raw) = std::env::var_os(RESIDENCY_BODY_CAP_BYTES_ENV) {
+            config.residency_body_cap_bytes = Some(parse_residency_body_cap_bytes(&raw)?);
         }
         if let Some(raw) = std::env::var_os(SQL_COMPACTION_ENV) {
             config.sql_compaction = parse_sql_compaction(&raw)?;
@@ -590,6 +600,14 @@ fn parse_sql_compaction(raw: &std::ffi::OsStr) -> io::Result<Option<u64>> {
 /// Unset or `0` installs no host, whatever [`MAX_RESIDENT_BYTES_ENV`] says.
 pub const RESIDENCY_HOST_BYTES_ENV: &str = "MRD_RESIDENCY_HOST_BYTES";
 
+/// The environment variable that overrides [`Config::residency_body_cap_bytes`]:
+/// the residency controller's cap on reclaimable cached bodies in whole bytes
+/// (merkle-spec §6.4). Unset uses [`crate::residency::default_body_cap`] of the
+/// host budget; `0` disables the separate body cap.
+///
+/// Read at exactly one site, [`Config::resolve`].
+pub const RESIDENCY_BODY_CAP_BYTES_ENV: &str = "MRD_RESIDENCY_BODY_CAP_BYTES";
+
 /// The environment variable that overrides [`Config::max_resident_bytes`],
 /// in whole ESTIMATED RESIDENT BYTES — the unit the budget is defined in
 /// ([`crate::DEFAULT_MAX_RESIDENT_BYTES`], which carries the calibration;
@@ -642,6 +660,25 @@ fn parse_residency_host_bytes(raw: &std::ffi::OsStr) -> io::Result<u64> {
         })
 }
 
+/// Parse [`RESIDENCY_BODY_CAP_BYTES_ENV`]'s value as a whole byte count; `0`
+/// disables the separate body cap. Anything else refuses, naming the variable
+/// and the bytes it saw, as [`parse_residency_host_bytes`] does.
+#[allow(clippy::unnecessary_debug_formatting)]
+fn parse_residency_body_cap_bytes(raw: &std::ffi::OsStr) -> io::Result<u64> {
+    raw.to_str()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "{RESIDENCY_BODY_CAP_BYTES_ENV} must be a whole number of bytes \
+                     (0 disables the separate body cap; unset uses the per-host default), \
+                     got {raw:?}"
+                ),
+            )
+        })
+}
+
 /// The residency host a daemon serves through: the one a fixture injected,
 /// else the one [`Config::residency_host_bytes`] asks for, or none. `clear`
 /// only holding the singleton lock ([`install_host`]).
@@ -653,7 +690,17 @@ fn residency_for(
     Ok(match (&config.residency, config.residency_host_bytes) {
         (Some(host), _) => Some(Arc::clone(host)),
         (None, 0) => None,
-        (None, bytes) => Some(Arc::new(install_host(registry_dir, bytes, clear)?)),
+        (None, bytes) => {
+            let body_cap = config
+                .residency_body_cap_bytes
+                .unwrap_or_else(|| crate::residency::default_body_cap(bytes));
+            Some(Arc::new(install_host(
+                registry_dir,
+                bytes,
+                body_cap,
+                clear,
+            )?))
+        }
     })
 }
 
@@ -1341,6 +1388,7 @@ fn warm_beside(
 fn install_host(
     registry_dir: &Path,
     bytes: u64,
+    body_cap_bytes: u64,
     clear: bool,
 ) -> io::Result<crate::residency::Host> {
     let backing = registry_dir.join("backing");
@@ -1362,9 +1410,12 @@ fn install_host(
         clear_dead_stores(registry_dir, None);
     }
     let limit = usize::try_from(bytes).unwrap_or(usize::MAX);
-    timing::say!("registry: residency host installed, limit {limit} bytes");
+    let body_cap = usize::try_from(body_cap_bytes).unwrap_or(usize::MAX);
+    timing::say!(
+        "registry: residency host installed, limit {limit} bytes, body_cap {body_cap} bytes"
+    );
     Ok(crate::residency::Host::new(
-        crate::residency::controller::Controller::new(limit),
+        crate::residency::controller::Controller::with_body_cap(limit, body_cap),
         crate::raw_store::RawStore::new(&backing)?,
     ))
 }
@@ -5536,6 +5587,79 @@ mod residency_activation_tests {
             assert!(message.contains(RESIDENCY_HOST_BYTES_ENV), "{message}");
             assert!(message.contains(&format!("{bad:?}")), "{message}");
         }
+    }
+
+    #[test]
+    fn default_body_cap_scales_with_host_budget() {
+        use crate::residency::default_body_cap;
+        assert_eq!(default_body_cap(0), 0);
+        assert_eq!(default_body_cap(100 << 20), 100 << 20);
+        assert_eq!(default_body_cap(1 << 30), 256 << 20);
+        assert_eq!(default_body_cap(4 << 30), 256 << 20);
+        assert_eq!(default_body_cap(8 << 30), 512 << 20);
+        assert_eq!(default_body_cap(16 << 30), 1 << 30);
+        assert_eq!(default_body_cap(32 << 30), 2 << 30);
+        assert_eq!(default_body_cap(64 << 30), 4 << 30);
+        assert_eq!(default_body_cap(128 << 30), 4 << 30);
+    }
+
+    #[test]
+    fn a_malformed_residency_body_cap_refuses_and_names_what_it_saw() {
+        use super::{RESIDENCY_BODY_CAP_BYTES_ENV, parse_residency_body_cap_bytes};
+        use std::ffi::OsStr;
+        assert_eq!(parse_residency_body_cap_bytes(OsStr::new("0")).unwrap(), 0);
+        assert_eq!(
+            parse_residency_body_cap_bytes(OsStr::new("2147483648")).unwrap(),
+            2_147_483_648
+        );
+        for bad in ["2GiB", "-1", ""] {
+            let err = parse_residency_body_cap_bytes(OsStr::new(bad)).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+            let message = err.to_string();
+            assert!(message.contains(RESIDENCY_BODY_CAP_BYTES_ENV), "{message}");
+            assert!(message.contains(&format!("{bad:?}")), "{message}");
+        }
+    }
+
+    #[test]
+    fn residency_host_applies_default_body_cap_and_override() {
+        // Default: 32 GiB host gets a 2 GiB body cap without setting the override.
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = config(&tmp);
+        cfg.residency_host_bytes = 32 << 30;
+        let server = RunningServer::start(cfg).unwrap();
+        let client = crate::Client::new(server.socket_path().to_path_buf());
+        let (report, _) = client.residency().unwrap();
+        let report = report.expect("host report");
+        assert_eq!(report.limit, 32 << 30);
+        assert_eq!(report.body_cap, 2 << 30);
+        server.shutdown();
+
+        // Explicit positive override.
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = config(&tmp);
+        cfg.residency_host_bytes = 32 << 30;
+        cfg.residency_body_cap_bytes = Some(512 << 20);
+        let server = RunningServer::start(cfg).unwrap();
+        let client = crate::Client::new(server.socket_path().to_path_buf());
+        let (report, _) = client.residency().unwrap();
+        let report = report.expect("host report");
+        assert_eq!(report.limit, 32 << 30);
+        assert_eq!(report.body_cap, 512 << 20);
+        server.shutdown();
+
+        // Explicit 0 disables the separate cap.
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = config(&tmp);
+        cfg.residency_host_bytes = 32 << 30;
+        cfg.residency_body_cap_bytes = Some(0);
+        let server = RunningServer::start(cfg).unwrap();
+        let client = crate::Client::new(server.socket_path().to_path_buf());
+        let (report, _) = client.residency().unwrap();
+        let report = report.expect("host report");
+        assert_eq!(report.limit, 32 << 30);
+        assert_eq!(report.body_cap, 0);
+        server.shutdown();
     }
 
     #[test]

@@ -1381,10 +1381,10 @@ mrd status --residency
 prints
 
 ```
-  residency: floor 388972 / limit 2147483648 · bodies 1048576 · pinned 0 · reserved 0 · overage 0 · floor-overage 0 · peak-overruns 0 (shortfall 0) · sql-escalations 2 (largest 268435456, last 2026-10-08T05:12:03Z) · sql-refused 0
+  residency: floor 388972 / limit 2147483648 · bodies 1048576 / cap 268435456 · pinned 0 · reserved 0 · overage 0 · floor-overage 0 · peak-overruns 0 (shortfall 0) · sql-escalations 2 (largest 268435456, last 2026-10-08T05:12:03Z) · sql-refused 0
 ```
 
-The last two fields are the SQL caches' append escalations
+When `body_cap` is `0` (disabled, or omitted by an older daemon), `/ cap <bytes>` is omitted from the `bodies` segment. The last two fields are the SQL caches' append escalations
 (`node-rev-merkle-spec.md` §6.4, the SQL memory policy): `sql-escalations`
 counts the steps that raised a cache's limit past L, each under its own
 reservation under a host, with the largest raise past L in bytes and the UTC

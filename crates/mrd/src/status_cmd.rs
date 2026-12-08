@@ -214,12 +214,18 @@ impl Residency {
     fn render(&self) -> String {
         match self {
             Self::Report(r, escalations) => {
+                use std::fmt::Write as _;
                 let mut line = format!(
-                    "floor {} / limit {} · bodies {} · pinned {} · reserved {} · overage {} · \
-                     floor-overage {} · peak-overruns {} (shortfall {})",
-                    r.floor,
-                    r.limit,
-                    r.bodies,
+                    "floor {} / limit {} · bodies {}",
+                    r.floor, r.limit, r.bodies
+                );
+                if r.body_cap != 0 {
+                    let _ = write!(line, " / cap {}", r.body_cap);
+                }
+                let _ = write!(
+                    line,
+                    " · pinned {} · reserved {} · overage {} · floor-overage {} · \
+                     peak-overruns {} (shortfall {})",
                     r.pinned,
                     r.reserved,
                     r.overage,

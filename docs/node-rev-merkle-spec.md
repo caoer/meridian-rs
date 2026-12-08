@@ -676,7 +676,22 @@ estimated budget of whole-workspace eviction. A positive value installs one
 host, one controller with that limit and one raw store, and every engine
 generation and watcher baseline is built through it; the budget sweep then
 runs on the floor and does not read `MRD_MAX_RESIDENT_BYTES`. A value that is
-not a whole number of bytes refuses at start. The accounting separates three owners: the non-sheddable
+not a whole number of bytes refuses at start.
+
+A residency host also carries a separate cap on reclaimable cached bodies
+(unpinned parsed bodies plus their sole-owned raw buffers), configured by
+`MRD_RESIDENCY_BODY_CAP_BYTES`. Unset, the host defaults the cap to
+`min(B, clamp(B / 16, 256 MiB, 4 GiB))` — 512 MiB on an 8 GiB host, 1 GiB on a
+16 GiB host, 2 GiB on a 32 GiB host, and 4 GiB on a 64 GiB host. `0` disables
+the separate cap (bodies are then bounded only by `B`), and any value that is
+not a whole number of bytes refuses at start. Whenever reclaimable cached
+bodies exceed `body_cap`, the controller sheds unpinned bodies in LRU order
+(scans before reads) until reclaimable bytes are at or below the cap. Active
+operation pins, load-peak admission, and the reaper's floor eviction sweep stay
+governed by `B`, so a body larger than `body_cap` still loads and serves while
+pinned and sheds when its last pin drops.
+
+The accounting separates three owners: the non-sheddable
 substrate above; pinned bodies being used by operations; and reclaimable raw
 bodies/parse trees. Charge shared allocations once, including a body shared
 between the query corpus and watcher. Count string/vector capacities, recursively owned node data,
@@ -693,13 +708,14 @@ workspace's SQL cache is its own `DuckDB` instance with its own buffer pool.
 Under `DuckDB`'s default `memory_limit`, 80% of RAM, that pool keeps every
 block a query has read until it holds the whole store: on a 112,800-page
 sessions root it held 1.80 GiB of a 1.93 GiB store on a 55 GiB host and
-1.68 GiB of 1.75 GiB on a 47 GiB one. B is the host's budget, or without a
+1.68 GiB of 1.75 GiB on a 47 GiB one. B is the host's budget (`MRD_RESIDENCY_HOST_BYTES`, independent of
+`MRD_RESIDENCY_BODY_CAP_BYTES` and the default body cap), or without a
 host the machine's physical memory (`sysconf(_SC_PHYS_PAGES)` pages; where
 that cannot be read, each cache keeps `DuckDB`'s default `memory_limit`,
 runs the thread count T below without an L, and nothing else below
 applies). Each cache runs under a steady `memory_limit` L of B/32, held
-between 256 MiB and 2 GiB: 256 MiB on an 8 GiB host, 1.7 GiB on a 55 GiB
-one. L is set when the cache opens and before its restore baseline is taken, so a
+between 256 MiB and 2 GiB: 256 MiB on an 8 GiB host, 1 GiB on a 32 GiB
+host, 1.7 GiB on a 55 GiB one. L is set when the cache opens and before its restore baseline is taken, so a
 caller's own `SET` lasts only that call; and the registry keeps at most
 max(1, ⌊(B/4) / L⌋) caches open: every `sql` call, whether its cache
 is open already or not, first closes the least recently used caches that no
@@ -1227,7 +1243,8 @@ the daemon's `residency` admin request, beside `ping` and `list` on the same
 socket: `{"op":"residency"}` answers
 `{"status":"residency","report":R,"sql_escalations":S}`. `R`
 is `null` for a daemon with no host, else the report's fields as whole
-numbers of bytes or counts — `limit`, `floor`, `raw`, `bodies`, `reserved`,
+numbers of bytes or counts — `limit`, `body_cap` (`0` when disabled; omitted
+by older daemons, read as `0`), `floor`, `raw`, `bodies`, `reserved`,
 `allocated`, `total`, `pinned`, `retiring`, `overage`, `floor_overage`,
 `peak_shortfall`, `peak_overruns`, `members`, `reservations` — and the
 boolean `transient`. `S` is the SQL appends' escalation counters since

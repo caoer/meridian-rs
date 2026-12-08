@@ -669,6 +669,119 @@ fn duplicate_source_destructor_unwind_does_not_leak_a_member_reference() {
     assert_eq!(budget.report().members, 0);
 }
 
+#[test]
+fn body_cap_sheds_unpinned_bodies_in_lru_order_and_protects_pinned() {
+    let parent = tempfile::tempdir().unwrap();
+    let store = RawStore::new(parent.path()).unwrap();
+    let budget = Controller::with_body_cap(32 << 30, 0);
+    let a = budget.retain(Arc::new(store.retain(b"# A\n\nbody alpha\n").unwrap()));
+    let b = budget.retain(Arc::new(store.retain(b"# B\n\nbody bravo\n").unwrap()));
+    let c = budget.retain(Arc::new(store.retain(b"# C\n\nbody charl\n").unwrap()));
+
+    // Measure one cached member's reclaimable footprint (body + sole-owned raw)
+    // and cap the cache to hold one member at a time while limit stays 32 GiB.
+    drop(a.pin(Access::Read, 131_072).unwrap());
+    let one_member = usize::try_from(lock(&budget.0.ledger).reclaimable_bytes).unwrap();
+    assert!(one_member > 0);
+    budget.set_body_cap(one_member);
+    assert_eq!(budget.report().body_cap, one_member);
+    assert_eq!(a.phase(), Phase::Hot);
+
+    // A second Read sheds the LRU member (A) even though total is far below limit.
+    drop(b.pin(Access::Read, 131_072).unwrap());
+    assert_eq!(a.phase(), Phase::Cold, "LRU member A shed above body_cap");
+    assert_eq!(b.phase(), Phase::Hot, "newer Read member B stays hot");
+    assert!(
+        lock(&budget.0.ledger).reclaimable_bytes <= one_member as u128,
+        "reclaimable bodies stay within body_cap"
+    );
+    assert_eq!(budget.report().overage, 0);
+
+    // A Scan links at the cold end and sheds before the warmer Read member B.
+    drop(c.pin(Access::Scan, 131_072).unwrap());
+    assert_eq!(c.phase(), Phase::Cold, "Scan body sheds before warmer Read");
+    assert_eq!(b.phase(), Phase::Hot, "warmer Read B survives Scan");
+
+    // An active Pin is protected even above body_cap; dropping it triggers trim.
+    let pinned_a = a.pin(Access::Read, 131_072).unwrap();
+    assert_eq!(a.phase(), Phase::Hot);
+    assert_eq!(b.phase(), Phase::Hot);
+    assert!(budget.report().pinned > 0);
+    drop(pinned_a);
+    assert_eq!(b.phase(), Phase::Cold, "older Read B shed when A unpins");
+    assert_eq!(a.phase(), Phase::Hot, "most-recent Read A stays hot");
+
+    // A body larger than body_cap (still within limit) serves while pinned and
+    // sheds immediately when its last pin drops.
+    budget.set_body_cap(1);
+    assert_eq!(
+        a.phase(),
+        Phase::Cold,
+        "lowering body_cap sheds immediately"
+    );
+    let pin = a.pin(Access::Read, 131_072).unwrap();
+    assert_eq!(pin.document().unwrap().raw.as_str(), "# A\n\nbody alpha\n");
+    assert_eq!(a.phase(), Phase::Hot);
+    drop(pin);
+    assert_eq!(
+        a.phase(),
+        Phase::Cold,
+        "oversized-for-body-cap sheds on drop"
+    );
+
+    // Setting body_cap to 0 disables the separate cap.
+    budget.set_body_cap(0);
+    drop(a.pin(Access::Read, 131_072).unwrap());
+    drop(b.pin(Access::Read, 131_072).unwrap());
+    assert_eq!(a.phase(), Phase::Hot);
+    assert_eq!(b.phase(), Phase::Hot);
+}
+
+#[test]
+fn body_cap_counts_sole_owned_raw_and_trims_when_raw_pin_drops() {
+    let parent = tempfile::tempdir().unwrap();
+    let store = RawStore::new(parent.path()).unwrap();
+    let prose = "plain prose line without headings or links\n".repeat(1500);
+    let budget = Controller::with_body_cap(32 << 30, 0);
+    let member = budget.retain(Arc::new(store.retain(prose.as_bytes()).unwrap()));
+
+    let pin = member
+        .pin(
+            Access::Read,
+            crate::residency::load_peak(prose.len() as u64),
+        )
+        .unwrap();
+    let raw_pin = pin.raw();
+    drop(pin);
+
+    let (body_only, raw_bytes) = {
+        let state = lock(&budget.0.ledger);
+        let row = &state.rows[&member.key];
+        let raw_bytes = state.raw[&row.raw.unwrap()].bytes;
+        (row.body, raw_bytes)
+    };
+    assert!(
+        raw_bytes > body_only,
+        "prose fixture should be raw-dominated: raw={raw_bytes} body={body_only}"
+    );
+
+    // Cap sits above body_only but below body_only + raw_bytes: while RawPin
+    // shares ownership of raw, shedding would only free body_only (<= cap), so
+    // the body stays hot until RawPin drops and raw becomes reclaimable too.
+    let cap = body_only + raw_bytes / 2;
+    budget.set_body_cap(cap);
+    assert_eq!(member.phase(), Phase::Hot);
+
+    drop(raw_pin);
+    assert_eq!(
+        member.phase(),
+        Phase::Cold,
+        "dropping RawPin makes sole-owned raw reclaimable and triggers body_cap trim"
+    );
+    assert_eq!(budget.report().bodies, 0);
+    assert_eq!(budget.report().raw, 0);
+}
+
 mod review_regressions;
 
 mod migration_regressions;

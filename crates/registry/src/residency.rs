@@ -236,6 +236,26 @@ pub const SQL_CACHE_LIMIT: u64 = 256 << 20;
 /// The ceiling of the steady per-cache `memory_limit` L (merkle-spec §6.4).
 pub const SQL_CACHE_LIMIT_MAX: u64 = 2 << 30;
 
+/// The floor of the default reclaimable body-cache cap (merkle-spec §6.4):
+/// the default cap is `B / 16`, held between this and [`BODY_CAP_MAX`] and
+/// never above `B` itself.
+pub const BODY_CAP_MIN: u64 = 256 << 20;
+
+/// The ceiling of the default reclaimable body-cache cap (merkle-spec §6.4).
+pub const BODY_CAP_MAX: u64 = 4 << 30;
+
+/// The default cap on reclaimable cached bodies for a residency host of
+/// `budget` bytes (merkle-spec §6.4): `B / 16`, held between
+/// [`BODY_CAP_MIN`] (256 MiB) and [`BODY_CAP_MAX`] (4 GiB), and never above
+/// `B`. Returns `0` (disabled) when `budget` is `0`.
+#[must_use]
+pub fn default_body_cap(budget: u64) -> u64 {
+    if budget == 0 {
+        return 0;
+    }
+    (budget / 16).clamp(BODY_CAP_MIN, BODY_CAP_MAX).min(budget)
+}
+
 impl SqlBudget {
     /// The policy for a host of `budget` bytes; `None` for `0`, a host that
     /// enforces nothing.
