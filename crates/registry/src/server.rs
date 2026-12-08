@@ -6139,7 +6139,7 @@ mod read_during_batch_apply_tests {
             elapsed < Duration::from_secs(2),
             "untouched reads must not park on memo hold: {elapsed:?}"
         );
-        assert_eq!(read["body"]["root"], json!(vouched_root));
+        assert_eq!(read["body"]["fingerprint"], json!(vouched_root));
 
         // Modify `changed.md` on disk while memo is still held: a read of
         // `changed.md` must NOT serve the stale generation.
@@ -6264,7 +6264,7 @@ mod read_during_batch_apply_tests {
         let read = call(&sock, &ws, &json!({"op":"read","path":"hooks.md"}));
         assert_eq!(read["ok"], json!(true), "{read}");
         assert_eq!(
-            read["body"]["root"],
+            read["body"]["fingerprint"],
             json!(before_root),
             "served from the last vouched generation"
         );
