@@ -1412,16 +1412,28 @@ impl WorkspaceFeed {
     }
 
     /// The published counters.
-    /// Whether the feed has a pending batch large enough (or an all-dirty
-    /// collapse) that a read of an untouched document should serve at the last
-    /// vouched generation and kick the refresh in the background.
+    /// Whether the feed is currently healthy (not in doubt) and has a pending
+    /// batch of dirty paths large enough that a read of an untouched document
+    /// should serve at the last vouched generation and kick the refresh in the
+    /// background. Doubt collapses (`s.doubt.is_some()`) always return `false`
+    /// so Law A-3c floor checks (e.g. an unreadable directory) run inline.
     pub(crate) fn has_batch_pending(&self, min_paths: usize) -> bool {
         let s = self
             .sync
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        s.doubt.is_some() || s.dirty.len() >= min_paths
+        s.doubt.is_none() && s.dirty.len() >= min_paths
+    }
+
+    /// Whether the feed has an unabsorbed doubt collapse pending.
+    pub(crate) fn in_doubt(&self) -> bool {
+        self.sync
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .doubt
+            .is_some()
     }
 
     pub(crate) fn stats(&self) -> FeedStats {

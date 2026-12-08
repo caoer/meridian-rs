@@ -2727,8 +2727,10 @@ impl Registry {
     ///
     /// Returns `None` whenever the read must see the apply:
     /// - no resident engine (cold or reaped workspace)
+    /// - the live feed has an unabsorbed doubt collapse, or the memo's guard
+    ///   currency is untrusted when observable (so Law A-3c floor checks run)
     /// - neither an active memo hold, an active warm flight, nor a large
-    ///   pending batch (`>= BATCH_APPLY_THRESHOLD` or an all-dirty collapse)
+    ///   pending dirty-path batch (`>= BATCH_APPLY_THRESHOLD`)
     /// - the named document is absent from `engine.leaves`, is no longer a
     ///   regular file with no symlink ancestors, or its on-disk bytes differ
     ///   from `engine.leaves[rel]`
@@ -2747,7 +2749,25 @@ impl Registry {
         let engine = self.engine_snapshot(canonical)?;
         let (memo_busy, batch_pending) = match self.published_memo(canonical) {
             Some((cache, feed)) => {
-                let busy = matches!(cache.try_lock(), Err(std::sync::TryLockError::WouldBlock));
+                if feed.as_ref().is_some_and(feed::WorkspaceFeed::in_doubt) {
+                    return None;
+                }
+                let busy = match cache.try_lock() {
+                    Ok(memo) => {
+                        if !matches!(memo.guard_currency(), fs::stable::GuardCurrency::Trusted) {
+                            return None;
+                        }
+                        false
+                    }
+                    Err(std::sync::TryLockError::Poisoned(e)) => {
+                        let memo = e.into_inner();
+                        if !matches!(memo.guard_currency(), fs::stable::GuardCurrency::Trusted) {
+                            return None;
+                        }
+                        false
+                    }
+                    Err(std::sync::TryLockError::WouldBlock) => true,
+                };
                 let pending = feed
                     .as_ref()
                     .is_some_and(|f| f.has_batch_pending(BATCH_APPLY_THRESHOLD));
