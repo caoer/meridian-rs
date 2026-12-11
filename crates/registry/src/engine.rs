@@ -94,6 +94,20 @@ fn fingerprint_hash16(fingerprint: &str) -> [u8; 16] {
     out
 }
 
+fn intern_delta_path<'a>(
+    path_to_idx: &mut BTreeMap<&'a str, u16>,
+    paths: &mut Vec<String>,
+    path: &'a str,
+) -> u16 {
+    if let Some(&idx) = path_to_idx.get(path) {
+        return idx;
+    }
+    let idx = u16::try_from(paths.len()).expect("delta chain path table fits in u16");
+    paths.push(path.to_owned());
+    path_to_idx.insert(path, idx);
+    idx
+}
+
 fn extend_delta_chain(prior: &WorkspaceEngine, touched: &[String]) -> DeltaChain {
     let mut new_paths: Vec<&str> = Vec::with_capacity(touched.len());
     let mut seen: BTreeSet<&str> = BTreeSet::new();
@@ -123,16 +137,6 @@ fn extend_delta_chain(prior: &WorkspaceEngine, touched: &[String]) -> DeltaChain
 
     let mut path_to_idx: BTreeMap<&str, u16> = BTreeMap::new();
     let mut paths: Vec<String> = Vec::new();
-    let mut intern = |p: &str| -> u16 {
-        if let Some(&idx) = path_to_idx.get(p) {
-            return idx;
-        }
-        let idx = u16::try_from(paths.len()).expect("delta chain path table fits in u16");
-        paths.push(p.to_owned());
-        path_to_idx.insert(p, idx);
-        idx
-    };
-
     let kept = &prior_chain.steps[keep_from..];
     let mut steps: Vec<DeltaStep> = Vec::with_capacity(kept.len() + 1);
     let mut step_paths: Vec<u16> = Vec::with_capacity(total_entries);
@@ -142,7 +146,7 @@ fn extend_delta_chain(prior: &WorkspaceEngine, touched: &[String]) -> DeltaChain
         let old_end = old_start + usize::from(step.len);
         for &old_idx in &prior_chain.step_paths[old_start..old_end] {
             let p = prior_chain.paths[usize::from(old_idx)].as_str();
-            step_paths.push(intern(p));
+            step_paths.push(intern_delta_path(&mut path_to_idx, &mut paths, p));
         }
         steps.push(DeltaStep {
             from_hash: step.from_hash,
@@ -153,7 +157,7 @@ fn extend_delta_chain(prior: &WorkspaceEngine, touched: &[String]) -> DeltaChain
     let start = u16::try_from(step_paths.len()).expect("step_paths offset fits in u16");
     let len = u16::try_from(new_paths.len()).expect("step len fits in u16");
     for p in new_paths {
-        step_paths.push(intern(p));
+        step_paths.push(intern_delta_path(&mut path_to_idx, &mut paths, p));
     }
     steps.push(DeltaStep {
         from_hash: fingerprint_hash16(&prior.at_fingerprint.0),
