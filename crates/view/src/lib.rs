@@ -1132,14 +1132,20 @@ pub(crate) fn append_listed(
     ))
 }
 
-/// Column index of `exclusion` in a `link` row, and of the two destination
-/// columns that decide whether a row is dangling. Named once so the row shape
-/// and the fill cannot drift apart silently.
-const LINK_COL_TARGET_RAW: usize = 3;
-const LINK_COL_DEST_PATH: usize = 7;
-const LINK_COL_DEST_ROOT: usize = 8;
+/// Column indices in staged `link`, `frontmatter_link`, and `lock` rows.
+/// Named once so projection, exclusion fill, and the store's incremental
+/// manifest index cannot drift apart silently.
+pub(crate) const LINK_COL_KIND: usize = 2;
+pub(crate) const LINK_COL_TARGET_RAW: usize = 3;
+pub(crate) const LINK_COL_HEADING: usize = 4;
+pub(crate) const LINK_COL_BLOCK: usize = 5;
+pub(crate) const LINK_COL_DEST_PATH: usize = 7;
+pub(crate) const LINK_COL_DEST_ROOT: usize = 8;
+pub(crate) const LINK_COL_DEST_ROOT_PATH: usize = 9;
 const LINK_COL_EXCLUSION: usize = 10;
-const LINK_COL_EXCLUSION_PATH: usize = 11;
+pub(crate) const LINK_COL_EXCLUSION_PATH: usize = 11;
+pub(crate) const FRONTMATTER_LINK_COL_TARGET_RAW: usize = 3;
+pub(crate) const LOCK_COL_OBJECT: usize = 2;
 
 /// Emit one inline `tag` row (`Tag.name`, no leading `#`).
 fn emit_tag(node: &Node, path: &str, name: &str, counters: &mut Counters, rows: &mut Rows) {

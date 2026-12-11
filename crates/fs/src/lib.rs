@@ -3533,6 +3533,10 @@ pub struct CorpusUpdate<S = model::Docs> {
     /// added, re-aliased or restored a document against a prior index, or
     /// every document when the prior carried none.
     pub indexed: usize,
+    /// UTF-8 workspace-relative paths this pass touched (added, changed,
+    /// removed, or restored from a prior hole). Every path outside `touched`
+    /// kept its exact prior membership and `NodeRev`.
+    pub touched: Vec<String>,
 }
 
 /// One mover between a prior build's leaf set and the current one
@@ -3801,6 +3805,10 @@ fn update_corpus_at<S: SlotMap>(
     // again (or vanished) between the leaf pass and this read.
     let mut diverged = false;
     let work: Vec<&LeafMove> = moves.iter().chain(&holes).collect();
+    let touched: Vec<String> = work
+        .iter()
+        .filter_map(|(rel, _)| rel.to_str().map(str::to_owned))
+        .collect();
     let mut apply = |rel: &PathBuf, mover: LoadedMover| -> io::Result<()> {
         let rel_str = rel.to_str();
         let was = rel_str
@@ -3876,6 +3884,7 @@ fn update_corpus_at<S: SlotMap>(
         root: folded,
         parsed,
         indexed,
+        touched,
     })
 }
 
