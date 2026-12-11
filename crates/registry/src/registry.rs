@@ -160,10 +160,9 @@ fn regular_file_without_symlinks(canonical: &Path, rel: &Path) -> bool {
     true
 }
 
-/// True iff `rel` is a member of `engine`, its current regular-file bytes on
-/// disk match `engine.leaves[rel]` byte-for-byte, and the workspace's domain
-/// config has not changed relative to `engine.leaves`.
-fn named_doc_matches_engine(canonical: &Path, rel: &Path, engine: &WorkspaceEngine) -> bool {
+/// True iff `rel` is a member of `engine` and its current regular-file bytes
+/// on disk match `engine.leaves[rel]` byte-for-byte.
+fn file_matches_engine_leaf(canonical: &Path, rel: &Path, engine: &WorkspaceEngine) -> bool {
     let Some(expected_leaf) = engine.leaves.get(rel) else {
         return false;
     };
@@ -173,7 +172,14 @@ fn named_doc_matches_engine(canonical: &Path, rel: &Path, engine: &WorkspaceEngi
     let Ok(bytes) = std::fs::read(canonical.join(rel)) else {
         return false;
     };
-    if model::leaf_digest(&bytes) != *expected_leaf {
+    model::leaf_digest(&bytes) == *expected_leaf
+}
+
+/// True iff `rel` is a member of `engine`, its current regular-file bytes on
+/// disk match `engine.leaves[rel]` byte-for-byte, and the workspace's domain
+/// config has not changed relative to `engine.leaves`.
+fn named_doc_matches_engine(canonical: &Path, rel: &Path, engine: &WorkspaceEngine) -> bool {
+    if !file_matches_engine_leaf(canonical, rel, engine) {
         return false;
     }
     if canonical
@@ -197,6 +203,17 @@ fn named_doc_matches_engine(canonical: &Path, rel: &Path, engine: &WorkspaceEngi
         }
         _ => false,
     }
+}
+
+/// Whether a named-document read colours claim-link pins from other records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NamedReadPins {
+    /// `cat`, `extract`, and `toc` colour no pins, so they never inspect pin
+    /// targets on disk.
+    Skip,
+    /// `read` colours lock-block pins against their target documents, so
+    /// every ambient pin target must still match `engine.leaves` on disk.
+    CheckTargets,
 }
 
 /// One workspace's open SQL cache and the tick of its last use.
@@ -252,6 +269,10 @@ pub struct Registry {
     /// run-observation-unification) without holding the map — and so one
     /// workspace's pass never serializes another's.
     domain_caches: Mutex<HashMap<PathBuf, Arc<Mutex<fs::DomainCache>>>>,
+    /// Per-workspace mirrors of [`fs::DomainCache::served_mirror`], published
+    /// and dropped alongside [`Self::domain_caches`] so a named read can stamp
+    /// the chain's current head without waiting on the memo mutex.
+    served_mirrors: Mutex<HashMap<PathBuf, Arc<RwLock<Option<model::MerkleRoot>>>>>,
     /// The §6.4 event feed per workspace (kernel watcher + registry-held
     /// dirty set). Registration-lifetime (kimi D1), bounded by the resident
     /// budget: created with the workspace's first resident state, kept
@@ -1534,6 +1555,7 @@ impl Registry {
             prewarm_signatures: Mutex::new(HashMap::new()),
             // Cold: no memo; the first currency pass reads every member once.
             domain_caches: Mutex::new(HashMap::new()),
+            served_mirrors: Mutex::new(HashMap::new()),
             // Cold: feeds start with the first resident state per workspace.
             feeds: Mutex::new(HashMap::new()),
             cold_entries: Mutex::new(HashMap::new()),
@@ -2771,79 +2793,131 @@ impl Registry {
         engines.get(canonical).cloned()
     }
 
-    /// Return the last vouched resident engine for a named-document read
-    /// (`toc`, `cat`, `extract`, `read`) while a batch apply or corpus rebuild
-    /// is active (or a large pending batch is queued on the live feed),
-    /// provided the named document and domain config still match that engine's
-    /// vouched leaf digests byte-for-byte on disk.
+    /// Return the resident engine and the chain's current head root for a
+    /// named-document read (`toc`, `cat`, `extract`, `read`) whenever the
+    /// named document, `meridian/domain.md`, and (for `read`) any ambient pin
+    /// targets match `engine.leaves` byte-for-byte on disk — regardless of
+    /// feed doubt, guard currency, or whether a batch apply is active.
     ///
-    /// Returns `None` whenever the read must see the apply:
+    /// Returns `None` whenever the read must run the full currency pass:
     /// - no resident engine (cold or reaped workspace)
-    /// - the live feed has an unabsorbed doubt collapse, or the memo's guard
-    ///   currency is untrusted when observable (so Law A-3c floor checks run)
-    /// - neither an active memo hold, an active warm flight, nor a large
-    ///   pending dirty-path batch (`>= BATCH_APPLY_THRESHOLD`)
     /// - the named document is absent from `engine.leaves`, is no longer a
     ///   regular file with no symlink ancestors, or its on-disk bytes differ
     ///   from `engine.leaves[rel]`
     /// - `meridian/domain.md` changed/appeared/vanished relative to
     ///   `engine.leaves`, or a legacy `mdfs_config.yaml` is present on disk
+    /// - `pins` is [`NamedReadPins::CheckTargets`] and any ambient pin target
+    ///   of `rel` is unresolved in `engine.index` or differs from
+    ///   `engine.leaves` on disk
     ///
-    /// When a large batch is pending on the feed and no apply or rebuild is
-    /// already running, kicks a single-flight background warm so the apply
-    /// lands off this read's thread. If no background substrate is bound
-    /// (in-process lane), returns `None` so the caller runs the refresh.
-    pub(crate) fn vouched_engine_during_batch(
+    /// The returned [`wire::Root`] is the workspace chain's current head
+    /// (from the memo when free, else its lock-free-to-the-memo mirror,
+    /// falling back to `engine.at_fingerprint`), so a reply served from memory
+    /// after an acknowledged write elsewhere stamps the head the write door
+    /// compares.
+    ///
+    /// When a large batch (`>= BATCH_APPLY_THRESHOLD`) is pending on the live
+    /// feed and no apply or rebuild is running, kicks a single-flight
+    /// background warm off this read's thread.
+    pub(crate) fn vouched_engine_for_named_read(
         &self,
         canonical: &Path,
         rel: &Path,
-    ) -> Option<Arc<WorkspaceEngine>> {
+        pins: NamedReadPins,
+    ) -> Option<(Arc<WorkspaceEngine>, wire::Root)> {
         let engine = self.engine_snapshot(canonical)?;
-        let (memo_busy, batch_pending) = match self.published_memo(canonical) {
+        if !named_doc_matches_engine(canonical, rel, &engine) {
+            return None;
+        }
+        if matches!(pins, NamedReadPins::CheckTargets)
+            && !self.pin_targets_match_engine(canonical, rel, &engine)
+        {
+            return None;
+        }
+        let (memo_busy, batch_pending, head_root) = match self.published_memo(canonical) {
             Some((cache, feed)) => {
-                if feed.as_deref().is_some_and(feed::WorkspaceFeed::in_doubt) {
-                    return None;
-                }
-                let busy = match cache.try_lock() {
-                    Ok(memo) => {
-                        if !matches!(memo.guard_currency(), fs::stable::GuardCurrency::Trusted) {
-                            return None;
-                        }
-                        false
-                    }
+                let (busy, memo_head) = match cache.try_lock() {
+                    Ok(memo) => (false, memo.served_cached().cloned()),
                     Err(std::sync::TryLockError::Poisoned(e)) => {
                         let memo = e.into_inner();
-                        if !matches!(memo.guard_currency(), fs::stable::GuardCurrency::Trusted) {
-                            return None;
-                        }
-                        false
+                        (false, memo.served_cached().cloned())
                     }
-                    Err(std::sync::TryLockError::WouldBlock) => true,
+                    Err(std::sync::TryLockError::WouldBlock) => (true, None),
                 };
                 let pending = feed
                     .as_ref()
                     .is_some_and(|f| f.has_batch_pending(BATCH_APPLY_THRESHOLD));
-                (busy, pending)
+                let head = memo_head.or_else(|| self.mirrored_head(canonical));
+                (busy, pending, head)
             }
-            None => (false, false),
+            None => (false, false, self.mirrored_head(canonical)),
         };
-        let rebuild_in_flight = {
-            let flights = self
-                .warm_flights
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            flights.live.keys().any(|(ws, _)| ws == canonical)
+        if batch_pending && !memo_busy {
+            let rebuild_in_flight = {
+                let flights = self
+                    .warm_flights
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                flights.live.keys().any(|(ws, _)| ws == canonical)
+            };
+            if !rebuild_in_flight {
+                let _ = self.kick_batch_warm(canonical);
+            }
+        }
+        let head = head_root.unwrap_or_else(|| engine.at_fingerprint.clone());
+        Some((engine, wire::Root(head.0)))
+    }
+
+    /// Latest folded root mirrored off the workspace memo, read without
+    /// acquiring the memo mutex.
+    fn mirrored_head(&self, workspace: &Path) -> Option<model::MerkleRoot> {
+        let mirror = self
+            .served_mirrors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(workspace)
+            .cloned()?;
+        mirror
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// True iff every ambient pin target `rel`'s lock block references for
+    /// claim-link colouring resolves in `engine` and matches `engine.leaves`
+    /// byte-for-byte on disk. On an unordered stream, sights any mismatched
+    /// target before returning `false` so the fall-through pass absorbs it.
+    fn pin_targets_match_engine(
+        &self,
+        canonical: &Path,
+        rel: &Path,
+        engine: &WorkspaceEngine,
+    ) -> bool {
+        let Some(rel_str) = rel.to_str() else {
+            return false;
         };
-        if !(memo_busy || rebuild_in_flight || batch_pending) {
-            return None;
+        if model::catalog::DocumentCatalog::revision(engine, rel_str).is_none() {
+            return true;
         }
-        if !named_doc_matches_engine(canonical, rel, &engine) {
-            return None;
+        let Ok(Some(lease)) = model::catalog::DocumentCatalog::pin_read(engine, rel_str) else {
+            return false;
+        };
+        let Ok(doc) = lease.document() else {
+            return false;
+        };
+        let Some(targets) =
+            wire_serve::read::ambient_pin_targets(&engine.index, engine, rel_str, doc)
+        else {
+            return false;
+        };
+        for target in &targets {
+            let target_rel = Path::new(target);
+            if !file_matches_engine_leaf(canonical, target_rel, engine) {
+                self.sight_named(canonical, target_rel);
+                return false;
+            }
         }
-        if batch_pending && !memo_busy && !rebuild_in_flight && !self.kick_batch_warm(canonical) {
-            return None;
-        }
-        Some(engine)
+        true
     }
 
     /// Kick a single-flight background `warm_or_build` for `canonical` so a
@@ -3445,6 +3519,7 @@ impl Registry {
             Some((memo, receipt)) => (memo, Some(receipt)),
             None => (fs::DomainCache::with_feed(cell), None),
         };
+        let mirror = memo.served_mirror();
         let cache = Arc::new(Mutex::new(memo));
         let mut feed = None;
         let mut replaced = None;
@@ -3459,6 +3534,10 @@ impl Registry {
                     .domain_caches
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
+                let mut mirrors = self
+                    .served_mirrors
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
                 if let Some(slot) = slot.take() {
                     if let FeedSlot::Live(live) = &slot {
                         feed = Some(Arc::clone(live));
@@ -3466,6 +3545,8 @@ impl Registry {
                     replaced = feeds.insert(workspace.to_path_buf(), slot);
                 }
                 caches.insert(workspace.to_path_buf(), Arc::clone(&cache));
+                mirrors.insert(workspace.to_path_buf(), mirror);
+                drop(mirrors);
                 drop(caches);
                 drop(feeds);
                 if let Some(receipt) = receipt {
@@ -4989,6 +5070,10 @@ impl Registry {
                     .domain_caches
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
+                let mut mirrors = self
+                    .served_mirrors
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
                 let mut stale = Vec::new();
                 for key in &candidates {
                     if matches!(feeds.get(key), Some(FeedSlot::Live(_))) {
@@ -4996,6 +5081,7 @@ impl Registry {
                         continue;
                     }
                     if let Some(cache) = caches.remove(key) {
+                        mirrors.remove(key);
                         demoted.insert(key.clone());
                         stale.push(cache);
                     }
@@ -5298,6 +5384,13 @@ impl Registry {
             .domain_caches
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        let mut mirrors = self
+            .served_mirrors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for key in workspaces {
+            mirrors.remove(key);
+        }
         (
             workspaces
                 .iter()

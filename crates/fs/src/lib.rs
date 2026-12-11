@@ -990,6 +990,11 @@ pub struct DomainCache {
     /// (merkle-spec §6.8): recomputed only when the tree advances or the
     /// domain version moves — `(domain version, root)`.
     served: Option<(u32, model::MerkleRoot)>,
+    /// Shared mirror of the latest folded served root (`served_fold`),
+    /// readable without acquiring `Mutex<DomainCache>`. Retained across
+    /// interim invalidations so a concurrent reader observes the last
+    /// published chain head without parking on the memo lock.
+    served_mirror: Arc<std::sync::RwLock<Option<model::MerkleRoot>>>,
     /// The domain as of the last observation or the last
     /// [`overlay_membership`](Self::overlay_membership) — the overlay's
     /// membership and version law. The overlay never composes against a
@@ -1158,6 +1163,7 @@ impl DomainCache {
             tree,
             stamps,
             served,
+            served_mirror,
             domain_seen,
             overlay_journal,
             calibration,
@@ -1211,6 +1217,16 @@ impl DomainCache {
             bytes = bytes.saturating_add(reason.capacity());
         }
         if let Some((_, root)) = served {
+            bytes = bytes.saturating_add(root.0.capacity());
+        }
+        bytes = bytes.saturating_add(model::allocation::arc_bytes::<
+            std::sync::RwLock<Option<model::MerkleRoot>>,
+        >());
+        if let Some(root) = served_mirror
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
             bytes = bytes.saturating_add(root.0.capacity());
         }
         if let Some(domain) = domain_seen {
@@ -1293,6 +1309,10 @@ impl DomainCache {
         self.served_folds += 1;
         let folded = model::RootVersion::law2(version).token(self.tree.fingerprint());
         self.served = Some((version, folded.clone()));
+        *self
+            .served_mirror
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(folded.clone());
         folded
     }
 
@@ -1952,6 +1972,13 @@ impl DomainCache {
     #[must_use]
     pub fn served_cached(&self) -> Option<&model::MerkleRoot> {
         self.served.as_ref().map(|(_, root)| root)
+    }
+
+    /// Clone the shared mirror of the latest folded served root, readable
+    /// without acquiring the memo's mutex.
+    #[must_use]
+    pub fn served_mirror(&self) -> Arc<std::sync::RwLock<Option<model::MerkleRoot>>> {
+        Arc::clone(&self.served_mirror)
     }
 
     /// Resolve one scope against the resident tree (merkle-spec §7 scope

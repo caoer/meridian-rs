@@ -1426,6 +1426,7 @@ impl WorkspaceFeed {
     }
 
     /// Whether the feed has an unabsorbed doubt collapse pending.
+    #[cfg(test)]
     pub(crate) fn in_doubt(&self) -> bool {
         self.sync
             .state

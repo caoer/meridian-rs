@@ -57,7 +57,8 @@ use wire_serve::rev::Rev;
 use crate::engine::WorkspaceEngine;
 use crate::protocol::{Request, Response};
 use crate::registry::{
-    ColdGate, DOOR_COOKIE_TIMEOUT, PinOutcome, RegisterOutcome, Registry, ResolveOutcome,
+    ColdGate, DOOR_COOKIE_TIMEOUT, NamedReadPins, PinOutcome, RegisterOutcome, Registry,
+    ResolveOutcome,
 };
 use crate::ring::{SubGuard, SyncOutcome};
 use crate::state::StateStore;
@@ -3246,19 +3247,25 @@ fn dispatch_read(
         ));
     };
     match op {
-        Op::Toc { path } => warm_engine_read_named(registry, ws, &path, |engine| {
-            with_engine_document(engine, ws, &path, |doc| {
-                Ok(wire_serve::read::toc(doc, &path, &engine_root(engine)))
+        Op::Toc { path } => {
+            warm_engine_read_named(registry, ws, &path, NamedReadPins::Skip, |engine, root| {
+                with_engine_document(engine, ws, &path, |doc| {
+                    Ok(wire_serve::read::toc(doc, &path, root))
+                })
             })
-        }),
-        Op::Cat { path, sec } => warm_engine_read_named(registry, ws, &path, |engine| {
-            with_engine_document(engine, ws, &path, |doc| wire_serve::read::cat(doc, sec))
-        }),
-        Op::Extract { path, kinds } => warm_engine_read_named(registry, ws, &path, |engine| {
-            with_engine_document(engine, ws, &path, |doc| {
-                Ok(wire_serve::read::extract(doc, &path, kinds, v3))
+        }
+        Op::Cat { path, sec } => {
+            warm_engine_read_named(registry, ws, &path, NamedReadPins::Skip, |engine, _| {
+                with_engine_document(engine, ws, &path, |doc| wire_serve::read::cat(doc, sec))
             })
-        }),
+        }
+        Op::Extract { path, kinds } => {
+            warm_engine_read_named(registry, ws, &path, NamedReadPins::Skip, |engine, _| {
+                with_engine_document(engine, ws, &path, |doc| {
+                    Ok(wire_serve::read::extract(doc, &path, kinds, v3))
+                })
+            })
+        }
         // Composed read — v3-only (§3.2); one warm-engine snapshot (D6).
         Op::Read {
             path,
@@ -3695,42 +3702,36 @@ fn mint_fingerprint(
 }
 
 /// Composed read over the warm engine: one generation supplies doc, `file_rev`,
-/// and ambient root (D6 one-snapshot). Reads mint nothing and take no
-/// identity (§ A.3 proof law).
+/// and claim-link decorations (pin targets verified against disk on the memory
+/// door), while the header stamps the chain's current head root. Reads mint
+/// nothing and take no identity (§ A.3 proof law).
 fn composed_read_warm(
     registry: &Registry,
     ws: &Path,
     path: &wire::Path,
     params: &wire_serve::read::ReadParams,
 ) -> Result<ResponseBody, Box<ErrorBody>> {
-    warm_engine_read_named(registry, ws, path, |engine| {
-        with_engine_document(engine, ws, path, |doc| {
-            // S10: claim-link colors from the same generation (D6).
-            let decorations =
-                wire_serve::read::page_decorations_in(&engine.index, engine, path, doc)?;
-            wire_serve::read::composed_read(doc, path, &engine_root(engine), params, &decorations)
-        })
-    })
+    warm_engine_read_named(
+        registry,
+        ws,
+        path,
+        NamedReadPins::CheckTargets,
+        |engine, root| {
+            with_engine_document(engine, ws, path, |doc| {
+                // S10: claim-link colors from the same generation (D6).
+                let decorations =
+                    wire_serve::read::page_decorations_in(&engine.index, engine, path, doc)?;
+                wire_serve::read::composed_read(doc, path, root, params, &decorations)
+            })
+        },
+    )
 }
 
-/// Warm for `canonical` (idempotent), then pin its generation and serve through
-/// `f` with no engine-map lock held. A missing snapshot after a
-/// successful warm means idle-reap won the race — client retries.
-///
-/// **Every** read op goes through this, and the corpus pass it takes is
-/// whole-corpus on purpose: a read is corpus-scoped, not file-scoped. A poison
-/// member anywhere in the domain refuses a read of a healthy member, naming the
-/// poison (Law A-3c, `registry/tests/corpus_refusal.rs`). Narrowing this to
-/// "verify only the file being asked for" would serve a healthy answer out of a
-/// corpus that cannot be parsed.
-///
-/// What the leaf memo changed is the COST of the pass, never its scope
-/// (`docs/run-plane.md` § What an entry costs).
 /// The write door's bounded entry on this workspace's shared memo (card
 /// `engine-splice-timeout-hits-rotation-seals`).
 ///
 /// Borrowing the memo applies the feed's pending set under its lock, so the
-/// borrow parks behind any other holder — and the READ plane holds this same
+/// borrow parks behind any other holder — and whole-tree reads hold this same
 /// memo from outside the write flock (`Registry::currency_refresh` spans
 /// `DomainCache::root`, the full stat sweep). Unbounded, that park outlives
 /// the caller's per-op deadline, and a caller whose own deadline ended the
@@ -3748,6 +3749,15 @@ fn write_door_memo(
         .map_err(|e| wire_serve::write::door_memo_refusal(&e))
 }
 
+/// Warm for `canonical` (idempotent), then pin its generation and serve through
+/// `f` with no engine-map lock held. A missing snapshot after a successful warm
+/// means idle-reap won the race — client retries.
+///
+/// Whole-tree read ops (`root`, `diff`, `check_write`) and named-read misses
+/// enter here so corpus-scoped refusals surface with Law A-3c's shape (scope
+/// named, member named; `registry/tests/corpus_refusal.rs`). What the leaf memo
+/// changed is the COST of the pass, never its scope (`docs/run-plane.md` § What
+/// an entry costs).
 fn warm_engine_read<R>(
     registry: &Registry,
     canonical: &Path,
@@ -3790,32 +3800,37 @@ fn warm_engine_read_after_gate<R>(
     answer
 }
 
-/// Named-document read door (`toc`, `cat`, `extract`, `read`): while a batch
-/// apply or corpus rebuild is active (or a large pending batch is queued on
-/// the live feed), serve from the last vouched resident engine when the named
-/// document and domain config still match that engine's leaf digests on disk.
-/// Otherwise run the named-document sight check and full
+/// Named-document read door (`toc`, `cat`, `extract`, `read`): serve from the
+/// resident engine whenever the named document, `meridian/domain.md`, and (for
+/// `read`) any ambient pin targets still match `engine.leaves` on disk
+/// (merkle-spec, named reads depend on the named record), stamping the chain's
+/// current head root. Otherwise run the named-document sight check and full
 /// [`warm_engine_read_after_gate`].
 fn warm_engine_read_named<R>(
     registry: &Registry,
     canonical: &Path,
     path: &wire::Path,
-    f: impl FnOnce(&WorkspaceEngine) -> Result<R, Box<ErrorBody>>,
+    pins: NamedReadPins,
+    f: impl FnOnce(&WorkspaceEngine, &Root) -> Result<R, Box<ErrorBody>>,
 ) -> Result<R, Box<ErrorBody>> {
     cold_gate_wire(registry, canonical)?;
     let rel = Path::new(&path.0);
     let bypass = timing::op::phase("read.last_vouched");
-    if let Some(engine) = registry.vouched_engine_during_batch(canonical, rel) {
+    if let Some((engine, head_root)) = registry.vouched_engine_for_named_read(canonical, rel, pins)
+    {
         let serving = timing::op::phase("read.serve");
-        let answer = f(&engine);
+        let answer = f(&engine, &head_root);
         serving.stop();
         bypass.stop();
         return answer;
     }
+    bypass.stop();
     // The document a read names is checked against disk before its currency
     // pass (merkle-spec §6.7, the named document).
     registry.sight_named(canonical, rel);
-    warm_engine_read_after_gate(registry, canonical, f)
+    warm_engine_read_after_gate(registry, canonical, |engine| {
+        f(engine, &engine_root(engine))
+    })
 }
 
 /// [`warm_engine_read`]'s explicit-Arc form: the cold gate, the warm, then the
@@ -6037,7 +6052,7 @@ mod residency_activation_tests {
 #[cfg(test)]
 mod read_during_batch_apply_tests {
     use super::{Config, RunningServer, serve_wire, slow_op_test};
-    use crate::registry::BATCH_APPLY_THRESHOLD;
+    use crate::registry::{BATCH_APPLY_THRESHOLD, NamedReadPins};
     use serde_json::{Map, Value, json};
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixStream;
@@ -6188,7 +6203,7 @@ mod read_during_batch_apply_tests {
         assert!(
             server
                 .registry()
-                .vouched_engine_during_batch(&ws, Path::new("hooks.md"))
+                .vouched_engine_for_named_read(&ws, Path::new("hooks.md"), NamedReadPins::Skip)
                 .is_none(),
             "domain config change must fall through to the full currency pass"
         );
@@ -6232,6 +6247,452 @@ mod read_during_batch_apply_tests {
             release_tx.send(()).unwrap();
             builder.join().unwrap().unwrap();
         });
+        server.shutdown();
+    }
+
+    /// Ruling C1, Unit 2: with no batch apply, no rebuild and nothing large
+    /// pending, a named read whose record matches the resident engine on disk
+    /// is answered from memory while the whole-tree pass cannot complete (a
+    /// rebuild for another record's edit is parked), stamped with the chain's
+    /// current head.
+    #[test]
+    fn a_named_read_outside_a_batch_serves_while_the_whole_tree_pass_is_parked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = write_ws(
+            &tmp,
+            &[
+                ("hooks.md", "# Hooks\n\nsteady\n"),
+                ("other.md", "# Other\n\nv1\n"),
+            ],
+        );
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let sock = server.socket_path().to_path_buf();
+        server.registry().warm_or_build(&ws).unwrap();
+        let vouched_root = server
+            .registry()
+            .engine_snapshot(&ws)
+            .unwrap()
+            .at_fingerprint
+            .0
+            .clone();
+
+        std::fs::write(ws.join("other.md"), "# Other\n\nv2\n").unwrap();
+        let (arrived_tx, _arrived_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        *server.registry().pause_before_insert.lock().unwrap() = Some((arrived_tx, release_rx));
+
+        let (answer_tx, answer_rx) = mpsc::channel();
+        let (sock2, ws2) = (sock.clone(), ws.clone());
+        let reader = std::thread::spawn(move || {
+            let read = call(&sock2, &ws2, &json!({"op":"read","path":"hooks.md"}));
+            let _ = answer_tx.send(read);
+        });
+        let answered = answer_rx.recv_timeout(Duration::from_secs(5));
+        drop(release_tx);
+        reader.join().unwrap();
+        let read = answered
+            .expect("a named read of a matching record must not wait on the whole-tree pass");
+        assert_eq!(read["ok"], json!(true), "{read}");
+        assert_eq!(read["body"]["fingerprint"], json!(vouched_root));
+        server.registry().pause_before_insert.lock().unwrap().take();
+        server.shutdown();
+    }
+
+    /// C1 Unit 2 + D6 (R2714 Option 1): after an acknowledged write to another
+    /// record, a memory-served `read` and `toc` of an unchanged record stamp
+    /// the chain's current head (both when the memo is free and when it is
+    /// held), so a guarded `put` with that token commits and re-reading cures
+    /// a `root_mismatch` conflict without a whole-tree pass.
+    #[test]
+    fn c1_gap_a_read_after_a_write_elsewhere_hands_out_a_world_token_the_door_accepts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = write_ws(
+            &tmp,
+            &[("x.md", "# X\n\nx body\n"), ("y.md", "# Y\n\ny body\n")],
+        );
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let sock = server.socket_path().to_path_buf();
+        server.registry().warm_or_build(&ws).unwrap();
+        let root0 = server
+            .registry()
+            .engine_snapshot(&ws)
+            .unwrap()
+            .at_fingerprint
+            .0
+            .clone();
+
+        let edit_other = json!({
+            "op": "splice", "path": "y.md", "force": true,
+            "edits": [{
+                "target": {"hpath": [{"h": "Y"}]},
+                "edit": {"match": {"old": "y body", "new": "y moved"}},
+            }],
+        });
+        let put_y = call(&sock, &ws, &edit_other);
+        assert_eq!(put_y["ok"], json!(true), "{put_y}");
+        let root1 = put_y["body"]["fingerprint_after"].clone();
+        assert_ne!(root1, json!(root0));
+
+        // The resident engine is still at root0; a stale guarded put refuses
+        // `root_mismatch`, and re-reading x.md stamps root1 from the chain head.
+        let stale_put_x = json!({
+            "op": "splice", "path": "x.md", "if_root": root0,
+            "edits": [{
+                "target": {"hpath": [{"h": "X"}]},
+                "edit": {"match": {"old": "x body", "new": "x moved"}},
+            }],
+        });
+        let refused = call(&sock, &ws, &stale_put_x);
+        assert_eq!(refused["ok"], json!(false), "{refused}");
+        assert_eq!(
+            refused["error"]["code"],
+            json!("fingerprint_mismatch"),
+            "{refused}"
+        );
+
+        // Even while the memo mutex is held, reading x.md stamps root1 via the
+        // lock-free mirror rather than the engine's older root0.
+        let cache = server.registry().domain_cache(&ws);
+        let (held_tx, held_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _guard = cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            held_tx.send(()).unwrap();
+            let _ = release_rx.recv_timeout(Duration::from_secs(10));
+        });
+        held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let read_x_held = call(&sock, &ws, &json!({"op": "read", "path": "x.md"}));
+        let toc_x_held = call(&sock, &ws, &json!({"op": "toc", "path": "x.md"}));
+        drop(release_tx);
+        holder.join().unwrap();
+        assert_eq!(read_x_held["ok"], json!(true), "{read_x_held}");
+        assert_eq!(toc_x_held["ok"], json!(true), "{toc_x_held}");
+        assert_eq!(read_x_held["body"]["fingerprint"], root1, "{read_x_held}");
+        assert_eq!(toc_x_held["body"]["fingerprint"], root1, "{toc_x_held}");
+
+        let read_x = call(&sock, &ws, &json!({"op": "read", "path": "x.md"}));
+        assert_eq!(read_x["ok"], json!(true), "{read_x}");
+        let token = read_x["body"]["fingerprint"].clone();
+        assert_eq!(token, root1, "{read_x}");
+        let guarded_edit = json!({
+            "op": "splice", "path": "x.md", "if_root": token,
+            "edits": [{
+                "target": {"hpath": [{"h": "X"}]},
+                "edit": {"match": {"old": "x body", "new": "x moved"}},
+            }],
+        });
+        let put_x = call(&sock, &ws, &guarded_edit);
+        assert_eq!(
+            put_x["ok"],
+            json!(true),
+            "a guarded put with the world token a read just handed out must land: {put_x}"
+        );
+        server.shutdown();
+    }
+
+    /// C1 Unit 2 (R2714 Option 1 + `c1-plan.md`): with a small unabsorbed
+    /// external dirty set (`< BATCH_APPLY_THRESHOLD`), reading the untouched
+    /// record serves from memory at the chain head with no `currency.*` phase,
+    /// reading the edited record never answers stale bytes, and after
+    /// absorption or a write-door commit reading the untouched record stamps
+    /// the new chain head so a guarded put commits.
+    #[test]
+    fn c1_gap_a_read_with_a_small_pending_dirty_set_never_serves_stale_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = write_ws(
+            &tmp,
+            &[("x.md", "# X\n\nx body\n"), ("y.md", "# Y\n\ny body\n")],
+        );
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let reg = server.registry();
+        let sock = server.socket_path().to_path_buf();
+        reg.warm_or_build(&ws).unwrap();
+        let root0 = reg.engine_snapshot(&ws).unwrap().at_fingerprint.0.clone();
+
+        std::fs::write(ws.join("y.md"), "# Y\n\ny moved on disk\n").unwrap();
+        let _ = reg.note_dirty(&ws, &[PathBuf::from("y.md")]);
+
+        // Untouched x.md serves from memory at the chain head (root0) with no
+        // `currency.*` phase in its timing ledger.
+        slow_op_test::THRESHOLD.with(|t| t.set(Some(Duration::ZERO)));
+        slow_op_test::LINES.with(|l| l.borrow_mut().clear());
+        let mut armed = None;
+        let read_x_obj: Map<String, Value> =
+            serde_json::from_value(json!({"id": 1, "op": "read", "path": "x.md"})).unwrap();
+        let (resp_x, _) = serve_wire(reg, Some(&ws), &mut armed, &read_x_obj, Rev::V3, None);
+        slow_op_test::THRESHOLD.with(|t| t.set(None));
+        let lines = slow_op_test::LINES.with(|l| l.borrow().clone());
+        assert!(resp_x.ok, "read x.md succeeded: {resp_x:?}");
+        let resp_x_val = serde_json::to_value(&resp_x).unwrap();
+        assert_eq!(resp_x_val["body"]["root"], json!(root0));
+        let line_x = lines
+            .iter()
+            .find(|l| l.contains("slow op read"))
+            .unwrap_or_else(|| panic!("expected slow op read line: {lines:?}"));
+        assert!(
+            line_x.contains("read.last_vouched=") && !line_x.contains("currency."),
+            "untouched read with small dirty set must serve from memory without currency pass: {line_x}"
+        );
+
+        // Edited y.md must never answer stale bytes.
+        let read_y = call(&sock, &ws, &json!({"op": "cat", "path": "y.md"}));
+        assert_eq!(read_y["ok"], json!(true), "{read_y}");
+        assert!(
+            read_y.to_string().contains("y moved on disk"),
+            "edited record in small dirty set must not serve stale bytes: {read_y}"
+        );
+
+        // Once absorbed, reading x.md stamps the new head equal to `root`.
+        let root_after_absorb = call(&sock, &ws, &json!({"op": "root"}));
+        let read_x_after = call(&sock, &ws, &json!({"op": "read", "path": "x.md"}));
+        assert_eq!(
+            read_x_after["body"]["fingerprint"],
+            root_after_absorb["body"]["fingerprint"]
+        );
+
+        // After a write-door commit to y.md, reading x.md stamps the new chain
+        // head and a guarded put to x.md commits.
+        let door_edit = json!({
+            "op": "splice", "path": "y.md", "force": true,
+            "edits": [{
+                "target": {"hpath": [{"h": "Y"}]},
+                "edit": {"match": {"old": "y moved on disk", "new": "y door edit"}},
+            }],
+        });
+        let put_y = call(&sock, &ws, &door_edit);
+        assert_eq!(put_y["ok"], json!(true), "{put_y}");
+        let read_x_door = call(&sock, &ws, &json!({"op": "read", "path": "x.md"}));
+        assert_eq!(
+            read_x_door["body"]["fingerprint"],
+            put_y["body"]["fingerprint_after"]
+        );
+        let guarded_edit = json!({
+            "op": "splice", "path": "x.md",
+            "if_root": read_x_door["body"]["fingerprint"],
+            "edits": [{
+                "target": {"hpath": [{"h": "X"}]},
+                "edit": {"match": {"old": "x body", "new": "x guarded"}},
+            }],
+        });
+        let put_x = call(&sock, &ws, &guarded_edit);
+        assert_eq!(put_x["ok"], json!(true), "{put_x}");
+        server.shutdown();
+    }
+
+    fn init_git_worktree(ws: &Path) {
+        for args in [
+            vec!["init", "-q"],
+            vec!["add", "."],
+            vec![
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-qm",
+                "s0",
+            ],
+        ] {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(ws)
+                .args(&args)
+                .status()
+                .expect("git runs in the test environment");
+            assert!(status.success(), "git {args:?}");
+        }
+    }
+
+    /// C1 Unit 2: `read` colours lock-block pins against their targets, so a
+    /// record whose pin target moved or vanished falls through for `read` and
+    /// shows the updated colour — while `cat`, `extract`, and `toc` colour no
+    /// pins and still serve from memory.
+    #[test]
+    fn c1_gap_a_record_whose_pin_target_moved_is_not_served_from_memory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = write_ws(
+            &tmp,
+            &[
+                ("x.md", "# X\n\nSee [[y#^y]].\n"),
+                ("y.md", "# Y\n\ny body\n"),
+            ],
+        );
+        // A pin row carries the target's git blob oid: the workspace is a work tree.
+        init_git_worktree(&ws);
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let sock = server.socket_path().to_path_buf();
+        server.registry().warm_or_build(&ws).unwrap();
+
+        let target_read = json!({
+            "op": "read", "path": "y.md",
+            "sections": [wire::ReadSel::parse("Y")],
+        });
+        let read_y = call(&sock, &ws, &target_read);
+        assert_eq!(read_y["ok"], json!(true), "{read_y}");
+        let proof = read_y["body"]["sections"][0]["fingerprint"].clone();
+        let pin_req = json!({
+            "op": "splice", "path": "x.md",
+            "actor": "c1-gap", "now": "2026-12-11T19:00:00Z",
+            "pin": {
+                "target": "y.md",
+                "selector": {"hpath": [{"h": "Y"}]},
+                "fingerprint": proof,
+            },
+        });
+        let pin = call(&sock, &ws, &pin_req);
+        assert_eq!(pin["ok"], json!(true), "{pin}");
+        server.registry().warm_or_build(&ws).unwrap();
+
+        // While y.md matches, read x.md serves from memory and colours green.
+        assert!(
+            server
+                .registry()
+                .vouched_engine_for_named_read(&ws, Path::new("x.md"), NamedReadPins::CheckTargets)
+                .is_some(),
+            "unchanged pin target must allow memory-served read"
+        );
+        let holder_read = json!({
+            "op": "read", "path": "x.md",
+            "sections": [wire::ReadSel::parse("X")],
+        });
+        let before = call(&sock, &ws, &holder_read);
+        assert_eq!(before["ok"], json!(true), "{before}");
+        assert!(
+            before["body"]["rendered_text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("@green."),
+            "matching pin target must colour green: {before}"
+        );
+
+        // Moving y.md invalidates `read` (CheckTargets) while leaving `cat`/
+        // `extract`/`toc` (Skip) memory-served.
+        std::fs::write(ws.join("y.md"), "# Y\n\ny moved under the pin\n").unwrap();
+        assert!(
+            server
+                .registry()
+                .vouched_engine_for_named_read(&ws, Path::new("x.md"), NamedReadPins::CheckTargets)
+                .is_none(),
+            "x.md's pin colour depends on y.md, which moved: read must not serve the stale engine"
+        );
+        assert!(
+            server
+                .registry()
+                .vouched_engine_for_named_read(&ws, Path::new("x.md"), NamedReadPins::Skip)
+                .is_some(),
+            "cat/extract/toc colour no pins and must still serve x.md from memory"
+        );
+        let after_move = call(&sock, &ws, &holder_read);
+        assert_eq!(after_move["ok"], json!(true), "{after_move}");
+        assert!(
+            after_move["body"]["rendered_text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("@red."),
+            "moved pin target must colour red on read: {after_move}"
+        );
+
+        // Deleting y.md also forces `read` to fall through and re-evaluate.
+        std::fs::remove_file(ws.join("y.md")).unwrap();
+        assert!(
+            server
+                .registry()
+                .vouched_engine_for_named_read(&ws, Path::new("x.md"), NamedReadPins::CheckTargets)
+                .is_none(),
+            "deleted pin target must invalidate memory-served read"
+        );
+        let after_delete = call(&sock, &ws, &holder_read);
+        assert_eq!(after_delete["ok"], json!(true), "{after_delete}");
+        assert!(
+            !after_delete["body"]["rendered_text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("@green."),
+            "deleted pin target must not colour green: {after_delete}"
+        );
+        server.shutdown();
+    }
+
+    /// C1 Unit 2: on a warm tree whose feed is untrusted (failed feed or
+    /// in-doubt rescan), every named read (`read`, `toc`, `cat`, `extract`)
+    /// answers from memory with no `currency.*` phase in its timing ledger,
+    /// while a whole-tree `links` without a path on the same tree still runs
+    /// the currency pass.
+    #[test]
+    fn named_read_on_untrusted_feed_skips_currency_while_links_runs_pass() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = write_ws(
+            &tmp,
+            &[
+                ("x.md", "# X\n\nsteady body\n"),
+                ("y.md", "# Y\n\nlinks to [[x]]\n"),
+            ],
+        );
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let reg = server.registry();
+        reg.warm_or_build(&ws).unwrap();
+
+        // Case 1: feed in doubt (unabsorbed rescan collapse).
+        if let Some(feed) = reg.live_feed(&ws) {
+            feed.rescan(crate::feed::RescanCause::VouchFailure);
+            assert!(feed.in_doubt(), "feed must be in doubt before named read");
+        }
+
+        let run_op = |req: Value| -> (bool, String) {
+            slow_op_test::THRESHOLD.with(|t| t.set(Some(Duration::ZERO)));
+            slow_op_test::LINES.with(|l| l.borrow_mut().clear());
+            let mut armed = None;
+            let obj: Map<String, Value> = serde_json::from_value(req).unwrap();
+            let (resp, _) = serve_wire(reg, Some(&ws), &mut armed, &obj, Rev::V3, None);
+            slow_op_test::THRESHOLD.with(|t| t.set(None));
+            let lines = slow_op_test::LINES.with(|l| l.borrow().clone());
+            let line = lines
+                .into_iter()
+                .find(|l| l.contains("slow op "))
+                .unwrap_or_default();
+            (resp.ok, line)
+        };
+
+        for req in [
+            json!({"id": 1, "op": "read", "path": "x.md"}),
+            json!({"id": 2, "op": "toc", "path": "x.md"}),
+            json!({"id": 3, "op": "cat", "path": "x.md"}),
+            json!({"id": 4, "op": "extract", "path": "x.md"}),
+        ] {
+            let (ok, line) = run_op(req.clone());
+            assert!(ok, "named read under in-doubt feed failed: {req}");
+            assert!(
+                line.contains("read.last_vouched=") && !line.contains("currency."),
+                "named read under in-doubt feed must not run currency pass: {line}"
+            );
+        }
+
+        // Case 2: failed feed (untrusted / no live watcher).
+        reg.fail_feed(&ws);
+        for req in [
+            json!({"id": 5, "op": "read", "path": "x.md"}),
+            json!({"id": 6, "op": "toc", "path": "x.md"}),
+            json!({"id": 7, "op": "cat", "path": "x.md"}),
+            json!({"id": 8, "op": "extract", "path": "x.md"}),
+        ] {
+            let (ok, line) = run_op(req.clone());
+            assert!(ok, "named read under failed feed failed: {req}");
+            assert!(
+                line.contains("read.last_vouched=") && !line.contains("currency."),
+                "named read under failed feed must not run currency pass: {line}"
+            );
+        }
+
+        // Whole-tree `links` (no path) on the same untrusted tree still runs
+        // the full currency pass.
+        let (ok, links_line) = run_op(json!({"id": 9, "op": "links"}));
+        assert!(ok, "links succeeded");
+        assert!(
+            links_line.contains("currency."),
+            "whole-tree links without path must still run currency pass: {links_line}"
+        );
         server.shutdown();
     }
 
