@@ -55,6 +55,20 @@ pub trait DocumentCatalog: Debug {
     fn pin_read(&self, path: &str) -> io::Result<Option<Box<dyn DocumentLease + '_>>> {
         self.pin(path)
     }
+
+    /// The corpus content fingerprint this catalog was built at, when known.
+    fn fingerprint(&self) -> Option<&str> {
+        None
+    }
+
+    /// Workspace-relative paths that may have been added, changed, or removed
+    /// since `since_fingerprint`. Returning `Some(paths)` guarantees that
+    /// every path outside `paths` has the exact same membership and `NodeRev`
+    /// as in the generation stamped `since_fingerprint`. Returning `None`
+    /// tells the caller to diff against [`Self::revisions`].
+    fn changed_paths_since(&self, _since_fingerprint: &str) -> Option<Vec<&str>> {
+        None
+    }
 }
 
 /// A known member whose selected version could not be served.
@@ -270,6 +284,12 @@ impl DocumentCatalog for EagerCatalog<'_> {
 pub trait NameCorpus: Debug {
     fn contains(&self, root: Option<&MountName>, path: &str) -> bool;
     fn root_index(&self, root: &MountName) -> Option<&CorpusIndex>;
+    /// The content fingerprint of mounted root `root`, when known. Two
+    /// generations of `root` with the same fingerprint have identical
+    /// membership and name indexes.
+    fn root_fingerprint(&self, _root: &MountName) -> Option<&str> {
+        None
+    }
 }
 impl NameCorpus for RootedCorpus<'_> {
     fn contains(&self, root: Option<&MountName>, path: &str) -> bool {
@@ -363,5 +383,8 @@ impl NameCorpus for RootedCatalog<'_> {
     }
     fn root_index(&self, root: &MountName) -> Option<&CorpusIndex> {
         self.mounted.get(root).map(|c| c.index())
+    }
+    fn root_fingerprint(&self, root: &MountName) -> Option<&str> {
+        self.mounted.get(root).and_then(|c| c.fingerprint())
     }
 }
