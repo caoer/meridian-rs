@@ -1947,7 +1947,10 @@ line's ledger names the waits: § The slow-op line); this family
 counts only the time a holder kept every other writer out. A bare `flock.hold`
 is never emitted; it is the family prefix, and no holder's name is a prefix of
 another's. Holders not named above (`ArmSession`, the downgrade fence,
-takeover) are not timed.
+takeover) are not timed. A writer refused `workspace_busy` during a
+named hold is told the holder's name and how long it has held so far
+(`fs::WriteLock::holder`); during an untimed hold, or another process's, it is
+told the holder is unknown to this process.
 
 **`<cause>` is one of seven** (`registry::FloorTrigger`):
 

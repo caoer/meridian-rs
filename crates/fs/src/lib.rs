@@ -4114,6 +4114,12 @@ pub struct WriteLock {
     hold: Option<timing::Phase>,
 }
 
+/// The write flock's holders inside this process, by workspace root: the name
+/// each took in [`WriteLock::timed`] and when it took it. A refused acquire
+/// reads it to say who kept it out ([`WriteLock::holder`]).
+static WRITE_LOCK_HOLDERS: std::sync::Mutex<BTreeMap<PathBuf, (&'static str, std::time::Instant)>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
 /// Release the lock explicitly, before the fd closes: a `flock` lock belongs to
 /// the open file description, and a concurrent `fork` in any other thread holds
 /// a copy of this fd until its exec (`FD_CLOEXEC` acts at exec, not at fork).
@@ -4122,6 +4128,14 @@ pub struct WriteLock {
 /// already finished. `LOCK_UN` acts on the description itself.
 impl Drop for WriteLock {
     fn drop(&mut self) {
+        // The holder's name leaves before the unlock: once the lock is free
+        // the next holder may name itself, and this drop must not erase it.
+        if self.hold.is_some() {
+            WRITE_LOCK_HOLDERS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&self.root.0);
+        }
         // SAFETY: flock on a valid open fd we own; the fd outlives the call.
         unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
         if let Some(hold) = self.hold.take() {
@@ -4182,11 +4196,35 @@ impl WriteLock {
     /// `run-plane.md` § Timing phases): one line at release, covering the
     /// hold from this call — made right after the acquire that won — to the
     /// unlock. The wait before the acquire is the holder's own and not in it.
-    /// Off under `MRD_TIMING`, this reads no clock.
+    /// The name is also what a writer refused during this hold is told
+    /// ([`Self::holder`]).
     #[must_use]
     pub fn timed(mut self, name: &'static str) -> Self {
+        WRITE_LOCK_HOLDERS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(self.root.0.clone(), (name, std::time::Instant::now()));
         self.hold = Some(timing::phase(name));
         self
+    }
+
+    /// Who holds `root`'s write flock inside this process and for how long so
+    /// far: the name its holder took in [`Self::timed`], without the
+    /// `flock.hold.` prefix (`door`, `detect`, `backstop`, `prime`,
+    /// `handover`, `run`). `None` when no holder in this process named
+    /// itself: the lock is free, or another process holds it.
+    #[must_use]
+    pub fn holder(root: &WorkspaceRoot) -> Option<(&'static str, std::time::Duration)> {
+        WRITE_LOCK_HOLDERS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&root.0)
+            .map(|(name, since)| {
+                (
+                    name.strip_prefix("flock.hold.").unwrap_or(name),
+                    since.elapsed(),
+                )
+            })
     }
 
     /// The workspace this lock is held on. A door that needs both a lock and
