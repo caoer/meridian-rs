@@ -219,11 +219,15 @@ pub struct Registry {
     inner: RwLock<HashMap<PathBuf, Slot>>,
     engines: RwLock<HashMap<PathBuf, Arc<WorkspaceEngine>>>,
     /// The order of currency observations: every pass takes the next number
-    /// under its memo's lock, so for one workspace a higher number saw the
-    /// same or a later disk state.
+    /// under its memo's lock, so among the passes on one memo a higher number
+    /// saw the same or a later disk state. Two memos of one workspace — the
+    /// retired one and its successor after a feed retire or an eviction —
+    /// are not ordered against each other: a pass still on the retired memo
+    /// can draw a higher number for an older disk.
     observations: AtomicU64,
     /// Per workspace, the newest observation the resident engine was built
-    /// at or found current by. Taken only under `engines`: a rebuild whose
+    /// at or found current by — a warm hit, an adopted rebuild, or a rebuild
+    /// that found its own fold already resident. Taken only under `engines`: a rebuild whose
     /// pass is older never installs over it, so a corpus that returns to an
     /// earlier fold (v1 → v2 → v1) keeps the v1 a later pass validated.
     validated: Mutex<HashMap<PathBuf, u64>>,
@@ -2532,7 +2536,7 @@ impl Registry {
             let flight = if waited_at.contains(&fingerprint) {
                 None
             } else {
-                match self.enter_warm_flight(&canonical, &fingerprint) {
+                match self.enter_warm_flight(&canonical, &fingerprint, observation) {
                     WarmFlight::Build(guard) => Some(guard),
                     WarmFlight::Adopted(engine) => {
                         let outcome =
@@ -2657,7 +2661,9 @@ impl Registry {
                     && same.at_fingerprint == engine.at_fingerprint
                 {
                     // A concurrent rebuild already installed this exact corpus
-                    // state — keeping it IS this build, delivered.
+                    // state — keeping it IS this build, delivered, and this
+                    // pass found it current.
+                    self.validate(&canonical, observation);
                     return Ok((WarmOutcome::Built { docs: docs_parsed }, Arc::clone(same)));
                 }
                 if resident == witness && self.validate(&canonical, observation) {
@@ -2726,6 +2732,7 @@ impl Registry {
         &self,
         canonical: &Path,
         fingerprint: &model::MerkleRoot,
+        observation: u64,
     ) -> WarmFlight<'_> {
         let key = (canonical.to_path_buf(), fingerprint.0.clone());
         let mut flights = self
@@ -2754,13 +2761,19 @@ impl Registry {
                 key,
             })
         };
-        let resident = self
-            .engines
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(canonical)
-            .filter(|engine| engine.at_fingerprint == *fingerprint)
-            .map(Arc::clone);
+        // An adopted engine is current at this caller's observation: it is
+        // recorded under the same read, as every warm hit's is.
+        let resident = {
+            let engines = self.engines.read().unwrap_or_else(PoisonError::into_inner);
+            let resident = engines
+                .get(canonical)
+                .filter(|engine| engine.at_fingerprint == *fingerprint)
+                .map(Arc::clone);
+            if resident.is_some() {
+                self.validate(canonical, observation);
+            }
+            resident
+        };
         match (resident, lead) {
             (Some(engine), _) => WarmFlight::Adopted(engine),
             (None, Some(guard)) => WarmFlight::Build(guard),
