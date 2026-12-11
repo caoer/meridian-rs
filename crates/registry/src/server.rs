@@ -6282,27 +6282,114 @@ mod read_during_batch_apply_tests {
         server.shutdown();
     }
 
-    /// A named read whose record differs on disk from the resident engine is
-    /// never answered from it: it runs the full pass and sees the new bytes.
+    /// C1 unit 2 gap (review cc531ea1, P2): after an acknowledged write to
+    /// another record, a read of an unchanged record served from memory hands
+    /// out the engine's older world root; a guarded put with it refuses
+    /// `root_mismatch`, and reading again returns the same token. Fails until
+    /// a memory-served reply carries a root the write door accepts.
     #[test]
-    fn a_named_read_of_a_changed_record_is_not_answered_from_memory() {
+    fn c1_gap_a_read_after_a_write_elsewhere_hands_out_a_world_token_the_door_accepts() {
         let tmp = tempfile::tempdir().unwrap();
-        let ws = write_ws(&tmp, &[("hooks.md", "# Hooks\n\nold body\n")]);
+        let ws = write_ws(
+            &tmp,
+            &[("x.md", "# X\n\nx body\n"), ("y.md", "# Y\n\ny body\n")],
+        );
         let server = RunningServer::start(test_config(&tmp)).unwrap();
         let sock = server.socket_path().to_path_buf();
         server.registry().warm_or_build(&ws).unwrap();
 
-        std::fs::write(ws.join("hooks.md"), "# Hooks\n\nnew body\n").unwrap();
+        let put_y = call(&sock, &ws, &json!({
+            "op": "splice", "path": "y.md", "force": true,
+            "edits": [{
+                "target": {"hpath": [{"h": "Y"}]},
+                "edit": {"match": {"old": "y body", "new": "y moved"}},
+            }],
+        }));
+        assert_eq!(put_y["ok"], json!(true), "{put_y}");
+        let read_x = call(&sock, &ws, &json!({"op": "read", "path": "x.md"}));
+        assert_eq!(read_x["ok"], json!(true), "{read_x}");
+        let token = read_x["body"]["fingerprint"].clone();
+        let put_x = call(&sock, &ws, &json!({
+            "op": "splice", "path": "x.md", "if_root": token,
+            "edits": [{
+                "target": {"hpath": [{"h": "X"}]},
+                "edit": {"match": {"old": "x body", "new": "x moved"}},
+            }],
+        }));
+        assert_eq!(
+            put_x["ok"],
+            json!(true),
+            "a guarded put with the world token a read just handed out must land: {put_x}"
+        );
+        server.shutdown();
+    }
+
+    /// C1 unit 2 gap (review cc531ea1): a dirty set below
+    /// `BATCH_APPLY_THRESHOLD` no longer runs the pass before a named read, so
+    /// the read's world root is older than the tree on disk. Fails until a
+    /// memory-served reply carries the current root (or says it is the last
+    /// known one in a field a caller can tell apart).
+    #[test]
+    fn c1_gap_a_read_after_a_small_dirty_set_carries_the_current_world_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = write_ws(
+            &tmp,
+            &[("x.md", "# X\n\nx body\n"), ("y.md", "# Y\n\ny body\n")],
+        );
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let sock = server.socket_path().to_path_buf();
+        server.registry().warm_or_build(&ws).unwrap();
+
+        std::fs::write(ws.join("y.md"), "# Y\n\ny moved on disk\n").unwrap();
+        let read_x = call(&sock, &ws, &json!({"op": "read", "path": "x.md"}));
+        let root = call(&sock, &ws, &json!({"op": "root"}));
+        assert_eq!(read_x["ok"], json!(true), "{read_x}");
+        assert_eq!(root["ok"], json!(true), "{root}");
+        assert_eq!(
+            read_x["body"]["fingerprint"], root["body"]["fingerprint"],
+            "the read's world root must be the tree's current root"
+        );
+        server.shutdown();
+    }
+
+    /// C1 unit 2 gap (review cc531ea1, P2): a read colours the pins of the
+    /// record it names against their targets (`wire-serve` read decorations),
+    /// so a record whose pin target moved is not "unchanged" for that read.
+    /// Fails until the door also checks pin targets (or stops colouring them
+    /// from memory).
+    #[test]
+    fn c1_gap_a_record_whose_pin_target_moved_is_not_served_from_memory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = write_ws(
+            &tmp,
+            &[("x.md", "# X\n\nx body\n"), ("y.md", "# Y\n\ny body\n")],
+        );
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let sock = server.socket_path().to_path_buf();
+        server.registry().warm_or_build(&ws).unwrap();
+
+        let read_y = call(&sock, &ws, &json!({
+            "op": "read", "path": "y.md",
+            "sections": [wire::ReadSel::parse("Y")],
+        }));
+        assert_eq!(read_y["ok"], json!(true), "{read_y}");
+        let proof = read_y["body"]["sections"][0]["fingerprint"].clone();
+        let pin = call(&sock, &ws, &json!({
+            "op": "splice", "path": "x.md",
+            "actor": "c1-gap", "now": "2026-12-11T19:00:00Z",
+            "pin": {"target": "y.md", "selector": {"hpath": [{"h": "Y"}]}, "fingerprint": proof},
+        }));
+        assert_eq!(pin["ok"], json!(true), "{pin}");
+        server.registry().warm_or_build(&ws).unwrap();
+
+        std::fs::write(ws.join("y.md"), "# Y\n\ny moved under the pin\n").unwrap();
         assert!(
             server
                 .registry()
-                .vouched_engine_for_named_read(&ws, Path::new("hooks.md"))
+                .vouched_engine_for_named_read(&ws, Path::new("x.md"))
                 .is_none(),
-            "a record whose bytes moved must not be served from the resident engine"
+            "x.md's pin colour depends on y.md, which moved: the stale engine must not answer"
         );
-        let cat = call(&sock, &ws, &json!({"op":"cat","path":"hooks.md"}));
-        assert_eq!(cat["ok"], json!(true), "{cat}");
-        assert!(cat.to_string().contains("new body"), "{cat}");
         server.shutdown();
     }
 
