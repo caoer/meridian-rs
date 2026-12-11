@@ -4542,10 +4542,43 @@ impl Registry {
             }
             // Only `Built` counts; `Reused`/`Err` are best-effort no-ops.
             if let Ok(WarmOutcome::Built { .. }) = self.warm_or_build(&workspace) {
+                self.prewarm_sql(&workspace);
                 rebuilt.push(workspace);
             }
         }
         rebuilt
+    }
+
+    /// Append the generation the prewarm just built to `workspace`'s open sql
+    /// cache (`wire-contract.md` § A.11, the prewarm appends too), so the next
+    /// `sql` call's pin check finds it current instead of paying `sql.sync`
+    /// while the calls behind it wait in `sql.store.wait`. Opens no cache;
+    /// skips a store a call holds (that call appends the generation itself)
+    /// or one awaiting recovery. Latency only: a failed append leaves the
+    /// cache where it was, and the next call's pin check appends as before.
+    fn prewarm_sql(&self, workspace: &Path) {
+        let store = {
+            let stores = self
+                .sql_stores
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            match stores.get(workspace) {
+                Some(handle) => Arc::clone(&handle.store),
+                None => return,
+            }
+        };
+        let Some(engine) = self.engine_snapshot(workspace) else {
+            return;
+        };
+        let _ = crate::sql_op::with_appender(self, workspace, &engine, |append| {
+            let Ok(mut guard) = store.try_lock() else {
+                return Ok(None);
+            };
+            if guard.is_retired() {
+                return Ok(None);
+            }
+            crate::sql_op::append_escalating(self, &mut guard, append)
+        });
     }
 
     /// G11: has `workspace` looked untouched since the last sweep? Records the
@@ -8100,6 +8133,33 @@ mod engine_tests {
             reg.warm_or_build(&ws).unwrap(),
             WarmOutcome::Reused,
             "the query after a pre-warm parses nothing — latency moved to the watch event"
+        );
+    }
+
+    /// The prewarm also appends an open sql cache: the next `sql` call's pin
+    /// check finds it at the rebuilt generation and appends nothing.
+    #[test]
+    fn prewarm_appends_the_open_sql_cache_so_the_next_query_appends_nothing() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = registry_in(home.path());
+        let ws = write_ws(
+            home.path(),
+            &[("a.md", "# A\n\nsee [[b]]\n"), ("b.md", "# B\n")],
+        );
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        crate::sql_op::serve_warm(&reg, &canonical, "SELECT 1").expect("a query opens the cache");
+
+        fs::write(ws.join("a.md"), "# A changed\n\nnew body\n").unwrap();
+        reg.currency_refresh(&canonical, Duration::from_secs(2))
+            .expect("the registry can observe its own workspace");
+        assert_eq!(reg.prewarm(), vec![canonical.clone()]);
+
+        let engine = reg.engine_snapshot(&canonical).expect("the prewarm left a warm engine");
+        let store = reg.sql_store(&canonical).unwrap();
+        let pin = store.lock().unwrap().pin().unwrap().expect("the cache has a pin");
+        assert_eq!(
+            pin.fingerprint, engine.at_fingerprint.0,
+            "the open cache is at the generation the prewarm built"
         );
     }
 

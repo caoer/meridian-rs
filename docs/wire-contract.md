@@ -3366,6 +3366,12 @@ one borrow; per-row `rev` and `revs_read` carry falsifiability.
   the resident memo at the vouched grade (`node-rev-merkle-spec.md` §6.7; the
   leaf-memo stat sweep is the floor on a named miss), so `state` post-dates
   the rows (§10.1).
+- **The prewarm appends too**: when the prewarm sweep rebuilds a workspace
+  whose cache is open, it runs the same delta append from the generation it
+  just built, so the next call's pin check finds the cache current and appends
+  nothing. It opens no cache, and it takes the store mutex only when no call
+  holds it: a call already appending that generation does the work instead.
+  Latency only — the per-call pin check stays the correctness path.
 - **Projection concurrency**: caller read snapshots can overlap an append.
   The writer checks its required configuration before BEGIN and refuses a
   retired instance; temporary caller setting changes during overlap are the
