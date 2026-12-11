@@ -445,20 +445,24 @@ fn the_mode_off_still_gives_the_daemon_a_lane_but_no_measurements() {
     let sb = Sandbox::new();
     let ws = sb.workspace();
 
-    let out = common::mrd_command(&sb.home, &sb.cache_home)
-        .args(["script", "--json"])
-        .env_remove("MRD_TIMING")
-        .env_remove("MERIDIAN_WORKSPACE")
-        .current_dir(&ws)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .and_then(|mut child| {
-            common::feed_stdin(&mut child, PROGRAM.as_bytes());
-            child.wait_with_output()
-        })
-        .expect("spawn mrd script");
+    // The auto-spawned daemon is fresh, so its cold gate may answer
+    // `corpus_warming` (recovery `retry`) until the drawer rebuild lands.
+    let out = common::retry_while_warming(common::WARMING_BUDGET, || {
+        common::mrd_command(&sb.home, &sb.cache_home)
+            .args(["script", "--json"])
+            .env_remove("MRD_TIMING")
+            .env_remove("MERIDIAN_WORKSPACE")
+            .current_dir(&ws)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .and_then(|mut child| {
+                common::feed_stdin(&mut child, PROGRAM.as_bytes());
+                child.wait_with_output()
+            })
+            .expect("spawn mrd script")
+    });
     assert_eq!(
         out.status.code(),
         Some(0),

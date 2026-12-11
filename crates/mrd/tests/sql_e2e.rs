@@ -809,8 +809,12 @@ fn sql_routes_through_a_resident_daemon() {
     config.drain_cold_builds = Duration::from_secs(30);
     let server = registry::RunningServer::start(config).expect("daemon");
 
-    // Warm the daemon's ownership of the file: one wire sql through it.
-    let out = sb.run(&ws, &["sql", "--json", "SELECT path FROM doc"]);
+    // Warm the daemon's ownership of the file: one wire sql through it. The
+    // daemon is fresh, so its cold gate may answer `corpus_warming` (recovery
+    // `retry`) until the drawer rebuild lands.
+    let out = common::retry_while_warming(common::WARMING_BUDGET, || {
+        sb.run(&ws, &["sql", "--json", "SELECT path FROM doc"])
+    });
     assert!(out.status.success(), "daemon route: {}", stderr(&out));
     let doc = json(&out);
     assert_eq!(doc["state"], "FRESH_AT_SAMPLE", "{doc}");
