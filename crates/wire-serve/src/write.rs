@@ -2203,29 +2203,14 @@ pub fn commit_set(
         .map_or(root_before, |p| p.root_before.clone());
 
     let seq = crate::seq::allocate(seq, flock, &root_before, &root_after, &files);
-    let frame = assemble_delta(
+    Ok(assemble_delta(
         seq,
         root_before,
         root_after,
         req.actor.clone(),
         req.now.clone(),
         files,
-    );
-    if mb_on() {
-        let mb_t7 = std::time::Instant::now();
-        eprintln!(
-            "MB COMMIT load_us={} root_before_us={} validate_us={} guard_apply_us={} overlay_us={} root_after_fold_us={} delta_seq_us={} total_us={}",
-            (mb_t1 - mb_t0).as_micros(),
-            (mb_t2 - mb_t1).as_micros(),
-            (mb_t3 - mb_t2).as_micros(),
-            (mb_t4 - mb_t3).as_micros(),
-            (mb_t5 - mb_t4).as_micros(),
-            (mb_t6 - mb_t5).as_micros(),
-            (mb_t7 - mb_t6).as_micros(),
-            (mb_t7 - mb_t0).as_micros(),
-        );
-    }
-    Ok(frame)
+    ))
 }
 
 /// [`load_optional`]'s twin on the set seam's error type.
@@ -7178,14 +7163,29 @@ pub fn commit_batch(
     // Assemble at the one production site and return the frame — the caller
     // advances its ring (or, on the resident daemon, discards it).
     let seq = crate::seq::allocate(seq, flock, &root_before, &root_after, &files);
-    Ok(assemble_delta(
+    let frame = assemble_delta(
         seq,
         root_before,
         root_after,
         req.actor.clone(),
         req.now.clone(),
         files,
-    ))
+    );
+    if mb_on() {
+        let mb_t7 = std::time::Instant::now();
+        eprintln!(
+            "MB COMMIT load_us={} root_before_us={} validate_us={} guard_apply_us={} overlay_us={} root_after_fold_us={} delta_seq_us={} total_us={}",
+            (mb_t1 - mb_t0).as_micros(),
+            (mb_t2 - mb_t1).as_micros(),
+            (mb_t3 - mb_t2).as_micros(),
+            (mb_t4 - mb_t3).as_micros(),
+            (mb_t5 - mb_t4).as_micros(),
+            (mb_t6 - mb_t5).as_micros(),
+            (mb_t7 - mb_t6).as_micros(),
+            (mb_t7 - mb_t0).as_micros(),
+        );
+    }
+    Ok(frame)
 }
 
 /// One commit's change facts → wire Delta file entries, §7.1 print order:
