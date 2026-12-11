@@ -8188,7 +8188,9 @@ mod engine_tests {
         let ws = write_ws(home.path(), &[("a.md", "# A\n"), ("b.md", "# B\n")]);
         let canonical = workspace::canonicalize(&ws).unwrap();
         crate::sql_op::serve_warm(&reg, &canonical, "SELECT 1").expect("a query opens the cache");
-        let stale = reg.engine_snapshot(&canonical).expect("the query left a warm engine");
+        let stale = reg
+            .engine_snapshot(&canonical)
+            .expect("the query left a warm engine");
 
         fs::write(ws.join("a.md"), "# A changed\n").unwrap();
         reg.currency_refresh(&canonical, Duration::from_secs(2))
