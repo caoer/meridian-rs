@@ -6298,24 +6298,26 @@ mod read_during_batch_apply_tests {
         let sock = server.socket_path().to_path_buf();
         server.registry().warm_or_build(&ws).unwrap();
 
-        let put_y = call(&sock, &ws, &json!({
+        let put_y_req = json!({
             "op": "splice", "path": "y.md", "force": true,
             "edits": [{
                 "target": {"hpath": [{"h": "Y"}]},
                 "edit": {"match": {"old": "y body", "new": "y moved"}},
             }],
-        }));
+        });
+        let put_y = call(&sock, &ws, &put_y_req);
         assert_eq!(put_y["ok"], json!(true), "{put_y}");
         let read_x = call(&sock, &ws, &json!({"op": "read", "path": "x.md"}));
         assert_eq!(read_x["ok"], json!(true), "{read_x}");
         let token = read_x["body"]["fingerprint"].clone();
-        let put_x = call(&sock, &ws, &json!({
+        let put_x_req = json!({
             "op": "splice", "path": "x.md", "if_root": token,
             "edits": [{
                 "target": {"hpath": [{"h": "X"}]},
                 "edit": {"match": {"old": "x body", "new": "x moved"}},
             }],
-        }));
+        });
+        let put_x = call(&sock, &ws, &put_x_req);
         assert_eq!(
             put_x["ok"],
             json!(true),
@@ -6364,21 +6366,41 @@ mod read_during_batch_apply_tests {
             &tmp,
             &[("x.md", "# X\n\nx body\n"), ("y.md", "# Y\n\ny body\n")],
         );
+        // A pin row carries the target's git blob oid: the workspace is a work tree.
+        for args in [
+            vec!["init", "-q"],
+            vec!["add", "."],
+            vec!["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "s0"],
+        ] {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&ws)
+                .args(&args)
+                .status()
+                .expect("git runs in the test environment");
+            assert!(status.success(), "git {args:?}");
+        }
         let server = RunningServer::start(test_config(&tmp)).unwrap();
         let sock = server.socket_path().to_path_buf();
         server.registry().warm_or_build(&ws).unwrap();
 
-        let read_y = call(&sock, &ws, &json!({
+        let read_y_req = json!({
             "op": "read", "path": "y.md",
             "sections": [wire::ReadSel::parse("Y")],
-        }));
+        });
+        let read_y = call(&sock, &ws, &read_y_req);
         assert_eq!(read_y["ok"], json!(true), "{read_y}");
         let proof = read_y["body"]["sections"][0]["fingerprint"].clone();
-        let pin = call(&sock, &ws, &json!({
+        let pin_req = json!({
             "op": "splice", "path": "x.md",
             "actor": "c1-gap", "now": "2026-12-11T19:00:00Z",
-            "pin": {"target": "y.md", "selector": {"hpath": [{"h": "Y"}]}, "fingerprint": proof},
-        }));
+            "pin": {
+                "target": "y.md",
+                "selector": {"hpath": [{"h": "Y"}]},
+                "fingerprint": proof,
+            },
+        });
+        let pin = call(&sock, &ws, &pin_req);
         assert_eq!(pin["ok"], json!(true), "{pin}");
         server.registry().warm_or_build(&ws).unwrap();
 
