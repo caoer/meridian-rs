@@ -1172,7 +1172,8 @@ impl<'a> DoorPlane<'a> {
     }
 
     /// The door-entry observation (`Registry::door_observation`), with the
-    /// baseline settled onto it before any byte lands.
+    /// baseline settled onto it before any byte lands. Used by the run plane's
+    /// delta-mint bracket where bash steps may have written outside the door.
     ///
     /// # Errors
     /// The observation's own refusal; settling never adds one.
@@ -1187,6 +1188,43 @@ impl<'a> DoorPlane<'a> {
         self.ring.settle(self.ws_root, self.cache);
         mark_overlay_moves(self.cache);
         Ok(observed)
+    }
+
+    /// The write door's commit-instant chain head (C1 Option 1, SA R2714):
+    /// reads the workspace's current chain head from the resident memo without
+    /// running a whole-tree `door_observation`, cookie barrier, or disk sweep
+    /// — even when the feed is untrusted. Only on a cold memo with no baseline
+    /// yet does it seed the baseline once via `memo.root()`.
+    ///
+    /// Settles a primed watcher baseline onto the memo when an earlier read
+    /// already moved the memo past the baseline, and starts the overlay
+    /// journal at that settled head so [`WorkspaceRing::follow`] tracks this
+    /// commit's own leaves silently.
+    ///
+    /// # Errors
+    /// `WouldBlock` when the memo lock stayed held for the door's budget, or
+    /// an I/O failure seeding a cold baseline.
+    pub(crate) fn chain_head(&self) -> std::io::Result<model::MerkleRoot> {
+        let phase = timing::op::phase("write.head");
+        let head = {
+            let mut memo =
+                fs::lock_within(self.cache, Some(crate::registry::DOOR_COOKIE_TIMEOUT))?;
+            match memo.overlay_root() {
+                Ok(root) => root,
+                Err(_) => memo.root(self.ws_root)?,
+            }
+        };
+        #[cfg(test)]
+        park(&self.ring.pause_after_door_observation);
+        self.ring.settle(self.ws_root, self.cache);
+        mark_overlay_moves(self.cache);
+        let settled = {
+            let mut memo =
+                fs::lock_within(self.cache, Some(crate::registry::DOOR_COOKIE_TIMEOUT))?;
+            memo.overlay_root().unwrap_or(head)
+        };
+        phase.stop();
+        Ok(settled)
     }
 }
 

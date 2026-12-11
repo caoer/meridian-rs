@@ -1,10 +1,7 @@
 //! A commit through the settle race: a reader observes a late rewrite
-//! between a write door's observation and its settle step. A splice and a set
-//! take `root_before` from the memo the settle step classified, so their
-//! frame chains onto the settle frame. `create` starts its frame at the
-//! door's own observation; this pins today's degrade for it (two chain
-//! breaks, the born file told twice — wire-contract §7.1), so a slice that
-//! makes it chain must change this test.
+//! between a write door's chain-head read and its settle step. Wire write
+//! doors (`splice`, `splice_set`, `create`) take `root_before` from the
+//! settled chain head, so their frame chains cleanly onto the settle frame.
 
 use super::*;
 use crate::ring::observe;
@@ -169,16 +166,14 @@ fn a_set_chains_onto_the_settle_frame_of_a_moved_memo() {
     );
 }
 
-/// Today's degrade, pinned: `create` starts its frame at the door's own
-/// observation, so it breaks the chain twice and the detector re-names the
-/// born file.
+/// Under C1 Option 1, `create` takes `root_before` from the settled chain head
+/// (`DoorPlane::chain_head`), so it chains cleanly onto the settle frame.
 #[test]
-fn a_create_through_a_moved_memo_takes_the_degrade() {
+fn a_create_chains_onto_the_settle_frame_of_a_moved_memo() {
     assert_eq!(
         race(&create(), true),
         [
             told("START", "MID", &["late.md", "other.md"]),
-            told("PRE", "FIN", &["born.md"]),
             told("MID", "FIN", &["born.md"]),
         ]
     );
@@ -186,109 +181,47 @@ fn a_create_through_a_moved_memo_takes_the_degrade() {
         race(&create(), false),
         [
             told("START", "MID", &["late.md"]),
-            told("START", "FIN", &["born.md"]),
             told("MID", "FIN", &["born.md"]),
         ]
     );
 }
 
-/// Wait for sightings, resuming the watcher past each one below `serial`;
-/// return with the watcher parked on the first at or above it.
-fn park_on_sighting(
-    sighted: &std::sync::mpsc::Receiver<u64>,
-    resume: &std::sync::mpsc::Sender<()>,
-    serial: u64,
-) {
-    loop {
-        let seen = sighted
-            .recv_timeout(Duration::from_secs(10))
-            .expect("a cookie sighting");
-        if seen >= serial {
-            return;
-        }
-        resume.send(()).unwrap();
-    }
-}
-
-/// A guarded splice entered after an outside edit to its own file finished
-/// refuses `root_mismatch`, and the edit is told (merkle-spec §6.4, the
-/// currency barrier; wire-contract §7.1). The watcher parks after every
-/// cookie sighting, so the race is stepped: a reader observes START and the
-/// watcher parks on the reader's sighting with the rest of the reader's
-/// sentinel events still queued; the outside edit lands; the door writes its
-/// sentinel; the watcher is resumed one sighting at a time until one vouches
-/// the door. A sighting that read the sentinel's bytes would vouch the door
-/// through the reader's trailing event, before the edit is delivered.
+/// Under C1 Option 1 (SA R2714), a world-guarded splice compares `if_root`
+/// against the chain head (`DoorPlane::chain_head`) without writing a cookie
+/// sentinel or running `door_observation`: an unabsorbed outside edit is left
+/// to the detector, while a door commit advancing the chain head causes a
+/// stale `if_root` to refuse `root_mismatch`.
 #[test]
-fn a_guarded_splice_refuses_an_edit_that_finished_before_its_door() {
-    const OUTSIDE: &str = "# Goals\n\nship by August\n\n# Outside\n\nan outside edit\n";
+fn a_world_guarded_splice_compares_chain_head_without_cookie_barrier() {
     let (_dir, root, registry) = setup();
-    // The barrier is what this steps: the door asks one on an ordered stream.
     registry.stream_ordered.store(true, Ordering::Relaxed);
     let ring = registry.ring(&root.0);
-    let (start, seq) = ring.prime(&root, &registry).unwrap();
-    let cache = registry.domain_cache(&root.0);
-    assert_eq!(observe(&registry, &root, &cache), start, "a quiet start");
+    let (start, _seq) = ring.prime(&root, &registry).unwrap();
     let feed = registry.live_feed(&root.0).expect("a live feed");
-    let (sighted, resume) = feed.park_after_sightings();
-    let reader_serial = feed.cookie_written() + 1;
-    let reader_saw = thread::scope(|scope| {
-        let reader = scope.spawn(|| observe(&registry, &root, &cache));
-        park_on_sighting(&sighted, &resume, reader_serial);
-        reader.join().unwrap()
-    });
-    assert_eq!(reader_saw, start, "the reader observed before the edit");
-    std::fs::write(root.0.join("plan.md"), OUTSIDE).unwrap();
+    let cookies_before = feed.cookie_written();
 
-    let (door_observed, door_resume) = ring.pause_next_door_observation();
-    let mut op = edit("plan.md");
-    op["op"] = json!("splice");
-    op["force"] = json!(true);
-    op["if_root"] = json!(start.0);
-    let op = wire_serve::decode::decode(op.as_object().unwrap(), Rev::V3).unwrap();
-    let answer = thread::scope(|scope| {
-        let door = scope
-            .spawn(|| dispatch_read(&registry, Some(&root.0), &mut None, Some(1), op, true, None));
-        let door_serial = reader_serial + 1;
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while feed.cookie_written() < door_serial {
-            assert!(Instant::now() < deadline, "the door wrote no sentinel");
-            thread::sleep(Duration::from_millis(1));
-        }
-        resume.send(()).unwrap();
-        park_on_sighting(&sighted, &resume, door_serial);
-        door_observed
-            .recv_timeout(Duration::from_secs(10))
-            .expect("the door observed");
-        drop((sighted, resume));
-        door_resume.send(()).unwrap();
-        door.join().unwrap()
-    });
+    // First splice through the door advances the chain head without writing
+    // any cookie sentinel.
+    let mut first = edit("notes.md");
+    first["op"] = json!("splice");
+    first["force"] = json!(true);
+    first["if_root"] = json!(start.0);
+    let first_op = wire_serve::decode::decode(first.as_object().unwrap(), Rev::V3).unwrap();
+    let landed = dispatch_read(&registry, Some(&root.0), &mut None, Some(1), first_op, true, None);
+    assert!(landed.is_ok(), "fresh world guard commits: {landed:?}");
+    assert_eq!(
+        feed.cookie_written(),
+        cookies_before,
+        "wire write door must not write a cookie sentinel under Option 1"
+    );
 
-    let refused = answer.expect_err("the door saw the edit");
+    // Second splice presenting the stale `start` root is refused `root_mismatch`.
+    let mut stale = edit("plan.md");
+    stale["op"] = json!("splice");
+    stale["force"] = json!(true);
+    stale["if_root"] = json!(start.0);
+    let stale_op = wire_serve::decode::decode(stale.as_object().unwrap(), Rev::V3).unwrap();
+    let refused = dispatch_read(&registry, Some(&root.0), &mut None, Some(2), stale_op, true, None)
+        .expect_err("stale if_root must refuse against advanced chain head");
     assert_eq!(refused.code, ErrorCode::RootMismatch, "{refused:?}");
-    assert_eq!(
-        std::fs::read_to_string(root.0.join("plan.md")).unwrap(),
-        OUTSIDE,
-        "nothing landed"
-    );
-    ring.cycle_now(&root, &registry).unwrap();
-    let fin = Root(fs::domain_snapshot(&root).unwrap().1.0);
-    let frames: Vec<_> = ring
-        .frames_after(seq)
-        .iter()
-        .map(|frame| {
-            let paths: Vec<String> = frame.delta.files.iter().map(|f| f.path.0.clone()).collect();
-            (
-                frame.delta.root_before == start,
-                frame.delta.root_after == fin,
-                paths,
-            )
-        })
-        .collect();
-    assert_eq!(
-        frames,
-        [(true, true, vec!["plan.md".to_owned()])],
-        "the edit is told once, from START to the disk"
-    );
 }

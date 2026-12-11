@@ -3215,6 +3215,32 @@ impl Registry {
         Ok(self.patched_cache_within(workspace, Some(budget))?.0)
     }
 
+    /// The write door's bounded memo borrow (C1 Option 1, SA R2714): enters
+    /// the workspace if cold, binds/unbinds stamps to the live ring under a
+    /// bounded memo lock, and does **not** drain or apply pending feed events
+    /// (so an untrusted or rebaselining feed never forces a whole-tree walk on
+    /// a named write).
+    ///
+    /// # Errors
+    /// [`io::ErrorKind::WouldBlock`] when the memo stayed held, or the
+    /// workspace's cold entry was still running, for `budget`.
+    pub fn write_door_cache_within(
+        &self,
+        workspace: &Path,
+        budget: Duration,
+    ) -> io::Result<Arc<Mutex<fs::DomainCache>>> {
+        Ok(self.cache_within(workspace, Some(budget), false)?.0)
+    }
+
+    /// Unbounded variant of [`Self::write_door_cache_within`] for in-script
+    /// live writes and tests that do not carry a per-op memo budget.
+    #[must_use]
+    pub fn write_door_cache(&self, workspace: &Path) -> Arc<Mutex<fs::DomainCache>> {
+        self.cache_within(workspace, None, false)
+            .unwrap_or_else(|e| unreachable!("an unbounded memo acquisition cannot expire: {e}"))
+            .0
+    }
+
     /// [`Self::domain_cache`] plus the borrow's feed outcome (`None`:
     /// nothing was pending). The currency fast path
     /// ([`Self::currency_refresh`]) needs the distinction — a doubt collapse
@@ -3279,6 +3305,15 @@ impl Registry {
         workspace: &Path,
         budget: Option<Duration>,
     ) -> io::Result<(Arc<Mutex<fs::DomainCache>>, Option<feed::Applied>)> {
+        self.cache_within(workspace, budget, true)
+    }
+
+    fn cache_within(
+        &self,
+        workspace: &Path,
+        budget: Option<Duration>,
+        apply_feed: bool,
+    ) -> io::Result<(Arc<Mutex<fs::DomainCache>>, Option<feed::Applied>)> {
         // ONE deadline for the whole call: two waits that each got the full
         // budget would let the door wait twice over it.
         let started = Instant::now();
@@ -3308,7 +3343,9 @@ impl Registry {
         let mut applied = None;
         {
             let mut memo = fs::lock_within(&cache, left())?;
-            if let Some(feed) = &feed {
+            if apply_feed
+                && let Some(feed) = &feed
+            {
                 let applying = timing::op::phase("memo.apply");
                 applied = apply_pending(workspace, &mut memo, feed);
                 applying.stop();

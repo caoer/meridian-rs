@@ -3370,13 +3370,14 @@ fn dispatch_read(
             // write as external between commit and record, and it keeps the
             // watcher baseline at the ring tip (`ring::DoorPlane`).
             let ring = registry.ring(ws);
-            // Same memo the feed patches; the door observes it through the
-            // §6.4 vouch at entry (`door_observation`) — a drained dirty set
-            // alone never authorizes the overlay. Bounded: a write door owes
-            // its own verdict before the caller's deadline (`write_door_memo`).
+            // Same memo the feed patches; at the commit instant the door reads
+            // the chain's head (`DoorPlane::chain_head`) without a whole-tree
+            // observation or cookie barrier (C1 Option 1, SA R2714). Bounded:
+            // a write door owes its own verdict before the caller's deadline
+            // (`write_door_memo`).
             let cache = write_door_memo(registry, ws)?;
             let plane = crate::ring::DoorPlane::new(registry, &ws_root, &ring, &cache);
-            let observe = || plane.observe();
+            let observe = || plane.chain_head();
             let out = wire_serve::write::splice(
                 &ws_root,
                 Some(&plane),
@@ -3421,7 +3422,7 @@ fn dispatch_read(
             let ring = registry.ring(ws);
             let cache = write_door_memo(registry, ws)?;
             let plane = crate::ring::DoorPlane::new(registry, &ws_root, &ring, &cache);
-            let observe = || plane.observe();
+            let observe = || plane.chain_head();
             let out = wire_serve::write::splice_set_with_cache(
                 &ws_root,
                 Some(&plane),
@@ -3464,7 +3465,7 @@ fn dispatch_read(
             let ring = registry.ring(ws);
             let cache = write_door_memo(registry, ws)?;
             let plane = crate::ring::DoorPlane::new(registry, &ws_root, &ring, &cache);
-            let observe = || plane.observe();
+            let observe = || plane.chain_head();
             let out = wire_serve::write::create_with_cache(
                 &ws_root,
                 Some(&plane),
@@ -3503,7 +3504,7 @@ fn dispatch_read(
             let ring = registry.ring(ws);
             let cache = write_door_memo(registry, ws)?;
             let plane = crate::ring::DoorPlane::new(registry, &ws_root, &ring, &cache);
-            let observe = || plane.observe();
+            let observe = || plane.chain_head();
             let out = wire_serve::write::remove_with_cache(
                 &ws_root,
                 Some(&plane),
@@ -3745,7 +3746,7 @@ fn write_door_memo(
     ws: &Path,
 ) -> Result<Arc<std::sync::Mutex<fs::DomainCache>>, Box<ErrorBody>> {
     registry
-        .domain_cache_within(ws, DOOR_COOKIE_TIMEOUT)
+        .write_door_cache_within(ws, DOOR_COOKIE_TIMEOUT)
         .map_err(|e| wire_serve::write::door_memo_refusal(&e))
 }
 
@@ -6800,6 +6801,263 @@ mod read_during_batch_apply_tests {
         ] {
             assert!(line.contains(phase), "slow op cat missing {phase}: {line}");
         }
+        server.shutdown();
+    }
+
+    /// C1 Option 1 (Unit 5): a `splice` on a healthy page commits while the
+    /// feed is untrusted (in-doubt rescan collapse AND sticky failed feed) with
+    /// NO whole-tree observation (`currency.*`, `door.vouched`, `door.floor.*`)
+    /// in its timing ledger and zero additional corpus sweeps.
+    #[test]
+    fn c1_unit5_splice_commits_on_untrusted_feed_with_no_whole_tree_observation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = write_ws(
+            &tmp,
+            &[
+                ("plan.md", "# Goals\n\nship by August\n"),
+                ("other.md", "# Other\n\nsteady\n"),
+            ],
+        );
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let reg = server.registry();
+        reg.warm_or_build(&ws).unwrap();
+
+        let run_op = |req: Value| -> (wire::Response, String) {
+            slow_op_test::THRESHOLD.with(|t| t.set(Some(Duration::ZERO)));
+            slow_op_test::LINES.with(|l| l.borrow_mut().clear());
+            let mut armed = None;
+            let obj: Map<String, Value> = serde_json::from_value(req).unwrap();
+            let (resp, _) = serve_wire(reg, Some(&ws), &mut armed, &obj, Rev::V3, None);
+            slow_op_test::THRESHOLD.with(|t| t.set(None));
+            let lines = slow_op_test::LINES.with(|l| l.borrow().clone());
+            let line = lines
+                .into_iter()
+                .find(|l| l.contains("slow op "))
+                .unwrap_or_default();
+            (resp, line)
+        };
+
+        // Case 1: feed in doubt (unabsorbed rescan overflow).
+        if let Some(feed) = reg.live_feed(&ws) {
+            feed.rescan(crate::feed::RescanCause::Overflow);
+            assert!(feed.in_doubt(), "feed must be in doubt before splice");
+        }
+        let sweeps_before = reg.write_door_cache(&ws).lock().unwrap().sweeps();
+
+        let (resp1, line1) = run_op(json!({
+            "id": 101,
+            "op": "splice",
+            "path": "plan.md",
+            "force": true,
+            "edits": [{
+                "target": {"hpath": [{"h": "Goals"}]},
+                "edit": {"match": {"old": "ship by August", "new": "ship by September"}},
+            }],
+        }));
+        assert!(resp1.ok, "splice under in-doubt feed must commit: {resp1:?}");
+        assert!(
+            line1.contains("write.head=")
+                && !line1.contains("currency.")
+                && !line1.contains("door.vouched=")
+                && !line1.contains("door.floor."),
+            "splice under in-doubt feed must take chain head with no whole-tree observation: {line1}"
+        );
+        let sweeps_after_1 = reg.write_door_cache(&ws).lock().unwrap().sweeps();
+        assert_eq!(
+            sweeps_after_1, sweeps_before,
+            "no corpus sweep ran during splice under in-doubt feed"
+        );
+
+        // Case 2: sticky failed feed (untrusted / no live watcher).
+        reg.fail_feed(&ws);
+        let head1 = match &resp1.payload {
+            wire::ResponsePayload::Body {
+                body: wire::ResponseBody::Splice {
+                    root_after: Some(r),
+                    ..
+                },
+            } => r.0.clone(),
+            other => panic!("expected splice root_after: {other:?}"),
+        };
+        let (resp2, line2) = run_op(json!({
+            "id": 102,
+            "op": "splice",
+            "path": "plan.md",
+            "force": true,
+            "if_root": head1,
+            "edits": [{
+                "target": {"hpath": [{"h": "Goals"}]},
+                "edit": {"match": {"old": "ship by September", "new": "ship by October"}},
+            }],
+        }));
+        assert!(
+            resp2.ok,
+            "world-guarded splice under failed feed must commit against chain head: {resp2:?}"
+        );
+        assert!(
+            line2.contains("write.head=")
+                && !line2.contains("currency.")
+                && !line2.contains("door.vouched=")
+                && !line2.contains("door.floor."),
+            "splice under failed feed must take chain head with no whole-tree observation: {line2}"
+        );
+        let sweeps_after_2 = reg.write_door_cache(&ws).lock().unwrap().sweeps();
+        assert_eq!(
+            sweeps_after_2, sweeps_before,
+            "no corpus sweep ran during splice under failed feed"
+        );
+        assert!(
+            std::fs::read_to_string(ws.join("plan.md"))
+                .unwrap()
+                .contains("ship by October")
+        );
+        server.shutdown();
+    }
+
+    /// C1 Option 1 (Unit 5): a `splice` presenting a stale record-scoped token
+    /// refuses `root_mismatch` naming that scope (including when the file moved
+    /// on disk while the feed is untrusted), and a world-guarded `splice`
+    /// presenting a stale `if_root` after another commit advanced the chain
+    /// head refuses `root_mismatch` with no scope.
+    #[test]
+    fn c1_unit5_stale_scoped_token_and_stale_world_guard_refuse() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = write_ws(
+            &tmp,
+            &[
+                ("plan.md", "# Goals\n\nship by August\n"),
+                ("other.md", "# Other\n\nsteady\n"),
+            ],
+        );
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let reg = server.registry();
+        reg.warm_or_build(&ws).unwrap();
+
+        let call_v3 = |req: Value| -> wire::Response {
+            let mut armed = None;
+            let obj: Map<String, Value> = serde_json::from_value(req).unwrap();
+            serve_wire(reg, Some(&ws), &mut armed, &obj, Rev::V3, None).0
+        };
+
+        // Mint initial world root and file-scoped token for plan.md.
+        let world0 = match call_v3(json!({"id": 1, "op": "root"})).payload {
+            wire::ResponsePayload::Body {
+                body: wire::ResponseBody::Root { root, .. },
+            } => root.0,
+            other => panic!("expected root: {other:?}"),
+        };
+        let file_tok0 = match call_v3(json!({
+            "id": 2,
+            "op": "root",
+            "scope": "plan.md",
+        }))
+        .payload
+        {
+            wire::ResponsePayload::Body {
+                body: wire::ResponseBody::Root { root, .. },
+            } => root.0,
+            other => panic!("expected scoped token: {other:?}"),
+        };
+
+        // Fail the feed so every write below runs without a live watcher.
+        reg.fail_feed(&ws);
+
+        // Commit a fresh file-scoped splice on plan.md (advances plan.md and
+        // chain head world0 -> world1).
+        let ok1 = call_v3(json!({
+            "id": 3,
+            "op": "splice",
+            "path": "plan.md",
+            "if_root": file_tok0,
+            "scope": "plan.md",
+            "edits": [{
+                "target": {"hpath": [{"h": "Goals"}]},
+                "edit": {"match": {"old": "ship by August", "new": "ship by September"}},
+            }],
+        }));
+        assert!(ok1.ok, "fresh file-scoped splice commits: {ok1:?}");
+
+        // 1) Stale file-scoped token on plan.md refuses `root_mismatch` naming
+        //    scope `plan.md`.
+        let stale_scoped = call_v3(json!({
+            "id": 4,
+            "op": "splice",
+            "path": "plan.md",
+            "if_root": file_tok0,
+            "scope": "plan.md",
+            "edits": [{
+                "target": {"hpath": [{"h": "Goals"}]},
+                "edit": {"match": {"old": "ship by September", "new": "ship by October"}},
+            }],
+        }));
+        assert!(!stale_scoped.ok, "stale scoped token must refuse");
+        let wire::ResponsePayload::Error { error: err } = stale_scoped.payload else {
+            panic!("expected error body: {stale_scoped:?}");
+        };
+        assert_eq!(err.code, wire::ErrorCode::RootMismatch, "{err:?}");
+        assert_eq!(err.scope.as_deref(), Some("plan.md"), "{err:?}");
+
+        // 2) Stale world guard (`world0`) on `other.md` refuses `root_mismatch`
+        //    with no scope because the commit on `plan.md` advanced the chain head.
+        let stale_world = call_v3(json!({
+            "id": 5,
+            "op": "splice",
+            "path": "other.md",
+            "if_root": world0,
+            "edits": [{
+                "target": {"hpath": [{"h": "Other"}]},
+                "edit": {"match": {"old": "steady", "new": "moved"}},
+            }],
+        }));
+        assert!(!stale_world.ok, "stale if_root must refuse");
+        let wire::ResponsePayload::Error { error: werr } = stale_world.payload else {
+            panic!("expected error body: {stale_world:?}");
+        };
+        assert_eq!(werr.code, wire::ErrorCode::RootMismatch, "{werr:?}");
+        assert_eq!(werr.scope, None, "world guard carries no scope: {werr:?}");
+
+        // 3) Outside edit to `other.md` while feed is failed: a stale file
+        //    token for `other.md` is STILL refused because a named write
+        //    checks its own file's live bytes on disk.
+        let other_tok = match call_v3(json!({
+            "id": 6,
+            "op": "root",
+            "scope": "other.md",
+        }))
+        .payload
+        {
+            wire::ResponsePayload::Body {
+                body: wire::ResponseBody::Root { root, .. },
+            } => root.0,
+            other => panic!("expected other.md token: {other:?}"),
+        };
+        std::fs::write(ws.join("other.md"), "# Other\n\nsteady\noutside tail\n").unwrap();
+        let stale_after_outside = call_v3(json!({
+            "id": 7,
+            "op": "splice",
+            "path": "other.md",
+            "if_root": other_tok,
+            "scope": "other.md",
+            "edits": [{
+                "target": {"hpath": [{"h": "Other"}]},
+                "edit": {"match": {"old": "steady", "new": "clobbered"}},
+            }],
+        }));
+        assert!(
+            !stale_after_outside.ok,
+            "stale file token after unabsorbed outside edit must refuse"
+        );
+        let wire::ResponsePayload::Error { error: oerr } = stale_after_outside.payload else {
+            panic!("expected error body: {stale_after_outside:?}");
+        };
+        assert_eq!(oerr.code, wire::ErrorCode::RootMismatch, "{oerr:?}");
+        assert_eq!(oerr.scope.as_deref(), Some("other.md"), "{oerr:?}");
+        assert!(
+            std::fs::read_to_string(ws.join("other.md"))
+                .unwrap()
+                .contains("outside tail"),
+            "outside edit was not clobbered"
+        );
         server.shutdown();
     }
 }

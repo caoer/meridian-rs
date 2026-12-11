@@ -390,20 +390,27 @@ cached 32-byte fold, a dirty bit, a `last_seq` stamp (§6.3).
   so a commit's follow step (§6.7) costs what the commit wrote, never the
   corpus.
 - **Write doors ride the same `DomainCache` the feed patches.** The daemon
-  passes `Registry::domain_cache` into each write door — an argument, not a
-  process-wide hook. The registry makes the door-entry observation inside the
-  door's flock on that memo: §6.4 cookie barrier, then take-and-apply — the
-  pending dirty set taken and applied. The overlay serves as `root_before`
-  only on `Seen` (the cookie came back through the ordered event stream,
-  proving earlier events are folded in) + no doubt collapse + `Trusted` — the
-  vouch `currency_refresh` demands. `Trusted` says the last observation landed
-  whole with no unabsorbed loss, not that the stream delivered everything on
-  disk; without the cookie, a silent-dead watcher or a sticky failed feed
-  looks like a quiet corpus. A drained dirty set is no
-  completeness proof, and any named miss degrades to the full observation that
-  absorbs the loss (§6.2 row 6). In-process callers with no registry fall back
-  to a process-local map, still live-observing every door entry. The watcher
-  notes loss on that cache's `FeedGen` cell, so a mid-read fence can fire.
+  passes the workspace memo (`Registry::write_door_cache_within`) into each wire
+  write door — an argument, not a process-wide hook. Single-record writes
+  (`splice` without pins or armed middleware, `create` without birth middleware,
+  `lock_write`) load, validate, check record-scoped tokens against the target
+  file's live bytes on disk, and stage + fsync their temp file outside the tree
+  flock. The tree flock covers the commit instant only: the door reads the
+  chain's current head (`DoorPlane::chain_head`) from the resident memo without
+  a cookie barrier or whole-tree observation (seeding the baseline once if the
+  memo is cold), settles a primed watcher baseline if a reader already advanced
+  the memo, re-checks `if_root` against the chain head, re-checks scoped
+  premises and the target file's pre-lock loaded bytes (refusing `write_conflict`
+  if the file moved, even with no token), atomically renames the pre-staged temp
+  file, overlays its written leaves onto the memo, folds `root_after` (~21 µs),
+  allocates `seq`, and emits the Delta and receipt. Because `root_before` is the
+  chain's head rather than a fresh disk walk, a world-guarded put compares
+  against the chain head and commits even while the feed is untrusted; unabsorbed
+  outside edits are picked up by the detector. The run plane's delta-mint bracket
+  keeps `Registry::door_observation` so bash steps between targets remain
+  separated from run frames. In-process callers with no registry fall back to a
+  process-local map, still live-observing every door entry. The watcher notes
+  loss on that cache's `FeedGen` cell, so a mid-read fence can fire.
 - **Foreign changes arrive through the feed (§6.4)** and mark touched nodes
   dirty; folds recompute lazily on demand — maintenance cost follows change,
   never corpus size (requirement 1).
@@ -1651,7 +1658,8 @@ Two grades, bound to their consumers:
 | warm read pass — read family, `sql`, `script` entry (`Registry::warm_or_build`, cheap half) | engine current now? | current-as-of-the-question | cookie barrier → take-and-apply → `Trusted` → overlay fold (`Registry::currency_refresh`); floor on a named miss. The barrier makes the stamp current for the ambient premise tokens a read mints (`wire-contract.md` §5.4 and its §2 mint law); it costs one sentinel write plus delivery, bounded by the door cookie budget |
 | `wire-contract.md` § A.11 post-result `live` | did the corpus move past the rows? | current-as-of-the-question | same call, same vouch |
 | `wire-contract.md` §4.7 scoped mint (`fingerprint {scope}`) | the scope's token now? | current-as-of-the-question | same call, same vouch; the scope folds from the same memo under the same lock (`Registry::currency_refresh_with`). A mint is a premise a write door re-checks at door grade, so it needs no grade above the read family's. Every agent read and premise-less put mints one, so an unvouched floor here is O(corpus) per call, serialized on the workspace memo |
-| write door `root_before` — the wire doors and the run plane's delta-mint bracket | §6.1 door-entry observation | guard | `Registry::door_observation`: barrier, take-and-apply, vouch, floor on a named miss. On a feed whose source does not prove order (the FSEvents stream; §6.4) it asks no barrier and takes the floor (`door.floor.stream_unordered`). The bracket's `root_after` is the commit's own overlay, as at a wire door |
+| wire write door `root_before` (`splice`, `splice_set`, `create`, `remove`, `script` commit leg) | §6.1 commit-instant chain head | chain head + record bytes | `DoorPlane::chain_head` reads the resident memo's folded head at the commit instant without a cookie barrier or whole-tree walk (seeding once on a cold memo); `if_root` compares against that chain head, file-scoped premises check the file's live bytes on disk, and premise-less writes re-verify their pre-lock loaded bytes under the commit lock (refusing `write_conflict` on drift). `root_after` is the commit's own overlay |
+| run plane delta-mint bracket `root_before` | §6.1 door-entry observation | guard | `Registry::door_observation`: barrier, take-and-apply, vouch, floor on a named miss. On a feed whose source does not prove order (the FSEvents stream; §6.4) it asks no barrier and takes the floor (`door.floor.stream_unordered`). The bracket's `root_after` is the commit's own overlay |
 | prewarm quiet check | may this sweep be skipped? | latency-only | O(1), no cookie: nothing pending after take-and-apply, memo `Trusted`, cached served fold == the engine's stamp. `domain_stat_signature` walk survives only with no live feed (`FeedSlot::Failed`), under the quiet backoff |
 | `wire-contract.md` §4.7 detect pre-check (`WorkspaceRing::detect`) | root moved since baseline? | latency-only + fallback clock | the same O(1) quiet check through the shared memo; the private fold memo serves `prime` and the miss path only. §6.6's poll survives: even under a quiet vouch the backstop runs once per `DETECT_FLOOR_CADENCE` (30 s) — the push plane's guard against silent capture loss. The backstop is a stat pass that holds no memo lock across its I/O: it snapshots the memo's member keys under the lock (`DomainCache::backstop_snapshot`), walks and stats the domain unlocked, reads bytes only for members the floor would not trust on a key match (`fs::backstop_movers`), and hands every disagreement to the feed as a dirty hint (§6.4 additional-feed door). It re-reads the domain config unlocked first; a config the memo has not observed (including a non-member legacy config, which raises no member event) marks `vouch-failure`, and the observation becomes the full sweep. The cycle's vouched observation then applies the hints at O(dirty). A hint only adds work and never grants trust. Without a live feed there is nothing to hint into, and the backstop is the true floor, as before. A floor held under the shared memo on a 63k-member root parks every reader for the whole sweep |
 
@@ -1716,14 +1724,13 @@ member's bytes per external batch — measured ~1/s under foreign writes.
   flock any later memo motion is another observation, of a state no door is
   mid-landing, so the cycle classifies against the pair it read. A write
   door's settle step does the same before any byte lands: it classifies the
-  memo's own pair, so a change a reader observed after the door's
-  observation is told in the settle frame. A splice and a set take their
-  commit's `root_before` from that memo, so their frame chains onto the
-  settle frame. The other write doors (`create`, `remove`, the lock write, a
-  splice's promotion row, the run plane's delta-mint bracket) start their
-  frame at the door's own observation; when a reader moved the memo before
-  the settle step, their frame breaks the chain and the detector re-names
-  their file (`wire-contract.md` §7.1 degrade). The door's follow step
+  memo's own pair, so a change a reader observed before the commit instant is
+  told in the settle frame. Wire write doors (`splice`, `splice_set`, `create`,
+  `remove`, `lock_write`) take `root_before` from the settled chain head
+  (`DoorPlane::chain_head`), so their frame chains onto the settle frame. The
+  run plane's delta-mint bracket starts its frame at its door observation; when
+  a reader moved the memo before the settle step, its frame breaks the chain and
+  the detector re-names its file (`wire-contract.md` §7.1 degrade). The door's follow step
   expects the commit's `root_after`; a memo that has moved past it skips the
   step and leaves the baseline to the detector, as a refused reconcile does:
   a commit's own files are never told with bytes past its `root_after`.

@@ -219,6 +219,8 @@ fn overlaid_root(cache: &WriteCache) -> Result<Root, Box<ErrorBody>> {
 thread_local! {
     static AFTER_DOOR_OBSERVE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    static BEFORE_COMMIT_LOCK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Install a one-shot hook that runs after the next successful door-entry
@@ -227,6 +229,106 @@ thread_local! {
 #[cfg(test)]
 pub fn after_door_observe(hook: impl FnOnce() + 'static) {
     AFTER_DOOR_OBSERVE.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+/// Install a one-shot hook that runs after single-record pre-lock prep and
+/// temp-file staging finish, immediately before acquiring the commit lock.
+/// Lets tests deterministically inject a concurrent file edit between pre-lock
+/// load and commit verification. Production has no hook.
+#[cfg(test)]
+pub fn before_commit_lock(hook: impl FnOnce() + 'static) {
+    BEFORE_COMMIT_LOCK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[cfg(test)]
+fn run_before_commit_lock() {
+    BEFORE_COMMIT_LOCK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().take() {
+            hook();
+        }
+    });
+}
+
+/// RAII cleanup guard for a pre-staged [`fs::StagedCommit`]: any refusal or
+/// panic before [`Self::take`] removes the staged temp file(s) so no `.tmp`
+/// litter survives.
+struct StagedCommitGuard(Option<fs::StagedCommit>);
+
+impl StagedCommitGuard {
+    fn new(staged: fs::StagedCommit) -> Self {
+        StagedCommitGuard(Some(staged))
+    }
+
+    fn as_mut(&mut self) -> Option<&mut fs::StagedCommit> {
+        self.0.as_mut()
+    }
+
+    fn take(&mut self) -> Option<fs::StagedCommit> {
+        self.0.take()
+    }
+}
+
+impl Drop for StagedCommitGuard {
+    fn drop(&mut self) {
+        if let Some(staged) = self.0.take() {
+            staged.discard();
+        }
+    }
+}
+
+/// Lock-free / non-blocking peek of the daemon memo's cached chain head, used
+/// only to fast-refuse a stale `if_root` before pre-lock prep. Never replaces
+/// the authoritative check under the commit lock.
+fn peek_chain_head(door: &WriteCacheHandle<'_>) -> Option<Root> {
+    door.observe?;
+    let mirror = door.cache.try_lock().ok()?.served_mirror();
+    let head = mirror
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()?;
+    Some(Root(head.0))
+}
+
+/// Fast-check `if_root` and `premises` for grammatical values before pre-lock
+/// prep (pure CPU, no locks, no I/O).
+fn preflight_guard_grammar(
+    if_root: Option<&Root>,
+    premises: &[crate::guard::Premise],
+) -> Result<(), Box<ErrorBody>> {
+    if let Some(expected) = if_root
+        && let Some(refusal) = malformed_value(None, &expected.0)
+    {
+        return Err(refusal);
+    }
+    for premise in premises {
+        if let crate::guard::PremiseValue::Token(t) = &premise.value {
+            let scope = premise.scope.as_ref().map(|s| s.to_string_lossy());
+            if let Some(refusal) = malformed_value(scope.as_deref(), t) {
+                return Err(refusal);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Preserve §5.1 / §5.4 refusal precedence when pre-lock single-record prep
+/// fails on a request that also carries `if_root` or `premises`: if the world
+/// guard or a wider premise fails against the live chain head, surface THAT
+/// refusal instead of a narrower target/CAS fault.
+fn check_guards_precedence(
+    root: &fs::WorkspaceRoot,
+    door: &WriteCacheHandle<'_>,
+    if_root: Option<&Root>,
+    premises: &[crate::guard::Premise],
+) -> Result<(), Box<ErrorBody>> {
+    if if_root.is_none() && premises.is_empty() {
+        return Ok(());
+    }
+    let _flock = acquire_write_lock(root)?;
+    let root_before = observed_root(root, door)?;
+    world_guard(if_root, &root_before)?;
+    premise_guard(root, door, premises, &root_before, None)?;
+    Ok(())
 }
 
 /// Apply one landed write to the resident tree (own-write overlay, insert
@@ -416,8 +518,20 @@ pub fn splice(
     let minting = args.pin.as_ref().filter(|spec| spec.retire != Some(true));
     let git_blob = minting.and_then(|spec| pin_blob(root, spec, args.actor.as_deref(), args.force));
 
-    let flock = acquire_write_lock(root)?;
     let door = door_cache(root, supplied);
+    let armed_law = crate::armed_disk::resolve_at(root, &args.path.0);
+    let has_middleware = !middleware_rows_of(&armed_law, &args.path.0).is_empty();
+
+    // C1 Option 1 (SA R2714): single-record splice without pins or armed
+    // middleware runs load, validation, guards, and temp-file staging + fsync
+    // OUTSIDE the tree flock. The flock covers the commit instant only:
+    // read chain head, re-check guards and loaded bytes, atomic rename,
+    // overlay + fold `root_after`, allocate `seq`, emit Delta and receipt.
+    if args.pin.is_none() && !has_middleware {
+        return splice_commit_only_lock(root, seq, args, rulesets, &door, &armed_law);
+    }
+
+    let flock = acquire_write_lock(root)?;
 
     let mut doc = load_doc(root, &args.path)?;
     let root_before = observed_root(root, &door)?;
@@ -532,7 +646,13 @@ pub fn splice(
         &args.premises,
         args.if_root.is_some(),
     )?;
-    premise_guard(&door, &args.premises, &root_before)?;
+    premise_guard(
+        root,
+        &door,
+        &args.premises,
+        &root_before,
+        Some((&args.path, Some(doc.raw.as_bytes()))),
+    )?;
     let bypassed =
         crate::guard::validity_gate(args.force, &args.path, demands, &mut effective_edits)?;
 
@@ -585,9 +705,8 @@ pub fn splice(
     // gate), so a middleware cannot smuggle bytes past an armed check;
     // cross-file transforms and births become sealed-set members; sends
     // become response intents the host realizes.
-    // One armed-law resolution per write, under this write flock: the
+    // One armed-law resolution per write: reused from entry above so the
     // middleware leg and the check gate below both judge this snapshot.
-    let armed_law = crate::armed_disk::resolve_at(root, &args.path.0);
     let mut sealed = sealed;
     let mw = run_door_middleware(
         root,
@@ -968,6 +1087,347 @@ pub fn splice(
             verdicts,
             pin: pin.map(|p| Box::new(p.fact)),
             pin_retired,
+        },
+        committed: Some(frame),
+        candidate: None,
+    })
+}
+
+/// Commit-only-lock single-record `splice` (C1 Option 1, SA R2714):
+///
+/// Runs load, plan lowering, coverage/validity gates, model validation, `@fp`
+/// strip, stored-form translation, lock-artifact guard, I4 conformance,
+/// verdicts, armed gate, and content temp-file staging + fsync **outside** the
+/// tree flock.
+///
+/// The tree flock covers the commit instant only: read the chain's head
+/// (`root_before`), re-check `if_root` / `premises` / loaded bytes (refusing
+/// `write_conflict` if the file moved since pre-lock load, even with no
+/// token), stage optional receipt with commit-instant `root_before`, atomic
+/// rename, overlay + fold `root_after`, allocate `seq`, emit Delta and
+/// `seq::committed`.
+#[allow(clippy::too_many_lines)]
+fn splice_commit_only_lock(
+    root: &fs::WorkspaceRoot,
+    seq: Option<&dyn crate::seq::SeqSink>,
+    args: &SpliceArgs,
+    rulesets: &[policy::CompiledRuleset],
+    door: &WriteCacheHandle<'_>,
+    armed_law: &policy::ArmedLaw,
+) -> Result<SpliceOutcome, Box<ErrorBody>> {
+    // Pure-CPU grammar check on guards before touching disk.
+    preflight_guard_grammar(args.if_root.as_ref(), &args.premises)?;
+
+    // Non-blocking fast-fail for a stale `if_root` on daemon doors (preserves
+    // §5.1 order before target resolution without acquiring the tree flock).
+    if let Some(expected) = args.if_root.as_ref()
+        && let Some(head) = peek_chain_head(door)
+    {
+        world_guard(Some(expected), &head)?;
+    }
+
+    // Helper: if pre-lock prep fails on a request carrying `if_root` or
+    // `premises`, check those wider guards first so §5.1 / §5.4 refusal
+    // precedence holds identically to the in-lock path.
+    let with_guard_precedence = |err: Box<ErrorBody>| -> Box<ErrorBody> {
+        if let Err(wider) =
+            check_guards_precedence(root, door, args.if_root.as_ref(), &args.premises)
+        {
+            return wider;
+        }
+        err
+    };
+
+    let doc = load_doc(root, &args.path).map_err(with_guard_precedence)?;
+    preflight_receipt_anchor(root, args.receipt.as_ref()).map_err(with_guard_precedence)?;
+
+    let (mut effective_edits, born) = if args.plan_edits.is_empty() {
+        let n = args.edits.len();
+        (args.edits.clone(), vec![None; n])
+    } else {
+        let lowered = crate::plan::lower(&doc, &args.plan_edits).map_err(with_guard_precedence)?;
+        (lowered.edits, lowered.born)
+    };
+
+    let demands = crate::guard::coverage_gate(
+        args.origin,
+        args.force,
+        &doc,
+        &args.path,
+        &args.plan_edits,
+        &effective_edits,
+        &args.premises,
+        args.if_root.is_some(),
+    )
+    .map_err(with_guard_precedence)?;
+
+    // Pre-check any file-leaf premise targeting `args.path` directly against
+    // the bytes we just loaded — zero tree lock, zero memo lock, and catches
+    // stale file tokens before per-edit CAS (`validity_gate`/`validate_batch`).
+    preflight_target_file_premises(root, &args.premises, &args.path, doc.raw.as_bytes())
+        .map_err(with_guard_precedence)?;
+
+    let bypassed =
+        crate::guard::validity_gate(args.force, &args.path, demands, &mut effective_edits)
+            .map_err(with_guard_precedence)?;
+
+    let (model_edits, before_facts) =
+        model_edits_and_before_facts(&doc, &effective_edits, &args.path)
+            .map_err(with_guard_precedence)?;
+
+    // `if_root` is checked explicitly against the commit-instant chain head
+    // under the lock below; prep validates targets/edits/node-revs alone.
+    let mut batch = model::SpliceRequest {
+        if_root: None,
+        edits: model_edits,
+        engine: None,
+    };
+
+    let mut sealed = match model::validate_batch(&doc, None, &batch, None) {
+        model::SpliceVerdict::Validated(b) => b,
+        refused => {
+            return Err(with_guard_precedence(verdict_to_wire(
+                &refused,
+                &effective_edits,
+                &doc,
+                &args.path,
+            )));
+        }
+    };
+
+    let mut after_doc = build_after_doc(&sealed, &args.path);
+    let placeholder_root = Root(String::new());
+
+    strip_fp_candidate(
+        &doc,
+        &placeholder_root,
+        &args.path,
+        &before_facts,
+        &mut batch,
+        &mut sealed,
+        &mut after_doc,
+    )
+    .map_err(with_guard_precedence)?;
+
+    translate_stored_candidate(
+        &doc,
+        &placeholder_root,
+        &args.path,
+        &before_facts,
+        &mut batch,
+        &mut sealed,
+        &mut after_doc,
+    )
+    .map_err(with_guard_precedence)?;
+
+    lock_artifact_guard(&doc, after_doc.document(), None, &args.path)
+        .map_err(with_guard_precedence)?;
+
+    let armed_edits =
+        simulate_armed_edits(after_doc.document(), &effective_edits, &before_facts, &born, &sealed)
+            .map_err(with_guard_precedence)?;
+
+    if let Some(refusal) = crate::check_write::verdict(
+        &doc,
+        after_doc.document(),
+        &conformance_target(root, &args.path),
+        args.actor.as_deref().unwrap_or_default(),
+        args.now.as_deref().unwrap_or_default(),
+    )
+    .refuse
+    {
+        return Err(with_guard_precedence(conformance_to_wire(
+            &refusal, &args.path,
+        )));
+    }
+
+    let mut verdicts = evaluate_verdicts(rulesets, after_doc.document());
+    let gate_pass = crate::gate::gate_write_with_law(
+        armed_law,
+        &doc,
+        after_doc.document(),
+        &batch.edits,
+        policy::ChangeOp::Splice,
+        args.actor.as_deref(),
+        args.force,
+        after_doc.document(),
+    )
+    .map_err(with_guard_precedence)?;
+    verdicts.extend(gate_pass.verdicts);
+    verdicts.extend(crate::guard::bypass_verdicts(&bypassed, &doc, &args.path));
+
+    // Stage + fsync the content temp file OUTSIDE the tree flock (for real
+    // writes). `StagedCommitGuard` deletes the temp file on any refusal below.
+    let mut staged = if args.dry {
+        None
+    } else {
+        let staged_content = fs::stage_batch(
+            root,
+            FsPath::new(&args.path.0),
+            None,
+            &sealed,
+            doc.raw.as_bytes(),
+            &after_doc,
+        )
+        .map_err(|e| commit_io_to_wire(&e, &args.path))?;
+        Some(StagedCommitGuard::new(staged_content))
+    };
+
+    #[cfg(test)]
+    run_before_commit_lock();
+
+    // ── Commit instant (tree flock held only from here to return) ──────────
+    let flock = acquire_write_lock(root)?;
+    let root_before = observed_root(root, door)?;
+
+    // §5.1 world guard against the commit-instant chain head.
+    world_guard(args.if_root.as_ref(), &root_before)?;
+
+    // Re-read live bytes of the target record under the commit lock.
+    let live_bytes = match std::fs::read(root.0.join(&args.path.0)) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Err(e) => return Err(commit_io_to_wire(&e, &args.path)),
+    };
+
+    // Re-check all supplied premises (file scopes against live bytes, folder
+    // scopes against the resident tree, root premises against chain head).
+    premise_guard(
+        root,
+        door,
+        &args.premises,
+        &root_before,
+        Some((&args.path, live_bytes.as_deref())),
+    )?;
+
+    // Re-check loaded revision: even when the caller supplied NO token (e.g.
+    // premise-less append), if the target record changed or vanished between
+    // pre-lock load and commit lock, refuse `write_conflict` cleanly.
+    if live_bytes.as_deref() != Some(doc.raw.as_bytes()) {
+        return Err(commit_io_to_wire(
+            &fs::write_conflict(FsPath::new(&args.path.0)),
+            &args.path,
+        ));
+    }
+
+    if args.dry {
+        let candidate = after_doc.document().raw.as_str().to_owned();
+        return Ok(SpliceOutcome {
+            candidate: Some(candidate),
+            body: ResponseBody::Splice {
+                armed: Armed {
+                    path: args.path.clone(),
+                    file_rev_after: None,
+                    edits: armed_edits,
+                    effects: Vec::new(),
+                    intents: None,
+                    set: None,
+                    self_set: Vec::new(),
+                },
+                receipt: None,
+                root_before,
+                root_after: None,
+                seq: None,
+                dry: Some(true),
+                verdicts,
+                pin: None,
+                pin_retired: None,
+            },
+            committed: None,
+        });
+    }
+
+    let mut guard = staged.take().expect("non-dry splice staged content");
+    let receipt_state = match &args.receipt {
+        Some(addr) => {
+            preflight_receipt_anchor(root, Some(addr))?;
+            let (rp, append) = receipt_input(
+                root,
+                args,
+                &effective_edits,
+                &root_before,
+                &armed_edits,
+                &born,
+                addr,
+            )?;
+            let before_receipt = load_optional(root, &rp).map_err(|e| match e {
+                CommitError::Io(io) => commit_io_to_wire(&io, &args.path),
+                CommitError::Env(err) => err,
+                CommitError::Refused(v) => verdict_to_wire(&v, &effective_edits, &doc, &args.path),
+            })?;
+            guard
+                .as_mut()
+                .expect("staged commit present")
+                .attach_receipt(root, FsPath::new(&rp), &append)
+                .map_err(|e| commit_io_to_wire(&e, &args.path))?;
+            Some((rp, append, before_receipt))
+        }
+        None => None,
+    };
+
+    // Atomic rename of pre-staged+fsynced temp file(s).
+    guard
+        .take()
+        .expect("staged commit present")
+        .commit()
+        .map_err(|e| commit_io_to_wire(&e, &args.path))?;
+
+    // Overlay written leaf(s) and fold `root_after` (~21 µs).
+    overlay_written(&door.cache, &args.path.0, after_doc.raw().as_bytes())?;
+    overlay_membership_from(&door.cache, &args.path.0, after_doc.raw())?;
+    let receipt_overlay = match receipt_state {
+        Some((rp, append, before_receipt)) => {
+            let composed = compose_receipt(before_receipt.as_ref(), &append);
+            overlay_written(&door.cache, &rp, composed.as_bytes())?;
+            overlay_membership_from(&door.cache, &rp, &composed)?;
+            let after_receipt = build_doc(&Path(rp.clone()), &composed);
+            Some((rp, before_receipt, after_receipt))
+        }
+        None => None,
+    };
+    let root_after = overlaid_root(&door.cache)?;
+
+    let files = commit_delta_files(
+        &args.path.0,
+        &doc,
+        after_doc.document(),
+        receipt_overlay
+            .as_ref()
+            .map(|(rp, before, after)| (rp.as_str(), before.as_ref(), Some(after))),
+        None,
+    );
+    let seq_num = crate::seq::allocate(seq, &flock, &root_before, &root_after, &files);
+    let frame = assemble_delta(
+        seq_num,
+        root_before,
+        root_after,
+        args.actor.clone(),
+        args.now.clone(),
+        files,
+    );
+
+    let receipt_fact = resolve_receipt_fact(root, args.receipt.as_ref())?;
+    crate::seq::committed(seq, &flock, &frame);
+
+    Ok(SpliceOutcome {
+        body: ResponseBody::Splice {
+            armed: Armed {
+                path: args.path.clone(),
+                file_rev_after: Some(NodeRev(after_doc.document().root.node_rev.0.clone())),
+                edits: armed_edits,
+                effects: Vec::new(),
+                set: Some(Vec::new()),
+                intents: Some(Vec::new()),
+                self_set: Vec::new(),
+            },
+            receipt: receipt_fact,
+            root_before: frame.delta.root_before.clone(),
+            root_after: Some(frame.delta.root_after.clone()),
+            seq: Some(frame.delta.seq),
+            dry: None,
+            verdicts,
+            pin: None,
+            pin_retired: None,
         },
         committed: Some(frame),
         candidate: None,
@@ -1634,7 +2094,7 @@ pub fn splice_set_with_cache(
     // §5.4 premises next, once, widest-first — wider than every member's
     // per-edit CAS, so a failing premise skips all member work. Per-member
     // §5.5 coverage rides each member's guard step below.
-    premise_guard(&door, &args.premises, &root_before)?;
+    premise_guard(root, &door, &args.premises, &root_before, None)?;
     // §6.6 pre-flight, once per set: the anchor is resolved before any byte.
     preflight_receipt_anchor(root, args.receipt.as_ref())?;
 
@@ -2449,14 +2909,37 @@ pub fn create_with_cache(
     // (`.git/`, `.meridian/`, `meridian/`). Caps judge the DECLARED coordinate,
     // so this is the only place the landing is judged.
     machinery_contained(&args.path)?;
+    preflight_guard_grammar(args.if_root.as_ref(), &[])?;
 
-    // D9: births serialize on the same write flock as every meridian writer —
-    // this also closes the `if_absent` check→rename window for cooperators.
-    let flock = acquire_write_lock(root)?;
     let door = door_cache(root, supplied);
+    let armed_law = crate::armed_disk::resolve_at(root, &args.path.0);
+    let has_birth_mw = !middleware_rows_of(&armed_law, &args.path.0).is_empty();
 
-    let root_before = observed_root(root, &door)?;
-    world_guard(args.if_root.as_ref(), &root_before)?;
+    // Non-blocking fast-fail for a stale `if_root` on daemon doors before prep.
+    if let Some(expected) = args.if_root.as_ref()
+        && let Some(head) = peek_chain_head(&door)
+    {
+        world_guard(Some(expected), &head)?;
+    }
+
+    let with_world_precedence = |err: Box<ErrorBody>| -> Box<ErrorBody> {
+        if let Err(wider) = check_guards_precedence(root, &door, args.if_root.as_ref(), &[]) {
+            return wider;
+        }
+        err
+    };
+
+    // When birth middleware is armed, take the flock before middleware runs
+    // (Unit 6 moves middleware out of the lock). Otherwise prep, guards, and
+    // temp-file staging + fsync run outside the tree flock (C1 Option 1).
+    let (mut flock, mut root_before_locked) = if has_birth_mw {
+        let flock = acquire_write_lock(root)?;
+        let root_before = observed_root(root, &door)?;
+        world_guard(args.if_root.as_ref(), &root_before)?;
+        (Some(flock), Some(root_before))
+    } else {
+        (None, None)
+    };
 
     // The payload IS the candidate document here, so `strip_fp` over the whole
     // body runs at document grain — the same grammar `strip_fp_candidate`
@@ -2466,13 +2949,13 @@ pub fn create_with_cache(
 
     // U12 — the stored-form translation at the BIRTH door (see
     // [`translate_stored_body`]).
-    let body = translate_stored_body(body, &args.path)?;
+    let body = translate_stored_body(body, &args.path).map_err(with_world_precedence)?;
 
     // D6 — the frontmatter serializer (see [`compose_props`]): the door owns
     // quoting, so no record-birthing block hand-rolls a YAML escaper. Last of
     // the three body steps: the two above rewrite caller bytes, and a props
     // value lands byte-identical or refuses at the guards below.
-    let body = compose_props(body, &args.path, &args.props)?;
+    let body = compose_props(body, &args.path, &args.props).map_err(with_world_precedence)?;
 
     // The birth's after-state, built once from the body (path-stamped so the
     // gate sees it). Its whole-file rev is the born file's rev.
@@ -2481,9 +2964,7 @@ pub fn create_with_cache(
     // The middleware door on the birth (armed-plane Part A2): self
     // transforms land IN the born bytes — one receipt, no unstamped birth —
     // and `send` intents ride the reply. Every guard below judges the FINAL
-    // candidate, so a middleware cannot smuggle bytes past them. The armed law
-    // is resolved once here; the birth middleware and the gate below share it.
-    let armed_law = crate::armed_disk::resolve_at(root, &args.path.0);
+    // candidate, so a middleware cannot smuggle bytes past them.
     let (after_doc, mw_intents, mw_self_keys) = run_birth_middleware(
         root,
         &armed_law,
@@ -2496,7 +2977,7 @@ pub fn create_with_cache(
     // The artifact guard on the birth path: an agent-plane cross-root address
     // still standing refuses instead of landing bytes no reader can follow. A
     // birth has no pre-image, so `None`.
-    stored_form_guard_lazy(None, &after_doc, &args.path)?;
+    stored_form_guard_lazy(None, &after_doc, &args.path).map_err(with_world_precedence)?;
     let file_rev_after = NodeRev(after_doc.document().root.node_rev.0.clone());
     let self_set = self_set_rows(&mw_self_keys, after_doc.document());
 
@@ -2504,11 +2985,11 @@ pub fn create_with_cache(
     // landing. A birth has no pre-image, so "introduced" and "present" are the
     // same set here.
     if !syntax::fp_removals(after_doc.raw()).is_empty() {
-        return Err(bad_request(format!(
+        return Err(with_world_precedence(bad_request(format!(
             "refused: an @fp claim token survived the document-grain strip in {} — the birth was \
              refused rather than landing a fingerprint claim the engine never minted",
             args.path.0
-        )));
+        ))));
     }
 
     // The lock artifact guard at the birth door: a newborn page has no
@@ -2519,7 +3000,8 @@ pub fn create_with_cache(
         after_doc.document(),
         None,
         &args.path,
-    )?;
+    )
+    .map_err(with_world_precedence)?;
 
     // Advisory §11.1 findings from any caller packs (never a decision).
     let mut verdicts = evaluate_verdicts(rulesets, after_doc.document());
@@ -2538,9 +3020,35 @@ pub fn create_with_cache(
             args.actor.as_deref(),
             false,
             after_doc.document(),
-        )?
+        )
+        .map_err(with_world_precedence)?
         .verdicts,
     );
+
+    // Stage + fsync outside the tree flock when the parent directory already
+    // exists (never creating directories before the lock is held). Dropping
+    // `staged` on any refusal below removes the temp file cleanly.
+    let staged = if flock.is_none() && !args.dry {
+        fs::stage_create_if_parent_exists(root, fs_path, &after_doc)
+            .map_err(|e| io_to_wire(&e))?
+    } else {
+        None
+    };
+
+    // Commit instant: acquire the tree flock (if not already held for birth
+    // middleware), read chain head, verify world guard, commit rename.
+    let flock = match flock.take() {
+        Some(f) => f,
+        None => acquire_write_lock(root)?,
+    };
+    let root_before = match root_before_locked.take() {
+        Some(r) => r,
+        None => {
+            let r = observed_root(root, &door)?;
+            world_guard(args.if_root.as_ref(), &r)?;
+            r
+        }
+    };
 
     if args.dry {
         // A dry birth honors if_absent too — a rehearsal of a clobber refuses.
@@ -2560,10 +3068,14 @@ pub fn create_with_cache(
         });
     }
 
-    // The if_absent CAS lives at the disk edge (`fs::create_file`): an occupied
-    // path is `AlreadyExists`, mapped to `cas_mismatch{expected:absent,
+    // The if_absent CAS lives at the disk edge: an occupied path is
+    // `AlreadyExists`, mapped to `cas_mismatch{expected:absent,
     // actual:occupant-rev}` (row 13, recovery refresh).
-    if let Err(e) = fs::create_file(root, fs_path, &after_doc) {
+    let land_result = match staged {
+        Some(staged) => staged.commit(),
+        None => fs::create_file(root, fs_path, &after_doc),
+    };
+    if let Err(e) = land_result {
         return Err(match e.kind() {
             ErrorKind::AlreadyExists => cas_mismatch(
                 &absent_rev(),
@@ -2976,21 +3488,34 @@ pub fn lock_write_with_cache(
 ) -> Result<LockWriteOutcome, Box<ErrorBody>> {
     let fs_path = FsPath::new(&args.path.0);
     path_confined(root, &args.path)?;
+    preflight_guard_grammar(args.if_root.as_ref(), &[])?;
 
-    // D9: the lock write serializes on the same write flock as every writer.
-    let flock = acquire_write_lock(root)?;
     let door = door_cache(root, supplied);
+    if let Some(expected) = args.if_root.as_ref()
+        && let Some(head) = peek_chain_head(&door)
+    {
+        world_guard(Some(expected), &head)?;
+    }
 
-    let before_doc = load_doc(root, &args.path)?;
+    let with_world_precedence = |err: Box<ErrorBody>| -> Box<ErrorBody> {
+        if let Err(wider) = check_guards_precedence(root, &door, args.if_root.as_ref(), &[]) {
+            return wider;
+        }
+        err
+    };
+
+    // C1 Option 1: load, CAS-check, splice, guard, and stage + fsync the temp
+    // file OUTSIDE the tree flock. The flock covers the commit instant only.
+    let before_doc = load_doc(root, &args.path).map_err(with_world_precedence)?;
     let file_rev_before = NodeRev(before_doc.root.node_rev.0.clone());
-
-    let root_before = observed_root(root, &door)?;
-    world_guard(args.if_root.as_ref(), &root_before)?;
 
     // write-what-you-read CAS: the page must still carry the rev the caller
     // read (drift means the lock's facts were computed against stale bytes).
     if args.if_file_rev != file_rev_before {
-        return Err(cas_mismatch(&args.if_file_rev, &file_rev_before));
+        return Err(with_world_precedence(cas_mismatch(
+            &args.if_file_rev,
+            &file_rev_before,
+        )));
     }
 
     // Locate the one block (or the EOF birth point). `lock::find` fails loud on
@@ -2998,7 +3523,11 @@ pub fn lock_write_with_cache(
     // corruption. Bytes and placement come from `lock_block_splice`, the one
     // owner the pin path shares.
     let raw = &before_doc.raw;
-    let (edit, created) = lock_block_splice(&before_doc, locate_lock(&before_doc)?, &args.lock);
+    let (edit, created) = lock_block_splice(
+        &before_doc,
+        locate_lock(&before_doc).map_err(with_world_precedence)?,
+        &args.lock,
+    );
     let mut new_raw = String::with_capacity(raw.len() + edit.text.len());
     new_raw.push_str(&raw[..edit.span.start]);
     new_raw.push_str(&edit.text);
@@ -3009,10 +3538,33 @@ pub fn lock_write_with_cache(
     // identity — they stay in the canonical `root:` form, never the URI. This
     // rung asserts the other half: engine-composed lock bytes introduce no
     // agent-plane address into positions 1 or 2.
-    stored_form_guard_lazy(Some(&before_doc), &after_doc, &args.path)?;
+    stored_form_guard_lazy(Some(&before_doc), &after_doc, &args.path)
+        .map_err(with_world_precedence)?;
     let file_rev_after = NodeRev(after_doc.document().root.node_rev.0.clone());
 
+    // Stage + fsync outside the tree flock; `Drop` cleans up `.tmp` on any
+    // refusal below.
+    let staged = if args.dry {
+        None
+    } else {
+        Some(
+            fs::stage_replace(root, fs_path, before_doc.raw.as_bytes(), &after_doc)
+                .map_err(|e| io_to_wire(&e))?,
+        )
+    };
+
+    // Commit instant: acquire the tree flock, read chain head, verify world
+    // guard and pre-image, atomic rename, overlay + fold, emit Delta.
+    let flock = acquire_write_lock(root)?;
+    let root_before = observed_root(root, &door)?;
+    world_guard(args.if_root.as_ref(), &root_before)?;
+
     if args.dry {
+        let live_doc = load_doc(root, &args.path)?;
+        let live_rev = NodeRev(live_doc.root.node_rev.0.clone());
+        if args.if_file_rev != live_rev {
+            return Err(cas_mismatch(&args.if_file_rev, &live_rev));
+        }
         return Ok(LockWriteOutcome {
             root_before,
             root_after: None,
@@ -3024,7 +3576,10 @@ pub fn lock_write_with_cache(
         });
     }
 
-    fs::replace_file(root, fs_path, &after_doc).map_err(|e| io_to_wire(&e))?;
+    staged
+        .expect("non-dry lock_write staged replacement")
+        .commit()
+        .map_err(|e| commit_io_to_wire(&e, &args.path))?;
     overlay_written(&door.cache, &args.path.0, after_doc.raw().as_bytes())?;
     overlay_membership_from(&door.cache, &args.path.0, after_doc.raw())?;
     let root_after = overlaid_root(&door.cache)?;
@@ -5070,19 +5625,83 @@ fn world_guard(if_root: Option<&Root>, root_before: &Root) -> Result<(), Box<Err
     Ok(())
 }
 
+/// Pre-lock check for file-scoped premises targeting `target_path`, computed
+/// directly from the bytes loaded for `target_path` without locking the tree
+/// or memo. Non-target / folder / root premises are checked at the commit
+/// instant under the lock.
+fn preflight_target_file_premises(
+    root: &fs::WorkspaceRoot,
+    premises: &[crate::guard::Premise],
+    target_path: &Path,
+    target_bytes: &[u8],
+) -> Result<(), Box<ErrorBody>> {
+    if premises.is_empty() {
+        return Ok(());
+    }
+    let target_fs = FsPath::new(&target_path.0);
+    let mut domain: Option<fs::domain::Domain> = None;
+    for premise in premises {
+        let Some(scope) = premise.scope.as_deref() else {
+            continue;
+        };
+        if scope != target_fs {
+            continue;
+        }
+        if !std::fs::symlink_metadata(root.0.join(scope)).is_ok_and(|m| m.is_file()) {
+            continue;
+        }
+        let dom = match &domain {
+            Some(d) => d,
+            None => {
+                let loaded =
+                    fs::domain::Domain::load(root).map_err(|e| io_refusal(e.to_string()))?;
+                domain.insert(loaded)
+            }
+        };
+        let scope_str = scope.to_string_lossy();
+        let outcome = if dom.contains(scope) {
+            fs::ScopeToken::Token(
+                model::RootVersion::law2(dom.version()).token(model::leaf_digest(target_bytes)),
+            )
+        } else {
+            fs::ScopeToken::Absent
+        };
+        match (outcome, &premise.value) {
+            (fs::ScopeToken::Token(live), crate::guard::PremiseValue::Token(t))
+                if *t == live.0 => {}
+            (fs::ScopeToken::Token(live), crate::guard::PremiseValue::Token(t)) => {
+                return Err(scoped_mismatch(&scope_str, t, &live.0));
+            }
+            (fs::ScopeToken::Token(live), crate::guard::PremiseValue::Absent) => {
+                return Err(scoped_mismatch(&scope_str, "absent", &live.0));
+            }
+            (fs::ScopeToken::Absent, crate::guard::PremiseValue::Absent) => {}
+            (fs::ScopeToken::Absent, crate::guard::PremiseValue::Token(_)) => {
+                return Err(token_at_absent_scope(&scope_str));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The §5.4 premise checks, widest-first (merkle-spec §7 ordering: root
 /// premises, then folders shallowest-first, then file leaves) — the first
 /// failing premise refuses the batch whole, and a failing wider premise
 /// skips narrower work. Before any compare, every supplied value passes
 /// §5.7's grammar wall ([`malformed_value`]) — input faults answer first,
 /// like the §5.4 pair faults. Root premises (`scope: None`) compare against
-/// `root_before` and refuse in the v2 shape (no `scope` field); scoped
-/// premises resolve through the door's resident tree ([`fs::DomainCache::
-/// scope_token`]) and their refusal carries `scope` (§5.7).
+/// `root_before` (the chain's head) and refuse in the v2 shape (no `scope`
+/// field). Scoped premises check collision/kind-conflict via the resident tree
+/// ([`fs::DomainCache::scope_token`]); for a regular file on disk, the live
+/// leaf token is computed from its current bytes on disk (C1 Option 1: a named
+/// write checks its own file without a whole-tree observation), while folder
+/// scopes resolve from the resident tree at the chain head.
 fn premise_guard(
+    root: &fs::WorkspaceRoot,
     door: &WriteCacheHandle<'_>,
     premises: &[crate::guard::Premise],
     root_before: &Root,
+    target_live: Option<(&Path, Option<&[u8]>)>,
 ) -> Result<(), Box<ErrorBody>> {
     if premises.is_empty() {
         return Ok(());
@@ -5102,6 +5721,7 @@ fn premise_guard(
             }
         }
     }
+    let mut loaded_domain: Option<fs::domain::Domain> = None;
     for premise in ordered {
         match &premise.scope {
             // The root premise as a list entry: the v2 world guard verbatim.
@@ -5132,12 +5752,61 @@ fn premise_guard(
                 {
                     return Err(scope_unresolved(&scope_str));
                 }
-                let outcome = {
+                let cached = {
                     let mut cache = door.cache.lock().unwrap_or_else(PoisonError::into_inner);
                     cache.scope_token(scope)
                 };
+                let outcome = match cached {
+                    Err(fs::ScopeTokenError::Unresolved(refusal)) => {
+                        return Err(scope_unresolved(&refusal.path));
+                    }
+                    Err(fs::ScopeTokenError::NoBaseline) => {
+                        return Err(io_refusal(
+                            "premise check before any observation — caller-order defect".to_owned(),
+                        ));
+                    }
+                    Ok(cached_token) => {
+                        // For regular files (and vanished files), check live
+                        // bytes on disk rather than relying on the memo having
+                        // absorbed outside edits. Folder scopes and symlinks
+                        // use the resident tree's `cached_token`.
+                        let abs = root.0.join(scope);
+                        match std::fs::symlink_metadata(&abs) {
+                            Ok(meta) if meta.is_file() => {
+                                let dom = match &loaded_domain {
+                                    Some(d) => d,
+                                    None => {
+                                        let d = fs::domain::Domain::load(root)
+                                            .map_err(|e| io_refusal(e.to_string()))?;
+                                        loaded_domain.insert(d)
+                                    }
+                                };
+                                if dom.contains(scope) {
+                                    let bytes_owned;
+                                    let bytes: &[u8] = if let Some((tp, Some(tb))) = target_live
+                                        && FsPath::new(&tp.0) == scope.as_path()
+                                    {
+                                        tb
+                                    } else {
+                                        bytes_owned = std::fs::read(&abs)
+                                            .map_err(|e| io_refusal(e.to_string()))?;
+                                        &bytes_owned
+                                    };
+                                    fs::ScopeToken::Token(
+                                        model::RootVersion::law2(dom.version())
+                                            .token(model::leaf_digest(bytes)),
+                                    )
+                                } else {
+                                    fs::ScopeToken::Absent
+                                }
+                            }
+                            Err(e) if e.kind() == ErrorKind::NotFound => fs::ScopeToken::Absent,
+                            _ => cached_token,
+                        }
+                    }
+                };
                 match outcome {
-                    Ok(fs::ScopeToken::Token(live)) => match &premise.value {
+                    fs::ScopeToken::Token(live) => match &premise.value {
                         crate::guard::PremiseValue::Token(t) if *t == live.0 => {}
                         crate::guard::PremiseValue::Token(t) => {
                             return Err(scoped_mismatch(&scope_str, t, &live.0));
@@ -5146,7 +5815,7 @@ fn premise_guard(
                             return Err(scoped_mismatch(&scope_str, "absent", &live.0));
                         }
                     },
-                    Ok(fs::ScopeToken::Absent) => match &premise.value {
+                    fs::ScopeToken::Absent => match &premise.value {
                         crate::guard::PremiseValue::Absent => {}
                         // §5.7's amended arm (dogfood break #6): a token
                         // premise at a node-less scope is bad input, never a
@@ -5158,14 +5827,6 @@ fn premise_guard(
                             return Err(token_at_absent_scope(&scope_str));
                         }
                     },
-                    Err(fs::ScopeTokenError::Unresolved(refusal)) => {
-                        return Err(scope_unresolved(&refusal.path));
-                    }
-                    Err(fs::ScopeTokenError::NoBaseline) => {
-                        return Err(io_refusal(
-                            "premise check before any observation — caller-order defect".to_owned(),
-                        ));
-                    }
                 }
             }
         }
@@ -9632,5 +10293,168 @@ mod pin_proof_gate_malformed {
         }
         let stale = pin(Some("0000000000000000")).expect_err("a moved world refuses");
         assert_eq!(stale.code, ErrorCode::WriteConflict);
+    }
+}
+
+#[cfg(test)]
+mod c1_unit5_commit_only_lock_tests {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use wire::{Edit, EditShape, ErrorCode, HpathSeg, Path, PutAt, Recovery, Root, SecRef};
+
+    use super::{ResidentDoor, SpliceArgs, before_commit_lock, splice};
+
+    const INITIAL: &str = "# Log\n\nseed line\n";
+    const CONCURRENT: &str = "# Log\n\nseed line\nconcurrent line\n";
+
+    fn tokenless_append_args(text: &str) -> SpliceArgs {
+        SpliceArgs {
+            premises: Vec::new(),
+            id: None,
+            origin: crate::guard::Origin::InProcess,
+            path: Path("log.md".into()),
+            actor: Some("agent:unit5".into()),
+            now: None,
+            receipt: None,
+            if_root: None,
+            dry: false,
+            force: false,
+            edits: vec![Edit {
+                target: SecRef::Hpath {
+                    hpath: vec![HpathSeg {
+                        h: "Log".into(),
+                        n: None,
+                    }],
+                },
+                edit: EditShape::Put {
+                    at: PutAt::End,
+                    text: text.to_owned(),
+                },
+                if_node_rev: None,
+            }],
+            plan_edits: Vec::new(),
+            pin: None,
+            fields: BTreeMap::default(),
+        }
+    }
+
+    /// C1 Option 1 (Unit 5): single-record `splice` loads, validates, and
+    /// stages + fsyncs its temp file OUTSIDE the tree flock; a write with NO
+    /// token whose target file changes between pre-lock load and the commit
+    /// lock refuses `write_conflict` cleanly (never silently overwrites) and
+    /// leaves no `.tmp` litter behind.
+    #[test]
+    fn tokenless_splice_stages_outside_flock_and_refuses_write_conflict_on_drift() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("log.md");
+        std::fs::write(&file, INITIAL).expect("seed");
+        let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+
+        let flock_was_free = Arc::new(AtomicBool::new(false));
+        let staged_tmp_existed = Arc::new(AtomicBool::new(false));
+        let flock_flag = Arc::clone(&flock_was_free);
+        let tmp_flag = Arc::clone(&staged_tmp_existed);
+        let ws_dir = dir.path().to_path_buf();
+        let file_for_hook = file.clone();
+
+        before_commit_lock(move || {
+            // Proves load, validation, and temp-file staging + fsync ran
+            // WITHOUT holding the workspace tree flock.
+            let probe = fs::WriteLock::acquire(&fs::WorkspaceRoot(ws_dir.clone()))
+                .expect("tree flock must NOT be held during pre-lock prep and staging");
+            flock_flag.store(true, Ordering::SeqCst);
+            drop(probe);
+
+            // Proves the content temp file is already staged + fsynced before
+            // the commit lock is acquired.
+            let has_tmp = std::fs::read_dir(&ws_dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .any(|e| e.file_name().to_string_lossy().ends_with(".tmp"));
+            tmp_flag.store(has_tmp, Ordering::SeqCst);
+
+            // Concurrent write lands on disk before this writer takes the
+            // commit lock.
+            std::fs::write(&file_for_hook, CONCURRENT).expect("concurrent write");
+        });
+
+        let err = splice(&root, None, &tokenless_append_args("our line\n"), &[], None)
+            .expect_err("a tokenless splice whose target changed before commit must refuse");
+        assert!(
+            flock_was_free.load(Ordering::SeqCst),
+            "hook verified the tree flock was free during prep and staging"
+        );
+        assert!(
+            staged_tmp_existed.load(Ordering::SeqCst),
+            "temp file was already staged+fsynced outside the tree flock"
+        );
+        assert_eq!(err.code, ErrorCode::WriteConflict, "{err:?}");
+        assert_eq!(err.recovery, Recovery::Refresh, "{err:?}");
+
+        // Concurrent write survived intact (never silently overwritten).
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), CONCURRENT);
+
+        // Staged temp was cleaned up on refusal (no litter).
+        let litter: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(litter.is_empty(), "no staged temp survives: {litter:?}");
+    }
+
+    /// C1 Option 1 (Unit 5): a world-guarded `splice` compares `if_root`
+    /// against the chain head (`ResidentDoor::observe`) and refuses
+    /// `root_mismatch` after another commit advances the chain head.
+    #[test]
+    fn world_guarded_splice_refuses_stale_if_root_against_chain_head() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("log.md"), INITIAL).expect("seed");
+        std::fs::write(dir.path().join("other.md"), "# Other\n\nbody\n").expect("seed other");
+        let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+
+        let cache = Arc::new(Mutex::new(fs::DomainCache::new()));
+        let head0 = {
+            let mut memo = cache.lock().unwrap();
+            Root(memo.root(&root).unwrap().0)
+        };
+        let observe = || cache.lock().unwrap().overlay_root();
+        let door = || ResidentDoor {
+            cache: &cache,
+            observe: &observe,
+        };
+
+        // First commit advances the chain head from head0 -> head1.
+        let first = splice(
+            &root,
+            None,
+            &tokenless_append_args("first\n"),
+            &[],
+            Some(door()),
+        )
+        .expect("first splice commits");
+        let head1 = first.committed.expect("delta").delta.root_after;
+        assert_ne!(head0, head1);
+
+        // Second splice presenting stale `if_root: head0` on another page is
+        // refused `root_mismatch` naming head0 vs head1.
+        let mut stale_world = tokenless_append_args("second\n");
+        stale_world.path = Path("other.md".into());
+        stale_world.edits[0].target = SecRef::Hpath {
+            hpath: vec![HpathSeg {
+                h: "Other".into(),
+                n: None,
+            }],
+        };
+        stale_world.if_root = Some(head0.clone());
+
+        let err = splice(&root, None, &stale_world, &[], Some(door()))
+            .expect_err("stale if_root must refuse");
+        assert_eq!(err.code, ErrorCode::RootMismatch, "{err:?}");
+        assert_eq!(err.scope, None, "world guard carries no scope");
+        assert_eq!(err.expected.as_ref().map(|r| &r.0), Some(&head0.0));
+        assert_eq!(err.actual.as_ref().map(|r| &r.0), Some(&head1.0));
     }
 }

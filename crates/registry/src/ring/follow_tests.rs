@@ -95,9 +95,9 @@ impl World {
         &self,
         call: impl FnOnce(&DoorPlane<'_>, ResidentDoor<'_>) -> Result<T, Box<ErrorBody>>,
     ) -> Result<(), ErrorCode> {
-        let cache = self.registry.domain_cache(&self.root.0);
+        let cache = self.registry.write_door_cache(&self.root.0);
         let plane = DoorPlane::new(&self.registry, &self.root, &self.ring, &cache);
-        let observe = || plane.observe();
+        let observe = || plane.chain_head();
         let supplied = ResidentDoor {
             cache: &cache,
             observe: &observe,
