@@ -218,6 +218,15 @@ pub struct Registry {
     /// (insert, remove, the reap sweep) and SHARED for adoption — see [`Slot`].
     inner: RwLock<HashMap<PathBuf, Slot>>,
     engines: RwLock<HashMap<PathBuf, Arc<WorkspaceEngine>>>,
+    /// The order of currency observations: every pass takes the next number
+    /// under its memo's lock, so for one workspace a higher number saw the
+    /// same or a later disk state.
+    observations: AtomicU64,
+    /// Per workspace, the newest observation the resident engine was built
+    /// at or found current by. Taken only under `engines`: a rebuild whose
+    /// pass is older never installs over it, so a corpus that returns to an
+    /// earlier fold (v1 → v2 → v1) keeps the v1 a later pass validated.
+    validated: Mutex<HashMap<PathBuf, u64>>,
     /// U20b delta plane, one ring per workspace — created on first use,
     /// dropped on idle-reap like [`Self::engines`]. S6: key is canonical
     /// path (not a global ring).
@@ -504,6 +513,17 @@ struct WarmFlights {
     live: HashMap<(PathBuf, String), u64>,
     /// The id the newest flight took.
     last: u64,
+}
+
+/// One currency pass ([`Registry::currency_pass`]): the root it took, whether
+/// the feed vouched it, the caller's answer folded under the same memo lock,
+/// the memo it refreshed, and its place in the observation order.
+struct CurrencyPass<R> {
+    root: model::MerkleRoot,
+    vouched: bool,
+    answer: R,
+    cache: Arc<Mutex<fs::DomainCache>>,
+    observation: u64,
 }
 
 /// What [`Registry::enter_warm_flight`] tells a caller that missed at
@@ -1504,6 +1524,8 @@ impl Registry {
             inner: RwLock::new(inner),
             // Cold: no engines; first `warm_or_build` rebuilds from disk.
             engines: RwLock::new(HashMap::new()),
+            observations: AtomicU64::new(0),
+            validated: Mutex::new(HashMap::new()),
             // Cold: no rings; a pre-restart cursor dies on its instance ⇒
             // `root_unknown` (§7.1, B-01).
             rings: Mutex::new(HashMap::new()),
@@ -2376,15 +2398,18 @@ impl Registry {
     /// moved, and nothing served is stamped with a root its own build did
     /// not fold.
     ///
-    /// Concurrent rebuilds of one workspace are WITNESS-GUARDED: a rebuild
-    /// records what was resident when it judged the rebuild necessary, and
-    /// its insert lands only while the resident engine is still exactly that
-    /// witness. A build that lost the race never replaces the winner blind —
-    /// the pass goes around: it re-derives freshness from disk and either
-    /// adopts the resident (fingerprints equal) or rebuilds again. The
-    /// resident engine therefore never regresses to an older corpus state.
-    /// No clock ordering decides freshness — every comparison is between
-    /// fingerprints, each the fold of a build's own leaf set.
+    /// Concurrent rebuilds of one workspace are WITNESS-GUARDED and
+    /// OBSERVATION-ORDERED: a rebuild records what was resident when it
+    /// judged the rebuild necessary, and its insert lands only while the
+    /// resident engine is still exactly that witness AND no currency pass
+    /// newer than the rebuild's own has built or found current the resident
+    /// engine. A build that lost either race never replaces the resident
+    /// blind — the pass goes around: it re-derives freshness from disk and
+    /// either adopts the resident (fingerprints equal) or rebuilds again.
+    /// The witness alone cannot tell "v1, never moved" from "v1 again after
+    /// v2", so a corpus that returns to an earlier fold (v1 → v2 → v1) is
+    /// told apart by the order of the passes, never by a clock. The resident
+    /// engine therefore never regresses to an older corpus state.
     ///
     /// Callers that miss at ONE fingerprint share one rebuild
     /// (`enter_warm_flight`, merkle-spec §6.8): the first runs the pass, the
@@ -2405,12 +2430,7 @@ impl Registry {
     /// resident one its currency pass found at the fold it took, or the one
     /// it built at that fold. A caller that owes an answer current with this
     /// call (`sql`, wire-contract § A.11 entry currency) answers from THIS
-    /// generation, never from a later look at the engines map. The rebuild
-    /// guard below compares content fingerprints, so when the corpus returns
-    /// to an earlier fold (v1 → v2 → v1) a rebuild parked at v2 lands over a
-    /// resident v1 that a later call has just validated against disk, and the
-    /// map then holds a generation older than that call's fold until the next
-    /// warm.
+    /// generation, never from a later look at the engines map.
     ///
     /// # Errors
     /// As [`Self::warm_or_build`].
@@ -2465,8 +2485,12 @@ impl Registry {
             // and a borrow taken before the pass can be that memo, unswept —
             // its leaves are the old root's, and a delta read from it builds
             // the old corpus under the new root's name.
-            let (fingerprint, _vouched, (), cache) =
-                self.currency_pass(&canonical, DOOR_COOKIE_TIMEOUT, |_| ())?;
+            let CurrencyPass {
+                root: fingerprint,
+                cache,
+                observation,
+                ..
+            } = self.currency_pass(&canonical, DOOR_COOKIE_TIMEOUT, |_| ())?;
 
             // Warm + unchanged → done. Nothing is copied out of the memo on
             // this path: it is the hot one, and a 20k-entry clone per currency
@@ -2480,6 +2504,7 @@ impl Registry {
                 if let Some(engine) = engines.get(&canonical)
                     && engine.at_fingerprint == fingerprint
                 {
+                    self.validate(&canonical, observation);
                     let outcome = match parsed {
                         None => WarmOutcome::Reused,
                         Some(docs) => WarmOutcome::Built { docs },
@@ -2518,6 +2543,7 @@ impl Registry {
                 let engines = self.engines.read().unwrap_or_else(PoisonError::into_inner);
                 match engines.get(&canonical) {
                     Some(engine) if engine.at_fingerprint == fingerprint => {
+                        self.validate(&canonical, observation);
                         let outcome = match parsed {
                             None => WarmOutcome::Reused,
                             Some(docs) => WarmOutcome::Built { docs },
@@ -2610,7 +2636,7 @@ impl Registry {
                     // state — keeping it IS this build, delivered.
                     return Ok((WarmOutcome::Built { docs: docs_parsed }, Arc::clone(same)));
                 }
-                if resident == witness {
+                if resident == witness && self.validate(&canonical, observation) {
                     let engine = Arc::new(engine);
                     let replaced = engines.insert(canonical.clone(), Arc::clone(&engine));
                     drop(engines);
@@ -2636,9 +2662,32 @@ impl Registry {
                     return Ok((WarmOutcome::Built { docs: docs_parsed }, engine));
                 }
             }
-            // The resident engine moved while this pass was off the lock: a
-            // concurrent rebuild landed, and this build may be the older disk
-            // state. Never regress on a guess — go around and re-derive.
+            // The resident engine moved while this pass was off the lock — a
+            // concurrent rebuild landed — or a later pass found it current: in
+            // both cases this build may be the older disk state. Never regress
+            // on a guess — go around and re-derive.
+        }
+    }
+
+    /// Record that the resident engine of `canonical` stands on
+    /// `observation`, when that is newer than what it stood on: true when
+    /// it was. Called under `engines`, so a rebuild's install guard and a
+    /// warm hit's validation are ordered against each other.
+    fn validate(&self, canonical: &Path, observation: u64) -> bool {
+        let mut validated = self
+            .validated
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match validated.get_mut(canonical) {
+            Some(at) if *at >= observation => false,
+            Some(at) => {
+                *at = observation;
+                true
+            }
+            None => {
+                validated.insert(canonical.to_path_buf(), observation);
+                true
+            }
         }
     }
 
@@ -3501,20 +3550,21 @@ impl Registry {
         then: impl FnOnce(&mut fs::DomainCache) -> R,
     ) -> io::Result<(model::MerkleRoot, bool, R)> {
         self.currency_pass(workspace, timeout, then)
-            .map(|(root, vouched, answer, _)| (root, vouched, answer))
+            .map(|pass| (pass.root, pass.vouched, pass.answer))
     }
 
     /// [`Self::currency_refresh_with`], also handing back the memo the pass
-    /// refreshed — the one its root describes. After a §6.4 retire that memo
-    /// is no longer the published one, so a caller that reads memo state to
-    /// go with the root (the warm rebuild's leaf delta) takes it from here,
+    /// refreshed — the one its root describes — and the pass's place in the
+    /// observation order ([`Self::observations`]). After a §6.4 retire that
+    /// memo is no longer the published one, so a caller that reads memo state
+    /// to go with the root (the warm rebuild's leaf delta) takes it from here,
     /// never from a borrow of its own.
     fn currency_pass<R>(
         &self,
         workspace: &Path,
         timeout: Duration,
         then: impl FnOnce(&mut fs::DomainCache) -> R,
-    ) -> io::Result<(model::MerkleRoot, bool, R, Arc<Mutex<fs::DomainCache>>)> {
+    ) -> io::Result<CurrencyPass<R>> {
         // Both arms are timed FROM ENTRY, because the floor's cost includes
         // everything the vouched path also pays (barrier, take-and-apply,
         // memo borrow) plus the sweep — two spans that started anywhere else
@@ -3555,8 +3605,15 @@ impl Registry {
             Ok(root) => {
                 vouched_span.stop();
                 let answer = then(&mut memo);
+                let observation = self.observations.fetch_add(1, Ordering::SeqCst) + 1;
                 drop(memo);
-                return Ok((root, true, answer, cache));
+                return Ok(CurrencyPass {
+                    root,
+                    vouched: true,
+                    answer,
+                    cache,
+                    observation,
+                });
             }
             Err(trigger) => trigger,
         };
@@ -3571,8 +3628,15 @@ impl Registry {
             Ok(root) => {
                 floor_span.stop_as(completed);
                 let answer = then(&mut memo);
+                let observation = self.observations.fetch_add(1, Ordering::SeqCst) + 1;
                 drop(memo);
-                Ok((root, false, answer, cache))
+                Ok(CurrencyPass {
+                    root,
+                    vouched: false,
+                    answer,
+                    cache,
+                    observation,
+                })
             }
             Err(e) => {
                 floor_span.stop_as(refused);
@@ -5895,18 +5959,18 @@ mod engine_tests {
         );
     }
 
-    /// § A.11 entry currency under a revert: the corpus moves v1 → v2 → v1
-    /// (a member is born and removed again) while a rebuild at v2 is parked
-    /// before its insert. A `sql` call accepted after the revert validates
-    /// the resident v1; then the parked rebuild lands, because the guard
-    /// compares content fingerprints and the resident equals its witness
-    /// again. The call still answers the v1 rows at the fold it took: it
-    /// serves from the generation its own warm returned.
+    /// The engines map under a revert: the corpus moves v1 → v2 → v1 (a
+    /// member is born and removed again) while a rebuild at v2 is parked
+    /// before its insert. A call accepted after the revert validates the
+    /// resident v1; the parked rebuild, released, must not land v2 over it —
+    /// the resident equals its witness again, and only the order of the
+    /// passes tells the two v1s apart. Readers that do not warm first serve
+    /// the map as it stands.
     ///
-    /// *Mutation:* serve from `engine_snapshot` instead — the call answers
-    /// the removed member's row at v2, `STALE`.
+    /// *Mutation:* drop the observation check from the install guard — the
+    /// map holds v2, a member no longer on disk.
     #[test]
-    fn a_sql_call_answers_at_its_own_fold_when_a_reverted_rebuild_lands_under_it() {
+    fn a_parked_rebuild_never_lands_over_a_reverted_corpus() {
         let home = tempfile::tempdir().unwrap();
         let reg = Arc::new(registry_in(home.path()));
         let ws = write_ws(home.path(), &[("a.md", "# A\n")]);
@@ -5927,50 +5991,20 @@ mod engine_tests {
         };
         arrived.recv().expect("a rebuild parked with its v2 build");
 
-        // The revert is acknowledged; then the call is accepted and warms.
+        // The revert is acknowledged; then a call is accepted and warms.
         fs::remove_file(ws.join("b.md")).unwrap();
-        let (entry, engine) = reg.warm_generation(&ws).unwrap();
         assert_eq!(
-            entry,
+            reg.warm_or_build(&ws).unwrap(),
             WarmOutcome::Reused,
             "the resident v1 is current again"
         );
         release.send(()).unwrap();
         parked.join().unwrap().unwrap();
-        assert_ne!(
+        assert_eq!(
             reg.engine_snapshot(&canonical).unwrap().at_fingerprint,
             v1,
-            "the parked v2 rebuild landed over the validated v1: the case under test"
+            "the parked v2 rebuild did not land over the validated v1"
         );
-
-        let answered = crate::sql_op::serve(
-            &reg,
-            &canonical,
-            &engine,
-            "SELECT path FROM doc ORDER BY path",
-            &|| false,
-            None,
-        )
-        .expect("the call answers");
-        let wire::ResponseBody::Sql {
-            as_of_fingerprint,
-            state,
-            rows,
-            ..
-        } = answered
-        else {
-            panic!("a sql body");
-        };
-        assert_eq!(
-            rows,
-            vec![vec![serde_json::json!("a.md")]],
-            "the rows carry the acknowledged removal of b.md"
-        );
-        assert_eq!(
-            as_of_fingerprint, v1.0,
-            "at the fold the call took after it was accepted"
-        );
-        assert_eq!(state, "FRESH_AT_SAMPLE", "and disk is still at that fold");
     }
 
     /// §3.2: a fast-failing rebuild surfaces its cause TO THE KICKING ASK

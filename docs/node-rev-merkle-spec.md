@@ -2284,8 +2284,12 @@ one record, derive its name/alias rows, publish its slot, then release the
 temporary pin. Do not retain a second decoded corpus. Only misses and movers
 read/parse source. Rebuild the corpus name index from verified documents;
 never deserialize an index or persist an epoch cursor as authority.
-The existing witness check controls publication, so an older concurrent
-build cannot replace a newer engine. `WarmOutcome::Built.docs` continues to
+The install guard controls publication: the witness (the resident is still
+the engine the rebuild judged against) and the observation order (no
+currency pass newer than the rebuild's own built or found current the
+resident), so an older concurrent build cannot replace a newer engine, and
+a rebuild parked across a revert (v1 → v2 → v1) cannot replace the v1 a
+later pass validated. `WarmOutcome::Built.docs` continues to
 count actual parses, including zero when a cold engine restores completely.
 
 **Restore under a host.** With a residency host (§6.8, the engine's bodies)
