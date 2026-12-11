@@ -647,6 +647,54 @@ pub fn page_decorations_in(
     )
 }
 
+/// Ambient pin targets a composed `read` of `doc` depends on for claim-link
+/// colouring: `Some(targets)` lists every distinct workspace-relative target
+/// path (excluding `path` itself) whose document [`page_decorations_in`] can
+/// consult; `None` means at least one ambient pin is unresolved in `index`,
+/// so a newly created or renamed file on disk could now resolve it and the
+/// caller must run the full pass.
+#[must_use]
+pub fn ambient_pin_targets(
+    index: &model::CorpusIndex,
+    catalog: &dyn model::catalog::DocumentCatalog,
+    path: &str,
+    doc: &model::Document,
+) -> Option<Vec<String>> {
+    if catalog.revision(path).is_none() {
+        return Some(Vec::new());
+    }
+    let Ok(Some(found)) = lock::find(doc) else {
+        return Some(Vec::new());
+    };
+    let names = model::catalog::RootedCatalog::ambient(catalog);
+    let mounts = addr::MountSet::default();
+    let mut targets = BTreeSet::new();
+    for pin in &found.lock.pins {
+        let lock::Selector::Path(segments) = &pin.selector else {
+            continue;
+        };
+        if segments.is_empty() || pin.object.is_empty() {
+            continue;
+        }
+        match index.resolve_ref(&pin.object, path, &names, &mounts) {
+            model::RefResolution::Ambient(target_path) => {
+                if target_path != path {
+                    targets.insert(target_path);
+                }
+            }
+            model::RefResolution::NotFound { root: None, .. } => return None,
+            // Cross-mount (`root:`) and malformed refs are never resolved by
+            // ambient `page_decorations_in` regardless of local disk state.
+            model::RefResolution::Rooted { .. }
+            | model::RefResolution::Unmounted(_)
+            | model::RefResolution::PathUnseeable { .. }
+            | model::RefResolution::NotFound { root: Some(_), .. }
+            | model::RefResolution::Malformed(_) => {}
+        }
+    }
+    Some(targets.into_iter().collect())
+}
+
 /// A scan's member fault as the frame a named read mints for the same member.
 #[must_use]
 pub fn member_fault(fault: model::catalog::MemberFault) -> Box<ErrorBody> {
