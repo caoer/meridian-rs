@@ -4438,6 +4438,145 @@ pub fn replace_file(
     commit_rename(&stage_file(&dst, candidate.raw().as_bytes())?)
 }
 
+/// One existing file staged to a fsync'd temp beside its destination, awaiting
+/// pre-image verification and atomic rename under the commit lock. Dropping
+/// without calling [`Self::commit`] removes the staged temp file.
+pub struct StagedReplace {
+    file: Option<StagedFile>,
+    expected: Vec<u8>,
+}
+
+/// Stage an existing file's replacement bytes to a fsync'd temp outside the
+/// tree lock. No destination is touched until [`StagedReplace::commit`] runs.
+///
+/// # Errors
+/// Any I/O failure at tmp-write or fsync.
+pub fn stage_replace(
+    root: &WorkspaceRoot,
+    rel_path: &Path,
+    expected: &[u8],
+    candidate: &model::CandidateDocument,
+) -> io::Result<StagedReplace> {
+    let dst = root.0.join(rel_path);
+    let staged = stage_file(&dst, candidate.raw().as_bytes())?;
+    Ok(StagedReplace {
+        file: Some(staged),
+        expected: expected.to_vec(),
+    })
+}
+
+impl StagedReplace {
+    /// Verify the live destination still holds the pre-image loaded before the
+    /// commit lock, then atomically rename and fsync the parent directory.
+    ///
+    /// # Errors
+    /// [`write_conflict`] when the destination moved or vanished; any I/O
+    /// failure reading the destination, renaming, or fsyncing the directory.
+    pub fn commit(mut self) -> io::Result<()> {
+        let Some(staged) = self.file.take() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "staged replace already consumed",
+            ));
+        };
+        let live = match fs::read(&staged.dst) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let _ = fs::remove_file(&staged.tmp);
+                return Err(write_conflict(&staged.dst));
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&staged.tmp);
+                return Err(e);
+            }
+        };
+        if live != self.expected {
+            let _ = fs::remove_file(&staged.tmp);
+            return Err(write_conflict(&staged.dst));
+        }
+        if let Err(e) = commit_rename(&staged) {
+            let _ = fs::remove_file(&staged.tmp);
+            return Err(e);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for StagedReplace {
+    fn drop(&mut self) {
+        if let Some(staged) = self.file.take() {
+            let _ = fs::remove_file(&staged.tmp);
+        }
+    }
+}
+
+/// One newborn file staged to a fsync'd temp beside its destination, awaiting
+/// `if_absent` verification and atomic rename under the commit lock. Dropping
+/// without calling [`Self::commit`] removes the staged temp file.
+pub struct StagedCreate {
+    file: Option<StagedFile>,
+}
+
+/// Stage a newborn file to a fsync'd temp outside the tree lock when its parent
+/// directory already exists (never creating parent directories before the
+/// commit lock is held). Returns `Ok(None)` when the parent directory does not
+/// exist yet so the caller falls back to [`create_file`] under the commit lock.
+///
+/// # Errors
+/// Any I/O failure at tmp-write or fsync.
+pub fn stage_create_if_parent_exists(
+    root: &WorkspaceRoot,
+    rel_path: &Path,
+    candidate: &model::CandidateDocument,
+) -> io::Result<Option<StagedCreate>> {
+    let dst = root.0.join(rel_path);
+    if let Some(parent) = dst.parent()
+        && !parent.as_os_str().is_empty()
+        && !parent.is_dir()
+    {
+        return Ok(None);
+    }
+    let staged = stage_file(&dst, candidate.raw().as_bytes())?;
+    Ok(Some(StagedCreate { file: Some(staged) }))
+}
+
+impl StagedCreate {
+    /// Verify the destination is still absent (`if_absent`), then atomically
+    /// rename and fsync the parent directory.
+    ///
+    /// # Errors
+    /// [`io::ErrorKind::AlreadyExists`] when the destination is occupied; any
+    /// I/O failure at rename or directory fsync.
+    pub fn commit(mut self) -> io::Result<()> {
+        let Some(staged) = self.file.take() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "staged create already consumed",
+            ));
+        };
+        if fs::symlink_metadata(&staged.dst).is_ok() {
+            let _ = fs::remove_file(&staged.tmp);
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "create refused: the path is already occupied (if_absent)",
+            ));
+        }
+        if let Err(e) = commit_rename(&staged) {
+            let _ = fs::remove_file(&staged.tmp);
+            return Err(e);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for StagedCreate {
+    fn drop(&mut self) {
+        if let Some(staged) = self.file.take() {
+            let _ = fs::remove_file(&staged.tmp);
+        }
+    }
+}
+
 /// Overwrite one existing NON-DOCUMENT file's whole bytes, atomically — the
 /// same tmp+fsync+rename discipline [`replace_file`] takes, for a file that has
 /// no document to gate.
@@ -4705,7 +4844,11 @@ impl StagedCommit {
     /// pre-image compare refuses a second in-process writer (under B the flock
     /// is not on the publish path); out-of-band writers lose their update
     /// detectably (each file is still fully-old-or-fully-new — never torn).
-    fn commit(self) -> io::Result<()> {
+    ///
+    /// # Errors
+    /// [`write_conflict`] when a live destination drifted, or any I/O failure
+    /// reading a destination, renaming, or fsyncing the parent directory.
+    pub fn commit(self) -> io::Result<()> {
         if let Err(conflict) = self.verify_pre_images() {
             self.discard();
             return Err(conflict);
@@ -4713,6 +4856,40 @@ impl StagedCommit {
         self.rename_content()?;
         // ┄┄ §6.5 crash window: a crash HERE lands content-without-receipt ┄┄
         self.rename_receipt()
+    }
+
+    /// Stage and attach a receipt append to a pre-staged content commit.
+    /// Used when the content temp was staged outside the commit lock and the
+    /// receipt line (which carries the commit-instant `root_before`) is
+    /// rendered and staged under the commit lock.
+    ///
+    /// # Errors
+    /// [`io::ErrorKind::InvalidInput`] on a same-file receipt, duplicate
+    /// attach, or non-empty append span; [`write_conflict`] when the receipt
+    /// file moved; or any I/O failure staging the receipt temp.
+    pub fn attach_receipt(
+        &mut self,
+        root: &WorkspaceRoot,
+        receipt_path: &Path,
+        append: &model::ReceiptAppend,
+    ) -> io::Result<()> {
+        if self.receipt.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "receipt already staged on this commit",
+            ));
+        }
+        let receipt_dst = root.0.join(receipt_path);
+        if receipt_dst == self.content.dst {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "receipt_path equals content_path: the two-file commit would clobber (§6.5)",
+            ));
+        }
+        let (staged, old) = stage_receipt(&receipt_dst, append)?;
+        self.receipt = Some(staged);
+        self.receipt_expected = Some(old);
+        Ok(())
     }
 
     /// The content destination this commit will rename onto.

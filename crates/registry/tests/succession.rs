@@ -1016,13 +1016,26 @@ fn back_to_back_successions_during_redial_floor_preserve_window_b_edits() {
         .flat_map(|f| f["delta"]["files"].as_array().into_iter().flatten())
         .filter_map(|file| file["path"].as_str())
         .collect();
-    assert_eq!(
-        paths,
-        vec!["tasks/card.md", "tasks/card2.md", "tasks/card3.md"],
-        "all 3 Window B edits (external + wire splice on gen1, external on gen2) must survive gen0->gen1->gen2: {new_frames:?}"
+    // Under C1 Option 1 (SA R2714), the wire splice on gen1 (`tasks/card2.md`)
+    // commits against the chain head without a pre-commit whole-tree scan for
+    // the unabsorbed external edit (`tasks/card.md`), so gen1's external and
+    // wire frames may land in either order before gen2's `tasks/card3.md`, all
+    // in one unbroken chain.
+    assert!(
+        paths == ["tasks/card.md", "tasks/card2.md", "tasks/card3.md"]
+            || paths == ["tasks/card2.md", "tasks/card.md", "tasks/card3.md"],
+        "all 3 Window B edits (external + wire splice on gen1, external on gen2) must survive gen0->gen1->gen2: {paths:?} ({new_frames:?})"
     );
+    let wire_frame = new_frames
+        .iter()
+        .find(|f| {
+            f["delta"]["files"]
+                .as_array()
+                .is_some_and(|fs| fs.iter().any(|file| file["path"] == "tasks/card2.md"))
+        })
+        .expect("wire splice frame for tasks/card2.md must survive into gen2");
     assert_eq!(
-        new_frames[1]["delta"]["actor"].as_str(),
+        wire_frame["delta"]["actor"].as_str(),
         Some("agent:window-b"),
         "wire splice frame from gen1 must survive intact into gen2: {new_frames:?}"
     );
