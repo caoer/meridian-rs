@@ -8194,7 +8194,9 @@ mod engine_tests {
         reg.currency_refresh(&canonical, Duration::from_secs(2))
             .expect("the registry can observe its own workspace");
         crate::sql_op::serve_warm(&reg, &canonical, "SELECT 1").expect("a query appends the edit");
-        let newer = reg.engine_snapshot(&canonical).expect("the query left a warm engine");
+        let newer = reg
+            .engine_snapshot(&canonical)
+            .expect("the query left a warm engine");
         assert_ne!(stale.at_fingerprint, newer.at_fingerprint);
 
         reg.prewarm_sql(&canonical, &stale);
