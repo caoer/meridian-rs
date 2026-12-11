@@ -8154,9 +8154,16 @@ mod engine_tests {
             .expect("the registry can observe its own workspace");
         assert_eq!(reg.prewarm(), vec![canonical.clone()]);
 
-        let engine = reg.engine_snapshot(&canonical).expect("the prewarm left a warm engine");
+        let engine = reg
+            .engine_snapshot(&canonical)
+            .expect("the prewarm left a warm engine");
         let store = reg.sql_store(&canonical).unwrap();
-        let pin = store.lock().unwrap().pin().unwrap().expect("the cache has a pin");
+        let pin = store
+            .lock()
+            .unwrap()
+            .pin()
+            .unwrap()
+            .expect("the cache has a pin");
         assert_eq!(
             pin.fingerprint, engine.at_fingerprint.0,
             "the open cache is at the generation the prewarm built"
