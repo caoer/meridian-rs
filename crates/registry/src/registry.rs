@@ -219,8 +219,11 @@ pub struct Registry {
     inner: RwLock<HashMap<PathBuf, Slot>>,
     engines: RwLock<HashMap<PathBuf, Arc<WorkspaceEngine>>>,
     /// The order of currency observations: every pass takes the next number
-    /// under its memo's lock, so for one workspace a higher number saw the
-    /// same or a later disk state.
+    /// under its memo's lock, so among the passes on one memo a higher number
+    /// saw the same or a later disk state. Two memos of one workspace — the
+    /// retired one and its successor after a feed retire or an eviction —
+    /// are not ordered against each other: a pass still on the retired memo
+    /// can draw a higher number for an older disk.
     observations: AtomicU64,
     /// Per workspace, the newest observation the resident engine was built
     /// at or found current by. Taken only under `engines`: a rebuild whose
