@@ -2861,17 +2861,15 @@ fn probe_file_scope_on_disk(root: &Path, segments: &[&std::ffi::OsStr]) -> Optio
         cursor.push(seg);
         match fs::symlink_metadata(&cursor) {
             Ok(meta) if meta.file_type().is_dir() => {}
-            Ok(_) => return None,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Some(DiskFileProbe::Missing),
-            Err(_) => return None,
+            Ok(_) | Err(_) => return None,
         }
     }
     cursor.push(leaf_seg);
     match fs::symlink_metadata(&cursor) {
         Ok(meta) if meta.file_type().is_file() => Some(DiskFileProbe::Regular),
-        Ok(_) => None,
         Err(e) if e.kind() == io::ErrorKind::NotFound => Some(DiskFileProbe::Missing),
-        Err(_) => None,
+        Ok(_) | Err(_) => None,
     }
 }
 

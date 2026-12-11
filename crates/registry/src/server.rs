@@ -7164,7 +7164,11 @@ mod read_during_batch_apply_tests {
 
         // After an edit on disk, the file-scope mint matches the updated full-tree token.
         std::fs::write(ws.join("sub/b.md"), "# B\n\nupdated\n").unwrap();
-        let resp = call(&sock, &ws, &json!({"op": "fingerprint", "scope": "sub/b.md"}));
+        let resp = call(
+            &sock,
+            &ws,
+            &json!({"op": "fingerprint", "scope": "sub/b.md"}),
+        );
         assert_eq!(resp["ok"], json!(true), "{resp}");
         assert_eq!(resp["body"]["fingerprint"], json!(expected("sub/b.md")));
         server.shutdown();
@@ -7209,7 +7213,11 @@ mod read_during_batch_apply_tests {
             let toc = call(&sock2, &ws2, &json!({"op": "toc", "path": "hooks.md"}));
             let cat = call(&sock2, &ws2, &json!({"op": "cat", "path": "hooks.md"}));
             let extract = call(&sock2, &ws2, &json!({"op": "extract", "path": "hooks.md"}));
-            let mint = call(&sock2, &ws2, &json!({"op": "fingerprint", "scope": "hooks.md"}));
+            let mint = call(
+                &sock2,
+                &ws2,
+                &json!({"op": "fingerprint", "scope": "hooks.md"}),
+            );
             let _ = done_tx.send((read, toc, cat, extract, mint));
         });
         let (read, toc, cat, extract, mint) = done_rx
@@ -7249,7 +7257,11 @@ mod read_during_batch_apply_tests {
 
         // Even an edited record's file-scope mint succeeds without touching the held memo.
         std::fs::write(ws.join("other.md"), "# Other\n\nv2\n").unwrap();
-        let edited_mint = call(&sock, &ws, &json!({"op": "fingerprint", "scope": "other.md"}));
+        let edited_mint = call(
+            &sock,
+            &ws,
+            &json!({"op": "fingerprint", "scope": "other.md"}),
+        );
         assert_eq!(edited_mint["ok"], json!(true), "{edited_mint}");
 
         drop(release_tx);
@@ -7297,7 +7309,11 @@ mod read_during_batch_apply_tests {
         let (folder_tx, folder_rx) = mpsc::channel();
         let (sock_f, ws_f) = (sock.clone(), ws.clone());
         let folder_thread = std::thread::spawn(move || {
-            let resp = call(&sock_f, &ws_f, &json!({"op": "fingerprint", "scope": "sub"}));
+            let resp = call(
+                &sock_f,
+                &ws_f,
+                &json!({"op": "fingerprint", "scope": "sub"}),
+            );
             let _ = folder_tx.send(resp);
         });
 
