@@ -2838,6 +2838,150 @@ pub fn served_root(leaves: &[(&[u8], [u8; 32])], domain: u32) -> model::MerkleRo
     model::RootVersion::law2(domain).token(tree.fingerprint())
 }
 
+/// Outcome of probing a normalized relative file scope on disk without
+/// following symlinks.
+enum DiskFileProbe {
+    /// Every ancestor is a real directory and the leaf is a regular file.
+    Regular,
+    /// Every existing ancestor is a real directory and a component is `NotFound`.
+    Missing,
+}
+
+/// Probe `segments` under `root` via `symlink_metadata` without following any
+/// symlink. Returns `None` when the workspace root is absent/non-dir, any
+/// interior component is not a real directory, the leaf is not a regular file
+/// (e.g., a folder scope or symlink), or an unexpected metadata error occurs.
+fn probe_file_scope_on_disk(root: &Path, segments: &[&std::ffi::OsStr]) -> Option<DiskFileProbe> {
+    let (&leaf_seg, interior) = segments.split_last()?;
+    if !fs::metadata(root).ok()?.is_dir() {
+        return None;
+    }
+    let mut cursor = root.to_path_buf();
+    for seg in interior {
+        cursor.push(seg);
+        match fs::symlink_metadata(&cursor) {
+            Ok(meta) if meta.file_type().is_dir() => {}
+            Ok(_) => return None,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Some(DiskFileProbe::Missing),
+            Err(_) => return None,
+        }
+    }
+    cursor.push(leaf_seg);
+    match fs::symlink_metadata(&cursor) {
+        Ok(meta) if meta.file_type().is_file() => Some(DiskFileProbe::Regular),
+        Ok(_) => None,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Some(DiskFileProbe::Missing),
+        Err(_) => None,
+    }
+}
+
+/// Mint a file-scope §5.4 premise token directly from the named record and the
+/// workspace's domain config on disk, without borrowing the workspace memo
+/// ([`DomainCache`]) or walking the corpus (ruling C1, Unit 4).
+///
+/// The minted token uses the exact same `(law-2, domain.version())` and
+/// [`model::leaf_digest`] law as [`DomainCache::scope_token`], so the result is
+/// byte-identical for every eligible file scope.
+///
+/// Returns:
+/// - `Ok(Some(ScopeToken::Token(tok)))` when `scope` is a normalized relative
+///   path through real directories (no symlinks) to a regular file in the hash
+///   domain;
+/// - `Ok(Some(ScopeToken::Absent))` when `scope` is a normalized relative path
+///   through real directories to a regular file outside the hash domain, or
+///   when an in-domain markdown path has every existing prefix a real directory
+///   and a missing component (`NotFound`);
+/// - `Ok(None)` when `scope` is not eligible for the file-only path (empty/root
+///   scope, directory/folder scope, escaping or non-normalized path, symlink
+///   ancestor or leaf, kind-conflict file prefix, unreadable directory, or
+///   case-folded spelling on case-insensitive filesystems) — the caller falls
+///   through to the whole-tree [`DomainCache::scope_token`] path.
+///
+/// # Errors
+/// I/O failure loading the domain config (including dual-config ambiguity) or
+/// reading an eligible regular member file itself.
+pub fn file_scope_token(root: &WorkspaceRoot, scope: &Path) -> io::Result<Option<ScopeToken>> {
+    let raw = hash_name(scope);
+    if raw.is_empty()
+        || raw.starts_with(b"/")
+        || raw.ends_with(b"/")
+        || raw.windows(2).any(|w| w == b"//")
+    {
+        return Ok(None);
+    }
+    let mut segments: Vec<&std::ffi::OsStr> = Vec::new();
+    for comp in scope.components() {
+        match comp {
+            std::path::Component::Normal(seg) => segments.push(seg),
+            _ => return Ok(None),
+        }
+    }
+    let Some(probe) = probe_file_scope_on_disk(&root.0, &segments) else {
+        return Ok(None);
+    };
+
+    let domain = domain::Domain::load(root)?;
+    let interior = &segments[..segments.len() - 1];
+    let mut rel_dir = PathBuf::new();
+    let mut ancestor_excluded = false;
+    for seg in interior {
+        rel_dir.push(seg);
+        if domain::dot_segment(&seg.to_string_lossy()) || domain.prunes_dir(&rel_dir) {
+            ancestor_excluded = true;
+            break;
+        }
+    }
+
+    match probe {
+        DiskFileProbe::Missing => {
+            return Ok((!ancestor_excluded && domain.contains(scope)).then_some(ScopeToken::Absent));
+        }
+        DiskFileProbe::Regular => {
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            {
+                let Ok(canon_root) = fs::canonicalize(&root.0) else {
+                    return Ok(None);
+                };
+                let Ok(canon_file) = fs::canonicalize(root.0.join(scope)) else {
+                    return Ok(None);
+                };
+                if canon_file != canon_root.join(scope) {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+
+    if ancestor_excluded || !domain.contains(scope) {
+        return Ok(Some(ScopeToken::Absent));
+    }
+
+    let read = match stable::read_settled(&root.0, scope) {
+        Ok(read) => read,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        #[cfg(unix)]
+        Err(e)
+            if matches!(
+                e.raw_os_error(),
+                Some(libc::ELOOP | libc::ENOTDIR | libc::EISDIR)
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(e) => {
+            return Err(corpus_member_refusal(
+                e.kind(),
+                &display_name(hash_name(scope)),
+                format!("cannot be read ({e})"),
+            ));
+        }
+    };
+
+    let digest = model::leaf_digest(&read.bytes);
+    let token = model::RootVersion::law2(domain.version()).token(digest);
+    Ok(Some(ScopeToken::Token(token)))
+}
+
 /// [`domain_snapshot`] with the per-member leaf set alongside the fold — the
 /// form a resident engine records so a later incremental pass
 /// ([`update_corpus`]) has a delta baseline. Same walk, same read, same fold;
@@ -8803,6 +8947,97 @@ mod stable_trust_tests {
         assert!(
             cache.listings() > listings_warm,
             "a racy listing record must re-enumerate"
+        );
+    }
+
+    /// Ruling C1, Unit 4: `file_scope_token` computes a file-scope token
+    /// directly from the record and domain config on disk, byte-identical to
+    /// `DomainCache::scope_token`, while returning `Ok(None)` for folder, root,
+    /// kind-conflict, symlink, and non-normalized scopes.
+    #[test]
+    fn file_scope_token_matches_scope_token_and_declines_folders_and_root() {
+        let (_tmp, root) = workspace(&[
+            ("a.md", b"# A\n\nbody\n"),
+            ("sub/b.md", b"# B\n\nnested\n"),
+            ("empty.md", b""),
+            ("raw.md", b"\xff\xfe non-utf8 leaf\n"),
+            ("dir.md/inner.md", b"# Inner\n"),
+            ("notes.txt", b"not markdown\n"),
+            (".hidden.md", b"# Hidden\n"),
+            ("ignored/skip.md", b"# Skip\n"),
+            (
+                "meridian/domain.md",
+                b"---\nversion: 2\nignore:\n  - \"ignored/**\"\n---\n",
+            ),
+        ]);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.0.join("a.md"), root.0.join("link.md"))
+                .expect("leaf symlink");
+            std::os::unix::fs::symlink(root.0.join("sub"), root.0.join("linkdir"))
+                .expect("dir symlink");
+        }
+
+        let mut cache = DomainCache::new();
+        cache.root(&root).expect("full tree baseline");
+
+        for rel in [
+            "a.md",
+            "sub/b.md",
+            "empty.md",
+            "raw.md",
+            "meridian/domain.md",
+            "notes.txt",
+            ".hidden.md",
+            "ignored/skip.md",
+            "no/such.md",
+        ] {
+            let p = Path::new(rel);
+            let full = cache.scope_token(p).expect("full tree scope_token");
+            let direct = super::file_scope_token(&root, p)
+                .expect("file_scope_token ok")
+                .expect("eligible file scope");
+            assert_eq!(
+                direct, full,
+                "file_scope_token must be byte-identical to DomainCache::scope_token for {rel}"
+            );
+        }
+
+        // Folder, root, kind-conflict, non-normalized, escaping, and symlink
+        // scopes decline the file-only path (`Ok(None)`) so the whole-tree
+        // path handles them.
+        for decline in [
+            "",
+            "sub",
+            "dir.md",
+            "no/folder",
+            "../a.md",
+            "/a.md",
+            "./a.md",
+            "sub//b.md",
+            "a.md/",
+            "a.md/child.md",
+        ] {
+            assert_eq!(
+                super::file_scope_token(&root, Path::new(decline)).expect("decline ok"),
+                None,
+                "scope {decline:?} must fall through to whole-tree path"
+            );
+        }
+        #[cfg(unix)]
+        for sym in ["link.md", "linkdir/b.md"] {
+            assert_eq!(
+                super::file_scope_token(&root, Path::new(sym)).expect("symlink decline ok"),
+                None,
+                "symlink scope {sym:?} must fall through to whole-tree path"
+            );
+        }
+
+        // Dual domain config ambiguity still refuses identically.
+        std::fs::write(root.0.join("mdfs_config.yaml"), "version: 1\n").expect("legacy config");
+        assert!(
+            super::file_scope_token(&root, Path::new("a.md")).is_err(),
+            "dual domain config must refuse"
         );
     }
 }

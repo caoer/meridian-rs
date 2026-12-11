@@ -1657,24 +1657,24 @@ Two grades, bound to their consumers:
 |---|---|---|---|
 | warm read pass — read family, `sql`, `script` entry (`Registry::warm_or_build`, cheap half) | engine current now? | current-as-of-the-question | cookie barrier → take-and-apply → `Trusted` → overlay fold (`Registry::currency_refresh`); floor on a named miss. The barrier makes the stamp current for the ambient premise tokens a read mints (`wire-contract.md` §5.4 and its §2 mint law); it costs one sentinel write plus delivery, bounded by the door cookie budget |
 | `wire-contract.md` § A.11 post-result `live` | did the corpus move past the rows? | current-as-of-the-question | same call, same vouch |
-| `wire-contract.md` §4.7 scoped mint (`fingerprint {scope}`) | the scope's token now? | current-as-of-the-question | same call, same vouch; the scope folds from the same memo under the same lock (`Registry::currency_refresh_with`). A mint is a premise a write door re-checks at door grade, so it needs no grade above the read family's. Every agent read and premise-less put mints one, so an unvouched floor here is O(corpus) per call, serialized on the workspace memo |
+| `wire-contract.md` §4.7 scoped mint (`fingerprint {scope}`) | the scope's token now? | current-as-of-the-question | **file scope:** computed directly from that record's settled bytes (`model::leaf_digest`) and `Domain::load`'s version (`fs::file_scope_token`), without acquiring the workspace memo lock or running a whole-tree currency pass — byte-identical to `DomainCache::scope_token`. **folder scope** (and bare root mint): same call, same vouch; the scope folds from the memo under its lock (`Registry::currency_refresh_with`). A mint is a premise a write door re-checks at door grade, so it needs no grade above the read family's |
 | wire write door `root_before` (`splice`, `splice_set`, `create`, `remove`) | §6.1 commit-instant chain head | chain head + record bytes | `DoorPlane::chain_head` reads the resident memo's folded head at the commit instant without a cookie barrier or whole-tree walk (seeding once on a cold memo); `if_root` compares against that chain head, file-scoped premises check the file's live bytes on disk, and premise-less writes re-verify their pre-lock loaded bytes under the commit lock (refusing `write_conflict` on drift). `root_after` is the commit's own overlay |
 | `script` commit leg and run plane delta-mint bracket `root_before` | §6.1 door-entry observation | guard | `Registry::door_observation`: barrier, take-and-apply, vouch, floor on a named miss. On a feed whose source does not prove order (the FSEvents stream; §6.4) it asks no barrier and takes the floor (`door.floor.stream_unordered`). The bracket's `root_after` is the commit's own overlay |
 | prewarm quiet check | may this sweep be skipped? | latency-only | O(1), no cookie: nothing pending after take-and-apply, memo `Trusted`, cached served fold == the engine's stamp. `domain_stat_signature` walk survives only with no live feed (`FeedSlot::Failed`), under the quiet backoff |
 | `wire-contract.md` §4.7 detect pre-check (`WorkspaceRing::detect`) | root moved since baseline? | latency-only + fallback clock | the same O(1) quiet check through the shared memo; the private fold memo serves `prime` and the miss path only. §6.6's poll survives: even under a quiet vouch the backstop runs once per `DETECT_FLOOR_CADENCE` (30 s) — the push plane's guard against silent capture loss. The backstop is a stat pass that holds no memo lock across its I/O: it snapshots the memo's member keys under the lock (`DomainCache::backstop_snapshot`), walks and stats the domain unlocked, reads bytes only for members the floor would not trust on a key match (`fs::backstop_movers`), and hands every disagreement to the feed as a dirty hint (§6.4 additional-feed door). It re-reads the domain config unlocked first; a config the memo has not observed (including a non-member legacy config, which raises no member event) marks `vouch-failure`, and the observation becomes the full sweep. The cycle's vouched observation then applies the hints at O(dirty). A hint only adds work and never grants trust. Without a live feed there is nothing to hint into, and the backstop is the true floor, as before. A floor held under the shared memo on a 63k-member root parks every reader for the whole sweep |
 
 **The named document.** On a feed whose source does not prove order (§6.4), a
-request that names one document — `toc`, `cat`, `extract`, `read`, and a mint
-scoped to a file — stats that path before its currency pass
+named-document read (`toc`, `cat`, `extract`, `read`) or scoped mint that
+falls through to the whole-tree currency pass stats that path before its pass
 (`Registry::sight_named`). The memo's record stands when it is the same file
 under the §6.2 trust decision: the same `lstat` key on a record outside the
 racy window, or absent on both sides. Otherwise the path goes to the feed as
 a dirty hint (§6.4 additional-feed door), the pass's take-and-apply re-reads
 that one member, the root moves, and the incremental pass serves the document
 as it stands on disk. The cost is one `lstat` and one short memo lock per
-request. A hint only adds work and never grants trust. On an ordered source
-(inotify, or the macOS helper) the check does not run: `Seen` already covers
-the document.
+fall-through request. A hint only adds work and never grants trust. On an
+ordered source (inotify, or the macOS helper) the check does not run: `Seen`
+already covers the document.
 
 **Named reads depend on the named record.** A request that names one record
 depends on that record's bytes (and, for `read`, the bytes of the records its
@@ -1694,10 +1694,16 @@ background warm if a large batch is pending on the live feed) and stamps the
 workspace chain's current head root (from the workspace memo or its lock-free
 mirror, falling back to `engine.at_fingerprint`), so a guarded `put` after a
 `read` following an acknowledged write elsewhere commits and re-reading cures a
-conflict. A reader of a matching record does not pay for or learn of an
+conflict. A file-scope `fingerprint {scope}` mint (`fs::file_scope_token`)
+likewise computes its token directly from that file's settled bytes and the
+domain config's version without acquiring the workspace memo lock or running a
+whole-tree pass, producing a token byte-identical to `DomainCache::scope_token`;
+folder-scope and bare root mints stay on the whole-tree pass. A reader or
+file-scope minter of a matching record does not pay for or learn of an
 unrelated moved or unreadable file elsewhere in the tree; whole-tree requests
-(`root`, `diff`, `links`, `walk`, `pins`, `sql`, `check_write`) run the full
-currency pass and surface Law A-3c corpus refusals.
+(`root`, `diff`, `links`, `walk`, `pins`, `sql`, `check_write`, and folder-scope
+or bare `fingerprint`) run the full currency pass and surface Law A-3c corpus
+refusals.
 
 **The cookie holdoff (posture, both doors).** A `CookieTimeout` collapse is
 sticky doubt until the next take, which converts it to a full sweep and clears

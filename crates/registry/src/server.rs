@@ -3679,11 +3679,34 @@ fn mint_fingerprint(
                 scope_bytes: None,
             })
         }),
-        // Scoped: the same §6.4 vouch the read family rides, the scope folded
-        // from the refreshed memo under the same lock (merkle-spec §6.7). An
-        // unvouched live observation here was a full stat sweep per mint,
-        // serialized on the workspace memo — and every agent read mints one.
+        // Scoped: a file scope computes its token directly from the named
+        // record and the workspace's domain config on disk, without acquiring
+        // the workspace memo lock or running a whole-tree currency pass
+        // (ruling C1, Unit 4). Folder scopes (and any path ineligible for the
+        // file-only path) stay on the vouched whole-tree pass
+        // (`currency_refresh_with`).
         Some(path) => {
+            let ws_root = fs::WorkspaceRoot(ws.to_path_buf());
+            let fast = timing::op::phase("mint.file_scope");
+            let file_token = fs::file_scope_token(&ws_root, &path);
+            fast.stop();
+            match file_token {
+                Ok(Some(token)) => {
+                    let root = match token {
+                        fs::ScopeToken::Token(t) => Root(t.0),
+                        fs::ScopeToken::Absent => Root("absent".to_owned()),
+                    };
+                    return Ok(ResponseBody::Root {
+                        root,
+                        seq: 0,
+                        tree_instance: None,
+                        scope,
+                        scope_bytes,
+                    });
+                }
+                Ok(None) => {}
+                Err(e) => return Err(warm_err_to_wire(&e)),
+            }
             registry.sight_named(ws, &path);
             let (_, _, token) = registry
                 .currency_refresh_with(ws, DOOR_COOKIE_TIMEOUT, |memo| {
@@ -5425,31 +5448,49 @@ mod scoped_mint_vouch_tests {
         let canonical = workspace::canonicalize(&ws).unwrap();
         reg.register(&canonical);
 
-        // Cold: no baseline and no live feed yet — the floor answers once.
-        let cold = mint(&reg, &canonical, "a.md");
-        let after_cold = sweeps(&reg, &canonical);
-        assert_eq!(after_cold, 1, "the cold mint is the one floor pass");
+        // C1 Unit 4: a file-scope mint computes directly from the record alone
+        // with zero corpus sweeps, reflects foreign edits immediately, and
+        // answers `absent` for a missing markdown path without a sweep.
+        let file_cold = mint(&reg, &canonical, "a.md");
+        assert_eq!(
+            sweeps(&reg, &canonical),
+            0,
+            "file-scope mint must not trigger a corpus sweep"
+        );
+        write(canonical.join("a.md"), "# A moved\n").unwrap();
+        assert_ne!(
+            mint(&reg, &canonical, "a.md"),
+            file_cold,
+            "file-scope mint is current as of the question"
+        );
+        assert_eq!(mint(&reg, &canonical, "no/such.md"), "absent");
+        assert_eq!(
+            sweeps(&reg, &canonical),
+            0,
+            "absent file-scope mint must not trigger a corpus sweep"
+        );
 
-        // Quiet: the feed is live now, so the mints vouch — no sweep. Before
-        // the fix every one of these re-walked the corpus.
+        // Folder scopes stay on the whole-tree vouch: one cold floor pass,
+        // then zero sweeps while quiet, and a foreign edit moves the fold.
+        let folder_cold = mint(&reg, &canonical, "sub");
+        let after_cold = sweeps(&reg, &canonical);
+        assert_eq!(after_cold, 1, "the cold folder mint is the one floor pass");
+
         for _ in 0..5 {
-            assert_eq!(mint(&reg, &canonical, "a.md"), cold);
+            assert_eq!(mint(&reg, &canonical, "sub"), folder_cold);
         }
         assert_eq!(
             sweeps(&reg, &canonical),
             after_cold,
-            "quiet scoped mints ride the vouch: zero sweeps"
+            "quiet folder-scope mints ride the vouch: zero sweeps"
         );
 
-        // A foreign edit reaches the next mint (through the feed or, on a
-        // named miss, the floor) — currency is kept either way.
-        write(canonical.join("a.md"), "# A moved\n").unwrap();
+        write(canonical.join("sub/b.md"), "# B moved\n").unwrap();
         assert_ne!(
-            mint(&reg, &canonical, "a.md"),
-            cold,
-            "the mint is current as of the question"
+            mint(&reg, &canonical, "sub"),
+            folder_cold,
+            "folder-scope mint is current as of the question"
         );
-        assert_eq!(mint(&reg, &canonical, "no/such.md"), "absent");
     }
 }
 
@@ -7062,6 +7103,254 @@ mod read_during_batch_apply_tests {
                 .unwrap()
                 .contains("outside tail"),
             "outside edit was not clobbered"
+        );
+        server.shutdown();
+    }
+
+    fn hold_memo(
+        reg: &crate::Registry,
+        ws: &Path,
+    ) -> (mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+        let cache = reg.domain_cache(ws);
+        let (held_tx, held_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _guard = cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            held_tx.send(()).unwrap();
+            let _ = release_rx.recv_timeout(Duration::from_secs(10));
+        });
+        held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        (release_tx, holder)
+    }
+
+    /// C1 Unit 4: a file-scope `fingerprint {scope}` mint is byte-identical to
+    /// `DomainCache::scope_token(file_scope)` from the full tree across default
+    /// and bumped domain versions, nested paths, and post-edit bytes.
+    #[test]
+    fn c1_unit4_file_scope_mint_is_byte_identical_to_full_tree_scope_token() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = write_ws(
+            &tmp,
+            &[
+                ("a.md", "# A\n\ninitial\n"),
+                ("sub/b.md", "# B\n\nnested\n"),
+                ("meridian/domain.md", "---\nversion: 2\n---\n"),
+            ],
+        );
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let sock = server.socket_path().to_path_buf();
+        let ws_root = fs::WorkspaceRoot(ws.clone());
+
+        let expected = |rel: &str| {
+            let mut cache = fs::DomainCache::new();
+            cache.root(&ws_root).unwrap();
+            match cache.scope_token(Path::new(rel)).unwrap() {
+                fs::ScopeToken::Token(tok) => tok.0,
+                fs::ScopeToken::Absent => "absent".to_owned(),
+            }
+        };
+
+        for rel in ["a.md", "sub/b.md", "no/such.md"] {
+            let resp = call(&sock, &ws, &json!({"op": "fingerprint", "scope": rel}));
+            assert_eq!(resp["ok"], json!(true), "{resp}");
+            assert_eq!(
+                resp["body"]["fingerprint"],
+                json!(expected(rel)),
+                "file-scope mint for {rel} must be byte-identical to full-tree scope_token"
+            );
+        }
+
+        // After an edit on disk, the file-scope mint matches the updated full-tree token.
+        std::fs::write(ws.join("sub/b.md"), "# B\n\nupdated\n").unwrap();
+        let resp = call(&sock, &ws, &json!({"op": "fingerprint", "scope": "sub/b.md"}));
+        assert_eq!(resp["ok"], json!(true), "{resp}");
+        assert_eq!(resp["body"]["fingerprint"], json!(expected("sub/b.md")));
+        server.shutdown();
+    }
+
+    /// C1 Unit 4: while the workspace memo mutex is held by another thread,
+    /// named reads (`read`, `toc`, `cat`, `extract`) and file-scope
+    /// `fingerprint {scope}` mints succeed without blocking, return the exact
+    /// byte-identical token matching `DomainCache::scope_token`, and record no
+    /// `currency.*` phase in the timing ledger.
+    #[test]
+    fn c1_unit4_named_reads_and_file_scope_mint_succeed_while_memo_is_held() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = write_ws(
+            &tmp,
+            &[
+                ("hooks.md", "# Hooks\n\nsteady\n"),
+                ("other.md", "# Other\n\nv1\n"),
+            ],
+        );
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let reg = server.registry();
+        let sock = server.socket_path().to_path_buf();
+        reg.warm_or_build(&ws).unwrap();
+
+        let expected_hooks = {
+            let cache = reg.domain_cache(&ws);
+            let mut guard = cache.lock().unwrap();
+            match guard.scope_token(Path::new("hooks.md")).unwrap() {
+                fs::ScopeToken::Token(tok) => tok.0,
+                fs::ScopeToken::Absent => panic!("hooks.md must exist in tree"),
+            }
+        };
+
+        let (release_tx, holder) = hold_memo(reg, &ws);
+
+        // All four named reads and the file-scope mint complete while memo is held.
+        let (done_tx, done_rx) = mpsc::channel();
+        let (sock2, ws2) = (sock.clone(), ws.clone());
+        let reader = std::thread::spawn(move || {
+            let read = call(&sock2, &ws2, &json!({"op": "read", "path": "hooks.md"}));
+            let toc = call(&sock2, &ws2, &json!({"op": "toc", "path": "hooks.md"}));
+            let cat = call(&sock2, &ws2, &json!({"op": "cat", "path": "hooks.md"}));
+            let extract = call(&sock2, &ws2, &json!({"op": "extract", "path": "hooks.md"}));
+            let mint = call(&sock2, &ws2, &json!({"op": "fingerprint", "scope": "hooks.md"}));
+            let _ = done_tx.send((read, toc, cat, extract, mint));
+        });
+        let (read, toc, cat, extract, mint) = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("named reads and file-scope mint must not block on a held memo mutex");
+        reader.join().unwrap();
+
+        for (name, resp) in [
+            ("read", &read),
+            ("toc", &toc),
+            ("cat", &cat),
+            ("extract", &extract),
+            ("mint", &mint),
+        ] {
+            assert_eq!(resp["ok"], json!(true), "{name} failed: {resp}");
+        }
+        assert_eq!(mint["body"]["fingerprint"], json!(expected_hooks));
+
+        // Verify zero `currency.*` phases in the timing ledger while memo is STILL held.
+        slow_op_test::THRESHOLD.with(|t| t.set(Some(Duration::ZERO)));
+        slow_op_test::LINES.with(|l| l.borrow_mut().clear());
+        let mut armed = None;
+        let obj: Map<String, Value> =
+            serde_json::from_value(json!({"id": 1, "op": "root", "scope": "hooks.md"})).unwrap();
+        let (resp, _) = serve_wire(reg, Some(&ws), &mut armed, &obj, Rev::V3, None);
+        slow_op_test::THRESHOLD.with(|t| t.set(None));
+        let lines = slow_op_test::LINES.with(|l| l.borrow().clone());
+        assert!(resp.ok, "direct file-scope mint succeeded: {resp:?}");
+        let line = lines
+            .iter()
+            .find(|l| l.contains("slow op root"))
+            .unwrap_or_else(|| panic!("expected slow op root line: {lines:?}"));
+        assert!(
+            line.contains("mint.file_scope=") && !line.contains("currency."),
+            "file-scope mint must use mint.file_scope with no currency.* phase: {line}"
+        );
+
+        // Even an edited record's file-scope mint succeeds without touching the held memo.
+        std::fs::write(ws.join("other.md"), "# Other\n\nv2\n").unwrap();
+        let edited_mint = call(&sock, &ws, &json!({"op": "fingerprint", "scope": "other.md"}));
+        assert_eq!(edited_mint["ok"], json!(true), "{edited_mint}");
+
+        drop(release_tx);
+        holder.join().unwrap();
+
+        let expected_other = {
+            let mut fresh = fs::DomainCache::new();
+            fresh.root(&fs::WorkspaceRoot(ws.clone())).unwrap();
+            match fresh.scope_token(Path::new("other.md")).unwrap() {
+                fs::ScopeToken::Token(tok) => tok.0,
+                fs::ScopeToken::Absent => panic!("other.md must exist"),
+            }
+        };
+        assert_eq!(edited_mint["body"]["fingerprint"], json!(expected_other));
+        server.shutdown();
+    }
+
+    /// C1 Unit 4: folder-scope and bare `root` mints stay on the whole-tree
+    /// path — they wait on a held workspace memo mutex and record `currency.`
+    /// phases rather than taking the file-only fast path.
+    #[test]
+    fn c1_unit4_folder_scope_and_root_mint_still_run_whole_tree_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = write_ws(
+            &tmp,
+            &[("a.md", "# A\n\nbody\n"), ("sub/b.md", "# B\n\nnested\n")],
+        );
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let reg = server.registry();
+        let sock = server.socket_path().to_path_buf();
+        reg.warm_or_build(&ws).unwrap();
+
+        let (expected_folder, expected_root) = {
+            let mut fresh = fs::DomainCache::new();
+            let root_tok = fresh.root(&fs::WorkspaceRoot(ws.clone())).unwrap().0;
+            let folder_tok = match fresh.scope_token(Path::new("sub")).unwrap() {
+                fs::ScopeToken::Token(tok) => tok.0,
+                fs::ScopeToken::Absent => panic!("sub folder must exist"),
+            };
+            (folder_tok, root_tok)
+        };
+
+        let (release_tx, holder) = hold_memo(reg, &ws);
+
+        let (folder_tx, folder_rx) = mpsc::channel();
+        let (sock_f, ws_f) = (sock.clone(), ws.clone());
+        let folder_thread = std::thread::spawn(move || {
+            let resp = call(&sock_f, &ws_f, &json!({"op": "fingerprint", "scope": "sub"}));
+            let _ = folder_tx.send(resp);
+        });
+
+        let (root_tx, root_rx) = mpsc::channel();
+        let (sock_r, ws_r) = (sock.clone(), ws.clone());
+        let root_thread = std::thread::spawn(move || {
+            let resp = call(&sock_r, &ws_r, &json!({"op": "fingerprint"}));
+            let _ = root_tx.send(resp);
+        });
+
+        assert!(
+            folder_rx.recv_timeout(Duration::from_millis(150)).is_err(),
+            "folder-scope mint must wait on the workspace memo mutex (whole-tree path)"
+        );
+        assert!(
+            root_rx.recv_timeout(Duration::from_millis(150)).is_err(),
+            "bare root mint must wait on the workspace memo mutex (whole-tree path)"
+        );
+
+        drop(release_tx);
+        holder.join().unwrap();
+
+        let folder_resp = folder_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("folder-scope mint completes once memo releases");
+        let root_resp = root_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("root mint completes once memo releases");
+        folder_thread.join().unwrap();
+        root_thread.join().unwrap();
+
+        assert_eq!(folder_resp["ok"], json!(true), "{folder_resp}");
+        assert_eq!(folder_resp["body"]["fingerprint"], json!(expected_folder));
+        assert_eq!(root_resp["ok"], json!(true), "{root_resp}");
+        assert_eq!(root_resp["body"]["fingerprint"], json!(expected_root));
+
+        // Folder-scope timing ledger must show the whole-tree `currency.` phase.
+        slow_op_test::THRESHOLD.with(|t| t.set(Some(Duration::ZERO)));
+        slow_op_test::LINES.with(|l| l.borrow_mut().clear());
+        let mut armed = None;
+        let obj: Map<String, Value> =
+            serde_json::from_value(json!({"id": 1, "op": "root", "scope": "sub"})).unwrap();
+        let (resp, _) = serve_wire(reg, Some(&ws), &mut armed, &obj, Rev::V3, None);
+        slow_op_test::THRESHOLD.with(|t| t.set(None));
+        let lines = slow_op_test::LINES.with(|l| l.borrow().clone());
+        assert!(resp.ok, "folder-scope mint succeeded: {resp:?}");
+        let line = lines
+            .iter()
+            .find(|l| l.contains("slow op root"))
+            .unwrap_or_else(|| panic!("expected slow op root line: {lines:?}"));
+        assert!(
+            line.contains("currency."),
+            "folder-scope mint must still run the whole-tree currency pass: {line}"
         );
         server.shutdown();
     }
