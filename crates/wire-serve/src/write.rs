@@ -3792,6 +3792,24 @@ fn pin_proof_gate(
     if proof == live_fp {
         return Ok(());
     }
+    // A token that does not parse is bad input whatever `sec_rev` says — most
+    // often a served token cut by a digit while being copied. Name that, never
+    // a moved world.
+    if model::fingerprint::parse_fingerprint(proof).is_none() {
+        let digits = proof.rsplit('.').next().unwrap_or_default().chars().count();
+        return Err(pin_proof_required(
+            target,
+            format!(
+                "pin of \"{selector_text}\" in {} refused: the carried proof is not a \
+                 well-formed fingerprint — its digest is {digits} characters, and a served \
+                 token is `fp1.span2.b3.` followed by exactly 64 hex digits, so it was cut or \
+                 altered while being copied. Fix in one round trip: copy the `fingerprint` the \
+                 sections read of \"{selector_text}\" served, whole and untrimmed, and pin \
+                 again.",
+                target.0
+            ),
+        ));
+    }
     // The mismatch split: a supplied stale `sec_rev` proves the world moved
     // since the caller's read — say that, with both revs. Without that
     // evidence the gate cannot tell a moved world from a wrong token, so the
