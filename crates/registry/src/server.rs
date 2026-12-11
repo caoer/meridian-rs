@@ -6370,7 +6370,15 @@ mod read_during_batch_apply_tests {
         for args in [
             vec!["init", "-q"],
             vec!["add", "."],
-            vec!["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "s0"],
+            vec![
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-qm",
+                "s0",
+            ],
         ] {
             let status = std::process::Command::new("git")
                 .arg("-C")
