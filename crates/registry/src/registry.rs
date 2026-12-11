@@ -2674,7 +2674,10 @@ impl Registry {
     /// it was. Called under `engines`, so a rebuild's install guard and a
     /// warm hit's validation are ordered against each other.
     fn validate(&self, canonical: &Path, observation: u64) -> bool {
-        let mut validated = self.validated.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut validated = self
+            .validated
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         match validated.get_mut(canonical) {
             Some(at) if *at >= observation => false,
             Some(at) => {
