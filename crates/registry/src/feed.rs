@@ -4157,8 +4157,14 @@ mod tests {
     /// / 1.45 s classes are the 29 k-member production numbers; this fixture
     /// is two files, so the grades are the CLASS (O(1) mark / stat-sweep /
     /// rebuild), not those wall times.
+    ///
+    /// Each rung is timed over several rounds and graded on its fastest: a
+    /// rung that does too much work is slow in every round, while a loaded
+    /// host stalls single rounds (pipeline 3534: one 3.04 s re-baseline of
+    /// two files beside the rest of the suite).
     #[test]
     fn ladder_rung_latencies_carry_grades() {
+        const ROUNDS: usize = 5;
         let dir = tempfile::tempdir().unwrap();
         let root = fs::WorkspaceRoot(dir.path().to_path_buf());
         std::fs::write(dir.path().join("a.md"), "# A\n").unwrap();
@@ -4166,23 +4172,27 @@ mod tests {
         let mut cache = fs::DomainCache::new();
         cache.root(&root).unwrap();
 
-        let t0 = Instant::now();
-        assert_eq!(
-            apply(&root, &mut cache, Pending::All(RescanCause::Overflow)),
-            Applied::Sweep(RescanCause::Overflow)
-        );
-        let sweep_mark = t0.elapsed();
+        let (mut sweep_mark, mut sweep_observe, mut rebaseline) =
+            (Duration::MAX, Duration::MAX, Duration::MAX);
+        for _ in 0..ROUNDS {
+            let t0 = Instant::now();
+            assert_eq!(
+                apply(&root, &mut cache, Pending::All(RescanCause::Overflow)),
+                Applied::Sweep(RescanCause::Overflow)
+            );
+            sweep_mark = sweep_mark.min(t0.elapsed());
 
-        let t1 = Instant::now();
-        cache.root(&root).unwrap();
-        let sweep_observe = t1.elapsed();
+            let t1 = Instant::now();
+            cache.root(&root).unwrap();
+            sweep_observe = sweep_observe.min(t1.elapsed());
 
-        let t2 = Instant::now();
-        assert_eq!(
-            apply(&root, &mut cache, Pending::All(RescanCause::InstanceChange)),
-            Applied::Rebaselined(RescanCause::InstanceChange)
-        );
-        let rebaseline = t2.elapsed();
+            let t2 = Instant::now();
+            assert_eq!(
+                apply(&root, &mut cache, Pending::All(RescanCause::InstanceChange)),
+                Applied::Rebaselined(RescanCause::InstanceChange)
+            );
+            rebaseline = rebaseline.min(t2.elapsed());
+        }
 
         eprintln!(
             "ladder_rung sweep_mark={sweep_mark:?} grade=A-O(1)-no-io \
