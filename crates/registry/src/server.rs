@@ -6854,7 +6854,10 @@ mod read_during_batch_apply_tests {
                 "edit": {"match": {"old": "ship by August", "new": "ship by September"}},
             }],
         }));
-        assert!(resp1.ok, "splice under in-doubt feed must commit: {resp1:?}");
+        assert!(
+            resp1.ok,
+            "splice under in-doubt feed must commit: {resp1:?}"
+        );
         assert!(
             line1.contains("write.head=")
                 && !line1.contains("currency.")
@@ -6872,10 +6875,11 @@ mod read_during_batch_apply_tests {
         reg.fail_feed(&ws);
         let head1 = match &resp1.payload {
             wire::ResponsePayload::Body {
-                body: wire::ResponseBody::Splice {
-                    root_after: Some(r),
-                    ..
-                },
+                body:
+                    wire::ResponseBody::Splice {
+                        root_after: Some(r),
+                        ..
+                    },
             } => r.0.clone(),
             other => panic!("expected splice root_after: {other:?}"),
         };
@@ -6920,6 +6924,7 @@ mod read_during_batch_apply_tests {
     /// presenting a stale `if_root` after another commit advanced the chain
     /// head refuses `root_mismatch` with no scope.
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn c1_unit5_stale_scoped_token_and_stale_world_guard_refuse() {
         let tmp = tempfile::tempdir().unwrap();
         let ws = write_ws(

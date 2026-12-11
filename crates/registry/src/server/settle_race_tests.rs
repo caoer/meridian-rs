@@ -207,7 +207,15 @@ fn a_world_guarded_splice_compares_chain_head_without_cookie_barrier() {
     first["force"] = json!(true);
     first["if_root"] = json!(start.0);
     let first_op = wire_serve::decode::decode(first.as_object().unwrap(), Rev::V3).unwrap();
-    let landed = dispatch_read(&registry, Some(&root.0), &mut None, Some(1), first_op, true, None);
+    let landed = dispatch_read(
+        &registry,
+        Some(&root.0),
+        &mut None,
+        Some(1),
+        first_op,
+        true,
+        None,
+    );
     assert!(landed.is_ok(), "fresh world guard commits: {landed:?}");
     assert_eq!(
         feed.cookie_written(),
@@ -221,7 +229,15 @@ fn a_world_guarded_splice_compares_chain_head_without_cookie_barrier() {
     stale["force"] = json!(true);
     stale["if_root"] = json!(start.0);
     let stale_op = wire_serve::decode::decode(stale.as_object().unwrap(), Rev::V3).unwrap();
-    let refused = dispatch_read(&registry, Some(&root.0), &mut None, Some(2), stale_op, true, None)
-        .expect_err("stale if_root must refuse against advanced chain head");
+    let refused = dispatch_read(
+        &registry,
+        Some(&root.0),
+        &mut None,
+        Some(2),
+        stale_op,
+        true,
+        None,
+    )
+    .expect_err("stale if_root must refuse against advanced chain head");
     assert_eq!(refused.code, ErrorCode::RootMismatch, "{refused:?}");
 }

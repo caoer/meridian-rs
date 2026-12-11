@@ -679,9 +679,9 @@ impl ScriptHost for LiveHost<'_> {
             fields: std::collections::BTreeMap::default(),
         };
         let ring = self.registry.ring(&self.ws_path);
-        let cache = self.registry.write_door_cache(&self.ws_path);
+        let cache = self.registry.domain_cache(&self.ws_path);
         let plane = crate::ring::DoorPlane::new(self.registry, &self.ws, &ring, &cache);
-        let observe = || plane.chain_head();
+        let observe = || plane.observe();
         let outcome = wire_serve::write::splice(
             &self.ws,
             Some(&plane),
@@ -1026,9 +1026,7 @@ fn commit(
     // program is free. The live-effects seam is a different decision — its
     // `run()` effects have already fired and cannot be re-run — and is carded
     // separately, not bounded here.
-    let Ok(cache) =
-        registry.write_door_cache_within(ws, crate::registry::DOOR_COOKIE_TIMEOUT)
-    else {
+    let Ok(cache) = registry.domain_cache_within(ws, crate::registry::DOOR_COOKIE_TIMEOUT) else {
         return CommitLeg::Refused(Refusal::minted(
             Recovery::Retry,
             "the workspace's shared domain memo stayed held, or the workspace was still entering \
@@ -1037,7 +1035,7 @@ fn commit(
         ));
     };
     let plane = crate::ring::DoorPlane::new(registry, &ws_root, &ring, &cache);
-    let observe = || plane.chain_head();
+    let observe = || plane.observe();
     let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if let [path] = paths.as_slice() {
             let args = wire_serve::write::SpliceArgs {

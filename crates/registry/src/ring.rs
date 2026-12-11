@@ -1207,8 +1207,7 @@ impl<'a> DoorPlane<'a> {
     pub(crate) fn chain_head(&self) -> std::io::Result<model::MerkleRoot> {
         let phase = timing::op::phase("write.head");
         let head = {
-            let mut memo =
-                fs::lock_within(self.cache, Some(crate::registry::DOOR_COOKIE_TIMEOUT))?;
+            let mut memo = fs::lock_within(self.cache, Some(crate::registry::DOOR_COOKIE_TIMEOUT))?;
             match memo.overlay_root() {
                 Ok(root) => root,
                 Err(_) => memo.root(self.ws_root)?,
@@ -1219,8 +1218,7 @@ impl<'a> DoorPlane<'a> {
         self.ring.settle(self.ws_root, self.cache);
         mark_overlay_moves(self.cache);
         let settled = {
-            let mut memo =
-                fs::lock_within(self.cache, Some(crate::registry::DOOR_COOKIE_TIMEOUT))?;
+            let mut memo = fs::lock_within(self.cache, Some(crate::registry::DOOR_COOKIE_TIMEOUT))?;
             memo.overlay_root().unwrap_or(head)
         };
         phase.stop();

@@ -1223,9 +1223,14 @@ fn splice_commit_only_lock(
     lock_artifact_guard(&doc, after_doc.document(), None, &args.path)
         .map_err(with_guard_precedence)?;
 
-    let armed_edits =
-        simulate_armed_edits(after_doc.document(), &effective_edits, &before_facts, &born, &sealed)
-            .map_err(with_guard_precedence)?;
+    let armed_edits = simulate_armed_edits(
+        after_doc.document(),
+        &effective_edits,
+        &before_facts,
+        &born,
+        &sealed,
+    )
+    .map_err(with_guard_precedence)?;
 
     if let Some(refusal) = crate::check_write::verdict(
         &doc,
@@ -3029,25 +3034,24 @@ pub fn create_with_cache(
     // exists (never creating directories before the lock is held). Dropping
     // `staged` on any refusal below removes the temp file cleanly.
     let staged = if flock.is_none() && !args.dry {
-        fs::stage_create_if_parent_exists(root, fs_path, &after_doc)
-            .map_err(|e| io_to_wire(&e))?
+        fs::stage_create_if_parent_exists(root, fs_path, &after_doc).map_err(|e| io_to_wire(&e))?
     } else {
         None
     };
 
     // Commit instant: acquire the tree flock (if not already held for birth
     // middleware), read chain head, verify world guard, commit rename.
-    let flock = match flock.take() {
-        Some(f) => f,
-        None => acquire_write_lock(root)?,
+    let flock = if let Some(f) = flock.take() {
+        f
+    } else {
+        acquire_write_lock(root)?
     };
-    let root_before = match root_before_locked.take() {
-        Some(r) => r,
-        None => {
-            let r = observed_root(root, &door)?;
-            world_guard(args.if_root.as_ref(), &r)?;
-            r
-        }
+    let root_before = if let Some(r) = root_before_locked.take() {
+        r
+    } else {
+        let r = observed_root(root, &door)?;
+        world_guard(args.if_root.as_ref(), &r)?;
+        r
     };
 
     if args.dry {
@@ -3576,10 +3580,13 @@ pub fn lock_write_with_cache(
         });
     }
 
-    staged
-        .expect("non-dry lock_write staged replacement")
-        .commit()
-        .map_err(|e| commit_io_to_wire(&e, &args.path))?;
+    if let Some(staged) = staged {
+        staged
+            .commit()
+            .map_err(|e| commit_io_to_wire(&e, &args.path))?;
+    } else {
+        fs::replace_file(root, fs_path, &after_doc).map_err(|e| io_to_wire(&e))?;
+    }
     overlay_written(&door.cache, &args.path.0, after_doc.raw().as_bytes())?;
     overlay_membership_from(&door.cache, &args.path.0, after_doc.raw())?;
     let root_after = overlaid_root(&door.cache)?;
@@ -5625,6 +5632,94 @@ fn world_guard(if_root: Option<&Root>, root_before: &Root) -> Result<(), Box<Err
     Ok(())
 }
 
+/// Lazily load and memoize `Domain` for the lifetime of a premise check.
+fn cached_domain<'a>(
+    root: &fs::WorkspaceRoot,
+    slot: &'a mut Option<fs::domain::Domain>,
+) -> Result<&'a fs::domain::Domain, Box<ErrorBody>> {
+    if let Some(d) = slot {
+        return Ok(d);
+    }
+    let loaded = fs::domain::Domain::load(root).map_err(|e| io_refusal(e.to_string()))?;
+    Ok(slot.insert(loaded))
+}
+
+/// Compare one resolved [`fs::ScopeToken`] against a caller's [`PremiseValue`].
+fn check_scope_token(
+    scope_str: &str,
+    outcome: fs::ScopeToken,
+    expected: &crate::guard::PremiseValue,
+) -> Result<(), Box<ErrorBody>> {
+    match outcome {
+        fs::ScopeToken::Token(live) => match expected {
+            crate::guard::PremiseValue::Token(t) if *t == live.0 => Ok(()),
+            crate::guard::PremiseValue::Token(t) => Err(scoped_mismatch(scope_str, t, &live.0)),
+            crate::guard::PremiseValue::Absent => {
+                Err(scoped_mismatch(scope_str, "absent", &live.0))
+            }
+        },
+        fs::ScopeToken::Absent => match expected {
+            crate::guard::PremiseValue::Absent => Ok(()),
+            // §5.7's amended arm (dogfood break #6): a token premise at a
+            // node-less scope is bad input, never a narrated deletion —
+            // `(token, absent)` cannot distinguish a post-mint removal from a
+            // pairing that never held, and a `resync` here re-reads a path
+            // that serves nothing.
+            crate::guard::PremiseValue::Token(_) => Err(token_at_absent_scope(scope_str)),
+        },
+    }
+}
+
+/// Resolve a scoped premise against the resident tree for collisions/folders
+/// and against live bytes on disk for regular files (C1 Option 1: a named
+/// write checks its own file without a whole-tree observation).
+fn resolve_live_scope_token(
+    root: &fs::WorkspaceRoot,
+    door: &WriteCacheHandle<'_>,
+    scope: &FsPath,
+    loaded_domain: &mut Option<fs::domain::Domain>,
+    target_live: Option<(&Path, Option<&[u8]>)>,
+) -> Result<fs::ScopeToken, Box<ErrorBody>> {
+    let cached = {
+        let mut cache = door.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        cache.scope_token(scope)
+    };
+    let cached_token = match cached {
+        Err(fs::ScopeTokenError::Unresolved(refusal)) => {
+            return Err(scope_unresolved(&refusal.path));
+        }
+        Err(fs::ScopeTokenError::NoBaseline) => {
+            return Err(io_refusal(
+                "premise check before any observation — caller-order defect".to_owned(),
+            ));
+        }
+        Ok(tok) => tok,
+    };
+    let abs = root.0.join(scope);
+    match std::fs::symlink_metadata(&abs) {
+        Ok(meta) if meta.is_file() => {
+            let dom = cached_domain(root, loaded_domain)?;
+            if !dom.contains(scope) {
+                return Ok(fs::ScopeToken::Absent);
+            }
+            let bytes_owned;
+            let bytes: &[u8] = if let Some((tp, Some(tb))) = target_live
+                && FsPath::new(&tp.0) == scope
+            {
+                tb
+            } else {
+                bytes_owned = std::fs::read(&abs).map_err(|e| io_refusal(e.to_string()))?;
+                &bytes_owned
+            };
+            Ok(fs::ScopeToken::Token(
+                model::RootVersion::law2(dom.version()).token(model::leaf_digest(bytes)),
+            ))
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(fs::ScopeToken::Absent),
+        _ => Ok(cached_token),
+    }
+}
+
 /// Pre-lock check for file-scoped premises targeting `target_path`, computed
 /// directly from the bytes loaded for `target_path` without locking the tree
 /// or memo. Non-target / folder / root premises are checked at the commit
@@ -5650,14 +5745,7 @@ fn preflight_target_file_premises(
         if !std::fs::symlink_metadata(root.0.join(scope)).is_ok_and(|m| m.is_file()) {
             continue;
         }
-        let dom = match &domain {
-            Some(d) => d,
-            None => {
-                let loaded =
-                    fs::domain::Domain::load(root).map_err(|e| io_refusal(e.to_string()))?;
-                domain.insert(loaded)
-            }
-        };
+        let dom = cached_domain(root, &mut domain)?;
         let scope_str = scope.to_string_lossy();
         let outcome = if dom.contains(scope) {
             fs::ScopeToken::Token(
@@ -5666,20 +5754,7 @@ fn preflight_target_file_premises(
         } else {
             fs::ScopeToken::Absent
         };
-        match (outcome, &premise.value) {
-            (fs::ScopeToken::Token(live), crate::guard::PremiseValue::Token(t))
-                if *t == live.0 => {}
-            (fs::ScopeToken::Token(live), crate::guard::PremiseValue::Token(t)) => {
-                return Err(scoped_mismatch(&scope_str, t, &live.0));
-            }
-            (fs::ScopeToken::Token(live), crate::guard::PremiseValue::Absent) => {
-                return Err(scoped_mismatch(&scope_str, "absent", &live.0));
-            }
-            (fs::ScopeToken::Absent, crate::guard::PremiseValue::Absent) => {}
-            (fs::ScopeToken::Absent, crate::guard::PremiseValue::Token(_)) => {
-                return Err(token_at_absent_scope(&scope_str));
-            }
-        }
+        check_scope_token(&scope_str, outcome, &premise.value)?;
     }
     Ok(())
 }
@@ -5752,82 +5827,9 @@ fn premise_guard(
                 {
                     return Err(scope_unresolved(&scope_str));
                 }
-                let cached = {
-                    let mut cache = door.cache.lock().unwrap_or_else(PoisonError::into_inner);
-                    cache.scope_token(scope)
-                };
-                let outcome = match cached {
-                    Err(fs::ScopeTokenError::Unresolved(refusal)) => {
-                        return Err(scope_unresolved(&refusal.path));
-                    }
-                    Err(fs::ScopeTokenError::NoBaseline) => {
-                        return Err(io_refusal(
-                            "premise check before any observation — caller-order defect".to_owned(),
-                        ));
-                    }
-                    Ok(cached_token) => {
-                        // For regular files (and vanished files), check live
-                        // bytes on disk rather than relying on the memo having
-                        // absorbed outside edits. Folder scopes and symlinks
-                        // use the resident tree's `cached_token`.
-                        let abs = root.0.join(scope);
-                        match std::fs::symlink_metadata(&abs) {
-                            Ok(meta) if meta.is_file() => {
-                                let dom = match &loaded_domain {
-                                    Some(d) => d,
-                                    None => {
-                                        let d = fs::domain::Domain::load(root)
-                                            .map_err(|e| io_refusal(e.to_string()))?;
-                                        loaded_domain.insert(d)
-                                    }
-                                };
-                                if dom.contains(scope) {
-                                    let bytes_owned;
-                                    let bytes: &[u8] = if let Some((tp, Some(tb))) = target_live
-                                        && FsPath::new(&tp.0) == scope.as_path()
-                                    {
-                                        tb
-                                    } else {
-                                        bytes_owned = std::fs::read(&abs)
-                                            .map_err(|e| io_refusal(e.to_string()))?;
-                                        &bytes_owned
-                                    };
-                                    fs::ScopeToken::Token(
-                                        model::RootVersion::law2(dom.version())
-                                            .token(model::leaf_digest(bytes)),
-                                    )
-                                } else {
-                                    fs::ScopeToken::Absent
-                                }
-                            }
-                            Err(e) if e.kind() == ErrorKind::NotFound => fs::ScopeToken::Absent,
-                            _ => cached_token,
-                        }
-                    }
-                };
-                match outcome {
-                    fs::ScopeToken::Token(live) => match &premise.value {
-                        crate::guard::PremiseValue::Token(t) if *t == live.0 => {}
-                        crate::guard::PremiseValue::Token(t) => {
-                            return Err(scoped_mismatch(&scope_str, t, &live.0));
-                        }
-                        crate::guard::PremiseValue::Absent => {
-                            return Err(scoped_mismatch(&scope_str, "absent", &live.0));
-                        }
-                    },
-                    fs::ScopeToken::Absent => match &premise.value {
-                        crate::guard::PremiseValue::Absent => {}
-                        // §5.7's amended arm (dogfood break #6): a token
-                        // premise at a node-less scope is bad input, never a
-                        // narrated deletion — `(token, absent)` cannot
-                        // distinguish a post-mint removal from a pairing that
-                        // never held, and a `resync` here re-reads a path
-                        // that serves nothing.
-                        crate::guard::PremiseValue::Token(_) => {
-                            return Err(token_at_absent_scope(&scope_str));
-                        }
-                    },
-                }
+                let outcome =
+                    resolve_live_scope_token(root, door, scope, &mut loaded_domain, target_live)?;
+                check_scope_token(&scope_str, outcome, &premise.value)?;
             }
         }
     }

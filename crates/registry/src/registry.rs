@@ -3343,9 +3343,7 @@ impl Registry {
         let mut applied = None;
         {
             let mut memo = fs::lock_within(&cache, left())?;
-            if apply_feed
-                && let Some(feed) = &feed
-            {
+            if apply_feed && let Some(feed) = &feed {
                 let applying = timing::op::phase("memo.apply");
                 applied = apply_pending(workspace, &mut memo, feed);
                 applying.stop();
