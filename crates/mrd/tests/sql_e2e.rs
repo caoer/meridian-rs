@@ -969,8 +969,8 @@ fn fresh_takes_a_resident_stale_answer_as_fresh_at_entry_in_one_call() {
 
 #[test]
 fn ordinary_query_edit_overlap_succeeds_through_the_cli() {
-    use std::io::{BufRead, BufReader, Write};
-    use std::os::unix::net::UnixStream;
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
     use std::time::{Duration, Instant};
     let sb = sandbox();
     let ws = write_bare_ws(&sb, "overlap", &[("a.md", "# A\n")]);
@@ -980,50 +980,61 @@ fn ordinary_query_edit_overlap_succeeds_through_the_cli() {
     config.drain_cold_builds = Duration::from_secs(30);
     let server = registry::RunningServer::start(config).unwrap();
     let query = "SELECT path FROM doc ORDER BY path";
-    assert!(sb.run(&ws, &["sql", "--json", query]).status.success());
-    let socket = server.socket_path().to_path_buf();
-    let holder_ws = ws.clone();
-    let holder = std::thread::spawn(move || {
-        let mut writer = UnixStream::connect(socket).unwrap();
-
-        let mut reader = BufReader::new(writer.try_clone().unwrap());
-        let mut call = |request: Value| {
-            writeln!(writer, "{request}").unwrap();
-            let mut line = String::new();
-            reader.read_line(&mut line).unwrap();
-            serde_json::from_str::<Value>(&line).unwrap()
-        };
-        assert_eq!(
-            call(serde_json::json!({"op":"hello","proto":1,"contract":"v3","workspace":holder_ws}))
-                ["ok"],
-            true
-        );
-        let started = Instant::now();
-        let answer = call(serde_json::json!({"id":1,"op":"sql","query":
-            "WITH RECURSIVE spin(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM spin WHERE i<40000) SELECT count(*)::BIGINT FROM spin"}));
-        (started.elapsed(), Instant::now(), answer)
+    let warm = common::retry_while_warming(common::WARMING_BUDGET, || {
+        sb.run(&ws, &["sql", "--json", query])
     });
-    std::thread::sleep(Duration::from_millis(750));
-    assert!(!holder.is_finished(), "query must be executing at the edit");
+    assert!(warm.status.success(), "warm-up: {}", stderr(&warm));
+
+    // The holder's query reads a FIFO, so it executes until this test writes
+    // the FIFO's one row: the overlap is gated, not timed.
+    let fifo = sb.tmp.path().join("overlap-hold.csv");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let hello = serde_json::json!({"op":"hello","proto":1,"contract":"v3","workspace":ws});
+    let holder = start_sql_holder(server.socket_path(), fifo.clone(), &hello);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut fifo_writer = loop {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo)
+        {
+            Ok(file) => break file,
+            Err(error)
+                if error.raw_os_error() == Some(libc::ENXIO) && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => panic!("the held query never opened its FIFO: {error}"),
+        }
+    };
     std::fs::write(ws.join("b.md"), "# B\n").unwrap();
-    let started = Instant::now();
     let out = sb.run(&ws, &["sql", "--json", query]);
-    let elapsed = started.elapsed();
-    let (held, held_until, answer) = holder.join().unwrap();
+    // The held query cannot finish before its row is written, so this is the
+    // overlap itself: the CLI asked and answered while it executed.
+    let still_held = !holder.is_finished();
+    fifo_writer.write_all(b"1\n").unwrap();
+    drop(fifo_writer);
+    let (held, answer) = holder.join().unwrap();
     server.shutdown();
     eprintln!(
-        "ordinary overlap: holder={held:?}, cli={elapsed:?}, exit={:?}",
+        "ordinary overlap: holder={held:?}, held_through_cli={still_held}, exit={:?}",
         out.status.code()
     );
-    // The overlap itself, not a wall-time proxy for it: the held query was
-    // still executing when the CLI asked (pipeline 3535 finished the spin in
-    // 1.42 s, after the CLI call, and a `held > 1.5 s` bound called that red).
     assert!(
-        held_until > started,
-        "the held query answered before the CLI asked, so nothing overlapped: \
-         holder={held:?}"
+        still_held,
+        "the held query ended before its row was written, so nothing overlapped: {answer}"
     );
-    assert_eq!(answer["ok"], true);
+    assert_eq!(
+        answer["body"]["rows"],
+        serde_json::json!([[1]]),
+        "the held query: {answer}"
+    );
     assert_eq!(
         out.status.code(),
         Some(0),
@@ -1168,11 +1179,10 @@ fn pipelined_sql_contenders_do_not_timeout_an_unrelated_read() {
     config.idle_exit = None;
     config.drain_cold_builds = Duration::from_secs(30);
     let server = registry::RunningServer::start(config).unwrap();
-    assert!(
+    let warm = common::retry_while_warming(common::WARMING_BUDGET, || {
         sb.run(&ws, &["sql", "--json", "SELECT path FROM doc"])
-            .status
-            .success()
-    );
+    });
+    assert!(warm.status.success(), "warm-up: {}", stderr(&warm));
     let fifo = sb.tmp.path().join("hold.csv");
     assert!(
         Command::new("mkfifo")
