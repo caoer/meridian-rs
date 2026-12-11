@@ -268,10 +268,12 @@ pub fn reconcile_delta(
     if watch_root == *disk_root {
         return Ok(None);
     }
+    let mb_t = std::time::Instant::now();
     let diff = watch
         .watcher
         .diff_leaves(leaves)
         .expect("primed: watch.root is Some");
+    eprintln!("MB diff_leaves leaves={} {:?}", leaves.len(), mb_t.elapsed());
     reconcile_diff(
         ws_root,
         ring,
@@ -338,6 +340,7 @@ fn reconcile_diff(
 ) -> Result<Option<DeltaFrame>, Box<ErrorBody>> {
     // An already-recorded commit needs only replacement bytes. Its before
     // bodies cannot affect the silent transition and need no admission or I/O.
+    let mb_t0 = std::time::Instant::now();
     let silent = ring.chains(&watch_root, disk_root);
     let mut changes = fs::WatchChanges::default();
     let mut upserts: Vec<(String, Vec<u8>)> = Vec::new();
@@ -384,11 +387,16 @@ fn reconcile_diff(
             changes.removed.push((path.clone(), before));
         }
     }
+    let mb_reads = mb_t0.elapsed();
+    let mb_t = std::time::Instant::now();
     let scope_now = load_scope(ws_root)?;
+    let mb_scope = mb_t.elapsed();
+    let mb_t = std::time::Instant::now();
     let prepared = watch
         .watcher
         .prepare_snapshot(upserts)
         .map_err(|error| backing_error(&error))?;
+    let mb_prepare = mb_t.elapsed();
     // Internal commits moved the world — every step already emitted; sync
     // silent. Scope refreshes with the baseline, exactly as the snapshot arm.
     if silent {
@@ -399,7 +407,9 @@ fn reconcile_diff(
         return Ok(None);
     }
     let cause = rescope_cause(watch.scope.as_ref(), &scope_now);
+    let mb_t = std::time::Instant::now();
     let classified = classify_to_wire(ws_root, &changes, cause.as_deref());
+    let mb_classify = mb_t.elapsed();
     let mut frame = crate::write::assemble_delta(
         ring.allocate_seq(),
         watch_root,
@@ -410,12 +420,16 @@ fn reconcile_diff(
     );
     frame.rescope = classified.rescope;
     frame.overflow = classified.overflow;
+    let mb_t = std::time::Instant::now();
     frame.effects = external_effects(ws_root, &changes);
+    let mb_effects = mb_t.elapsed();
+    let mb_t = std::time::Instant::now();
     let retired = watch.watcher.advance(prepared, &diff.removed);
     watch.root = Some(disk_root.clone());
     watch.scope = Some(scope_now);
     ring.advance(frame.clone());
     drop(retired);
+    eprintln!("MB reconcile_diff added={} changed={} removed={} reads={mb_reads:?} scope={mb_scope:?} prepare={mb_prepare:?} classify={mb_classify:?} effects={mb_effects:?} advance={:?} total={:?}", diff.added.len(), diff.changed.len(), diff.removed.len(), mb_t.elapsed(), mb_t0.elapsed());
     Ok(Some(frame))
 }
 
