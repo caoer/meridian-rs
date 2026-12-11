@@ -691,6 +691,8 @@ fn scale_bench_20k_docs() {
         );
         let fp = format!("b3b:bench-edit-{round}");
         let cat = DeltaCatalog::new(&docs_cur, &fp).with_delta(&prev_fp, &[edited_path]);
+        // Mirror WorkspaceEngine, which already holds a warm Arc<CorpusIndex>.
+        let _ = cat.index();
         let roots = RootedCatalog::ambient(&cat);
         reset_discovery_scans();
         let t = Instant::now();
@@ -713,6 +715,7 @@ fn scale_bench_20k_docs() {
     );
     let fp_add = "b3b:bench-add";
     let cat_add = DeltaCatalog::new(&docs_cur, fp_add).with_delta(&prev_fp, &[added_path]);
+    let _ = cat_add.index();
     let roots_add = RootedCatalog::ambient(&cat_add);
     reset_discovery_scans();
     let t_add = Instant::now();
@@ -726,6 +729,7 @@ fn scale_bench_20k_docs() {
     docs_cur.remove(added_path);
     let fp_del = "b3b:bench-del";
     let cat_del = DeltaCatalog::new(&docs_cur, fp_del).with_delta(fp_add, &[added_path]);
+    let _ = cat_del.index();
     let roots_del = RootedCatalog::ambient(&cat_del);
     reset_discovery_scans();
     let t_del = Instant::now();
@@ -735,6 +739,22 @@ fn scale_bench_20k_docs() {
         .expect("appended");
     let del_ms = t_del.elapsed().as_secs_f64() * 1000.0;
     assert_eq!(discovery_scans().total(), 0);
+
+    // Warm 1-doc edit WITHOUT delta chain (fallback full revisions diff)
+    let raw_fb = "---\ntype: agent\nstatus: Fallback\nowner: \"[[hub]]\"\nsession: s-2\n---\n# Card 42\n\nLinks to [[hub]] and [[a00043]].\n\n## Notes\n\nFallback edit.\n";
+    docs_cur.insert(
+        "agents/a00042/card.md".to_owned(),
+        std::sync::Arc::new(model::build(raw_fb.to_owned(), syntax::parse(raw_fb))),
+    );
+    let cat_fb = DeltaCatalog::new(&docs_cur, "b3b:bench-fb");
+    let _ = cat_fb.index();
+    let roots_fb = RootedCatalog::ambient(&cat_fb);
+    let t_fb = Instant::now();
+    store
+        .sync_catalog(&cat_fb, &roots_fb, None, None, "b3b:bench-fb", None)
+        .expect("fb")
+        .expect("appended");
+    let fb_ms = t_fb.elapsed().as_secs_f64() * 1000.0;
 
     // Baseline comparison: what the old per-append DuckDB discovery scans alone
     // cost on this exact same 20k-doc cache file.
@@ -770,6 +790,6 @@ fn scale_bench_20k_docs() {
     let old_scans_ms = t_old_scans.elapsed().as_secs_f64() * 1000.0;
 
     eprintln!(
-        "BENCH_20K: cold_build_ms={cold_ms:.1} noop_ms={noop_ms:?} edit_ms={edit_ms:?} add_ms={add_ms:.2} del_ms={del_ms:.2} old_discovery_scans_alone_ms={old_scans_ms:.1}"
+        "BENCH_20K: cold_build_ms={cold_ms:.1} noop_ms={noop_ms:?} edit_ms={edit_ms:?} add_ms={add_ms:.2} del_ms={del_ms:.2} fallback_full_diff_ms={fb_ms:.2} old_discovery_scans_alone_ms={old_scans_ms:.1}"
     );
 }

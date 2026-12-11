@@ -29,59 +29,143 @@ enum Bodies {
 
 /// Maximum number of generation transitions retained on a [`WorkspaceEngine`]
 /// for [`DocumentCatalog::changed_paths_since`].
-const MAX_DELTA_CHAIN_STEPS: usize = 64;
+const MAX_DELTA_CHAIN_STEPS: usize = 32;
 
-/// Maximum total touched paths across a [`WorkspaceEngine`]'s retained delta
+/// Maximum total path entries across a [`WorkspaceEngine`]'s retained delta
 /// chain. Transitions past this bound drop the oldest steps (or reset the
 /// chain for a single bulk update), falling back to a full manifest diff.
-const MAX_DELTA_CHAIN_PATHS: usize = 4096;
+const MAX_DELTA_CHAIN_PATHS: usize = 2048;
 
-/// One incremental generation transition from `from_fingerprint` to the next
-/// generation: the UTF-8 workspace-relative paths that `fs::update_corpus*`
-/// touched. Every path outside `paths` kept its exact membership and `NodeRev`.
-#[derive(Debug)]
+/// One incremental generation transition from `from_hash` to the next
+/// generation: a slice into [`DeltaChain::step_paths`]. Every path outside the
+/// slice kept its exact membership and `NodeRev`.
+#[derive(Debug, Clone, Copy)]
 struct DeltaStep {
-    from_fingerprint: String,
-    paths: Box<[String]>,
+    /// Leading 128 bits of the blake3 digest of the prior generation's
+    /// `at_fingerprint`.
+    from_hash: [u8; 16],
+    start: u16,
+    len: u16,
 }
 
-impl DeltaStep {
+/// Compact, exact-sized chain of recent incremental generation deltas.
+///
+/// Deduplicates path strings across retained steps and stores fixed-width
+/// fingerprint hashes inline so repeated publishes stay well within the host
+/// floor's steady-state tracking budget.
+#[derive(Debug, Default)]
+struct DeltaChain {
+    steps: Box<[DeltaStep]>,
+    paths: Box<[String]>,
+    step_paths: Box<[u16]>,
+}
+
+impl DeltaChain {
     fn heap_bytes(&self) -> usize {
-        self.from_fingerprint
-            .capacity()
+        size_of_val(&*self.steps)
             .saturating_add(model::allocation::strings_bytes(
                 &self.paths,
                 self.paths.len(),
             ))
+            .saturating_add(size_of_val(&*self.step_paths))
+    }
+
+    fn changed_paths_since(&self, since_fingerprint: &str) -> Option<Vec<&str>> {
+        let target = fingerprint_hash16(since_fingerprint);
+        let mut out = Vec::new();
+        for step in self.steps.iter().rev() {
+            let start = usize::from(step.start);
+            let end = start + usize::from(step.len);
+            for &idx in &self.step_paths[start..end] {
+                out.push(self.paths[usize::from(idx)].as_str());
+            }
+            if step.from_hash == target {
+                return Some(out);
+            }
+        }
+        None
     }
 }
 
-fn extend_delta_chain(prior: &WorkspaceEngine, touched: &[String]) -> Vec<Arc<DeltaStep>> {
-    if touched.len() > MAX_DELTA_CHAIN_PATHS {
-        return Vec::new();
+fn fingerprint_hash16(fingerprint: &str) -> [u8; 16] {
+    let hash = blake3::hash(fingerprint.as_bytes());
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&hash.as_bytes()[..16]);
+    out
+}
+
+fn extend_delta_chain(prior: &WorkspaceEngine, touched: &[String]) -> DeltaChain {
+    let mut new_paths: Vec<&str> = Vec::with_capacity(touched.len());
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    for path in touched {
+        if seen.insert(path.as_str()) {
+            new_paths.push(path.as_str());
+        }
     }
-    let mut chain = Vec::with_capacity(
-        prior
-            .delta_chain
-            .len()
-            .saturating_add(1)
-            .min(MAX_DELTA_CHAIN_STEPS),
-    );
-    chain.extend(prior.delta_chain.iter().cloned());
-    chain.push(Arc::new(DeltaStep {
-        from_fingerprint: prior.at_fingerprint.0.clone(),
-        paths: touched.to_vec().into_boxed_slice(),
-    }));
-    let mut total_paths: usize = chain.iter().map(|s| s.paths.len()).sum();
-    let mut drop_prefix = 0usize;
-    while chain.len() - drop_prefix > MAX_DELTA_CHAIN_STEPS || total_paths > MAX_DELTA_CHAIN_PATHS {
-        total_paths -= chain[drop_prefix].paths.len();
-        drop_prefix += 1;
+    if new_paths.len() > MAX_DELTA_CHAIN_PATHS {
+        return DeltaChain::default();
     }
-    if drop_prefix > 0 {
-        chain.drain(..drop_prefix);
+
+    let prior_chain = &prior.delta_chain;
+    let mut keep_from = prior_chain
+        .steps
+        .len()
+        .saturating_sub(MAX_DELTA_CHAIN_STEPS - 1);
+    let mut total_entries: usize = prior_chain.steps[keep_from..]
+        .iter()
+        .map(|s| usize::from(s.len))
+        .sum::<usize>()
+        .saturating_add(new_paths.len());
+    while keep_from < prior_chain.steps.len() && total_entries > MAX_DELTA_CHAIN_PATHS {
+        total_entries -= usize::from(prior_chain.steps[keep_from].len);
+        keep_from += 1;
     }
-    chain
+
+    let mut path_to_idx: BTreeMap<&str, u16> = BTreeMap::new();
+    let mut paths: Vec<String> = Vec::new();
+    let mut intern = |p: &str| -> u16 {
+        if let Some(&idx) = path_to_idx.get(p) {
+            return idx;
+        }
+        let idx = u16::try_from(paths.len()).expect("delta chain path table fits in u16");
+        paths.push(p.to_owned());
+        path_to_idx.insert(p, idx);
+        idx
+    };
+
+    let kept = &prior_chain.steps[keep_from..];
+    let mut steps: Vec<DeltaStep> = Vec::with_capacity(kept.len() + 1);
+    let mut step_paths: Vec<u16> = Vec::with_capacity(total_entries);
+    for step in kept {
+        let start = u16::try_from(step_paths.len()).expect("step_paths offset fits in u16");
+        let old_start = usize::from(step.start);
+        let old_end = old_start + usize::from(step.len);
+        for &old_idx in &prior_chain.step_paths[old_start..old_end] {
+            let p = prior_chain.paths[usize::from(old_idx)].as_str();
+            step_paths.push(intern(p));
+        }
+        steps.push(DeltaStep {
+            from_hash: step.from_hash,
+            start,
+            len: step.len,
+        });
+    }
+    let start = u16::try_from(step_paths.len()).expect("step_paths offset fits in u16");
+    let len = u16::try_from(new_paths.len()).expect("step len fits in u16");
+    for p in new_paths {
+        step_paths.push(intern(p));
+    }
+    steps.push(DeltaStep {
+        from_hash: fingerprint_hash16(&prior.at_fingerprint.0),
+        start,
+        len,
+    });
+
+    DeltaChain {
+        steps: steps.into_boxed_slice(),
+        paths: paths.into_boxed_slice(),
+        step_paths: step_paths.into_boxed_slice(),
+    }
 }
 
 /// How many members of a generation address each mount root through a
@@ -280,7 +364,7 @@ pub struct WorkspaceEngine {
     /// Bounded chain of recent incremental generation deltas leading to
     /// `at_fingerprint`, so downstream consumers (such as `SqlStore::sync_catalog`)
     /// can diff in O(changed) without scanning every member.
-    delta_chain: Vec<Arc<DeltaStep>>,
+    delta_chain: DeltaChain,
 }
 
 impl WorkspaceEngine {
@@ -301,7 +385,7 @@ impl WorkspaceEngine {
             unserved,
             at_fingerprint,
             leaves,
-            delta_chain: Vec::new(),
+            delta_chain: DeltaChain::default(),
         }
     }
 
@@ -368,20 +452,7 @@ impl WorkspaceEngine {
             model::allocation::btree_bytes::<PathBuf, [u8; 32]>(leaves.len()),
             |bytes, path| bytes.saturating_add(path.capacity()),
         );
-        let delta_bytes = delta_chain.iter().fold(
-            delta_chain
-                .capacity()
-                .saturating_mul(size_of::<Arc<DeltaStep>>()),
-            |bytes, step| {
-                if seen.first(step) {
-                    bytes
-                        .saturating_add(model::allocation::arc_bytes::<DeltaStep>())
-                        .saturating_add(step.heap_bytes())
-                } else {
-                    bytes
-                }
-            },
-        );
+        let delta_bytes = delta_chain.heap_bytes();
         crate::residency::census::index_bytes(index, seen)
             .saturating_add(bodies)
             .saturating_add(unserved)
@@ -402,7 +473,7 @@ impl WorkspaceEngine {
             unserved: update.unserved,
             at_fingerprint: update.root,
             leaves: update.leaves,
-            delta_chain: Vec::new(),
+            delta_chain: DeltaChain::default(),
         }
     }
 
@@ -570,14 +641,7 @@ impl DocumentCatalog for WorkspaceEngine {
         if since_fingerprint == self.at_fingerprint.0 {
             return Some(Vec::new());
         }
-        let mut paths = Vec::new();
-        for step in self.delta_chain.iter().rev() {
-            paths.extend(step.paths.iter().map(String::as_str));
-            if step.from_fingerprint == since_fingerprint {
-                return Some(paths);
-            }
-        }
-        None
+        self.delta_chain.changed_paths_since(since_fingerprint)
     }
 }
 
