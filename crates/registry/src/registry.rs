@@ -4542,39 +4542,47 @@ impl Registry {
             }
             // Only `Built` counts; `Reused`/`Err` are best-effort no-ops.
             if let Ok(WarmOutcome::Built { .. }) = self.warm_or_build(&workspace) {
-                self.prewarm_sql(&workspace);
+                if let Some(engine) = self.engine_snapshot(&workspace) {
+                    self.prewarm_sql(&workspace, &engine);
+                }
                 rebuilt.push(workspace);
             }
         }
         rebuilt
     }
 
-    /// Append the generation the prewarm just built to `workspace`'s open sql
-    /// cache (`wire-contract.md` § A.11, the prewarm appends too), so the next
-    /// `sql` call's pin check finds it current instead of paying `sql.sync`
-    /// while the calls behind it wait in `sql.store.wait`. Opens no cache;
-    /// skips a store a call holds (that call appends the generation itself)
-    /// or one awaiting recovery. Latency only: a failed append leaves the
-    /// cache where it was, and the next call's pin check appends as before.
-    fn prewarm_sql(&self, workspace: &Path) {
-        let store = {
-            let stores = self
-                .sql_stores
+    /// Append `engine`'s generation to `workspace`'s open sql cache
+    /// (`wire-contract.md` § A.11, the prewarm appends too), so the next `sql`
+    /// call's pin check finds it current instead of paying `sql.sync` while
+    /// the calls behind it wait in `sql.store.wait`. Opens no cache. The
+    /// handle is taken after the append's setup, as a call takes it. Skips a
+    /// store a call holds (that call appends itself), one awaiting recovery,
+    /// and an `engine` the registry has already replaced: a call may have
+    /// appended the newer generation, and an older append would move the pin
+    /// back. Latency only: a skipped or failed append leaves the cache where
+    /// it was, and the next call's pin check appends as before.
+    fn prewarm_sql(&self, workspace: &Path, engine: &Arc<WorkspaceEngine>) {
+        let open = || {
+            self.sql_stores
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            match stores.get(workspace) {
-                Some(handle) => Arc::clone(&handle.store),
-                None => return,
-            }
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(workspace)
+                .map(|handle| Arc::clone(&handle.store))
         };
-        let Some(engine) = self.engine_snapshot(workspace) else {
+        if open().is_none() {
             return;
-        };
-        let _ = crate::sql_op::with_appender(self, workspace, &engine, |append| {
+        }
+        let _ = crate::sql_op::with_appender(self, workspace, engine, |append| {
+            let Some(store) = open() else {
+                return Ok(None);
+            };
             let Ok(mut guard) = store.try_lock() else {
                 return Ok(None);
             };
-            if guard.is_retired() {
+            let current = self
+                .engine_snapshot(workspace)
+                .is_some_and(|now| Arc::ptr_eq(&now, engine));
+            if !current || guard.is_retired() {
                 return Ok(None);
             }
             crate::sql_op::append_escalating(self, &mut guard, append)
@@ -8167,6 +8175,40 @@ mod engine_tests {
         assert_eq!(
             pin.fingerprint, engine.at_fingerprint.0,
             "the open cache is at the generation the prewarm built"
+        );
+    }
+
+    /// A prewarm append built from a generation the registry has since
+    /// replaced never lands: a call already appended the newer one, and the
+    /// older append would move the pin back.
+    #[test]
+    fn a_prewarm_append_from_a_replaced_generation_leaves_the_newer_pin() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = registry_in(home.path());
+        let ws = write_ws(home.path(), &[("a.md", "# A\n"), ("b.md", "# B\n")]);
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        crate::sql_op::serve_warm(&reg, &canonical, "SELECT 1").expect("a query opens the cache");
+        let stale = reg.engine_snapshot(&canonical).expect("the query left a warm engine");
+
+        fs::write(ws.join("a.md"), "# A changed\n").unwrap();
+        reg.currency_refresh(&canonical, Duration::from_secs(2))
+            .expect("the registry can observe its own workspace");
+        crate::sql_op::serve_warm(&reg, &canonical, "SELECT 1").expect("a query appends the edit");
+        let newer = reg.engine_snapshot(&canonical).expect("the query left a warm engine");
+        assert_ne!(stale.at_fingerprint, newer.at_fingerprint);
+
+        reg.prewarm_sql(&canonical, &stale);
+
+        let store = reg.sql_store(&canonical).unwrap();
+        let pin = store
+            .lock()
+            .unwrap()
+            .pin()
+            .unwrap()
+            .expect("the cache has a pin");
+        assert_eq!(
+            pin.fingerprint, newer.at_fingerprint.0,
+            "the replaced generation's append did not move the pin back"
         );
     }
 

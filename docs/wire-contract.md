@@ -3371,7 +3371,10 @@ one borrow; per-row `rev` and `revs_read` carry falsifiability.
   just built, so the next call's pin check finds the cache current and appends
   nothing. It opens no cache, and it takes the store mutex only when no call
   holds it: a call already appending that generation does the work instead.
-  Latency only — the per-call pin check stays the correctness path.
+  Under the mutex it appends only while its generation is still the
+  registry's current one — a call may already have appended a newer one, and
+  an older append would move the pin back. Latency only — the per-call pin
+  check stays the correctness path.
 - **Projection concurrency**: caller read snapshots can overlap an append.
   The writer checks its required configuration before BEGIN and refuses a
   retired instance; temporary caller setting changes during overlap are the
