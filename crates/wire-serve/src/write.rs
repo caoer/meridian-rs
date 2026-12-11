@@ -3812,6 +3812,35 @@ fn pin_proof_gate(
         ));
         return Err(Box::new(e));
     }
+    // A token that does not parse is bad input, not a moved world — most often
+    // a served token cut by a digit while being copied. A stale `sec_rev` has
+    // already been answered above, so this replaces only the two-cause text.
+    if model::fingerprint::parse_fingerprint(proof).is_none() {
+        let shape = match proof.strip_prefix("fp1.span2.b3.") {
+            Some(digest) if digest.chars().count() != 64 => format!(
+                "its digest after `fp1.span2.b3.` is {} characters where a served token \
+                 carries exactly 64 lowercase hex digits, so it was most likely cut while \
+                 being copied",
+                digest.chars().count()
+            ),
+            Some(_) => "its digest after `fp1.span2.b3.` is 64 characters but not all \
+                        lowercase hex digits"
+                .to_owned(),
+            None => "it is not of the form a sections read serves: `fp1.span2.b3.` followed \
+                     by 64 lowercase hex digits"
+                .to_owned(),
+        };
+        return Err(pin_proof_required(
+            target,
+            format!(
+                "pin of \"{selector_text}\" in {} refused: the carried proof is not a \
+                 well-formed fingerprint — {shape}. Copy the `fingerprint` the sections read \
+                 of \"{selector_text}\" served, whole and untrimmed, and pin again; if that \
+                 is refused as well, re-read the selector and pin with the fresh token.",
+                target.0
+            ),
+        ));
+    }
     // With a MATCHING `sec_rev` the raw bytes are provably what the read
     // served, so only the token can be at fault; with none supplied the two
     // causes are indistinguishable and the refusal names both honestly.
@@ -9541,5 +9570,67 @@ mod create_props_door {
             std::fs::read_to_string(dir.path().join("notes/plain.md")).expect("born"),
             "# P\n"
         );
+    }
+}
+
+#[cfg(test)]
+mod pin_proof_gate_malformed {
+    use wire::{ErrorCode, HpathSeg, Path, PinSpec, ReadSel};
+
+    use super::pin_proof_gate;
+
+    /// The token a sections read served on a roster's `Standing context`, and
+    /// the same token as a seat carried it with one digit dropped (memo
+    /// `roster-standing-context-pin-proof-mismatch`, 63 hex digits).
+    const SERVED: &str =
+        "fp1.span2.b3.af9b31b85a5c414efa02f111b18930a51a918642c375b7586afe0e85e507e5ed";
+    const CUT: &str =
+        "fp1.span2.b3.af9b31b85a5c414efa02f111b8930a51a918642c375b7586afe0e85e507e5ed";
+
+    const LIVE_REV: &str = "1111111111111111";
+
+    fn pin(sec_rev: Option<&str>) -> Result<(), Box<wire::ErrorBody>> {
+        let target = Path("rosters/worker.md".into());
+        let spec = PinSpec {
+            target: target.clone(),
+            selector: ReadSel::Hpath {
+                hpath: vec![HpathSeg {
+                    h: "Standing context".into(),
+                    n: None,
+                }],
+            },
+            vibe: None,
+            fingerprint: Some(CUT.into()),
+            sec_rev: sec_rev.map(str::to_owned),
+            retire: None,
+        };
+        pin_proof_gate(
+            &spec,
+            Some("agent:d13f04d7"),
+            &target,
+            "worker/Standing context",
+            SERVED,
+            LIVE_REV,
+        )
+    }
+
+    /// A cut token is bad input: with `sec_rev` absent or matching, the
+    /// refusal names the malformed digest and its length, never "the content
+    /// moved since your read". A stale `sec_rev` still proves a moved world
+    /// and keeps its `write_conflict`.
+    #[test]
+    fn a_token_cut_while_copying_is_named_malformed_not_a_moved_world() {
+        for sec_rev in [None, Some(LIVE_REV)] {
+            let err = pin(sec_rev).expect_err("a cut token refuses");
+            assert_eq!(err.code, ErrorCode::PinProofRequired);
+            let msg = err.message.as_deref().expect("message");
+            assert!(
+                msg.contains("not a well-formed fingerprint") && msg.contains("is 63 characters"),
+                "names the malformed token and its length: {msg}"
+            );
+            assert!(!msg.contains("moved"), "never a moved world: {msg}");
+        }
+        let stale = pin(Some("0000000000000000")).expect_err("a moved world refuses");
+        assert_eq!(stale.code, ErrorCode::WriteConflict);
     }
 }
