@@ -387,6 +387,14 @@ pub struct Registry {
     /// can win. One-shot: the pass that hits it consumes it. `cfg(test)`
     /// excludes it from every release build by construction (disclosed;
     /// same seam class as `pause_before_insert`, the PR #9 precedent).
+    /// Test-only pause gate between a rebuild's flight entry and its witness
+    /// read: when armed, the next rebuild that took its flight announces
+    /// itself on the first channel and parks on the second, so a test can
+    /// land another rebuild before this one reads what is resident. One-shot;
+    /// `cfg(test)` (same seam class as `pause_before_insert`).
+    #[cfg(test)]
+    pub(crate) pause_before_witness:
+        Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
     #[cfg(test)]
     pub(crate) pause_before_borrow:
         Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
@@ -1577,6 +1585,8 @@ impl Registry {
             #[cfg(test)]
             pause_before_insert: Mutex::new(None),
             #[cfg(test)]
+            pause_before_witness: Mutex::new(None),
+            #[cfg(test)]
             pause_before_borrow: Mutex::new(None),
             #[cfg(test)]
             pause_in_reap_window: Mutex::new(None),
@@ -2535,6 +2545,20 @@ impl Registry {
                     }
                 }
             };
+
+            // Test-only: park here when the gate is armed (see the field docs).
+            #[cfg(test)]
+            {
+                let gate = self
+                    .pause_before_witness
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take();
+                if let Some((arrived, release)) = gate {
+                    let _ = arrived.send(());
+                    let _ = release.recv();
+                }
+            }
 
             // Only the caller running the rebuild pins the resident engine as
             // its incremental prior and records its fingerprint as the WITNESS
@@ -9245,6 +9269,59 @@ mod engine_tests {
         assert!(
             Arc::ptr_eq(&built, &served),
             "the waiter serves the very generation the rebuild published"
+        );
+    }
+
+    /// The observation order across an adopted rebuild. The resident is E
+    /// and the disk at F: L sees F and parks before its insert; the disk
+    /// moves to G and R sees G, takes its own flight and parks before its
+    /// witness read; the disk returns to F and A sees F and waits on L's
+    /// flight. L installs F and A adopts it, current at A's observation,
+    /// which is newer than R's. Released, R reads F as its witness and builds
+    /// G: it must not land, because the disk is at F.
+    ///
+    /// *Mutation:* drop the record on the adopted return in
+    /// `enter_warm_flight` — R's number beats L's alone and the map holds G.
+    #[test]
+    fn an_adopted_rebuild_records_its_observation_so_an_older_rebuild_cannot_land() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = Arc::new(registry_in(home.path()));
+        let ws = write_ws(home.path(), &[("a.md", "# A\n")]);
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        reg.warm_or_build(&ws).unwrap();
+
+        rewrite(&ws, "a.md", "# A, at F\n");
+        let (release_l, l) = a_rebuild_parked_before_its_insert(&reg, &ws);
+
+        rewrite(&ws, "a.md", "# A, now at G\n");
+        let (arrived_tx, arrived) = std::sync::mpsc::channel();
+        let (release_r, release_rx) = std::sync::mpsc::channel();
+        *reg.pause_before_witness
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some((arrived_tx, release_rx));
+        let r = warm_on_a_thread(&reg, &ws);
+        arrived
+            .recv_timeout(ANSWERS)
+            .expect("R took its flight at G and parked before its witness read");
+
+        rewrite(&ws, "a.md", "# A, at F\n");
+        let a = warm_on_a_thread(&reg, &ws);
+        until_flight_waits(&reg, 1);
+
+        release_l.send(()).expect("L parked on the insert gate");
+        let (_, installed) = l.recv_timeout(ANSWERS).unwrap().unwrap();
+        let (_, adopted) = a.recv_timeout(ANSWERS).unwrap().unwrap();
+        assert!(
+            Arc::ptr_eq(&installed, &adopted),
+            "A adopted the F that L installed"
+        );
+
+        release_r.send(()).expect("R parked on the witness gate");
+        r.recv_timeout(ANSWERS).unwrap().unwrap();
+        assert_eq!(
+            reg.engine_snapshot(&canonical).unwrap().at_fingerprint,
+            installed.at_fingerprint,
+            "R's G, older than A's observation of F, did not land over it"
         );
     }
 
