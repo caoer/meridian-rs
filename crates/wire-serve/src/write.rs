@@ -30,6 +30,13 @@ use std::io::ErrorKind;
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
+/// MEASUREMENT, not for landing: `MB_COMMIT_TIMING` set prints the commit
+/// leg's phases under the flock (card mb-c1-write-measurements).
+fn mb_on() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("MB_COMMIT_TIMING").is_some());
+    *ON
+}
+
 // The uniform § A.6.3a refusal sentence — one owner beside the `MultiLineValue`
 // it renders, so this door, `set_property` and the preset birth door cannot
 // drift into three dialects of one law.
@@ -417,6 +424,7 @@ pub fn splice(
     let git_blob = minting.and_then(|spec| pin_blob(root, spec, args.actor.as_deref(), args.force));
 
     let flock = acquire_write_lock(root)?;
+    let mb_t_lock = std::time::Instant::now();
     let door = door_cache(root, supplied);
 
     let mut doc = load_doc(root, &args.path)?;
@@ -864,6 +872,8 @@ pub fn splice(
     // members, or ONE sealed set carrying the caller's batch, every
     // middleware member, and every birth (§ A.2.1 — one root advance, one
     // Delta of every file, receipt last).
+    let mb_t_c0 = std::time::Instant::now();
+    let mb_set = !(mw_entries.is_empty() && mw.births.is_empty());
     let frame = if mw_entries.is_empty() && mw.births.is_empty() {
         commit_batch(
             seq,
@@ -931,6 +941,7 @@ pub fn splice(
         })?
     };
 
+    let mb_t_c1 = std::time::Instant::now();
     // The receipt FACT from the true post-state (host-block-leaf grain).
     let receipt_fact = resolve_receipt_fact(root, args.receipt.as_ref())?;
 
@@ -939,6 +950,17 @@ pub fn splice(
     // detector (external, degraded but honest) instead of telling a frame the
     // caller never received. Closes the detector double-emission window.
     crate::seq::committed(seq, &flock, &frame);
+    if mb_on() {
+        let mb_t_c2 = std::time::Instant::now();
+        eprintln!(
+            "MB SPLICE pre_commit_us={} commit_fn_us={} receipt_fact_and_committed_us={} commit_leg_us={} set={}",
+            (mb_t_c0 - mb_t_lock).as_micros(),
+            (mb_t_c1 - mb_t_c0).as_micros(),
+            (mb_t_c2 - mb_t_c1).as_micros(),
+            (mb_t_c2 - mb_t_c0).as_micros(),
+            mb_set,
+        );
+    }
 
     Ok(SpliceOutcome {
         body: ResponseBody::Splice {
@@ -2181,14 +2203,29 @@ pub fn commit_set(
         .map_or(root_before, |p| p.root_before.clone());
 
     let seq = crate::seq::allocate(seq, flock, &root_before, &root_after, &files);
-    Ok(assemble_delta(
+    let frame = assemble_delta(
         seq,
         root_before,
         root_after,
         req.actor.clone(),
         req.now.clone(),
         files,
-    ))
+    );
+    if mb_on() {
+        let mb_t7 = std::time::Instant::now();
+        eprintln!(
+            "MB COMMIT load_us={} root_before_us={} validate_us={} guard_apply_us={} overlay_us={} root_after_fold_us={} delta_seq_us={} total_us={}",
+            (mb_t1 - mb_t0).as_micros(),
+            (mb_t2 - mb_t1).as_micros(),
+            (mb_t3 - mb_t2).as_micros(),
+            (mb_t4 - mb_t3).as_micros(),
+            (mb_t5 - mb_t4).as_micros(),
+            (mb_t6 - mb_t5).as_micros(),
+            (mb_t7 - mb_t6).as_micros(),
+            (mb_t7 - mb_t0).as_micros(),
+        );
+    }
+    Ok(frame)
 }
 
 /// [`load_optional`]'s twin on the set seam's error type.
@@ -7044,6 +7081,7 @@ pub fn commit_batch(
     // different workspace than the lock. Deriving it here leaves no second value
     // to disagree with.
     let root = flock.root();
+    let mb_t0 = std::time::Instant::now();
     // Pre-state: the documents the batch validates against + the world root.
     let before_content = fs::load(root, FsPath::new(&req.content_path)).map_err(CommitError::Io)?;
     let before_receipt = match &req.receipt {
@@ -7052,7 +7090,9 @@ pub fn commit_batch(
     };
     // Door-entry baseline still sitting in the cache — never a second live
     // observe (merkle-spec §6.1).
+    let mb_t1 = std::time::Instant::now();
     let root_before = overlaid_root(cache).map_err(CommitError::Env)?;
+    let mb_t2 = std::time::Instant::now();
     // Read#2 of the content file above is CAS, not a corpus observation.
 
     // Validate (§5.1 order) — mints the sealed batch, the only path to fs.
@@ -7074,6 +7114,7 @@ pub fn commit_batch(
     // blind-splicing stale spans into moved bytes. The seam mints the candidate
     // for the bytes it is about to land, and `fs` refuses a candidate that is
     // not this batch's splice result.
+    let mb_t3 = std::time::Instant::now();
     let candidate = model::candidate_of_batch(&req.content_path, &sealed);
     // The artifact guard at the commit seam: this is the public door, and a
     // caller reaching it directly has passed no translation at all.
@@ -7093,6 +7134,7 @@ pub fn commit_batch(
     )
     .map_err(CommitError::Io)?;
 
+    let mb_t4 = std::time::Instant::now();
     // Overlay from the engine's own bytes — never a post-apply reload.
     overlay_written(cache, &req.content_path, candidate.raw().as_bytes())
         .map_err(CommitError::Env)?;
@@ -7106,7 +7148,9 @@ pub fn commit_batch(
         }
         None => None,
     };
+    let mb_t5 = std::time::Instant::now();
     let root_after = overlaid_root(cache).map_err(CommitError::Env)?;
+    let mb_t6 = std::time::Instant::now();
 
     // Change facts → wire projection, in §7.1 print order: content file first,
     // then the receipt file, then a promotion's own row.

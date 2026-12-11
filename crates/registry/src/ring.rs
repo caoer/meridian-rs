@@ -1411,6 +1411,248 @@ mod tests {
         }
     }
 
+    /// MEASUREMENT, not for landing (card mb-c1-write-measurements): the
+    /// commit leg of a quiet write door on a fleet-size root — run with
+    /// `MB_COMMIT_TIMING=1` so `wire_serve::write` prints its phases. `MB_WS`
+    /// names an existing copy of a live root; without it an `MB_N`-file
+    /// synthetic corpus is written.
+    #[test]
+    #[ignore = "measurement"]
+    fn measure_commit_hold() {
+        fn env(name: &str, default: usize) -> usize {
+            std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+        }
+        fn count_md(dir: &Path) -> usize {
+            let mut n = 0;
+            for e in std::fs::read_dir(dir).unwrap().flatten() {
+                let ft = e.file_type().unwrap();
+                if ft.is_dir() {
+                    if e.file_name() != ".git" {
+                        n += count_md(&e.path());
+                    }
+                } else if e.path().extension().is_some_and(|x| x == "md") {
+                    n += 1;
+                }
+            }
+            n
+        }
+        let doors = env("MB_DOORS", 60);
+        let gap = env("MB_GAP_MS", 300) as u64;
+        let para = "lorem ipsum dolor sit amet consectetur ".repeat(26);
+        let body_of = |i: usize, word: &str| {
+            format!(
+                "---\ntype: task\nstatus: Todo\n---\n# Alpha\n\n## Beta\n\nship by {word}\n\n## Gamma {i}\n\n{para}\n\n## Delta\n\n{para}\n"
+            )
+        };
+        let base = std::env::var("MB_TMP").unwrap_or_else(|_| "/tmp".to_owned());
+        let tmp = tempfile::tempdir_in(base).unwrap();
+        let wsdir = if let Ok(p) = std::env::var("MB_WS") {
+            std::path::PathBuf::from(p)
+        } else {
+            let n = env("MB_N", 300_000);
+            let wsdir = tmp.path().join("ws");
+            let t = Instant::now();
+            for i in 0..n {
+                let rel = format!("d{:03}/s{:03}/f{i:06}.md", i % 50, (i / 50) % 100);
+                write(&wsdir, &rel, &body_of(i, "August"));
+            }
+            eprintln!("MB synthetic corpus n={n} written in {:?}", t.elapsed());
+            wsdir
+        };
+        let targets: Vec<String> = (0..10)
+            .flat_map(|i| {
+                [
+                    format!("agents/zzmb{i:02}/zzmb{i:02}.md"),
+                    format!("year=2026/month=12/11-16-harness-fleet-refactor/tasks/zzmb{i:02}.md"),
+                ]
+            })
+            .collect();
+        for (i, t) in targets.iter().enumerate() {
+            write(&wsdir, t, &body_of(i, "w0"));
+        }
+        let agents = std::fs::read_dir(wsdir.join("agents")).map_or(0, Iterator::count);
+        eprintln!("MB workspace md_files={} agents_children={agents}", count_md(&wsdir));
+        let ws = fs::WorkspaceRoot(std::fs::canonicalize(&wsdir).unwrap());
+        let reg = registry_in(tmp.path());
+        let t = Instant::now();
+        reg.warm_or_build(&ws.0).unwrap();
+        eprintln!("MB warm_or_build {:?}", t.elapsed());
+        let ring = reg.ring(&ws.0);
+        let t = Instant::now();
+        ring.prime(&ws, &reg).expect("prime");
+        eprintln!("MB prime {:?}", t.elapsed());
+        let cache = reg.domain_cache(&ws.0);
+        let t = Instant::now();
+        let emitted = ring.cycle_now(&ws, &reg).unwrap();
+        eprintln!("MB quiet backstop cycle emitted={emitted} {:?}", t.elapsed());
+
+        let mut words = vec!["w0".to_owned(); targets.len()];
+        for r in 0..doors {
+            let k = r % targets.len();
+            let new = format!("w{}", r + 1);
+            let plane = DoorPlane::new(&reg, &ws, &ring, &cache);
+            let observe = || plane.observe();
+            let args = wire_serve::write::SpliceArgs {
+                premises: Vec::new(),
+                id: None,
+                origin: wire_serve::guard::Origin::InProcess,
+                path: wire::Path(targets[k].clone()),
+                actor: Some("mb".into()),
+                now: None,
+                receipt: None,
+                if_root: None,
+                dry: false,
+                force: false,
+                edits: vec![wire::Edit {
+                    target: wire::SecRef::Hpath {
+                        hpath: vec![
+                            wire::HpathSeg { h: "Alpha".into(), n: None },
+                            wire::HpathSeg { h: "Beta".into(), n: None },
+                        ],
+                    },
+                    edit: wire::EditShape::Match { old: words[k].clone(), new: new.clone() },
+                    if_node_rev: None,
+                }],
+                plan_edits: Vec::new(),
+                pin: None,
+                fields: std::collections::BTreeMap::default(),
+            };
+            let t = Instant::now();
+            let out = wire_serve::write::splice(
+                &ws,
+                Some(&plane),
+                &args,
+                &[],
+                Some(wire_serve::write::ResidentDoor { cache: &cache, observe: &observe }),
+            );
+            eprintln!("MB DOOR r={r} target={} ok={} door_us={}", targets[k], out.is_ok(), t.elapsed().as_micros());
+            if out.is_ok() {
+                words[k] = new;
+            } else {
+                eprintln!("MB DOOR r={r} refused {:?}", out.err());
+            }
+            std::thread::sleep(Duration::from_millis(gap));
+        }
+        for t in &targets {
+            let _ = std::fs::remove_file(wsdir.join(t));
+        }
+    }
+
+    /// MEASUREMENT, not for landing: what a detect cycle and a write door hold
+    /// the flock for after an external batch, on an `MB_N`-file corpus.
+    #[test]
+    #[ignore = "measurement"]
+    fn measure_flock_holds() {
+        fn env(name: &str, default: usize) -> usize {
+            std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+        }
+        let (n, k, kb) = (env("MB_N", 20_000), env("MB_K", 130), env("MB_KB", 2));
+        let base = std::env::var("MB_TMP").unwrap_or_else(|_| "/tmp".to_owned());
+        let tmp = tempfile::tempdir_in(base).unwrap();
+        let wsdir = tmp.path().join("ws");
+        let para = "lorem ipsum dolor sit amet consectetur ".repeat(13 * kb);
+        let rel_of = |i: usize| format!("d{:03}/s{:03}/f{i:06}.md", i % 50, (i / 50) % 100);
+        let body_of = |i: usize, word: &str, note: &str| {
+            format!(
+                "---\ntype: task\nstatus: Todo\n---\n# Alpha\n\n## Beta\n\nship by {word}\n\n## Gamma {i}\n\n{para}\n{note}\n\n## Delta\n\n{para}\n"
+            )
+        };
+        let t = Instant::now();
+        for i in 0..n {
+            write(&wsdir, &rel_of(i), &body_of(i, "August", ""));
+        }
+        eprintln!("MB corpus n={n} k={k} kb={kb} written in {:?}", t.elapsed());
+        let ws = fs::WorkspaceRoot(std::fs::canonicalize(&wsdir).unwrap());
+        let reg = registry_in(tmp.path());
+        let t = Instant::now();
+        reg.warm_or_build(&ws.0).unwrap();
+        eprintln!("MB warm_or_build {:?}", t.elapsed());
+        let ring = reg.ring(&ws.0);
+        let t = Instant::now();
+        ring.prime(&ws, &reg).expect("prime");
+        eprintln!("MB prime {:?}", t.elapsed());
+        let cache = reg.domain_cache(&ws.0);
+        let t = Instant::now();
+        let emitted = ring.cycle_now(&ws, &reg).unwrap();
+        eprintln!("MB quiet backstop cycle emitted={emitted} {:?}", t.elapsed());
+
+        for round in 0..3 {
+            for j in 0..k {
+                let i = (j * 7919 + round * 13) % n;
+                write(&ws.0, &rel_of(i), &body_of(i, "August", &format!("round {round}")));
+            }
+            std::thread::sleep(Duration::from_millis(800));
+            let t = Instant::now();
+            reg.door_observation(&ws.0, &cache, crate::registry::DOOR_COOKIE_TIMEOUT)
+                .unwrap();
+            eprintln!("MB r{round} unlocked pre-observation {:?}", t.elapsed());
+            let hold = Instant::now();
+            let lock = fs::WriteLock::acquire(&ws).unwrap();
+            let t = Instant::now();
+            let vouched = reg.door_observation_vouched(&ws.0, &cache, DETECT_CADENCE);
+            eprintln!("MB r{round} held observation_vouched some={} {:?}", vouched.is_some(), t.elapsed());
+            let t = Instant::now();
+            let (observed, leaves) = memo_pair(&cache).unwrap();
+            eprintln!("MB r{round} held memo_pair leaves={} {:?}", leaves.len(), t.elapsed());
+            let t = Instant::now();
+            let emitted = ring.reconcile_pair(&ws, &leaves, &observed).unwrap();
+            eprintln!("MB r{round} held reconcile_pair emitted={emitted} {:?}", t.elapsed());
+            drop(lock);
+            eprintln!("MB r{round} DETECT HOLD total {:?}", hold.elapsed());
+        }
+
+        let door = |label: &str, i: usize, old: &str, new: &str| {
+            let plane = DoorPlane::new(&reg, &ws, &ring, &cache);
+            let observe = || plane.observe();
+            let args = wire_serve::write::SpliceArgs {
+                premises: Vec::new(),
+                id: None,
+                origin: wire_serve::guard::Origin::InProcess,
+                path: wire::Path(rel_of(i)),
+                actor: Some("mb".into()),
+                now: None,
+                receipt: None,
+                if_root: None,
+                dry: false,
+                force: false,
+                edits: vec![wire::Edit {
+                    target: wire::SecRef::Hpath {
+                        hpath: vec![
+                            wire::HpathSeg { h: "Alpha".into(), n: None },
+                            wire::HpathSeg { h: "Beta".into(), n: None },
+                        ],
+                    },
+                    edit: wire::EditShape::Match { old: old.into(), new: new.into() },
+                    if_node_rev: None,
+                }],
+                plan_edits: Vec::new(),
+                pin: None,
+                fields: std::collections::BTreeMap::default(),
+            };
+            let t = Instant::now();
+            let out = wire_serve::write::splice(
+                &ws,
+                Some(&plane),
+                &args,
+                &[],
+                Some(wire_serve::write::ResidentDoor { cache: &cache, observe: &observe }),
+            );
+            eprintln!("MB DOOR {label} ok={} {:?}", out.is_ok(), t.elapsed());
+        };
+        door("quiet-1", 3, "August", "w1");
+        door("quiet-2", 4, "August", "w2");
+        write(&ws.0, &rel_of(5), &body_of(5, "August", "one external edit"));
+        std::thread::sleep(Duration::from_millis(800));
+        door("after-1-external-edit", 6, "August", "w3");
+        for j in 0..k {
+            let i = (j * 7919 + 977) % n;
+            write(&ws.0, &rel_of(i), &body_of(i, "August", "door batch"));
+        }
+        std::thread::sleep(Duration::from_millis(800));
+        door("after-k-external-edits", 8, "August", "w4");
+        door("quiet-3", 9, "August", "w5");
+    }
+
     /// Arm the priming pause seam; the returned pair announces the unlocked
     /// snapshot and resumes priming toward the flock.
     fn pause_priming(ring: &WorkspaceRing) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
