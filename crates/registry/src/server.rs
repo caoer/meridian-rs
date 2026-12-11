@@ -3378,6 +3378,7 @@ fn dispatch_read(
                 Some(wire_serve::write::ResidentDoor {
                     cache: &cache,
                     observe: &observe,
+                    flock_wait: wire_serve::write::DOOR_FLOCK_WAIT,
                 }),
             )?;
             Ok(out.body)
@@ -3423,6 +3424,7 @@ fn dispatch_read(
                 Some(wire_serve::write::ResidentDoor {
                     cache: &cache,
                     observe: &observe,
+                    flock_wait: wire_serve::write::DOOR_FLOCK_WAIT,
                 }),
             )?;
             Ok(out.body)
@@ -3466,6 +3468,7 @@ fn dispatch_read(
                 Some(wire_serve::write::ResidentDoor {
                     cache: &cache,
                     observe: &observe,
+                    flock_wait: wire_serve::write::DOOR_FLOCK_WAIT,
                 }),
             )?;
             Ok(wire_serve::write::create_response(path, &out))
@@ -3505,6 +3508,7 @@ fn dispatch_read(
                 Some(wire_serve::write::ResidentDoor {
                     cache: &cache,
                     observe: &observe,
+                    flock_wait: wire_serve::write::DOOR_FLOCK_WAIT,
                 }),
             )?;
             Ok(wire_serve::write::remove_response(path, &out))
@@ -4009,6 +4013,9 @@ fn warm_err_to_wire(e: &io::Error) -> Box<ErrorBody> {
 
 #[cfg(test)]
 mod settle_race_tests;
+
+#[cfg(test)]
+mod door_flock_wait_tests;
 
 #[cfg(test)]
 mod caller_leave_tests;

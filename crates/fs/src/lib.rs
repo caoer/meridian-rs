@@ -910,9 +910,9 @@ const LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(5);
 /// A door that holds a caller's deadline cannot also make an unbounded wait:
 /// when the wait outlives the deadline, the CLIENT is what ends the call, and
 /// a client that gave up cannot say whether the write landed. The workspace
-/// write flock already refuses rather than waits for exactly this reason
-/// ([`WriteLock::acquire`] is `LOCK_NB` — *"it never waits, so a hung holder
-/// can never make callers hang"*). This is the same discipline for the other
+/// write flock is bounded for exactly this reason ([`WriteLock::acquire_within`]
+/// refuses once its caller's budget is spent, so a hung holder can never make
+/// callers hang). This is the same discipline for the other
 /// resource a write door must take: the shared [`DomainCache`] mutex.
 ///
 /// A poisoned mutex is adopted ([`PoisonError::into_inner`]), matching every
@@ -4084,10 +4084,11 @@ pub fn write_conflict(path: &Path) -> io::Error {
 /// whole critical section (pre-batch read → validate → verify → renames), so
 /// two cooperating meridian writers — resident registry daemon, `mrd` — can
 /// never interleave read→rename (the lost-update window
-/// the in-memory CAS guards cannot see). `LOCK_NB` acquire: a held lock is
-/// [`io::ErrorKind::WouldBlock`], surfaced by the caller as the fast typed
-/// `workspace_busy` refusal — it never waits, so a hung holder can never make
-/// callers hang. Released on drop — by an EXPLICIT unlock, not by the fd
+/// the in-memory CAS guards cannot see). `LOCK_NB` acquire, retried only
+/// inside the budget its caller names ([`WriteLock::acquire_within`]): a lock
+/// still held is [`io::ErrorKind::WouldBlock`], surfaced by the caller as the
+/// typed `workspace_busy` refusal — every wait is bounded, so a hung holder
+/// can never make callers hang. Released on drop — by an EXPLICIT unlock, not by the fd
 /// close (see [`WriteLock`]'s Drop).
 ///
 /// Stated residuals: out-of-band writers (editors, git, bash) do not take this
@@ -4144,9 +4145,10 @@ impl WriteLock {
     }
 
     /// [`acquire`](Self::acquire), retried every `LOCK_POLL` until `budget`
-    /// has passed — [`lock_within`]'s shape for the flock. For the one caller
-    /// that must observe under the flock rather than skip (a subscribe's
-    /// priming); every other caller keeps the non-blocking try.
+    /// has passed — [`lock_within`]'s shape for the flock. For the callers
+    /// that wait a holder out: a subscribe's priming, which must observe
+    /// under the flock rather than skip, and the daemon's wire write doors;
+    /// every other caller keeps the non-blocking try.
     ///
     /// # Errors
     /// [`io::ErrorKind::WouldBlock`] when the lock stayed held for the whole

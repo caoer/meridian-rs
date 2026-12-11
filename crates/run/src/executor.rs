@@ -1467,8 +1467,10 @@ fn applied_without_page_splice(
 
 /// How long a run-plane acquire of `.meridian/write.lock` waits out a
 /// `workspace_busy` refusal before surfacing it — the CLI lane's own waiting
-/// policy, which the wire contract assigns to the caller ("refused in ≤0.1 ms,
-/// no engine retry and no queue, so waiting is entirely the caller's policy").
+/// policy. A door the run plane calls takes no flock wait of its own (the
+/// in-process door, or a resident door handed a zero `flock_wait`), so this
+/// budget is the whole wait and never stacks on the wire doors'
+/// `DOOR_FLOCK_WAIT`.
 ///
 /// Default 10 s, sized off measurement rather than taste: on a 37 878-file
 /// corpus with a resident daemon the competing holds are the daemon's own

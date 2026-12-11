@@ -101,6 +101,7 @@ impl World {
         let supplied = ResidentDoor {
             cache: &cache,
             observe: &observe,
+            flock_wait: std::time::Duration::ZERO,
         };
         call(&plane, supplied).map(|_| ()).map_err(|e| e.code)
     }

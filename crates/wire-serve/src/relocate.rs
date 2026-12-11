@@ -129,7 +129,7 @@ pub fn relocate(
     let flock = if args.dry {
         None
     } else {
-        Some(acquire_write_lock(root)?)
+        Some(acquire_write_lock(root, std::time::Duration::ZERO)?)
     };
 
     let (index, docs, _unserved) = fs::build_corpus(referential_files(root)?);

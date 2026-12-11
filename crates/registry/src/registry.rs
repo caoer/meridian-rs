@@ -3810,9 +3810,10 @@ impl Registry {
         // floor pass below absorbs it — and must not then fail the write for
         // want of a millisecond.
         //
-        // WHAT THIS BOUNDS, EXACTLY: this wait plus the barrier's, plus the
-        // arm's own `domain_cache_within` budget, cap the door's QUEUEING at
-        // 6s — under the caller's 10s per-op deadline. It does NOT bound the
+        // WHAT THIS BOUNDS, EXACTLY: this wait plus the barrier's, the arm's
+        // own `domain_cache_within` budget and the door's flock wait
+        // (`wire_serve::write::DOOR_FLOCK_WAIT`) cap the door's QUEUEING at
+        // 8s — under the caller's 10s per-op deadline. It does NOT bound the
         // op. The guard taken here is held across the `memo.root()` floor pass
         // below, which runs on ANY miss — including a barrier that just spent
         // its full budget without `Seen`, i.e. the contended case — and that
@@ -9729,6 +9730,7 @@ mod engine_tests {
             Some(wire_serve::write::ResidentDoor {
                 cache: &cache,
                 observe: &observe,
+                flock_wait: std::time::Duration::ZERO,
             }),
         )
         .expect("daemon-cache splice");
@@ -9786,6 +9788,7 @@ mod engine_tests {
             Some(wire_serve::write::ResidentDoor {
                 cache: &cache,
                 observe: &observe,
+                flock_wait: std::time::Duration::ZERO,
             }),
         )
         .expect("degrade splice");
@@ -9848,6 +9851,7 @@ mod engine_tests {
             Some(wire_serve::write::ResidentDoor {
                 cache: &cache,
                 observe: &observe,
+                flock_wait: std::time::Duration::ZERO,
             }),
         )
         .expect("warm splice");
@@ -9907,6 +9911,7 @@ mod engine_tests {
             Some(wire_serve::write::ResidentDoor {
                 cache: &cache,
                 observe: &observe,
+                flock_wait: std::time::Duration::ZERO,
             }),
         )
         .expect_err("a stale world guard must refuse once B is folded in");
@@ -9989,6 +9994,7 @@ mod engine_tests {
             Some(wire_serve::write::ResidentDoor {
                 cache: &cache,
                 observe: &observe,
+                flock_wait: std::time::Duration::ZERO,
             }),
         )
         .expect_err("the set door's world guard must refuse the stale R0");

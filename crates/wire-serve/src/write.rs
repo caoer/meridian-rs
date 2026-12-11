@@ -29,6 +29,7 @@ use std::fmt::Write as _;
 use std::io::ErrorKind;
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::time::Duration;
 
 // The uniform § A.6.3a refusal sentence — one owner beside the `MultiLineValue`
 // it renders, so this door, `set_property` and the preset birth door cannot
@@ -95,6 +96,26 @@ pub struct ResidentDoor<'a> {
     /// barrier, take-and-apply, overlay only on a vouched memo — otherwise
     /// the live-fold floor.
     pub observe: &'a dyn Fn() -> std::io::Result<model::MerkleRoot>,
+    /// How long this door waits for the workspace write flock before it
+    /// refuses `workspace_busy` ([`DOOR_FLOCK_WAIT`] on the daemon's wire
+    /// doors). Zero is the non-blocking try: the run plane's doors pass it,
+    /// because their caller already waits a held flock out on its own budget.
+    pub flock_wait: Duration,
+}
+
+/// How long a daemon wire write door waits for `.meridian/write.lock` before
+/// it refuses `workspace_busy` (D9). A holder is another door's critical
+/// section, a detect cycle or a priming, so most holds end inside this wait
+/// and the caller sees a slower write where it saw a refusal. The wait is
+/// made before the door reads or writes a byte, holding no in-process lock,
+/// so a refusal past it still means nothing was staged. Equal to the door's
+/// other queueing bounds (`registry::DOOR_COOKIE_TIMEOUT`): with them the
+/// door queues at most 8 s, under a wire caller's 10 s per-op deadline.
+pub const DOOR_FLOCK_WAIT: Duration = Duration::from_secs(2);
+
+/// The flock wait a door call was handed: its resident door's, or none.
+fn flock_wait(supplied: Option<&ResidentDoor<'_>>) -> Duration {
+    supplied.map_or(Duration::ZERO, |door| door.flock_wait)
 }
 
 /// One door call's cache: either the caller-supplied daemon memo (with its
@@ -416,7 +437,7 @@ pub fn splice(
     let minting = args.pin.as_ref().filter(|spec| spec.retire != Some(true));
     let git_blob = minting.and_then(|spec| pin_blob(root, spec, args.actor.as_deref(), args.force));
 
-    let flock = acquire_write_lock(root)?;
+    let flock = acquire_write_lock(root, flock_wait(supplied.as_ref()))?;
     let door = door_cache(root, supplied);
 
     let mut doc = load_doc(root, &args.path)?;
@@ -1624,7 +1645,7 @@ pub fn splice_set_with_cache(
 
     // One flock spans the whole critical section: every read#1, every
     // validation, and the commit's read#2 → verify → renames (§3 one bracket).
-    let flock = acquire_write_lock(root)?;
+    let flock = acquire_write_lock(root, flock_wait(supplied.as_ref()))?;
     let door = door_cache(root, supplied);
 
     let root_before = observed_root(root, &door)?;
@@ -2452,7 +2473,7 @@ pub fn create_with_cache(
 
     // D9: births serialize on the same write flock as every meridian writer —
     // this also closes the `if_absent` check→rename window for cooperators.
-    let flock = acquire_write_lock(root)?;
+    let flock = acquire_write_lock(root, flock_wait(supplied.as_ref()))?;
     let door = door_cache(root, supplied);
 
     let root_before = observed_root(root, &door)?;
@@ -2654,7 +2675,7 @@ pub fn remove_with_cache(
     // D9: deaths serialize on the same write flock (read-rev CAS →
     // referential check → unlink is ONE critical section like any other
     // write).
-    let flock = acquire_write_lock(root)?;
+    let flock = acquire_write_lock(root, flock_wait(supplied.as_ref()))?;
     let door = door_cache(root, supplied);
 
     // Door-entry observation seeds the cache and answers root_before / the
@@ -2978,7 +2999,7 @@ pub fn lock_write_with_cache(
     path_confined(root, &args.path)?;
 
     // D9: the lock write serializes on the same write flock as every writer.
-    let flock = acquire_write_lock(root)?;
+    let flock = acquire_write_lock(root, flock_wait(supplied.as_ref()))?;
     let door = door_cache(root, supplied);
 
     let before_doc = load_doc(root, &args.path)?;
@@ -3205,15 +3226,15 @@ fn mint_pin(
     // D-B (round 2, one-call): the TARGET root's write flock, taken BEFORE its
     // bytes are read, so the read, the receipt rev-recheck and the promotion
     // landing are serialized against target-root writers by construction. The
-    // acquire is LOCK_NB — it never blocks while the pinning flock is held, so
-    // no hold-and-wait cycle can form; a busy target refuses `workspace_busy`
-    // naming which root is busy.
+    // acquire takes no wait — it never blocks while the pinning flock is
+    // held, so no hold-and-wait cycle can form; a busy target refuses
+    // `workspace_busy` naming which root is busy.
     //
     // The pre-flock rehearsal takes no flock at all: it only reads, and its
     // answer is believed under the flock for byte-identical bytes alone.
     let target_flock = match &target.mount {
         _ if matches!(ask, BlobAsk::Git(_)) => None,
-        Some(name) => Some(acquire_write_lock(&target.root).map_err(|mut e| {
+        Some(name) => Some(acquire_write_lock(&target.root, Duration::ZERO).map_err(|mut e| {
             if e.code == ErrorCode::WorkspaceBusy {
                 e.message = Some(format!(
                     "another meridian writer holds the target root {name}'s \
@@ -4487,14 +4508,22 @@ fn locate_lock(doc: &model::Document) -> Result<Option<std::ops::Range<usize>>, 
     Ok(find_lock(doc)?.map(|found| found.span))
 }
 
-/// Acquire the workspace write flock (D9) with the typed error split: a held
-/// lock (`WouldBlock`, `LOCK_NB`) is the fast `workspace_busy` refusal
-/// (transient — retry); any other lock-file I/O failure maps to
-/// `io_error{cause}`. The hold is timed as `flock.hold.door`.
+/// Acquire the workspace write flock (D9), waiting up to `wait` for a holder
+/// to release it, with the typed error split: a lock still held past the wait
+/// is the `workspace_busy` refusal (transient — retry); any other lock-file
+/// I/O failure maps to `io_error{cause}`. A zero `wait` is the non-blocking
+/// try. The wait is the slow-op ledger's `flock.wait`; the hold is timed as
+/// `flock.hold.door`.
 pub(crate) fn acquire_write_lock(
     root: &fs::WorkspaceRoot,
+    wait: Duration,
 ) -> Result<fs::WriteLock, Box<ErrorBody>> {
-    fs::WriteLock::acquire(root)
+    let waiting = (!wait.is_zero()).then(|| timing::op::phase("flock.wait"));
+    let acquired = fs::WriteLock::acquire_within(root, wait);
+    if let Some(waiting) = waiting {
+        waiting.stop();
+    }
+    acquired
         .map(|lock| lock.timed("flock.hold.door"))
         .map_err(|e| {
             if e.kind() == ErrorKind::WouldBlock {
@@ -7949,7 +7978,8 @@ mod guarded_create_remove {
         // Phase 1: the flock is held elsewhere — the door refuses fast,
         // before reading or unlinking anything.
         {
-            let _held = super::acquire_write_lock(&root).expect("the test takes the flock");
+            let _held = super::acquire_write_lock(&root, std::time::Duration::ZERO)
+                .expect("the test takes the flock");
             let err = remove(
                 &root,
                 None,
@@ -8647,6 +8677,7 @@ mod resident_write_path {
             Some(ResidentDoor {
                 cache: &cache,
                 observe: &observe,
+                flock_wait: std::time::Duration::ZERO,
             }),
         )
         .expect("supplied-cache splice");
@@ -8719,6 +8750,7 @@ mod resident_write_path {
             Some(ResidentDoor {
                 cache: &cache,
                 observe: &observe,
+                flock_wait: std::time::Duration::ZERO,
             }),
         )
         .expect("degrade splice");

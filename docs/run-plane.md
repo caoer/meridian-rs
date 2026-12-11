@@ -1669,10 +1669,12 @@ Executor laws:
  refuses — enforcement-off is not a pass.
 - Local runs serialize under `.meridian/run.lock`, `LOCK_NB`: a held run lock
  is a fast typed "workspace busy" refusal.
-- **The `write.lock` leg waits, bounded.** Every write door takes
- `.meridian/write.lock` `LOCK_EX|LOCK_NB` and refuses a competing writer in
- ≤0.1 ms, with no queue and no engine retry (wire-contract § the batch bound).
- The run plane is a caller of those doors, and waiting is its policy: its two
+- **The `write.lock` leg waits, bounded.** A write door the run plane calls
+ takes `.meridian/write.lock` `LOCK_EX|LOCK_NB` with no wait of its own and
+ refuses a competing writer in ≤0.1 ms, with no queue and no engine retry
+ (wire-contract § the batch bound; the daemon's wire doors wait
+ `DOOR_FLOCK_WAIT` there, and a run-plane door is handed zero, so the two
+ waits never stack). Waiting is the run plane's policy: its two
  in-process acquires — the birth lane's `create` call, the
  delta-mint bracket — retry a `workspace_busy` refusal every 10 ms until
  `MERIDIAN_BUSY_WAIT_MS`
@@ -2111,7 +2113,7 @@ registry: slow op run duration_us=10310944 started_unix_ms=1792405850330 on /ws 
 | `memo.stamps` | `Registry::patched_cache_within` | binding or unbinding the memo's §6.3 stamp plane against the workspace ring epoch |
 | `ring.state.wait` | `WorkspaceRing::state` | waiting for a workspace ring's state mutex (held across watcher reconcile and delta classification) |
 | `cookie.wait` | `feed::WorkspaceFeed` barrier | the §6.4 cookie barrier: the wait for the watcher to deliver the sentinel event, at most `DOOR_COOKIE_TIMEOUT` (2 s) on the read plane |
-| `flock.wait` | `run::executor` (delta-mint bracket), `registry::ring` (priming) | waiting to take `.meridian/write.lock`; the hold after it is `flock.hold.<holder>` |
+| `flock.wait` | `run::executor` (delta-mint bracket), `registry::ring` (priming), `wire_serve::write` (a daemon wire door, at most `DOOR_FLOCK_WAIT`) | waiting to take `.meridian/write.lock`; the hold after it is `flock.hold.<holder>` |
 | `warm.flight.wait` | `Registry::enter_warm_flight` | waiting for another caller's rebuild of the same `(workspace, fingerprint)` (the prewarm sweep's, after a batch moved the root) instead of running a second one |
 | `warm.build` | `Registry::warm_generation` | rebuilding the resident engine generation for a moved fingerprint (`resident_pass`, `fs::update_corpus`, or cold `fs::build_corpus`) |
 | `warm.release` | `Registry::warm_generation` | releasing the replaced engine generation and charging the residency host floor after publishing the new generation |

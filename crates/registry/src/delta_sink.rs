@@ -168,6 +168,7 @@ impl run::executor::BirthDoor for RingSink<'_> {
             Some(wire_serve::write::ResidentDoor {
                 cache: &cache,
                 observe: &observe,
+                flock_wait: std::time::Duration::ZERO,
             }),
         )
     }

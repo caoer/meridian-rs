@@ -690,6 +690,7 @@ impl ScriptHost for LiveHost<'_> {
             Some(wire_serve::write::ResidentDoor {
                 cache: &cache,
                 observe: &observe,
+                flock_wait: std::time::Duration::ZERO,
             }),
         )
         .map_err(|e| refuse(format!("put: {}", error_text(&e))))?;
@@ -1065,6 +1066,7 @@ fn commit(
                 Some(wire_serve::write::ResidentDoor {
                     cache: &cache,
                     observe: &observe,
+                    flock_wait: std::time::Duration::ZERO,
                 }),
             )
         } else {
@@ -1089,6 +1091,7 @@ fn commit(
                 Some(wire_serve::write::ResidentDoor {
                     cache: &cache,
                     observe: &observe,
+                    flock_wait: std::time::Duration::ZERO,
                 }),
             )
         }
@@ -2480,6 +2483,7 @@ mod tests {
             Some(wire_serve::write::ResidentDoor {
                 cache: &cache,
                 observe: &observe,
+                flock_wait: std::time::Duration::ZERO,
             }),
         )
         .expect("client B's guarded commit lands — the world had not moved for B");
