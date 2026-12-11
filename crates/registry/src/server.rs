@@ -3790,12 +3790,11 @@ fn warm_engine_read_after_gate<R>(
     answer
 }
 
-/// Named-document read door (`toc`, `cat`, `extract`, `read`): while a batch
-/// apply or corpus rebuild is active (or a large pending batch is queued on
-/// the live feed), serve from the last vouched resident engine when the named
-/// document and domain config still match that engine's leaf digests on disk.
-/// Otherwise run the named-document sight check and full
-/// [`warm_engine_read_after_gate`].
+/// Named-document read door (`toc`, `cat`, `extract`, `read`): serve from the
+/// last vouched resident engine whenever the named document and domain config
+/// still match that engine's leaf digests on disk (merkle-spec, named reads
+/// depend on the named record). Otherwise run the named-document sight check
+/// and full [`warm_engine_read_after_gate`].
 fn warm_engine_read_named<R>(
     registry: &Registry,
     canonical: &Path,
@@ -3805,7 +3804,7 @@ fn warm_engine_read_named<R>(
     cold_gate_wire(registry, canonical)?;
     let rel = Path::new(&path.0);
     let bypass = timing::op::phase("read.last_vouched");
-    if let Some(engine) = registry.vouched_engine_during_batch(canonical, rel) {
+    if let Some(engine) = registry.vouched_engine_for_named_read(canonical, rel) {
         let serving = timing::op::phase("read.serve");
         let answer = f(&engine);
         serving.stop();
@@ -6188,7 +6187,7 @@ mod read_during_batch_apply_tests {
         assert!(
             server
                 .registry()
-                .vouched_engine_during_batch(&ws, Path::new("hooks.md"))
+                .vouched_engine_for_named_read(&ws, Path::new("hooks.md"))
                 .is_none(),
             "domain config change must fall through to the full currency pass"
         );
@@ -6232,6 +6231,78 @@ mod read_during_batch_apply_tests {
             release_tx.send(()).unwrap();
             builder.join().unwrap().unwrap();
         });
+        server.shutdown();
+    }
+
+    /// Ruling C1, first step: with no batch apply, no rebuild and nothing
+    /// large pending, a named read whose record matches the resident engine on
+    /// disk is answered from it while the whole-tree pass cannot complete (a
+    /// rebuild for another record's edit is parked), stamped with the last
+    /// vouched root.
+    #[test]
+    fn a_named_read_outside_a_batch_serves_while_the_whole_tree_pass_is_parked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = write_ws(
+            &tmp,
+            &[
+                ("hooks.md", "# Hooks\n\nsteady\n"),
+                ("other.md", "# Other\n\nv1\n"),
+            ],
+        );
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let sock = server.socket_path().to_path_buf();
+        server.registry().warm_or_build(&ws).unwrap();
+        let vouched_root = server
+            .registry()
+            .engine_snapshot(&ws)
+            .unwrap()
+            .at_fingerprint
+            .0
+            .clone();
+
+        std::fs::write(ws.join("other.md"), "# Other\n\nv2\n").unwrap();
+        let (arrived_tx, _arrived_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        *server.registry().pause_before_insert.lock().unwrap() = Some((arrived_tx, release_rx));
+
+        let (answer_tx, answer_rx) = mpsc::channel();
+        let (sock2, ws2) = (sock.clone(), ws.clone());
+        let reader = std::thread::spawn(move || {
+            let read = call(&sock2, &ws2, &json!({"op":"read","path":"hooks.md"}));
+            let _ = answer_tx.send(read);
+        });
+        let answered = answer_rx.recv_timeout(Duration::from_secs(5));
+        drop(release_tx);
+        reader.join().unwrap();
+        let read = answered
+            .expect("a named read of a matching record must not wait on the whole-tree pass");
+        assert_eq!(read["ok"], json!(true), "{read}");
+        assert_eq!(read["body"]["fingerprint"], json!(vouched_root));
+        server.registry().pause_before_insert.lock().unwrap().take();
+        server.shutdown();
+    }
+
+    /// A named read whose record differs on disk from the resident engine is
+    /// never answered from it: it runs the full pass and sees the new bytes.
+    #[test]
+    fn a_named_read_of_a_changed_record_is_not_answered_from_memory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = write_ws(&tmp, &[("hooks.md", "# Hooks\n\nold body\n")]);
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let sock = server.socket_path().to_path_buf();
+        server.registry().warm_or_build(&ws).unwrap();
+
+        std::fs::write(ws.join("hooks.md"), "# Hooks\n\nnew body\n").unwrap();
+        assert!(
+            server
+                .registry()
+                .vouched_engine_for_named_read(&ws, Path::new("hooks.md"))
+                .is_none(),
+            "a record whose bytes moved must not be served from the resident engine"
+        );
+        let cat = call(&sock, &ws, &json!({"op":"cat","path":"hooks.md"}));
+        assert_eq!(cat["ok"], json!(true), "{cat}");
+        assert!(cat.to_string().contains("new body"), "{cat}");
         server.shutdown();
     }
 

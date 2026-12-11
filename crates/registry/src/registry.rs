@@ -2723,17 +2723,15 @@ impl Registry {
     }
 
     /// Return the last vouched resident engine for a named-document read
-    /// (`toc`, `cat`, `extract`, `read`) while a batch apply or corpus rebuild
-    /// is active (or a large pending batch is queued on the live feed),
-    /// provided the named document and domain config still match that engine's
-    /// vouched leaf digests byte-for-byte on disk.
+    /// (`toc`, `cat`, `extract`, `read`) when the named document and domain
+    /// config still match that engine's vouched leaf digests byte-for-byte on
+    /// disk — always, whether or not a batch apply or corpus rebuild is
+    /// running (merkle-spec, named reads depend on the named record).
     ///
-    /// Returns `None` whenever the read must see the apply:
+    /// Returns `None` whenever the read must run the full currency pass:
     /// - no resident engine (cold or reaped workspace)
     /// - the live feed has an unabsorbed doubt collapse, or the memo's guard
     ///   currency is untrusted when observable (so Law A-3c floor checks run)
-    /// - neither an active memo hold, an active warm flight, nor a large
-    ///   pending dirty-path batch (`>= BATCH_APPLY_THRESHOLD`)
     /// - the named document is absent from `engine.leaves`, is no longer a
     ///   regular file with no symlink ancestors, or its on-disk bytes differ
     ///   from `engine.leaves[rel]`
@@ -2744,7 +2742,7 @@ impl Registry {
     /// already running, kicks a single-flight background warm so the apply
     /// lands off this read's thread. If no background substrate is bound
     /// (in-process lane), returns `None` so the caller runs the refresh.
-    pub(crate) fn vouched_engine_during_batch(
+    pub(crate) fn vouched_engine_for_named_read(
         &self,
         canonical: &Path,
         rel: &Path,
@@ -2785,9 +2783,6 @@ impl Registry {
                 .unwrap_or_else(PoisonError::into_inner);
             flights.live.keys().any(|(ws, _)| ws == canonical)
         };
-        if !(memo_busy || rebuild_in_flight || batch_pending) {
-            return None;
-        }
         if !named_doc_matches_engine(canonical, rel, &engine) {
             return None;
         }
