@@ -4489,8 +4489,10 @@ fn locate_lock(doc: &model::Document) -> Result<Option<std::ops::Range<usize>>, 
 
 /// Acquire the workspace write flock (D9) with the typed error split: a held
 /// lock (`WouldBlock`, `LOCK_NB`) is the fast `workspace_busy` refusal
-/// (transient — retry); any other lock-file I/O failure maps to
-/// `io_error{cause}`. The hold is timed as `flock.hold.door`.
+/// (transient — retry), its message naming the holder and how long it has
+/// held when the holder is this process's own ([`fs::WriteLock::holder`]);
+/// any other lock-file I/O failure maps to `io_error{cause}`. The hold is
+/// timed as `flock.hold.door`.
 pub(crate) fn acquire_write_lock(
     root: &fs::WorkspaceRoot,
 ) -> Result<fs::WriteLock, Box<ErrorBody>> {
@@ -4499,9 +4501,16 @@ pub(crate) fn acquire_write_lock(
         .map_err(|e| {
             if e.kind() == ErrorKind::WouldBlock {
                 let mut w = ErrorBody::new(ErrorCode::WorkspaceBusy);
-                w.message = Some(
-                    "another meridian writer holds .meridian/write.lock — transient; retry".into(),
-                );
+                let holder = match fs::WriteLock::holder(root) {
+                    Some((name, held)) => format!(
+                        " (held {:.1} s so far by this process's {name})",
+                        held.as_secs_f64()
+                    ),
+                    None => " (holder unknown to this process)".to_owned(),
+                };
+                w.message = Some(format!(
+                    "another meridian writer holds .meridian/write.lock — transient; retry{holder}"
+                ));
                 Box::new(w)
             } else {
                 let mut w = ErrorBody::new(ErrorCode::IoError);
@@ -7924,6 +7933,43 @@ mod guarded_create_remove {
         assert_eq!(err.code, ErrorCode::RootMismatch);
         assert_eq!(err.recovery, Recovery::Resync);
         assert!(dir.path().join("notes/victim.md").exists());
+    }
+
+    /// A refused door says who kept it out. A holder that named itself in this
+    /// process (every daemon holder does, `WriteLock::timed`) is named with
+    /// how long it has held; any other holder is stated as unknown, never
+    /// guessed.
+    ///
+    /// *Mutation:* drop the holder lookup from `acquire_write_lock` — the
+    /// message ends at "retry" and names nobody.
+    #[test]
+    fn a_refused_door_names_the_holder_of_the_flock() {
+        const REFUSAL: &str =
+            "another meridian writer holds .meridian/write.lock — transient; retry";
+        let (_dir, root) = ws();
+        let refused = |root: &fs::WorkspaceRoot| {
+            create(root, None, &create_args("notes/late.md", "# Late\n"), &[])
+                .expect_err("a held flock refuses the door")
+        };
+        {
+            let _door = super::acquire_write_lock(&root).expect("a door takes the flock");
+            let err = refused(&root);
+            assert_eq!(err.code, ErrorCode::WorkspaceBusy);
+            let message = err.message.unwrap_or_default();
+            assert!(
+                message.starts_with(&format!("{REFUSAL} (held "))
+                    && message.ends_with(" s so far by this process's door)"),
+                "the refusal names the door that holds the flock: {message}"
+            );
+        }
+        let _untimed = fs::WriteLock::acquire(&root).expect("an unnamed holder");
+        let err = refused(&root);
+        assert_eq!(err.code, ErrorCode::WorkspaceBusy);
+        assert_eq!(
+            err.message.as_deref(),
+            Some(format!("{REFUSAL} (holder unknown to this process)").as_str()),
+            "a released door's name is gone, and an unnamed holder is not guessed"
+        );
     }
 
     /// § A.3, receipted not argued: the referential check and the unlink share
