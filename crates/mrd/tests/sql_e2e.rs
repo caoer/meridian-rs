@@ -1001,7 +1001,7 @@ fn ordinary_query_edit_overlap_succeeds_through_the_cli() {
         let started = Instant::now();
         let answer = call(serde_json::json!({"id":1,"op":"sql","query":
             "WITH RECURSIVE spin(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM spin WHERE i<40000) SELECT count(*)::BIGINT FROM spin"}));
-        (started.elapsed(), answer)
+        (started.elapsed(), Instant::now(), answer)
     });
     std::thread::sleep(Duration::from_millis(750));
     assert!(!holder.is_finished(), "query must be executing at the edit");
@@ -1009,13 +1009,20 @@ fn ordinary_query_edit_overlap_succeeds_through_the_cli() {
     let started = Instant::now();
     let out = sb.run(&ws, &["sql", "--json", query]);
     let elapsed = started.elapsed();
-    let (held, answer) = holder.join().unwrap();
+    let (held, held_until, answer) = holder.join().unwrap();
     server.shutdown();
     eprintln!(
         "ordinary overlap: holder={held:?}, cli={elapsed:?}, exit={:?}",
         out.status.code()
     );
-    assert!(held > Duration::from_millis(1500));
+    // The overlap itself, not a wall-time proxy for it: the held query was
+    // still executing when the CLI asked (pipeline 3535 finished the spin in
+    // 1.42 s, after the CLI call, and a `held > 1.5 s` bound called that red).
+    assert!(
+        held_until > started,
+        "the held query answered before the CLI asked, so nothing overlapped: \
+         holder={held:?}"
+    );
     assert_eq!(answer["ok"], true);
     assert_eq!(
         out.status.code(),
