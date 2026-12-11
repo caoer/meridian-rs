@@ -9497,3 +9497,57 @@ mod create_props_door {
         );
     }
 }
+
+#[cfg(test)]
+mod pin_proof_gate_malformed {
+    use wire::{ErrorCode, HpathSeg, Path, PinSpec, ReadSel};
+
+    use super::pin_proof_gate;
+
+    /// The token a sections read served on a roster's `Standing context`, and
+    /// the same token as a seat carried it with one digit dropped (memo
+    /// `roster-standing-context-pin-proof-mismatch`, 63 hex digits).
+    const SERVED: &str =
+        "fp1.span2.b3.af9b31b85a5c414efa02f111b18930a51a918642c375b7586afe0e85e507e5ed";
+    const CUT: &str =
+        "fp1.span2.b3.af9b31b85a5c414efa02f111b8930a51a918642c375b7586afe0e85e507e5ed";
+
+    /// A cut token is bad input: the refusal names the malformed digest and
+    /// its length, never "the content moved since your read" — even when the
+    /// caller's `sec_rev` is stale, which would otherwise read as a moved world.
+    #[test]
+    fn a_token_cut_while_copying_is_named_malformed_not_a_moved_world() {
+        let target = Path("rosters/worker.md".into());
+        for sec_rev in [None, Some("0000000000000000".to_owned())] {
+            let spec = PinSpec {
+                target: target.clone(),
+                selector: ReadSel::Hpath {
+                    hpath: vec![HpathSeg {
+                        h: "Standing context".into(),
+                        n: None,
+                    }],
+                },
+                vibe: None,
+                fingerprint: Some(CUT.into()),
+                sec_rev,
+                retire: None,
+            };
+            let err = pin_proof_gate(
+                &spec,
+                Some("agent:d13f04d7"),
+                &target,
+                "worker/Standing context",
+                SERVED,
+                "1111111111111111",
+            )
+            .expect_err("a cut token refuses");
+            assert_eq!(err.code, ErrorCode::PinProofRequired);
+            let msg = err.message.as_deref().expect("message");
+            assert!(
+                msg.contains("not a well-formed fingerprint") && msg.contains("63 characters"),
+                "names the malformed token and its length: {msg}"
+            );
+            assert!(!msg.contains("moved"), "never a moved world: {msg}");
+        }
+    }
+}

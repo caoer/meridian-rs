@@ -1547,6 +1547,12 @@ side-effect-free: the composed `read` op has no `actor` field.
   `pin_proof_required`, naming both possibilities (the content moved since the
   read, or the token is not from a read of this section), one round trip. Bad
   input is never spoken as a moved world (§ A.7 precedent).
+- **A token that is not well-formed is named as such, ahead of the split.** A
+  proof `model::fingerprint::parse_fingerprint` does not accept — a `b3` digest
+  that is not exactly 64 hex, the shape of a token cut while being copied —
+  refuses `pin_proof_required` saying the token is malformed, with its digest
+  length beside the 64 a served one carries. A malformed token is bad input
+  whatever `sec_rev` says, so it never reaches the moved-world arm.
 - **Script verifies nothing:** no pin, no proof vocabulary; its commit premise
   is the engine-computed touch set (§ A.7).
 - **Proof is content-bound, not identity-bound:** identity decides only whether
