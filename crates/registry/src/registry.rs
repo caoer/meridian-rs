@@ -5895,18 +5895,18 @@ mod engine_tests {
         );
     }
 
-    /// § A.11 entry currency under a revert: the corpus moves v1 → v2 → v1
-    /// (a member is born and removed again) while a rebuild at v2 is parked
-    /// before its insert. A `sql` call accepted after the revert validates
-    /// the resident v1; then the parked rebuild lands, because the guard
-    /// compares content fingerprints and the resident equals its witness
-    /// again. The call still answers the v1 rows at the fold it took: it
-    /// serves from the generation its own warm returned.
+    /// The engines map under a revert: the corpus moves v1 → v2 → v1 (a
+    /// member is born and removed again) while a rebuild at v2 is parked
+    /// before its insert. A call accepted after the revert validates the
+    /// resident v1; the parked rebuild, released, must not land v2 over it —
+    /// the resident equals its witness again, and only the order of the
+    /// passes tells the two v1s apart. Readers that do not warm first serve
+    /// the map as it stands.
     ///
-    /// *Mutation:* serve from `engine_snapshot` instead — the call answers
-    /// the removed member's row at v2, `STALE`.
+    /// *Mutation:* drop the observation check from the install guard — the
+    /// map holds v2, a member no longer on disk.
     #[test]
-    fn a_sql_call_answers_at_its_own_fold_when_a_reverted_rebuild_lands_under_it() {
+    fn a_parked_rebuild_never_lands_over_a_reverted_corpus() {
         let home = tempfile::tempdir().unwrap();
         let reg = Arc::new(registry_in(home.path()));
         let ws = write_ws(home.path(), &[("a.md", "# A\n")]);
@@ -5927,50 +5927,20 @@ mod engine_tests {
         };
         arrived.recv().expect("a rebuild parked with its v2 build");
 
-        // The revert is acknowledged; then the call is accepted and warms.
+        // The revert is acknowledged; then a call is accepted and warms.
         fs::remove_file(ws.join("b.md")).unwrap();
-        let (entry, engine) = reg.warm_generation(&ws).unwrap();
         assert_eq!(
-            entry,
+            reg.warm_or_build(&ws).unwrap(),
             WarmOutcome::Reused,
             "the resident v1 is current again"
         );
         release.send(()).unwrap();
         parked.join().unwrap().unwrap();
-        assert_ne!(
+        assert_eq!(
             reg.engine_snapshot(&canonical).unwrap().at_fingerprint,
             v1,
-            "the parked v2 rebuild landed over the validated v1: the case under test"
+            "the parked v2 rebuild did not land over the validated v1"
         );
-
-        let answered = crate::sql_op::serve(
-            &reg,
-            &canonical,
-            &engine,
-            "SELECT path FROM doc ORDER BY path",
-            &|| false,
-            None,
-        )
-        .expect("the call answers");
-        let wire::ResponseBody::Sql {
-            as_of_fingerprint,
-            state,
-            rows,
-            ..
-        } = answered
-        else {
-            panic!("a sql body");
-        };
-        assert_eq!(
-            rows,
-            vec![vec![serde_json::json!("a.md")]],
-            "the rows carry the acknowledged removal of b.md"
-        );
-        assert_eq!(
-            as_of_fingerprint, v1.0,
-            "at the fold the call took after it was accepted"
-        );
-        assert_eq!(state, "FRESH_AT_SAMPLE", "and disk is still at that fold");
     }
 
     /// §3.2: a fast-failing rebuild surfaces its cause TO THE KICKING ASK
