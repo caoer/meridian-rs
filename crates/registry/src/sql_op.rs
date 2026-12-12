@@ -349,6 +349,31 @@ pub(crate) fn serve(
     }
 }
 
+/// Sync the workspace's resident `SqlStore` to `engine`'s generation and open
+/// a held read handle for middleware `ctx.sql` (C1 Unit 6). Reuses the same
+/// incremental O(changed) append and retirement-recovery path as [`serve`].
+///
+/// # Errors
+/// Store open, append, or lock-timeout failure formatted as a string for the
+/// middleware `ctx.sql` seam.
+pub(crate) fn sync_and_open_read_for_middleware(
+    registry: &Registry,
+    ws: &Path,
+    engine: &crate::engine::WorkspaceEngine,
+) -> Result<view::store::SqlRead, String> {
+    let pair = with_appender(registry, ws, engine, |append| {
+        sync_and_open_read(registry, ws, append, &|| false, None)
+    })
+    .map_err(|e| {
+        e.message
+            .unwrap_or_else(|| format!("sql store error ({:?})", e.code))
+    })?;
+    let Some((_, read)) = pair else {
+        return Err("sql store read interrupted".to_owned());
+    };
+    Ok(read)
+}
+
 /// Acquire the workspace's `SqlStore` mutex, sync the catalog, and open a held
 /// read handle (`None` when the caller disconnected before the sync ran).
 type HeldReadPair = (

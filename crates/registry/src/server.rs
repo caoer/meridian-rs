@@ -3378,6 +3378,7 @@ fn dispatch_read(
             let cache = write_door_memo(registry, ws)?;
             let plane = crate::ring::DoorPlane::new(registry, &ws_root, &ring, &cache);
             let observe = || plane.chain_head();
+            let sql_world = crate::mw_sql::ResidentSql::new(registry, ws, &cache);
             let out = wire_serve::write::splice(
                 &ws_root,
                 Some(&plane),
@@ -3386,6 +3387,7 @@ fn dispatch_read(
                 Some(wire_serve::write::ResidentDoor {
                     cache: &cache,
                     observe: &observe,
+                    sql_world: Some(&sql_world),
                 }),
             )?;
             Ok(out.body)
@@ -3431,6 +3433,7 @@ fn dispatch_read(
                 Some(wire_serve::write::ResidentDoor {
                     cache: &cache,
                     observe: &observe,
+                    sql_world: None,
                 }),
             )?;
             Ok(out.body)
@@ -3466,6 +3469,7 @@ fn dispatch_read(
             let cache = write_door_memo(registry, ws)?;
             let plane = crate::ring::DoorPlane::new(registry, &ws_root, &ring, &cache);
             let observe = || plane.chain_head();
+            let sql_world = crate::mw_sql::ResidentSql::new(registry, ws, &cache);
             let out = wire_serve::write::create_with_cache(
                 &ws_root,
                 Some(&plane),
@@ -3474,6 +3478,7 @@ fn dispatch_read(
                 Some(wire_serve::write::ResidentDoor {
                     cache: &cache,
                     observe: &observe,
+                    sql_world: Some(&sql_world),
                 }),
             )?;
             Ok(wire_serve::write::create_response(path, &out))
@@ -3513,6 +3518,7 @@ fn dispatch_read(
                 Some(wire_serve::write::ResidentDoor {
                     cache: &cache,
                     observe: &observe,
+                    sql_world: None,
                 }),
             )?;
             Ok(wire_serve::write::remove_response(path, &out))

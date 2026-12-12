@@ -11,13 +11,199 @@
 //! given docs and dropped with the door run's world; no later writer is
 //! visible.
 
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::{Arc, PoisonError};
+
+use model::catalog::DocumentCatalog as _;
 use policy::{SqlRow, SqlValue};
 use view::duckdb::Connection;
-use wire_serve::middleware::SqlProjection;
+use wire_serve::middleware::{ResidentSqlSnapshot, ResidentSqlWorld, SqlProjection};
 
 /// Install the backend into the write door. Idempotent; call at startup.
 pub fn install() {
     wire_serve::middleware::install_sql_backend(build);
+}
+
+/// Resident-daemon `ctx.sql` snapshot provider (C1 Unit 6): answers middleware
+/// `ctx.sql` queries from the workspace's resident [`view::store::SqlStore`]
+/// shadowed by pending bytes in connection-private `temp.*` views, instead of
+/// re-parsing the whole domain from disk.
+pub(crate) struct ResidentSql<'a> {
+    registry: &'a crate::Registry,
+    ws: &'a Path,
+    cache: &'a wire_serve::write::WriteCache,
+}
+
+impl<'a> ResidentSql<'a> {
+    #[must_use]
+    pub(crate) fn new(
+        registry: &'a crate::Registry,
+        ws: &'a Path,
+        cache: &'a wire_serve::write::WriteCache,
+    ) -> Self {
+        ResidentSql {
+            registry,
+            ws,
+            cache,
+        }
+    }
+
+    /// Zero-parse fast path: when the daemon's memo mirror, warm engine, and
+    /// open `SqlStore` are already pinned at the exact same chain head, open a
+    /// held read immediately without running a currency pass or `sync_catalog`.
+    fn try_fast_snapshot(&self) -> Option<Box<dyn ResidentSqlSnapshot>> {
+        let head = {
+            let mirror = self.cache.try_lock().ok()?.served_mirror();
+            mirror
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()?
+        };
+        let engine = self.registry.engine_snapshot_nowait(self.ws)?;
+        if engine.at_fingerprint.0 != head.0 {
+            return None;
+        }
+        let store = self.registry.open_sql_store(self.ws)?;
+        let guard = store.try_lock().ok()?;
+        if guard.is_retired() {
+            return None;
+        }
+        let pin = guard.pin().ok()??;
+        if pin.fingerprint != head.0 {
+            return None;
+        }
+        let read = guard.begin_held_read(&store).ok()?;
+        drop(guard);
+        Some(Box::new(ResidentSnapshot {
+            read,
+            head: wire::Root(head.0),
+            engine,
+        }))
+    }
+}
+
+impl ResidentSqlWorld for ResidentSql<'_> {
+    fn open_snapshot(&self) -> Result<Option<Box<dyn ResidentSqlSnapshot>>, String> {
+        if let Some(fast) = self.try_fast_snapshot() {
+            return Ok(Some(fast));
+        }
+        let (_, engine) = self
+            .registry
+            .warm_generation(self.ws)
+            .map_err(|e| format!("cannot warm the corpus for ctx.sql: {e}"))?;
+        let read =
+            crate::sql_op::sync_and_open_read_for_middleware(self.registry, self.ws, &engine)?;
+        Ok(Some(Box::new(ResidentSnapshot {
+            read,
+            head: wire::Root(engine.at_fingerprint.0.clone()),
+            engine,
+        })))
+    }
+}
+
+/// One pinned snapshot of the resident query store, reusable across middleware
+/// rows of one evaluation attempt.
+struct ResidentSnapshot {
+    read: view::store::SqlRead,
+    head: wire::Root,
+    engine: Arc<crate::engine::WorkspaceEngine>,
+}
+
+/// Minimal `NameCorpus` combining the resident engine with pending overlay
+/// documents for link resolution on pending docs.
+#[derive(Debug)]
+struct OverlayNameCorpus<'a> {
+    engine: &'a crate::engine::WorkspaceEngine,
+    pending: &'a BTreeMap<String, Arc<model::Document>>,
+}
+
+impl model::catalog::NameCorpus for OverlayNameCorpus<'_> {
+    fn contains(&self, root: Option<&addr::MountName>, path: &str) -> bool {
+        match root {
+            None => self.pending.contains_key(path) || self.engine.revision(path).is_some(),
+            Some(_) => false,
+        }
+    }
+
+    fn root_index(&self, _root: &addr::MountName) -> Option<&model::CorpusIndex> {
+        None
+    }
+}
+
+impl ResidentSqlSnapshot for ResidentSnapshot {
+    fn head(&self) -> &wire::Root {
+        &self.head
+    }
+
+    fn overlay(
+        &self,
+        pending: &BTreeMap<String, Arc<model::Document>>,
+    ) -> Result<Box<dyn SqlProjection>, String> {
+        let projecting = timing::phase("mw.sql.project");
+        let needs_overlay_index = pending.iter().any(|(path, doc)| {
+            if self.engine.revision(path).is_none() {
+                return true;
+            }
+            let new_aliases = model::doc_aliases(doc);
+            let old_aliases = self
+                .engine
+                .pin_read(path)
+                .ok()
+                .flatten()
+                .and_then(|lease| lease.document().ok().map(model::doc_aliases));
+            old_aliases.as_deref() != Some(new_aliases.as_slice())
+        });
+        let owned_index = if needs_overlay_index {
+            let mut idx = (*self.engine.index).clone();
+            for (path, doc) in pending {
+                if let Some(old_aliases) = self
+                    .engine
+                    .pin_read(path)
+                    .ok()
+                    .flatten()
+                    .and_then(|lease| lease.document().ok().map(model::doc_aliases))
+                {
+                    idx.remove_aliases(path, &old_aliases);
+                }
+                idx.insert(path, doc);
+            }
+            Some(idx)
+        } else {
+            None
+        };
+        let index_ref = owned_index.as_ref().unwrap_or(&self.engine.index);
+        let corpus = OverlayNameCorpus {
+            engine: &self.engine,
+            pending,
+        };
+        let overlay = self
+            .read
+            .open_overlay(pending, index_ref, &corpus, None, None)
+            .map_err(|e| e.to_string())?;
+        projecting.stop();
+        Ok(Box::new(ResidentProjection { overlay }))
+    }
+}
+
+struct ResidentProjection {
+    overlay: view::store::SqlOverlay,
+}
+
+impl SqlProjection for ResidentProjection {
+    fn query(&mut self, query: &str) -> Result<Vec<SqlRow>, String> {
+        let querying = timing::phase("mw.sql.query");
+        let out = self
+            .overlay
+            .query_with(query, select)
+            .map_err(|e| e.to_string())?;
+        querying.stop();
+        out
+    }
+
+    fn spent(&self) -> bool {
+        self.overlay.spent()
+    }
 }
 
 /// One overlay world's projection: the built database, the name it is the
@@ -252,5 +438,220 @@ mod tests {
             p.query(text).expect("the call still answers");
             assert!(p.spent(), "`{text}` spends the projection");
         }
+    }
+
+    /// Proof Test 3 (C1 Unit 6): middleware `ctx.sql` running through the
+    /// resident daemon (`ResidentDoor` + `ResidentSql`) answers from the
+    /// resident `view::store::SqlStore` shadowed by pending bytes in `temp.*`
+    /// views — performing ZERO whole-corpus disk parses — on both `splice`
+    /// (including secondary rule writes) and `create` (birth middleware).
+    #[test]
+    fn resident_ctx_sql_uses_sql_store_without_whole_corpus_disk_parse() {
+        use policy::armed::Mode;
+        use std::collections::BTreeMap;
+        use wire::{Edit, EditShape, Path, PutAt, SecRef};
+        use wire_serve::write::{CreateArgs, ResidentDoor, SpliceArgs, create_with_cache, splice};
+
+        let home = tempfile::tempdir().expect("registry home");
+        let ws_dir = tempfile::tempdir().expect("workspace");
+        let canonical = workspace::canonicalize(ws_dir.path()).expect("canonicalize");
+        let root = fs::WorkspaceRoot(canonical.clone());
+
+        let write_page = |rel: &str, bytes: &str| {
+            let full = canonical.join(rel);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, bytes).unwrap();
+        };
+
+        write_page("tasks/handoff.md", "---\nstatus: open\n---\n# Handoff\n");
+        write_page("agents/a1.md", "---\nreports-to: old-leader\n---\n# a1\n");
+        write_page("agents/a2.md", "---\nreports-to: old-leader\n---\n# a2\n");
+        write_page("agents/a3.md", "---\nreports-to: other\n---\n# a3\n");
+        for i in 0..10 {
+            write_page(
+                &format!("notes/n{i}.md"),
+                &format!("---\ntag: bg\n---\n# N{i}\n"),
+            );
+        }
+
+        // Middleware rule on `tasks/**` queries BOTH the pending modified
+        // target (`status = 'review'`) AND existing corpus docs (`agents/*`),
+        // then stamps self and repoints matching agents.
+        let rule_src = "\
+def middleware(ctx):
+    if ctx.op == \"create\":
+        self_rows = ctx.sql(\"SELECT value FROM frontmatter WHERE path = '\" + ctx.after.path + \"' AND key = 'kind'\")
+        bg_rows = ctx.sql(\"SELECT COUNT(*) AS n FROM frontmatter WHERE key = 'tag' AND value = 'bg'\")
+        set_field(path = ctx.after.path, key = \"seen_kind\", value = str(self_rows[0][\"value\"]))
+        set_field(path = ctx.after.path, key = \"bg_count\", value = str(bg_rows[0][\"n\"]))
+        return
+    self_status = ctx.sql(\"SELECT value FROM frontmatter WHERE path = '\" + ctx.after.path + \"' AND key = 'status'\")
+    set_field(path = ctx.after.path, key = \"pending_seen\", value = str(self_status[0][\"value\"]))
+    rows = ctx.sql(\"SELECT path FROM frontmatter WHERE key = 'reports-to' AND value = 'old-leader' ORDER BY path\")
+    for row in rows:
+        set_field(path = row[\"path\"], key = \"reports-to\", value = \"new-leader\")
+";
+        let rule_page = format!(
+            "---\ntags: [type/rule, rules/middleware]\nid: 000-resident-sql\npaths:\n  - tasks/**\n---\n\n\
+             # 000-resident-sql\n\n```starlark\n{rule_src}```\n"
+        );
+        write_page("rules/resident-sql.md", &rule_page);
+        let pages = [(
+            "rules/resident-sql.md",
+            rule_page.as_str(),
+            "000-resident-sql",
+            Mode::Block,
+        )];
+        let index =
+            policy::RuleIndex::discover(pages.iter().map(|(p, bytes, ..)| policy::PageRef {
+                layer: policy::ScopeLayer::Workspace,
+                page: p,
+                bytes,
+            }));
+        let source: BTreeMap<String, String> = pages
+            .iter()
+            .map(|(p, bytes, ..)| ((*p).to_string(), (*bytes).to_string()))
+            .collect();
+        let artifact = policy::armed::arm(
+            &index,
+            &policy::armed::ArmRoot::workspace(),
+            pages
+                .iter()
+                .map(|(_, bytes, id, mode)| policy::armed::ArmRequest {
+                    id: policy::RuleId::parse(id).expect("legal id"),
+                    mode: *mode,
+                    attested_rev: policy::page_rev(bytes),
+                }),
+            &source,
+            policy::CheckLimits::default(),
+        )
+        .expect("arm rule")
+        .render();
+        write_page(fs::domain::ARMED_RULES_PATH, &artifact);
+        write_page(fs::domain::ATTESTED_MARKER_PATH, "");
+
+        let registry = crate::Registry::new(
+            crate::state::StateStore::new(home.path().join("state.json")),
+            home.path().join("cache"),
+            Vec::new(),
+        );
+        let ring = registry.ring(&canonical);
+        let cache = registry.domain_cache(&canonical);
+        let plane = crate::ring::DoorPlane::new(&registry, &root, &ring, &cache);
+        let observe = || plane.chain_head();
+        let sql_world = super::ResidentSql::new(&registry, &canonical, &cache);
+
+        let parses_before = wire_serve::middleware::disk_parse_count();
+        let out = splice(
+            &root,
+            Some(&plane),
+            &SpliceArgs {
+                premises: Vec::new(),
+                id: None,
+                origin: wire_serve::guard::Origin::InProcess,
+                path: Path("tasks/handoff.md".into()),
+                actor: Some("agent:unit6".into()),
+                now: None,
+                receipt: None,
+                if_root: None,
+                dry: false,
+                force: false,
+                edits: vec![Edit {
+                    target: SecRef::FmKey {
+                        fm_key: "status".into(),
+                    },
+                    edit: EditShape::Put {
+                        at: PutAt::Upsert,
+                        text: "review".into(),
+                    },
+                    if_node_rev: None,
+                }],
+                plan_edits: Vec::new(),
+                pin: None,
+                fields: BTreeMap::default(),
+            },
+            &[],
+            Some(ResidentDoor {
+                cache: &cache,
+                observe: &observe,
+                sql_world: Some(&sql_world),
+            }),
+        )
+        .expect("resident-sql splice commits");
+
+        assert_eq!(
+            wire_serve::middleware::disk_parse_count(),
+            parses_before,
+            "resident ctx.sql must NOT perform a whole-corpus disk parse"
+        );
+        assert!(
+            registry.open_sql_store(&canonical).is_some(),
+            "resident SqlStore was opened and used to serve ctx.sql"
+        );
+
+        let handoff = std::fs::read_to_string(canonical.join("tasks/handoff.md")).unwrap();
+        assert!(handoff.contains("status: review"), "{handoff}");
+        assert!(
+            handoff.contains("pending_seen: review"),
+            "ctx.sql saw pending overlay bytes of the spliced file: {handoff}"
+        );
+        assert!(
+            std::fs::read_to_string(canonical.join("agents/a1.md"))
+                .unwrap()
+                .contains("reports-to: new-leader")
+        );
+        assert!(
+            std::fs::read_to_string(canonical.join("agents/a2.md"))
+                .unwrap()
+                .contains("reports-to: new-leader")
+        );
+        assert!(
+            std::fs::read_to_string(canonical.join("agents/a3.md"))
+                .unwrap()
+                .contains("reports-to: other")
+        );
+        let delta = out.committed.expect("splice delta").delta;
+        let delta_paths: Vec<&str> = delta.files.iter().map(|f| f.path.0.as_str()).collect();
+        assert_eq!(
+            delta_paths,
+            vec!["tasks/handoff.md", "agents/a1.md", "agents/a2.md"]
+        );
+
+        // Birth middleware `ctx.sql` through the same resident store: sees the
+        // newborn's pending bytes AND the warm corpus, with 0 disk parses.
+        let _created = create_with_cache(
+            &root,
+            Some(&plane),
+            &CreateArgs {
+                id: None,
+                path: Path("tasks/born.md".into()),
+                body: "---\nkind: epic\n---\n# Born\n".into(),
+                actor: Some("agent:unit6".into()),
+                now: None,
+                if_root: None,
+                dry: false,
+                fields: BTreeMap::default(),
+                props: BTreeMap::default(),
+            },
+            &[],
+            Some(ResidentDoor {
+                cache: &cache,
+                observe: &observe,
+                sql_world: Some(&sql_world),
+            }),
+        )
+        .expect("resident-sql create commits");
+
+        assert_eq!(
+            wire_serve::middleware::disk_parse_count(),
+            parses_before,
+            "resident birth ctx.sql must NOT perform a whole-corpus disk parse"
+        );
+        let born = std::fs::read_to_string(canonical.join("tasks/born.md")).unwrap();
+        assert!(born.contains("seen_kind: epic"), "{born}");
+        assert!(
+            born.contains("bg_count: \"10\"") || born.contains("bg_count: 10"),
+            "{born}"
+        );
     }
 }

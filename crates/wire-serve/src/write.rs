@@ -91,10 +91,15 @@ pub struct ResidentDoor<'a> {
     /// commit's own-write overlay lands here.
     pub cache: &'a WriteCache,
     /// The door-entry observation on that SAME memo, run inside the door's
-    /// flock at `observed_root` time (`Registry::door_observation`): cookie
-    /// barrier, take-and-apply, overlay only on a vouched memo — otherwise
-    /// the live-fold floor.
+    /// flock at `observed_root` time (`Registry::door_observation` or
+    /// `DoorPlane::chain_head`): cookie barrier, take-and-apply, overlay only
+    /// on a vouched memo — otherwise the live-fold floor.
     pub observe: &'a dyn Fn() -> std::io::Result<model::MerkleRoot>,
+    /// Optional resident query-store provider for middleware `ctx.sql`
+    /// (C1 Unit 6). When `Some`, middleware `ctx.sql` answers from the
+    /// resident `SqlStore` shadowed by pending bytes instead of re-parsing the
+    /// whole domain from disk.
+    pub sql_world: Option<&'a dyn crate::middleware::ResidentSqlWorld>,
 }
 
 /// One door call's cache: either the caller-supplied daemon memo (with its
@@ -105,6 +110,8 @@ struct WriteCacheHandle<'a> {
     /// observation is then the registry's. The fallback has no feed, so it
     /// always live-observes.
     observe: Option<&'a dyn Fn() -> std::io::Result<model::MerkleRoot>>,
+    /// Resident query-store provider for middleware `ctx.sql`, when supplied.
+    sql_world: Option<&'a dyn crate::middleware::ResidentSqlWorld>,
 }
 
 /// The workspace's write-plane fallback cache, created on first use.
@@ -122,10 +129,12 @@ fn door_cache<'a>(
         Some(door) => WriteCacheHandle {
             cache: Arc::clone(door.cache),
             observe: Some(door.observe),
+            sql_world: door.sql_world,
         },
         None => WriteCacheHandle {
             cache: write_cache(root),
             observe: None,
+            sql_world: None,
         },
     }
 }
@@ -242,11 +251,10 @@ pub fn before_commit_lock(hook: impl FnOnce() + 'static) {
 
 #[cfg(test)]
 fn run_before_commit_lock() {
-    BEFORE_COMMIT_LOCK.with(|slot| {
-        if let Some(hook) = slot.borrow_mut().take() {
-            hook();
-        }
-    });
+    let hook = BEFORE_COMMIT_LOCK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
 }
 
 /// RAII cleanup guard for a pre-staged [`fs::StagedCommit`]: any refusal or
@@ -287,6 +295,46 @@ fn peek_chain_head(door: &WriteCacheHandle<'_>) -> Option<Root> {
         .unwrap_or_else(PoisonError::into_inner)
         .clone()?;
     Some(Root(head.0))
+}
+
+/// Read the workspace's pre-lock chain head lazily when a middleware rule runs
+/// the standalone disk-parse `ctx.sql` fallback (no `ResidentSqlWorld`).
+/// Does NOT acquire the tree flock and does NOT fire test-only commit hooks.
+fn prelock_chain_head(root: &fs::WorkspaceRoot, cache: &WriteCache) -> Result<Root, String> {
+    let mut memo = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    match memo.overlay_root() {
+        Ok(r) => Ok(Root(r.0)),
+        Err(_) => memo
+            .root(root)
+            .map(|r| Root(r.0))
+            .map_err(|e| e.to_string()),
+    }
+}
+
+/// Maximum number of pre-lock re-evaluation retries when a middleware rule's
+/// `ctx.sql` chain head or an auxiliary file it read/emitted to moves before
+/// the commit lock (C1 Unit 6). Total attempts = `1 + MAX_MW_RETRIES`.
+const MAX_MW_RETRIES: usize = 2;
+
+/// Typed `write_conflict` refusal when middleware re-evaluation exhausts
+/// [`MAX_MW_RETRIES`] because the chain head or an auxiliary file kept moving.
+fn mw_retry_exhausted_refusal(path: &Path, used_sql: bool) -> Box<ErrorBody> {
+    let mut err = ErrorBody::new(ErrorCode::WriteConflict);
+    err.path = Some(path.clone());
+    err.message = Some(if used_sql {
+        format!(
+            "middleware ctx.sql evaluation on `{}` saw the workspace chain head move past the \
+             retry bound ({MAX_MW_RETRIES} retries) — nothing was committed; re-read and retry",
+            path.0
+        )
+    } else {
+        format!(
+            "middleware auxiliary file `{}` moved past the retry bound ({MAX_MW_RETRIES} retries) \
+             — nothing was committed; re-read and retry",
+            path.0
+        )
+    });
+    Box::new(err)
 }
 
 /// Fast-check `if_root` and `premises` for grammatical values before pre-lock
@@ -520,15 +568,17 @@ pub fn splice(
 
     let door = door_cache(root, supplied);
     let armed_law = crate::armed_disk::resolve_at(root, &args.path.0);
-    let has_middleware = !middleware_rows_of(&armed_law, &args.path.0).is_empty();
 
-    // C1 Option 1 (SA R2714): single-record splice without pins or armed
-    // middleware runs load, validation, guards, and temp-file staging + fsync
-    // OUTSIDE the tree flock. The flock covers the commit instant only:
-    // read chain head, re-check guards and loaded bytes, atomic rename,
-    // overlay + fold `root_after`, allocate `seq`, emit Delta and receipt.
-    if args.pin.is_none() && !has_middleware {
-        return splice_commit_only_lock(root, seq, args, rulesets, &door, &armed_law);
+    // C1 Option 1 (SA R2714, Units 5 & 6): every non-pin splice — with or
+    // without armed middleware — runs load, validation, guards, middleware
+    // evaluation (including resident `ctx.sql`), and primary + secondary
+    // temp-file staging + fsync OUTSIDE the tree flock. The flock covers the
+    // commit instant only: read chain head, re-check guards / loaded bytes /
+    // middleware snapshot validity (bounded retry if a `ctx.sql` head or
+    // auxiliary file moved), atomic rename, overlay + fold `root_after`,
+    // allocate `seq`, emit Delta and receipt.
+    if args.pin.is_none() {
+        return splice_commit_only_lock(root, seq, args, rulesets, &door, armed_law);
     }
 
     let flock = acquire_write_lock(root)?;
@@ -723,6 +773,7 @@ pub fn splice(
         &mut sealed,
         &mut after_doc,
         &mut before_facts,
+        &door,
     )?;
 
     // The `@fp` strip runs over the candidate. It rewrites the batch's payloads
@@ -1093,18 +1144,23 @@ pub fn splice(
     })
 }
 
-/// Commit-only-lock single-record `splice` (C1 Option 1, SA R2714):
+/// Commit-only-lock single-record `splice` (C1 Option 1, SA R2714, Units 5 & 6):
 ///
-/// Runs load, plan lowering, coverage/validity gates, model validation, `@fp`
-/// strip, stored-form translation, lock-artifact guard, I4 conformance,
-/// verdicts, armed gate, and content temp-file staging + fsync **outside** the
-/// tree flock.
+/// Runs load, plan lowering, coverage/validity gates, model validation, armed
+/// middleware evaluation (including resident `ctx.sql`), `@fp` strip,
+/// stored-form translation, lock-artifact guard, I4 conformance, verdicts,
+/// armed gate, secondary member/birth validation, and primary + secondary
+/// temp-file staging + fsync **outside** the tree flock.
 ///
 /// The tree flock covers the commit instant only: read the chain's head
 /// (`root_before`), re-check `if_root` / `premises` / loaded bytes (refusing
-/// `write_conflict` if the file moved since pre-lock load, even with no
-/// token), stage optional receipt with commit-instant `root_before`, atomic
-/// rename, overlay + fold `root_after`, allocate `seq`, emit Delta and
+/// `write_conflict` if the target file moved since pre-lock load, even with no
+/// token), re-check middleware snapshot validity (`ctx.sql` chain head and any
+/// `ctx.read` / secondary rule-touched files — releasing the flock and
+/// re-evaluating up to [`MAX_MW_RETRIES`] times if an auxiliary file or
+/// `ctx.sql` head moved), stage optional receipt with commit-instant
+/// `root_before`, atomic rename (primary, members, births, receipt last),
+/// overlay + fold `root_after`, allocate `seq`, emit one ordered Delta and
 /// `seq::committed`.
 #[allow(clippy::too_many_lines)]
 fn splice_commit_only_lock(
@@ -1113,18 +1169,10 @@ fn splice_commit_only_lock(
     args: &SpliceArgs,
     rulesets: &[policy::CompiledRuleset],
     door: &WriteCacheHandle<'_>,
-    armed_law: &policy::ArmedLaw,
+    initial_armed_law: policy::ArmedLaw,
 ) -> Result<SpliceOutcome, Box<ErrorBody>> {
     // Pure-CPU grammar check on guards before touching disk.
     preflight_guard_grammar(args.if_root.as_ref(), &args.premises)?;
-
-    // Non-blocking fast-fail for a stale `if_root` on daemon doors (preserves
-    // §5.1 order before target resolution without acquiring the tree flock).
-    if let Some(expected) = args.if_root.as_ref()
-        && let Some(head) = peek_chain_head(door)
-    {
-        world_guard(Some(expected), &head)?;
-    }
 
     // Helper: if pre-lock prep fails on a request carrying `if_root` or
     // `premises`, check those wider guards first so §5.1 / §5.4 refusal
@@ -1138,305 +1186,609 @@ fn splice_commit_only_lock(
         err
     };
 
-    let doc = load_doc(root, &args.path).map_err(with_guard_precedence)?;
-    preflight_receipt_anchor(root, args.receipt.as_ref()).map_err(with_guard_precedence)?;
+    let mut initial_law = Some(initial_armed_law);
 
-    let (mut effective_edits, born) = if args.plan_edits.is_empty() {
-        let n = args.edits.len();
-        (args.edits.clone(), vec![None; n])
-    } else {
-        let lowered = crate::plan::lower(&doc, &args.plan_edits).map_err(with_guard_precedence)?;
-        (lowered.edits, lowered.born)
-    };
+    for attempt in 0..=MAX_MW_RETRIES {
+        let armed_law = match initial_law.take() {
+            Some(law) => law,
+            None => crate::armed_disk::resolve_at(root, &args.path.0),
+        };
 
-    let demands = crate::guard::coverage_gate(
-        args.origin,
-        args.force,
-        &doc,
-        &args.path,
-        &args.plan_edits,
-        &effective_edits,
-        &args.premises,
-        args.if_root.is_some(),
-    )
-    .map_err(with_guard_precedence)?;
+        // Non-blocking fast-fail for a stale `if_root` on daemon doors
+        // (preserves §5.1 order before target resolution without acquiring
+        // the tree flock).
+        if let Some(expected) = args.if_root.as_ref()
+            && let Some(head) = peek_chain_head(door)
+        {
+            world_guard(Some(expected), &head)?;
+        }
 
-    // Pre-check any file-leaf premise targeting `args.path` directly against
-    // the bytes we just loaded — zero tree lock, zero memo lock, and catches
-    // stale file tokens before per-edit CAS (`validity_gate`/`validate_batch`).
-    preflight_target_file_premises(root, &args.premises, &args.path, doc.raw.as_bytes())
+        let doc = load_doc(root, &args.path).map_err(with_guard_precedence)?;
+        preflight_receipt_anchor(root, args.receipt.as_ref()).map_err(with_guard_precedence)?;
+
+        let (mut effective_edits, mut born) = if args.plan_edits.is_empty() {
+            let n = args.edits.len();
+            (args.edits.clone(), vec![None; n])
+        } else {
+            let lowered =
+                crate::plan::lower(&doc, &args.plan_edits).map_err(with_guard_precedence)?;
+            (lowered.edits, lowered.born)
+        };
+
+        let demands = crate::guard::coverage_gate(
+            args.origin,
+            args.force,
+            &doc,
+            &args.path,
+            &args.plan_edits,
+            &effective_edits,
+            &args.premises,
+            args.if_root.is_some(),
+        )
         .map_err(with_guard_precedence)?;
 
-    let bypassed =
-        crate::guard::validity_gate(args.force, &args.path, demands, &mut effective_edits)
+        // Pre-check any file-leaf premise targeting `args.path` directly
+        // against the bytes we just loaded — zero tree lock, zero memo lock,
+        // and catches stale file tokens before per-edit CAS.
+        preflight_target_file_premises(root, &args.premises, &args.path, doc.raw.as_bytes())
             .map_err(with_guard_precedence)?;
 
-    let (model_edits, before_facts) =
-        model_edits_and_before_facts(&doc, &effective_edits, &args.path)
+        let bypassed =
+            crate::guard::validity_gate(args.force, &args.path, demands, &mut effective_edits)
+                .map_err(with_guard_precedence)?;
+
+        let (model_edits, mut before_facts) =
+            model_edits_and_before_facts(&doc, &effective_edits, &args.path)
+                .map_err(with_guard_precedence)?;
+
+        // `if_root` is checked explicitly against the commit-instant chain head
+        // under the lock below; prep validates targets/edits/node-revs alone.
+        let mut batch = model::SpliceRequest {
+            if_root: None,
+            edits: model_edits,
+            engine: None,
+        };
+
+        let mut sealed = match model::validate_batch(&doc, None, &batch, None) {
+            model::SpliceVerdict::Validated(b) => b,
+            refused => {
+                return Err(with_guard_precedence(verdict_to_wire(
+                    &refused,
+                    &effective_edits,
+                    &doc,
+                    &args.path,
+                )));
+            }
+        };
+
+        let mut after_doc = build_after_doc(&sealed, &args.path);
+        let placeholder_root = Root(String::new());
+
+        // C1 Unit 6: middleware runs OUTSIDE the tree flock against the
+        // pre-lock snapshot (using the resident query store for `ctx.sql` when
+        // available). Commit-lock re-validation below verifies that neither
+        // `ctx.sql`'s chain head nor any read/emitted file moved.
+        let mw = run_door_middleware(
+            root,
+            &armed_law,
+            &args.path,
+            args.actor.as_deref(),
+            args.force,
+            &args.fields,
+            &doc,
+            &placeholder_root,
+            &mut effective_edits,
+            &mut born,
+            &mut batch,
+            &mut sealed,
+            &mut after_doc,
+            &mut before_facts,
+            door,
+        )
+        .map_err(with_guard_precedence)?;
+
+        strip_fp_candidate(
+            &doc,
+            &placeholder_root,
+            &args.path,
+            &before_facts,
+            &mut batch,
+            &mut sealed,
+            &mut after_doc,
+        )
+        .map_err(with_guard_precedence)?;
+
+        translate_stored_candidate(
+            &doc,
+            &placeholder_root,
+            &args.path,
+            &before_facts,
+            &mut batch,
+            &mut sealed,
+            &mut after_doc,
+        )
+        .map_err(with_guard_precedence)?;
+
+        lock_artifact_guard(&doc, after_doc.document(), None, &args.path)
             .map_err(with_guard_precedence)?;
+        let self_set = self_set_rows(&mw.self_keys, after_doc.document());
 
-    // `if_root` is checked explicitly against the commit-instant chain head
-    // under the lock below; prep validates targets/edits/node-revs alone.
-    let mut batch = model::SpliceRequest {
-        if_root: None,
-        edits: model_edits,
-        engine: None,
-    };
+        let armed_edits = simulate_armed_edits(
+            after_doc.document(),
+            &effective_edits,
+            &before_facts,
+            &born,
+            &sealed,
+        )
+        .map_err(with_guard_precedence)?;
 
-    let mut sealed = match model::validate_batch(&doc, None, &batch, None) {
-        model::SpliceVerdict::Validated(b) => b,
-        refused => {
-            return Err(with_guard_precedence(verdict_to_wire(
-                &refused,
-                &effective_edits,
-                &doc,
-                &args.path,
+        if let Some(refusal) = crate::check_write::verdict(
+            &doc,
+            after_doc.document(),
+            &conformance_target(root, &args.path),
+            args.actor.as_deref().unwrap_or_default(),
+            args.now.as_deref().unwrap_or_default(),
+        )
+        .refuse
+        {
+            return Err(with_guard_precedence(conformance_to_wire(
+                &refusal, &args.path,
             )));
         }
-    };
 
-    let mut after_doc = build_after_doc(&sealed, &args.path);
-    let placeholder_root = Root(String::new());
-
-    strip_fp_candidate(
-        &doc,
-        &placeholder_root,
-        &args.path,
-        &before_facts,
-        &mut batch,
-        &mut sealed,
-        &mut after_doc,
-    )
-    .map_err(with_guard_precedence)?;
-
-    translate_stored_candidate(
-        &doc,
-        &placeholder_root,
-        &args.path,
-        &before_facts,
-        &mut batch,
-        &mut sealed,
-        &mut after_doc,
-    )
-    .map_err(with_guard_precedence)?;
-
-    lock_artifact_guard(&doc, after_doc.document(), None, &args.path)
-        .map_err(with_guard_precedence)?;
-
-    let armed_edits = simulate_armed_edits(
-        after_doc.document(),
-        &effective_edits,
-        &before_facts,
-        &born,
-        &sealed,
-    )
-    .map_err(with_guard_precedence)?;
-
-    if let Some(refusal) = crate::check_write::verdict(
-        &doc,
-        after_doc.document(),
-        &conformance_target(root, &args.path),
-        args.actor.as_deref().unwrap_or_default(),
-        args.now.as_deref().unwrap_or_default(),
-    )
-    .refuse
-    {
-        return Err(with_guard_precedence(conformance_to_wire(
-            &refusal, &args.path,
-        )));
-    }
-
-    let mut verdicts = evaluate_verdicts(rulesets, after_doc.document());
-    let gate_pass = crate::gate::gate_write_with_law(
-        armed_law,
-        &doc,
-        after_doc.document(),
-        &batch.edits,
-        policy::ChangeOp::Splice,
-        args.actor.as_deref(),
-        args.force,
-        after_doc.document(),
-    )
-    .map_err(with_guard_precedence)?;
-    verdicts.extend(gate_pass.verdicts);
-    verdicts.extend(crate::guard::bypass_verdicts(&bypassed, &doc, &args.path));
-
-    // Stage + fsync the content temp file OUTSIDE the tree flock (for real
-    // writes). `StagedCommitGuard` deletes the temp file on any refusal below.
-    let mut staged = if args.dry {
-        None
-    } else {
-        let staged_content = fs::stage_batch(
-            root,
-            FsPath::new(&args.path.0),
-            None,
-            &sealed,
-            doc.raw.as_bytes(),
-            &after_doc,
+        let mut verdicts = evaluate_verdicts(rulesets, after_doc.document());
+        let gate_pass = crate::gate::gate_write_with_law(
+            &armed_law,
+            &doc,
+            after_doc.document(),
+            &batch.edits,
+            policy::ChangeOp::Splice,
+            args.actor.as_deref(),
+            args.force,
+            after_doc.document(),
         )
-        .map_err(|e| commit_io_to_wire(&e, &args.path))?;
-        Some(StagedCommitGuard::new(staged_content))
-    };
+        .map_err(with_guard_precedence)?;
+        verdicts.extend(gate_pass.verdicts);
+        verdicts.extend(crate::guard::bypass_verdicts(&bypassed, &doc, &args.path));
 
-    #[cfg(test)]
-    run_before_commit_lock();
-
-    // ── Commit instant (tree flock held only from here to return) ──────────
-    let flock = acquire_write_lock(root)?;
-    let root_before = observed_root(root, door)?;
-
-    // §5.1 world guard against the commit-instant chain head.
-    world_guard(args.if_root.as_ref(), &root_before)?;
-
-    // Re-read live bytes of the target record under the commit lock.
-    let live_bytes = match std::fs::read(root.0.join(&args.path.0)) {
-        Ok(bytes) => Some(bytes),
-        Err(e) if e.kind() == ErrorKind::NotFound => None,
-        Err(e) => return Err(commit_io_to_wire(&e, &args.path)),
-    };
-
-    // Re-check all supplied premises (file scopes against live bytes, folder
-    // scopes against the resident tree, root premises against chain head).
-    premise_guard(
-        root,
-        door,
-        &args.premises,
-        &root_before,
-        Some((&args.path, live_bytes.as_deref())),
-    )?;
-
-    // Re-check loaded revision: even when the caller supplied NO token (e.g.
-    // premise-less append), if the target record changed or vanished between
-    // pre-lock load and commit lock, refuse `write_conflict` cleanly.
-    if live_bytes.as_deref() != Some(doc.raw.as_bytes()) {
-        return Err(commit_io_to_wire(
-            &fs::write_conflict(FsPath::new(&args.path.0)),
-            &args.path,
-        ));
-    }
-
-    if args.dry {
-        let candidate = after_doc.document().raw.as_str().to_owned();
-        return Ok(SpliceOutcome {
-            candidate: Some(candidate),
-            body: ResponseBody::Splice {
-                armed: Armed {
-                    path: args.path.clone(),
-                    file_rev_after: None,
-                    edits: armed_edits,
-                    effects: Vec::new(),
-                    intents: None,
-                    set: None,
-                    self_set: Vec::new(),
-                },
+        // Validate secondary middleware members and gate secondary births
+        // OUTSIDE the tree flock — same single-form pipeline per member.
+        let mut mw_entries: Vec<SetEntryState> = Vec::new();
+        if !mw.members.is_empty() {
+            let member_args = SpliceSetArgs {
+                id: args.id,
+                files: mw.members.clone(),
+                origin: crate::guard::Origin::InProcess,
+                actor: args.actor.clone(),
+                now: args.now.clone(),
                 receipt: None,
-                root_before,
-                root_after: None,
-                seq: None,
-                dry: Some(true),
-                verdicts,
-                pin: None,
-                pin_retired: None,
-            },
-            committed: None,
-        });
-    }
-
-    let mut guard = staged.take().expect("non-dry splice staged content");
-    let receipt_state = match &args.receipt {
-        Some(addr) => {
-            preflight_receipt_anchor(root, Some(addr))?;
-            let (rp, append) = receipt_input(
-                root,
-                args,
-                &effective_edits,
-                &root_before,
-                &armed_edits,
-                &born,
-                addr,
-            )?;
-            let before_receipt = load_optional(root, &rp).map_err(|e| match e {
-                CommitError::Io(io) => commit_io_to_wire(&io, &args.path),
-                CommitError::Env(err) => err,
-                CommitError::Refused(v) => verdict_to_wire(&v, &effective_edits, &doc, &args.path),
-            })?;
-            guard
-                .as_mut()
-                .expect("staged commit present")
-                .attach_receipt(root, FsPath::new(&rp), &append)
-                .map_err(|e| commit_io_to_wire(&e, &args.path))?;
-            Some((rp, append, before_receipt))
+                if_root: None,
+                premises: Vec::new(),
+                dry: args.dry,
+                force: false,
+            };
+            for file in &member_args.files {
+                let entry = validate_set_member(
+                    root,
+                    &member_args,
+                    file,
+                    &placeholder_root,
+                    &[],
+                    &mut verdicts,
+                )
+                .map_err(|e| with_guard_precedence(mw_member_refusal(&file.path, e)))?;
+                mw_entries.push(entry);
+            }
         }
-        None => None,
-    };
+        for (path, candidate) in &mw.births {
+            verdicts.extend(
+                crate::gate::gate_write(
+                    root,
+                    &crate::gate::absent_doc(path),
+                    candidate.document(),
+                    &[],
+                    policy::ChangeOp::Create,
+                    args.actor.as_deref(),
+                    false,
+                    candidate.document(),
+                )
+                .map_err(|e| with_guard_precedence(mw_member_refusal(path, e)))?
+                .verdicts,
+            );
+        }
 
-    // Atomic rename of pre-staged+fsynced temp file(s).
-    guard
-        .take()
-        .expect("staged commit present")
-        .commit()
-        .map_err(|e| commit_io_to_wire(&e, &args.path))?;
+        // Same §6.5 receipt-collision floor as `fs::apply_set`: a receipt
+        // cannot land onto a middleware member or birth path.
+        if let Some(addr) = &args.receipt
+            && (mw_entries.iter().any(|e| e.path == addr.path)
+                || mw.births.iter().any(|(p, _)| *p == addr.path))
+        {
+            return Err(commit_io_to_wire(
+                &std::io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "receipt_path equals a set content path: the receipt rename would clobber \
+                     (§6.5)",
+                ),
+                &args.path,
+            ));
+        }
 
-    // Overlay written leaf(s) and fold `root_after` (~21 µs).
-    overlay_written(&door.cache, &args.path.0, after_doc.raw().as_bytes())?;
-    overlay_membership_from(&door.cache, &args.path.0, after_doc.raw())?;
-    let receipt_overlay = match receipt_state {
-        Some((rp, append, before_receipt)) => {
+        // Stage + fsync primary target and every secondary rule write OUTSIDE
+        // the tree flock (for real writes). RAII guards (`StagedCommitGuard`,
+        // `StagedReplace`, `StagedCreate`) clean up every `.tmp` on any
+        // refusal or retry.
+        let (mut staged, staged_members, staged_births) = if args.dry {
+            (None, Vec::new(), Vec::new())
+        } else {
+            let staged_content = fs::stage_batch(
+                root,
+                FsPath::new(&args.path.0),
+                None,
+                &sealed,
+                doc.raw.as_bytes(),
+                &after_doc,
+            )
+            .map_err(|e| commit_io_to_wire(&e, &args.path))?;
+            let primary_guard = StagedCommitGuard::new(staged_content);
+
+            let mut members = Vec::with_capacity(mw_entries.len());
+            for entry in &mw_entries {
+                let staged_member = fs::stage_replace(
+                    root,
+                    FsPath::new(&entry.path.0),
+                    entry.doc.raw.as_bytes(),
+                    &entry.after_doc,
+                )
+                .map_err(|e| commit_io_to_wire(&e, &entry.path))?;
+                members.push(staged_member);
+            }
+
+            let mut births = Vec::with_capacity(mw.births.len());
+            for (birth_path, candidate) in &mw.births {
+                let staged_birth =
+                    fs::stage_create_if_parent_exists(root, FsPath::new(&birth_path.0), candidate)
+                        .map_err(|e| commit_io_to_wire(&e, birth_path))?;
+                births.push(staged_birth);
+            }
+
+            (Some(primary_guard), members, births)
+        };
+
+        #[cfg(test)]
+        run_before_commit_lock();
+
+        // ── Commit instant (tree flock held only from here to return/retry) ──
+        let flock = acquire_write_lock(root)?;
+        let root_before = observed_root(root, door)?;
+
+        // §5.1 world guard against the commit-instant chain head.
+        world_guard(args.if_root.as_ref(), &root_before)?;
+
+        // Re-read live bytes of the target record under the commit lock.
+        let live_bytes = read_live_bytes(root, &args.path)?;
+
+        // Re-check all supplied premises (file scopes against live bytes,
+        // folder scopes against the resident tree, root premises against head).
+        premise_guard(
+            root,
+            door,
+            &args.premises,
+            &root_before,
+            Some((&args.path, live_bytes.as_deref())),
+        )?;
+
+        // Re-check loaded revision: even when the caller supplied NO token, if
+        // the target record itself changed or vanished between pre-lock load
+        // and commit lock, refuse `write_conflict` cleanly.
+        if live_bytes.as_deref() != Some(doc.raw.as_bytes()) {
+            return Err(commit_io_to_wire(
+                &fs::write_conflict(FsPath::new(&args.path.0)),
+                &args.path,
+            ));
+        }
+
+        // C1 Unit 6 bounded re-validation at commit:
+        // - If middleware ran `ctx.sql` (whole-tree read), the evaluation
+        //   holds ONLY while `root_before == mw.sql_head`.
+        // - Regardless of `used_sql`, any file read via `ctx.read`, any
+        //   secondary member edited by a rule, and any birth path must still
+        //   match their pre-lock state.
+        // On drift, drop the flock and staged temps, then re-evaluate outside
+        // the lock up to `MAX_MW_RETRIES` times.
+        let mut drift_path: Option<Path> = None;
+        if mw.used_sql && mw.sql_head.as_ref() != Some(&root_before) {
+            drift_path = Some(args.path.clone());
+        }
+        if drift_path.is_none() {
+            for (rel, expected) in &mw.read_files {
+                if rel == &args.path.0 {
+                    continue;
+                }
+                let p = Path(rel.clone());
+                let live = read_live_bytes(root, &p)?;
+                if &live != expected {
+                    drift_path = Some(p);
+                    break;
+                }
+            }
+        }
+        if drift_path.is_none() {
+            for entry in &mw_entries {
+                let live = read_live_bytes(root, &entry.path)?;
+                if live.as_deref() != Some(entry.doc.raw.as_bytes()) {
+                    drift_path = Some(entry.path.clone());
+                    break;
+                }
+            }
+        }
+        if drift_path.is_none() {
+            for (birth_path, _) in &mw.births {
+                if std::fs::symlink_metadata(root.0.join(&birth_path.0)).is_ok() {
+                    if attempt < MAX_MW_RETRIES {
+                        drift_path = Some(birth_path.clone());
+                        break;
+                    }
+                    let actual = occupant_rev(root, birth_path)?.unwrap_or_else(absent_rev);
+                    return Err(mw_member_refusal(
+                        birth_path,
+                        cas_mismatch(&absent_rev(), &actual),
+                    ));
+                }
+            }
+        }
+        if let Some(conflict_path) = drift_path {
+            drop(flock);
+            drop(staged);
+            drop(staged_members);
+            drop(staged_births);
+            if attempt < MAX_MW_RETRIES {
+                continue;
+            }
+            return Err(mw_retry_exhausted_refusal(&conflict_path, mw.used_sql));
+        }
+
+        if args.dry {
+            let candidate = after_doc.document().raw.as_str().to_owned();
+            return Ok(SpliceOutcome {
+                candidate: Some(candidate),
+                body: ResponseBody::Splice {
+                    armed: Armed {
+                        path: args.path.clone(),
+                        file_rev_after: None,
+                        edits: armed_edits,
+                        effects: Vec::new(),
+                        intents: None,
+                        set: None,
+                        self_set,
+                    },
+                    receipt: None,
+                    root_before,
+                    root_after: None,
+                    seq: None,
+                    dry: Some(true),
+                    verdicts,
+                    pin: None,
+                    pin_retired: None,
+                },
+                committed: None,
+            });
+        }
+
+        let mut guard = staged.take().expect("non-dry splice staged content");
+        let receipt_state = match &args.receipt {
+            Some(addr) => {
+                preflight_receipt_anchor(root, Some(addr))?;
+                let (rp, append) = receipt_input(
+                    root,
+                    args,
+                    &effective_edits,
+                    &root_before,
+                    &armed_edits,
+                    &born,
+                    addr,
+                )?;
+                let before_receipt = load_optional(root, &rp).map_err(|e| match e {
+                    CommitError::Io(io) => commit_io_to_wire(&io, &args.path),
+                    CommitError::Env(err) => err,
+                    CommitError::Refused(v) => {
+                        verdict_to_wire(&v, &effective_edits, &doc, &args.path)
+                    }
+                })?;
+                guard
+                    .as_mut()
+                    .expect("staged commit present")
+                    .attach_receipt(root, FsPath::new(&rp), &append)
+                    .map_err(|e| commit_io_to_wire(&e, &args.path))?;
+                Some((rp, append, before_receipt))
+            }
+            None => None,
+        };
+
+        // Atomic rename of pre-staged+fsynced temp file(s): primary target,
+        // then secondary members, then secondary births, then receipt LAST.
+        if staged_members.is_empty() && staged_births.is_empty() {
+            guard
+                .take()
+                .expect("staged commit present")
+                .commit()
+                .map_err(|e| commit_io_to_wire(&e, &args.path))?;
+        } else {
+            commit_staged_with_secondary(
+                root,
+                &guard.take().expect("staged commit present"),
+                &doc,
+                &args.path,
+                staged_members,
+                &mw_entries,
+                staged_births,
+                &mw.births,
+            )?;
+        }
+
+        // Overlay written leaf(s) and fold `root_after` (~21 µs), assembling
+        // one ordered Delta frame matching `commit_set`'s exact order:
+        // primary target, secondary members, secondary births, receipt.
+        let mut files: Vec<DeltaFile> = Vec::new();
+        overlay_written(&door.cache, &args.path.0, after_doc.raw().as_bytes())?;
+        overlay_membership_from(&door.cache, &args.path.0, after_doc.raw())?;
+        if let Some(fd) = model::delta::file_delta(Some(&doc), Some(after_doc.document())) {
+            files.push(wire_map::project_file_delta(&args.path.0, &fd));
+        }
+        for entry in &mw_entries {
+            overlay_written(&door.cache, &entry.path.0, entry.after_doc.raw().as_bytes())?;
+            overlay_membership_from(&door.cache, &entry.path.0, entry.after_doc.raw())?;
+            if let Some(fd) =
+                model::delta::file_delta(Some(&entry.doc), Some(entry.after_doc.document()))
+            {
+                files.push(wire_map::project_file_delta(&entry.path.0, &fd));
+            }
+        }
+        for (birth_path, candidate) in &mw.births {
+            overlay_written(&door.cache, &birth_path.0, candidate.raw().as_bytes())?;
+            overlay_membership_from(&door.cache, &birth_path.0, candidate.raw())?;
+            if let Some(fd) = model::delta::file_delta(None, Some(candidate.document())) {
+                files.push(wire_map::project_file_delta(&birth_path.0, &fd));
+            }
+        }
+        if let Some((rp, append, before_receipt)) = receipt_state {
             let composed = compose_receipt(before_receipt.as_ref(), &append);
             overlay_written(&door.cache, &rp, composed.as_bytes())?;
             overlay_membership_from(&door.cache, &rp, &composed)?;
             let after_receipt = build_doc(&Path(rp.clone()), &composed);
-            Some((rp, before_receipt, after_receipt))
+            if let Some(fd) =
+                model::delta::file_delta(before_receipt.as_ref(), Some(&after_receipt))
+            {
+                files.push(wire_map::project_file_delta(&rp, &fd));
+            }
         }
-        None => None,
-    };
-    let root_after = overlaid_root(&door.cache)?;
+        let root_after = overlaid_root(&door.cache)?;
 
-    let files = commit_delta_files(
-        &args.path.0,
-        &doc,
-        after_doc.document(),
-        receipt_overlay
-            .as_ref()
-            .map(|(rp, before, after)| (rp.as_str(), before.as_ref(), Some(after))),
-        None,
-    );
-    let seq_num = crate::seq::allocate(seq, &flock, &root_before, &root_after, &files);
-    let frame = assemble_delta(
-        seq_num,
-        root_before,
-        root_after,
-        args.actor.clone(),
-        args.now.clone(),
-        files,
-    );
+        let seq_num = crate::seq::allocate(seq, &flock, &root_before, &root_after, &files);
+        let frame = assemble_delta(
+            seq_num,
+            root_before,
+            root_after,
+            args.actor.clone(),
+            args.now.clone(),
+            files,
+        );
 
-    let receipt_fact = resolve_receipt_fact(root, args.receipt.as_ref())?;
-    crate::seq::committed(seq, &flock, &frame);
+        let receipt_fact = resolve_receipt_fact(root, args.receipt.as_ref())?;
+        crate::seq::committed(seq, &flock, &frame);
 
-    Ok(SpliceOutcome {
-        body: ResponseBody::Splice {
-            armed: Armed {
-                path: args.path.clone(),
-                file_rev_after: Some(NodeRev(after_doc.document().root.node_rev.0.clone())),
-                edits: armed_edits,
-                effects: Vec::new(),
-                set: Some(Vec::new()),
-                intents: Some(Vec::new()),
-                self_set: Vec::new(),
+        return Ok(SpliceOutcome {
+            body: ResponseBody::Splice {
+                armed: Armed {
+                    path: args.path.clone(),
+                    file_rev_after: Some(NodeRev(after_doc.document().root.node_rev.0.clone())),
+                    edits: armed_edits,
+                    effects: Vec::new(),
+                    set: Some(armed_set_members(&mw, &frame.delta)),
+                    intents: Some(mw.intents),
+                    self_set,
+                },
+                receipt: receipt_fact,
+                root_before: frame.delta.root_before.clone(),
+                root_after: Some(frame.delta.root_after.clone()),
+                seq: Some(frame.delta.seq),
+                dry: None,
+                verdicts,
+                pin: None,
+                pin_retired: None,
             },
-            receipt: receipt_fact,
-            root_before: frame.delta.root_before.clone(),
-            root_after: Some(frame.delta.root_after.clone()),
-            seq: Some(frame.delta.seq),
-            dry: None,
-            verdicts,
-            pin: None,
-            pin_retired: None,
-        },
-        committed: Some(frame),
-        candidate: None,
-    })
+            committed: Some(frame),
+            candidate: None,
+        });
+    }
+
+    unreachable!("bounded retry loop returns on final attempt")
+}
+
+/// Read live disk bytes of a workspace-relative path under the commit lock
+/// (`None` when absent).
+fn read_live_bytes(
+    root: &fs::WorkspaceRoot,
+    path: &Path,
+) -> Result<Option<Vec<u8>>, Box<ErrorBody>> {
+    match std::fs::read(root.0.join(&path.0)) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(commit_io_to_wire(&e, path)),
+    }
+}
+
+/// Commit a pre-staged primary target plus secondary middleware member edits
+/// (`StagedReplace`) and births (`StagedCreate` or `fs::create_file`) under
+/// the commit lock, renaming the optional receipt LAST. Every pre-image was
+/// verified before the first rename; if a mid-sequence OS rename fails,
+/// already-renamed files are restored from held in-memory pre-images and
+/// already-born files are unlinked (matching `fs::apply_set`'s rollback law).
+#[allow(clippy::too_many_arguments)]
+fn commit_staged_with_secondary(
+    root: &fs::WorkspaceRoot,
+    primary: &fs::StagedCommit,
+    primary_before: &model::Document,
+    primary_path: &Path,
+    staged_members: Vec<fs::StagedReplace>,
+    mw_entries: &[SetEntryState],
+    staged_births: Vec<Option<fs::StagedCreate>>,
+    mw_births: &[(Path, model::CandidateDocument)],
+) -> Result<(), Box<ErrorBody>> {
+    if let Err(err) = primary.verify_pre_images() {
+        primary.discard();
+        return Err(commit_io_to_wire(&err, primary_path));
+    }
+    if let Err(err) = primary.rename_content() {
+        primary.discard();
+        return Err(commit_io_to_wire(&err, primary_path));
+    }
+
+    for (committed_members, (staged_member, entry)) in
+        staged_members.into_iter().zip(mw_entries).enumerate()
+    {
+        if let Err(err) = staged_member.commit() {
+            for prev in mw_entries[..committed_members].iter().rev() {
+                let _ = fs::replace_bytes(root, FsPath::new(&prev.path.0), prev.doc.raw.as_bytes());
+            }
+            let _ = fs::replace_bytes(
+                root,
+                FsPath::new(&primary_path.0),
+                primary_before.raw.as_bytes(),
+            );
+            primary.discard();
+            return Err(commit_io_to_wire(&err, &entry.path));
+        }
+    }
+
+    for (committed_births, (staged_birth, (birth_path, candidate))) in
+        staged_births.into_iter().zip(mw_births).enumerate()
+    {
+        let land_res = match staged_birth {
+            Some(sc) => sc.commit(),
+            None => fs::create_file(root, FsPath::new(&birth_path.0), candidate),
+        };
+        if let Err(err) = land_res {
+            for (prev_birth, _) in mw_births[..committed_births].iter().rev() {
+                let _ = std::fs::remove_file(root.0.join(&prev_birth.0));
+            }
+            for prev in mw_entries.iter().rev() {
+                let _ = fs::replace_bytes(root, FsPath::new(&prev.path.0), prev.doc.raw.as_bytes());
+            }
+            let _ = fs::replace_bytes(
+                root,
+                FsPath::new(&primary_path.0),
+                primary_before.raw.as_bytes(),
+            );
+            primary.discard();
+            return Err(commit_io_to_wire(&err, birth_path));
+        }
+    }
+
+    if let Err(err) = primary.rename_receipt() {
+        primary.discard();
+        return Err(commit_io_to_wire(&err, primary_path));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1457,6 +1809,13 @@ struct MwEmitted {
     /// § A.2.1 `armed.self_set`: the keys each rule set on the caller's own
     /// file.
     self_keys: SelfKeys,
+    /// Whether any middleware row invoked `ctx.sql` (whole-tree read).
+    used_sql: bool,
+    /// The chain head at which `ctx.sql` evaluated, when `used_sql` is true.
+    sql_head: Option<Root>,
+    /// Non-pending files read via `ctx.read`, paired with pre-lock bytes
+    /// (`None` when absent).
+    read_files: BTreeMap<String, Option<Vec<u8>>>,
 }
 
 /// Rule id → the frontmatter keys its `set_field` emits set on the caller's
@@ -1670,6 +2029,7 @@ fn run_door_middleware(
     sealed: &mut model::ValidatedBatch,
     after_doc: &mut model::CandidateDocument,
     before_facts: &mut Vec<model::Target>,
+    door: &WriteCacheHandle<'_>,
 ) -> Result<MwEmitted, Box<ErrorBody>> {
     let rows = middleware_rows_of(armed_law, &path.0);
     let mut out = MwEmitted::default();
@@ -1677,8 +2037,12 @@ fn run_door_middleware(
         return Ok(out);
     }
 
-    // The overlay world: pending bytes shadowing disk, one world for every row.
-    let mut world = crate::middleware::DoorWorld::new(root);
+    // The overlay world: pending bytes shadowing disk (or the resident query
+    // store when supplied), one world for every row.
+    let cache = &door.cache;
+    let fallback_head = || prelock_chain_head(root, cache);
+    let mut world =
+        crate::middleware::DoorWorld::with_resident_sql(root, door.sql_world, Some(&fallback_head));
     world.stage(&path.0, after_doc.raw());
     // Member accumulation: disk base doc + accumulated edits, first-touch order.
     let mut member_order: Vec<String> = Vec::new();
@@ -1858,6 +2222,9 @@ fn run_door_middleware(
         }
     }
 
+    out.used_sql = world.used_sql();
+    out.sql_head = world.sql_head();
+    out.read_files = world.read_files();
     out.members = member_order
         .into_iter()
         .filter_map(|p| {
@@ -1871,12 +2238,24 @@ fn run_door_middleware(
     Ok(out)
 }
 
+/// Outcome of [`run_birth_middleware`], carrying the transformed candidate plus
+/// the snapshot facts commit-lock re-validation checks.
+struct BirthMwOutcome {
+    candidate: model::CandidateDocument,
+    intents: Vec<MwIntent>,
+    self_keys: SelfKeys,
+    used_sql: bool,
+    sql_head: Option<Root>,
+    read_files: BTreeMap<String, Option<Vec<u8>>>,
+}
+
 /// The birth door's middleware run (create): self transforms + intents only —
 /// a middleware firing cross-file edits or births from a birth refuses loud
 /// (armed-plane Part A2, V1 limit).
 ///
 /// # Errors
 /// As [`run_door_middleware`], plus the V1 cross-file refusal.
+#[allow(clippy::too_many_lines)]
 fn run_birth_middleware(
     root: &fs::WorkspaceRoot,
     armed_law: &policy::ArmedLaw,
@@ -1884,15 +2263,26 @@ fn run_birth_middleware(
     actor: Option<&str>,
     fields: &BTreeMap<String, String>,
     mut candidate: model::CandidateDocument,
-) -> Result<(model::CandidateDocument, Vec<MwIntent>, SelfKeys), Box<ErrorBody>> {
+    door: &WriteCacheHandle<'_>,
+) -> Result<BirthMwOutcome, Box<ErrorBody>> {
     let rows = middleware_rows_of(armed_law, &path.0);
     let mut intents = Vec::new();
     let mut self_keys = SelfKeys::new();
     if rows.is_empty() {
-        return Ok((candidate, intents, self_keys));
+        return Ok(BirthMwOutcome {
+            candidate,
+            intents,
+            self_keys,
+            used_sql: false,
+            sql_head: None,
+            read_files: BTreeMap::new(),
+        });
     }
     let absent = crate::gate::absent_doc(path);
-    let mut world = crate::middleware::DoorWorld::new(root);
+    let cache = &door.cache;
+    let fallback_head = || prelock_chain_head(root, cache);
+    let mut world =
+        crate::middleware::DoorWorld::with_resident_sql(root, door.sql_world, Some(&fallback_head));
     world.stage(&path.0, candidate.raw());
 
     for row in &rows {
@@ -1976,7 +2366,14 @@ fn run_birth_middleware(
             world.stage(&path.0, candidate.raw());
         }
     }
-    Ok((candidate, intents, self_keys))
+    Ok(BirthMwOutcome {
+        candidate,
+        intents,
+        self_keys,
+        used_sql: world.used_sql(),
+        sql_head: world.sql_head(),
+        read_files: world.read_files(),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2917,15 +3314,6 @@ pub fn create_with_cache(
     preflight_guard_grammar(args.if_root.as_ref(), &[])?;
 
     let door = door_cache(root, supplied);
-    let armed_law = crate::armed_disk::resolve_at(root, &args.path.0);
-    let has_birth_mw = !middleware_rows_of(&armed_law, &args.path.0).is_empty();
-
-    // Non-blocking fast-fail for a stale `if_root` on daemon doors before prep.
-    if let Some(expected) = args.if_root.as_ref()
-        && let Some(head) = peek_chain_head(&door)
-    {
-        world_guard(Some(expected), &head)?;
-    }
 
     let with_world_precedence = |err: Box<ErrorBody>| -> Box<ErrorBody> {
         if let Err(wider) = check_guards_precedence(root, &door, args.if_root.as_ref(), &[]) {
@@ -2934,17 +3322,12 @@ pub fn create_with_cache(
         err
     };
 
-    // When birth middleware is armed, take the flock before middleware runs
-    // (Unit 6 moves middleware out of the lock). Otherwise prep, guards, and
-    // temp-file staging + fsync run outside the tree flock (C1 Option 1).
-    let (mut flock, mut root_before_locked) = if has_birth_mw {
-        let flock = acquire_write_lock(root)?;
-        let root_before = observed_root(root, &door)?;
-        world_guard(args.if_root.as_ref(), &root_before)?;
-        (Some(flock), Some(root_before))
-    } else {
-        (None, None)
-    };
+    // Non-blocking fast-fail for a stale `if_root` on daemon doors before prep.
+    if let Some(expected) = args.if_root.as_ref()
+        && let Some(head) = peek_chain_head(&door)
+    {
+        world_guard(Some(expected), &head)?;
+    }
 
     // The payload IS the candidate document here, so `strip_fp` over the whole
     // body runs at document grain — the same grammar `strip_fp_candidate`
@@ -2964,158 +3347,199 @@ pub fn create_with_cache(
 
     // The birth's after-state, built once from the body (path-stamped so the
     // gate sees it). Its whole-file rev is the born file's rev.
-    let after_doc = model::candidate_of_body(&args.path.0, body.into_owned());
+    let base_after_doc = model::candidate_of_body(&args.path.0, body.into_owned());
 
-    // The middleware door on the birth (armed-plane Part A2): self
-    // transforms land IN the born bytes — one receipt, no unstamped birth —
-    // and `send` intents ride the reply. Every guard below judges the FINAL
-    // candidate, so a middleware cannot smuggle bytes past them.
-    let (after_doc, mw_intents, mw_self_keys) = run_birth_middleware(
-        root,
-        &armed_law,
-        &args.path,
-        args.actor.as_deref(),
-        &args.fields,
-        after_doc,
-    )?;
+    // C1 Option 1 (Units 5 & 6): birth middleware (including resident
+    // `ctx.sql`), post-middleware guards, armed gate, and temp-file staging +
+    // fsync all run OUTSIDE the tree flock. Under the commit lock we verify
+    // `if_root` and any `ctx.sql` chain head / `ctx.read` files, retrying up
+    // to `MAX_MW_RETRIES` outside the lock if they moved.
+    for attempt in 0..=MAX_MW_RETRIES {
+        let armed_law = crate::armed_disk::resolve_at(root, &args.path.0);
 
-    // The artifact guard on the birth path: an agent-plane cross-root address
-    // still standing refuses instead of landing bytes no reader can follow. A
-    // birth has no pre-image, so `None`.
-    stored_form_guard_lazy(None, &after_doc, &args.path).map_err(with_world_precedence)?;
-    let file_rev_after = NodeRev(after_doc.document().root.node_rev.0.clone());
-    let self_set = self_set_rows(&mw_self_keys, after_doc.document());
+        if let Some(expected) = args.if_root.as_ref()
+            && let Some(head) = peek_chain_head(&door)
+        {
+            world_guard(Some(expected), &head)?;
+        }
 
-    // A token still standing in a claim-link position refuses instead of
-    // landing. A birth has no pre-image, so "introduced" and "present" are the
-    // same set here.
-    if !syntax::fp_removals(after_doc.raw()).is_empty() {
-        return Err(with_world_precedence(bad_request(format!(
-            "refused: an @fp claim token survived the document-grain strip in {} — the birth was \
-             refused rather than landing a fingerprint claim the engine never minted",
-            args.path.0
-        ))));
-    }
-
-    // The lock artifact guard at the birth door: a newborn page has no
-    // pre-image and this op mints no pin, so any `meridian-lock` bytes in the
-    // body are a claim nobody computed.
-    lock_artifact_guard(
-        &crate::gate::absent_doc(&args.path),
-        after_doc.document(),
-        None,
-        &args.path,
-    )
-    .map_err(with_world_precedence)?;
-
-    // Advisory §11.1 findings from any caller packs (never a decision).
-    let mut verdicts = evaluate_verdicts(rulesets, after_doc.document());
-
-    // The armed-plane gate over the birth's after-state — before=absent. Blocks
-    // an armed refusal before the file is born; a no-op on a never-armed
-    // workspace. Guarded create carries no `--force`: there is no forced-birth
-    // path, and the wire `create` op declares no `force` field.
-    verdicts.extend(
-        crate::gate::gate_write_with_law(
+        // The middleware door on the birth (armed-plane Part A2): self
+        // transforms land IN the born bytes — one receipt, no unstamped birth —
+        // and `send` intents ride the reply. Every guard below judges the FINAL
+        // candidate, so a middleware cannot smuggle bytes past them.
+        let birth_mw = run_birth_middleware(
+            root,
             &armed_law,
+            &args.path,
+            args.actor.as_deref(),
+            &args.fields,
+            base_after_doc.clone(),
+            &door,
+        )
+        .map_err(with_world_precedence)?;
+        let after_doc = birth_mw.candidate;
+
+        // The artifact guard on the birth path: an agent-plane cross-root
+        // address still standing refuses instead of landing bytes no reader can
+        // follow. A birth has no pre-image, so `None`.
+        stored_form_guard_lazy(None, &after_doc, &args.path).map_err(with_world_precedence)?;
+        let file_rev_after = NodeRev(after_doc.document().root.node_rev.0.clone());
+        let self_set = self_set_rows(&birth_mw.self_keys, after_doc.document());
+
+        // A token still standing in a claim-link position refuses instead of
+        // landing. A birth has no pre-image, so "introduced" and "present" are
+        // the same set here.
+        if !syntax::fp_removals(after_doc.raw()).is_empty() {
+            return Err(with_world_precedence(bad_request(format!(
+                "refused: an @fp claim token survived the document-grain strip in {} — the birth \
+                 was refused rather than landing a fingerprint claim the engine never minted",
+                args.path.0
+            ))));
+        }
+
+        // The lock artifact guard at the birth door: a newborn page has no
+        // pre-image and this op mints no pin, so any `meridian-lock` bytes in
+        // the body are a claim nobody computed.
+        lock_artifact_guard(
             &crate::gate::absent_doc(&args.path),
             after_doc.document(),
-            &[],
-            policy::ChangeOp::Create,
-            args.actor.as_deref(),
-            false,
-            after_doc.document(),
+            None,
+            &args.path,
         )
-        .map_err(with_world_precedence)?
-        .verdicts,
-    );
+        .map_err(with_world_precedence)?;
 
-    // Stage + fsync outside the tree flock when the parent directory already
-    // exists (never creating directories before the lock is held). Dropping
-    // `staged` on any refusal below removes the temp file cleanly.
-    let staged = if flock.is_none() && !args.dry {
-        fs::stage_create_if_parent_exists(root, fs_path, &after_doc).map_err(|e| io_to_wire(&e))?
-    } else {
-        None
-    };
+        // Advisory §11.1 findings from any caller packs (never a decision).
+        let mut verdicts = evaluate_verdicts(rulesets, after_doc.document());
 
-    // Commit instant: acquire the tree flock (if not already held for birth
-    // middleware), read chain head, verify world guard, commit rename.
-    let flock = if let Some(f) = flock.take() {
-        f
-    } else {
-        acquire_write_lock(root)?
-    };
-    let root_before = if let Some(r) = root_before_locked.take() {
-        r
-    } else {
-        let r = observed_root(root, &door)?;
-        world_guard(args.if_root.as_ref(), &r)?;
-        r
-    };
+        // The armed-plane gate over the birth's after-state — before=absent.
+        // Blocks an armed refusal before the file is born; a no-op on a
+        // never-armed workspace. Guarded create carries no `--force`: there is
+        // no forced-birth path, and the wire `create` op declares no `force`
+        // field.
+        verdicts.extend(
+            crate::gate::gate_write_with_law(
+                &armed_law,
+                &crate::gate::absent_doc(&args.path),
+                after_doc.document(),
+                &[],
+                policy::ChangeOp::Create,
+                args.actor.as_deref(),
+                false,
+                after_doc.document(),
+            )
+            .map_err(with_world_precedence)?
+            .verdicts,
+        );
 
-    if args.dry {
-        // A dry birth honors if_absent too — a rehearsal of a clobber refuses.
-        if let Some(actual) = occupant_rev(root, &args.path)? {
-            return Err(cas_mismatch(&absent_rev(), &actual));
+        // Stage + fsync outside the tree flock when the parent directory
+        // already exists (never creating directories before the lock is held).
+        // Dropping `staged` on any refusal or retry removes the temp cleanly.
+        let staged = if args.dry {
+            None
+        } else {
+            fs::stage_create_if_parent_exists(root, fs_path, &after_doc)
+                .map_err(|e| io_to_wire(&e))?
+        };
+
+        // ── Commit instant (tree flock held only from here to return/retry) ──
+        let flock = acquire_write_lock(root)?;
+        let root_before = observed_root(root, &door)?;
+        world_guard(args.if_root.as_ref(), &root_before)?;
+
+        let mut drift_path: Option<Path> = None;
+        if birth_mw.used_sql && birth_mw.sql_head.as_ref() != Some(&root_before) {
+            drift_path = Some(args.path.clone());
         }
+        if drift_path.is_none() {
+            for (rel, expected) in &birth_mw.read_files {
+                if rel == &args.path.0 {
+                    continue;
+                }
+                let p = Path(rel.clone());
+                let live = read_live_bytes(root, &p)?;
+                if &live != expected {
+                    drift_path = Some(p);
+                    break;
+                }
+            }
+        }
+        if let Some(conflict_path) = drift_path {
+            drop(flock);
+            drop(staged);
+            if attempt < MAX_MW_RETRIES {
+                continue;
+            }
+            return Err(mw_retry_exhausted_refusal(
+                &conflict_path,
+                birth_mw.used_sql,
+            ));
+        }
+
+        if args.dry {
+            // A dry birth honors if_absent too — a rehearsal of a clobber refuses.
+            if let Some(actual) = occupant_rev(root, &args.path)? {
+                return Err(cas_mismatch(&absent_rev(), &actual));
+            }
+            return Ok(CreateOutcome {
+                root_before,
+                root_after: None,
+                file_rev_after,
+                committed: None,
+                verdicts,
+                dry: true,
+                // § A.2.1: intents ride non-dry successes only.
+                intents: None,
+                self_set,
+            });
+        }
+
+        // The if_absent CAS lives at the disk edge: an occupied path is
+        // `AlreadyExists`, mapped to `cas_mismatch{expected:absent,
+        // actual:occupant-rev}` (row 13, recovery refresh).
+        let land_result = match staged {
+            Some(staged) => staged.commit(),
+            None => fs::create_file(root, fs_path, &after_doc),
+        };
+        if let Err(e) = land_result {
+            return Err(match e.kind() {
+                ErrorKind::AlreadyExists => cas_mismatch(
+                    &absent_rev(),
+                    &occupant_rev(root, &args.path)?.unwrap_or_else(absent_rev),
+                ),
+                _ => io_to_wire(&e),
+            });
+        }
+        // The birth is this commit's own write: overlay the born leaf, and if
+        // it is a domain config, impose that membership on current leaves.
+        overlay_written(&door.cache, &args.path.0, after_doc.raw().as_bytes())?;
+        overlay_membership_from(&door.cache, &args.path.0, after_doc.raw())?;
+        let root_after = overlaid_root(&door.cache)?;
+
+        let committed = birth_death_delta(
+            seq,
+            &flock,
+            &args.path,
+            &root_before,
+            &root_after,
+            args.actor.clone(),
+            args.now.clone(),
+            model::delta::file_delta(None, Some(after_doc.document())).as_ref(),
+        );
+        // Under the flock, after the last fallible step — see `splice`.
+        crate::seq::committed(seq, &flock, &committed);
         return Ok(CreateOutcome {
             root_before,
-            root_after: None,
+            root_after: Some(root_after),
             file_rev_after,
-            committed: None,
+            committed: Some(committed),
             verdicts,
-            dry: true,
-            // § A.2.1: intents ride non-dry successes only.
-            intents: None,
+            dry: false,
+            intents: Some(birth_mw.intents),
             self_set,
         });
     }
 
-    // The if_absent CAS lives at the disk edge: an occupied path is
-    // `AlreadyExists`, mapped to `cas_mismatch{expected:absent,
-    // actual:occupant-rev}` (row 13, recovery refresh).
-    let land_result = match staged {
-        Some(staged) => staged.commit(),
-        None => fs::create_file(root, fs_path, &after_doc),
-    };
-    if let Err(e) = land_result {
-        return Err(match e.kind() {
-            ErrorKind::AlreadyExists => cas_mismatch(
-                &absent_rev(),
-                &occupant_rev(root, &args.path)?.unwrap_or_else(absent_rev),
-            ),
-            _ => io_to_wire(&e),
-        });
-    }
-    // The birth is this commit's own write: overlay the born leaf, and if
-    // it is a domain config, impose that membership on current leaves.
-    overlay_written(&door.cache, &args.path.0, after_doc.raw().as_bytes())?;
-    overlay_membership_from(&door.cache, &args.path.0, after_doc.raw())?;
-    let root_after = overlaid_root(&door.cache)?;
-
-    let committed = birth_death_delta(
-        seq,
-        &flock,
-        &args.path,
-        &root_before,
-        &root_after,
-        args.actor.clone(),
-        args.now.clone(),
-        model::delta::file_delta(None, Some(after_doc.document())).as_ref(),
-    );
-    // Under the flock, after the last fallible step — see `splice`.
-    crate::seq::committed(seq, &flock, &committed);
-    Ok(CreateOutcome {
-        root_before,
-        root_after: Some(root_after),
-        file_rev_after,
-        committed: Some(committed),
-        verdicts,
-        dry: false,
-        intents: Some(mw_intents),
-        self_set,
-    })
+    unreachable!("bounded retry loop returns on final attempt")
 }
 
 /// **Guarded `remove`** (§ A.3 remove door): death of one file — the write
@@ -9385,6 +9809,7 @@ mod resident_write_path {
             Some(ResidentDoor {
                 cache: &cache,
                 observe: &observe,
+                sql_world: None,
             }),
         )
         .expect("supplied-cache splice");
@@ -9457,6 +9882,7 @@ mod resident_write_path {
             Some(ResidentDoor {
                 cache: &cache,
                 observe: &observe,
+                sql_world: None,
             }),
         )
         .expect("degrade splice");
@@ -10426,6 +10852,7 @@ mod c1_unit5_commit_only_lock_tests {
         let door = || ResidentDoor {
             cache: &cache,
             observe: &observe,
+            sql_world: None,
         };
 
         // First commit advances the chain head from head0 -> head1.
@@ -10458,5 +10885,461 @@ mod c1_unit5_commit_only_lock_tests {
         assert_eq!(err.scope, None, "world guard carries no scope");
         assert_eq!(err.expected.as_ref().map(|r| &r.0), Some(&head0.0));
         assert_eq!(err.actual.as_ref().map(|r| &r.0), Some(&head1.0));
+    }
+}
+
+#[cfg(test)]
+mod c1_unit6_rule_before_lock_tests {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
+
+    use policy::SqlValue;
+    use policy::armed::Mode;
+    use wire::{Edit, EditShape, ErrorCode, Path, PutAt, Recovery, ResponseBody, Root, SecRef};
+
+    use super::{MAX_MW_RETRIES, ResidentDoor, SpliceArgs, WriteCache, before_commit_lock, splice};
+    use crate::middleware::{ResidentSqlSnapshot, ResidentSqlWorld, SqlProjection};
+
+    fn write_page(root: &fs::WorkspaceRoot, rel: &str, bytes: &str) {
+        let full = root.0.join(rel);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(full, bytes).unwrap();
+    }
+
+    fn arm_mw(root: &fs::WorkspaceRoot, id: &str, path_glob: &str, starlark: &str) {
+        let page = format!(
+            "---\ntags: [type/rule, rules/middleware]\nid: {id}\npaths:\n  - {path_glob}\n---\n\n\
+             # {id}\n\n```starlark\n{starlark}```\n"
+        );
+        let rel = format!("rules/{id}.md");
+        write_page(root, &rel, &page);
+        let pages = [(rel.as_str(), page.as_str(), id, Mode::Block)];
+        let index =
+            policy::RuleIndex::discover(pages.iter().map(|(p, bytes, ..)| policy::PageRef {
+                layer: policy::ScopeLayer::Workspace,
+                page: p,
+                bytes,
+            }));
+        let source: BTreeMap<String, String> = pages
+            .iter()
+            .map(|(p, bytes, ..)| ((*p).to_string(), (*bytes).to_string()))
+            .collect();
+        let artifact = policy::armed::arm(
+            &index,
+            &policy::armed::ArmRoot::workspace(),
+            pages
+                .iter()
+                .map(|(_, bytes, rid, mode)| policy::armed::ArmRequest {
+                    id: policy::RuleId::parse(rid).expect("legal id"),
+                    mode: *mode,
+                    attested_rev: policy::page_rev(bytes),
+                }),
+            &source,
+            policy::CheckLimits::default(),
+        )
+        .expect("arm middleware")
+        .render();
+        write_page(root, fs::domain::ARMED_RULES_PATH, &artifact);
+        write_page(root, fs::domain::ATTESTED_MARKER_PATH, "");
+    }
+
+    fn status_splice(path: &str, value: &str) -> SpliceArgs {
+        SpliceArgs {
+            premises: Vec::new(),
+            id: None,
+            origin: crate::guard::Origin::InProcess,
+            path: Path(path.into()),
+            actor: Some("agent:unit6".into()),
+            now: None,
+            receipt: None,
+            if_root: None,
+            dry: false,
+            force: false,
+            edits: vec![Edit {
+                target: SecRef::FmKey {
+                    fm_key: "status".into(),
+                },
+                edit: EditShape::Put {
+                    at: PutAt::Upsert,
+                    text: value.into(),
+                },
+                if_node_rev: None,
+            }],
+            plan_edits: Vec::new(),
+            pin: None,
+            fields: BTreeMap::default(),
+        }
+    }
+
+    fn seed_cache(root: &fs::WorkspaceRoot) -> (WriteCache, Root) {
+        let cache = Arc::new(Mutex::new(fs::DomainCache::new()));
+        let head = {
+            let mut memo = cache.lock().unwrap();
+            Root(memo.root(root).unwrap().0)
+        };
+        (cache, head)
+    }
+
+    fn assert_no_tmp_litter(dir: &std::path::Path) {
+        fn walk(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap().filter_map(Result::ok) {
+                let p = entry.path();
+                if p.is_dir() {
+                    walk(&p, found);
+                } else if p
+                    .file_name()
+                    .is_some_and(|n| n.to_string_lossy().ends_with(".tmp"))
+                {
+                    found.push(p);
+                }
+            }
+        }
+        let mut litter = Vec::new();
+        walk(dir, &mut litter);
+        assert!(
+            litter.is_empty(),
+            "no staged .tmp litter survives: {litter:?}"
+        );
+    }
+
+    type OnQuery = Arc<dyn Fn(usize, &Root) -> i64 + Send + Sync>;
+
+    /// Test double for `ResidentSqlWorld` whose `query` invokes a callback
+    /// with the pinned head and current attempt number, returning one row
+    /// `[("n", Int(n))]`.
+    struct HookSqlWorld {
+        cache: WriteCache,
+        attempts: Arc<AtomicUsize>,
+        on_query: OnQuery,
+    }
+
+    struct HookSqlSnapshot {
+        head: Root,
+        attempt: usize,
+        on_query: OnQuery,
+    }
+
+    struct HookSqlProjection {
+        head: Root,
+        attempt: usize,
+        on_query: OnQuery,
+    }
+
+    impl ResidentSqlWorld for HookSqlWorld {
+        fn open_snapshot(&self) -> Result<Option<Box<dyn ResidentSqlSnapshot>>, String> {
+            let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
+            let head = {
+                let mut memo = self.cache.lock().unwrap();
+                Root(memo.overlay_root().map_err(|e| e.to_string())?.0)
+            };
+            Ok(Some(Box::new(HookSqlSnapshot {
+                head,
+                attempt,
+                on_query: Arc::clone(&self.on_query),
+            })))
+        }
+    }
+
+    impl ResidentSqlSnapshot for HookSqlSnapshot {
+        fn head(&self) -> &Root {
+            &self.head
+        }
+
+        fn overlay(
+            &self,
+            _pending: &BTreeMap<String, Arc<model::Document>>,
+        ) -> Result<Box<dyn SqlProjection>, String> {
+            Ok(Box::new(HookSqlProjection {
+                head: self.head.clone(),
+                attempt: self.attempt,
+                on_query: Arc::clone(&self.on_query),
+            }))
+        }
+    }
+
+    impl SqlProjection for HookSqlProjection {
+        fn query(&mut self, _query: &str) -> Result<Vec<policy::SqlRow>, String> {
+            let n = (self.on_query)(self.attempt, &self.head);
+            Ok(vec![vec![("n".to_owned(), SqlValue::Int(n))]])
+        }
+
+        fn spent(&self) -> bool {
+            false
+        }
+    }
+
+    /// Proof Test 1 (C1 Unit 6): a `put` whose middleware rule pauses in a
+    /// slow `ctx.sql` does NOT hold the workspace tree flock — a concurrent
+    /// `put` on another page commits immediately while the first rule is still
+    /// evaluating.
+    #[test]
+    fn slow_ctx_sql_middleware_does_not_block_concurrent_put_on_other_page() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+        write_page(&root, "tasks/a.md", "---\nstatus: open\n---\n# A\n");
+        write_page(&root, "tasks/b.md", "---\nstatus: open\n---\n# B\n");
+        arm_mw(
+            &root,
+            "000-slow-sql",
+            "tasks/a.md",
+            "def middleware(ctx):\n    rows = ctx.sql(\"SELECT 1 AS n\")\n    set_field(path = ctx.after.path, key = \"seen\", value = str(rows[0][\"n\"]))\n",
+        );
+
+        let (cache, head0) = seed_cache(&root);
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let attempts = Arc::new(AtomicUsize::new(0));
+
+        let world = HookSqlWorld {
+            cache: Arc::clone(&cache),
+            attempts: Arc::clone(&attempts),
+            on_query: Arc::new(move |attempt, _head| {
+                if attempt == 0 {
+                    entered_tx.send(()).expect("signal entered ctx.sql");
+                    release_rx
+                        .lock()
+                        .unwrap()
+                        .recv()
+                        .expect("wait for concurrent put");
+                }
+                i64::try_from(attempt).unwrap_or(0)
+            }),
+        };
+
+        let root_t1 = root.clone();
+        let cache_t1 = Arc::clone(&cache);
+        let handle = std::thread::spawn(move || {
+            let observe = || cache_t1.lock().unwrap().overlay_root();
+            splice(
+                &root_t1,
+                None,
+                &status_splice("tasks/a.md", "review"),
+                &[],
+                Some(ResidentDoor {
+                    cache: &cache_t1,
+                    observe: &observe,
+                    sql_world: Some(&world),
+                }),
+            )
+        });
+
+        // Wait until Thread 1 is paused inside middleware `ctx.sql`.
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("thread 1 entered middleware ctx.sql");
+
+        // Concurrent put on `tasks/b.md` MUST commit immediately while
+        // Thread 1's middleware `ctx.sql` is still running (no flock hold!).
+        let observe_b = || cache.lock().unwrap().overlay_root();
+        let out_b = splice(
+            &root,
+            None,
+            &status_splice("tasks/b.md", "done"),
+            &[],
+            Some(ResidentDoor {
+                cache: &cache,
+                observe: &observe_b,
+                sql_world: None,
+            }),
+        )
+        .expect("concurrent put on other page must commit while first rule runs ctx.sql");
+        let head1 = out_b.committed.expect("b delta").delta.root_after;
+        assert_ne!(head0, head1);
+
+        // Release Thread 1: it detects the moved head, re-evaluates cleanly
+        // against `head1`, and commits!
+        release_tx.send(()).expect("release thread 1");
+        let out_a = handle
+            .join()
+            .expect("thread 1 joined")
+            .expect("first put commits after bounded re-evaluation");
+        let delta_a = out_a.committed.expect("a delta").delta;
+        assert_eq!(delta_a.root_before, head1, "committed against updated head");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2, "initial + 1 retry");
+        let a_bytes = std::fs::read_to_string(dir.path().join("tasks/a.md")).unwrap();
+        assert!(a_bytes.contains("status: review"), "{a_bytes}");
+        assert!(
+            a_bytes.contains("seen: \"1\"") || a_bytes.contains("seen: 1"),
+            "re-evaluated at retry: {a_bytes}"
+        );
+        assert_no_tmp_litter(dir.path());
+    }
+
+    /// Proof Test 1b (C1 Unit 6): a middleware rule that does NOT run
+    /// `ctx.sql` and emits BOTH a cross-file `set_field` and a `create`
+    /// stages all primary + secondary writes outside the tree flock, and
+    /// commits without retrying even if an unrelated page advances the chain
+    /// head before the commit lock.
+    #[test]
+    fn non_sql_middleware_with_secondary_writes_stages_outside_lock_and_commits_on_unrelated_head_move()
+     {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+        write_page(&root, "tasks/a.md", "---\nstatus: open\n---\n# A\n");
+        write_page(&root, "tasks/b.md", "---\nstatus: open\n---\n# B\n");
+        write_page(&root, "other/c.md", "---\nlinked: old\n---\n# C\n");
+        arm_mw(
+            &root,
+            "000-secondary-nosql",
+            "tasks/a.md",
+            "def middleware(ctx):\n    set_field(path = \"other/c.md\", key = \"linked\", value = \"new\")\n    create(path = \"other/d.md\", body = \"---\\nkind: born\\n---\\n# D\\n\")\n",
+        );
+
+        let (cache, head0) = seed_cache(&root);
+        let flock_free = Arc::new(AtomicBool::new(false));
+        let head1_slot: Arc<Mutex<Option<Root>>> = Arc::new(Mutex::new(None));
+
+        let flock_flag = Arc::clone(&flock_free);
+        let head1_for_hook = Arc::clone(&head1_slot);
+        let root_for_hook = root.clone();
+        let cache_for_hook = Arc::clone(&cache);
+        before_commit_lock(move || {
+            // Tree flock must NOT be held after middleware + secondary staging.
+            let probe = fs::WriteLock::acquire(&root_for_hook)
+                .expect("tree flock free after middleware and secondary staging");
+            flock_flag.store(true, Ordering::SeqCst);
+            drop(probe);
+
+            // Advance chain head via unrelated page `tasks/b.md`.
+            let observe = || cache_for_hook.lock().unwrap().overlay_root();
+            let out_b = splice(
+                &root_for_hook,
+                None,
+                &status_splice("tasks/b.md", "done"),
+                &[],
+                Some(ResidentDoor {
+                    cache: &cache_for_hook,
+                    observe: &observe,
+                    sql_world: None,
+                }),
+            )
+            .expect("unrelated put commits");
+            *head1_for_hook.lock().unwrap() =
+                Some(out_b.committed.expect("b delta").delta.root_after);
+        });
+
+        let observe_a = || cache.lock().unwrap().overlay_root();
+        let out_a = splice(
+            &root,
+            None,
+            &status_splice("tasks/a.md", "review"),
+            &[],
+            Some(ResidentDoor {
+                cache: &cache,
+                observe: &observe_a,
+                sql_world: None,
+            }),
+        )
+        .expect("non-sql middleware commits cleanly without retry");
+
+        assert!(flock_free.load(Ordering::SeqCst));
+        let head1 = head1_slot.lock().unwrap().clone().expect("head1 set");
+        assert_ne!(head0, head1);
+
+        let delta = out_a.committed.expect("delta").delta;
+        assert_eq!(delta.root_before, head1);
+        let delta_paths: Vec<&str> = delta.files.iter().map(|f| f.path.0.as_str()).collect();
+        assert_eq!(delta_paths, vec!["tasks/a.md", "other/c.md", "other/d.md"]);
+
+        let ResponseBody::Splice { armed, .. } = out_a.body else {
+            panic!("expected Splice response");
+        };
+        let set_paths: Vec<&str> = armed
+            .set
+            .as_deref()
+            .expect("armed.set")
+            .iter()
+            .map(|m| m.path.0.as_str())
+            .collect();
+        assert_eq!(set_paths, vec!["other/c.md", "other/d.md"]);
+
+        assert!(
+            std::fs::read_to_string(dir.path().join("other/c.md"))
+                .unwrap()
+                .contains("linked: new")
+        );
+        assert!(
+            std::fs::read_to_string(dir.path().join("other/d.md"))
+                .unwrap()
+                .contains("kind: born")
+        );
+        assert_no_tmp_litter(dir.path());
+    }
+
+    /// Proof Test 2b (C1 Unit 6): when concurrent commits keep advancing the
+    /// chain head on every evaluation attempt past `MAX_MW_RETRIES`, `splice`
+    /// stops at the retry bound and refuses `write_conflict` with zero `.tmp`
+    /// litter and unmodified target bytes.
+    #[test]
+    fn moved_head_past_retry_bound_refuses_write_conflict() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+        let initial_a = "---\nstatus: open\n---\n# A\n";
+        write_page(&root, "tasks/a.md", initial_a);
+        write_page(&root, "tasks/b.md", "---\nstatus: v0\n---\n# B\n");
+        arm_mw(
+            &root,
+            "000-retry-bound",
+            "tasks/a.md",
+            "def middleware(ctx):\n    rows = ctx.sql(\"SELECT 1 AS n\")\n    set_field(path = ctx.after.path, key = \"seen\", value = str(rows[0][\"n\"]))\n",
+        );
+
+        let (cache, _head0) = seed_cache(&root);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let root_for_mover = root.clone();
+        let cache_for_mover = Arc::clone(&cache);
+        let world = HookSqlWorld {
+            cache: Arc::clone(&cache),
+            attempts: Arc::clone(&attempts),
+            on_query: Arc::new(move |attempt, _head| {
+                // Every time `ctx.sql` runs, land another commit on `tasks/b.md`
+                // so the chain head has moved by the time `tasks/a.md` reaches
+                // the commit lock.
+                let observe = || cache_for_mover.lock().unwrap().overlay_root();
+                splice(
+                    &root_for_mover,
+                    None,
+                    &status_splice("tasks/b.md", &format!("v{}", attempt + 1)),
+                    &[],
+                    Some(ResidentDoor {
+                        cache: &cache_for_mover,
+                        observe: &observe,
+                        sql_world: None,
+                    }),
+                )
+                .expect("mover commit lands");
+                i64::try_from(attempt).unwrap_or(0)
+            }),
+        };
+
+        let observe_a = || cache.lock().unwrap().overlay_root();
+        let err = splice(
+            &root,
+            None,
+            &status_splice("tasks/a.md", "review"),
+            &[],
+            Some(ResidentDoor {
+                cache: &cache,
+                observe: &observe_a,
+                sql_world: Some(&world),
+            }),
+        )
+        .expect_err("must refuse write_conflict once retry bound is exhausted");
+
+        assert_eq!(err.code, ErrorCode::WriteConflict, "{err:?}");
+        assert_eq!(err.recovery, Recovery::Refresh, "{err:?}");
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            1 + MAX_MW_RETRIES,
+            "evaluated exactly initial + MAX_MW_RETRIES times"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("tasks/a.md")).unwrap(),
+            initial_a,
+            "target file remained byte-unchanged"
+        );
+        assert_no_tmp_litter(dir.path());
     }
 }
