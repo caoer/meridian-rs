@@ -14,7 +14,56 @@
 //! (armed-plane § The ctx surface).
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+
+/// Process-wide count of whole-corpus disk parses performed by [`DoorWorld`]'s
+/// standalone `ctx.sql` fallback. Resident-store `ctx.sql` never increments it.
+static DISK_PARSE_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Number of whole-corpus disk parses [`DoorWorld`] has performed in this
+/// process. Used to verify that resident-daemon `ctx.sql` answers from the
+/// resident query store rather than re-parsing the domain from disk.
+#[must_use]
+pub fn disk_parse_count() -> u64 {
+    DISK_PARSE_COUNT.load(Ordering::SeqCst)
+}
+
+/// A resident daemon's `ctx.sql` snapshot provider (C1 Unit 6): hands a
+/// [`DoorWorld`] a pinned snapshot of the workspace's resident query store
+/// (`view::store::SqlStore`) instead of re-parsing the whole domain from disk.
+///
+/// Lives behind a trait here because of the C2 topology law (`wire-serve` may
+/// not depend on `view`).
+pub trait ResidentSqlWorld: Sync {
+    /// Open a pinned resident query-store snapshot for this workspace.
+    ///
+    /// Returns `Ok(Some(snapshot))` when the resident store serves `ctx.sql`,
+    /// `Ok(None)` to fall back to the standalone disk-parse backend, or `Err`
+    /// on a hard failure.
+    ///
+    /// # Errors
+    /// Store open, sync, or snapshot-pinning failure.
+    fn open_snapshot(&self) -> Result<Option<Box<dyn ResidentSqlSnapshot>>, String>;
+}
+
+/// One pinned snapshot of a resident query store, reusable across all
+/// middleware rows of a single evaluation attempt (and re-overlaid whenever
+/// pending bytes change).
+pub trait ResidentSqlSnapshot: Send {
+    /// The workspace chain head (corpus fingerprint) this snapshot is pinned at.
+    fn head(&self) -> &wire::Root;
+
+    /// Build a [`SqlProjection`] over this pinned snapshot shadowed by
+    /// `pending` (`workspace-relative path → parsed document`).
+    ///
+    /// # Errors
+    /// Projection setup failure.
+    fn overlay(
+        &self,
+        pending: &BTreeMap<String, Arc<model::Document>>,
+    ) -> Result<Box<dyn SqlProjection>, String>;
+}
 
 /// One built `ctx.sql` projection of one overlay world. It answers any number
 /// of SELECTs. A call's DML, DDL or `SET` must never reach a later call: the
@@ -71,6 +120,21 @@ pub struct DoorWorld<'a> {
     root: &'a fs::WorkspaceRoot,
     /// `workspace-relative path → pending bytes`, shadowing disk.
     pending: BTreeMap<String, String>,
+    /// Optional resident query-store provider (daemon doors). When `None`,
+    /// `ctx.sql` falls back to parsing the hash domain from disk through the
+    /// process-installed [`SqlBackend`].
+    resident_sql: Option<&'a dyn ResidentSqlWorld>,
+    /// Lazy chain-head reader invoked right before a disk-fallback `ctx.sql`
+    /// walk so the commit lock can detect if the head moved while the rule ran.
+    fallback_head: Option<&'a (dyn Fn() -> Result<wire::Root, String> + Sync)>,
+    /// Whether any middleware row invoked `ctx.sql` during this evaluation.
+    used_sql: AtomicBool,
+    /// The chain head at which `ctx.sql` evaluated (either the resident
+    /// snapshot's pinned head or the head observed right before disk walk).
+    sql_head: Mutex<Option<wire::Root>>,
+    /// Pre-lock snapshot of every non-pending workspace file read through
+    /// `ctx.read`, so commit-lock re-validation can verify none moved.
+    read_files: Mutex<BTreeMap<String, Option<Vec<u8>>>>,
     /// What `ctx.sql` has built over this world so far.
     built: Mutex<Built>,
 }
@@ -78,10 +142,14 @@ pub struct DoorWorld<'a> {
 /// The `ctx.sql` state one [`DoorWorld`] keeps.
 #[derive(Default)]
 struct Built {
-    /// Every readable hash-domain member on disk, parsed — pending paths
-    /// included, so staging never invalidates it.
+    /// Whether [`DoorWorld::resident_sql`] has already been consulted in this run.
+    resident_checked: bool,
+    /// Pinned resident query-store snapshot for this evaluation attempt.
+    resident: Option<Box<dyn ResidentSqlSnapshot>>,
+    /// Every readable hash-domain member on disk, parsed — populated ONLY on
+    /// the standalone disk fallback when no resident snapshot is active.
     disk: Option<model::Docs>,
-    /// The projection of disk + the current pending bytes.
+    /// The projection of base (resident or disk) + the current pending bytes.
     projection: Option<Box<dyn SqlProjection>>,
 }
 
@@ -92,8 +160,59 @@ impl<'a> DoorWorld<'a> {
         DoorWorld {
             root,
             pending: BTreeMap::new(),
+            resident_sql: None,
+            fallback_head: None,
+            used_sql: AtomicBool::new(false),
+            sql_head: Mutex::new(None),
+            read_files: Mutex::new(BTreeMap::new()),
             built: Mutex::new(Built::default()),
         }
+    }
+
+    /// A world backed by an optional resident query store (`resident_sql`) and
+    /// a lazy chain-head probe (`fallback_head`) for the standalone disk
+    /// fallback.
+    #[must_use]
+    pub fn with_resident_sql(
+        root: &'a fs::WorkspaceRoot,
+        resident_sql: Option<&'a dyn ResidentSqlWorld>,
+        fallback_head: Option<&'a (dyn Fn() -> Result<wire::Root, String> + Sync)>,
+    ) -> Self {
+        DoorWorld {
+            root,
+            pending: BTreeMap::new(),
+            resident_sql,
+            fallback_head,
+            used_sql: AtomicBool::new(false),
+            sql_head: Mutex::new(None),
+            read_files: Mutex::new(BTreeMap::new()),
+            built: Mutex::new(Built::default()),
+        }
+    }
+
+    /// Whether any rule invoked `ctx.sql` against this world.
+    #[must_use]
+    pub fn used_sql(&self) -> bool {
+        self.used_sql.load(Ordering::SeqCst)
+    }
+
+    /// The chain head at which `ctx.sql` evaluated, when recorded.
+    #[must_use]
+    pub fn sql_head(&self) -> Option<wire::Root> {
+        self.sql_head
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Non-pending files read via `ctx.read` during this evaluation, paired
+    /// with the exact bytes (`None` when absent) observed on first read.
+    #[must_use]
+    pub fn read_files(&self) -> BTreeMap<String, Option<Vec<u8>>> {
+        self.read_files
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Stage `bytes` as `path`'s pending after-state, shadowing disk and any
@@ -110,8 +229,17 @@ impl<'a> DoorWorld<'a> {
             .projection = None;
     }
 
-    /// The world's documents: the parsed disk members (parsed now if this is
-    /// the run's first build), shadowed by the pending bytes, parsed.
+    /// Parse ONLY the pending overlay documents (for resident-store overlay).
+    fn pending_docs(&self) -> BTreeMap<String, Arc<model::Document>> {
+        self.pending
+            .iter()
+            .map(|(rel, bytes)| (rel.clone(), Arc::new(doc_of(rel, bytes))))
+            .collect()
+    }
+
+    /// The world's documents on the standalone disk fallback: the parsed disk
+    /// members (parsed now if this is the run's first build), shadowed by the
+    /// pending bytes, parsed.
     fn docs(&self, built: &mut Built) -> Result<model::Docs, String> {
         let building = timing::phase("mw.sql.world");
         if built.disk.is_none() {
@@ -143,21 +271,58 @@ impl policy::MwWorld for DoorWorld<'_> {
         if !confined(path) {
             return None;
         }
-        std::fs::read_to_string(self.root.0.join(path)).ok()
+        let mut read_files = self
+            .read_files
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let bytes = read_files
+            .entry(path.to_owned())
+            .or_insert_with(|| std::fs::read(self.root.0.join(path)).ok())
+            .clone();
+        bytes.and_then(|b| String::from_utf8(b).ok())
     }
 
     fn sql(&self, query: &str) -> Result<Vec<policy::SqlRow>, String> {
-        let Some(backend) = SQL_BACKEND.get() else {
-            return Err(
-                "no ctx.sql backend is installed at this door — middleware SQL needs a \
-                 view-backed host (mrd or the resident daemon); this process installed none"
-                    .to_string(),
-            );
-        };
+        self.used_sql.store(true, Ordering::SeqCst);
         let mut built = self.built.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut projection = match built.projection.take() {
-            Some(kept) => kept,
-            None => backend(&self.docs(&mut built)?)?,
+        let mut projection = if let Some(kept) = built.projection.take() {
+            kept
+        } else {
+            if !built.resident_checked {
+                built.resident_checked = true;
+                if let Some(world) = self.resident_sql {
+                    let opening = timing::phase("mw.sql.resident");
+                    let snap = world.open_snapshot()?;
+                    opening.stop();
+                    if let Some(snap) = snap {
+                        *self.sql_head.lock().unwrap_or_else(PoisonError::into_inner) =
+                            Some(snap.head().clone());
+                        built.resident = Some(snap);
+                    }
+                }
+            }
+            if let Some(snap) = built.resident.as_ref() {
+                let pending = self.pending_docs();
+                snap.overlay(&pending)?
+            } else {
+                let Some(backend) = SQL_BACKEND.get() else {
+                    return Err(
+                        "no ctx.sql backend is installed at this door — middleware SQL needs a \
+                         view-backed host (mrd or the resident daemon); this process installed none"
+                            .to_string(),
+                    );
+                };
+                if built.disk.is_none() {
+                    let mut head_slot =
+                        self.sql_head.lock().unwrap_or_else(PoisonError::into_inner);
+                    if head_slot.is_none()
+                        && let Some(get_head) = self.fallback_head
+                    {
+                        *head_slot = Some(get_head()?);
+                    }
+                }
+                backend(&self.docs(&mut built)?)?
+            }
         };
         let rows = projection.query(query);
         // A call that errored or spent the projection may have changed it;
@@ -173,6 +338,7 @@ impl policy::MwWorld for DoorWorld<'_> {
 /// non-UTF-8 members are skipped — the projection serves what parses, exactly
 /// as the resident projection does.
 fn disk_docs(root: &fs::WorkspaceRoot) -> Result<model::Docs, String> {
+    DISK_PARSE_COUNT.fetch_add(1, Ordering::SeqCst);
     let domain = fs::domain::Domain::load(root).map_err(|e| format!("domain load: {e}"))?;
     let rels = fs::hash_domain(root, &domain).map_err(|e| format!("domain walk: {e}"))?;
     let mut docs = BTreeMap::new();

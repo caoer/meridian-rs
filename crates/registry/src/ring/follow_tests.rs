@@ -101,6 +101,7 @@ impl World {
         let supplied = ResidentDoor {
             cache: &cache,
             observe: &observe,
+            sql_world: None,
         };
         call(&plane, supplied).map(|_| ()).map_err(|e| e.code)
     }

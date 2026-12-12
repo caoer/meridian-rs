@@ -144,6 +144,9 @@
 //! shared and can temporarily change native flushing during that append.
 
 mod manifest;
+mod overlay;
+
+pub use self::overlay::SqlOverlay;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
@@ -3370,12 +3373,16 @@ impl SqlStore {
         conn.execute_batch("BEGIN")?;
         // Not a health check and not a warm-up: this is the statement that
         // MAKES the snapshot. Removing it silently re-opens the freshness lie.
-        conn.execute_batch("SELECT gen FROM hist.pin LIMIT 1")?;
+        let pinned_gen: i64 =
+            conn.query_row("SELECT COALESCE(MAX(gen), 0) FROM hist.pin", [], |row| {
+                row.get(0)
+            })?;
         let interrupt = conn.interrupt_handle();
         let read_id = self.policy.register_read(&interrupt, peer_pid);
         let read = SqlRead {
             conn: Some(conn),
             read_id,
+            pinned_gen,
             policy: Arc::clone(&self.policy),
             hold: None,
         };
@@ -3677,6 +3684,7 @@ impl SqlStore {
 pub struct SqlRead {
     conn: Option<Connection>,
     read_id: u64,
+    pinned_gen: i64,
     policy: Arc<InstancePolicy>,
     /// The shared store this read was opened on
     /// ([`SqlStore::begin_held_read`]); declared after `conn`, so the read's
