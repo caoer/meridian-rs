@@ -760,7 +760,8 @@ fn map_string_path(spec: &MoveSpec, path: &str) -> Option<String> {
 
 /// `(spelling without one trailing .md, whether it carried one)`.
 fn split_md(spelling: &str) -> (&str, bool) {
-    if spelling.len() >= 3 && spelling[spelling.len() - 3..].eq_ignore_ascii_case(".md") {
+    let bytes = spelling.as_bytes();
+    if bytes.len() >= 3 && bytes[bytes.len() - 3..].eq_ignore_ascii_case(b".md") {
         (&spelling[..spelling.len() - 3], true)
     } else {
         (spelling, false)
@@ -784,7 +785,11 @@ fn basename(path: &str) -> &str {
 }
 
 fn line_of(raw: &str, offset: usize) -> usize {
-    raw[..offset.min(raw.len())].matches('\n').count() + 1
+    raw.as_bytes()[..offset.min(raw.len())]
+        .iter()
+        .filter(|&&b| b == b'\n')
+        .count()
+        + 1
 }
 
 // ---------------------------------------------------------------------------
@@ -1331,5 +1336,46 @@ mod tests {
         assert_eq!(plan.rewrites, [] as [FileRewrite; 0]);
         assert_eq!(plan.before.dangling, 1);
         assert_eq!(plan.after.dangling, 1);
+    }
+
+    /// Multibyte UTF-8 paths whose `len() - 3` falls inside a code point must
+    /// never panic in `split_md` or during move planning.
+    #[test]
+    fn split_md_handles_multibyte_utf8_boundaries() {
+        assert_eq!(split_md("中文a"), ("中文a", false));
+        assert_eq!(split_md("路径/文档1"), ("路径/文档1", false));
+        assert_eq!(split_md("乔乔输出记录 2"), ("乔乔输出记录 2", false));
+        assert_eq!(split_md("目录/中"), ("目录/中", false));
+        assert_eq!(split_md("a/中文.md"), ("a/中文", true));
+        assert_eq!(split_md("a/中文.MD"), ("a/中文", true));
+    }
+
+    #[test]
+    fn moving_in_a_corpus_with_cjk_paths_does_not_panic() {
+        let (index, docs) = corpus(&[
+            ("qiao.md", "# 乔乔输出记录\n"),
+            (
+                "目录/中文a.md",
+                "# 索引\n\n参见 [[qiao]]、[[qiao.md]]、[[乔乔输出记录 2]] 与 [[目录/中文a]]\n",
+            ),
+            ("目录/乔乔输出记录 2.md", "# 旧版\n\n参见 [[qiao]]\n"),
+        ]);
+        let plan = plan_md(&index, &docs, &spec("qiao.md", "meta/qiao.md", false));
+        assert_eq!(plan.before.dangling, 0);
+        assert_eq!(plan.after.dangling, 0);
+        assert_eq!(
+            plan.renames,
+            vec![("qiao.md".to_owned(), "meta/qiao.md".to_owned())]
+        );
+
+        let moved_cjk = plan_md(
+            &index,
+            &docs,
+            &spec("目录/中文a.md", "归档/中文a.md", false),
+        );
+        assert_eq!(moved_cjk.before.dangling, 0);
+        assert_eq!(moved_cjk.after.dangling, 0);
+        let applied = rewrites_of(&moved_cjk, "目录/中文a.md").apply(&docs["目录/中文a.md"].raw);
+        assert!(applied.contains("[[归档/中文a]]"), "{applied}");
     }
 }
