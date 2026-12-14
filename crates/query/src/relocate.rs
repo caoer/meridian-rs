@@ -785,11 +785,11 @@ fn basename(path: &str) -> &str {
 }
 
 fn line_of(raw: &str, offset: usize) -> usize {
-    raw.as_bytes()[..offset.min(raw.len())]
-        .iter()
-        .filter(|&&b| b == b'\n')
-        .count()
-        + 1
+    let mut end = offset.min(raw.len());
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    raw[..end].matches('\n').count() + 1
 }
 
 // ---------------------------------------------------------------------------
