@@ -133,9 +133,7 @@ impl Sandbox {
     }
 
     fn invocation_count(&self) -> usize {
-        std::fs::read_to_string(&self.marker)
-            .map(|s| s.lines().count())
-            .unwrap_or(0)
+        std::fs::read_to_string(&self.marker).map_or(0, |s| s.lines().count())
     }
 }
 
