@@ -197,12 +197,12 @@ fn kill_and_wait(child: &mut Child) {
 }
 
 fn run_desk_cmd(argv: &[String], timeout: Duration) -> Option<String> {
-    let (program, args) = argv.split_first()?;
+    let (program, rest) = argv.split_first()?;
     if program.is_empty() {
         return None;
     }
     let mut cmd = Command::new(program);
-    cmd.args(args)
+    cmd.args(rest)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());

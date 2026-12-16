@@ -150,9 +150,9 @@ fn parse_json(out: &Output) -> Value {
 }
 
 #[test]
-fn put_warns_on_mismatched_desk_keeps_json_clean_and_skips_rehearsals() {
+fn put_skips_rehearsals_dry_and_validate() {
     let sb = sandbox();
-    let edit_to_v2 = serde_json::to_vec(&json!([
+    let forced_edit = serde_json::to_vec(&json!([
         {
             "target": { "hpath": [{ "h": "Page" }] },
             "edit": { "match": { "old": "old body", "new": "v2 body" } }
@@ -164,7 +164,7 @@ fn put_warns_on_mismatched_desk_keeps_json_clean_and_skips_rehearsals() {
     let dry = sb.run_with_stdin(
         "devstation-lax-1",
         &["put", "notes/page.md", "--force", "--dry", "--json"],
-        Some(&edit_to_v2),
+        Some(&forced_edit),
     );
     assert_eq!(
         dry.status.code(),
@@ -228,12 +228,24 @@ fn put_warns_on_mismatched_desk_keeps_json_clean_and_skips_rehearsals() {
         "validate must be silent: {val_err}"
     );
     assert_eq!(sb.invocation_count(), 0, "validate must not spawn resolver");
+}
 
-    // 3. Real write on mismatched desk: exit 0, valid JSON stdout, warning on stderr.
+#[test]
+fn put_warns_on_mismatched_desk_and_is_silent_on_matching_desk() {
+    let sb = sandbox();
+    let first_edit = serde_json::to_vec(&json!([
+        {
+            "target": { "hpath": [{ "h": "Page" }] },
+            "edit": { "match": { "old": "old body", "new": "v2 body" } }
+        }
+    ]))
+    .expect("json");
+
+    // Real write on mismatched desk: exit 0, valid JSON stdout, warning on stderr.
     let mismatched = sb.run_with_stdin(
         "devstation-lax-1.tailnet.ts.net",
         &["put", "notes/page.md", "--force", "--json"],
-        Some(&edit_to_v2),
+        Some(&first_edit),
     );
     assert_eq!(
         mismatched.status.code(),
@@ -256,8 +268,8 @@ fn put_warns_on_mismatched_desk_keeps_json_clean_and_skips_rehearsals() {
         "write must have landed: {on_disk}"
     );
 
-    // 4. Real write on matching desk (`zmax.local` == `zmax`): exit 0, valid JSON, no warning.
-    let edit_to_v3 = serde_json::to_vec(&json!([
+    // Real write on matching desk (`zmax.local` == `zmax`): exit 0, valid JSON, no warning.
+    let second_edit = serde_json::to_vec(&json!([
         {
             "target": { "hpath": [{ "h": "Page" }] },
             "edit": { "match": { "old": "v2 body", "new": "v3 body" } }
@@ -267,7 +279,7 @@ fn put_warns_on_mismatched_desk_keeps_json_clean_and_skips_rehearsals() {
     let matching = sb.run_with_stdin(
         "zmax.local",
         &["put", "notes/page.md", "--force", "--json"],
-        Some(&edit_to_v3),
+        Some(&second_edit),
     );
     assert_eq!(
         matching.status.code(),
@@ -284,7 +296,7 @@ fn put_warns_on_mismatched_desk_keeps_json_clean_and_skips_rehearsals() {
 }
 
 #[test]
-fn new_move_and_rm_warn_on_mismatched_desk_and_skip_dry() {
+fn new_warns_on_mismatched_desk_and_skips_dry() {
     let sb = sandbox();
 
     // `mrd new --dry` stays silent.
@@ -315,6 +327,11 @@ fn new_move_and_rm_warn_on_mismatched_desk_and_skip_dry() {
         new_err.contains("mrd: warning:") && new_err.contains("`zmax`"),
         "new should warn: {new_err}"
     );
+}
+
+#[test]
+fn move_and_rm_warn_on_mismatched_desk_and_skip_dry() {
+    let sb = sandbox();
 
     // `mrd move --dry` stays silent.
     let move_dry = sb.run_with_stdin(

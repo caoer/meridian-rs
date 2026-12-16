@@ -189,6 +189,13 @@ pub(crate) fn dispatch(args: &[String]) -> Result<(), Fail> {
         }
     }
 
+    emit_put_output(&parsed, &workspace, &body);
+    Ok(())
+}
+
+/// Emit the formatted put receipt and, for real writes, warn on stderr if the target's writing
+/// desk is another host.
+fn emit_put_output(parsed: &Put, workspace: &std::path::Path, body: &Value) {
     match parsed.format {
         Format::Json => {
             let value = json!({
@@ -199,12 +206,11 @@ pub(crate) fn dispatch(args: &[String]) -> Result<(), Fail> {
         }
         // `--validate` says nothing: the exit code is the whole answer.
         Format::Human if parsed.validate => {}
-        Format::Human => print_human(&parsed, &body),
+        Format::Human => print_human(parsed, body),
     }
     if !parsed.rehearsal() {
-        crate::writing_desk::warn_if_wrong_desk(&workspace, &parsed.path);
+        crate::writing_desk::warn_if_wrong_desk(workspace, &parsed.path);
     }
-    Ok(())
 }
 
 /// Attach the § A.2.1 `fields` passthrough to the frame — only when any
