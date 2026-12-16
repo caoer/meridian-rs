@@ -218,8 +218,9 @@ fn put_skips_rehearsals_dry_and_validate() {
         "{}",
         String::from_utf8_lossy(&validate.stderr)
     );
-    assert!(
-        validate.stdout.is_empty(),
+    assert_eq!(
+        validate.stdout,
+        Vec::<u8>::new(),
         "validate stdout must stay empty"
     );
     let val_err = String::from_utf8_lossy(&validate.stderr);

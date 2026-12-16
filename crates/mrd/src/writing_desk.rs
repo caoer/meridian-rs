@@ -831,23 +831,23 @@ writing-desk-hint: "Use {desk} instead of {host}."
 
     #[test]
     fn apostrophes_in_plain_scalars_and_flow_items_keep_comment_stripping() {
-        let md = r#"---
+        let md = r"---
 type: meridian-root
 version: 1
 name: sessions
 writing-desk-cmd: [don't, foo] # maintainer note
 writing-desk-hint: Don't edit here # drop this comment
 ---
-"#;
+";
         let cfg = parse_config(md).expect("parses flow sequence with mid-word apostrophe");
         assert_eq!(cfg.cmd, vec!["don't", "foo"]);
         assert_eq!(cfg.hint.as_deref(), Some("Don't edit here"));
 
-        let md_plain_leading_quote = r#"---
+        let md_plain_leading_quote = r"---
 writing-desk-cmd: echo
 writing-desk-hint: use 'desk' # drop this too
 ---
-"#;
+";
         let cfg2 = parse_config(md_plain_leading_quote).expect("parses plain hint");
         assert_eq!(cfg2.hint.as_deref(), Some("use 'desk'"));
 
@@ -976,8 +976,9 @@ writing-desk-hint: "Don't # keep this" # drop trailing
             cmd: vec!["/definitely/not/a/real/binary-mrd-test".to_owned()],
             hint: None,
         };
-        assert!(
-            collect_warnings(tmp.path(), &["a.md"], &missing, "lax", DEFAULT_TIMEOUT).is_empty()
+        assert_eq!(
+            collect_warnings(tmp.path(), &["a.md"], &missing, "lax", DEFAULT_TIMEOUT),
+            Vec::<String>::new(),
         );
 
         let nonzero = WritingDeskConfig {
@@ -988,8 +989,9 @@ writing-desk-hint: "Don't # keep this" # drop trailing
             ],
             hint: None,
         };
-        assert!(
-            collect_warnings(tmp.path(), &["a.md"], &nonzero, "lax", DEFAULT_TIMEOUT).is_empty()
+        assert_eq!(
+            collect_warnings(tmp.path(), &["a.md"], &nonzero, "lax", DEFAULT_TIMEOUT),
+            Vec::<String>::new(),
         );
 
         let empty = WritingDeskConfig {
@@ -1000,7 +1002,10 @@ writing-desk-hint: "Don't # keep this" # drop trailing
             ],
             hint: None,
         };
-        assert!(collect_warnings(tmp.path(), &["a.md"], &empty, "lax", DEFAULT_TIMEOUT).is_empty());
+        assert_eq!(
+            collect_warnings(tmp.path(), &["a.md"], &empty, "lax", DEFAULT_TIMEOUT),
+            Vec::<String>::new(),
+        );
 
         let slow = WritingDeskConfig {
             cmd: vec!["/bin/sh".to_owned(), "-c".to_owned(), "sleep 5".to_owned()],
