@@ -44,7 +44,12 @@ pub(crate) fn run(args: &[String]) -> Result<(), Fail> {
     }
 
     match &outcome {
-        NewOutcome::Born(_) => Ok(()),
+        NewOutcome::Born(report) => {
+            if !parsed.dry {
+                crate::writing_desk::warn_if_wrong_desk(&root.0, &report.target);
+            }
+            Ok(())
+        }
         NewOutcome::Refused(r) => Err(refused(format!(
             "new refused {} — {} [{}/{}]",
             r.target, r.reason.message, r.reason.code, r.reason.recovery

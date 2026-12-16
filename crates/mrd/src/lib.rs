@@ -60,6 +60,7 @@ mod walk_cmd;
 /// Routine CLI writes: authenticated IPC to the workspace authority. No
 /// direct-publication fallback.
 mod write_ipc;
+mod writing_desk;
 
 /// Exit code: a clean success.
 const EXIT_OK: u8 = 0;

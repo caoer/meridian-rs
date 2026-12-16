@@ -201,6 +201,9 @@ pub(crate) fn dispatch(args: &[String]) -> Result<(), Fail> {
         Format::Human if parsed.validate => {}
         Format::Human => print_human(&parsed, &body),
     }
+    if !parsed.rehearsal() {
+        crate::writing_desk::warn_if_wrong_desk(&workspace, &parsed.path);
+    }
     Ok(())
 }
 
