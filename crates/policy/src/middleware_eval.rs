@@ -784,7 +784,7 @@ def middleware(ctx):
             tight,
         )
         .expect("splice no-op middleware passes under 1 MiB cap on >60k-node doc");
-        assert!(noop_out.refusals.is_empty());
+        assert_eq!(noop_out.refusals, [] as [Refusal; 0]);
 
         // A middleware that scans both before.nodes and after.nodes still stays
         // well within the default 64 MiB CheckLimits.
@@ -804,6 +804,6 @@ def middleware(ctx):
             CheckLimits::default(),
         )
         .expect("node-scanning middleware passes under default limits");
-        assert!(scan_out.refusals.is_empty());
+        assert_eq!(scan_out.refusals, [] as [Refusal; 0]);
     }
 }

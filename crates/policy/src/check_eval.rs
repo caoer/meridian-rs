@@ -1179,7 +1179,7 @@ def check_change(change):
             CheckLimits::default(),
         )
         .expect("full heading scan over >120k nodes passes under default limits");
-        assert!(scan_tel.refusals.is_empty());
+        assert_eq!(scan_tel.refusals, [] as [Refusal; 0]);
         assert!(
             scan_tel.mem_used < 16 * 1024 * 1024,
             "full heading scan should stay well below 64 MiB, used {} bytes",
