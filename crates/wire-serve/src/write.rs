@@ -2047,30 +2047,30 @@ fn run_door_middleware(
     // Member accumulation: disk base doc + accumulated edits, first-touch order.
     let mut member_order: Vec<String> = Vec::new();
     let mut member_state: BTreeMap<String, (model::Document, Vec<Edit>)> = BTreeMap::new();
+    let mut cached_change: Option<policy::Change> = None;
 
     for row in &rows {
         let source = row
             .rule()
             .middleware_source()
             .expect("middleware_rows filtered on the leg");
-        let change = policy::derive_change(
-            doc,
-            after_doc.document(),
-            &batch.edits,
-            policy::Invocation {
-                op: policy::ChangeOp::Splice,
-                actor,
-                force,
-            },
-            &[],
-            &crate::gate::no_edges,
-        );
+        let change = cached_change.get_or_insert_with(|| {
+            policy::derive_change(
+                doc,
+                after_doc.document(),
+                &batch.edits,
+                policy::Invocation {
+                    op: policy::ChangeOp::Splice,
+                    actor,
+                    force,
+                },
+                &[],
+                &crate::gate::no_edges,
+            )
+        });
         let outcome = policy::run_middleware(
             source,
-            &policy::MwCtxInput {
-                change: &change,
-                fields,
-            },
+            &policy::MwCtxInput { change, fields },
             &world,
             row.rule().limits(),
         )
@@ -2193,6 +2193,7 @@ fn run_door_middleware(
             };
             *after_doc = build_after_doc(sealed, path);
             world.stage(&path.0, after_doc.raw());
+            cached_change = None;
         }
 
         // Re-seal each touched member's pending bytes for the overlay.
@@ -2284,30 +2285,30 @@ fn run_birth_middleware(
     let mut world =
         crate::middleware::DoorWorld::with_resident_sql(root, door.sql_world, Some(&fallback_head));
     world.stage(&path.0, candidate.raw());
+    let mut cached_change: Option<policy::Change> = None;
 
     for row in &rows {
         let source = row
             .rule()
             .middleware_source()
             .expect("middleware_rows filtered on the leg");
-        let change = policy::derive_change(
-            &absent,
-            candidate.document(),
-            &[],
-            policy::Invocation {
-                op: policy::ChangeOp::Create,
-                actor,
-                force: false,
-            },
-            &[],
-            &crate::gate::no_edges,
-        );
+        let change = cached_change.get_or_insert_with(|| {
+            policy::derive_change(
+                &absent,
+                candidate.document(),
+                &[],
+                policy::Invocation {
+                    op: policy::ChangeOp::Create,
+                    actor,
+                    force: false,
+                },
+                &[],
+                &crate::gate::no_edges,
+            )
+        });
         let outcome = policy::run_middleware(
             source,
-            &policy::MwCtxInput {
-                change: &change,
-                fields,
-            },
+            &policy::MwCtxInput { change, fields },
             &world,
             row.rule().limits(),
         )
@@ -2364,6 +2365,7 @@ fn run_birth_middleware(
             // guard and the landing.
             stored_form_guard_lazy(None, &candidate, path)?;
             world.stage(&path.0, candidate.raw());
+            cached_change = None;
         }
     }
     Ok(BirthMwOutcome {

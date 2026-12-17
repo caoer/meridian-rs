@@ -13,13 +13,12 @@ use starlark::starlark_module;
 use starlark::syntax::{AstModule, Dialect};
 use starlark::values::Heap;
 use starlark::values::Value;
-use starlark::values::dict::AllocDict;
 use starlark::values::none::NoneType;
 use starlark::values::structs::AllocStruct;
 
-use crate::change::{Change, DocFacts, Edge, EditFact, NodeFact, TargetFact};
+use crate::change::{Change, EditFact, TargetFact};
 use crate::declaration::Refusal;
-use crate::seg_values::SegValues;
+use crate::doc_values::{SegTable, alloc_docfacts};
 
 /// Deterministic bounds on one `check_change` evaluation — the full limit set:
 /// tick + heap + call-depth + source-size, plus the parser nesting cap
@@ -543,7 +542,7 @@ pub(crate) fn opt_str<'v>(heap: Heap<'v>, o: Option<&str>) -> Value<'v> {
 /// Allocate the injected `change` value: the full `@2` change surface as a Starlark
 /// struct. Every field is a pure state/evidence fact ([`crate::CHANGE_FACT_VOCAB`]).
 fn alloc_change<'v>(heap: Heap<'v>, change: &Change) -> Value<'v> {
-    let mut segs = SegValues::new(heap);
+    let segs = SegTable::alloc(heap);
     let targets: Vec<Value<'v>> = change
         .targets
         .iter()
@@ -558,10 +557,10 @@ fn alloc_change<'v>(heap: Heap<'v>, change: &Change) -> Value<'v> {
     let sections: Vec<Value<'v>> = change
         .sections_changed
         .iter()
-        .map(|hpath| segs.list(Some(hpath)))
+        .map(|hpath| segs.as_ref().list(heap, Some(hpath)))
         .collect();
-    let before = alloc_docfacts(heap, &mut segs, &change.before);
-    let doc = alloc_docfacts(heap, &mut segs, &change.doc);
+    let before = alloc_docfacts(heap, segs, &change.before);
+    let doc = alloc_docfacts(heap, segs, &change.doc);
     heap.alloc(AllocStruct([
         ("op", heap.alloc(change.op.as_str())),
         ("targets", heap.alloc(targets)),
@@ -572,51 +571,6 @@ fn alloc_change<'v>(heap: Heap<'v>, change: &Change) -> Value<'v> {
         ("doc", doc),
         ("fields_changed", heap.alloc(fields)),
         ("sections_changed", heap.alloc(sections)),
-    ]))
-}
-
-/// Allocate one `DocFacts` value: `{path, nodes, frontmatter, edges}`. Heading
-/// text comes from `segs`, shared across every value of the evaluation.
-pub(crate) fn alloc_docfacts<'v>(
-    heap: Heap<'v>,
-    segs: &mut SegValues<'v>,
-    facts: &DocFacts,
-) -> Value<'v> {
-    let nodes: Vec<Value<'v>> = facts
-        .nodes
-        .iter()
-        .map(|n| alloc_node(heap, segs, n))
-        .collect();
-    let frontmatter = heap.alloc(AllocDict(
-        facts
-            .frontmatter
-            .iter()
-            .map(|(k, v)| (heap.alloc(k.as_str()), heap.alloc(v.as_str()))),
-    ));
-    let edges: Vec<Value<'v>> = facts
-        .edges
-        .iter()
-        .map(|e| alloc_edge(heap, segs, e))
-        .collect();
-    heap.alloc(AllocStruct([
-        ("path", heap.alloc(facts.path.as_str())),
-        ("nodes", heap.alloc(nodes)),
-        ("frontmatter", frontmatter),
-        ("edges", heap.alloc(edges)),
-    ]))
-}
-
-/// Allocate one injected node struct; its `hpath` list holds the shared
-/// segment strings.
-fn alloc_node<'v>(heap: Heap<'v>, segs: &mut SegValues<'v>, node: &NodeFact) -> Value<'v> {
-    let hpath = segs.list(node.hpath.as_deref());
-    heap.alloc(AllocStruct([
-        ("kind", heap.alloc(node.kind)),
-        ("level", heap.alloc(node.level)),
-        ("text", heap.alloc(node.text.as_str())),
-        ("span", heap.alloc((node.span.0, node.span.1))),
-        ("node_rev", heap.alloc(node.node_rev.as_str())),
-        ("hpath", hpath),
     ]))
 }
 
@@ -639,24 +593,6 @@ pub(crate) fn alloc_edit<'v>(heap: Heap<'v>, edit: &EditFact) -> Value<'v> {
         ("target", heap.alloc(edit.target.as_str())),
         ("kind", heap.alloc(edit.kind)),
         ("at", at),
-    ]))
-}
-
-/// Allocate one edge `{reference, pinned_rev, current_rev, claim, drifted,
-/// target_facts}`. A fresh edge carries its one hop of `target_facts`; a drifted or
-/// unresolved edge fails closed — `target_facts` is `None` (rulings one-hop law).
-fn alloc_edge<'v>(heap: Heap<'v>, segs: &mut SegValues<'v>, edge: &Edge) -> Value<'v> {
-    let target_facts = match &edge.target_facts {
-        Some(facts) => alloc_docfacts(heap, segs, facts),
-        None => Value::new_none(),
-    };
-    heap.alloc(AllocStruct([
-        ("reference", heap.alloc(edge.reference.as_str())),
-        ("pinned_rev", heap.alloc(edge.pinned_rev.as_str())),
-        ("current_rev", opt_str(heap, edge.current_rev.as_deref())),
-        ("claim", opt_str(heap, edge.claim.as_deref())),
-        ("drifted", heap.alloc(edge.drifted)),
-        ("target_facts", target_facts),
     ]))
 }
 
@@ -1056,5 +992,200 @@ def check_change(change):
         let change = self_close_change("agent:alice");
         let refusals = run_check_change(src, &change, CheckLimits::default()).unwrap();
         assert_eq!(refusals.len(), 1, "the full surface is readable and fires");
+    }
+
+    #[test]
+    fn lazy_doc_facts_preserve_dir_hasattr_equality_and_stay_small_on_dense_docs() {
+        // 1) Surface parity: dir, hasattr, equality, and mutation visibility.
+        let before = doc_of("tasks/t.md", "---\nowner: alice\n---\n# A\n\n`x`\n");
+        let after = doc_of("tasks/t.md", "---\nowner: alice\n---\n# A\n\n`x`\n");
+        let change = derive_change(
+            &before,
+            &after,
+            &[],
+            Invocation {
+                op: ChangeOp::Splice,
+                actor: None,
+                force: false,
+            },
+            &[],
+            &no_edges,
+        );
+        let parity = "\
+def check_change(change):
+    d_attrs = sorted(dir(change.doc))
+    n_attrs = sorted(dir(change.doc.nodes[0]))
+    eq_before = (change.before == change.doc)
+    eq_node = (change.before.nodes[0] == change.doc.nodes[0])
+    change.doc.nodes[0].hpath.append(\"Z\")
+    eq_node_after = (change.before.nodes[0] == change.doc.nodes[0])
+    eq_doc_after = (change.before == change.doc)
+    change.before.frontmatter[\"extra\"] = \"1\"
+    eq_fm_after = (change.before == change.doc)
+    if (
+        d_attrs != [\"edges\", \"frontmatter\", \"nodes\", \"path\"]
+        or n_attrs != [\"hpath\", \"kind\", \"level\", \"node_rev\", \"span\", \"text\"]
+        or not hasattr(change.doc, \"nodes\")
+        or hasattr(change.doc, \"nope\")
+        or not hasattr(change.doc.nodes[0], \"hpath\")
+        or hasattr(change.doc.nodes[0], \"nope\")
+        or not eq_before
+        or not eq_node
+        or eq_node_after
+        or eq_doc_after
+        or eq_fm_after
+    ):
+        refuse(message = \"parity failed\", passing = \"p\")
+";
+        let refusals = run_check_change(parity, &change, CheckLimits::default()).unwrap();
+        assert!(refusals.is_empty(), "parity failures: {refusals:?}");
+
+        // 1b) Observation-independent equality on reordered frontmatter keys and
+        // lazy one-hop edge target_facts (fresh + drifted + mutation visibility).
+        let fm_a = doc_of("tasks/fm.md", "---\na: 1\nb: 2\n---\n# H\n");
+        let fm_b = doc_of("tasks/fm.md", "---\nb: 2\na: 1\n---\n# H\n");
+        let fm_change = derive_change(
+            &fm_a,
+            &fm_b,
+            &[],
+            Invocation {
+                op: ChangeOp::Splice,
+                actor: None,
+                force: false,
+            },
+            &[],
+            &no_edges,
+        );
+        let fm_eq_check = "\
+def check_change(change):
+    before_read = (change.before == change.doc)
+    _ = change.before.frontmatter
+    after_one_read = (change.before == change.doc)
+    _ = change.doc.frontmatter
+    after_both_reads = (change.before == change.doc)
+    if not (before_read and after_one_read and after_both_reads):
+        refuse(message = \"reordered frontmatter equality drifted\", passing = \"p\")
+";
+        let refusals = run_check_change(fm_eq_check, &fm_change, CheckLimits::default()).unwrap();
+        assert!(refusals.is_empty(), "fm order eq failures: {refusals:?}");
+
+        let target_doc = doc_of(
+            "specs/ref.md",
+            "---\nstate: approved\n---\n# Spec\n\nBody\n",
+        );
+        let target_rev = crate::pack::facts_from_document(&target_doc).nodes[0]
+            .node_rev
+            .clone();
+        let edge_decls = vec![
+            crate::change::EdgeDecl {
+                reference: "specs/ref.md".to_owned(),
+                pinned_rev: target_rev.clone(),
+                claim: Some("fresh".to_owned()),
+            },
+            crate::change::EdgeDecl {
+                reference: "specs/drifted.md".to_owned(),
+                pinned_rev: "deadbeef00000000".to_owned(),
+                claim: None,
+            },
+        ];
+        let resolve_edge = |r: &str| match r {
+            "specs/ref.md" => Some((target_rev.clone(), target_doc.clone())),
+            _ => None,
+        };
+        let edge_change = derive_change(
+            &before,
+            &after,
+            &[],
+            Invocation {
+                op: ChangeOp::Splice,
+                actor: None,
+                force: false,
+            },
+            &edge_decls,
+            &resolve_edge,
+        );
+        let edge_check = "\
+def check_change(change):
+    es = change.doc.edges
+    if len(es) != 2 or es[0].drifted or not es[1].drifted or es[1].target_facts != None:
+        refuse(message = \"edge metadata mismatch\", passing = \"p\")
+    tf = es[0].target_facts
+    if tf.path != \"specs/ref.md\" or tf.frontmatter.get(\"state\") != \"approved\":
+        refuse(message = \"edge target_facts mismatch\", passing = \"p\")
+    if len([n for n in tf.nodes if n.kind == \"heading\"]) != 1:
+        refuse(message = \"edge target_facts nodes mismatch\", passing = \"p\")
+";
+        let refusals = run_check_change(edge_check, &edge_change, CheckLimits::default()).unwrap();
+        assert!(
+            refusals.is_empty(),
+            "edge target_facts failures: {refusals:?}"
+        );
+
+        // 2) Dense inline-code doc (~60k nodes per doc = ~120k nodes across before+doc):
+        // eager AllocStruct materialization overflows the 64 MiB default heap before
+        // line 1 runs; lazy DocFacts keeps metadata-only checks under 1 MiB and even
+        // a full heading scan over both docs well under 16 MiB.
+        let mut dense = String::from("---\nowner: alice\n---\n# Dense\n\n");
+        for i in 0..3000 {
+            if i % 100 == 0 {
+                dense.push_str("\n## Section\n\n");
+            }
+            for _ in 0..20 {
+                dense.push_str("`k` ");
+            }
+            dense.push('\n');
+        }
+        let b_dense = doc_of("results/STATE.md", &dense);
+        let mut dense_after = dense.clone();
+        dense_after.push_str("\n`tail`\n");
+        let a_dense = doc_of("results/STATE.md", &dense_after);
+        let dense_change = derive_change(
+            &b_dense,
+            &a_dense,
+            &[],
+            Invocation {
+                op: ChangeOp::Splice,
+                actor: Some("agent:test"),
+                force: false,
+            },
+            &[],
+            &no_edges,
+        );
+        assert!(
+            dense_change.doc.nodes.len() > 60_000,
+            "precondition: dense doc has >60k nodes, got {}",
+            dense_change.doc.nodes.len()
+        );
+
+        let meta_tel = run_check_change_metered(
+            "def check_change(change):\n    if change.op != \"create\":\n        return\n",
+            &dense_change,
+            CheckLimits::default(),
+        )
+        .expect("metadata-only check on >60k-node doc passes under default limits");
+        assert!(
+            meta_tel.mem_used < 1024 * 1024,
+            "metadata-only check should use <1 MiB heap, used {} bytes",
+            meta_tel.mem_used
+        );
+
+        let scan_tel = run_check_change_metered(
+            "\
+def check_change(change):
+    bh = [n.text for n in change.before.nodes if n.kind == \"heading\"]
+    ah = [n.text for n in change.doc.nodes if n.kind == \"heading\"]
+    if len(bh) != len(ah) or len(ah) != 31:
+        refuse(message = \"heading count mismatch\", passing = \"p\")
+",
+            &dense_change,
+            CheckLimits::default(),
+        )
+        .expect("full heading scan over >120k nodes passes under default limits");
+        assert!(scan_tel.refusals.is_empty());
+        assert!(
+            scan_tel.mem_used < 16 * 1024 * 1024,
+            "full heading scan should stay well below 64 MiB, used {} bytes",
+            scan_tel.mem_used
+        );
     }
 }

@@ -26,12 +26,11 @@ use starlark::values::structs::AllocStruct;
 
 use crate::change::Change;
 use crate::check_eval::{
-    CheckError, CheckLimits, alloc_docfacts, alloc_edit, alloc_target, budget, check_dialect,
-    check_nesting_depth, check_source_size, heap_bytes, is_depth_overflow, on_eval_stack, opt_str,
-    runtime,
+    CheckError, CheckLimits, alloc_edit, alloc_target, budget, check_dialect, check_nesting_depth,
+    check_source_size, heap_bytes, is_depth_overflow, on_eval_stack, opt_str, runtime,
 };
 use crate::declaration::Refusal;
-use crate::seg_values::SegValues;
+use crate::doc_values::{SegTable, alloc_docfacts};
 
 /// One cell of a `ctx.sql` row — the closed scalar surface the world serves.
 #[derive(Debug, Clone, PartialEq)]
@@ -286,11 +285,11 @@ fn alloc_ctx<'v>(heap: Heap<'v>, globals: &Globals, input: &MwCtxInput<'_>) -> V
         .iter()
         .map(|s| heap.alloc(s.as_str()))
         .collect();
-    let mut segs = SegValues::new(heap);
+    let segs = SegTable::alloc(heap);
     let sections_changed: Vec<Value<'v>> = change
         .sections_changed
         .iter()
-        .map(|hpath| segs.list(Some(hpath)))
+        .map(|hpath| segs.as_ref().list(heap, Some(hpath)))
         .collect();
     let put = heap.alloc(AllocStruct([
         ("op", heap.alloc(change.op.as_str())),
@@ -315,8 +314,8 @@ fn alloc_ctx<'v>(heap: Heap<'v>, globals: &Globals, input: &MwCtxInput<'_>) -> V
             .find(|(n, _)| *n == name)
             .map_or_else(Value::new_none, |(_, v)| v.to_value())
     };
-    let before = alloc_docfacts(heap, &mut segs, &change.before);
-    let after = alloc_docfacts(heap, &mut segs, &change.doc);
+    let before = alloc_docfacts(heap, segs, &change.before);
+    let after = alloc_docfacts(heap, segs, &change.doc);
     heap.alloc(AllocStruct([
         ("op", heap.alloc(change.op.as_str())),
         ("before", before),
@@ -736,5 +735,75 @@ def middleware(ctx):
         for denied in ["intent", "receipt_addr", "append_section", "open", "now"] {
             assert!(!names.contains(denied), "must not expose `{denied}`");
         }
+    }
+
+    #[test]
+    fn dense_inline_code_doc_passes_middleware_under_default_and_tight_budgets() {
+        let mut dense = String::from("---\nstatus: open\n---\n# Dense\n\n");
+        for i in 0..3000 {
+            if i % 100 == 0 {
+                dense.push_str("\n## Section\n\n");
+            }
+            for _ in 0..20 {
+                dense.push_str("`k` ");
+            }
+            dense.push('\n');
+        }
+        let before = doc_of("results/STATE.md", &dense);
+        let mut dense_after = dense.clone();
+        dense_after.push_str("\n`tail`\n");
+        let after = doc_of("results/STATE.md", &dense_after);
+        let change = derive_change(
+            &before,
+            &after,
+            &[],
+            Invocation {
+                op: ChangeOp::Splice,
+                actor: Some("agent:test"),
+                force: false,
+            },
+            &[],
+            &|_| None,
+        );
+        assert!(change.doc.nodes.len() > 60_000);
+        let fields = BTreeMap::new();
+
+        // A rule that skips splices (like 000-middleware-born-identity) must not
+        // pay for 120k AST nodes in before/after — even a 1 MiB heap cap passes.
+        let tight = CheckLimits {
+            mem: 1024 * 1024,
+            ..CheckLimits::default()
+        };
+        let noop_out = run_middleware(
+            "def middleware(ctx):\n    if ctx.op != \"create\":\n        return\n",
+            &MwCtxInput {
+                change: &change,
+                fields: &fields,
+            },
+            &FakeWorld,
+            tight,
+        )
+        .expect("splice no-op middleware passes under 1 MiB cap on >60k-node doc");
+        assert!(noop_out.refusals.is_empty());
+
+        // A middleware that scans both before.nodes and after.nodes still stays
+        // well within the default 64 MiB CheckLimits.
+        let scan_out = run_middleware(
+            "\
+def middleware(ctx):
+    bh = [n.text for n in ctx.before.nodes if n.kind == \"heading\"]
+    ah = [n.text for n in ctx.after.nodes if n.kind == \"heading\"]
+    if len(bh) != len(ah) or len(ah) != 31:
+        refuse(message = \"mismatch\", passing = \"p\")
+",
+            &MwCtxInput {
+                change: &change,
+                fields: &fields,
+            },
+            &FakeWorld,
+            CheckLimits::default(),
+        )
+        .expect("node-scanning middleware passes under default limits");
+        assert!(scan_out.refusals.is_empty());
     }
 }

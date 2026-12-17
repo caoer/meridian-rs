@@ -2181,6 +2181,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 name = "policy"
 version = "1.2.0"
 dependencies = [
+ "allocative",
  "anyhow",
  "blake3",
  "effects",
