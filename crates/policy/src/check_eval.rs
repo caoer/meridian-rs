@@ -995,8 +995,7 @@ def check_change(change):
     }
 
     #[test]
-    fn lazy_doc_facts_preserve_dir_hasattr_equality_and_stay_small_on_dense_docs() {
-        // 1) Surface parity: dir, hasattr, equality, and mutation visibility.
+    fn lazy_doc_facts_surface_parity_and_reordered_frontmatter() {
         let before = doc_of("tasks/t.md", "---\nowner: alice\n---\n# A\n\n`x`\n");
         let after = doc_of("tasks/t.md", "---\nowner: alice\n---\n# A\n\n`x`\n");
         let change = derive_change(
@@ -1040,22 +1039,17 @@ def check_change(change):
         let refusals = run_check_change(parity, &change, CheckLimits::default()).unwrap();
         assert!(refusals.is_empty(), "parity failures: {refusals:?}");
 
-        // 1b) Observation-independent equality on reordered frontmatter keys and
-        // lazy one-hop edge target_facts (fresh + drifted + mutation visibility).
-        let fm_a = doc_of("tasks/fm.md", "---\na: 1\nb: 2\n---\n# H\n");
-        let fm_b = doc_of("tasks/fm.md", "---\nb: 2\na: 1\n---\n# H\n");
-        let fm_change = derive_change(
-            &fm_a,
-            &fm_b,
-            &[],
-            Invocation {
-                op: ChangeOp::Splice,
-                actor: None,
-                force: false,
-            },
-            &[],
-            &no_edges,
-        );
+        // Observation-independent equality on reordered frontmatter keys (same
+        // nodes, reversed frontmatter Vec order).
+        let mut fm_change = change.clone();
+        fm_change.before.frontmatter = vec![
+            ("a".to_owned(), "1".to_owned()),
+            ("b".to_owned(), "2".to_owned()),
+        ];
+        fm_change.doc.frontmatter = vec![
+            ("b".to_owned(), "2".to_owned()),
+            ("a".to_owned(), "1".to_owned()),
+        ];
         let fm_eq_check = "\
 def check_change(change):
     before_read = (change.before == change.doc)
@@ -1068,7 +1062,12 @@ def check_change(change):
 ";
         let refusals = run_check_change(fm_eq_check, &fm_change, CheckLimits::default()).unwrap();
         assert!(refusals.is_empty(), "fm order eq failures: {refusals:?}");
+    }
 
+    #[test]
+    fn lazy_doc_facts_edges_and_target_facts() {
+        let before = doc_of("tasks/t.md", "---\nowner: alice\n---\n# A\n\n`x`\n");
+        let after = doc_of("tasks/t.md", "---\nowner: alice\n---\n# A\n\n`x`\n");
         let target_doc = doc_of(
             "specs/ref.md",
             "---\nstate: approved\n---\n# Spec\n\nBody\n",
@@ -1120,11 +1119,10 @@ def check_change(change):
             refusals.is_empty(),
             "edge target_facts failures: {refusals:?}"
         );
+    }
 
-        // 2) Dense inline-code doc (~60k nodes per doc = ~120k nodes across before+doc):
-        // eager AllocStruct materialization overflows the 64 MiB default heap before
-        // line 1 runs; lazy DocFacts keeps metadata-only checks under 1 MiB and even
-        // a full heading scan over both docs well under 16 MiB.
+    #[test]
+    fn lazy_doc_facts_stay_small_on_dense_docs() {
         let mut dense = String::from("---\nowner: alice\n---\n# Dense\n\n");
         for i in 0..3000 {
             if i % 100 == 0 {
