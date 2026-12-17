@@ -115,6 +115,10 @@ starlark_syntax = "=0.14.2"
 # starlark `#[starlark_module]` builtins return `anyhow::Result`; both starlark
 # consumers surface it. Already in the lock via starlark's own tree.
 anyhow = "1"
+# Custom `StarlarkValue` types in `policy` (lazy DocFacts/NodeFact views) derive
+# `Allocative`. Already in the lock via starlark's own tree — makes an existing
+# edge direct, not new.
+allocative = "0.3"
 # sha256 over canonical-path bytes = the cache drawer key (crates/cache).
 sha2 = "0.11"
 # Linker-assembled registration, used by `lock` for the engine-emits property:

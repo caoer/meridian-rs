@@ -301,6 +301,16 @@ injected `ctx`:
 | `ctx.sql(query)` | one read-only SELECT against the overlay world; returns rows (list of dicts); not DuckDB DML |
 | `ctx.read(path)` | that path's bytes in the overlay world, or `None` |
 
+**Lazy fact materialization.** `ctx.before`, `ctx.after`, and `change`'s
+`DocFacts` materialize `frontmatter`, `nodes`, and `edges` on the Starlark heap
+only when read; each node materializes its `text`, `span`, `node_rev`, and
+mutable `hpath` list on attribute read while sharing heading-segment and node-kind
+strings across the evaluation. A rule that never reads `.nodes` spends O(1)
+Starlark heap regardless of how many AST nodes a large document carries, and
+a rule that scans `.nodes` pays per-attribute allocation only on the nodes it
+inspects. Across consecutive middleware rows of one door run, the derived
+`Change` is reused until a row emits a self-edit that changes the pending file.
+
 **The world** both accessors read is the snapshot at flock time, plus this
 file's pending after-state, plus every edit or birth earlier middleware
 emitted (id order). A later writer is invisible. `ctx.sql` uses the

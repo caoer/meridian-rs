@@ -38,6 +38,7 @@ mod declaration;
 /// over (prev, candidate) documents the put path consults before any splice.
 /// Byte-exact against the U0 defs goldens.
 pub mod defs;
+mod doc_values;
 mod gate;
 mod hook;
 mod middleware_eval;
