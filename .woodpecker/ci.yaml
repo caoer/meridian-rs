@@ -638,15 +638,25 @@ steps:
         echo "  upload: $${up%/caoer115/*}"
         echo "$${sha}  mrd-linux-amd64" > /tmp/mrd-linux-amd64.sha256
         put() {
-          code="$(curl -s -o /tmp/put.out -w '%{http_code}' -X PUT \
-            -H "Authorization: token $${FORGEJO_TOKEN}" \
-            --upload-file "$$1" "$${up}/$$2")"
-          case "$${code}" in
-            201) echo "published $$2" ;;
-            # Append-only: this commit is already published and those bytes win.
-            409) echo "$$2 already published for this commit — keeping the FIRST bytes (append-only)" ;;
-            *)   echo "publish $$2 failed: HTTP $${code}"; cat /tmp/put.out; exit 1 ;;
-          esac
+          code=000
+          for delay in 0 15 45; do
+            [ "$delay" = 0 ] || sleep "$delay"
+            if code="$(curl --http1.1 -sS -o /tmp/put.out -w '%{http_code}' -X PUT \
+              -H "Authorization: token $${FORGEJO_TOKEN}" \
+              --upload-file "$$1" "$${up}/$$2")"; then
+              case "$${code}" in
+                201) echo "published $$2"; return 0 ;;
+                # Append-only: this commit is already published and those bytes win.
+                409) echo "$$2 already published for this commit — keeping the FIRST bytes (append-only)"; return 0 ;;
+              esac
+              echo "publish $$2: HTTP $${code} — retrying"
+            else
+              echo "publish $$2: curl transport error (HTTP $${code}) — retrying"
+            fi
+            cat /tmp/put.out || true
+          done
+          echo "publish $$2 failed after 3 attempts: HTTP $${code}"
+          exit 1
         }
         put target/release/mrd mrd-linux-amd64
         put /tmp/mrd-linux-amd64.sha256 mrd-linux-amd64.sha256

@@ -217,16 +217,20 @@ steps:
           sha="$(sha256sum "$${bin}" | cut -d' ' -f1)"
           echo "$${sha}  mrd-darwin-arm64" > /tmp/mrd-darwin-arm64.sha256
           put() {
+            code=000
             for delay in 0 15 45; do
               [ "$delay" = 0 ] || sleep "$delay"
-              code="$(curl -s -o /tmp/put.out -w '%{http_code}' -X PUT \
+              if code="$(curl --http1.1 -sS -o /tmp/put.out -w '%{http_code}' -X PUT \
                 -H "Authorization: token $${FORGEJO_TOKEN}" \
-                --upload-file "$$1" "$${base}/$$2")"
-              case "$${code}" in
-                201) echo "published $$2"; return 0 ;;
-                409) echo "$$2 already published for this commit — keeping the FIRST bytes (append-only)"; return 0 ;;
-              esac
-              echo "publish $$2: HTTP $${code} — retrying"
+                --upload-file "$$1" "$${base}/$$2")"; then
+                case "$${code}" in
+                  201) echo "published $$2"; return 0 ;;
+                  409) echo "$$2 already published for this commit — keeping the FIRST bytes (append-only)"; return 0 ;;
+                esac
+                echo "publish $$2: HTTP $${code} — retrying"
+              else
+                echo "publish $$2: curl transport error (HTTP $${code}) — retrying"
+              fi
               cat /tmp/put.out || true
             done
             echo "publish $$2 failed after 3 attempts: HTTP $${code}"
