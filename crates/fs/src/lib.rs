@@ -1742,6 +1742,27 @@ impl DomainCache {
         }
     }
 
+    /// Record that `rel` was observed or touched on disk while an unlocked
+    /// floor sweep is in flight (even if its digest matches the memo's current
+    /// leaf — e.g. a `D1 -> D2 -> D1` round-trip drained by `feed::apply`), so
+    /// the in-flight sweep never commits a stale intermediate observation.
+    /// No-op with zero allocation when no unlocked sweep is active.
+    pub fn note_concurrent_path(&mut self, rel: &Path) {
+        if self.active_sweeps.load(Ordering::Acquire) > 0 {
+            self.record_overlay_path(rel);
+        }
+    }
+
+    /// Record that the domain config was touched while an unlocked floor sweep
+    /// is in flight (even if the config echoed back to the current digest), so
+    /// any in-flight sweep that loaded an intermediate domain retries cleanly.
+    pub fn note_concurrent_membership(&mut self) {
+        if self.active_sweeps.load(Ordering::Acquire) > 0 {
+            self.membership_seq += 1;
+            self.mut_seq += 1;
+        }
+    }
+
     fn record_overlay_path(&mut self, rel: &Path) {
         self.mut_seq += 1;
         if self.active_sweeps.load(Ordering::Acquire) > 0 {
@@ -2324,6 +2345,7 @@ impl DomainCache {
             return Ok(false);
         }
         if !self.tree.set_leaf(rel, digest) {
+            self.note_concurrent_path(rel);
             return Ok(false);
         }
         self.stamp_advance(rel);
@@ -2355,6 +2377,7 @@ impl DomainCache {
             return Ok(false);
         }
         if !self.tree.remove_leaf(rel) {
+            self.note_concurrent_path(rel);
             return Ok(false);
         }
         self.stamp_advance(rel);
@@ -2397,6 +2420,8 @@ impl DomainCache {
             self.served = None;
             self.membership_seq += 1;
             self.mut_seq += 1;
+        } else {
+            self.note_concurrent_membership();
         }
         Ok(changed)
     }

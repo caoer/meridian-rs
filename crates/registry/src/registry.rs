@@ -775,8 +775,6 @@ impl PartialEq for CacheKey {
     }
 }
 
-impl Eq for CacheKey {}
-
 /// Strictly-linearizable wave single-flight coordinator, keyed per workspace.
 ///
 /// Unlike an epoch-checked [`PlaneFlights`] (which requires a `Seen` cookie
@@ -845,19 +843,19 @@ struct WaveSlot<K, V> {
     outcome: std::sync::OnceLock<Option<V>>,
 }
 
-enum WaveEntry<K: Eq + Clone, V: Clone> {
+enum WaveEntry<K: PartialEq + Clone, V: Clone> {
     Lead(WaveGuard<K, V>),
     Adopted(V),
     RunDirect,
 }
 
-struct WaveGuard<K: Eq + Clone, V: Clone> {
+struct WaveGuard<K: PartialEq + Clone, V: Clone> {
     coord: Arc<WaveCoord<K, V>>,
     slot: Arc<WaveSlot<K, V>>,
     finished: bool,
 }
 
-impl<K: Eq + Clone, V: Clone> WaveGuard<K, V> {
+impl<K: PartialEq + Clone, V: Clone> WaveGuard<K, V> {
     fn finish(mut self, value: V) {
         self.finished = true;
         let displaced = {
@@ -885,7 +883,7 @@ impl<K: Eq + Clone, V: Clone> WaveGuard<K, V> {
     }
 }
 
-impl<K: Eq + Clone, V: Clone> Drop for WaveGuard<K, V> {
+impl<K: PartialEq + Clone, V: Clone> Drop for WaveGuard<K, V> {
     fn drop(&mut self) {
         if self.finished {
             return;
@@ -915,7 +913,7 @@ impl<K: Eq + Clone, V: Clone> Drop for WaveGuard<K, V> {
     }
 }
 
-impl<K: Eq + Clone, V: Clone> WaveFlights<K, V> {
+impl<K: PartialEq + Clone, V: Clone> WaveFlights<K, V> {
     fn coord_for(&self, workspace: &Path) -> Arc<WaveCoord<K, V>> {
         let mut map = self
             .workspaces
@@ -4012,9 +4010,9 @@ impl Registry {
         // membership change invalidated the diff baseline, so we avoid falling
         // into a locked full-corpus sweep under concurrent read/write traffic.
         for _ in 0..2 {
-            let domain = fs::domain::Domain::load(ws_root)?;
             let prep = {
                 let mut memo = fs::lock_memo(cache);
+                let domain = fs::domain::Domain::load(ws_root)?;
                 memo.prepare_root_sweep(ws_root, domain)
             };
             let output = prep.run(ws_root)?;
