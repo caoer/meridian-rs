@@ -1371,6 +1371,18 @@ impl Default for DomainCache {
     }
 }
 
+/// Outcome of [`DomainCache::try_commit_root_sweep`].
+#[derive(Debug)]
+pub enum SweepCommit {
+    /// Committed cleanly (or yielded to a sweep that started strictly later).
+    Committed(model::MerkleRoot),
+    /// An older sweep, reset, membership change, or >`RECENT_OVERLAY_CAP`
+    /// overlays invalidated this sweep's diff baseline. The caller should drop
+    /// `Mutex<DomainCache>` and retry the unlocked sweep (or fall back to
+    /// [`DomainCache::root`] after bounded retries).
+    Retry,
+}
+
 impl DomainCache {
     /// Requested heap this memo owns: the leaf and listing memos and the
     /// resident tree (map node storage an upper bound,
@@ -1600,18 +1612,17 @@ impl DomainCache {
         }
     }
 
-    /// Commit an unlocked [`RootSweepOutput`] back into this memo under its
-    /// mutex, preserving any concurrent own-write overlays or newer
-    /// observations without stale regression.
+    /// Attempt to commit an unlocked [`RootSweepOutput`] back into this memo
+    /// under its mutex without performing a locked fallback walk.
+    ///
+    /// Returns [`SweepCommit::Retry`] when an older sweep, reset, membership
+    /// change, or >`RECENT_OVERLAY_CAP` overlays invalidated this sweep's diff
+    /// baseline, allowing the caller to drop `Mutex<DomainCache>` and retry
+    /// unlocked instead of holding the mutex across a full stat sweep.
     ///
     /// # Errors
-    /// I/O failure if a rare concurrent reset or membership change requires a
-    /// fallback locked [`Self::root`].
-    pub fn commit_root_sweep(
-        &mut self,
-        root: &WorkspaceRoot,
-        mut out: RootSweepOutput,
-    ) -> io::Result<model::MerkleRoot> {
+    /// I/O failure only if `overlay_root` unexpectedly lacks a baseline.
+    pub fn try_commit_root_sweep(&mut self, mut out: RootSweepOutput) -> io::Result<SweepCommit> {
         self.listings += out.listings;
         self.member_stats += out.member_stats;
         self.reads += out.reads;
@@ -1629,19 +1640,18 @@ impl DomainCache {
             && self.domain_seen.is_some()
         {
             self.release_sweep_guard(out.guard);
-            return self.overlay_root();
+            return self.overlay_root().map(SweepCommit::Committed);
         }
 
         // If an OLDER sweep committed while we were unlocked (mutating
         // `self.leaves` out from under our diff baseline), or a reset /
-        // membership change landed, re-derive cleanly instead of applying a
-        // mismatched diff or yielding to an older sweep.
+        // membership change landed, ask the caller to retry unlocked.
         if self.instance_id != out.instance_id
             || self.observe_seq != out.observe_seq
             || self.membership_seq != out.membership_seq
         {
             self.release_sweep_guard(out.guard);
-            return self.root(root);
+            return Ok(SweepCommit::Retry);
         }
 
         let skip: Option<std::collections::BTreeSet<PathBuf>> = if self.mut_seq == out.mut_seq {
@@ -1651,11 +1661,11 @@ impl DomainCache {
                 Some(paths)
             } else {
                 self.release_sweep_guard(out.guard);
-                return self.root(root);
+                return Ok(SweepCommit::Retry);
             }
         } else {
             self.release_sweep_guard(out.guard);
-            return self.root(root);
+            return Ok(SweepCommit::Retry);
         };
 
         if let Some(skip) = &skip {
@@ -1699,7 +1709,24 @@ impl DomainCache {
         self.observe_seq += 1;
         self.mut_seq += 1;
         self.release_sweep_guard(out.guard);
-        Ok(self.served_fold(version))
+        Ok(SweepCommit::Committed(self.served_fold(version)))
+    }
+
+    /// Commit an unlocked [`RootSweepOutput`] back into this memo under its
+    /// mutex, falling back to locked [`Self::root`] if the sweep's baseline
+    /// was invalidated.
+    ///
+    /// # Errors
+    /// I/O failure on fallback [`Self::root`].
+    pub fn commit_root_sweep(
+        &mut self,
+        root: &WorkspaceRoot,
+        out: RootSweepOutput,
+    ) -> io::Result<model::MerkleRoot> {
+        match self.try_commit_root_sweep(out)? {
+            SweepCommit::Committed(root) => Ok(root),
+            SweepCommit::Retry => self.root(root),
+        }
     }
 
     fn strip_overlay_dir_ancestors(dirs: &mut DirMemo, skip: &std::collections::BTreeSet<PathBuf>) {

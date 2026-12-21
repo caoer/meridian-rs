@@ -890,19 +890,28 @@ impl<K: Eq + Clone, V: Clone> Drop for WaveGuard<K, V> {
         if self.finished {
             return;
         }
-        let mut s = self
-            .coord
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let _ = self.slot.outcome.set(None);
-        if s.running
-            .as_ref()
-            .is_some_and(|cur| Arc::ptr_eq(cur, &self.slot))
-        {
-            s.running = None;
-        }
-        self.coord.changed.notify_all();
+        let displaced = {
+            let mut s = self
+                .coord
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let _ = self.slot.outcome.set(None);
+            if s.running
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, &self.slot))
+            {
+                s.running = None;
+            }
+            let displaced = if s.waiters == 0 && s.running.is_none() {
+                s.last_completed.take()
+            } else {
+                None
+            };
+            self.coord.changed.notify_all();
+            displaced
+        };
+        drop(displaced);
     }
 }
 
@@ -3999,16 +4008,28 @@ impl Registry {
         cache: &Arc<Mutex<fs::DomainCache>>,
         then: impl FnOnce(&mut fs::DomainCache) -> R,
     ) -> io::Result<(model::MerkleRoot, R, u64)> {
-        let domain = fs::domain::Domain::load(ws_root)?;
-        let prep = {
+        // Retry unlocked up to twice if an overlapping older sweep or
+        // membership change invalidated the diff baseline, so we avoid falling
+        // into a locked full-corpus sweep under concurrent read/write traffic.
+        for _ in 0..2 {
+            let domain = fs::domain::Domain::load(ws_root)?;
+            let prep = {
+                let mut memo = fs::lock_memo(cache);
+                memo.prepare_root_sweep(ws_root, domain)
+            };
+            let output = prep.run(ws_root)?;
+            #[cfg(test)]
+            park_at(&self.pause_in_floor_sweep, &ws_root.0);
             let mut memo = fs::lock_memo(cache);
-            memo.prepare_root_sweep(ws_root, domain)
-        };
-        let output = prep.run(ws_root)?;
-        #[cfg(test)]
-        park_at(&self.pause_in_floor_sweep, &ws_root.0);
+            if let fs::SweepCommit::Committed(root) = memo.try_commit_root_sweep(output)? {
+                let answer = then(&mut memo);
+                let observation = self.observations.fetch_add(1, Ordering::SeqCst) + 1;
+                drop(memo);
+                return Ok((root, answer, observation));
+            }
+        }
         let mut memo = fs::lock_memo(cache);
-        let root = memo.commit_root_sweep(ws_root, output)?;
+        let root = memo.root(ws_root)?;
         let answer = then(&mut memo);
         let observation = self.observations.fetch_add(1, Ordering::SeqCst) + 1;
         drop(memo);
@@ -4049,10 +4070,12 @@ impl Registry {
         let ((cache, cache_feed), ring) = self
             .resolve_memo_and_ring(workspace, &|| None)
             .unwrap_or_else(|e| unreachable!("an unbounded memo entry cannot expire: {e}"));
-        // Never vouch a newly-entered feed with a `Seen` from a replaced feed.
+        // Never vouch a newly-entered feed with a `Seen` from a replaced feed,
+        // while preserving `None` (`FloorTrigger::NoFeed`) on cold starts where
+        // no barrier ran.
         let cookie = match (&feed, &cache_feed) {
             (Some(barriered), Some(current)) if Arc::ptr_eq(barriered, current) => cookie,
-            (_, None) => None,
+            (None, _) | (_, None) => None,
             _ => Some(feed::CookieOutcome::Unproven),
         };
         let trigger = {
@@ -4467,33 +4490,48 @@ impl Registry {
     ) -> io::Result<model::MerkleRoot> {
         let (completed, refused) = trigger.door();
         let ws_root = fs::WorkspaceRoot(workspace.to_path_buf());
-        let prep = match fs::domain::Domain::load(&ws_root) {
-            Ok(domain) => {
-                let prep = memo.prepare_root_sweep(&ws_root, domain);
-                drop(memo);
-                prep
+        let mut remaining = commit_budget;
+        for attempt in 0..2 {
+            let domain = match fs::domain::Domain::load(&ws_root) {
+                Ok(domain) => domain,
+                Err(e) => {
+                    drop(memo);
+                    floor_span.stop_as(refused);
+                    return Err(e);
+                }
+            };
+            let prep = memo.prepare_root_sweep(&ws_root, domain);
+            drop(memo);
+            let output = match prep.run(&ws_root) {
+                Ok(output) => output,
+                Err(e) => {
+                    floor_span.stop_as(refused);
+                    return Err(e);
+                }
+            };
+            let wait_started = Instant::now();
+            memo = match fs::lock_within(cache, Some(remaining)) {
+                Ok(memo) => memo,
+                Err(e) => {
+                    floor_span.stop_as(refused);
+                    return Err(e);
+                }
+            };
+            remaining = remaining.saturating_sub(wait_started.elapsed());
+            match memo.try_commit_root_sweep(output) {
+                Ok(fs::SweepCommit::Committed(root)) => {
+                    floor_span.stop_as(completed);
+                    return Ok(root);
+                }
+                Ok(fs::SweepCommit::Retry) if attempt == 0 => {}
+                Ok(fs::SweepCommit::Retry) => break,
+                Err(e) => {
+                    floor_span.stop_as(refused);
+                    return Err(e);
+                }
             }
-            Err(e) => {
-                drop(memo);
-                floor_span.stop_as(refused);
-                return Err(e);
-            }
-        };
-        let output = match prep.run(&ws_root) {
-            Ok(output) => output,
-            Err(e) => {
-                floor_span.stop_as(refused);
-                return Err(e);
-            }
-        };
-        let mut memo = match fs::lock_within(cache, Some(commit_budget)) {
-            Ok(memo) => memo,
-            Err(e) => {
-                floor_span.stop_as(refused);
-                return Err(e);
-            }
-        };
-        match memo.commit_root_sweep(&ws_root, output) {
+        }
+        match memo.root(&ws_root) {
             Ok(root) => {
                 floor_span.stop_as(completed);
                 Ok(root)
