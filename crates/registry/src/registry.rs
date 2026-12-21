@@ -821,6 +821,7 @@ impl<K, V> Default for WaveCoord<K, V> {
         Self {
             state: Mutex::new(WaveState {
                 next_ticket: 0,
+                waiters: 0,
                 running: None,
                 last_completed: None,
             }),
@@ -832,6 +833,7 @@ impl<K, V> Default for WaveCoord<K, V> {
 #[derive(Debug)]
 struct WaveState<K, V> {
     next_ticket: u64,
+    waiters: usize,
     running: Option<Arc<WaveSlot<K, V>>>,
     last_completed: Option<Arc<WaveSlot<K, V>>>,
 }
@@ -858,20 +860,24 @@ struct WaveGuard<K: Eq + Clone, V: Clone> {
 impl<K: Eq + Clone, V: Clone> WaveGuard<K, V> {
     fn finish(mut self, value: V) {
         self.finished = true;
-        let _ = self.slot.outcome.set(Some(value));
         let displaced = {
             let mut s = self
                 .coord
                 .state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
+            let _ = self.slot.outcome.set(Some(value));
             if s.running
                 .as_ref()
                 .is_some_and(|cur| Arc::ptr_eq(cur, &self.slot))
             {
                 s.running = None;
             }
-            let displaced = s.last_completed.replace(Arc::clone(&self.slot));
+            let displaced = if s.waiters > 0 {
+                s.last_completed.replace(Arc::clone(&self.slot))
+            } else {
+                s.last_completed.take()
+            };
             self.coord.changed.notify_all();
             displaced
         };
@@ -884,12 +890,12 @@ impl<K: Eq + Clone, V: Clone> Drop for WaveGuard<K, V> {
         if self.finished {
             return;
         }
-        let _ = self.slot.outcome.set(None);
         let mut s = self
             .coord
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        let _ = self.slot.outcome.set(None);
         if s.running
             .as_ref()
             .is_some_and(|cur| Arc::ptr_eq(cur, &self.slot))
@@ -912,11 +918,27 @@ impl<K: Eq + Clone, V: Clone> WaveFlights<K, V> {
         )
     }
 
+    fn finish_waiter(
+        mut s: std::sync::MutexGuard<'_, WaveState<K, V>>,
+        entry: WaveEntry<K, V>,
+    ) -> WaveEntry<K, V> {
+        s.waiters -= 1;
+        let displaced = if s.waiters == 0 && s.running.is_none() {
+            s.last_completed.take()
+        } else {
+            None
+        };
+        drop(s);
+        drop(displaced);
+        entry
+    }
+
     fn enter_or_wait(&self, workspace: &Path, key: K, wait_phase: &'static str) -> WaveEntry<K, V> {
         let coord = self.coord_for(workspace);
         let mut s = coord.state.lock().unwrap_or_else(PoisonError::into_inner);
         s.next_ticket = s.next_ticket.wrapping_add(1);
         let my_ticket = s.next_ticket;
+        s.waiters += 1;
         let mut waited_for_mismatch = false;
         loop {
             if let Some(done) = s.last_completed.as_ref()
@@ -924,7 +946,8 @@ impl<K: Eq + Clone, V: Clone> WaveFlights<K, V> {
                 && done.key == key
                 && let Some(Some(value)) = done.outcome.get()
             {
-                return WaveEntry::Adopted(value.clone());
+                let value = value.clone();
+                return Self::finish_waiter(s, WaveEntry::Adopted(value));
             }
             if let Some(running) = s.running.clone() {
                 let covers_me = running.start_ticket >= my_ticket && running.key == key;
@@ -933,18 +956,23 @@ impl<K: Eq + Clone, V: Clone> WaveFlights<K, V> {
                 let waiting = timing::op::phase(wait_phase);
                 s = coord
                     .changed
-                    .wait_while(s, |_| running.outcome.get().is_none())
+                    .wait_while(s, |st| {
+                        st.running
+                            .as_ref()
+                            .is_some_and(|cur| Arc::ptr_eq(cur, &running))
+                    })
                     .unwrap_or_else(PoisonError::into_inner);
                 waiting.stop();
                 if covers_me {
-                    return match running.outcome.get().and_then(Option::as_ref) {
+                    let entry = match running.outcome.get().and_then(Option::as_ref) {
                         Some(value) => WaveEntry::Adopted(value.clone()),
                         None => WaveEntry::RunDirect,
                     };
+                    return Self::finish_waiter(s, entry);
                 }
                 if running.key != key {
                     if waited_for_mismatch {
-                        return WaveEntry::RunDirect;
+                        return Self::finish_waiter(s, WaveEntry::RunDirect);
                     }
                     waited_for_mismatch = true;
                 }
@@ -956,12 +984,14 @@ impl<K: Eq + Clone, V: Clone> WaveFlights<K, V> {
                 outcome: std::sync::OnceLock::new(),
             });
             s.running = Some(Arc::clone(&slot));
-            drop(s);
-            return WaveEntry::Lead(WaveGuard {
-                coord,
-                slot,
-                finished: false,
-            });
+            return Self::finish_waiter(
+                s,
+                WaveEntry::Lead(WaveGuard {
+                    coord: Arc::clone(&coord),
+                    slot,
+                    finished: false,
+                }),
+            );
         }
     }
 
@@ -3718,6 +3748,9 @@ impl Registry {
         // map lock.
         drop(memo);
         drop(slot);
+        self.floor_flights.remove(workspace);
+        self.base_unproven_flights.remove(workspace);
+        self.exclusion_unproven_flights.remove(workspace);
     }
 
     /// The workspace's published memo and its live feed, entering the
@@ -4010,10 +4043,18 @@ impl Registry {
         // The outcome is kept UNCOLLAPSED. `None` is "no live feed" — a cold
         // start; `Unproven` is a two-second timeout under contention. Folding
         // both into one bool is what left the floor's rate unattributable.
-        let cookie = feed.map(|feed| feed.cookie_barrier(workspace, timeout));
+        let cookie = feed
+            .as_ref()
+            .map(|feed| feed.cookie_barrier(workspace, timeout));
         let ((cache, cache_feed), ring) = self
             .resolve_memo_and_ring(workspace, &|| None)
             .unwrap_or_else(|e| unreachable!("an unbounded memo entry cannot expire: {e}"));
+        // Never vouch a newly-entered feed with a `Seen` from a replaced feed.
+        let cookie = match (&feed, &cache_feed) {
+            (Some(barriered), Some(current)) if Arc::ptr_eq(barriered, current) => cookie,
+            (_, None) => None,
+            _ => Some(feed::CookieOutcome::Unproven),
+        };
         let trigger = {
             let mut memo = fs::lock_memo(&cache);
             let applied = if let Some(feed) = &cache_feed {
@@ -4353,19 +4394,15 @@ impl Registry {
         // WHAT THIS BOUNDS, EXACTLY: this wait plus the barrier's, plus the
         // arm's own `domain_cache_within` budget, cap the door's QUEUEING at
         // 6s — under the caller's 10s per-op deadline. It does NOT bound the
-        // op. The guard taken here is held across the `memo.root()` floor pass
-        // below, which runs on ANY miss — including a barrier that just spent
-        // its full budget without `Seen`, i.e. the contended case — and that
-        // pass is O(corpus): measured 9.5–14.1s at 42,943 files. So a door can
-        // win all three waits and still blow the client's deadline while
-        // WORKING. The ambiguity this bound removes is contention's, not the
-        // floor's (card review by `7f458d05`: two true premises, false
-        // inference — the earlier wording claimed the engine always ends the
-        // call).
+        // op: the floor sweep below is O(corpus), though `Mutex<DomainCache>`
+        // is released across the filesystem walk, stat, and mover-read phase
+        // and re-acquired under the remaining lock budget so concurrent
+        // readers, reconciles, and write doors are never starved behind it.
         //
         // Unlike the arm's entry wait, this one runs INSIDE the D9 write
         // flock, so an unbounded park here also holds the workspace's one
         // write token against every other writer.
+        let lock_wait_started = Instant::now();
         let mut memo = match fs::lock_within(cache, Some(timeout)) {
             Ok(memo) => memo,
             // Refused BEFORE either arm was chosen: the memo lock stayed held
@@ -4387,6 +4424,7 @@ impl Registry {
                 return Err(e);
             }
         };
+        let lock_wait_elapsed = lock_wait_started.elapsed();
         let applied = feed
             .as_ref()
             .and_then(|feed| apply_pending(workspace, &mut memo, feed));
@@ -4405,24 +4443,57 @@ impl Registry {
                 Err(trigger) => trigger,
             }
         };
-        // The FALLBACK, on the write plane. Release the memo lock across the
-        // filesystem walk, stat pass, and mover reads so concurrent readers,
-        // reconciles, and write doors are never starved across an O(corpus)
-        // floor sweep.
+        // The FALLBACK, on the write plane. Prepare under the already-held
+        // memo lock, release the mutex across the filesystem walk, stat pass,
+        // and mover reads, then re-acquire within the remaining single lock
+        // budget to commit.
+        Self::door_floor_sweep(
+            workspace,
+            cache,
+            memo,
+            timeout.saturating_sub(lock_wait_elapsed),
+            trigger,
+            floor_span,
+        )
+    }
+
+    fn door_floor_sweep(
+        workspace: &Path,
+        cache: &Arc<Mutex<fs::DomainCache>>,
+        mut memo: std::sync::MutexGuard<'_, fs::DomainCache>,
+        commit_budget: Duration,
+        trigger: FloorTrigger,
+        floor_span: timing::Phase,
+    ) -> io::Result<model::MerkleRoot> {
         let (completed, refused) = trigger.door();
         let ws_root = fs::WorkspaceRoot(workspace.to_path_buf());
-        drop(memo);
-        let floor_result = (|| -> io::Result<model::MerkleRoot> {
-            let domain = fs::domain::Domain::load(&ws_root)?;
-            let prep = {
-                let mut memo = fs::lock_within(cache, Some(timeout))?;
-                memo.prepare_root_sweep(&ws_root, domain)
-            };
-            let output = prep.run(&ws_root)?;
-            let mut memo = fs::lock_within(cache, Some(timeout))?;
-            memo.commit_root_sweep(&ws_root, output)
-        })();
-        match floor_result {
+        let prep = match fs::domain::Domain::load(&ws_root) {
+            Ok(domain) => {
+                let prep = memo.prepare_root_sweep(&ws_root, domain);
+                drop(memo);
+                prep
+            }
+            Err(e) => {
+                drop(memo);
+                floor_span.stop_as(refused);
+                return Err(e);
+            }
+        };
+        let output = match prep.run(&ws_root) {
+            Ok(output) => output,
+            Err(e) => {
+                floor_span.stop_as(refused);
+                return Err(e);
+            }
+        };
+        let mut memo = match fs::lock_within(cache, Some(commit_budget)) {
+            Ok(memo) => memo,
+            Err(e) => {
+                floor_span.stop_as(refused);
+                return Err(e);
+            }
+        };
+        match memo.commit_root_sweep(&ws_root, output) {
             Ok(root) => {
                 floor_span.stop_as(completed);
                 Ok(root)
@@ -5943,6 +6014,11 @@ impl Registry {
             for key in victims {
                 signatures.remove(key);
             }
+        }
+        for key in victims {
+            self.floor_flights.remove(key);
+            self.base_unproven_flights.remove(key);
+            self.exclusion_unproven_flights.remove(key);
         }
         drop(caches);
         drop(feeds);
@@ -11141,5 +11217,50 @@ mod engine_tests {
             excl_walks_ran, 2,
             "5 concurrent unproven exclusion walks must run 2 walks"
         );
+    }
+
+    /// Regression for `WaveFlights`: leader drop (error/unwind) wakes waiters
+    /// cleanly without deadlock, and `last_completed` drops immediately once no
+    /// waiters remain (zero steady-state snapshot retention).
+    #[test]
+    fn wave_flights_drop_unwinds_and_clears_last_completed_when_idle() {
+        let flights: Arc<WaveFlights<u32, Arc<String>>> = Arc::new(WaveFlights::default());
+        let ws = PathBuf::from("/ws-wave-test");
+
+        // Single leader finishing with no waiters must not retain `last_completed`.
+        let WaveEntry::Lead(g1) = flights.enter_or_wait(&ws, 1, "wave.wait") else {
+            panic!("expected Lead");
+        };
+        let payload = Arc::new("v1".to_owned());
+        let weak = Arc::downgrade(&payload);
+        g1.finish(payload);
+        assert_eq!(
+            weak.strong_count(),
+            0,
+            "completed wave with no waiters must not retain value"
+        );
+
+        // Wave 1 leader drops (simulating I/O error) while a Wave-2 waiter is
+        // queued behind it; the waiter must wake and lead Wave 2 cleanly.
+        let WaveEntry::Lead(g_fail) = flights.enter_or_wait(&ws, 1, "wave.wait") else {
+            panic!("expected Lead");
+        };
+        let f2 = Arc::clone(&flights);
+        let ws2 = ws.clone();
+        let waiter = std::thread::spawn(move || match f2.enter_or_wait(&ws2, 1, "wave.wait") {
+            WaveEntry::Lead(g) => {
+                g.finish(Arc::new("v2".to_owned()));
+                "led"
+            }
+            WaveEntry::Adopted(_) => "adopted",
+            WaveEntry::RunDirect => "direct",
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while flights.waits.load(Ordering::SeqCst) < 1 {
+            assert!(Instant::now() < deadline, "waiter did not park");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(g_fail);
+        assert_eq!(waiter.join().unwrap(), "led");
     }
 }

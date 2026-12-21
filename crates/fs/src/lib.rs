@@ -993,6 +993,8 @@ impl Drop for SweepGuard {
 #[derive(Debug)]
 pub struct DomainCache {
     instance_id: u64,
+    next_sweep_start_seq: u64,
+    committed_sweep_start_seq: u64,
     observe_seq: u64,
     membership_seq: u64,
     mut_seq: u64,
@@ -1176,6 +1178,7 @@ struct DirEntryKind {
 #[derive(Debug)]
 pub struct RootSweepPrep {
     instance_id: u64,
+    sweep_start_seq: u64,
     observe_seq: u64,
     membership_seq: u64,
     mut_seq: u64,
@@ -1193,6 +1196,7 @@ pub struct RootSweepPrep {
 #[derive(Debug)]
 pub struct RootSweepOutput {
     instance_id: u64,
+    sweep_start_seq: u64,
     observe_seq: u64,
     membership_seq: u64,
     mut_seq: u64,
@@ -1311,6 +1315,7 @@ impl RootSweepPrep {
         }
         Ok(RootSweepOutput {
             instance_id: self.instance_id,
+            sweep_start_seq: self.sweep_start_seq,
             observe_seq: self.observe_seq,
             membership_seq: self.membership_seq,
             mut_seq: self.mut_seq,
@@ -1334,6 +1339,8 @@ impl Default for DomainCache {
     fn default() -> Self {
         Self {
             instance_id: NEXT_DOMAIN_CACHE_ID.fetch_add(1, Ordering::Relaxed),
+            next_sweep_start_seq: 0,
+            committed_sweep_start_seq: 0,
             observe_seq: 0,
             membership_seq: 0,
             mut_seq: 0,
@@ -1377,6 +1384,8 @@ impl DomainCache {
     pub fn heap_bytes(&self) -> usize {
         let DomainCache {
             instance_id: _,
+            next_sweep_start_seq: _,
+            committed_sweep_start_seq: _,
             observe_seq: _,
             membership_seq: _,
             mut_seq: _,
@@ -1547,6 +1556,8 @@ impl DomainCache {
         domain: domain::Domain,
     ) -> RootSweepPrep {
         self.sweeps += 1;
+        self.next_sweep_start_seq += 1;
+        let sweep_start_seq = self.next_sweep_start_seq;
         if self.active_sweeps.load(Ordering::Acquire) == 0
             && (!self.recent_overlay_paths.is_empty() || self.recent_overlay_paths.capacity() > 0)
         {
@@ -1565,6 +1576,7 @@ impl DomainCache {
             .collect();
         RootSweepPrep {
             instance_id: self.instance_id,
+            sweep_start_seq,
             observe_seq: self.observe_seq,
             membership_seq: self.membership_seq,
             mut_seq: self.mut_seq,
@@ -1607,9 +1619,12 @@ impl DomainCache {
         self.suspect_reads += out.suspect_reads;
         self.fenced_reads += out.fenced_reads;
 
-        // A full observation that started after we released the mutex already
-        // completed and updated this memo to a strictly fresher disk state.
-        if (self.instance_id == out.instance_id && self.observe_seq > out.observe_seq
+        // Yield only when a full observation that STARTED strictly after this
+        // sweep started has already committed (guaranteeing strictly fresher
+        // disk truth and `acked_losses >= out.losses_at_start`), or a fresh
+        // re-baselined instance replaced this memo after we released the lock.
+        if (self.instance_id == out.instance_id
+            && self.committed_sweep_start_seq > out.sweep_start_seq
             || self.instance_id != out.instance_id && !self.restored_unobserved)
             && self.domain_seen.is_some()
         {
@@ -1617,7 +1632,14 @@ impl DomainCache {
             return self.overlay_root();
         }
 
-        if self.instance_id != out.instance_id || self.membership_seq != out.membership_seq {
+        // If an OLDER sweep committed while we were unlocked (mutating
+        // `self.leaves` out from under our diff baseline), or a reset /
+        // membership change landed, re-derive cleanly instead of applying a
+        // mismatched diff or yielding to an older sweep.
+        if self.instance_id != out.instance_id
+            || self.observe_seq != out.observe_seq
+            || self.membership_seq != out.membership_seq
+        {
             self.release_sweep_guard(out.guard);
             return self.root(root);
         }
@@ -1637,16 +1659,7 @@ impl DomainCache {
         };
 
         if let Some(skip) = &skip {
-            for rel in skip {
-                let mut parent = rel.parent();
-                while let Some(dir) = parent {
-                    out.fresh_dirs.remove(dir);
-                    if dir.as_os_str().is_empty() {
-                        break;
-                    }
-                    parent = dir.parent();
-                }
-            }
+            Self::strip_overlay_dir_ancestors(&mut out.fresh_dirs, skip);
         }
 
         let mut advanced = false;
@@ -1682,10 +1695,24 @@ impl DomainCache {
         self.domain_seen = Some(out.domain);
         self.acked_losses = self.acked_losses.max(out.losses_at_start);
         self.restored_unobserved = false;
+        self.committed_sweep_start_seq = self.committed_sweep_start_seq.max(out.sweep_start_seq);
         self.observe_seq += 1;
         self.mut_seq += 1;
         self.release_sweep_guard(out.guard);
         Ok(self.served_fold(version))
+    }
+
+    fn strip_overlay_dir_ancestors(dirs: &mut DirMemo, skip: &std::collections::BTreeSet<PathBuf>) {
+        for rel in skip {
+            let mut parent = rel.parent();
+            while let Some(dir) = parent {
+                dirs.remove(dir);
+                if dir.as_os_str().is_empty() {
+                    break;
+                }
+                parent = dir.parent();
+            }
+        }
     }
 
     fn record_overlay_path(&mut self, rel: &Path) {
@@ -1817,6 +1844,8 @@ impl DomainCache {
         // at); losses landing mid-pass stay unabsorbed. Counted at entry so
         // an aborted sweep still shows on the §7(d) counter.
         self.sweeps += 1;
+        self.next_sweep_start_seq += 1;
+        let sweep_start_seq = self.next_sweep_start_seq;
         let losses_at_start = self.feed.losses();
         let trust = self.trust_context(root);
         let (mut rels, mut offenders, fresh_dirs, listings) =
@@ -1908,6 +1937,7 @@ impl DomainCache {
         // restored rows are no longer taking anything on a previous process's
         // word (§6.5).
         self.restored_unobserved = false;
+        self.committed_sweep_start_seq = self.committed_sweep_start_seq.max(sweep_start_seq);
         self.observe_seq += 1;
         self.mut_seq += 1;
         Ok(offenders)
@@ -9521,6 +9551,52 @@ mod stable_trust_tests {
         assert_eq!(
             cache.leaf_digests().get(Path::new("a.md")),
             Some(&model::leaf_digest(b"# A v3\n")),
+        );
+    }
+
+    #[test]
+    fn overlapping_unlocked_sweeps_never_yield_to_older_sweep() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = WorkspaceRoot(dir.path().canonicalize().unwrap());
+        std::fs::write(root.0.join("a.md"), "# A v1\n").unwrap();
+
+        let feed = crate::stable::FeedGen::default();
+        let mut cache = DomainCache::with_feed(feed.clone());
+        let r1 = cache.root(&root).unwrap();
+
+        // Sweep A starts at v1 before the foreign write and feed loss.
+        let domain = crate::domain::Domain::load(&root).unwrap();
+        let prep_a = cache.prepare_root_sweep(&root, domain.clone());
+        let out_a = prep_a.run(&root).unwrap();
+
+        // Foreign write + event loss land between Sweep A's start and Sweep B's start.
+        std::fs::write(root.0.join("a.md"), "# A v2\n").unwrap();
+        feed.note_loss("test-loss");
+        assert!(matches!(
+            cache.guard_currency(),
+            crate::stable::GuardCurrency::Untrusted { .. }
+        ));
+
+        // Sweep B starts strictly AFTER Sweep A and observes v2 + post-loss.
+        let prep_b = cache.prepare_root_sweep(&root, domain);
+        let out_b = prep_b.run(&root).unwrap();
+
+        // Older Sweep A commits FIRST; Sweep B commits SECOND and MUST NOT
+        // yield to Sweep A's stale v1 or pre-loss `acked_losses`.
+        let committed_a = cache.commit_root_sweep(&root, out_a).unwrap();
+        assert_eq!(committed_a, r1);
+        let committed_b = cache.commit_root_sweep(&root, out_b).unwrap();
+        let expected_v2 = super::domain_snapshot(&root).unwrap().1;
+        assert_eq!(
+            committed_b, expected_v2,
+            "newer sweep must never yield to an older overlapping sweep"
+        );
+        assert!(
+            matches!(
+                cache.guard_currency(),
+                crate::stable::GuardCurrency::Trusted
+            ),
+            "post-loss newer sweep must absorb the loss and restore Trusted"
         );
     }
 }
