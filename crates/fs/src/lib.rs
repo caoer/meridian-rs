@@ -9612,7 +9612,7 @@ mod stable_trust_tests {
         let root = WorkspaceRoot(dir.path().canonicalize().unwrap());
         std::fs::write(root.0.join("a.md"), "# A v1\n").unwrap();
 
-        let feed = crate::stable::FeedGen::default();
+        let feed = stable::FeedGen::default();
         let mut cache = DomainCache::with_feed(feed.clone());
         let r1 = cache.root(&root).unwrap();
 
@@ -9626,7 +9626,7 @@ mod stable_trust_tests {
         feed.note_loss("test-loss");
         assert!(matches!(
             cache.guard_currency(),
-            crate::stable::GuardCurrency::Untrusted { .. }
+            stable::GuardCurrency::Untrusted { .. }
         ));
 
         // Sweep B starts strictly AFTER Sweep A and observes v2 + post-loss.
@@ -9644,10 +9644,7 @@ mod stable_trust_tests {
             "newer sweep must never yield to an older overlapping sweep"
         );
         assert!(
-            matches!(
-                cache.guard_currency(),
-                crate::stable::GuardCurrency::Trusted
-            ),
+            matches!(cache.guard_currency(), stable::GuardCurrency::Trusted),
             "post-loss newer sweep must absorb the loss and restore Trusted"
         );
     }

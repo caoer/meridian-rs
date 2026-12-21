@@ -4478,10 +4478,10 @@ impl Registry {
         )
     }
 
-    fn door_floor_sweep(
+    fn door_floor_sweep<'a>(
         workspace: &Path,
-        cache: &Arc<Mutex<fs::DomainCache>>,
-        mut memo: std::sync::MutexGuard<'_, fs::DomainCache>,
+        cache: &'a Arc<Mutex<fs::DomainCache>>,
+        mut memo: std::sync::MutexGuard<'a, fs::DomainCache>,
         commit_budget: Duration,
         trigger: FloorTrigger,
         floor_span: timing::Phase,
