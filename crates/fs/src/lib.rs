@@ -971,8 +971,34 @@ pub fn lock_memo<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T>
     guard
 }
 
-#[derive(Debug, Default)]
+/// Maximum recent overlay path mutations tracked for lock-free sweep merges.
+/// An unlocked floor sweep that sees more than this many concurrent overlays
+/// falls back to a locked observation.
+const RECENT_OVERLAY_CAP: usize = 4096;
+
+/// Monotonic identity assigned to each `DomainCache` instance so an unlocked
+/// floor sweep detects a whole-memo swap (`Applied::Reset` / `Rebaseline`).
+static NEXT_DOMAIN_CACHE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// RAII counter for in-flight unlocked sweeps on a [`DomainCache`].
+#[derive(Debug)]
+struct SweepGuard(Arc<AtomicUsize>);
+
+impl Drop for SweepGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[derive(Debug)]
 pub struct DomainCache {
+    instance_id: u64,
+    observe_seq: u64,
+    membership_seq: u64,
+    mut_seq: u64,
+    evicted_mut_seq: u64,
+    active_sweeps: Arc<AtomicUsize>,
+    recent_overlay_paths: VecDeque<(u64, PathBuf)>,
     leaves: BTreeMap<PathBuf, LeafSeen>,
     dirs: DirMemo,
     /// The resident tree (merkle-spec §6.1): the interior folds, kept.
@@ -1146,6 +1172,198 @@ struct DirEntryKind {
     is_symlink: bool,
 }
 
+/// Snapshot taken under `Mutex<DomainCache>` before an unlocked floor sweep.
+#[derive(Debug)]
+pub struct RootSweepPrep {
+    instance_id: u64,
+    observe_seq: u64,
+    membership_seq: u64,
+    mut_seq: u64,
+    losses_at_start: u64,
+    domain: domain::Domain,
+    trust: stable::TrustCtx,
+    feed: stable::FeedGen,
+    dirs: DirMemo,
+    leaves: Vec<(PathBuf, StatKey, Option<stable::FsStamp>)>,
+    guard: SweepGuard,
+}
+
+/// Filesystem walk, stat, and mover-read results produced unlocked by
+/// [`RootSweepPrep::run`] for [`DomainCache::commit_root_sweep`].
+#[derive(Debug)]
+pub struct RootSweepOutput {
+    instance_id: u64,
+    observe_seq: u64,
+    membership_seq: u64,
+    mut_seq: u64,
+    losses_at_start: u64,
+    domain: domain::Domain,
+    fresh_dirs: DirMemo,
+    listings: u64,
+    member_stats: u64,
+    reads: u64,
+    watermark_rereads: u64,
+    suspect_reads: u64,
+    fenced_reads: u64,
+    vanished: Vec<PathBuf>,
+    moved: Vec<(PathBuf, LeafSeen)>,
+    guard: SweepGuard,
+}
+
+impl RootSweepPrep {
+    fn diff_identities(
+        leaves: &[(PathBuf, StatKey, Option<stable::FsStamp>)],
+        identities: Vec<(PathBuf, StatKey)>,
+        trust: stable::TrustCtx,
+    ) -> (Vec<Mover>, Vec<PathBuf>) {
+        let mut movers: Vec<Mover> = Vec::new();
+        let mut vanished: Vec<PathBuf> = Vec::new();
+        let mut remembered = leaves.iter().peekable();
+        for (rel, key) in identities {
+            while let Some((prior, _, _)) = remembered.peek() {
+                if *prior == rel || prior.as_path() > rel.as_path() {
+                    break;
+                }
+                vanished.push(prior.clone());
+                remembered.next();
+            }
+            match remembered.peek() {
+                Some((prior, seen_key, seen_at)) if *prior == rel => {
+                    if !(*seen_key == key && trust.trusts(&key, *seen_at)) {
+                        movers.push(Mover {
+                            rel,
+                            key_matched: *seen_key == key,
+                        });
+                    }
+                    remembered.next();
+                }
+                _ => movers.push(Mover {
+                    rel,
+                    key_matched: false,
+                }),
+            }
+        }
+        vanished.extend(remembered.map(|(prior, _, _)| prior.clone()));
+        (movers, vanished)
+    }
+
+    /// Run the filesystem walk, member `lstat` pass, and mover reads without
+    /// holding `Mutex<DomainCache>`.
+    ///
+    /// # Errors
+    /// I/O failure traversing `root`, statting a member, or reading a moved
+    /// member.
+    pub fn run(self, root: &WorkspaceRoot) -> io::Result<RootSweepOutput> {
+        let (mut rels, _offenders, fresh_dirs, listings) = DomainCache::walk_tree(
+            &self.dirs,
+            &root.0,
+            &self.domain,
+            ObserveLaw::Plain,
+            self.trust,
+        )?;
+        rels.sort();
+        let identities = member_identities(&root.0, &rels, PARALLEL_STAT_FLOOR)?;
+        let member_stats = identities.len() as u64;
+        let (movers, vanished) = Self::diff_identities(&self.leaves, identities, self.trust);
+
+        let (reads_done, refusal) = read_movers(
+            root,
+            &movers,
+            ObserveLaw::Plain,
+            &self.feed,
+            PARALLEL_READ_FLOOR,
+        );
+        let attempted = reads_done.len() + usize::from(refusal.is_some());
+        let mut reads = 0u64;
+        let mut watermark_rereads = 0u64;
+        for mover in &movers[..attempted] {
+            reads += 1;
+            if mover.key_matched {
+                watermark_rereads += 1;
+            }
+        }
+        let mut suspect_reads = 0u64;
+        let mut fenced_reads = 0u64;
+        let mut moved = Vec::with_capacity(reads_done.len());
+        for (mover, read) in movers.into_iter().zip(reads_done) {
+            if !read.settled {
+                suspect_reads += 1;
+            }
+            if !read.fence_clean {
+                fenced_reads += 1;
+            }
+            let seen = if read.settled && read.fence_clean {
+                self.trust.record_seen()
+            } else {
+                None
+            };
+            moved.push((
+                mover.rel,
+                LeafSeen {
+                    key: read.key,
+                    digest: read.digest,
+                    seen,
+                },
+            ));
+        }
+        if let Some(refusal) = refusal {
+            return Err(plain_refusal(refusal));
+        }
+        Ok(RootSweepOutput {
+            instance_id: self.instance_id,
+            observe_seq: self.observe_seq,
+            membership_seq: self.membership_seq,
+            mut_seq: self.mut_seq,
+            losses_at_start: self.losses_at_start,
+            domain: self.domain,
+            fresh_dirs,
+            listings,
+            member_stats,
+            reads,
+            watermark_rereads,
+            suspect_reads,
+            fenced_reads,
+            vanished,
+            moved,
+            guard: self.guard,
+        })
+    }
+}
+
+impl Default for DomainCache {
+    fn default() -> Self {
+        Self {
+            instance_id: NEXT_DOMAIN_CACHE_ID.fetch_add(1, Ordering::Relaxed),
+            observe_seq: 0,
+            membership_seq: 0,
+            mut_seq: 0,
+            evicted_mut_seq: 0,
+            active_sweeps: Arc::new(AtomicUsize::new(0)),
+            recent_overlay_paths: VecDeque::new(),
+            leaves: BTreeMap::new(),
+            dirs: BTreeMap::new(),
+            tree: resident::ResidentTree::default(),
+            stamps: None,
+            served: None,
+            served_mirror: Arc::new(std::sync::RwLock::new(None)),
+            domain_seen: None,
+            overlay_journal: None,
+            calibration: None,
+            feed: stable::FeedGen::default(),
+            acked_losses: 0,
+            restored_unobserved: false,
+            reads: 0,
+            listings: 0,
+            served_folds: 0,
+            watermark_rereads: 0,
+            suspect_reads: 0,
+            fenced_reads: 0,
+            sweeps: 0,
+            member_stats: 0,
+        }
+    }
+}
+
 impl DomainCache {
     /// Requested heap this memo owns: the leaf and listing memos and the
     /// resident tree (map node storage an upper bound,
@@ -1158,6 +1376,13 @@ impl DomainCache {
     #[must_use]
     pub fn heap_bytes(&self) -> usize {
         let DomainCache {
+            instance_id: _,
+            observe_seq: _,
+            membership_seq: _,
+            mut_seq: _,
+            evicted_mut_seq: _,
+            active_sweeps: _,
+            recent_overlay_paths,
             leaves,
             dirs,
             tree,
@@ -1240,7 +1465,21 @@ impl DomainCache {
                 bytes = bytes.saturating_add(path.capacity());
             }
         }
+        bytes = bytes
+            .saturating_add(model::allocation::arc_bytes::<AtomicUsize>())
+            .saturating_add(Self::recent_overlay_heap_bytes(recent_overlay_paths));
         bytes.saturating_add(feed.heap_bytes())
+    }
+
+    fn recent_overlay_heap_bytes(paths: &VecDeque<(u64, PathBuf)>) -> usize {
+        if paths.capacity() == 0 {
+            return 0;
+        }
+        let mut bytes = paths.capacity().saturating_mul(size_of::<(u64, PathBuf)>());
+        for (_, path) in paths {
+            bytes = bytes.saturating_add(path.capacity());
+        }
+        bytes
     }
 
     /// An empty memo — the first [`root`](Self::root) reads every member.
@@ -1294,6 +1533,190 @@ impl DomainCache {
         self.observe_in_place(root, &domain, ObserveLaw::Plain, PARALLEL_READ_FLOOR)
             .map_err(plain_refusal)?;
         Ok(self.served_fold(domain.version()))
+    }
+
+    /// Snapshot this memo under its mutex so the filesystem walk, member
+    /// `lstat`s, and mover reads can run unlocked via [`RootSweepPrep::run`]
+    /// and land via [`Self::commit_root_sweep`].
+    ///
+    /// Increments the §7(d) sweep counter at entry so an aborted sweep still
+    /// counts, matching [`Self::root`].
+    pub fn prepare_root_sweep(
+        &mut self,
+        root: &WorkspaceRoot,
+        domain: domain::Domain,
+    ) -> RootSweepPrep {
+        self.sweeps += 1;
+        if self.active_sweeps.load(Ordering::Acquire) == 0
+            && (!self.recent_overlay_paths.is_empty() || self.recent_overlay_paths.capacity() > 0)
+        {
+            self.recent_overlay_paths = VecDeque::new();
+            self.evicted_mut_seq = self.mut_seq;
+        }
+        self.active_sweeps.fetch_add(1, Ordering::AcqRel);
+        let guard = SweepGuard(Arc::clone(&self.active_sweeps));
+        let losses_at_start = self.feed.losses();
+        let trust = self.trust_context(root);
+        let dirs = self.dirs.clone();
+        let leaves = self
+            .leaves
+            .iter()
+            .map(|(rel, seen)| (rel.clone(), seen.key, seen.seen))
+            .collect();
+        RootSweepPrep {
+            instance_id: self.instance_id,
+            observe_seq: self.observe_seq,
+            membership_seq: self.membership_seq,
+            mut_seq: self.mut_seq,
+            losses_at_start,
+            domain,
+            trust,
+            feed: self.feed.clone(),
+            dirs,
+            leaves,
+            guard,
+        }
+    }
+
+    fn release_sweep_guard(&mut self, guard: SweepGuard) {
+        drop(guard);
+        if self.active_sweeps.load(Ordering::Acquire) == 0
+            && (!self.recent_overlay_paths.is_empty() || self.recent_overlay_paths.capacity() > 0)
+        {
+            self.recent_overlay_paths = VecDeque::new();
+            self.evicted_mut_seq = self.mut_seq;
+        }
+    }
+
+    /// Commit an unlocked [`RootSweepOutput`] back into this memo under its
+    /// mutex, preserving any concurrent own-write overlays or newer
+    /// observations without stale regression.
+    ///
+    /// # Errors
+    /// I/O failure if a rare concurrent reset or membership change requires a
+    /// fallback locked [`Self::root`].
+    pub fn commit_root_sweep(
+        &mut self,
+        root: &WorkspaceRoot,
+        mut out: RootSweepOutput,
+    ) -> io::Result<model::MerkleRoot> {
+        self.listings += out.listings;
+        self.member_stats += out.member_stats;
+        self.reads += out.reads;
+        self.watermark_rereads += out.watermark_rereads;
+        self.suspect_reads += out.suspect_reads;
+        self.fenced_reads += out.fenced_reads;
+
+        // A full observation that started after we released the mutex already
+        // completed and updated this memo to a strictly fresher disk state.
+        if (self.instance_id == out.instance_id && self.observe_seq > out.observe_seq
+            || self.instance_id != out.instance_id && !self.restored_unobserved)
+            && self.domain_seen.is_some()
+        {
+            self.release_sweep_guard(out.guard);
+            return self.overlay_root();
+        }
+
+        if self.instance_id != out.instance_id || self.membership_seq != out.membership_seq {
+            self.release_sweep_guard(out.guard);
+            return self.root(root);
+        }
+
+        let skip: Option<std::collections::BTreeSet<PathBuf>> = if self.mut_seq == out.mut_seq {
+            None
+        } else if self.domain_seen.as_ref() == Some(&out.domain) {
+            if let Some(paths) = self.recent_overlays_since(out.mut_seq) {
+                Some(paths)
+            } else {
+                self.release_sweep_guard(out.guard);
+                return self.root(root);
+            }
+        } else {
+            self.release_sweep_guard(out.guard);
+            return self.root(root);
+        };
+
+        if let Some(skip) = &skip {
+            for rel in skip {
+                let mut parent = rel.parent();
+                while let Some(dir) = parent {
+                    out.fresh_dirs.remove(dir);
+                    if dir.as_os_str().is_empty() {
+                        break;
+                    }
+                    parent = dir.parent();
+                }
+            }
+        }
+
+        let mut advanced = false;
+        let stamp_seq = self.stamps.as_ref().map(|s| (s.clock)() + 1);
+        for rel in &out.vanished {
+            if skip.as_ref().is_some_and(|s| s.contains(rel)) {
+                continue;
+            }
+            let removed = self.tree.remove_leaf(rel);
+            if removed && let Some(seq) = stamp_seq {
+                self.tree.stamp_chain(rel, seq);
+            }
+            advanced |= removed;
+            self.leaves.remove(rel);
+        }
+        for (rel, entry) in out.moved {
+            if skip.as_ref().is_some_and(|s| s.contains(&rel)) {
+                continue;
+            }
+            let set = self.tree.set_leaf(&rel, entry.digest);
+            if set && let Some(seq) = stamp_seq {
+                self.tree.stamp_chain(&rel, seq);
+            }
+            advanced |= set;
+            self.leaves.insert(rel, entry);
+        }
+        if advanced {
+            self.served = None;
+            self.overlay_journal = None;
+        }
+        self.dirs = out.fresh_dirs;
+        let version = out.domain.version();
+        self.domain_seen = Some(out.domain);
+        self.acked_losses = self.acked_losses.max(out.losses_at_start);
+        self.restored_unobserved = false;
+        self.observe_seq += 1;
+        self.mut_seq += 1;
+        self.release_sweep_guard(out.guard);
+        Ok(self.served_fold(version))
+    }
+
+    fn record_overlay_path(&mut self, rel: &Path) {
+        self.mut_seq += 1;
+        if self.active_sweeps.load(Ordering::Acquire) > 0 {
+            self.recent_overlay_paths
+                .push_back((self.mut_seq, rel.to_path_buf()));
+            while self.recent_overlay_paths.len() > RECENT_OVERLAY_CAP {
+                if let Some((evicted, _)) = self.recent_overlay_paths.pop_front() {
+                    self.evicted_mut_seq = evicted;
+                }
+            }
+        } else {
+            if !self.recent_overlay_paths.is_empty() || self.recent_overlay_paths.capacity() > 0 {
+                self.recent_overlay_paths = VecDeque::new();
+            }
+            self.evicted_mut_seq = self.mut_seq;
+        }
+    }
+
+    fn recent_overlays_since(&self, since: u64) -> Option<std::collections::BTreeSet<PathBuf>> {
+        if since < self.evicted_mut_seq {
+            return None;
+        }
+        Some(
+            self.recent_overlay_paths
+                .iter()
+                .filter(|(seq, _)| *seq > since)
+                .map(|(_, path)| path.clone())
+                .collect(),
+        )
     }
 
     /// The served fold of the current resident state (merkle-spec §6.8): the
@@ -1480,11 +1903,13 @@ impl DomainCache {
             self.overlay_journal = None;
         }
         self.domain_seen = Some(domain.clone());
-        self.acked_losses = losses_at_start;
+        self.acked_losses = self.acked_losses.max(losses_at_start);
         // This pass re-verified every member's identity against disk, so
         // restored rows are no longer taking anything on a previous process's
         // word (§6.5).
         self.restored_unobserved = false;
+        self.observe_seq += 1;
+        self.mut_seq += 1;
         Ok(offenders)
     }
 
@@ -1855,6 +2280,7 @@ impl DomainCache {
             },
         );
         self.served = None;
+        self.record_overlay_path(rel);
         Ok(true)
     }
 
@@ -1878,6 +2304,7 @@ impl DomainCache {
         self.journal_overlay_move(rel);
         self.leaves.remove(rel);
         self.served = None;
+        self.record_overlay_path(rel);
         Ok(true)
     }
 
@@ -1911,6 +2338,8 @@ impl DomainCache {
         self.domain_seen = Some(domain);
         if changed {
             self.served = None;
+            self.membership_seq += 1;
+            self.mut_seq += 1;
         }
         Ok(changed)
     }
@@ -9036,6 +9465,62 @@ mod stable_trust_tests {
         assert!(
             super::file_scope_token(&root, Path::new("a.md")).is_err(),
             "dual domain config must refuse"
+        );
+    }
+
+    #[test]
+    fn unlocked_root_sweep_preserves_concurrent_overlay_and_newer_observation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = WorkspaceRoot(dir.path().canonicalize().unwrap());
+        std::fs::write(root.0.join("a.md"), "# A v1\n").unwrap();
+        std::fs::write(root.0.join("b.md"), "# B v1\n").unwrap();
+
+        let mut cache = DomainCache::new();
+        let r1 = cache.root(&root).unwrap();
+
+        // External write to a.md before the unlocked sweep starts.
+        std::fs::write(root.0.join("a.md"), "# A v2\n").unwrap();
+        let domain = crate::domain::Domain::load(&root).unwrap();
+        let prep = cache.prepare_root_sweep(&root, domain);
+        let output = prep.run(&root).unwrap();
+
+        // Simulate a concurrent write door overlaying b.md while the sweep was
+        // unlocked. Committing the sweep must absorb a.md=v2 WITHOUT regressing
+        // b.md back to v1.
+        let b_overlay = model::leaf_digest(b"# B overlay\n");
+        assert!(cache.overlay_leaf(Path::new("b.md"), b_overlay).unwrap());
+
+        let committed = cache.commit_root_sweep(&root, output).unwrap();
+        assert_ne!(committed, r1);
+        let leaves = cache.leaf_digests();
+        assert_eq!(
+            leaves.get(Path::new("a.md")),
+            Some(&model::leaf_digest(b"# A v2\n")),
+            "unlocked sweep must absorb external edits"
+        );
+        assert_eq!(
+            leaves.get(Path::new("b.md")),
+            Some(&b_overlay),
+            "unlocked sweep commit must not regress concurrent own-write overlay"
+        );
+
+        // An older unlocked sweep finishing AFTER a newer full observation must
+        // yield to the newer observation instead of regressing the memo.
+        let domain2 = crate::domain::Domain::load(&root).unwrap();
+        let stale_prep = cache.prepare_root_sweep(&root, domain2);
+        let stale_out = stale_prep.run(&root).unwrap();
+
+        std::fs::write(root.0.join("a.md"), "# A v3\n").unwrap();
+        std::fs::write(root.0.join("b.md"), "# B overlay\n").unwrap();
+        let fresher = cache.root(&root).unwrap();
+        let after_stale = cache.commit_root_sweep(&root, stale_out).unwrap();
+        assert_eq!(
+            after_stale, fresher,
+            "older unlocked sweep must yield to a newer completed observation"
+        );
+        assert_eq!(
+            cache.leaf_digests().get(Path::new("a.md")),
+            Some(&model::leaf_digest(b"# A v3\n")),
         );
     }
 }
