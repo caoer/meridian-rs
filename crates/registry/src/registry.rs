@@ -11019,12 +11019,26 @@ mod engine_tests {
             .unwrap()
             .1;
 
+        // Park the watcher thread deterministically after one sighting so the
+        // next barrier cannot race inotify delivery and is guaranteed to time
+        // out and engage the 60s cookie holdoff.
         let feed = reg.live_feed(&canonical).expect("live feed");
+        let (sighted, resume) = feed.park_after_sightings();
         assert_eq!(
-            feed.cookie_barrier(&canonical, Duration::ZERO),
-            feed::CookieOutcome::Unproven,
-            "zero-budget barrier engages cookie holdoff"
+            feed.cookie_barrier(&canonical, Duration::from_secs(10)),
+            feed::CookieOutcome::Seen,
+            "initial barrier parks watcher on sighting gate"
         );
+        sighted
+            .recv_timeout(Duration::from_secs(5))
+            .expect("watcher parked on sighting gate");
+        assert_eq!(
+            feed.cookie_barrier(&canonical, Duration::from_millis(20)),
+            feed::CookieOutcome::Unproven,
+            "parked watcher deterministically engages cookie holdoff"
+        );
+        drop(resume);
+        drop(sighted);
 
         let cache = reg.domain_cache(&canonical);
         let sweeps_before = cache.lock().unwrap().sweeps();
