@@ -2110,6 +2110,7 @@ pub(crate) fn apply(
             cache.feed_gen().note_loss(RescanCause::DomainConfig.name());
             return Applied::Sweep(RescanCause::DomainConfig);
         }
+        cache.note_concurrent_membership();
     }
     let mut applied = 0u64;
     for rel in paths {
@@ -2117,6 +2118,7 @@ pub(crate) fn apply(
             Ok(bytes) => {
                 let digest = model::leaf_digest(&bytes);
                 if cache.fold_at(&rel) == Ok(fs::resident::ScopeFold::Value(digest)) {
+                    cache.note_concurrent_path(&rel);
                     continue; // unchanged — the engine's own write echoing back
                 }
                 match cache.overlay_leaf(&rel, digest) {
