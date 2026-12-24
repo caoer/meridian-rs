@@ -971,10 +971,10 @@ pub fn lock_memo<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T>
     guard
 }
 
-/// Maximum recent overlay path mutations tracked for lock-free sweep merges.
-/// An unlocked floor sweep that sees more than this many concurrent overlays
-/// falls back to a locked observation.
-const RECENT_OVERLAY_CAP: usize = 4096;
+/// Maximum distinct overlay path mutations tracked for lock-free sweep merges.
+/// Deduplicated by path so repeated writes to hot files never overflow; cleared
+/// immediately once no unlocked sweep is active.
+const RECENT_OVERLAY_CAP: usize = 65_536;
 
 /// Monotonic identity assigned to each `DomainCache` instance so an unlocked
 /// floor sweep detects a whole-memo swap (`Applied::Reset` / `Rebaseline`).
@@ -1000,7 +1000,7 @@ pub struct DomainCache {
     mut_seq: u64,
     evicted_mut_seq: u64,
     active_sweeps: Arc<AtomicUsize>,
-    recent_overlay_paths: VecDeque<(u64, PathBuf)>,
+    recent_overlay_paths: std::collections::HashMap<PathBuf, u64>,
     leaves: BTreeMap<PathBuf, LeafSeen>,
     dirs: DirMemo,
     /// The resident tree (merkle-spec §6.1): the interior folds, kept.
@@ -1346,7 +1346,7 @@ impl Default for DomainCache {
             mut_seq: 0,
             evicted_mut_seq: 0,
             active_sweeps: Arc::new(AtomicUsize::new(0)),
-            recent_overlay_paths: VecDeque::new(),
+            recent_overlay_paths: std::collections::HashMap::new(),
             leaves: BTreeMap::new(),
             dirs: BTreeMap::new(),
             tree: resident::ResidentTree::default(),
@@ -1492,12 +1492,12 @@ impl DomainCache {
         bytes.saturating_add(feed.heap_bytes())
     }
 
-    fn recent_overlay_heap_bytes(paths: &VecDeque<(u64, PathBuf)>) -> usize {
+    fn recent_overlay_heap_bytes(paths: &std::collections::HashMap<PathBuf, u64>) -> usize {
         if paths.capacity() == 0 {
             return 0;
         }
-        let mut bytes = paths.capacity().saturating_mul(size_of::<(u64, PathBuf)>());
-        for (_, path) in paths {
+        let mut bytes = paths.capacity().saturating_mul(size_of::<(PathBuf, u64)>());
+        for path in paths.keys() {
             bytes = bytes.saturating_add(path.capacity());
         }
         bytes
@@ -1573,7 +1573,7 @@ impl DomainCache {
         if self.active_sweeps.load(Ordering::Acquire) == 0
             && (!self.recent_overlay_paths.is_empty() || self.recent_overlay_paths.capacity() > 0)
         {
-            self.recent_overlay_paths = VecDeque::new();
+            self.recent_overlay_paths = std::collections::HashMap::new();
             self.evicted_mut_seq = self.mut_seq;
         }
         self.active_sweeps.fetch_add(1, Ordering::AcqRel);
@@ -1607,7 +1607,7 @@ impl DomainCache {
         if self.active_sweeps.load(Ordering::Acquire) == 0
             && (!self.recent_overlay_paths.is_empty() || self.recent_overlay_paths.capacity() > 0)
         {
-            self.recent_overlay_paths = VecDeque::new();
+            self.recent_overlay_paths = std::collections::HashMap::new();
             self.evicted_mut_seq = self.mut_seq;
         }
     }
@@ -1656,7 +1656,7 @@ impl DomainCache {
 
         let skip: Option<std::collections::BTreeSet<PathBuf>> = if self.mut_seq == out.mut_seq {
             None
-        } else if self.domain_seen.as_ref() == Some(&out.domain) {
+        } else if self.domain_seen.is_none() || self.domain_seen.as_ref() == Some(&out.domain) {
             if let Some(paths) = self.recent_overlays_since(out.mut_seq) {
                 Some(paths)
             } else {
@@ -1766,16 +1766,19 @@ impl DomainCache {
     fn record_overlay_path(&mut self, rel: &Path) {
         self.mut_seq += 1;
         if self.active_sweeps.load(Ordering::Acquire) > 0 {
-            self.recent_overlay_paths
-                .push_back((self.mut_seq, rel.to_path_buf()));
-            while self.recent_overlay_paths.len() > RECENT_OVERLAY_CAP {
-                if let Some((evicted, _)) = self.recent_overlay_paths.pop_front() {
-                    self.evicted_mut_seq = evicted;
+            if let Some(seq) = self.recent_overlay_paths.get_mut(rel) {
+                *seq = self.mut_seq;
+            } else {
+                if self.recent_overlay_paths.len() >= RECENT_OVERLAY_CAP {
+                    self.evicted_mut_seq = self.mut_seq;
+                    self.recent_overlay_paths.clear();
                 }
+                self.recent_overlay_paths
+                    .insert(rel.to_path_buf(), self.mut_seq);
             }
         } else {
             if !self.recent_overlay_paths.is_empty() || self.recent_overlay_paths.capacity() > 0 {
-                self.recent_overlay_paths = VecDeque::new();
+                self.recent_overlay_paths = std::collections::HashMap::new();
             }
             self.evicted_mut_seq = self.mut_seq;
         }
@@ -1788,8 +1791,8 @@ impl DomainCache {
         Some(
             self.recent_overlay_paths
                 .iter()
-                .filter(|(seq, _)| *seq > since)
-                .map(|(_, path)| path.clone())
+                .filter(|(_, seq)| **seq > since)
+                .map(|(path, _)| path.clone())
                 .collect(),
         )
     }
@@ -9647,5 +9650,38 @@ mod stable_trust_tests {
             matches!(cache.guard_currency(), stable::GuardCurrency::Trusted),
             "post-loss newer sweep must absorb the loss and restore Trusted"
         );
+    }
+
+    #[test]
+    fn deduplicated_overlay_tracking_commits_without_overflow_on_hot_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = WorkspaceRoot(dir.path().canonicalize().unwrap());
+        std::fs::write(root.0.join("a.md"), "# A v1\n").unwrap();
+        std::fs::write(root.0.join("hot.md"), "# Hot v0\n").unwrap();
+
+        let mut cache = DomainCache::new();
+        let _ = cache.root(&root).unwrap();
+
+        std::fs::write(root.0.join("a.md"), "# A v2\n").unwrap();
+        let domain = crate::domain::Domain::load(&root).unwrap();
+        let prep = cache.prepare_root_sweep(&root, domain);
+        let output = prep.run(&root).unwrap();
+
+        // Simulate > 4096 repeated overlays to a hot file while the sweep is in
+        // flight: deduplicated path tracking must NOT overflow or force Retry.
+        let mut last_hot = model::leaf_digest(b"# Hot v0\n");
+        for i in 1..=5_000usize {
+            last_hot = model::leaf_digest(format!("# Hot v{i}\n").as_bytes());
+            assert!(cache.overlay_leaf(Path::new("hot.md"), last_hot).unwrap());
+        }
+
+        let committed = cache.try_commit_root_sweep(output).unwrap();
+        assert!(
+            matches!(committed, SweepCommit::Committed(_)),
+            "deduplicated hot overlays must commit cleanly without Retry: {committed:?}"
+        );
+        let leaves = cache.leaf_digests();
+        assert_eq!(leaves.get(Path::new("a.md")), Some(&model::leaf_digest(b"# A v2\n")));
+        assert_eq!(leaves.get(Path::new("hot.md")), Some(&last_hot));
     }
 }

@@ -1343,6 +1343,11 @@ fn memo_pair(cache: &Arc<Mutex<fs::DomainCache>>) -> Result<(Root, LeafView), Bo
 /// answered with: wire `io_error`, cause carried (member refusals arrive
 /// pre-named by `fs::corpus_member_refusal`).
 fn io_error_body(e: &std::io::Error) -> Box<ErrorBody> {
+    if e.kind() == std::io::ErrorKind::WouldBlock {
+        let mut err = ErrorBody::new(ErrorCode::WorkspaceBusy);
+        err.message = Some(e.to_string());
+        return Box::new(err);
+    }
     let mut err = ErrorBody::new(ErrorCode::IoError);
     err.cause = Some(e.to_string());
     Box::new(err)

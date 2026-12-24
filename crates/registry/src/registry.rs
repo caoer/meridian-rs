@@ -3994,6 +3994,11 @@ impl Registry {
             .map(|pass| (pass.root, pass.vouched, pass.answer))
     }
 
+    /// Maximum unlocked floor-sweep attempts before yielding a retryable
+    /// `WouldBlock` instead of ever holding `Mutex<DomainCache>` across a
+    /// full-corpus disk walk.
+    const MAX_UNLOCKED_SWEEP_ATTEMPTS: usize = 8;
+
     /// [`Self::currency_refresh_with`], also handing back the memo the pass
     /// refreshed — the one its root describes — and the pass's place in the
     /// observation order ([`Self::observations`]). After a §6.4 retire that
@@ -4006,10 +4011,11 @@ impl Registry {
         cache: &Arc<Mutex<fs::DomainCache>>,
         then: impl FnOnce(&mut fs::DomainCache) -> R,
     ) -> io::Result<(model::MerkleRoot, R, u64)> {
-        // Retry unlocked up to twice if an overlapping older sweep or
-        // membership change invalidated the diff baseline, so we avoid falling
-        // into a locked full-corpus sweep under concurrent read/write traffic.
-        for _ in 0..2 {
+        // Always run disk walks unlocked and retry on baseline invalidation;
+        // never fall back to holding `Mutex<DomainCache>` across a full-corpus
+        // `memo.root(ws_root)` walk, which stalls concurrent readers, write
+        // doors, and seat lookups behind `memo.wait`.
+        for _ in 0..Self::MAX_UNLOCKED_SWEEP_ATTEMPTS {
             let prep = {
                 let mut memo = fs::lock_memo(cache);
                 let domain = fs::domain::Domain::load(ws_root)?;
@@ -4026,12 +4032,11 @@ impl Registry {
                 return Ok((root, answer, observation));
             }
         }
-        let mut memo = fs::lock_memo(cache);
-        let root = memo.root(ws_root)?;
-        let answer = then(&mut memo);
-        let observation = self.observations.fetch_add(1, Ordering::SeqCst) + 1;
-        drop(memo);
-        Ok((root, answer, observation))
+        Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "the workspace's floor sweep baseline kept moving under concurrent mutations; \
+             transient — retry",
+        ))
     }
 
     fn currency_pass<R>(
@@ -4489,7 +4494,7 @@ impl Registry {
         let (completed, refused) = trigger.door();
         let ws_root = fs::WorkspaceRoot(workspace.to_path_buf());
         let mut remaining = commit_budget;
-        for attempt in 0..2 {
+        for attempt in 0..Self::MAX_UNLOCKED_SWEEP_ATTEMPTS {
             let domain = match fs::domain::Domain::load(&ws_root) {
                 Ok(domain) => domain,
                 Err(e) => {
@@ -4521,7 +4526,8 @@ impl Registry {
                     floor_span.stop_as(completed);
                     return Ok(root);
                 }
-                Ok(fs::SweepCommit::Retry) if attempt == 0 => {}
+                Ok(fs::SweepCommit::Retry)
+                    if attempt + 1 < Self::MAX_UNLOCKED_SWEEP_ATTEMPTS && !remaining.is_zero() => {}
                 Ok(fs::SweepCommit::Retry) => break,
                 Err(e) => {
                     floor_span.stop_as(refused);
@@ -4529,16 +4535,13 @@ impl Registry {
                 }
             }
         }
-        match memo.root(&ws_root) {
-            Ok(root) => {
-                floor_span.stop_as(completed);
-                Ok(root)
-            }
-            Err(e) => {
-                floor_span.stop_as(refused);
-                Err(e)
-            }
-        }
+        drop(memo);
+        floor_span.stop_as(refused);
+        Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "the workspace's floor sweep baseline kept moving under concurrent mutations; \
+             transient — retry",
+        ))
     }
 
     /// The detect cycle's flock-held observation (merkle-spec §6.7, the watch
@@ -11312,5 +11315,70 @@ mod engine_tests {
         }
         drop(g_fail);
         assert_eq!(waiter.join().unwrap(), "led");
+    }
+
+    #[test]
+    fn unlocked_floor_sweep_retries_beyond_two_invalidations_without_locked_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.md"), "# A\n").unwrap();
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        let reg = Arc::new(Registry::new(
+            StateStore::new(dir.path().join("state.json")),
+            dir.path().join("cache"),
+            Vec::new(),
+        ));
+        reg.register(&canonical);
+        let ws_root = ::fs::WorkspaceRoot(canonical.clone());
+        let cache = reg.domain_cache(&canonical);
+        cache.lock().unwrap().root(&ws_root).unwrap();
+
+        // Invalidate the unlocked sweep's baseline 3 consecutive times (past the
+        // old 2-attempt fallback limit) via `note_concurrent_membership`, then
+        // let attempt 4 commit unlocked. While paused in each walk, verify a
+        // concurrent reader can acquire `Mutex<DomainCache>` immediately.
+        let (first_arrived_tx, mut arrived_rx) = std::sync::mpsc::channel();
+        let (mut release_tx, first_release_rx) = std::sync::mpsc::channel();
+        reg.pause_in_floor_sweep
+            .lock()
+            .unwrap()
+            .insert(canonical.clone(), (first_arrived_tx, first_release_rx));
+        let reg_bg = Arc::clone(&reg);
+        let ws_bg = canonical.clone();
+        let cache_bg = Arc::clone(&cache);
+        let handle = std::thread::spawn(move || {
+            for round in 0..3 {
+                arrived_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("sweep reached unlocked park");
+                // Memo mutex MUST be free during the disk walk.
+                let mut guard = cache_bg
+                    .try_lock()
+                    .expect("memo mutex must stay unlocked during floor sweep");
+                guard.note_concurrent_membership();
+                drop(guard);
+                if round < 2 {
+                    let (next_arrived_tx, next_arrived_rx) = std::sync::mpsc::channel();
+                    let (next_release_tx, next_release_rx) = std::sync::mpsc::channel();
+                    reg_bg
+                        .pause_in_floor_sweep
+                        .lock()
+                        .unwrap()
+                        .insert(ws_bg.clone(), (next_arrived_tx, next_release_rx));
+                    let _ = release_tx.send(());
+                    arrived_rx = next_arrived_rx;
+                    release_tx = next_release_tx;
+                } else {
+                    let _ = release_tx.send(());
+                }
+            }
+        });
+
+        let (root, (), _) = reg
+            .run_unlocked_floor_sweep(&ws_root, &cache, |_| ())
+            .expect("unlocked sweep must commit on attempt 4 without locked fallback");
+        handle.join().unwrap();
+        assert_eq!(root, ::fs::domain_snapshot(&ws_root).unwrap().1);
     }
 }
