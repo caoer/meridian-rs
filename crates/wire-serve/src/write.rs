@@ -3559,7 +3559,7 @@ pub fn create_with_cache(
 /// hash-domain file bytes; never `domain_snapshot`) → any inbound
 /// wikilink/embed/ambient-pin ⇒ `remove_refused{referrers}` → the gate seam
 /// over the death's before-state → unlink → `overlay_remove` +
-/// `overlay_root` → death Delta. Check and unlink share the flock: a
+/// `chain_root` → death Delta. Check and unlink share the flock: a
 /// cooperating writer cannot land a link between them.
 ///
 /// # Errors

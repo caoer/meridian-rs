@@ -375,7 +375,7 @@ cached 32-byte fold, a dirty bit, a `last_seq` stamp (§6.3).
   `DomainCache::overlay_membership`: the new `Domain` from the commit's own
   config bytes replaces membership on the overlay's leaves — departed members
   drop, version and ignore rules update, no disk walk, no new member read.
-  A remove calls `overlay_remove`, then `overlay_root`. No config or remove
+  A remove calls `overlay_remove`, then `chain_root`. No config or remove
   exception re-observes; both exclusion-held `ambient_root` corpus reads leave
   the write path. The splice response keeps its `wire-contract.md` §4.4
   transition fields.

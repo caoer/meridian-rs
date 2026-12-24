@@ -3164,8 +3164,10 @@ here mint Deltas like every other daemon-side write:
   read: `root_before` is the §6.1 door-entry observation through the
   workspace's resident memo, made under that flock before any byte lands (a
   refused observation refuses the apply with nothing written); `root_after`
-  is that root with the page's and receipt's own leaves replaced
-  (`DomainCache::chain_root`), whatever else the memo absorbs meanwhile. A
+  is the settled entry root, where the overlay journal starts, with the
+  page's and receipt's own leaves replaced (`DomainCache::chain_root`). The two
+  entry roots differ only when a reader moves the memo between the observation
+  and the settle step (the §7.1 chain break). A
   receipt outside the hash domain leaves the overlay unchanged.
 - A committed batch that advances the fingerprint mints one Delta (§7.1), the
   content page and the receipt file as two entries of one frame's `files`. A
