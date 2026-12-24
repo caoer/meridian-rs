@@ -1857,7 +1857,7 @@ Read a daemon sink as **folds, not requests**. Every phase the daemon emits
 cold gate kicks that fold onto a background `drawer-rebuild` thread,
 single-flight per workspace (`crates/registry/src/registry.rs` § `cold_gate`),
 never the request thread. The only non-fold line is `phase=total`, on the main
-thread at exit — so `t` is *which fold*:
+thread at exit (a daemon that handed over ends without it) — so `t` is *which fold*:
 
 | What you run | What the sink shows |
 |---|---|

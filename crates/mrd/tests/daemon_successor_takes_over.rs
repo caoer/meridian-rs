@@ -575,6 +575,26 @@ fn a_stopped_successor_removes_its_backing_store_and_leaves_the_serving_ones_alo
     assert_eq!(status.code(), Some(0));
 }
 
+/// A successor without a host has no store of its own, and still leaves none
+/// of its predecessor's behind.
+#[test]
+fn a_host_daemon_replaced_by_an_eager_one_leaves_no_backing_store() {
+    let sb = Sandbox::new();
+    let mut old = sb.daemon_with_residency(false, None);
+    wait_bound(&sb.socket());
+    warm_workspace(&sb.socket(), &sb.ws);
+    wait_for_pid_backing(&sb.backing_dir(), old.child.id());
+
+    let mut new = sb.daemon_with_residency(true, Some(0));
+    assert_eq!(new.first_line(), "serving\n");
+    let status = old.exit();
+    assert_eq!(status.code(), Some(0), "the replaced daemon: {status}");
+    assert_eq!(backing_stores(&sb.backing_dir()), Vec::<String>::new());
+
+    let (status, _) = new.stop();
+    assert_eq!(status.code(), Some(0));
+}
+
 #[test]
 fn a_sigkilled_successors_backing_store_is_swept_by_the_next_successor() {
     let sb = Sandbox::new();

@@ -539,6 +539,16 @@ pub(crate) fn cache_bloat(store: &Arc<Mutex<SqlStore>>) -> Result<CacheBloat, St
     }
 }
 
+/// Clears [`State::running`] when a look ends, a panicking one included: a
+/// handover waits for it.
+struct Running<'a>(&'a State);
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        self.0.running.store(false, Ordering::Release);
+    }
+}
+
 /// The reaper's look, once a reap interval: unless a rebuild is running,
 /// pick the open cache most due at `multiple` and rebuild it, on a thread of
 /// its own so the reaper stays prompt.
@@ -551,11 +561,8 @@ pub(crate) fn tick(registry: &Arc<Registry>, multiple: u64) {
     let spawned = thread::Builder::new()
         .name("mrd-sql-compact".to_owned())
         .spawn(move || {
+            let _running = Running(worker.sql_compaction());
             look(&worker, multiple);
-            worker
-                .sql_compaction()
-                .running
-                .store(false, Ordering::Release);
         });
     if let Err(error) = spawned {
         timing::say!("sql compaction: no thread ({error})");
@@ -684,6 +691,19 @@ fn look_with(
             );
             registry.sql_compaction().pause(&ws);
         }
+    }
+}
+
+impl State {
+    /// Is a look or a rebuild running? Its swap reopens and replaces a sql
+    /// cache, so a handover does not commit under it.
+    pub(crate) fn is_running(&self) -> bool {
+        self.running.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_running(&self, running: bool) {
+        self.running.store(running, Ordering::Release);
     }
 }
 

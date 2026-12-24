@@ -796,9 +796,7 @@ fn load_registry(config: &Config, dir: &Path, owner: bool) -> io::Result<Arc<Reg
 /// directory, keeping this daemon's own: what [`install_host`] does at an
 /// ordinary start, done by a successor once the lock is its own.
 fn clear_earlier_stores(registry: &Registry, registry_dir: &Path) {
-    let Some(own) = registry.residency_store_dir() else {
-        return;
-    };
+    let own = registry.residency_store_dir();
     let backing = registry_dir.join("backing");
     let backing = std::fs::canonicalize(&backing).unwrap_or(backing);
     let Ok(entries) = std::fs::read_dir(&backing) else {
@@ -806,9 +804,11 @@ fn clear_earlier_stores(registry: &Registry, registry_dir: &Path) {
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if path != own
+        if own.as_ref() != Some(&path)
             && entry.file_name().to_string_lossy().starts_with("raw-")
             && let Err(e) = std::fs::remove_dir_all(&path)
+            // The predecessor removes its own store as it exits.
+            && e.kind() != io::ErrorKind::NotFound
         {
             timing::say!(
                 "registry: cannot remove an earlier residency store {} ({e})",
@@ -1862,18 +1862,25 @@ impl RunningServer {
         self.stop();
     }
 
-    /// Stop serving after a successor took over and end the process without
-    /// dropping the registry (`docs/wire-contract.md` §A.3, The commit): the
+    /// Stop the daemon at the end of its process. `before_exit` runs after the
+    /// stop, for the host's own last work (the cache sweeper's join). Returns
+    /// when no successor took over. After a handover, one that committed while
+    /// the stop began included, it ends the process without dropping the
+    /// registry (`docs/wire-contract.md` §A.3, The commit): the
     /// successor owns every file, and freeing an eager engine's heap pages
-    /// every swapped-out byte of it back in first. `before_exit` runs after
-    /// the stop, for the host's own last work (the cache sweeper's join).
+    /// every swapped-out byte of it back in first.
     /// The residency backing store is this process's own: it is removed here,
     /// by path, since its drop never runs. The process ends with `_exit`, so
-    /// no C/C++ exit-time destructor (`DuckDB`'s) runs under the feed and
-    /// compaction threads still alive.
-    pub fn exit_after_handover(mut self, before_exit: impl FnOnce()) -> ! {
+    /// no C/C++ exit-time destructor (`DuckDB`'s) runs under the feed
+    /// threads still alive.
+    pub fn stop_process(mut self, before_exit: impl FnOnce()) {
+        // Closing the listener waits out a grant in flight, so `handed_over`
+        // is settled after the stop.
         self.stop();
         before_exit();
+        if !self.handed_over() {
+            return;
+        }
         self.registry.abort_residency_store();
         let _ = io::Write::flush(&mut io::stdout());
         let _ = io::Write::flush(&mut io::stderr());

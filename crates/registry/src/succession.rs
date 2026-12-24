@@ -682,6 +682,15 @@ fn drain<'a>(
         .saturating_duration_since(Instant::now())
         .min(Duration::from_millis(500));
     succession.wait_push_flushed(push_budget);
+    // A rebuild runs on its own thread, outside every background pass, and
+    // holds no open cache while it builds; the reaper, held out by
+    // `background`, starts no other.
+    while registry.sql_compaction().is_running() {
+        if Instant::now() >= deadline {
+            return Err(Undrained::SqlCache);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
     if !registry.close_sql_stores() {
         return Err(Undrained::SqlCache);
     }
@@ -1087,6 +1096,29 @@ mod tests {
         let mut byte = [0u8; 1];
         (&kept).read_exact(&mut byte).unwrap();
         assert_eq!(&byte, b"x");
+    }
+
+    /// A rebuild still running at the drain bound refuses the handover: its
+    /// swap would replace a sql cache the successor owns.
+    #[test]
+    fn a_running_sql_rebuild_holds_the_handover_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let listener = UnixListener::bind(tmp.path().join("daemon.sock")).unwrap();
+        let lock = DrawerLock::try_acquire(tmp.path()).unwrap().unwrap();
+        let succession = Succession::new(listener, lock);
+        let registry = Registry::new(
+            crate::state::StateStore::new(tmp.path().join("state.json")),
+            tmp.path().to_path_buf(),
+            Vec::new(),
+        );
+
+        registry.sql_compaction().set_running(true);
+        assert!(matches!(
+            drain(&succession, &registry, &[], None),
+            Err(Undrained::SqlCache)
+        ));
+        registry.sql_compaction().set_running(false);
+        assert!(drain(&succession, &registry, &[], None).is_ok());
     }
 
     /// Accept the successor's connection and read its request line.
