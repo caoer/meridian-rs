@@ -1031,18 +1031,19 @@ impl WorkspaceRing {
     ///
     /// The movers are the overlay journal's when it starts at `since`
     /// (merkle-spec §6.1) — the commit's own writes, O(what it wrote) — and
-    /// the memo's whole leaf view otherwise ([`Self::reconcile_pair`]).
+    /// the memo's whole leaf view otherwise ([`memo_pair_within`]).
     fn reconcile_observed(
         &self,
         ws_root: &fs::WorkspaceRoot,
         cache: &Arc<Mutex<fs::DomainCache>>,
         since: &Root,
         expected: &Root,
+        budget: Option<Duration>,
     ) -> Result<bool, Box<ErrorBody>> {
         // The journal's movers with the root they fold to, under one memo
         // hold, as `memo_pair` reads its pair.
         let journal = {
-            let mut memo = cache.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut memo = fs::lock_within(cache, budget).map_err(|e| io_error_body(&e))?;
             let root = memo.overlay_root().map_err(|e| io_error_body(&e))?;
             if root.0 != expected.0 {
                 return Ok(false);
@@ -1054,7 +1055,7 @@ impl WorkspaceRing {
         #[cfg(test)]
         let journal = journal.filter(|_| !self.follow_whole.load(Ordering::SeqCst));
         let Some(moved) = journal else {
-            let (root, leaves) = memo_pair(cache)?;
+            let (root, leaves) = memo_pair_within(cache, budget)?;
             if root != *expected {
                 return Ok(false);
             }
@@ -1084,35 +1085,58 @@ impl WorkspaceRing {
         Ok(wire_serve::watch::reconcile_delta(ws_root, ring, watch, leaves, disk_root)?.is_some())
     }
 
-    /// Baseline law, before bytes land: a write door holding the flock has
-    /// just observed through `cache`. A primed baseline behind the memo is an
-    /// external change no frame has told — told now, in its own actor-absent
-    /// frame. The step classifies the memo's own pair, as the detector does:
-    /// a reader that moved the memo past the door's observation saw a later
-    /// state of the tree the commit lands on. A splice or a set takes its
-    /// `root_before` from the same memo, so its frame chains onto this one;
-    /// a door whose frame starts at its own observation breaks the chain
-    /// when a reader moved the memo first (wire-contract §7.1 degrade).
-    /// An unprimed watcher is left alone: priming is a full snapshot, a
-    /// subscriber's cost, never a writer's.
+    /// Bounded single-lock [`Self::settle`]: acquires `cache` at most once
+    /// within `budget` (never blocking unbounded behind a full-tree sweep while
+    /// holding the workspace write flock), optionally starts the overlay
+    /// journal under that same lock hold, reconciles if the memo moved past a
+    /// primed baseline, and returns the settled root when the lock was
+    /// acquired.
     ///
-    /// Never fails the write. A refused reconcile is logged, and a writer
-    /// still mid-write holds the baseline (the race arm); either way
-    /// [`Self::follow`] then leaves the baseline too, and the detector tells
-    /// the change as external.
-    fn settle(&self, ws_root: &fs::WorkspaceRoot, cache: &Arc<Mutex<fs::DomainCache>>) {
-        let Some(baseline) = self.state().watch.root().cloned() else {
-            return;
-        };
-        let told = memo_root(cache).and_then(|root| {
-            if root == baseline {
-                return Ok(false);
+    /// Never fails the write. A lock timeout or refused reconcile is logged and
+    /// left to the detector (`follow` then leaves the baseline too).
+    fn settle_within(
+        &self,
+        ws_root: &fs::WorkspaceRoot,
+        cache: &Arc<Mutex<fs::DomainCache>>,
+        budget: Option<Duration>,
+        mark_moves: bool,
+    ) -> Option<model::MerkleRoot> {
+        let baseline = self.state().watch.root().cloned();
+        if baseline.is_none() && !mark_moves {
+            return None;
+        }
+        let snapshot: Result<(model::MerkleRoot, Option<LeafView>), Box<ErrorBody>> = (|| {
+            let mut memo = fs::lock_within(cache, budget).map_err(|e| io_error_body(&e))?;
+            let root = memo.overlay_root().map_err(|e| io_error_body(&e))?;
+            let leaves = if baseline.as_ref().is_some_and(|b| b.0 != root.0) {
+                #[cfg(test)]
+                park_pair(cache);
+                Some(
+                    memo.leaf_digests()
+                        .into_iter()
+                        .filter_map(|(rel, digest)| rel.to_str().map(|s| (s.to_owned(), digest)))
+                        .collect(),
+                )
+            } else {
+                None
+            };
+            if mark_moves {
+                memo.mark_overlay_moves();
             }
-            let (root, leaves) = memo_pair(cache)?;
-            self.reconcile_pair(ws_root, &leaves, &root)
-        });
-        if let Err(e) = told {
-            timing::say!("registry: write-door reconcile: {e:?}");
+            Ok((root, leaves))
+        })();
+        match snapshot {
+            Ok((root, Some(leaves))) => {
+                if let Err(e) = self.reconcile_pair(ws_root, &leaves, &Root(root.0.clone())) {
+                    timing::say!("registry: write-door reconcile: {e:?}");
+                }
+                Some(root)
+            }
+            Ok((root, None)) => Some(root),
+            Err(e) => {
+                timing::say!("registry: write-door reconcile: {e:?}");
+                None
+            }
         }
     }
 
@@ -1129,12 +1153,13 @@ impl WorkspaceRing {
         cache: &Arc<Mutex<fs::DomainCache>>,
         frame: &DeltaFrame,
         observed: &Root,
+        budget: Option<Duration>,
     ) {
         let at_before = self.state().watch.root() == Some(&frame.delta.root_before);
         if at_before
             && *observed == frame.delta.root_after
             && let Err(e) =
-                self.reconcile_observed(ws_root, cache, &frame.delta.root_before, observed)
+                self.reconcile_observed(ws_root, cache, &frame.delta.root_before, observed, budget)
         {
             timing::say!("registry: commit baseline follow: {e:?}");
         }
@@ -1155,6 +1180,13 @@ pub(crate) struct DoorPlane<'a> {
     ring: &'a WorkspaceRing,
     cache: &'a Arc<Mutex<fs::DomainCache>>,
 }
+
+/// Bound on best-effort memo lock waits inside `settle` / `follow` /
+/// `mark_overlay_moves` while holding the workspace write flock: normal memo
+/// holds finish in <1 ms, while a concurrent full-tree sweep can hold `memo`
+/// for tens of seconds. Bounding these keeps `flock.hold.door` short and lets
+/// the detector pick up any skipped settle/follow.
+const DOOR_SETTLE_LOCK_BUDGET: Duration = Duration::from_millis(250);
 
 impl<'a> DoorPlane<'a> {
     pub(crate) fn new(
@@ -1185,8 +1217,12 @@ impl<'a> DoorPlane<'a> {
         )?;
         #[cfg(test)]
         park(&self.ring.pause_after_door_observation);
-        self.ring.settle(self.ws_root, self.cache);
-        mark_overlay_moves(self.cache);
+        let _ = self.ring.settle_within(
+            self.ws_root,
+            self.cache,
+            Some(crate::registry::DOOR_COOKIE_TIMEOUT),
+            true,
+        );
         Ok(observed)
     }
 
@@ -1199,28 +1235,41 @@ impl<'a> DoorPlane<'a> {
     /// Settles a primed watcher baseline onto the memo when an earlier read
     /// already moved the memo past the baseline, and starts the overlay
     /// journal at that settled head so [`WorkspaceRing::follow`] tracks this
-    /// commit's own leaves silently.
+    /// commit's own leaves silently. When no watcher is primed, completes in
+    /// one bounded memo lock hold; when primed, settles in one bounded hold
+    /// ([`DOOR_SETTLE_LOCK_BUDGET`]) so `write.head` never stalls holding the
+    /// workspace write flock behind a full-tree sweep.
     ///
     /// # Errors
     /// `WouldBlock` when the memo lock stayed held for the door's budget, or
     /// an I/O failure seeding a cold baseline.
     pub(crate) fn chain_head(&self) -> std::io::Result<model::MerkleRoot> {
         let phase = timing::op::phase("write.head");
+        let primed = self.ring.state().watch.root().is_some();
         let head = {
             let mut memo = fs::lock_within(self.cache, Some(crate::registry::DOOR_COOKIE_TIMEOUT))?;
-            match memo.overlay_root() {
+            let root = match memo.overlay_root() {
                 Ok(root) => root,
                 Err(_) => memo.root(self.ws_root)?,
+            };
+            if !primed {
+                memo.mark_overlay_moves();
+                phase.stop();
+                return Ok(root);
             }
+            root
         };
         #[cfg(test)]
         park(&self.ring.pause_after_door_observation);
-        self.ring.settle(self.ws_root, self.cache);
-        mark_overlay_moves(self.cache);
-        let settled = {
-            let mut memo = fs::lock_within(self.cache, Some(crate::registry::DOOR_COOKIE_TIMEOUT))?;
-            memo.overlay_root().unwrap_or(head)
-        };
+        let settled = self
+            .ring
+            .settle_within(
+                self.ws_root,
+                self.cache,
+                Some(DOOR_SETTLE_LOCK_BUDGET),
+                true,
+            )
+            .unwrap_or(head);
         phase.stop();
         Ok(settled)
     }
@@ -1237,23 +1286,28 @@ impl wire_serve::seq::SeqSink for DoorPlane<'_> {
     /// under the same flock hold follows from this frame's `root_after`.
     fn committed(&self, frame: &DeltaFrame) {
         self.ring.advance(frame.clone());
-        self.ring
-            .follow(self.ws_root, self.cache, frame, &frame.delta.root_after);
-        mark_overlay_moves(self.cache);
+        self.ring.follow(
+            self.ws_root,
+            self.cache,
+            frame,
+            &frame.delta.root_after,
+            Some(DOOR_SETTLE_LOCK_BUDGET),
+        );
+        mark_overlay_moves_within(self.cache, Some(DOOR_SETTLE_LOCK_BUDGET));
     }
 }
 
 /// A memo's leaves by String-spelled workspace-relative path.
 type LeafView = std::collections::BTreeMap<String, [u8; 32]>;
 
-/// Start the memo's overlay journal at its current root (merkle-spec §6.1):
-/// the door's settle step has run, or its frame is recorded and followed,
-/// so the baseline sits at that root unless a step left it for the detector.
-fn mark_overlay_moves(cache: &Arc<Mutex<fs::DomainCache>>) {
-    cache
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .mark_overlay_moves();
+/// Start the memo's overlay journal at its current root (merkle-spec §6.1)
+/// within `budget`: if a sweep holds the memo past `budget`, leave the journal
+/// unmarked so [`WorkspaceRing::follow`] falls back to `reconcile_pair` or the
+/// detector rather than stalling under the workspace write flock.
+fn mark_overlay_moves_within(cache: &Arc<Mutex<fs::DomainCache>>, budget: Option<Duration>) {
+    if let Ok(mut memo) = fs::lock_within(cache, budget) {
+        memo.mark_overlay_moves();
+    }
 }
 
 /// The overlay journal's movers by String-spelled path, the spelling a
@@ -1265,13 +1319,6 @@ fn string_spelled(
         .into_iter()
         .filter_map(|(rel, leaf)| rel.to_str().map(|s| (s.to_owned(), leaf)))
         .collect()
-}
-
-/// The memo's root alone: the cheap test of whether a step has work.
-fn memo_root(cache: &Arc<Mutex<fs::DomainCache>>) -> Result<Root, Box<ErrorBody>> {
-    let mut memo = cache.lock().unwrap_or_else(PoisonError::into_inner);
-    let root = memo.overlay_root().map_err(|e| io_error_body(&e))?;
-    Ok(Root(root.0))
 }
 
 /// Test-only gate between [`memo_pair`]'s root read and its leaves read,
@@ -1327,7 +1374,14 @@ fn park(gate: &Mutex<Option<PauseGate>>) {
 /// # Errors
 /// The memo holds no observation yet.
 fn memo_pair(cache: &Arc<Mutex<fs::DomainCache>>) -> Result<(Root, LeafView), Box<ErrorBody>> {
-    let mut memo = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    memo_pair_within(cache, None)
+}
+
+fn memo_pair_within(
+    cache: &Arc<Mutex<fs::DomainCache>>,
+    budget: Option<Duration>,
+) -> Result<(Root, LeafView), Box<ErrorBody>> {
+    let mut memo = fs::lock_within(cache, budget).map_err(|e| io_error_body(&e))?;
     let root = memo.overlay_root().map_err(|e| io_error_body(&e))?;
     #[cfg(test)]
     park_pair(cache);

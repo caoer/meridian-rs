@@ -216,6 +216,15 @@ pub(crate) enum NamedReadPins {
     CheckTargets,
 }
 
+/// Coalesced background teardown queue for replaced engine generations and
+/// post-publish residency floor charges (`warm.release`).
+#[derive(Debug, Default)]
+struct ReleaseQueue {
+    replaced: Vec<Arc<WorkspaceEngine>>,
+    charge_floor: bool,
+    running: bool,
+}
+
 /// One workspace's open SQL cache and the tick of its last use.
 #[derive(Debug)]
 struct SqlHandle {
@@ -381,6 +390,11 @@ pub struct Registry {
     /// Strictly-linearizable wave singleflight for out-of-domain exclusion
     /// index walks when the cookie barrier is unproven or absent.
     exclusion_unproven_flights: WaveFlights<fs::domain::Domain, Arc<fs::domain::FallbackIndex>>,
+    /// Single-flight background teardown queue for `warm.release` in daemon
+    /// mode (`self.myself` bound): drops replaced `WorkspaceEngine`
+    /// generations and runs coalesced `charge_floor()` sweeps off the
+    /// foreground caller thread.
+    release_queue: Mutex<ReleaseQueue>,
     /// Self-handle for the background rebuild thread the cold gate spawns.
     /// Dead (`Weak::new()`) on a bare [`Registry::new`] — the in-process
     /// lane (`in_process_registry`: the CLI direct lane and fixtures), where
@@ -1887,6 +1901,7 @@ impl Registry {
             floor_flights: WaveFlights::default(),
             base_unproven_flights: WaveFlights::default(),
             exclusion_unproven_flights: WaveFlights::default(),
+            release_queue: Mutex::new(ReleaseQueue::default()),
             // Dead on the in-process lane; `new_shared` (the daemon) binds it.
             myself: Weak::new(),
             state,
@@ -2083,6 +2098,92 @@ impl Registry {
             }
         }
         Some((ticket, total))
+    }
+
+    /// Release a replaced engine generation and charge the residency floor.
+    ///
+    /// In daemon mode (`self.myself` bound), offloads dropping the replaced
+    /// generation (which may own hundreds of thousands of documents) and a
+    /// coalesced [`Self::charge_floor`] census onto a single background
+    /// `warm-release` worker so foreground callers never stall 2–6 s on every
+    /// publish. On a bare [`Registry::new`] (in-process lane and unit tests),
+    /// runs synchronously so floor accounting is immediately observable.
+    fn release_replaced(&self, replaced: Option<Arc<WorkspaceEngine>>, charge_floor: bool) {
+        if replaced.is_none() && !charge_floor {
+            return;
+        }
+        let Some(registry) = self.myself.upgrade() else {
+            drop(replaced);
+            if charge_floor {
+                self.charge_floor();
+            }
+            return;
+        };
+        {
+            let mut queue = self
+                .release_queue
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(old) = replaced {
+                queue.replaced.push(old);
+            }
+            queue.charge_floor |= charge_floor;
+            if queue.running {
+                return;
+            }
+            queue.running = true;
+        }
+        let spawned = std::thread::Builder::new()
+            .name("warm-release".into())
+            .spawn(move || {
+                loop {
+                    let (batch, floor) = {
+                        let mut queue = registry
+                            .release_queue
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        let batch = std::mem::take(&mut queue.replaced);
+                        let floor = std::mem::replace(&mut queue.charge_floor, false);
+                        if batch.is_empty() && !floor {
+                            queue.running = false;
+                            return;
+                        }
+                        (batch, floor)
+                    };
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        drop(batch);
+                        if floor {
+                            registry.charge_floor();
+                        }
+                    }));
+                    if outcome.is_err() {
+                        timing::say!("registry: background warm-release worker panicked");
+                        let mut queue = registry
+                            .release_queue
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        queue.running = false;
+                        return;
+                    }
+                }
+            });
+        if spawned.is_err() {
+            let (batch, floor) = {
+                let mut queue = self
+                    .release_queue
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                queue.running = false;
+                (
+                    std::mem::take(&mut queue.replaced),
+                    std::mem::replace(&mut queue.charge_floor, false),
+                )
+            };
+            drop(batch);
+            if floor {
+                self.charge_floor();
+            }
+        }
     }
 
     /// Set the residency host's floor to [`Self::floor_census`]; without a
@@ -2980,13 +3081,15 @@ impl Registry {
                     // drop).
                     drop(flight);
                     let releasing = timing::op::phase("warm.release");
-                    drop(replaced);
-                    if let Some(host) = &self.residency {
+                    let charge_floor = if let Some(host) = &self.residency {
                         // The host floor reaches this generation for as long
                         // as anything holds it (merkle-spec §6.4).
                         host.published(&engine);
-                        self.charge_floor();
-                    }
+                        true
+                    } else {
+                        false
+                    };
+                    self.release_replaced(replaced, charge_floor);
                     releasing.stop();
                     if cold {
                         self.queue_parsed_save(&canonical);
@@ -11430,5 +11533,43 @@ mod engine_tests {
             .expect_err("exhausting unlocked attempts must return WouldBlock");
         handle.join().unwrap();
         assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn warm_release_offloads_floor_census_in_daemon_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("a.md"), "# A\n").unwrap();
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        let cache_root = dir.path().join("cache");
+        fs::create_dir_all(&cache_root).unwrap();
+        let host = Arc::new(crate::residency::Host::new(
+            crate::residency::controller::Controller::new(2 << 30),
+            crate::raw_store::RawStore::new(&dir.path().join("backing")).unwrap(),
+        ));
+        let reg = Registry::new_shared(
+            StateStore::new(dir.path().join("state.json")),
+            cache_root,
+            Vec::new(),
+            None,
+            Some(host),
+        );
+        reg.register(&canonical);
+
+        // Arm the floor census park gate: in daemon mode (`new_shared`),
+        // `warm_or_build` must return on the foreground thread BEFORE the
+        // background `warm-release` worker's census completes.
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *reg.pause_in_census_generations.lock().unwrap() = Some((arrived_tx, release_rx));
+
+        reg.warm_or_build(&canonical).unwrap();
+
+        // Foreground call already returned while background census parked.
+        arrived_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("background warm-release worker must run charge_floor");
+        let _ = release_tx.send(());
     }
 }

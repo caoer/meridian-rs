@@ -564,3 +564,36 @@ fn memo_pair_holds_the_memo_across_both_reads() {
         "the memo was free between memo_pair's root read and its leaves read"
     );
 }
+
+#[test]
+fn chain_head_settle_bounds_wait_when_memo_is_held_by_a_sweep() {
+    let (_dir, root, registry) = setup();
+    let ring = WorkspaceRing::new(&root);
+    let (baseline, _) = ring.prime(&root, &registry).unwrap();
+    let cache = registry.domain_cache(&root.0);
+    let (announce, announced) = std::sync::mpsc::channel();
+    let (resume, resumed) = std::sync::mpsc::channel();
+    *ring.pause_after_door_observation.lock().unwrap() = Some((announce, resumed));
+
+    let plane = DoorPlane::new(&registry, &root, &ring, &cache);
+    let (head, elapsed) = std::thread::scope(|scope| {
+        let door = scope.spawn(|| {
+            let started = Instant::now();
+            let head = plane
+                .chain_head()
+                .expect("chain_head must not fail when settle times out");
+            (head, started.elapsed())
+        });
+        announced.recv_timeout(Duration::from_secs(5)).unwrap();
+        // Hold the memo lock across settle's bounded wait (simulating a long
+        // full-tree sweep).
+        let _held = cache.lock().unwrap();
+        resume.send(()).unwrap();
+        door.join().unwrap()
+    });
+    assert_eq!(Root(head.0), baseline);
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "chain_head settle stalled {elapsed:?} behind held memo"
+    );
+}
