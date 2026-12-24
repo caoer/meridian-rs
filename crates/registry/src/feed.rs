@@ -466,18 +466,29 @@ impl FeedSync {
         hints: EventHints,
     ) -> std::sync::MutexGuard<'a, FeedState> {
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        if rel.as_os_str().is_empty()
-            && matches!(
+        if rel.as_os_str().is_empty() {
+            if matches!(
                 kind,
                 EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
-            )
-        {
-            #[cfg(test)]
-            if self.drop_root_self.load(Ordering::Acquire) {
+            ) {
+                #[cfg(test)]
+                if self.drop_root_self.load(Ordering::Acquire) {
+                    return s;
+                }
+                self.lose_root(&mut s);
                 return s;
             }
-            self.lose_root(&mut s);
-            return s;
+            if matches!(kind, EventKind::Modify(ModifyKind::Metadata(_)))
+                && (hints.rearmed || !walkable(abs))
+            {
+                timing::say!(
+                    "feed: missed-event (root-metadata) abs={} rearmed={}",
+                    abs.display(),
+                    hints.rearmed
+                );
+                s.collapse(RescanCause::MissedEvent);
+                return s;
+            }
         }
         if let Ok(name) = rel.strip_prefix(COOKIE_DIR) {
             #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -1725,6 +1736,23 @@ impl FeedState {
             return;
         }
         let disk = probe_disk_state(abs);
+        // Handle directory departures before `dir_event`: an atomic in-place
+        // replacement (`mv dir dir.old && mv new dir` or `rm -rf dir && mkdir dir`)
+        // can leave a replacement `DiskState::Dir` at `abs` before this event
+        // is admitted; routing it to `removed_prefixes` avoids a spurious
+        // `dir-event-unsupported` collapse while the accompanying `Create` /
+        // `RenameMode::To` enumerates the replacement.
+        let dir_departure = matches!(kind, EventKind::Remove(RemoveKind::Folder))
+            || (hints.is_dir
+                && matches!(kind, EventKind::Modify(ModifyKind::Name(RenameMode::From))));
+        if dir_departure {
+            self.admit_non_dir_planes(rel, kind, disk);
+            self.insert_removed_prefix(rel);
+            if member_candidate(rel) {
+                self.insert(rel);
+            }
+            return;
+        }
         let dir_event = matches!(kind, EventKind::Create(CreateKind::Folder))
             || matches!(disk, DiskState::Dir)
             || (matches!(disk, DiskState::Unreadable)
@@ -1769,14 +1797,14 @@ impl FeedState {
         }
 
         self.admit_non_dir_planes(rel, kind, disk);
-        if matches!(kind, EventKind::Remove(RemoveKind::Folder))
-            || (hints.is_dir
-                && matches!(kind, EventKind::Modify(ModifyKind::Name(RenameMode::From))))
-        {
-            self.insert_removed_prefix(rel);
-        }
         if member_candidate(rel) {
             self.insert(rel);
+        } else if matches!(disk, DiskState::Unreadable) && !matches!(kind, EventKind::Remove(_)) {
+            timing::say!(
+                "feed: missed-event (path-unreadable) rel={} kind={kind:?}",
+                rel.display()
+            );
+            self.collapse(RescanCause::MissedEvent);
         }
     }
 
@@ -1850,7 +1878,12 @@ impl FeedState {
                     self.base.mark_rescan();
                     self.exclusion.mark_rescan();
                 }
-                DiskState::Dir => {}
+                DiskState::Dir => {
+                    if matches!(kind, EventKind::Modify(ModifyKind::Name(RenameMode::From))) {
+                        self.base.mark_removed_prefix(rel);
+                        self.exclusion.mark_removed_prefix(rel);
+                    }
+                }
             },
         }
     }
@@ -2009,7 +2042,7 @@ const NEW_DIR_ENUM_CAP: usize = 1024;
 /// arrived with no event of their own (a cloned tree, `cp -c`). A metadata
 /// change on a directory (mode, owner, xattr — `FSEvents` coalesces them onto
 /// nearly every new directory here) hides nothing while the directory stays
-/// listable. `None` collapses: a kind other than these (a rename lands a tree
+/// listable. `Err` collapses: a kind other than these (a rename lands a tree
 /// whose children raise nothing; a mount), or an enumeration that refuses
 /// ([`enumerate_new_directory`]).
 #[cfg(target_os = "macos")]
@@ -2034,9 +2067,10 @@ fn new_directory_entries(
 /// inotify arms a watch per directory. `vendor/notify` arms a created or
 /// moved-in directory's whole subtree before it delivers the batch carrying
 /// that event (and delivers any arm failure on a still-existing directory as a
-/// watcher error, which collapses). So when this runs for `Create(Folder)` or
-/// `RenameMode::To | RenameMode::Both`, a child landing later raises its own
-/// event and a child already there is listed here.
+/// watcher error before the batch's `Ok` events, which collapses). So when
+/// this runs for `Create(Folder)` or `RenameMode::To` (synthetic
+/// `RenameMode::Both` is filtered in `FeedSync::handle_notify_event`), a child
+/// landing later raises its own event and a child already there is listed here.
 ///
 /// For `Modify(Metadata)` on an already-watched walkable directory, no hidden
 /// children can appear — `walkable(abs)` passes without collapsing. When
@@ -2093,11 +2127,16 @@ fn enumerate_new_directory(rel: &Path, abs: &Path) -> Result<NewDirEntries, &'st
             if !probed_search {
                 // `d_type` from `getdents64` succeeds on `chmod 0444` dirs
                 // without search permission; probe one child's metadata so an
-                // unsearchable directory still collapses.
-                if std::fs::symlink_metadata(entry.path()).is_err() {
-                    return Err("dir-unwalkable");
+                // unsearchable directory still collapses. A transient `NotFound`
+                // proves `+x` passed and the entry simply vanished mid-walk.
+                match std::fs::symlink_metadata(entry.path()) {
+                    Ok(_) => probed_search = true,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        probed_search = true;
+                        continue;
+                    }
+                    Err(_) => return Err("dir-unwalkable"),
                 }
-                probed_search = true;
             }
             entries_seen += 1;
             if entries_seen > NEW_DIR_ENUM_CAP {
@@ -2133,11 +2172,19 @@ fn enumerate_new_directory(rel: &Path, abs: &Path) -> Result<NewDirEntries, &'st
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
 fn walkable(abs: &Path) -> bool {
     match std::fs::read_dir(abs) {
-        Ok(mut listing) => match listing.next() {
-            Some(Ok(entry)) => std::fs::symlink_metadata(entry.path()).is_ok(),
-            Some(Err(_)) => false,
-            None => true,
-        },
+        Ok(listing) => {
+            for entry in listing {
+                match entry {
+                    Ok(entry) => match std::fs::symlink_metadata(entry.path()) {
+                        Ok(_) => return true,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(_) => return false,
+                    },
+                    Err(_) => return false,
+                }
+            }
+            true
+        }
         Err(e) => e.kind() == std::io::ErrorKind::NotFound,
     }
 }
@@ -2368,12 +2415,12 @@ fn apply_removed_prefixes(
     let mut surviving: Vec<PathBuf> = Vec::new();
     let mut direct_removes: Vec<PathBuf> = Vec::new();
     for prefix in kept_prefixes {
-        let members = cache.members_under(prefix);
-        expanded_total = expanded_total.saturating_add(members.len());
-        if expanded_total > DIRTY_CAP {
+        let remaining = DIRTY_CAP.saturating_sub(expanded_total);
+        let Some(members) = cache.members_under_capped(prefix, remaining) else {
             cache.feed_gen().note_loss(RescanCause::Overflow.name());
             return Err(Applied::Sweep(RescanCause::Overflow));
-        }
+        };
+        expanded_total = expanded_total.saturating_add(members.len());
         let absent = matches!(
             std::fs::symlink_metadata(root.0.join(prefix)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound
@@ -4752,7 +4799,11 @@ mod tests {
             while !feed.in_doubt() && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(10));
             }
-            let _ = feed.take();
+            assert_eq!(
+                feed.take(),
+                Pending::All(RescanCause::MissedEvent),
+                "creating unwatched 000 dir must collapse"
+            );
             std::fs::set_permissions(ws.join("unwatched"), std::fs::Permissions::from_mode(0o755))
                 .unwrap();
             assert_eq!(
@@ -4882,7 +4933,11 @@ mod tests {
         while !feed.in_doubt() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
-        let _ = feed.take();
+        assert_eq!(
+            feed.take(),
+            Pending::All(RescanCause::MissedEvent),
+            "partial watch arm with locked child must collapse"
+        );
 
         // Remove the offending locked subdir; healthy sibling must already be armed.
         std::fs::set_permissions(
@@ -4896,6 +4951,23 @@ mod tests {
             CookieOutcome::Seen
         );
         let _ = feed.take();
+
+        // A benign metadata update on the healthy parent `imported` must NOT
+        // re-walk or collapse it (verifying `rewatch` did not poison it).
+        let rescans_before = feed.rescan_record().len();
+        std::fs::set_permissions(ws.join("imported"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        assert_eq!(
+            feed.cookie_barrier(&ws, Duration::from_secs(5)),
+            CookieOutcome::Seen,
+            "healthy parent IN_ATTRIB must not collapse after child removal"
+        );
+        assert_eq!(feed.rescan_record().len(), rescans_before);
+        assert_eq!(
+            feed.take(),
+            Pending::Clean,
+            "healthy parent must not be poisoned in incomplete_watches"
+        );
 
         std::fs::write(ws.join("imported/z_healthy/note.md"), "# V2\n").unwrap();
         assert_eq!(
@@ -4944,6 +5016,50 @@ mod tests {
             },
         );
         assert_eq!(applied, Applied::Sweep(RescanCause::DomainConfig));
+    }
+
+    /// In-place directory replacement (`mv dir dir.old && mv new dir` or
+    /// `rm -rf dir && mkdir dir`) where `abs` already holds a replacement
+    /// directory when `Remove(Folder)` or `RenameMode::From` (is_dir) arrives
+    /// must record a removed prefix instead of collapsing as unsupported.
+    #[test]
+    fn in_place_dir_replacement_records_removed_prefix_without_collapse() {
+        let dir = tempfile::tempdir().unwrap();
+        let replaced = dir.path().join("replaced");
+        std::fs::create_dir(&replaced).unwrap();
+        let mut s = FeedState::default();
+        s.admit_with_hints(
+            Path::new("replaced"),
+            &replaced,
+            EventKind::Remove(RemoveKind::Folder),
+            EventHints::default(),
+        );
+        assert!(s.doubt.is_none());
+        assert_eq!(
+            s.take(),
+            Pending::Updates {
+                paths: Vec::new(),
+                removed_prefixes: vec![PathBuf::from("replaced")],
+            }
+        );
+
+        s.admit_with_hints(
+            Path::new("replaced"),
+            &replaced,
+            EventKind::Modify(ModifyKind::Name(RenameMode::From)),
+            EventHints {
+                rearmed: false,
+                is_dir: true,
+            },
+        );
+        assert!(s.doubt.is_none());
+        assert_eq!(
+            s.take(),
+            Pending::Updates {
+                paths: Vec::new(),
+                removed_prefixes: vec![PathBuf::from("replaced")],
+            }
+        );
     }
 
     /// Renaming in a directory whose subtree exceeds [`NEW_DIR_ENUM_CAP`] still

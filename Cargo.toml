@@ -227,10 +227,10 @@ pulldown-cmark = { git = "https://github.com/caoer/pulldown-cmark", rev = "164b2
 #    the subtree before delivery and tags the event `INOTIFY_REARMED_INFO` so
 #    `WorkspaceFeed` enumerates revealed children while benign metadata updates
 #    on already-watched walkable directories do not collapse (merkle-spec §6.4).
-# 8. It tags `MOVED_FROM`/`MOVED_TO`/`RenameMode::Both` events carrying
-#    `IN_ISDIR` with `INOTIFY_DIR_INFO` so `WorkspaceFeed` can distinguish
-#    directory renames (prefix invalidation / subtree enumeration) from regular
-#    file renames without collapsing to a full sweep (merkle-spec §6.4).
+# 8. It tags `MOVED_FROM`/`MOVED_TO` events carrying `IN_ISDIR` with
+#    `INOTIFY_DIR_INFO` so `WorkspaceFeed` can distinguish directory renames
+#    (prefix invalidation / subtree enumeration) from regular file renames
+#    without collapsing to a full sweep (merkle-spec §6.4).
 # `diff -r` against the crates.io source shows these hunks alone.
 notify = { path = "vendor/notify" }
 # Tag `meridian-v1.20000.1-1`: duckdb-rs v1.20000.1 (upstream db918f65) plus one

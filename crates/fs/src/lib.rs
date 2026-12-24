@@ -2417,6 +2417,28 @@ impl DomainCache {
             .collect()
     }
 
+    /// Bounded variant of [`Self::members_under`]: returns `None` as soon as
+    /// more than `limit` cached members match `prefix`, avoiding unbounded
+    /// allocation when a large directory is removed or renamed away.
+    #[must_use]
+    pub fn members_under_capped(&self, prefix: &Path, limit: usize) -> Option<Vec<PathBuf>> {
+        let mut out = Vec::new();
+        for (rel, _) in self
+            .leaves
+            .range::<Path, _>((
+                std::ops::Bound::Included(prefix),
+                std::ops::Bound::Unbounded,
+            ))
+            .take_while(|(rel, _)| rel.starts_with(prefix))
+        {
+            if out.len() >= limit {
+                return None;
+            }
+            out.push(rel.clone());
+        }
+        Some(out)
+    }
+
     /// Own-write overlay, membership half (merkle-spec §6.1): a domain-config
     /// write knows the Domain it just wrote — impose that generation on the
     /// overlay's current leaves. Departed members drop; version and ignore
@@ -3104,7 +3126,7 @@ fn read_movers(
 /// `rel` (`ENOTDIR` for an intermediate symlink on Linux, `ELOOP` for a leaf
 /// symlink or on Darwin).
 #[cfg(unix)]
-pub fn open_nofollow(root: &Path, rel: &Path) -> io::Result<File> {
+pub(crate) fn open_nofollow(root: &Path, rel: &Path) -> io::Result<File> {
     use std::ffi::CString;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
@@ -3170,17 +3192,19 @@ pub fn open_nofollow(root: &Path, rel: &Path) -> io::Result<File> {
 /// # Errors
 /// Propagates any error from [`File::open`].
 #[cfg(not(unix))]
-pub fn open_nofollow(root: &Path, rel: &Path) -> io::Result<File> {
+pub(crate) fn open_nofollow(root: &Path, rel: &Path) -> io::Result<File> {
     File::open(root.join(rel))
 }
 
 /// Read a workspace member without following any symlink below `root`.
 ///
-/// Returns `Ok(None)` when the path is absent, is a non-regular file (e.g. a
-/// directory), or hits a symlink along `rel` (`ELOOP` or `ENOTDIR` on Unix).
+/// Returns `Ok(None)` when the path is absent or hits a symlink along `rel`
+/// (`ELOOP` or `ENOTDIR` on Unix). Directories and unreadable files propagate
+/// their `io::Error` (e.g. `EISDIR`, `EACCES`) so callers distinguish I/O
+/// failures from absence.
 ///
 /// # Errors
-/// Propagates non-absence I/O errors (such as permission denied or `EIO`).
+/// Propagates non-absence I/O errors (such as `EISDIR`, `EACCES`, or `EIO`).
 pub fn read_member_nofollow(root: &Path, rel: &Path) -> io::Result<Option<Vec<u8>>> {
     let mut file = match open_nofollow(root, rel) {
         Ok(file) => file,
@@ -3191,9 +3215,6 @@ pub fn read_member_nofollow(root: &Path, rel: &Path) -> io::Result<Option<Vec<u8
         }
         Err(e) => return Err(e),
     };
-    if !file.metadata()?.is_file() {
-        return Ok(None);
-    }
     let mut bytes = Vec::new();
     io::Read::read_to_end(&mut file, &mut bytes)?;
     Ok(Some(bytes))
@@ -9777,5 +9798,46 @@ mod stable_trust_tests {
             vec![PathBuf::from("notes-2/c.md")]
         );
         assert!(cache.members_under(Path::new("missing")).is_empty());
+        assert_eq!(
+            cache.members_under_capped(Path::new("notes"), 2),
+            Some(vec![
+                PathBuf::from("notes/a.md"),
+                PathBuf::from("notes/sub/b.md")
+            ])
+        );
+        assert_eq!(cache.members_under_capped(Path::new("notes"), 1), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_member_nofollow_rejects_symlinks_and_propagates_dir_err() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let ws = base.join("ws");
+        let ext = base.join("ext");
+        std::fs::create_dir_all(ws.join("dir_as_md.md")).unwrap();
+        std::fs::create_dir_all(&ext).unwrap();
+        std::fs::write(ws.join("real.md"), b"# Real\n").unwrap();
+        std::fs::write(ext.join("secret.md"), b"# Secret\n").unwrap();
+        std::os::unix::fs::symlink(ext.join("secret.md"), ws.join("leaf_link.md")).unwrap();
+        std::os::unix::fs::symlink(&ext, ws.join("dir_link")).unwrap();
+
+        assert_eq!(
+            super::read_member_nofollow(&ws, Path::new("real.md")).unwrap(),
+            Some(b"# Real\n".to_vec())
+        );
+        assert_eq!(
+            super::read_member_nofollow(&ws, Path::new("missing.md")).unwrap(),
+            None
+        );
+        assert_eq!(
+            super::read_member_nofollow(&ws, Path::new("leaf_link.md")).unwrap(),
+            None
+        );
+        assert_eq!(
+            super::read_member_nofollow(&ws, Path::new("dir_link/secret.md")).unwrap(),
+            None
+        );
+        assert!(super::read_member_nofollow(&ws, Path::new("dir_as_md.md")).is_err());
     }
 }
