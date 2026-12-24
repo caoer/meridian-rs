@@ -624,14 +624,25 @@ fn store_error(context: &str, error: view::ViewError) -> Box<ErrorBody> {
 pub(crate) fn append_escalating<T>(
     registry: &Registry,
     store: &mut view::store::SqlStore,
+    append: impl FnMut(&mut view::store::SqlStore) -> Result<T, view::ViewError>,
+) -> Result<T, Box<ErrorBody>> {
+    append_escalating_capped(registry, store, None, append)
+}
+
+/// As [`append_escalating`], optionally capping escalation at `cap_override`
+/// bytes (in addition to the registry's `SqlBudget::append_cap`).
+pub(crate) fn append_escalating_capped<T>(
+    registry: &Registry,
+    store: &mut view::store::SqlStore,
+    cap_override: Option<u64>,
     mut append: impl FnMut(&mut view::store::SqlStore) -> Result<T, view::ViewError>,
 ) -> Result<T, Box<ErrorBody>> {
     let steady = store.memory_limit();
     match registry.sql_escalation() {
         Some(escalation) => escalation
-            .run(store, append)
-            .map_err(|failure| append_error(failure.limit, steady, failure.error)),
-        None => append(store).map_err(|error| append_error(steady, steady, error)),
+            .run_capped(store, cap_override, append)
+            .map_err(|failure| append_error(failure.limit, steady, cap_override, failure.error)),
+        None => append(store).map_err(|error| append_error(steady, steady, cap_override, error)),
     }
 }
 
@@ -642,12 +653,29 @@ pub(crate) fn append_escalating<T>(
 /// line: its advice — a `SET memory_limit`, fewer threads — cannot help,
 /// since the append runs before the caller's statement and a caller's `SET`
 /// lasts one call.
-fn append_error(limit: Option<u64>, steady: Option<u64>, error: view::ViewError) -> Box<ErrorBody> {
+fn append_error(
+    limit: Option<u64>,
+    steady: Option<u64>,
+    cap_override: Option<u64>,
+    error: view::ViewError,
+) -> Box<ErrorBody> {
     const CONTEXT: &str = "cannot append to the sql cache";
     match limit {
         Some(limit) if error.is_memory_limit() => {
             let text = error.to_string();
             let refusal = text.lines().next().unwrap_or_default();
+            if let Some(cap) = cap_override
+                && limit <= cap
+            {
+                let steady_mib = steady.unwrap_or(limit) >> 20;
+                return io_error(format!(
+                    "{CONTEXT}: the background compaction build exceeded its {} MiB memory cap \
+                     (steady compaction limit {} MiB; foreground serving limits are unaffected) \
+                     ({refusal})",
+                    limit >> 20,
+                    steady_mib,
+                ));
+            }
             let reach = match steady {
                 Some(steady) if steady < limit => format!(
                     "the {} MiB the SQL memory policy lets one sql cache's append reach (its \
@@ -833,7 +861,7 @@ mod tests {
             )
             .expect_err("the page's rows outgrow 16 MiB");
 
-        let refused = append_error(store.memory_limit(), store.memory_limit(), error);
+        let refused = append_error(store.memory_limit(), store.memory_limit(), None, error);
         assert_eq!(refused.code, ErrorCode::IoError);
         let cause = refused.cause.as_deref().unwrap_or_default();
         assert!(
