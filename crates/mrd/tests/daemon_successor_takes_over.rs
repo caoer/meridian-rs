@@ -234,6 +234,7 @@ fn a_successor_says_serving_and_the_daemon_it_replaced_exits_zero() {
         assert!(started.elapsed() < BUDGET, "still warming: {answer}");
         thread::sleep(Duration::from_millis(20));
     }
+    let old_store = wait_for_pid_backing(&sb.backing_dir(), old.child.id());
 
     let mut new = sb.daemon(true);
     assert_eq!(new.first_line(), "serving\n", "the successor's one line");
@@ -246,6 +247,10 @@ fn a_successor_says_serving_and_the_daemon_it_replaced_exits_zero() {
     // The replaced daemon exits by itself and says nothing on stdout.
     let status = old.exit();
     assert_eq!(status.code(), Some(0), "the replaced daemon: {status}");
+    assert!(
+        !sb.backing_dir().join(&old_store).exists(),
+        "the replaced daemon removes its own backing store"
+    );
     assert_eq!(old.first_line(), "", "the replaced daemon's stdout");
 
     // Its exit took nothing with it: one ask each, no retry through warming.

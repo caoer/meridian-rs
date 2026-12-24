@@ -1445,8 +1445,8 @@ it is `mrd daemon`.
   the socket, pidfile or pointer. It ends the process without freeing its
   corpus state: freeing an engine whose heap the kernel swapped out pages
   all of it back in first (an eager engine with gigabytes in swap held its
-  desk in D-state for minutes). It removes its own residency backing store
-  by path first, the one thing that drop released that is still its own, and
+  desk in D-state for minutes). When it has a residency host it removes its
+  own backing store by path first, the one thing that drop released that is still its own, and
   ends with `_exit`, running no exit-time destructor under its live threads. No `adopted` within 5 s → the resident
   answers `{"aborted":true}` and serves on with its own copies of every
   descriptor. The successor serves on `released`, or on a connection closed

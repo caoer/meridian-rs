@@ -1874,8 +1874,9 @@ Which phases `mrd run` emits: `run-plane.md` § Timing phases. The instrument is
 `crates/timing` (`laws.md` § Crate charters).
 
 Which phases `mrd links` emits (same instrument and grammar): `snapshot.*`
-and `corpus.build` come from `fs`, so they fire on the ephemeral path **and**
-for every other caller of those functions (`run-plane.md` § Timing phases —
+and `corpus.build` come from `fs`, so they fire on the ephemeral path, on a
+daemon without a residency host **and** for every other caller of those
+functions; a daemon with a host, the default, emits only `corpus.build` (`run-plane.md` § Timing phases —
 read `cmd=` first). A warm daemon-served `links` emits neither on the
 **client** sink: that fold happened in the daemon, on its own sink
 (§ Two lanes). A phase that did not run emits no line.
@@ -1884,8 +1885,8 @@ read `cmd=` first). A warm daemon-served `links` emits neither on the
 |---|---|---|---|
 | `total` | — | `mrd::run` | the whole process |
 | `daemon.dial` | `total` | `mrd::engine::answer_links` | hello+links on the resident daemon, or the degrade decision; includes the `ensure_daemon` auto-spawn poll up to `SPAWN_READY_TIMEOUT` (5 s) |
-| `snapshot` / `snapshot.*` | `total` OR `links.read` | `fs::domain_snapshot_with_leaves` | hash-domain walk + digest + fold. Once per mounted root on the in-process lanes (`mount_corpus::build_in_process`); a daemon folds a mounted root once, when its resident engine is first warmed |
-| `corpus.build` | `total` OR `links.read` | `fs::build_corpus`; under a residency host `registry::resident_update` with no resident prior | UTF-8 + `syntax::parse` of every member (under a host, the cold generation: every member the §6.9 snapshot does not carry). Once per mounted root on the in-process lanes: the workspace build in `total`, each mount build in `links.read`. Also `sql` / `check` / `walk` / `repair` / `retire` / daemon under their own `cmd=` — a daemon-served `walk`, `sql` or `links` parses a mounted root once, on the engine's cold warm, never per call |
+| `snapshot` / `snapshot.*` | `total` OR `links.read` | `fs::domain_snapshot_with_leaves` | hash-domain walk + digest + fold. Once per mounted root on the in-process lanes (`mount_corpus::build_in_process`); a daemon without a residency host folds a mounted root once, when its resident engine is first warmed; under a host no `snapshot` phase is emitted |
+| `corpus.build` | `total` OR `links.read` | `fs::build_corpus`; under a residency host `registry::resident_update` with no resident prior | UTF-8 + `syntax::parse` of every member (under a host, the cold generation: every member the §6.9 snapshot does not carry; restoring that snapshot is outside the phase). Once per mounted root on the in-process lanes: the workspace build in `total`, each mount build in `links.read`. Also `sql` / `check` / `walk` / `repair` / `retire` / daemon under their own `cmd=` — a daemon-served `walk`, `sql` or `links` parses a mounted root once, on the engine's cold warm, never per call |
 | `check.excluded` | `total` | `mrd::check_cmd` | reading and parsing the out-of-domain pin holders the snapshot walk listed |
 | `check.pins` | `total` | `mrd::check_cmd::assess` | colouring every pin in the interval |
 | `check.core` | `total` | `mrd::check_cmd::assess` | the layer-0 core over the coloured pins, the anchoring questions to git included |

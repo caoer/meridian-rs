@@ -1825,7 +1825,8 @@ fn resident_update(
         &host.controller,
         &host.store,
     );
-    if let Some(building) = building {
+    // A failed build completed no phase.
+    if let (Some(building), Ok(_)) = (building, &generation) {
         building.stop();
     }
     generation

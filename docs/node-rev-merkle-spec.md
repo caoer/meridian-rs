@@ -2015,7 +2015,8 @@ bytes: its bodies are the controller's, which sheds them to its own limit as
 their pins release, and its metadata is in the host floor, which the sweep
 evicts whole workspaces to meet (§6.4, the reaper under a host). `mrd daemon`
 installs a host of `MRD_RESIDENCY_HOST_BYTES`, of physical memory when the
-variable is unset, and none under `0` (§6.4).
+variable is unset, and none under `0` or unset where physical memory cannot
+be read (§6.4).
 
 **Cold access and consumers.** `Document` remains immutable and pure;
 `model` owns membership/access contracts, not I/O or a registry. Replace the
