@@ -2102,14 +2102,21 @@ impl Registry {
 
     /// Release a replaced engine generation and charge the residency floor.
     ///
-    /// In daemon mode (`self.myself` bound), offloads dropping the replaced
-    /// generation (which may own hundreds of thousands of documents) and a
-    /// coalesced [`Self::charge_floor`] census onto a single background
-    /// `warm-release` worker so foreground callers never stall 2–6 s on every
-    /// publish. On a bare [`Registry::new`] (in-process lane and unit tests),
-    /// runs synchronously so floor accounting is immediately observable.
+    /// On a first publish of a workspace (`replaced.is_none()`), charges the
+    /// floor synchronously so callers immediately observe the workspace's
+    /// floor on the host controller (merkle-spec §6.4). On incremental
+    /// rebuilds (`replaced.is_some()`) in daemon mode (`self.myself` bound),
+    /// offloads dropping the replaced generation (which may own hundreds of
+    /// thousands of documents) and a coalesced [`Self::charge_floor`] census
+    /// onto a single background `warm-release` worker so foreground callers
+    /// never stall 2–6 s on every publish. On a bare [`Registry::new`]
+    /// (in-process lane and unit tests), runs synchronously so floor
+    /// accounting is immediately observable.
     fn release_replaced(&self, replaced: Option<Arc<WorkspaceEngine>>, charge_floor: bool) {
-        if replaced.is_none() && !charge_floor {
+        if replaced.is_none() {
+            if charge_floor {
+                self.charge_floor();
+            }
             return;
         }
         let Some(registry) = self.myself.upgrade() else {
@@ -11553,13 +11560,24 @@ mod engine_tests {
             cache_root,
             Vec::new(),
             None,
-            Some(host),
+            Some(Arc::clone(&host)),
         );
         reg.register(&canonical);
 
-        // Arm the floor census park gate: in daemon mode (`new_shared`),
-        // `warm_or_build` must return on the foreground thread BEFORE the
-        // background `warm-release` worker's census completes.
+        // First (cold) publish charges the floor synchronously so callers see
+        // the initial floor immediately (merkle-spec §6.4).
+        reg.warm_or_build(&canonical).unwrap();
+        assert!(
+            host.controller.report().floor > 0,
+            "cold publish must establish host floor synchronously"
+        );
+
+        // Modify a file so the next build is an incremental rebuild with a
+        // replaced generation (`replaced.is_some()`). Arm the floor census
+        // park gate: in daemon mode (`new_shared`), `warm_or_build` must
+        // return on the foreground thread BEFORE the background `warm-release`
+        // worker's census completes.
+        fs::write(ws.join("a.md"), "# A2\n").unwrap();
         let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         *reg.pause_in_census_generations.lock().unwrap() = Some((arrived_tx, release_rx));
