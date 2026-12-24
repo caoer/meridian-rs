@@ -203,9 +203,9 @@ pub(crate) fn run(successor: bool) -> Result<(), Fail> {
     }
     if server.handed_over() {
         timing::say!("handed over to a successor; exiting");
-    } else {
-        timing::say!("shutting down");
+        server.exit_after_handover(|| sweeper.stop());
     }
+    timing::say!("shutting down");
     server.shutdown();
     sweeper.stop();
     Ok(())
