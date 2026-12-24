@@ -30,6 +30,11 @@ enum Absorb {
     Feed,
     /// A reader makes a full observation.
     Observation,
+    /// The feed's re-baseline rung swaps in a fresh memo.
+    Rebaseline,
+    /// A pending path that cannot be read resets the memo; a reader then
+    /// observes the corpus from nothing.
+    Reset,
 }
 
 /// A change behind the engine, made and absorbed into the shared memo while
@@ -148,6 +153,19 @@ impl World {
             }
             Absorb::Observation => {
                 cache.lock().unwrap().root(&self.root).unwrap();
+            }
+            Absorb::Rebaseline => {
+                let pending = crate::feed::Pending::All(crate::feed::RescanCause::InstanceChange);
+                let applied = crate::feed::apply(&self.root, &mut cache.lock().unwrap(), pending);
+                assert!(matches!(applied, crate::feed::Applied::Rebaselined(_)));
+            }
+            Absorb::Reset => {
+                std::fs::create_dir(self.root.0.join("folder.md")).unwrap();
+                let pending = crate::feed::Pending::Paths(vec!["folder.md".into()]);
+                let mut memo = cache.lock().unwrap();
+                let applied = crate::feed::apply(&self.root, &mut memo, pending);
+                assert_eq!(applied, crate::feed::Applied::Reset);
+                memo.root(&self.root).unwrap();
             }
         }
     }
@@ -411,7 +429,12 @@ fn a_change_absorbed_inside_a_door_is_told_after_the_commit() {
     ];
     for (own, door) in doors {
         for (rel, bytes) in changes {
-            for absorb in [Absorb::Feed, Absorb::Observation] {
+            for absorb in [
+                Absorb::Feed,
+                Absorb::Observation,
+                Absorb::Rebaseline,
+                Absorb::Reset,
+            ] {
                 let case = format!("{own} against {rel} {bytes:?} by {absorb:?}");
                 let mut world = World::new(false);
                 std::fs::create_dir_all(world.root.0.join("late")).unwrap();
@@ -447,4 +470,59 @@ fn a_change_absorbed_inside_a_door_is_told_after_the_commit() {
             }
         }
     }
+}
+
+/// The run plane's bracket ([`crate::delta_sink::RingSink`]) under the same
+/// law: a change absorbed between its opening and its commit is not in the
+/// run frame's `root_after`.
+#[test]
+fn a_change_absorbed_inside_a_run_bracket_is_told_after_the_commit() {
+    use run::executor::{CommitFacts, DeltaSink as _};
+    let world = World::new(false);
+    let ring = world.registry.ring(&world.root.0);
+    let (start, _) = ring.prime(&world.root, &world.registry).unwrap();
+    let sink = crate::delta_sink::RingSink::new(&world.registry, &world.root.0);
+    let before = fs::load(&world.root, Path::new("a.md")).unwrap();
+    let flock = fs::WriteLock::acquire(&world.root).unwrap();
+    let opened = sink.opening(&world.root).unwrap();
+    assert_eq!(opened.0, start.0);
+    world.land_and_absorb(MidDoor {
+        rel: "notes/b.md",
+        bytes: Some("# Edited behind the engine\n"),
+        absorb: Absorb::Feed,
+    });
+    std::fs::write(world.root.0.join("a.md"), body("a.md", 1)).unwrap();
+    let after = fs::load(&world.root, Path::new("a.md")).unwrap();
+    sink.committed(
+        &world.root,
+        &CommitFacts {
+            page: "a.md",
+            before: &before,
+            after: &after,
+            receipt_path: None,
+            receipt_before: None,
+            root_before: &opened,
+            actor: "run:t1",
+            now: None,
+            fields: &BTreeMap::default(),
+        },
+    );
+    drop(flock);
+    ring.cycle_now(&world.root, &world.registry).unwrap();
+
+    let told: Vec<(Option<String>, Vec<String>)> = ring
+        .frames_after(0)
+        .into_iter()
+        .map(|frame| {
+            let files = frame.delta.files.into_iter().map(|file| file.path.0);
+            (frame.delta.actor, files.collect())
+        })
+        .collect();
+    assert_eq!(
+        told,
+        [
+            (Some("run:t1".to_owned()), vec!["a.md".to_owned()]),
+            (None, vec!["notes/b.md".to_owned()]),
+        ]
+    );
 }

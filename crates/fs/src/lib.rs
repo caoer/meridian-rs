@@ -2373,7 +2373,7 @@ impl DomainCache {
     /// Own-write overlay, insert/update half (merkle-spec §6.1): the commit
     /// KNOWS the bytes it wrote — replace that leaf and re-fold the ancestor
     /// chain in the resident tree, synchronously. `root_after` then comes
-    /// from [`Self::overlay_root`], never a second corpus read: the overlay
+    /// from [`Self::chain_root`], never a second corpus read: the overlay
     /// is MORE correct than a re-read, because a foreign write racing the
     /// commit never silently enters the folded baseline
     /// ([`DomainLeaves::overlay`]'s own doc law — that overlay stays the
@@ -2536,6 +2536,13 @@ impl DomainCache {
             self.stamp_advance(rel);
         }
         if let Some(journal) = &mut self.overlay_journal {
+            for (rel, leaf) in &mut journal.moved {
+                // Already gone from the memo by a foreign unlink, it leaves
+                // the chain by this write.
+                if !domain.contains(rel) {
+                    leaf.own = Some(None);
+                }
+            }
             journal.domain = domain.clone();
         }
         let changed = self.domain_seen.as_ref() != Some(&domain) || !departed.is_empty();
@@ -2710,8 +2717,9 @@ impl DomainCache {
     }
 
     /// Take over `old`'s journal when this memo replaces it (merkle-spec
-    /// §6.4, the re-baseline swap): what differs between the two is what the
-    /// swap absorbed.
+    /// §6.4, the re-baseline swap and the I/O reset): what differs between
+    /// the two is what the swap absorbed. An empty memo differs in every
+    /// leaf, and its first observation puts back all but the real changes.
     pub fn adopt_overlay_journal(&mut self, old: &mut DomainCache) {
         let Some(mut journal) = old.overlay_journal.take() else {
             return;
@@ -2726,7 +2734,8 @@ impl DomainCache {
         self.overlay_journal = Some(journal);
     }
 
-    /// The served root over the current overlay state — the resident tree's
+    /// The memo's root, not a commit's `root_after` ([`Self::chain_root`]):
+    /// the served root over the current overlay state — the resident tree's
     /// incremental fold (merkle-spec §6.8), spelled under hash-law 2: no
     /// walk, no stat, no byte read, O(dirty vertices).
     ///
@@ -8429,10 +8438,10 @@ mod domain_cache_tests {
         assert_eq!(cache.overlay_root().unwrap(), expected);
     }
 
-    /// The overlay journal's law (merkle-spec §6.1): from its mark, the paths
-    /// it names cover every leaf that differs from the mark's leaf set, each
-    /// with its leaf now — across a leaf set, a birth, a remove and a
-    /// membership overlay. An observation that moves a leaf ends it.
+    /// The overlay journal's law (merkle-spec §6.1): from its mark, it names
+    /// the paths the overlay wrote, each with the leaf it wrote — across a
+    /// leaf set, a birth, a remove and a membership overlay. A leaf an
+    /// observation moves is not named.
     #[test]
     fn the_overlay_journal_names_every_leaf_the_overlay_moved() {
         use std::path::{Path, PathBuf};
@@ -8518,6 +8527,35 @@ mod domain_cache_tests {
         fs::write(root.0.join("notes/b.md"), b"# B, by someone else\n").unwrap();
         assert_ne!(cache.root(&root).unwrap(), restarted.since);
         assert_eq!(cache.overlay_moves(), Some(restarted));
+    }
+
+    /// A member the feed saw unlinked, then excluded by the commit's own
+    /// config write, leaves the chain by that write, so the follow step's
+    /// movers name it: a baseline must hold the leaves its root folds.
+    #[test]
+    fn a_config_write_names_an_unlinked_member_it_excludes() {
+        use std::path::Path;
+        let config = "---\nignore:\n  - \"drafts/**\"\n---\n# Domain\n";
+        let (_tmp, root) = workspace(&[
+            ("a.md", b"# A\n".as_slice()),
+            ("drafts/x.md", b"# X\n".as_slice()),
+        ]);
+        let mut cache = DomainCache::new();
+        cache.root(&root).unwrap();
+        cache.mark_overlay_moves();
+        cache.absorb_remove(Path::new("drafts/x.md")).unwrap();
+        cache
+            .overlay_leaf(
+                Path::new("meridian/domain.md"),
+                model::leaf_digest(config.as_bytes()),
+            )
+            .unwrap();
+        cache
+            .overlay_membership(super::domain::Domain::from_markdown(config))
+            .unwrap();
+        let moves = cache.overlay_moves().unwrap();
+        assert_eq!(moves.root, cache.overlay_root().unwrap());
+        assert_eq!(moves.moved.get(Path::new("drafts/x.md")), Some(&None));
     }
 
     /// Between doors the journal holds the members that differ from the mark:

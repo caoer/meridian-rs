@@ -1131,7 +1131,7 @@ impl WorkspaceRing {
     }
 
     /// Baseline law, at `committed`: `frame` is recorded. A baseline at the
-    /// frame's `root_before` follows the commit to `observed`, its
+    /// frame's `root_before` follows the commit to its
     /// `root_after`: the movers are the commit's own files, re-read and
     /// verified against the leaves it wrote, and the internal-commit arm
     /// syncs silently. Any other state stays for the detector — a baseline
@@ -1142,13 +1142,15 @@ impl WorkspaceRing {
         ws_root: &fs::WorkspaceRoot,
         cache: &Arc<Mutex<fs::DomainCache>>,
         frame: &DeltaFrame,
-        observed: &Root,
     ) {
         let at_before = self.state().watch.root() == Some(&frame.delta.root_before);
         if at_before
-            && *observed == frame.delta.root_after
-            && let Err(e) =
-                self.reconcile_observed(ws_root, cache, &frame.delta.root_before, observed)
+            && let Err(e) = self.reconcile_observed(
+                ws_root,
+                cache,
+                &frame.delta.root_before,
+                &frame.delta.root_after,
+            )
         {
             timing::say!("registry: commit baseline follow: {e:?}");
         }
@@ -1238,8 +1240,7 @@ impl wire_serve::seq::SeqSink for DoorPlane<'_> {
     /// the same flock hold chains and follows from there.
     fn committed(&self, frame: &DeltaFrame) {
         self.ring.advance(frame.clone());
-        self.ring
-            .follow(self.ws_root, self.cache, frame, &frame.delta.root_after);
+        self.ring.follow(self.ws_root, self.cache, frame);
         self.cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner)

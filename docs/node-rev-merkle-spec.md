@@ -396,8 +396,9 @@ cached 32-byte fold, a dirty bit, a `last_seq` stamp (§6.3).
   is then past the chain's, and the detector tells them in their own frame. A
   fold that included them would put a root on the ring that no frame's files
   explain, and the detector, finding disk at the ring's tip, would never tell
-  them. The cost is O(foreign movers since the mark), zero when there are
-  none.
+  them. The journal survives a memo the feed replaces (§6.4: a re-baseline, an
+  I/O reset): what the two memos differ in is what the swap absorbed. The
+  cost is O(foreign movers since the mark), zero when there are none.
 - **Write doors ride the same `DomainCache` the feed patches.** The daemon
   passes the workspace memo (`Registry::write_door_cache_within`) into each wire
   write door — an argument, not a process-wide hook. Single-record writes

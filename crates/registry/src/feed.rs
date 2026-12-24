@@ -2396,7 +2396,9 @@ pub(crate) fn apply(
             // be a lie — reset to the loud, correct baseline, keeping the
             // shared generation cell so the fence survives.
             Err(_) => {
-                *cache = fs::DomainCache::with_feed(cache.feed_gen());
+                let mut empty = fs::DomainCache::with_feed(cache.feed_gen());
+                empty.adopt_overlay_journal(cache);
+                *cache = empty;
                 return Applied::Reset;
             }
         }
