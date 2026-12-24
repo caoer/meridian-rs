@@ -2404,7 +2404,9 @@ impl DomainCache {
     /// # Errors
     /// As [`Self::overlay_leaf`].
     pub fn absorb_leaf(&mut self, rel: &Path, digest: [u8; 32]) -> io::Result<bool> {
-        self.journal_foreign_move(rel, Some(digest));
+        if self.overlay_domain()?.contains(rel) {
+            self.journal_foreign_move(rel, Some(digest));
+        }
         self.set_overlay_leaf(rel, digest)
     }
 
@@ -2687,13 +2689,20 @@ impl DomainCache {
     }
 
     /// Journal `rel` before the feed or an observation moves its leaf to
-    /// `to`.
+    /// `to`. A leaf back at the mark's value is no move: between doors the
+    /// journal holds what differs from the mark, not every path ever seen.
     fn journal_foreign_move(&mut self, rel: &Path, to: Option<[u8; 32]>) {
         let Some(journal) = &mut self.overlay_journal else {
             return;
         };
+        if let Some(leaf) = journal.moved.get(rel) {
+            if leaf.own.is_none() && leaf.at_mark == to {
+                journal.moved.remove(rel);
+            }
+            return;
+        }
         let at_mark = self.leaves.get(rel).map(|seen| seen.digest);
-        if at_mark != to && !journal.moved.contains_key(rel) {
+        if at_mark != to {
             journal
                 .moved
                 .insert(rel.to_path_buf(), JournalLeaf { at_mark, own: None });
@@ -8509,6 +8518,34 @@ mod domain_cache_tests {
         fs::write(root.0.join("notes/b.md"), b"# B, by someone else\n").unwrap();
         assert_ne!(cache.root(&root).unwrap(), restarted.since);
         assert_eq!(cache.overlay_moves(), Some(restarted));
+    }
+
+    /// Between doors the journal holds the members that differ from the mark:
+    /// a path outside the domain and a birth unlinked again leave no entry.
+    #[test]
+    fn the_journal_keeps_only_what_differs_from_the_mark() {
+        use std::path::Path;
+        let config = "---\nignore:\n  - \"drafts/**\"\n---\n# Domain\n";
+        let (_tmp, root) = workspace(&[
+            ("a.md", b"# A\n".as_slice()),
+            ("meridian/domain.md", config.as_bytes()),
+        ]);
+        let mut cache = DomainCache::new();
+        cache.root(&root).unwrap();
+        cache.mark_overlay_moves();
+        let held = |cache: &DomainCache| cache.overlay_journal.as_ref().unwrap().moved.len();
+        let leaf = model::leaf_digest(b"# Outside\n");
+
+        cache.absorb_leaf(Path::new("drafts/x.md"), leaf).unwrap();
+        assert_eq!(held(&cache), 0, "not a member");
+        cache.absorb_leaf(Path::new("born.md"), leaf).unwrap();
+        cache.absorb_leaf(Path::new("a.md"), leaf).unwrap();
+        assert_eq!(held(&cache), 2);
+        cache.absorb_remove(Path::new("born.md")).unwrap();
+        cache
+            .absorb_leaf(Path::new("a.md"), model::leaf_digest(b"# A\n"))
+            .unwrap();
+        assert_eq!(held(&cache), 0, "back at the mark");
     }
 
     /// The chain root ([`DomainCache::chain_root`]) is the fold of a tree
