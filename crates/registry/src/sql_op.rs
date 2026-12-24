@@ -321,7 +321,15 @@ pub(crate) fn serve(
             // floor on a named miss) — the fold post-dates the rows.
             let live = registry
                 .currency_refresh(ws, crate::registry::DOOR_COOKIE_TIMEOUT)
-                .map_err(|e| io_error(format!("cannot fold the corpus for live: {e}")))?
+                .map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::WouldBlock {
+                        let mut err = ErrorBody::new(ErrorCode::WorkspaceBusy);
+                        err.message = Some(format!("cannot fold the corpus for live: {e}"));
+                        Box::new(err)
+                    } else {
+                        io_error(format!("cannot fold the corpus for live: {e}"))
+                    }
+                })?
                 .0
                 .0;
             let state = if live == as_of {

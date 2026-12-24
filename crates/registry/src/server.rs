@@ -4020,6 +4020,11 @@ pub(crate) fn cold_gate_wire(registry: &Registry, ws: &Path) -> Result<(), Box<E
 }
 
 fn warm_err_to_wire(e: &io::Error) -> Box<ErrorBody> {
+    if e.kind() == io::ErrorKind::WouldBlock {
+        let mut err = ErrorBody::new(ErrorCode::WorkspaceBusy);
+        err.message = Some(e.to_string());
+        return Box::new(err);
+    }
     if e.kind() == io::ErrorKind::InvalidData {
         let mut err = ErrorBody::new(ErrorCode::InvalidUtf8);
         if let Some(member) = fs::corpus_member_error(e) {
