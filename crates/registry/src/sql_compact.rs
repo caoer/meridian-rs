@@ -60,6 +60,10 @@ pub(crate) const COMPACT_MAX_THREADS: u64 = 2;
 /// unnecessarily inflates peak RSS/swap on busy hosts.
 pub(crate) const COMPACT_MEMORY_LIMIT_MAX: u64 = 512 << 20;
 
+/// Escalation ceiling for a background compaction build (1–2 GiB).
+const COMPACT_APPEND_CAP_MIN: u64 = 1 << 30;
+const COMPACT_APPEND_CAP_MAX: u64 = 2 << 30;
+
 /// Steady `memory_limit` for a background compaction build, derived from the
 /// workspace's steady cache limit `L`: `L / 2` clamped between
 /// [`crate::residency::SQL_CACHE_LIMIT`] (256 MiB) and
@@ -73,16 +77,24 @@ pub(crate) fn compact_memory_limit(steady_limit: Option<u64>) -> Option<u64> {
     })
 }
 
-/// Escalation ceiling for a background compaction build: at most `max(L, 2 *
-/// compact_limit)` (still bounded by `SqlBudget::append_cap` in
-/// [`crate::residency::SqlEscalation::run_capped`]), preventing background
-/// compaction from escalating up to half of host RAM (`B / 2`) on large hosts.
+/// Escalation ceiling for a background compaction build: `2 * L` clamped
+/// between 1 GiB and 2 GiB for production steady limits (`L >= 256 MiB`), or
+/// `max(L, 2 * compact_limit)` for smaller synthetic limits, always bounded by
+/// `SqlBudget::append_cap` (`B / 2`) in [`crate::residency::SqlEscalation::run_capped`].
+/// Gives large cold builds enough headroom to finish without escalating to
+/// half of host RAM (`B / 2`, e.g. 23.5 GiB on a 47 GiB host).
 #[must_use]
 pub(crate) fn compact_append_cap(
     steady_limit: Option<u64>,
     compact_limit: Option<u64>,
 ) -> Option<u64> {
     match (steady_limit, compact_limit) {
+        (Some(steady), Some(compact)) if steady >= crate::residency::SQL_CACHE_LIMIT => Some(
+            steady
+                .saturating_mul(2)
+                .clamp(COMPACT_APPEND_CAP_MIN, COMPACT_APPEND_CAP_MAX)
+                .max(compact),
+        ),
         (Some(steady), Some(compact)) => Some(steady.max(compact.saturating_mul(2))),
         _ => None,
     }
@@ -973,6 +985,11 @@ fn build(registry: &Registry, ws: &Path, file: &Path) -> Result<(), Stopped> {
             hook().map_err(Stopped::Failed)?;
         }
     }
+    // Checkpoint explicitly under the same capped escalation policy before
+    // closing, so DuckDB's shutdown checkpoint cannot silently OOM inside
+    // Drop under the lowered steady build_limit and leave a WAL behind.
+    crate::sql_op::append_escalating_capped(registry, &mut built, build_cap, SqlStore::checkpoint)
+        .map_err(|e| Stopped::Failed(format!("the rebuild's checkpoint failed: {}", describe(&e))))?;
     drop(built);
     if std::fs::exists(format!("{}.wal", file.display())).unwrap_or(true) {
         return Err(Stopped::Failed(
@@ -1924,24 +1941,27 @@ mod tests {
     fn compact_limits_bound_memory_and_escalation_across_host_sizes() {
         const MIB: u64 = 1 << 20;
         const GIB: u64 = 1 << 30;
-        // 8 GiB host (L = 256 MiB): compact starts at 256 MiB, escalates to at most 512 MiB.
+        // 8 GiB host (L = 256 MiB): compact starts at 256 MiB, escalates to at most 1 GiB.
         assert_eq!(compact_memory_limit(Some(256 * MIB)), Some(256 * MIB));
         assert_eq!(
             compact_append_cap(Some(256 * MIB), Some(256 * MIB)),
-            Some(512 * MIB)
+            Some(GIB)
         );
-        // 16 GiB host (L = 512 MiB): compact starts at 256 MiB, escalates to at most 512 MiB.
+        // 16 GiB host (L = 512 MiB): compact starts at 256 MiB, escalates to at most 1 GiB.
         assert_eq!(compact_memory_limit(Some(512 * MIB)), Some(256 * MIB));
         assert_eq!(
             compact_append_cap(Some(512 * MIB), Some(256 * MIB)),
-            Some(512 * MIB)
+            Some(GIB)
         );
-        // 32 GiB / 47 GiB / 64+ GiB hosts: compact starts at 512 MiB, escalates to at most L.
+        // 32 GiB / 47 GiB / 64+ GiB hosts: compact starts at 512 MiB, escalates to at most 2 GiB.
         assert_eq!(compact_memory_limit(Some(GIB)), Some(512 * MIB));
-        assert_eq!(compact_append_cap(Some(GIB), Some(512 * MIB)), Some(GIB));
+        assert_eq!(compact_append_cap(Some(GIB), Some(512 * MIB)), Some(2 * GIB));
         let yul_l = (47 * GIB) / 32;
         assert_eq!(compact_memory_limit(Some(yul_l)), Some(512 * MIB));
-        assert_eq!(compact_append_cap(Some(yul_l), Some(512 * MIB)), Some(yul_l));
+        assert_eq!(
+            compact_append_cap(Some(yul_l), Some(512 * MIB)),
+            Some(2 * GIB)
+        );
         assert_eq!(compact_memory_limit(Some(2 * GIB)), Some(512 * MIB));
         assert_eq!(
             compact_append_cap(Some(2 * GIB), Some(512 * MIB)),
@@ -1986,7 +2006,8 @@ mod tests {
                     "SELECT current_setting('threads')::VARCHAR, \
                      current_setting('async_threads')::VARCHAR",
                 )
-                .expect("read settings");
+                .expect("read settings")
+                .expect("settings query ok");
             let t = rows[0][0].as_str().unwrap_or_default().to_owned();
             let at = rows[0][1].as_str().unwrap_or_default().to_owned();
             *observed_hook.lock().unwrap() = Some((built.threads(), built.memory_limit(), t, at));
@@ -1999,10 +2020,7 @@ mod tests {
             .unwrap()
             .clone()
             .expect("ON_COMPACT_STORE_OPEN fired");
-        assert!(
-            b_threads <= COMPACT_MAX_THREADS,
-            "compaction threads {b_threads} exceeded cap {COMPACT_MAX_THREADS}"
-        );
+        assert_eq!(b_threads, live_before_threads.min(COMPACT_MAX_THREADS));
         assert_eq!(setting_threads, b_threads.to_string());
         assert_eq!(setting_async, b_threads.to_string());
         assert_eq!(b_limit, Some(COMPACT_MEMORY_LIMIT_MAX));
@@ -2015,7 +2033,7 @@ mod tests {
     }
 
     #[test]
-    fn capped_escalation_stops_at_compact_cap_below_budget_half() {
+    fn capped_escalation_stops_at_compact_cap_and_respects_budget_and_rung() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("sql.duckdb");
         let steady = 256u64 << 20;
@@ -2026,9 +2044,10 @@ mod tests {
         let escalation = crate::residency::SqlEscalation::new(None, 16u64 << 30);
         let mut seen_limits = Vec::new();
         let err = escalation
-            .run_capped(&mut store, compact_cap, |s| {
+            .run_capped(&mut store, Some(compact_cap), |s| {
                 let (_, rows) = s
                     .query("SELECT current_setting('memory_limit')::VARCHAR")
+                    .unwrap()
                     .unwrap();
                 seen_limits.push(rows[0][0].as_str().unwrap_or_default().to_owned());
                 Err::<(), _>(view::ViewError::Duckdb(duckdb::Error::DuckDBFailure(
@@ -2039,9 +2058,72 @@ mod tests {
             .expect_err("must stop at compact_cap");
         assert_eq!(err.limit, Some(compact_cap));
         assert_eq!(
-            seen_limits.len(),
-            2,
-            "expected steady (256 MiB) + one step to cap (512 MiB), got {seen_limits:?}"
+            seen_limits,
+            vec!["256.0 MiB".to_owned(), "512.0 MiB".to_owned()],
+            "expected steady (256 MiB) + one step to cap (512 MiB)"
+        );
+        // Steady limit restored after error.
+        let (_, rows) = store
+            .query("SELECT current_setting('memory_limit')::VARCHAR")
+            .unwrap()
+            .unwrap();
+        assert_eq!(rows[0][0].as_str().unwrap_or_default(), "256.0 MiB");
+
+        // When self.cap < cap_override, self.cap still binds.
+        let tight = crate::residency::SqlEscalation::new(None, 384u64 << 20);
+        let err_tight = tight
+            .run_capped(&mut store, Some(compact_cap), |_| {
+                Err::<(), _>(view::ViewError::Duckdb(duckdb::Error::DuckDBFailure(
+                    duckdb::ffi::Error::new(1),
+                    Some("Out of Memory Error: failed to pin block of size 1.0 MiB".to_owned()),
+                )))
+            })
+            .expect_err("must stop at self.cap");
+        assert_eq!(err_tight.limit, Some(384u64 << 20));
+
+        // Pre-existing rung above cap_override is clamped to effective_cap.
+        store.set_rung(Some(2u64 << 30));
+        let mut rung_seen = Vec::new();
+        let _ = escalation.run_capped(&mut store, Some(compact_cap), |s| {
+            let (_, rows) = s
+                .query("SELECT current_setting('memory_limit')::VARCHAR")
+                .unwrap()
+                .unwrap();
+            rung_seen.push(rows[0][0].as_str().unwrap_or_default().to_owned());
+            Ok::<(), view::ViewError>(())
+        });
+        assert_eq!(rung_seen, vec!["512.0 MiB".to_owned()]);
+    }
+
+    #[test]
+    fn append_escalating_capped_wires_cap_and_formats_compaction_message() {
+        let home = tempfile::tempdir().unwrap();
+        let cache_root = home.path().join("cache");
+        fs::create_dir_all(&cache_root).unwrap();
+        let reg = Arc::new(
+            Registry::new(
+                StateStore::new(home.path().join("state.json")),
+                cache_root,
+                Vec::new(),
+            )
+            .with_residency(None)
+            .with_sql_cache_limit(2 << 30),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sql.duckdb");
+        let mut store = SqlStore::open_limited_with_max_threads(&file, Some(256 << 20), Some(2))
+            .expect("open");
+        let err = crate::sql_op::append_escalating_capped(&reg, &mut store, Some(512 << 20), |_| {
+            Err::<(), _>(view::ViewError::Duckdb(duckdb::Error::DuckDBFailure(
+                duckdb::ffi::Error::new(1),
+                Some("Out of Memory Error: failed to pin block of size 1.0 MiB".to_owned()),
+            )))
+        })
+        .expect_err("must refuse at compaction cap");
+        let cause = err.cause.unwrap_or_default();
+        assert!(
+            cause.contains("background compaction") && cause.contains("512 MiB"),
+            "unexpected compaction refusal message: {cause}"
         );
     }
 }

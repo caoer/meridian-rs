@@ -2384,15 +2384,19 @@ impl SqlStore {
         Ok(store)
     }
 
+    /// Steady `threads` / `async_threads` for `max_rg_bytes` under this
+    /// store's `memory_limit` and optional `max_threads` cap.
+    fn target_threads(&self, max_rg_bytes: u64) -> u64 {
+        let steady = sql_threads_for(self.memory_limit, max_rg_bytes);
+        self.max_threads.map_or(steady, |cap| steady.min(cap.max(1)))
+    }
+
     /// Set steady `threads` and `async_threads` from `body_text_rg`, configure
     /// the bloated-cache read gate, and capture the open-time GLOBAL restore
     /// baseline before publishing the store (see [`SqlStore::baseline`]).
     fn finalize_open(mut store: SqlStore, body_text_rg: BodyTextRg) -> Result<SqlStore, ViewError> {
         warn_if_headroom_exceeds_limit(&store.file, store.memory_limit, body_text_rg.max_rg_bytes);
-        let mut threads = sql_threads_for(store.memory_limit, body_text_rg.max_rg_bytes);
-        if let Some(cap) = store.max_threads {
-            threads = threads.min(cap.max(1));
-        }
+        let threads = store.target_threads(body_text_rg.max_rg_bytes);
         store.conn.execute_batch(&format!(
             "SET threads={threads}; SET async_threads={threads};"
         ))?;
@@ -2886,10 +2890,7 @@ impl SqlStore {
         if sql_thread_memory_for(max_rg) > sql_thread_memory_for(prev_max_rg_bytes) {
             warn_if_headroom_exceeds_limit(&self.file, self.memory_limit, max_rg);
         }
-        let mut target = sql_threads_for(self.memory_limit, max_rg);
-        if let Some(cap) = self.max_threads {
-            target = target.min(cap.max(1));
-        }
+        let target = self.target_threads(max_rg);
         if target >= self.threads {
             return Ok(());
         }
@@ -3600,6 +3601,18 @@ impl SqlStore {
     #[must_use]
     pub fn memory_limit(&self) -> Option<u64> {
         self.memory_limit
+    }
+
+    /// Flush the WAL into the database file explicitly so a caller (such as
+    /// background compaction before closing its temporary file) can run
+    /// checkpoint compression under its own escalation policy instead of
+    /// relying on `Drop`'s unescalated implicit checkpoint.
+    ///
+    /// # Errors
+    /// `DuckDB` checkpoint failure (including memory-limit refusals).
+    pub fn checkpoint(&mut self) -> Result<(), ViewError> {
+        self.conn.execute_batch("CHECKPOINT")?;
+        Ok(())
     }
 
     /// The steady `threads` count currently enforced on this store.
@@ -6557,6 +6570,17 @@ mod config_scope_tests {
             next_caller_sees(&store, "async_threads"),
             store.threads().to_string()
         );
+        // Preserved across retirement recovery.
+        InstancePolicy::retire(&store.policy, "test retire");
+        store.recover_retired().expect("recover retired");
+        assert!(store.threads() <= 2);
+        assert_eq!(next_caller_sees(&store, "threads"), store.threads().to_string());
+        assert_eq!(
+            next_caller_sees(&store, "async_threads"),
+            store.threads().to_string()
+        );
+        // Explicit checkpoint succeeds under the capped store.
+        store.checkpoint().expect("checkpoint");
         // Zero cap clamps safely to 1 thread.
         let dir0 = tempfile::tempdir().expect("tmpdir0");
         let store0 =

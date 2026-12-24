@@ -379,22 +379,22 @@ impl SqlEscalation {
         store: &mut view::store::SqlStore,
         append: impl FnMut(&mut view::store::SqlStore) -> Result<T, view::ViewError>,
     ) -> Result<T, AppendFailure> {
-        self.run_capped(store, self.cap, append)
+        self.run_capped(store, None, append)
     }
 
-    /// As [`SqlEscalation::run`], bounded by `min(self.cap, cap_override)` so
-    /// background compaction cannot escalate past its tighter memory cap on
-    /// large hosts.
+    /// As [`SqlEscalation::run`], optionally bounded by `min(self.cap, cap)`
+    /// when `cap_override` is `Some(cap)` so background compaction cannot
+    /// escalate past its tighter memory cap on large hosts.
     ///
     /// # Errors
     /// As [`SqlEscalation::run`].
     pub fn run_capped<T>(
         &self,
         store: &mut view::store::SqlStore,
-        cap_override: u64,
+        cap_override: Option<u64>,
         mut append: impl FnMut(&mut view::store::SqlStore) -> Result<T, view::ViewError>,
     ) -> Result<T, AppendFailure> {
-        let effective_cap = self.cap.min(cap_override);
+        let effective_cap = cap_override.map_or(self.cap, |cap| self.cap.min(cap));
         let Some(steady) = store.memory_limit() else {
             return append(store).map_err(|error| AppendFailure { limit: None, error });
         };

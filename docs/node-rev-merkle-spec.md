@@ -880,10 +880,17 @@ History compaction bounds that growth (`wire-contract.md` § A.11, history
 compaction), and is on by default at multiple `2` (`MRD_SQL_COMPACTION=0`
 disables it, or a whole number `m >= 2` sets the multiple). Its
 rebuild is the cold build a deleted cache gets, made in a second instance
-beside the serving one, under the same L and the same escalation, so the
-steady limits' sum above is passed by one L while it runs; it holds no handle
-on the serving cache, which the close, the idle reap and an eviction treat as
-they would any other. Its swap drains the reads of the instance open at that
+beside the serving one, capped so background compaction cannot starve
+foreground hooks and queries on a loaded host: `threads` and `async_threads`
+are capped at `2`, the steady `memory_limit` is `min(L, clamp(L / 2, 256 MiB,
+512 MiB))` (so the steady limits' sum above is passed by at most `min(L, 512
+MiB)` while it runs), and append escalation is capped at `min(B / 2, clamp(2 *
+L, 1 GiB, 2 GiB))` (with an explicit escalated `CHECKPOINT` before closing the
+rebuild file so shutdown checkpoint compression cannot silently fail inside
+`Drop`, and a throttled `malloc_trim(0)` after compaction finishes); it holds
+no handle on the serving cache, which the close, the idle reap and an eviction
+treat as they would any other. The live serving cache keeps its full steady
+`L` and `threads` after the swap. Its swap drains the reads of the instance open at that
 moment and no older one: a query still running on an instance whose handle was
 dropped (above) removes the new file's WAL when it closes, so a crash before
 the new instance's next checkpoint loses the appends since that checkpoint. The
@@ -913,10 +920,11 @@ lists, so RSS after load peaks or workspace edits can stand far above live
 memory — especially when `DuckDB` 2.0's default `async_threads` (`4 * nproc`)
 spawns dozens of idle threads per open cache and drives glibc to allocate
 dozens of 64 MiB arenas. `SqlStore::adopt` bounds `async_threads` alongside
-`threads` (`SET async_threads = sql_threads(L)`), and on glibc Linux the daemon
+`threads` (`SET async_threads = sql_threads(L)`, or the compaction cap `<= 2`
+for background rebuilds), and on glibc Linux the daemon
 caps arenas (`mallopt(M_ARENA_MAX, 4)` when `MALLOC_ARENA_MAX` is unset) and
-calls `malloc_trim(0)` after workspace drops (`reap`, `evict`, `unregister`)
-and on each reaper pass. For immediate reclamation under host memory pressure
+calls `malloc_trim(0)` after workspace drops (`reap`, `evict`, `unregister`),
+after history compaction, and on each reaper pass. For immediate reclamation under host memory pressure
 without a daemon restart, the registry socket also serves `{"op":"trim"}`
 (`Request::Trim` → `Response::Trimmed`): it sheds unpinned cached bodies in the
 residency controller, closes idle `SqlStore` handles (active queries keep
