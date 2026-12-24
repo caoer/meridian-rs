@@ -1082,21 +1082,35 @@ struct OverlayJournal {
     moved: BTreeMap<PathBuf, JournalLeaf>,
 }
 
-/// One path that moved since the mark. Leaves are `None` for a non-member.
+/// One path that moved since the mark.
 #[derive(Debug)]
 struct JournalLeaf {
-    at_mark: Option<[u8; 32]>,
-    /// The leaf the own-write overlay last gave it; `None` when only the feed
-    /// or an observation moved it.
-    own: Option<Option<[u8; 32]>>,
+    /// Its leaf on the chain, `None` for a non-member: the leaf at the mark,
+    /// until the own-write overlay gives it one.
+    chain: Option<[u8; 32]>,
+    /// The own-write overlay wrote it; otherwise only the feed or an
+    /// observation moved it.
+    own: bool,
 }
 
 impl OverlayJournal {
-    /// The leaf `rel` has on the chain: the mark's, or the overlay's own.
+    /// The leaf `rel` has on the chain, under the chain's domain.
     fn chain_leaf(&self, rel: &Path, leaf: &JournalLeaf) -> Option<[u8; 32]> {
-        leaf.own
-            .unwrap_or(leaf.at_mark)
-            .filter(|_| self.domain.contains(rel))
+        leaf.chain.filter(|_| self.domain.contains(rel))
+    }
+
+    fn heap_bytes(&self) -> usize {
+        let OverlayJournal {
+            since,
+            domain,
+            moved,
+        } = self;
+        let nodes = model::allocation::btree_bytes::<PathBuf, JournalLeaf>(moved.len());
+        moved
+            .keys()
+            .fold(nodes, |bytes, rel| bytes.saturating_add(rel.capacity()))
+            .saturating_add(since.0.capacity())
+            .saturating_add(domain.heap_bytes())
     }
 }
 
@@ -1509,21 +1523,8 @@ impl DomainCache {
         if let Some(domain) = domain_seen {
             bytes = bytes.saturating_add(domain.heap_bytes());
         }
-        if let Some(OverlayJournal {
-            since,
-            domain,
-            moved,
-        }) = overlay_journal
-        {
-            bytes = bytes
-                .saturating_add(since.0.capacity())
-                .saturating_add(domain.heap_bytes())
-                .saturating_add(model::allocation::btree_bytes::<PathBuf, JournalLeaf>(
-                    moved.len(),
-                ));
-            for path in moved.keys() {
-                bytes = bytes.saturating_add(path.capacity());
-            }
+        if let Some(journal) = overlay_journal {
+            bytes = bytes.saturating_add(journal.heap_bytes());
         }
         bytes = bytes
             .saturating_add(model::allocation::arc_bytes::<AtomicUsize>())
@@ -2540,7 +2541,10 @@ impl DomainCache {
                 // Already gone from the memo by a foreign unlink, it leaves
                 // the chain by this write.
                 if !domain.contains(rel) {
-                    leaf.own = Some(None);
+                    *leaf = JournalLeaf {
+                        chain: None,
+                        own: true,
+                    };
                 }
             }
             journal.domain = domain.clone();
@@ -2587,11 +2591,9 @@ impl DomainCache {
         };
         let moved = std::mem::take(&mut journal.moved);
         for (rel, leaf) in moved {
-            let at_mark = journal.chain_leaf(&rel, &leaf);
-            if self.leaves.get(&rel).map(|seen| seen.digest) != at_mark {
-                journal
-                    .moved
-                    .insert(rel, JournalLeaf { at_mark, own: None });
+            let chain = journal.chain_leaf(&rel, &leaf);
+            if self.leaves.get(&rel).map(|seen| seen.digest) != chain {
+                journal.moved.insert(rel, JournalLeaf { chain, own: false });
             }
         }
         journal.since = since;
@@ -2613,7 +2615,7 @@ impl DomainCache {
             moved: journal
                 .moved
                 .iter()
-                .filter(|(_, leaf)| leaf.own.is_some())
+                .filter(|(_, leaf)| leaf.own)
                 .map(|(rel, leaf)| (rel.clone(), journal.chain_leaf(rel, leaf)))
                 .collect(),
         })
@@ -2686,14 +2688,14 @@ impl DomainCache {
         let Some(journal) = &mut self.overlay_journal else {
             return;
         };
-        if let Some(leaf) = journal.moved.get_mut(rel) {
-            leaf.own = Some(own);
-        } else if memo != own && (in_memo || journal.domain.contains(rel)) {
+        if journal.moved.contains_key(rel)
+            || memo != own && (in_memo || journal.domain.contains(rel))
+        {
             journal.moved.insert(
                 rel.to_path_buf(),
                 JournalLeaf {
-                    at_mark: memo,
-                    own: Some(own),
+                    chain: own,
+                    own: true,
                 },
             );
         }
@@ -2707,16 +2709,16 @@ impl DomainCache {
             return;
         };
         if let Some(leaf) = journal.moved.get(rel) {
-            if leaf.own.is_none() && leaf.at_mark == to {
+            if !leaf.own && leaf.chain == to {
                 journal.moved.remove(rel);
             }
             return;
         }
-        let at_mark = self.leaves.get(rel).map(|seen| seen.digest);
-        if at_mark != to {
+        let chain = self.leaves.get(rel).map(|seen| seen.digest);
+        if chain != to {
             journal
                 .moved
-                .insert(rel.to_path_buf(), JournalLeaf { at_mark, own: None });
+                .insert(rel.to_path_buf(), JournalLeaf { chain, own: false });
         }
     }
 
@@ -2729,11 +2731,11 @@ impl DomainCache {
             return;
         };
         for (rel, _) in self.leaf_delta(&old.leaf_digests()) {
-            let at_mark = old.leaves.get(&rel).map(|seen| seen.digest);
+            let chain = old.leaves.get(&rel).map(|seen| seen.digest);
             journal
                 .moved
                 .entry(rel)
-                .or_insert(JournalLeaf { at_mark, own: None });
+                .or_insert(JournalLeaf { chain, own: false });
         }
         self.overlay_journal = Some(journal);
     }
