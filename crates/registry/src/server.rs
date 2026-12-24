@@ -1521,8 +1521,8 @@ pub fn default_socket_path() -> io::Result<PathBuf> {
 #[derive(Debug)]
 pub struct RunningServer {
     shutdown: Arc<AtomicBool>,
-    /// G11: raised by the reaper when the idle-exit horizon passes. A request,
-    /// not the act — see [`RunningServer::idle_exit_requested`].
+    /// G11: raised by the reaper when the idle-exit horizon passes or the
+    /// registry directory is gone or replaced. A request, not the act — see [`RunningServer::idle_exit_requested`].
     exit_requested: Arc<AtomicBool>,
     accept: Option<JoinHandle<()>>,
     reaper: Option<JoinHandle<()>>,
@@ -1538,6 +1538,12 @@ pub struct RunningServer {
     /// only while the socket path still names this file and the pidfile names
     /// no other pid ([`RunningServer::successor_owns_files`]).
     socket_file: Option<(u64, u64)>,
+    /// The registry directory and the `(dev, ino)` of the directory its flock
+    /// is on ([`drawer_gone`]): a stop that finds the drawer gone or replaced
+    /// writes no state or checkpoint, which would recreate a deleted tree or
+    /// overwrite another daemon's drawer.
+    registry_dir: PathBuf,
+    served_drawer: Option<(u64, u64)>,
     drain_cold_builds: Duration,
     /// The singleton flock and a copy of the listening socket, held until
     /// this daemon stops or hands both to a successor
@@ -1756,6 +1762,15 @@ impl RunningServer {
             );
         }
 
+        // The drawer this daemon serves is the inode its flock is on, read off
+        // the held descriptor rather than the path, so a directory replaced
+        // between the flock and here (or before a successor inherited the
+        // lock) is still told apart. `None` (fstat failed) turns the drawer
+        // checks off: unexaminable is not gone.
+        let served_drawer = singleton.held().metadata().ok().map(|m| {
+            use std::os::unix::fs::MetadataExt;
+            (m.dev(), m.ino())
+        });
         let shutdown = Arc::new(AtomicBool::new(false));
         let exit_requested = Arc::new(AtomicBool::new(false));
         let succession = Arc::new(Succession::new(listener.try_clone()?, singleton));
@@ -1780,6 +1795,7 @@ impl RunningServer {
             shutdown.clone(),
             succession.clone(),
             &config,
+            served_drawer,
             exit_requested.clone(),
         );
         let prewarm = spawn_prewarm(
@@ -1802,6 +1818,8 @@ impl RunningServer {
             socket_path: config.socket_path,
             socket_pointer,
             socket_file,
+            registry_dir: dir,
+            served_drawer,
             drain_cold_builds: config.drain_cold_builds,
             succession,
         })
@@ -1818,8 +1836,8 @@ impl RunningServer {
     ///
     /// The host process polls this and calls [`shutdown`](Self::shutdown)
     /// itself. The reaper cannot tear the server down from inside a reaper
-    /// thread — `shutdown` joins that very thread — so the horizon is reported,
-    /// never acted on, by the thread that observes it.
+    /// thread — `shutdown` joins that very thread — so either condition is
+    /// reported, never acted on, by the thread that observes it.
     #[must_use]
     pub fn idle_exit_requested(&self) -> bool {
         self.exit_requested.load(Ordering::SeqCst)
@@ -1891,13 +1909,26 @@ impl RunningServer {
             self.succession.drain_pushing(Duration::from_secs(2));
             return;
         }
-        // Capture in-memory last_use bumps that resolve made without persisting.
-        self.registry.flush();
-        // Persist every resident memo as a §6.5 checkpoint: this is the moment
-        // the process — and the in-memory tree with it — dies, so it is the
-        // one hook that makes the next start O(changes while down) instead of
-        // a cold rebuild (merkle-spec §6.5).
-        self.registry.save_checkpoints();
+        if self
+            .served_drawer
+            .is_some_and(|served| drawer_gone(&self.registry_dir, served))
+        {
+            // The drawer is no longer this daemon's: the state file and the
+            // checkpoints would land in a recreated tree or another daemon's
+            // drawer. The guarded unlinks below still run.
+            timing::say!(
+                "registry: registry directory {} is gone or replaced — shutdown saves no state",
+                self.registry_dir.display()
+            );
+        } else {
+            // Capture in-memory last_use bumps that resolve made without persisting.
+            self.registry.flush();
+            // Persist every resident memo as a §6.5 checkpoint: this is the moment
+            // the process — and the in-memory tree with it — dies, so it is the
+            // one hook that makes the next start O(changes while down) instead of
+            // a cold rebuild (merkle-spec §6.5).
+            self.registry.save_checkpoints();
+        }
         // The three files are removed only while they are still this
         // daemon's. The flock is on the registry directory's inode, so a
         // directory removed and recreated under a running daemon lets a
@@ -1970,14 +2001,16 @@ fn file_identity(path: &Path) -> Option<(u64, u64)> {
         .map(|m| (m.dev(), m.ino()))
 }
 
-/// Is the registry directory this daemon serves (`dir`, `(dev, ino)` read at
-/// serve time) OBSERVED gone: the path names nothing, runs through a
-/// non-directory, or names another directory? Its lock then guards nothing —
-/// the next client spawns a daemon on the new drawer — so this one only idles.
-/// A path that cannot be examined (permissions, I/O) is not gone.
+/// Is the registry directory this daemon serves (`dir`; `served` is the
+/// `(dev, ino)` of the directory its flock is on) OBSERVED gone: the path
+/// names nothing, runs through a non-directory, or resolves to another inode?
+/// Its lock then guards nothing — the next client spawns a daemon on the new
+/// drawer — so this one only idles. Symlinks are followed, as the flock's
+/// `open` followed them. A path that cannot be examined (permissions, I/O) is
+/// not gone.
 fn drawer_gone(dir: &Path, served: (u64, u64)) -> bool {
     use std::os::unix::fs::MetadataExt;
-    match std::fs::symlink_metadata(dir) {
+    match std::fs::metadata(dir) {
         Ok(m) => (m.dev(), m.ino()) != served,
         Err(e) => matches!(
             e.kind(),
@@ -2233,6 +2266,7 @@ fn spawn_reaper(
     shutdown: Arc<AtomicBool>,
     succession: Arc<Succession>,
     config: &Config,
+    served_drawer: Option<(u64, u64)>,
     exit_requested: Arc<AtomicBool>,
 ) -> JoinHandle<()> {
     let threshold_secs = config.idle_threshold.as_secs();
@@ -2241,9 +2275,6 @@ fn spawn_reaper(
     let max_resident_bytes = config.max_resident_bytes;
     let sql_compaction = config.sql_compaction;
     let registry_dir = config.registry_dir().to_path_buf();
-    // The drawer this daemon serves, read once its lock is held; unreadable
-    // here means the root-gone exit never fires (unexaminable is not gone).
-    let served_drawer = file_identity(&registry_dir);
     thread::spawn(move || {
         let mut elapsed = Duration::ZERO;
         while !shutdown.load(Ordering::SeqCst) {

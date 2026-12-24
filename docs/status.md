@@ -549,10 +549,12 @@ mrd daemon run the registry daemon in the foreground. It first
  ages out and never holds a drawer without a sentinel.
  It exits by itself, as at its idle horizon, once
  its registry directory (where its lock lives,
- under the cache root) is OBSERVED gone or replaced
- by another directory — read on every reaper pass,
- each minute by default; a directory that cannot be
- examined keeps it serving.
+ under the cache root) is OBSERVED gone or no longer
+ the directory its lock is on — read on every reaper
+ pass, each minute by default — and that stop saves
+ no state or checkpoint, so a deleted root stays
+ deleted. A directory that cannot be examined keeps
+ it serving.
  `--successor` replaces a serving daemon without a
  window: it warms beside it from the same cache root,
  takes its socket, lock and idle connections
