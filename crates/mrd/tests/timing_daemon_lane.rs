@@ -587,10 +587,13 @@ fn concurrent_ops_on_one_daemon_are_attributable() {
     );
     // Each fold's group is a WHOLE fold, not a fragment of one shuffled in with
     // another's: attribution that split a fold across two `who=` would be worse
-    // than none.
+    // than none. Every fold carries `corpus.build` (the eager engine's also
+    // carries `snapshot`; a residency host's cold generation reads the domain
+    // inside its build), so a fragment shows as a fourth group or a group
+    // without it.
     for (who, seen) in &by_who {
         assert!(
-            seen.contains(&"snapshot") && seen.contains(&"corpus.build"),
+            seen.contains(&"corpus.build"),
             "{who} carries a partial fold: {seen:?}\n{text}"
         );
     }
