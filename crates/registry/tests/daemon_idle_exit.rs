@@ -228,6 +228,19 @@ fn idle_exit_none_never_fires() {
     );
 }
 
+fn holds_a_file(dir: &Path) -> bool {
+    fs::read_dir(dir).is_ok_and(|entries| {
+        entries.flatten().any(|e| {
+            let path = e.path();
+            if path.is_dir() {
+                holds_a_file(&path)
+            } else {
+                true
+            }
+        })
+    })
+}
+
 fn exit_requested_within(server: &RunningServer, wait: Duration) -> bool {
     let deadline = Instant::now() + wait;
     while Instant::now() < deadline && !server.idle_exit_requested() {
@@ -248,6 +261,12 @@ fn a_daemon_whose_registry_dir_is_deleted_asks_to_exit() {
     let server = quiet_server(&root, None, Duration::from_millis(100));
     let ws = workspace(tmp.path(), &[("a.md", "# A\n")]);
     server.registry().warm_or_build(&ws).unwrap();
+    // The warm queues one parsed save; let the saver land it before the
+    // delete, so the only writes left are the ones a lost drawer must refuse.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline && !holds_a_file(&root.join("cache")) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
     assert!(!exit_requested_within(&server, Duration::from_millis(400)));
 
     fs::remove_dir_all(&root).unwrap();
@@ -258,7 +277,7 @@ fn a_daemon_whose_registry_dir_is_deleted_asks_to_exit() {
     server.shutdown();
     assert!(
         !root.exists(),
-        "a stop after the root is gone must not recreate it with state or checkpoints"
+        "a daemon that saw its root gone must not recreate it with state or checkpoints"
     );
 }
 

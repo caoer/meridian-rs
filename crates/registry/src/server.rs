@@ -1538,12 +1538,10 @@ pub struct RunningServer {
     /// only while the socket path still names this file and the pidfile names
     /// no other pid ([`RunningServer::successor_owns_files`]).
     socket_file: Option<(u64, u64)>,
-    /// The registry directory and the `(dev, ino)` of the directory its flock
-    /// is on ([`drawer_gone`]): a stop that finds the drawer gone or replaced
-    /// writes no state or checkpoint, which would recreate a deleted tree or
-    /// overwrite another daemon's drawer.
-    registry_dir: PathBuf,
-    served_drawer: Option<(u64, u64)>,
+    /// The drawer this daemon serves ([`ServedDrawer`]): once it is lost, no
+    /// thread here writes state, parsed caches or checkpoints, which would
+    /// recreate a deleted tree or write into another daemon's drawer.
+    drawer: Arc<ServedDrawer>,
     drain_cold_builds: Duration,
     /// The singleton flock and a copy of the listening socket, held until
     /// this daemon stops or hands both to a successor
@@ -1762,15 +1760,7 @@ impl RunningServer {
             );
         }
 
-        // The drawer this daemon serves is the inode its flock is on, read off
-        // the held descriptor rather than the path, so a directory replaced
-        // between the flock and here (or before a successor inherited the
-        // lock) is still told apart. `None` (fstat failed) turns the drawer
-        // checks off: unexaminable is not gone.
-        let served_drawer = singleton.held().metadata().ok().map(|m| {
-            use std::os::unix::fs::MetadataExt;
-            (m.dev(), m.ino())
-        });
+        let drawer = Arc::new(ServedDrawer::new(dir, singleton.held()));
         let shutdown = Arc::new(AtomicBool::new(false));
         let exit_requested = Arc::new(AtomicBool::new(false));
         let succession = Arc::new(Succession::new(listener.try_clone()?, singleton));
@@ -1795,7 +1785,7 @@ impl RunningServer {
             shutdown.clone(),
             succession.clone(),
             &config,
-            served_drawer,
+            drawer.clone(),
             exit_requested.clone(),
         );
         let prewarm = spawn_prewarm(
@@ -1805,7 +1795,12 @@ impl RunningServer {
             config.prewarm_interval,
             config.prewarm_quiet_max,
         );
-        let saver = spawn_saver(registry.clone(), shutdown.clone(), succession.clone());
+        let saver = spawn_saver(
+            registry.clone(),
+            shutdown.clone(),
+            succession.clone(),
+            drawer.clone(),
+        );
 
         Ok(RunningServer {
             shutdown,
@@ -1818,8 +1813,7 @@ impl RunningServer {
             socket_path: config.socket_path,
             socket_pointer,
             socket_file,
-            registry_dir: dir,
-            served_drawer,
+            drawer,
             drain_cold_builds: config.drain_cold_builds,
             succession,
         })
@@ -1909,16 +1903,13 @@ impl RunningServer {
             self.succession.drain_pushing(Duration::from_secs(2));
             return;
         }
-        if self
-            .served_drawer
-            .is_some_and(|served| drawer_gone(&self.registry_dir, served))
-        {
+        if self.drawer.lost() {
             // The drawer is no longer this daemon's: the state file and the
             // checkpoints would land in a recreated tree or another daemon's
             // drawer. The guarded unlinks below still run.
             timing::say!(
                 "registry: registry directory {} is gone or replaced — shutdown saves no state",
-                self.registry_dir.display()
+                self.drawer.dir.display()
             );
         } else {
             // Capture in-memory last_use bumps that resolve made without persisting.
@@ -2001,21 +1992,59 @@ fn file_identity(path: &Path) -> Option<(u64, u64)> {
         .map(|m| (m.dev(), m.ino()))
 }
 
-/// Is the registry directory this daemon serves (`dir`; `served` is the
-/// `(dev, ino)` of the directory its flock is on) OBSERVED gone: the path
-/// names nothing, runs through a non-directory, or resolves to another inode?
-/// Its lock then guards nothing — the next client spawns a daemon on the new
-/// drawer — so this one only idles. Symlinks are followed, as the flock's
-/// `open` followed them. A path that cannot be examined (permissions, I/O) is
-/// not gone.
-fn drawer_gone(dir: &Path, served: (u64, u64)) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    match std::fs::metadata(dir) {
-        Ok(m) => (m.dev(), m.ino()) != served,
-        Err(e) => matches!(
-            e.kind(),
-            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-        ),
+/// The registry directory this daemon serves and the `(dev, ino)` of the
+/// directory its flock is on — read off the held descriptor, not the path, so
+/// a directory replaced between the flock and here, or before a successor
+/// inherited the lock, is still told apart.
+#[derive(Debug)]
+struct ServedDrawer {
+    dir: PathBuf,
+    /// `None` when the fstat failed: the drawer is then never lost
+    /// (unexaminable is not gone).
+    locked: Option<(u64, u64)>,
+    /// Sticky: once lost, lost for good.
+    gone: AtomicBool,
+}
+
+impl ServedDrawer {
+    fn new(dir: PathBuf, lock: &std::fs::File) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        let locked = lock.metadata().ok().map(|m| (m.dev(), m.ino()));
+        ServedDrawer {
+            dir,
+            locked,
+            gone: AtomicBool::new(false),
+        }
+    }
+
+    /// Is the drawer OBSERVED lost: the path names nothing, runs through a
+    /// non-directory, names a stale network handle, or resolves to another
+    /// inode than the locked one? Its lock then guards nothing — the next
+    /// client spawns a daemon on the new drawer — so this daemon asks to exit
+    /// and writes nothing more. Symlinks are followed, as the flock's `open`
+    /// followed them. A path that cannot be examined otherwise (permissions,
+    /// I/O) is not lost.
+    fn lost(&self) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        if self.gone.load(Ordering::SeqCst) {
+            return true;
+        }
+        let Some(locked) = self.locked else {
+            return false;
+        };
+        let gone = match std::fs::metadata(&self.dir) {
+            Ok(m) => (m.dev(), m.ino()) != locked,
+            Err(e) => matches!(
+                e.kind(),
+                io::ErrorKind::NotFound
+                    | io::ErrorKind::NotADirectory
+                    | io::ErrorKind::StaleNetworkFileHandle
+            ),
+        };
+        if gone {
+            self.gone.store(true, Ordering::SeqCst);
+        }
+        gone
     }
 }
 
@@ -2266,7 +2295,7 @@ fn spawn_reaper(
     shutdown: Arc<AtomicBool>,
     succession: Arc<Succession>,
     config: &Config,
-    served_drawer: Option<(u64, u64)>,
+    drawer: Arc<ServedDrawer>,
     exit_requested: Arc<AtomicBool>,
 ) -> JoinHandle<()> {
     let threshold_secs = config.idle_threshold.as_secs();
@@ -2280,6 +2309,19 @@ fn spawn_reaper(
         while !shutdown.load(Ordering::SeqCst) {
             thread::sleep(REAP_TICK);
             elapsed += REAP_TICK;
+            // Root-gone exit, read every tick (one stat): a deleted or
+            // replaced registry directory leaves this daemon serving a drawer
+            // no client can reach again, so it asks to exit at once —
+            // subscribers, a handover hold and the idle horizon do not hold
+            // it. Same request-not-act split as the idle exit below.
+            if drawer.lost() {
+                timing::say!(
+                    "registry: registry directory {} is gone or replaced — shutting down",
+                    drawer.dir.display()
+                );
+                exit_requested.store(true, Ordering::SeqCst);
+                return;
+            }
             if elapsed < reap_interval {
                 continue;
             }
@@ -2289,20 +2331,6 @@ fn spawn_reaper(
                 continue;
             };
             elapsed = Duration::ZERO;
-            // Root-gone exit: a deleted or replaced registry directory leaves
-            // this daemon serving a drawer no client can reach again, so it
-            // asks to exit at once — subscribers and the idle horizon do not
-            // hold it. Same request-not-act split as the idle exit below.
-            if let Some(served) = served_drawer
-                && drawer_gone(&registry_dir, served)
-            {
-                timing::say!(
-                    "registry: registry directory {} is gone or replaced — shutting down",
-                    registry_dir.display()
-                );
-                exit_requested.store(true, Ordering::SeqCst);
-                return;
-            }
             let reaped = registry.reap(now_secs(), threshold_secs);
             if !reaped.is_empty() {
                 timing::say!("registry: idle-reaped {} workspace(s)", reaped.len());
@@ -2398,6 +2426,7 @@ fn spawn_saver(
     registry: Arc<Registry>,
     shutdown: Arc<AtomicBool>,
     succession: Arc<Succession>,
+    drawer: Arc<ServedDrawer>,
 ) -> JoinHandle<()> {
     thread::spawn(move || {
         let mut checkpoint_at = Instant::now();
@@ -2409,6 +2438,11 @@ fn spawn_saver(
             let Some(_pass) = succession.background_pass() else {
                 continue;
             };
+            // A lost drawer takes no more writes: they would recreate a
+            // deleted root or land in another daemon's drawer.
+            if drawer.lost() {
+                break;
+            }
             registry.save_pending_parsed();
             if checkpoint_at.elapsed() >= Duration::from_mins(1) {
                 registry.save_observation_checkpoints();
