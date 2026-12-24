@@ -9689,11 +9689,14 @@ mod stable_trust_tests {
 
         let committed = cache.try_commit_root_sweep(output).unwrap();
         assert!(
-            matches!(committed, SweepCommit::Committed(_)),
+            matches!(committed, super::SweepCommit::Committed(_)),
             "deduplicated hot overlays must commit cleanly without Retry: {committed:?}"
         );
         let leaves = cache.leaf_digests();
-        assert_eq!(leaves.get(Path::new("a.md")), Some(&model::leaf_digest(b"# A v2\n")));
+        assert_eq!(
+            leaves.get(Path::new("a.md")),
+            Some(&model::leaf_digest(b"# A v2\n"))
+        );
         assert_eq!(leaves.get(Path::new("hot.md")), Some(&last_hot));
     }
 }
