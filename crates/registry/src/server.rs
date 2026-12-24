@@ -697,12 +697,10 @@ fn parse_residency_body_cap_bytes(raw: &std::ffi::OsStr) -> io::Result<u64> {
 }
 
 /// The residency host a daemon serves through: the one a fixture injected,
-/// else the one [`Config::residency_host_bytes`] asks for, or none. `clear`
-/// only holding the singleton lock ([`install_host`]).
+/// else the one [`Config::residency_host_bytes`] asks for, or none.
 fn residency_for(
     config: &Config,
     registry_dir: &Path,
-    clear: bool,
 ) -> io::Result<Option<Arc<crate::residency::Host>>> {
     Ok(match (&config.residency, config.residency_host_bytes) {
         (Some(host), _) => Some(Arc::clone(host)),
@@ -711,12 +709,7 @@ fn residency_for(
             let body_cap = config
                 .residency_body_cap_bytes
                 .unwrap_or_else(|| crate::residency::default_body_cap(bytes));
-            Some(Arc::new(install_host(
-                registry_dir,
-                bytes,
-                body_cap,
-                clear,
-            )?))
+            Some(Arc::new(install_host(registry_dir, bytes, body_cap)?))
         }
     })
 }
@@ -752,9 +745,9 @@ fn take_singleton(dir: &Path) -> io::Result<DrawerLock> {
     })
 }
 
-/// Load the state file into a registry. `owner` is a daemon holding the
-/// singleton lock: it clears the residency stores an earlier process left.
-fn load_registry(config: &Config, dir: &Path, owner: bool) -> io::Result<Arc<Registry>> {
+/// Load the state file into a registry, and sweep the residency stores dead
+/// processes left ([`clear_dead_stores`]).
+fn load_registry(config: &Config, dir: &Path) -> io::Result<Arc<Registry>> {
     let store = StateStore::new(config.state_path.clone());
     // A registration whose directory is gone is not reloaded — HYGIENE,
     // not memory: a registration is ~150 bytes and warms nothing by
@@ -775,6 +768,7 @@ fn load_registry(config: &Config, dir: &Path, owner: bool) -> io::Result<Arc<Reg
             gone.len()
         );
     }
+    clear_dead_stores(dir, None);
     // Born parked when the fixture asked for it: the floor goes up inside
     // the constructor, so no wall time exists between the activity clock
     // starting and the park — the reaper spawned later cannot observe an
@@ -784,7 +778,7 @@ fn load_registry(config: &Config, dir: &Path, owner: bool) -> io::Result<Arc<Reg
         config.cache_root.clone(),
         entries,
         config.activity_park,
-        residency_for(config, dir, owner)?,
+        residency_for(config, dir)?,
     );
     // The middleware door's ctx.sql backend (armed-plane Part A2) —
     // installed before the first frame can reach a write.
@@ -1371,35 +1365,14 @@ fn warm_beside(
 
 /// The residency host a daemon with budget `bytes` serves through
 /// (merkle-spec §6.4): one controller with that limit and one raw store under
-/// `<registry-dir>/backing/`. `clear` holding the singleton lock: every store
-/// directory an earlier process left there is removed first. A successor
-/// warming beside the lock's holder sweeps only dead-process, unlocked stores
-/// here and again at its commit; the predecessor removes its own as it exits
-/// ([`RunningServer::stop_process`]).
+/// `<registry-dir>/backing/`.
 fn install_host(
     registry_dir: &Path,
     bytes: u64,
     body_cap_bytes: u64,
-    clear: bool,
 ) -> io::Result<crate::residency::Host> {
     let backing = registry_dir.join("backing");
     std::fs::create_dir_all(&backing)?;
-    if clear {
-        for entry in std::fs::read_dir(&backing)? {
-            let entry = entry?;
-            if entry.file_type()?.is_dir()
-                && entry.file_name().to_string_lossy().starts_with("raw-")
-                && let Err(e) = std::fs::remove_dir_all(entry.path())
-            {
-                timing::say!(
-                    "registry: cannot remove an earlier residency store {} ({e})",
-                    entry.path().display()
-                );
-            }
-        }
-    } else {
-        clear_dead_stores(registry_dir, None);
-    }
     let limit = usize::try_from(bytes).unwrap_or(usize::MAX);
     let body_cap = usize::try_from(body_cap_bytes).unwrap_or(usize::MAX);
     timing::say!(
@@ -1557,7 +1530,7 @@ impl RunningServer {
         );
         let dir = prepare_dirs(&config)?;
         let singleton = take_singleton(&dir)?;
-        let registry = load_registry(&config, &dir, true)?;
+        let registry = load_registry(&config, &dir)?;
         Self::bind_and_serve(config, registry, singleton)
     }
 
@@ -1613,7 +1586,7 @@ impl RunningServer {
         // Beside a serving daemon: live residency stores stay, dead-process
         // unlocked leftovers are swept, and nothing here writes the state file
         // or a cache drawer until the commit.
-        let registry = load_registry(&config, &dir, false)?;
+        let registry = load_registry(&config, &dir)?;
         let mut abort_store = AbortStoreOnDrop::new(&registry);
         let mut busy = 0u32;
         let mut retry = succession::BUSY_RETRY;
@@ -1867,13 +1840,16 @@ impl RunningServer {
     }
 
     fn stop(&mut self) {
-        if self.shutdown.swap(true, Ordering::SeqCst) {
+        if self.shutdown.load(Ordering::SeqCst) {
             return; // already stopped
         }
         // The listener closes first: the succession's copy here, the accept
         // loop's own when that thread ends. The singleton lock is released
-        // last, after the final save.
+        // last, after the final save. Closing it waits out a grant in flight,
+        // so a push thread that sees the shutdown flag also sees whether this
+        // daemon handed over, and flushes its last frames if it did.
         self.succession.close_listener();
+        self.shutdown.store(true, Ordering::SeqCst);
         self.stop_serving();
         self.succession.release_singleton();
     }
@@ -5555,7 +5531,7 @@ mod residency_activation_tests {
         let mut config = config(&tmp);
         config.residency_host_bytes = 3 << 30;
         let backing = config.registry_dir().join("backing");
-        let stale = backing.join("raw-1-0-0");
+        let stale = backing.join(format!("raw-{}-0-0", dead_pid()));
         std::fs::create_dir_all(&stale).unwrap();
         std::fs::write(stale.join("segment"), b"an earlier process's record").unwrap();
 
@@ -5581,9 +5557,26 @@ mod residency_activation_tests {
         server.shutdown();
     }
 
-    /// The start-up sweep runs only while holding the singleton lock: a
-    /// second daemon the lock refuses leaves the running one's store alone
-    /// (merkle-spec §6.4, rv-367 P3-3).
+    #[test]
+    fn a_start_without_a_host_sweeps_a_dead_store_and_keeps_a_live_ones() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = config(&tmp);
+        config.residency_host_bytes = 0;
+        let backing = config.registry_dir().join("backing");
+        let dead = backing.join(format!("raw-{}-0-0", dead_pid()));
+        // A successor still warming: a live process, this one.
+        let live = backing.join(format!("raw-{}-0-0", std::process::id()));
+        std::fs::create_dir_all(&dead).unwrap();
+        std::fs::create_dir_all(&live).unwrap();
+
+        let server = RunningServer::start(config).unwrap();
+        assert!(!dead.exists(), "a dead process's store is swept");
+        assert!(live.exists(), "a live process's store stays");
+        server.shutdown();
+    }
+
+    /// A second daemon the singleton lock refuses leaves the running one's
+    /// store alone (merkle-spec §6.4, rv-367 P3-3).
     #[test]
     fn a_second_daemon_refused_by_the_lock_leaves_the_running_ones_store() {
         let tmp = TempDir::new().unwrap();
