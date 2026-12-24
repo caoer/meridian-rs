@@ -1862,6 +1862,26 @@ impl RunningServer {
         self.stop();
     }
 
+    /// Stop serving after a successor took over and end the process without
+    /// dropping the registry (`docs/wire-contract.md` §A.3, The commit): the
+    /// successor owns every file, and freeing an eager engine's heap pages
+    /// every swapped-out byte of it back in first. `before_exit` runs after
+    /// the stop, for the host's own last work (the cache sweeper's join).
+    /// The residency backing store is this process's own: it is removed here,
+    /// by path, since its drop never runs. The process ends with `_exit`, so
+    /// no C/C++ exit-time destructor (`DuckDB`'s) runs under the feed and
+    /// compaction threads still alive.
+    pub fn exit_after_handover(mut self, before_exit: impl FnOnce()) -> ! {
+        self.stop();
+        before_exit();
+        self.registry.abort_residency_store();
+        let _ = Write::flush(&mut io::stdout());
+        let _ = Write::flush(&mut io::stderr());
+        // SAFETY: `_exit` takes a plain status and never returns; every
+        // descriptor and mapping is the kernel's to reclaim.
+        unsafe { libc::_exit(0) }
+    }
+
     fn stop(&mut self) {
         if self.shutdown.swap(true, Ordering::SeqCst) {
             return; // already stopped
