@@ -2320,6 +2320,7 @@ pub(crate) fn apply(
                 let mut fresh = fs::DomainCache::with_feed(cache.feed_gen());
                 return match fresh.root(root) {
                     Ok(_) => {
+                        fresh.adopt_overlay_journal(cache);
                         *cache = fresh;
                         Applied::Rebaselined(cause)
                     }
@@ -2380,14 +2381,14 @@ pub(crate) fn apply(
                     cache.note_concurrent_path(&rel);
                     continue; // unchanged — the engine's own write echoing back
                 }
-                match cache.overlay_leaf(&rel, digest) {
+                match cache.absorb_leaf(&rel, digest) {
                     Ok(_) => applied += 1,
                     // No baseline: the memo is cold and the first observation
                     // reads everything — the rest of the take is moot.
                     Err(_) => return Applied::Members(applied),
                 }
             }
-            Ok(None) => match cache.overlay_remove(&rel) {
+            Ok(None) => match cache.absorb_remove(&rel) {
                 Ok(_) => applied += 1,
                 Err(_) => return Applied::Members(applied),
             },
@@ -2417,7 +2418,7 @@ fn dedup_sorted_prefixes(removed_prefixes: Vec<PathBuf>) -> Vec<PathBuf> {
 }
 
 /// Expand `kept_prefixes` against `cache` bounded by [`DIRTY_CAP`]: prefixes
-/// absent on disk drop their cached leaves directly via `overlay_remove`
+/// absent on disk drop their cached leaves directly via `absorb_remove`
 /// without per-file syscalls; prefixes still present on disk (e.g. replaced
 /// by a new dir, file, or symlink) are merged into `paths` for no-follow
 /// verification. Returns `Err(Applied)` on cap overflow or cold cache.
@@ -2452,7 +2453,7 @@ fn apply_removed_prefixes(
         }
     }
     for rel in direct_removes {
-        match cache.overlay_remove(&rel) {
+        match cache.absorb_remove(&rel) {
             Ok(_) => *applied += 1,
             Err(_) => return Err(Applied::Members(*applied)),
         }

@@ -83,7 +83,7 @@ fn overlaid_root(
     if let (Some(rp), Some(doc)) = (facts.receipt_path, receipt_after) {
         memo.overlay_leaf(Path::new(rp), model::leaf_digest(doc.raw.as_bytes()))?;
     }
-    Ok(Root(memo.overlay_root()?.0))
+    Ok(Root(memo.chain_root()?.0))
 }
 
 impl DeltaSink for RingSink<'_> {
@@ -132,8 +132,8 @@ impl DeltaSink for RingSink<'_> {
         );
         // Allocate under the executor's flock and record in the same act —
         // no allocation gap exists on this producer. The plane records the
-        // frame and moves the baseline onto its `root_after`, which the memo
-        // already folds to — no second observation.
+        // frame and moves the baseline onto its `root_after` — no second
+        // observation.
         let plane = DoorPlane::new(self.registry, root, &self.ring, cache);
         let seq = plane.allocate(&root_before, &root_after, &files);
         let frame = wire_serve::write::assemble_delta(
