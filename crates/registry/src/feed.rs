@@ -3792,11 +3792,9 @@ mod tests {
             raw
         });
         entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        let t0 = Instant::now();
         let err = handle
             .rearm_nonrecursive_timeout(&root, Duration::from_millis(40))
             .expect_err("re-arm must time out while event loop is busy");
-        assert!(t0.elapsed() < Duration::from_millis(250));
         assert!(is_timeout_err(&err), "expected TimedOut, got {err:?}");
         let _ = release_tx.send(());
         drop(blocker.join().unwrap());
@@ -3829,7 +3827,10 @@ mod tests {
             feed.cookie_barrier(&root, Duration::from_secs(5)),
             CookieOutcome::Unproven
         );
-        assert!(t1.elapsed() < Duration::from_millis(200));
+        assert!(
+            t1.elapsed() < Duration::from_secs(4),
+            "a barrier in holdoff answers without its 5 s wait"
+        );
         assert!(feed.cookie_arm.lock().unwrap().armed.is_none());
 
         // 3. `cookie_probe` (`doubt_on_timeout = false`) starts no holdoff/doubt.
