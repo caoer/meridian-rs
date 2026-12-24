@@ -9,7 +9,7 @@ use super::{Config, Error, ErrorKind, EventHandler, RecursiveMode, Result, Watch
 use crate::{bounded, unbounded, BoundSender, Receiver, Sender};
 use inotify as inotify_sys;
 use inotify_sys::{EventMask, Inotify, WatchDescriptor, WatchMask};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::env;
 use std::ffi::OsStr;
 use std::ops::Bound;
@@ -22,6 +22,21 @@ use walkdir::WalkDir;
 
 const INOTIFY: mio::Token = mio::Token(0);
 const MESSAGE: mio::Token = mio::Token(1);
+
+/// `Event::info()` tag attached on Linux/Android when an `IN_ATTRIB` event on a
+/// directory caused the watcher to re-arm a previously unwatched or
+/// incompletely-watched subtree before delivery (e.g. `chmod 000/0444 -> 0755`).
+// meridian-rs patch: lets `WorkspaceFeed` distinguish a normal metadata change
+// on an already-watched walkable directory from a permission transition that
+// may have revealed unwatched children.
+pub const INOTIFY_REARMED_INFO: &str = "inotify-rearmed";
+
+/// `Event::info()` tag attached on Linux/Android to `MOVED_FROM` / `MOVED_TO`
+/// events that carried `IN_ISDIR`.
+// meridian-rs patch: lets `WorkspaceFeed` distinguish a directory rename-out
+// (which must invalidate cached members under that prefix) from a regular file
+// rename (such as atomic `.tmp -> .md` writes).
+pub const INOTIFY_DIR_INFO: &str = "inotify-dir";
 
 // The EventLoop will set up a mio::Poll and use it to wait for the following:
 //
@@ -40,6 +55,13 @@ struct EventLoop {
     /// PathBuf -> (WatchDescriptor, WatchMask, is_recursive, is_dir)
     watches: BTreeMap<PathBuf, (WatchDescriptor, WatchMask, bool, bool)>,
     paths: HashMap<WatchDescriptor, PathBuf>,
+    /// Watched or encountered directories whose subtree could not be fully
+    /// walked or armed (e.g. `chmod 000` or `chmod 0444`, readable but not
+    /// searchable). Re-armed when a later `IN_ATTRIB` observes the directory
+    /// walkable again.
+    // meridian-rs patch: tracks incomplete directory watches across permission
+    // transitions so normal `IN_ATTRIB` on healthy directories need not collapse.
+    incomplete_watches: BTreeSet<PathBuf>,
     rename_event: Option<Event>,
     follow_links: bool,
     // meridian-rs patch: skip dot-prefixed subdirectories during recursive
@@ -165,6 +187,67 @@ fn is_dot_name(name: &OsStr) -> bool {
     name.as_encoded_bytes().starts_with(b".")
 }
 
+// meridian-rs patch: distinguish a genuinely vanished path (`ENOENT` /
+// `ENOTDIR`) from an existing path behind an unsearchable ancestor (`EACCES`)
+// so transient parent `chmod 000/0444` never swallows watch-arm errors.
+fn is_vanished(path: &Path) -> bool {
+    matches!(
+        std::fs::symlink_metadata(path),
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                || e.raw_os_error() == Some(libc::ENOTDIR)
+    )
+}
+
+// meridian-rs patch: probe both read and search permission on `abs` so
+// `chmod 0444`/`0470` directories are flagged incomplete even when empty.
+// Single `faccessat(..., R_OK | X_OK, AT_EACCESS)` syscall avoids opening and
+// listing healthy directories on initial watch and runtime `IN_ATTRIB`,
+// falling back to `read_dir` only if `faccessat` is unsupported (`ENOSYS` /
+// `EINVAL`) or the path contains an interior NUL.
+fn is_walkable_dir(abs: &Path) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    if let Ok(c_path) = CString::new(abs.as_os_str().as_bytes()) {
+        // SAFETY: `c_path` is a NUL-terminated path string.
+        let rc = unsafe {
+            libc::faccessat(
+                libc::AT_FDCWD,
+                c_path.as_ptr(),
+                libc::R_OK | libc::X_OK,
+                libc::AT_EACCESS,
+            )
+        };
+        if rc == 0 {
+            return true;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::NotFound {
+            return true;
+        }
+        if !matches!(err.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL)) {
+            return false;
+        }
+    }
+    match std::fs::read_dir(abs) {
+        Ok(listing) => {
+            for entry in listing {
+                match entry {
+                    Ok(entry) => match std::fs::symlink_metadata(entry.path()) {
+                        Ok(_) => return true,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(_) => return false,
+                    },
+                    Err(_) => return false,
+                }
+            }
+            true
+        }
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
 #[inline]
 fn add_watch_by_event(
     path: &PathBuf,
@@ -227,6 +310,7 @@ impl EventLoop {
             event_handler,
             watches: BTreeMap::new(),
             paths: HashMap::new(),
+            incomplete_watches: BTreeSet::new(),
             rename_event: None,
             follow_links,
             skip_dot_dirs,
@@ -371,22 +455,38 @@ impl EventLoop {
 
                         if event.mask.contains(EventMask::MOVED_FROM) {
                             remove_watch_by_event(&path, &self.watches, &mut remove_watches);
+                            // meridian-rs patch: prune incomplete_watches even
+                            // when the moved-out directory was unwatched.
+                            if event.mask.contains(EventMask::ISDIR) {
+                                self.clear_incomplete_prefix(&path);
+                            }
 
-                            let event = Event::new(EventKind::Modify(ModifyKind::Name(
+                            let mut moved_from = Event::new(EventKind::Modify(ModifyKind::Name(
                                 RenameMode::From,
                             )))
                             .add_path(path.clone())
                             .set_tracker(event.cookie as usize);
+                            // meridian-rs patch: tag directory renames so
+                            // `WorkspaceFeed` invalidates departed prefixes
+                            // without treating regular file renames as dirs.
+                            if event.mask.contains(EventMask::ISDIR) {
+                                moved_from = moved_from.set_info(INOTIFY_DIR_INFO);
+                            }
 
-                            self.rename_event = Some(event.clone());
+                            self.rename_event = Some(moved_from.clone());
 
-                            evs.push(event);
+                            evs.push(moved_from);
                         } else if event.mask.contains(EventMask::MOVED_TO) {
-                            evs.push(
+                            let is_dir = event.mask.contains(EventMask::ISDIR);
+                            let mut moved_to =
                                 Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::To)))
                                     .set_tracker(event.cookie as usize)
-                                    .add_path(path.clone()),
-                            );
+                                    .add_path(path.clone());
+                            // meridian-rs patch: tag directory renames.
+                            if is_dir {
+                                moved_to = moved_to.set_info(INOTIFY_DIR_INFO);
+                            }
+                            evs.push(moved_to);
 
                             let trackers_match =
                                 self.rename_event.as_ref().and_then(|e| e.tracker())
@@ -453,6 +553,11 @@ impl EventLoop {
                                 .add_path(path.clone()),
                             );
                             remove_watch_by_event(&path, &self.watches, &mut remove_watches);
+                            // meridian-rs patch: prune incomplete_watches even
+                            // when the deleted directory was unwatched.
+                            if event.mask.contains(EventMask::ISDIR) {
+                                self.clear_incomplete_prefix(&path);
+                            }
                         }
                         if event.mask.contains(EventMask::DELETE_SELF) {
                             let remove_kind = match self.watches.get(&path) {
@@ -465,6 +570,8 @@ impl EventLoop {
                                     .add_path(path.clone()),
                             );
                             remove_watch_by_event(&path, &self.watches, &mut remove_watches);
+                            // meridian-rs patch: prune incomplete_watches on self-delete.
+                            self.clear_incomplete_prefix(&path);
                         }
                         if event.mask.contains(EventMask::MODIFY) {
                             evs.push(
@@ -491,12 +598,51 @@ impl EventLoop {
                             );
                         }
                         if event.mask.contains(EventMask::ATTRIB) {
-                            evs.push(
-                                Event::new(EventKind::Modify(ModifyKind::Metadata(
-                                    MetadataKind::Any,
-                                )))
-                                .add_path(path.clone()),
-                            );
+                            let mut ev = Event::new(EventKind::Modify(ModifyKind::Metadata(
+                                MetadataKind::Any,
+                            )))
+                            .add_path(path.clone());
+                            // meridian-rs patch: check walkability BEFORE
+                            // touching `incomplete_watches` so paired parent +
+                            // self `IN_ATTRIB` events on a `chmod 000/0444`
+                            // lock-out never pop the marker and trigger a
+                            // bogus re-arm. Once walkable again, re-arm any
+                            // unwatched or incomplete subtree before delivery
+                            // (skipping paths already queued in this batch by
+                            // `CREATE`/`MOVED_TO` or an earlier paired event)
+                            // and tag `INOTIFY_REARMED_INFO` for `feed`.
+                            let is_dir = event.mask.contains(EventMask::ISDIR)
+                                || (event.name.is_none()
+                                    && self.watches.get(&path).is_some_and(|&(_, _, _, d)| d));
+                            if is_dir
+                                && !(self.skip_dot_dirs
+                                    && event.name.is_some()
+                                    && path.file_name().is_some_and(is_dot_name))
+                            {
+                                if !is_walkable_dir(&path) {
+                                    self.incomplete_watches.insert(path.clone());
+                                } else if !add_watches.contains(&path) {
+                                    let parent_recursive = path.parent().is_some_and(|p| {
+                                        self.watches
+                                            .get(p)
+                                            .is_some_and(|&(_, _, is_rec, _)| is_rec)
+                                    });
+                                    let self_recursive = self
+                                        .watches
+                                        .get(&path)
+                                        .is_some_and(|&(_, _, is_rec, _)| is_rec);
+                                    if parent_recursive || self_recursive {
+                                        let was_unwatched = !self.watches.contains_key(&path);
+                                        let was_incomplete = self.has_incomplete_under(&path);
+                                        if was_unwatched || was_incomplete {
+                                            self.clear_incomplete_prefix(&path);
+                                            add_watches.push(path.clone());
+                                            ev = ev.set_info(INOTIFY_REARMED_INFO);
+                                        }
+                                    }
+                                }
+                            }
+                            evs.push(ev);
                         }
                         if event.mask.contains(EventMask::OPEN) {
                             evs.push(
@@ -510,8 +656,12 @@ impl EventLoop {
                         deliver.extend(evs.into_iter().map(Ok));
                     }
 
-                    self.rewatch(remove_watches, add_watches, &mut deliver);
-                    for ev in deliver {
+                    // meridian-rs patch: deliver watch-arm errors BEFORE the
+                    // batch's Ok events so a same-batch cookie sentinel cannot
+                    // vouch Seen ahead of a watch-arm failure.
+                    let mut rewatch_errs = Vec::new();
+                    self.rewatch(remove_watches, add_watches, &mut rewatch_errs);
+                    for ev in rewatch_errs.into_iter().chain(deliver) {
                         self.event_handler.handle_event(ev);
                     }
 
@@ -547,15 +697,37 @@ impl EventLoop {
             }
         }
 
-        for path in add_watches {
+        let mut add_iter = add_watches.into_iter();
+        while let Some(path) = add_iter.next() {
             if let Err(add_watch_error) = self.add_watch(path.clone(), true, false) {
                 let limit = matches!(add_watch_error.kind, ErrorKind::MaxFilesWatch);
-                if limit || std::fs::symlink_metadata(&path).is_ok() {
+                let exists = !is_vanished(&path);
+                if limit || exists {
+                    // meridian-rs patch: `add_watch_entries` already records
+                    // failing child paths in `incomplete_watches`; only insert
+                    // the top-level `path` here if `MaxFilesWatch` aborted the
+                    // walk early or `path` itself failed to arm (never
+                    // poisoning an already-watched healthy parent). Also mark
+                    // any unwalkable watched ancestor so restoring `+x` on a
+                    // locked parent re-arms the subtree.
+                    if exists && (limit || !self.watches.contains_key(&path)) {
+                        self.incomplete_watches.insert(path.clone());
+                    }
+                    if exists {
+                        self.mark_unwalkable_ancestors(&path);
+                    }
                     deliver.push(Err(add_watch_error));
                 }
                 // After the limit is reached every next call answers the same
-                // error, so stop adding watches.
+                // error, so stop adding watches — record any remaining queued
+                // directories as incomplete so future restores know they were
+                // not armed.
                 if limit {
+                    for rest in add_iter {
+                        if !is_vanished(&rest) {
+                            self.incomplete_watches.insert(rest);
+                        }
+                    }
                     break;
                 }
             }
@@ -564,6 +736,36 @@ impl EventLoop {
 
     fn add_watch(&mut self, path: PathBuf, is_recursive: bool, watch_self: bool) -> Result<()> {
         self.add_watch_entries(path, is_recursive, watch_self, |_, _| {})
+    }
+
+    // meridian-rs patch: walk watched ancestors of `path` and record any that
+    // are currently unwalkable in `incomplete_watches` so a later `IN_ATTRIB`
+    // restoring them re-arms the subtree.
+    fn mark_unwalkable_ancestors(&mut self, path: &Path) {
+        let mut cur = path.parent();
+        while let Some(anc) = cur {
+            if self.watches.contains_key(anc) {
+                if !self.incomplete_watches.contains(anc) && !is_walkable_dir(anc) {
+                    self.incomplete_watches.insert(anc.to_path_buf());
+                }
+            }
+            cur = anc.parent();
+        }
+    }
+
+    // meridian-rs patch: record a failing path in `incomplete_watches`. When a
+    // nested entry (`depth > 0`) failed under an unwalkable parent, record only
+    // the parent so un-stat'able regular files never leak in `incomplete_watches`.
+    fn mark_incomplete(&mut self, path: &Path, depth: usize) {
+        if depth > 0 {
+            if let Some(parent) = path.parent() {
+                if !is_walkable_dir(parent) {
+                    self.incomplete_watches.insert(parent.to_path_buf());
+                    return;
+                }
+            }
+        }
+        self.incomplete_watches.insert(path.to_path_buf());
     }
 
     fn add_watch_entries<F>(
@@ -576,7 +778,16 @@ impl EventLoop {
     where
         F: FnMut(&Path, usize),
     {
-        let root_is_dir = metadata(&path).map_err(Error::io_watch)?.is_dir();
+        let root_is_dir = match metadata(&path) {
+            Ok(meta) => meta.is_dir(),
+            Err(e) => {
+                if !is_vanished(&path) {
+                    self.incomplete_watches.insert(path.clone());
+                    self.mark_unwalkable_ancestors(&path);
+                }
+                return Err(Error::io_watch(e));
+            }
+        };
         // If the watch is not recursive, or if we determine (by stat'ing the path to get its
         // metadata) that the watched path is not a directory, add a single path watch.
         if !is_recursive || !root_is_dir {
@@ -594,9 +805,15 @@ impl EventLoop {
         //   descending into them;
         // - skip `PathNotFound` (and `ENOTDIR`) for subdirectories (`depth > 0`)
         //   that vanished between `readdir` buffering `d_type` and
-        //   `inotify_add_watch`, while still failing for the root (`depth == 0`).
+        //   `inotify_add_watch`, while still failing for the root (`depth == 0`);
+        // - continue walking healthy sibling subtrees on per-subdirectory
+        //   errors (`depth > 0`, other than `MaxFilesWatch`), recording only
+        //   failing/unwalkable directories in `incomplete_watches` and returning
+        //   the first error at the end so `rewatch` still collapses.
         let skip_dot_dirs = self.skip_dot_dirs;
-        for entry in WalkDir::new(path)
+        let root_path = path.clone();
+        let mut first_err: Option<Error> = None;
+        for entry_res in WalkDir::new(path)
             .follow_links(self.follow_links)
             .into_iter()
             .filter_entry(move |e| {
@@ -604,13 +821,47 @@ impl EventLoop {
                     || e.depth() == 0
                     || !(e.file_type().is_dir() && is_dot_name(e.file_name()))
             })
-            .filter_map(filter_dir)
         {
+            let entry = match entry_res {
+                Ok(e) => {
+                    if !e.file_type().is_dir() {
+                        continue;
+                    }
+                    e
+                }
+                Err(e) => {
+                    let vanished = e.depth() > 0
+                        && e.io_error().is_some_and(|io_err| {
+                            io_err.kind() == std::io::ErrorKind::NotFound
+                                || io_err.raw_os_error() == Some(libc::ENOTDIR)
+                        });
+                    if !vanished {
+                        let depth = e.depth();
+                        if let Some(p) = e.path() {
+                            self.mark_incomplete(p, depth);
+                        }
+                        if first_err.is_none() {
+                            let err = match e.into_io_error() {
+                                Some(io_err) => Error::io(io_err),
+                                None => Error::generic("walkdir failed"),
+                            };
+                            first_err = Some(err);
+                        }
+                    }
+                    continue;
+                }
+            };
             let depth = entry.depth();
             let entry_path = entry.into_path();
             before_add(&entry_path, depth);
-            match self.add_single_watch(entry_path, is_recursive, watch_self, true) {
-                Ok(()) => {}
+            match self.add_single_watch(entry_path.clone(), is_recursive, watch_self, true) {
+                Ok(()) => {
+                    if !is_walkable_dir(&entry_path) {
+                        self.incomplete_watches.insert(entry_path);
+                    } else {
+                        self.incomplete_watches.remove(&entry_path);
+                    }
+                }
                 Err(e)
                     if depth > 0
                         && (matches!(e.kind, ErrorKind::PathNotFound)
@@ -622,9 +873,25 @@ impl EventLoop {
                 {
                     continue;
                 }
-                Err(e) => return Err(e),
+                Err(e) => {
+                    self.mark_incomplete(&entry_path, depth);
+                    if matches!(e.kind, ErrorKind::MaxFilesWatch) {
+                        self.incomplete_watches.insert(root_path);
+                        return Err(e);
+                    }
+                    if depth == 0 {
+                        return Err(e);
+                    }
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
             }
             watch_self = false;
+        }
+
+        if let Some(err) = first_err {
+            return Err(err);
         }
 
         Ok(())
@@ -770,15 +1037,48 @@ impl EventLoop {
         }
     }
 
+    // meridian-rs patch: O(log M) check for any incomplete path at or under `path`.
+    fn has_incomplete_under(&self, path: &Path) -> bool {
+        self.incomplete_watches
+            .range::<Path, _>((Bound::Included(path), Bound::Unbounded))
+            .next()
+            .is_some_and(|p| p.starts_with(path))
+    }
+
+    // meridian-rs patch: O(log M + k) prefix removal from `incomplete_watches`.
+    fn clear_incomplete_prefix(&mut self, path: &Path) {
+        if self.incomplete_watches.is_empty() {
+            return;
+        }
+        let under: Vec<PathBuf> = self
+            .incomplete_watches
+            .range::<Path, _>((Bound::Included(path), Bound::Unbounded))
+            .take_while(|p| p.starts_with(path))
+            .cloned()
+            .collect();
+        for p in under {
+            self.incomplete_watches.remove(&p);
+        }
+    }
+
     // meridian-rs patch: a removed directory's descendants are the range of
     // `watches` that follows it. `Path` orders component by component, so
     // every path under `path` sorts after it and before any path outside it
     // (`a/b/c` before `a/b-c`). Upstream scans every watch descriptor per
     // removed directory, which costs the whole watch set each time.
     fn remove_watch(&mut self, path: PathBuf, remove_recursive: bool) -> Result<()> {
+        // meridian-rs patch: keep `incomplete_watches` consistent with removed subtrees.
+        if remove_recursive {
+            self.clear_incomplete_prefix(&path);
+        } else {
+            self.incomplete_watches.remove(&path);
+        }
         match self.watches.remove(&path) {
             None => return Err(Error::watch_not_found().add_path(path)),
             Some((w, _, is_recursive, _)) => {
+                if is_recursive && !remove_recursive {
+                    self.clear_incomplete_prefix(&path);
+                }
                 if let Some(ref mut inotify) = self.inotify {
                     let mut inotify_watches = inotify.watches();
                     log::trace!("removing inotify watch for {path:?}, remove_recursive: {remove_recursive:?}");
@@ -853,21 +1153,11 @@ impl EventLoop {
             }
             self.watches.clear();
             self.paths.clear();
+            // meridian-rs patch: clear incomplete_watches alongside watches.
+            self.incomplete_watches.clear();
         }
         Ok(())
     }
-}
-
-/// return `DirEntry` when it is a directory
-// meridian-rs patch: check `DirEntry::file_type().is_dir()` (d_type) instead
-// of `DirEntry::metadata()` (which forces an `lstat` on every file).
-fn filter_dir(e: walkdir::Result<walkdir::DirEntry>) -> Option<walkdir::DirEntry> {
-    if let Ok(e) = e {
-        if e.file_type().is_dir() {
-            return Some(e);
-        }
-    }
-    None
 }
 
 impl INotifyWatcher {
