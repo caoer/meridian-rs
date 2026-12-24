@@ -1813,7 +1813,8 @@ impl RunningServer {
         &self.socket_path
     }
 
-    /// G11: has the daemon been idle past its exit horizon?
+    /// G11: has the daemon been idle past its exit horizon, or is its
+    /// registry directory gone or replaced?
     ///
     /// The host process polls this and calls [`shutdown`](Self::shutdown)
     /// itself. The reaper cannot tear the server down from inside a reaper
@@ -1967,6 +1968,22 @@ fn file_identity(path: &Path) -> Option<(u64, u64)> {
     std::fs::symlink_metadata(path)
         .ok()
         .map(|m| (m.dev(), m.ino()))
+}
+
+/// Is the registry directory this daemon serves (`dir`, `(dev, ino)` read at
+/// serve time) OBSERVED gone: the path names nothing, runs through a
+/// non-directory, or names another directory? Its lock then guards nothing —
+/// the next client spawns a daemon on the new drawer — so this one only idles.
+/// A path that cannot be examined (permissions, I/O) is not gone.
+fn drawer_gone(dir: &Path, served: (u64, u64)) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match std::fs::symlink_metadata(dir) {
+        Ok(m) => (m.dev(), m.ino()) != served,
+        Err(e) => matches!(
+            e.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+        ),
+    }
 }
 
 impl Drop for RunningServer {
@@ -2224,6 +2241,9 @@ fn spawn_reaper(
     let max_resident_bytes = config.max_resident_bytes;
     let sql_compaction = config.sql_compaction;
     let registry_dir = config.registry_dir().to_path_buf();
+    // The drawer this daemon serves, read once its lock is held; unreadable
+    // here means the root-gone exit never fires (unexaminable is not gone).
+    let served_drawer = file_identity(&registry_dir);
     thread::spawn(move || {
         let mut elapsed = Duration::ZERO;
         while !shutdown.load(Ordering::SeqCst) {
@@ -2238,6 +2258,20 @@ fn spawn_reaper(
                 continue;
             };
             elapsed = Duration::ZERO;
+            // Root-gone exit: a deleted or replaced registry directory leaves
+            // this daemon serving a drawer no client can reach again, so it
+            // asks to exit at once — subscribers and the idle horizon do not
+            // hold it. Same request-not-act split as the idle exit below.
+            if let Some(served) = served_drawer
+                && drawer_gone(&registry_dir, served)
+            {
+                timing::say!(
+                    "registry: registry directory {} is gone or replaced — shutting down",
+                    registry_dir.display()
+                );
+                exit_requested.store(true, Ordering::SeqCst);
+                return;
+            }
             let reaped = registry.reap(now_secs(), threshold_secs);
             if !reaped.is_empty() {
                 timing::say!("registry: idle-reaped {} workspace(s)", reaped.len());

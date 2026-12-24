@@ -227,3 +227,44 @@ fn idle_exit_none_never_fires() {
         "idle_exit: None must disable the horizon entirely"
     );
 }
+
+fn exit_requested_within(server: &RunningServer, wait: Duration) -> bool {
+    let deadline = Instant::now() + wait;
+    while Instant::now() < deadline && !server.idle_exit_requested() {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    server.idle_exit_requested()
+}
+
+/// A daemon whose root was deleted under it (a test probe's `HOME`) serves a
+/// drawer no client reaches again; it must ask to exit on the next reaper
+/// pass, not at its idle horizon — here the horizon is off entirely.
+#[test]
+fn a_daemon_whose_registry_dir_is_deleted_asks_to_exit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("probe");
+    let server = quiet_server(&root, None, Duration::from_millis(100));
+    assert!(!exit_requested_within(&server, Duration::from_millis(400)));
+
+    fs::remove_dir_all(&root).unwrap();
+    assert!(
+        exit_requested_within(&server, Duration::from_secs(10)),
+        "a daemon whose registry directory is gone must ask to exit"
+    );
+}
+
+/// A registry directory deleted and made again is another drawer: the next
+/// client's daemon takes its lock, so the old daemon must go too.
+#[test]
+fn a_daemon_whose_registry_dir_is_replaced_asks_to_exit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = quiet_server(tmp.path(), None, Duration::from_millis(100));
+
+    let dir = tmp.path().join("registry");
+    fs::remove_dir_all(&dir).unwrap();
+    fs::create_dir_all(&dir).unwrap();
+    assert!(
+        exit_requested_within(&server, Duration::from_secs(10)),
+        "a daemon whose registry directory was replaced must ask to exit"
+    );
+}
