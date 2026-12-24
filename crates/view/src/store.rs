@@ -2388,7 +2388,8 @@ impl SqlStore {
     /// store's `memory_limit` and optional `max_threads` cap.
     fn target_threads(&self, max_rg_bytes: u64) -> u64 {
         let steady = sql_threads_for(self.memory_limit, max_rg_bytes);
-        self.max_threads.map_or(steady, |cap| steady.min(cap.max(1)))
+        self.max_threads
+            .map_or(steady, |cap| steady.min(cap.max(1)))
     }
 
     /// Set steady `threads` and `async_threads` from `body_text_rg`, configure
@@ -6565,7 +6566,10 @@ mod config_scope_tests {
                 .expect("open");
         sync_ambient(&mut store, &fixture_v1(), "b3b:v1").expect("cold");
         assert!(store.threads() <= 2);
-        assert_eq!(next_caller_sees(&store, "threads"), store.threads().to_string());
+        assert_eq!(
+            next_caller_sees(&store, "threads"),
+            store.threads().to_string()
+        );
         assert_eq!(
             next_caller_sees(&store, "async_threads"),
             store.threads().to_string()
@@ -6574,7 +6578,10 @@ mod config_scope_tests {
         InstancePolicy::retire(&store.policy, "test retire");
         store.recover_retired().expect("recover retired");
         assert!(store.threads() <= 2);
-        assert_eq!(next_caller_sees(&store, "threads"), store.threads().to_string());
+        assert_eq!(
+            next_caller_sees(&store, "threads"),
+            store.threads().to_string()
+        );
         assert_eq!(
             next_caller_sees(&store, "async_threads"),
             store.threads().to_string()
@@ -7734,7 +7741,7 @@ mod escalation_tests {
             let mut raised = store
                 .raise_memory_limit(RAISED, reservation)
                 .expect("raise");
-            *raised = SqlStore::recreate(&file, Some(STEADY)).expect("recreate");
+            *raised = SqlStore::recreate(&file, Some(STEADY), None).expect("recreate");
         }
         assert!(
             !released.load(Ordering::SeqCst),
@@ -7751,7 +7758,7 @@ mod escalation_tests {
             let mut raised = store
                 .raise_memory_limit(RAISED, reservation)
                 .expect("raise");
-            *raised = SqlStore::recreate(&file, Some(STEADY)).expect("recreate");
+            *raised = SqlStore::recreate(&file, Some(STEADY), None).expect("recreate");
         }
         assert!(
             released.load(Ordering::SeqCst),

@@ -997,7 +997,9 @@ fn build(registry: &Registry, ws: &Path, file: &Path) -> Result<(), Stopped> {
         ));
     }
     crate::sql_op::append_escalating_capped(registry, &mut built, build_cap, SqlStore::checkpoint)
-        .map_err(|e| Stopped::Failed(format!("the rebuild's checkpoint failed: {}", describe(&e))))?;
+        .map_err(|e| {
+            Stopped::Failed(format!("the rebuild's checkpoint failed: {}", describe(&e)))
+        })?;
     let pinned = built
         .pin()
         .map_err(|e| Stopped::Failed(format!("cannot verify the rebuild's pin: {e}")))?;
@@ -1971,7 +1973,10 @@ mod tests {
         );
         // 32 GiB / 47 GiB / 64+ GiB hosts: compact starts at 512 MiB, escalates to at most 2 GiB.
         assert_eq!(compact_memory_limit(Some(GIB)), Some(512 * MIB));
-        assert_eq!(compact_append_cap(Some(GIB), Some(512 * MIB)), Some(2 * GIB));
+        assert_eq!(
+            compact_append_cap(Some(GIB), Some(512 * MIB)),
+            Some(2 * GIB)
+        );
         let yul_l = (47 * GIB) / 32;
         assert_eq!(compact_memory_limit(Some(yul_l)), Some(512 * MIB));
         assert_eq!(
@@ -2127,15 +2132,16 @@ mod tests {
         );
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("sql.duckdb");
-        let mut store = SqlStore::open_limited_with_max_threads(&file, Some(256 << 20), Some(2))
-            .expect("open");
-        let err = crate::sql_op::append_escalating_capped(&reg, &mut store, Some(512 << 20), |_| {
-            Err::<(), _>(view::ViewError::Duckdb(duckdb::Error::DuckDBFailure(
-                duckdb::ffi::Error::new(1),
-                Some("Out of Memory Error: failed to pin block of size 1.0 MiB".to_owned()),
-            )))
-        })
-        .expect_err("must refuse at compaction cap");
+        let mut store =
+            SqlStore::open_limited_with_max_threads(&file, Some(256 << 20), Some(2)).expect("open");
+        let err =
+            crate::sql_op::append_escalating_capped(&reg, &mut store, Some(512 << 20), |_| {
+                Err::<(), _>(view::ViewError::Duckdb(duckdb::Error::DuckDBFailure(
+                    duckdb::ffi::Error::new(1),
+                    Some("Out of Memory Error: failed to pin block of size 1.0 MiB".to_owned()),
+                )))
+            })
+            .expect_err("must refuse at compaction cap");
         let cause = err.cause.unwrap_or_default();
         assert!(
             cause.contains("background compaction") && cause.contains("512 MiB"),
