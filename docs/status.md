@@ -551,10 +551,10 @@ mrd daemon run the registry daemon in the foreground. It first
  its registry directory (where its lock lives,
  under the cache root) is OBSERVED gone or no longer
  the directory its lock is on — read every 200 ms —
- and from that moment it writes no state, parsed
- cache or checkpoint, at its stop either. A
- directory that cannot be examined keeps it
- serving.
+ and from the read that sees it, it writes no state,
+ drawer sentinel, parsed cache or checkpoint, at its
+ stop either. A directory that cannot be examined
+ keeps it serving.
  `--successor` replaces a serving daemon without a
  window: it warms beside it from the same cache root,
  takes its socket, lock and idle connections

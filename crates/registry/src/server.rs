@@ -1538,9 +1538,9 @@ pub struct RunningServer {
     /// only while the socket path still names this file and the pidfile names
     /// no other pid ([`RunningServer::successor_owns_files`]).
     socket_file: Option<(u64, u64)>,
-    /// The drawer this daemon serves ([`ServedDrawer`]): once it is lost, no
-    /// thread here writes state, parsed caches or checkpoints, which would
-    /// recreate a deleted tree or write into another daemon's drawer.
+    /// The drawer this daemon serves ([`ServedDrawer`]): whoever sees it lost
+    /// retires the registry ([`Registry::retire`]), so no path writes state,
+    /// parsed caches or checkpoints any more.
     drawer: Arc<ServedDrawer>,
     drain_cold_builds: Duration,
     /// The singleton flock and a copy of the listening socket, held until
@@ -1910,6 +1910,7 @@ impl RunningServer {
             // drawer. The guarded unlinks below still run, but the pointer is
             // left alone — it lives in the registry directory, so it is now
             // another daemon's or nobody's.
+            self.registry.retire();
             timing::say!(
                 "registry: registry directory {} is gone or replaced — shutdown saves no state",
                 self.drawer.dir.display()
@@ -1940,8 +1941,11 @@ impl RunningServer {
         // unlink, which narrows a successor's bind racing this stop to the
         // instant between that read and the unlink.
         let pid_file = self.socket_path.with_extension("pid");
-        let ours = [&self.socket_path, &pid_file, &self.socket_pointer];
-        for path in &ours[..if lost { 2 } else { 3 }] {
+        let mut ours = vec![&self.socket_path, &pid_file];
+        if !lost {
+            ours.push(&self.socket_pointer);
+        }
+        for path in ours {
             if let Some(owner) = self.successor_owns_files() {
                 timing::say!(
                     "registry: shutdown leaves {} in place: {owner}",
@@ -2024,8 +2028,8 @@ impl ServedDrawer {
     /// Is the drawer OBSERVED lost: the path names nothing, runs through a
     /// non-directory, names a stale network handle, or resolves to another
     /// inode than the locked one? Its lock then guards nothing — the next
-    /// client spawns a daemon on the new drawer — so this daemon asks to exit
-    /// and writes nothing more. Symlinks are followed, as the flock's `open`
+    /// client spawns a daemon on the new drawer — so the caller retires the
+    /// registry and this daemon asks to exit. Symlinks are followed, as the flock's `open`
     /// followed them. A path that cannot be examined otherwise (permissions,
     /// I/O) is not lost.
     fn lost(&self) -> bool {
@@ -2319,6 +2323,7 @@ fn spawn_reaper(
             // subscribers, a handover hold and the idle horizon do not hold
             // it. Same request-not-act split as the idle exit below.
             if drawer.lost() {
+                registry.retire();
                 timing::say!(
                     "registry: registry directory {} is gone or replaced — shutting down",
                     drawer.dir.display()
@@ -2445,6 +2450,7 @@ fn spawn_saver(
             // A lost drawer takes no more writes: they would recreate a
             // deleted root or land in another daemon's drawer.
             if drawer.lost() {
+                registry.retire();
                 break;
             }
             registry.save_pending_parsed();

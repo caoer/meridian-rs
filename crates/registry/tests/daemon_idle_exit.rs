@@ -228,19 +228,6 @@ fn idle_exit_none_never_fires() {
     );
 }
 
-fn holds_a_file(dir: &Path) -> bool {
-    fs::read_dir(dir).is_ok_and(|entries| {
-        entries.flatten().any(|e| {
-            let path = e.path();
-            if path.is_dir() {
-                holds_a_file(&path)
-            } else {
-                true
-            }
-        })
-    })
-}
-
 fn exit_requested_within(server: &RunningServer, wait: Duration) -> bool {
     let deadline = Instant::now() + wait;
     while Instant::now() < deadline && !server.idle_exit_requested() {
@@ -264,10 +251,12 @@ fn a_daemon_whose_registry_dir_is_deleted_asks_to_exit() {
     server.registry().warm_or_build(&ws).unwrap();
     // The warm queues one parsed save; let the saver land it before the
     // delete, so the only writes left are the ones a lost drawer must refuse.
+    let parsed = cache::parsed_drawer_dir(&root.join("cache"), &ws).join("corpus.v1");
     let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline && !holds_a_file(&root.join("cache")) {
+    while Instant::now() < deadline && !parsed.is_file() {
         std::thread::sleep(Duration::from_millis(50));
     }
+    assert!(parsed.is_file(), "the warm's parsed save must land first");
     assert!(!exit_requested_within(&server, Duration::from_millis(400)));
 
     fs::remove_dir_all(&root).unwrap();
@@ -302,6 +291,15 @@ fn a_daemon_whose_registry_dir_is_replaced_asks_to_exit() {
     assert!(
         exit_requested_within(&server, Duration::from_secs(10)),
         "a daemon whose registry directory was replaced must ask to exit"
+    );
+    // A request still reaching the exiting daemon writes nothing either.
+    let late = tmp.path().join("late");
+    fs::create_dir_all(&late).unwrap();
+    let late = fs::canonicalize(&late).unwrap();
+    server.registry().register(&late);
+    assert!(
+        !cache::drawer_dir(&tmp.path().join("cache"), &late).exists(),
+        "a register after the drawer was lost must write no drawer sentinel"
     );
     server.shutdown();
     assert_eq!(
