@@ -1882,8 +1882,8 @@ impl RunningServer {
             return;
         }
         self.registry.abort_residency_store();
-        let _ = io::Write::flush(&mut io::stdout());
-        let _ = io::Write::flush(&mut io::stderr());
+        let _ = Write::flush(&mut io::stdout());
+        let _ = Write::flush(&mut io::stderr());
         // SAFETY: `_exit` takes a plain status and never returns; every
         // descriptor and mapping is the kernel's to reclaim.
         unsafe { libc::_exit(0) }
