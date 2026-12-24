@@ -354,6 +354,17 @@ struct SightingGate {
     resume: std::sync::mpsc::Receiver<()>,
 }
 
+/// Per-event backend hints carried alongside [`EventKind`] from `vendor/notify`.
+#[derive(Debug, Clone, Copy, Default)]
+struct EventHints {
+    /// Linux/Android `IN_ATTRIB | IN_ISDIR` on a directory that was previously
+    /// unwatched or incompletely watched and was just re-armed before delivery.
+    rearmed: bool,
+    /// Linux/Android `IN_ISDIR` carried on a rename event (`MOVED_FROM` /
+    /// `MOVED_TO`), distinguishing directory renames from file renames.
+    is_dir: bool,
+}
+
 impl FeedSync {
     /// One path of one event from the feed's source, the state lock held and
     /// handed back.
@@ -366,11 +377,23 @@ impl FeedSync {
     /// ([`FeedState::admit`]).
     fn path_event<'a>(
         &'a self,
+        s: std::sync::MutexGuard<'a, FeedState>,
+        rel: &Path,
+        abs: &Path,
+        kind: EventKind,
+        sentinel_prefix: &str,
+    ) -> std::sync::MutexGuard<'a, FeedState> {
+        self.path_event_with_hints(s, rel, abs, kind, sentinel_prefix, EventHints::default())
+    }
+
+    fn path_event_with_hints<'a>(
+        &'a self,
         mut s: std::sync::MutexGuard<'a, FeedState>,
         rel: &Path,
         abs: &Path,
         kind: EventKind,
         sentinel_prefix: &str,
+        hints: EventHints,
     ) -> std::sync::MutexGuard<'a, FeedState> {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         if rel.as_os_str().is_empty()
@@ -410,7 +433,7 @@ impl FeedSync {
             }
             return s;
         }
-        s.admit(rel, abs, kind);
+        s.admit_with_hints(rel, abs, kind, hints);
         s
     }
 
@@ -431,6 +454,7 @@ impl FeedSync {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     fn lose_root(&self, s: &mut FeedState) {
         if !self.root_lost.swap(true, Ordering::AcqRel) {
+            timing::say!("feed: missed-event (root-lost)");
             s.collapse(RescanCause::MissedEvent);
         }
         self.cookie.notify_all();
@@ -703,6 +727,9 @@ impl<T> PlaneCache<T> {
 struct FeedState {
     /// Member-candidate rel paths seen dirty since the last take.
     dirty: BTreeSet<PathBuf>,
+    /// Directory prefixes removed or renamed away since the last take whose
+    /// cached `.md` descendants must be re-verified against disk.
+    removed_prefixes: BTreeSet<PathBuf>,
     /// Doubt collapse under its named cause. Sticky until taken; a second
     /// cause landing on an open doubt keeps the higher rung.
     doubt: Option<RescanCause>,
@@ -784,6 +811,12 @@ pub(crate) enum Pending {
     Clean,
     /// These members were seen dirty since the last take.
     Paths(Vec<PathBuf>),
+    /// Dirty members plus directory prefixes removed or renamed away since the
+    /// last take (`apply` expands each prefix against the memo's live leaves).
+    Updates {
+        paths: Vec<PathBuf>,
+        removed_prefixes: Vec<PathBuf>,
+    },
     /// Doubt collapse under its named cause: everything is suspect.
     All(RescanCause),
 }
@@ -866,27 +899,48 @@ impl WorkspaceFeed {
                 if s.helper {
                     return;
                 }
-                if let Ok(event) = event {
-                    if event.need_rescan() {
-                        sink.overflowed(&mut s);
-                        return;
-                    }
-                    if !relevant(event.kind) {
-                        return;
-                    }
-                    for path in &event.paths {
-                        let Ok(rel) = path.strip_prefix(&root) else {
-                            continue;
+                match event {
+                    Ok(event) => {
+                        if event.need_rescan() {
+                            sink.overflowed(&mut s);
+                            return;
+                        }
+                        if !relevant(event.kind) {
+                            return;
+                        }
+                        #[cfg(any(target_os = "linux", target_os = "android"))]
+                        let hints = EventHints {
+                            rearmed: event.info() == Some(notify::inotify::INOTIFY_REARMED_INFO),
+                            is_dir: event.info() == Some(notify::inotify::INOTIFY_DIR_INFO),
                         };
-                        s = sink.path_event(s, rel, path, event.kind, &sentinel_prefix);
+                        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                        let hints = EventHints::default();
+                        for path in &event.paths {
+                            let Ok(rel) = path.strip_prefix(&root) else {
+                                continue;
+                            };
+                            s = sink.path_event_with_hints(
+                                s,
+                                rel,
+                                path,
+                                event.kind,
+                                &sentinel_prefix,
+                                hints,
+                            );
+                        }
+                        if s.doubt.is_some() {
+                            sink.cookie.notify_all();
+                        }
                     }
-                    if s.doubt.is_some() {
+                    Err(err) => {
+                        // A watcher error is event loss until proven otherwise.
+                        timing::say!(
+                            "feed: missed-event (watcher-error: {err}) for {}",
+                            root.display()
+                        );
+                        s.collapse(RescanCause::MissedEvent);
                         sink.cookie.notify_all();
                     }
-                } else {
-                    // A watcher error is event loss until proven otherwise.
-                    s.collapse(RescanCause::MissedEvent);
-                    sink.cookie.notify_all();
                 }
             },
             notify::Config::default()
@@ -1352,7 +1406,8 @@ impl WorkspaceFeed {
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if s.helper && (s.doubt.is_some() || !s.dirty.is_empty()) {
+        if s.helper && (s.doubt.is_some() || !s.dirty.is_empty() || !s.removed_prefixes.is_empty())
+        {
             let _ = std::fs::write(&self.take_mark, b"1");
         }
         s.take()
@@ -1422,7 +1477,7 @@ impl WorkspaceFeed {
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        s.doubt.is_none() && s.dirty.len() >= min_paths
+        s.doubt.is_none() && (s.dirty.len() + s.removed_prefixes.len()) >= min_paths
     }
 
     /// Whether the feed has an unabsorbed doubt collapse pending.
@@ -1448,7 +1503,7 @@ impl WorkspaceFeed {
             overflows: s.overflows,
             rescans: s.rescans_total,
             applied: s.applied,
-            pending: s.dirty.len(),
+            pending: s.dirty.len() + s.removed_prefixes.len(),
             all_dirty: s.doubt.is_some(),
             base_walks: s.base.walks,
             base_patches: s.base.patches,
@@ -1614,55 +1669,89 @@ impl FeedState {
     fn take(&mut self) -> Pending {
         if let Some(cause) = self.doubt.take() {
             self.dirty.clear();
+            self.removed_prefixes.clear();
             return Pending::All(cause);
         }
-        if self.dirty.is_empty() {
+        if self.dirty.is_empty() && self.removed_prefixes.is_empty() {
             return Pending::Clean;
         }
-        Pending::Paths(std::mem::take(&mut self.dirty).into_iter().collect())
+        let paths: Vec<PathBuf> = std::mem::take(&mut self.dirty).into_iter().collect();
+        if self.removed_prefixes.is_empty() {
+            return Pending::Paths(paths);
+        }
+        Pending::Updates {
+            paths,
+            removed_prefixes: std::mem::take(&mut self.removed_prefixes)
+                .into_iter()
+                .collect(),
+        }
     }
 
     /// Admit one kernel path across the md, `.base`, and exclusion planes:
     /// named file events update each plane's dirty set incrementally; new
     /// directories enumerate up to [`NEW_DIR_ENUM_CAP`]; hideable directories
-    /// that cannot be enumerated (renames in, unlistable dirs, cap breaches)
-    /// collapse under [`RescanCause::MissedEvent`] so a later cookie cannot
-    /// `Seen` a capture gap.
+    /// that cannot be enumerated (unlistable dirs, cap breaches, unsupported
+    /// kinds) collapse under [`RescanCause::MissedEvent`] so a later cookie
+    /// cannot `Seen` a capture gap.
+    #[cfg(test)]
     fn admit(&mut self, rel: &Path, abs: &Path, kind: EventKind) {
+        self.admit_with_hints(rel, abs, kind, EventHints::default());
+    }
+
+    fn admit_with_hints(&mut self, rel: &Path, abs: &Path, kind: EventKind, hints: EventHints) {
         if !hideable_prefix(rel) {
             return;
         }
         let disk = probe_disk_state(abs);
         if matches!(kind, EventKind::Create(CreateKind::Folder)) || matches!(disk, DiskState::Dir) {
-            if let Some(entries) = new_directory_entries(rel, abs, kind) {
-                if is_base_candidate(rel) {
-                    self.base.mark_dirty(rel);
-                }
-                if self
-                    .exclusion
-                    .kept
-                    .as_ref()
-                    .is_some_and(|k| k.value.contains_path(rel))
-                {
-                    self.exclusion.mark_dirty(rel);
-                }
-                for child in &entries.md {
-                    self.insert(child);
-                    self.exclusion.mark_dirty(child);
-                }
-                for child in &entries.other_files {
-                    if is_base_candidate(child) {
-                        self.base.mark_dirty(child);
+            match new_directory_entries(rel, abs, kind, hints.rearmed) {
+                Ok(entries) => {
+                    if is_base_candidate(rel) {
+                        self.base.mark_dirty(rel);
                     }
-                    self.exclusion.mark_dirty(child);
+                    if self
+                        .exclusion
+                        .kept
+                        .as_ref()
+                        .is_some_and(|k| k.value.contains_path(rel))
+                    {
+                        self.exclusion.mark_dirty(rel);
+                    }
+                    for child in &entries.md {
+                        self.insert(child);
+                        self.exclusion.mark_dirty(child);
+                    }
+                    for child in &entries.other_files {
+                        if is_base_candidate(child) {
+                            self.base.mark_dirty(child);
+                        }
+                        self.exclusion.mark_dirty(child);
+                    }
+                    return;
                 }
-                return;
+                Err(detail) => {
+                    timing::say!(
+                        "feed: missed-event ({detail}) rel={} kind={kind:?}",
+                        rel.display()
+                    );
+                    self.collapse(RescanCause::MissedEvent);
+                    return;
+                }
             }
-            self.collapse(RescanCause::MissedEvent);
-            return;
         }
 
         self.admit_non_dir_planes(rel, kind, disk);
+        if matches!(kind, EventKind::Remove(RemoveKind::Folder))
+            || (hints.is_dir
+                && matches!(
+                    kind,
+                    EventKind::Modify(ModifyKind::Name(
+                        RenameMode::From | RenameMode::Both | RenameMode::Any
+                    ))
+                ))
+        {
+            self.insert_removed_prefix(rel);
+        }
         if member_candidate(rel) {
             self.insert(rel);
         }
@@ -1757,7 +1846,24 @@ impl FeedState {
             return;
         }
         self.dirty.insert(rel.to_path_buf());
-        if self.dirty.len() > DIRTY_CAP {
+        if self.dirty.len() + self.removed_prefixes.len() > DIRTY_CAP {
+            self.collapse(RescanCause::Overflow);
+        }
+    }
+
+    /// Record a removed or renamed-away directory prefix so [`apply`] removes
+    /// any cached `.md` descendants under it without forcing a full sweep.
+    fn insert_removed_prefix(&mut self, rel: &Path) {
+        if !hideable_prefix(rel) {
+            return;
+        }
+        self.events += 1;
+        self.feed.advance();
+        if self.doubt.is_some() {
+            return;
+        }
+        self.removed_prefixes.insert(rel.to_path_buf());
+        if self.dirty.len() + self.removed_prefixes.len() > DIRTY_CAP {
             self.collapse(RescanCause::Overflow);
         }
     }
@@ -1772,6 +1878,7 @@ impl FeedState {
             _ => cause,
         });
         self.dirty.clear();
+        self.removed_prefixes.clear();
         self.base.mark_rescan();
         self.exclusion.mark_rescan();
         self.overflows += 1;
@@ -1883,40 +1990,69 @@ const NEW_DIR_ENUM_CAP: usize = 1024;
 /// whose children raise nothing; a mount), or an enumeration that refuses
 /// ([`enumerate_new_directory`]).
 #[cfg(target_os = "macos")]
-fn new_directory_entries(rel: &Path, abs: &Path, kind: EventKind) -> Option<NewDirEntries> {
+fn new_directory_entries(
+    rel: &Path,
+    abs: &Path,
+    kind: EventKind,
+    _rearmed: bool,
+) -> Result<NewDirEntries, &'static str> {
     use notify::event::ModifyKind;
     if matches!(kind, EventKind::Modify(ModifyKind::Metadata(_))) {
-        return walkable(abs).then(NewDirEntries::default);
+        return walkable(abs)
+            .then(NewDirEntries::default)
+            .ok_or("dir-metadata-unwalkable");
     }
     if !matches!(kind, EventKind::Create(CreateKind::Folder)) {
-        return None;
+        return Err("dir-event-unsupported");
     }
     enumerate_new_directory(rel, abs)
 }
 
-/// inotify arms a watch per directory. `vendor/notify` arms a new directory's
-/// whole subtree before it delivers the batch carrying the directory's create,
-/// and delivers an arm that failed while the directory still exists as a
-/// watcher error, which collapses. So when this runs, a child landing later
-/// raises its own event and a child already there is listed here: a create is
-/// enumerated exactly as on `FSEvents`. A metadata change still collapses —
-/// inotify cannot arm a directory it cannot read, so a mode change can reveal
-/// children that raised nothing — and so does a rename, as on every backend.
+/// inotify arms a watch per directory. `vendor/notify` arms a created or
+/// moved-in directory's whole subtree before it delivers the batch carrying
+/// that event (and delivers any arm failure on a still-existing directory as a
+/// watcher error, which collapses). So when this runs for `Create(Folder)` or
+/// `RenameMode::To | RenameMode::Both`, a child landing later raises its own
+/// event and a child already there is listed here.
+///
+/// For `Modify(Metadata)` on an already-watched walkable directory, no hidden
+/// children can appear — `walkable(abs)` passes without collapsing. When
+/// `vendor/notify` re-armed a previously unwatched or incomplete directory
+/// (`rearmed == true`, e.g. `chmod 000/0444 -> 0755`), its subtree is armed
+/// before delivery and enumerated here; an unwalkable directory collapses.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn new_directory_entries(rel: &Path, abs: &Path, kind: EventKind) -> Option<NewDirEntries> {
-    if !matches!(kind, EventKind::Create(CreateKind::Folder)) {
-        return None;
+fn new_directory_entries(
+    rel: &Path,
+    abs: &Path,
+    kind: EventKind,
+    rearmed: bool,
+) -> Result<NewDirEntries, &'static str> {
+    if matches!(kind, EventKind::Modify(ModifyKind::Metadata(_))) {
+        if !rearmed {
+            return walkable(abs)
+                .then(NewDirEntries::default)
+                .ok_or("dir-metadata-unwalkable");
+        }
+        return enumerate_new_directory(rel, abs);
     }
-    enumerate_new_directory(rel, abs)
+    if matches!(
+        kind,
+        EventKind::Create(CreateKind::Folder)
+            | EventKind::Modify(ModifyKind::Name(RenameMode::To | RenameMode::Both))
+    ) {
+        return enumerate_new_directory(rel, abs);
+    }
+    Err("dir-event-unsupported")
 }
 
-/// The non-dot files under a new directory, listed now. `None` collapses:
-/// an unlistable directory (a `chmod 000` or `mkdir -m 000` must still refuse
-/// the walk), or one past [`NEW_DIR_ENUM_CAP`]. A directory already gone hid
-/// nothing. On a busy sessions root, one collapse per `mkdir` was one full
-/// sweep for the next reader.
+/// The non-dot files under a new directory, listed now. `Err` collapses:
+/// an unlistable or unsearchable directory (a `chmod 000`, `chmod 0444`, or
+/// `mkdir -m 000` must still refuse the walk), or one past
+/// [`NEW_DIR_ENUM_CAP`]. A directory already gone hid nothing. On a busy
+/// sessions root, one collapse per `mkdir` was one full sweep for the next
+/// reader.
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
-fn enumerate_new_directory(rel: &Path, abs: &Path) -> Option<NewDirEntries> {
+fn enumerate_new_directory(rel: &Path, abs: &Path) -> Result<NewDirEntries, &'static str> {
     let mut entries = NewDirEntries::default();
     let mut entries_seen = 0usize;
     let mut stack = vec![(abs.to_path_buf(), rel.to_path_buf())];
@@ -1925,18 +2061,28 @@ fn enumerate_new_directory(rel: &Path, abs: &Path) -> Option<NewDirEntries> {
             Ok(listing) => listing,
             // Gone before we looked: it hid nothing.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && dir == abs => {
-                return Some(entries);
+                return Ok(entries);
             }
-            Err(_) => return None,
+            Err(_) => return Err("dir-unreadable"),
         };
+        let mut probed_search = false;
         for entry in listing {
-            let entry = entry.ok()?;
+            let entry = entry.map_err(|_| "dir-unreadable")?;
+            if !probed_search {
+                // `d_type` from `getdents64` succeeds on `chmod 0444` dirs
+                // without search permission; probe one child's metadata so an
+                // unsearchable directory still collapses.
+                if std::fs::symlink_metadata(entry.path()).is_err() {
+                    return Err("dir-unwalkable");
+                }
+                probed_search = true;
+            }
             entries_seen += 1;
             if entries_seen > NEW_DIR_ENUM_CAP {
-                return None;
+                return Err("dir-enum-cap");
             }
             let child = rel_dir.join(entry.file_name());
-            let file_type = entry.file_type().ok()?;
+            let file_type = entry.file_type().map_err(|_| "dir-unreadable")?;
             if file_type.is_dir() {
                 if hideable_prefix(&child) {
                     stack.push((entry.path(), child));
@@ -1950,7 +2096,7 @@ fn enumerate_new_directory(rel: &Path, abs: &Path) -> Option<NewDirEntries> {
             }
         }
     }
-    Some(entries)
+    Ok(entries)
 }
 
 /// Can the domain walk pass through `abs` right now? Listing needs the read
@@ -1958,7 +2104,7 @@ fn enumerate_new_directory(rel: &Path, abs: &Path) -> Option<NewDirEntries> {
 /// directory left readable but not searchable (`r--`, or an ACL denying search)
 /// poisons the walk just as `chmod 000` does. A directory already gone hides
 /// nothing; an empty one has no child to stat and poisons nothing.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
 fn walkable(abs: &Path) -> bool {
     match std::fs::read_dir(abs) {
         Ok(mut listing) => match listing.next() {
@@ -1973,8 +2119,13 @@ fn walkable(abs: &Path) -> bool {
 /// Any other backend: no arm-before-deliver guarantee is known, so every
 /// hideable path collapses.
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
-fn new_directory_entries(_rel: &Path, _abs: &Path, _kind: EventKind) -> Option<NewDirEntries> {
-    None
+fn new_directory_entries(
+    _rel: &Path,
+    _abs: &Path,
+    _kind: EventKind,
+    _rearmed: bool,
+) -> Result<NewDirEntries, &'static str> {
+    Err("dir-event-unsupported")
 }
 
 /// The serial an event on `name` (a path under [`COOKIE_DIR`]) sights for
@@ -2091,6 +2242,18 @@ pub(crate) fn apply(
             }
         },
         Pending::Paths(paths) => paths,
+        Pending::Updates {
+            paths,
+            removed_prefixes,
+        } => {
+            let mut merged: BTreeSet<PathBuf> = paths.into_iter().collect();
+            for prefix in &removed_prefixes {
+                for rel in cache.members_under(prefix) {
+                    merged.insert(rel);
+                }
+            }
+            merged.into_iter().collect()
+        }
     };
     // §6.7: the domain config governs membership and version, so a FOREIGN
     // edit of it cannot be folded as an ordinary leaf — the overlay would
@@ -2455,16 +2618,27 @@ mod tests {
         std::fs::write(root.join("data.json"), "{}\n").unwrap();
         std::fs::create_dir(root.join(".git")).unwrap();
 
-        // A directory renamed in hides its children on every backend.
+        // A directory renamed in collapses where the backend does not arm
+        // before delivery (macOS/other); on Linux/Android `vendor/notify`
+        // recursively arms the moved-in directory before delivering
+        // `RenameMode::To`, so it is enumerated without collapsing.
         let mut s = FeedState::default();
         s.admit(
             Path::new("new"),
             &root.join("new"),
             EventKind::Modify(ModifyKind::Name(RenameMode::To)),
         );
-        assert_eq!(s.doubt, Some(RescanCause::MissedEvent));
-        assert_eq!(s.rescans.as_slice(), &[RescanCause::MissedEvent][..]);
-        assert!(s.dirty.is_empty());
+        if cfg!(any(target_os = "linux", target_os = "android")) {
+            assert_eq!(
+                s.doubt, None,
+                "inotify arms moved-in directory before delivery"
+            );
+            assert!(s.rescans.is_empty());
+        } else {
+            assert_eq!(s.doubt, Some(RescanCause::MissedEvent));
+            assert_eq!(s.rescans.as_slice(), &[RescanCause::MissedEvent][..]);
+            assert!(s.dirty.is_empty());
+        }
 
         // A directory CREATE is enumerated where the backend covers the
         // directory before the handler lists it: FSEvents' prefix stream has
@@ -2499,18 +2673,18 @@ mod tests {
             &root.join("cloned"),
             EventKind::Create(CreateKind::Folder),
         );
-        // A metadata change on a listable directory (FSEvents coalesces mode
-        // and xattr flags onto new directories) hides nothing there.
+        // A metadata change on a walkable already-watched directory hides
+        // nothing on FSEvents or inotify.
         let mut meta = FeedState::default();
         meta.admit(
             Path::new("new"),
             &root.join("new"),
             EventKind::Modify(ModifyKind::Metadata(notify::event::MetadataKind::Any)),
         );
-        if cfg!(target_os = "macos") {
+        if enumerates {
             assert_eq!(
                 meta.doubt, None,
-                "FSEvents: a listable directory's metadata is no gap"
+                "walkable directory metadata change is no gap"
             );
         } else {
             assert_eq!(meta.doubt, Some(RescanCause::MissedEvent));
@@ -4214,5 +4388,252 @@ mod tests {
             rebaseline.as_secs() < 2,
             "two-file re-baseline stayed in the fixture envelope: {rebaseline:?}"
         );
+    }
+
+    /// On Linux/Android, `IN_ATTRIB | IN_ISDIR` on a watched walkable directory
+    /// (e.g. `chmod`, `utimensat`, git checkout) must not collapse the feed to
+    /// `MissedEvent`.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn inotify_directory_metadata_change_on_walkable_dir_does_not_collapse() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().canonicalize().unwrap().join("ws");
+        std::fs::create_dir_all(ws.join("notes")).unwrap();
+        std::fs::write(ws.join("notes/a.md"), "# A\n").unwrap();
+
+        let feed = WorkspaceFeed::start(&ws, fs::stable::FeedGen::default()).expect("watcher");
+        assert_eq!(
+            feed.cookie_barrier(&ws, Duration::from_secs(5)),
+            CookieOutcome::Seen
+        );
+        let _ = feed.take();
+
+        std::fs::set_permissions(ws.join("notes"), std::fs::Permissions::from_mode(0o750)).unwrap();
+        std::fs::set_permissions(ws.join("notes"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            feed.cookie_barrier(&ws, Duration::from_secs(5)),
+            CookieOutcome::Seen,
+            "walkable directory metadata change must not leave doubt open"
+        );
+        assert!(
+            feed.rescan_record().is_empty(),
+            "walkable IN_ATTRIB|IN_ISDIR must not record MissedEvent: {:?}",
+            feed.rescan_record()
+        );
+        assert_eq!(feed.take(), Pending::Clean);
+    }
+
+    /// On Linux/Android, renaming a directory into, within, and out of a
+    /// watched workspace updates the resident memo accurately without
+    /// collapsing to `MissedEvent`, and subsequent edits inside the renamed
+    /// subtree arrive through the newly armed watches.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn inotify_directory_rename_in_within_and_out_updates_memo_without_collapse() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let ws = base.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("seed.md"), "# Seed\n").unwrap();
+
+        let ws_root = fs::WorkspaceRoot(ws.clone());
+        let feed_gen = fs::stable::FeedGen::default();
+        let feed = WorkspaceFeed::start(&ws, feed_gen.clone()).expect("watcher");
+        let mut cache = fs::DomainCache::with_feed(feed_gen);
+        cache.root(&ws_root).unwrap();
+        assert_eq!(
+            feed.cookie_barrier(&ws, Duration::from_secs(5)),
+            CookieOutcome::Seen
+        );
+        let _ = feed.take();
+
+        // 1. Move a directory IN from outside the workspace.
+        let staging = base.join("staging");
+        std::fs::create_dir_all(staging.join("sub")).unwrap();
+        std::fs::write(staging.join("a.md"), "# A\n").unwrap();
+        std::fs::write(staging.join("sub/b.md"), "# B\n").unwrap();
+        std::fs::rename(&staging, ws.join("imported")).unwrap();
+        assert_eq!(
+            feed.cookie_barrier(&ws, Duration::from_secs(5)),
+            CookieOutcome::Seen,
+            "rename-in must not collapse on inotify"
+        );
+        assert!(feed.rescan_record().is_empty());
+        let applied = apply(&ws_root, &mut cache, feed.take());
+        assert!(
+            matches!(applied, Applied::Members(n) if n >= 2),
+            "{applied:?}"
+        );
+        assert_eq!(
+            cache.overlay_root().unwrap(),
+            fs::DomainCache::new().root(&ws_root).unwrap(),
+            "memo must match disk after rename-in"
+        );
+
+        // Subsequent write inside the moved-in subtree must arrive via watch.
+        std::fs::write(ws.join("imported/sub/b.md"), "# B2\n").unwrap();
+        assert_eq!(
+            feed.cookie_barrier(&ws, Duration::from_secs(5)),
+            CookieOutcome::Seen
+        );
+        let _ = apply(&ws_root, &mut cache, feed.take());
+        assert_eq!(
+            cache.overlay_root().unwrap(),
+            fs::DomainCache::new().root(&ws_root).unwrap(),
+            "moved-in subtree must be armed for later writes"
+        );
+
+        // 2. Rename the directory WITHIN the workspace.
+        std::fs::rename(ws.join("imported"), ws.join("renamed")).unwrap();
+        assert_eq!(
+            feed.cookie_barrier(&ws, Duration::from_secs(5)),
+            CookieOutcome::Seen,
+            "in-workspace directory rename must not collapse on inotify"
+        );
+        assert!(feed.rescan_record().is_empty());
+        let _ = apply(&ws_root, &mut cache, feed.take());
+        assert_eq!(
+            cache.overlay_root().unwrap(),
+            fs::DomainCache::new().root(&ws_root).unwrap(),
+            "memo must drop old prefix and add new prefix after rename-within"
+        );
+
+        // Subsequent write inside the renamed subtree must arrive via watch.
+        std::fs::write(ws.join("renamed/sub/c.md"), "# C\n").unwrap();
+        assert_eq!(
+            feed.cookie_barrier(&ws, Duration::from_secs(5)),
+            CookieOutcome::Seen
+        );
+        let _ = apply(&ws_root, &mut cache, feed.take());
+        assert_eq!(
+            cache.overlay_root().unwrap(),
+            fs::DomainCache::new().root(&ws_root).unwrap(),
+            "renamed subtree must stay armed for later writes"
+        );
+
+        // 3. Move the directory OUT of the workspace.
+        std::fs::rename(ws.join("renamed"), base.join("evicted")).unwrap();
+        assert_eq!(
+            feed.cookie_barrier(&ws, Duration::from_secs(5)),
+            CookieOutcome::Seen,
+            "rename-out must not collapse on inotify"
+        );
+        assert!(feed.rescan_record().is_empty());
+        let _ = apply(&ws_root, &mut cache, feed.take());
+        assert_eq!(
+            cache.overlay_root().unwrap(),
+            fs::DomainCache::new().root(&ws_root).unwrap(),
+            "memo must remove departed prefix after rename-out"
+        );
+    }
+
+    /// On Linux/Android, restoring permissions on an unwalkable directory
+    /// (`0755 -> 000/0444 -> 0755`, and an initially unwatched `000 -> 0755`
+    /// created after watch start) collapses on lock-out, then re-arms its
+    /// subtree before delivering `IN_ATTRIB`, enumerates its revealed children,
+    /// and catches subsequent writes inside it.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn inotify_unwalkable_directory_restore_rearms_and_enumerates() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        for (label, mode) in [("chmod-000", 0o000), ("chmod-0444", 0o444)] {
+            let dir = tempfile::tempdir().unwrap();
+            let ws = dir.path().canonicalize().unwrap().join("ws");
+            std::fs::create_dir_all(ws.join("secret/nested")).unwrap();
+            std::fs::write(ws.join("seed.md"), "# Seed\n").unwrap();
+            std::fs::write(ws.join("secret/nested/hidden.md"), "# Hidden\n").unwrap();
+
+            let feed = WorkspaceFeed::start(&ws, fs::stable::FeedGen::default()).expect("watcher");
+            assert_eq!(
+                feed.cookie_barrier(&ws, Duration::from_secs(5)),
+                CookieOutcome::Seen,
+                "{label}: initial barrier"
+            );
+            let _ = feed.take();
+
+            std::fs::set_permissions(ws.join("secret"), std::fs::Permissions::from_mode(mode))
+                .unwrap();
+            let blocked = std::fs::symlink_metadata(ws.join("secret/nested/hidden.md")).is_err();
+            if !blocked {
+                // Running as root (CAP_DAC_OVERRIDE): permissions do not block.
+                std::fs::set_permissions(ws.join("secret"), std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+                continue;
+            }
+            // Wait for the lock-out IN_ATTRIB to land and collapse the feed.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !feed.in_doubt() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(
+                feed.take(),
+                Pending::All(RescanCause::MissedEvent),
+                "{label}: locking out directory must collapse"
+            );
+
+            // Restore permissions: IN_ATTRIB re-arms and enumerates.
+            std::fs::set_permissions(ws.join("secret"), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            assert_eq!(
+                feed.cookie_barrier(&ws, Duration::from_secs(5)),
+                CookieOutcome::Seen,
+                "{label}: restore barrier"
+            );
+            let pending = feed.take();
+            let has_hidden = match &pending {
+                Pending::Paths(paths) | Pending::Updates { paths, .. } => paths
+                    .iter()
+                    .any(|p| p == Path::new("secret/nested/hidden.md")),
+                Pending::All(_) => true,
+                Pending::Clean => false,
+            };
+            assert!(
+                has_hidden,
+                "{label}: restoring directory must surface hidden.md, got {pending:?}"
+            );
+
+            // Subsequent write inside the newly armed nested directory arrives.
+            std::fs::write(ws.join("secret/nested/later.md"), "# Later\n").unwrap();
+            assert_eq!(
+                feed.cookie_barrier(&ws, Duration::from_secs(5)),
+                CookieOutcome::Seen,
+                "{label}: post-restore write barrier"
+            );
+            match feed.take() {
+                Pending::Paths(paths) | Pending::Updates { paths, .. } => {
+                    assert!(
+                        paths
+                            .iter()
+                            .any(|p| p == Path::new("secret/nested/later.md")),
+                        "{label}: post-restore write missed: {paths:?}"
+                    );
+                }
+                other => panic!("{label}: expected paths for post-restore write, got {other:?}"),
+            }
+        }
+    }
+
+    /// Renaming in a directory whose subtree exceeds [`NEW_DIR_ENUM_CAP`] still
+    /// collapses conservatively to `RescanCause::MissedEvent`.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn rename_in_past_enum_cap_collapses_as_missed_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("big");
+        std::fs::create_dir(&big).unwrap();
+        for i in 0..=NEW_DIR_ENUM_CAP {
+            std::fs::write(big.join(format!("f{i}.md")), "# x\n").unwrap();
+        }
+        let mut s = FeedState::default();
+        s.admit(
+            Path::new("big"),
+            &big,
+            EventKind::Modify(ModifyKind::Name(RenameMode::To)),
+        );
+        assert_eq!(s.doubt, Some(RescanCause::MissedEvent));
+        assert!(s.dirty.is_empty());
     }
 }

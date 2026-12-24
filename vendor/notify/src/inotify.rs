@@ -9,7 +9,7 @@ use super::{Config, Error, ErrorKind, EventHandler, RecursiveMode, Result, Watch
 use crate::{bounded, unbounded, BoundSender, Receiver, Sender};
 use inotify as inotify_sys;
 use inotify_sys::{EventMask, Inotify, WatchDescriptor, WatchMask};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::ffi::OsStr;
 use std::ops::Bound;
@@ -22,6 +22,21 @@ use walkdir::WalkDir;
 
 const INOTIFY: mio::Token = mio::Token(0);
 const MESSAGE: mio::Token = mio::Token(1);
+
+/// `Event::info()` tag attached on Linux/Android when an `IN_ATTRIB` event on a
+/// directory caused the watcher to re-arm a previously unwatched or
+/// incompletely-watched subtree before delivery (e.g. `chmod 000/0444 -> 0755`).
+// meridian-rs patch: lets `WorkspaceFeed` distinguish a normal metadata change
+// on an already-watched walkable directory from a permission transition that
+// may have revealed unwatched children.
+pub const INOTIFY_REARMED_INFO: &str = "inotify-rearmed";
+
+/// `Event::info()` tag attached on Linux/Android to `MOVED_FROM` / `MOVED_TO`
+/// events that carried `IN_ISDIR`.
+// meridian-rs patch: lets `WorkspaceFeed` distinguish a directory rename-out
+// (which must invalidate cached members under that prefix) from a regular file
+// rename (such as atomic `.tmp -> .md` writes).
+pub const INOTIFY_DIR_INFO: &str = "inotify-dir";
 
 // The EventLoop will set up a mio::Poll and use it to wait for the following:
 //
@@ -40,6 +55,12 @@ struct EventLoop {
     /// PathBuf -> (WatchDescriptor, WatchMask, is_recursive, is_dir)
     watches: BTreeMap<PathBuf, (WatchDescriptor, WatchMask, bool, bool)>,
     paths: HashMap<WatchDescriptor, PathBuf>,
+    /// Watched directories whose subtree could not be fully walked or armed
+    /// (e.g. `chmod 0444`, readable but not searchable). Cleared and re-armed on
+    /// the next `IN_ATTRIB | IN_ISDIR`.
+    // meridian-rs patch: tracks incomplete directory watches across permission
+    // transitions so normal `IN_ATTRIB` on healthy directories need not collapse.
+    incomplete_watches: HashSet<PathBuf>,
     rename_event: Option<Event>,
     follow_links: bool,
     // meridian-rs patch: skip dot-prefixed subdirectories during recursive
@@ -165,6 +186,19 @@ fn is_dot_name(name: &OsStr) -> bool {
     name.as_encoded_bytes().starts_with(b".")
 }
 
+// meridian-rs patch: probe both read (readdir) and search (lstat of one child)
+// permission on `abs` so `chmod 0444` directories are flagged incomplete.
+fn is_walkable_dir(abs: &Path) -> bool {
+    match std::fs::read_dir(abs) {
+        Ok(mut listing) => match listing.next() {
+            Some(Ok(entry)) => std::fs::symlink_metadata(entry.path()).is_ok(),
+            Some(Err(_)) => false,
+            None => true,
+        },
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
 #[inline]
 fn add_watch_by_event(
     path: &PathBuf,
@@ -227,6 +261,7 @@ impl EventLoop {
             event_handler,
             watches: BTreeMap::new(),
             paths: HashMap::new(),
+            incomplete_watches: HashSet::new(),
             rename_event: None,
             follow_links,
             skip_dot_dirs,
@@ -372,21 +407,28 @@ impl EventLoop {
                         if event.mask.contains(EventMask::MOVED_FROM) {
                             remove_watch_by_event(&path, &self.watches, &mut remove_watches);
 
-                            let event = Event::new(EventKind::Modify(ModifyKind::Name(
+                            let mut moved_from = Event::new(EventKind::Modify(ModifyKind::Name(
                                 RenameMode::From,
                             )))
                             .add_path(path.clone())
                             .set_tracker(event.cookie as usize);
+                            if event.mask.contains(EventMask::ISDIR) {
+                                moved_from = moved_from.set_info(INOTIFY_DIR_INFO);
+                            }
 
-                            self.rename_event = Some(event.clone());
+                            self.rename_event = Some(moved_from.clone());
 
-                            evs.push(event);
+                            evs.push(moved_from);
                         } else if event.mask.contains(EventMask::MOVED_TO) {
-                            evs.push(
+                            let is_dir = event.mask.contains(EventMask::ISDIR);
+                            let mut moved_to =
                                 Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::To)))
                                     .set_tracker(event.cookie as usize)
-                                    .add_path(path.clone()),
-                            );
+                                    .add_path(path.clone());
+                            if is_dir {
+                                moved_to = moved_to.set_info(INOTIFY_DIR_INFO);
+                            }
+                            evs.push(moved_to);
 
                             let trackers_match =
                                 self.rename_event.as_ref().and_then(|e| e.tracker())
@@ -394,14 +436,16 @@ impl EventLoop {
 
                             if trackers_match {
                                 let rename_event = self.rename_event.take().unwrap(); // unwrap is safe because `rename_event` must be set at this point
-                                evs.push(
-                                    Event::new(EventKind::Modify(ModifyKind::Name(
-                                        RenameMode::Both,
-                                    )))
-                                    .set_tracker(event.cookie as usize)
-                                    .add_some_path(rename_event.paths.first().cloned())
-                                    .add_path(path.clone()),
-                                );
+                                let mut moved_both = Event::new(EventKind::Modify(
+                                    ModifyKind::Name(RenameMode::Both),
+                                ))
+                                .set_tracker(event.cookie as usize)
+                                .add_some_path(rename_event.paths.first().cloned())
+                                .add_path(path.clone());
+                                if is_dir {
+                                    moved_both = moved_both.set_info(INOTIFY_DIR_INFO);
+                                }
+                                evs.push(moved_both);
                             }
                             add_watch_by_event(
                                 &path,
@@ -491,12 +535,44 @@ impl EventLoop {
                             );
                         }
                         if event.mask.contains(EventMask::ATTRIB) {
-                            evs.push(
-                                Event::new(EventKind::Modify(ModifyKind::Metadata(
-                                    MetadataKind::Any,
-                                )))
-                                .add_path(path.clone()),
-                            );
+                            let mut ev = Event::new(EventKind::Modify(ModifyKind::Metadata(
+                                MetadataKind::Any,
+                            )))
+                            .add_path(path.clone());
+                            // meridian-rs patch: if a directory transitions out
+                            // of an unwatched or incomplete state (e.g.
+                            // `chmod 000/0444 -> 0755`), re-arm its subtree
+                            // before delivery and tag the event so `feed`
+                            // enumerates any newly revealed children; if a
+                            // watched directory just became unwalkable, record
+                            // it as incomplete for the eventual restore.
+                            let is_dir = event.mask.contains(EventMask::ISDIR)
+                                || self.watches.get(&path).is_some_and(|&(_, _, _, d)| d);
+                            if is_dir
+                                && !(self.skip_dot_dirs
+                                    && path.file_name().is_some_and(is_dot_name))
+                            {
+                                let was_unwatched = !self.watches.contains_key(&path);
+                                let was_incomplete = self.incomplete_watches.remove(&path);
+                                if was_unwatched || was_incomplete {
+                                    let parent_recursive = path.parent().is_some_and(|p| {
+                                        self.watches
+                                            .get(p)
+                                            .is_some_and(|&(_, _, is_rec, _)| is_rec)
+                                    });
+                                    let self_recursive = self
+                                        .watches
+                                        .get(&path)
+                                        .is_some_and(|&(_, _, is_rec, _)| is_rec);
+                                    if parent_recursive || self_recursive {
+                                        add_watches.push(path.clone());
+                                    }
+                                    ev = ev.set_info(INOTIFY_REARMED_INFO);
+                                } else if !is_walkable_dir(&path) {
+                                    self.incomplete_watches.insert(path.clone());
+                                }
+                            }
+                            evs.push(ev);
                         }
                         if event.mask.contains(EventMask::OPEN) {
                             evs.push(
@@ -551,6 +627,11 @@ impl EventLoop {
             if let Err(add_watch_error) = self.add_watch(path.clone(), true, false) {
                 let limit = matches!(add_watch_error.kind, ErrorKind::MaxFilesWatch);
                 if limit || std::fs::symlink_metadata(&path).is_ok() {
+                    if let Some(parent) = path.parent() {
+                        if self.watches.contains_key(parent) {
+                            self.incomplete_watches.insert(parent.to_path_buf());
+                        }
+                    }
                     deliver.push(Err(add_watch_error));
                 }
                 // After the limit is reached every next call answers the same
@@ -596,7 +677,7 @@ impl EventLoop {
         //   that vanished between `readdir` buffering `d_type` and
         //   `inotify_add_watch`, while still failing for the root (`depth == 0`).
         let skip_dot_dirs = self.skip_dot_dirs;
-        for entry in WalkDir::new(path)
+        for entry_res in WalkDir::new(path)
             .follow_links(self.follow_links)
             .into_iter()
             .filter_entry(move |e| {
@@ -604,12 +685,34 @@ impl EventLoop {
                     || e.depth() == 0
                     || !(e.file_type().is_dir() && is_dot_name(e.file_name()))
             })
-            .filter_map(filter_dir)
         {
+            let entry = match entry_res {
+                Ok(e) => {
+                    if !e.file_type().is_dir() {
+                        continue;
+                    }
+                    e
+                }
+                Err(e) => {
+                    let vanished = e.io_error().is_some_and(|io_err| {
+                        io_err.kind() == std::io::ErrorKind::NotFound
+                            || io_err.raw_os_error() == Some(libc::ENOTDIR)
+                    });
+                    if !vanished {
+                        if let Some(p) = e.path() {
+                            self.incomplete_watches.insert(p.to_path_buf());
+                            if let Some(parent) = p.parent() {
+                                self.incomplete_watches.insert(parent.to_path_buf());
+                            }
+                        }
+                    }
+                    continue;
+                }
+            };
             let depth = entry.depth();
             let entry_path = entry.into_path();
             before_add(&entry_path, depth);
-            match self.add_single_watch(entry_path, is_recursive, watch_self, true) {
+            match self.add_single_watch(entry_path.clone(), is_recursive, watch_self, true) {
                 Ok(()) => {}
                 Err(e)
                     if depth > 0
@@ -622,7 +725,13 @@ impl EventLoop {
                 {
                     continue;
                 }
-                Err(e) => return Err(e),
+                Err(e) => {
+                    self.incomplete_watches.insert(entry_path.clone());
+                    if let Some(parent) = entry_path.parent() {
+                        self.incomplete_watches.insert(parent.to_path_buf());
+                    }
+                    return Err(e);
+                }
             }
             watch_self = false;
         }
@@ -776,9 +885,13 @@ impl EventLoop {
     // (`a/b/c` before `a/b-c`). Upstream scans every watch descriptor per
     // removed directory, which costs the whole watch set each time.
     fn remove_watch(&mut self, path: PathBuf, remove_recursive: bool) -> Result<()> {
+        self.incomplete_watches.remove(&path);
         match self.watches.remove(&path) {
             None => return Err(Error::watch_not_found().add_path(path)),
             Some((w, _, is_recursive, _)) => {
+                if is_recursive || remove_recursive {
+                    self.incomplete_watches.retain(|p| !p.starts_with(&path));
+                }
                 if let Some(ref mut inotify) = self.inotify {
                     let mut inotify_watches = inotify.watches();
                     log::trace!("removing inotify watch for {path:?}, remove_recursive: {remove_recursive:?}");
@@ -853,21 +966,10 @@ impl EventLoop {
             }
             self.watches.clear();
             self.paths.clear();
+            self.incomplete_watches.clear();
         }
         Ok(())
     }
-}
-
-/// return `DirEntry` when it is a directory
-// meridian-rs patch: check `DirEntry::file_type().is_dir()` (d_type) instead
-// of `DirEntry::metadata()` (which forces an `lstat` on every file).
-fn filter_dir(e: walkdir::Result<walkdir::DirEntry>) -> Option<walkdir::DirEntry> {
-    if let Ok(e) = e {
-        if e.file_type().is_dir() {
-            return Some(e);
-        }
-    }
-    None
 }
 
 impl INotifyWatcher {

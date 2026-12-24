@@ -2402,6 +2402,21 @@ impl DomainCache {
         Ok(true)
     }
 
+    /// Member paths currently in the resident memo under directory `prefix`
+    /// (`rel.starts_with(prefix)`). Used when a directory is removed or renamed
+    /// away so its departed members leave the overlay without a full-tree sweep.
+    #[must_use]
+    pub fn members_under(&self, prefix: &Path) -> Vec<PathBuf> {
+        self.leaves
+            .range::<Path, _>((
+                std::ops::Bound::Included(prefix),
+                std::ops::Bound::Unbounded,
+            ))
+            .take_while(|(rel, _)| rel.starts_with(prefix))
+            .map(|(rel, _)| rel.clone())
+            .collect()
+    }
+
     /// Own-write overlay, membership half (merkle-spec §6.1): a domain-config
     /// write knows the Domain it just wrote — impose that generation on the
     /// overlay's current leaves. Departed members drop; version and ignore
