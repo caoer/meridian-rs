@@ -2789,7 +2789,7 @@ mod tests {
                 s.doubt, None,
                 "inotify arms moved-in directory before delivery"
             );
-            assert!(s.rescans.is_empty());
+            assert_eq!(s.rescans, Vec::<RescanCause>::new());
         } else {
             assert_eq!(s.doubt, Some(RescanCause::MissedEvent));
             assert_eq!(s.rescans.as_slice(), &[RescanCause::MissedEvent][..]);
@@ -4616,7 +4616,7 @@ mod tests {
             CookieOutcome::Seen,
             "rename-in must not collapse on inotify"
         );
-        assert!(feed.rescan_record().is_empty());
+        assert_eq!(feed.rescan_record(), Vec::<RescanCause>::new());
         let applied = apply(&ws_root, &mut cache, feed.take());
         assert!(
             matches!(applied, Applied::Members(n) if n >= 2),
@@ -4648,7 +4648,7 @@ mod tests {
             CookieOutcome::Seen,
             "in-workspace directory rename must not collapse on inotify"
         );
-        assert!(feed.rescan_record().is_empty());
+        assert_eq!(feed.rescan_record(), Vec::<RescanCause>::new());
         let _ = apply(&ws_root, &mut cache, feed.take());
         assert_eq!(
             cache.overlay_root().unwrap(),
@@ -4676,7 +4676,7 @@ mod tests {
             CookieOutcome::Seen,
             "rename-out must not collapse on inotify"
         );
-        assert!(feed.rescan_record().is_empty());
+        assert_eq!(feed.rescan_record(), Vec::<RescanCause>::new());
         let _ = apply(&ws_root, &mut cache, feed.take());
         assert_eq!(
             cache.overlay_root().unwrap(),
@@ -4887,7 +4887,7 @@ mod tests {
             CookieOutcome::Seen,
             "remove_dir_all must not collapse"
         );
-        assert!(feed.rescan_record().is_empty());
+        assert_eq!(feed.rescan_record(), Vec::<RescanCause>::new());
         let _ = apply(&ws_root, &mut cache, feed.take());
         assert_eq!(
             cache.overlay_root().unwrap(),
@@ -5024,7 +5024,10 @@ mod tests {
         let ws_root = fs::WorkspaceRoot(ws.clone());
         let mut cache = fs::DomainCache::new();
         let _ = cache.root(&ws_root).unwrap();
-        assert!(cache.members_under(Path::new("meridian")).is_empty());
+        assert_eq!(
+            cache.members_under(Path::new("meridian")),
+            Vec::<PathBuf>::new()
+        );
 
         std::fs::remove_dir_all(ws.join("meridian")).unwrap();
         let applied = apply(
@@ -5040,7 +5043,7 @@ mod tests {
 
     /// In-place directory replacement (`mv dir dir.old && mv new dir` or
     /// `rm -rf dir && mkdir dir`) where `abs` already holds a replacement
-    /// directory when `Remove(Folder)` or `RenameMode::From` (is_dir) arrives
+    /// directory when `Remove(Folder)` or `RenameMode::From` (`is_dir`) arrives
     /// must record a removed prefix instead of collapsing as unsupported.
     #[test]
     fn in_place_dir_replacement_records_removed_prefix_without_collapse() {
