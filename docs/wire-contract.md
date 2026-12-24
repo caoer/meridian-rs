@@ -1442,7 +1442,11 @@ it is `mrd daemon`.
   its sql caches. Past 5 s it abandons the try and serves on.
 - **The commit.** The successor answers `{"adopted":true}`; the resident
   answers `{"released":true}` and exits 0 without saving and without removing
-  the socket, pidfile or pointer. No `adopted` within 5 s → the resident
+  the socket, pidfile or pointer. It ends the process without freeing its
+  corpus state: freeing an engine whose heap the kernel swapped out pages
+  all of it back in first (an eager engine with gigabytes in swap held its
+  desk in D-state for minutes), and nothing that drop would release is the
+  resident's any more. No `adopted` within 5 s → the resident
   answers `{"aborted":true}` and serves on with its own copies of every
   descriptor. The successor serves on `released`, or on a connection closed
   with neither word after its `adopted` (the resident died holding the

@@ -1846,6 +1846,17 @@ impl RunningServer {
         self.stop();
     }
 
+    /// Stop serving after a successor took over and end the process without
+    /// dropping the registry (`docs/wire-contract.md` §A.3, The commit): the
+    /// successor owns every file, and freeing an eager engine's heap pages
+    /// every swapped-out byte of it back in first. `before_exit` runs after
+    /// the stop, for the host's own last work (the cache sweeper's join).
+    pub fn exit_after_handover(mut self, before_exit: impl FnOnce()) -> ! {
+        self.stop();
+        before_exit();
+        std::process::exit(0)
+    }
+
     fn stop(&mut self) {
         if self.shutdown.swap(true, Ordering::SeqCst) {
             return; // already stopped
