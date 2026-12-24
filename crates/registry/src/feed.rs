@@ -1753,8 +1753,21 @@ impl FeedState {
             }
             return;
         }
+        let dir_capable = matches!(
+            kind,
+            EventKind::Create(CreateKind::Folder)
+                | EventKind::Modify(ModifyKind::Metadata(_) | ModifyKind::Name(RenameMode::To))
+        );
         let dir_event = matches!(kind, EventKind::Create(CreateKind::Folder))
-            || matches!(disk, DiskState::Dir)
+            || (matches!(disk, DiskState::Dir)
+                && (dir_capable
+                    || !matches!(
+                        kind,
+                        EventKind::Remove(RemoveKind::File)
+                            | EventKind::Modify(ModifyKind::Data(_))
+                            | EventKind::Access(AccessKind::Close(AccessMode::Write))
+                            | EventKind::Modify(ModifyKind::Name(RenameMode::From))
+                    )))
             || (matches!(disk, DiskState::Unreadable)
                 && (hints.rearmed
                     || (hints.is_dir
@@ -2109,6 +2122,12 @@ fn new_directory_entries(
 /// reader.
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
 fn enumerate_new_directory(rel: &Path, abs: &Path) -> Result<NewDirEntries, &'static str> {
+    match std::fs::symlink_metadata(abs) {
+        Ok(meta) if meta.file_type().is_symlink() => return Err("dir-contains-symlink"),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(NewDirEntries::default()),
+        Err(_) => return Err("dir-unreadable"),
+    }
     let mut entries = NewDirEntries::default();
     let mut entries_seen = 0usize;
     let mut stack = vec![(abs.to_path_buf(), rel.to_path_buf())];
@@ -2177,7 +2196,7 @@ fn walkable(abs: &Path) -> bool {
                 match entry {
                     Ok(entry) => match std::fs::symlink_metadata(entry.path()) {
                         Ok(_) => return true,
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                         Err(_) => return false,
                     },
                     Err(_) => return false,

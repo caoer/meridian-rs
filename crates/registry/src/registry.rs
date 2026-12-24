@@ -1224,6 +1224,7 @@ fn apply_pending(
         return None;
     }
     let root = fs::WorkspaceRoot(workspace.to_path_buf());
+    let was_pending_all = matches!(pending, feed::Pending::All(_));
     let outcome = feed::apply(&root, memo, pending);
     match &outcome {
         feed::Applied::Members(0) => {}
@@ -1242,10 +1243,10 @@ fn apply_pending(
             );
         }
         feed::Applied::Sweep(cause) => {
-            // Apply-born sweeps (§6.7 domain-config) get their probe-surface
-            // record here — a taken `Pending::All` was already recorded by
-            // its own collapse.
-            if matches!(cause, feed::RescanCause::DomainConfig) {
+            // Apply-born sweeps (§6.7 domain-config, or removed-prefix DIRTY_CAP
+            // overflow) get their probe-surface record here — a taken
+            // `Pending::All` was already recorded by its own collapse.
+            if !was_pending_all {
                 feed.note_rescan(*cause);
             }
             timing::say!(

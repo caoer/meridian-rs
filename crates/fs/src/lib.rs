@@ -9782,7 +9782,10 @@ mod stable_trust_tests {
         std::fs::write(root.0.join("notes-2/c.md"), "# C\n").unwrap();
 
         let mut cache = DomainCache::new();
-        assert!(cache.members_under(Path::new("notes")).is_empty());
+        assert_eq!(
+            cache.members_under(Path::new("notes")),
+            Vec::<PathBuf>::new()
+        );
 
         let _ = cache.root(&root).unwrap();
         assert_eq!(
@@ -9797,7 +9800,10 @@ mod stable_trust_tests {
             cache.members_under(Path::new("notes-2")),
             vec![PathBuf::from("notes-2/c.md")]
         );
-        assert!(cache.members_under(Path::new("missing")).is_empty());
+        assert_eq!(
+            cache.members_under(Path::new("missing")),
+            Vec::<PathBuf>::new()
+        );
         assert_eq!(
             cache.members_under_capped(Path::new("notes"), 2),
             Some(vec![

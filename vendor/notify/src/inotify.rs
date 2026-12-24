@@ -187,12 +187,24 @@ fn is_dot_name(name: &OsStr) -> bool {
     name.as_encoded_bytes().starts_with(b".")
 }
 
+// meridian-rs patch: distinguish a genuinely vanished path (`ENOENT` /
+// `ENOTDIR`) from an existing path behind an unsearchable ancestor (`EACCES`)
+// so transient parent `chmod 000/0444` never swallows watch-arm errors.
+fn is_vanished(path: &Path) -> bool {
+    matches!(
+        std::fs::symlink_metadata(path),
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                || e.raw_os_error() == Some(libc::ENOTDIR)
+    )
+}
+
 // meridian-rs patch: probe both read and search permission on `abs` so
-// `chmod 0444` directories are flagged incomplete. Fast-path via a single
-// `faccessat(..., R_OK | X_OK, AT_EACCESS)` syscall avoids opening and
-// listing every healthy directory on initial watch and runtime `IN_ATTRIB`;
-// only fall back to `read_dir` on `EACCES` (preserving empty-dir semantics)
-// while skipping transient `ENOENT` on vanished children.
+// `chmod 0444`/`0470` directories are flagged incomplete even when empty.
+// Single `faccessat(..., R_OK | X_OK, AT_EACCESS)` syscall avoids opening and
+// listing healthy directories on initial watch and runtime `IN_ATTRIB`,
+// falling back to `read_dir` only if `faccessat` is unsupported (`ENOSYS` /
+// `EINVAL`) or the path contains an interior NUL.
 fn is_walkable_dir(abs: &Path) -> bool {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
@@ -214,6 +226,9 @@ fn is_walkable_dir(abs: &Path) -> bool {
         if err.kind() == std::io::ErrorKind::NotFound {
             return true;
         }
+        if !matches!(err.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL)) {
+            return false;
+        }
     }
     match std::fs::read_dir(abs) {
         Ok(listing) => {
@@ -221,7 +236,7 @@ fn is_walkable_dir(abs: &Path) -> bool {
                 match entry {
                     Ok(entry) => match std::fs::symlink_metadata(entry.path()) {
                         Ok(_) => return true,
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                         Err(_) => return false,
                     },
                     Err(_) => return false,
@@ -479,13 +494,14 @@ impl EventLoop {
 
                             if trackers_match {
                                 let rename_event = self.rename_event.take().unwrap(); // unwrap is safe because `rename_event` must be set at this point
-                                let moved_both = Event::new(EventKind::Modify(
-                                    ModifyKind::Name(RenameMode::Both),
-                                ))
-                                .set_tracker(event.cookie as usize)
-                                .add_some_path(rename_event.paths.first().cloned())
-                                .add_path(path.clone());
-                                evs.push(moved_both);
+                                evs.push(
+                                    Event::new(EventKind::Modify(ModifyKind::Name(
+                                        RenameMode::Both,
+                                    )))
+                                    .set_tracker(event.cookie as usize)
+                                    .add_some_path(rename_event.paths.first().cloned())
+                                    .add_path(path.clone()),
+                                );
                             }
                             add_watch_by_event(
                                 &path,
@@ -617,8 +633,9 @@ impl EventLoop {
                                         .is_some_and(|&(_, _, is_rec, _)| is_rec);
                                     if parent_recursive || self_recursive {
                                         let was_unwatched = !self.watches.contains_key(&path);
-                                        let was_incomplete = self.incomplete_watches.remove(&path);
+                                        let was_incomplete = self.has_incomplete_under(&path);
                                         if was_unwatched || was_incomplete {
+                                            self.clear_incomplete_prefix(&path);
                                             add_watches.push(path.clone());
                                             ev = ev.set_info(INOTIFY_REARMED_INFO);
                                         }
@@ -684,15 +701,20 @@ impl EventLoop {
         while let Some(path) = add_iter.next() {
             if let Err(add_watch_error) = self.add_watch(path.clone(), true, false) {
                 let limit = matches!(add_watch_error.kind, ErrorKind::MaxFilesWatch);
-                let exists = std::fs::symlink_metadata(&path).is_ok();
+                let exists = !is_vanished(&path);
                 if limit || exists {
                     // meridian-rs patch: `add_watch_entries` already records
                     // failing child paths in `incomplete_watches`; only insert
                     // the top-level `path` here if `MaxFilesWatch` aborted the
                     // walk early or `path` itself failed to arm (never
-                    // poisoning an already-watched healthy parent).
+                    // poisoning an already-watched healthy parent). Also mark
+                    // any unwalkable watched ancestor so restoring `+x` on a
+                    // locked parent re-arms the subtree.
                     if exists && (limit || !self.watches.contains_key(&path)) {
-                        self.incomplete_watches.insert(path);
+                        self.incomplete_watches.insert(path.clone());
+                    }
+                    if exists {
+                        self.mark_unwalkable_ancestors(&path);
                     }
                     deliver.push(Err(add_watch_error));
                 }
@@ -702,7 +724,7 @@ impl EventLoop {
                 // not armed.
                 if limit {
                     for rest in add_iter {
-                        if std::fs::symlink_metadata(&rest).is_ok() {
+                        if !is_vanished(&rest) {
                             self.incomplete_watches.insert(rest);
                         }
                     }
@@ -716,17 +738,34 @@ impl EventLoop {
         self.add_watch_entries(path, is_recursive, watch_self, |_, _| {})
     }
 
-    // meridian-rs patch: record a failing path (and its parent only when the
-    // parent itself is unwalkable) in `incomplete_watches`.
+    // meridian-rs patch: walk watched ancestors of `path` and record any that
+    // are currently unwalkable in `incomplete_watches` so a later `IN_ATTRIB`
+    // restoring them re-arms the subtree.
+    fn mark_unwalkable_ancestors(&mut self, path: &Path) {
+        let mut cur = path.parent();
+        while let Some(anc) = cur {
+            if self.watches.contains_key(anc) {
+                if !self.incomplete_watches.contains(anc) && !is_walkable_dir(anc) {
+                    self.incomplete_watches.insert(anc.to_path_buf());
+                }
+            }
+            cur = anc.parent();
+        }
+    }
+
+    // meridian-rs patch: record a failing path in `incomplete_watches`. When a
+    // nested entry (`depth > 0`) failed under an unwalkable parent, record only
+    // the parent so un-stat'able regular files never leak in `incomplete_watches`.
     fn mark_incomplete(&mut self, path: &Path, depth: usize) {
-        self.incomplete_watches.insert(path.to_path_buf());
         if depth > 0 {
             if let Some(parent) = path.parent() {
-                if !self.incomplete_watches.contains(parent) && !is_walkable_dir(parent) {
+                if !is_walkable_dir(parent) {
                     self.incomplete_watches.insert(parent.to_path_buf());
+                    return;
                 }
             }
         }
+        self.incomplete_watches.insert(path.to_path_buf());
     }
 
     fn add_watch_entries<F>(
@@ -742,8 +781,9 @@ impl EventLoop {
         let root_is_dir = match metadata(&path) {
             Ok(meta) => meta.is_dir(),
             Err(e) => {
-                if std::fs::symlink_metadata(&path).is_ok() {
-                    self.incomplete_watches.insert(path);
+                if !is_vanished(&path) {
+                    self.incomplete_watches.insert(path.clone());
+                    self.mark_unwalkable_ancestors(&path);
                 }
                 return Err(Error::io_watch(e));
             }
@@ -790,10 +830,11 @@ impl EventLoop {
                     e
                 }
                 Err(e) => {
-                    let vanished = e.io_error().is_some_and(|io_err| {
-                        io_err.kind() == std::io::ErrorKind::NotFound
-                            || io_err.raw_os_error() == Some(libc::ENOTDIR)
-                    });
+                    let vanished = e.depth() > 0
+                        && e.io_error().is_some_and(|io_err| {
+                            io_err.kind() == std::io::ErrorKind::NotFound
+                                || io_err.raw_os_error() == Some(libc::ENOTDIR)
+                        });
                     if !vanished {
                         let depth = e.depth();
                         if let Some(p) = e.path() {
@@ -994,6 +1035,14 @@ impl EventLoop {
         } else {
             Ok(())
         }
+    }
+
+    // meridian-rs patch: O(log M) check for any incomplete path at or under `path`.
+    fn has_incomplete_under(&self, path: &Path) -> bool {
+        self.incomplete_watches
+            .range::<Path, _>((Bound::Included(path), Bound::Unbounded))
+            .next()
+            .is_some_and(|p| p.starts_with(path))
     }
 
     // meridian-rs patch: O(log M + k) prefix removal from `incomplete_watches`.
