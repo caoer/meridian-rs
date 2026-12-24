@@ -2071,10 +2071,9 @@ mod tests {
                     .unwrap()
                     .unwrap();
                 seen_limits.push(rows[0][0].as_str().unwrap_or_default().to_owned());
-                Err::<(), _>(view::ViewError::Duckdb(duckdb::Error::DuckDBFailure(
-                    duckdb::ffi::Error::new(1),
-                    Some("Out of Memory Error: failed to pin block of size 1.0 MiB".to_owned()),
-                )))
+                s.connection()
+                    .execute_batch("SELECT error('failed to pin block of size 1.0 MiB')")
+                    .map_err(view::ViewError::from)
             })
             .expect_err("must stop at compact_cap");
         assert_eq!(err.limit, Some(compact_cap));
@@ -2093,11 +2092,10 @@ mod tests {
         // When self.cap < cap_override, self.cap still binds.
         let tight = crate::residency::SqlEscalation::new(None, 384u64 << 20);
         let err_tight = tight
-            .run_capped(&mut store, Some(compact_cap), |_| {
-                Err::<(), _>(view::ViewError::Duckdb(duckdb::Error::DuckDBFailure(
-                    duckdb::ffi::Error::new(1),
-                    Some("Out of Memory Error: failed to pin block of size 1.0 MiB".to_owned()),
-                )))
+            .run_capped(&mut store, Some(compact_cap), |s| {
+                s.connection()
+                    .execute_batch("SELECT error('failed to pin block of size 1.0 MiB')")
+                    .map_err(view::ViewError::from)
             })
             .expect_err("must stop at self.cap");
         assert_eq!(err_tight.limit, Some(384u64 << 20));
@@ -2135,11 +2133,10 @@ mod tests {
         let mut store =
             SqlStore::open_limited_with_max_threads(&file, Some(256 << 20), Some(2)).expect("open");
         let err =
-            crate::sql_op::append_escalating_capped(&reg, &mut store, Some(512 << 20), |_| {
-                Err::<(), _>(view::ViewError::Duckdb(duckdb::Error::DuckDBFailure(
-                    duckdb::ffi::Error::new(1),
-                    Some("Out of Memory Error: failed to pin block of size 1.0 MiB".to_owned()),
-                )))
+            crate::sql_op::append_escalating_capped(&reg, &mut store, Some(512 << 20), |s| {
+                s.connection()
+                    .execute_batch("SELECT error('failed to pin block of size 1.0 MiB')")
+                    .map_err(view::ViewError::from)
             })
             .expect_err("must refuse at compaction cap");
         let cause = err.cause.unwrap_or_default();
