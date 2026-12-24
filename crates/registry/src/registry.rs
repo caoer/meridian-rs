@@ -11320,8 +11320,8 @@ mod engine_tests {
     fn unlocked_floor_sweep_retries_beyond_two_invalidations_without_locked_fallback() {
         let dir = tempfile::tempdir().unwrap();
         let ws = dir.path().join("ws");
-        std::fs::create_dir_all(&ws).unwrap();
-        std::fs::write(ws.join("a.md"), "# A\n").unwrap();
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("a.md"), "# A\n").unwrap();
         let canonical = workspace::canonicalize(&ws).unwrap();
         let reg = Arc::new(Registry::new(
             StateStore::new(dir.path().join("state.json")),
@@ -11339,10 +11339,8 @@ mod engine_tests {
         // a concurrent reader can acquire `Mutex<DomainCache>` immediately.
         let (first_arrived_tx, mut arrived_rx) = std::sync::mpsc::channel();
         let (mut release_tx, first_release_rx) = std::sync::mpsc::channel();
-        reg.pause_in_floor_sweep
-            .lock()
-            .unwrap()
-            .insert(canonical.clone(), (first_arrived_tx, first_release_rx));
+        *reg.pause_in_floor_sweep.lock().unwrap() =
+            Some((canonical.clone(), first_arrived_tx, first_release_rx));
         let reg_bg = Arc::clone(&reg);
         let ws_bg = canonical.clone();
         let cache_bg = Arc::clone(&cache);
@@ -11360,11 +11358,8 @@ mod engine_tests {
                 if round < 2 {
                     let (next_arrived_tx, next_arrived_rx) = std::sync::mpsc::channel();
                     let (next_release_tx, next_release_rx) = std::sync::mpsc::channel();
-                    reg_bg
-                        .pause_in_floor_sweep
-                        .lock()
-                        .unwrap()
-                        .insert(ws_bg.clone(), (next_arrived_tx, next_release_rx));
+                    *reg_bg.pause_in_floor_sweep.lock().unwrap() =
+                        Some((ws_bg.clone(), next_arrived_tx, next_release_rx));
                     let _ = release_tx.send(());
                     arrived_rx = next_arrived_rx;
                     release_tx = next_release_tx;
@@ -11385,8 +11380,8 @@ mod engine_tests {
     fn unlocked_floor_sweep_returns_would_block_when_all_attempts_invalidate() {
         let dir = tempfile::tempdir().unwrap();
         let ws = dir.path().join("ws");
-        std::fs::create_dir_all(&ws).unwrap();
-        std::fs::write(ws.join("a.md"), "# A\n").unwrap();
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("a.md"), "# A\n").unwrap();
         let canonical = workspace::canonicalize(&ws).unwrap();
         let reg = Arc::new(Registry::new(
             StateStore::new(dir.path().join("state.json")),
@@ -11400,10 +11395,8 @@ mod engine_tests {
 
         let (first_arrived_tx, mut arrived_rx) = std::sync::mpsc::channel();
         let (mut release_tx, first_release_rx) = std::sync::mpsc::channel();
-        reg.pause_in_floor_sweep
-            .lock()
-            .unwrap()
-            .insert(canonical.clone(), (first_arrived_tx, first_release_rx));
+        *reg.pause_in_floor_sweep.lock().unwrap() =
+            Some((canonical.clone(), first_arrived_tx, first_release_rx));
         let reg_bg = Arc::clone(&reg);
         let ws_bg = canonical.clone();
         let cache_bg = Arc::clone(&cache);
@@ -11420,11 +11413,8 @@ mod engine_tests {
                 if round + 1 < Registry::MAX_UNLOCKED_SWEEP_ATTEMPTS {
                     let (next_arrived_tx, next_arrived_rx) = std::sync::mpsc::channel();
                     let (next_release_tx, next_release_rx) = std::sync::mpsc::channel();
-                    reg_bg
-                        .pause_in_floor_sweep
-                        .lock()
-                        .unwrap()
-                        .insert(ws_bg.clone(), (next_arrived_tx, next_release_rx));
+                    *reg_bg.pause_in_floor_sweep.lock().unwrap() =
+                        Some((ws_bg.clone(), next_arrived_tx, next_release_rx));
                     let _ = release_tx.send(());
                     arrived_rx = next_arrived_rx;
                     release_tx = next_release_tx;
