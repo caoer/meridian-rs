@@ -1339,9 +1339,10 @@ fn memo_pair(cache: &Arc<Mutex<fs::DomainCache>>) -> Result<(Root, LeafView), Bo
     Ok((Root(root.0), leaves))
 }
 
-/// The memo pass's refusal in the envelope [`wire_serve::ambient_root`] always
-/// answered with: wire `io_error`, cause carried (member refusals arrive
-/// pre-named by `fs::corpus_member_refusal`).
+/// Map a memo-pass `io::Error` into a wire error: `WouldBlock` becomes
+/// retryable `workspace_busy` (`message` carried); all other errors become
+/// wire `io_error` (`cause` carried; member refusals arrive pre-named by
+/// `fs::corpus_member_refusal`).
 fn io_error_body(e: &std::io::Error) -> Box<ErrorBody> {
     if e.kind() == std::io::ErrorKind::WouldBlock {
         let mut err = ErrorBody::new(ErrorCode::WorkspaceBusy);

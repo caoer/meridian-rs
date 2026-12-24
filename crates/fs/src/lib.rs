@@ -1656,7 +1656,7 @@ impl DomainCache {
 
         let skip: Option<std::collections::BTreeSet<PathBuf>> = if self.mut_seq == out.mut_seq {
             None
-        } else if self.domain_seen.is_none() || self.domain_seen.as_ref() == Some(&out.domain) {
+        } else if self.domain_seen.as_ref() == Some(&out.domain) {
             if let Some(paths) = self.recent_overlays_since(out.mut_seq) {
                 Some(paths)
             } else {
@@ -1763,6 +1763,13 @@ impl DomainCache {
         }
     }
 
+    fn clear_idle_overlay_tracking(&mut self) {
+        if self.recent_overlay_paths.capacity() > 0 {
+            self.recent_overlay_paths = std::collections::HashMap::new();
+            self.evicted_mut_seq = self.mut_seq;
+        }
+    }
+
     fn record_overlay_path(&mut self, rel: &Path) {
         self.mut_seq += 1;
         if self.active_sweeps.load(Ordering::Acquire) > 0 {
@@ -1770,16 +1777,20 @@ impl DomainCache {
                 *seq = self.mut_seq;
             } else {
                 if self.recent_overlay_paths.len() >= RECENT_OVERLAY_CAP {
-                    self.evicted_mut_seq = self.mut_seq;
-                    self.recent_overlay_paths.clear();
+                    // Evict the oldest half by sequence number so freshly started
+                    // overlapping sweeps keep their full skip set and never suffer
+                    // a synchronized cliff invalidation.
+                    let mut seqs: Vec<u64> = self.recent_overlay_paths.values().copied().collect();
+                    let mid = seqs.len() / 2;
+                    let (_, &mut cutoff, _) = seqs.select_nth_unstable(mid);
+                    self.recent_overlay_paths.retain(|_, seq| *seq > cutoff);
+                    self.evicted_mut_seq = self.evicted_mut_seq.max(cutoff);
                 }
                 self.recent_overlay_paths
                     .insert(rel.to_path_buf(), self.mut_seq);
             }
         } else {
-            if !self.recent_overlay_paths.is_empty() || self.recent_overlay_paths.capacity() > 0 {
-                self.recent_overlay_paths = std::collections::HashMap::new();
-            }
+            self.clear_idle_overlay_tracking();
             self.evicted_mut_seq = self.mut_seq;
         }
     }
@@ -9667,8 +9678,9 @@ mod stable_trust_tests {
         let prep = cache.prepare_root_sweep(&root, domain);
         let output = prep.run(&root).unwrap();
 
-        // Simulate > 4096 repeated overlays to a hot file while the sweep is in
-        // flight: deduplicated path tracking must NOT overflow or force Retry.
+        // Simulate 5,000 repeated overlays to a hot file while the sweep is in
+        // flight: deduplicated path tracking must keep one entry per path and
+        // commit cleanly without Retry.
         let mut last_hot = model::leaf_digest(b"# Hot v0\n");
         for i in 1..=5_000usize {
             last_hot = model::leaf_digest(format!("# Hot v{i}\n").as_bytes());
