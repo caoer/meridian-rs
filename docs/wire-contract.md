@@ -1423,9 +1423,10 @@ it is `mrd daemon`.
     `busy`. The line carries `busy`, what was still running: `"<n> request(s)
     in flight"` (connections that had not reached a request boundary — in
     dispatch, mid-line, or writing an answer its client does not read),
-    `"background work in a pass"`, `"a sql cache in use"` or `"a sql cache
-    rebuild running"`. The resident's
-    log line (`handover abandoned (busy: …)`) and the successor's (`the
+    `"background work in a pass"`, `"a sql cache in use"`, `"a sql cache
+    rebuild running"` or `"flushing subscribed workspace changes"`. The resident's
+    log line (`handover abandoned (busy: …)`, or `handover refused (busy: …)`
+    for the ask refused at once) and the successor's (`the
     serving daemon answered busy (…)`, with the try's number and the wait
     before the next) carry the same words. A caller that bounds the
     successor's start waits out warm-beside plus this schedule — up to 60 s
@@ -1462,9 +1463,8 @@ it is `mrd daemon`.
   exits with an error before writing `{"adopted":true}` stops warming and
   waiting promptly, closes and removes its own residency backing store under
   `<cache-root>/registry/backing/`, and leaves the serving daemon and its
-  backing store untouched. Dead-process, unlocked `raw-<pid>-*` directories
-  left by a `SIGKILL`ed or crashed successor are swept both when a subsequent
-  successor starts and on the serving daemon's reap pass.
+  backing store untouched. A `SIGKILL`ed or crashed successor's
+  store is swept as merkle §6.4 states.
 - **Why nothing is refused.** Neither the listening socket nor the lock is
   ever closed, re-bound or released: an flock belongs to the open file
   description, so the passed descriptor IS the held lock and no third daemon

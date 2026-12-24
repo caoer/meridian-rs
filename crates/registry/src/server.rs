@@ -746,8 +746,8 @@ fn take_singleton(dir: &Path) -> io::Result<DrawerLock> {
 }
 
 /// Load the state file into a registry, and sweep the residency stores dead
-/// processes left ([`clear_dead_stores`]).
-fn load_registry(config: &Config, dir: &Path) -> io::Result<Arc<Registry>> {
+/// processes left ([`clear_dead_stores`]). `owner` holds the singleton lock.
+fn load_registry(config: &Config, dir: &Path, owner: bool) -> io::Result<Arc<Registry>> {
     let store = StateStore::new(config.state_path.clone());
     // A registration whose directory is gone is not reloaded — HYGIENE,
     // not memory: a registration is ~150 bytes and warms nothing by
@@ -768,7 +768,7 @@ fn load_registry(config: &Config, dir: &Path) -> io::Result<Arc<Registry>> {
             gone.len()
         );
     }
-    clear_dead_stores(dir, None);
+    clear_dead_stores(dir, None, owner);
     // Born parked when the fixture asked for it: the floor goes up inside
     // the constructor, so no wall time exists between the activity clock
     // starting and the park — the reaper spawned later cannot observe an
@@ -807,15 +807,19 @@ fn pid_is_alive(pid: libc::pid_t) -> bool {
     io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
 }
 
-/// Remove residency stores under `<registry_dir>/backing/` whose owning
-/// process is confirmed dead (`ESRCH`) and whose advisory directory lock is
-/// unheld, keeping `own` and every live process's store untouched.
+/// Remove residency stores under `<registry_dir>/backing/` whose advisory
+/// directory lock is unheld and whose owning process is confirmed dead
+/// (`ESRCH`), keeping `own` and every live process's store untouched.
 ///
-/// Safe without holding the singleton lock (a successor starting beside a
+/// `owner` holds the singleton lock at its start: there the unheld lock alone
+/// decides, so a store whose pid another process has since taken is removed
+/// too. A successor still warming holds its store's lock.
+///
+/// Without `owner`, safe without holding the singleton lock (a successor starting beside a
 /// serving daemon, or a resident's reaper sweep): a live resident — even an
 /// older build that does not hold a per-store `DrawerLock` — is skipped by
 /// [`pid_is_alive`] before any lock or removal is attempted.
-fn clear_dead_stores(registry_dir: &Path, own: Option<&Path>) {
+fn clear_dead_stores(registry_dir: &Path, own: Option<&Path>, owner: bool) {
     let backing = registry_dir.join("backing");
     let backing = std::fs::canonicalize(&backing).unwrap_or(backing);
     let Ok(entries) = std::fs::read_dir(&backing) else {
@@ -836,7 +840,7 @@ fn clear_dead_stores(registry_dir: &Path, own: Option<&Path>) {
         let Some(pid) = name.to_str().and_then(parse_raw_store_pid) else {
             continue;
         };
-        if pid_is_alive(pid) {
+        if !owner && pid_is_alive(pid) {
             continue;
         }
         // Hold the directory's advisory lock while removing it so two
@@ -1530,7 +1534,7 @@ impl RunningServer {
         );
         let dir = prepare_dirs(&config)?;
         let singleton = take_singleton(&dir)?;
-        let registry = load_registry(&config, &dir)?;
+        let registry = load_registry(&config, &dir, true)?;
         Self::bind_and_serve(config, registry, singleton)
     }
 
@@ -1586,7 +1590,7 @@ impl RunningServer {
         // Beside a serving daemon: live residency stores stay, dead-process
         // unlocked leftovers are swept, and nothing here writes the state file
         // or a cache drawer until the commit.
-        let registry = load_registry(&config, &dir)?;
+        let registry = load_registry(&config, &dir, false)?;
         let mut abort_store = AbortStoreOnDrop::new(&registry);
         let mut busy = 0u32;
         let mut retry = succession::BUSY_RETRY;
@@ -1622,7 +1626,7 @@ impl RunningServer {
                     let singleton = take_singleton(&dir)?;
                     let server = Self::bind_and_serve(config, Arc::clone(&registry), singleton)?;
                     abort_store.disarm();
-                    clear_dead_stores(&dir, registry.residency_store_dir().as_deref());
+                    clear_dead_stores(&dir, registry.residency_store_dir().as_deref(), true);
                     return Ok(server);
                 }
                 Offer::Warm {
@@ -1669,7 +1673,6 @@ impl RunningServer {
                     let server =
                         Self::serve(config, Arc::clone(&registry), listener, singleton, conns)?;
                     abort_store.disarm();
-                    clear_dead_stores(&dir, registry.residency_store_dir().as_deref());
                     return Ok(server);
                 }
             }
@@ -1845,7 +1848,7 @@ impl RunningServer {
         }
         // The listener closes first: the succession's copy here, the accept
         // loop's own when that thread ends. The singleton lock is released
-        // last, after the final save. Closing it waits out a grant in flight,
+        // last, after the final save. Closing it waits out a grant past its drain,
         // so a push thread that sees the shutdown flag also sees whether this
         // daemon handed over, and flushes its last frames if it did.
         self.succession.close_listener();
@@ -2248,7 +2251,11 @@ fn spawn_reaper(
             }
             // Reclaim dead-process backing stores (e.g. a successor killed
             // with SIGKILL or crashed) without touching live stores.
-            clear_dead_stores(&registry_dir, registry.residency_store_dir().as_deref());
+            clear_dead_stores(
+                &registry_dir,
+                registry.residency_store_dir().as_deref(),
+                false,
+            );
             // The host floor's tick: memo and ring growth since the last
             // publish or eviction reaches the floor here (merkle-spec §6.4).
             registry.charge_floor();
@@ -5557,22 +5564,34 @@ mod residency_activation_tests {
         server.shutdown();
     }
 
+    /// A crashed daemon's store goes at the next start, with a host or
+    /// without, whoever holds its pid number now; a store whose owner still
+    /// holds its lock, as a warming successor does, stays.
     #[test]
-    fn a_start_without_a_host_sweeps_a_dead_store_and_keeps_a_live_ones() {
-        let tmp = TempDir::new().unwrap();
-        let mut config = config(&tmp);
-        config.residency_host_bytes = 0;
-        let backing = config.registry_dir().join("backing");
-        let dead = backing.join(format!("raw-{}-0-0", dead_pid()));
-        // A successor still warming: a live process, this one.
-        let live = backing.join(format!("raw-{}-0-0", std::process::id()));
-        std::fs::create_dir_all(&dead).unwrap();
-        std::fs::create_dir_all(&live).unwrap();
+    fn a_start_sweeps_every_unlocked_store_and_keeps_a_held_one() {
+        for budget in [0, 3 << 30] {
+            let tmp = TempDir::new().unwrap();
+            let mut config = config(&tmp);
+            config.residency_host_bytes = budget;
+            let backing = config.registry_dir().join("backing");
+            let dead = backing.join(format!("raw-{}-0-0", dead_pid()));
+            let recycled = backing.join(format!("raw-{}-0-0", std::process::id()));
+            std::fs::create_dir_all(&dead).unwrap();
+            std::fs::create_dir_all(&recycled).unwrap();
+            let warming = crate::raw_store::RawStore::new(&backing).unwrap();
 
-        let server = RunningServer::start(config).unwrap();
-        assert!(!dead.exists(), "a dead process's store is swept");
-        assert!(live.exists(), "a live process's store stays");
-        server.shutdown();
+            let server = RunningServer::start(config).unwrap();
+            assert!(!dead.exists(), "budget {budget}: a dead process's store");
+            assert!(
+                !recycled.exists(),
+                "budget {budget}: a recycled pid's store"
+            );
+            assert!(
+                warming.directory().is_dir(),
+                "budget {budget}: a held store"
+            );
+            server.shutdown();
+        }
     }
 
     /// A second daemon the singleton lock refuses leaves the running one's
@@ -5639,7 +5658,7 @@ mod residency_activation_tests {
         let unrelated = backing.join("keep-me");
         std::fs::create_dir_all(&unrelated).unwrap();
 
-        super::clear_dead_stores(&dir, None);
+        super::clear_dead_stores(&dir, None, false);
 
         assert!(!stale.exists(), "dead-pid backing store was swept");
         assert!(

@@ -49,7 +49,8 @@ pub(crate) const BUSY_RETRY: Duration = Duration::from_secs(2);
 pub(crate) const BUSY_RETRY_MAX: Duration = Duration::from_secs(60);
 
 /// How many `busy` answers the successor takes before it gives up. Each one
-/// held every caller of the resident for up to [`DRAIN_BOUND`].
+/// that reached the drain held every caller of the resident for up to
+/// [`DRAIN_BOUND`].
 pub(crate) const BUSY_TRIES: u32 = 12;
 
 /// How long the successor waits before it asks again when the resident
@@ -753,8 +754,9 @@ pub(crate) fn grant(
     }
     // A rebuild runs for minutes on a large root: no caller is held for a
     // drain that would only refuse. The drain asks again, for one that starts
-    // in between.
-    if registry.sql_compaction().is_running() {
+    // in between, and waits out a look that rebuilds nothing.
+    if registry.sql_compaction().is_rebuilding() {
+        timing::say!("registry: handover refused ({})", Undrained::SqlRebuild);
         return refuse(stream, registry, Undrained::SqlRebuild);
     }
     // One handover at a time.
@@ -1128,7 +1130,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (succession, registry) = resident_in(tmp.path());
         let (resident, successor) = UnixStream::pair().unwrap();
-        registry.sql_compaction().set_running(true);
+        registry.sql_compaction().set_running(true, true);
 
         let started = Instant::now();
         let request = r#"{"op":"handover","warm":[]}"#;
@@ -1149,17 +1151,17 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (succession, registry) = resident_in(tmp.path());
 
-        registry.sql_compaction().set_running(true);
+        registry.sql_compaction().set_running(true, false);
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 std::thread::sleep(Duration::from_millis(200));
-                registry.sql_compaction().set_running(false);
+                registry.sql_compaction().set_running(false, false);
             });
             assert!(drain(&succession, &registry, &[], None).is_ok());
             assert!(!registry.sql_compaction().is_running(), "it waited");
         });
 
-        registry.sql_compaction().set_running(true);
+        registry.sql_compaction().set_running(true, true);
         assert!(matches!(
             drain(&succession, &registry, &[], None),
             Err(Undrained::SqlRebuild)

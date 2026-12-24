@@ -2438,8 +2438,8 @@ impl Registry {
     }
 
     /// Close this daemon's residency store against further writes and remove
-    /// its backing directory immediately (used when a successor aborts before
-    /// taking over).
+    /// its backing directory immediately: a successor that aborts before taking
+    /// over, and a resident that handed over, as it exits.
     pub(crate) fn abort_residency_store(&self) {
         if let Some(host) = &self.residency {
             host.store.abort();

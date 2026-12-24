@@ -1467,10 +1467,11 @@ be read and checked. Keep a segment while any serving descriptor, baseline or
 operation references it; reclaim obsolete segments, compacting live records
 in bounded chunks without invalidating live handles. The daemon's host keeps its store under `<cache-root>/registry/backing/` as a
 process-scoped directory (`raw-<pid>-<time>-<serial>`) held under an exclusive
-advisory directory lock (`DrawerLock`). Every daemon at start, with a host or
-without, and a successor again at its commit, sweeps only `raw-<pid>-*`
-directories whose owning process is confirmed dead (`ESRCH`) and unlocked: a
-live process's store, a successor's still warming included, stays untouched. A
+advisory directory lock (`DrawerLock`). A daemon that holds the singleton lock at its start, with a host or
+without, removes every `raw-<pid>-*` directory whose lock is unheld, whoever
+holds that pid number now; a successor still warming holds its store's lock.
+A successor at its start, holding no singleton lock, removes only those whose
+owning process is also confirmed dead (`ESRCH`). A
 successor that is interrupted or fails before handover commit closes its store against
 further writes and removes its own directory immediately. A resident that
 handed over removes its own as it exits. The serving daemon's
