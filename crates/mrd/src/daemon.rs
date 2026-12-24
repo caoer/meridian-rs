@@ -230,7 +230,11 @@ fn spawn_sweeper(cache_root: PathBuf) -> Sweeper {
     let (stop, stopped) = mpsc::channel::<()>();
     let thread = thread::spawn(move || {
         loop {
-            crate::gc::maybe_auto_gc(&cache_root);
+            // A cache root that is gone is not swept: the stamp would recreate
+            // it, and the reaper is about to end this daemon for it.
+            if cache_root.is_dir() {
+                crate::gc::maybe_auto_gc(&cache_root);
+            }
             match stopped.recv_timeout(SWEEP_CHECK_INTERVAL) {
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,

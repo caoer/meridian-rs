@@ -260,6 +260,7 @@ fn a_daemon_whose_registry_dir_is_deleted_asks_to_exit() {
     let root = tmp.path().join("probe");
     let server = quiet_server(&root, None, Duration::from_millis(100));
     let ws = workspace(tmp.path(), &[("a.md", "# A\n")]);
+    server.registry().register(&ws);
     server.registry().warm_or_build(&ws).unwrap();
     // The warm queues one parsed save; let the saver land it before the
     // delete, so the only writes left are the ones a lost drawer must refuse.
@@ -289,6 +290,7 @@ fn a_daemon_whose_registry_dir_is_replaced_asks_to_exit() {
     let tmp = tempfile::tempdir().unwrap();
     let server = quiet_server(tmp.path(), None, Duration::from_millis(100));
     let ws = workspace(tmp.path(), &[("a.md", "# A\n")]);
+    server.registry().register(&ws);
     server.registry().warm_or_build(&ws).unwrap();
 
     let dir = tmp.path().join("registry");
@@ -296,6 +298,7 @@ fn a_daemon_whose_registry_dir_is_replaced_asks_to_exit() {
     fs::create_dir_all(&dir).unwrap();
     let theirs = "{\"another daemon's\": true}";
     fs::write(dir.join("state.json"), theirs).unwrap();
+    fs::write(dir.join("socket"), "/elsewhere/another.sock").unwrap();
     assert!(
         exit_requested_within(&server, Duration::from_secs(10)),
         "a daemon whose registry directory was replaced must ask to exit"
@@ -305,6 +308,10 @@ fn a_daemon_whose_registry_dir_is_replaced_asks_to_exit() {
         fs::read_to_string(dir.join("state.json")).unwrap(),
         theirs,
         "a stop after the drawer was replaced must not overwrite the new drawer's state"
+    );
+    assert!(
+        dir.join("socket").exists(),
+        "a stop after the drawer was replaced must not unlink the new drawer's socket pointer"
     );
 }
 

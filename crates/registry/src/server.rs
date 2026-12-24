@@ -1903,10 +1903,13 @@ impl RunningServer {
             self.succession.drain_pushing(Duration::from_secs(2));
             return;
         }
-        if self.drawer.lost() {
+        let lost = self.drawer.lost();
+        if lost {
             // The drawer is no longer this daemon's: the state file and the
             // checkpoints would land in a recreated tree or another daemon's
-            // drawer. The guarded unlinks below still run.
+            // drawer. The guarded unlinks below still run, but the pointer is
+            // left alone — it lives in the registry directory, so it is now
+            // another daemon's or nobody's.
             timing::say!(
                 "registry: registry directory {} is gone or replaced — shutdown saves no state",
                 self.drawer.dir.display()
@@ -1937,7 +1940,8 @@ impl RunningServer {
         // unlink, which narrows a successor's bind racing this stop to the
         // instant between that read and the unlink.
         let pid_file = self.socket_path.with_extension("pid");
-        for path in [&self.socket_path, &pid_file, &self.socket_pointer] {
+        let ours = [&self.socket_path, &pid_file, &self.socket_pointer];
+        for path in &ours[..if lost { 2 } else { 3 }] {
             if let Some(owner) = self.successor_owns_files() {
                 timing::say!(
                     "registry: shutdown leaves {} in place: {owner}",
