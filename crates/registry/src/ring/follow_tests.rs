@@ -397,7 +397,8 @@ fn a_follow_step_on_the_journal_tells_what_the_whole_leaf_view_tells() {
 /// actor-absent frame chained onto the commit's.
 #[test]
 fn a_change_absorbed_inside_a_door_is_told_after_the_commit() {
-    let doors: [(&str, fn(&mut World) -> Result<(), ErrorCode>); 3] = [
+    type Door = fn(&mut World) -> Result<(), ErrorCode>;
+    let doors: [(&str, Door); 3] = [
         ("a.md", |world| world.put("a.md")),
         ("born.md", |world| {
             world.create("born.md", body("born.md", 0))
