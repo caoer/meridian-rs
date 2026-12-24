@@ -2679,12 +2679,16 @@ impl DomainCache {
     /// commit's bytes before the commit overlays them.
     fn journal_own_leaf(&mut self, rel: &Path, own: Option<[u8; 32]>) {
         let memo = self.leaves.get(rel).map(|seen| seen.digest);
+        // Either domain: a path only the memo's admits (an outside config
+        // edit widened it since the mark) enters the tree, and must be folded
+        // back out of the chain.
+        let in_memo = self.domain_seen.as_ref().is_some_and(|d| d.contains(rel));
         let Some(journal) = &mut self.overlay_journal else {
             return;
         };
         if let Some(leaf) = journal.moved.get_mut(rel) {
             leaf.own = Some(own);
-        } else if memo != own && journal.domain.contains(rel) {
+        } else if memo != own && (in_memo || journal.domain.contains(rel)) {
             journal.moved.insert(
                 rel.to_path_buf(),
                 JournalLeaf {
@@ -8556,6 +8560,33 @@ mod domain_cache_tests {
         let moves = cache.overlay_moves().unwrap();
         assert_eq!(moves.root, cache.overlay_root().unwrap());
         assert_eq!(moves.moved.get(Path::new("drafts/x.md")), Some(&None));
+    }
+
+    /// An outside config edit widens the domain after the mark, and the commit
+    /// writes a path only the wider one admits: the chain, still under the
+    /// mark's domain, folds without it.
+    #[test]
+    fn the_chain_folds_under_the_domain_at_the_mark() {
+        use std::path::Path;
+        let config = "---\nignore:\n  - \"drafts/**\"\n---\n# Domain\n";
+        let (_tmp, root) = workspace(&[
+            ("a.md", b"# A\n".as_slice()),
+            ("meridian/domain.md", config.as_bytes()),
+        ]);
+        let mut cache = DomainCache::new();
+        let at_mark = cache.root(&root).unwrap();
+        cache.mark_overlay_moves();
+        fs::write(root.0.join("meridian/domain.md"), b"# Domain\n").unwrap();
+        cache.root(&root).unwrap();
+        cache
+            .overlay_leaf(Path::new("drafts/new.md"), model::leaf_digest(b"# New\n"))
+            .unwrap();
+        assert!(
+            cache
+                .leaf_digests()
+                .contains_key(Path::new("drafts/new.md"))
+        );
+        assert_eq!(cache.chain_root().unwrap(), at_mark);
     }
 
     /// Between doors the journal holds the members that differ from the mark:
