@@ -907,7 +907,7 @@ fn superseded_ledger_tracks_edits_tombstones_readds_bases_and_pinned_overlay() {
     );
     let mut index_docs = docs.clone();
     index_docs.insert("a.md".to_owned(), pending["a.md"].clone());
-    let ov_index = model::CorpusIndex::build(&index_docs);
+    let ov_index = crate::corpus_index(&index_docs);
     let ov_corpus = model::RootedCorpus::ambient(&index_docs);
     let mut overlay_g2 = read_g2
         .open_overlay(&pending, &ov_index, &ov_corpus, None, None)
@@ -1000,6 +1000,7 @@ fn superseded_ledger_tracks_edits_tombstones_readds_bases_and_pinned_overlay() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn in_place_v17_migration_backfills_superseded_and_replaces_views_idempotently() {
     let dir = tempfile::tempdir().expect("tmpdir");
     let file = tests::tmp_store(&dir);

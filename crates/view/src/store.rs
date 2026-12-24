@@ -2765,36 +2765,55 @@ impl SqlStore {
             &mut manifest,
         )?;
         self.body_text_rg = body_text_rg;
-        if let Some(doc_state) = &mut manifest.doc_state {
-            for path in &reproject {
-                if let Some(revision) = docs.revision(path) {
-                    doc_state.revs.insert(path.clone(), revision.0.clone());
-                }
-                doc_state.latest_gen.insert(path.clone(), counts.generation);
-            }
-            for path in &removed {
-                doc_state.latest_gen.insert(path.clone(), counts.generation);
-            }
-            if let Some(walk) = base {
-                for (member, live_rev) in &base_delta.reproject {
-                    let path = walk.members[*member].path.clone();
-                    doc_state.base_revs.insert(path.clone(), live_rev.clone());
-                    doc_state.base_latest_gen.insert(path, counts.generation);
-                }
-            }
-            for path in &base_delta.removed {
-                doc_state.base_revs.remove(path);
-                doc_state
-                    .base_latest_gen
-                    .insert(path.clone(), counts.generation);
-            }
-        }
+        Self::update_doc_manifest_after_append(
+            manifest.doc_state.as_mut(),
+            docs,
+            &reproject,
+            &removed,
+            base,
+            &base_delta,
+            counts.generation,
+        );
         manifest.remove_docs(&removed);
         manifest.rooted.refresh_all_witnesses(corpus, mounts);
         manifest.generation = counts.generation;
         self.manifest = Some(manifest);
         self.tighten_threads_if_needed(prev_max_rg_bytes)?;
         Ok(Some(counts))
+    }
+
+    fn update_doc_manifest_after_append(
+        doc_state: Option<&mut manifest::DocManifest>,
+        docs: &dyn model::catalog::DocumentCatalog,
+        reproject: &BTreeSet<String>,
+        removed: &[String],
+        base: Option<&BaseWalk<'_>>,
+        base_delta: &BaseDelta,
+        generation: i64,
+    ) {
+        let Some(doc_state) = doc_state else {
+            return;
+        };
+        for path in reproject {
+            if let Some(revision) = docs.revision(path) {
+                doc_state.revs.insert(path.clone(), revision.0.clone());
+            }
+            doc_state.latest_gen.insert(path.clone(), generation);
+        }
+        for path in removed {
+            doc_state.latest_gen.insert(path.clone(), generation);
+        }
+        if let Some(walk) = base {
+            for (member, live_rev) in &base_delta.reproject {
+                let path = walk.members[*member].path.clone();
+                doc_state.base_revs.insert(path.clone(), live_rev.clone());
+                doc_state.base_latest_gen.insert(path, generation);
+            }
+        }
+        for path in &base_delta.removed {
+            doc_state.base_revs.remove(path);
+            doc_state.base_latest_gen.insert(path.clone(), generation);
+        }
     }
 
     /// Diff `docs` against the manifest's pinned `(path -> file_rev)` map.
@@ -2896,20 +2915,6 @@ impl SqlStore {
         plan: AppendPlan<'_>,
         manifest: &mut Manifest,
     ) -> Result<BodyTextRg, ViewError> {
-        let AppendPlan {
-            docs,
-            reproject,
-            index,
-            corpus,
-            mounts,
-            exclusion,
-            base,
-            base_delta,
-            removed,
-            counts,
-            fingerprint,
-            base_fold,
-        } = plan;
         // Restore only the writer's required settings here. Other caller
         // settings retain the existing completion-time best-effort restore.
         // There is no exclusion with an executing query: later caller SETs
@@ -2926,7 +2931,7 @@ impl SqlStore {
         let mut body_text_txn = BodyTextTxn::new(self.body_text_rg);
         self.conn.execute_batch("BEGIN")?;
         let appended = (|| {
-            let generation = Value::BigInt(counts.generation);
+            let generation = Value::BigInt(plan.counts.generation);
             let mut rows = Rows::default();
             let mut seen = [0usize; 14];
             let mut staged_bytes = 0usize;
@@ -2937,7 +2942,7 @@ impl SqlStore {
                     return Ok(());
                 }
                 has_frontmatter |= !rows.frontmatter.is_empty();
-                fill_exclusions(rows, exclusion);
+                fill_exclusions(rows, plan.exclusion);
                 #[cfg(test)]
                 note_staged_body_bytes(rows);
                 self.append_batch_rows(
@@ -2953,9 +2958,9 @@ impl SqlStore {
                 Ok(())
             };
 
-            for path in reproject {
-                let aliases = with_document(docs, path, |doc| {
-                    collect_doc(path, doc, index, &mut rows, corpus, mounts);
+            for path in plan.reproject {
+                let aliases = with_document(plan.docs, path, |doc| {
+                    collect_doc(path, doc, plan.index, &mut rows, plan.corpus, plan.mounts);
                     model::doc_aliases(doc)
                 })?;
                 manifest.set_doc_aliases(path, aliases);
@@ -2970,8 +2975,8 @@ impl SqlStore {
             }
             // `.base` members stay borrowed from the caller's walk rather
             // than cloned into the delta before batching.
-            if let Some(walk) = base {
-                for &(member, _) in &base_delta.reproject {
+            if let Some(walk) = plan.base {
+                for &(member, _) in &plan.base_delta.reproject {
                     crate::collect_base(std::slice::from_ref(&walk.members[member]), &mut rows);
                     staged_bytes =
                         staged_bytes.saturating_add(newly_staged_bytes(&rows, &mut seen));
@@ -2984,27 +2989,11 @@ impl SqlStore {
             }
             flush(&mut rows, manifest)?;
             self.policy.check()?;
-            if counts.generation == 1 && has_frontmatter {
-                // Cluster cold-built / compacted frontmatter by `(key, path, ord)`
-                // so DuckDB row-group zonemaps prune key-filtered queries.
-                self.conn.execute_batch(
-                    "CREATE TABLE hist._frontmatter_sorted AS \
-                         SELECT * FROM hist.frontmatter ORDER BY key, path, ord; \
-                     DROP TABLE hist.frontmatter; \
-                     ALTER TABLE hist._frontmatter_sorted RENAME TO frontmatter;",
-                )?;
+            if plan.counts.generation == 1 && has_frontmatter {
+                self.cluster_frontmatter_cold()?;
             }
             self.policy.check()?;
-            self.append_tail(
-                reproject,
-                removed,
-                counts,
-                fingerprint,
-                base,
-                base_delta,
-                base_fold,
-                manifest.doc_state.as_ref(),
-            )?;
+            self.append_tail(&plan, manifest.doc_state.as_ref())?;
             self.policy.check()?;
             Ok(())
         })();
@@ -3335,24 +3324,60 @@ impl SqlStore {
         Ok(())
     }
 
+    /// Cluster cold-built / compacted `hist.frontmatter` by `(key, path, ord)`
+    /// so DuckDB row-group zonemaps prune key-filtered queries.
+    fn cluster_frontmatter_cold(&self) -> Result<(), ViewError> {
+        self.conn.execute_batch(
+            "CREATE TABLE hist._frontmatter_sorted AS \
+                 SELECT * FROM hist.frontmatter ORDER BY key, path, ord; \
+             DROP TABLE hist.frontmatter; \
+             ALTER TABLE hist._frontmatter_sorted RENAME TO frontmatter;",
+        )?;
+        Ok(())
+    }
+
+    fn append_superseded_rows<'a>(
+        &self,
+        table: &str,
+        paths: impl Iterator<Item = &'a str>,
+        prev_gens: &std::collections::HashMap<String, i64>,
+        generation: &Value,
+    ) -> Result<(), ViewError> {
+        if prev_gens.is_empty() {
+            return Ok(());
+        }
+        let mut sup: Option<duckdb::Appender<'_>> = None;
+        for path in paths {
+            if let Some(&prev_gen) = prev_gens.get(path) {
+                let app = match &mut sup {
+                    Some(app) => app,
+                    None => sup.insert(self.conn.appender_to_db(table, "hist")?),
+                };
+                let r = [
+                    Value::Text(path.to_owned()),
+                    Value::BigInt(prev_gen),
+                    generation.clone(),
+                ];
+                app.append_row(duckdb::appender_params_from_iter(r.iter()))?;
+            }
+        }
+        if let Some(mut app) = sup {
+            app.flush()?;
+        }
+        Ok(())
+    }
+
     /// Finish the same transaction after every live batch: tombstones,
     /// superseded ledger rows, then exactly one pin row last.
-    #[allow(clippy::too_many_arguments)]
     fn append_tail(
         &self,
-        reproject: &BTreeSet<String>,
-        removed: &[String],
-        counts: AppendCounts,
-        fingerprint: &str,
-        base: Option<&BaseWalk<'_>>,
-        base_delta: &BaseDelta,
-        base_fold: Option<&str>,
+        plan: &AppendPlan<'_>,
         doc_state: Option<&manifest::DocManifest>,
     ) -> Result<(), ViewError> {
-        let generation = Value::BigInt(counts.generation);
-        if !removed.is_empty() {
+        let generation = Value::BigInt(plan.counts.generation);
+        if !plan.removed.is_empty() {
             let mut app = self.conn.appender_to_db("doc", "hist")?;
-            for path in removed {
+            for path in plan.removed {
                 let r = [
                     Value::Text(path.clone()),
                     generation.clone(),
@@ -3365,9 +3390,9 @@ impl SqlStore {
             }
             app.flush()?;
         }
-        if !base_delta.removed.is_empty() {
+        if !plan.base_delta.removed.is_empty() {
             let mut app = self.conn.appender_to_db("base", "hist")?;
-            for path in &base_delta.removed {
+            for path in &plan.base_delta.removed {
                 let r = [
                     Value::Text(path.clone()),
                     generation.clone(),
@@ -3385,58 +3410,27 @@ impl SqlStore {
         }
 
         if let Some(doc_state) = doc_state {
-            if !doc_state.latest_gen.is_empty() {
-                let mut sup: Option<duckdb::Appender<'_>> = None;
-                for path in reproject
+            self.append_superseded_rows(
+                "doc_superseded",
+                plan.reproject
                     .iter()
                     .map(String::as_str)
-                    .chain(removed.iter().map(String::as_str))
-                {
-                    if let Some(&prev_gen) = doc_state.latest_gen.get(path) {
-                        let app = match &mut sup {
-                            Some(app) => app,
-                            None => sup.insert(self.conn.appender_to_db("doc_superseded", "hist")?),
-                        };
-                        let r = [
-                            Value::Text(path.to_owned()),
-                            Value::BigInt(prev_gen),
-                            generation.clone(),
-                        ];
-                        app.append_row(duckdb::appender_params_from_iter(r.iter()))?;
-                    }
-                }
-                if let Some(mut app) = sup {
-                    app.flush()?;
-                }
-            }
-            if !doc_state.base_latest_gen.is_empty() {
-                let mut sup: Option<duckdb::Appender<'_>> = None;
-                let reprojected_bases = base.into_iter().flat_map(|walk| {
-                    base_delta
-                        .reproject
-                        .iter()
-                        .map(|&(member, _)| walk.members[member].path.as_str())
-                });
-                for path in reprojected_bases.chain(base_delta.removed.iter().map(String::as_str)) {
-                    if let Some(&prev_gen) = doc_state.base_latest_gen.get(path) {
-                        let app = match &mut sup {
-                            Some(app) => app,
-                            None => {
-                                sup.insert(self.conn.appender_to_db("base_superseded", "hist")?)
-                            }
-                        };
-                        let r = [
-                            Value::Text(path.to_owned()),
-                            Value::BigInt(prev_gen),
-                            generation.clone(),
-                        ];
-                        app.append_row(duckdb::appender_params_from_iter(r.iter()))?;
-                    }
-                }
-                if let Some(mut app) = sup {
-                    app.flush()?;
-                }
-            }
+                    .chain(plan.removed.iter().map(String::as_str)),
+                &doc_state.latest_gen,
+                &generation,
+            )?;
+            let reprojected_bases = plan.base.into_iter().flat_map(|walk| {
+                plan.base_delta
+                    .reproject
+                    .iter()
+                    .map(|&(member, _)| walk.members[member].path.as_str())
+            });
+            self.append_superseded_rows(
+                "base_superseded",
+                reprojected_bases.chain(plan.base_delta.removed.iter().map(String::as_str)),
+                &doc_state.base_latest_gen,
+                &generation,
+            )?;
         }
 
         self.conn.execute(
@@ -3447,13 +3441,14 @@ impl SqlStore {
             duckdb::params_from_iter(
                 [
                     generation,
-                    Value::Text(fingerprint.to_owned()),
-                    Value::BigInt(i64_len(counts.added)),
-                    Value::BigInt(i64_len(counts.changed)),
-                    Value::BigInt(i64_len(counts.removed)),
+                    Value::Text(plan.fingerprint.to_owned()),
+                    Value::BigInt(i64_len(plan.counts.added)),
+                    Value::BigInt(i64_len(plan.counts.changed)),
+                    Value::BigInt(i64_len(plan.counts.removed)),
                     Value::Text(env!("CARGO_PKG_VERSION").to_owned()),
                     Value::BigInt(CACHE_SCHEMA_VERSION),
-                    base_fold.map_or(Value::Null, |f| Value::Text(f.to_owned())),
+                    plan.base_fold
+                        .map_or(Value::Null, |f| Value::Text(f.to_owned())),
                 ]
                 .iter(),
             ),
