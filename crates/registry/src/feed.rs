@@ -1764,9 +1764,10 @@ impl FeedState {
                     || !matches!(
                         kind,
                         EventKind::Remove(RemoveKind::File)
-                            | EventKind::Modify(ModifyKind::Data(_))
+                            | EventKind::Modify(
+                                ModifyKind::Data(_) | ModifyKind::Name(RenameMode::From)
+                            )
                             | EventKind::Access(AccessKind::Close(AccessMode::Write))
-                            | EventKind::Modify(ModifyKind::Name(RenameMode::From))
                     )))
             || (matches!(disk, DiskState::Unreadable)
                 && (hints.rearmed
