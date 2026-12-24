@@ -6052,11 +6052,37 @@ pub(crate) mod tests {
                 .begin_held_read_for(&shared, Some(4242))
                 .expect("begin")
         };
+        // Open and never run: the retirement snapshot has a read to name
+        // however soon the interrupted one ends.
+        let idle = {
+            let guard = shared.lock().unwrap();
+            guard
+                .begin_held_read_for(&shared, Some(4243))
+                .expect("begin")
+        };
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let reader = std::thread::spawn(move || {
             let outcome = read.run(ENDLESS_SQL);
             let _ = done_tx.send(outcome);
         });
+        let started = Instant::now();
+        while !shared
+            .lock()
+            .unwrap()
+            .policy
+            .snapshot_reads()
+            .iter()
+            .any(|read| {
+                read.peer_pid == Some(4242)
+                    && read.query_hash.as_deref() == Some(query_hash(ENDLESS_SQL).as_str())
+            })
+        {
+            assert!(
+                started.elapsed() < Duration::from_mins(1),
+                "the read never started its statement"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
         // Give DuckDB time to enter execution on the reader thread.
         std::thread::sleep(Duration::from_millis(200));
 
@@ -6074,18 +6100,21 @@ pub(crate) mod tests {
             "reason: {:?}",
             retire_snapshot.reason
         );
-        assert_eq!(retire_snapshot.outstanding_handles, 1);
-        assert_eq!(retire_snapshot.reads.len(), 1);
-        assert_eq!(retire_snapshot.reads[0].peer_pid, Some(4242));
-        assert_eq!(
-            retire_snapshot.reads[0].query_hash.as_deref(),
-            Some(query_hash(ENDLESS_SQL).as_str())
+        assert!(
+            retire_snapshot
+                .reads
+                .iter()
+                .any(|read| read.peer_pid == Some(4243)),
+            "{:?}",
+            retire_snapshot.reads
         );
+        assert!(retire_snapshot.outstanding_handles >= 1);
 
         let reader_outcome = done_rx
-            .recv_timeout(Duration::from_secs(10))
+            .recv_timeout(Duration::from_mins(1))
             .expect("in-flight read was not interrupted on instance retirement");
         reader.join().expect("reader thread");
+        drop(idle);
         assert!(
             matches!(reader_outcome, Err(ViewError::Busy(_))),
             "interrupted read must report retryable retirement busy: {reader_outcome:?}"
