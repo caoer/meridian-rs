@@ -3097,8 +3097,14 @@ fn read_movers(
 /// ([`guard`]) and the cached observation ([`DomainCache::observe`]).
 ///
 /// `rel` must be relative; an absolute or prefixed `rel` is `InvalidInput`.
+///
+/// # Errors
+/// Returns an `io::Error` if any path component contains NUL, `rel` is not
+/// relative, a component does not exist, or a symlink is encountered along
+/// `rel` (`ENOTDIR` for an intermediate symlink on Linux, `ELOOP` for a leaf
+/// symlink or on Darwin).
 #[cfg(unix)]
-pub(crate) fn open_nofollow(root: &Path, rel: &Path) -> io::Result<File> {
+pub fn open_nofollow(root: &Path, rel: &Path) -> io::Result<File> {
     use std::ffi::CString;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
@@ -3160,9 +3166,37 @@ pub(crate) fn open_nofollow(root: &Path, rel: &Path) -> io::Result<File> {
 
 /// Off unix there is no `O_NOFOLLOW`; the guarded walk has already refused
 /// symlinks, so only the walk→read race is uncovered here.
+///
+/// # Errors
+/// Propagates any error from [`File::open`].
 #[cfg(not(unix))]
-pub(crate) fn open_nofollow(root: &Path, rel: &Path) -> io::Result<File> {
+pub fn open_nofollow(root: &Path, rel: &Path) -> io::Result<File> {
     File::open(root.join(rel))
+}
+
+/// Read a workspace member without following any symlink below `root`.
+///
+/// Returns `Ok(None)` when the path is absent, is a non-regular file (e.g. a
+/// directory), or hits a symlink along `rel` (`ELOOP` or `ENOTDIR` on Unix).
+///
+/// # Errors
+/// Propagates non-absence I/O errors (such as permission denied or `EIO`).
+pub fn read_member_nofollow(root: &Path, rel: &Path) -> io::Result<Option<Vec<u8>>> {
+    let mut file = match open_nofollow(root, rel) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        #[cfg(unix)]
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => {
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    };
+    if !file.metadata()?.is_file() {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    io::Read::read_to_end(&mut file, &mut bytes)?;
+    Ok(Some(bytes))
 }
 
 /// Members below this count take the serial stat loop — thread spawn only
@@ -9713,5 +9747,35 @@ mod stable_trust_tests {
             Some(&model::leaf_digest(b"# A v2\n"))
         );
         assert_eq!(leaves.get(Path::new("hot.md")), Some(&last_hot));
+    }
+
+    #[test]
+    fn domain_cache_members_under_isolates_sibling_prefixes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = WorkspaceRoot(dir.path().canonicalize().unwrap());
+        std::fs::create_dir_all(root.0.join("notes/sub")).unwrap();
+        std::fs::create_dir_all(root.0.join("notes-2")).unwrap();
+        std::fs::write(root.0.join("notes.md"), "# Top\n").unwrap();
+        std::fs::write(root.0.join("notes/a.md"), "# A\n").unwrap();
+        std::fs::write(root.0.join("notes/sub/b.md"), "# B\n").unwrap();
+        std::fs::write(root.0.join("notes-2/c.md"), "# C\n").unwrap();
+
+        let mut cache = DomainCache::new();
+        assert!(cache.members_under(Path::new("notes")).is_empty());
+
+        let _ = cache.root(&root).unwrap();
+        assert_eq!(
+            cache.members_under(Path::new("notes")),
+            vec![PathBuf::from("notes/a.md"), PathBuf::from("notes/sub/b.md")]
+        );
+        assert_eq!(
+            cache.members_under(Path::new("notes/sub")),
+            vec![PathBuf::from("notes/sub/b.md")]
+        );
+        assert_eq!(
+            cache.members_under(Path::new("notes-2")),
+            vec![PathBuf::from("notes-2/c.md")]
+        );
+        assert!(cache.members_under(Path::new("missing")).is_empty());
     }
 }

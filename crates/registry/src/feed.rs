@@ -366,6 +366,76 @@ struct EventHints {
 }
 
 impl FeedSync {
+    /// Handle one event delivered by the `notify` watcher.
+    fn handle_notify_event(
+        &self,
+        root: &Path,
+        sentinel_prefix: &str,
+        event: notify::Result<notify::Event>,
+    ) {
+        let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        // One source at a time: while the helper feeds, this stream tells
+        // nothing, its errors and rescans included.
+        if s.helper {
+            return;
+        }
+        match event {
+            Ok(event) => {
+                if event.need_rescan() {
+                    self.overflowed(&mut s);
+                    return;
+                }
+                if !relevant(event.kind) {
+                    return;
+                }
+                // Linux inotify already delivers `RenameMode::From` and
+                // `RenameMode::To` with the same paths and `INOTIFY_DIR_INFO`
+                // before synthesizing `RenameMode::Both`; skip `Both` so
+                // in-workspace directory renames do not double-enumerate or
+                // double-evict.
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                if matches!(
+                    event.kind,
+                    EventKind::Modify(ModifyKind::Name(RenameMode::Both))
+                ) {
+                    return;
+                }
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                let hints = EventHints {
+                    rearmed: event.info() == Some(notify::inotify::INOTIFY_REARMED_INFO),
+                    is_dir: event.info() == Some(notify::inotify::INOTIFY_DIR_INFO),
+                };
+                #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                let hints = EventHints::default();
+                for path in &event.paths {
+                    let Ok(rel) = path.strip_prefix(root) else {
+                        continue;
+                    };
+                    s = self.path_event_with_hints(
+                        s,
+                        rel,
+                        path,
+                        event.kind,
+                        sentinel_prefix,
+                        hints,
+                    );
+                }
+                if s.doubt.is_some() {
+                    self.cookie.notify_all();
+                }
+            }
+            Err(err) => {
+                // A watcher error is event loss until proven otherwise.
+                timing::say!(
+                    "feed: missed-event (watcher-error: {err}) for {}",
+                    root.display()
+                );
+                s.collapse(RescanCause::MissedEvent);
+                self.cookie.notify_all();
+            }
+        }
+    }
+
     /// One path of one event from the feed's source, the state lock held and
     /// handed back.
     ///
@@ -893,55 +963,7 @@ impl WorkspaceFeed {
         let sentinel_prefix = format!("{token}-");
         let mut watcher = notify::RecommendedWatcher::new(
             move |event: notify::Result<notify::Event>| {
-                let mut s = sink.state.lock().unwrap_or_else(PoisonError::into_inner);
-                // One source at a time: while the helper feeds, this stream
-                // tells nothing, its errors and rescans included.
-                if s.helper {
-                    return;
-                }
-                match event {
-                    Ok(event) => {
-                        if event.need_rescan() {
-                            sink.overflowed(&mut s);
-                            return;
-                        }
-                        if !relevant(event.kind) {
-                            return;
-                        }
-                        #[cfg(any(target_os = "linux", target_os = "android"))]
-                        let hints = EventHints {
-                            rearmed: event.info() == Some(notify::inotify::INOTIFY_REARMED_INFO),
-                            is_dir: event.info() == Some(notify::inotify::INOTIFY_DIR_INFO),
-                        };
-                        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-                        let hints = EventHints::default();
-                        for path in &event.paths {
-                            let Ok(rel) = path.strip_prefix(&root) else {
-                                continue;
-                            };
-                            s = sink.path_event_with_hints(
-                                s,
-                                rel,
-                                path,
-                                event.kind,
-                                &sentinel_prefix,
-                                hints,
-                            );
-                        }
-                        if s.doubt.is_some() {
-                            sink.cookie.notify_all();
-                        }
-                    }
-                    Err(err) => {
-                        // A watcher error is event loss until proven otherwise.
-                        timing::say!(
-                            "feed: missed-event (watcher-error: {err}) for {}",
-                            root.display()
-                        );
-                        s.collapse(RescanCause::MissedEvent);
-                        sink.cookie.notify_all();
-                    }
-                }
+                sink.handle_notify_event(&root, &sentinel_prefix, event);
             },
             notify::Config::default()
                 .with_follow_symlinks(false)
@@ -1703,7 +1725,13 @@ impl FeedState {
             return;
         }
         let disk = probe_disk_state(abs);
-        if matches!(kind, EventKind::Create(CreateKind::Folder)) || matches!(disk, DiskState::Dir) {
+        let dir_event = matches!(kind, EventKind::Create(CreateKind::Folder))
+            || matches!(disk, DiskState::Dir)
+            || (matches!(disk, DiskState::Unreadable)
+                && (hints.rearmed
+                    || (hints.is_dir
+                        && matches!(kind, EventKind::Modify(ModifyKind::Name(RenameMode::To))))));
+        if dir_event {
             match new_directory_entries(rel, abs, kind, hints.rearmed) {
                 Ok(entries) => {
                     if is_base_candidate(rel) {
@@ -1743,12 +1771,7 @@ impl FeedState {
         self.admit_non_dir_planes(rel, kind, disk);
         if matches!(kind, EventKind::Remove(RemoveKind::Folder))
             || (hints.is_dir
-                && matches!(
-                    kind,
-                    EventKind::Modify(ModifyKind::Name(
-                        RenameMode::From | RenameMode::Both | RenameMode::Any
-                    ))
-                ))
+                && matches!(kind, EventKind::Modify(ModifyKind::Name(RenameMode::From))))
         {
             self.insert_removed_prefix(rel);
         }
@@ -2037,8 +2060,7 @@ fn new_directory_entries(
     }
     if matches!(
         kind,
-        EventKind::Create(CreateKind::Folder)
-            | EventKind::Modify(ModifyKind::Name(RenameMode::To | RenameMode::Both))
+        EventKind::Create(CreateKind::Folder) | EventKind::Modify(ModifyKind::Name(RenameMode::To))
     ) {
         return enumerate_new_directory(rel, abs);
     }
@@ -2083,7 +2105,11 @@ fn enumerate_new_directory(rel: &Path, abs: &Path) -> Result<NewDirEntries, &'st
             }
             let child = rel_dir.join(entry.file_name());
             let file_type = entry.file_type().map_err(|_| "dir-unreadable")?;
-            if file_type.is_dir() {
+            if file_type.is_symlink() {
+                if hideable_prefix(&child) {
+                    return Err("dir-contains-symlink");
+                }
+            } else if file_type.is_dir() {
                 if hideable_prefix(&child) {
                     stack.push((entry.path(), child));
                 }
@@ -2217,7 +2243,7 @@ pub(crate) fn apply(
     cache: &mut fs::DomainCache,
     pending: Pending,
 ) -> Applied {
-    let paths = match pending {
+    let resolved = match pending {
         Pending::Clean => return Applied::Members(0),
         Pending::All(cause) => match cause.rung() {
             Rung::Sweep => return Applied::Sweep(cause),
@@ -2241,34 +2267,33 @@ pub(crate) fn apply(
                 };
             }
         },
-        Pending::Paths(paths) => paths,
+        Pending::Paths(paths) => (paths, Vec::new()),
         Pending::Updates {
             paths,
             removed_prefixes,
-        } => {
-            let mut merged: BTreeSet<PathBuf> = paths.into_iter().collect();
-            for prefix in &removed_prefixes {
-                for rel in cache.members_under(prefix) {
-                    merged.insert(rel);
-                }
-            }
-            merged.into_iter().collect()
-        }
+        } => (paths, removed_prefixes),
     };
-    // §6.7: the domain config governs membership and version, so a FOREIGN
-    // edit of it cannot be folded as an ordinary leaf — the overlay would
-    // serve the new config's leaf under the superseded membership, a root no
-    // true corpus state ever had. The governed write's own echo (digest
-    // already imposed through `overlay_membership`) passes; anything else
-    // escalates to the Sweep rung, loss noted HERE so the very next borrower
-    // reads untrusted until a full observation absorbs it. The dropped dirty
-    // paths are covered by that same observation.
+    let (paths, removed_prefixes) = resolved;
     let config_rel = Path::new(fs::domain::DOMAIN_CONFIG_PATH);
-    if paths.iter().any(|rel| rel == config_rel) {
-        let echo = std::fs::read(root.0.join(config_rel)).is_ok_and(|bytes| {
-            cache.fold_at(config_rel)
-                == Ok(fs::resident::ScopeFold::Value(model::leaf_digest(&bytes)))
-        });
+    let kept_prefixes = dedup_sorted_prefixes(removed_prefixes);
+    let removed_hits_config = kept_prefixes.iter().any(|p| config_rel.starts_with(p));
+    // §6.7: the domain config governs membership and version, so a FOREIGN
+    // edit or directory removal covering it cannot be folded as an ordinary
+    // leaf — the overlay would serve the new config's leaf (or retain deleted
+    // ignore rules) under the superseded membership, a root no true corpus
+    // state ever had. The governed write's own echo (digest already imposed
+    // through `overlay_membership`) passes; anything else escalates to the
+    // Sweep rung, loss noted HERE so the very next borrower reads untrusted
+    // until a full observation absorbs it. The dropped dirty paths are covered
+    // by that same observation.
+    if paths.iter().any(|rel| rel == config_rel) || removed_hits_config {
+        let echo = fs::read_member_nofollow(&root.0, config_rel)
+            .ok()
+            .flatten()
+            .is_some_and(|bytes| {
+                cache.fold_at(config_rel)
+                    == Ok(fs::resident::ScopeFold::Value(model::leaf_digest(&bytes)))
+            });
         if !echo {
             cache.feed_gen().note_loss(RescanCause::DomainConfig.name());
             return Applied::Sweep(RescanCause::DomainConfig);
@@ -2276,9 +2301,13 @@ pub(crate) fn apply(
         cache.note_concurrent_membership();
     }
     let mut applied = 0u64;
+    let paths = match apply_removed_prefixes(root, cache, paths, &kept_prefixes, &mut applied) {
+        Ok(paths) => paths,
+        Err(early) => return early,
+    };
     for rel in paths {
-        match std::fs::read(root.0.join(&rel)) {
-            Ok(bytes) => {
+        match fs::read_member_nofollow(&root.0, &rel) {
+            Ok(Some(bytes)) => {
                 let digest = model::leaf_digest(&bytes);
                 if cache.fold_at(&rel) == Ok(fs::resident::ScopeFold::Value(digest)) {
                     cache.note_concurrent_path(&rel);
@@ -2291,12 +2320,10 @@ pub(crate) fn apply(
                     Err(_) => return Applied::Members(applied),
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                match cache.overlay_remove(&rel) {
-                    Ok(_) => applied += 1,
-                    Err(_) => return Applied::Members(applied),
-                }
-            }
+            Ok(None) => match cache.overlay_remove(&rel) {
+                Ok(_) => applied += 1,
+                Err(_) => return Applied::Members(applied),
+            },
             // Unreadable ≠ absent: no digest can be derived and absence would
             // be a lie — reset to the loud, correct baseline, keeping the
             // shared generation cell so the fence survives.
@@ -2307,6 +2334,68 @@ pub(crate) fn apply(
         }
     }
     Applied::Members(applied)
+}
+
+/// Drop child prefixes subsumed by an ancestor prefix (input is sorted by
+/// `BTreeSet` iteration order).
+fn dedup_sorted_prefixes(removed_prefixes: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut kept: Vec<PathBuf> = Vec::with_capacity(removed_prefixes.len());
+    for prefix in removed_prefixes {
+        if kept.last().is_some_and(|last| prefix.starts_with(last)) {
+            continue;
+        }
+        kept.push(prefix);
+    }
+    kept
+}
+
+/// Expand `kept_prefixes` against `cache` bounded by [`DIRTY_CAP`]: prefixes
+/// absent on disk drop their cached leaves directly via `overlay_remove`
+/// without per-file syscalls; prefixes still present on disk (e.g. replaced
+/// by a new dir, file, or symlink) are merged into `paths` for no-follow
+/// verification. Returns `Err(Applied)` on cap overflow or cold cache.
+fn apply_removed_prefixes(
+    root: &fs::WorkspaceRoot,
+    cache: &mut fs::DomainCache,
+    paths: Vec<PathBuf>,
+    kept_prefixes: &[PathBuf],
+    applied: &mut u64,
+) -> Result<Vec<PathBuf>, Applied> {
+    if kept_prefixes.is_empty() {
+        return Ok(paths);
+    }
+    let mut expanded_total = paths.len();
+    let mut surviving: Vec<PathBuf> = Vec::new();
+    let mut direct_removes: Vec<PathBuf> = Vec::new();
+    for prefix in kept_prefixes {
+        let members = cache.members_under(prefix);
+        expanded_total = expanded_total.saturating_add(members.len());
+        if expanded_total > DIRTY_CAP {
+            cache.feed_gen().note_loss(RescanCause::Overflow.name());
+            return Err(Applied::Sweep(RescanCause::Overflow));
+        }
+        let absent = matches!(
+            std::fs::symlink_metadata(root.0.join(prefix)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        );
+        if absent {
+            direct_removes.extend(members);
+        } else {
+            surviving.extend(members);
+        }
+    }
+    for rel in direct_removes {
+        match cache.overlay_remove(&rel) {
+            Ok(_) => *applied += 1,
+            Err(_) => return Err(Applied::Members(*applied)),
+        }
+    }
+    if surviving.is_empty() {
+        return Ok(paths);
+    }
+    let mut merged: BTreeSet<PathBuf> = paths.into_iter().collect();
+    merged.extend(surviving);
+    Ok(merged.into_iter().collect())
 }
 
 #[cfg(test)]
@@ -4530,21 +4619,37 @@ mod tests {
     }
 
     /// On Linux/Android, restoring permissions on an unwalkable directory
-    /// (`0755 -> 000/0444 -> 0755`, and an initially unwatched `000 -> 0755`
-    /// created after watch start) collapses on lock-out, then re-arms its
-    /// subtree before delivering `IN_ATTRIB`, enumerates its revealed children,
+    /// (`0755 -> 000/0444 -> 0755` for both flat file-only and nested dirs,
+    /// plus a genuinely unwatched `mkdir -m 000 -> 0755` created after watch
+    /// start) collapses on lock-out, then re-arms its subtree before delivering
+    /// `IN_ATTRIB`, enumerates its revealed children without collapsing again,
     /// and catches subsequent writes inside it.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn inotify_unwalkable_directory_restore_rearms_and_enumerates() {
         use std::os::unix::fs::PermissionsExt as _;
 
-        for (label, mode) in [("chmod-000", 0o000), ("chmod-0444", 0o444)] {
+        for (label, mode, nested) in [
+            ("chmod-000-nested", 0o000, true),
+            ("chmod-0444-nested", 0o444, true),
+            ("chmod-0444-flat", 0o444, false),
+        ] {
             let dir = tempfile::tempdir().unwrap();
             let ws = dir.path().canonicalize().unwrap().join("ws");
-            std::fs::create_dir_all(ws.join("secret/nested")).unwrap();
+            let hidden_rel = if nested {
+                std::fs::create_dir_all(ws.join("secret/nested")).unwrap();
+                PathBuf::from("secret/nested/hidden.md")
+            } else {
+                std::fs::create_dir_all(ws.join("secret")).unwrap();
+                PathBuf::from("secret/hidden.md")
+            };
+            let later_rel = if nested {
+                PathBuf::from("secret/nested/later.md")
+            } else {
+                PathBuf::from("secret/later.md")
+            };
             std::fs::write(ws.join("seed.md"), "# Seed\n").unwrap();
-            std::fs::write(ws.join("secret/nested/hidden.md"), "# Hidden\n").unwrap();
+            std::fs::write(ws.join(&hidden_rel), "# Hidden\n").unwrap();
 
             let feed = WorkspaceFeed::start(&ws, fs::stable::FeedGen::default()).expect("watcher");
             assert_eq!(
@@ -4556,7 +4661,7 @@ mod tests {
 
             std::fs::set_permissions(ws.join("secret"), std::fs::Permissions::from_mode(mode))
                 .unwrap();
-            let blocked = std::fs::symlink_metadata(ws.join("secret/nested/hidden.md")).is_err();
+            let blocked = std::fs::symlink_metadata(ws.join(&hidden_rel)).is_err();
             if !blocked {
                 // Running as root (CAP_DAC_OVERRIDE): permissions do not block.
                 std::fs::set_permissions(ws.join("secret"), std::fs::Permissions::from_mode(0o755))
@@ -4573,30 +4678,35 @@ mod tests {
                 Pending::All(RescanCause::MissedEvent),
                 "{label}: locking out directory must collapse"
             );
+            let rescans_after_lock = feed.rescan_record().len();
 
-            // Restore permissions: IN_ATTRIB re-arms and enumerates.
+            // Restore permissions: IN_ATTRIB re-arms and enumerates without collapsing.
             std::fs::set_permissions(ws.join("secret"), std::fs::Permissions::from_mode(0o755))
                 .unwrap();
             assert_eq!(
                 feed.cookie_barrier(&ws, Duration::from_secs(5)),
                 CookieOutcome::Seen,
-                "{label}: restore barrier"
+                "{label}: restore barrier must not collapse"
+            );
+            assert_eq!(
+                feed.rescan_record().len(),
+                rescans_after_lock,
+                "{label}: restore must not record a second MissedEvent"
             );
             let pending = feed.take();
             let has_hidden = match &pending {
-                Pending::Paths(paths) | Pending::Updates { paths, .. } => paths
-                    .iter()
-                    .any(|p| p == Path::new("secret/nested/hidden.md")),
-                Pending::All(_) => true,
-                Pending::Clean => false,
+                Pending::Paths(paths) | Pending::Updates { paths, .. } => {
+                    paths.iter().any(|p| p == &hidden_rel)
+                }
+                Pending::All(_) | Pending::Clean => false,
             };
             assert!(
                 has_hidden,
-                "{label}: restoring directory must surface hidden.md, got {pending:?}"
+                "{label}: restoring directory must enumerate hidden.md without collapsing, got {pending:?}"
             );
 
-            // Subsequent write inside the newly armed nested directory arrives.
-            std::fs::write(ws.join("secret/nested/later.md"), "# Later\n").unwrap();
+            // Subsequent write inside the restored directory arrives.
+            std::fs::write(ws.join(&later_rel), "# Later\n").unwrap();
             assert_eq!(
                 feed.cookie_barrier(&ws, Duration::from_secs(5)),
                 CookieOutcome::Seen,
@@ -4605,15 +4715,235 @@ mod tests {
             match feed.take() {
                 Pending::Paths(paths) | Pending::Updates { paths, .. } => {
                     assert!(
-                        paths
-                            .iter()
-                            .any(|p| p == Path::new("secret/nested/later.md")),
+                        paths.iter().any(|p| p == &later_rel),
                         "{label}: post-restore write missed: {paths:?}"
                     );
                 }
                 other => panic!("{label}: expected paths for post-restore write, got {other:?}"),
             }
         }
+    }
+
+    /// A genuinely unwatched directory created with mode `000` after
+    /// `WorkspaceFeed::start` must be re-armed on `chmod 0755` so subsequent
+    /// writes inside it arrive via inotify without collapsing.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn inotify_initially_unwatched_000_directory_rearms_on_restore() {
+        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().canonicalize().unwrap().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("seed.md"), "# Seed\n").unwrap();
+        let feed = WorkspaceFeed::start(&ws, fs::stable::FeedGen::default()).expect("watcher");
+        assert_eq!(
+            feed.cookie_barrier(&ws, Duration::from_secs(5)),
+            CookieOutcome::Seen
+        );
+        let _ = feed.take();
+
+        std::fs::DirBuilder::new()
+            .mode(0o000)
+            .create(ws.join("unwatched"))
+            .unwrap();
+        if std::fs::read_dir(ws.join("unwatched")).is_err() {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !feed.in_doubt() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let _ = feed.take();
+            std::fs::set_permissions(ws.join("unwatched"), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            assert_eq!(
+                feed.cookie_barrier(&ws, Duration::from_secs(5)),
+                CookieOutcome::Seen,
+                "restoring initially-unwatched 000 dir must not collapse"
+            );
+            let _ = feed.take();
+            std::fs::write(ws.join("unwatched/after.md"), "# After\n").unwrap();
+            assert_eq!(
+                feed.cookie_barrier(&ws, Duration::from_secs(5)),
+                CookieOutcome::Seen
+            );
+            match feed.take() {
+                Pending::Paths(paths) | Pending::Updates { paths, .. } => {
+                    assert!(
+                        paths.iter().any(|p| p == Path::new("unwatched/after.md")),
+                        "unwatched dir must be armed after 000->0755 restore: {paths:?}"
+                    );
+                }
+                other => panic!("expected paths after restore write, got {other:?}"),
+            }
+        } else {
+            let _ = std::fs::set_permissions(
+                ws.join("unwatched"),
+                std::fs::Permissions::from_mode(0o755),
+            );
+        }
+    }
+
+    /// Deleting a directory (`remove_dir_all`) evicts its cached members without
+    /// collapsing, and replacing a moved-out directory with a symlink must evict
+    /// its cached members rather than hashing the symlink target.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn inotify_directory_remove_and_symlink_replacement_evicts_without_following() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let ws = base.join("ws");
+        std::fs::create_dir_all(ws.join("doomed/sub")).unwrap();
+        std::fs::create_dir_all(ws.join("victim")).unwrap();
+        std::fs::write(ws.join("seed.md"), "# Seed\n").unwrap();
+        std::fs::write(ws.join("doomed/sub/a.md"), "# A\n").unwrap();
+        std::fs::write(ws.join("victim/x.md"), "# X\n").unwrap();
+
+        let ws_root = fs::WorkspaceRoot(ws.clone());
+        let feed_gen = fs::stable::FeedGen::default();
+        let feed = WorkspaceFeed::start(&ws, feed_gen.clone()).expect("watcher");
+        let mut cache = fs::DomainCache::with_feed(feed_gen);
+        let _ = cache.root(&ws_root).unwrap();
+        assert_eq!(
+            feed.cookie_barrier(&ws, Duration::from_secs(5)),
+            CookieOutcome::Seen
+        );
+        let _ = feed.take();
+
+        // 1. Live remove_dir_all must evict departed members without collapsing.
+        std::fs::remove_dir_all(ws.join("doomed")).unwrap();
+        assert_eq!(
+            feed.cookie_barrier(&ws, Duration::from_secs(5)),
+            CookieOutcome::Seen,
+            "remove_dir_all must not collapse"
+        );
+        assert!(feed.rescan_record().is_empty());
+        let _ = apply(&ws_root, &mut cache, feed.take());
+        assert_eq!(
+            cache.overlay_root().unwrap(),
+            fs::DomainCache::new().root(&ws_root).unwrap()
+        );
+
+        // 2. Move out and replace with a symlink pointing to external files.
+        let ext = base.join("external");
+        std::fs::rename(ws.join("victim"), &ext).unwrap();
+        std::os::unix::fs::symlink(&ext, ws.join("victim")).unwrap();
+        assert_eq!(
+            feed.cookie_barrier(&ws, Duration::from_secs(5)),
+            CookieOutcome::Seen
+        );
+        let _ = apply(&ws_root, &mut cache, feed.take());
+        assert_eq!(
+            cache.overlay_root().unwrap(),
+            fs::DomainCache::new().root(&ws_root).unwrap(),
+            "symlink replacing a moved-out directory must not retain or hash symlinked content"
+        );
+    }
+
+    /// Moving in a directory containing both a `chmod 000` subdirectory and a
+    /// healthy sibling subdirectory must still arm the healthy sibling so edits
+    /// inside it are observed after the locked subdirectory is removed.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn inotify_partial_watch_arm_preserves_healthy_sibling_watches() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let ws = base.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("seed.md"), "# Seed\n").unwrap();
+
+        let staging = base.join("staging");
+        std::fs::create_dir_all(staging.join("a_locked")).unwrap();
+        std::fs::create_dir_all(staging.join("z_healthy")).unwrap();
+        std::fs::write(staging.join("z_healthy/note.md"), "# V1\n").unwrap();
+        std::fs::set_permissions(
+            staging.join("a_locked"),
+            std::fs::Permissions::from_mode(0o000),
+        )
+        .unwrap();
+        if std::fs::read_dir(staging.join("a_locked")).is_ok() {
+            let _ = std::fs::set_permissions(
+                staging.join("a_locked"),
+                std::fs::Permissions::from_mode(0o755),
+            );
+            return;
+        }
+
+        let feed = WorkspaceFeed::start(&ws, fs::stable::FeedGen::default()).expect("watcher");
+        assert_eq!(
+            feed.cookie_barrier(&ws, Duration::from_secs(5)),
+            CookieOutcome::Seen
+        );
+        let _ = feed.take();
+
+        std::fs::rename(&staging, ws.join("imported")).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !feed.in_doubt() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = feed.take();
+
+        // Remove the offending locked subdir; healthy sibling must already be armed.
+        std::fs::set_permissions(
+            ws.join("imported/a_locked"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        std::fs::remove_dir(ws.join("imported/a_locked")).unwrap();
+        assert_eq!(
+            feed.cookie_barrier(&ws, Duration::from_secs(5)),
+            CookieOutcome::Seen
+        );
+        let _ = feed.take();
+
+        std::fs::write(ws.join("imported/z_healthy/note.md"), "# V2\n").unwrap();
+        assert_eq!(
+            feed.cookie_barrier(&ws, Duration::from_secs(5)),
+            CookieOutcome::Seen
+        );
+        match feed.take() {
+            Pending::Paths(paths) | Pending::Updates { paths, .. } => {
+                assert!(
+                    paths
+                        .iter()
+                        .any(|p| p == Path::new("imported/z_healthy/note.md")),
+                    "healthy sibling must remain watched despite locked subdir: {paths:?}"
+                );
+            }
+            other => panic!("expected paths for healthy sibling write, got {other:?}"),
+        }
+    }
+
+    /// Removing or renaming away `meridian/` when `meridian/domain.md` ignores
+    /// itself must still escalate to `Applied::Sweep(RescanCause::DomainConfig)`.
+    #[test]
+    fn removed_prefix_covering_self_ignored_domain_config_triggers_sweep() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().canonicalize().unwrap().join("ws");
+        std::fs::create_dir_all(ws.join("meridian")).unwrap();
+        std::fs::write(
+            ws.join("meridian/domain.md"),
+            "---\nignore:\n  - \"meridian/**\"\n---\n",
+        )
+        .unwrap();
+        std::fs::write(ws.join("note.md"), "# Note\n").unwrap();
+
+        let ws_root = fs::WorkspaceRoot(ws.clone());
+        let mut cache = fs::DomainCache::new();
+        let _ = cache.root(&ws_root).unwrap();
+        assert!(cache.members_under(Path::new("meridian")).is_empty());
+
+        std::fs::remove_dir_all(ws.join("meridian")).unwrap();
+        let applied = apply(
+            &ws_root,
+            &mut cache,
+            Pending::Updates {
+                paths: Vec::new(),
+                removed_prefixes: vec![PathBuf::from("meridian")],
+            },
+        );
+        assert_eq!(applied, Applied::Sweep(RescanCause::DomainConfig));
     }
 
     /// Renaming in a directory whose subtree exceeds [`NEW_DIR_ENUM_CAP`] still
