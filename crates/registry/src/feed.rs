@@ -4825,6 +4825,7 @@ mod tests {
                 Pending::All(RescanCause::MissedEvent),
                 "creating unwatched 000 dir must collapse"
             );
+            take_the_rest_of_a_collapse(&feed, &ws);
             std::fs::set_permissions(ws.join("unwatched"), std::fs::Permissions::from_mode(0o755))
                 .unwrap();
             assert_eq!(
@@ -4911,6 +4912,16 @@ mod tests {
         );
     }
 
+    /// One unreadable directory can report two losses, its refused watch and
+    /// its refused listing, and a test can take the first before the second
+    /// arrives. A barrier that answers `Seen` has every event before it.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn take_the_rest_of_a_collapse(feed: &WorkspaceFeed, ws: &Path) {
+        while feed.cookie_barrier(ws, Duration::from_secs(5)) != CookieOutcome::Seen {
+            assert_eq!(feed.take(), Pending::All(RescanCause::MissedEvent));
+        }
+    }
+
     /// Moving in a directory containing both a `chmod 000` subdirectory and a
     /// healthy sibling subdirectory must still arm the healthy sibling so edits
     /// inside it are observed after the locked subdirectory is removed.
@@ -4959,6 +4970,7 @@ mod tests {
             Pending::All(RescanCause::MissedEvent),
             "partial watch arm with locked child must collapse"
         );
+        take_the_rest_of_a_collapse(&feed, &ws);
 
         // Remove the offending locked subdir; healthy sibling must already be armed.
         std::fs::set_permissions(

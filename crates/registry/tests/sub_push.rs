@@ -1161,16 +1161,25 @@ fn an_unsubscribed_workspace_is_still_reaped() {
 // cadence by construction.
 // ---------------------------------------------------------------------------
 
-/// A guardless wire commit on `plan.md` (appends under `# Notes`).
+/// A guardless wire commit on `plan.md` (appends under `# Notes`). The
+/// daemon's own detector may hold the write flock: `workspace_busy` is asked
+/// again, as the wire contract tells the caller to.
 fn splice_notes(ops: &mut Conn, text: &str) -> Value {
-    ops.call(&json!({
-        "id": 7, "op": "splice", "path": "plan.md", "force": true,
-        "actor": "agent:writer", "now": "2026-10-02T12:00:00Z",
-        "edits": [{
-            "target": {"hpath": [{"h": "Notes"}]},
-            "edit": {"put": {"at": "end", "text": text}},
-        }],
-    }))
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let answer = ops.call(&json!({
+            "id": 7, "op": "splice", "path": "plan.md", "force": true,
+            "actor": "agent:writer", "now": "2026-10-02T12:00:00Z",
+            "edits": [{
+                "target": {"hpath": [{"h": "Notes"}]},
+                "edit": {"put": {"at": "end", "text": text}},
+            }],
+        }));
+        if answer["error"]["code"] != json!("workspace_busy") || Instant::now() >= deadline {
+            return answer;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 fn paths_of(frame: &Value) -> Vec<String> {
