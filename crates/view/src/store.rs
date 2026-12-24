@@ -20,9 +20,10 @@
 //!   `frontmatter_link`, `lock`, `backlink`, `dangling`, `record`, `tag_all`,
 //!   `task`, `frontmatter`, `frontmatter_tag`, `frontmatter_fault`, `tag`) — plus `_meridian_view`, the ONE relation whose
 //!   shape deliberately differs (there a singleton table, here a view over the
-//!   pin ledger). One `QUALIFY` window over `hist.doc` picks each path's newest
-//!   version and drops tombstones; child views follow by `(path, gen)` semi
-//!   join.
+//!   pin ledger). Append-only `hist.doc_superseded` and `hist.base_superseded`
+//!   ledgers record superseded `(path, gen, superseded_at)` pairs so latest
+//!   views resolve by `ANTI JOIN` with predicate pushdown instead of a full
+//!   `QUALIFY` window sort.
 //!
 //! Both namespaces are real schemas in ONE catalog, so a caller reading
 //! `information_schema` sees `doc`/`section`/`task` TWICE — once per schema.
@@ -241,13 +242,13 @@ pub const CACHE_SCHEMA_VERSION: i64 = 17;
 /// The cache file's basename inside the workspace cache drawer (ruling OQ4).
 pub const SQL_CACHE_FILENAME: &str = "sql.duckdb";
 
-/// Append-only hist tables + pin ledger + the caller-facing latest views.
+/// Append-only hist tables + pin ledger.
 ///
 /// No PRIMARY KEY / UNIQUE / FK constraints on hist tables: uniqueness of
 /// `(path, gen)` is the single-appender protocol's invariant, not a
 /// constraint every bulk load pays for (measured in duckdb-expert: bulk load
 /// with a PK 461s vs 121s without).
-const CACHE_SCHEMA_SQL: &str = r"
+const CACHE_TABLES_SQL: &str = r"
 CREATE SCHEMA hist;
 CREATE TABLE hist.doc (
     path       TEXT NOT NULL,
@@ -256,6 +257,11 @@ CREATE TABLE hist.doc (
     file_rev   TEXT,                -- NULL on a tombstone row
     line_count UINTEGER,
     bytes      UBIGINT
+);
+CREATE TABLE hist.doc_superseded (
+    path          TEXT NOT NULL,
+    gen           BIGINT NOT NULL,
+    superseded_at BIGINT NOT NULL
 );
 CREATE TABLE hist.frontmatter (
     path TEXT, gen BIGINT, ord UBIGINT, key TEXT, value TEXT,
@@ -301,6 +307,11 @@ CREATE TABLE hist.base (
     file_rev TEXT, bytes UBIGINT, error TEXT,
     filters TEXT, properties TEXT, extra TEXT
 );
+CREATE TABLE hist.base_superseded (
+    path          TEXT NOT NULL,
+    gen           BIGINT NOT NULL,
+    superseded_at BIGINT NOT NULL
+);
 CREATE TABLE hist.base_view (
     path TEXT, gen BIGINT, ord UBIGINT, name TEXT, type TEXT,
     filters TEXT, config TEXT
@@ -329,86 +340,93 @@ CREATE TABLE hist.pin (
     -- append was handed no base walk.
     base_fold VARCHAR
 );
+";
 
--- The latest pick, ONE window over hist.doc only (receipt P1); children
--- resolve by (path, generation) semi join — a tombstone generation has no child rows.
-CREATE VIEW hist.doc_latest AS
-    SELECT * FROM hist.doc
-    QUALIFY row_number() OVER (PARTITION BY path ORDER BY gen DESC) = 1;
+/// Latest-generation views shared verbatim between fresh schema initialization
+/// and idempotent in-place migration of existing v17 cache files.
+///
+/// Every child row `(path, gen)` belongs to a live `hist.doc` / `hist.base`
+/// generation (tombstone generations write no child rows), so `ANTI JOIN`
+/// against `hist.doc_superseded` / `hist.base_superseded` excludes superseded
+/// and tombstoned generations directly without scanning `hist.doc` or running
+/// a window sort.
+const CACHE_LATEST_VIEWS_SQL: &str = r"
+CREATE OR REPLACE VIEW hist.doc_latest AS
+    SELECT d.* FROM hist.doc d
+    ANTI JOIN hist.doc_superseded s ON d.path = s.path AND d.gen = s.gen;
 
-CREATE VIEW main.doc AS
+CREATE OR REPLACE VIEW main.doc AS
     SELECT path, file_rev, line_count, bytes
     FROM hist.doc_latest WHERE NOT tombstone;
-CREATE VIEW main.frontmatter AS
+CREATE OR REPLACE VIEW main.frontmatter AS
     SELECT f.path, f.ord, f.key, f.value, f.span_start, f.span_end, f.node_rev,
            f.prop_rev
     FROM hist.frontmatter f
-    SEMI JOIN hist.doc_latest d ON f.path = d.path AND f.gen = d.gen;
-CREATE VIEW main.section AS
+    ANTI JOIN hist.doc_superseded s ON f.path = s.path AND f.gen = s.gen;
+CREATE OR REPLACE VIEW main.section AS
     SELECT s.path, s.node_seq, s.hpath, s.n, s.heading, s.level, s.node_rev,
            s.span_start, s.span_end
     FROM hist.section s
-    SEMI JOIN hist.doc_latest d ON s.path = d.path AND s.gen = d.gen;
-CREATE VIEW main.link AS
+    ANTI JOIN hist.doc_superseded d ON s.path = d.path AND s.gen = d.gen;
+CREATE OR REPLACE VIEW main.link AS
     SELECT l.src_path, l.seq, l.kind, l.target_raw, l.heading, l.block,
            l.alias, l.dest_path, l.dest_root, l.dest_root_path, l.exclusion,
            l.exclusion_path,
            (l.dest_path IS NOT NULL OR l.dest_root IS NOT NULL) AS resolved,
            l.span_start, l.span_end, l.node_rev, l.candidates
     FROM hist.link l
-    SEMI JOIN hist.doc_latest d ON l.src_path = d.path AND l.gen = d.gen;
-CREATE VIEW main.frontmatter_link AS
+    ANTI JOIN hist.doc_superseded d ON l.src_path = d.path AND l.gen = d.gen;
+CREATE OR REPLACE VIEW main.frontmatter_link AS
     SELECT f.src_path, f.seq, f.key, f.target_raw, f.dest_path, f.candidates
     FROM hist.frontmatter_link f
-    SEMI JOIN hist.doc_latest d ON f.src_path = d.path AND f.gen = d.gen;
-CREATE VIEW main.lock AS
+    ANTI JOIN hist.doc_superseded d ON f.src_path = d.path AND f.gen = d.gen;
+CREATE OR REPLACE VIEW main.lock AS
     SELECT l.src_path, l.seq, l.object, l.dest_path, l.arm, l.selector, l.hpath,
            l.fingerprint, l.hash
     FROM hist.lock l
-    SEMI JOIN hist.doc_latest d ON l.src_path = d.path AND l.gen = d.gen;
-CREATE VIEW main.tag AS
+    ANTI JOIN hist.doc_superseded d ON l.src_path = d.path AND l.gen = d.gen;
+CREATE OR REPLACE VIEW main.tag AS
     SELECT t.path, t.seq, t.tag, t.span_start, t.span_end, t.node_rev
     FROM hist.tag t
-    SEMI JOIN hist.doc_latest d ON t.path = d.path AND t.gen = d.gen;
-CREATE VIEW main.frontmatter_tag AS
+    ANTI JOIN hist.doc_superseded d ON t.path = d.path AND t.gen = d.gen;
+CREATE OR REPLACE VIEW main.frontmatter_tag AS
     SELECT f.path, f.seq, f.tag, f.key, f.span_start, f.span_end, f.node_rev
     FROM hist.frontmatter_tag f
-    SEMI JOIN hist.doc_latest d ON f.path = d.path AND f.gen = d.gen;
-CREATE VIEW main.frontmatter_fault AS
+    ANTI JOIN hist.doc_superseded d ON f.path = d.path AND f.gen = d.gen;
+CREATE OR REPLACE VIEW main.frontmatter_fault AS
     SELECT f.path, f.line, f.error
     FROM hist.frontmatter_fault f
-    SEMI JOIN hist.doc_latest d ON f.path = d.path AND f.gen = d.gen;
-CREATE VIEW main.task AS
+    ANTI JOIN hist.doc_superseded d ON f.path = d.path AND f.gen = d.gen;
+CREATE OR REPLACE VIEW main.task AS
     SELECT t.path, t.seq, t.checked, t.depth, t.section_seq, t.hpath, t.text,
            t.span_start, t.span_end, t.node_rev
     FROM hist.task t
-    SEMI JOIN hist.doc_latest d ON t.path = d.path AND t.gen = d.gen;
-CREATE VIEW main.body AS
+    ANTI JOIN hist.doc_superseded d ON t.path = d.path AND t.gen = d.gen;
+CREATE OR REPLACE VIEW main.body AS
     SELECT b.path, b.seq, b.section_seq, b.hpath, t.text,
            b.span_start, b.span_end, b.node_rev
     FROM hist.body b
-    SEMI JOIN hist.doc_latest d ON b.path = d.path AND b.gen = d.gen
+    ANTI JOIN hist.doc_superseded d ON b.path = d.path AND b.gen = d.gen
     JOIN hist.body_text t USING (body_key);
 
--- The base relations, same protocol: ONE window over hist.base picks each
--- member's newest generation and drops tombstones; children follow by
--- (path, gen) semi join (`base-projection.md` §7).
-CREATE VIEW hist.base_latest AS
-    SELECT * FROM hist.base
-    QUALIFY row_number() OVER (PARTITION BY path ORDER BY gen DESC) = 1;
-CREATE VIEW main.base AS
+CREATE OR REPLACE VIEW hist.base_latest AS
+    SELECT b.* FROM hist.base b
+    ANTI JOIN hist.base_superseded s ON b.path = s.path AND b.gen = s.gen;
+CREATE OR REPLACE VIEW main.base AS
     SELECT path, file_rev, bytes, error, filters, properties, extra
     FROM hist.base_latest WHERE NOT tombstone;
-CREATE VIEW main.base_view AS
+CREATE OR REPLACE VIEW main.base_view AS
     SELECT v.path, v.ord, v.name, v.type, v.filters, v.config
     FROM hist.base_view v
-    SEMI JOIN hist.base_latest b ON v.path = b.path AND v.gen = b.gen;
-CREATE VIEW main.base_formula AS
+    ANTI JOIN hist.base_superseded b ON v.path = b.path AND v.gen = b.gen;
+CREATE OR REPLACE VIEW main.base_formula AS
     SELECT f.path, f.ord, f.name, f.expr
     FROM hist.base_formula f
-    SEMI JOIN hist.base_latest b ON f.path = b.path AND f.gen = b.gen;
+    ANTI JOIN hist.base_superseded b ON f.path = b.path AND f.gen = b.gen;
+";
 
--- Convenience views: today's definitions verbatim, now over the latest views.
+/// Convenience views over `main.*` and the `_meridian_view` stamp.
+const CACHE_CONVENIENCE_VIEWS_SQL: &str = r"
 CREATE VIEW main.backlink AS
     SELECT dest_path AS path, src_path, kind, alias, NULL::TEXT AS key FROM main.link
     WHERE dest_path IS NOT NULL
@@ -438,6 +456,85 @@ CREATE VIEW main._meridian_view AS
     FROM hist.pin
     QUALIFY row_number() OVER (ORDER BY gen DESC) = 1;
 ";
+
+fn init_cache_schema(conn: &Connection) -> Result<(), duckdb::Error> {
+    conn.execute_batch(CACHE_TABLES_SQL)?;
+    conn.execute_batch(CACHE_LATEST_VIEWS_SQL)?;
+    conn.execute_batch(CACHE_CONVENIENCE_VIEWS_SQL)?;
+    Ok(())
+}
+
+/// Idempotently migrate an existing v17 cache file in place to the append-only
+/// `hist.doc_superseded` / `hist.base_superseded` tables and `ANTI JOIN` latest
+/// views, avoiding a blocking cold rebuild on upgrade.
+fn ensure_superseded_migrated(conn: &Connection) -> Result<(), ViewError> {
+    let migrated: bool = conn.query_row(
+        "SELECT \
+             (SELECT count(*) FROM duckdb_tables() \
+              WHERE database_name = current_database() \
+                AND schema_name = 'hist' \
+                AND table_name IN ('doc_superseded', 'base_superseded')) = 2 \
+             AND \
+             (SELECT count(*) FROM duckdb_views() \
+              WHERE database_name = current_database() \
+                AND ( \
+                     (schema_name = 'hist' AND view_name = 'doc_latest' AND lower(sql) LIKE '%doc_superseded%') \
+                  OR (schema_name = 'hist' AND view_name = 'base_latest' AND lower(sql) LIKE '%base_superseded%') \
+                  OR (schema_name = 'main' AND view_name = 'frontmatter' AND lower(sql) LIKE '%doc_superseded%') \
+                  OR (schema_name = 'main' AND view_name = 'base_view' AND lower(sql) LIKE '%base_superseded%') \
+                )) = 4",
+        [],
+        |r| r.get(0),
+    )?;
+    if migrated {
+        return Ok(());
+    }
+    conn.execute_batch("BEGIN")?;
+    let res = (|| -> Result<(), ViewError> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS hist.doc_superseded ( \
+                 path          TEXT NOT NULL, \
+                 gen           BIGINT NOT NULL, \
+                 superseded_at BIGINT NOT NULL \
+             ); \
+             CREATE TABLE IF NOT EXISTS hist.base_superseded ( \
+                 path          TEXT NOT NULL, \
+                 gen           BIGINT NOT NULL, \
+                 superseded_at BIGINT NOT NULL \
+             ); \
+             DELETE FROM hist.doc_superseded; \
+             INSERT INTO hist.doc_superseded (path, gen, superseded_at) \
+                 SELECT path, gen, next_gen \
+                 FROM ( \
+                     SELECT path, gen, \
+                            lead(gen) OVER (PARTITION BY path ORDER BY gen ASC) AS next_gen \
+                     FROM hist.doc \
+                 ) \
+                 WHERE next_gen IS NOT NULL; \
+             DELETE FROM hist.base_superseded; \
+             INSERT INTO hist.base_superseded (path, gen, superseded_at) \
+                 SELECT path, gen, next_gen \
+                 FROM ( \
+                     SELECT path, gen, \
+                            lead(gen) OVER (PARTITION BY path ORDER BY gen ASC) AS next_gen \
+                     FROM hist.base \
+                 ) \
+                 WHERE next_gen IS NOT NULL;",
+        )?;
+        conn.execute_batch(CACHE_LATEST_VIEWS_SQL)?;
+        Ok(())
+    })();
+    match res {
+        Ok(()) => {
+            conn.execute_batch("COMMIT")?;
+            Ok(())
+        }
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(err)
+        }
+    }
+}
 
 /// The file's current pin — the highest-generation `hist.pin` row.
 #[derive(Debug, Clone)]
@@ -2281,7 +2378,7 @@ impl SqlStore {
         };
         let store = Self::adopt_base(conn, file, memory_limit, max_threads)?;
         if fresh {
-            store.conn.execute_batch(CACHE_SCHEMA_SQL)?;
+            init_cache_schema(&store.conn)?;
             return Self::finalize_open(store, BodyTextRg::default());
         }
         // Existing file: validate the pin ledger and schema version BEFORE
@@ -2301,13 +2398,26 @@ impl SqlStore {
         };
         if valid_schema {
             match measure_body_text_rg(&store.conn) {
-                Ok(body_text_rg) => return Self::finalize_open(store, body_text_rg),
+                Ok(body_text_rg) => match ensure_superseded_migrated(&store.conn) {
+                    Ok(()) => return Self::finalize_open(store, body_text_rg),
+                    Err(ViewError::Duckdb(ref e)) if is_corrupt_or_schema_error(e) => {}
+                    Err(err) => return Err(err),
+                },
                 Err(ViewError::Duckdb(ref e)) if is_corrupt_or_schema_error(e) => {}
                 Err(err) => {
                     // Spill IO (e.g. ENOSPC) or an unrecognized transient
                     // error must not destroy a valid cache (or a freshly
                     // compacted file in `swap_in`): keep it and open
-                    // conservatively at 1 thread gated.
+                    // conservatively at 1 thread gated once superseded schema
+                    // is present.
+                    match ensure_superseded_migrated(&store.conn) {
+                        Ok(()) => {}
+                        Err(ViewError::Duckdb(ref e)) if is_corrupt_or_schema_error(e) => {
+                            drop(store);
+                            return Self::recreate(file, memory_limit, max_threads);
+                        }
+                        Err(mig_err) => return Err(mig_err),
+                    }
                     timing::say!(
                         "sql-cache: {} row-group probe failed ({err}); opening at 1 thread gated \
                          without recreating",
@@ -2337,7 +2447,7 @@ impl SqlStore {
         let _ = std::fs::remove_file(file);
         let _ = std::fs::remove_file(wal_path(file));
         let conn = open_sql_cache(file)?;
-        conn.execute_batch(CACHE_SCHEMA_SQL)?;
+        init_cache_schema(&conn)?;
         let store = Self::adopt_base(conn, file, memory_limit, max_threads)?;
         Self::finalize_open(store, BodyTextRg::default())
     }
@@ -2660,16 +2770,23 @@ impl SqlStore {
                 if let Some(revision) = docs.revision(path) {
                     doc_state.revs.insert(path.clone(), revision.0.clone());
                 }
+                doc_state.latest_gen.insert(path.clone(), counts.generation);
+            }
+            for path in &removed {
+                doc_state.latest_gen.insert(path.clone(), counts.generation);
             }
             if let Some(walk) = base {
                 for (member, live_rev) in &base_delta.reproject {
-                    doc_state
-                        .base_revs
-                        .insert(walk.members[*member].path.clone(), live_rev.clone());
+                    let path = walk.members[*member].path.clone();
+                    doc_state.base_revs.insert(path.clone(), live_rev.clone());
+                    doc_state.base_latest_gen.insert(path, counts.generation);
                 }
-                for path in &base_delta.removed {
-                    doc_state.base_revs.remove(path);
-                }
+            }
+            for path in &base_delta.removed {
+                doc_state.base_revs.remove(path);
+                doc_state
+                    .base_latest_gen
+                    .insert(path.clone(), counts.generation);
             }
         }
         manifest.remove_docs(&removed);
@@ -2813,11 +2930,13 @@ impl SqlStore {
             let mut rows = Rows::default();
             let mut seen = [0usize; 14];
             let mut staged_bytes = 0usize;
+            let mut has_frontmatter = false;
             let mut flush = |rows: &mut Rows, manifest: &mut Manifest| -> Result<(), ViewError> {
                 self.policy.check()?;
                 if rows.doc.is_empty() && rows.base.is_empty() {
                     return Ok(());
                 }
+                has_frontmatter |= !rows.frontmatter.is_empty();
                 fill_exclusions(rows, exclusion);
                 #[cfg(test)]
                 note_staged_body_bytes(rows);
@@ -2865,7 +2984,27 @@ impl SqlStore {
             }
             flush(&mut rows, manifest)?;
             self.policy.check()?;
-            self.append_tail(removed, counts, fingerprint, base_delta, base_fold)?;
+            if counts.generation == 1 && has_frontmatter {
+                // Cluster cold-built / compacted frontmatter by `(key, path, ord)`
+                // so DuckDB row-group zonemaps prune key-filtered queries.
+                self.conn.execute_batch(
+                    "CREATE TABLE hist._frontmatter_sorted AS \
+                         SELECT * FROM hist.frontmatter ORDER BY key, path, ord; \
+                     DROP TABLE hist.frontmatter; \
+                     ALTER TABLE hist._frontmatter_sorted RENAME TO frontmatter;",
+                )?;
+            }
+            self.policy.check()?;
+            self.append_tail(
+                reproject,
+                removed,
+                counts,
+                fingerprint,
+                base,
+                base_delta,
+                base_fold,
+                manifest.doc_state.as_ref(),
+            )?;
             self.policy.check()?;
             Ok(())
         })();
@@ -3196,15 +3335,19 @@ impl SqlStore {
         Ok(())
     }
 
-    /// Finish the same transaction after every live batch: tombstones first,
-    /// then exactly one pin row last.
+    /// Finish the same transaction after every live batch: tombstones,
+    /// superseded ledger rows, then exactly one pin row last.
+    #[allow(clippy::too_many_arguments)]
     fn append_tail(
         &self,
+        reproject: &BTreeSet<String>,
         removed: &[String],
         counts: AppendCounts,
         fingerprint: &str,
+        base: Option<&BaseWalk<'_>>,
         base_delta: &BaseDelta,
         base_fold: Option<&str>,
+        doc_state: Option<&manifest::DocManifest>,
     ) -> Result<(), ViewError> {
         let generation = Value::BigInt(counts.generation);
         if !removed.is_empty() {
@@ -3239,6 +3382,61 @@ impl SqlStore {
                 app.append_row(duckdb::appender_params_from_iter(r.iter()))?;
             }
             app.flush()?;
+        }
+
+        if let Some(doc_state) = doc_state {
+            if !doc_state.latest_gen.is_empty() {
+                let mut sup: Option<duckdb::Appender<'_>> = None;
+                for path in reproject
+                    .iter()
+                    .map(String::as_str)
+                    .chain(removed.iter().map(String::as_str))
+                {
+                    if let Some(&prev_gen) = doc_state.latest_gen.get(path) {
+                        let app = match &mut sup {
+                            Some(app) => app,
+                            None => sup.insert(self.conn.appender_to_db("doc_superseded", "hist")?),
+                        };
+                        let r = [
+                            Value::Text(path.to_owned()),
+                            Value::BigInt(prev_gen),
+                            generation.clone(),
+                        ];
+                        app.append_row(duckdb::appender_params_from_iter(r.iter()))?;
+                    }
+                }
+                if let Some(mut app) = sup {
+                    app.flush()?;
+                }
+            }
+            if !doc_state.base_latest_gen.is_empty() {
+                let mut sup: Option<duckdb::Appender<'_>> = None;
+                let reprojected_bases = base.into_iter().flat_map(|walk| {
+                    base_delta
+                        .reproject
+                        .iter()
+                        .map(|&(member, _)| walk.members[member].path.as_str())
+                });
+                for path in reprojected_bases.chain(base_delta.removed.iter().map(String::as_str)) {
+                    if let Some(&prev_gen) = doc_state.base_latest_gen.get(path) {
+                        let app = match &mut sup {
+                            Some(app) => app,
+                            None => {
+                                sup.insert(self.conn.appender_to_db("base_superseded", "hist")?)
+                            }
+                        };
+                        let r = [
+                            Value::Text(path.to_owned()),
+                            Value::BigInt(prev_gen),
+                            generation.clone(),
+                        ];
+                        app.append_row(duckdb::appender_params_from_iter(r.iter()))?;
+                    }
+                }
+                if let Some(mut app) = sup {
+                    app.flush()?;
+                }
+            }
         }
 
         self.conn.execute(
@@ -5154,9 +5352,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().expect("tmpdir");
         let file = tmp_store(&dir);
         let legacy = Connection::open(&file).expect("legacy direct open");
-        legacy
-            .execute_batch(CACHE_SCHEMA_SQL)
-            .expect("legacy schema");
+        init_cache_schema(&legacy).expect("legacy schema");
         legacy
             .execute(
                 "INSERT INTO hist.pin (gen, fingerprint, cache_schema_version) \

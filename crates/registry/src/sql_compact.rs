@@ -485,7 +485,7 @@ WITH key_bytes AS ( \
 live_keys AS ( \
     SELECT DISTINCT b.body_key \
     FROM hist.body b \
-    SEMI JOIN hist.doc_latest d ON b.path = d.path AND b.gen = d.gen \
+    ANTI JOIN hist.doc_superseded s ON b.path = s.path AND b.gen = s.gen \
 ), \
 rg_dead AS ( \
     SELECT (t.rowid // 2048) AS rg, \
