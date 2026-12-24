@@ -8594,8 +8594,8 @@ mod domain_cache_tests {
         let next = cache.overlay_moves().unwrap();
         assert_eq!((next.since, next.root), (committed.clone(), committed));
         assert!(next.moved.is_empty());
-        std::fs::create_dir_all(root.0.join("drafts")).unwrap();
-        std::fs::write(root.0.join("drafts/d.md"), b"# D, outside\n").unwrap();
+        fs::create_dir_all(root.0.join("drafts")).unwrap();
+        fs::write(root.0.join("drafts/d.md"), b"# D, outside\n").unwrap();
         cache.root(&root).unwrap();
         let config = b"---\nignore:\n  - \"drafts/**\"\n---\n# Domain\n";
         cache
