@@ -792,32 +792,6 @@ fn load_registry(config: &Config, dir: &Path, owner: bool) -> io::Result<Arc<Reg
     Ok(registry)
 }
 
-/// Remove the residency stores other processes left under the registry
-/// directory, keeping this daemon's own: what [`install_host`] does at an
-/// ordinary start, done by a successor once the lock is its own.
-fn clear_earlier_stores(registry: &Registry, registry_dir: &Path) {
-    let own = registry.residency_store_dir();
-    let backing = registry_dir.join("backing");
-    let backing = std::fs::canonicalize(&backing).unwrap_or(backing);
-    let Ok(entries) = std::fs::read_dir(&backing) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if own.as_ref() != Some(&path)
-            && entry.file_name().to_string_lossy().starts_with("raw-")
-            && let Err(e) = std::fs::remove_dir_all(&path)
-            // The predecessor removes its own store as it exits.
-            && e.kind() != io::ErrorKind::NotFound
-        {
-            timing::say!(
-                "registry: cannot remove an earlier residency store {} ({e})",
-                path.display()
-            );
-        }
-    }
-}
-
 /// Parse the creator pid from a raw-store directory name (`raw-<pid>-<rest>`).
 fn parse_raw_store_pid(name: &str) -> Option<libc::pid_t> {
     let rest = name.strip_prefix("raw-")?;
@@ -1400,8 +1374,8 @@ fn warm_beside(
 /// `<registry-dir>/backing/`. `clear` holding the singleton lock: every store
 /// directory an earlier process left there is removed first. A successor
 /// warming beside the lock's holder sweeps only dead-process, unlocked stores
-/// here and clears the predecessor's store at its commit
-/// ([`clear_earlier_stores`]).
+/// here and again at its commit; the predecessor removes its own as it exits
+/// ([`RunningServer::stop_process`]).
 fn install_host(
     registry_dir: &Path,
     bytes: u64,
@@ -1675,7 +1649,7 @@ impl RunningServer {
                     let singleton = take_singleton(&dir)?;
                     let server = Self::bind_and_serve(config, Arc::clone(&registry), singleton)?;
                     abort_store.disarm();
-                    clear_earlier_stores(&registry, &dir);
+                    clear_dead_stores(&dir, registry.residency_store_dir().as_deref());
                     return Ok(server);
                 }
                 Offer::Warm {
@@ -1722,7 +1696,7 @@ impl RunningServer {
                     let server =
                         Self::serve(config, Arc::clone(&registry), listener, singleton, conns)?;
                     abort_store.disarm();
-                    clear_earlier_stores(&registry, &dir);
+                    clear_dead_stores(&dir, registry.residency_store_dir().as_deref());
                     return Ok(server);
                 }
             }
@@ -1831,9 +1805,10 @@ impl RunningServer {
 
     /// G11: has the daemon been idle past its exit horizon?
     ///
-    /// The host process polls this and calls [`shutdown`](Self::shutdown)
-    /// itself. The reaper cannot tear the server down from inside a reaper
-    /// thread — `shutdown` joins that very thread — so the horizon is reported,
+    /// The host process polls this and calls
+    /// [`stop_process`](Self::stop_process) itself. The reaper cannot tear the
+    /// server down from inside a reaper thread — the stop joins that very
+    /// thread — so the horizon is reported,
     /// never acted on, by the thread that observes it.
     #[must_use]
     pub fn idle_exit_requested(&self) -> bool {
@@ -1842,8 +1817,9 @@ impl RunningServer {
 
     /// Has this daemon handed its socket, lock and connections to a
     /// successor ([`RunningServer::succeed`])? It serves nothing from then
-    /// on; the host process exits, and [`shutdown`](Self::shutdown) then
-    /// saves nothing and removes nothing.
+    /// on; the host process ends through [`stop_process`](Self::stop_process),
+    /// which saves nothing and removes only this process's own residency
+    /// store.
     #[must_use]
     pub fn handed_over(&self) -> bool {
         self.succession.handed()
@@ -1856,7 +1832,8 @@ impl RunningServer {
         &self.registry
     }
 
-    /// Stop the daemon: signal the threads, join them, flush the final state,
+    /// Stop the daemon in process and drop its registry; a daemon process ends
+    /// through [`stop_process`](Self::stop_process). Signal the threads, join them, flush the final state,
     /// and remove the socket. Idempotent via [`Drop`].
     pub fn shutdown(mut self) {
         self.stop();

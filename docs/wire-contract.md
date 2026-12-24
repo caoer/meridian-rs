@@ -1415,14 +1415,16 @@ it is `mrd daemon`.
     resident) is skipped rather than failing succession, and still named in the
     successor's `warm` list on the next ask so an older resident grants the
     handover without a cold restart.
-  - `grant:false, reason:"busy"` — a request, a background save or a cache
-    compaction was still running 5 s after the resident stopped reading new
-    requests. The resident has resumed; the successor asks again after 2 s,
+  - `grant:false, reason:"busy"` — a sql cache rebuild (§ A.11) was running
+    when the ask came, refused at once with no caller held; or a request, a
+    background save or a cache rebuild was still running 5 s after the
+    resident stopped reading new requests. The resident serves on; the successor asks again after 2 s,
     then after twice as long each time up to 60 s, and exits at the twelfth
     `busy`. The line carries `busy`, what was still running: `"<n> request(s)
     in flight"` (connections that had not reached a request boundary — in
     dispatch, mid-line, or writing an answer its client does not read),
-    `"background work in a pass"` or `"a sql cache in use"`. The resident's
+    `"background work in a pass"`, `"a sql cache in use"` or `"a sql cache
+    rebuild running"`. The resident's
     log line (`handover abandoned (busy: …)`) and the successor's (`the
     serving daemon answered busy (…)`, with the try's number and the wait
     before the next) carry the same words. A caller that bounds the
@@ -1446,8 +1448,8 @@ it is `mrd daemon`.
   corpus state: freeing an engine whose heap the kernel swapped out pages
   all of it back in first (an eager engine with gigabytes in swap held its
   desk in D-state for minutes). When it has a residency host it removes its
-  own backing store by path first, the one thing that drop released that is still its own, and
-  ends with `_exit`, running no exit-time destructor under its live threads. No `adopted` within 5 s → the resident
+  own backing store by path first, the one on-disk state the successor does
+  not take over, and ends with `_exit`, running no exit-time destructor under its live threads. No `adopted` within 5 s → the resident
   answers `{"aborted":true}` and serves on with its own copies of every
   descriptor. The successor serves on `released`, or on a connection closed
   with neither word after its `adopted` (the resident died holding the
