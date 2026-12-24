@@ -988,8 +988,24 @@ fn build(registry: &Registry, ws: &Path, file: &Path) -> Result<(), Stopped> {
     // Checkpoint explicitly under the same capped escalation policy before
     // closing, so DuckDB's shutdown checkpoint cannot silently OOM inside
     // Drop under the lowered steady build_limit and leave a WAL behind.
+    // Refuse if the temporary compaction store retired during the append loop
+    // (avoiding recover_retired -> recreate wiping it to an empty DB) and
+    // verify the persisted pin matches `at` before swap.
+    if built.is_retired() {
+        return Err(Stopped::Failed(
+            "the rebuild instance retired before checkpoint".to_owned(),
+        ));
+    }
     crate::sql_op::append_escalating_capped(registry, &mut built, build_cap, SqlStore::checkpoint)
         .map_err(|e| Stopped::Failed(format!("the rebuild's checkpoint failed: {}", describe(&e))))?;
+    let pinned = built
+        .pin()
+        .map_err(|e| Stopped::Failed(format!("cannot verify the rebuild's pin: {e}")))?;
+    if pinned.as_ref().map(|p| p.fingerprint.as_str()) != at.as_deref() {
+        return Err(Stopped::Failed(
+            "the rebuild file lost its pin before swap".to_owned(),
+        ));
+    }
     drop(built);
     if std::fs::exists(format!("{}.wal", file.display())).unwrap_or(true) {
         return Err(Stopped::Failed(
