@@ -616,13 +616,28 @@ fn store_error(context: &str, error: view::ViewError) -> Box<ErrorBody> {
 pub(crate) fn append_escalating<T>(
     registry: &Registry,
     store: &mut view::store::SqlStore,
+    append: impl FnMut(&mut view::store::SqlStore) -> Result<T, view::ViewError>,
+) -> Result<T, Box<ErrorBody>> {
+    append_escalating_capped(registry, store, None, append)
+}
+
+/// As [`append_escalating`], optionally capping escalation at `cap_override`
+/// bytes (in addition to the registry's `SqlBudget::append_cap`).
+pub(crate) fn append_escalating_capped<T>(
+    registry: &Registry,
+    store: &mut view::store::SqlStore,
+    cap_override: Option<u64>,
     mut append: impl FnMut(&mut view::store::SqlStore) -> Result<T, view::ViewError>,
 ) -> Result<T, Box<ErrorBody>> {
     let steady = store.memory_limit();
     match registry.sql_escalation() {
-        Some(escalation) => escalation
-            .run(store, append)
-            .map_err(|failure| append_error(failure.limit, steady, failure.error)),
+        Some(escalation) => {
+            let result = match cap_override {
+                Some(cap) => escalation.run_capped(store, cap, append),
+                None => escalation.run(store, append),
+            };
+            result.map_err(|failure| append_error(failure.limit, steady, failure.error))
+        }
         None => append(store).map_err(|error| append_error(steady, steady, error)),
     }
 }

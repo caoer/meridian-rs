@@ -1270,6 +1270,11 @@ pub struct SqlStore {
     /// `DuckDB`'s default (merkle-spec §6.4, the SQL memory policy). Every
     /// reopen of this store's file sets it again.
     memory_limit: Option<u64>,
+    /// Optional ceiling on `threads` and `async_threads` for background
+    /// instances (e.g. history compaction rebuilds) so they cannot starve
+    /// foreground queries or hooks on loaded hosts. Preserved across reopens
+    /// of the same `SqlStore` instance.
+    max_threads: Option<u64>,
     /// The steady `threads` value currently enforced on this instance.
     threads: u64,
     /// Running geometry of `hist.body_text`'s physical 2,048-row groups, used
@@ -2242,6 +2247,22 @@ impl SqlStore {
     /// # Errors
     /// As [`SqlStore::open`].
     pub fn open_limited(file: &Path, memory_limit: Option<u64>) -> Result<SqlStore, ViewError> {
+        Self::open_limited_with_max_threads(file, memory_limit, None)
+    }
+
+    /// [`SqlStore::open_limited`] with an optional ceiling on `threads` and
+    /// `async_threads` (clamped to at least 1). Used by background compaction
+    /// rebuilds so a second `DuckDB` instance cannot saturate a loaded host's
+    /// CPUs alongside foreground queries and hooks.
+    ///
+    /// # Errors
+    /// As [`SqlStore::open`].
+    pub fn open_limited_with_max_threads(
+        file: &Path,
+        memory_limit: Option<u64>,
+        max_threads: Option<u64>,
+    ) -> Result<SqlStore, ViewError> {
+        let max_threads = max_threads.map(|cap| cap.max(1));
         if let Some(parent) = file.parent() {
             std::fs::create_dir_all(parent).map_err(ViewError::Io)?;
         }
@@ -2255,10 +2276,10 @@ impl SqlStore {
                 if is_lock_error(&e) {
                     return Err(ViewError::Duckdb(e));
                 }
-                return Self::recreate(file, memory_limit);
+                return Self::recreate(file, memory_limit, max_threads);
             }
         };
-        let store = Self::adopt_base(conn, file, memory_limit)?;
+        let store = Self::adopt_base(conn, file, memory_limit, max_threads)?;
         if fresh {
             store.conn.execute_batch(CACHE_SCHEMA_SQL)?;
             return Self::finalize_open(store, BodyTextRg::default());
@@ -2304,16 +2325,20 @@ impl SqlStore {
             }
         }
         drop(store);
-        Self::recreate(file, memory_limit)
+        Self::recreate(file, memory_limit, max_threads)
     }
 
     /// Delete the file (and its WAL) and open a fresh, initialised one.
-    fn recreate(file: &Path, memory_limit: Option<u64>) -> Result<SqlStore, ViewError> {
+    fn recreate(
+        file: &Path,
+        memory_limit: Option<u64>,
+        max_threads: Option<u64>,
+    ) -> Result<SqlStore, ViewError> {
         let _ = std::fs::remove_file(file);
         let _ = std::fs::remove_file(wal_path(file));
         let conn = open_sql_cache(file)?;
         conn.execute_batch(CACHE_SCHEMA_SQL)?;
-        let store = Self::adopt_base(conn, file, memory_limit)?;
+        let store = Self::adopt_base(conn, file, memory_limit, max_threads)?;
         Self::finalize_open(store, BodyTextRg::default())
     }
 
@@ -2324,6 +2349,7 @@ impl SqlStore {
         conn: Connection,
         file: &Path,
         memory_limit: Option<u64>,
+        max_threads: Option<u64>,
     ) -> Result<SqlStore, ViewError> {
         let store = SqlStore {
             conn,
@@ -2331,6 +2357,7 @@ impl SqlStore {
             baseline: Arc::new(Vec::new()),
             policy: Arc::default(),
             memory_limit,
+            max_threads,
             threads: 1,
             body_text_rg: BodyTextRg::default(),
             rung: None,
@@ -2362,7 +2389,10 @@ impl SqlStore {
     /// baseline before publishing the store (see [`SqlStore::baseline`]).
     fn finalize_open(mut store: SqlStore, body_text_rg: BodyTextRg) -> Result<SqlStore, ViewError> {
         warn_if_headroom_exceeds_limit(&store.file, store.memory_limit, body_text_rg.max_rg_bytes);
-        let threads = sql_threads_for(store.memory_limit, body_text_rg.max_rg_bytes);
+        let mut threads = sql_threads_for(store.memory_limit, body_text_rg.max_rg_bytes);
+        if let Some(cap) = store.max_threads {
+            threads = threads.min(cap.max(1));
+        }
         store.conn.execute_batch(&format!(
             "SET threads={threads}; SET async_threads={threads};"
         ))?;
@@ -2439,7 +2469,11 @@ impl SqlStore {
             &mut self.conn,
             Connection::open_in_memory()?,
         ));
-        *self = Self::open_limited(&self.file.clone(), self.memory_limit)?;
+        *self = Self::open_limited_with_max_threads(
+            &self.file.clone(),
+            self.memory_limit,
+            self.max_threads,
+        )?;
         Ok(())
     }
 
@@ -2526,7 +2560,7 @@ impl SqlStore {
         if let Some(p) = &pin
             && fingerprint_version(&p.fingerprint) != fingerprint_version(fingerprint)
         {
-            *self = Self::recreate(&self.file.clone(), self.memory_limit)?;
+            *self = Self::recreate(&self.file.clone(), self.memory_limit, self.max_threads)?;
             pin = None;
         }
 
@@ -2852,7 +2886,10 @@ impl SqlStore {
         if sql_thread_memory_for(max_rg) > sql_thread_memory_for(prev_max_rg_bytes) {
             warn_if_headroom_exceeds_limit(&self.file, self.memory_limit, max_rg);
         }
-        let target = sql_threads_for(self.memory_limit, max_rg);
+        let mut target = sql_threads_for(self.memory_limit, max_rg);
+        if let Some(cap) = self.max_threads {
+            target = target.min(cap.max(1));
+        }
         if target >= self.threads {
             return Ok(());
         }
@@ -3456,7 +3493,7 @@ impl SqlStore {
             // Prove the file is unheld before deleting it.
             drop(Connection::open(file)?);
         }
-        Self::recreate(file, None)
+        Self::recreate(file, None, None)
     }
 
     /// Begin a drain scope on this store's bloated-cache read gate: reads
@@ -3544,7 +3581,11 @@ impl SqlStore {
             )));
         }
         std::fs::rename(built, &self.file).map_err(ViewError::Io)?;
-        *self = Self::open_limited(&self.file.clone(), self.memory_limit)?;
+        *self = Self::open_limited_with_max_threads(
+            &self.file.clone(),
+            self.memory_limit,
+            self.max_threads,
+        )?;
         Ok(())
     }
 
@@ -3559,6 +3600,12 @@ impl SqlStore {
     #[must_use]
     pub fn memory_limit(&self) -> Option<u64> {
         self.memory_limit
+    }
+
+    /// The steady `threads` count currently enforced on this store.
+    #[must_use]
+    pub fn threads(&self) -> u64 {
+        self.threads
     }
 
     /// Uncompressed byte total of the largest physical 2,048-row group in
@@ -6495,6 +6542,29 @@ mod config_scope_tests {
             "256.0 MiB",
             "the caller's SET outlived its call"
         );
+    }
+
+    #[test]
+    fn open_limited_with_max_threads_caps_threads_and_async_threads() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let mut store =
+            SqlStore::open_limited_with_max_threads(&tmp_store(&dir), Some(1 << 30), Some(2))
+                .expect("open");
+        sync_ambient(&mut store, &fixture_v1(), "b3b:v1").expect("cold");
+        assert!(store.threads() <= 2);
+        assert_eq!(next_caller_sees(&store, "threads"), store.threads().to_string());
+        assert_eq!(
+            next_caller_sees(&store, "async_threads"),
+            store.threads().to_string()
+        );
+        // Zero cap clamps safely to 1 thread.
+        let dir0 = tempfile::tempdir().expect("tmpdir0");
+        let store0 =
+            SqlStore::open_limited_with_max_threads(&tmp_store(&dir0), Some(1 << 30), Some(0))
+                .expect("open");
+        assert_eq!(store0.threads(), 1);
+        assert_eq!(next_caller_sees(&store0, "threads"), "1");
+        assert_eq!(next_caller_sees(&store0, "async_threads"), "1");
     }
 
     /// A store under L runs ⌊L / 64 MiB⌋ threads at most, never more than the

@@ -377,8 +377,24 @@ impl SqlEscalation {
     pub fn run<T>(
         &self,
         store: &mut view::store::SqlStore,
+        append: impl FnMut(&mut view::store::SqlStore) -> Result<T, view::ViewError>,
+    ) -> Result<T, AppendFailure> {
+        self.run_capped(store, self.cap, append)
+    }
+
+    /// As [`SqlEscalation::run`], bounded by `min(self.cap, cap_override)` so
+    /// background compaction cannot escalate past its tighter memory cap on
+    /// large hosts.
+    ///
+    /// # Errors
+    /// As [`SqlEscalation::run`].
+    pub fn run_capped<T>(
+        &self,
+        store: &mut view::store::SqlStore,
+        cap_override: u64,
         mut append: impl FnMut(&mut view::store::SqlStore) -> Result<T, view::ViewError>,
     ) -> Result<T, AppendFailure> {
+        let effective_cap = self.cap.min(cap_override);
         let Some(steady) = store.memory_limit() else {
             return append(store).map_err(|error| AppendFailure { limit: None, error });
         };
@@ -396,7 +412,7 @@ impl SqlEscalation {
         let mut first = None;
         if let Some(rung) = store
             .rung()
-            .map(|rung| rung.min(self.cap))
+            .map(|rung| rung.min(effective_cap))
             .filter(|rung| *rung > steady)
         {
             let extra = usize::try_from(rung - steady).unwrap_or(usize::MAX);
@@ -431,7 +447,7 @@ impl SqlEscalation {
             }
         };
         loop {
-            let next = limit.saturating_mul(2).min(self.cap);
+            let next = limit.saturating_mul(2).min(effective_cap);
             if next <= limit {
                 self.refused.fetch_add(1, Ordering::Relaxed);
                 return Err(AppendFailure {

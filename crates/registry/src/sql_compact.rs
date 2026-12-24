@@ -47,6 +47,47 @@ use crate::engine::WorkspaceEngine;
 /// The drawer subdirectory a rebuild writes its file in.
 pub(crate) const COMPACT_DIR: &str = "sql-compact";
 
+/// Maximum `DuckDB` worker threads (`threads` and `async_threads`) a
+/// background compaction build may use. A cold rebuild streams rows through a
+/// single Rust appender and only bursts to multi-thread work during checkpoint
+/// compression, so capping it at 2 leaves the rest of a loaded desk's CPUs
+/// free for foreground hooks and queries while cutting per-thread buffers.
+pub(crate) const COMPACT_MAX_THREADS: u64 = 2;
+
+/// Steady `memory_limit` ceiling for a background compaction build (512 MiB).
+/// Cold builds spill cleanly to `sql-compact/sql-spill` at 1–2 threads, so
+/// running a second full `L` (1.4–2 GiB) instance beside the live cache
+/// unnecessarily inflates peak RSS/swap on busy hosts.
+pub(crate) const COMPACT_MEMORY_LIMIT_MAX: u64 = 512 << 20;
+
+/// Steady `memory_limit` for a background compaction build, derived from the
+/// workspace's steady cache limit `L`: `L / 2` clamped between
+/// [`crate::residency::SQL_CACHE_LIMIT`] (256 MiB) and
+/// [`COMPACT_MEMORY_LIMIT_MAX`] (512 MiB), never above `L` itself.
+#[must_use]
+pub(crate) fn compact_memory_limit(steady_limit: Option<u64>) -> Option<u64> {
+    steady_limit.map(|steady| {
+        (steady / 2)
+            .clamp(crate::residency::SQL_CACHE_LIMIT, COMPACT_MEMORY_LIMIT_MAX)
+            .min(steady)
+    })
+}
+
+/// Escalation ceiling for a background compaction build: at most `max(L, 2 *
+/// compact_limit)` (still bounded by `SqlBudget::append_cap` in
+/// [`crate::residency::SqlEscalation::run_capped`]), preventing background
+/// compaction from escalating up to half of host RAM (`B / 2`) on large hosts.
+#[must_use]
+pub(crate) fn compact_append_cap(
+    steady_limit: Option<u64>,
+    compact_limit: Option<u64>,
+) -> Option<u64> {
+    match (steady_limit, compact_limit) {
+        (Some(steady), Some(compact)) => Some(steady.max(compact.saturating_mul(2))),
+        _ => None,
+    }
+}
+
 /// How long a failed rebuild leaves its cache out of the looks, so a rebuild
 /// that cannot land is not paid for again every reap interval.
 const FAILED_PAUSE: Duration = Duration::from_hours(1);
@@ -882,6 +923,7 @@ pub(crate) fn compact(registry: &Registry, ws: &Path) -> Result<Compacted, Stopp
     let started = Instant::now();
     let swapped = build(registry, ws, &file).and_then(|()| swap(registry, ws, &file));
     let _ = std::fs::remove_dir_all(&dir);
+    crate::trim_allocator_throttled();
     let swap_took = swapped?;
     let bytes = std::fs::metadata(drawer.join(view::store::SQL_CACHE_FILENAME))
         .map_or(0, |meta| meta.len());
@@ -905,8 +947,16 @@ fn still_served(registry: &Registry, ws: &Path) -> Result<Arc<WorkspaceEngine>, 
 
 /// Cold-build `file` at the newest generation, then catch up, then close it.
 fn build(registry: &Registry, ws: &Path, file: &Path) -> Result<(), Stopped> {
-    let mut built = SqlStore::open_limited(file, registry.sql_cache_limit())
-        .map_err(|e| Stopped::Failed(format!("cannot open the rebuild file: {e}")))?;
+    let steady_limit = registry.sql_cache_limit();
+    let build_limit = compact_memory_limit(steady_limit);
+    let build_cap = compact_append_cap(steady_limit, build_limit);
+    let mut built =
+        SqlStore::open_limited_with_max_threads(file, build_limit, Some(COMPACT_MAX_THREADS))
+            .map_err(|e| Stopped::Failed(format!("cannot open the rebuild file: {e}")))?;
+    #[cfg(test)]
+    if let Some(hook) = ON_COMPACT_STORE_OPEN.take() {
+        hook(&built);
+    }
     let mut at = None;
     for _ in 0..=CATCH_UP {
         let engine = still_served(registry, ws)?;
@@ -914,7 +964,7 @@ fn build(registry: &Registry, ws: &Path, file: &Path) -> Result<(), Stopped> {
             break;
         }
         crate::sql_op::with_appender(registry, ws, &engine, |append| {
-            crate::sql_op::append_escalating(registry, &mut built, append)
+            crate::sql_op::append_escalating_capped(registry, &mut built, build_cap, append)
         })
         .map_err(|e| Stopped::Failed(format!("the rebuild's append failed: {}", describe(&e))))?;
         at = Some(engine.at_fingerprint.0.clone());
@@ -981,10 +1031,17 @@ fn describe(error: &wire::ErrorBody) -> String {
 pub(crate) type RebuildHook = Box<dyn FnOnce() -> Result<(), String>>;
 
 #[cfg(test)]
+/// What a test runs when [`build`] opens the temporary compaction store.
+pub(crate) type StoreOpenHook = Box<dyn FnOnce(&SqlStore)>;
+
+#[cfg(test)]
 thread_local! {
     /// Test-only, one shot: runs on the rebuild's thread right after its cold
     /// build, before the catch-up and the swap.
     pub(crate) static AFTER_COLD_BUILD: std::cell::Cell<Option<RebuildHook>> = const { std::cell::Cell::new(None) };
+    /// Test-only, one shot: inspects the temporary compaction `SqlStore`
+    /// right after [`build`] opens it.
+    pub(crate) static ON_COMPACT_STORE_OPEN: std::cell::Cell<Option<StoreOpenHook>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -1861,5 +1918,130 @@ mod tests {
         assert!(state.is_probe_oom_backed_off(&ws, 1));
         assert!(state.is_probe_oom_backed_off(&ws, PROBE_OOM_BACKOFF_GENS));
         assert!(!state.is_probe_oom_backed_off(&ws, 1 + PROBE_OOM_BACKOFF_GENS));
+    }
+
+    #[test]
+    fn compact_limits_bound_memory_and_escalation_across_host_sizes() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        // 8 GiB host (L = 256 MiB): compact starts at 256 MiB, escalates to at most 512 MiB.
+        assert_eq!(compact_memory_limit(Some(256 * MIB)), Some(256 * MIB));
+        assert_eq!(
+            compact_append_cap(Some(256 * MIB), Some(256 * MIB)),
+            Some(512 * MIB)
+        );
+        // 16 GiB host (L = 512 MiB): compact starts at 256 MiB, escalates to at most 512 MiB.
+        assert_eq!(compact_memory_limit(Some(512 * MIB)), Some(256 * MIB));
+        assert_eq!(
+            compact_append_cap(Some(512 * MIB), Some(256 * MIB)),
+            Some(512 * MIB)
+        );
+        // 32 GiB / 47 GiB / 64+ GiB hosts: compact starts at 512 MiB, escalates to at most L.
+        assert_eq!(compact_memory_limit(Some(GIB)), Some(512 * MIB));
+        assert_eq!(compact_append_cap(Some(GIB), Some(512 * MIB)), Some(GIB));
+        let yul_l = (47 * GIB) / 32;
+        assert_eq!(compact_memory_limit(Some(yul_l)), Some(512 * MIB));
+        assert_eq!(compact_append_cap(Some(yul_l), Some(512 * MIB)), Some(yul_l));
+        assert_eq!(compact_memory_limit(Some(2 * GIB)), Some(512 * MIB));
+        assert_eq!(
+            compact_append_cap(Some(2 * GIB), Some(512 * MIB)),
+            Some(2 * GIB)
+        );
+        // Synthetic small limit below SQL_CACHE_LIMIT never raises above steady.
+        assert_eq!(compact_memory_limit(Some(64 * MIB)), Some(64 * MIB));
+        assert_eq!(
+            compact_append_cap(Some(64 * MIB), Some(64 * MIB)),
+            Some(128 * MIB)
+        );
+        // Unbounded host keeps None for memory limit (threads still capped).
+        assert_eq!(compact_memory_limit(None), None);
+        assert_eq!(compact_append_cap(None, None), None);
+    }
+
+    #[test]
+    fn compaction_build_caps_threads_and_memory_while_live_store_keeps_steady_policy() {
+        let home = tempfile::tempdir().unwrap();
+        let cache_root = home.path().join("cache");
+        fs::create_dir_all(&cache_root).unwrap();
+        // Steady L = 2 GiB (64 GiB host) -> steady threads = min(nproc, 32).
+        let reg = Arc::new(
+            Registry::new(
+                StateStore::new(home.path().join("state.json")),
+                cache_root,
+                Vec::new(),
+            )
+            .with_residency(None)
+            .with_sql_cache_limit(2 << 30),
+        );
+        let ws = churned(&reg, home.path(), 6);
+        let live_before_limit = store_of(&reg, &ws).lock().unwrap().memory_limit();
+        let live_before_threads = store_of(&reg, &ws).lock().unwrap().threads();
+        assert_eq!(live_before_limit, Some(2 << 30));
+
+        let observed = Arc::new(Mutex::new(None::<(u64, Option<u64>, String, String)>));
+        let observed_hook = Arc::clone(&observed);
+        ON_COMPACT_STORE_OPEN.set(Some(Box::new(move |built: &SqlStore| {
+            let (_, rows) = built
+                .query(
+                    "SELECT current_setting('threads')::VARCHAR, \
+                     current_setting('async_threads')::VARCHAR",
+                )
+                .expect("read settings");
+            let t = rows[0][0].as_str().unwrap_or_default().to_owned();
+            let at = rows[0][1].as_str().unwrap_or_default().to_owned();
+            *observed_hook.lock().unwrap() = Some((built.threads(), built.memory_limit(), t, at));
+        })));
+
+        compact(&reg, &ws).expect("capped compaction succeeds");
+
+        let (b_threads, b_limit, setting_threads, setting_async) = observed
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("ON_COMPACT_STORE_OPEN fired");
+        assert!(
+            b_threads <= COMPACT_MAX_THREADS,
+            "compaction threads {b_threads} exceeded cap {COMPACT_MAX_THREADS}"
+        );
+        assert_eq!(setting_threads, b_threads.to_string());
+        assert_eq!(setting_async, b_threads.to_string());
+        assert_eq!(b_limit, Some(COMPACT_MEMORY_LIMIT_MAX));
+
+        // After swap_in, the live serving store keeps its full steady policy.
+        let live_after = store_of(&reg, &ws);
+        let guard = live_after.lock().unwrap();
+        assert_eq!(guard.memory_limit(), live_before_limit);
+        assert_eq!(guard.threads(), live_before_threads);
+    }
+
+    #[test]
+    fn capped_escalation_stops_at_compact_cap_below_budget_half() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sql.duckdb");
+        let steady = 256u64 << 20;
+        let compact_cap = 512u64 << 20;
+        let mut store = SqlStore::open_limited_with_max_threads(&file, Some(steady), Some(2))
+            .expect("open store");
+        // Budget append_cap = 16 GiB, far above compact_cap = 512 MiB.
+        let escalation = crate::residency::SqlEscalation::new(None, 16u64 << 30);
+        let mut seen_limits = Vec::new();
+        let err = escalation
+            .run_capped(&mut store, compact_cap, |s| {
+                let (_, rows) = s
+                    .query("SELECT current_setting('memory_limit')::VARCHAR")
+                    .unwrap();
+                seen_limits.push(rows[0][0].as_str().unwrap_or_default().to_owned());
+                Err::<(), _>(view::ViewError::Duckdb(duckdb::Error::DuckDBFailure(
+                    duckdb::ffi::Error::new(1),
+                    Some("Out of Memory Error: failed to pin block of size 1.0 MiB".to_owned()),
+                )))
+            })
+            .expect_err("must stop at compact_cap");
+        assert_eq!(err.limit, Some(compact_cap));
+        assert_eq!(
+            seen_limits.len(),
+            2,
+            "expected steady (256 MiB) + one step to cap (512 MiB), got {seen_limits:?}"
+        );
     }
 }
