@@ -2132,13 +2132,12 @@ mod tests {
         let file = dir.path().join("sql.duckdb");
         let mut store =
             SqlStore::open_limited_with_max_threads(&file, Some(256 << 20), Some(2)).expect("open");
-        let err =
-            crate::sql_op::append_escalating_capped(&reg, &mut store, Some(512 << 20), |s| {
-                s.connection()
-                    .execute_batch("SELECT error('failed to pin block of size 1.0 MiB')")
-                    .map_err(view::ViewError::from)
-            })
-            .expect_err("must refuse at compaction cap");
+        let err = crate::sql_op::append_escalating_capped(&reg, &mut store, Some(512 << 20), |s| {
+            s.connection()
+                .execute_batch("SELECT error('failed to pin block of size 1.0 MiB')")
+                .map_err(view::ViewError::from)
+        })
+        .expect_err("must refuse at compaction cap");
         let cause = err.cause.unwrap_or_default();
         assert!(
             cause.contains("background compaction") && cause.contains("512 MiB"),
