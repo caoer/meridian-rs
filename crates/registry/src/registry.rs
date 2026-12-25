@@ -3769,6 +3769,11 @@ impl Registry {
     /// Record the [`crate::engine::SampleStamp`] of a generation committed to
     /// `workspace`'s SQL cache so concurrent `snapshot: true` queries can
     /// bound age without taking the `SqlStore` mutex.
+    ///
+    /// Hot no-op syncs where `fingerprint` is already the newest recorded
+    /// entry return under the read lock without canonicalizing or taking the
+    /// write lock; a revert to an earlier fingerprint (`v1 -> v2 -> v1`)
+    /// replaces the stale older entry and promotes it to the back of the ring.
     pub(crate) fn record_snapshot_sample(
         &self,
         workspace: &Path,
@@ -3776,16 +3781,43 @@ impl Registry {
         sample: crate::engine::SampleStamp,
     ) {
         const SNAPSHOT_SAMPLE_CAP: usize = 16;
+        {
+            let map = self
+                .snapshot_samples
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            if map
+                .get(workspace)
+                .and_then(|ring| ring.back())
+                .is_some_and(|(fp, _)| fp == fingerprint)
+            {
+                return;
+            }
+        }
         let canonical =
             workspace::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+        if canonical != workspace {
+            let map = self
+                .snapshot_samples
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            if map
+                .get(&canonical)
+                .and_then(|ring| ring.back())
+                .is_some_and(|(fp, _)| fp == fingerprint)
+            {
+                return;
+            }
+        }
         let mut map = self
             .snapshot_samples
             .write()
             .unwrap_or_else(PoisonError::into_inner);
         let ring = map.entry(canonical).or_default();
-        if ring.iter().any(|(fp, _)| fp == fingerprint) {
+        if ring.back().is_some_and(|(fp, _)| fp == fingerprint) {
             return;
         }
+        ring.retain(|(fp, _)| fp != fingerprint);
         if ring.len() >= SNAPSHOT_SAMPLE_CAP {
             ring.pop_front();
         }
@@ -3800,8 +3832,24 @@ impl Registry {
         workspace: &Path,
         fingerprint: &str,
     ) -> Option<crate::engine::SampleStamp> {
+        {
+            let map = self
+                .snapshot_samples
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(ring) = map.get(workspace) {
+                return ring
+                    .iter()
+                    .rev()
+                    .find(|(fp, _)| fp == fingerprint)
+                    .map(|(_, s)| *s);
+            }
+        }
         let canonical =
             workspace::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+        if canonical == workspace {
+            return None;
+        }
         let map = self
             .snapshot_samples
             .read()
@@ -4705,6 +4753,10 @@ impl Registry {
         self.floor_flights.remove(workspace);
         self.base_unproven_flights.remove(workspace);
         self.exclusion_unproven_flights.remove(workspace);
+        self.snapshot_samples
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(workspace);
     }
 
     /// The workspace's published memo and its live feed, entering the
@@ -7670,6 +7722,15 @@ impl Registry {
                 .unwrap_or_else(PoisonError::into_inner);
             for key in victims {
                 signatures.remove(key);
+            }
+        }
+        {
+            let mut samples = self
+                .snapshot_samples
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            for key in victims {
+                samples.remove(key);
             }
         }
         for key in victims {
@@ -14688,6 +14749,32 @@ mod engine_tests {
                 .0,
             disk,
             "next refresh must observe the reverted D bytes"
+        );
+    }
+
+    /// PR #640 review P1 (`registry.rs:evict`): evicting a workspace must
+    /// remove its `snapshot_samples` entry so a later cold entry never reuses
+    /// an earlier feed's sample stamp or leaks evicted keys.
+    #[test]
+    fn p1_evict_clears_snapshot_samples() {
+        let home = tempfile::tempdir().unwrap();
+        let cache = home.path().join("cache");
+        fs::create_dir_all(&cache).unwrap();
+        let ws_dir = tempfile::tempdir().unwrap();
+        let ws = workspace::canonicalize(ws_dir.path()).unwrap();
+
+        let reg = Registry::new(
+            crate::state::StateStore::new(home.path().join("state.json")),
+            cache,
+            Vec::new(),
+        );
+        reg.record_snapshot_sample(&ws, "b3c:v1", crate::engine::SampleStamp::now(None));
+        assert!(reg.snapshot_sample(&ws, "b3c:v1").is_some());
+
+        reg.evict(std::slice::from_ref(&ws), true);
+        assert!(
+            reg.snapshot_sample(&ws, "b3c:v1").is_none(),
+            "evict must clear snapshot_samples for evicted workspaces"
         );
     }
 }

@@ -822,7 +822,7 @@ fn try_with_appender<T>(
             Some(&exclusion),
             &engine.at_fingerprint.0,
             base.as_ref(),
-            Some(sample.sampled_utc_ms),
+            sample.sampled_utc_ms,
         )?;
         registry.record_snapshot_sample(ws, &engine.at_fingerprint.0, sample);
         Ok(res)
@@ -833,7 +833,7 @@ fn try_with_appender<T>(
 /// Compute the upper-bound age in milliseconds for a `STALE` SQL answer
 /// (`sql.snapshot.age`). May overstate, never understate; returns `None`
 /// whenever the engine cannot bound the age (no persisted sample epoch or a
-/// negative UTC difference).
+/// negative UTC difference), and never `Some(0)` on `STALE`.
 fn compute_stale_behind_ms(
     registry: &Registry,
     ws: &Path,
@@ -841,18 +841,28 @@ fn compute_stale_behind_ms(
     persisted_sampled_utc_ms: Option<i64>,
 ) -> Option<u64> {
     if let Some(sample) = registry.snapshot_sample(ws, as_of) {
-        if let Some(mark) = sample.feed_mark
-            && let Some(feed) = registry.live_feed(ws)
-            && let Some(first_change) = feed.first_change_since(mark)
-        {
-            return Some(duration_ms_ceil(first_change.elapsed()));
+        if let Some(mark) = sample.feed_mark {
+            let feed = registry.live_feed(ws).or_else(|| {
+                workspace::canonicalize(ws)
+                    .ok()
+                    .filter(|c| c != ws)
+                    .and_then(|c| registry.live_feed(&c))
+            });
+            if let Some(feed) = feed
+                && let Some(first_change) = feed.first_change_since(mark)
+            {
+                return Some(duration_ms_ceil(first_change.elapsed()).max(1));
+            }
         }
-        return Some(duration_ms_ceil(sample.sampled_mono.elapsed()));
+        return Some(duration_ms_ceil(sample.sampled_mono.elapsed()).max(1));
     }
     let sampled_utc_ms = persisted_sampled_utc_ms?;
-    let now_utc_ms = crate::engine::unix_epoch_ms_now();
+    let now_utc_ms = crate::engine::unix_epoch_ms_now()?;
     let diff = now_utc_ms.checked_sub(sampled_utc_ms)?;
-    u64::try_from(diff).ok()
+    // Both endpoints are millisecond-truncated: adding 1 ms covers sub-ms
+    // truncation error so the bound never understates and never returns 0 on
+    // STALE.
+    u64::try_from(diff).ok().and_then(|ms| ms.checked_add(1))
 }
 
 fn duration_ms_ceil(d: Duration) -> u64 {
@@ -1141,13 +1151,11 @@ mod tests {
     /// `sql.snapshot.age`: `FRESH_AT_SAMPLE` reports `behind_ms = Some(0)`,
     /// `UNVERIFIED` omits `behind_ms`, and a cold reopen with a persisted
     /// sample epoch bounds `STALE` cleanly even after shifting `DuckDB`'s
-    /// timezone / `icu` state; a negative UTC diff or missing `hist.pin_meta`
-    /// row omits `behind_ms` rather than clamping to `0` or guessing.
+    /// timezone / `icu` state (explicit `hist.pin.applied_at` skew is also
+    /// covered by `view::store::column_miss_tests::pin_meta_sampled_utc_ms_survives_reopen_and_applied_at_skew`);
+    /// a negative UTC diff or missing `hist.pin_meta` row omits `behind_ms`
+    /// rather than clamping to `0` or guessing.
     #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "end-to-end fresh, unverified, cold-reopen/icu, and negative-clock behind_ms test"
-    )]
     fn snapshot_behind_ms_survives_cold_reopen_icu_and_negative_clock() {
         let home = tempfile::tempdir().unwrap();
         let cache = home.path().join("cache");
@@ -1221,7 +1229,7 @@ mod tests {
             Vec::new(),
         );
         let store = reg2.sql_store(&ws).unwrap();
-        let _hold = store.lock().unwrap();
+        let hold = store.lock().unwrap();
         let stale = serve(
             &reg2,
             &ws,
@@ -1231,7 +1239,7 @@ mod tests {
             None,
         )
         .unwrap();
-        drop(_hold);
+        drop(hold);
         let ResponseBody::Sql {
             state, behind_ms, ..
         } = stale
@@ -1245,9 +1253,17 @@ mod tests {
             "expected realistic ms bound unaffected by timezone/icu, got {ms}"
         );
 
+        // Same-millisecond UTC diff must never return 0 on STALE (adds 1 ms for
+        // floor-truncation ceiling).
+        let now_ms = crate::engine::unix_epoch_ms_now().expect("system clock after UNIX_EPOCH");
+        assert!(
+            compute_stale_behind_ms(&reg2, &ws, "b3c:unknown-cold", Some(now_ms))
+                .is_some_and(|v| v >= 1),
+            "same-ms UTC diff on STALE must be >= 1, never 0"
+        );
         // Negative UTC difference (future sampled_utc_ms) must omit `behind_ms`,
         // never clamp to `0`.
-        let future_ms = crate::engine::unix_epoch_ms_now() + 3_600_000;
+        let future_ms = now_ms + 3_600_000;
         assert_eq!(
             compute_stale_behind_ms(&reg2, &ws, "b3c:unknown-cold", Some(future_ms)),
             None,
@@ -1369,10 +1385,10 @@ mod tests {
         );
 
         let store = reg.sql_store(&ws).unwrap();
-        let _hold = store.lock().unwrap();
+        let hold = store.lock().unwrap();
         let stale = serve(&reg, &ws, "SELECT count(*) FROM doc", true, &|| false, None).unwrap();
-        let since_edit_upper = duration_ms_ceil(edit_at.elapsed());
-        drop(_hold);
+        let since_edit_upper = duration_ms_ceil(edit_at.elapsed()).max(1);
+        drop(hold);
 
         let ResponseBody::Sql {
             state, behind_ms, ..
@@ -1385,6 +1401,40 @@ mod tests {
         assert!(
             ms <= since_edit_upper,
             "behind_ms ({ms}ms) must bound from first change (<= {since_edit_upper}ms since edit), not older sample"
+        );
+    }
+
+    /// Reverting a workspace to a previously seen fingerprint (`v1 -> v2 -> v1`)
+    /// must refresh `snapshot_samples` with the newer sample stamp instead of
+    /// pinning the stale pre-`v2` stamp.
+    #[test]
+    fn snapshot_sample_refreshes_on_fingerprint_revert() {
+        let home = tempfile::tempdir().unwrap();
+        let cache = home.path().join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let ws_dir = tempfile::tempdir().unwrap();
+        let ws = workspace::canonicalize(ws_dir.path()).unwrap();
+
+        let reg = Registry::new(
+            crate::state::StateStore::new(home.path().join("state.json")),
+            cache,
+            Vec::new(),
+        );
+        let s1 = crate::engine::SampleStamp::now(None);
+        reg.record_snapshot_sample(&ws, "b3c:v1", s1);
+        std::thread::sleep(Duration::from_millis(20));
+        let s2 = crate::engine::SampleStamp::now(None);
+        reg.record_snapshot_sample(&ws, "b3c:v2", s2);
+        std::thread::sleep(Duration::from_millis(20));
+        let s3 = crate::engine::SampleStamp::now(None);
+        reg.record_snapshot_sample(&ws, "b3c:v1", s3);
+
+        let got = reg
+            .snapshot_sample(&ws, "b3c:v1")
+            .expect("v1 must remain recorded after revert");
+        assert_eq!(
+            got.sampled_mono, s3.sampled_mono,
+            "reverted v1 must carry the fresh sample stamp, not the pre-v2 stamp"
         );
     }
 }

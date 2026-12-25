@@ -398,7 +398,7 @@ pub struct WorkspaceEngine {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SampleStamp {
     pub(crate) sampled_mono: Instant,
-    pub(crate) sampled_utc_ms: i64,
+    pub(crate) sampled_utc_ms: Option<i64>,
     pub(crate) feed_mark: Option<crate::feed::FeedAgeMark>,
 }
 
@@ -415,14 +415,14 @@ impl SampleStamp {
 }
 
 /// Current wall-clock UTC epoch in milliseconds from Rust's [`SystemTime`]
-/// (never `DuckDB`'s `now()` / naive `TIMESTAMP`).
+/// (never `DuckDB`'s `now()` / naive `TIMESTAMP`), or `None` when the system
+/// clock precedes `UNIX_EPOCH` or overflows `i64`.
 #[must_use]
-pub(crate) fn unix_epoch_ms_now() -> i64 {
+pub(crate) fn unix_epoch_ms_now() -> Option<i64> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()
         .and_then(|d| i64::try_from(d.as_millis()).ok())
-        .unwrap_or(0)
 }
 
 impl WorkspaceEngine {

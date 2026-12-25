@@ -2837,15 +2837,12 @@ impl SqlStore {
     /// the bloated-cache read gate, and capture the open-time GLOBAL restore
     /// baseline before publishing the store (see [`SqlStore::baseline`]).
     fn finalize_open(mut store: SqlStore, body_text_rg: BodyTextRg) -> Result<SqlStore, ViewError> {
-        let has_pin_meta: i64 = store
-            .conn
-            .query_row(
-                "SELECT count(*) FROM information_schema.tables \
-                 WHERE table_schema = 'hist' AND table_name = 'pin_meta'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap_or(0);
+        let has_pin_meta: i64 = store.conn.query_row(
+            "SELECT count(*) FROM information_schema.tables \
+             WHERE table_catalog = ? AND table_schema = 'hist' AND table_name = 'pin_meta'",
+            [SQL_CACHE_CATALOG],
+            |row| row.get(0),
+        )?;
         if has_pin_meta == 0 {
             store.conn.execute_batch(
                 "CREATE TABLE IF NOT EXISTS hist.pin_meta \
@@ -4010,12 +4007,15 @@ impl SqlStore {
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         let sampled_utc_ms = if pinned_gen > 0 {
-            conn.query_row(
+            match conn.query_row(
                 "SELECT sampled_utc_ms FROM hist.pin_meta WHERE gen = ?",
                 [pinned_gen],
                 |row| row.get::<_, i64>(0),
-            )
-            .ok()
+            ) {
+                Ok(ms) => Some(ms),
+                Err(duckdb::Error::QueryReturnedNoRows) => None,
+                Err(err) => return Err(err.into()),
+            }
         } else {
             None
         };

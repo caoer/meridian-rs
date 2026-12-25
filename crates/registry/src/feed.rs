@@ -253,6 +253,10 @@ impl RescanCause {
 /// registry drops it only at `unregister` (or a labeled instance
 /// replacement), never at reap.
 pub(crate) struct WorkspaceFeed {
+    /// Process-unique monotonic instance identity carried in [`FeedAgeMark`]
+    /// so a mark from an evicted or retired feed never matches a newly armed
+    /// feed whose `(events, losses)` counters reset to `(0, 0)`.
+    id: u64,
     /// Keeps the kernel stream alive; the handler thread owns `sync`'s
     /// other [`Arc`]. On Linux/Android inotify, `watch_count` also reads its
     /// lock-free watch-count atomic.
@@ -989,11 +993,15 @@ struct FeedState {
 /// Bounded history of admitted change timestamps kept per feed.
 const CHANGE_TIME_CAP: usize = 128;
 
+/// Process-unique monotonic counter for [`WorkspaceFeed::id`].
+static NEXT_FEED_ID: AtomicU64 = AtomicU64::new(1);
+
 /// Point-in-time feed cursor captured right before a corpus observation so a
 /// later stale snapshot can ask when the engine first observed a change after
 /// that sample (`sql.snapshot.age`).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct FeedAgeMark {
+    feed_id: u64,
     events: u64,
     losses: u64,
     incomplete: bool,
@@ -1201,6 +1209,7 @@ impl WorkspaceFeed {
             (armed, handle)
         };
         let feed = WorkspaceFeed {
+            id: NEXT_FEED_ID.fetch_add(1, Ordering::Relaxed),
             watcher,
             #[cfg(any(target_os = "linux", target_os = "android"))]
             cookie_arm: Mutex::new(CookieArm {
@@ -1305,11 +1314,8 @@ impl WorkspaceFeed {
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        FeedAgeMark {
-            events: s.events,
-            losses: s.losses,
-            incomplete: incomplete || s.doubt.is_some(),
-        }
+        let ordered = STREAM_ORDERED || s.helper;
+        s.age_mark_with_order(self.id, incomplete, ordered)
     }
 
     /// Return the monotonic instant of the first filesystem change observed
@@ -1319,7 +1325,11 @@ impl WorkspaceFeed {
     /// understates).
     #[must_use]
     pub(crate) fn first_change_since(&self, mark: FeedAgeMark) -> Option<Instant> {
-        if mark.incomplete || self.root_lost() || self.incomplete_watch_count() > 0 {
+        if self.id != mark.feed_id
+            || mark.incomplete
+            || self.root_lost()
+            || self.incomplete_watch_count() > 0
+        {
             return None;
         }
         let s = self
@@ -1327,17 +1337,8 @@ impl WorkspaceFeed {
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if s.doubt.is_some() || s.losses != mark.losses || s.events <= mark.events {
-            return None;
-        }
-        let oldest = s.change_times.front()?;
-        if oldest.0 > mark.events.saturating_add(1) {
-            return None;
-        }
-        s.change_times
-            .iter()
-            .find(|(seq, _)| *seq > mark.events)
-            .map(|(_, at)| *at)
+        let ordered = STREAM_ORDERED || s.helper;
+        s.first_change_since_with_order(self.id, mark, ordered)
     }
 
     /// Off inotify there is no per-directory incomplete-watch set.
@@ -2616,9 +2617,8 @@ impl FeedState {
         }
     }
 
-    /// Admit one rel path through the structural filter; collapse at the cap.
-    /// Every accepted event advances the shared generation cell — the §6.2
-    /// fence's watcher half (an event landing inside a read bracket spoils
+    /// Record the monotonic timestamp of the just-admitted change in the
+    /// bounded `change_times` ring for `sql.snapshot.age`.
     fn record_change_time(&mut self) {
         if self.change_times.len() >= CHANGE_TIME_CAP {
             self.change_times.pop_front();
@@ -2626,6 +2626,57 @@ impl FeedState {
         self.change_times.push_back((self.events, Instant::now()));
     }
 
+    /// Build a [`FeedAgeMark`] under the caller's stream-order trust flag
+    /// (`STREAM_ORDERED || self.helper`).
+    fn age_mark_with_order(
+        &self,
+        feed_id: u64,
+        incomplete_outer: bool,
+        ordered: bool,
+    ) -> FeedAgeMark {
+        FeedAgeMark {
+            feed_id,
+            events: self.events,
+            losses: self.losses,
+            incomplete: incomplete_outer
+                || !ordered
+                || self.doubt.is_some()
+                || self.cookie_timeout_at.is_some(),
+        }
+    }
+
+    /// Return the first admitted change instant after `mark` when the feed
+    /// identity, stream order, cookie holdoff, and loss counters all remain
+    /// intact; `None` otherwise so callers fall back to `sampled_mono`.
+    fn first_change_since_with_order(
+        &self,
+        feed_id: u64,
+        mark: FeedAgeMark,
+        ordered: bool,
+    ) -> Option<Instant> {
+        if feed_id != mark.feed_id
+            || mark.incomplete
+            || !ordered
+            || self.doubt.is_some()
+            || self.cookie_timeout_at.is_some()
+            || self.losses != mark.losses
+            || self.events <= mark.events
+        {
+            return None;
+        }
+        let oldest = self.change_times.front()?;
+        if oldest.0 > mark.events.saturating_add(1) {
+            return None;
+        }
+        self.change_times
+            .iter()
+            .find(|(seq, _)| *seq > mark.events)
+            .map(|(_, at)| *at)
+    }
+
+    /// Admit one rel path through the structural filter; collapse at the cap.
+    /// Every accepted event advances the shared generation cell — the §6.2
+    /// fence's watcher half (an event landing inside a read bracket spoils
     /// that read's record).
     fn insert(&mut self, rel: &Path) {
         if !member_candidate(rel) {
@@ -7945,6 +7996,104 @@ mod tests {
         assert_eq!(
             cache.leaf_digest(Path::new("sub/new.md")),
             Some(model::leaf_digest(new_bytes))
+        );
+    }
+
+    /// PR #640 review P1 (`feed.rs:996,:1321`): a [`FeedAgeMark`] captured on
+    /// one [`WorkspaceFeed`] instance must never match events on a newly armed
+    /// feed instance whose `(events, losses)` counters reset to `(0, 0)`.
+    #[test]
+    fn p1_age_mark_rejects_different_feed_instance() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = workspace::canonicalize(dir.path()).unwrap();
+
+        let feed1 = WorkspaceFeed::start(&ws, fs::stable::FeedGen::default()).unwrap();
+        let mark_from_feed1 = feed1.age_mark();
+        drop(feed1);
+
+        let feed2 = WorkspaceFeed::start(&ws, fs::stable::FeedGen::default()).unwrap();
+        {
+            let mut s = feed2.sync.state.lock().unwrap();
+            s.insert(Path::new("a.md"));
+        }
+        assert!(
+            feed2.first_change_since(mark_from_feed1).is_none(),
+            "FeedAgeMark from an earlier WorkspaceFeed instance must return None on a new feed"
+        );
+    }
+
+    /// PR #640 review P1 (`feed.rs:1301,:1321`): cookie-timeout holdoff
+    /// (`s.cookie_timeout_at.is_some()` after `s.doubt` is consumed by `take`)
+    /// must mark `age_mark()` incomplete and make `first_change_since()` return
+    /// `None` so stale age falls back to `sampled_mono.elapsed()`.
+    #[test]
+    fn p1_age_mark_and_first_change_reject_cookie_timeout_holdoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = workspace::canonicalize(dir.path()).unwrap();
+
+        let feed = WorkspaceFeed::start(&ws, fs::stable::FeedGen::default()).unwrap();
+
+        // Case A: mark captured while holdoff is active (doubt already cleared).
+        {
+            let mut s = feed.sync.state.lock().unwrap();
+            s.doubt = None;
+            s.cookie_timeout_at = Some(Instant::now());
+        }
+        let mark_during_holdoff = feed.age_mark();
+        {
+            let mut s = feed.sync.state.lock().unwrap();
+            s.cookie_timeout_at = None;
+            s.insert(Path::new("a.md"));
+        }
+        assert!(
+            feed.first_change_since(mark_during_holdoff).is_none(),
+            "age_mark captured during cookie_timeout_at holdoff must be incomplete"
+        );
+
+        // Case B: clean mark, then holdoff becomes active before first_change_since.
+        let clean_mark = feed.age_mark();
+        {
+            let mut s = feed.sync.state.lock().unwrap();
+            s.doubt = None;
+            s.cookie_timeout_at = Some(Instant::now());
+            s.insert(Path::new("b.md"));
+        }
+        assert!(
+            feed.first_change_since(clean_mark).is_none(),
+            "first_change_since must return None while cookie_timeout_at holdoff is active"
+        );
+    }
+
+    /// PR #640 review P1 (`feed.rs:1301,:1321`): an unordered stream
+    /// (`!(STREAM_ORDERED || s.helper)`, e.g. macOS FSEvents without the
+    /// ordered helper) must mark `age_mark` incomplete and make
+    /// `first_change_since` return `None`.
+    #[test]
+    fn p1_age_mark_and_first_change_reject_unordered_stream() {
+        let mut s = FeedState::default();
+        let unordered_mark = s.age_mark_with_order(7, false, false);
+        assert!(
+            unordered_mark.incomplete,
+            "unordered stream must mark FeedAgeMark incomplete"
+        );
+        let ordered_mark = s.age_mark_with_order(7, false, true);
+        assert!(!ordered_mark.incomplete);
+
+        s.insert(Path::new("a.md"));
+        assert!(
+            s.first_change_since_with_order(7, unordered_mark, true)
+                .is_none(),
+            "incomplete mark from unordered stream must return None"
+        );
+        assert!(
+            s.first_change_since_with_order(7, ordered_mark, false)
+                .is_none(),
+            "unordered stream at query time must return None"
+        );
+        assert!(
+            s.first_change_since_with_order(7, ordered_mark, true)
+                .is_some(),
+            "ordered stream with matching feed_id must report first change"
         );
     }
 }
