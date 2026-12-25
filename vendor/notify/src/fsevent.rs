@@ -1103,22 +1103,22 @@ mod tests {
 
     #[test]
     fn translate_flags_tags_rename_node_kind() {
-        let file_ev = translate_flags(StreamFlags::ITEM_RENAMED | StreamFlags::IS_FILE, false);
+        let file_ev = translate_flags(StreamFlags::ITEM_RENAMED | StreamFlags::IS_FILE, true);
         assert_eq!(file_ev.len(), 1);
         assert_eq!(file_ev[0].info(), Some(FSEVENT_FILE_INFO));
 
-        let dir_ev = translate_flags(StreamFlags::ITEM_RENAMED | StreamFlags::IS_DIR, false);
+        let dir_ev = translate_flags(StreamFlags::ITEM_RENAMED | StreamFlags::IS_DIR, true);
         assert_eq!(dir_ev.len(), 1);
         assert_eq!(dir_ev[0].info(), Some(FSEVENT_DIR_INFO));
 
         let both_ev = translate_flags(
             StreamFlags::ITEM_RENAMED | StreamFlags::IS_DIR | StreamFlags::IS_FILE,
-            false,
+            true,
         );
         assert_eq!(both_ev.len(), 1);
         assert_eq!(both_ev[0].info(), Some(FSEVENT_DIR_INFO));
 
-        let bare_ev = translate_flags(StreamFlags::ITEM_RENAMED, false);
+        let bare_ev = translate_flags(StreamFlags::ITEM_RENAMED, true);
         assert_eq!(bare_ev.len(), 1);
         assert_eq!(bare_ev[0].info(), None);
     }

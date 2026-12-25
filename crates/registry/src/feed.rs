@@ -2555,8 +2555,9 @@ impl FeedState {
                     if base_name {
                         self.base.mark_dirty(rel);
                     }
-                    self.exclusion.mark_dirty(rel);
-                    if !known_file {
+                    if known_file {
+                        self.exclusion.mark_dirty(rel);
+                    } else {
                         self.base.mark_removed_prefix(rel);
                         self.exclusion.mark_removed_prefix(rel);
                     }
@@ -3478,49 +3479,58 @@ fn expand_prefixes_off_lock(
     if kept_prefixes.is_empty() {
         return Ok((Vec::new(), paths, true));
     }
-    let mut direct_removes = Vec::new();
-    let mut expanded_total = paths.len();
-    let mut surviving = Vec::new();
+    let mut merged: BTreeSet<PathBuf> = paths.into_iter().collect();
+    let mut direct_removes: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut enum_entries_seen = 0usize;
     let mut enumerated_surviving = true;
     if let Some(leaves) = leaves_snapshot {
         for prefix in kept_prefixes {
-            let remaining = DIRTY_CAP.saturating_sub(expanded_total);
             let members = leaves
-                .members_under_capped(prefix, remaining)
+                .members_under_capped(prefix, DIRTY_CAP)
                 .ok_or(RescanCause::Overflow)?;
-            expanded_total = expanded_total.saturating_add(members.len());
             let abs = root.0.join(prefix);
             let found = std::fs::symlink_metadata(&abs);
             // A sweep that runs now leaves this directory to this check, so
-            // the check names every file there, those the memo never held too.
+            // the check names every markdown file there, those the memo never
+            // held too.
             if found.as_ref().is_ok_and(std::fs::Metadata::is_dir) {
                 if sweep_in_flight {
-                    let entries = enumerate_new_directory(prefix, &abs)
-                        .map_err(|_| RescanCause::MissedEvent)?;
-                    expanded_total = expanded_total.saturating_add(entries.md.len());
-                    if expanded_total > DIRTY_CAP {
-                        return Err(RescanCause::Overflow);
+                    match enumerate_sweep_prefix_md(
+                        prefix,
+                        &abs,
+                        &mut enum_entries_seen,
+                        APPLY_PREFIX_ENUM_ENTRY_CAP,
+                        &mut merged,
+                    ) {
+                        Ok(()) => {}
+                        Err(SweepPrefixEnumError::Overflow) => {
+                            return Err(RescanCause::Overflow);
+                        }
+                        Err(SweepPrefixEnumError::Missed(detail)) => {
+                            timing::say!("feed: missed-event ({detail}) rel={}", prefix.display());
+                            return Err(RescanCause::MissedEvent);
+                        }
                     }
-                    surviving.extend(entries.md);
                 } else {
                     enumerated_surviving = false;
                 }
             }
             let absent = found.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
             if absent {
-                direct_removes.extend(members);
+                for rel in members {
+                    merged.remove(&rel);
+                    direct_removes.insert(rel);
+                }
             } else {
-                surviving.extend(members);
+                merged.extend(members);
+            }
+            if merged.len().saturating_add(direct_removes.len()) > DIRTY_CAP {
+                return Err(RescanCause::Overflow);
             }
         }
     }
-    if surviving.is_empty() {
-        return Ok((direct_removes, paths, enumerated_surviving));
-    }
-    let mut merged: BTreeSet<PathBuf> = paths.into_iter().collect();
-    merged.extend(surviving);
     Ok((
-        direct_removes,
+        direct_removes.into_iter().collect(),
         merged.into_iter().collect(),
         enumerated_surviving,
     ))
@@ -4903,6 +4913,104 @@ mod tests {
             matches!(applied, Applied::Members(_)),
             "2100 distinct pages should stay within DIRTY_CAP, got {applied:?}"
         );
+        let fs::SweepCommit::Committed(_) = memo.try_commit_root_sweep(sweep).unwrap() else {
+            panic!("sweep sent back");
+        };
+        assert_eq!(memo.pending_losses(), 0);
+    }
+
+    /// Production unlocked apply (`prepare_paths_apply -> read_paths_off_lock ->
+    /// commit_paths_apply`) bounds surviving-prefix listing via
+    /// `enumerate_sweep_prefix_md` (skipping symlinks and non-markdown entries
+    /// under `APPLY_PREFIX_ENUM_ENTRY_CAP`) without noting a loss or committing
+    /// ghosts.
+    #[cfg(unix)]
+    #[test]
+    fn unlocked_apply_sweep_prefix_with_symlinks_and_many_non_md_entries_applies_without_loss() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::WorkspaceRoot(dir.path().canonicalize().unwrap());
+        std::fs::write(root.0.join("outside.md"), "o\n").unwrap();
+        let mut memo = fs::DomainCache::default();
+        memo.root(&root).unwrap();
+
+        let top = root.0.join("top");
+        std::fs::create_dir(&top).unwrap();
+        std::fs::write(top.join("kept.md"), "k\n").unwrap();
+        std::fs::write(top.join("ghost.md"), "g\n").unwrap();
+        std::os::unix::fs::symlink(root.0.join("outside.md"), top.join("link")).unwrap();
+        for i in 0..30 {
+            let sub = top.join(format!("d{i}"));
+            std::fs::create_dir(&sub).unwrap();
+            for j in 0..50 {
+                std::fs::write(sub.join(format!("f{j}.txt")), "t\n").unwrap();
+            }
+        }
+
+        let scope = fs::domain::Scope::load(&root).unwrap();
+        let sweep = memo.prepare_root_sweep(&root, scope).run(&root).unwrap();
+        std::fs::remove_file(top.join("ghost.md")).unwrap();
+
+        let prep = prepare_paths_apply(
+            &mut memo,
+            vec![PathBuf::from("top/kept.md")],
+            vec![PathBuf::from("top")],
+        );
+        assert!(prep.sweep_in_flight);
+        let out = read_paths_off_lock(&root, prep);
+        assert!(out.enumerated_surviving);
+        let outcome = commit_paths_apply(&mut memo, out);
+        assert!(matches!(
+            outcome,
+            CommitPathsOutcome::Done {
+                applied: Applied::Members(_),
+                ..
+            }
+        ));
+        let fs::SweepCommit::Committed(answer) = memo.try_commit_root_sweep(sweep).unwrap() else {
+            panic!("sweep sent back");
+        };
+        assert_eq!(answer, fs::DomainCache::default().root(&root).unwrap());
+        assert_eq!(memo.pending_losses(), 0);
+    }
+
+    /// Production unlocked apply counts each distinct page once against
+    /// `DIRTY_CAP` across `paths`, cached members, and the off-lock listing.
+    #[test]
+    fn unlocked_apply_sweep_prefix_counts_each_distinct_page_once_against_dirty_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::WorkspaceRoot(dir.path().canonicalize().unwrap());
+        for d in 0..3 {
+            let sub = root.0.join(format!("p{d}"));
+            std::fs::create_dir(&sub).unwrap();
+            for i in 0..700 {
+                std::fs::write(sub.join(format!("f{i}.md")), "a\n").unwrap();
+            }
+        }
+        let mut memo = fs::DomainCache::default();
+        memo.root(&root).unwrap();
+        let scope = fs::domain::Scope::load(&root).unwrap();
+        let sweep = memo.prepare_root_sweep(&root, scope).run(&root).unwrap();
+
+        let mut paths = Vec::new();
+        let mut prefixes = Vec::new();
+        for d in 0..3 {
+            prefixes.push(PathBuf::from(format!("p{d}")));
+            for i in 0..700 {
+                paths.push(PathBuf::from(format!("p{d}/f{i}.md")));
+            }
+        }
+        let prep = prepare_paths_apply(&mut memo, paths, prefixes);
+        assert!(prep.sweep_in_flight);
+        let out = read_paths_off_lock(&root, prep);
+        assert!(out.enumerated_surviving);
+        let outcome = commit_paths_apply(&mut memo, out);
+        assert!(matches!(
+            outcome,
+            CommitPathsOutcome::Done {
+                applied: Applied::Members(_),
+                ..
+            }
+        ));
         let fs::SweepCommit::Committed(_) = memo.try_commit_root_sweep(sweep).unwrap() else {
             panic!("sweep sent back");
         };
