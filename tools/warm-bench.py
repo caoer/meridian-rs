@@ -41,6 +41,7 @@ import fcntl
 import json
 import os
 import queue
+import random
 import re
 import secrets
 import shutil
@@ -67,7 +68,11 @@ SLOW_OP_RE = re.compile(
 )
 PHASE_PAIR_RE = re.compile(r"([A-Za-z0-9_.-]+)=(\d+)(?:x(\d+))?")
 TIMING_LINE_RE = re.compile(
-    r"^mrd-timing cmd=\S+ who=\S+ phase=(?P<phase>\S+) us=(?P<us>\d+)$"
+    r"^mrd-timing cmd=(?P<cmd>\S+) who=\S+ phase=(?P<phase>\S+) us=(?P<us>\d+)$"
+)
+# wire-serve `acquire_write_lock`: "... (held 1.2 s so far by this process's detect)".
+BUSY_HOLDER_RE = re.compile(
+    r"held (?P<held>[\d.]+) s so far by this process's (?P<holder>[^)]+)\)"
 )
 
 
@@ -107,6 +112,63 @@ def stats_ms(us_values: list[int]) -> dict[str, float | int | None]:
         "max_ms": round(max(ms), 2),
         "mean_ms": round(statistics.fmean(ms), 2),
     }
+
+
+def render_lock_section(pb: dict) -> list[str]:
+    """The load's shape, who held write.lock at each refused put, every
+    `flock.hold.*` by op, `sql` by phase, and the seat-style hold if run."""
+    sched = pb.get("scheduled_counts", {})
+    window = pb.get("window_s") or 0
+    out = [
+        "",
+        "### Write door: load shape, holders, holds (Phase B)",
+        "",
+        f"- Puts: open-loop, {sched.get('splice', 0)} scheduled over {window:.0f} s "
+        f"({sched.get('splice', 0) / max(window, 1):.1f}/s, fixed arrival times), "
+        f"{pb.get('put_workers', '?')} put workers (a put waits for a free worker, never for the one before it), "
+        f"`force: true` frontmatter upsert on {NUM_BENCH_CARDS} cards round-robin, 90 s socket timeout; "
+        + (
+            f"busy hold {pb['put_busy_hold_s']:.0f} s per put (ccc-statusd PR 2500 retry)."
+            if pb.get("put_busy_hold_s")
+            else "no retry: a `workspace_busy` answer is counted refused."
+        ),
+    ]
+    holders = pb.get("busy_holders") or {}
+    if holders:
+        held = pb.get("busy_holder_held_s") or []
+        parts = ", ".join(f"`{k}` {v}" for k, v in sorted(holders.items(), key=lambda kv: -kv[1]))
+        held_note = (
+            f"; hold age at refusal p50={pctl(held, 0.5):.2f} s, p95={pctl(held, 0.95):.2f} s, max={max(held):.2f} s (n={len(held)})"
+            if held
+            else ""
+        )
+        out.append(f"- Holder named by each refused put attempt: {parts}{held_note}")
+    else:
+        out.append("- Holder named by each refused put attempt: none refused")
+    if pb.get("put_busy_hold_s"):
+        oc = pb.get("put_hold_outcomes") or {}
+        out.append(
+            f"- Puts that met a busy door: carried {oc.get('carried', 0)}, still refused to the caller {oc.get('refused', 0)}; "
+            f"wait {fmt_ms(pb.get('put_hold_waited_us') or [])}; refused attempts per such put "
+            f"p50={pctl(pb.get('put_hold_attempts') or [0], 0.5):.0f}, max={max(pb.get('put_hold_attempts') or [0])}"
+        )
+    holds = (pb.get("timing") or {}).get("flock_holds_us") or {}
+    if holds:
+        out.extend(["", "| write.lock hold (`cmd:phase`) | n | p50 | p95 | max | sum |", "|---|---|---|---|---|---|"])
+        for key, vals in sorted(holds.items(), key=lambda kv: -sum(kv[1])):
+            st = stats_ms(vals)
+            out.append(
+                f"| `{key}` | {st['n']} | {st['p50_ms']:.1f} ms | {st['p95_ms']:.1f} ms | {st['max_ms']:.1f} ms | {sum(vals) / 1e6:.2f} s |"
+            )
+    sqlp = (pb.get("timing") or {}).get("sql_phase_us") or {}
+    if sqlp:
+        out.extend(["", "| `sql` phase | n | p50 | p95 | max | sum |", "|---|---|---|---|---|---|"])
+        for key, vals in sorted(sqlp.items(), key=lambda kv: -sum(kv[1]))[:12]:
+            st = stats_ms(vals)
+            out.append(
+                f"| `{key}` | {st['n']} | {st['p50_ms']:.1f} ms | {st['p95_ms']:.1f} ms | {st['max_ms']:.1f} ms | {sum(vals) / 1e6:.2f} s |"
+            )
+    return out
 
 
 def repo_root() -> Path:
@@ -605,6 +667,10 @@ def parse_timing_log_slice(timing_path: Path, start_offset: int) -> dict[str, ob
     currency_floor_us: list[int] = []
     currency_vouched = 0
     door_vouched = 0
+    # Every write.lock hold (`flock.hold.*`) by the op that held it, and every
+    # phase of `sql`, so a refused put and a slow sql can be read against them.
+    flock_holds_us: dict[str, list[int]] = {}
+    sql_phase_us: dict[str, list[int]] = {}
 
     if timing_path.is_file():
         with open(timing_path, "rb") as f:
@@ -616,6 +682,11 @@ def parse_timing_log_slice(timing_path: Path, start_offset: int) -> dict[str, ob
                 continue
             phase = m.group("phase")
             us = int(m.group("us"))
+            cmd = m.group("cmd")
+            if phase.startswith("flock.hold."):
+                flock_holds_us.setdefault(f"{cmd}:{phase}", []).append(us)
+            if cmd == "sql":
+                sql_phase_us.setdefault(phase, []).append(us)
             if phase.startswith("currency.floor."):
                 currency_floor_by_trigger[phase[len("currency.floor.") :]] += 1
                 currency_floor_us.append(us)
@@ -634,6 +705,8 @@ def parse_timing_log_slice(timing_path: Path, start_offset: int) -> dict[str, ob
         "door_floor_total": sum(door_floor_by_trigger.values()),
         "door_floor_by_trigger": dict(door_floor_by_trigger),
         "door_vouched": door_vouched,
+        "flock_holds_us": flock_holds_us,
+        "sql_phase_us": sql_phase_us,
     }
 
 
@@ -994,8 +1067,15 @@ def run_phase_b_fleet_load(
     read_after_write_ms: int,
     step1_only: bool,
     supports_sql_snapshot: bool = False,
+    put_busy_hold_s: float = 0.0,
 ) -> dict[str, object]:
-    """Concurrent fleet-rate load (~44 req/s) matching devstation-ag-2 mix."""
+    """Concurrent fleet-rate load (~44 req/s) matching devstation-ag-2 mix.
+
+    put_busy_hold_s > 0 sends each put the way a seat's put goes since
+    ccc-statusd PR 2500 (registryclient busyRetry + BusyHold): the same frame
+    again on `workspace_busy` only, after a jittered backoff from 2 ms doubling
+    to 128 ms (500 ms once 2 s are spent), until the hold is spent.
+    """
     scale = target_rps / 44.0
     put_rps = max(1.0, 4.0 * scale)
     steady_read_rps = max(1.0, 8.0 * scale)
@@ -1045,7 +1125,25 @@ def run_phase_b_fleet_load(
     sql_snapshot_lock_timeouts = [0]
     sql_snapshot_states: Counter[str] = Counter()
     splice_workspace_busy = [0]
+    # Who held write.lock at each refused put attempt, as the refusal names it.
+    busy_holders: Counter[str] = Counter()
+    busy_holder_held_s: list[float] = []
+    # Per put under put_busy_hold_s: refusals before its outcome, time spent.
+    put_hold_outcomes: Counter[str] = Counter()
+    put_hold_waited_us: list[int] = []
+    put_hold_attempts: list[int] = []
     total_ok = [0]
+
+    def note_busy(message: str) -> None:
+        m = BUSY_HOLDER_RE.search(message or "")
+        with lock:
+            if m:
+                busy_holders[m.group("holder")] += 1
+                busy_holder_held_s.append(float(m.group("held")))
+            elif "holder unknown" in (message or ""):
+                busy_holders["unknown-to-this-process"] += 1
+            else:
+                busy_holders["unparsed"] += 1
 
     def next_seq() -> int:
         with lock:
@@ -1105,7 +1203,31 @@ def run_phase_b_fleet_load(
                 inc_sent("splice")
                 seq = next_seq()
                 try:
-                    resp, wall_us = conn.call(make_splice_req(card, seq))
+                    req = make_splice_req(card, seq)
+                    t_first = time.monotonic()
+                    resp, wall_us = conn.call(req)
+                    refusals = 0
+                    backoff = 0.002
+                    while (
+                        not resp.get("ok")
+                        and resp.get("error", {}).get("code") == "workspace_busy"
+                    ):
+                        note_busy(str(resp.get("error", {}).get("message", "")))
+                        refusals += 1
+                        if put_busy_hold_s <= 0:
+                            break
+                        spent = time.monotonic() - t_first
+                        wait = backoff / 2 + random.uniform(0, backoff / 2)
+                        if spent + wait > put_busy_hold_s:
+                            break
+                        time.sleep(wait)
+                        backoff = min(backoff * 2, 0.5 if spent > 2.0 else 0.128)
+                        resp, wall_us = conn.call(req)
+                    if put_busy_hold_s > 0 and refusals:
+                        with lock:
+                            put_hold_outcomes["carried" if resp.get("ok") else "refused"] += 1
+                            put_hold_waited_us.append(int((time.monotonic() - t_first) * 1_000_000))
+                            put_hold_attempts.append(refusals)
                     done_ts = time.monotonic()
                     if resp.get("ok"):
                         d_us = int(resp.get("meta", {}).get("duration_us", int(wall_us)))
@@ -1399,6 +1521,13 @@ def run_phase_b_fleet_load(
         "sql_snapshot_states": dict(sql_snapshot_states),
         "supports_sql_snapshot": supports_sql_snapshot,
         "splice_workspace_busy": splice_workspace_busy[0],
+        "busy_holders": dict(busy_holders),
+        "busy_holder_held_s": busy_holder_held_s,
+        "put_busy_hold_s": put_busy_hold_s,
+        "put_hold_outcomes": dict(put_hold_outcomes),
+        "put_hold_waited_us": put_hold_waited_us,
+        "put_hold_attempts": put_hold_attempts,
+        "put_workers": n_puts,
         "host_load": load_snap,
         "metrics_us": metrics,
         "log": log_stats,
@@ -1810,6 +1939,7 @@ def render_markdown(report: dict[str, object]) -> str:
         f"- `warm.release` (slow ops): {fmt_ms(wr_phase_us)}",
         f"- `sql.store.wait` (slow ops): {fmt_ms(sql_wait_us)}; `sql.sync`: {fmt_ms(sql_sync_us)}",
     ]
+    lines.extend(render_lock_section(pb))
     if pc and (pc["read_diffs"] or pc["sql_diffs"]):
         lines.extend(["", "### Content equality diffs (first 10)", "", "```text"])
         lines.extend(pc["read_diffs"])
@@ -1867,6 +1997,13 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     ap.add_argument("--json", type=Path, default=None, help="Write JSON report to path")
     ap.add_argument("--markdown", type=Path, default=None, help="Write Markdown report to path")
     ap.add_argument("--keep-tmp", action="store_true", help="Keep temporary bench dir on exit")
+    ap.add_argument(
+        "--put-busy-hold",
+        type=float,
+        default=0.0,
+        help="Send each Phase B put the way a seat does since ccc-statusd PR 2500: "
+        "resend on workspace_busy within this many seconds (14 is the seat's budget; 0 = no retry)",
+    )
     return ap.parse_args(argv)
 
 
@@ -2023,6 +2160,7 @@ def main(argv: list[str] | None = None) -> int:
                 read_after_write_ms=args.read_after_write_ms,
                 step1_only=args.step1_only,
                 supports_sql_snapshot=supports_sql_snapshot,
+                put_busy_hold_s=args.put_busy_hold,
             )
         finally:
             if sub_watcher is not None:
