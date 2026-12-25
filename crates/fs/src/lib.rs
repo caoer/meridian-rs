@@ -4499,6 +4499,65 @@ pub fn domain_snapshot_streamed(
     Ok((folded, scope))
 }
 
+/// What [`domain_snapshot_kept`] read.
+#[derive(Debug)]
+pub struct KeptSnapshot {
+    /// Every member's leaf digest.
+    pub leaves: BTreeMap<PathBuf, [u8; 32]>,
+    /// The bytes of the members the caller kept, in path order.
+    pub kept: Vec<(PathBuf, Vec<u8>)>,
+    /// The fold, as [`domain_snapshot`] returns it.
+    pub root: model::MerkleRoot,
+    /// The scope the member set and the fold were taken under.
+    pub scope: domain::Scope,
+}
+
+/// [`domain_snapshot`] that holds the bytes of the members `keep` answers
+/// `true` for (workspace-relative path, leaf digest, byte length) and drops
+/// every other member's as soon as its digest exists. A caller comparing a
+/// tree with leaves it already has reads the whole tree and keeps the
+/// difference. `keep` is asked from the sweep's worker threads.
+///
+/// # Errors
+/// As [`domain_snapshot`].
+pub fn domain_snapshot_kept(
+    root: &WorkspaceRoot,
+    keep: impl Fn(&Path, &[u8; 32], usize) -> bool + Sync,
+) -> io::Result<KeptSnapshot> {
+    FOLD_COUNT.fetch_add(1, Ordering::Relaxed);
+    let whole = timing::phase("snapshot");
+    let walk = timing::phase("snapshot.walk");
+    let scope = domain::Scope::load(root)?;
+    let rels = hash_domain(root, &scope.domain)?;
+    walk.stop();
+    let read = timing::phase("snapshot.read");
+    let members = sweep_members(&rels, PARALLEL_READ_FLOOR, |rel| {
+        let (bytes, digest) = read_and_digest_member(root, rel)?;
+        Ok((digest, keep(rel, &digest, bytes.len()).then_some(bytes)))
+    })?;
+    read.stop();
+    let fold = timing::phase("snapshot.fold");
+    let mut leaves = BTreeMap::new();
+    let mut kept = Vec::new();
+    for (rel, (digest, bytes)) in rels.into_iter().zip(members) {
+        if let Some(bytes) = bytes {
+            kept.push((rel.clone(), bytes));
+        }
+        leaves.insert(rel, digest);
+    }
+    let leaf_refs: Vec<(&[u8], [u8; 32])> =
+        leaves.iter().map(|(rel, d)| (hash_name(rel), *d)).collect();
+    let folded = served_root(&leaf_refs, scope.domain.version());
+    fold.stop();
+    whole.stop();
+    Ok(KeptSnapshot {
+        leaves,
+        kept,
+        root: folded,
+        scope,
+    })
+}
+
 /// One domain observation's leaves — `raw name bytes → §12.2 leaf digest` —
 /// foldable ([`DomainLeaves::root`]) and overlayable
 /// ([`DomainLeaves::overlay`]). The overlay is how a caller that KNOWS the
@@ -4600,32 +4659,7 @@ fn digest_members(
     rels: &[PathBuf],
     floor: usize,
 ) -> io::Result<Vec<[u8; 32]>> {
-    if rels.is_empty() || rels.len() < floor {
-        return rels.iter().map(|rel| digest_member(root, rel)).collect();
-    }
-    let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
-    let chunk = rels.len().div_ceil(workers);
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = rels
-            .chunks(chunk)
-            .map(|chunk| {
-                scope.spawn(move || {
-                    chunk
-                        .iter()
-                        .map(|rel| digest_member(root, rel))
-                        .collect::<io::Result<Vec<_>>>()
-                })
-            })
-            .collect();
-        let mut rows = Vec::with_capacity(rels.len());
-        for handle in handles {
-            match handle.join() {
-                Ok(chunk_rows) => rows.extend(chunk_rows?),
-                Err(panic) => std::panic::resume_unwind(panic),
-            }
-        }
-        Ok(rows)
-    })
+    sweep_members(rels, floor, |rel| digest_member(root, rel))
 }
 
 /// The §12 hash-domain fold ALONE: the same walk, the same per-member leaf
@@ -4710,11 +4744,18 @@ fn read_and_digest_members(
     rels: &[PathBuf],
     floor: usize,
 ) -> io::Result<Vec<(Vec<u8>, [u8; 32])>> {
+    sweep_members(rels, floor, |rel| read_and_digest_member(root, rel))
+}
+
+/// The one member sweep behind [`read_and_digest_members`], [`digest_members`]
+/// and [`domain_snapshot_kept`]: `each` over `rels`, in order.
+fn sweep_members<T: Send>(
+    rels: &[PathBuf],
+    floor: usize,
+    each: impl Fn(&Path) -> io::Result<T> + Sync,
+) -> io::Result<Vec<T>> {
     if rels.is_empty() || rels.len() < floor {
-        return rels
-            .iter()
-            .map(|rel| read_and_digest_member(root, rel))
-            .collect();
+        return rels.iter().map(|rel| each(rel)).collect();
     }
     // Clamped LOWER than the stat sweep's (2, 8): reads move bytes through
     // the kernel's per-file open/read path, which CONTENDS under wide
@@ -4724,6 +4765,7 @@ fn read_and_digest_members(
     // with reads without tipping into that contention.
     let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
     let chunk = rels.len().div_ceil(workers);
+    let each = &each;
     std::thread::scope(|scope| {
         let handles: Vec<_> = rels
             .chunks(chunk)
@@ -4731,7 +4773,7 @@ fn read_and_digest_members(
                 scope.spawn(move || {
                     chunk
                         .iter()
-                        .map(|rel| read_and_digest_member(root, rel))
+                        .map(|rel| each(rel))
                         .collect::<io::Result<Vec<_>>>()
                 })
             })

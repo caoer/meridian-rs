@@ -427,13 +427,13 @@ pub(crate) fn sync_and_open_read_for_middleware(
 
 /// Acquire the workspace's `SqlStore` mutex, sync the catalog, and open a held
 /// read handle (`None` when the caller disconnected before the sync ran).
-struct HeldRead {
+pub(crate) struct HeldRead {
     store: std::sync::Arc<Mutex<view::store::SqlStore>>,
-    read: view::store::SqlRead,
+    pub(crate) read: view::store::SqlRead,
     base_complete: bool,
 }
 
-fn sync_and_open_read(
+pub(crate) fn sync_and_open_read(
     registry: &Registry,
     ws: &Path,
     append: &mut Append<'_>,
@@ -685,7 +685,7 @@ fn try_with_appender<T>(
     body(&mut append, walk.as_ref().is_some_and(|w| w.complete)).map(Some)
 }
 
-fn store_error(context: &str, error: view::ViewError) -> Box<ErrorBody> {
+pub(crate) fn store_error(context: &str, error: view::ViewError) -> Box<ErrorBody> {
     let reason = match error {
         view::ViewError::Busy(reason) => reason,
         // A member lease the residency admission refused for now (merkle-spec
@@ -783,7 +783,7 @@ fn append_error(
     }
 }
 
-fn io_error(cause: String) -> Box<ErrorBody> {
+pub(crate) fn io_error(cause: String) -> Box<ErrorBody> {
     let mut e = ErrorBody::new(ErrorCode::IoError);
     e.cause = Some(cause);
     Box::new(e)

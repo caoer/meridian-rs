@@ -41,8 +41,9 @@ pub(crate) struct DaemonSession {
 pub(crate) enum HeldDaemon {
     /// Connected and greeted on a workspace the daemon already holds.
     Held(DaemonSession),
-    /// A daemon is running, but does not hold this workspace.
-    NotHeld,
+    /// A daemon is running, but does not hold this workspace; the workspaces
+    /// it does hold.
+    NotHeld(Vec<PathBuf>),
     /// No daemon is listening (or the daemon refused `hello` / lacks a
     /// required cap); caller degrades in-process and voices the degrade note.
     Unavailable,
@@ -103,21 +104,16 @@ impl DaemonSession {
 
         let listed = call(&mut writer, &mut reader, &socket, &json!({ "op": "list" }))
             .map_err(|e| resident_lost(&e))?;
-        let held = listed.get("status").and_then(Value::as_str) == Some("listed")
-            && listed
-                .get("entries")
-                .and_then(Value::as_array)
-                .is_some_and(|entries| {
-                    entries.iter().any(|entry| {
-                        entry
-                            .get("workspace")
-                            .and_then(Value::as_str)
-                            .is_some_and(|path| Path::new(path) == workspace)
-                    })
-                });
-        if !held {
+        let held: Vec<PathBuf> = listed
+            .get("entries")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry.get("workspace")?.as_str().map(PathBuf::from))
+            .collect();
+        if !held.iter().any(|path| path == workspace) {
             dialing.stop();
-            return Ok(HeldDaemon::NotHeld);
+            return Ok(HeldDaemon::NotHeld(held));
         }
 
         let session = Self::greet_parts(writer, reader, socket, workspace, required_caps)?;
@@ -126,6 +122,42 @@ impl DaemonSession {
             Some(session) => HeldDaemon::Held(session),
             None => HeldDaemon::Unavailable,
         })
+    }
+
+    /// Connect on the workspace of `held` that is another checkout of
+    /// `workspace`'s git repository, the main worktree first. `None` when none
+    /// is, when `workspace` is in no repository, or when the daemon lacks a
+    /// required cap.
+    pub(crate) fn connect_to_checkout_of(
+        workspace: &Path,
+        held: &[PathBuf],
+        required_caps: &[&str],
+    ) -> Result<Option<(Self, PathBuf)>, Fail> {
+        let repo = git::Repo::at(workspace);
+        let (Ok(top), Ok(worktrees)) = (repo.top_level(), repo.worktrees()) else {
+            return Ok(None);
+        };
+        let canonical = |path: &Path| workspace::canonicalize(path).ok();
+        // The workspace may sit below the top level of its checkout; its
+        // counterpart sits at the same place in the other one.
+        let Some(below) = canonical(&top)
+            .and_then(|top| workspace.strip_prefix(top).ok().map(Path::to_path_buf))
+        else {
+            return Ok(None);
+        };
+        let Some(checkout) = worktrees
+            .iter()
+            .filter_map(|worktree| canonical(&worktree.join(&below)))
+            .find(|path| path != workspace && held.contains(path))
+        else {
+            return Ok(None);
+        };
+        let Ok(client) = Client::from_default() else {
+            return Ok(None);
+        };
+        let socket = client.socket_path();
+        Ok(Self::connect_additional(socket, &checkout, required_caps)
+            .map(|session| (session, checkout)))
     }
 
     /// Open a secondary connection to an already-verified daemon socket for

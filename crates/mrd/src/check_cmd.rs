@@ -224,7 +224,7 @@ pub(crate) fn dispatch(args: &[String]) -> Result<(), Fail> {
                         )?;
                         (interval, worktree, None, None)
                     }
-                    held @ (crate::pins_lane::HeldDaemon::NotHeld
+                    held @ (crate::pins_lane::HeldDaemon::NotHeld(_)
                     | crate::pins_lane::HeldDaemon::Unavailable) => {
                         if matches!(held, crate::pins_lane::HeldDaemon::Unavailable) {
                             crate::engine::voice_degrade(&crate::engine::EngineSource::Ephemeral);
@@ -256,7 +256,7 @@ pub(crate) fn dispatch(args: &[String]) -> Result<(), Fail> {
                     )?;
                     (interval, worktree, None, Some(armed))
                 }
-                held @ (crate::pins_lane::HeldDaemon::NotHeld
+                held @ (crate::pins_lane::HeldDaemon::NotHeld(_)
                 | crate::pins_lane::HeldDaemon::Unavailable) => {
                     if matches!(held, crate::pins_lane::HeldDaemon::Unavailable) {
                         crate::engine::voice_degrade(&crate::engine::EngineSource::Ephemeral);
@@ -288,7 +288,7 @@ pub(crate) fn dispatch(args: &[String]) -> Result<(), Fail> {
                     )?;
                     (interval, worktree, None, Some(armed))
                 }
-                held @ (crate::pins_lane::HeldDaemon::NotHeld
+                held @ (crate::pins_lane::HeldDaemon::NotHeld(_)
                 | crate::pins_lane::HeldDaemon::Unavailable) => {
                     if matches!(held, crate::pins_lane::HeldDaemon::Unavailable) {
                         crate::engine::voice_degrade(&crate::engine::EngineSource::Ephemeral);

@@ -577,6 +577,124 @@ fn unregistered_worktree_check_leaves_daemon_workspace_list_unchanged() {
     );
 }
 
+/// `mrd check -- PATH…` in a git worktree the daemon does not hold is answered
+/// through the daemon's held checkout (`docs/wire-contract.md` § A.11.1) with
+/// exactly the rows of the in-process build, and the daemon holds nothing more
+/// than before.
+#[test]
+fn a_worktree_check_over_the_held_checkout_answers_as_the_in_process_build() {
+    // Every face relation whole: a row the overlay gets wrong anywhere differs.
+    const EVERY_ROW: &str = "SELECT path, detail FROM (
+        SELECT path, 'doc ' || t::VARCHAR AS detail FROM doc t
+        UNION ALL SELECT path, 'frontmatter ' || t::VARCHAR FROM frontmatter t
+        UNION ALL SELECT path, 'section ' || t::VARCHAR FROM section t
+        UNION ALL SELECT src_path, 'link ' || t::VARCHAR FROM link t
+        UNION ALL SELECT src_path, 'frontmatter_link ' || t::VARCHAR FROM frontmatter_link t
+        UNION ALL SELECT src_path, 'lock ' || t::VARCHAR FROM lock t
+        UNION ALL SELECT path, 'tag_all ' || t::VARCHAR FROM tag_all t
+        UNION ALL SELECT path, 'frontmatter_fault ' || t::VARCHAR FROM frontmatter_fault t
+        UNION ALL SELECT path, 'task ' || t::VARCHAR FROM task t
+        UNION ALL SELECT path, 'body ' || t::VARCHAR FROM main.body t
+        UNION ALL SELECT path, 'base ' || t::VARCHAR FROM base t
+        UNION ALL SELECT path, 'base_view ' || t::VARCHAR FROM base_view t
+        UNION ALL SELECT path, 'base_formula ' || t::VARCHAR FROM base_formula t
+        UNION ALL SELECT path, 'backlink ' || t::VARCHAR FROM backlink t
+        UNION ALL SELECT src_path, 'dangling ' || t::VARCHAR FROM dangling t
+        UNION ALL SELECT path, 'record ' || t::VARCHAR FROM record t
+        UNION ALL SELECT 'notes/stamp', as_of_fingerprint || ' ' || base_fold FROM _meridian_view
+    ) ORDER BY ALL";
+    let s = Sandbox::new();
+    git(&s.ws, &["init", "-q"]);
+    git(&s.ws, &["config", "user.email", "test@example.invalid"]);
+    git(&s.ws, &["config", "user.name", "test"]);
+    s.write(".gitignore", "*.csv\n");
+    s.write(
+        "notes/hub.md",
+        "---\nup: \"[[moved]]\"\n---\n\n# Hub\n\n[[b]] [[gone]] [[moved]] [[Old Name]] [[New Name]] \
+         [[born]] [[bases/one.base]] [[bases/two.base]] [[bases/three.base]] [[data.csv]] #hub\n\n\
+         - [ ] a task\n",
+    );
+    s.write("notes/data.csv", "in the main checkout alone\n");
+    s.write("notes/named.md", "---\naliases: [Old Name]\n---\n\n# named\n");
+    s.write("notes/gone.md", "# gone\n");
+    s.write("notes/moved.md", "# moved\n\n## Rule\n\nbody\n");
+    s.write("notes/keeper.md", "# keeper\n");
+    s.write("bases/one.base", "views:\n  - type: table\n    name: first\n");
+    s.write("bases/two.base", "formulas:\n  x: 1 + 1\n");
+    s.query("every-row", EVERY_ROW, "block");
+    s.query("cannot-run", "SELECT path FROM no_such_relation", "warn");
+    let pin = s.run(&["pin", "notes/keeper.md", "notes/moved.md#moved/Rule"]);
+    assert_eq!(pin.status.code(), Some(0), "pin: {}", text(&pin));
+    git(&s.ws, &["add", "-A"]);
+    git(&s.ws, &["commit", "-q", "-m", "seed"]);
+
+    let wt = s.tmp.path().join("wt");
+    let wt_arg = wt.to_str().expect("utf8");
+    git(&s.ws, &["worktree", "add", "--quiet", "--detach", wt_arg, "HEAD"]);
+    let write = |rel: &str, body: &str| std::fs::write(wt.join(rel), body).expect("write");
+    write("notes/born.md", "# born\n\n[[hub]] [[nowhere]]\n");
+    write("notes/named.md", "---\naliases: [New Name]\n---\n\n# named\n");
+    write("other/named.md", "---\nbroken: [\n---\n\n# a second b's folder\n");
+    std::fs::copy(wt.join("other/b.md"), wt.join("notes/b.md")).expect("copy");
+    std::fs::remove_file(wt.join("notes/gone.md")).expect("rm");
+    std::fs::rename(wt.join("notes/moved.md"), wt.join("other/moved.md")).expect("mv");
+    write("bases/one.base", "views:\n  - type: cards\n    name: second\n");
+    std::fs::remove_file(wt.join("bases/two.base")).expect("rm");
+    write("bases/three.base", "views: 7\n");
+
+    let check = |daemon_bin: PathBuf| -> Output {
+        common::mrd_command(&s.home, &s.cache_home)
+            .args(["check", "--json", "--", "notes", "other", "bases"])
+            .current_dir(&wt)
+            .env_remove("MERIDIAN_CONFIG")
+            .env_remove("MERIDIAN_WORKSPACE")
+            .env("MERIDIAN_DAEMON_BIN", daemon_bin)
+            .env("MRD_TIMING", "1")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("run mrd in the worktree")
+    };
+    let workspaces = || -> Vec<PathBuf> {
+        registry::Client::new(common::child_socket_path(&s.home, &s.cache_home))
+            .list()
+            .expect("list")
+            .into_iter()
+            .map(|entry| entry.workspace)
+            .collect()
+    };
+    let warm = s.run(&["links", "MERIDIAN.md"]);
+    assert_eq!(warm.status.code(), Some(0), "warm: {}", text(&warm));
+    let before = workspaces();
+
+    let served = check(mrd_bin());
+    let lane = "check.armed.daemon_sql_worktree";
+    assert!(text(&served).contains(lane), "{}", text(&served));
+    assert_eq!(workspaces(), before, "the worktree registers nothing");
+    // The main checkout still answers for itself after the overlay.
+    let main = s.run(&["check", "--json", "--", "notes"]);
+    let main = String::from_utf8_lossy(&main.stdout).into_owned();
+    assert!(main.contains("notes/gone.md") && !main.contains("notes/born.md"), "{main}");
+
+    common::reap_daemon(&s.home, &s.cache_home);
+    let built = check(s.tmp.path().join("no-such-daemon"));
+    assert!(!text(&built).contains(lane), "{}", text(&built));
+    assert_eq!(served.status.code(), Some(1), "{}", text(&served));
+    assert_eq!(built.status.code(), served.status.code());
+    let (served, built): (Value, Value) = (
+        serde_json::from_slice(&served.stdout).expect("json"),
+        serde_json::from_slice(&built.stdout).expect("json"),
+    );
+    let rows = |answer: &Value| -> Vec<String> {
+        answer["rules"][1]["rows"].as_array().expect("rows").iter().map(Value::to_string).collect()
+    };
+    let (served_rows, built_rows) = (rows(&served), rows(&built));
+    assert!(built_rows.len() > 60, "{built_rows:#?}");
+    let odd: Vec<_> = served_rows.iter().filter(|row| !built_rows.contains(row)).collect();
+    assert!(odd.is_empty(), "rows only the daemon's answer has: {odd:#?}");
+    assert_eq!(served_rows, built_rows);
+    assert_eq!(served["rules"], built["rules"]);
+}
+
 /// P1 #2: `chmod 000` on a named page with a red pin must refuse with exit 2
 /// (not silently skip and exit 0), both with and without `--commit-gate`.
 #[cfg(unix)]
