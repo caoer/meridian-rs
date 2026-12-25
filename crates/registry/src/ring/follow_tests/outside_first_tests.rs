@@ -895,3 +895,122 @@ fn a_guarded_put_on_another_folder_tells_targets_outside_edit_first_before_hold(
         ]
     );
 }
+
+/// Write-door round-5 row 3: an in-domain receipt edited outside with a silent
+/// feed must refuse a stale `if_root` or folder guard covering that receipt on
+/// both single-file `splice` and `splice_set`, and a non-pin splice's
+/// `mw_entries` edited outside must refuse too.
+#[test]
+fn stale_guards_refuse_when_in_domain_receipt_or_mw_member_edited_outside() {
+    use wire_serve::guard::{Premise, PremiseValue};
+    let mut world = world();
+    arm_pin_side_rule(&mut world);
+    let receipt_rel = "receipts/r1.md";
+    std::fs::create_dir_all(world.root.0.join("receipts")).unwrap();
+    outside(&world, receipt_rel, "# Receipt\n\n## Log\n\nseed\n");
+    world.fresh_ring();
+    world.ring.prime(&world.root, &world.registry).unwrap();
+
+    let before_root = Root(fs::domain_snapshot(&world.root).unwrap().1.0);
+    let receipt_dir = std::path::PathBuf::from("receipts");
+    let receipt_tok = wire_serve::write::scope_token(&world.root, None, Some(&receipt_dir))
+        .unwrap()
+        .expect("receipts folder token");
+
+    // 1. Outside edit on the in-domain receipt, feed silent -> folder-guarded
+    //    `splice` and `if_root` `splice_set` both refuse.
+    outside(&world, receipt_rel, "# Receipt\n\n## Log\n\noutside\n");
+    let receipt_addr = wire::ReceiptAddr {
+        path: wire::Path(receipt_rel.to_owned()),
+        section: wire::ReadSel::parse("Receipt/Log"),
+        anchor: None,
+    };
+    let splice_args = SpliceArgs {
+        premises: vec![Premise {
+            scope: Some(receipt_dir),
+            value: PremiseValue::Token(receipt_tok),
+        }],
+        id: None,
+        path: wire::Path(OTHER.to_owned()),
+        origin: wire_serve::guard::Origin::Wire,
+        actor: Some(alice()),
+        now: None,
+        receipt: Some(receipt_addr.clone()),
+        if_root: None,
+        dry: false,
+        force: true,
+        edits: Vec::new(),
+        plan_edits: note("two"),
+        pin: None,
+        fields: BTreeMap::default(),
+    };
+    let err = world
+        .door(|plane, supplied| {
+            wire_serve::write::splice(&world.root, Some(plane), &splice_args, &[], Some(supplied))
+        })
+        .unwrap_err();
+    assert_eq!(err, ErrorCode::RootMismatch);
+
+    let set_args = SpliceSetArgs {
+        id: None,
+        files: vec![wire::SpliceFile {
+            path: wire::Path(OTHER.to_owned()),
+            edits: Vec::new(),
+            plan_edits: note("two"),
+        }],
+        origin: wire_serve::guard::Origin::Wire,
+        actor: Some(alice()),
+        now: None,
+        receipt: Some(receipt_addr),
+        if_root: Some(before_root),
+        premises: Vec::new(),
+        dry: false,
+        force: true,
+    };
+    let err = world
+        .door(|plane, supplied| {
+            wire_serve::write::splice_set_with_cache(
+                &world.root,
+                Some(plane),
+                &set_args,
+                &[],
+                Some(supplied),
+            )
+        })
+        .unwrap_err();
+    assert_eq!(err, ErrorCode::RootMismatch);
+
+    // 2. Non-pin `splice` whose armed middleware edits `OTHER`: outside edit on
+    //    `OTHER` with silent feed -> folder guard on `agents/b2` refuses.
+    world.ring.cycle_now(&world.root, &world.registry).unwrap();
+    let other_dir = std::path::PathBuf::from("agents/b2");
+    let other_tok = wire_serve::write::scope_token(&world.root, None, Some(&other_dir))
+        .unwrap()
+        .expect("b2 folder token");
+    outside(&world, OTHER, &card("done-mw", "one"));
+    let mw_splice = SpliceArgs {
+        premises: vec![Premise {
+            scope: Some(other_dir),
+            value: PremiseValue::Token(other_tok),
+        }],
+        id: None,
+        path: wire::Path(CARD.to_owned()),
+        origin: wire_serve::guard::Origin::Wire,
+        actor: Some(alice()),
+        now: None,
+        receipt: None,
+        if_root: None,
+        dry: false,
+        force: true,
+        edits: Vec::new(),
+        plan_edits: note("two"),
+        pin: None,
+        fields: BTreeMap::default(),
+    };
+    let err = world
+        .door(|plane, supplied| {
+            wire_serve::write::splice(&world.root, Some(plane), &mw_splice, &[], Some(supplied))
+        })
+        .unwrap_err();
+    assert_eq!(err, ErrorCode::RootMismatch);
+}

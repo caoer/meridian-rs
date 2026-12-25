@@ -1401,10 +1401,14 @@ pub fn splice_until(
     // members, or ONE sealed set carrying the caller's batch, every
     // middleware member, and every birth (§ A.2.1 — one root advance, one
     // Delta of every file, receipt last).
+    let admission_targets: Vec<&Path> = own()
+        .chain(mw_entries.iter().map(|entry| &entry.path))
+        .chain(mw.births.iter().map(|(path, _)| path))
+        .collect();
     let admission = Admission {
         door: &door,
         guards,
-        targets: vec![&args.path],
+        targets: admission_targets,
         held,
     };
     let (frame, publish) = if mw_entries.is_empty() && mw.births.is_empty() {
