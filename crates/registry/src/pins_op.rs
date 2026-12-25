@@ -43,7 +43,12 @@ pub(crate) fn serve(
     // in-process lane skips it.
     let files: fs::DomainFiles = outside
         .iter()
-        .filter_map(|md| Some((md.rel.clone(), std::fs::read(ws.join(&md.rel)).ok()?)))
+        .filter_map(|md| {
+            Some((
+                md.rel.clone(),
+                fs::read_regular_nonblock(&ws.join(&md.rel)).ok()?,
+            ))
+        })
         .collect();
     let (_index, excluded_holders, _unserved) = fs::build_corpus(files);
 

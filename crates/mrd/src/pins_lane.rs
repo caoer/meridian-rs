@@ -14,7 +14,8 @@ use serde_json::{Value, json};
 use wire::PinRow;
 
 use crate::engine::{
-    call, call_through_retries, hello_has_cap, hello_identity_skew, resident_lost,
+    call, call_through_retries, call_through_retries_bounded, hello_has_cap, hello_identity_skew,
+    refusal_text, resident_lost,
 };
 use crate::{Fail, Format};
 
@@ -48,6 +49,20 @@ pub(crate) enum HeldDaemon {
     /// No daemon is listening (or the daemon refused `hello` / lacks a
     /// required cap); caller degrades in-process and voices the degrade note.
     Unavailable,
+}
+
+/// Outcome of connecting on another held checkout of `workspace`'s repository
+/// for § A.11.1 `sql_worktree`.
+pub(crate) enum CheckoutConnect {
+    /// No held checkout of this repository exists (or `workspace` is not in a
+    /// git repository).
+    NoCheckout,
+    /// Connected and greeted on the held checkout with every required cap.
+    Connected(DaemonSession, PathBuf),
+    /// A held checkout of this repository exists, but the daemon could not be
+    /// greeted (socket error, refused `hello`, build-identity skew, or a
+    /// missing required cap); the reason is voiced once before falling back.
+    Fallback(PathBuf, String),
 }
 
 impl DaemonSession {
@@ -126,30 +141,117 @@ impl DaemonSession {
     }
 
     /// Connect on the workspace of `held` that is another checkout of
-    /// `workspace`'s git repository, the main worktree first. `None` when none
-    /// is, when `workspace` is in no repository, or when the daemon lacks a
-    /// required cap.
+    /// `workspace`'s git repository, the main worktree first. Returns
+    /// [`CheckoutConnect::NoCheckout`] when no held checkout of this repository
+    /// exists, [`CheckoutConnect::Connected`] when greeted with every required
+    /// cap, and [`CheckoutConnect::Fallback`] with the checkout and reason when
+    /// connecting or greeting failed (including build-identity skew, refused
+    /// `hello`, or a missing cap) so the caller voices why it fell back.
     pub(crate) fn connect_to_checkout_of(
         workspace: &Path,
         held: &[PathBuf],
         required_caps: &[&str],
-    ) -> Option<(Self, PathBuf)> {
+    ) -> CheckoutConnect {
         let repo = git::Repo::at(workspace);
-        let top = repo.top_level().ok()?;
-        let worktrees = repo.worktrees().ok()?;
+        let Ok(top) = repo.top_level() else {
+            return CheckoutConnect::NoCheckout;
+        };
+        let Ok(worktrees) = repo.worktrees() else {
+            return CheckoutConnect::NoCheckout;
+        };
         let canonical = |path: &Path| workspace::canonicalize(path).ok();
         // The workspace may sit below the top level of its checkout; its
         // counterpart sits at the same place in the other one.
-        let top = canonical(&top)?;
-        let below = workspace.strip_prefix(top).ok()?;
-        let checkout = worktrees
+        let Some(top) = canonical(&top) else {
+            return CheckoutConnect::NoCheckout;
+        };
+        let Ok(below) = workspace.strip_prefix(top) else {
+            return CheckoutConnect::NoCheckout;
+        };
+        let Some(checkout) = worktrees
             .iter()
             .filter_map(|worktree| canonical(&worktree.join(below)))
-            .find(|path| path != workspace && held.contains(path))?;
-        let client = Client::from_default().ok()?;
-        let socket = client.socket_path();
-        Self::connect_additional(socket, &checkout, required_caps)
-            .map(|session| (session, checkout))
+            .find(|path| path != workspace && held.contains(path))
+        else {
+            return CheckoutConnect::NoCheckout;
+        };
+        let client = match Client::from_default() {
+            Ok(client) => client,
+            Err(error) => {
+                return CheckoutConnect::Fallback(
+                    checkout,
+                    format!("cannot resolve daemon socket: {error}"),
+                );
+            }
+        };
+        let socket = client.socket_path().to_path_buf();
+        let stream = match UnixStream::connect(&socket) {
+            Ok(stream) => stream,
+            Err(error) => {
+                return CheckoutConnect::Fallback(
+                    checkout,
+                    format!("cannot connect to daemon socket: {error}"),
+                );
+            }
+        };
+        if let Err(error) = registry::wedge::bind(&stream) {
+            return CheckoutConnect::Fallback(
+                checkout,
+                format!("cannot bind daemon socket timeouts: {error}"),
+            );
+        }
+        let writer = match stream.try_clone() {
+            Ok(writer) => writer,
+            Err(error) => {
+                return CheckoutConnect::Fallback(
+                    checkout,
+                    format!("cannot clone daemon socket: {error}"),
+                );
+            }
+        };
+        let reader = BufReader::new(stream);
+        match Self::greet_checkout_parts(writer, reader, socket, &checkout, required_caps) {
+            Ok(session) => CheckoutConnect::Connected(session, checkout),
+            Err(reason) => CheckoutConnect::Fallback(checkout, reason),
+        }
+    }
+
+    fn greet_checkout_parts(
+        mut writer: UnixStream,
+        mut reader: BufReader<UnixStream>,
+        socket: PathBuf,
+        workspace: &Path,
+        required_caps: &[&str],
+    ) -> Result<Self, String> {
+        let hello = json!({
+            "op": "hello",
+            "proto": 1,
+            "contract": "v3",
+            "workspace": workspace.to_string_lossy(),
+        });
+        let greeted = call(&mut writer, &mut reader, &socket, &hello)
+            .map_err(|e| format!("daemon greeting lost ({e})"))?;
+        if greeted.get("ok").and_then(Value::as_bool) != Some(true) {
+            let refusal = greeted
+                .get("error")
+                .and_then(|e| serde_json::from_value::<wire::ErrorBody>(e.clone()).ok());
+            return Err(refusal.map_or_else(
+                || format!("daemon refused hello: {greeted}"),
+                |error| format!("daemon refused hello: {}", refusal_text(&error)),
+            ));
+        }
+        hello_identity_skew(greeted.get("body"), &socket)?;
+        for cap in required_caps {
+            if !hello_has_cap(greeted.get("body"), cap) {
+                return Err(format!("daemon does not advertise `{cap}`"));
+            }
+        }
+        Ok(Self {
+            writer,
+            reader,
+            socket,
+            next_id: 1,
+        })
     }
 
     /// Open a secondary connection to an already-verified daemon socket for
@@ -224,11 +326,26 @@ impl DaemonSession {
         .map_err(|e| resident_lost(&e))
     }
 
-    /// Send one request once, for a caller with another way to its answer: a
-    /// `retry` refusal is returned and not waited out.
-    pub(crate) fn call_once(&mut self, mut request: Value) -> std::io::Result<Value> {
+    /// Send one `sql_worktree` request through the daemon's bounded `retry`
+    /// loop: `corpus_warming` polls cheaply up to `WEDGE_CAP`, while other
+    /// `retry`-class refusals (`lock_timeout`, `workspace_busy`, `corpus_race`)
+    /// retry at most `max_busy_tries` attempts before returning the last
+    /// refusal.
+    pub(crate) fn call_worktree(
+        &mut self,
+        checkout: &Path,
+        mut request: Value,
+        max_busy_tries: usize,
+    ) -> std::io::Result<Value> {
         self.stamp(&mut request);
-        call(&mut self.writer, &mut self.reader, &self.socket, &request)
+        call_through_retries_bounded(
+            &mut self.writer,
+            &mut self.reader,
+            &self.socket,
+            checkout,
+            &request,
+            Some(max_busy_tries),
+        )
     }
 
     fn stamp(&mut self, request: &mut Value) {
@@ -253,7 +370,7 @@ impl DaemonSession {
                 )));
             };
             crate::engine::json_error_frame(format, workspace, &error);
-            return Err(Fail::tool(crate::engine::refusal_text(&error)));
+            return Err(Fail::tool(refusal_text(&error)));
         }
         let field = |key: &str| response.get("body").and_then(|body| body.get(key)).cloned();
         let rows = field("pins").and_then(|pins| serde_json::from_value::<Vec<PinRow>>(pins).ok());

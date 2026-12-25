@@ -1391,7 +1391,8 @@ fn rollback_committed(root: &fs::WorkspaceRoot, committed: &[(String, Vec<u8>, V
     for (path, pre_image, post_image) in committed.iter().rev() {
         let _ = fs::stage_replace_bytes(root, FsPath::new(path), post_image, pre_image)
             .and_then(fs::StagedReplace::commit);
-        let restored = std::fs::read(root.0.join(path)).is_ok_and(|live| live == *pre_image);
+        let restored =
+            fs::read_regular_nonblock(&root.0.join(path)).is_ok_and(|live| live == *pre_image);
         if !restored {
             remaining += 1;
         }

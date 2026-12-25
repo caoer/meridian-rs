@@ -803,3 +803,55 @@ fn set_property_empty_value_stores_one_line_shape_on_every_colon_shape() {
         );
     }
 }
+
+/// Top-level `# Result` beside nested `## Result` under `# Task: test`:
+/// `["Result"]` is the exact published hpath of `# Result` (no `n` exists for
+/// it) and must resolve to `# Result` rather than colliding with the bare-title
+/// fallback on `## Result`.
+#[test]
+fn top_level_section_exact_hpath_beats_bare_title_shorthand() {
+    let doc = "---\ntype: note\n---\n\n# Task: test\n\n## Result\n\nnested body\n\n# Result\n\ntop body\n";
+
+    let got_top = run(
+        doc,
+        &[PlanEdit {
+            op: "replace".to_string(),
+            target: vec![seg("Result")],
+            find: "top body".to_string(),
+            body: "top edited".to_string(),
+            ..PlanEdit::default()
+        }],
+    )
+    .expect("exact single-segment hpath resolves to top-level # Result");
+    assert!(got_top.raw.contains("top edited"));
+    assert!(got_top.raw.contains("nested body"));
+
+    let got_nested = run(
+        doc,
+        &[PlanEdit {
+            op: "replace".to_string(),
+            target: segs(&["Task: test", "Result"]),
+            find: "nested body".to_string(),
+            body: "nested edited".to_string(),
+            ..PlanEdit::default()
+        }],
+    )
+    .expect("two-segment hpath resolves to nested ## Result");
+    assert!(got_nested.raw.contains("nested edited"));
+    assert!(got_nested.raw.contains("top body"));
+
+    // Bare-title shorthand still works when no top-level section owns that name.
+    let nested_only = "---\ntype: note\n---\n\n# Task: test\n\n## Result\n\nnested body\n";
+    let got_bare = run(
+        nested_only,
+        &[PlanEdit {
+            op: "replace".to_string(),
+            target: vec![seg("Result")],
+            find: "nested body".to_string(),
+            body: "bare edited".to_string(),
+            ..PlanEdit::default()
+        }],
+    )
+    .expect("bare-title shorthand still resolves when no top-level section matches");
+    assert!(got_bare.raw.contains("bare edited"));
+}

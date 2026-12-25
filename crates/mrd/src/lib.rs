@@ -900,7 +900,7 @@ fn usage() -> String {
 /// stamp, so it names the release, never the build. The commit token carries a `-dirty` marker
 /// where tracked content diverged from it, so a bare sha ASSERTS a whole commit rather than
 /// merely naming one (`docs/release.md` §5.1).
-fn version() -> String {
+pub(crate) fn version() -> String {
     format!(
         "mrd {} (git {})",
         env!("CARGO_PKG_VERSION"),

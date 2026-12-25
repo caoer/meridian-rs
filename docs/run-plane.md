@@ -2121,7 +2121,7 @@ registry: slow op run duration_us=10310944 started_unix_ms=1792405850330 on /ws 
 |---|---|---|
 | `memo.wait` | `fs::lock_within`, `fs::lock_memo`, `fs::lock_memo_for_caller` | waiting for the workspace's resident domain memo: the borrow in `Registry::domain_cache`, the currency pass, the warm rebuild, the run bracket's three observations |
 | `memo.enter` | `Registry::patched_cache_within` | the workspace's cold entry (`node-rev-merkle-spec.md` §6.4): the watcher arm and the checkpoint restore when this op led it, the wait for them when another borrower did. Absent once the workspace has a memo |
-| `memo.apply` | `Registry::patched_cache_within` | the feed's pending dirty set applied under the memo lock: O(dirty), or a whole re-baseline on a doubt collapse |
+| `memo.apply` | `Registry::patched_cache_within`, `Registry::currency_pass` | the feed's pending dirty set or re-baseline serialized by the feed's apply gate with disk I/O off `Mutex<DomainCache>` (memo mutex held only for O(1) prepare and memory-only commit) |
 | `rings.wait` | `Registry::patched_cache_within` | waiting for the registry's workspace-rings map mutex during a memo borrow |
 | `memo.stamps` | `Registry::patched_cache_within` | binding or unbinding the memo's §6.3 stamp plane against the workspace ring epoch |
 | `ring.state.wait` | `WorkspaceRing::state` | waiting for a workspace ring's state mutex (held across watcher reconcile and delta classification) |

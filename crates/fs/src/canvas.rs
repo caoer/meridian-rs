@@ -68,7 +68,7 @@ fn read_all(root: &WorkspaceRoot, rels: Vec<PathBuf>) -> io::Result<DomainFiles>
     let mut out = DomainFiles::with_capacity(rels.len());
     for rel in rels {
         let Some(path) = rel.to_str() else { continue };
-        match std::fs::read(root.0.join(&rel)) {
+        match crate::read_regular_nonblock(&root.0.join(&rel)) {
             Ok(bytes) => out.push((path.to_owned(), bytes)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),

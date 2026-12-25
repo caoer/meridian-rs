@@ -563,7 +563,12 @@ pub enum ExecError {
     },
     /// Another run holds the workspace lock (decision #9: `LOCK_NB` — a fast
     /// typed refusal, never a wait; a hung holder can never make callers hang).
+    /// Returned only before the birth lane runs.
     WorkspaceBusy,
+    /// A post-birth commit step (`DeltaSink::prepare`, `.meridian/write.lock`,
+    /// or `DeltaSink::opening`) refused `WouldBlock`. Every `md.create` in the
+    /// batch already landed on disk; no page splice ran.
+    CommitBusy { reason: String },
     /// Any other typed validation refusal (CAS, no-match, would-corrupt,
     /// overlap, …) — carried as the verdict's debug shape.
     Refused { verdict: String },
@@ -839,6 +844,10 @@ impl std::fmt::Display for ExecError {
             ExecError::WorkspaceBusy => write!(
                 f,
                 "workspace busy: another run holds the lock — retry when it exits"
+            ),
+            ExecError::CommitBusy { reason } => write!(
+                f,
+                "workspace busy at commit: {reason} — retry when the holder exits"
             ),
             ExecError::Refused { verdict } => write!(f, "batch refused: {verdict}"),
             ExecError::Page { path, reason } => write!(f, "page {path}: {reason}"),
@@ -1525,7 +1534,9 @@ fn acquire_write_flock(root: &fs::WorkspaceRoot) -> Result<fs::WriteLock, ExecEr
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 if Instant::now() >= deadline || fs::caller::check().is_err() {
                     wait.stop();
-                    return Err(ExecError::WorkspaceBusy);
+                    return Err(ExecError::CommitBusy {
+                        reason: format!("write flock for the delta mint: {e}"),
+                    });
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -1547,7 +1558,9 @@ fn prepare_delta_sink(root: &fs::WorkspaceRoot, req: &ApplyRequest<'_>) -> Resul
     };
     sink.prepare(root).map_err(|e| {
         if e.kind() == io::ErrorKind::WouldBlock {
-            ExecError::WorkspaceBusy
+            ExecError::CommitBusy {
+                reason: format!("pre-commit sink prepare: {e}"),
+            }
         } else {
             ExecError::Io {
                 reason: format!("pre-commit sink prepare: {e}"),
@@ -1573,7 +1586,9 @@ fn delta_pre_facts(
     };
     let root_before = sink.opening(root).map_err(|e| {
         if e.kind() == io::ErrorKind::WouldBlock {
-            ExecError::WorkspaceBusy
+            ExecError::CommitBusy {
+                reason: format!("pre-commit root observation: {e}"),
+            }
         } else {
             ExecError::Io {
                 reason: format!("pre-commit root observation: {e}"),
@@ -2178,7 +2193,7 @@ fn render_receipt(
     if let Some(parent) = abs.parent() {
         std::fs::create_dir_all(parent).map_err(io_err)?;
     }
-    let len = match std::fs::read(&abs) {
+    let len = match fs::read_regular_nonblock(&abs) {
         Ok(bytes) => bytes.len(),
         Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
         Err(e) => return Err(io_err(e)),

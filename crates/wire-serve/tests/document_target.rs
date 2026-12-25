@@ -235,3 +235,128 @@ fn a_row_appended_to_a_table_stays_in_it() {
         format!("{seed}\n| c |\n|---|\n| 5 |\n")
     );
 }
+
+#[test]
+fn a_row_appended_to_a_table_followed_by_a_paragraph_joins_the_table() {
+    let seed = "# Trial seven\n\n## Table\n\n| k | v |\n|---|---|\n| one | 1 |\n| two | 2 |\n\nA paragraph after the table.\n";
+    let got = run(
+        seed,
+        PlanEdit::Append {
+            hpath: segs(&["Trial seven", "Table"]),
+            body: "| three | 3 |".into(),
+            rev: None,
+        },
+    )
+    .expect("commits");
+    assert_eq!(
+        got,
+        "# Trial seven\n\n## Table\n\n| k | v |\n|---|---|\n| one | 1 |\n| two | 2 |\n| three | 3 |\n\nA paragraph after the table.\n"
+    );
+
+    // A brand-new table (header + delimiter) still appends after the paragraph.
+    let two = run(
+        seed,
+        PlanEdit::Append {
+            hpath: segs(&["Trial seven", "Table"]),
+            body: "| x |\n|---|\n| 9 |".into(),
+            rev: None,
+        },
+    )
+    .expect("new table commits at section end");
+    assert_eq!(two, format!("{seed}\n| x |\n|---|\n| 9 |\n"));
+
+    // Two tables in the section and neither trailing refuses loudly instead of
+    // dropping the row outside both tables.
+    let two_followed = format!("{two}\nClosing paragraph.\n");
+    let err = run(
+        &two_followed,
+        PlanEdit::Append {
+            hpath: segs(&["Trial seven", "Table"]),
+            body: "| four | 4 |".into(),
+            rev: None,
+        },
+    )
+    .expect_err("ambiguous non-trailing tables refuse");
+    assert_eq!(err.code, wire::ErrorCode::BadRequest);
+    let msg = err.message.unwrap_or_default();
+    assert!(
+        msg.contains("holds 2 tables") && msg.contains("replace"),
+        "{msg}"
+    );
+}
+
+#[test]
+fn a_row_appended_to_a_table_followed_by_a_child_section_joins_the_table() {
+    let seed = "# T\n\n## Table\n\n| k | v |\n|---|---|\n| one | 1 |\n\n### Notes\n\nkeep me.\n";
+    let got = run(
+        seed,
+        PlanEdit::Append {
+            hpath: segs(&["T", "Table"]),
+            body: "| two | 2 |".into(),
+            rev: None,
+        },
+    )
+    .expect("commits");
+    assert_eq!(
+        got,
+        "# T\n\n## Table\n\n| k | v |\n|---|---|\n| one | 1 |\n| two | 2 |\n\n### Notes\n\nkeep me.\n"
+    );
+}
+
+#[test]
+fn an_append_with_a_sibling_or_ancestor_heading_refuses_with_create_section_fix() {
+    let seed = "# Task: test\n\n## Goal\n\ngoal text\n";
+    let err = run(
+        seed,
+        PlanEdit::Append {
+            hpath: segs(&["Task: test", "Goal"]),
+            body: "## Result\nok".into(),
+            rev: None,
+        },
+    )
+    .expect_err("sibling heading in append must refuse");
+    assert_eq!(err.code, wire::ErrorCode::BadRequest);
+    let msg = err.message.unwrap_or_default();
+    assert!(msg.starts_with("payload_escapes_section — "), "{msg}");
+    assert!(
+        msg.contains(r#"op:create_section with hpath:[{"h":"Task: test"},{"h":"Result"}]"#),
+        "{msg}"
+    );
+
+    // Same heading name as the target tells the caller to omit the heading line.
+    let dup = run(
+        seed,
+        PlanEdit::Append {
+            hpath: segs(&["Task: test", "Goal"]),
+            body: "## Goal\nmore".into(),
+            rev: None,
+        },
+    )
+    .expect_err("duplicate sibling heading refuses");
+    let dup_msg = dup.message.unwrap_or_default();
+    assert!(dup_msg.contains("omit the heading line"), "{dup_msg}");
+
+    // A deeper heading nests inside the target and commits; a fenced heading
+    // is code, not structure, and also commits.
+    let child = run(
+        seed,
+        PlanEdit::Append {
+            hpath: segs(&["Task: test", "Goal"]),
+            body: "### Sub\nok".into(),
+            rev: None,
+        },
+    )
+    .expect("deeper heading commits inside target");
+    assert!(child.contains("### Sub\nok"));
+
+    let fenced = run(
+        seed,
+        PlanEdit::Append {
+            hpath: segs(&["Task: test", "Goal"]),
+            body: "```md\n## Not a heading\n```".into(),
+            rev: None,
+        },
+    )
+    .expect("fenced heading commits");
+    assert!(fenced.contains("## Not a heading"));
+}

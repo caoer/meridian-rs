@@ -99,9 +99,9 @@ use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 pub mod op;
 
@@ -162,12 +162,60 @@ macro_rules! say {
     };
 }
 
+/// Enables UTC RFC-3339 `ts=YYYY-MM-DDTHH:MM:SSZ` suffixes on [`say!`] lines.
+///
+/// Called once at daemon startup (`mrd daemon`, fresh and `--successor`) so
+/// per-registry daemon logs that append across restarts and generations carry
+/// wall-clock time on every line while keeping start-anchored log patterns and
+/// CLI stderr lines unchanged.
+pub fn enable_say_timestamps() {
+    SAY_TIMESTAMPS.store(true, Ordering::Relaxed);
+}
+
 /// The body of [`say!`]; call the macro.
 #[doc(hidden)]
 pub fn say_line(args: std::fmt::Arguments<'_>) {
-    let _ = writeln!(std::io::stderr().lock(), "{args}");
+    if SAY_TIMESTAMPS.load(Ordering::Relaxed) {
+        let ts = format_utc_rfc3339(SystemTime::now());
+        let _ = writeln!(std::io::stderr().lock(), "{args} ts={ts}");
+    } else {
+        let _ = writeln!(std::io::stderr().lock(), "{args}");
+    }
 }
 
+fn format_utc_rfc3339(now: SystemTime) -> String {
+    let secs = now
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0_u64, |d| d.as_secs());
+    format_unix_secs_utc(secs)
+}
+
+/// Formats Unix epoch seconds as UTC `YYYY-MM-DDTHH:MM:SSZ` (Howard Hinnant's
+/// `civil_from_days`, std-only integer arithmetic).
+fn format_unix_secs_utc(secs: u64) -> String {
+    let sec = secs % 60;
+    let total_mins = secs / 60;
+    let min = total_mins % 60;
+    let total_hours = total_mins / 60;
+    let hour = total_hours % 24;
+    let days = i64::try_from(total_hours / 24).unwrap_or(0);
+
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    if m <= 2 {
+        y += 1;
+    }
+    format!("{y:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
+}
+
+static SAY_TIMESTAMPS: AtomicBool = AtomicBool::new(false);
 static SINK: OnceLock<Sink> = OnceLock::new();
 static LABEL: OnceLock<String> = OnceLock::new();
 
@@ -704,6 +752,23 @@ mod tests {
             CLOCK_READS.with(Cell::get),
             before,
             "stopping an off span read the clock"
+        );
+    }
+
+    #[test]
+    fn format_unix_secs_utc_handles_epoch_leap_and_current_dates() {
+        assert_eq!(super::format_unix_secs_utc(0), "1970-01-01T00:00:00Z");
+        assert_eq!(
+            super::format_unix_secs_utc(1_709_164_800),
+            "2024-02-29T00:00:00Z"
+        );
+        assert_eq!(
+            super::format_unix_secs_utc(1_709_251_199),
+            "2024-02-29T23:59:59Z"
+        );
+        assert_eq!(
+            super::format_unix_secs_utc(1_798_210_320),
+            "2026-12-25T14:52:00Z"
         );
     }
 }

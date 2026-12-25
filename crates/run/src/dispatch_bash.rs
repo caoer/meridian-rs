@@ -423,9 +423,10 @@ fn locked_window(
     .map_err(BashError::Phase1)?;
     // Still inside the lock: the receipt page is the one member the commit
     // touched; its re-read is the only byte cost of the post-commit fold.
-    let receipt_bytes = std::fs::read(root.0.join(&addr.path)).map_err(|e| BashError::Root {
-        reason: format!("receipt page after phase 1: {e}"),
-    })?;
+    let receipt_bytes =
+        fs::read_regular_nonblock(&root.0.join(&addr.path)).map_err(|e| BashError::Root {
+            reason: format!("receipt page after phase 1: {e}"),
+        })?;
     leaves.overlay(Path::new(&addr.path), model::leaf_digest(&receipt_bytes));
     Ok((leaves.root(), applied.receipt_line))
 }
