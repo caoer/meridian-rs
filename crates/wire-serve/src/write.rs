@@ -988,6 +988,8 @@ pub fn splice_until(
     // reddens. That is what permits promoting into a possibly-unowned target at
     // all (D14), and it is asserted in `s2fix_promotion`.
     let mut promotion_row: Option<CommitPromotion> = None;
+    let mut mw_planned_on: Vec<Arc<String>> =
+        mw_entries.iter().map(|e| Arc::clone(&e.doc.raw)).collect();
     if let Some(minted) = pin.as_mut()
         && let Some(p) = minted.promotion.take()
     {
@@ -995,6 +997,13 @@ pub fn splice_until(
         // lands, and the marker never replaces a target that moved.
         still_as_loaded(root, &args.path, &loaded)?;
         still_as_loaded(&p.root, &p.target, &p.before.raw)?;
+        for (entry, planned_on) in mw_entries.iter().zip(&mut mw_planned_on) {
+            still_as_loaded(root, &entry.path, planned_on)?;
+            if same_physical_file(&p.root, &p.target, root, &entry.path) {
+                // A rule edits the page the marker lands in.
+                *planned_on = Arc::clone(&p.candidate.document().raw);
+            }
+        }
         fs::replace_file(&p.root, FsPath::new(&p.target.0), &p.candidate)
             .map_err(|e| io_to_wire(&e))?;
         // No receipt refresh is owed here (the old D16 debt): the promotion
@@ -1100,10 +1109,12 @@ pub fn splice_until(
             planned_on: Arc::clone(&doc.raw),
             batch,
         });
-        entries.extend(mw_entries.iter().map(|e| CommitSetEntry::Edit {
-            content_path: e.path.0.clone(),
-            planned_on: Arc::clone(&e.doc.raw),
-            batch: e.batch.clone(),
+        entries.extend(mw_entries.iter().zip(mw_planned_on).map(|(e, planned_on)| {
+            CommitSetEntry::Edit {
+                content_path: e.path.0.clone(),
+                planned_on,
+                batch: e.batch.clone(),
+            }
         }));
         entries.extend(mw.births.iter().map(|(p, c)| CommitSetEntry::Birth {
             content_path: p.0.clone(),
