@@ -1474,7 +1474,7 @@ pub(crate) struct DoorPlane<'a> {
     ws_root: &'a fs::WorkspaceRoot,
     ring: &'a WorkspaceRing,
     cache: &'a Arc<Mutex<fs::DomainCache>>,
-    guard_feed: std::cell::RefCell<Option<Arc<crate::feed::WorkspaceFeed>>>,
+    guard_feed: Mutex<Option<Arc<crate::feed::WorkspaceFeed>>>,
     deadline: Option<Instant>,
 }
 
@@ -1490,7 +1490,7 @@ impl<'a> DoorPlane<'a> {
             ws_root,
             ring,
             cache,
-            guard_feed: std::cell::RefCell::new(None),
+            guard_feed: Mutex::new(None),
             deadline: None,
         }
     }
@@ -1505,7 +1505,18 @@ impl<'a> DoorPlane<'a> {
     /// commit's hold. [`DoorFeed::refresh`] turns this on for a wide guard;
     /// `remove`, which observes under the flock, turns it on itself.
     pub(crate) fn follow_feed(&self) {
-        *self.guard_feed.borrow_mut() = self.registry.live_feed(&self.ws_root.0);
+        let feed = self.registry.live_feed(&self.ws_root.0);
+        *self
+            .guard_feed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = feed;
+    }
+
+    fn followed(&self) -> Option<Arc<crate::feed::WorkspaceFeed>> {
+        self.guard_feed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// The run/script/birth plane's delta-mint bracket opening: tries a
@@ -1537,7 +1548,7 @@ impl<'a> DoorPlane<'a> {
         self.ring.settle(
             self.ws_root,
             self.cache,
-            self.guard_feed.borrow().as_deref(),
+            self.followed().as_deref(),
             self.deadline,
         )
     }
@@ -1563,7 +1574,7 @@ impl<'a> DoorPlane<'a> {
         let head = self.ring.settle(
             self.ws_root,
             self.cache,
-            self.guard_feed.borrow().as_deref(),
+            self.followed().as_deref(),
             self.deadline,
         )?;
         phase.stop();
@@ -1622,12 +1633,7 @@ impl wire_serve::write::DoorFeed for DoorPlane<'_> {
         cache: &'c wire_serve::write::WriteCache,
         budget: Duration,
     ) -> std::io::Result<MutexGuard<'c, fs::DomainCache>> {
-        lock_current(
-            self.ws_root,
-            cache,
-            self.guard_feed.borrow().as_deref(),
-            budget,
-        )
+        lock_current(self.ws_root, cache, self.followed().as_deref(), budget)
     }
 }
 
