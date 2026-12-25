@@ -8105,6 +8105,7 @@ impl StagedCommit {
                 new_bytes: std::mem::take(&mut replace.new_bytes),
             })
         }));
+        let leading_count = contents.len();
         contents.push(StagedMember {
             file: self.content,
             pre_image: StagedPreImage::Bytes(self.content_expected),
@@ -8126,6 +8127,7 @@ impl StagedCommit {
         }));
         StagedSet {
             contents,
+            leading_count,
             receipt: self.receipt.zip(self.receipt_expected),
         }
     }
@@ -8333,19 +8335,56 @@ fn rename_exclusive(_from: &Path, _to: &Path) -> io::Result<()> {
 #[must_use = "flush deferred directory fsyncs after dropping the memo hold"]
 #[derive(Debug, Default)]
 pub struct PendingDirSyncs {
-    dirs: std::collections::BTreeSet<PathBuf>,
+    dirs: Vec<PathBuf>,
 }
 
 impl PendingDirSyncs {
     fn push_parent(&mut self, dst: &Path) {
         let parent = dst.parent().unwrap_or_else(|| Path::new("."));
-        if !parent.as_os_str().is_empty() {
-            self.dirs.insert(parent.to_path_buf());
+        if !parent.as_os_str().is_empty() && !self.dirs.iter().any(|d| d == parent) {
+            self.dirs.push(parent.to_path_buf());
         }
     }
 
-    /// Flush every recorded unique parent directory once (best-effort
-    /// `fsync(2)`).
+    /// Record `dst`'s parent directory at the tail so every prerequisite
+    /// directory flushes strictly before this dependent directory while
+    /// keeping the list deduplicated.
+    fn push_parent_last(&mut self, dst: &Path) {
+        let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+        if parent.as_os_str().is_empty() {
+            return;
+        }
+        if let Some(pos) = self.dirs.iter().position(|d| d == parent) {
+            self.dirs.remove(pos);
+        }
+        self.dirs.push(parent.to_path_buf());
+    }
+
+    /// Whether any recorded prerequisite directory sits on a different
+    /// filesystem (`st_dev`) than `dst`'s parent directory.
+    #[cfg(unix)]
+    fn has_other_device(&self, dst: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        if self.dirs.is_empty() {
+            return false;
+        }
+        let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+        let Ok(dst_dev) = fs::metadata(parent).map(|m| m.dev()) else {
+            return true;
+        };
+        self.dirs
+            .iter()
+            .any(|dir| !fs::metadata(dir).is_ok_and(|m| m.dev() == dst_dev))
+    }
+
+    #[cfg(not(unix))]
+    fn has_other_device(&self, dst: &Path) -> bool {
+        let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+        self.dirs.iter().any(|dir| dir != parent)
+    }
+
+    /// Flush every recorded unique parent directory once in insertion order
+    /// (best-effort `fsync(2)`).
     pub fn flush(mut self) {
         self.flush_inner();
     }
@@ -8615,6 +8654,10 @@ pub fn apply_set(
 pub struct StagedSet {
     /// The staged members, in member order.
     contents: Vec<StagedMember>,
+    /// Number of leading prerequisite members (e.g. G3 pin anchor promotions)
+    /// whose parent directories must be synced before renaming subsequent
+    /// dependent members.
+    leading_count: usize,
     /// The receipt temp and its stage-time pre-image (absent file ⇒ empty).
     receipt: Option<(StagedFile, Vec<u8>)>,
 }
@@ -8879,7 +8922,11 @@ fn stage_set_inner(
         None => None,
     };
 
-    Ok(StagedSet { contents, receipt })
+    Ok(StagedSet {
+        contents,
+        leading_count: 0,
+        receipt,
+    })
 }
 
 /// One pre-staged member for [`StagedSet::from_staged`], preserving the
@@ -8943,6 +8990,7 @@ impl StagedSet {
             .collect();
         Self {
             contents,
+            leading_count: 0,
             receipt: None,
         }
     }
@@ -8992,9 +9040,14 @@ impl StagedSet {
             self.discard();
             return Err(conflict);
         }
-        let mut syncs = PendingDirSyncs::default();
         let _active_set_commit = ActiveSetCommitGuard::enter();
+        let mut syncs = PendingDirSyncs::default();
         for i in 0..self.contents.len() {
+            if i == self.leading_count && self.leading_count > 0 && !syncs.dirs.is_empty() {
+                // Leading anchor promotion barrier (G3): make promoted target
+                // directories durable before renaming the dependent pinning page.
+                syncs.flush_inner();
+            }
             before_step(i);
             let member = &self.contents[i];
             match member.land_without_dir_sync() {
@@ -9018,13 +9071,16 @@ impl StagedSet {
         // (no resolvable anchor ⇒ the caller cannot mistake it for landed) ┄┄
         before_step(self.contents.len());
         if let Some((staged, _)) = &self.receipt {
+            if syncs.has_other_device(&staged.dst) {
+                syncs.flush_inner();
+            }
             if let Err(e) = self.verify_receipt().and_then(|()| rename_only(staged)) {
                 syncs.dirs.clear();
                 let restore = self.restore_renamed(self.contents.len());
                 self.discard();
                 return Err(rollback_error(&e, &staged.dst, "receipt rename", &restore));
             }
-            syncs.push_parent(&staged.dst);
+            syncs.push_parent_last(&staged.dst);
         }
         self.contents.clear();
         self.receipt = None;
@@ -10640,6 +10696,140 @@ mod tests {
             drop_synced.lock().unwrap().len(),
             1,
             "dropping unflushed PendingDirSyncs must still flush the unique parent dir"
+        );
+    }
+
+    /// PR #651 R3 P1 (receipt ordering): `PendingDirSyncs` must flush every
+    /// content parent directory BEFORE a dependent receipt directory even when
+    /// the receipt directory sorts lexicographically earlier (`a_receipts` <
+    /// `z_notes`) or also held an earlier content member.
+    #[test]
+    fn pending_dir_syncs_flushes_prerequisites_before_dependent_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = WorkspaceRoot(dir.path().to_path_buf());
+        fs::create_dir_all(dir.path().join("a_receipts")).unwrap();
+        fs::create_dir_all(dir.path().join("z_notes")).unwrap();
+        let rels = vec![
+            PathBuf::from("a_receipts/other.md"),
+            PathBuf::from("z_notes/doc.md"),
+        ];
+        for rel in &rels {
+            fs::write(dir.path().join(rel), SET_S0).unwrap();
+        }
+        let owned = set_batches(&rels);
+        let members = set_members(&rels, &owned);
+        let receipt_path = Path::new("a_receipts/log.md");
+        fs::write(dir.path().join(receipt_path), RECEIPT_OLD).unwrap();
+        let append = receipt_append();
+        let staged = stage_set(&root, &members, Some((receipt_path, &append))).unwrap();
+
+        let synced = std::sync::Arc::new(std::sync::Mutex::new(Vec::<PathBuf>::new()));
+        let hook_synced = std::sync::Arc::clone(&synced);
+        super::with_on_fsync_dir(
+            move |p| hook_synced.lock().unwrap().push(p.to_path_buf()),
+            || {
+                let pending = staged.commit_defer_dir_sync().unwrap();
+                assert!(
+                    synced.lock().unwrap().is_empty(),
+                    "same-mount set+receipt dir fsyncs must stay deferred until flush()"
+                );
+                pending.flush();
+            },
+        );
+        let dirs = synced.lock().unwrap();
+        assert_eq!(
+            dirs.as_slice(),
+            &[dir.path().join("z_notes"), dir.path().join("a_receipts")],
+            "prerequisite content dir z_notes must flush strictly before dependent receipt dir a_receipts"
+        );
+    }
+
+    /// PR #651 R3 P1 (leading promotion G3 barrier): `commit_with_leading_defer_dir_sync`
+    /// must flush the leading anchor promotion's parent directory BEFORE
+    /// renaming the dependent pinning page, even when the pinning dir sorts
+    /// lexicographically earlier (`a_pin` < `z_target`).
+    #[test]
+    fn leading_promotion_flushes_target_dir_before_pinning_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = WorkspaceRoot(dir.path().to_path_buf());
+        fs::create_dir_all(dir.path().join("a_pin")).unwrap();
+        fs::create_dir_all(dir.path().join("z_target")).unwrap();
+        fs::write(dir.path().join("a_pin/card.md"), SET_S0).unwrap();
+        fs::write(dir.path().join("z_target/spec.md"), SET_S0).unwrap();
+
+        let pin_batch = set_validated("pinned");
+        let pin_cand = model::candidate_of_batch("a_pin/card.md", &pin_batch);
+        let staged_pin = stage_batch(
+            &root,
+            Path::new("a_pin/card.md"),
+            None,
+            &pin_batch,
+            SET_S0.as_bytes(),
+            &pin_cand,
+        )
+        .unwrap();
+        let promo_cand = model::candidate_of_batch("z_target/spec.md", &set_validated("promoted"));
+        let staged_promo = stage_replace(
+            &root,
+            Path::new("z_target/spec.md"),
+            SET_S0.as_bytes(),
+            &promo_cand,
+        )
+        .unwrap();
+
+        let events =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::<(&'static str, PathBuf)>::new()));
+        let rename_events = std::sync::Arc::clone(&events);
+        let sync_events = std::sync::Arc::clone(&events);
+        super::with_on_fsync_dir(
+            move |p| {
+                sync_events
+                    .lock()
+                    .unwrap()
+                    .push(("fsync_dir", p.to_path_buf()));
+            },
+            || {
+                with_before_rename(
+                    move |p| {
+                        rename_events
+                            .lock()
+                            .unwrap()
+                            .push(("rename", p.to_path_buf()));
+                    },
+                    || {
+                        let pending = staged_pin
+                            .commit_with_leading_defer_dir_sync(
+                                vec![staged_promo],
+                                Vec::new(),
+                                Vec::new(),
+                            )
+                            .unwrap();
+                        pending.flush();
+                    },
+                );
+            },
+        );
+
+        let log = events.lock().unwrap();
+        let target_sync = log
+            .iter()
+            .position(|(kind, p)| *kind == "fsync_dir" && *p == dir.path().join("z_target"))
+            .expect("z_target dir must be fsync'd");
+        let pin_rename = log
+            .iter()
+            .position(|(kind, p)| *kind == "rename" && *p == dir.path().join("a_pin/card.md"))
+            .expect("a_pin/card.md must be renamed");
+        let pin_sync = log
+            .iter()
+            .position(|(kind, p)| *kind == "fsync_dir" && *p == dir.path().join("a_pin"))
+            .expect("a_pin dir must be fsync'd");
+        assert!(
+            target_sync < pin_rename,
+            "leading promotion dir z_target must fsync BEFORE pinning page rename; log={log:?}"
+        );
+        assert!(
+            pin_rename < pin_sync,
+            "pinning page dir a_pin must fsync after its rename; log={log:?}"
         );
     }
 
