@@ -296,7 +296,7 @@ fn beside_a_staged_interval_the_armed_plane_names_the_worktree() {
     assert_eq!(json["armed_rows"]["interval"], "worktree", "{json}");
 }
 
-fn git(dir: &std::path::Path, args: &[&str]) {
+fn git(dir: &Path, args: &[&str]) {
     let status = Command::new("git")
         .arg("-C")
         .arg(dir)
@@ -928,7 +928,7 @@ fn scoped_check_walks_nested_git_checkout_matching_whole_check() {
 }
 
 /// Commit `repo` as it stands.
-fn commit_all(repo: &std::path::Path, message: &str) {
+fn commit_all(repo: &Path, message: &str) {
     git(repo, &["config", "user.email", "test@example.invalid"]);
     git(repo, &["config", "user.name", "test"]);
     git(repo, &["add", "-A"]);
