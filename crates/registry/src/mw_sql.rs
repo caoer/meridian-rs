@@ -14,11 +14,13 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, PoisonError};
+use std::time::{Duration, Instant};
 
 use model::catalog::DocumentCatalog as _;
 use policy::{SqlRow, SqlValue};
 use view::duckdb::Connection;
-use wire_serve::middleware::{ResidentSqlSnapshot, ResidentSqlWorld, SqlProjection};
+use wire::{ErrorBody, ErrorCode, Recovery};
+use wire_serve::middleware::{ResidentSqlSnapshot, ResidentSqlWorld, SqlProjection, SqlWorldError};
 
 /// Install the backend into the write door. Idempotent; call at startup.
 pub fn install() {
@@ -33,6 +35,46 @@ pub(crate) struct ResidentSql<'a> {
     registry: &'a crate::Registry,
     ws: &'a Path,
     cache: &'a wire_serve::write::WriteCache,
+    deadline: Option<Instant>,
+}
+
+fn deadline_expired() -> SqlWorldError {
+    let mut err = ErrorBody::new(ErrorCode::WorkspaceBusy);
+    err.message =
+        Some("splice deadline elapsed before commit — nothing was committed; retry".to_owned());
+    SqlWorldError::Wire(Box::new(err))
+}
+
+fn wire_or_fault(err: Box<ErrorBody>) -> SqlWorldError {
+    if err.code.recovery() == Recovery::Retry {
+        SqlWorldError::Wire(err)
+    } else {
+        let msg = err
+            .message
+            .or(err.cause)
+            .unwrap_or_else(|| format!("sql store error ({:?})", err.code));
+        SqlWorldError::Fault(msg)
+    }
+}
+
+fn view_err_to_wire(context: &str, err: &view::ViewError) -> Option<Box<ErrorBody>> {
+    match err {
+        view::ViewError::Busy(reason) => {
+            let mut e = ErrorBody::new(ErrorCode::WorkspaceBusy);
+            e.message = Some(format!(
+                "{context}: {reason} — nothing was committed; retry"
+            ));
+            Some(Box::new(e))
+        }
+        view::ViewError::Io(cause) if model::catalog::is_transient(cause) => {
+            let mut e = ErrorBody::new(ErrorCode::WorkspaceBusy);
+            e.message = Some(format!(
+                "{context}: {cause} — nothing was committed; transient, retry"
+            ));
+            Some(Box::new(e))
+        }
+        _ => None,
+    }
 }
 
 impl<'a> ResidentSql<'a> {
@@ -46,85 +88,175 @@ impl<'a> ResidentSql<'a> {
             registry,
             ws,
             cache,
+            deadline: None,
         }
+    }
+
+    #[must_use]
+    pub(crate) fn with_deadline(mut self, deadline: Option<Instant>) -> Self {
+        self.deadline = deadline;
+        self
+    }
+
+    fn remaining(&self) -> Result<Option<Duration>, SqlWorldError> {
+        let Some(end) = self.deadline else {
+            return Ok(None);
+        };
+        let rem = end.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(deadline_expired());
+        }
+        Ok(Some(rem))
     }
 
     /// Reuse a pin only when all of `sync_catalog`'s witnesses are known.
     /// Linked destinations need the catalog's rooted index even when the
-    /// ambient head holds. A quiet feed can vouch for the base fold. The
-    /// barrier proves that the feed holds every earlier edit, not that the
-    /// memo has it, so the head counts only once the feed is applied.
-    fn try_fast_snapshot(&self) -> Option<Box<dyn ResidentSqlSnapshot>> {
+    /// ambient head holds. A quiet feed can vouch for the base fold. On an
+    /// ordered feed (inotify, or macOS with the `FSEvents` helper) the barrier
+    /// proves that the feed holds every earlier edit, not that the memo has
+    /// it, so the head counts only once the feed is applied; on an `FSEvents`
+    /// stream without the helper currency is to the measured bound of
+    /// `node-rev-merkle-spec.md` §6.4.
+    fn try_fast_snapshot(&self) -> Result<Option<Box<dyn ResidentSqlSnapshot>>, SqlWorldError> {
+        let _ = self.remaining()?;
         let head = {
-            let mirror = self.cache.try_lock().ok()?.served_mirror();
-            mirror
+            let Ok(guard) = self.cache.try_lock() else {
+                return Ok(None);
+            };
+            let mirror = guard.served_mirror();
+            let Some(head) = mirror
                 .read()
                 .unwrap_or_else(PoisonError::into_inner)
-                .clone()?
+                .clone()
+            else {
+                return Ok(None);
+            };
+            head
         };
-        let engine = self.registry.engine_snapshot_nowait(self.ws)?;
+        let Some(engine) = self.registry.engine_snapshot_nowait(self.ws) else {
+            return Ok(None);
+        };
         if engine.at_fingerprint.0 != head.0 || !engine.link_roots().is_empty() {
-            return None;
+            return Ok(None);
         }
-        let domain = fs::domain::Domain::load(&fs::WorkspaceRoot(self.ws.to_path_buf())).ok()?;
-        let feed = self.registry.live_feed(self.ws)?;
-        if feed.cookie_barrier(self.ws, crate::registry::DOOR_COOKIE_TIMEOUT)
-            != crate::feed::CookieOutcome::Seen
-        {
-            return None;
+        let Ok(domain) = fs::domain::Domain::load(&fs::WorkspaceRoot(self.ws.to_path_buf())) else {
+            return Ok(None);
+        };
+        let Some(feed) = self.registry.live_feed(self.ws) else {
+            return Ok(None);
+        };
+        let barrier_wait = match self.remaining()? {
+            Some(rem) => crate::registry::DOOR_COOKIE_TIMEOUT.min(rem),
+            None => crate::registry::DOOR_COOKIE_TIMEOUT,
+        };
+        // A wait cut short by this write's own deadline says nothing about
+        // the stream, so it must not put the whole workspace in doubt.
+        let full = barrier_wait == crate::registry::DOOR_COOKIE_TIMEOUT;
+        let outcome = if full {
+            feed.cookie_barrier(self.ws, barrier_wait)
+        } else {
+            feed.cookie_probe(self.ws, barrier_wait)
+        };
+        if outcome != crate::feed::CookieOutcome::Seen {
+            let _ = self.remaining()?;
+            return Ok(None);
         }
         // The second look at the feed: a `Seen` from a feed replaced since
         // says nothing about the one that vouched here.
-        if !self.registry.vouched_quiet(self.ws, &engine.at_fingerprint)
+        let quiet_budget = self.remaining()?;
+        let quiet = self
+            .registry
+            .vouched_quiet_within(self.ws, &engine.at_fingerprint, quiet_budget)
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::WouldBlock {
+                    deadline_expired()
+                } else {
+                    SqlWorldError::Fault(e.to_string())
+                }
+            })?;
+        if !quiet
             || !self
                 .registry
                 .live_feed(self.ws)
                 .is_some_and(|live| Arc::ptr_eq(&live, &feed))
         {
-            return None;
+            return Ok(None);
         }
         let crate::feed::PlanePlan::Reuse { value: base, .. } = feed.plan_base_walk(&domain) else {
-            return None;
+            return Ok(None);
         };
-        let store = self.registry.open_sql_store(self.ws)?;
-        let guard = store.try_lock().ok()?;
+        let Some(store) = self.registry.open_sql_store(self.ws) else {
+            return Ok(None);
+        };
+        let Ok(guard) = store.try_lock() else {
+            return Ok(None);
+        };
         if guard.is_retired() {
-            return None;
+            return Ok(None);
         }
-        let pin = guard.pin().ok()??;
+        let Ok(Some(pin)) = guard.pin() else {
+            return Ok(None);
+        };
         if pin.fingerprint != head.0
             || !base.complete
             || pin.base_fold.as_deref() != Some(base.fold.as_str())
         {
-            return None;
+            return Ok(None);
         }
-        let read = guard.begin_held_read(&store).ok()?;
+        let Ok(read) = guard.begin_held_read(&store) else {
+            return Ok(None);
+        };
         drop(guard);
-        Some(Box::new(ResidentSnapshot {
+        Ok(Some(Box::new(ResidentSnapshot {
             read,
             head: wire::Root(head.0),
             engine,
-        }))
+        })))
     }
 }
 
 impl ResidentSqlWorld for ResidentSql<'_> {
-    fn open_snapshot(&self) -> Result<Option<Box<dyn ResidentSqlSnapshot>>, String> {
-        if let Some(fast) = self.try_fast_snapshot() {
+    fn open_snapshot(&self) -> Result<Option<Box<dyn ResidentSqlSnapshot>>, SqlWorldError> {
+        if let Some(fast) = self.try_fast_snapshot()? {
             return Ok(Some(fast));
         }
-        let Some((engine, held)) =
-            crate::sql_op::warm_and_open_read(self.registry, self.ws, &|| false, None).map_err(
-                |e| {
-                    e.message
-                        .unwrap_or_else(|| format!("sql store error ({:?})", e.code))
-                },
-            )?
-        else {
-            return Ok(None);
-        };
+        let rem = self.remaining()?;
+        // §3.2 cold gate: a cold workspace rebuilds in the background and
+        // refuses retryable `corpus_warming` instead of running a whole-corpus
+        // build inline inside the write door's deadline.
+        let cold_wait = rem.map_or(crate::registry::COLD_BUILD_WAIT, |r| {
+            crate::registry::COLD_BUILD_WAIT.min(r)
+        });
+        match self
+            .registry
+            .cold_gate_within(self.ws, cold_wait)
+            .map_err(|e| wire_or_fault(crate::server::warm_err_to_wire(&e)))?
+        {
+            crate::registry::ColdGate::Serve => {}
+            crate::registry::ColdGate::Warming => {
+                let mut e = ErrorBody::new(ErrorCode::CorpusWarming);
+                e.message = Some(
+                    "the drawer is still warming: this workspace has no resident corpus engine \
+                     yet (cold start), and the whole-corpus rebuild is running in the \
+                     background — nothing was committed; transient, retry"
+                        .to_owned(),
+                );
+                return Err(SqlWorldError::Wire(Box::new(e)));
+            }
+            crate::registry::ColdGate::Failed(cause) => {
+                return Err(SqlWorldError::Fault(format!(
+                    "the background drawer rebuild failed: {cause}"
+                )));
+            }
+        }
+        let (engine, read) = crate::sql_op::warm_and_open_read_for_middleware_until(
+            self.registry,
+            self.ws,
+            self.deadline,
+        )
+        .map_err(wire_or_fault)?;
         Ok(Some(Box::new(ResidentSnapshot {
-            read: held.read,
+            read,
             head: wire::Root(engine.at_fingerprint.0.clone()),
             engine,
         })))
@@ -168,7 +300,7 @@ impl ResidentSqlSnapshot for ResidentSnapshot {
     fn overlay(
         &self,
         pending: &BTreeMap<String, Arc<model::Document>>,
-    ) -> Result<Box<dyn SqlProjection>, String> {
+    ) -> Result<Box<dyn SqlProjection>, SqlWorldError> {
         let projecting = timing::phase("mw.sql.project");
         let needs_overlay_index = pending.iter().any(|(path, doc)| {
             if self.engine.revision(path).is_none() {
@@ -209,29 +341,43 @@ impl ResidentSqlSnapshot for ResidentSnapshot {
         let overlay = self
             .read
             .open_overlay(pending, index_ref, &corpus, None, None)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| {
+                view_err_to_wire("cannot open middleware sql overlay", &e)
+                    .map_or_else(|| SqlWorldError::Fault(e.to_string()), SqlWorldError::Wire)
+            })?;
         projecting.stop();
-        Ok(Box::new(ResidentProjection { overlay }))
+        Ok(Box::new(ResidentProjection {
+            overlay,
+            wire_error: None,
+        }))
     }
 }
 
 struct ResidentProjection {
     overlay: view::store::SqlOverlay,
+    wire_error: Option<Box<ErrorBody>>,
 }
 
 impl SqlProjection for ResidentProjection {
     fn query(&mut self, query: &str) -> Result<Vec<SqlRow>, String> {
+        self.wire_error = None;
         let querying = timing::phase("mw.sql.query");
-        let out = self
-            .overlay
-            .query_with(query, select)
-            .map_err(|e| e.to_string())?;
+        let out = self.overlay.query_with(query, select).map_err(|e| {
+            if let Some(wire_err) = view_err_to_wire("cannot query middleware sql overlay", &e) {
+                self.wire_error = Some(wire_err);
+            }
+            e.to_string()
+        })?;
         querying.stop();
         out
     }
 
     fn spent(&self) -> bool {
         self.overlay.spent()
+    }
+
+    fn take_wire_error(&mut self) -> Option<Box<ErrorBody>> {
+        self.wire_error.take()
     }
 }
 

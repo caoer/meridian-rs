@@ -1360,7 +1360,10 @@ the wire shape is ruled here.)*
   only. A middleware refusal refuses `convention_fault` naming the rule id
   and its passing scenario, as a check refusal does; middleware armed-law
   faults (red / unloadable / unevaluable rows) fail closed under the same
-  A.2 codes.
+  A.2 codes. Transient engine contention while evaluating `ctx.sql`
+  (`workspace_busy`, `lock_timeout`, `corpus_warming`, `corpus_race`, or an
+  incomplete `.base` walk) returns that retryable wire code on the written
+  path with nothing committed, never `convention_fault`.
 
 ### A.3 Composed `read`, `check_write`, `mounts`, `plan_edits`, `pin`, `create`, `hello.identity`
 
@@ -1840,13 +1843,17 @@ guarded put):**
   under the commit lock (`crates/wire-serve/src/write.rs`).
 - A single-file `splice` without a pin can wait for a reader holding the
   workspace memo before taking the write lock. This entry wait has a longer
-  budget than the wait inside the lock. Ordinary single-file splices have
-  one 8 s admission deadline from dispatch, including up to 6 s for entry,
-  guard observation, preparation and middleware retries. The daemon takes
-  the memo, checks the deadline and judges the guards before the first rename. If time runs
-  out before admission it returns `workspace_busy` and commits nothing.
-  The remaining 2 s of a 10 s client request are headroom for commit and
-  delivery. Filesystem and transport latency can still exceed that headroom.
+  budget than the wait inside the lock. Single-file `splice` (with or without
+  a pin), `splice.set`, `create`, and `remove` share one 8 s admission
+  deadline from dispatch, covering entry, guard observation, preparation,
+  `ctx.sql` waits (barrier, memo borrow, cold gate, warm pass, store lock),
+  and retries. A pinned `splice` with armed middleware evaluates outside the
+  write lock and re-verifies under it, like an unpinned `splice`. The daemon
+  takes the memo, checks the deadline and judges the guards before the first
+  rename or unlink. If time runs out before admission it returns
+  `workspace_busy` and commits nothing. The remaining 2 s of a 10 s client
+  request are headroom for commit and delivery. Filesystem and transport
+  latency can still exceed that headroom.
 
 **Law A-1 at the create door — `create.rev`:**
 
@@ -3568,10 +3575,16 @@ one borrow; per-row `rev` and `revs_read` carry falsifiability.
   check stays the correctness path.
 - **Middleware currency**. To reuse a pin for `ctx.sql`, the daemon passes a
   feed barrier, applies the markdown edits the feed then holds, and checks
-  the ambient head and the complete base fold after that. An edit made
-  outside the daemon before the write arrived is in the rows. If the
-  corpus links into other roots, it checks their current destinations through
-  the same catalog sync as an entry read.
+  the ambient head and the complete base fold after that. On an ordered feed
+  (inotify, or macOS with the FSEvents helper), an edit made outside the
+  daemon before the write arrived is in the rows; on an FSEvents stream
+  without the helper, currency is to the measured bound of
+  `node-rev-merkle-spec.md` §6.4. If the corpus links into other roots, it
+  checks their current destinations through the same catalog sync as an entry
+  read. On the slow path, a cold workspace enters the §3.2 cold gate and
+  refuses retryable `corpus_warming` while its background rebuild runs, and
+  an incomplete `.base` walk refuses retryable `workspace_busy` rather than
+  judging rules on partial base rows.
 - **Concurrent walks**. A request with `snapshot:true` can use the committed
   generation instead of waiting for another caller's base or exclusion walk.
   That answer carries `base_complete:false`. An entry read waits for the
