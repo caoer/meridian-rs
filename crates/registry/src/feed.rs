@@ -8723,6 +8723,7 @@ mod tests {
         let ws = workspace::canonicalize(dir.path()).unwrap();
 
         let feed = WorkspaceFeed::start(&ws, fs::stable::FeedGen::default()).unwrap();
+        feed.sync.state.lock().unwrap().helper = true;
         let mark_before = feed.age_mark();
         feed.note_dirty([Path::new("a.md")]);
         assert!(

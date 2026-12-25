@@ -4056,6 +4056,12 @@ impl Registry {
             }
             return;
         }
+        if ring
+            .iter()
+            .any(|(fp, prev)| fp == fingerprint && prev.sampled_mono >= sample.sampled_mono)
+        {
+            return;
+        }
         ring.retain(|(fp, _)| fp != fingerprint);
         if ring.len() >= SNAPSHOT_SAMPLE_CAP {
             ring.pop_front();
@@ -8145,7 +8151,7 @@ impl Registry {
                 .unwrap_or_else(PoisonError::into_inner)
                 .unbind_stamps();
         }
-        {
+        let removed_stores: Vec<_> = {
             let mut stores = self
                 .sql_stores
                 .lock()
@@ -8154,11 +8160,15 @@ impl Registry {
                 .snapshot_samples
                 .write()
                 .unwrap_or_else(PoisonError::into_inner);
-            for key in victims {
-                stores.remove(key);
-                samples.remove(key);
-            }
-        }
+            victims
+                .iter()
+                .filter_map(|key| {
+                    samples.remove(key);
+                    stores.remove(key)
+                })
+                .collect()
+        };
+        drop(removed_stores);
         let removed_modules: Vec<_> = {
             let mut modules = self.modules.lock().unwrap_or_else(PoisonError::into_inner);
             victims
