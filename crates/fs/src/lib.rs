@@ -6919,6 +6919,27 @@ impl StagedReplace {
         }
         Ok(())
     }
+
+    /// Convert this staged replacement into a single-file [`StagedCommit`] so
+    /// it can attach a receipt and commit atomically with other staged members.
+    ///
+    /// # Errors
+    /// [`io::ErrorKind::InvalidInput`] if this replace was already consumed.
+    pub fn into_commit(mut self) -> io::Result<StagedCommit> {
+        let Some(content) = self.file.take() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "staged replace already consumed",
+            ));
+        };
+        Ok(StagedCommit {
+            content,
+            content_new: std::mem::take(&mut self.new_bytes),
+            content_expected: std::mem::take(&mut self.expected),
+            receipt: None,
+            receipt_expected: None,
+        })
+    }
 }
 
 impl Drop for StagedReplace {
@@ -7294,12 +7315,46 @@ impl StagedCommit {
         self.into_set(replaces, creates).commit()
     }
 
+    /// [`Self::commit_with`] with `leading` replacements placed BEFORE the
+    /// primary content file in rename order (e.g. a pin anchor promotion that
+    /// must land before the pinning page's `meridian-lock` block references
+    /// the promoted anchor, keeping the G3 crash window harmless).
+    ///
+    /// # Errors
+    /// As [`StagedSet::commit`].
+    pub fn commit_with_leading(
+        self,
+        leading: Vec<StagedReplace>,
+        replaces: Vec<StagedReplace>,
+        creates: Vec<StagedCreate>,
+    ) -> io::Result<()> {
+        self.into_set_with_leading(leading, replaces, creates)
+            .commit()
+    }
+
     fn into_set(self, replaces: Vec<StagedReplace>, creates: Vec<StagedCreate>) -> StagedSet {
-        let mut contents = vec![StagedMember {
+        self.into_set_with_leading(Vec::new(), replaces, creates)
+    }
+
+    fn into_set_with_leading(
+        self,
+        leading: Vec<StagedReplace>,
+        replaces: Vec<StagedReplace>,
+        creates: Vec<StagedCreate>,
+    ) -> StagedSet {
+        let mut contents = Vec::with_capacity(1 + leading.len() + replaces.len() + creates.len());
+        contents.extend(leading.into_iter().filter_map(|mut replace| {
+            Some(StagedMember {
+                file: replace.file.take()?,
+                pre_image: StagedPreImage::Bytes(std::mem::take(&mut replace.expected)),
+                new_bytes: std::mem::take(&mut replace.new_bytes),
+            })
+        }));
+        contents.push(StagedMember {
             file: self.content,
             pre_image: StagedPreImage::Bytes(self.content_expected),
             new_bytes: self.content_new,
-        }];
+        });
         contents.extend(replaces.into_iter().filter_map(|mut replace| {
             Some(StagedMember {
                 file: replace.file.take()?,
@@ -7351,6 +7406,39 @@ impl StagedCommit {
         let (staged, old) = stage_receipt(&receipt_dst, append)?;
         self.receipt = Some(staged);
         self.receipt_expected = Some(old);
+        Ok(())
+    }
+
+    /// Stage and attach a receipt file whose full new bytes and expected
+    /// pre-image are already composed (e.g. when a pin promotion and a receipt
+    /// append target the same file and must land as one atomic rename).
+    ///
+    /// # Errors
+    /// [`io::ErrorKind::InvalidInput`] on a same-file receipt or duplicate
+    /// attach; or any I/O failure staging the receipt temp.
+    pub fn attach_receipt_replace(
+        &mut self,
+        root: &WorkspaceRoot,
+        receipt_path: &Path,
+        expected: &[u8],
+        new_bytes: &[u8],
+    ) -> io::Result<()> {
+        if self.receipt.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "receipt already staged on this commit",
+            ));
+        }
+        let receipt_dst = root.0.join(receipt_path);
+        if receipt_dst == self.content.dst {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "receipt_path equals content_path: the two-file commit would clobber (§6.5)",
+            ));
+        }
+        let staged = stage_file(&receipt_dst, new_bytes)?;
+        self.receipt = Some(staged);
+        self.receipt_expected = Some(expected.to_vec());
         Ok(())
     }
 
@@ -7600,6 +7688,16 @@ pub enum SetPayload<'a> {
         /// The sealed candidate — must BE this member's splice result.
         candidate: &'a model::CandidateDocument,
     },
+    /// Replace an existing file with pre-sealed candidate bytes against an
+    /// explicit pre-image (used when a member carries a folded pin promotion,
+    /// so disk holds pre-promotion bytes while the candidate holds promotion +
+    /// batch).
+    Replace {
+        /// The exact pre-image bytes currently on disk.
+        expected_content: &'a [u8],
+        /// The sealed candidate bytes to land.
+        candidate: &'a model::CandidateDocument,
+    },
     /// Birth a new file: the destination must be ABSENT at verify (occupied ⇒
     /// the whole set refuses `write_conflict`), and rollback of a renamed
     /// birth is removal (its pre-image is absence).
@@ -7755,19 +7853,7 @@ enum StagedPreImage {
     Absent,
 }
 
-/// Stage a whole set: seam contract first, then apply each member's sealed
-/// spans to its pre-image and stage the result, then stage the receipt
-/// append. A failure anywhere discards every temp already staged — staging is
-/// entirely off to the side, so no destination is touched.
-///
-/// # Errors
-/// A seam violation (`InvalidInput`), the typed [`write_conflict`] refusal of
-/// a moved receipt file, or an I/O failure staging a temp.
-pub fn stage_set(
-    root: &WorkspaceRoot,
-    members: &[SetMember<'_>],
-    receipt: Option<(&Path, &model::ReceiptAppend)>,
-) -> io::Result<StagedSet> {
+fn validate_set_contract(members: &[SetMember<'_>], receipt_path: Option<&Path>) -> io::Result<()> {
     if members.len() < 2 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -7796,7 +7882,7 @@ pub fn stage_set(
                 ),
             ));
         }
-        if let Some((rp, _)) = receipt
+        if let Some(rp) = receipt_path
             && rp == m.content_path
         {
             return Err(io::Error::new(
@@ -7805,6 +7891,23 @@ pub fn stage_set(
             ));
         }
     }
+    Ok(())
+}
+
+/// Stage a whole set: seam contract first, then apply each member's sealed
+/// spans to its pre-image and stage the result, then stage the receipt
+/// append. A failure anywhere discards every temp already staged — staging is
+/// entirely off to the side, so no destination is touched.
+///
+/// # Errors
+/// A seam violation (`InvalidInput`), the typed [`write_conflict`] refusal of
+/// a moved receipt file, or an I/O failure staging a temp.
+pub fn stage_set(
+    root: &WorkspaceRoot,
+    members: &[SetMember<'_>],
+    receipt: Option<(&Path, &model::ReceiptAppend)>,
+) -> io::Result<StagedSet> {
+    validate_set_contract(members, receipt.map(|(rp, _)| rp))?;
 
     let mut contents: Vec<StagedMember> = Vec::with_capacity(members.len());
     let discard_staged = |contents: &[StagedMember]| {
@@ -7836,6 +7939,13 @@ pub fn stage_set(
                 }
                 (new_bytes, StagedPreImage::Bytes(expected_content.to_vec()))
             }
+            SetPayload::Replace {
+                expected_content,
+                candidate,
+            } => (
+                candidate.raw().as_bytes().to_vec(),
+                StagedPreImage::Bytes(expected_content.to_vec()),
+            ),
             SetPayload::Birth { candidate } => {
                 // A birth stages into a possibly fresh subtree.
                 if let Some(parent) = root.0.join(m.content_path).parent()
@@ -7968,6 +8078,55 @@ impl StagedSet {
             }
         }
         outcome
+    }
+
+    /// Prepend an already-staged [`StagedReplace`] (possibly from another
+    /// workspace root, such as a cross-root pin promotion) ahead of the set's
+    /// content members so pre-image verification and rollback cover it
+    /// atomically and its rename lands before any member referencing it.
+    pub fn prepend_replace(&mut self, mut replace: StagedReplace) {
+        if let Some(file) = replace.file.take() {
+            self.contents.insert(
+                0,
+                StagedMember {
+                    file,
+                    pre_image: StagedPreImage::Bytes(std::mem::take(&mut replace.expected)),
+                    new_bytes: std::mem::take(&mut replace.new_bytes),
+                },
+            );
+        }
+    }
+
+    /// Stage and attach a receipt file whose full new bytes and expected
+    /// pre-image are already composed (e.g. when a pin promotion and a receipt
+    /// append target the same file and must land as one atomic rename).
+    ///
+    /// # Errors
+    /// [`io::ErrorKind::InvalidInput`] on a duplicate receipt or a receipt
+    /// colliding with a content member; or any I/O failure staging the temp.
+    pub fn attach_receipt_replace(
+        &mut self,
+        root: &WorkspaceRoot,
+        receipt_path: &Path,
+        expected: &[u8],
+        new_bytes: &[u8],
+    ) -> io::Result<()> {
+        if self.receipt.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "receipt already staged on this set",
+            ));
+        }
+        let receipt_dst = root.0.join(receipt_path);
+        if self.contents.iter().any(|m| m.file.dst == receipt_dst) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "receipt_path equals a set content path: the receipt rename would clobber (§6.5)",
+            ));
+        }
+        let staged = stage_file(&receipt_dst, new_bytes)?;
+        self.receipt = Some((staged, expected.to_vec()));
+        Ok(())
     }
 
     /// Remove every staged temp still on disk (hygiene — no litter). Renamed
