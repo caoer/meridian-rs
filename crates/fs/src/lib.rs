@@ -7044,6 +7044,8 @@ fn rename_exclusive(_from: &Path, _to: &Path) -> io::Result<()> {
 /// the parent directory so the rename survives a crash.
 fn commit_rename(staged: &StagedFile) -> io::Result<()> {
     caller::landed();
+    #[cfg(test)]
+    run_before_rename(&staged.dst);
     fs::rename(&staged.tmp, &staged.dst)?;
     fsync_dir(staged.dst.parent().unwrap_or_else(|| Path::new(".")))
 }
@@ -7089,7 +7091,52 @@ pub fn honest_sync(file: &File) -> io::Result<()> {
 /// # Errors
 /// Open failure, or the underlying sync failure.
 pub fn honest_sync_path(path: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    if let Some(err) = take_injected_sync_path_error() {
+        return Err(err);
+    }
     honest_sync(&File::open(path)?)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Countdown of upcoming [`honest_sync_path`] calls on this thread:
+    /// `Some((skip, fail))` lets `skip` calls pass, then fails `fail` calls
+    /// with an injected I/O error.
+    static INJECT_SYNC_PATH_ERR: std::cell::Cell<Option<(usize, usize)>> =
+        const { std::cell::Cell::new(None) };
+    /// Test hook run inside `commit_rename` / `commit_rename_new` right before
+    /// the OS rename, so birth-race tests exercise the kernel guard without
+    /// timing sleeps.
+    static BEFORE_RENAME: std::cell::RefCell<Option<Box<dyn FnMut(&Path)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn run_before_rename(dst: &Path) {
+    BEFORE_RENAME.with(|cell| {
+        if let Some(hook) = cell.borrow_mut().as_mut() {
+            hook(dst);
+        }
+    });
+}
+
+#[cfg(test)]
+fn take_injected_sync_path_error() -> Option<io::Error> {
+    INJECT_SYNC_PATH_ERR.with(|cell| {
+        let (skip, fail) = cell.get()?;
+        if skip > 0 {
+            cell.set(Some((skip - 1, fail)));
+            None
+        } else if fail > 0 {
+            let left = fail - 1;
+            cell.set((left > 0).then_some((0, left)));
+            Some(io::Error::other("injected dir fsync failure"))
+        } else {
+            cell.set(None);
+            None
+        }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -8696,6 +8743,224 @@ mod tests {
                 assert!(!dir.path().join(rel).exists(), "{} is gone", rel.display());
             }
         }
+    }
+
+    /// Run `body` with `honest_sync_path` failing `fail` calls after letting
+    /// `skip` calls pass on this thread, restoring the slot even on panic.
+    fn with_failing_dir_sync<T>(skip: usize, fail: usize, body: impl FnOnce() -> T) -> T {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                super::INJECT_SYNC_PATH_ERR.with(|cell| cell.set(None));
+            }
+        }
+        let _reset = Reset;
+        super::INJECT_SYNC_PATH_ERR.with(|cell| cell.set(Some((skip, fail))));
+        body()
+    }
+
+    /// `docs/laws.md` (the fsync class): a failed parent-directory fsync after
+    /// a visible rename never turns a committed plain write into a reported
+    /// failure (nor a false "nothing landed" rollback message while the new
+    /// bytes sit on disk).
+    #[test]
+    fn plain_commit_succeeds_when_parent_dir_fsync_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = WorkspaceRoot(dir.path().to_path_buf());
+        fs::create_dir_all(dir.path().join("notes")).unwrap();
+        fs::write(dir.path().join(content_rel()), PLAN_S0).unwrap();
+
+        let vb = validated(None);
+        let cand = candidate(&vb);
+        let expected_after = cand.raw().to_owned();
+        let staged =
+            stage_batch(&root, &content_rel(), None, &vb, PLAN_S0.as_bytes(), &cand).unwrap();
+
+        let res = with_failing_dir_sync(0, 1, || staged.commit());
+        assert!(
+            res.is_ok(),
+            "parent dir fsync after visible rename must not fail commit: {res:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join(content_rel())).unwrap(),
+            expected_after
+        );
+    }
+
+    /// `docs/laws.md` (the fsync class): in a multi-member set, a failed
+    /// parent-directory fsync after a member's rename never triggers a
+    /// rollback of earlier members while leaving the already-renamed member
+    /// with its new bytes on disk.
+    #[test]
+    fn set_commit_succeeds_when_parent_dir_fsync_fails() {
+        let (dir, root, rels) = set_workspace();
+        let owned = set_batches(&rels);
+        let members = set_members(&rels[..2], &owned[..2]);
+        let want0 = owned[0].1.raw().to_owned();
+        let want1 = owned[1].1.raw().to_owned();
+        let staged = stage_set(&root, &members, None).unwrap();
+
+        // Let member 0's dir fsync pass, fail member 1's dir fsync.
+        let res = with_failing_dir_sync(1, 1, || staged.commit());
+        assert!(
+            res.is_ok(),
+            "parent dir fsync after visible rename must not fail or roll back set: {res:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join(&rels[0])).unwrap(),
+            want0
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join(&rels[1])).unwrap(),
+            want1
+        );
+    }
+
+    /// `docs/laws.md` (the fsync class): a failed parent-directory fsync after
+    /// `remove_file` unlinked the file never reports the deletion as failed.
+    #[test]
+    fn remove_file_succeeds_when_parent_dir_fsync_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = WorkspaceRoot(dir.path().to_path_buf());
+        fs::create_dir_all(dir.path().join("notes")).unwrap();
+        fs::write(dir.path().join(content_rel()), PLAN_S0).unwrap();
+
+        let res = with_failing_dir_sync(0, 1, || super::remove_file(&root, &content_rel()));
+        assert!(
+            res.is_ok(),
+            "parent dir fsync after visible unlink must not fail remove_file: {res:?}"
+        );
+        assert!(!dir.path().join(content_rel()).exists());
+    }
+
+    /// Run `body` with `hook` invoked right before each OS rename on this
+    /// thread, clearing the slot even on panic.
+    fn with_before_rename<T>(hook: impl FnMut(&Path) + 'static, body: impl FnOnce() -> T) -> T {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                super::BEFORE_RENAME.with(|cell| *cell.borrow_mut() = None);
+            }
+        }
+        let _reset = Reset;
+        super::BEFORE_RENAME.with(|cell| *cell.borrow_mut() = Some(Box::new(hook)));
+        body()
+    }
+
+    /// `create_file` lands via `rename_new`: a file another writer creates
+    /// between the absence check and the rename stands untouched, the create
+    /// refuses `AlreadyExists`, and its temp file is removed.
+    #[test]
+    fn create_file_keeps_a_file_born_before_its_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = WorkspaceRoot(dir.path().to_path_buf());
+        let rel = Path::new("new/born.md");
+        let dst = root.0.join(rel);
+        let cand = model::candidate_of_batch("new/born.md", &set_validated("our birth"));
+
+        let res = with_before_rename(
+            move |target| {
+                if target == dst {
+                    fs::write(target, OUTSIDE).unwrap();
+                }
+            },
+            || super::create_file(&root, rel, &cand),
+        );
+
+        let err = res.expect_err("a file born before the rename must refuse AlreadyExists");
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{err:?}");
+        assert_eq!(fs::read_to_string(root.0.join(rel)).unwrap(), OUTSIDE);
+        let leftovers: Vec<_> = fs::read_dir(root.0.join("new"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(leftovers, vec!["born.md"], "temp file must be cleaned up");
+    }
+
+    /// `StagedCreate::commit` lands via `rename_new`: a file another writer
+    /// creates between the absence check and the rename stands untouched and
+    /// refuses `AlreadyExists`.
+    #[test]
+    fn staged_create_keeps_a_file_born_before_its_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = WorkspaceRoot(dir.path().to_path_buf());
+        fs::create_dir_all(root.0.join("notes")).unwrap();
+        let rel = Path::new("notes/born.md");
+        let dst = root.0.join(rel);
+        let cand = model::candidate_of_batch("notes/born.md", &set_validated("our birth"));
+        let staged = stage_create(&root, rel, &cand).unwrap();
+
+        let res = with_before_rename(
+            move |target| {
+                if target == dst {
+                    fs::write(target, OUTSIDE).unwrap();
+                }
+            },
+            || staged.commit(),
+        );
+
+        let err = res.expect_err("a file born before the rename must refuse AlreadyExists");
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{err:?}");
+        assert_eq!(fs::read_to_string(root.0.join(rel)).unwrap(), OUTSIDE);
+        let leftovers: Vec<_> = fs::read_dir(root.0.join("notes"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(leftovers, vec!["born.md"], "temp file must be cleaned up");
+    }
+
+    /// A set's birth arm lands via `rename_new`: a file another writer creates
+    /// between `verify_pre_image` and the rename stands untouched, earlier
+    /// members roll back, and the refusal is a typed `write_conflict` naming
+    /// the colliding birth path.
+    #[test]
+    fn set_birth_keeps_a_file_born_before_its_rename() {
+        let (_dir, root, rels) = set_workspace();
+        let owned = set_batches(&rels);
+        let born_rel = Path::new("notes/born.md");
+        let born_dst = root.0.join(born_rel);
+        let born_cand = model::candidate_of_batch("notes/born.md", &set_validated("our birth"));
+        let members = vec![
+            SetMember {
+                content_path: &rels[0],
+                payload: SetPayload::Edit {
+                    batch: &owned[0].0,
+                    expected_content: SET_S0.as_bytes(),
+                    candidate: &owned[0].1,
+                },
+            },
+            SetMember {
+                content_path: born_rel,
+                payload: SetPayload::Birth {
+                    candidate: &born_cand,
+                },
+            },
+        ];
+        let staged = stage_set(&root, &members, None).unwrap();
+
+        let target_dst = born_dst.clone();
+        let res = with_before_rename(
+            move |target| {
+                if target == target_dst {
+                    fs::write(target, OUTSIDE).unwrap();
+                }
+            },
+            || staged.commit(),
+        );
+
+        let err = res.expect_err("a birth colliding at rename must refuse write_conflict");
+        assert!(is_write_conflict(&err), "typed write_conflict, got {err:?}");
+        assert_eq!(
+            super::write_conflict_path(&err),
+            Some(born_dst.as_path()),
+            "conflict must name the colliding birth path"
+        );
+        assert_eq!(fs::read_to_string(&born_dst).unwrap(), OUTSIDE);
+        assert_eq!(
+            fs::read_to_string(root.0.join(&rels[0])).unwrap(),
+            SET_S0,
+            "earlier member must roll back"
+        );
     }
 
     /// SET GATE 5: the seam contract refuses fail-loud before any byte —
