@@ -412,18 +412,26 @@ pub fn replicate_batch(
     verify_batch_premises_under_lock(root, &prepared)?;
 
     let land_phase = timing::op::phase("replicate.land");
+    let mut has_birth = false;
     let mut entries: Vec<fs::StagedEntry> = Vec::with_capacity(prepared.len());
     for (m, slot) in prepared.iter().zip(staged_slots) {
         match slot {
             Staged::Replace(staged) => entries.push(fs::StagedEntry::Replace(staged)),
-            Staged::Birth(Some(staged)) => entries.push(fs::StagedEntry::Create(staged)),
+            Staged::Birth(Some(staged)) => {
+                has_birth = true;
+                entries.push(fs::StagedEntry::Create(staged));
+            }
             Staged::Birth(None) => {
+                has_birth = true;
                 let staged = fs::stage_create(root, FsPath::new(&m.item.path.0), &m.after_doc)
                     .map_err(|e| with_path(io_to_wire(&e), &m.item.path))?;
                 entries.push(fs::StagedEntry::Create(staged));
             }
             Staged::Unchanged => {}
         }
+    }
+    if has_birth {
+        crate::relocate::prune_stale_move_journals(root);
     }
 
     fs::StagedSet::from_staged(entries).commit().map_err(|e| {
@@ -726,6 +734,7 @@ fn commit_staged(
             .commit()
             .map_err(|e| with_path(commit_io_to_wire_in_root(root, &e, path), path)),
         Staged::Birth(staged) => {
+            crate::relocate::prune_stale_move_journals(root);
             let landed = match staged {
                 Some(staged) => staged.commit(),
                 None => fs::create_file(root, fs_path, after_doc),

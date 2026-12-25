@@ -1982,6 +1982,12 @@ fn splice_commit_only_lock(
                     .map_err(|e| commit_io_to_wire_in_root(root, &e, path))?,
             });
         }
+        if !births.is_empty() {
+            // Prune stale move journals before landing middleware births under
+            // write.lock so recreating an externally deleted OLD cannot inherit
+            // an abandoned recovery journal (`move.md` §9).
+            crate::relocate::prune_stale_move_journals(root);
+        }
         guard
             .take()
             .expect("staged commit present")
@@ -4047,6 +4053,16 @@ fn commit_set<'s>(
         };
         staged.prepend_replace(staged_promo);
     }
+    if req
+        .entries
+        .iter()
+        .any(|e| matches!(e, CommitSetEntry::Birth { .. }))
+    {
+        // Prune stale move journals under write.lock (outside memo hold) before
+        // landing middleware births in `splice` / `splice_pin_commit_only_lock`
+        // (`move.md` §9). O(1) stat no-op when absent.
+        crate::relocate::prune_stale_move_journals(root);
+    }
     let mut memo = match admission.hold(root) {
         Ok(memo) => memo,
         Err(refusal) => {
@@ -4960,12 +4976,13 @@ pub fn remove_with_guard_until(
         ));
     }
     fs::remove_file(root, fs_path).map_err(|e| io_to_wire(&e))?;
-    // Prune any move journal whose OLD was this unlinked file (`move.md` §9).
-    // O(1) stat no-op when `.meridian/move-journal` does not exist.
-    crate::relocate::prune_stale_move_journals(root);
     // Death lands through the overlay, never a second observe.
     overlay_unlinked(&mut memo, &args.path.0)?;
     let (root_after, publish) = close_hold(memo, seq)?;
+    // Prune any move journal whose OLD was this unlinked file (`move.md` §9),
+    // still under `flock` after releasing the resident `memo` hold so daemon
+    // readers are not blocked. O(1) stat no-op when absent.
+    crate::relocate::prune_stale_move_journals(root);
 
     let committed = birth_death_delta(
         seq,
