@@ -10348,6 +10348,45 @@ mod stable_trust_tests {
         );
     }
 
+    /// The same with the memo replaced while the sweep was out: the new
+    /// instance observed the disk, then a commit's config widened its domain.
+    #[test]
+    fn a_sweep_does_not_yield_to_a_replacing_memo_a_commit_widened() {
+        use std::path::Path;
+        let (_tmp, root) = workspace(&[
+            ("a.md", b"# A\n".as_slice()),
+            ("drafts/x.md", b"# X\n".as_slice()),
+            (
+                "meridian/domain.md",
+                b"---\nignore:\n  - \"drafts/**\"\n---\n".as_slice(),
+            ),
+        ]);
+        let mut cache = DomainCache::new();
+        cache.root(&root).unwrap();
+        let scope = crate::domain::Scope::load(&root).unwrap();
+        let output = cache.prepare_root_sweep(&root, scope).run(&root).unwrap();
+        cache = DomainCache::new();
+        cache.root(&root).unwrap();
+        let widened = "# No rules\n";
+        std::fs::write(root.0.join("meridian/domain.md"), widened).unwrap();
+        cache
+            .overlay_config(
+                Path::new("meridian/domain.md"),
+                Some(model::leaf_digest(widened.as_bytes())),
+                crate::domain::Scope::markdown(widened),
+            )
+            .unwrap();
+        let committed = cache.try_commit_root_sweep(output).unwrap();
+        assert!(
+            matches!(committed, super::SweepCommit::Retry),
+            "{committed:?}"
+        );
+        assert_eq!(
+            cache.root(&root).unwrap(),
+            super::domain_snapshot(&root).unwrap().1
+        );
+    }
+
     /// The locked observation under a scope the disk has left refuses, and the
     /// memo keeps the state it held.
     #[test]
