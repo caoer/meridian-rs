@@ -8151,24 +8151,29 @@ impl Registry {
                 .unwrap_or_else(PoisonError::into_inner)
                 .unbind_stamps();
         }
-        let removed_stores: Vec<_> = {
+        {
             let mut stores = self
                 .sql_stores
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            let mut samples = self
-                .snapshot_samples
-                .write()
-                .unwrap_or_else(PoisonError::into_inner);
-            victims
-                .iter()
-                .filter_map(|key| {
-                    samples.remove(key);
-                    stores.remove(key)
-                })
-                .collect()
-        };
-        drop(removed_stores);
+            let removed_stores: Vec<_> = {
+                let mut samples = self
+                    .snapshot_samples
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner);
+                victims
+                    .iter()
+                    .filter_map(|key| {
+                        samples.remove(key);
+                        stores.remove(key)
+                    })
+                    .collect()
+            };
+            // Release `snapshot_samples` before DuckDB shutdown, while keeping
+            // `self.sql_stores` held so no concurrent `sql_store()` can open a
+            // second in-process DuckDB instance against the same file mid-close.
+            drop(removed_stores);
+        }
         let removed_modules: Vec<_> = {
             let mut modules = self.modules.lock().unwrap_or_else(PoisonError::into_inner);
             victims
