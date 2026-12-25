@@ -28,6 +28,7 @@ pub mod publish;
 pub mod reaction;
 pub mod read;
 pub mod relocate;
+mod relocate_watch;
 pub mod rev;
 pub mod ring;
 pub mod seq;

@@ -15,6 +15,7 @@ use std::time::Duration;
 use query::relocate::{self as planner, FileRewrite, LinkCensus, MovePlan, MoveSpec};
 use wire::{ErrorBody, ErrorCode, Path};
 
+use crate::relocate_watch::{MoveWatch, VerifySignal};
 use crate::write::{
     acquire_write_lock_within, io_refusal, io_to_wire, path_confined, referential_files,
     stored_form_guard_lazy,
@@ -99,6 +100,22 @@ fn relocate_inner(
     args: &RelocateArgs,
     at: &mut dyn FnMut(Step),
 ) -> Result<RelocateOutcome, Box<ErrorBody>> {
+    relocate_inner_observed(root, args, at, None)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Default)]
+struct VerifyObservation {
+    sweeps_under_lock: u64,
+    member_stats_under_lock: u64,
+}
+
+fn relocate_inner_observed(
+    root: &fs::WorkspaceRoot,
+    args: &RelocateArgs,
+    at: &mut dyn FnMut(Step),
+    mut obs: Option<&mut VerifyObservation>,
+) -> Result<RelocateOutcome, Box<ErrorBody>> {
     let ops = Operands::admit(root, args)?;
     let spec = MoveSpec {
         old: ops.old.clone(),
@@ -117,9 +134,13 @@ fn relocate_inner(
         return ops.unapplied(planner::plan(&index, &docs, &canvases, &spec), true);
     }
 
+    let watch_phase = timing::phase("move.watch");
+    let mut watch = MoveWatch::start(root, MAX_DRIFT_FILES);
+    watch_phase.stop();
+
     let mut world = World::new();
-    for _ in 0..MAX_MOVE_ATTEMPTS {
-        world.settle(root)?;
+    for attempt in 0..MAX_MOVE_ATTEMPTS {
+        world.settle(root, watch.as_mut())?;
         let canvases = world.canvases(root)?;
         let planning = timing::phase("move.plan");
         let mut prepared = planner::prepare(&world.at.index, &world.at.docs, &canvases, &spec);
@@ -131,9 +152,27 @@ fn relocate_inner(
         at(Step::Planned);
 
         let flock = acquire_write_lock_within(root, LOCK_WAIT)?;
+        let sweeps_before = world.cache.sweeps();
+        let stats_before = world.cache.member_stats();
         let case_only = ops.check(root)?;
         let plan = (&mut prepared, &canvases);
-        let landed = land(root, &ops, &spec, &mut world, plan, staged, case_only, at)?;
+        let is_last_attempt = attempt + 1 == MAX_MOVE_ATTEMPTS;
+        let landed = land(
+            root,
+            &ops,
+            &spec,
+            &mut world,
+            watch.as_mut(),
+            is_last_attempt,
+            plan,
+            staged,
+            case_only,
+            at,
+        )?;
+        if let Some(o) = obs.as_deref_mut() {
+            o.sweeps_under_lock += world.cache.sweeps().saturating_sub(sweeps_before);
+            o.member_stats_under_lock += world.cache.member_stats().saturating_sub(stats_before);
+        }
         drop(flock);
         let Some(landed) = landed else { continue };
 
@@ -500,6 +539,89 @@ impl World {
         Ok((fold, moves))
     }
 
+    /// Bounded [`Self::moves`] for the fallback path under `write.lock`:
+    /// returns `Ok(None)` before reading or hashing any mover's bytes if more
+    /// than `max_movers` members changed or vanished.
+    fn moves_bounded(
+        &mut self,
+        root: &fs::WorkspaceRoot,
+        max_movers: usize,
+    ) -> Result<Option<(model::MerkleRoot, Vec<fs::LeafMove>)>, Box<ErrorBody>> {
+        let Some(fold) = self
+            .cache
+            .moving_root_bounded(root, max_movers)
+            .map_err(|e| io_refusal(e.to_string()))?
+        else {
+            return Ok(None);
+        };
+        let moves = self
+            .cache
+            .leaf_delta_plan(Some(&self.at.root), &self.at.leaves)
+            .into_moves(&self.at.leaves);
+        Ok(Some((fold, moves)))
+    }
+
+    /// True when the hash-domain scope on disk still matches the scope this
+    /// world's cache observed.
+    fn scope_unchanged(&self, root: &fs::WorkspaceRoot) -> bool {
+        let Ok(live_scope) = fs::domain::Scope::load(root) else {
+            return false;
+        };
+        self.cache.overlay_scope().ok() == Some(&live_scope)
+    }
+
+    /// Apply a small vouched dirty set (`<= MAX_DRIFT_FILES`) directly into
+    /// `self.cache` without stat'ing the rest of the tree. Returns `None`
+    /// when the domain scope moved or a dirty path needs a full sweep fallback.
+    fn apply_dirty_md(
+        &mut self,
+        root: &fs::WorkspaceRoot,
+        dirty: &[PathBuf],
+    ) -> Option<(model::MerkleRoot, Vec<fs::LeafMove>)> {
+        let live_scope = fs::domain::Scope::load(root).ok()?;
+        let seen_scope = self.cache.overlay_scope().ok()?;
+        if *seen_scope != live_scope {
+            return None;
+        }
+        let domain = live_scope.domain;
+        for rel in dirty {
+            if !domain.contains(rel) {
+                continue;
+            }
+            let abs = root.0.join(rel);
+            match std::fs::symlink_metadata(&abs) {
+                Ok(meta) if meta.file_type().is_file() => {
+                    match fs::read_member_nofollow(&root.0, rel) {
+                        Ok(Some(bytes)) => {
+                            let digest = model::leaf_digest(&bytes);
+                            self.cache.absorb_leaf(rel, digest).ok()?;
+                        }
+                        Ok(None) => {
+                            self.cache.absorb_remove(rel).ok()?;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            self.cache.absorb_remove(rel).ok()?;
+                        }
+                        Err(_) => return None,
+                    }
+                }
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    self.cache.absorb_remove(rel).ok()?;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    self.cache.absorb_remove(rel).ok()?;
+                }
+                Ok(_) | Err(_) => return None,
+            }
+        }
+        let fold = self.cache.overlay_root().ok()?;
+        let moves = self
+            .cache
+            .leaf_delta_plan(Some(&self.at.root), &self.at.leaves)
+            .into_moves(&self.at.leaves);
+        Some((fold, moves))
+    }
+
     /// The canvas carriers of the tree the last [`Self::moves`] walked, read
     /// now.
     fn canvases(&self, root: &fs::WorkspaceRoot) -> Result<planner::Canvases, Box<ErrorBody>> {
@@ -528,11 +650,18 @@ impl World {
         Ok(std::mem::replace(&mut self.at, next))
     }
 
-    /// Catch up until a pass finds few members moved, so the sweep under the
+    /// Catch up until a pass finds few members moved, so the check under the
     /// lock has as little as possible left to read. A corpus that never settles
     /// is planned as it stands; the lock's own bound answers for it.
-    fn settle(&mut self, root: &fs::WorkspaceRoot) -> Result<(), Box<ErrorBody>> {
+    fn settle(
+        &mut self,
+        root: &fs::WorkspaceRoot,
+        mut watch: Option<&mut MoveWatch>,
+    ) -> Result<(), Box<ErrorBody>> {
         for _ in 0..MAX_MOVE_ATTEMPTS {
+            if let Some(w) = watch.as_deref() {
+                w.begin_window();
+            }
             let phase = timing::phase("move.world");
             let (fold, moves) = self.moves(root)?;
             if !moves.is_empty() {
@@ -540,6 +669,15 @@ impl World {
             }
             phase.stop();
             if moves.len() <= MAX_DRIFT_FILES {
+                break;
+            }
+            // Cold pass read many files; if the watcher is already armed on
+            // `.meridian/cookies` and proves nothing changed while that pass
+            // ran, the corpus is already settled without a second tree sweep.
+            if watch
+                .as_deref_mut()
+                .is_some_and(MoveWatch::is_clean_without_creating_dirs)
+            {
                 break;
             }
         }
@@ -641,6 +779,40 @@ fn stage_page(
     })
 }
 
+/// Absorb `moves` into `world`, refresh the prepared plan, and re-stage only
+/// the pages whose rewrites changed. Returns `Ok(None)` if the move must
+/// replan off the lock; `Ok(Some(current))` otherwise (`true` when `moves` was
+/// empty).
+fn refresh_staged(
+    root: &fs::WorkspaceRoot,
+    spec: &MoveSpec,
+    world: &mut World,
+    prepared: &mut planner::Prepared,
+    staged: &mut Staged,
+    fold: &model::MerkleRoot,
+    moves: &[fs::LeafMove],
+) -> Result<Option<bool>, Box<ErrorBody>> {
+    if moves.len() > MAX_DRIFT_FILES {
+        return Ok(None);
+    }
+    if moves.is_empty() {
+        return Ok(Some(true));
+    }
+    let was = world.absorb(root, fold, moves)?;
+    let now = &world.at;
+    let Some(pages) = prepared.refresh(spec, &was.docs, &now.index, &now.docs, &now.touched) else {
+        return Ok(None);
+    };
+    for (path, rewrite) in pages {
+        staged.pages.retain(|item| item.path != path);
+        if let Some(file) = rewrite {
+            staged.pages.push(stage_page(root, &file, &now.docs)?);
+        }
+    }
+    staged.pages.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(Some(false))
+}
+
 /// What the lock's hold leaves for the receipt.
 struct Landed {
     /// No member moved after the plan was made.
@@ -659,35 +831,60 @@ fn land(
     ops: &Operands,
     spec: &MoveSpec,
     world: &mut World,
+    watch: Option<&mut MoveWatch>,
+    is_last_attempt: bool,
     (prepared, canvases): (&mut planner::Prepared, &planner::Canvases),
     mut staged: Staged,
     case_only: bool,
     at: &mut dyn FnMut(Step),
 ) -> Result<Option<Landed>, Box<ErrorBody>> {
     let verify = timing::phase("move.verify");
-    let (fold, moves) = world.moves(root)?;
-    if moves.len() > MAX_DRIFT_FILES {
-        return Ok(None);
-    }
-    let current = moves.is_empty();
-    if !current {
-        let was = world.absorb(root, &fold, &moves)?;
-        let now = &world.at;
-        let Some(pages) = prepared.refresh(spec, &was.docs, &now.index, &now.docs, &now.touched)
-        else {
-            return Ok(None);
+    let signal = match watch {
+        Some(w) => w.verify_under_lock(),
+        None => VerifySignal::Fallback,
+    };
+    let verify_sweep = |world: &mut World,
+                        prepared: &mut planner::Prepared,
+                        staged: &mut Staged|
+     -> Result<Option<bool>, Box<ErrorBody>> {
+        let (fold, moves) = if is_last_attempt {
+            world.moves(root)?
+        } else {
+            let Some(found) = world.moves_bounded(root, MAX_DRIFT_FILES)? else {
+                return Ok(None);
+            };
+            found
         };
-        for (path, rewrite) in pages {
-            staged.pages.retain(|item| item.path != path);
-            if let Some(file) = rewrite {
-                staged.pages.push(stage_page(root, &file, &now.docs)?);
+        refresh_staged(root, spec, world, prepared, staged, &fold, &moves)
+    };
+    let (current, canvases_verified) = match signal {
+        VerifySignal::Clean if world.scope_unchanged(root) => (true, true),
+        VerifySignal::Replan => return Ok(None),
+        VerifySignal::DirtyMd(dirty) => {
+            if let Some((fold, moves)) = world.apply_dirty_md(root, &dirty) {
+                let Some(current) =
+                    refresh_staged(root, spec, world, prepared, &mut staged, &fold, &moves)?
+                else {
+                    return Ok(None);
+                };
+                (current, true)
+            } else {
+                let Some(current) = verify_sweep(world, prepared, &mut staged)? else {
+                    return Ok(None);
+                };
+                (current, false)
             }
         }
-        staged.pages.sort_by(|a, b| a.path.cmp(&b.path));
-    }
-    // The sweep above compared the pages. A canvas is no corpus member: one
-    // written, added or removed since the plan is a carrier it did not see.
-    if world.canvases(root)? != *canvases {
+        VerifySignal::Clean | VerifySignal::Fallback => {
+            let Some(current) = verify_sweep(world, prepared, &mut staged)? else {
+                return Ok(None);
+            };
+            (current, false)
+        }
+    };
+    // When verification used the bounded stat sweep, compare canvases too: a
+    // canvas is no corpus member, so the sweep did not read its bytes.
+    if !canvases_verified && world.canvases(root)? != *canvases {
         return Ok(None);
     }
     verify.stop();
@@ -2291,5 +2488,151 @@ mod tests {
             }
             CaseRenameErr::Io(e) => panic!("expected CaseRenameErr::Stranded, got Io({e})"),
         }
+    }
+
+    /// On a quiet tree, `move.verify` under `write.lock` uses the vouched
+    /// watcher barrier and runs zero whole-tree sweeps or member stats.
+    #[test]
+    fn move_verify_runs_zero_tree_stats_under_lock_on_quiet_tree() {
+        let (_tmp, root) = corpus(&[
+            ("a/old.md", "# Old\n"),
+            ("b/ref.md", "[[a/old]]\n"),
+            ("c/other.md", "# Other\n"),
+        ]);
+        let mut obs = VerifyObservation::default();
+        let out = relocate_inner_observed(
+            &root,
+            &args("a/old.md", "d/new.md"),
+            &mut |_| {},
+            Some(&mut obs),
+        )
+        .unwrap();
+        assert!(out.applied);
+        assert_eq!(read(&root, "b/ref.md"), "[[d/new]]\n");
+        assert_eq!(out.read_back, Some(out.plan.after));
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            assert_eq!(obs.sweeps_under_lock, 0);
+            assert_eq!(obs.member_stats_under_lock, 0);
+        }
+    }
+
+    /// When a single referring page changes between `move.plan` and
+    /// `write.lock`, `move.verify` refreshes only that dirty path from the
+    /// watcher without running a whole-tree stat sweep under the lock.
+    #[test]
+    fn move_verify_runs_zero_tree_stats_under_lock_on_single_concurrent_edit() {
+        let (_tmp, root) = corpus(&[
+            ("a/old.md", "# Old\n"),
+            ("b/ref.md", "# No link yet\n"),
+            ("c/other.md", "# Other\n"),
+        ]);
+        let mut fired = false;
+        let mut obs = VerifyObservation::default();
+        let out = relocate_inner_observed(
+            &root,
+            &args("a/old.md", "d/new.md"),
+            &mut |step| {
+                if step == Step::Planned && !fired {
+                    fired = true;
+                    write(&root, "b/ref.md", "# Late link\n\n[[a/old]]\n");
+                }
+            },
+            Some(&mut obs),
+        )
+        .unwrap();
+        assert!(out.applied);
+        assert_eq!(read(&root, "b/ref.md"), "# Late link\n\n[[d/new]]\n");
+        assert_eq!(out.read_back, Some(out.plan.after));
+        assert_eq!(out.plan.after.dangling, 0);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            assert_eq!(obs.sweeps_under_lock, 0);
+            assert_eq!(obs.member_stats_under_lock, 0);
+        }
+    }
+
+    /// When more than `MAX_DRIFT_FILES` pages change during planning, the
+    /// watcher signals an immediate replan without running a stat sweep under
+    /// `write.lock`, and the next attempt succeeds with zero sweeps under lock.
+    #[test]
+    fn move_verify_replans_without_stat_sweep_when_over_drift_limit() {
+        let mut files: Vec<(String, String)> = vec![
+            ("a/old.md".into(), "# Old\n".into()),
+            ("b/ref.md".into(), "[[a/old]]\n".into()),
+        ];
+        for i in 0..=(MAX_DRIFT_FILES + 2) {
+            files.push((format!("noise/n{i}.md"), format!("# N{i}\n")));
+        }
+        let pairs: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(p, c)| (p.as_str(), c.as_str()))
+            .collect();
+        let (_tmp, root) = corpus(&pairs);
+        let mut fired = false;
+        let mut obs = VerifyObservation::default();
+        let out = relocate_inner_observed(
+            &root,
+            &args("a/old.md", "d/new.md"),
+            &mut |step| {
+                if step == Step::Planned && !fired {
+                    fired = true;
+                    for i in 0..=(MAX_DRIFT_FILES + 1) {
+                        write(
+                            &root,
+                            &format!("noise/n{i}.md"),
+                            &format!("# Updated {i}\n"),
+                        );
+                    }
+                }
+            },
+            Some(&mut obs),
+        )
+        .unwrap();
+        assert!(out.applied);
+        assert_eq!(read(&root, "b/ref.md"), "[[d/new]]\n");
+        assert_eq!(out.read_back, Some(out.plan.after));
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            assert_eq!(obs.sweeps_under_lock, 0);
+            assert_eq!(obs.member_stats_under_lock, 0);
+        }
+    }
+
+    /// In fallback mode (e.g. directory doubt or unordered watcher), touching
+    /// more than `MAX_DRIFT_FILES` pages without changing their bytes still
+    /// succeeds on the final attempt instead of failing `workspace_busy`.
+    #[test]
+    fn fallback_with_over_drift_touched_unchanged_files_succeeds() {
+        let mut files: Vec<(String, String)> = vec![
+            ("a/old.md".into(), "# Old\n".into()),
+            ("b/ref.md".into(), "[[a/old]]\n".into()),
+        ];
+        for i in 0..=(MAX_DRIFT_FILES + 2) {
+            files.push((format!("noise/n{i}.md"), format!("# N{i}\n")));
+        }
+        let pairs: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(p, c)| (p.as_str(), c.as_str()))
+            .collect();
+        let (_tmp, root) = corpus(&pairs);
+        let mut attempt = 0usize;
+        let out = relocate_inner(&root, &args("a/old.md", "d/new.md"), &mut |step| {
+            if step == Step::Planned {
+                attempt += 1;
+                // Force WindowStatus::Doubt (directory creation) on every
+                // attempt so `verify_under_lock` takes the stat-sweep
+                // fallback, and rewrite >MAX_DRIFT_FILES files with
+                // identical bytes (new inode/mtime, zero digest moves).
+                std::fs::create_dir_all(root.0.join(format!("doubt/d{attempt}"))).unwrap();
+                for i in 0..=(MAX_DRIFT_FILES + 1) {
+                    write(&root, &format!("noise/n{i}.md"), &format!("# N{i}\n"));
+                }
+            }
+        })
+        .unwrap();
+        assert!(out.applied);
+        assert_eq!(read(&root, "b/ref.md"), "[[d/new]]\n");
+        assert_eq!(out.read_back, Some(out.plan.after));
     }
 }
