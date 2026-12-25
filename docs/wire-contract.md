@@ -215,7 +215,7 @@ A connection opens with `hello`: the client names the proto it speaks and itself
   "fingerprint":"b3:74162a12ff0b323b52be37359cf5144fcc254ecf8801958402514a763829b5e9"}}
 ```
 
-`caps` is the complete set; no version sniffing. **v2** and **v3** name two served cap sets, never two constitutions: a frozen v2 session keeps its caps byte-identical, and a negotiated v3 session is pushed the additions this document marks v3-only. Shown: the sixteen-cap core; the daemon's base set (`crates/registry/src/server.rs` `CAPS`) adds `splice.fields`, `run.fields`, `run.ambient` — nineteen (v2 spelling identical minus the fingerprint renames). A negotiated v3 session is pushed twenty-nine more: `read`, `check_write`, `splice.plan_edits`, `splice.pin`, `pin-cross-root`, `splice.pin.proof`, `splice.pin.retire`, `splice.set`, `splice.fields`, `splice.create_rev`, `create`, `remove`, `replicate`, `replicate.batch`, `mounts`, `mounts.primary`, `mounts.alias`, `hello.identity`, `script`, `run`, `run.mode`, `run.input`, `walk`, `sql`, `sql.snapshot.settled`, `sql_worktree`, `pins`, `splice.remove`, `scoped-guards` (§A.3/§A.5/§A.6.6/§A.7/§A.8/§A.10/§A.11/§A.13/§A.14/§5.4). `wire-serve/src/rev.rs` is the authority; a count here that disagrees is this sentence's defect.
+`caps` is the complete set; no version sniffing. **v2** and **v3** name two served cap sets, never two constitutions: a frozen v2 session keeps its caps byte-identical, and a negotiated v3 session is pushed the additions this document marks v3-only. Shown: the sixteen-cap core; the daemon's base set (`crates/registry/src/server.rs` `CAPS`) adds `splice.fields`, `run.fields`, `run.ambient` — nineteen (v2 spelling identical minus the fingerprint renames). A negotiated v3 session is pushed thirty more: `read`, `check_write`, `splice.plan_edits`, `splice.pin`, `pin-cross-root`, `splice.pin.proof`, `splice.pin.retire`, `splice.set`, `splice.fields`, `splice.create_rev`, `create`, `remove`, `replicate`, `replicate.batch`, `mounts`, `mounts.primary`, `mounts.alias`, `hello.identity`, `script`, `run`, `run.mode`, `run.input`, `walk`, `sql`, `sql.snapshot.settled`, `sql.snapshot.age`, `sql_worktree`, `pins`, `splice.remove`, `scoped-guards` (§A.3/§A.5/§A.6.6/§A.7/§A.8/§A.10/§A.11/§A.13/§A.14/§5.4). `wire-serve/src/rev.rs` is the authority; a count here that disagrees is this sentence's defect.
 
 Field-only amendments are dotted `op.field` strings: `mounts.primary`/`mounts.alias` (the mounts row's primary designation and root alias, §A.5), `splice.fields` (the §A.2.1 middleware passthrough). `pin-cross-root` is a behavior cap on the existing `splice.pin` field (§A.3). `scoped-guards` (a behavior cap, same pattern) covers the whole scoped-premise family: `guards[]` entries' `scope`/`scope_bytes` pairs, the singular `scope` on `splice` (single and set form) and `script`, and the `fingerprint` op's mint arm with its own pair (§4.7, §5.4–§5.7). It is never pushed to a frozen v2 session, and un-negotiated use of any guard-family field refuses `bad_request` at the strict wall. Hello-body `fingerprint` is optional; when present it is the first ambient fingerprint.
 
@@ -1458,8 +1458,16 @@ it is `mrd daemon`.
     one-byte continuation messages.
 - **The drain.** Before raising `quiesce` (while callers keep being served
   and the listener keeps accepting), the resident takes its background-pass
-  lock, waits out any `sql_compaction` look, refreshes subscribed observations
-  unlocked (without taking `.meridian/write.lock`), checkpoints every open sql
+  lock, waits out any `sql_compaction` look, prepares every subscribed or
+  un-redialed handover workspace using a non-collapsing cookie probe
+  (`cookie_probe` / `doubt_on_timeout: false`, never starting a new §6.7
+  holdoff) — refusing the try BEFORE `quiesce` (`busy: "flushing subscribed
+  workspace changes"`, zero callers held) if a live ordered feed is in
+  transient §6.7 cookie holdoff or its probe times out transiently, and running
+  the floor walk plus watch-ring reconcile OUTSIDE `quiesce` for any workspace
+  whose feed cannot vouch (absent or failed watcher, unordered stream, unwatched
+  or lost root, standing doubt without holdoff, or unwritable
+  `.meridian/cookies`) — checkpoints every open sql
   cache that is retired or has uncheckpointed writes or a non-empty WAL (one
   store at a time outside `sql_stores`, pausing snapshot reads on that store
   only while draining its active reads up to `DRAIN_BOUND` so overlapping SQL
@@ -1477,12 +1485,13 @@ it is `mrd daemon`.
   connection parks when its request in flight is answered. A caller in that
   span is held, never refused: a connect waits in the listener's queue and a
   request line waits in its socket buffer. Under `quiesce`, the 5 s bound
-  (`DRAIN_BOUND`) covers waiting for in-flight requests, the subscribed-ring
-  flush (bounded `cycle_gate` wait and, when a live ordered feed can vouch,
-  deadline-checked observation; a workspace whose feed cannot vouch — failed
-  watcher, unordered stream, or cookie holdoff — lets its single unavoidable
-  floor walk finish so handover still lands), and push flush; past 5 s the
-  resident abandons the try and serves on. Closing open sql caches under
+  (`DRAIN_BOUND`) strictly covers waiting for in-flight requests, the
+  subscribed-ring flush (bounded `cycle_gate` wait; pre-walked unvouchable
+  workspaces settle from their pre-quiesce memo and ring with no floor walk
+  under `quiesce`; vouched workspaces observe via `door_observation_as` with
+  `doubt_on_timeout: false`, never starting a §6.7 holdoff on a short remaining
+  deadline and never running an unbounded floor walk under `quiesce`), and push
+  flush; past 5 s the resident abandons the try and serves on. Closing open sql caches under
   `quiesce` (`close_clean_sql_stores`) runs only when every open cache is idle
   and either known clean (live, no uncheckpointed writes, empty or absent WAL)
   or marked checkpoint-failed (closed with `checkpoint_on_shutdown = false`),
@@ -3681,7 +3690,7 @@ one borrow; per-row `rev` and `revs_read` carry falsifiability.
 ```json
 {"id":13,"op":"sql","query":"SELECT path FROM doc ORDER BY path"}
 {"id":13,"ok":true,"body":{
- "as_of_fingerprint":"b3b:…","live":"b3b:…","state":"FRESH_AT_SAMPLE","base_complete":true,
+ "as_of_fingerprint":"b3b:…","live":"b3b:…","state":"FRESH_AT_SAMPLE","behind_ms":0,"base_complete":true,
  "columns":[{"name":"path","type":"VARCHAR"}],
  "rows":[["a.md"],["b.md"]],"row_count":2}}
 ```
@@ -3692,6 +3701,7 @@ one borrow; per-row `rev` and `revs_read` carry falsifiability.
 | `base_complete` | true only for a successful query whose sync listed every directory and read every base member. False for a committed fallback, an incomplete or failed walk, or a query error. This is an entry witness, independent of the ambient post-result sample. Older servers can omit it. |
 | `live` | post-result currency fingerprint; absent exactly on UNVERIFIED |
 | `state` | `FRESH_AT_SAMPLE` \| `STALE` \| `UNVERIFIED`; UNVERIFIED iff `error` is set. `FRESH_AT_SAMPLE` iff `as_of_fingerprint == live`; `STALE` rows may predate entry only with `snapshot:true` |
+| `behind_ms` | optional unsigned integer milliseconds, announced by v3 cap `sql.snapshot.age`. `0` on `FRESH_AT_SAMPLE`; omitted on `UNVERIFIED`. On `STALE`, upper-bounds how far behind the live workspace the answered rows are, counting from when the engine observed the first change the snapshot does not hold (or, on a cold reopen or whenever the feed cannot bound the first change, from when the engine sampled the corpus for that generation using a UTC epoch persisted outside `DuckDB`'s naive `TIMESTAMP` so `icu` and session timezone changes cannot shift it). May overstate, never understate: omitted whenever the engine cannot bound the age (no persisted sample epoch or a negative UTC difference), never `0` or a guess |
 | `columns[]` | `{name, type}` as `DuckDB` reports them — the pair the CLI `--json` frame carries |
 | `rows[]` | row-major JSON cells; list cells are real arrays per row, never column dumps. Booleans and numerics are JSON bools/numbers; every other scalar family — timestamp (tz-aware columns marked `+00`), date, time, interval, decimal, enum, struct, map — is a string in `DuckDB`'s `::VARCHAR`, never a `Debug` repr; a union cell is its member's cell |
 | `error` | a caller's failing SQL is a success body with the engine's words verbatim plus the arms below. Never a wire error: `ok:false` frames are door faults (`workspace_busy`, `lock_timeout`, `io_error`, `bad_request`, `unknown_op`) |
