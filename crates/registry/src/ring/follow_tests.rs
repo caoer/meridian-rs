@@ -9,6 +9,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use wire_serve::write::{CreateArgs, RemoveArgs, ResidentDoor, SpliceArgs};
 
+mod order_tests;
+
 const DOMAIN_CONFIG: &str = "---\nignore:\n  - \"drafts/**\"\n---\n# Domain\n";
 
 /// xorshift64: the history is a pure function of the seed.
@@ -172,6 +174,15 @@ impl World {
 
     fn put(&mut self, rel: &str) -> Result<(), ErrorCode> {
         let version = self.files[rel];
+        let done = self.put_at(rel, version);
+        if done.is_ok() {
+            self.files.insert(rel.to_owned(), version + 1);
+        }
+        done
+    }
+
+    /// Move `rel` from `version` to the next through a write door.
+    fn put_at(&self, rel: &str, version: u32) -> Result<(), ErrorCode> {
         let args = SpliceArgs {
             premises: Vec::new(),
             id: None,
@@ -197,13 +208,9 @@ impl World {
             pin: None,
             fields: BTreeMap::default(),
         };
-        let done = self.door(|plane, supplied| {
+        self.door(|plane, supplied| {
             wire_serve::write::splice(&self.root, Some(plane), &args, &[], Some(supplied))
-        });
-        if done.is_ok() {
-            self.files.insert(rel.to_owned(), version + 1);
-        }
-        done
+        })
     }
 
     fn create(&mut self, rel: &str, body: String) -> Result<(), ErrorCode> {
@@ -932,8 +939,8 @@ fn a_change_absorbed_inside_a_run_bracket_is_told_after_the_commit() {
 
 /// A reader moves the memo between the bracket's observation and its settle
 /// step, and the step cannot tell the change: the file is mid-rewrite. The
-/// run frame starts at the settled head, so it does not chain from the
-/// baseline, and the detector tells the change.
+/// change takes its number ahead of the run's frame, no subscriber is served
+/// either until the detector tells it, and both are told once, in order.
 #[test]
 fn a_change_the_run_bracket_could_not_settle_is_told_by_the_detector() {
     use run::executor::DeltaSink as _;
@@ -967,24 +974,22 @@ fn a_change_the_run_bracket_could_not_settle_is_told_by_the_detector() {
     std::fs::write(&late, LANDED).unwrap();
     commit_run(&world, &sink, &opened);
     drop(flock);
+    assert!(told_on(&ring).is_empty(), "the run waits for its turn");
     ring.cycle_now(&world.root, &world.registry).unwrap();
 
-    let told = told_on(&ring);
     assert_eq!(
-        told[0],
-        (Some("run:t1".to_owned()), vec!["a.md".to_owned()])
-    );
-    assert!(
-        told[1..]
-            .iter()
-            .any(|(actor, paths)| actor.is_none() && paths.iter().any(|p| p == "notes/b.md")),
-        "the change was lost: {told:?}"
+        told_on(&ring),
+        [
+            (None, vec!["notes/b.md".to_owned()]),
+            (Some("run:t1".to_owned()), vec!["a.md".to_owned()]),
+        ]
     );
     let frames = ring.frames_after(0);
-    let last = frames.last().unwrap();
-    assert_eq!(last.delta.root_before, start);
+    assert_eq!(frames[0].delta.root_before, start);
+    assert_eq!(frames[0].delta.root_after, reader_saw);
+    assert_eq!(frames[1].delta.root_before, reader_saw);
     let disk = Root(fs::domain_snapshot(&world.root).unwrap().1.0);
-    assert_eq!(last.delta.root_after, disk);
+    assert_eq!(frames[1].delta.root_after, disk);
 }
 
 /// Each frame's `rescope` on `ring`: cause, `unattested`, `attested`.
