@@ -213,11 +213,7 @@ impl DaemonSession {
     /// Send one request through the daemon's `retry` loop, stamping a
     /// connection-unique `id`.
     pub(crate) fn call(&mut self, workspace: &Path, mut request: Value) -> Result<Value, Fail> {
-        let id = self.next_id;
-        self.next_id += 1;
-        if let Some(obj) = request.as_object_mut() {
-            obj.insert("id".to_owned(), json!(id));
-        }
+        self.stamp(&mut request);
         call_through_retries(
             &mut self.writer,
             &mut self.reader,
@@ -226,6 +222,21 @@ impl DaemonSession {
             &request,
         )
         .map_err(|e| resident_lost(&e))
+    }
+
+    /// Send one request once, for a caller with another way to its answer: a
+    /// `retry` refusal is returned and not waited out.
+    pub(crate) fn call_once(&mut self, mut request: Value) -> std::io::Result<Value> {
+        self.stamp(&mut request);
+        call(&mut self.writer, &mut self.reader, &self.socket, &request)
+    }
+
+    fn stamp(&mut self, request: &mut Value) {
+        let id = self.next_id;
+        self.next_id += 1;
+        if let Some(obj) = request.as_object_mut() {
+            obj.insert("id".to_owned(), json!(id));
+        }
     }
 
     /// Read the workspace's § A.13 `pins` rows on this connection.

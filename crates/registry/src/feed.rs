@@ -279,6 +279,8 @@ pub(crate) struct WorkspaceFeed {
     /// The next write carries `fetch_add + 1`; sightings max into
     /// [`FeedState::cookie_seen`].
     cookie_serial: AtomicU64,
+    /// [`FeedStats::unproven`].
+    unproven: AtomicU64,
     /// This feed's sentinel-name token ([`cookie_token`]): a sentinel whose
     /// name carries another token is no sighting of this feed.
     cookie_token: String,
@@ -892,8 +894,12 @@ impl<T> PlaneCache<T> {
         }
     }
 
+    /// Give the kept snapshot up. Its commit forgot the paths moved before its
+    /// count, so a walk begun before that count is no base for a patch any more.
     fn take_kept(&mut self) -> Option<KeptPlane<T>> {
-        self.kept.take()
+        let kept = self.kept.take()?;
+        self.rescan_epoch = self.rescan_epoch.max(kept.epoch);
+        Some(kept)
     }
 }
 
@@ -987,6 +993,9 @@ pub struct FeedStats {
     pub pending: usize,
     /// Whether the pending state is the all-dirty collapse.
     pub all_dirty: bool,
+    /// Barriers that answered [`CookieOutcome::Unproven`]: the caller took the
+    /// floor, or skipped its detect cycle.
+    pub unproven: u64,
     /// Full-tree `.base` walks paid (`base-projection.md` §7): each one a
     /// directory enumeration of the whole root.
     pub base_walks: u64,
@@ -1154,6 +1163,7 @@ impl WorkspaceFeed {
             unwatched: unwatched::Looks::default(),
             sync,
             cookie_serial: AtomicU64::new(0),
+            unproven: AtomicU64::new(0),
             cookie_token: token,
             helper: std::sync::OnceLock::new(),
             take_mark: workspace.join(COOKIE_DIR).join(TAKE_MARK),
@@ -1358,7 +1368,7 @@ impl WorkspaceFeed {
     /// here would send every write door to the floor for the holdoff's width
     /// whenever a probe's short budget lost a race with delivery.
     pub(crate) fn cookie_probe(&self, workspace: &Path, timeout: Duration) -> CookieOutcome {
-        self.barrier(workspace, Path::new(COOKIE_DIR), timeout, false)
+        self.counted(self.barrier(workspace, Path::new(COOKIE_DIR), timeout, false))
     }
 
     /// The barrier with its sentinels under an explicit directory — the
@@ -1373,7 +1383,15 @@ impl WorkspaceFeed {
         dir: &Path,
         timeout: Duration,
     ) -> CookieOutcome {
-        self.barrier(workspace, dir, timeout, true)
+        self.counted(self.barrier(workspace, dir, timeout, true))
+    }
+
+    /// Count an `Unproven` answer ([`FeedStats::unproven`]).
+    fn counted(&self, outcome: CookieOutcome) -> CookieOutcome {
+        if outcome == CookieOutcome::Unproven {
+            self.unproven.fetch_add(1, Ordering::Relaxed);
+        }
+        outcome
     }
 
     /// One barrier; `doubt_on_timeout` decides whether running out of
@@ -1782,6 +1800,18 @@ impl WorkspaceFeed {
         s.rescans.push(cause);
     }
 
+    /// Whether the §6.7 cookie holdoff is currently active (recent barrier
+    /// timeout — barriers answer `Unproven` immediately and fall to the floor).
+    pub(crate) fn in_cookie_holdoff(&self) -> bool {
+        let s = self
+            .sync
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        s.cookie_timeout_at
+            .is_some_and(|at| at.elapsed() < s.cookie_holdoff)
+    }
+
     /// Test seam: rewrite the §6.7 cookie holdoff width.
     #[cfg(test)]
     fn set_cookie_holdoff(&self, width: Duration) {
@@ -1853,6 +1883,7 @@ impl WorkspaceFeed {
             applied: s.applied,
             pending: s.dirty.len() + s.removed_prefixes.len(),
             all_dirty: s.doubt.is_some(),
+            unproven: self.unproven.load(Ordering::Relaxed),
             base_walks: s.base.walks,
             base_patches: s.base.patches,
             exclusion_walks: s.exclusion.walks,
@@ -2172,6 +2203,14 @@ impl FeedState {
         if rel == Path::new(fs::domain::CONFIG_FILE_NAME) {
             self.collapse(RescanCause::DomainConfig);
             return;
+        }
+        // FSEvents says neither which side of a rename a path is nor that it
+        // was a directory. A path that is gone left the tree, and so did
+        // everything held under it: a directory moved out raises no more.
+        if matches!(disk, DiskState::Missing | DiskState::Other)
+            && matches!(kind, EventKind::Modify(ModifyKind::Name(RenameMode::Any)))
+        {
+            self.insert_removed_prefix(rel);
         }
         if member_candidate(rel) {
             self.insert(rel);
@@ -2560,8 +2599,8 @@ fn new_directory_entries(
 
 /// The non-dot files under a new directory, listed now. `Err` collapses:
 /// an unlistable or unsearchable directory (a `chmod 000`, `chmod 0444`, or
-/// `mkdir -m 000` must still refuse the walk), or one past
-/// [`NEW_DIR_ENUM_CAP`]. A directory already gone hid nothing. On a busy
+/// `mkdir -m 000` must still refuse the walk), one that holds a name that is
+/// not UTF-8, or one past [`NEW_DIR_ENUM_CAP`]. A directory already gone hid nothing. On a busy
 /// sessions root, one collapse per `mkdir` was one full sweep for the next
 /// reader.
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
@@ -2604,6 +2643,10 @@ fn enumerate_new_directory(rel: &Path, abs: &Path) -> Result<NewDirEntries, &'st
             entries_seen += 1;
             if entries_seen > NEW_DIR_ENUM_CAP {
                 return Err("dir-enum-cap");
+            }
+            // The feed names paths in UTF-8 and a sweep reads the others too.
+            if entry.file_name().to_str().is_none() {
+                return Err("dir-name-not-utf8");
             }
             let child = rel_dir.join(entry.file_name());
             let file_type = entry.file_type().map_err(|_| "dir-unreadable")?;
@@ -2860,6 +2903,11 @@ pub(crate) fn apply(
                 return Applied::Sweep(RescanCause::UnreadableMember);
             }
         }
+    }
+    // Only a take applied whole speaks for a directory: on every return above,
+    // a sweep that runs now keeps what it read there.
+    for prefix in &kept_prefixes {
+        cache.note_concurrent_prefix(prefix);
     }
     Applied::Members(applied)
 }
@@ -3393,7 +3441,9 @@ pub(crate) fn dedup_sorted_prefixes(removed_prefixes: Vec<PathBuf>) -> Vec<PathB
 /// absent on disk drop their cached leaves directly via `absorb_remove`
 /// without per-file syscalls; prefixes still present on disk (e.g. replaced
 /// by a new dir, file, or symlink) are merged into `paths` for no-follow
-/// verification. Returns `Err(Applied)` on cap overflow or cold cache.
+/// verification. While a sweep runs, a prefix that is a directory now is also
+/// listed. Returns `Err(Applied)` on cap overflow, a directory that cannot be
+/// listed, or cold cache.
 fn apply_removed_prefixes(
     root: &fs::WorkspaceRoot,
     cache: &mut fs::DomainCache,
@@ -3414,10 +3464,25 @@ fn apply_removed_prefixes(
             return Err(Applied::Sweep(RescanCause::Overflow));
         };
         expanded_total = expanded_total.saturating_add(members.len());
-        let absent = matches!(
-            std::fs::symlink_metadata(root.0.join(prefix)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound
-        );
+        let abs = root.0.join(prefix);
+        let found = std::fs::symlink_metadata(&abs);
+        // A sweep that runs now leaves this directory to this check, so the
+        // check names every file there, those the memo never held too.
+        if cache.sweep_in_flight() && found.as_ref().is_ok_and(std::fs::Metadata::is_dir) {
+            let cause = match enumerate_new_directory(prefix, &abs) {
+                Ok(entries) => {
+                    expanded_total = expanded_total.saturating_add(entries.md.len());
+                    surviving.extend(entries.md);
+                    (expanded_total > DIRTY_CAP).then_some(RescanCause::Overflow)
+                }
+                Err(_) => Some(RescanCause::MissedEvent),
+            };
+            if let Some(cause) = cause {
+                cache.feed_gen().note_loss(cause.name());
+                return Err(Applied::Sweep(cause));
+            }
+        }
+        let absent = found.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
         if absent {
             direct_removes.extend(members);
         } else {
@@ -3817,6 +3882,41 @@ mod tests {
         }
     }
 
+    /// A memory trim drops the kept walk while an older one still runs. The
+    /// paths moved between the two are forgotten, so the older one answers no
+    /// caller; one begun at the dropped count is kept.
+    #[test]
+    fn a_walk_older_than_the_one_a_trim_dropped_answers_nobody() {
+        let snapshot = || {
+            Arc::new(fs::base::BaseSnapshot {
+                members: Vec::new(),
+                fold: "bf:0".to_owned(),
+                complete: true,
+            })
+        };
+        let domain = fs::domain::Domain::default();
+        let mut s = FeedState::default();
+        let older = s.base.epoch;
+        s.base.mark_dirty(Path::new("a/v.base"));
+        let newer = s.base.epoch;
+        s.base
+            .commit_full(newer, domain.clone(), snapshot(), true, 0);
+        drop(s.base.take_kept());
+
+        s.base
+            .commit_full(older, domain.clone(), snapshot(), true, 0);
+        assert!(
+            matches!(s.base.plan(&domain), PlanePlan::FullWalk { .. }),
+            "the older walk read a/v.base before it moved"
+        );
+        s.base
+            .commit_full(newer, domain.clone(), snapshot(), true, 0);
+        assert!(
+            matches!(s.base.plan(&domain), PlanePlan::Reuse { .. }),
+            "nothing moved since the newer walk"
+        );
+    }
+
     /// A file a sweep read in a new directory, removed before the directory had
     /// a watch: no event names the removal, so the directory's own arrival
     /// checks what is held under it.
@@ -4030,6 +4130,168 @@ mod tests {
                 assert_eq!(listonly.doubt, Some(RescanCause::MissedEvent));
             }
         }
+    }
+
+    /// Merkle-spec §6.4 ladder: a file that came and went in a directory with
+    /// no event of its own, read by a sweep that still runs when the
+    /// directory's prefix is applied, is not in what the sweep commits. The
+    /// sweep commits at once, still trusted, and brings what it read elsewhere.
+    #[test]
+    fn a_prefix_applied_during_a_sweep_leaves_no_ghost() {
+        let folded: fn(&mut FeedState, &Path) = |s, abs| {
+            assert!(s.rescan_directory(Path::new("d"), abs));
+        };
+        // `d` arrives: its prefix and its files, as admission enters them.
+        let arrived: fn(&mut FeedState, &Path) = |s, abs| {
+            let entries = enumerate_new_directory(Path::new("d"), abs).unwrap();
+            s.insert_removed_prefix(Path::new("d"));
+            s.admit_enumerated(&entries);
+        };
+        let gone: fn(&mut FeedState, &Path) = |s, abs| {
+            std::fs::remove_dir_all(abs).unwrap();
+            let kind = EventKind::Remove(RemoveKind::Folder);
+            s.admit(Path::new("d"), abs, kind);
+        };
+        // `d` was removed and made again; only the departure is delivered.
+        let replaced: fn(&mut FeedState, &Path) = |s, abs| {
+            let kind = EventKind::Remove(RemoveKind::Folder);
+            s.admit(Path::new("d"), abs, kind);
+        };
+        // `held`: the memo has a member under `d` before the sweep starts.
+        for (name, admit, held) in [
+            ("folded", folded, true),
+            ("folded, nothing held", folded, false),
+            ("arrived", arrived, true),
+            ("arrived, nothing held", arrived, false),
+            ("replaced", replaced, true),
+            ("replaced, nothing held", replaced, false),
+            ("gone", gone, true),
+            ("gone, nothing held", gone, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = fs::WorkspaceRoot(dir.path().canonicalize().unwrap());
+            let keep = || {
+                std::fs::create_dir_all(root.0.join("d/sub")).unwrap();
+                std::fs::write(root.0.join("d/kept.md"), "k\n").unwrap();
+            };
+            if held {
+                keep();
+            }
+            let mut memo = fs::DomainCache::default();
+            memo.root(&root).unwrap();
+            let trusted = memo.guard_currency();
+            assert_eq!(!memo.members_under(Path::new("d")).is_empty(), held);
+            keep();
+            // The sweeping caller's own write: its answer must have it.
+            std::fs::write(root.0.join("d/new.md"), "n\n").unwrap();
+
+            for ghost in ["d/ghost.md", "d/sub/ghost.md", "outside.md"] {
+                std::fs::write(root.0.join(ghost), "g\n").unwrap();
+            }
+            let scope = fs::domain::Scope::load(&root).unwrap();
+            let sweep = memo.prepare_root_sweep(&root, scope).run(&root).unwrap();
+            std::fs::remove_file(root.0.join("d/ghost.md")).unwrap();
+            std::fs::remove_file(root.0.join("d/sub/ghost.md")).unwrap();
+
+            let mut s = FeedState::default();
+            admit(&mut s, &root.0.join("d"));
+            apply(&root, &mut memo, s.take());
+            let commit = memo.try_commit_root_sweep(sweep).unwrap();
+            let fs::SweepCommit::Committed(answer) = commit else {
+                panic!("{name}: the sweep was sent back");
+            };
+            let truth = fs::DomainCache::default().root(&root).unwrap();
+            assert_eq!(answer, truth, "{name}");
+            assert_eq!(memo.overlay_root().unwrap(), truth, "{name}");
+            assert_eq!(memo.guard_currency(), trusted, "{name}");
+        }
+    }
+
+    /// An apply that gives up speaks for no directory: the sweep that runs
+    /// beside it answers with what it read there, and the loss keeps the memo
+    /// untrusted.
+    #[test]
+    fn an_apply_that_gives_up_hides_nothing_a_sweep_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::WorkspaceRoot(dir.path().canonicalize().unwrap());
+        std::fs::create_dir(root.0.join("full")).unwrap();
+        for i in 0..=DIRTY_CAP {
+            std::fs::write(root.0.join(format!("full/{i}.md")), "f\n").unwrap();
+        }
+        let mut memo = fs::DomainCache::default();
+        memo.root(&root).unwrap();
+        std::fs::create_dir(root.0.join("d")).unwrap();
+        std::fs::write(root.0.join("d/new.md"), "n\n").unwrap();
+        let scope = fs::domain::Scope::load(&root).unwrap();
+        let sweep = memo.prepare_root_sweep(&root, scope).run(&root).unwrap();
+
+        // `d` comes first; `full` holds more members than one take expands.
+        let mut s = FeedState::default();
+        s.insert_removed_prefix(Path::new("d"));
+        s.insert(Path::new("d/new.md"));
+        s.insert_removed_prefix(Path::new("full"));
+        let applied = apply(&root, &mut memo, s.take());
+        assert_eq!(applied, Applied::Sweep(RescanCause::Overflow));
+        let commit = memo.try_commit_root_sweep(sweep).unwrap();
+        let fs::SweepCommit::Committed(answer) = commit else {
+            panic!("the sweep was sent back");
+        };
+        assert_eq!(answer, fs::DomainCache::default().root(&root).unwrap());
+        assert!(memo.pending_losses() > 0);
+    }
+
+    /// A member whose name is not UTF-8 has no event the feed admits, so a
+    /// directory that holds one is the sweep's: the listing refuses.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_name_the_feed_cannot_say_is_left_to_the_sweep() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::WorkspaceRoot(dir.path().canonicalize().unwrap());
+        std::fs::write(root.0.join("top.md"), "t\n").unwrap();
+        let mut memo = fs::DomainCache::default();
+        memo.root(&root).unwrap();
+        let d = root.0.join("d");
+        std::fs::create_dir(&d).unwrap();
+        std::fs::write(d.join(std::ffi::OsStr::from_bytes(b"\xff.md")), "u\n").unwrap();
+        let scope = fs::domain::Scope::load(&root).unwrap();
+        let sweep = memo.prepare_root_sweep(&root, scope).run(&root).unwrap();
+        let mut s = FeedState::default();
+        s.insert_removed_prefix(Path::new("d"));
+        let applied = apply(&root, &mut memo, s.take());
+        assert_eq!(applied, Applied::Sweep(RescanCause::MissedEvent));
+        let commit = memo.try_commit_root_sweep(sweep).unwrap();
+        let fs::SweepCommit::Committed(answer) = commit else {
+            panic!("the sweep was sent back");
+        };
+        assert_eq!(answer, fs::DomainCache::default().root(&root).unwrap());
+        assert!(memo.pending_losses() > 0);
+    }
+
+    /// Merkle-spec §6.4 ladder: a directory moved out of the workspace, as
+    /// `FSEvents` and the helper tell it: a rename that names no side and no
+    /// directory, on a path that is gone.
+    #[test]
+    fn a_directory_renamed_out_drops_its_members() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::WorkspaceRoot(dir.path().canonicalize().unwrap());
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.0.join("d/sub")).unwrap();
+        for rel in ["d/a.md", "d/sub/b.md", "da.md"] {
+            std::fs::write(root.0.join(rel), "x\n").unwrap();
+        }
+        let mut memo = fs::DomainCache::default();
+        memo.root(&root).unwrap();
+        std::fs::rename(root.0.join("d"), elsewhere.path().join("d")).unwrap();
+        let mut s = FeedState::default();
+        let kind = EventKind::Modify(ModifyKind::Name(RenameMode::Any));
+        s.admit(Path::new("d"), &root.0.join("d"), kind);
+        assert_eq!(s.doubt, None);
+        assert_eq!(apply(&root, &mut memo, s.take()), Applied::Members(2));
+        assert_eq!(
+            memo.overlay_root().unwrap(),
+            fs::DomainCache::default().root(&root).unwrap()
+        );
     }
 
     /// `Seen` is illegal while a capture-gap doubt is open: the barrier

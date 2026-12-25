@@ -89,7 +89,7 @@ fn three_anchor_states_against_a_fixture_repo() {
         pending_oid.as_str(),
         never_oid.as_str(),
     ];
-    let reached_now = repo.reached(&oids).expect("reached");
+    let reached_now = repo.reached(&nowhere(&oids)).expect("reached");
     let info = repo.object_info(&oids).expect("batched presence");
 
     let states: Vec<ObjectAnchor> = reached_now
@@ -181,7 +181,7 @@ fn absent_git_degrades_honestly_and_mints_no_sha() {
     let fails: Vec<GitFail> = vec![
         repo.blob_oid(Path::new("note.md")).unwrap_err(),
         repo.write_blob(Path::new("note.md")).unwrap_err(),
-        repo.reached(&[oid.as_str()]).expect_err("no answer"),
+        repo.reached(&nowhere(&[&oid])).expect_err("no answer"),
         repo.object_exists(&oid).unwrap_err(),
         repo.object_info(&[oid.as_str()]).expect_err("no info"),
     ];
@@ -208,7 +208,7 @@ fn a_non_repository_root_degrades_honestly_and_mints_no_sha() {
     let fails: Vec<GitFail> = vec![
         repo.blob_oid(Path::new("note.md")).unwrap_err(),
         repo.write_blob(Path::new("note.md")).unwrap_err(),
-        repo.reached(&[oid.as_str()]).expect_err("no answer"),
+        repo.reached(&nowhere(&[&oid])).expect_err("no answer"),
         repo.object_exists(&oid).unwrap_err(),
     ];
     for fail in &fails {
@@ -254,7 +254,7 @@ fn one_object_walk_and_one_cat_file_per_check_not_per_blob() {
     // The check itself: one reachability question, one batched presence query,
     // three classifications.
     let refs: Vec<&str> = oids.iter().map(String::as_str).collect();
-    let reached = repo.reached(&refs).expect("reached");
+    let reached = repo.reached(&nowhere(&refs)).expect("reached");
     let info = repo.object_info(&refs).expect("batched presence");
     for (reached, present) in reached.into_iter().zip(&info) {
         assert_eq!(
@@ -272,7 +272,8 @@ fn one_object_walk_and_one_cat_file_per_check_not_per_blob() {
     assert_eq!(count("cat-file"), 1, "ONE cat-file per check:\n{argv}");
 
     // Unchanged refs: the next check reads the cache and walks nothing.
-    repo.reached(&refs).expect("reached from the cache");
+    repo.reached(&nowhere(&refs))
+        .expect("reached from the cache");
     let argv = fs::read_to_string(&log).expect("shim log");
     assert_eq!(
         argv.lines().filter(|l| l.contains("--objects")).count(),
@@ -281,9 +282,17 @@ fn one_object_walk_and_one_cat_file_per_check_not_per_blob() {
     );
 }
 
+/// `oids`, each asked at a page no commit has, so that history as a whole has to
+/// answer.
+fn nowhere<'a>(oids: &[&'a str]) -> Vec<(&'a str, &'static Path)> {
+    oids.iter()
+        .map(|oid| (*oid, Path::new("nowhere.md")))
+        .collect()
+}
+
 /// Whether a commit reaches one blob.
 fn reached(repo: &Repo, oid: &str) -> bool {
-    repo.reached(&[oid]).expect("reached")[0]
+    repo.reached(&nowhere(&[oid])).expect("reached")[0]
 }
 
 /// The answer follows the refs (`docs/status.md` § How "a commit

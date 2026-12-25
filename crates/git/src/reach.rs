@@ -10,7 +10,13 @@
 //! costs the next one only what was not written yet. One process moves it at a
 //! time under an exclusive lock beside it; an unusable cache costs speed, never
 //! the answer.
+//!
+//! Before a long move of the cache, the history of the asked pages alone is read
+//! for a short while: most pins are blobs their own page once was. It cannot be
+//! left to run: git took 119 s for one page of a sessions root, and a gate killed
+//! in it would leave the next one nothing.
 
+use std::collections::{BTreeSet, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -45,6 +51,9 @@ struct Pieces {
     abreast: usize,
     /// The least time between two writes of an unfinished cache.
     write_every: Duration,
+    /// How long the history of the asked pages alone may be read before a cache
+    /// that has to move.
+    page_history: Duration,
 }
 
 /// On a sessions root (200,000 commits, wide directories) 250 commits take git
@@ -53,6 +62,7 @@ const PIECES: Pieces = Pieces {
     commits: 250,
     abreast: 4,
     write_every: Duration::from_secs(10),
+    page_history: Duration::from_secs(5),
 };
 
 /// One object id as raw bytes: SHA-1 left-aligned and zero-padded, so SHA-1 and
@@ -93,10 +103,6 @@ impl Cached {
         self.oids.binary_search(&oid).is_ok()
     }
 
-    fn holds_all(&self, oids: &[Oid]) -> bool {
-        oids.iter().all(|oid| self.holds(*oid))
-    }
-
     fn add(&mut self, oids: Vec<Oid>) {
         self.oids.extend(oids);
         self.oids.sort_unstable();
@@ -105,36 +111,107 @@ impl Cached {
 }
 
 impl Repo {
-    /// For each of `wanted`, whether an anchoring ref reaches it. See the module
-    /// docs.
-    pub(crate) fn reached_through_cache(&self, wanted: &[&str]) -> Result<Vec<bool>, GitFail> {
-        self.reached_in(PIECES, wanted)
+    /// For each blob of `asks`, whether an anchoring ref reaches it. See the
+    /// module docs.
+    pub(crate) fn reached_through_cache(
+        &self,
+        asks: &[(&str, &Path)],
+    ) -> Result<Vec<bool>, GitFail> {
+        self.reached_in(PIECES, asks)
     }
 
-    fn reached_in(&self, pieces: Pieces, wanted: &[&str]) -> Result<Vec<bool>, GitFail> {
+    fn reached_in(&self, pieces: Pieces, asks: &[(&str, &Path)]) -> Result<Vec<bool>, GitFail> {
         let tips = self.anchoring_tips()?;
-        let asked: Vec<Option<Oid>> = wanted.iter().map(|w| parse_oid(w.as_bytes())).collect();
-        let oids: Vec<Oid> = asked.iter().flatten().copied().collect();
-        if tips.is_empty() || oids.is_empty() {
-            return Ok(vec![false; wanted.len()]);
-        }
-        let mut held = self.held(&tips);
-        if !held.holds_all(&oids) {
-            if let Some(base) = self.base(&tips)?
-                && !held.tips.contains(&base)
-                && (held.tips.is_empty()
-                    || self.commits(&base, &held.tips)?.len() >= pieces.commits)
-            {
-                held = self.move_to(&base, &tips, pieces)?;
-            }
-            if !held.holds_all(&oids) && tips.iter().any(|tip| !held.tips.contains(tip)) {
-                held.add(self.walk_all(&tips, &held.tips)?);
-            }
-        }
-        Ok(asked
+        let mut reached = vec![false; asks.len()];
+        let mut open: Vec<(usize, Oid)> = asks
             .iter()
-            .map(|oid| oid.is_some_and(|oid| held.holds(oid)))
-            .collect())
+            .enumerate()
+            .filter_map(|(i, (oid, _))| Some((i, parse_oid(oid.as_bytes())?)))
+            .collect();
+        if tips.is_empty() || open.is_empty() {
+            return Ok(reached);
+        }
+        // Takes out of `open` what `held` answers with yes.
+        let mut settle = |open: &mut Vec<(usize, Oid)>, held: &dyn Fn(Oid) -> bool| {
+            open.retain(|(i, oid)| {
+                reached[*i] = held(*oid);
+                !reached[*i]
+            });
+            open.is_empty()
+        };
+        let mut held = self.held(&tips);
+        if settle(&mut open, &|oid| held.holds(oid)) {
+            return Ok(reached);
+        }
+        if let Some(base) = self.base(&tips)?
+            && !held.tips.contains(&base)
+            && let ahead = self.commits(&base, &held.tips)?.len()
+            && (held.tips.is_empty() || ahead >= pieces.commits)
+        {
+            // Not before a short move: one round of pieces takes no longer.
+            if held.tips.is_empty() || ahead > pieces.commits.saturating_mul(pieces.abreast) {
+                let pages: Vec<&Path> = open.iter().map(|(i, _)| asks[*i].1).collect();
+                let seen = self.blobs_seen_at(&pages, pieces.page_history);
+                if settle(&mut open, &|oid| seen.contains(&oid)) {
+                    return Ok(reached);
+                }
+            }
+            held = self.move_to(&base, &tips, pieces)?;
+            if settle(&mut open, &|oid| held.holds(oid)) {
+                return Ok(reached);
+            }
+        }
+        if tips.iter().any(|tip| !held.tips.contains(tip)) {
+            held.add(self.walk_all(&tips, &held.tips)?);
+            settle(&mut open, &|oid| held.holds(oid));
+        }
+        Ok(reached)
+    }
+
+    /// Blobs the anchoring refs' commits had at one of `pages`, as many as one
+    /// `git log --raw -- <pages>` names `within` that time. Each is reached; one
+    /// that is absent may be reached all the same.
+    fn blobs_seen_at(&self, pages: &[&Path], within: Duration) -> HashSet<Oid> {
+        /// More pages than this and the log costs what a walk costs.
+        const MAX_PAGES: usize = 64;
+        let pages: BTreeSet<&Path> = pages.iter().copied().collect();
+        if pages.len() > MAX_PAGES {
+            return HashSet::new();
+        }
+        let mut cmd = self.command();
+        cmd.env("GIT_LITERAL_PATHSPECS", "1").arg("log");
+        for pattern in ANNEX_REFS {
+            cmd.arg(format!("--exclude={pattern}"));
+        }
+        cmd.args(["--all", "--raw", "--no-abbrev", "-z", "--format=", "--"]);
+        cmd.args(pages);
+        let child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn();
+        let Ok(mut child) = child else {
+            return HashSet::new();
+        };
+        let mut said = Vec::new();
+        if let Some(mut stdout) = child.stdout.take() {
+            let (ended, end) = std::sync::mpsc::channel();
+            let reader = std::thread::spawn(move || {
+                let mut said = Vec::new();
+                let _ = stdout.read_to_end(&mut said);
+                let _ = ended.send(());
+                said
+            });
+            if end.recv_timeout(within).is_err() {
+                let _ = child.kill();
+            }
+            said = reader.join().unwrap_or_default();
+        }
+        let _ = child.wait();
+        said.split(|b| *b == 0)
+            .filter_map(raw_blobs)
+            .flatten()
+            .collect()
     }
 
     /// The branch the cache follows: the one the remote publishes, else the one
@@ -197,6 +274,11 @@ impl Repo {
         let mut held = self.held(tips);
         if held.tips.iter().any(|tip| tip == base) {
             return Ok(held);
+        }
+        // The cache is what the base reaches. One that followed another branch, or
+        // this one before it was rewritten, holds more than that.
+        if !held.tips.is_empty() && !self.covers(&[base.to_owned()], &held.tips) {
+            held = Cached::default();
         }
         // A failed write leaves the old file or none; the answer stands.
         let write = |held: &Cached| {
@@ -449,6 +531,25 @@ fn revs(include: &[String], exclude: &[String]) -> String {
     lines
 }
 
+/// The blobs one `--raw -z` record names, before and after:
+/// `:<mode> <mode> <oid> <oid> <status>`. `None` for every other record.
+fn raw_blobs(record: &[u8]) -> Option<impl Iterator<Item = Oid>> {
+    let mut fields = record
+        .trim_ascii_start()
+        .strip_prefix(b":")?
+        .split(|b| *b == b' ');
+    let modes = [fields.next()?, fields.next()?];
+    let oids = [fields.next()?, fields.next()?];
+    let is_blob = |mode: &[u8]| mode.starts_with(b"100") || mode == b"120000";
+    let blobs: Vec<Oid> = modes
+        .into_iter()
+        .zip(oids)
+        .filter(|(mode, _)| is_blob(mode))
+        .filter_map(|(_, oid)| parse_oid(oid))
+        .collect();
+    Some(blobs.into_iter())
+}
+
 /// How a [`read_oids`] pass ended.
 enum Listed {
     /// git's output ran out; `empty` when it listed nothing.
@@ -574,6 +675,7 @@ mod tests {
         commits: 1,
         abreast: 1,
         write_every: Duration::ZERO,
+        page_history: Duration::from_secs(60),
     };
     const NEVER_BEHIND: Pieces = Pieces {
         commits: usize::MAX,
@@ -592,6 +694,13 @@ mod tests {
             .output()
             .expect("git");
         assert!(out.status.success(), "{args:?}: {out:?}");
+    }
+
+    /// `oids`, each asked at a page no commit has.
+    fn nowhere<'a>(oids: &[&'a str]) -> Vec<(&'a str, &'static Path)> {
+        oids.iter()
+            .map(|oid| (*oid, Path::new("nowhere")))
+            .collect()
     }
 
     fn commit(at: &Path, name: &str) {
@@ -649,7 +758,7 @@ mod tests {
                 ..EACH_COMMIT
             };
             let absent = "0".repeat(40);
-            let answer = repo.reached_in(pieces, &[&e, &f, &absent, "no id"]);
+            let answer = repo.reached_in(pieces, &nowhere(&[&e, &f, &absent, "no id"]));
             assert_eq!(answer.expect("answer"), [true, true, false, false]);
 
             let main = repo.commits("main", &[]).expect("commits");
@@ -673,7 +782,10 @@ mod tests {
         let dir = history();
         let repo = Repo::at_with_program(dir.path(), COUNTING_GIT);
         let (a, f) = (blob(&repo, "a"), blob(&repo, "f"));
-        let ask = || repo.reached_in(EACH_COMMIT, &[&a, &f]).expect("answer");
+        let ask = || {
+            repo.reached_in(EACH_COMMIT, &nowhere(&[&a, &f]))
+                .expect("answer")
+        };
         assert_eq!(ask(), [true, true]);
         let before = cache(&dir).oids;
 
@@ -685,23 +797,76 @@ mod tests {
         assert_eq!(walks.lines().count(), 1, "only the refs past the cache");
     }
 
+    /// A blob its own page once was is answered from that page's history, and no
+    /// cache is built for it; where git does not say in time, the cache is.
+    #[cfg(unix)]
+    #[test]
+    fn the_history_of_the_page_comes_before_a_cache_that_has_to_move() {
+        const HANGING_LOG: &str = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/git-hanging-log.sh"
+        );
+        let dir = history();
+        let repo = Repo::at(dir.path());
+        let a = blob(&repo, "a");
+        fs::write(dir.path().join("a"), "later").expect("write");
+        git(dir.path(), &["commit", "-qam", "later"]);
+        let asks = [(a.as_str(), Path::new("a"))];
+        let file = dir.path().join(".git/meridian").join(FILE);
+
+        let answer = repo.reached_in(EACH_COMMIT, &asks);
+        assert_eq!(answer.expect("answer"), [true]);
+        assert!(!file.exists(), "nothing was walked");
+
+        let hanging = Repo::at_with_program(dir.path(), HANGING_LOG);
+        let short = Pieces {
+            page_history: Duration::from_millis(100),
+            ..EACH_COMMIT
+        };
+        let answer = hanging.reached_in(short, &asks);
+        assert_eq!(answer.expect("answer"), [true]);
+        assert!(file.exists());
+    }
+
+    /// A cache that followed another branch keeps nothing of it: once that branch
+    /// is gone, no commit reaches its blobs.
+    #[test]
+    fn a_cache_that_changes_branch_keeps_nothing_of_the_old_one() {
+        let dir = history();
+        let repo = Repo::at(dir.path());
+        let (a, f) = (blob(&repo, "a"), blob(&repo, "f"));
+        let ask = || repo.reached_in(EACH_COMMIT, &nowhere(&[&a, &f, &"0".repeat(40)]));
+        git(dir.path(), &["switch", "-q", "alone"]);
+        assert_eq!(ask().expect("answer"), [true, true, false]);
+
+        git(dir.path(), &["switch", "-q", "main"]);
+        assert_eq!(ask().expect("answer"), [true, true, false]);
+        git(dir.path(), &["branch", "-q", "-D", "alone"]);
+        assert_eq!(ask().expect("answer"), [true, false, false]);
+    }
+
     /// The cache stays put while the base is less than a piece ahead, and the
     /// new commits are in the answer all the same.
     #[test]
     fn commits_past_the_cache_are_in_the_answer() {
         let dir = history();
         let repo = Repo::at(dir.path());
-        repo.reached_in(EACH_COMMIT, &[&"0".repeat(40)])
+        repo.reached_in(EACH_COMMIT, &nowhere(&[&"0".repeat(40)]))
             .expect("build");
         let before = cache(&dir).tips;
         commit(dir.path(), "g");
         let g = blob(&repo, "g");
         assert_eq!(
-            repo.reached_in(NEVER_BEHIND, &[&g]).expect("answer"),
+            repo.reached_in(NEVER_BEHIND, &nowhere(&[&g]))
+                .expect("answer"),
             [true]
         );
         assert_eq!(cache(&dir).tips, before);
-        assert_eq!(repo.reached_in(EACH_COMMIT, &[&g]).expect("answer"), [true]);
+        assert_eq!(
+            repo.reached_in(EACH_COMMIT, &nowhere(&[&g]))
+                .expect("answer"),
+            [true]
+        );
         assert_ne!(cache(&dir).tips, before);
     }
 
@@ -720,18 +885,23 @@ mod tests {
         let e = blob(&repo, "e");
 
         fs::write(&stop, "").expect("stop");
-        repo.reached_in(EACH_COMMIT, &[&e]).expect_err("stopped");
+        repo.reached_in(EACH_COMMIT, &nowhere(&[&e]))
+            .expect_err("stopped");
         assert_eq!(cache(&dir).tips.len(), 3, "the three pieces it finished");
 
         fs::remove_file(&stop).expect("rm stop");
         fs::remove_file(&log).expect("rm log");
-        assert_eq!(repo.reached_in(EACH_COMMIT, &[&e]).expect("answer"), [true]);
-        // `main` has six commits. Before the lock and after it, one walk each
-        // sees that the refs still reach the three pieces.
+        assert_eq!(
+            repo.reached_in(EACH_COMMIT, &nowhere(&[&e]))
+                .expect("answer"),
+            [true]
+        );
+        // `main` has six commits. Three walks see that the refs still reach the
+        // three pieces, before the lock and after it, and that `main` does.
         let walks = fs::read_to_string(&log).expect("log").lines().count();
         assert_eq!(
             walks,
-            2 + 3,
+            3 + 3,
             "the three written pieces are not walked again"
         );
         assert_eq!(cache(&dir).tips.len(), 1);

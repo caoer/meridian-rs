@@ -563,6 +563,13 @@ engine-side.
   memo; after an eviction the registration survives and it enters afresh,
   except a write door, which refuses rather than lead the arm it waited on.
   A sticky failed start arms nothing on a later entry.
+- **A memo from before an eviction.** A run, a door or a detect cycle that
+  borrowed the memo before an eviction keeps it privately, and the next cold
+  entry publishes another memo with a feed of its own. A feed hands its events
+  over once, so they go to the memo it reports to and to no other: an
+  observation on a private memo has no feed and walks the disk, and a guard on
+  the whole tree is refused `workspace_busy` there. A run takes the published
+  memo and its ring at its next commit (`RingSink::open`).
 - **The currency barrier (the cookie).** A guard-grade currency question writes
   its own sentinel, `.meridian/cookies/<token>-<serial>`, and waits for it to
   return through the ordered event stream. `Seen` — ordered delivery of all
@@ -752,6 +759,14 @@ engine-side.
 | a dirty path that cannot be read and is not absent | no digest can be derived; the memo keeps its baseline, so a write door that already took its chain head can still commit, and the next pass is the full stat sweep, which reads the path or refuses naming it |
 | watcher instance change | one labeled re-baseline (1.45 s cold / 160 ms warm, measured) |
 
+  FSEvents names neither side of a rename nor that the path was a directory: a
+  renamed path that is gone is a departed prefix.
+  A row that records a prefix checks that directory as a whole, and can meet a
+  sweep that is still running and has read a file there which is gone since and
+  which no event names. The apply then also lists the directory as it is on
+  disk, and once the whole take is applied the sweep's commit leaves everything
+  under it to that check and brings the rest. An apply that gives up on a loss
+  takes nothing from the sweep: it answers with what it read, unvouched.
   The watcher never restarts across a rescan; a rebuilt index commits by swap.
   Self-echo dedupe is a cost saving only: overlay idempotence is the
   correctness. Closing a taken sweep-rung doubt (or a failed re-baseline)
@@ -1980,16 +1995,18 @@ member's bytes per external batch — measured ~1/s under foreign writes.
   mover whose bytes are gone from disk by then is told without rev or nodes. When the cycle had staged the same change
   before the door numbered it, that frame, its bytes read before the commit,
   goes in. `RootRing::frames_after` serves nothing from an open place on, and
-  `RootRing::batches_between` answers `root_unknown` across one. An open place
-  a subscriber waits for stays past the ring's 256, with what is behind it, up to
-  `OPEN_BOUND`; with nobody waiting it goes with its history. A live subscription
-  behind an evicted place is closed (`WorkspaceRing::frames_for`), and the client
+  `RootRing::batches_between` answers `root_unknown` across one. A place a live
+  subscription was not served yet, open or told, stays past the ring's 256, up to
+  `UNREAD_BOUND`; with nobody reading it goes at 256. A live subscription behind
+  an evicted place is closed (`WorkspaceRing::frames_for`), and the client
   resyncs.
 - The armed hooks take each outside change once, also when its frame is minted
   late. The step's own bytes come first. Where a commit took them, the hooks take
   the body that commit left, which the watch holds or the next numbered step
   does, never the disk. Where only an outside hand took them, the step that tells
-  the taking still holds the older body and compares with that. Which of the two
+  the taking still holds the older body and compares with that. So while a place is
+  open no lagging body is read ahead, and once one is told, the later steps and
+  the watch that lagged on its old body lag on its new one. Which of the two
   it was is asked after the read and under the workspace flock, so no commit is
   between its rename and its record; that is the one thing the late mint asks
   for under it, and only when a file was overtaken.
