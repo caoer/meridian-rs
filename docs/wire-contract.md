@@ -3467,6 +3467,10 @@ one borrow; per-row `rev` and `revs_read` carry falsifiability.
   registry's current one — a call may already have appended a newer one, and
   an older append would move the pin back. Latency only — the per-call pin
   check stays the correctness path.
+- **Concurrent walks**. A request with `snapshot:true` can use the committed
+  generation instead of waiting for another caller's base or exclusion walk.
+  That answer carries `base_complete:false`. An entry read waits for the
+  witnesses it needs.
 - **Projection concurrency**: caller read snapshots can overlap an append.
   The writer checks its required configuration before BEGIN and refuses a
   retired instance; temporary caller setting changes during overlap are the

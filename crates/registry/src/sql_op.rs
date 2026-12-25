@@ -266,30 +266,34 @@ pub(crate) fn serve(
             .warm_for_read(ws, snapshot)
             .map_err(|e| crate::server::warm_err_to_wire(&e))?
         {
-            let Some(pair) = with_appender(registry, ws, &engine, |append, base_complete| {
-                sync_and_open_read(
-                    registry,
-                    ws,
-                    append,
-                    caller_left,
-                    peer_pid,
-                    snapshot,
-                    base_complete,
-                )
-            })?
-            else {
-                return Ok(ResponseBody::Sql {
-                    as_of_fingerprint: engine.at_fingerprint.0.clone(),
-                    live: None,
-                    base_complete: false,
-                    state: "UNVERIFIED".to_owned(),
-                    columns: Vec::new(),
-                    rows: Vec::new(),
-                    row_count: 0,
-                    error: Some("Interrupt Error: Interrupted!".to_owned()),
-                });
-            };
-            pair
+            let opened =
+                try_with_appender(registry, ws, &engine, snapshot, |append, base_complete| {
+                    sync_and_open_read(
+                        registry,
+                        ws,
+                        append,
+                        caller_left,
+                        peer_pid,
+                        snapshot,
+                        base_complete,
+                    )
+                })?;
+            match opened {
+                None => committed_read(registry, ws, peer_pid)?,
+                Some(Some(pair)) => pair,
+                Some(None) => {
+                    return Ok(ResponseBody::Sql {
+                        as_of_fingerprint: engine.at_fingerprint.0.clone(),
+                        live: None,
+                        base_complete: false,
+                        state: "UNVERIFIED".to_owned(),
+                        columns: Vec::new(),
+                        rows: Vec::new(),
+                        row_count: 0,
+                        error: Some("Interrupt Error: Interrupted!".to_owned()),
+                    });
+                }
+            }
         } else {
             committed_read(registry, ws, peer_pid)?
         }
@@ -568,6 +572,19 @@ pub(crate) fn with_appender<T>(
     engine: &crate::engine::WorkspaceEngine,
     body: impl FnOnce(&mut Append<'_>, bool) -> Result<T, Box<ErrorBody>>,
 ) -> Result<T, Box<ErrorBody>> {
+    try_with_appender(registry, ws, engine, false, body)
+        .map(|result| result.expect("entry reads wait for both walks"))
+}
+
+/// Return None only if a snapshot caller declined to wait for a walk.
+/// Strict reads and maintenance always run the supplied body.
+fn try_with_appender<T>(
+    registry: &Registry,
+    ws: &Path,
+    engine: &crate::engine::WorkspaceEngine,
+    snapshot: bool,
+    body: impl FnOnce(&mut Append<'_>, bool) -> Result<T, Box<ErrorBody>>,
+) -> Result<Option<T>, Box<ErrorBody>> {
     let root = fs::WorkspaceRoot(ws.to_path_buf());
 
     // An unreadable domain config FAILS the door (decision 0034 — degrading
@@ -606,14 +623,26 @@ pub(crate) fn with_appender<T>(
     // must never read as an empty one, or the next append would tombstone every
     // member the workspace still has.
     let base_span = timing::op::phase("sql.base_walk");
-    let walk = registry.base_walk_with_barrier(ws, &domain, barrier).ok();
+    let Some(walk) = registry
+        .base_walk_with_barrier(ws, &domain, barrier, snapshot)
+        .transpose()
+    else {
+        base_span.stop_as("sql.base_walk.busy");
+        return Ok(None);
+    };
+    let walk = walk.ok();
     base_span.stop();
 
     // The out-of-domain link fallback index (`base-projection.md` §7), cached
     // and patched incrementally outside the `SqlStore` mutex so `append_batched`
     // never holds the store lock across a tree walk.
     let exclusion_span = timing::op::phase("sql.exclusion");
-    let fallback_index = registry.exclusion_index_with_barrier(ws, &domain, barrier);
+    let Some(fallback_index) =
+        registry.exclusion_index_with_barrier(ws, &domain, barrier, snapshot)
+    else {
+        exclusion_span.stop_as("sql.exclusion.busy");
+        return Ok(None);
+    };
     exclusion_span.stop();
 
     let probe = fs::domain::LinkTargetProbe::with_fallback_index(&root, &domain, fallback_index);
@@ -646,7 +675,7 @@ pub(crate) fn with_appender<T>(
             base.as_ref(),
         )
     };
-    body(&mut append, walk.as_ref().is_some_and(|w| w.complete))
+    body(&mut append, walk.as_ref().is_some_and(|w| w.complete)).map(Some)
 }
 
 fn store_error(context: &str, error: view::ViewError) -> Box<ErrorBody> {
