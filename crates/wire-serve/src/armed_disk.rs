@@ -29,7 +29,7 @@ pub fn once_armed(root: &fs::WorkspaceRoot) -> bool {
 /// corrupt.
 #[must_use]
 pub fn read_artifact(root: &fs::WorkspaceRoot) -> Option<String> {
-    match std::fs::read_to_string(root.0.join(fs::domain::ARMED_RULES_PATH)) {
+    match fs::read_regular_nonblock_to_string(&root.0.join(fs::domain::ARMED_RULES_PATH)) {
         Ok(page) => Some(page),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(_) => Some(String::new()),
@@ -64,7 +64,7 @@ impl PageSource for DiskPages<'_> {
         if let Some(held) = self.seen.borrow().get(page) {
             return Ok(held.clone());
         }
-        let bytes = std::fs::read_to_string(self.root.0.join(page))?;
+        let bytes = fs::read_regular_nonblock_to_string(&self.root.0.join(page))?;
         self.seen
             .borrow_mut()
             .insert(page.to_string(), bytes.clone());

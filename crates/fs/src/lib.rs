@@ -73,10 +73,19 @@ pub fn read_regular_nonblock(path: &Path) -> io::Result<Vec<u8>> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
 
-    let mut file = fs::OpenOptions::new()
+    let mut file = match fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(path)?;
+        .open(path)
+    {
+        Ok(file) => file,
+        // macOS/BSD return EOPNOTSUPP on open(2) of a Unix domain socket where
+        // Linux returns ENXIO; normalize so both platforms report ENXIO.
+        Err(e) if e.raw_os_error() == Some(libc::EOPNOTSUPP) => {
+            return Err(io::Error::from_raw_os_error(libc::ENXIO));
+        }
+        Err(e) => return Err(e),
+    };
     let meta = file.metadata()?;
     let kind = meta.file_type();
     if kind.is_dir() {
@@ -85,7 +94,7 @@ pub fn read_regular_nonblock(path: &Path) -> io::Result<Vec<u8>> {
     if !kind.is_file() {
         return Err(io::Error::from_raw_os_error(libc::ENXIO));
     }
-    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len().saturating_add(1)).unwrap_or(0));
     file.read_to_end(&mut bytes)?;
     Ok(bytes)
 }
@@ -99,14 +108,24 @@ pub fn read_regular_nonblock(path: &Path) -> io::Result<Vec<u8>> {
     fs::read(path)
 }
 
-/// Whether `err` is the non-regular-file refusal (`ENXIO`) returned by
-/// [`read_regular_nonblock`] or [`open_nofollow`] for a pipe, socket, or
-/// device.
+/// Read a UTF-8 regular file without ever waiting on a FIFO, socket, or device.
+///
+/// # Errors
+/// As [`read_regular_nonblock`], plus `ErrorKind::InvalidData` when the file is
+/// not valid UTF-8.
+pub fn read_regular_nonblock_to_string(path: &Path) -> io::Result<String> {
+    let bytes = read_regular_nonblock(path)?;
+    String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+/// Whether `err` is the non-regular-file refusal (`ENXIO`, or `EOPNOTSUPP` on
+/// BSD/macOS sockets) returned by [`read_regular_nonblock`] or
+/// [`open_nofollow`] for a pipe, socket, or device.
 #[must_use]
 pub fn is_non_regular_error(err: &io::Error) -> bool {
     #[cfg(unix)]
     {
-        err.raw_os_error() == Some(libc::ENXIO)
+        matches!(err.raw_os_error(), Some(libc::ENXIO | libc::EOPNOTSUPP))
     }
     #[cfg(not(unix))]
     {
@@ -4530,12 +4549,15 @@ pub(crate) fn open_nofollow(root: &Path, rel: &Path) -> io::Result<File> {
                 ));
             }
         };
-        let flags = if rest.peek().is_none() {
-            LEAF
-        } else {
-            INTERMEDIATE
+        let is_leaf = rest.peek().is_none();
+        let flags = if is_leaf { LEAF } else { INTERMEDIATE };
+        current = match openat_name(current.as_raw_fd(), name, flags) {
+            Ok(fd) => fd,
+            Err(e) if is_leaf && e.raw_os_error() == Some(libc::EOPNOTSUPP) => {
+                return Err(io::Error::from_raw_os_error(libc::ENXIO));
+            }
+            Err(e) => return Err(e),
         };
-        current = openat_name(current.as_raw_fd(), name, flags)?;
     }
     let file = File::from(current);
     let kind = file.metadata()?.file_type();
@@ -5399,7 +5421,7 @@ pub fn domain_fold(root: &WorkspaceRoot) -> io::Result<model::MerkleRoot> {
 /// loop always was: a member that cannot be read refuses the whole snapshot,
 /// naming the member (`CorpusMemberError`) — the raw OS error carries no path.
 fn read_and_digest_member(root: &WorkspaceRoot, rel: &Path) -> io::Result<(Vec<u8>, [u8; 32])> {
-    let bytes = fs::read(root.0.join(rel)).map_err(|e| {
+    let bytes = read_regular_nonblock(&root.0.join(rel)).map_err(|e| {
         corpus_member_refusal(
             e.kind(),
             &display_name(hash_name(rel)),
@@ -6220,7 +6242,7 @@ fn load_mover(root: &WorkspaceRoot, (rel, want): &LeafMove) -> io::Result<Loaded
             body: MoverBody::Absent,
         });
     };
-    let bytes = match fs::read(root.0.join(rel)) {
+    let bytes = match read_regular_nonblock(&root.0.join(rel)) {
         Ok(bytes) => bytes,
         // Vanished since the leaf pass: not part of what this pass
         // builds, exactly as a fresh walk would report it.
@@ -12812,6 +12834,21 @@ mod stable_trust_tests {
             Some(libc::ENXIO),
             "unexpected error: {link_err}"
         );
+
+        // A Unix domain socket is refused with ENXIO without waiting, and
+        // `is_non_regular_error` recognizes both ENXIO and BSD/macOS EOPNOTSUPP.
+        let sock_path = ws.join("sock.md");
+        let _listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+        let sock_err = super::read_regular_nonblock(&sock_path)
+            .expect_err("a Unix domain socket must not read as a regular file");
+        assert_eq!(
+            sock_err.raw_os_error(),
+            Some(libc::ENXIO),
+            "unexpected socket error: {sock_err}"
+        );
+        assert!(super::is_non_regular_error(&sock_err));
+        let eop = std::io::Error::from_raw_os_error(libc::EOPNOTSUPP);
+        assert!(super::is_non_regular_error(&eop));
     }
 
     #[test]
