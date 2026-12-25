@@ -3285,7 +3285,7 @@ the file now in effect; on a removal, the departed one). Under a `rescope`:
   engine's own leaf set without a disk probe, except those the commit also wrote:
   these have their row; `attested` is 0, because a commit
   does not read what its rules admit. The next actor-absent frames count those
-  files in their own `rescope`, `cause` the config in effect, until the
+  files in their own `rescope`, `cause` as above, until the
   detector has told them all from a full observation (merkle-spec § 6.7). A path the replaced rules already admitted is
   a birth and keeps its row.
 - disposition is `resync` (§8): re-derive what you watch, then continue from
