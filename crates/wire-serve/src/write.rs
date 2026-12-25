@@ -74,6 +74,15 @@ use crate::{bad_request, load_doc};
 /// In-process callers omit it and fall back to [`WRITE_CACHES`].
 pub type WriteCache = Arc<Mutex<fs::DomainCache>>;
 
+/// Bound on memo lock waits inside write-door settle, pre-rename scoped
+/// premise checks, post-commit follow/journal advance, and run-plane delta
+/// minting while holding `.meridian/write.lock` (`flock.hold.door`): normal
+/// memo holds finish in <1 ms, while a concurrent sweep can hold `memo` for
+/// seconds. Pre-rename calls refuse `workspace_busy` on expiry (before any
+/// byte lands); post-commit follow and run-plane delta minting log and leave
+/// baseline follow to the detector.
+pub const DOOR_SETTLE_LOCK_BUDGET: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// Fallback only: in-process callers with no registry (CLI, tests, library
 /// doors). Daemon writes must not land here — they pass [`WriteCache`] so
 /// event loss and the dirty set reach the cache `observed_root` locks.
@@ -215,10 +224,13 @@ pub fn door_memo_refusal(e: &std::io::Error) -> Box<ErrorBody> {
 /// change the shared memo absorbed since the door's head is not in it.
 ///
 /// # Errors
-/// Wire `io_error` — only reachable as a caller-order defect (an overlay
-/// before any observation), refused rather than guessed around.
-fn overlaid_root(cache: &WriteCache) -> Result<Root, Box<ErrorBody>> {
-    let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
+/// Wire `workspace_busy` when `budget` expires waiting for the memo lock; wire
+/// `io_error` on a caller-order defect (an overlay before any observation).
+fn overlaid_root_within(
+    cache: &WriteCache,
+    budget: Option<std::time::Duration>,
+) -> Result<Root, Box<ErrorBody>> {
+    let mut cache = fs::lock_within(cache, budget).map_err(|e| door_memo_refusal(&e))?;
     cache
         .chain_root()
         .map(|folded| Root(folded.0))
@@ -302,7 +314,7 @@ fn peek_chain_head(door: &WriteCacheHandle<'_>) -> Option<Root> {
 /// the standalone disk-parse `ctx.sql` fallback (no `ResidentSqlWorld`).
 /// Does NOT acquire the tree flock and does NOT fire test-only commit hooks.
 fn prelock_chain_head(root: &fs::WorkspaceRoot, cache: &WriteCache) -> Result<Root, String> {
-    let mut memo = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut memo = fs::lock_memo(cache);
     match memo.overlay_root() {
         Ok(r) => Ok(Root(r.0)),
         Err(_) => memo
@@ -380,16 +392,30 @@ fn check_guards_precedence(
     Ok(())
 }
 
-/// Apply one landed write to the resident tree (own-write overlay, insert
-/// half): the commit knows the exact bytes it wrote. Returns whether the
-/// tree advanced. A path outside the observed domain is a no-op (`false`).
+/// Apply all landed writes of one commit to the resident tree (own-write leaf
+/// overlay + domain-config membership overlay) and fold `root_after` under a
+/// SINGLE memo lock hold (`fs::lock_memo`, instrumented as `memo.wait`).
 ///
 /// # Errors
-/// As [`overlaid_root`] (an overlay needs an observed baseline).
-fn overlay_written(cache: &WriteCache, rel: &str, bytes: &[u8]) -> Result<bool, Box<ErrorBody>> {
-    let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
+/// Wire `io_error` on a caller-order defect (overlay before any observation).
+fn apply_written_overlays(
+    cache: &WriteCache,
+    written: &[(&str, &str)],
+) -> Result<Root, Box<ErrorBody>> {
+    let mut cache = fs::lock_memo(cache);
+    for &(rel, raw) in written {
+        cache
+            .overlay_leaf(FsPath::new(rel), model::leaf_digest(raw.as_bytes()))
+            .map_err(|e| io_refusal(e.to_string()))?;
+        if let Some(domain) = domain_from_own_bytes(rel, raw) {
+            cache
+                .overlay_membership(domain)
+                .map_err(|e| io_refusal(e.to_string()))?;
+        }
+    }
     cache
-        .overlay_leaf(FsPath::new(rel), model::leaf_digest(bytes))
+        .chain_root()
+        .map(|folded| Root(folded.0))
         .map_err(|e| io_refusal(e.to_string()))
 }
 
@@ -410,28 +436,22 @@ fn domain_from_own_bytes(rel: &str, bytes: &str) -> Option<fs::domain::Domain> {
     }
 }
 
-/// Apply the commit's own domain-config bytes as a membership overlay
-/// ([`fs::DomainCache::overlay_membership`]): new Domain from those bytes,
-/// imposed on the overlay's current leaves. Never a second observation.
-fn overlay_membership_from(
-    cache: &WriteCache,
-    rel: &str,
-    bytes: &str,
-) -> Result<bool, Box<ErrorBody>> {
-    let Some(domain) = domain_from_own_bytes(rel, bytes) else {
-        return Ok(false);
-    };
-    let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
-    cache
-        .overlay_membership(domain)
-        .map_err(|e| io_refusal(e.to_string()))
-}
-
-/// Own-write overlay, removal half.
-fn overlay_unlinked(cache: &WriteCache, rel: &str) -> Result<bool, Box<ErrorBody>> {
-    let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
+/// Apply one landed removal to the resident tree (reverting domain membership
+/// when removing a domain-config surface, then `overlay_remove` + `chain_root`)
+/// under a SINGLE memo lock hold (`fs::lock_memo`).
+fn apply_removed_overlay(cache: &WriteCache, rel: &str) -> Result<Root, Box<ErrorBody>> {
+    let mut cache = fs::lock_memo(cache);
+    if touches_domain_config(rel) {
+        cache
+            .overlay_membership(fs::domain::Domain::new())
+            .map_err(|e| io_refusal(e.to_string()))?;
+    }
     cache
         .overlay_remove(FsPath::new(rel))
+        .map_err(|e| io_refusal(e.to_string()))?;
+    cache
+        .chain_root()
+        .map(|folded| Root(folded.0))
         .map_err(|e| io_refusal(e.to_string()))
 }
 
@@ -993,12 +1013,8 @@ pub fn splice(
             // than a second live observe.
             let frame_path = promotion_frame_path(root, &p);
             let advanced = match frame_path.as_deref() {
-                Some(rel) => {
-                    overlay_written(&door.cache, rel, p.candidate.raw().as_bytes())?;
-                    overlay_membership_from(&door.cache, rel, p.candidate.raw())?;
-                    overlaid_root(&door.cache)?
-                }
-                None => overlaid_root(&door.cache)?,
+                Some(rel) => apply_written_overlays(&door.cache, &[(rel, p.candidate.raw())])?,
+                None => overlaid_root_within(&door.cache, None)?,
             };
             if advanced != root_before
                 && let Some(path) = frame_path
@@ -1626,18 +1642,26 @@ fn splice_commit_only_lock(
             )?;
         }
 
-        // Overlay written leaf(s) and fold `root_after` (~21 µs), assembling
-        // one ordered Delta frame matching `commit_set`'s exact order:
-        // primary target, secondary members, secondary births, receipt.
+        // Overlay written leaf(s) and fold `root_after` under ONE memo lock
+        // hold (~21 µs), assembling one ordered Delta frame matching
+        // `commit_set`'s exact order: primary target, secondary members,
+        // secondary births, receipt.
         let mut files: Vec<DeltaFile> = Vec::new();
-        overlay_written(&door.cache, &args.path.0, after_doc.raw().as_bytes())?;
-        overlay_membership_from(&door.cache, &args.path.0, after_doc.raw())?;
+        let composed_receipt = receipt_state.as_ref().map(|(rp, append, before_receipt)| {
+            (
+                rp.as_str(),
+                compose_receipt(before_receipt.as_ref(), append),
+            )
+        });
+        let mut written_overlays: Vec<(&str, &str)> = Vec::with_capacity(
+            1 + mw_entries.len() + mw.births.len() + usize::from(composed_receipt.is_some()),
+        );
+        written_overlays.push((&args.path.0, after_doc.raw()));
         if let Some(fd) = model::delta::file_delta(Some(&doc), Some(after_doc.document())) {
             files.push(wire_map::project_file_delta(&args.path.0, &fd));
         }
         for entry in &mw_entries {
-            overlay_written(&door.cache, &entry.path.0, entry.after_doc.raw().as_bytes())?;
-            overlay_membership_from(&door.cache, &entry.path.0, entry.after_doc.raw())?;
+            written_overlays.push((&entry.path.0, entry.after_doc.raw()));
             if let Some(fd) =
                 model::delta::file_delta(Some(&entry.doc), Some(entry.after_doc.document()))
             {
@@ -1645,24 +1669,23 @@ fn splice_commit_only_lock(
             }
         }
         for (birth_path, candidate) in &mw.births {
-            overlay_written(&door.cache, &birth_path.0, candidate.raw().as_bytes())?;
-            overlay_membership_from(&door.cache, &birth_path.0, candidate.raw())?;
+            written_overlays.push((&birth_path.0, candidate.raw()));
             if let Some(fd) = model::delta::file_delta(None, Some(candidate.document())) {
                 files.push(wire_map::project_file_delta(&birth_path.0, &fd));
             }
         }
-        if let Some((rp, append, before_receipt)) = receipt_state {
-            let composed = compose_receipt(before_receipt.as_ref(), &append);
-            overlay_written(&door.cache, &rp, composed.as_bytes())?;
-            overlay_membership_from(&door.cache, &rp, &composed)?;
-            let after_receipt = build_doc(&Path(rp.clone()), &composed);
+        if let (Some((rp, _, before_receipt)), Some((_, composed))) =
+            (&receipt_state, &composed_receipt)
+        {
+            written_overlays.push((rp.as_str(), composed.as_str()));
+            let after_receipt = build_doc(&Path(rp.clone()), composed);
             if let Some(fd) =
                 model::delta::file_delta(before_receipt.as_ref(), Some(&after_receipt))
             {
-                files.push(wire_map::project_file_delta(&rp, &fd));
+                files.push(wire_map::project_file_delta(rp, &fd));
             }
         }
-        let root_after = overlaid_root(&door.cache)?;
+        let root_after = apply_written_overlays(&door.cache, &written_overlays)?;
 
         let seq_num = crate::seq::allocate(seq, &flock, &root_before, &root_after, &files);
         let frame = assemble_delta(
@@ -2968,8 +2991,10 @@ pub fn commit_set(
 ) -> Result<DeltaFrame, CommitSetError> {
     let root = flock.root();
     // Door-entry baseline still sitting in the cache — never a second live
-    // observe (merkle-spec §6.1).
-    let root_before = overlaid_root(cache).map_err(CommitSetError::Env)?;
+    // observe (merkle-spec §6.1). Bounded pre-rename so a sweep holding the
+    // memo fails fast with `workspace_busy` before any byte lands.
+    let root_before =
+        overlaid_root_within(cache, Some(DOOR_SETTLE_LOCK_BUDGET)).map_err(CommitSetError::Env)?;
 
     // Read#2 + re-validate every member before any byte moves.
     let (befores, owned) = validate_set_entries(root, &req.entries, &root_before)?;
@@ -3009,22 +3034,26 @@ pub fn commit_set(
     // The set's own overlay (§6.1): every member's landed leaf is its
     // candidate's own bytes; the receipt leaf is the engine-composed
     // append, never a reload. Membership overlay when a member is a
-    // domain-config surface. One advanced root serves the whole set.
+    // domain-config surface. One memo hold and one advanced root serve the
+    // whole set.
     let mut files: Vec<DeltaFile> = Vec::new();
+    let composed_receipt = req.receipt.as_ref().map(|(rp, append)| {
+        (
+            rp.as_str(),
+            compose_receipt(before_receipt.as_ref(), append),
+        )
+    });
+    let mut written_overlays: Vec<(&str, &str)> =
+        Vec::with_capacity(req.entries.len() + usize::from(composed_receipt.is_some()));
     for (entry, (before, (_, candidate))) in req.entries.iter().zip(befores.iter().zip(&owned)) {
-        overlay_written(cache, entry.content_path(), candidate.raw().as_bytes())
-            .map_err(CommitSetError::Env)?;
-        overlay_membership_from(cache, entry.content_path(), candidate.raw())
-            .map_err(CommitSetError::Env)?;
+        written_overlays.push((entry.content_path(), candidate.raw()));
         if let Some(fd) = model::delta::file_delta(before.as_ref(), Some(candidate.document())) {
             files.push(wire_map::project_file_delta(entry.content_path(), &fd));
         }
     }
-    if let Some((rp, append)) = &req.receipt {
-        let composed = compose_receipt(before_receipt.as_ref(), append);
-        overlay_written(cache, rp, composed.as_bytes()).map_err(CommitSetError::Env)?;
-        overlay_membership_from(cache, rp, &composed).map_err(CommitSetError::Env)?;
-        let after_receipt = build_doc(&Path(rp.clone()), &composed);
+    if let Some((rp, composed)) = &composed_receipt {
+        written_overlays.push((rp, composed.as_str()));
+        let after_receipt = build_doc(&Path((*rp).to_owned()), composed);
         if let Some(fd) = model::delta::file_delta(before_receipt.as_ref(), Some(&after_receipt)) {
             files.push(wire_map::project_file_delta(rp, &fd));
         }
@@ -3039,7 +3068,8 @@ pub fn commit_set(
     {
         files.push(wire_map::project_file_delta(&p.path, &fd));
     }
-    let root_after = overlaid_root(cache).map_err(CommitSetError::Env)?;
+    let root_after =
+        apply_written_overlays(cache, &written_overlays).map_err(CommitSetError::Env)?;
     let root_before = req
         .promotion
         .as_ref()
@@ -3513,10 +3543,9 @@ pub fn create_with_cache(
             });
         }
         // The birth is this commit's own write: overlay the born leaf, and if
-        // it is a domain config, impose that membership on current leaves.
-        overlay_written(&door.cache, &args.path.0, after_doc.raw().as_bytes())?;
-        overlay_membership_from(&door.cache, &args.path.0, after_doc.raw())?;
-        let root_after = overlaid_root(&door.cache)?;
+        // it is a domain config, impose that membership on current leaves —
+        // all under one memo hold.
+        let root_after = apply_written_overlays(&door.cache, &[(&args.path.0, after_doc.raw())])?;
 
         let committed = birth_death_delta(
             seq,
@@ -3670,15 +3699,8 @@ pub fn remove_with_cache(
     fs::remove_file(root, fs_path).map_err(|e| io_to_wire(&e))?;
     // Death lands through overlay_remove, never a second observe. Removing
     // the domain config reverts membership to the default Domain against
-    // current leaves.
-    if touches_domain_config(&args.path.0) {
-        let mut cache = door.cache.lock().unwrap_or_else(PoisonError::into_inner);
-        cache
-            .overlay_membership(fs::domain::Domain::new())
-            .map_err(|e| io_refusal(e.to_string()))?;
-    }
-    overlay_unlinked(&door.cache, &args.path.0)?;
-    let root_after = overlaid_root(&door.cache)?;
+    // current leaves — all under one memo hold.
+    let root_after = apply_removed_overlay(&door.cache, &args.path.0)?;
 
     let committed = birth_death_delta(
         seq,
@@ -4014,9 +4036,7 @@ pub fn lock_write_with_cache(
     } else {
         fs::replace_file(root, fs_path, &after_doc).map_err(|e| io_to_wire(&e))?;
     }
-    overlay_written(&door.cache, &args.path.0, after_doc.raw().as_bytes())?;
-    overlay_membership_from(&door.cache, &args.path.0, after_doc.raw())?;
-    let root_after = overlaid_root(&door.cache)?;
+    let root_after = apply_written_overlays(&door.cache, &[(&args.path.0, after_doc.raw())])?;
 
     let files = model::delta::file_delta(Some(&before_doc), Some(after_doc.document()))
         .map(|fd| vec![wire_map::project_file_delta(&args.path.0, &fd)])
@@ -6108,7 +6128,8 @@ fn resolve_live_scope_token(
     target_live: Option<(&Path, Option<&[u8]>)>,
 ) -> Result<fs::ScopeToken, Box<ErrorBody>> {
     let cached = {
-        let mut cache = door.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        let budget = door.observe.is_some().then_some(DOOR_SETTLE_LOCK_BUDGET);
+        let mut cache = fs::lock_within(&door.cache, budget).map_err(|e| door_memo_refusal(&e))?;
         cache.scope_token(scope)
     };
     let cached_token = match cached {
@@ -8141,8 +8162,10 @@ pub fn commit_batch(
         None => None,
     };
     // Door-entry baseline still sitting in the cache — never a second live
-    // observe (merkle-spec §6.1).
-    let root_before = overlaid_root(cache).map_err(CommitError::Env)?;
+    // observe (merkle-spec §6.1). Bounded pre-rename so a sweep holding the
+    // memo fails fast with `workspace_busy` before any byte lands.
+    let root_before =
+        overlaid_root_within(cache, Some(DOOR_SETTLE_LOCK_BUDGET)).map_err(CommitError::Env)?;
     // Read#2 of the content file above is CAS, not a corpus observation.
 
     // Validate (§5.1 order) — mints the sealed batch, the only path to fs.
@@ -8183,20 +8206,22 @@ pub fn commit_batch(
     )
     .map_err(CommitError::Io)?;
 
-    // Overlay from the engine's own bytes — never a post-apply reload.
-    overlay_written(cache, &req.content_path, candidate.raw().as_bytes())
-        .map_err(CommitError::Env)?;
-    overlay_membership_from(cache, &req.content_path, candidate.raw()).map_err(CommitError::Env)?;
-    let after_receipt = match &req.receipt {
-        Some((rp, append)) => {
-            let composed = compose_receipt(before_receipt.as_ref(), append);
-            overlay_written(cache, rp, composed.as_bytes()).map_err(CommitError::Env)?;
-            overlay_membership_from(cache, rp, &composed).map_err(CommitError::Env)?;
-            Some(build_doc(&Path(rp.clone()), &composed))
-        }
-        None => None,
-    };
-    let root_after = overlaid_root(cache).map_err(CommitError::Env)?;
+    // Overlay from the engine's own bytes — never a post-apply reload — in one
+    // memo lock hold.
+    let composed_receipt = req.receipt.as_ref().map(|(rp, append)| {
+        (
+            rp.as_str(),
+            compose_receipt(before_receipt.as_ref(), append),
+        )
+    });
+    let mut written_overlays: Vec<(&str, &str)> =
+        Vec::with_capacity(1 + usize::from(composed_receipt.is_some()));
+    written_overlays.push((req.content_path.as_str(), candidate.raw()));
+    let after_receipt = composed_receipt.as_ref().map(|(rp, composed)| {
+        written_overlays.push((rp, composed.as_str()));
+        build_doc(&Path((*rp).to_owned()), composed)
+    });
+    let root_after = apply_written_overlays(cache, &written_overlays).map_err(CommitError::Env)?;
 
     // Change facts → wire projection, in §7.1 print order: content file first,
     // then the receipt file, then a promotion's own row.
@@ -11342,6 +11367,81 @@ mod c1_unit6_rule_before_lock_tests {
             std::fs::read_to_string(dir.path().join("tasks/a.md")).unwrap(),
             initial_a,
             "target file remained byte-unchanged"
+        );
+        assert_no_tmp_litter(dir.path());
+    }
+
+    #[test]
+    fn daemon_resolve_live_scope_token_bounds_wait_when_memo_is_held() {
+        use std::path::{Path as FsPath, PathBuf};
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("notes");
+        std::fs::create_dir_all(&sub).unwrap();
+        let initial_a = "---\nstatus: open\n---\n\n# A\n\nold\n";
+        std::fs::write(sub.join("a.md"), initial_a).unwrap();
+        std::fs::write(sub.join("b.md"), "# B\n\npeer\n").unwrap();
+        let root = fs::WorkspaceRoot(std::fs::canonicalize(dir.path()).unwrap());
+        let (cache, head) = seed_cache(&root);
+        let head = model::MerkleRoot(head.0);
+        let folder_token = {
+            let mut memo = cache.lock().unwrap();
+            match memo.scope_token(FsPath::new("notes")).unwrap() {
+                fs::ScopeToken::Token(t) => t,
+                fs::ScopeToken::Absent => panic!("notes folder must be present"),
+            }
+        };
+
+        let (announce_tx, announce_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        let mut args = status_splice("notes/a.md", "done");
+        args.premises = vec![crate::guard::Premise {
+            scope: Some(PathBuf::from("notes")),
+            value: crate::guard::PremiseValue::Token(folder_token),
+        }];
+
+        let (res, elapsed) = std::thread::scope(|scope| {
+            let cache_bg = Arc::clone(&cache);
+            let holder = scope.spawn(move || {
+                announce_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                let _held = cache_bg.lock().unwrap();
+                resume_tx.send(()).unwrap();
+                // Keep the memo held past `DOOR_SETTLE_LOCK_BUDGET`.
+                std::thread::sleep(super::DOOR_SETTLE_LOCK_BUDGET + Duration::from_millis(250));
+            });
+            let observe = || {
+                announce_tx.send(()).unwrap();
+                resume_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                Ok(head.clone())
+            };
+            let started = std::time::Instant::now();
+            let res = splice(
+                &root,
+                None,
+                &args,
+                &[],
+                Some(ResidentDoor {
+                    cache: &cache,
+                    observe: &observe,
+                    sql_world: None,
+                }),
+            );
+            let elapsed = started.elapsed();
+            holder.join().unwrap();
+            (res, elapsed)
+        });
+
+        let err = res.expect_err("held memo during folder premise check must fail workspace_busy");
+        assert_eq!(err.code, ErrorCode::WorkspaceBusy, "{err:?}");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "resolve_live_scope_token stalled {elapsed:?} behind held memo"
+        );
+        assert_eq!(
+            std::fs::read_to_string(sub.join("a.md")).unwrap(),
+            initial_a,
+            "no bytes landed on disk before premise lock timeout"
         );
         assert_no_tmp_litter(dir.path());
     }

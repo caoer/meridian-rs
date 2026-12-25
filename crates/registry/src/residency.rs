@@ -33,9 +33,11 @@ pub struct Host {
     floor: Mutex<HostFloor>,
     /// The last census ticket handed out.
     tickets: AtomicU64,
-    /// Every generation published through this host, held weakly, so a
-    /// census reaches the older ones an operation still holds.
-    generations: Mutex<Vec<Weak<crate::engine::WorkspaceEngine>>>,
+    /// Every generation published through this host, held weakly alongside its
+    /// workspace hash key, so a census reaches the older ones an operation
+    /// still holds and can group single-generation workspaces for O(1) cached
+    /// measurement.
+    generations: Mutex<Vec<(u64, Weak<crate::engine::WorkspaceEngine>)>>,
     /// What the last census that reached each workspace's memo and ring
     /// measured there: what a census charges for one whose lock is busy.
     measured: Mutex<Measured>,
@@ -104,23 +106,38 @@ impl Host {
         lock(&self.floor).bytes
     }
 
-    /// Record a generation published through this host.
-    pub(crate) fn published(&self, generation: &Arc<crate::engine::WorkspaceEngine>) {
-        lock(&self.generations).push(Arc::downgrade(generation));
+    /// Record a generation published through this host for `ws_key`.
+    pub(crate) fn published(&self, ws_key: u64, generation: &Arc<crate::engine::WorkspaceEngine>) {
+        lock(&self.generations).push((ws_key, Arc::downgrade(generation)));
     }
 
-    /// The published generations still alive, the dead pruned, and the heap
-    /// of the tracking buffer itself.
-    pub(crate) fn live_generations(&self) -> (Vec<Arc<crate::engine::WorkspaceEngine>>, usize) {
+    /// The published generations still alive (excluding generations whose sole
+    /// strong owners are in `retiring`, i.e., queued for asynchronous teardown
+    /// in `ReleaseQueue`), the dead pruned, and the heap of the tracking buffer
+    /// itself.
+    pub(crate) fn live_generations(
+        &self,
+        retiring: &std::collections::HashMap<usize, usize>,
+    ) -> (Vec<(u64, Arc<crate::engine::WorkspaceEngine>)>, usize) {
         let mut generations = lock(&self.generations);
-        generations.retain(|generation| generation.strong_count() > 0);
+        generations.retain(|(_, generation)| generation.strong_count() > 0);
         if generations.len().saturating_mul(4) < generations.capacity() {
             generations.shrink_to_fit();
         }
-        let live = generations.iter().filter_map(Weak::upgrade).collect();
+        let live = generations
+            .iter()
+            .filter_map(|(ws_key, generation)| {
+                let ptr = generation.as_ptr() as usize;
+                let retiring_refs = retiring.get(&ptr).copied().unwrap_or(0);
+                if retiring_refs > 0 && generation.strong_count() <= retiring_refs {
+                    return None;
+                }
+                generation.upgrade().map(|arc| (*ws_key, arc))
+            })
+            .collect();
         let tracking = generations
             .capacity()
-            .saturating_mul(size_of::<Weak<crate::engine::WorkspaceEngine>>());
+            .saturating_mul(size_of::<(u64, Weak<crate::engine::WorkspaceEngine>)>());
         (live, tracking)
     }
 

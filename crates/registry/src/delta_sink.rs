@@ -21,7 +21,7 @@
 //! never wrong — matching the push loop's own log-and-retry posture.
 
 use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use run::executor::{CommitFacts, DeltaSink};
 use wire::Root;
@@ -75,7 +75,7 @@ fn overlaid_root(
     facts: &CommitFacts<'_>,
     receipt_after: Option<&model::Document>,
 ) -> std::io::Result<Root> {
-    let mut memo = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut memo = fs::lock_within(cache, Some(wire_serve::write::DOOR_SETTLE_LOCK_BUDGET))?;
     memo.overlay_leaf(
         Path::new(facts.page),
         model::leaf_digest(facts.after.raw.as_bytes()),
@@ -172,5 +172,68 @@ impl run::executor::BirthDoor for RingSink<'_> {
                 sql_world: Some(&sql_world),
             }),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn ring_sink_committed_skips_frame_bounded_when_memo_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.md"), "# A\n\nold\n").unwrap();
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        let root = fs::WorkspaceRoot(canonical.clone());
+        let reg_dir = dir.path().join("registry");
+        std::fs::create_dir_all(&reg_dir).unwrap();
+        let mut config = crate::Config::for_cache_root(dir.path().join("cache"));
+        config.socket_path = reg_dir.join("daemon.sock");
+        config.state_path = reg_dir.join("state.json");
+        let registry = crate::in_process_registry(&config).unwrap();
+        registry.register(&canonical);
+
+        let sink = RingSink::new(&registry, &canonical);
+        let before_doc = fs::load(&root, Path::new("a.md")).unwrap();
+        let root_before = sink.opening(&root).unwrap();
+        let cache = Arc::clone(sink.cache.get().expect("opening populated cache"));
+
+        std::fs::write(ws.join("a.md"), "# A\n\nnew\n").unwrap();
+        let after_doc = fs::load(&root, Path::new("a.md")).unwrap();
+        let fields = std::collections::BTreeMap::new();
+        let facts = CommitFacts {
+            page: "a.md",
+            before: &before_doc,
+            after: &after_doc,
+            root_before: &root_before,
+            actor: "agent",
+            now: None,
+            receipt_path: None,
+            receipt_before: None,
+            fields: &fields,
+        };
+
+        let elapsed = std::thread::scope(|scope| {
+            let _held = cache.lock().unwrap();
+            scope
+                .spawn(|| {
+                    let started = Instant::now();
+                    sink.committed(&root, &facts);
+                    started.elapsed()
+                })
+                .join()
+                .unwrap()
+        });
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "RingSink::committed stalled {elapsed:?} behind held memo"
+        );
+        assert!(
+            sink.ring.frames_after(0).is_empty(),
+            "post-commit overlay timeout skips minting and leaves frame to detector"
+        );
     }
 }

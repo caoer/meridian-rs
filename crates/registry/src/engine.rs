@@ -369,6 +369,11 @@ pub struct WorkspaceEngine {
     /// `at_fingerprint`, so downstream consumers (such as `SqlStore::sync_catalog`)
     /// can diff in O(changed) without scanning every member.
     delta_chain: DeltaChain,
+    /// Cached standalone result of [`Self::heap_bytes`] (with a fresh `Seen`):
+    /// every field of `WorkspaceEngine` is immutable after construction, so a
+    /// census over a workspace with a single live generation reads this in O(1)
+    /// instead of re-walking every member.
+    cached_heap_bytes: std::sync::OnceLock<usize>,
 }
 
 impl WorkspaceEngine {
@@ -390,6 +395,7 @@ impl WorkspaceEngine {
             at_fingerprint,
             leaves,
             delta_chain: DeltaChain::default(),
+            cached_heap_bytes: std::sync::OnceLock::new(),
         }
     }
 
@@ -413,7 +419,19 @@ impl WorkspaceEngine {
             at_fingerprint: update.root,
             leaves: update.leaves,
             delta_chain,
+            cached_heap_bytes: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Cached standalone metadata heap size of this generation (exact match for
+    /// `self.heap_bytes(&mut Seen::default())`), used by the host floor census
+    /// when this is the sole live generation for its workspace.
+    #[must_use]
+    pub fn standalone_heap_bytes(&self) -> usize {
+        *self.cached_heap_bytes.get_or_init(|| {
+            let mut seen = crate::residency::census::Seen::default();
+            self.heap_bytes(&mut seen)
+        })
     }
 
     /// Requested heap this generation's metadata owns, each shared
@@ -431,6 +449,7 @@ impl WorkspaceEngine {
             at_fingerprint,
             leaves,
             delta_chain,
+            cached_heap_bytes: _,
         } = self;
         let bodies = match bodies {
             Bodies::Eager(docs, roots) => docs
@@ -478,6 +497,7 @@ impl WorkspaceEngine {
             at_fingerprint: update.root,
             leaves: update.leaves,
             delta_chain: DeltaChain::default(),
+            cached_heap_bytes: std::sync::OnceLock::new(),
         }
     }
 
@@ -502,6 +522,7 @@ impl WorkspaceEngine {
             at_fingerprint: update.root,
             leaves: update.leaves,
             delta_chain,
+            cached_heap_bytes: std::sync::OnceLock::new(),
         }
     }
 

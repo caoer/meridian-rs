@@ -564,3 +564,113 @@ fn memo_pair_holds_the_memo_across_both_reads() {
         "the memo was free between memo_pair's root read and its leaves read"
     );
 }
+
+#[test]
+fn chain_head_refuses_would_block_bounded_when_memo_is_held_by_a_sweep() {
+    let (_dir, root, registry) = setup();
+    let ring = WorkspaceRing::new(&root);
+    let (baseline, _) = ring.prime(&root, &registry).unwrap();
+    let cache = registry.domain_cache(&root.0);
+    // Advance the memo across an external edit (`head != baseline`) so a
+    // swallowed timeout could otherwise have returned stale `baseline`.
+    std::fs::write(root.0.join("a.md"), b"# External edit\n").unwrap();
+    let reader_saw = observe(&registry, &root, &cache);
+    assert_ne!(reader_saw, baseline);
+
+    let (announce, announced) = std::sync::mpsc::channel();
+    let (resume, resumed) = std::sync::mpsc::channel();
+    *ring.pause_after_door_observation.lock().unwrap() = Some((announce, resumed));
+
+    let plane = DoorPlane::new(&registry, &root, &ring, &cache);
+    let (res, elapsed) = std::thread::scope(|scope| {
+        let door = scope.spawn(|| {
+            let started = Instant::now();
+            let res = plane.chain_head();
+            (res, started.elapsed())
+        });
+        announced.recv_timeout(Duration::from_secs(5)).unwrap();
+        let _held = cache.lock().unwrap();
+        resume.send(()).unwrap();
+        door.join().unwrap()
+    });
+    let err = res.expect_err(
+        "chain_head must refuse WouldBlock pre-rename rather than returning a stale root",
+    );
+    assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "chain_head settle stalled {elapsed:?} behind held memo"
+    );
+    assert_eq!(ring.state().watch.root(), Some(&baseline));
+}
+
+#[test]
+fn chain_head_settles_moved_memo_and_does_not_swallow_external_edit() {
+    let (_dir, root, registry) = setup();
+    let ring = WorkspaceRing::new(&root);
+    let (baseline, _) = ring.prime(&root, &registry).unwrap();
+    let cache = registry.domain_cache(&root.0);
+    std::fs::write(root.0.join("a.md"), b"# External edit before chain_head\n").unwrap();
+    let reader_saw = observe(&registry, &root, &cache);
+    assert_ne!(reader_saw, baseline);
+
+    let plane = DoorPlane::new(&registry, &root, &ring, &cache);
+    let head = Root(plane.chain_head().unwrap().0);
+    assert_eq!(head, reader_saw, "chain_head must return the settled head");
+    let frames = ring.frames_after(0);
+    assert_eq!(frames.len(), 1, "one actor-absent settle frame: {frames:?}");
+    assert_eq!(frames[0].delta.root_before, baseline);
+    assert_eq!(frames[0].delta.root_after, reader_saw);
+    assert_eq!(
+        frame_rows(&frames[0]),
+        vec![("a.md".to_owned(), wire::FileChange::Modified)]
+    );
+    assert_eq!(ring.state().watch.root(), Some(&reader_saw));
+}
+
+#[test]
+fn committed_bounds_wait_when_memo_is_held_by_a_sweep() {
+    use wire_serve::seq::SeqSink as _;
+
+    let (_dir, root, registry) = setup();
+    let ring = WorkspaceRing::new(&root);
+    let (baseline, _) = ring.prime(&root, &registry).unwrap();
+    let cache = registry.domain_cache(&root.0);
+    let plane = DoorPlane::new(&registry, &root, &ring, &cache);
+    let head = Root(plane.chain_head().unwrap().0);
+    assert_eq!(head, baseline);
+
+    std::fs::write(root.0.join("a.md"), b"# Committed by door\n").unwrap();
+    let after = {
+        let mut memo = cache.lock().unwrap();
+        memo.overlay_leaf(
+            Path::new("a.md"),
+            model::leaf_digest(b"# Committed by door\n"),
+        )
+        .unwrap();
+        Root(memo.chain_root().unwrap().0)
+    };
+    let frame = batch_frame(&ring, &baseline, &after, &["a.md"]);
+
+    let elapsed = std::thread::scope(|scope| {
+        let _held = cache.lock().unwrap();
+        scope
+            .spawn(|| {
+                let started = Instant::now();
+                plane.committed(&frame);
+                started.elapsed()
+            })
+            .join()
+            .unwrap()
+    });
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "DoorPlane::committed stalled {elapsed:?} behind held memo"
+    );
+    assert_eq!(ring.frames_after(0).len(), 1, "frame was still recorded");
+    assert_eq!(
+        ring.state().watch.root(),
+        Some(&baseline),
+        "baseline left for the detector on bounded follow timeout"
+    );
+}

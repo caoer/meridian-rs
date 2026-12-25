@@ -936,6 +936,7 @@ pub fn lock_within<T>(
     };
     let wait = timing::op::phase("memo.wait");
     let deadline = std::time::Instant::now() + budget;
+    let mut poll = std::time::Duration::from_micros(100);
     loop {
         match mutex.try_lock() {
             Ok(guard) => {
@@ -955,7 +956,8 @@ pub fn lock_within<T>(
                         format!("the mutex stayed held for the whole {budget:?} budget"),
                     ));
                 }
-                std::thread::sleep(LOCK_POLL.min(left));
+                std::thread::sleep(poll.min(left));
+                poll = poll.saturating_mul(2).min(LOCK_POLL);
             }
         }
     }
@@ -2316,6 +2318,16 @@ impl DomainCache {
             .iter()
             .map(|(rel, entry)| (rel.clone(), entry.digest))
             .collect()
+    }
+
+    /// Borrowed iterator over the memo's current leaf digests, avoiding an
+    /// intermediate `BTreeMap<PathBuf, [u8; 32]>` clone when callers project
+    /// directly into another map (such as the watch plane's `String`-keyed
+    /// leaf view).
+    pub fn iter_leaf_digests(&self) -> impl Iterator<Item = (&Path, [u8; 32])> {
+        self.leaves
+            .iter()
+            .map(|(rel, entry)| (rel.as_path(), entry.digest))
     }
 
     /// The movers between `prior` — a build's recorded leaf set — and this
