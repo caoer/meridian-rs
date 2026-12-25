@@ -5047,15 +5047,61 @@ impl Registry {
     ///
     /// # Errors
     /// The file cannot be opened or initialised ([`view::store::SqlStore::open`]).
-    #[allow(clippy::too_many_lines)]
     pub(crate) fn sql_store(
         &self,
         workspace: &Path,
+    ) -> Result<Arc<Mutex<view::store::SqlStore>>, view::ViewError> {
+        self.sql_store_inner(workspace, false)
+    }
+
+    /// Maximum open `DuckDB` SQL caches admitted by the configured SQL budget.
+    pub(crate) fn sql_budget_max_open(&self) -> Option<usize> {
+        self.sql_budget.map(|budget| budget.max_open)
+    }
+
+    /// Whether `workspace`'s drawer already has an on-disk `sql.duckdb` file.
+    pub(crate) fn has_sql_cache_file(&self, workspace: &Path) -> bool {
+        cache::drawer_dir(&self.cache_root, workspace)
+            .join(view::store::SQL_CACHE_FILENAME)
+            .is_file()
+    }
+
+    /// Best-effort post-takeover pre-open of an already-existing `sql.duckdb`
+    /// cache for a registered workspace (`tasks/first-sql-after-takeover-slow`).
+    ///
+    /// Linearizes registration + file-existence checks with `unregister` by
+    /// holding `self.inner.read()` until the `sql_opening` slot is installed
+    /// (strict `inner -> sql_stores -> sql_opening` lock order), so an
+    /// interleaved `unregister` either prevents the open before it starts or
+    /// sees the flight in `sql_opening`, marks `unregistered = true`, and
+    /// waits for teardown before discarding the drawer.
+    pub(crate) fn preopen_sql_store_if_existing(&self, workspace: &Path) -> bool {
+        if fs::caller::check().is_err() {
+            return false;
+        }
+        self.sql_store_inner(workspace, true).is_ok()
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn sql_store_inner(
+        &self,
+        workspace: &Path,
+        require_registered_and_existing: bool,
     ) -> Result<Arc<Mutex<view::store::SqlStore>>, view::ViewError> {
         let budget = self.sql_budget;
         loop {
             let tick = self.sql_clock.fetch_add(1, Ordering::Relaxed);
             let flight = {
+                let reg_guard = require_registered_and_existing
+                    .then(|| self.inner.read().unwrap_or_else(PoisonError::into_inner));
+                if let Some(ref map) = reg_guard
+                    && (!map.contains_key(workspace) || !self.has_sql_cache_file(workspace))
+                {
+                    return Err(view::ViewError::Io(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "sql preopen skipped: workspace unregistered or sql.duckdb absent",
+                    )));
+                }
                 let map_lock_span = timing::op::phase("sql.store.map_lock");
                 let mut stores = self
                     .sql_stores
@@ -5073,8 +5119,11 @@ impl Registry {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
                 if let Some(store) = hit {
+                    let opening_len = opening.len();
+                    drop(opening);
+                    drop(reg_guard);
                     if let Some(budget) = budget {
-                        Self::evict_idle_sql_stores(&mut stores, budget, opening.len());
+                        Self::evict_idle_sql_stores(&mut stores, budget, opening_len);
                     }
                     return Ok(store);
                 }
@@ -5082,6 +5131,7 @@ impl Registry {
                     let wait_flight = Arc::clone(existing);
                     drop(opening);
                     drop(stores);
+                    drop(reg_guard);
                     let wait_span = timing::op::phase("sql.store.open_wait");
                     let wait_outcome =
                         wait_flight.wait_for_caller().map_err(view::ViewError::Io)?;
@@ -5106,14 +5156,17 @@ impl Registry {
                         FlightOutcome::Pending => unreachable!("wait_for_caller returned pending"),
                     }
                 }
+                let flight = Arc::new(SqlOpenFlight::default());
+                opening.insert(workspace.to_path_buf(), Arc::clone(&flight));
+                let opening_len = opening.len();
+                drop(opening);
+                drop(reg_guard);
                 if let Some(budget) = budget {
                     // Close LRU idle caches under `sql_stores` before spawning
                     // the open: the closed instance is gone before anyone can
                     // reattach its file, so no file gets two instances.
-                    Self::evict_idle_sql_stores(&mut stores, budget, opening.len() + 1);
+                    Self::evict_idle_sql_stores(&mut stores, budget, opening_len);
                 }
-                let flight = Arc::new(SqlOpenFlight::default());
-                opening.insert(workspace.to_path_buf(), Arc::clone(&flight));
                 flight
             };
 
@@ -5225,7 +5278,8 @@ impl Registry {
 
     /// The workspaces with an open sql cache: what a history compaction looks
     /// over ([`crate::sql_compact`]).
-    pub(crate) fn open_sql_workspaces(&self) -> Vec<PathBuf> {
+    #[must_use]
+    pub fn open_sql_workspaces(&self) -> Vec<PathBuf> {
         self.sql_stores
             .lock()
             .unwrap_or_else(PoisonError::into_inner)

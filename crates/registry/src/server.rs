@@ -1534,6 +1534,7 @@ pub struct RunningServer {
     accept: Option<JoinHandle<()>>,
     reaper: Option<JoinHandle<()>>,
     prewarm: Option<JoinHandle<()>>,
+    sql_preopen: Option<JoinHandle<()>>,
     saver: Option<JoinHandle<()>>,
     registry: Arc<Registry>,
     socket_path: PathBuf,
@@ -1592,7 +1593,14 @@ impl RunningServer {
         // from a crashed predecessor — remove it before binding.
         let _ = std::fs::remove_file(&config.socket_path);
         let listener = UnixListener::bind(&config.socket_path)?;
-        Self::serve(config, registry, listener, singleton, Vec::new())
+        Self::serve(
+            config,
+            registry,
+            listener,
+            singleton,
+            Vec::new(),
+            Vec::new(),
+        )
     }
 
     /// Start a daemon that replaces the one serving `config`'s cache root
@@ -1623,6 +1631,7 @@ impl RunningServer {
     ///
     /// As [`RunningServer::succeed`], plus [`io::ErrorKind::Interrupted`] when
     /// `stop` is raised before the handover commits.
+    #[allow(clippy::too_many_lines)]
     pub fn succeed_until(config: Config, stop: &AtomicBool) -> io::Result<Self> {
         if stop.load(Ordering::SeqCst) {
             return Err(succession_interrupted());
@@ -1713,13 +1722,20 @@ impl RunningServer {
                         .filter(|e| e.workspace.is_dir())
                         .collect();
                     registry.adopt_entries(entries);
+                    let preopen_sql = select_sql_preopen_targets(&registry, &warm, &subscribed);
                     timing::say!(
                         "registry: took over from the serving daemon ({} workspace(s) warm, {} connection(s) carried)",
                         warm.len(),
                         conns.len()
                     );
-                    let server =
-                        Self::serve(config, Arc::clone(&registry), listener, singleton, conns)?;
+                    let server = Self::serve(
+                        config,
+                        Arc::clone(&registry),
+                        listener,
+                        singleton,
+                        conns,
+                        preopen_sql,
+                    )?;
                     abort_store.disarm();
                     return Ok(server);
                 }
@@ -1796,6 +1812,7 @@ impl RunningServer {
         listener: UnixListener,
         singleton: DrawerLock,
         carried: Vec<Parked>,
+        preopen_sql: Vec<PathBuf>,
     ) -> io::Result<Self> {
         let dir = config.registry_dir().to_path_buf();
         listener.set_nonblocking(true)?;
@@ -1844,6 +1861,18 @@ impl RunningServer {
             build_sha: config.build_sha.clone().map(Arc::from),
             succession: succession.clone(),
         });
+        // Start post-takeover SQL cache pre-open right after the outgoing
+        // daemon closed its DuckDB handles (`Offer::Granted`) and before
+        // resuming carried connections so any early `sql` call coalesces onto
+        // the in-flight open while `read`/`put` experience zero extra silence.
+        let sql_preopen = (!preopen_sql.is_empty()).then(|| {
+            spawn_sql_preopen(
+                registry.clone(),
+                shutdown.clone(),
+                succession.clone(),
+                preopen_sql,
+            )
+        });
         // Connections a predecessor passed resume before the first accept:
         // their callers have waited longest.
         for parked in carried {
@@ -1878,6 +1907,7 @@ impl RunningServer {
             accept: Some(accept),
             reaper: Some(reaper),
             prewarm: Some(prewarm),
+            sql_preopen,
             saver: Some(saver),
             registry,
             socket_path: config.socket_path,
@@ -2084,6 +2114,9 @@ impl RunningServer {
             let _ = handle.join();
         }
         if let Some(handle) = self.prewarm.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.sql_preopen.take() {
             let _ = handle.join();
         }
         if let Some(handle) = self.saver.take() {
@@ -2597,6 +2630,80 @@ fn spawn_reaper(
                     exit_requested.store(true, Ordering::SeqCst);
                     return;
                 }
+            }
+        }
+    })
+}
+
+/// Order warmed workspaces that already have an on-disk `sql.duckdb` cache for
+/// post-takeover pre-open: subscribed workspaces first, then most recently
+/// used, capped to the configured SQL cache open budget.
+fn select_sql_preopen_targets(
+    registry: &Registry,
+    warm: &[PathBuf],
+    subscribed: &[SubscribedState],
+) -> Vec<PathBuf> {
+    let sub_set: std::collections::HashSet<&Path> =
+        subscribed.iter().map(|s| s.workspace.as_path()).collect();
+    let last_use: HashMap<PathBuf, u64> = registry
+        .entries()
+        .into_iter()
+        .map(|entry| (entry.workspace, entry.last_use))
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut targets: Vec<PathBuf> = warm
+        .iter()
+        .filter(|ws| seen.insert((*ws).clone()) && registry.has_sql_cache_file(ws))
+        .cloned()
+        .collect();
+    targets.sort_by(|a, b| {
+        let a_sub = sub_set.contains(a.as_path());
+        let b_sub = sub_set.contains(b.as_path());
+        b_sub.cmp(&a_sub).then_with(|| {
+            let a_used = last_use.get(a).copied().unwrap_or(0);
+            let b_used = last_use.get(b).copied().unwrap_or(0);
+            b_used.cmp(&a_used).then_with(|| a.cmp(b))
+        })
+    });
+    if let Some(max_open) = registry.sql_budget_max_open() {
+        targets.truncate(max_open);
+    }
+    targets
+}
+
+/// Post-takeover background pre-open of existing `sql.duckdb` caches
+/// (`tasks/first-sql-after-takeover-slow`): runs after `Offer::Granted` once
+/// the outgoing daemon has released every `DuckDB` handle, gated on
+/// `succession.background_pass()` per workspace so a subsequent handover never
+/// races `close_clean_sql_stores`.
+fn spawn_sql_preopen(
+    registry: Arc<Registry>,
+    shutdown: Arc<AtomicBool>,
+    succession: Arc<Succession>,
+    targets: Vec<PathBuf>,
+) -> JoinHandle<()> {
+    thread::spawn(move || {
+        let stopping = Arc::clone(&shutdown);
+        let _watch = fs::caller::watch(move || {
+            stopping
+                .load(Ordering::SeqCst)
+                .then_some(fs::caller::Gone::Stopping)
+        });
+        for ws in targets {
+            if shutdown.load(Ordering::SeqCst) {
+                break;
+            }
+            let Some(_pass) = succession.background_pass() else {
+                break;
+            };
+            let span = timing::op::phase("warm.sql_preopen");
+            let opened = registry.preopen_sql_store_if_existing(&ws);
+            span.stop();
+            if opened
+                && !shutdown.load(Ordering::SeqCst)
+                && let Some(engine) = registry.engine_snapshot(&ws)
+            {
+                registry.prewarm_sql(&ws, &engine);
             }
         }
     })
