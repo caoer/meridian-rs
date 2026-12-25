@@ -2702,10 +2702,10 @@ fn serve_one(
         .zip(stopping.cloned())
         .map(|(peer, stopping)| {
             fs::caller::watch(move || {
-                if caller_left(&peer) {
-                    Some(fs::caller::Gone::Left)
-                } else if stopping.load(Ordering::SeqCst) {
+                if stopping.load(Ordering::SeqCst) {
                     Some(fs::caller::Gone::Stopping)
+                } else if caller_left(&peer) {
+                    Some(fs::caller::Gone::Left)
                 } else {
                     None
                 }

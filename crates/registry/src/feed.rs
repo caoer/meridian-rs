@@ -891,6 +891,12 @@ struct FeedState {
     /// Doubt collapse under its named cause. Sticky until taken; a second
     /// cause landing on an open doubt keeps the higher rung.
     doubt: Option<RescanCause>,
+    /// Collapses over the feed's life, raised by [`Self::collapse_from`]
+    /// alone. A take clears [`Self::doubt`], never this: a barrier that
+    /// parked before a loss sees it here whoever took the doubt first. Not
+    /// [`Self::rescans_total`], which also counts apply-born rescans, and
+    /// those lose no sentinel.
+    losses: u64,
     /// The shared feed-generation cell: advanced per accepted event, loss
     /// noted per collapse — the watcher half of the §6.2 fence.
     feed: fs::stable::FeedGen,
@@ -1368,7 +1374,9 @@ impl WorkspaceFeed {
         if self.root_unwatched() {
             return CookieOutcome::Unproven;
         }
-        {
+        // Read before the sentinel is written: a loss from here on may have
+        // swallowed it.
+        let losses = {
             let s = self
                 .sync
                 .state
@@ -1389,7 +1397,8 @@ impl WorkspaceFeed {
             {
                 return CookieOutcome::Unproven;
             }
-        }
+            s.losses
+        };
         let deadline = Instant::now() + timeout;
         let serial = self.cookie_serial.fetch_add(1, Ordering::Relaxed) + 1;
         // On the helper source the barrier is the helper's fence, and no
@@ -1400,7 +1409,7 @@ impl WorkspaceFeed {
                 return CookieOutcome::Unproven;
             }
             let waiting = timing::op::phase("cookie.wait");
-            let outcome = self.await_sighting(serial, deadline, doubt_on_timeout);
+            let outcome = self.await_sighting(serial, losses, deadline, doubt_on_timeout);
             waiting.stop();
             return outcome;
         }
@@ -1440,7 +1449,7 @@ impl WorkspaceFeed {
         // the wait for the watcher to deliver the sentinel, the bounded one
         // a stalled stream spends in full.
         let waiting = timing::op::phase("cookie.wait");
-        let outcome = self.await_sighting(serial, deadline, doubt_on_timeout);
+        let outcome = self.await_sighting(serial, losses, deadline, doubt_on_timeout);
         waiting.stop();
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let outcome = match outcome {
@@ -1539,10 +1548,12 @@ impl WorkspaceFeed {
         res
     }
 
-    /// Wait (bounded) until a sighting vouches `serial` ([`Self::barrier`]).
+    /// Wait (bounded) until a sighting vouches `serial` ([`Self::barrier`]),
+    /// or a loss since the barrier read `losses` says none may come.
     fn await_sighting(
         &self,
         serial: u64,
+        losses: u64,
         deadline: Instant,
         doubt_on_timeout: bool,
     ) -> CookieOutcome {
@@ -1563,6 +1574,10 @@ impl WorkspaceFeed {
                 // The stream is live — a standing holdoff was transient.
                 s.cookie_timeout_at = None;
                 return CookieOutcome::Seen;
+            }
+            // Another caller took the doubt before this barrier got the lock.
+            if s.losses != losses {
+                return CookieOutcome::Unproven;
             }
             let Some(left) = deadline.checked_duration_since(Instant::now()) else {
                 if doubt_on_timeout {
@@ -1987,8 +2002,12 @@ impl FeedState {
         if dir_event {
             match new_directory_entries(rel, abs, kind, hints.rearmed) {
                 Ok(entries) => {
-                    // What left while nothing watched raised nothing.
-                    if hints.rearmed {
+                    // What left while nothing watched raised nothing. A new
+                    // directory had no watch either until this event was read:
+                    // a sweep or a write door can hold a file from it that was
+                    // removed since.
+                    if hints.rearmed || !matches!(kind, EventKind::Modify(ModifyKind::Metadata(_)))
+                    {
                         self.insert_removed_prefix(rel);
                         self.base.mark_removed_prefix(rel);
                         self.exclusion.mark_removed_prefix(rel);
@@ -2211,6 +2230,7 @@ impl FeedState {
         self.removed_prefixes.clear();
         self.base.mark_rescan();
         self.exclusion.mark_rescan();
+        self.losses += 1;
         self.overflows += 1;
         self.rescans_total += 1;
         if self.rescans.len() == RESCAN_RECORD_CAP {
@@ -2923,16 +2943,25 @@ mod tests {
             "content writes move no exclusion index"
         );
 
-        // An empty new directory moves neither plane (no full rescan!).
+        // An empty new directory has each plane verify what it holds there,
+        // and no more (no full rescan!).
         s.admit(
             Path::new("empty_dir"),
             &root.join("empty_dir"),
             EventKind::Create(CreateKind::Folder),
         );
-        assert_eq!(s.base.epoch, 0, "empty mkdir moves no base plane");
-        assert_eq!(s.base.rescan_epoch, 0);
-        assert_eq!(s.exclusion.epoch, 0, "empty mkdir moves no exclusion plane");
-        assert_eq!(s.exclusion.rescan_epoch, 0);
+        for (dirty, prefixes, rescan) in [
+            (&s.base.dirty, &s.base.removed_prefixes, s.base.rescan_epoch),
+            (
+                &s.exclusion.dirty,
+                &s.exclusion.removed_prefixes,
+                s.exclusion.rescan_epoch,
+            ),
+        ] {
+            assert!(dirty.is_empty(), "empty mkdir names no file");
+            assert_eq!(prefixes.len(), 1);
+            assert_eq!(rescan, 0);
+        }
 
         // A new directory holding a `.base` file dirties only that child.
         s.admit(
@@ -3037,6 +3066,46 @@ mod tests {
             Arc::ptr_eq(&kept, &newer),
             "an older walk never displaces a newer one"
         );
+    }
+
+    /// A file a sweep read in a new directory, removed before the directory had
+    /// a watch: no event names the removal, so the directory's own arrival
+    /// checks what is held under it.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn an_arrived_directory_drops_what_left_before_its_watch() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let ws = fs::WorkspaceRoot(root.clone());
+        std::fs::write(root.join("seed.md"), "# Seed\n").unwrap();
+        for (kind, is_dir) in [
+            (EventKind::Create(CreateKind::Folder), false),
+            (EventKind::Modify(ModifyKind::Name(RenameMode::To)), true),
+        ] {
+            std::fs::create_dir(root.join("p")).unwrap();
+            std::fs::write(root.join("p/x.md"), "# X\n").unwrap();
+            let mut cache = fs::DomainCache::new();
+            cache.root(&ws).unwrap();
+            std::fs::remove_file(root.join("p/x.md")).unwrap();
+
+            let mut s = FeedState::default();
+            let hints = EventHints {
+                is_dir,
+                ..EventHints::default()
+            };
+            s.admit_with_hints(Path::new("p"), &root.join("p"), kind, hints);
+            assert!(s.doubt.is_none(), "{kind:?}: no sweep is owed");
+            for prefixes in [&s.base.removed_prefixes, &s.exclusion.removed_prefixes] {
+                assert!(prefixes.contains_key(Path::new("p")), "{kind:?}");
+            }
+            let _ = apply(&ws, &mut cache, s.take());
+            assert_eq!(
+                cache.overlay_root().unwrap(),
+                fs::DomainCache::new().root(&ws).unwrap(),
+                "{kind:?}: the removed file is held"
+            );
+            std::fs::remove_dir(root.join("p")).unwrap();
+        }
     }
 
     /// A hideable directory is named doubt, not a silent drop. A non-md
@@ -3404,7 +3473,11 @@ mod tests {
             CookieOutcome::Seen
         );
         match feed.take() {
-            Pending::Paths(paths) => {
+            Pending::Updates {
+                paths,
+                removed_prefixes,
+            } => {
+                assert_eq!(removed_prefixes, [PathBuf::from("visible/newdir")]);
                 assert!(
                     paths.contains(&PathBuf::from("visible/nested/a.md")),
                     "existing non-dot dir event lost: {paths:?}"
@@ -3414,7 +3487,7 @@ mod tests {
                     "new non-dot dir event lost: {paths:?}"
                 );
             }
-            other => panic!("expected Pending::Paths for regular writes, got {other:?}"),
+            other => panic!("expected Pending::Updates for a new directory, got {other:?}"),
         }
         assert!(
             feed.base_epoch() > base_before,
@@ -4035,6 +4108,42 @@ mod tests {
         }
     }
 
+    /// Merkle-spec §6.4: a loss answers a waiting barrier even when another
+    /// caller takes the doubt before the woken barrier gets the lock. One
+    /// lock hold stands for that taker.
+    #[test]
+    fn a_loss_taken_by_another_caller_still_answers_a_waiting_barrier() {
+        let watched = tempfile::tempdir().unwrap();
+        let root = watched.path().canonicalize().unwrap();
+        // The sentinel lands outside the watched root, so its event never comes.
+        let elsewhere = tempfile::tempdir().unwrap();
+        let elsewhere = elsewhere.path().canonicalize().unwrap();
+        let feed = WorkspaceFeed::start(&root, fs::stable::FeedGen::default()).unwrap();
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| {
+                let asked = Instant::now();
+                let outcome = feed.cookie_barrier(&elsewhere, Duration::from_secs(10));
+                (outcome, asked.elapsed())
+            });
+            while feed.cookie_written() == 0 && !waiting.is_finished() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            {
+                let mut s = feed.sync.state.lock().unwrap();
+                feed.sync.overflowed(&mut s, "test");
+                assert_eq!(s.take(), Pending::All(RescanCause::Overflow));
+            }
+            let (outcome, waited) = waiting.join().unwrap();
+            eprintln!("loss taken by another caller: barrier waited {waited:?}");
+            assert_eq!(outcome, CookieOutcome::Unproven);
+        });
+        assert_eq!(
+            feed.rescan_record(),
+            vec![RescanCause::Overflow],
+            "the loss answers the barrier, not a CookieTimeout"
+        );
+    }
+
     /// Merkle-spec §6.4 ladder: a rescan that names a directory re-verifies
     /// that directory's members on every plane and leaves the rest trusted; a
     /// rescan of the root, one above it, and one whose events were dropped
@@ -4342,11 +4451,15 @@ mod tests {
             "a new directory opens no doubt"
         );
         assert_eq!(feed.rescan_record(), Vec::<RescanCause>::new());
-        let stats = feed.stats();
-        assert!(!stats.all_dirty);
+        assert!(!feed.stats().all_dirty);
+        let pending = feed.take();
+        let Pending::Updates { paths, .. } = &pending else {
+            panic!("expected Pending::Updates, got {pending:?}");
+        };
         assert_eq!(
-            stats.pending, 2,
-            "both members are pending hints: {stats:?}"
+            paths,
+            &["agents/abcd1234/abcd1234.md", "agents/abcd1234/memos/m.md"].map(PathBuf::from),
+            "both members are pending hints"
         );
     }
 
