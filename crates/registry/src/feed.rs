@@ -1560,6 +1560,11 @@ impl WorkspaceFeed {
         s.collapse(cause);
     }
 
+    /// Off inotify no directory is unwatched.
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[allow(clippy::unused_self)]
+    pub(crate) const fn enter_unlisted(&self, _memo: &fs::DomainCache) {}
+
     /// Take whatever is pending, leaving the set clean.
     ///
     /// On the helper source a take that returns something first writes
