@@ -1921,7 +1921,12 @@ member's bytes per external batch — measured ~1/s under foreign writes.
   what the memo holds, as a write door does: outside edits that keep coming
   delay a frame by a round, never for good.
 - A write door's settle step (`WorkspaceRing::settle`) brings the watch root onto
-  the memo before the commit's bytes land. An outside change of at most 16 movers
+  the memo before the commit's bytes land. It classifies movers in `O(moved)`
+  via `DomainCache::root_moves_plan` (`WatchState::step_moved`) without cloning
+  the full leaf map under the memo lock, falling back to an `O(1)`
+  `LeafSnapshot` materialized off the memo lock only when the watch root is
+  outside the leaf-change log or carries blind entries. An outside change of at
+  most 16 movers
   and 512 KiB, by file metadata and held bodies, is told inline. Any other takes
   its place on the ring without its frame (`RootRing::reserve`): its `seq`, its
   two roots, its movers with both leaves, and the handles of the bodies before

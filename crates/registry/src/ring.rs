@@ -134,6 +134,10 @@ pub struct WorkspaceRing {
     /// Test-only: how many follow steps classified the journal's movers.
     #[cfg(test)]
     journal_follows: AtomicUsize,
+    /// Test-only: total leaves touched by `WorkspaceRing::settle` (moves on the
+    /// O(moved) path; full snapshot count on the fallback/whole-view path).
+    #[cfg(test)]
+    settle_leaves_touched: AtomicUsize,
 }
 
 /// A test seam's announce and resume channels.
@@ -312,6 +316,8 @@ impl WorkspaceRing {
             follow_whole: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             journal_follows: AtomicUsize::new(0),
+            #[cfg(test)]
+            settle_leaves_touched: AtomicUsize::new(0),
         }
     }
 
@@ -1385,6 +1391,37 @@ impl WorkspaceRing {
             };
             (step, !state.holes.is_empty())
         };
+        self.settle_step(ws_root, step, untold)
+    }
+
+    /// `O(moved)` counterpart of [`Self::settle_on`]: builds `Step` from the
+    /// memo's journal movers without cloning or diffing the full corpus map.
+    fn settle_on_moved(
+        &self,
+        ws_root: &fs::WorkspaceRoot,
+        root_after: &Root,
+        scope: &fs::domain::Scope,
+        moves: &std::collections::BTreeMap<String, Option<[u8; 32]>>,
+    ) -> (bool, Option<wire_serve::watch::Retired>) {
+        let (step, untold) = {
+            let mut state = self.state();
+            let Some(step) = state.watch.step_moved(root_after, scope, moves) else {
+                if state.watch.root() == Some(root_after) {
+                    state.watch.take_scope(scope);
+                }
+                return (false, None);
+            };
+            (step, !state.holes.is_empty())
+        };
+        self.settle_step(ws_root, step, untold)
+    }
+
+    fn settle_step(
+        &self,
+        ws_root: &fs::WorkspaceRoot,
+        step: Step,
+        untold: bool,
+    ) -> (bool, Option<wire_serve::watch::Retired>) {
         // The watch root moves under the flock alone, so `step` still starts
         // at it below.
         let minted = if !untold && step.within(ws_root, SETTLE_MAX_MOVERS, SETTLE_MAX_BYTES) {
@@ -1444,9 +1481,15 @@ impl WorkspaceRing {
         let baseline = {
             let state = self.state();
             let root = state.watch.root().cloned();
+            let blind = state.watch.has_blind_leaves();
             root.zip(state.watch.scope().cloned())
+                .map(|(r, s)| (r, s, blind))
         };
-        let (head, behind_raw) = {
+        #[cfg(test)]
+        let force_whole = self.follow_whole.load(Ordering::SeqCst);
+        #[cfg(not(test))]
+        let force_whole = false;
+        let (head, behind) = {
             let mut memo = fs::lock_within(cache, Some(door_budget(deadline)))?;
             // A wider premise was refreshed before preparation. Include events
             // delivered during prep. Loss needs a fresh pass outside the flock.
@@ -1463,18 +1506,99 @@ impl WorkspaceRing {
                 Err(_) => memo.root(ws_root)?,
             };
             memo.mark_overlay_moves();
-            let behind_raw = baseline.is_some_and(|(root, scope)| {
-                root.0 != head.0 || memo.overlay_scope().is_ok_and(|seen| *seen != scope)
-            });
-            let behind_raw = behind_raw
-                .then(|| raw_observation_at(&memo, Root(head.0.clone())))
-                .transpose()?;
-            (head, behind_raw)
+            let behind = settle_behind(&memo, &head, baseline, force_whole)?;
+            (head, behind)
         };
-        if let Some(raw) = behind_raw {
-            drop(self.settle_on(ws_root, &into_observation(raw)));
+        match behind {
+            None => {}
+            Some(SettleBehind::ScopeOnly { root, scope }) => {
+                let mut state = self.state();
+                if state.watch.root() == Some(&root) {
+                    state.watch.take_scope(&scope);
+                }
+            }
+            Some(SettleBehind::Moved { root, scope, moves }) => {
+                #[cfg(test)]
+                self.settle_leaves_touched
+                    .fetch_add(moves.len(), Ordering::SeqCst);
+                drop(self.settle_on_moved(ws_root, &root, &scope, &moves));
+            }
+            Some(SettleBehind::Snapshot {
+                root,
+                scope,
+                snapshot,
+            }) => {
+                #[cfg(test)]
+                self.settle_leaves_touched
+                    .fetch_add(snapshot.len(), Ordering::SeqCst);
+                let seen = Observation {
+                    root,
+                    leaves: snapshot.to_string_leaves(),
+                    scope,
+                };
+                drop(self.settle_on(ws_root, &seen));
+            }
         }
         Ok(head)
+    }
+}
+
+enum SettleBehind {
+    ScopeOnly {
+        root: Root,
+        scope: fs::domain::Scope,
+    },
+    Moved {
+        root: Root,
+        scope: fs::domain::Scope,
+        moves: std::collections::BTreeMap<String, Option<[u8; 32]>>,
+    },
+    Snapshot {
+        root: Root,
+        scope: fs::domain::Scope,
+        snapshot: fs::LeafSnapshot,
+    },
+}
+
+fn settle_behind(
+    memo: &fs::DomainCache,
+    head: &model::MerkleRoot,
+    baseline: Option<(Root, fs::domain::Scope, bool)>,
+    force_whole: bool,
+) -> std::io::Result<Option<SettleBehind>> {
+    let Some((base_root, base_scope, has_blind)) = baseline else {
+        return Ok(None);
+    };
+    if base_root.0 == head.0 {
+        return if memo.overlay_scope().is_ok_and(|seen| *seen != base_scope) {
+            Ok(Some(SettleBehind::ScopeOnly {
+                root: Root(head.0.clone()),
+                scope: memo.overlay_scope()?.clone(),
+            }))
+        } else {
+            Ok(None)
+        };
+    }
+    let scope = memo.overlay_scope()?.clone();
+    let root = Root(head.0.clone());
+    if force_whole || has_blind {
+        return Ok(Some(SettleBehind::Snapshot {
+            root,
+            scope,
+            snapshot: memo.leaves_snapshot(),
+        }));
+    }
+    match memo.root_moves_plan(&model::MerkleRoot(base_root.0)) {
+        fs::RootMovesPlan::Ready(moves) => Ok(Some(SettleBehind::Moved {
+            root,
+            scope,
+            moves: string_spelled(moves),
+        })),
+        fs::RootMovesPlan::Fallback(snapshot) => Ok(Some(SettleBehind::Snapshot {
+            root,
+            scope,
+            snapshot,
+        })),
     }
 }
 
@@ -1667,7 +1791,7 @@ type LeafView = std::collections::BTreeMap<String, [u8; 32]>;
 /// The overlay journal's movers by String-spelled path, the spelling a
 /// [`LeafView`] keeps: a non-UTF-8 name stays baseline-invisible.
 fn string_spelled(
-    moved: std::collections::BTreeMap<std::path::PathBuf, Option<[u8; 32]>>,
+    moved: impl IntoIterator<Item = (std::path::PathBuf, Option<[u8; 32]>)>,
 ) -> std::collections::BTreeMap<String, Option<[u8; 32]>> {
     moved
         .into_iter()
