@@ -140,8 +140,8 @@ impl DaemonSession {
         let canonical = |path: &Path| workspace::canonicalize(path).ok();
         // The workspace may sit below the top level of its checkout; its
         // counterpart sits at the same place in the other one.
-        let Some(below) = canonical(&top)
-            .and_then(|top| workspace.strip_prefix(top).ok().map(Path::to_path_buf))
+        let Some(below) =
+            canonical(&top).and_then(|top| workspace.strip_prefix(top).ok().map(Path::to_path_buf))
         else {
             return Ok(None);
         };

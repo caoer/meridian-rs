@@ -61,7 +61,13 @@ pub(crate) fn serve(
 
     let held = crate::sql_op::with_appender(registry, ws, &engine, |append, complete| {
         crate::sql_op::sync_and_open_read(
-            registry, ws, append, caller_left, peer_pid, false, complete,
+            registry,
+            ws,
+            append,
+            caller_left,
+            peer_pid,
+            false,
+            complete,
         )
     })?;
     let answers = match held {
@@ -81,9 +87,11 @@ pub(crate) fn serve(
                 if overlay.spent() {
                     overlay = difference.lay_over(registry, &engine, &held.read, &root, &base)?;
                 }
-                answers.push(answer(overlay.run_until(query, caller_left).map_err(
-                    |e| store_error("cannot query the sql cache", e),
-                )?));
+                answers.push(answer(
+                    overlay
+                        .run_until(query, caller_left)
+                        .map_err(|e| store_error("cannot query the sql cache", e))?,
+                ));
             }
             querying.stop();
             answers
@@ -204,8 +212,10 @@ impl Difference {
         let current = model::doc_aliases(doc);
         if engine.revision(path).is_some() {
             let prior = engine.aliases_of(path).unwrap_or_default().into_owned();
-            let (old, new): (BTreeSet<_>, BTreeSet<_>) =
-                (prior.iter().cloned().collect(), current.iter().cloned().collect());
+            let (old, new): (BTreeSet<_>, BTreeSet<_>) = (
+                prior.iter().cloned().collect(),
+                current.iter().cloned().collect(),
+            );
             self.names.extend(old.symmetric_difference(&new).cloned());
             self.index.replace_aliases(path, &prior, current);
         } else {

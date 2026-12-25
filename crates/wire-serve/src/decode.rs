@@ -205,7 +205,11 @@ pub fn decode(obj: &Map<String, Value>, rev: Rev) -> Result<Op, Box<ErrorBody>> 
         }
         "sql_worktree" => {
             check_fields(obj, op, &["worktree", "queries"])?;
-            let malformed = || bad_request("`queries` on `sql_worktree` must be a non-empty array of strings".to_owned());
+            let malformed = || {
+                bad_request(
+                    "`queries` on `sql_worktree` must be a non-empty array of strings".to_owned(),
+                )
+            };
             let queries = obj
                 .get("queries")
                 .and_then(Value::as_array)

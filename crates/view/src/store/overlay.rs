@@ -24,7 +24,9 @@ use super::{
     ColMeta, InstancePolicy, Json, ReadGateAbort, SQL_CACHE_CATALOG, SqlRead, SqlStore,
     manifest::push_resolution_keys, newly_staged_bytes, policy_error, query_hash, run_query_until,
 };
-use crate::{BaseWalk, ExclusionProbe, Rows, ViewError, collect_base, collect_doc, fill_exclusions};
+use crate::{
+    BaseWalk, ExclusionProbe, Rows, ViewError, collect_base, collect_doc, fill_exclusions,
+};
 
 /// Staged payload a worktree overlay loads at a time, so a page's rows are
 /// freed before many more pages are parsed.
@@ -541,7 +543,14 @@ impl SqlRead {
         };
         for path in delta.changed.iter().chain(&moved) {
             (delta.document)(path, &mut |doc| {
-                collect_doc(path, doc, delta.index, &mut rows, delta.corpus, delta.mounts);
+                collect_doc(
+                    path,
+                    doc,
+                    delta.index,
+                    &mut rows,
+                    delta.corpus,
+                    delta.mounts,
+                );
             })?;
             staged += newly_staged_bytes(&rows, &mut seen);
             if staged >= WORKTREE_BATCH_BYTES {
@@ -724,10 +733,7 @@ fn shadow_paths<'a>(
 
 /// The pages of the views on `conn` with a link, frontmatter link or pin whose
 /// target spells one of `names` ([`name_keys`]).
-fn pages_naming(
-    conn: &Connection,
-    names: &BTreeSet<String>,
-) -> duckdb::Result<BTreeSet<String>> {
+fn pages_naming(conn: &Connection, names: &BTreeSet<String>) -> duckdb::Result<BTreeSet<String>> {
     const TARGETS: &str = "SELECT src_path, target_raw FROM temp.main.link \
          UNION ALL SELECT src_path, target_raw FROM temp.main.frontmatter_link \
          UNION ALL SELECT src_path, object FROM temp.main.lock";
@@ -776,7 +782,8 @@ fn stage_exclusions(conn: &Connection, exclusion: ExclusionProbe<'_>) -> duckdb:
         while let Some(row) = rows.next()? {
             let target: String = row.get(0)?;
             let stored: (Option<String>, Option<String>) = (row.get(1)?, row.get(2)?);
-            let live = exclusion(&target).map_or((None, None), |(path, why)| (Some(why), Some(path)));
+            let live =
+                exclusion(&target).map_or((None, None), |(path, why)| (Some(why), Some(path)));
             if live != stored {
                 moved.push(vec![
                     Value::Text(target),

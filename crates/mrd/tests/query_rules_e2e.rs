@@ -615,11 +615,17 @@ fn a_worktree_check_over_the_held_checkout_answers_as_the_in_process_build() {
          - [ ] a task\n",
     );
     s.write("notes/data.csv", "in the main checkout alone\n");
-    s.write("notes/named.md", "---\naliases: [Old Name]\n---\n\n# named\n");
+    s.write(
+        "notes/named.md",
+        "---\naliases: [Old Name]\n---\n\n# named\n",
+    );
     s.write("notes/gone.md", "# gone\n");
     s.write("notes/moved.md", "# moved\n\n## Rule\n\nbody\n");
     s.write("notes/keeper.md", "# keeper\n");
-    s.write("bases/one.base", "views:\n  - type: table\n    name: first\n");
+    s.write(
+        "bases/one.base",
+        "views:\n  - type: table\n    name: first\n",
+    );
     s.write("bases/two.base", "formulas:\n  x: 1 + 1\n");
     s.query("every-row", EVERY_ROW, "block");
     s.query("cannot-run", "SELECT path FROM no_such_relation", "warn");
@@ -630,15 +636,24 @@ fn a_worktree_check_over_the_held_checkout_answers_as_the_in_process_build() {
 
     let wt = s.tmp.path().join("wt");
     let wt_arg = wt.to_str().expect("utf8");
-    git(&s.ws, &["worktree", "add", "--quiet", "--detach", wt_arg, "HEAD"]);
+    git(
+        &s.ws,
+        &["worktree", "add", "--quiet", "--detach", wt_arg, "HEAD"],
+    );
     let write = |rel: &str, body: &str| std::fs::write(wt.join(rel), body).expect("write");
     write("notes/born.md", "# born\n\n[[hub]] [[nowhere]]\n");
-    write("notes/named.md", "---\naliases: [New Name]\n---\n\n# named\n");
+    write(
+        "notes/named.md",
+        "---\naliases: [New Name]\n---\n\n# named\n",
+    );
     write("other/named.md", "---\nbroken: [\n---\n\n# another named\n");
     std::fs::copy(wt.join("other/b.md"), wt.join("notes/b.md")).expect("copy");
     std::fs::remove_file(wt.join("notes/gone.md")).expect("rm");
     std::fs::rename(wt.join("notes/moved.md"), wt.join("other/moved.md")).expect("mv");
-    write("bases/one.base", "views:\n  - type: cards\n    name: second\n");
+    write(
+        "bases/one.base",
+        "views:\n  - type: cards\n    name: second\n",
+    );
     std::fs::remove_file(wt.join("bases/two.base")).expect("rm");
     write("bases/three.base", "views: 7\n");
 
@@ -673,7 +688,10 @@ fn a_worktree_check_over_the_held_checkout_answers_as_the_in_process_build() {
     // The main checkout still answers for itself after the overlay.
     let main = s.run(&["check", "--json", "--", "notes"]);
     let main = String::from_utf8_lossy(&main.stdout).into_owned();
-    assert!(main.contains("notes/gone.md") && !main.contains("notes/born.md"), "{main}");
+    assert!(
+        main.contains("notes/gone.md") && !main.contains("notes/born.md"),
+        "{main}"
+    );
 
     common::reap_daemon(&s.home, &s.cache_home);
     let built = check(s.tmp.path().join("no-such-daemon"));
@@ -686,13 +704,27 @@ fn a_worktree_check_over_the_held_checkout_answers_as_the_in_process_build() {
     );
     let rows = |answer: &Value| -> Vec<String> {
         let rules = answer["rules"].as_array().expect("rules");
-        let rule = rules.iter().find(|rule| rule["id"] == "every-row").expect("every-row");
-        rule["rows"].as_array().expect("rows").iter().map(Value::to_string).collect()
+        let rule = rules
+            .iter()
+            .find(|rule| rule["id"] == "every-row")
+            .expect("every-row");
+        rule["rows"]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .map(Value::to_string)
+            .collect()
     };
     let (served_rows, built_rows) = (rows(&served), rows(&built));
     assert!(built_rows.len() > 60, "{built_rows:#?}");
-    let odd: Vec<_> = served_rows.iter().filter(|row| !built_rows.contains(row)).collect();
-    assert!(odd.is_empty(), "rows only the daemon's answer has: {odd:#?}");
+    let odd: Vec<_> = served_rows
+        .iter()
+        .filter(|row| !built_rows.contains(row))
+        .collect();
+    assert!(
+        odd.is_empty(),
+        "rows only the daemon's answer has: {odd:#?}"
+    );
     assert_eq!(served_rows, built_rows);
     assert_eq!(served["rules"], built["rules"]);
 }
