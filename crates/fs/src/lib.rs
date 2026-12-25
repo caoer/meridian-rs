@@ -997,6 +997,9 @@ pub struct DomainCache {
     committed_sweep_start_seq: u64,
     observe_seq: u64,
     membership_seq: u64,
+    /// `membership_seq` at the last full observation. Behind it, a commit has
+    /// moved the membership since, and the memo can lack files its rules admit.
+    observed_membership_seq: u64,
     mut_seq: u64,
     evicted_mut_seq: u64,
     active_sweeps: Arc<AtomicUsize>,
@@ -1079,6 +1082,8 @@ struct OverlayJournal {
     /// The scope the chain folds under: the memo's at the mark, or the one
     /// the own-write overlay imposed since.
     scope: domain::Scope,
+    /// The chain's scope at the mark.
+    scope_since: domain::Scope,
     moved: BTreeMap<PathBuf, JournalLeaf>,
 }
 
@@ -1091,6 +1096,8 @@ struct JournalLeaf {
     /// The own-write overlay wrote it; otherwise only the feed or an
     /// observation moved it.
     own: bool,
+    /// On the chain until the rules the own-write overlay imposed dropped it.
+    left: bool,
 }
 
 impl OverlayJournal {
@@ -1103,6 +1110,11 @@ impl OverlayJournal {
         let OverlayJournal {
             since,
             scope: domain::Scope { config: _, domain },
+            scope_since:
+                domain::Scope {
+                    config: _,
+                    domain: domain_since,
+                },
             moved,
         } = self;
         let nodes = model::allocation::btree_bytes::<PathBuf, JournalLeaf>(moved.len());
@@ -1111,7 +1123,21 @@ impl OverlayJournal {
             .fold(nodes, |bytes, rel| bytes.saturating_add(rel.capacity()))
             .saturating_add(since.0.capacity())
             .saturating_add(domain.heap_bytes())
+            .saturating_add(domain_since.heap_bytes())
     }
+}
+
+/// A scope the own-write overlay moved since the mark
+/// ([`DomainCache::overlay_rescope`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverlayRescope {
+    /// The chain's scope at the mark.
+    pub before: domain::Scope,
+    /// The scope the overlay imposed.
+    pub now: domain::Scope,
+    /// The members the new rules dropped. What they admit is not known: the
+    /// overlay reads no file.
+    pub left: Vec<PathBuf>,
 }
 
 /// The own-write overlay's journal as read ([`DomainCache::overlay_moves`],
@@ -1403,6 +1429,7 @@ impl Default for DomainCache {
             committed_sweep_start_seq: 0,
             observe_seq: 0,
             membership_seq: 0,
+            observed_membership_seq: 0,
             mut_seq: 0,
             evicted_mut_seq: 0,
             active_sweeps: Arc::new(AtomicUsize::new(0)),
@@ -1460,6 +1487,7 @@ impl DomainCache {
             committed_sweep_start_seq: _,
             observe_seq: _,
             membership_seq: _,
+            observed_membership_seq: _,
             mut_seq: _,
             evicted_mut_seq: _,
             active_sweeps: _,
@@ -1709,7 +1737,9 @@ impl DomainCache {
         if (self.instance_id == out.instance_id
             && self.membership_seq == out.membership_seq
             && self.committed_sweep_start_seq > out.sweep_start_seq
-            || self.instance_id != out.instance_id && !self.restored_unobserved)
+            || self.instance_id != out.instance_id
+                && self.membership_seq == self.observed_membership_seq
+                && !self.restored_unobserved)
             && self.scope_seen.is_some()
         {
             self.release_sweep_guard(out.guard);
@@ -1786,6 +1816,7 @@ impl DomainCache {
         self.restored_unobserved = false;
         self.committed_sweep_start_seq = self.committed_sweep_start_seq.max(out.sweep_start_seq);
         self.observe_seq += 1;
+        self.observed_membership_seq = self.membership_seq;
         self.mut_seq += 1;
         self.release_sweep_guard(out.guard);
         Ok(SweepCommit::Committed(self.served_fold(version)))
@@ -2089,6 +2120,7 @@ impl DomainCache {
         self.restored_unobserved = false;
         self.committed_sweep_start_seq = self.committed_sweep_start_seq.max(sweep_start_seq);
         self.observe_seq += 1;
+        self.observed_membership_seq = self.membership_seq;
         self.mut_seq += 1;
         Ok(offenders)
     }
@@ -2357,7 +2389,7 @@ impl DomainCache {
     /// on. A clone, so callers take it only on the rebuild path — never per
     /// currency pass (the hot path stays allocation-free).
     #[must_use]
-    pub fn leaf_digests(&self) -> BTreeMap<PathBuf, [u8; 32]> {
+    pub fn leaf_digests(&self) -> model::Leaves {
         self.leaves
             .iter()
             .map(|(rel, entry)| (rel.clone(), entry.digest))
@@ -2370,7 +2402,7 @@ impl DomainCache {
     /// with [`Self::overlay_root`] under one lock hold so the movers and the
     /// minted root describe the same set.
     #[must_use]
-    pub fn leaf_delta(&self, prior: &BTreeMap<PathBuf, [u8; 32]>) -> Vec<LeafMove> {
+    pub fn leaf_delta(&self, prior: &model::Leaves) -> Vec<LeafMove> {
         leaf_delta(
             prior,
             self.leaves.iter().map(|(rel, entry)| (rel, entry.digest)),
@@ -2581,19 +2613,23 @@ impl DomainCache {
             .cloned()
             .collect();
         for rel in &departed {
-            self.journal_own_leaf(rel, None);
+            // Its leaf at the mark, for the pass below.
+            self.journal_foreign_move(rel, None);
             let _ = self.tree.remove_leaf(rel);
             self.leaves.remove(rel);
             self.stamp_advance(rel);
         }
         if let Some(journal) = &mut self.overlay_journal {
             for (rel, leaf) in &mut journal.moved {
-                // Already gone from the memo by a foreign unlink, it leaves
-                // the chain by this write.
+                // Dropped from the memo above, or gone from it before by a
+                // foreign unlink: it leaves the chain by this write, if it was
+                // on it.
                 if !domain.contains(rel) {
+                    let on_chain = leaf.chain.is_some() && journal.scope.domain.contains(rel);
                     *leaf = JournalLeaf {
                         chain: None,
                         own: true,
+                        left: leaf.left || on_chain,
                     };
                 }
             }
@@ -2652,6 +2688,7 @@ impl DomainCache {
                 .zip(self.scope_seen.clone())
                 .map(|(since, scope)| OverlayJournal {
                     since,
+                    scope_since: scope.clone(),
                     scope,
                     moved: BTreeMap::new(),
                 });
@@ -2673,10 +2710,34 @@ impl DomainCache {
         for (rel, leaf) in moved {
             let chain = journal.chain_leaf(&rel, &leaf);
             if self.leaves.get(&rel).map(|seen| seen.digest) != chain {
-                journal.moved.insert(rel, JournalLeaf { chain, own: false });
+                let leaf = JournalLeaf {
+                    chain,
+                    own: false,
+                    left: false,
+                };
+                journal.moved.insert(rel, leaf);
             }
         }
         journal.since = since;
+        journal.scope_since = journal.scope.clone();
+    }
+
+    /// The scope the own-write overlay moved since the last mark, with the
+    /// members its rules dropped. `None` when the chain's scope is the mark's,
+    /// or no journal stands.
+    #[must_use]
+    pub fn overlay_rescope(&self) -> Option<OverlayRescope> {
+        let journal = self.overlay_journal.as_ref()?;
+        (journal.scope != journal.scope_since).then(|| OverlayRescope {
+            before: journal.scope_since.clone(),
+            now: journal.scope.clone(),
+            left: journal
+                .moved
+                .iter()
+                .filter(|(_, leaf)| leaf.left)
+                .map(|(rel, _)| rel.clone())
+                .collect(),
+        })
     }
 
     /// What the own-write overlay wrote since the last mark, each path with
@@ -2780,6 +2841,7 @@ impl DomainCache {
                 JournalLeaf {
                     chain: own,
                     own: true,
+                    left: false,
                 },
             );
         }
@@ -2800,9 +2862,12 @@ impl DomainCache {
         }
         let chain = self.leaves.get(rel).map(|seen| seen.digest);
         if chain != to {
-            journal
-                .moved
-                .insert(rel.to_path_buf(), JournalLeaf { chain, own: false });
+            let leaf = JournalLeaf {
+                chain,
+                own: false,
+                left: false,
+            };
+            journal.moved.insert(rel.to_path_buf(), leaf);
         }
     }
 
@@ -2815,10 +2880,11 @@ impl DomainCache {
         };
         for (rel, _) in self.leaf_delta(&old.leaf_digests()) {
             let chain = old.leaves.get(&rel).map(|seen| seen.digest);
-            journal
-                .moved
-                .entry(rel)
-                .or_insert(JournalLeaf { chain, own: false });
+            journal.moved.entry(rel).or_insert(JournalLeaf {
+                chain,
+                own: false,
+                left: false,
+            });
         }
         self.overlay_journal = Some(journal);
     }
@@ -3905,7 +3971,7 @@ pub fn file_scope_token(root: &WorkspaceRoot, scope: &Path) -> io::Result<Option
 /// I/O failure loading the domain config, traversing the root, or reading a file.
 pub fn domain_snapshot_with_leaves(
     root: &WorkspaceRoot,
-) -> io::Result<(DomainFiles, BTreeMap<PathBuf, [u8; 32]>, model::MerkleRoot)> {
+) -> io::Result<(DomainFiles, model::Leaves, model::MerkleRoot)> {
     let listed = snapshot_listing(root, None)?;
     Ok((listed.files, listed.leaves, listed.root))
 }
@@ -3968,7 +4034,7 @@ pub fn excluded_markdown(root: &WorkspaceRoot) -> io::Result<Vec<ExcludedMarkdow
 /// fold to, and the scope that made them the members.
 struct ListedSnapshot {
     files: DomainFiles,
-    leaves: BTreeMap<PathBuf, [u8; 32]>,
+    leaves: model::Leaves,
     root: model::MerkleRoot,
     scope: domain::Scope,
 }
@@ -3993,7 +4059,7 @@ fn snapshot_listing(
     read.stop();
     let fold = timing::phase("snapshot.fold");
     let mut files = Vec::with_capacity(rels.len());
-    let mut leaves: BTreeMap<PathBuf, [u8; 32]> = BTreeMap::new();
+    let mut leaves = model::Leaves::new();
     for (rel, (bytes, digest)) in rels.iter().zip(members) {
         leaves.insert(rel.clone(), digest);
         if let Some(rel_str) = rel.to_str() {
@@ -4639,7 +4705,7 @@ pub struct CorpusUpdate<S = model::Docs> {
     /// The updated unserved map (non-UTF-8 CONTENT members).
     pub unserved: BTreeMap<String, String>,
     /// The leaf set the fold describes — the next pass's delta baseline.
-    pub leaves: BTreeMap<PathBuf, [u8; 32]>,
+    pub leaves: model::Leaves,
     /// The fold of `leaves` — what the engine is stamped with.
     pub root: model::MerkleRoot,
     /// Documents parsed by THIS pass (movers only) — the [`build_corpus`]
@@ -4664,9 +4730,9 @@ pub type LeafMove = (PathBuf, Option<[u8; 32]>);
 /// that `fresh` added, or that `fresh` lacks — by ONE ordered merge of the
 /// two sets (merkle-spec §6.8). Both sides iterate in `PathBuf` order, so
 /// equal members meet in lockstep: no per-member search, and only movers
-/// allocate. `fresh` must iterate in `PathBuf` order (a `BTreeMap` walk).
+/// allocate. `fresh` must iterate in `PathBuf` order.
 pub fn leaf_delta<'a>(
-    prior: &BTreeMap<PathBuf, [u8; 32]>,
+    prior: &model::Leaves,
     fresh: impl IntoIterator<Item = (&'a PathBuf, [u8; 32])>,
 ) -> Vec<LeafMove> {
     let mut moves = Vec::new();
@@ -4706,8 +4772,8 @@ pub fn leaf_delta<'a>(
 
 /// The documents an incremental pass ([`update_corpus_with`]) starts from
 /// and produces: one slot per served member, keyed by workspace-relative
-/// path. Cloning is the pass's one structural copy, so it must share each
-/// slot, never copy a document (merkle-spec §6.8). [`model::Docs`] is the
+/// path. A clone shares the ordered tree and the slots it carries
+/// across generations (merkle-spec §6.8). [`model::Docs`] is the
 /// eager map; a residency generation keeps sheddable slots instead.
 pub trait SlotMap: Clone {
     /// One member's slot.
@@ -4770,7 +4836,7 @@ pub struct CorpusPrior<'a, S = model::Docs> {
     /// The prior unserved map.
     pub unserved: &'a BTreeMap<String, String>,
     /// The leaf set the prior was built at.
-    pub leaves: &'a BTreeMap<PathBuf, [u8; 32]>,
+    pub leaves: &'a model::Leaves,
     /// The prior name index — a resident engine's. `None` (the §6.9 restored
     /// prior) builds the index from the final docs.
     pub index: Option<&'a Arc<model::CorpusIndex>>,
@@ -4933,10 +4999,11 @@ fn update_corpus_at<S: SlotMap>(
         if let Some(rel) = rel_str {
             unserved.remove(rel);
         }
-        leaves.remove(rel);
         diverged |= mover.diverged;
         if let Some(digest) = mover.digest {
             leaves.insert(rel.clone(), digest);
+        } else {
+            leaves.remove(rel);
         }
         // Non-UTF-8 NAME: integrity-covered, never servable — the leaf
         // alone is the whole member.
@@ -5145,24 +5212,24 @@ fn patch_index(
     was: Option<&[String]>,
     now: Option<&model::Document>,
 ) -> usize {
-    if let (Some(was), Some(now)) = (was, now)
-        && was == model::doc_aliases(now).as_slice()
-    {
-        return 0;
-    }
-    if was.is_none() && now.is_none() {
-        return 0;
-    }
-    let index = Arc::make_mut(index);
-    if let Some(was) = was {
-        index.remove_aliases(rel, was);
-    }
-    match now {
-        Some(now) => {
-            index.insert_ordered(rel, now);
+    match (was, now) {
+        (Some(was), Some(now)) => {
+            let aliases = model::doc_aliases(now);
+            if was == aliases {
+                return 0;
+            }
+            Arc::make_mut(index).replace_aliases(rel, was, aliases);
             1
         }
-        None => 0,
+        (None, Some(now)) => {
+            Arc::make_mut(index).insert_ordered(rel, now);
+            1
+        }
+        (Some(was), None) => {
+            Arc::make_mut(index).remove_aliases(rel, was);
+            0
+        }
+        (None, None) => 0,
     }
 }
 
@@ -9519,7 +9586,7 @@ mod update_corpus_parallel_tests {
         let moves: Vec<LeafMove> = (0..40)
             .map(|i| (PathBuf::from(member(i)), Some([0; 32])))
             .collect();
-        let (docs, unserved, leaves) = (model::Docs::new(), BTreeMap::new(), BTreeMap::new());
+        let (docs, unserved, leaves) = (model::Docs::new(), BTreeMap::new(), model::Leaves::new());
         let prior = CorpusPrior {
             docs: &docs,
             unserved: &unserved,
@@ -10250,6 +10317,83 @@ mod stable_trust_tests {
         assert!(
             matches!(committed, super::SweepCommit::Retry),
             "{committed:?}"
+        );
+    }
+
+    /// A sweep does not yield to a newer observation when a commit's config
+    /// widened the domain after it: the memo lacks the files the rules admit.
+    #[test]
+    fn a_sweep_does_not_yield_to_a_memo_a_commit_widened() {
+        use std::path::Path;
+        let (_tmp, root) = workspace(&[
+            ("a.md", b"# A\n".as_slice()),
+            ("drafts/x.md", b"# X\n".as_slice()),
+            (
+                "meridian/domain.md",
+                b"---\nignore:\n  - \"drafts/**\"\n---\n".as_slice(),
+            ),
+        ]);
+        let mut cache = DomainCache::new();
+        cache.root(&root).unwrap();
+        let scope = crate::domain::Scope::load(&root).unwrap();
+        let output = cache.prepare_root_sweep(&root, scope).run(&root).unwrap();
+        cache.root(&root).unwrap();
+        let widened = "# No rules\n";
+        std::fs::write(root.0.join("meridian/domain.md"), widened).unwrap();
+        cache
+            .overlay_config(
+                Path::new("meridian/domain.md"),
+                Some(model::leaf_digest(widened.as_bytes())),
+                crate::domain::Scope::markdown(widened),
+            )
+            .unwrap();
+        let committed = cache.try_commit_root_sweep(output).unwrap();
+        assert!(
+            matches!(committed, super::SweepCommit::Retry),
+            "{committed:?}"
+        );
+        assert_eq!(
+            cache.root(&root).unwrap(),
+            super::domain_snapshot(&root).unwrap().1
+        );
+    }
+
+    /// The same with the memo replaced while the sweep was out: the new
+    /// instance observed the disk, then a commit's config widened its domain.
+    #[test]
+    fn a_sweep_does_not_yield_to_a_replacing_memo_a_commit_widened() {
+        use std::path::Path;
+        let (_tmp, root) = workspace(&[
+            ("a.md", b"# A\n".as_slice()),
+            ("drafts/x.md", b"# X\n".as_slice()),
+            (
+                "meridian/domain.md",
+                b"---\nignore:\n  - \"drafts/**\"\n---\n".as_slice(),
+            ),
+        ]);
+        let mut cache = DomainCache::new();
+        cache.root(&root).unwrap();
+        let scope = crate::domain::Scope::load(&root).unwrap();
+        let output = cache.prepare_root_sweep(&root, scope).run(&root).unwrap();
+        cache = DomainCache::new();
+        cache.root(&root).unwrap();
+        let widened = "# No rules\n";
+        std::fs::write(root.0.join("meridian/domain.md"), widened).unwrap();
+        cache
+            .overlay_config(
+                Path::new("meridian/domain.md"),
+                Some(model::leaf_digest(widened.as_bytes())),
+                crate::domain::Scope::markdown(widened),
+            )
+            .unwrap();
+        let committed = cache.try_commit_root_sweep(output).unwrap();
+        assert!(
+            matches!(committed, super::SweepCommit::Retry),
+            "{committed:?}"
+        );
+        assert_eq!(
+            cache.root(&root).unwrap(),
+            super::domain_snapshot(&root).unwrap().1
         );
     }
 

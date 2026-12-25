@@ -713,7 +713,7 @@ mod tests {
 
     fn corpus(files: &[(&str, &str)]) -> (CorpusIndex, model::Docs) {
         let mut index = CorpusIndex::new();
-        let mut docs = BTreeMap::new();
+        let mut docs = model::Docs::new();
         for (path, raw) in files {
             let doc = model::build((*raw).to_string(), syntax::parse(raw));
             index.insert(path, &doc);

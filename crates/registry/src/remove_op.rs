@@ -99,7 +99,7 @@ fn serve_inner(
         before_lock(attempt, &engine);
 
         let ring = registry.ring(ws);
-        let cache = write_door_memo(registry, ws)?;
+        let cache = write_door_memo(registry, ws, DOOR_COOKIE_TIMEOUT)?;
         let plane = crate::ring::DoorPlane::new(registry, &ws_root, &ring, &cache);
         let unvouched = Cell::new(false);
         let final_attempt = attempt + 1 == MAX_REMOVE_ATTEMPTS;
@@ -795,7 +795,7 @@ mod tests {
         //    verify_under_lock handles it incrementally without DriftRetry.
         write_file(&ws, "unrelated_new.md", "# New unrelated\nNo link.\n");
         let ws_root = fs::WorkspaceRoot(ws.clone());
-        let cache = write_door_memo(&registry, &ws).unwrap();
+        let cache = write_door_memo(&registry, &ws, DOOR_COOKIE_TIMEOUT).unwrap();
         let root_before = Root(
             registry
                 .door_observation(&ws, &cache, DOOR_COOKIE_TIMEOUT)
@@ -866,7 +866,7 @@ mod tests {
 
         let registry = resident_registry(&dir.path().join("home_a"));
         registry.warm_generation(&ws).unwrap();
-        let cache = write_door_memo(&registry, &ws).unwrap();
+        let cache = write_door_memo(&registry, &ws, DOOR_COOKIE_TIMEOUT).unwrap();
         let widened_cfg = "# Domain\n";
         write_file(&ws, fs::domain::DOMAIN_CONFIG_PATH, widened_cfg);
         {

@@ -58,7 +58,7 @@ use wire_serve::rev::Rev;
 struct Entry<'w> {
     catalog: &'w (dyn DocumentCatalog + Sync),
     unserved: &'w std::collections::BTreeMap<String, String>,
-    leaves: &'w std::collections::BTreeMap<std::path::PathBuf, [u8; 32]>,
+    leaves: &'w model::Leaves,
 }
 
 impl<'w> Entry<'w> {
@@ -1730,10 +1730,7 @@ mod tests {
         let ws = unleasable_ws(tmp.path());
         let docs = docs(&[("doc.md", DOC)]);
         let world = Unleasable::new(&docs);
-        let (unserved, leaves) = (
-            std::collections::BTreeMap::new(),
-            std::collections::BTreeMap::new(),
-        );
+        let (unserved, leaves) = (std::collections::BTreeMap::new(), model::Leaves::new());
         let entry = Entry {
             catalog: &world,
             unserved: &unserved,
@@ -1791,10 +1788,7 @@ mod tests {
         let ws = unleasable_ws(tmp.path());
         let docs = docs(&[("doc.md", DOC)]);
         let world = Unleasable::new(&docs);
-        let (unserved, leaves) = (
-            std::collections::BTreeMap::new(),
-            std::collections::BTreeMap::new(),
-        );
+        let (unserved, leaves) = (std::collections::BTreeMap::new(), model::Leaves::new());
         let entry = Entry {
             catalog: &world,
             unserved: &unserved,
@@ -1839,10 +1833,8 @@ mod tests {
         let world = Unleasable::new(&docs);
         world.fail(Fault::Backing);
         let unserved = std::collections::BTreeMap::new();
-        let leaves = std::collections::BTreeMap::from([(
-            PathBuf::from("doc.md"),
-            model::leaf_digest(DOC.as_bytes()),
-        )]);
+        let leaves =
+            model::Leaves::from([(PathBuf::from("doc.md"), model::leaf_digest(DOC.as_bytes()))]);
         let entry = Entry {
             catalog: &world,
             unserved: &unserved,

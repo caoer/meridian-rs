@@ -3,7 +3,7 @@
 //!
 //! # Charter
 //! **Owns:** the `:memory:` SQL projection of the fact corpus — walk
-//! `BTreeMap<path, Document>` into 15 tables + 4 views ([`schema`]) — and the
+//! [`model::Docs`] into 15 tables + 4 views ([`schema`]) — and the
 //! lock-aware read face for walk/status colour ([`walk`], [`read_face`]).
 //! The projection is advisory; disk and fingerprints are correctness.
 //!
@@ -1404,7 +1404,7 @@ mod tests {
     }
 
     fn staged(raw: &str) -> Rows {
-        let mut docs = BTreeMap::new();
+        let mut docs = model::Docs::new();
         docs.insert(
             "p.md".to_string(),
             std::sync::Arc::new(model::build(raw.to_string(), syntax::parse(raw))),
@@ -1581,7 +1581,7 @@ mod tests {
 
     #[test]
     fn build_memory_over_empty_corpus_stamps_singleton() {
-        let docs = BTreeMap::new();
+        let docs = model::Docs::new();
         let conn = build_memory(&docs, "b3:empty").expect("build");
         let n: i64 = conn
             .query_row("SELECT doc_count FROM _meridian_view", [], |r| r.get(0))
@@ -1991,7 +1991,7 @@ mod tests {
     fn appender_lane_matches_statement_lane_on_parsed_corpus() {
         let a = "---\ntitle: Alpha\ntags: [x/one, x/two]\n---\n- [ ] doc-level task\n\n# Top\nintro #inline\n## Sub\n- [x] task under Sub\n\nsee [[b]] and [[missing]] and ![[b]]\n";
         let b = "#\n- [ ] task under the empty heading\n## Sub\nbody\n";
-        let mut docs = BTreeMap::new();
+        let mut docs = model::Docs::new();
         docs.insert(
             "a.md".to_string(),
             std::sync::Arc::new(model::build(a.to_string(), syntax::parse(a))),
@@ -2043,7 +2043,7 @@ mod tests {
     #[test]
     fn hpath_cells_are_machine_addresses_with_n_on_collision() {
         let raw = "# R8 Fixture\n\n## Alpha\n\nbody\n\n## io/paths\n\n### mix a/b\n\nbody\n\n## Dup\n\n- [ ] task in first Dup\n\n## Dup\n\nbody\n";
-        let mut docs = BTreeMap::new();
+        let mut docs = model::Docs::new();
         docs.insert(
             "f.md".to_string(),
             std::sync::Arc::new(model::build(raw.to_string(), syntax::parse(raw))),
@@ -2084,7 +2084,7 @@ mod tests {
     #[test]
     fn the_same_heading_under_two_parents_keeps_each_parent_s_chain() {
         let raw = "# A\n\n## Common\n\n### Leaf\n\n- [ ] first\n\n# B\n\n## Common\n\n### Leaf\n\n- [ ] second\n";
-        let mut docs = BTreeMap::new();
+        let mut docs = model::Docs::new();
         docs.insert(
             "f.md".to_string(),
             std::sync::Arc::new(model::build(raw.to_string(), syntax::parse(raw))),
@@ -2127,7 +2127,7 @@ mod tests {
     fn dup_sibling_hpath_cell_resolves_to_the_right_occurrence() {
         let raw = "# T\n\n## Dup\n\nfirst body\n\n## Dup\n\nsecond body\n";
         let doc = model::build(raw.to_string(), syntax::parse(raw));
-        let mut docs = BTreeMap::new();
+        let mut docs = model::Docs::new();
         docs.insert("t.md".to_string(), std::sync::Arc::new(doc));
         let conn = build_memory(&docs, "b3:roundtrip").expect("build");
         let cell: String = conn
@@ -2207,7 +2207,7 @@ mod tests {
             }
         }
 
-        let mut docs = BTreeMap::new();
+        let mut docs = model::Docs::new();
         docs.insert("p.md".to_string(), std::sync::Arc::new(doc));
         let conn = build_memory(&docs, "b3:parity").expect("build");
         let mut stmt = conn
@@ -2233,7 +2233,7 @@ mod tests {
     /// Stamp is the caller's fold verbatim — not a refold (G14 / §12.3).
     #[test]
     fn build_memory_stamps_the_callers_fold_verbatim() {
-        let mut docs = BTreeMap::new();
+        let mut docs = model::Docs::new();
         docs.insert(
             "a.md".to_owned(),
             std::sync::Arc::new(model::build("# A\n".to_owned(), syntax::parse("# A\n"))),

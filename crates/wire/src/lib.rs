@@ -886,6 +886,9 @@ pub enum Op {
         /// input silently drops all result sets but the last, so faces
         /// refuse it before the wire.
         query: String,
+        /// Allow committed rows to predate entry during contention.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        snapshot: bool,
     },
     /// v2 §4.7 integrity read: the current workspace root cursor + `seq`.
     /// Bare (both scope fields absent) is the world mint, byte-identical to
@@ -1769,6 +1772,9 @@ pub enum ResponseBody {
     /// the engine's message rides verbatim for the face's `SQL:` register).
     Sql {
         as_of_fingerprint: String,
+        /// A complete base walk supplied this query's entry sync.
+        #[serde(default)]
+        base_complete: bool,
         /// The post-result currency fingerprint; absent on UNVERIFIED.
         #[serde(skip_serializing_if = "Option::is_none")]
         live: Option<String>,
@@ -2349,7 +2355,8 @@ pub struct DeltaFrame {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub effects: Vec<EffectEnvelope>,
     /// § A.9 re-scope summary: present exactly when the effective domain
-    /// configuration changed in this batch. v3-additive
+    /// configuration changed in this batch, or the batch tells files an
+    /// earlier change admitted. v3-additive
     /// (`V2_RESERVED_FIELDS`), skip-on-`None` so v2 bytes stay identical.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rescope: Option<Rescope>,

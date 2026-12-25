@@ -7,8 +7,6 @@
 //! alone: the `- [ ] ` marker duplicated the bit `checked` already encodes
 //! (dogfood r6 S11), and grouping by text carried the marker into every key.
 
-use std::collections::BTreeMap;
-
 use duckdb::Connection;
 
 fn doc(raw: &str) -> std::sync::Arc<model::Document> {
@@ -35,7 +33,7 @@ fn scalar_i64(conn: &Connection, sql: &str) -> i64 {
 /// `record` is the frontmatter pivot under its true name.
 #[test]
 fn record_serves_the_frontmatter_pivot() {
-    let mut docs = BTreeMap::new();
+    let mut docs = model::Docs::new();
     docs.insert(
         "tasks/t.md".to_string(),
         doc("---\ntype: task\nstatus: doing\nowner: w1\nsession: s\n---\n# T\n"),
@@ -57,7 +55,7 @@ fn record_serves_the_frontmatter_pivot() {
 /// catalog, so `card` must not be offerable.
 #[test]
 fn card_refuses_without_resurrecting_the_old_name() {
-    let mut docs = BTreeMap::new();
+    let mut docs = model::Docs::new();
     docs.insert("tasks/t.md".to_string(), doc("---\ntype: task\n---\n# T\n"));
     let conn = build(&docs);
 
@@ -81,7 +79,7 @@ fn card_refuses_without_resurrecting_the_old_name() {
 /// contract — `card` must lead the caller to `record`.
 #[test]
 fn card_refusal_teaches_the_new_name() {
-    let mut docs = BTreeMap::new();
+    let mut docs = model::Docs::new();
     docs.insert("tasks/t.md".to_string(), doc("---\ntype: task\n---\n# T\n"));
     let conn = build(&docs);
 
@@ -109,7 +107,7 @@ fn card_refusal_teaches_the_new_name() {
 /// journal + trace views), plus two shaped to bait a metadata match.
 #[test]
 fn no_refusal_suggests_a_catalog_internal() {
-    let mut docs = BTreeMap::new();
+    let mut docs = model::Docs::new();
     docs.insert("tasks/t.md".to_string(), doc("---\ntype: task\n---\n# T\n"));
     let conn = build(&docs);
 
@@ -137,7 +135,7 @@ fn no_refusal_suggests_a_catalog_internal() {
 /// lexical suggestion that already works.
 #[test]
 fn near_miss_suggestion_survives() {
-    let mut docs = BTreeMap::new();
+    let mut docs = model::Docs::new();
     docs.insert("tasks/t.md".to_string(), doc("---\ntype: task\n---\n# T\n"));
     let conn = build(&docs);
 
@@ -164,7 +162,7 @@ fn task_text_is_marker_free() {
     - [ ] nested child
 - [ ]
 ";
-    let mut docs = BTreeMap::new();
+    let mut docs = model::Docs::new();
     docs.insert("t.md".to_string(), doc(raw));
     let conn = build(&docs);
 

@@ -105,6 +105,8 @@ fn sql_lifecycle_over_the_wire() {
         .collect();
     assert!(caps.contains(&"sql"), "v3 hello advertises sql: {caps:?}");
 
+    assert!(caps.contains(&"sql.snapshot"));
+
     // A read at the warm pin: FRESH, rows, typed columns.
     let read = conn.sql(1, "SELECT path FROM doc ORDER BY path");
     assert_eq!(read["ok"], true, "sql read: {read}");
@@ -114,6 +116,9 @@ fn sql_lifecycle_over_the_wire() {
         "warm pin is fresh: {body}"
     );
     assert_eq!(body["rows"], json!([["a.md"], ["b.md"]]));
+    assert_eq!(body["base_complete"], true);
+    let snapshot = conn.call(&json!({"id": 10, "op":"sql", "query":"SELECT 1", "snapshot": true}));
+    assert_eq!(snapshot["body"]["rows"], json!([[1]]));
     assert_eq!(body["row_count"], 2);
     assert_eq!(
         body["columns"],
@@ -553,7 +558,7 @@ fn concurrent_registration_never_answers_from_the_other_workspace() {
     );
 }
 
-/// The strict field wall: a `sql` frame carrying any field beyond `query`
+/// The strict field wall: a `sql` frame carrying a field beyond `query` and `snapshot`
 /// refuses `bad_request` — cwd and row bounds are host concerns.
 #[test]
 fn sql_strict_field_wall_refuses_extras() {

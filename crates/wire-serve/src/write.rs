@@ -388,7 +388,7 @@ fn check_guards_precedence(
 ///
 /// # Errors
 /// As [`overlaid_root`] (an overlay needs an observed baseline).
-fn overlay_written(cache: &WriteCache, written: &[(&str, &str)]) -> Result<(), Box<ErrorBody>> {
+pub fn overlay_written(cache: &WriteCache, written: &[(&str, &str)]) -> Result<(), Box<ErrorBody>> {
     let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
     let (configs, pages): (Vec<_>, Vec<_>) = written
         .iter()

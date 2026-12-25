@@ -197,11 +197,10 @@ pub fn decode(obj: &Map<String, Value>, rev: Rev) -> Result<Op, Box<ErrorBody>> 
             Ok(Op::Pins)
         }
         "sql" => {
-            // § A.11: the statement and nothing else — profile, cwd, and row
-            // bounds are host concerns, never wire fields.
-            check_fields(obj, "sql", &["query"])?;
+            check_fields(obj, "sql", &["query", "snapshot"])?;
             Ok(Op::Sql {
                 query: req_str(obj, "sql", "query")?,
+                snapshot: opt_bool(obj, "sql", "snapshot")?.unwrap_or(false),
             })
         }
         "read" => decode_read(obj),

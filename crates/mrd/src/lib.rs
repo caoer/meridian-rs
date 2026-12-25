@@ -769,7 +769,9 @@ options:
   --spec PAGE              (test --history) workspace-relative SPEC page whose
                            ```golden fence declares exceptions; its rule: must
                            resolve to --rule's PAGE. Omitted: nothing declared.
-  --fresh                  (sql) with a resident daemon: its one answer, and
+  --fresh                  (sql) require rows current at entry. Without this
+                           flag, a busy daemon can serve an earlier snapshot.
+                           With a resident daemon: its one answer, and
                            a STALE one reports FRESH_AT_ENTRY (the rows are the
                            corpus as folded when the daemon accepted the call).
                            With no daemon: one bounded retry of a STALE build,

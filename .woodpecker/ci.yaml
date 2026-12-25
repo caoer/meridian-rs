@@ -183,6 +183,7 @@ steps:
     environment:
       CARGO_HOME: *cargo_home
       CARGO_TARGET_DIR: target-ci
+      CARGO_BUILD_BUILD_DIR: target-ci
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_BUILD_JOBS: *build_jobs
       # Cargo strips color on a non-TTY unless told otherwise; Woodpecker's

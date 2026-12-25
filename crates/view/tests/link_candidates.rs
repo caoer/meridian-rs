@@ -2,8 +2,6 @@
 //! when it matches more than one — NULL otherwise. `dest_path` is the pick
 //! among them (`wire-contract.md` § A.11).
 
-use std::collections::BTreeMap;
-
 fn doc(raw: &str) -> std::sync::Arc<model::Document> {
     std::sync::Arc::new(model::build(raw.to_string(), syntax::parse(raw)))
 }
@@ -17,7 +15,7 @@ fn fold(docs: &model::Docs) -> String {
 }
 
 fn view() -> duckdb::Connection {
-    let mut ambient = BTreeMap::new();
+    let mut ambient = model::Docs::new();
     for (path, raw) in [
         ("a/x.md", "# A x\n"),
         ("b/x.md", "# B x\n"),
@@ -32,7 +30,7 @@ fn view() -> duckdb::Connection {
     ] {
         ambient.insert(path.to_owned(), doc(raw));
     }
-    let mut sessions = BTreeMap::new();
+    let mut sessions = model::Docs::new();
     sessions.insert("x.md".to_owned(), doc("# Sessions x\n"));
     let root = addr::MountName::parse("sessions").expect("a name");
     let corpus = model::RootedCorpus::ambient(&ambient).with_root(root.clone(), &sessions);

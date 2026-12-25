@@ -79,7 +79,7 @@ fn a_cold_build_holds_one_member_at_a_time() {
     let backing = tempfile::tempdir().unwrap();
     let store = RawStore::new(backing.path()).unwrap();
     let controller = Controller::new(0);
-    let none = BTreeMap::new();
+    let none = model::Leaves::new();
     let unserved = BTreeMap::new();
     let index = Arc::new(model::CorpusIndex::new());
     let empty = Slots::default();

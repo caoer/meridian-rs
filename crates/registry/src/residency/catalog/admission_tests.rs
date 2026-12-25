@@ -4,6 +4,7 @@
 
 use super::*;
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 /// The 2 s patience in 1 ms pauses.

@@ -384,7 +384,7 @@ impl Config {
         if let Some(raw) = std::env::var_os(IDLE_EXIT_ENV) {
             config.idle_exit = cap_idle_exit(
                 parse_idle_exit(&raw)?,
-                is_default_cache_root(&config.cache_root),
+                cache::is_live_root(&config.cache_root),
             );
         }
         if let Some(raw) = std::env::var_os(MAX_RESIDENT_BYTES_ENV) {
@@ -508,9 +508,9 @@ fn parse_drain_cold_builds(raw: &std::ffi::OsStr) -> io::Result<Duration> {
 /// exit-and-respawn cycle costs far more than the residency it reclaims.
 /// Such a manager raises the horizon and owns the daemon's death itself.
 ///
-/// The raised horizon belongs to the DEFAULT cache root alone
-/// (`$HOME/.cache/meridian`) — the managed fleet daemon's. Under any other
-/// cache root (a test lane's or a fixture's private `XDG_CACHE_HOME`) nobody
+/// The raised horizon belongs to the account's live cache root alone
+/// ([`cache::is_live_root`]) — the managed fleet daemon's. Under any other
+/// cache root (a private `XDG_CACHE_HOME`, a moved `HOME`) nobody
 /// manages the daemon, and an inherited long horizon kept such daemons on a
 /// host for days at GiB RSS; there a value above [`DEFAULT_IDLE_EXIT`], `0`
 /// included, is capped at the default, and a shorter one still wins
@@ -528,19 +528,6 @@ fn cap_idle_exit(parsed: Option<Duration>, default_root: bool) -> Option<Duratio
         Some(horizon) if horizon <= DEFAULT_IDLE_EXIT => Some(horizon),
         _ => Some(DEFAULT_IDLE_EXIT),
     }
-}
-
-/// Whether `cache_root` is the default cache root, `$HOME/.cache/meridian`
-/// ([`cache::cache_root`] with `XDG_CACHE_HOME` unset), compared by canonical
-/// path so a symlinked home or an explicit `XDG_CACHE_HOME=$HOME/.cache`
-/// reads as the default. No `HOME` means no default root.
-fn is_default_cache_root(cache_root: &Path) -> bool {
-    let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) else {
-        return false;
-    };
-    let default = PathBuf::from(home).join(".cache").join("meridian");
-    let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    canonical(cache_root) == canonical(&default)
 }
 
 /// Parse [`IDLE_EXIT_ENV`]'s value as whole seconds; `0` is the documented
@@ -3301,7 +3288,7 @@ fn serve_wire(
         Ok(op) => {
             // U7: dispatch call alone (after decode, before render).
             let sql_hash = match &op {
-                Op::Sql { query } => Some(view::store::query_hash(query)),
+                Op::Sql { query, .. } => Some(view::store::query_hash(query)),
                 _ => None,
             };
             let client_pid = peer.and_then(peer_pid);
@@ -3506,7 +3493,12 @@ fn dispatch_read(
             // observation or cookie barrier (C1 Option 1, SA R2714). Bounded:
             // a write door owes its own verdict before the caller's deadline
             // (`write_door_memo`).
-            let cache = write_door_memo(registry, ws)?;
+            let entry_timeout = if args.pin.is_none() {
+                SPLICE_ENTRY_TIMEOUT
+            } else {
+                DOOR_COOKIE_TIMEOUT
+            };
+            let cache = write_door_memo(registry, ws, entry_timeout)?;
             let plane = crate::ring::DoorPlane::new(registry, &ws_root, &ring, &cache);
             let observe = || plane.chain_head();
             let sql_world = crate::mw_sql::ResidentSql::new(registry, ws, &cache);
@@ -3553,7 +3545,7 @@ fn dispatch_read(
             };
             // Sink records inside the flock (`SeqSink::committed`) — see `Op::Splice`.
             let ring = registry.ring(ws);
-            let cache = write_door_memo(registry, ws)?;
+            let cache = write_door_memo(registry, ws, DOOR_COOKIE_TIMEOUT)?;
             let plane = crate::ring::DoorPlane::new(registry, &ws_root, &ring, &cache);
             let observe = || plane.chain_head();
             let out = wire_serve::write::splice_set_with_cache(
@@ -3597,7 +3589,7 @@ fn dispatch_read(
             // Birth is a root advance — owes the chain a seq. Sink records
             // inside the flock (`SeqSink::committed`) — see `Op::Splice`.
             let ring = registry.ring(ws);
-            let cache = write_door_memo(registry, ws)?;
+            let cache = write_door_memo(registry, ws, DOOR_COOKIE_TIMEOUT)?;
             let plane = crate::ring::DoorPlane::new(registry, &ws_root, &ring, &cache);
             let observe = || plane.chain_head();
             let sql_world = crate::mw_sql::ResidentSql::new(registry, ws, &cache);
@@ -3636,38 +3628,26 @@ fn dispatch_read(
             };
             crate::remove_op::serve(registry, ws, &args)
         }
-        // I4 def-conformance — v3-only, warm-engine doc, read-only.
+        // I4 pre-flight mints no root. Use the same live pre-image loader
+        // as splice. The verdict discovers definition layers from target.
         Op::CheckWrite {
             path,
             target,
             actor,
             now,
             edits,
-        } if v3 => warm_engine_read(registry, ws, |engine| {
-            with_engine_document(engine, ws, &path, |doc| {
-                Ok(wire_serve::check_write::check_write(doc, &target, &actor, &now, &edits))
-            })
-        }),
+        } if v3 => {
+            let serving = timing::op::phase("read.serve");
+            let answer = wire_serve::load_doc(&fs::WorkspaceRoot(ws.to_path_buf()), &path)
+                .map(|doc| wire_serve::check_write::check_write(&doc, &target, &actor, &now, &edits));
+            serving.stop();
+            answer
+        }
         // § A.11 corpus SQL — v3-only; the resident engine owns the cache
         // file and this daemon is its one append actor.
-        Op::Sql { query } if v3 => {
-            cold_gate_wire(registry, ws)?;
-            // The generation this call's own warm stands on, handed to the
-            // serve: its rows are the corpus as folded after this call was
-            // accepted (§ A.11, entry currency).
-            let (_, engine) = registry
-                .warm_generation(ws)
-                .map_err(|e| warm_err_to_wire(&e))?;
-            let client_pid = peer.and_then(peer_pid);
-            crate::sql_op::serve(
-                registry,
-                ws,
-                &engine,
-                &query,
-                &|| peer.is_some_and(caller_left),
-                client_pid,
-            )
-        }
+        Op::Sql { query, snapshot } if v3 => crate::sql_op::serve(
+            registry, ws, &query, snapshot, &|| peer.is_some_and(caller_left), peer.and_then(peer_pid),
+        ),
         // U20b §4.7 push channel. Arm here; convert after ack (`serve_conn`).
         // S2: stands behind the same bind + deny ceiling as composed reads.
         // No actor: delta stream is not actor-scoped (identities/revs/spans only).
@@ -3870,25 +3850,20 @@ fn composed_read_warm(
     )
 }
 
-/// The write door's bounded entry on this workspace's shared memo (card
-/// `engine-splice-timeout-hits-rotation-seals`).
-///
-/// Borrowing the memo applies the feed's pending set under its lock, so the
-/// borrow parks behind any other holder — and whole-tree reads hold this same
-/// memo from outside the write flock (`Registry::currency_refresh` spans
-/// `DomainCache::root`, the full stat sweep). Unbounded, that park outlives
-/// the caller's per-op deadline, and a caller whose own deadline ended the
-/// call cannot tell a lost write from a landed one. Bounded, the engine owes
-/// the verdict, and here it is exact: no byte has moved yet.
-///
-/// Reads keep the unbounded borrow. A read that parks costs latency only —
-/// nothing was committed either way, so there is no ambiguity to remove.
+/// A put can reach splice while a reader still holds the memo because
+/// `check_write` reads the file directly. Wait before taking the write lock.
+/// With a 10 s client deadline this leaves 2 s for settle and 2 s for work.
+const SPLICE_ENTRY_TIMEOUT: Duration = Duration::from_secs(6);
+
+/// Bind the memo to the workspace ring before the write lock. A timeout here
+/// can report a definite refusal because the door has moved no bytes.
 pub(crate) fn write_door_memo(
     registry: &Registry,
     ws: &Path,
+    timeout: Duration,
 ) -> Result<Arc<std::sync::Mutex<fs::DomainCache>>, Box<ErrorBody>> {
     registry
-        .write_door_cache_within(ws, DOOR_COOKIE_TIMEOUT)
+        .write_door_cache_within(ws, timeout)
         .map_err(|e| wire_serve::write::door_memo_refusal(&e))
 }
 
@@ -3896,8 +3871,8 @@ pub(crate) fn write_door_memo(
 /// `f` with no engine-map lock held. A missing snapshot after a successful warm
 /// means idle-reap won the race — client retries.
 ///
-/// Whole-tree read ops (`root`, `diff`, `check_write`) and named-read misses
-/// enter here so corpus-scoped refusals surface with Law A-3c's shape (scope
+/// Whole-tree reads (bare `fingerprint`, `diff`) and named misses share the
+/// same warm after the cold gate. Failures surface with Law A-3c's shape (scope
 /// named, member named; `registry/tests/corpus_refusal.rs`). What the leaf memo
 /// changed is the COST of the pass, never its scope (`docs/run-plane.md` § What
 /// an entry costs).
@@ -4022,7 +3997,7 @@ fn resolve_cold(
         Box::new(err)
     })?;
     let mut index = model::CorpusIndex::new();
-    let mut docs = BTreeMap::new();
+    let mut docs = model::Docs::new();
     for rel in rels {
         let rel_str = rel.to_string_lossy().replace('\\', "/");
         if let Ok(doc) = fs::load(&root, &rel) {
@@ -4040,17 +4015,52 @@ fn resolve_cold(
 /// out-of-domain file is unservable, the opposite of the law (dogfood
 /// 2026-08-09, s10).
 pub(crate) fn file_not_found(path: &wire::Path) -> Box<ErrorBody> {
+    file_not_found_naming(path, "")
+}
+
+/// [`file_not_found`] with what the corpus knows of the missing name set
+/// right after the miss, where a caller reads first.
+fn file_not_found_naming(path: &wire::Path, same_name: &str) -> Box<ErrorBody> {
     let mut e = ErrorBody::new(ErrorCode::FileNotFound);
     e.path = Some(path.clone());
     e.message = Some(format!(
-        "file_not_found: no file at {} under the workspace root. Nothing was read and no rev \
-         was minted. Fix: check the workspace-relative spelling (`results/f.md`, never \
+        "file_not_found: no file at {} under the workspace root.{same_name} Nothing was read and \
+         no rev was minted. Fix: check the workspace-relative spelling (`results/f.md`, never \
          absolute). Being outside the hash domain is NOT this refusal: an ignored path is \
          served by explicit path like any other (wire-contract §12.1); its bytes simply do \
          not move the fingerprint.",
         path.0
     ));
     Box::new(e)
+}
+
+/// How many same-name pages a miss spells out; past this the list is longer
+/// than it is useful (`README.md`) and only the count is told.
+const SAME_NAME_SHOWN: usize = 5;
+
+/// The sentence naming the corpus members that carry the missing path's file
+/// name, compared without case (§12.1). Empty when there is none.
+fn same_name_sentence<'a>(members: impl Iterator<Item = &'a PathBuf>, missing: &str) -> String {
+    let Some(name) = Path::new(missing).file_name().map(|n| n.to_string_lossy()) else {
+        return String::new();
+    };
+    let wanted = name.to_lowercase();
+    let found: Vec<String> = members
+        .filter(|member| {
+            member
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().to_lowercase() == wanted)
+        })
+        .map(|member| member.to_string_lossy().replace('\\', "/"))
+        .collect();
+    match found.as_slice() {
+        [] => String::new(),
+        [one] => format!(" The page of that name is at {one}."),
+        few if few.len() <= SAME_NAME_SHOWN => {
+            format!(" The pages of that name are at {}.", few.join(", "))
+        }
+        many => format!(" {} pages carry the name {name}.", many.len()),
+    }
 }
 
 /// Compute over `path` on this snapshot, or return the refusal the miss means.
@@ -4078,7 +4088,7 @@ fn with_engine_document<R>(
     )
     .map_err(|error| {
         if error.code == ErrorCode::FileNotFound {
-            file_not_found(path)
+            file_not_found_naming(path, &same_name_sentence(engine.leaves.keys(), &path.0))
         } else {
             error
         }
@@ -5422,23 +5432,6 @@ mod socket_placement_tests {
             Some(DEFAULT_IDLE_EXIT)
         );
         assert_eq!(cap_idle_exit(shorter, false), shorter);
-    }
-
-    /// The default cache root is `$HOME/.cache/meridian` by canonical path; a
-    /// private `XDG_CACHE_HOME` root is not.
-    #[test]
-    fn the_default_cache_root_is_home_cache_meridian() {
-        use super::is_default_cache_root;
-
-        let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) else {
-            return;
-        };
-        let default = std::path::PathBuf::from(home)
-            .join(".cache")
-            .join("meridian");
-        assert!(is_default_cache_root(&default));
-        let private = tempfile::tempdir().unwrap();
-        assert!(!is_default_cache_root(&private.path().join("meridian")));
     }
 
     /// The resident-budget knob: `0` is the documented unbounded spelling,
@@ -6951,6 +6944,63 @@ mod read_during_batch_apply_tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(server.registry().drain_cold_builds(Duration::from_secs(10)));
+        server.shutdown();
+    }
+
+    #[test]
+    fn check_write_uses_live_record_and_defs_without_warming_the_corpus() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = write_ws(
+            &tmp,
+            &[
+                ("card.md", "---\ntype: preflightprobe\n---\n# Answer\n"),
+                ("other.md", "# Other\n"),
+            ],
+        );
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let reg = server.registry();
+        reg.warm_or_build(&ws).unwrap();
+        reg.fail_feed(&ws);
+
+        let req = json!({
+            "id": 1, "op": "check_write", "path": "card.md",
+            "target": ws.join("card.md"), "actor": "agent:t", "now": "2026-10-07T00:00:00Z",
+            "edits": [{"op": "append", "at": [{"h": "Answer"}], "body": "done"}],
+        });
+        let check = || {
+            let ledger = timing::op::begin();
+            let (resp, us) = serve_wire(
+                reg,
+                Some(&ws),
+                &mut None,
+                req.as_object().unwrap(),
+                Rev::V3,
+                None,
+            );
+            let phases = ledger.render();
+            eprintln!("check_write {} us {phases}", us.unwrap());
+            assert!(
+                !phases.contains("warm.") && !phases.contains("currency."),
+                "pre-flight entered the corpus pass: {phases}"
+            );
+            assert!(resp.ok, "{resp:?}");
+            serde_json::to_value(resp).unwrap()["body"]["refuse"].clone()
+        };
+
+        std::fs::write(ws.join("other.md"), "# Moved\n").unwrap();
+        assert!(check().is_null());
+        // The resident heading would still accept the append.
+        std::fs::write(ws.join("card.md"), "# Renamed\n").unwrap();
+        assert_eq!(check()["class"], "rebuild");
+
+        std::fs::write(
+            ws.join("card.md"),
+            "---\ntype: preflightprobe\n---\n# Answer\n",
+        )
+        .unwrap();
+        std::fs::create_dir(ws.join("defs")).unwrap();
+        std::fs::write(ws.join("defs/preflightprobe.md"), "malformed definition").unwrap();
+        assert_eq!(check()["class"], "verdict");
         server.shutdown();
     }
 

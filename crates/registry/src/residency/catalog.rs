@@ -14,7 +14,7 @@ use model::{
     catalog::{DocumentCatalog, DocumentLease},
 };
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     io,
     sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
@@ -262,32 +262,23 @@ impl Slot {
 /// slot, so generations built one from another hold one controller member
 /// per unchanged version.
 #[derive(Debug, Clone, Default)]
-pub struct Slots(BTreeMap<String, Arc<Slot>>);
+pub struct Slots(model::GenerationMap<String, Arc<Slot>>);
 
 impl Slots {
-    /// Requested heap this map owns — its node storage (an upper bound,
-    /// [`model::allocation::btree_bytes`]) and each key — plus each slot
-    /// `seen` has not counted yet: its `Arc` allocation and facts.
-    #[must_use]
+    /// Count each shared page, slot and its facts once across generations.
     pub fn heap_bytes(&self, seen: &mut super::census::Seen) -> usize {
-        self.0.iter().fold(
-            model::allocation::btree_bytes::<String, Arc<Slot>>(self.0.len()),
-            |bytes, (path, slot)| {
-                let bytes = bytes.saturating_add(path.capacity());
-                if seen.first(slot) {
-                    bytes
-                        .saturating_add(model::allocation::arc_bytes::<Slot>())
-                        .saturating_add(slot.heap_bytes())
-                } else {
-                    bytes
-                }
-            },
-        )
+        self.0.heap_bytes(seen, String::capacity, |slot, seen| {
+            if seen.first(slot) {
+                model::allocation::arc_bytes::<Slot>().saturating_add(slot.heap_bytes())
+            } else {
+                0
+            }
+        })
     }
 }
 
 impl std::ops::Deref for Slots {
-    type Target = BTreeMap<String, Arc<Slot>>;
+    type Target = model::GenerationMap<String, Arc<Slot>>;
     fn deref(&self) -> &Self::Target {
         &self.0
     }

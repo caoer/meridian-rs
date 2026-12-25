@@ -4,10 +4,9 @@
 
 use super::*;
 use crate::residency::Phase;
-use std::path::{Path, PathBuf};
+use std::collections::BTreeMap;
+use std::path::Path;
 use view::walk::LockFacts;
-
-type Leaves = BTreeMap<PathBuf, [u8; 32]>;
 
 fn workspace(files: &[(&str, &[u8])]) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
@@ -41,7 +40,7 @@ struct Eager {
     index: CorpusIndex,
     docs: Docs,
     unserved: BTreeMap<String, String>,
-    leaves: Leaves,
+    leaves: model::Leaves,
     root: model::MerkleRoot,
 }
 
@@ -82,7 +81,7 @@ fn cold(
         &fs::CorpusPrior {
             docs: &Slots::default(),
             unserved: &BTreeMap::new(),
-            leaves: &BTreeMap::new(),
+            leaves: &model::Leaves::new(),
             index: Some(&index),
         },
         controller,
