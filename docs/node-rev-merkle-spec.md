@@ -2000,8 +2000,8 @@ are ordered, copy-on-write trees. A generation shares the root until its
 first edit. Each edit copies only shared pages on the search path and
 neighbours touched by rebalancing. A page holds at most 64 rows or child
 references. A single candidate lives in its row. A multi-path list stays
-shared until that bucket changes. Readers
-keep the prior root, including its key order and old candidate lists.
+shared until that bucket changes. Readers keep the prior root, including
+its key order and old candidate lists.
 Releasing a superseded generation frees only pages and members with no
 remaining owner. The host census (§6.4) visits each shared page once,
 including the capacity of its row or child vector and the owned keys.

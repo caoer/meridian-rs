@@ -42,10 +42,15 @@ impl<K: Ord + Clone, V: Clone> Page<K, V> {
     }
 
     fn split(&mut self) -> (K, Arc<Self>) {
-        let middle = self.width() / 2;
+        fn divide<T>(rows: &mut Vec<T>) -> Vec<T> {
+            let right = rows.split_off(rows.len() / 2);
+            // Sorted builds leave every left page at this size.
+            rows.shrink_to_fit();
+            right
+        }
         let right = match self {
-            Self::Leaf(rows) => Self::Leaf(rows.split_off(middle)),
-            Self::Branch(rows) => Self::Branch(rows.split_off(middle)),
+            Self::Leaf(rows) => Self::Leaf(divide(rows)),
+            Self::Branch(rows) => Self::Branch(divide(rows)),
         };
         (right.first().clone(), Arc::new(right))
     }
@@ -325,11 +330,8 @@ impl<K: 'static, V: 'static> GenerationMap<K, V> {
                     }
                 }
                 Page::Branch(rows) => {
-                    bytes = bytes.saturating_add(rows.capacity().saturating_mul(size_of::<(
-                        K,
-                        Arc<Page<K, V>>,
-                    )>(
-                    )));
+                    let row_size = size_of::<(K, Arc<Page<K, V>>)>();
+                    bytes = bytes.saturating_add(rows.capacity().saturating_mul(row_size));
                     for (k, p) in rows {
                         bytes = bytes.saturating_add(key(k));
                         pages.push(p);

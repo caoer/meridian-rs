@@ -33,18 +33,18 @@ fn one_mover_generation() {
     let rel = PathBuf::from("agents/00123456/memos/member-00123456.md");
     std::fs::create_dir_all(root.0.join(rel.parent().unwrap())).unwrap();
     let stamp = model::MerkleRoot("prepared snapshot".into());
+    let prior = fs::CorpusPrior {
+        docs: &docs,
+        leaves: &leaves,
+        unserved: &unserved,
+        index: Some(&index),
+    };
     for (label, body) in [
         ("content", "# B\n"),
         ("alias", "---\naliases: [moved]\n---\n# B\n"),
     ] {
         std::fs::write(root.0.join(&rel), body).unwrap();
         let moves = [(rel.clone(), Some(model::leaf_digest(body.as_bytes())))];
-        let prior = fs::CorpusPrior {
-            docs: &docs,
-            leaves: &leaves,
-            unserved: &unserved,
-            index: Some(&index),
-        };
         let next = measure(label, || {
             fs::update_corpus(&root, &prior, &moves, Some(&stamp)).unwrap()
         });
@@ -56,4 +56,18 @@ fn one_mover_generation() {
     drop(measure("docs clone", || docs.clone()));
     drop(measure("leaves clone", || leaves.clone()));
     drop(measure("index clone", || (*index).clone()));
+
+    // Keep census traversal outside the timing samples. Count the maps
+    // and their strings, excluding parsed bodies and the index wrapper.
+    let mut seen = model::allocation::Seen::default();
+    let mut charge = |docs: &model::Docs, leaves: &model::Leaves, index: &model::CorpusIndex| {
+        docs.heap_bytes(&mut seen, String::capacity, |_, _| 0)
+            + leaves.heap_bytes(&mut seen, PathBuf::capacity, |_, _| 0)
+            + index.shared_heap_bytes(&mut seen)
+    };
+    let base = charge(&docs, &leaves, &index);
+    let digest = model::leaf_digest(&std::fs::read(root.0.join(&rel)).unwrap());
+    let next = fs::update_corpus(&root, &prior, &[(rel, Some(digest))], Some(&stamp)).unwrap();
+    let added = charge(&next.docs, &next.leaves, &next.index);
+    eprintln!("map bytes: base {base}, additional alias generation {added}");
 }
