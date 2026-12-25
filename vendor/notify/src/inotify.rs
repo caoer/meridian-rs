@@ -296,34 +296,41 @@ fn is_walkable_dir(abs: &Path) -> bool {
 fn add_watch_by_event(
     path: &PathBuf,
     event: &inotify_sys::Event<&OsStr>,
-    watches: &BTreeMap<PathBuf, (WatchDescriptor, WatchMask, bool, bool)>,
+    watches: &Watches,
     add_watches: &mut Vec<PathBuf>,
     skip_dot_dirs: bool,
 ) {
-    if event.mask.contains(EventMask::ISDIR) {
-        // meridian-rs patch: do not arm newly created or moved-in dot-prefixed
-        // directories when `skip_dot_dirs` is enabled.
-        if skip_dot_dirs && path.file_name().is_some_and(is_dot_name) {
-            return;
-        }
-        if let Some(parent_path) = path.parent() {
-            if let Some(&(_, _, is_recursive, _)) = watches.get(parent_path) {
-                if is_recursive {
-                    add_watches.push(path.to_owned());
-                }
-            }
-        }
+    if event.mask.contains(EventMask::ISDIR) && armed_by_parent(path, watches, skip_dot_dirs) {
+        add_watches.push(path.to_owned());
     }
 }
 
+/// Whether a directory at `path` is watched because its parent is, recursively.
 #[inline]
-fn remove_watch_by_event(
+fn armed_by_parent(path: &Path, watches: &Watches, skip_dot_dirs: bool) -> bool {
+    // meridian-rs patch: do not arm newly created or moved-in dot-prefixed
+    // directories when `skip_dot_dirs` is enabled.
+    if skip_dot_dirs && path.file_name().is_some_and(is_dot_name) {
+        return false;
+    }
+    path.parent()
+        .and_then(|parent| watches.get(parent))
+        .is_some_and(|&(_, _, is_recursive, _)| is_recursive)
+}
+
+// meridian-rs patch: a directory is noted without a watch too, for the
+// records under it (`rewatch_departed`).
+#[inline]
+fn depart_by_event(
     path: &PathBuf,
-    watches: &BTreeMap<PathBuf, (WatchDescriptor, WatchMask, bool, bool)>,
-    remove_watches: &mut Vec<PathBuf>,
+    event: &inotify_sys::Event<&OsStr>,
+    watches: &Watches,
+    departed: &mut Vec<PathBuf>,
 ) {
-    if watches.contains_key(path) {
-        remove_watches.push(path.to_owned());
+    if (event.mask.contains(EventMask::ISDIR) || watches.contains_key(path))
+        && !departed.contains(path)
+    {
+        departed.push(path.to_owned());
     }
 }
 
@@ -479,7 +486,7 @@ impl EventLoop {
                 break;
             };
             let mut add_watches = Vec::new();
-            let mut remove_watches = Vec::new();
+            let mut departed = Vec::new();
             let mut deliver = Vec::new();
             match inotify.read_events(&mut buffer) {
                 Ok(events) => {
@@ -517,12 +524,7 @@ impl EventLoop {
                         let mut evs = Vec::new();
 
                         if event.mask.contains(EventMask::MOVED_FROM) {
-                            remove_watch_by_event(&path, &self.watches, &mut remove_watches);
-                            // meridian-rs patch: prune incomplete_watches even
-                            // when the moved-out directory was unwatched.
-                            if event.mask.contains(EventMask::ISDIR) {
-                                self.clear_incomplete_prefix(&path);
-                            }
+                            depart_by_event(&path, &event, &self.watches, &mut departed);
 
                             let mut moved_from = Event::new(EventKind::Modify(ModifyKind::Name(
                                 RenameMode::From,
@@ -615,12 +617,7 @@ impl EventLoop {
                                 ))
                                 .add_path(path.clone()),
                             );
-                            remove_watch_by_event(&path, &self.watches, &mut remove_watches);
-                            // meridian-rs patch: prune incomplete_watches even
-                            // when the deleted directory was unwatched.
-                            if event.mask.contains(EventMask::ISDIR) {
-                                self.clear_incomplete_prefix(&path);
-                            }
+                            depart_by_event(&path, &event, &self.watches, &mut departed);
                         }
                         if event.mask.contains(EventMask::DELETE_SELF) {
                             let remove_kind = match self.watches.get(&path) {
@@ -632,9 +629,7 @@ impl EventLoop {
                                 Event::new(EventKind::Remove(remove_kind))
                                     .add_path(path.clone()),
                             );
-                            remove_watch_by_event(&path, &self.watches, &mut remove_watches);
-                            // meridian-rs patch: prune incomplete_watches on self-delete.
-                            self.clear_incomplete_prefix(&path);
+                            depart_by_event(&path, &event, &self.watches, &mut departed);
                         }
                         if event.mask.contains(EventMask::MODIFY) {
                             evs.push(
@@ -720,13 +715,14 @@ impl EventLoop {
                         deliver.extend(evs.into_iter().map(Ok));
                     }
 
-                    // meridian-rs patch: deliver watch-arm errors BEFORE the
-                    // batch's Ok events so a same-batch cookie sentinel cannot
-                    // vouch Seen ahead of a watch-arm failure.
-                    let mut rewatch_errs = Vec::new();
-                    self.rewatch(remove_watches, add_watches, &mut rewatch_errs);
+                    // meridian-rs patch: deliver what the re-watch found
+                    // BEFORE the batch's own events so a same-batch cookie
+                    // sentinel cannot vouch Seen ahead of a watch-arm failure
+                    // or of a directory armed again.
+                    let mut found = Vec::new();
+                    self.rewatch(departed, add_watches, &mut found);
                     self.tell_unwatched();
-                    for ev in rewatch_errs.into_iter().chain(deliver) {
+                    for ev in found.into_iter().chain(deliver) {
                         self.event_handler.handle_event(ev);
                     }
 
@@ -752,13 +748,18 @@ impl EventLoop {
     // gone hid nothing. Upstream reports the watch limit alone.
     fn rewatch(
         &mut self,
-        remove_watches: Vec<PathBuf>,
-        add_watches: Vec<PathBuf>,
+        departed: Vec<PathBuf>,
+        mut add_watches: Vec<PathBuf>,
         deliver: &mut Vec<Result<Event>>,
     ) {
-        for path in remove_watches {
-            if let Err(err) = self.remove_watch(path, true) {
-                log::warn!("Unable to remove the path from the watches: {err:?}");
+        for path in departed {
+            if self.rewatch_departed(&path) && !add_watches.contains(&path) {
+                deliver.push(Ok(Event::new(EventKind::Modify(ModifyKind::Metadata(
+                    MetadataKind::Any,
+                )))
+                .add_path(path.clone())
+                .set_info(INOTIFY_REARMED_INFO)));
+                add_watches.push(path);
             }
         }
 
@@ -798,6 +799,27 @@ impl EventLoop {
                 }
             }
         }
+    }
+
+    // meridian-rs patch: an event said `path` departed, and the disk can hold a
+    // directory there again, armed by an earlier step: `RENAME_EXCHANGE` names
+    // a path as arrived and then as departed, and an overflow loses the create
+    // that followed a removal. A watch on the directory the path names now
+    // stays, for no later event would bring it back. Any other goes. Returns
+    // whether a directory is there without one.
+    fn rewatch_departed(&mut self, path: &Path) -> bool {
+        let there = path.is_dir()
+            && (self.follow_links || !Self::reached_through_link(&self.watches, path));
+        let owned = self
+            .watches
+            .get(path)
+            .is_some_and(|(w, ..)| self.paths.get(w).is_some_and(|owner| owner == path));
+        if there && owned && self.still_watched(path).unwrap_or(false) {
+            return false;
+        }
+        // Its one error is that no watch was held; the records are gone then too.
+        let _ = self.remove_watch(path.to_owned(), true);
+        there && armed_by_parent(path, &self.watches, self.skip_dot_dirs)
     }
 
     // meridian-rs patch: tell the handler the unwatched set when it changed
