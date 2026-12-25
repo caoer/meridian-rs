@@ -6357,18 +6357,19 @@ pub fn apply_batch(
 /// The bytes ARE [`model::CandidateDocument::raw`], so the document the caller
 /// gated and the bytes that land are the same object by construction.
 ///
-/// # `if_absent` is a logical CAS, not a hardware one (stated limit)
+/// # `if_absent` is enforced in the kernel
 /// The occupancy check (`symlink_metadata`, so a symlink or a dangling link
-/// counts as occupied) runs BEFORE staging, then the rename lands the bytes.
-/// A concurrent writer creating the path between the check and the rename is
-/// the same serialized-write-path window every CAS on this engine assumes
-/// (splice's `if_root`/`if_node_rev` are checked-then-applied too); the guard
-/// is a precondition, not a lock.
+/// counts as occupied) runs BEFORE staging so an already-occupied path stages
+/// nothing, and the landing rename uses [`rename_new`]
+/// (`renameat2(RENAME_NOREPLACE)` / `renamex_np(RENAME_EXCL)`) so a file
+/// created between the check and the rename is never overwritten. On a
+/// filesystem without an exclusive rename, [`rename_new`] falls back to a
+/// stat immediately before a plain rename.
 ///
 /// # Errors
 /// [`io::ErrorKind::AlreadyExists`] when the destination is occupied (the
-/// `if_absent` violation) — no byte is staged; any I/O failure at mkdir,
-/// tmp-write, fsync, or rename.
+/// `if_absent` violation); any I/O failure at mkdir, tmp-write, fsync, or
+/// rename.
 pub fn create_file(
     root: &WorkspaceRoot,
     rel_path: &Path,
@@ -6384,23 +6385,29 @@ pub fn create_file(
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
     }
-    commit_rename(&stage_file(&dst, candidate.raw().as_bytes())?)
+    let staged = stage_file(&dst, candidate.raw().as_bytes())?;
+    if let Err(e) = commit_rename_new(&staged) {
+        let _ = fs::remove_file(&staged.tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
-/// Death of one file: remove `rel_path`, then fsync its parent directory so
-/// the deletion survives a crash (the rename-durability discipline, applied
-/// to unlink). The rev-CAS (remove-what-you-read) is the CALLER's — it
+/// Death of one file: remove `rel_path`, then best-effort fsync its parent
+/// directory so the deletion survives a crash (`docs/laws.md` § Amendment —
+/// the fsync class). The rev-CAS (remove-what-you-read) is the CALLER's — it
 /// compares the read rev against the live file before calling; this only
 /// executes the death.
 ///
 /// # Errors
 /// [`io::ErrorKind::NotFound`] when the path is already gone; any other I/O
-/// failure at unlink or the parent fsync.
+/// failure at unlink.
 pub fn remove_file(root: &WorkspaceRoot, rel_path: &Path) -> io::Result<()> {
     let dst = root.0.join(rel_path);
     caller::landed();
     fs::remove_file(&dst)?;
-    fsync_dir(dst.parent().unwrap_or_else(|| Path::new(".")))
+    fsync_dir(dst.parent().unwrap_or_else(|| Path::new(".")));
+    Ok(())
 }
 
 /// Overwrite one existing file's whole bytes with the sealed `candidate`'s,
@@ -6474,11 +6481,12 @@ pub fn stage_replace_bytes(
 
 impl StagedReplace {
     /// Verify the live destination still holds the pre-image loaded before the
-    /// commit lock, then atomically rename and fsync the parent directory.
+    /// commit lock, then atomically rename and best-effort fsync the parent
+    /// directory.
     ///
     /// # Errors
     /// [`write_conflict`] when the destination moved or vanished; any I/O
-    /// failure reading the destination, renaming, or fsyncing the directory.
+    /// failure reading the destination or renaming.
     pub fn commit(mut self) -> io::Result<()> {
         let Some(staged) = self.file.take() else {
             return Err(io::Error::new(
@@ -6571,11 +6579,11 @@ pub fn stage_create(
 
 impl StagedCreate {
     /// Verify the destination is still absent (`if_absent`), then atomically
-    /// rename and fsync the parent directory.
+    /// rename via [`rename_new`] and best-effort fsync the parent directory.
     ///
     /// # Errors
     /// [`io::ErrorKind::AlreadyExists`] when the destination is occupied; any
-    /// I/O failure at rename or directory fsync.
+    /// I/O failure at rename.
     pub fn commit(mut self) -> io::Result<()> {
         let Some(staged) = self.file.take() else {
             return Err(io::Error::new(
@@ -6590,7 +6598,7 @@ impl StagedCreate {
                 "create refused: the path is already occupied (if_absent)",
             ));
         }
-        if let Err(e) = commit_rename(&staged) {
+        if let Err(e) = commit_rename_new(&staged) {
             let _ = fs::remove_file(&staged.tmp);
             return Err(e);
         }
@@ -7040,24 +7048,43 @@ fn rename_exclusive(_from: &Path, _to: &Path) -> io::Result<()> {
     Err(io::Error::from_raw_os_error(libc::ENOSYS))
 }
 
-/// Rename a staged temp onto its destination (a POSIX-atomic replace) and fsync
-/// the parent directory so the rename survives a crash.
+/// Rename a staged temp onto its destination (a POSIX-atomic replace) and
+/// best-effort fsync the parent directory so the rename survives a crash.
 fn commit_rename(staged: &StagedFile) -> io::Result<()> {
     caller::landed();
     #[cfg(test)]
     run_before_rename(&staged.dst);
     fs::rename(&staged.tmp, &staged.dst)?;
-    fsync_dir(staged.dst.parent().unwrap_or_else(|| Path::new(".")))
+    fsync_dir(staged.dst.parent().unwrap_or_else(|| Path::new(".")));
+    Ok(())
 }
 
-/// Fsync a directory so a just-completed rename (a directory metadata change) is
-/// durable. An empty path means the destination carried no parent component (the
-/// current directory); there is nothing to sync.
-fn fsync_dir(dir: &Path) -> io::Result<()> {
+/// Rename a staged temp onto an absent destination atomically ([`rename_new`],
+/// refusing [`io::ErrorKind::AlreadyExists`] in the kernel when anything is
+/// already there), then best-effort fsync the parent directory.
+fn commit_rename_new(staged: &StagedFile) -> io::Result<()> {
+    caller::landed();
+    #[cfg(test)]
+    run_before_rename(&staged.dst);
+    rename_new(&staged.tmp, &staged.dst)?;
+    fsync_dir(staged.dst.parent().unwrap_or_else(|| Path::new(".")));
+    Ok(())
+}
+
+/// Fsync a directory so a just-completed rename or unlink (a directory
+/// metadata change) is durable at the ruled fsync class (`docs/laws.md` §
+/// Amendment — the fsync class). Best-effort: the entry is already visible
+/// to readers, so a failed directory sync only weakens durability and never
+/// turns a committed write into a reported failure. An empty path means the
+/// destination carried no parent component (the current directory); there is
+/// nothing to sync.
+fn fsync_dir(dir: &Path) {
     if dir.as_os_str().is_empty() {
-        return Ok(());
+        return;
     }
-    honest_sync_path(dir)
+    if let Err(e) = honest_sync_path(dir) {
+        timing::say!("fs: dir sync failed after commit on {}: {e}", dir.display());
+    }
 }
 
 /// The ruled durability class (`docs/laws.md` § Amendment — the fsync
@@ -7264,7 +7291,16 @@ impl StagedMember {
         if self.unchanged() {
             return fs::remove_file(&self.file.tmp);
         }
-        commit_rename(&self.file)
+        match &self.pre_image {
+            StagedPreImage::Bytes(_) => commit_rename(&self.file),
+            StagedPreImage::Absent => commit_rename_new(&self.file).map_err(|e| {
+                if e.kind() == io::ErrorKind::AlreadyExists {
+                    write_conflict(&self.file.dst)
+                } else {
+                    e
+                }
+            }),
+        }
     }
 
     /// Put the pre-image back. `Ok(false)` leaves the destination alone: it no
