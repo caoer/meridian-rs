@@ -39,11 +39,12 @@ pub struct MoveSpec {
     /// alias — so a rooted spelling (`name:path`) naming THIS root is
     /// rewritten and one naming another root is left alone.
     pub root_names: Vec<String>,
-    /// True when re-running an interrupted move whose `.meridian/move-in-progress`
-    /// marker matches `(old, new)`: a path-bearing link already spelling a full
-    /// NEW destination is preserved instead of retargeted to a suffix twin
-    /// `x/<NEW>` (`move.md` §9).
-    pub resuming: bool,
+    /// Paths recorded in `.meridian/move-journal/` by a prior interrupted run
+    /// of this same `(old, new)` move (`move.md` §9): only in these files is a
+    /// path-bearing link already spelling a full NEW destination of this move
+    /// preserved instead of retargeted to a suffix twin `x/<NEW>`. Empty on a
+    /// fresh move.
+    pub resuming_paths: BTreeSet<String>,
 }
 
 /// The link classes a move rewrites in place (`move.md` §4 classes 1–3). The
@@ -779,11 +780,12 @@ impl Ctx<'_> {
                 return Decision::Keep;
             }
             // Interrupted-retry protection (`move.md` §9): when resuming an
-            // interrupted move, keep a path-bearing link that already spells
-            // the full NEW destination of a page this move carries (and
-            // resolves to that page after the move), even if another page
-            // `x/<NEW>` currently matches it by suffix before NEW exists.
-            if self.spec.resuming
+            // interrupted move, keep a path-bearing link in a recorded
+            // previously-committed file that already spells the full NEW
+            // destination of a page this move carries (and resolves to that
+            // page after the move), even if another page `x/<NEW>` currently
+            // matches it by suffix before NEW exists.
+            if self.spec.resuming_paths.contains(src)
                 && let Some(dest) = resolved_after.as_deref()
                 && self.destinations.contains(dest)
                 && target_key == model::link_key(dest)
@@ -978,12 +980,16 @@ fn map_string_path(spec: &MoveSpec, path: &str) -> Option<String> {
 }
 
 /// `(spelling without one trailing .md, whether it carried one)`.
+/// Trims surrounding whitespace first so spaced links such as
+/// `[[old.md | label]]` preserve their `.md` extension (matching
+/// [`model::link_key`]).
 fn split_md(spelling: &str) -> (&str, bool) {
-    let bytes = spelling.as_bytes();
+    let trimmed = spelling.trim();
+    let bytes = trimmed.as_bytes();
     if bytes.len() >= 3 && bytes[bytes.len() - 3..].eq_ignore_ascii_case(b".md") {
-        (&spelling[..spelling.len() - 3], true)
+        (&trimmed[..trimmed.len() - 3], true)
     } else {
-        (spelling, false)
+        (trimmed, false)
     }
 }
 
@@ -1170,7 +1176,7 @@ mod tests {
             is_dir,
             immutable: Vec::new(),
             root_names: vec!["wiki".to_owned()],
-            resuming: false,
+            resuming_paths: BTreeSet::new(),
         }
     }
 
@@ -1398,10 +1404,10 @@ mod tests {
         let one_fresh = rewrites_of(&fresh, "b/one.md");
         assert_eq!(one_fresh.apply(&docs["b/one.md"].raw), "[[x/c/old]]\n");
 
-        // Resuming an interrupted move (`resuming: true`): `[[c/old]]` in
+        // Resuming an interrupted move with `b/one.md` recorded: `[[c/old]]` in
         // `b/one.md` was already rewritten by run 1 and stays `[[c/old]]`.
         let mut retry_spec = spec("a/old.md", "c/old.md", false);
-        retry_spec.resuming = true;
+        retry_spec.resuming_paths.insert("b/one.md".to_owned());
         let retry = plan_md(&index, &docs, &retry_spec);
         assert!(retry.ambiguous.is_empty(), "{retry:#?}");
         assert!(
@@ -1905,6 +1911,21 @@ mod tests {
         assert_eq!(split_md("目录/中"), ("目录/中", false));
         assert_eq!(split_md("a/中文.md"), ("a/中文", true));
         assert_eq!(split_md("a/中文.MD"), ("a/中文", true));
+        assert_eq!(split_md("old.md "), ("old", true));
+        assert_eq!(split_md(" old.MD "), ("old", true));
+    }
+
+    /// PR #631 R2 P3 (`query/relocate.rs:772`): a spaced `.md` link such as
+    /// `[[old.md | label]]` must preserve its `.md` extension on rewrite.
+    #[test]
+    fn spaced_md_link_preserves_extension_on_rewrite() {
+        let (index, docs) = corpus(&[
+            ("a/old.md", "# Old\n"),
+            ("b/ref.md", "See [[old.md | label]]\n"),
+        ]);
+        let plan = plan_md(&index, &docs, &spec("a/old.md", "a/fresh.md", false));
+        let applied = rewrites_of(&plan, "b/ref.md").apply(&docs["b/ref.md"].raw);
+        assert_eq!(applied, "See [[fresh.md| label]]\n");
     }
 
     #[test]

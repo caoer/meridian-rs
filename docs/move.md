@@ -312,15 +312,22 @@ OLD is the last act. A crash before the last act leaves rewritten links naming
 a NEW that does not exist yet: visible as dangling, repaired by running the
 same command again, whose plan finds nothing left to rewrite and performs the
 rename. A crash mid-rewrite leaves some pages rewritten; the re-run rewrites
-the rest. Before the first referrer commits under `write.lock`, the door
-records `(OLD, NEW)` in `.meridian/move-in-progress` and removes that marker
-once OLD is renamed (or if rollback restores every file). When a retry of the
-same `(OLD, NEW)` sees that marker on disk, a path-bearing link whose spelling
-is already the full NEW path of a page this move carries (and resolves to that
-page after the move) is kept untouched — even when another page whose path ends
-in NEW's (`x/<NEW>`) currently matches it by suffix before NEW exists. A fresh
-move with no matching marker still protects legitimate partial-path links to
-`x/<NEW>` under §4. Multi-file atomicity is absent, as `wire §6.5` says of
+the rest. Before committing any referrer that mints a NEW path under `write.lock`, the
+door durably records `(OLD, NEW)`, OLD's file identity, and the set of
+referring paths minting NEW in a per-move entry under `.meridian/move-journal/`
+(written via temp file + `fsync` + atomic `rename` + directory sync, read
+non-blocking without following symlinks, aborting before any write if the
+journal cannot be persisted); disambiguation-only rewrites commit ahead of
+rewrites that mint NEW. The entry is removed once OLD is renamed (or on a fresh
+move's full rollback, never wiping a prior interrupted run's entry or another
+move's entry), and stale entries whose OLD vanished or changed identity are
+ignored and pruned. When a retry of the same `(OLD, NEW)` matches that entry
+(verified again under `write.lock`), a path-bearing link in a recorded path
+whose spelling is already the full NEW path of a page this move carries (and
+resolves to that page after the move) is kept untouched — even when another
+page whose path ends in NEW's (`x/<NEW>`) currently matches it by suffix before
+NEW exists — while unrecorded files and fresh moves still protect legitimate
+partial-path links to `x/<NEW>` under §4. Multi-file atomicity is absent, as `wire §6.5` says of
 every multi-file write, and a rename-first order would have left the origin
 gone with no command that converges.
 
