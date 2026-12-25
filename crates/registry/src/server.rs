@@ -1983,29 +1983,86 @@ impl RunningServer {
         self.succession.release_singleton();
     }
 
-    /// Wait for in-flight commits on each served workspace, at most 5 s in
-    /// all, BEFORE removing the socket and releasing the singleton lock
-    /// (`docs/wire-contract.md` §8.1.1). First waits briefly (at most 1 s) for
-    /// exiting connections, then marks the registry stopping (so no detached
-    /// write door can start a new commit after its flock probe) and gives the
-    /// `write.lock` probes their own full 5 s budget, dropping each lock
-    /// immediately so no workspace stays write-locked past singleton release.
+    /// Wait for in-flight commits across all served workspaces BEFORE removing
+    /// the socket and releasing the singleton lock (`docs/wire-contract.md`
+    /// §8.1.1).
+    ///
+    /// First waits briefly (at most 1 s) for exiting connections, then marks
+    /// the registry stopping (so no detached write door can start a new commit
+    /// or enter its rename sequence after `mark_stopping`). Then polls every
+    /// ring workspace round-robin with an independent per-workspace budget so
+    /// no foreign or slow holder on one workspace can starve another:
+    /// - Foreign / non-commit holds (`detect`, `prime`, `backstop`, `handover`,
+    ///   or external processes) each get their own 5 s per-workspace budget.
+    /// - Our own commit holds (`door`, `run`) and any active multi-file
+    ///   [`fs::StagedSet::commit`] rename sequence are waited on up to 60 s so
+    ///   a planned stop never exits between two renames of a set.
     fn end_commits(&self) {
+        const WORKSPACE_BUDGET: Duration = Duration::from_secs(5);
+        const OWN_COMMIT_CAP: Duration = Duration::from_secs(60);
+        const POLL: Duration = Duration::from_millis(10);
+
         let _ = self.succession.wait_reading_drained(Duration::from_secs(1));
         self.registry.mark_stopping();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        for workspace in self.registry.ring_workspaces() {
-            if !workspace.join(".meridian/write.lock").exists() {
-                continue;
+        let started_all = Instant::now();
+        let mut pending: Vec<(fs::WorkspaceRoot, Instant)> = self
+            .registry
+            .ring_workspaces()
+            .into_iter()
+            .filter(|ws| ws.join(".meridian/write.lock").exists())
+            .map(|ws| (fs::WorkspaceRoot(ws), started_all))
+            .collect();
+
+        while !pending.is_empty() || fs::active_set_commits() > 0 {
+            let tick = Instant::now();
+            pending.retain(|(root, started)| match fs::WriteLock::acquire(root) {
+                Ok(lock) => {
+                    drop(lock);
+                    false
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    let elapsed = tick.saturating_duration_since(*started);
+                    let holder = fs::WriteLock::holder(root).map(|(name, _)| name);
+                    let is_own_commit = matches!(holder, Some("door" | "run"));
+                    let cap = if is_own_commit {
+                        OWN_COMMIT_CAP
+                    } else {
+                        WORKSPACE_BUDGET
+                    };
+                    if elapsed >= cap {
+                        timing::say!(
+                            "registry: stopping while a write is still in flight on {} (holder={}): {e}",
+                            root.0.display(),
+                            holder.unwrap_or("foreign/untimed")
+                        );
+                        false
+                    } else {
+                        true
+                    }
+                }
+                Err(e) => {
+                    timing::say!(
+                        "registry: stopping while a write is still in flight on {}: {e}",
+                        root.0.display()
+                    );
+                    false
+                }
+            });
+
+            if pending.is_empty()
+                && (fs::active_set_commits() == 0
+                    || tick.saturating_duration_since(started_all) >= OWN_COMMIT_CAP)
+            {
+                if fs::active_set_commits() > 0 {
+                    timing::say!(
+                        "registry: stopping while {} staged set commit(s) remain active after {} ms",
+                        fs::active_set_commits(),
+                        tick.saturating_duration_since(started_all).as_millis()
+                    );
+                }
+                break;
             }
-            let left = deadline.saturating_duration_since(Instant::now());
-            match fs::WriteLock::acquire_within(&fs::WorkspaceRoot(workspace.clone()), left) {
-                Ok(lock) => drop(lock),
-                Err(e) => timing::say!(
-                    "registry: stopping while a write is still in flight on {}: {e}",
-                    workspace.display()
-                ),
-            }
+            thread::sleep(POLL);
         }
     }
 
@@ -9390,6 +9447,440 @@ mod read_during_batch_apply_tests {
                 .contains("Y2 outside"),
             "outside edit Y2 must remain intact on disk"
         );
+        server.shutdown();
+    }
+
+    /// Regression for `first-read-stale-after-folder-rewrite`: when a warm
+    /// workspace root is deleted and rewritten from outside (`rm -rf ws &&
+    /// mkdir ws && write ...`), the very first named read (`read` / `toc`)
+    /// must fall through to the full pass and return the new root's current
+    /// `corpus_fingerprint` — both after `root_lost` arrives and immediately
+    /// before inotify delivers `DELETE_SELF` — so a guarded `splice` using
+    /// that read's `corpus_fingerprint` as `if_root` succeeds on the first
+    /// try, and a direct `splice` after a root rewrite folds onto the new
+    /// corpus rather than the retired one.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn first_read_after_outside_folder_rewrite_serves_current_corpus_fingerprint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("rewritten-ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("old.md"), "# Old\n\nold body\n").unwrap();
+        let ws = workspace::canonicalize(&ws).unwrap();
+
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let sock = server.socket_path().to_path_buf();
+
+        // Warm the workspace (populates both `domain_caches`, `feeds`, and `engines`).
+        let warm_read = call(
+            &sock,
+            &ws,
+            &json!({"op": "read", "path": "old.md", "sections": [wire::ReadSel::parse("Old")]}),
+        );
+        assert_eq!(warm_read["ok"], json!(true), "{warm_read}");
+        let old_fp = warm_read["body"]["fingerprint"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Case 1: Delete and rewrite the folder from outside, wait for inotify
+        // `root_lost` on Linux, then send a named `read` as the very first op.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let lost_feed = server.registry().live_feed(&ws).expect("live feed");
+        std::fs::remove_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(ws.join("graph")).unwrap();
+        std::fs::write(
+            ws.join("graph/source.md"),
+            "# Source\n\n## Q3\n\nship by August\n",
+        )
+        .unwrap();
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !lost_feed.root_lost() {
+                assert!(
+                    Instant::now() < deadline,
+                    "DELETE_SELF must mark the old feed root_lost"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        let (_, _, expected_fp1) =
+            fs::domain_snapshot_with_leaves(&fs::WorkspaceRoot(ws.clone())).unwrap();
+        assert_ne!(old_fp, expected_fp1.0);
+
+        let first_read = call(
+            &sock,
+            &ws,
+            &json!({"op": "read", "path": "graph/source.md", "sections": [wire::ReadSel::parse("Source/Q3")]}),
+        );
+        assert_eq!(first_read["ok"], json!(true), "{first_read}");
+        assert_eq!(
+            first_read["body"]["fingerprint"].as_str(),
+            Some(expected_fp1.0.as_str()),
+            "first read after outside folder rewrite must return current corpus_fingerprint, not old {old_fp}: {first_read}"
+        );
+
+        // A guarded splice using the token from that first read must succeed on the first try.
+        let guarded_put = call(
+            &sock,
+            &ws,
+            &json!({
+                "op": "splice",
+                "path": "graph/source.md",
+                "if_root": expected_fp1.0,
+                "edits": [{
+                    "target": {"hpath": [{"h": "Source"}, {"h": "Q3"}]},
+                    "edit": {"match": {"old": "ship by August", "new": "shipped"}},
+                }],
+            }),
+        );
+        assert_eq!(guarded_put["ok"], json!(true), "{guarded_put}");
+
+        // Case 2: Immediate delete-and-rewrite WITHOUT waiting for inotify,
+        // followed by a named `toc` — must also return the new root's fingerprint.
+        std::fs::remove_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(ws.join("tasks")).unwrap();
+        std::fs::write(
+            ws.join("tasks/card.md"),
+            "---\nstatus: todo\n---\n\n# Card\n\nbody\n",
+        )
+        .unwrap();
+        let (_, _, expected_fp2) =
+            fs::domain_snapshot_with_leaves(&fs::WorkspaceRoot(ws.clone())).unwrap();
+        let first_toc = call(&sock, &ws, &json!({"op": "toc", "path": "tasks/card.md"}));
+        assert_eq!(first_toc["ok"], json!(true), "{first_toc}");
+        assert_eq!(
+            first_toc["body"]["fingerprint"].as_str(),
+            Some(expected_fp2.0.as_str()),
+            "immediate toc after outside folder rewrite must return current corpus_fingerprint: {first_toc}"
+        );
+
+        // Case 3: Delete-and-rewrite back to the exact same bytes as Case 1
+        // followed immediately by a direct unguarded `splice` (no prior read).
+        std::fs::remove_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(ws.join("graph")).unwrap();
+        std::fs::write(
+            ws.join("graph/source.md"),
+            "# Source\n\n## Q3\n\nship by August\n",
+        )
+        .unwrap();
+        let direct_put = call(
+            &sock,
+            &ws,
+            &json!({
+                "op": "splice",
+                "path": "graph/source.md",
+                "force": true,
+                "edits": [{
+                    "target": {"hpath": [{"h": "Source"}, {"h": "Q3"}]},
+                    "edit": {"match": {"old": "ship by August", "new": "shipped directly"}},
+                }],
+            }),
+        );
+        assert_eq!(direct_put["ok"], json!(true), "{direct_put}");
+        let (_, _, expected_fp3_after) =
+            fs::domain_snapshot_with_leaves(&fs::WorkspaceRoot(ws.clone())).unwrap();
+        assert_eq!(
+            direct_put["body"]["fingerprint_after"].as_str(),
+            Some(expected_fp3_after.0.as_str()),
+            "direct splice after folder rewrite must fold onto the new root: {direct_put}"
+        );
+
+        server.shutdown();
+    }
+
+    /// Review P1 (1) regression: under `FeedSlot::Failed`, deleting and
+    /// rewriting a workspace root with IDENTICAL content keeps the same
+    /// corpus `at_fingerprint` while changing the Unix `(dev, ino)` root
+    /// identity. `enter_warm_flight_until` must not adopt the stale-`root_id`
+    /// engine; rebuilding must stamp the new `root_id` so subsequent named
+    /// reads return to the fast path rather than looping in `FullPass`.
+    #[cfg(unix)]
+    #[test]
+    fn failed_feed_identical_content_folder_rewrite_rebuilds_engine_root_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("rewritten-same-content");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.md"), "# A\n\nidentical body\n").unwrap();
+        let ws = workspace::canonicalize(&ws).unwrap();
+
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let reg = server.registry();
+        let sock = server.socket_path().to_path_buf();
+
+        let warm = call(
+            &sock,
+            &ws,
+            &json!({"op": "read", "path": "a.md", "sections": [wire::ReadSel::parse("A")]}),
+        );
+        assert_eq!(warm["ok"], json!(true), "{warm}");
+        let old_root_id = reg
+            .engine_snapshot(&ws)
+            .expect("warm engine")
+            .root_id()
+            .expect("unix root_id");
+
+        // Switch workspace to FeedSlot::Failed (unwatched).
+        reg.fail_feed(&ws);
+
+        // Delete and recreate with byte-identical content (same corpus fingerprint,
+        // new directory inode — keep the old inode pinned via a temp dir if the
+        // filesystem reuses freed inodes immediately).
+        let old_dir_pin = tmp.path().join("pin-old-dir");
+        std::fs::rename(&ws, &old_dir_pin).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.md"), "# A\n\nidentical body\n").unwrap();
+        let new_root_id = crate::feed::dir_identity(&ws).unwrap();
+        assert_ne!(
+            old_root_id, new_root_id,
+            "precondition: recreated root must have a distinct (dev, ino)"
+        );
+
+        let after = call(
+            &sock,
+            &ws,
+            &json!({"op": "read", "path": "a.md", "sections": [wire::ReadSel::parse("A")]}),
+        );
+        assert_eq!(after["ok"], json!(true), "{after}");
+        let updated_root_id = reg.engine_snapshot(&ws).expect("rebuilt engine").root_id();
+        assert_eq!(
+            updated_root_id,
+            Some(new_root_id),
+            "identical-content rewrite under FeedSlot::Failed must stamp the new root_id, not adopt the stale engine"
+        );
+        // R2 P1 (1): the rebuilt workspace must ALSO refresh `memo_root_ids`
+        // so the very next named read hits the fast path rather than looping
+        // permanently in `FullPass`.
+        assert!(
+            !matches!(
+                reg.resolve_named_read_fast_path(&ws, Path::new("a.md"), NamedReadPins::Skip),
+                crate::registry::NamedReadFastPath::FullPass
+            ),
+            "subsequent named read after FeedSlot::Failed rewrite must return to the fast path, not loop in FullPass"
+        );
+        drop(old_dir_pin);
+        server.shutdown();
+    }
+
+    /// Review P1 (2) regression: under `FeedSlot::Failed` (`feed` is `None`),
+    /// deleting and rewriting a workspace root without a previously indexed
+    /// file (`ghost.md`), followed immediately by a direct forced `splice`,
+    /// must retire the stale `DomainCache` instead of folding onto ghost
+    /// leaves from the deleted root and returning a wrong `fingerprint_after`.
+    #[cfg(unix)]
+    #[test]
+    fn failed_feed_direct_splice_after_folder_rewrite_drops_ghost_leaves() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("rewritten-failed-feed");
+        std::fs::create_dir_all(ws.join("graph")).unwrap();
+        std::fs::write(ws.join("ghost.md"), "# Ghost\n\nold file\n").unwrap();
+        std::fs::write(
+            ws.join("graph/source.md"),
+            "# Source\n\n## Q3\n\nship by August\n",
+        )
+        .unwrap();
+        let ws = workspace::canonicalize(&ws).unwrap();
+
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let reg = server.registry();
+        let sock = server.socket_path().to_path_buf();
+
+        // Warm the workspace (populates DomainCache with both ghost.md and graph/source.md).
+        let warm = call(
+            &sock,
+            &ws,
+            &json!({"op": "read", "path": "graph/source.md", "sections": [wire::ReadSel::parse("Source/Q3")]}),
+        );
+        assert_eq!(warm["ok"], json!(true), "{warm}");
+
+        // Switch workspace to FeedSlot::Failed so cache_within sees feed == None.
+        reg.fail_feed(&ws);
+
+        // Replace the folder from outside without ghost.md (rename aside to guarantee
+        // a distinct directory inode even on aggressive inode-reusing filesystems).
+        let old_dir_pin = tmp.path().join("pin-old-dir");
+        std::fs::rename(&ws, &old_dir_pin).unwrap();
+        std::fs::create_dir_all(ws.join("graph")).unwrap();
+        std::fs::write(
+            ws.join("graph/source.md"),
+            "# Source\n\n## Q3\n\nship by August\n",
+        )
+        .unwrap();
+
+        // Direct forced splice with no prior read must fold onto the new root alone.
+        let direct_put = call(
+            &sock,
+            &ws,
+            &json!({
+                "op": "splice",
+                "path": "graph/source.md",
+                "force": true,
+                "edits": [{
+                    "target": {"hpath": [{"h": "Source"}, {"h": "Q3"}]},
+                    "edit": {"match": {"old": "ship by August", "new": "shipped"}},
+                }],
+            }),
+        );
+        assert_eq!(direct_put["ok"], json!(true), "{direct_put}");
+        let (_, _, expected_fp_after) =
+            fs::domain_snapshot_with_leaves(&fs::WorkspaceRoot(ws.clone())).unwrap();
+        assert_eq!(
+            direct_put["body"]["fingerprint_after"].as_str(),
+            Some(expected_fp_after.0.as_str()),
+            "direct splice under FeedSlot::Failed after folder rewrite must not include deleted ghost.md in fingerprint_after: {direct_put}"
+        );
+        drop(old_dir_pin);
+        server.shutdown();
+    }
+
+    /// Review R3 P1 (1) regression: an op arriving during an `rm -rf`/`mkdir`
+    /// ENOENT gap after a live feed loses its root must NOT persist sticky
+    /// `FeedSlot::Failed` when `FeedSlot::start` sees the missing directory;
+    /// once the directory is recreated, the next op arms a fresh live feed.
+    #[cfg(unix)]
+    #[test]
+    fn removed_root_during_gap_does_not_stick_failed_feed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("gap-ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.md"), "# A\n\nbody\n").unwrap();
+        let ws = workspace::canonicalize(&ws).unwrap();
+
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let reg = server.registry();
+        let sock = server.socket_path().to_path_buf();
+
+        let warm = call(
+            &sock,
+            &ws,
+            &json!({"op": "read", "path": "a.md", "sections": [wire::ReadSel::parse("A")]}),
+        );
+        assert_eq!(warm["ok"], json!(true), "{warm}");
+        assert!(reg.live_feed(&ws).is_some(), "precondition: live feed");
+
+        std::fs::remove_dir_all(&ws).unwrap();
+
+        let during_gap = call(
+            &sock,
+            &ws,
+            &json!({"op": "read", "path": "a.md", "sections": [wire::ReadSel::parse("A")]}),
+        );
+        assert_eq!(during_gap["ok"], json!(false), "{during_gap}");
+        assert!(
+            reg.unwatched().is_none(),
+            "ENOENT gap must not persist sticky FeedSlot::Failed: {:?}",
+            reg.unwatched()
+        );
+
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.md"), "# A\n\nrecreated\n").unwrap();
+        let after = call(
+            &sock,
+            &ws,
+            &json!({"op": "read", "path": "a.md", "sections": [wire::ReadSel::parse("A")]}),
+        );
+        assert_eq!(after["ok"], json!(true), "{after}");
+        assert!(
+            reg.live_feed(&ws).is_some(),
+            "recreated workspace after ENOENT gap must arm a fresh live feed"
+        );
+        assert!(reg.unwatched().is_none());
+        server.shutdown();
+    }
+
+    /// Review R3 P1 (2) regression: if the workspace root is replaced after
+    /// `cookie_barrier` returns `Seen` and before `currency_pass_until`'s
+    /// vouched arm returns, the vouched arm must decline vouch, retire the
+    /// feed, re-borrow on the new root, and sweep the new corpus rather than
+    /// returning `Ok(CurrencyPass)` on the retired cache.
+    #[cfg(unix)]
+    #[test]
+    fn vouched_currency_pass_never_returns_ok_on_replaced_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("vouched-replaced-ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.md"), "# A\n\nv1\n").unwrap();
+        let ws = workspace::canonicalize(&ws).unwrap();
+
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let reg = server.registry();
+        let sock = server.socket_path().to_path_buf();
+
+        let warm = call(&sock, &ws, &json!({"op": "read", "path": "a.md"}));
+        assert_eq!(warm["ok"], json!(true), "{warm}");
+        let old_feed = reg.live_feed(&ws).expect("live feed");
+
+        std::fs::write(ws.join("a.md"), "# A\n\nv2\n").unwrap();
+        old_feed.note_dirty([Path::new("a.md")]);
+        let (arrived_tx, arrived_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        *reg.pause_in_feed_apply.lock().unwrap() = Some((ws.clone(), arrived_tx, release_rx));
+
+        let old_dir_pin = tmp.path().join("pin-old-dir");
+        let (_, expected_new_fp) = std::thread::scope(|s| {
+            let reader = s.spawn(|| reg.warm_generation(&ws));
+            arrived_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("currency_pass_until must park in apply_pending_and_lock");
+            std::fs::rename(&ws, &old_dir_pin).unwrap();
+            std::fs::create_dir_all(&ws).unwrap();
+            std::fs::write(ws.join("new.md"), "# New\n\nreplacement\n").unwrap();
+            let (_, _, expected_fp) =
+                fs::domain_snapshot_with_leaves(&fs::WorkspaceRoot(ws.clone())).unwrap();
+            let _ = release_tx.send(());
+            let (_, engine) = reader.join().unwrap().expect("warm_generation");
+            (engine, expected_fp)
+        });
+        assert_eq!(
+            reg.engine_snapshot(&ws).expect("engine").at_fingerprint,
+            expected_new_fp,
+            "vouched currency_pass_until must not return old root after replacement"
+        );
+        drop(old_dir_pin);
+        server.shutdown();
+    }
+
+    /// Review R3 row (3) regression: `door_observation` on a replaced root
+    /// must retire the dead feed/memo immediately and return `WouldBlock`
+    /// without leaving the dead-inode watcher published for later doors.
+    #[cfg(unix)]
+    #[test]
+    fn door_observation_retires_replaced_root_and_returns_would_block() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("door-obs-replaced-ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.md"), "# A\n\nv1\n").unwrap();
+        let ws = workspace::canonicalize(&ws).unwrap();
+
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let reg = server.registry();
+        let sock = server.socket_path().to_path_buf();
+
+        let warm = call(&sock, &ws, &json!({"op": "read", "path": "a.md"}));
+        assert_eq!(warm["ok"], json!(true), "{warm}");
+        let old_feed = reg.live_feed(&ws).expect("live feed");
+        let cache = reg
+            .write_door_cache_within(&ws, Duration::from_secs(5))
+            .unwrap();
+
+        let old_dir_pin = tmp.path().join("pin-old-dir");
+        std::fs::rename(&ws, &old_dir_pin).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.md"), "# A\n\nv1\n").unwrap();
+
+        let err = reg
+            .door_observation(&ws, &cache, Duration::from_secs(5))
+            .expect_err(
+                "door_observation must refuse replaced root so caller retries on fresh pair",
+            );
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock, "{err}");
+        assert!(
+            !reg.live_feed(&ws)
+                .is_some_and(|cur| std::sync::Arc::ptr_eq(&cur, &old_feed)),
+            "door_observation must retire the dead-inode watcher"
+        );
+        drop(old_dir_pin);
         server.shutdown();
     }
 }
