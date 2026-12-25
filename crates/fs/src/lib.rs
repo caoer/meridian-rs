@@ -10556,6 +10556,140 @@ mod tests {
         );
     }
 
+    /// PR #651 R3 P1 (receipt ordering): `PendingDirSyncs` must flush every
+    /// content parent directory BEFORE a dependent receipt directory even when
+    /// the receipt directory sorts lexicographically earlier (`a_receipts` <
+    /// `z_notes`) or also held an earlier content member.
+    #[test]
+    fn pending_dir_syncs_flushes_prerequisites_before_dependent_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = WorkspaceRoot(dir.path().to_path_buf());
+        fs::create_dir_all(dir.path().join("a_receipts")).unwrap();
+        fs::create_dir_all(dir.path().join("z_notes")).unwrap();
+        let rels = vec![
+            PathBuf::from("a_receipts/other.md"),
+            PathBuf::from("z_notes/doc.md"),
+        ];
+        for rel in &rels {
+            fs::write(dir.path().join(rel), SET_S0).unwrap();
+        }
+        let owned = set_batches(&rels);
+        let members = set_members(&rels, &owned);
+        let receipt_path = Path::new("a_receipts/log.md");
+        fs::write(dir.path().join(receipt_path), RECEIPT_OLD).unwrap();
+        let append = receipt_append();
+        let staged = stage_set(&root, &members, Some((receipt_path, &append))).unwrap();
+
+        let synced = std::sync::Arc::new(std::sync::Mutex::new(Vec::<PathBuf>::new()));
+        let hook_synced = std::sync::Arc::clone(&synced);
+        super::with_on_fsync_dir(
+            move |p| hook_synced.lock().unwrap().push(p.to_path_buf()),
+            || {
+                let pending = staged.commit_defer_dir_sync().unwrap();
+                assert!(
+                    synced.lock().unwrap().is_empty(),
+                    "same-mount set+receipt dir fsyncs must stay deferred until flush()"
+                );
+                pending.flush();
+            },
+        );
+        let dirs = synced.lock().unwrap();
+        assert_eq!(
+            dirs.as_slice(),
+            &[dir.path().join("z_notes"), dir.path().join("a_receipts")],
+            "prerequisite content dir z_notes must flush strictly before dependent receipt dir a_receipts"
+        );
+    }
+
+    /// PR #651 R3 P1 (leading promotion G3 barrier): `commit_with_leading_defer_dir_sync`
+    /// must flush the leading anchor promotion's parent directory BEFORE
+    /// renaming the dependent pinning page, even when the pinning dir sorts
+    /// lexicographically earlier (`a_pin` < `z_target`).
+    #[test]
+    fn leading_promotion_flushes_target_dir_before_pinning_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = WorkspaceRoot(dir.path().to_path_buf());
+        fs::create_dir_all(dir.path().join("a_pin")).unwrap();
+        fs::create_dir_all(dir.path().join("z_target")).unwrap();
+        fs::write(dir.path().join("a_pin/card.md"), SET_S0).unwrap();
+        fs::write(dir.path().join("z_target/spec.md"), SET_S0).unwrap();
+
+        let pin_batch = set_validated("pinned");
+        let pin_cand = model::candidate_of_batch("a_pin/card.md", &pin_batch);
+        let staged_pin = stage_batch(
+            &root,
+            Path::new("a_pin/card.md"),
+            None,
+            &pin_batch,
+            SET_S0.as_bytes(),
+            &pin_cand,
+        )
+        .unwrap();
+        let promo_cand = model::candidate_of_batch("z_target/spec.md", &set_validated("promoted"));
+        let staged_promo = stage_replace(
+            &root,
+            Path::new("z_target/spec.md"),
+            SET_S0.as_bytes(),
+            &promo_cand,
+        )
+        .unwrap();
+
+        let events =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::<(&'static str, PathBuf)>::new()));
+        let rename_events = std::sync::Arc::clone(&events);
+        let sync_events = std::sync::Arc::clone(&events);
+        super::with_on_fsync_dir(
+            move |p| {
+                sync_events
+                    .lock()
+                    .unwrap()
+                    .push(("fsync_dir", p.to_path_buf()));
+            },
+            || {
+                with_before_rename(
+                    move |p| {
+                        rename_events
+                            .lock()
+                            .unwrap()
+                            .push(("rename", p.to_path_buf()));
+                    },
+                    || {
+                        let pending = staged_pin
+                            .commit_with_leading_defer_dir_sync(
+                                vec![staged_promo],
+                                Vec::new(),
+                                Vec::new(),
+                            )
+                            .unwrap();
+                        pending.flush();
+                    },
+                );
+            },
+        );
+
+        let log = events.lock().unwrap();
+        let target_sync = log
+            .iter()
+            .position(|(kind, p)| *kind == "fsync_dir" && *p == dir.path().join("z_target"))
+            .expect("z_target dir must be fsync'd");
+        let pin_rename = log
+            .iter()
+            .position(|(kind, p)| *kind == "rename" && *p == dir.path().join("a_pin/card.md"))
+            .expect("a_pin/card.md must be renamed");
+        let pin_sync = log
+            .iter()
+            .position(|(kind, p)| *kind == "fsync_dir" && *p == dir.path().join("a_pin"))
+            .expect("a_pin dir must be fsync'd");
+        assert!(
+            target_sync < pin_rename,
+            "leading promotion dir z_target must fsync BEFORE pinning page rename; log={log:?}"
+        );
+        assert!(
+            pin_rename < pin_sync,
+            "pinning page dir a_pin must fsync after its rename; log={log:?}"
+        );
+    }
+
     /// Run `body` with `hook` invoked right before each OS rename on this
     /// thread, clearing the slot even on panic.
     fn with_before_rename<T>(hook: impl FnMut(&Path) + 'static, body: impl FnOnce() -> T) -> T {
