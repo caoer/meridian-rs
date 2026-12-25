@@ -174,6 +174,35 @@ impl<K, V> GenerationMap<K, V> {
         }
     }
 
+    /// Iterate entries in ascending key order starting at the first key
+    /// `>= start`, descending in `O(log N)` without visiting earlier pages.
+    #[must_use]
+    pub fn range_from<Q: Ord + ?Sized>(&self, start: &Q) -> Iter<'_, K, V>
+    where
+        K: Borrow<Q>,
+    {
+        let mut pages = Vec::new();
+        let mut page = self.root.as_ref();
+        loop {
+            match page {
+                Page::Leaf(rows) => {
+                    let i = rows.partition_point(|(k, _)| k.borrow() < start);
+                    return Iter {
+                        pages,
+                        rows: rows[i..].iter(),
+                    };
+                }
+                Page::Branch(rows) => {
+                    let i = child(rows, start);
+                    for (_, sibling) in rows[i + 1..].iter().rev() {
+                        pages.push(sibling.as_ref());
+                    }
+                    page = rows[i].1.as_ref();
+                }
+            }
+        }
+    }
+
     pub fn keys(&self) -> impl Iterator<Item = &K> {
         self.iter().map(|(k, _)| k)
     }
@@ -561,5 +590,27 @@ mod tests {
         assert!(extra > 0 && extra < total / 10, "{extra} / {total}");
         assert_eq!(original[&1234], 1234);
         assert_eq!(next[&1234], 7);
+    }
+
+    #[test]
+    fn range_from_enumerates_path_prefix_in_order() {
+        use std::path::PathBuf;
+
+        let mut map: GenerationMap<PathBuf, u8> = GenerationMap::new();
+        for i in 0..200 {
+            map.insert(PathBuf::from(format!("a/p{i:03}.md")), 1);
+            map.insert(PathBuf::from(format!("drafts/d{i:03}.md")), 2);
+            map.insert(PathBuf::from(format!("drafts-other/x{i:03}.md")), 3);
+            map.insert(PathBuf::from(format!("z/q{i:03}.md")), 4);
+        }
+        let dir = PathBuf::from("drafts");
+        let under: Vec<&PathBuf> = map
+            .range_from(dir.as_path())
+            .take_while(|(p, _)| p.starts_with(&dir))
+            .map(|(p, _)| p)
+            .collect();
+        assert_eq!(under.len(), 200);
+        assert_eq!(under[0], &PathBuf::from("drafts/d000.md"));
+        assert_eq!(under[199], &PathBuf::from("drafts/d199.md"));
     }
 }

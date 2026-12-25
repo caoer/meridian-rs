@@ -7288,7 +7288,7 @@ impl Registry {
     /// appended the newer generation, and an older append would move the pin
     /// back. Latency only: a skipped or failed append leaves the cache where
     /// it was, and the next call's pin check appends as before.
-    fn prewarm_sql(&self, workspace: &Path, engine: &Arc<WorkspaceEngine>) {
+    pub(crate) fn prewarm_sql(&self, workspace: &Path, engine: &Arc<WorkspaceEngine>) {
         if fs::caller::check().is_err() {
             return;
         }
@@ -7309,10 +7309,15 @@ impl Registry {
             let current = self
                 .engine_snapshot(workspace)
                 .is_some_and(|now| Arc::ptr_eq(&now, engine));
-            if !current || guard.is_retired() {
+            if !current || guard.is_retired() || guard.synced_seq() > engine.generation_seq() {
                 return Ok(None);
             }
-            crate::sql_op::append_escalating(self, &mut guard, append)
+            let res = crate::sql_op::append_escalating(self, &mut guard, append);
+            if res.is_ok() {
+                guard.record_synced_seq(engine.generation_seq());
+                self.record_sql_synced_seq(workspace, engine.generation_seq());
+            }
+            res
         });
     }
 
