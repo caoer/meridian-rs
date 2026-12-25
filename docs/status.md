@@ -1168,9 +1168,11 @@ worktree the daemon does not hold, they run through the daemon's held checkout
 of the same repository (`sql_worktree`, `wire-contract.md` § A.11.1), which
 reads the worktree, answers from its own projection with the differing pages
 laid over it, and registers nothing. When neither serves (no held checkout, no
-daemon, a daemon without the cap, or a worktree that differs by more than the
-op's bound), the check falls back to the in-process corpus build so corpus-wide
-rules never answer falsely from a partial tree. A pin target that is not a served page at its
+daemon, a daemon without the cap, a worktree that differs by more than the op's
+bound, or any refusal or lost answer of `sql_worktree`, named in one stderr
+line), the check falls back to the in-process corpus build so corpus-wide rules
+never answer falsely from a partial tree and the held checkout's own fault never
+fails a worktree's check. A pin target that is not a served page at its
 exact path (in the worktree, or in the index under `--staged`) is resolved by
 the resolver's own rules — path tail, basename, then frontmatter alias — over
 every page name of its root, tracked or not, and only the pages that can answer

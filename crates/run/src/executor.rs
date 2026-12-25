@@ -1413,6 +1413,7 @@ pub fn apply_under(
 
     // 8. THE commit — the only write, atomic, two files (§6.5 crash window
     // accepted: content-without-receipt recovers by re-derive + lint).
+    let land = timing::op::phase("run.land");
     fs::apply_batch(
         root,
         Path::new(req.page),
@@ -1431,6 +1432,7 @@ pub fn apply_under(
     .map_err(|e| ExecError::Io {
         reason: e.to_string(),
     })?;
+    land.stop();
 
     // 8b. Offer the committed batch to the host's frame mint — still under
     // the flock, so the ring advances before any detect cycle can observe

@@ -45,7 +45,7 @@ root refuses `cross_root` with nothing moved. The §1 path law of `addr`
 
 Refusals, each exit 1 with nothing written: OLD absent (`file_not_found`); NEW
 occupied — a file already there, or the into-form landing on an existing path
-(`bad_path`); NEW inside OLD, or equal to it (`bad_path`); OLD or NEW under an
+(`bad_path`); NEW below a file (`bad_path`); NEW inside OLD, or equal to it (`bad_path`); OLD or NEW under an
 immutable prefix (§6, `bad_path`); the ambiguity class (§5); the workspace
 write lock still held by another writer at the end of the door's wait for it,
 or a corpus that kept moving under the plan (`workspace_busy`, §8).
@@ -279,20 +279,27 @@ preset lane still refuses (`addr §4.6`): it selects the workspace the way a
 
 ## §9 Crash honesty
 
-Order: every referring page is rewritten first — one atomic replace each, tmp
-+ fsync + rename — and the rename of OLD is the last act. A crash before the
-last act leaves rewritten links naming a NEW that does not exist yet: visible
-as dangling, repaired by running the same command again, whose plan finds
-nothing left to rewrite and performs the rename. A crash mid-rewrite leaves
-some pages rewritten; the re-run rewrites the rest. Multi-file atomicity is
-absent, as `wire §6.5` says of every multi-file write, and a rename-first order
-would have left the origin gone with no command that converges.
+Order: NEW's directory is made, then every referring page is rewritten — one
+atomic replace each, tmp + fsync + rename — and the rename of OLD is the last
+act. A crash before the last act leaves rewritten links naming a NEW that does
+not exist yet: visible as dangling, repaired by running the same command again,
+whose plan finds nothing left to rewrite and performs the rename. A crash
+mid-rewrite leaves some pages rewritten; the re-run rewrites the rest.
+Multi-file atomicity is absent, as `wire §6.5` says of every multi-file write,
+and a rename-first order would have left the origin gone with no command that
+converges.
 
 Each rewritten page and canvas is compared with the bytes its plan indexed
 immediately before it is replaced. A file some writer outside the lock changed in that
 moment is not overwritten: when nothing has landed yet the door plans again;
 when some pages have, it refuses, says how many, and the same command run again
 converges as above.
+
+The rename never replaces what is at NEW: a file a writer outside the lock put
+there after the check stays, and the door refuses `bad_path`, says how many
+files already name NEW, and finishes on a second run once NEW is free. A
+failure after the rename — a directory sync, the read-back — is an error that
+says OLD was moved: the move stands and is not to be run again.
 
 ## §10 Jurisdiction and stated limits
 

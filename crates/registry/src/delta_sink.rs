@@ -99,7 +99,8 @@ impl<'a> RingSink<'a> {
 /// `root_after` from the commit's own overlay, the write doors' own
 /// ([`wire_serve::write::overlay_reserved`]): the page's committed bytes and
 /// the receipt's, a domain config first with the rules it states. No walk, no
-/// corpus read. With it, whether the commit moved the domain scope.
+/// corpus read. Captures commit follow evidence under the same instrumented
+/// memo hold (`memo.wait`).
 ///
 /// The bytes landed before this hold began, so another process may have
 /// written the same file since, and a borrower may have absorbed that newer
@@ -107,13 +108,15 @@ impl<'a> RingSink<'a> {
 /// over it. Each member written is therefore read again in the same hold
 /// ([`feed::apply`]), after the commit's root is folded: the root and
 /// the journal keep the commit's leaf, and the memo ends on the file's.
-fn overlaid_root(
+fn overlay_and_prepare<'a>(
     registry: &Registry,
     root: &fs::WorkspaceRoot,
+    plane: &'a DoorPlane<'a>,
     cache: &Arc<Mutex<fs::DomainCache>>,
     facts: &CommitFacts<'_>,
     receipt_after: Option<&model::Document>,
-) -> Result<(Root, bool), String> {
+    root_before: &Root,
+) -> Result<Option<(Root, wire_serve::seq::Publish<'a>)>, String> {
     let mut written = vec![(facts.page, facts.after.raw.as_str())];
     if let (Some(rp), Some(doc)) = (facts.receipt_path, receipt_after) {
         written.push((rp, doc.raw.as_str()));
@@ -123,18 +126,27 @@ fn overlaid_root(
         .map(|(rel, _)| PathBuf::from(rel))
         .filter(|rel| feed::member_candidate(rel))
         .collect();
-    let mut memo = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut memo = fs::lock_memo(cache);
     wire_serve::write::overlay_reserved(&mut memo, &written).map_err(|e| format!("{e:?}"))?;
     let folded = memo.chain_root().map_err(|e| e.to_string());
     let rescoped = memo.overlay_rescope().is_some();
     let reread = feed::apply(root, &mut memo, feed::Pending::Paths(members));
+    let prepared = folded.map(|folded| {
+        let root_after = Root(folded.0);
+        if *root_before == root_after && !rescoped {
+            None
+        } else {
+            let publish = plane.prepare_commit(&mut memo);
+            Some((root_after, publish))
+        }
+    });
     drop(memo);
     if let feed::Applied::Sweep(cause) = reread
         && let Some(feed) = registry.feed_of(&root.0, cache)
     {
         feed.note_rescan(cause);
     }
-    Ok((Root(folded?.0), rescoped))
+    prepared
 }
 
 impl DeltaSink for RingSink<'_> {
@@ -189,20 +201,34 @@ impl DeltaSink for RingSink<'_> {
             },
             None => None,
         };
-        let (root_after, rescoped) =
-            match overlaid_root(self.registry, root, cache, facts, receipt_after.as_ref()) {
-                Ok(r) => r,
-                Err(e) => {
-                    timing::say!("registry: run delta mint (commit overlay): {e}");
-                    return;
-                }
-            };
         let root_before = Root(facts.root_before.0.clone());
-        // No root advance, no Delta (§7.1), unless the rules moved and no leaf
-        // with them: the frame tells that (§ A.9).
-        if root_before == root_after && !rescoped {
-            return;
-        }
+        let plane = DoorPlane::new(self.registry, root, ring, cache);
+        let overlay = timing::op::phase("write.overlay");
+        let prepared = match overlay_and_prepare(
+            self.registry,
+            root,
+            &plane,
+            cache,
+            facts,
+            receipt_after.as_ref(),
+            &root_before,
+        ) {
+            Ok(Some(prepared)) => {
+                overlay.stop();
+                prepared
+            }
+            Ok(None) => {
+                overlay.stop();
+                return;
+            }
+            Err(e) => {
+                overlay.stop();
+                timing::say!("registry: run delta mint (commit overlay): {e}");
+                return;
+            }
+        };
+        let (root_after, publish) = prepared;
+        let commit = timing::op::phase("write.commit");
         let files = wire_serve::write::commit_delta_files(
             facts.page,
             facts.before,
@@ -216,7 +242,6 @@ impl DeltaSink for RingSink<'_> {
         // no allocation gap exists on this producer. The plane records the
         // frame and moves the baseline onto its `root_after` — no second
         // observation.
-        let plane = DoorPlane::new(self.registry, root, ring, cache);
         let seq = plane.allocate(&root_before, &root_after, &files);
         let frame = wire_serve::write::assemble_delta(
             seq,
@@ -226,7 +251,8 @@ impl DeltaSink for RingSink<'_> {
             facts.now.map(str::to_owned),
             files,
         );
-        plane.committed(&frame);
+        publish(&frame);
+        commit.stop();
     }
 }
 

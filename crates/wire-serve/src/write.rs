@@ -274,7 +274,7 @@ pub fn door_memo_refusal(e: &std::io::Error) -> Box<ErrorBody> {
 /// Wire `io_error` — only reachable as a caller-order defect (an overlay
 /// before any observation), refused rather than guessed around.
 fn overlaid_root(cache: &WriteCache) -> Result<Root, Box<ErrorBody>> {
-    let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut cache = fs::lock_memo(cache);
     cache
         .chain_root()
         .map(|folded| Root(folded.0))
@@ -445,7 +445,7 @@ fn check_guards_precedence(
 /// # Errors
 /// As [`overlaid_root`] (an overlay needs an observed baseline).
 pub fn overlay_written(cache: &WriteCache, written: &[(&str, &str)]) -> Result<(), Box<ErrorBody>> {
-    let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut cache = fs::lock_memo(cache);
     overlay_reserved(&mut cache, written)
 }
 
@@ -491,7 +491,7 @@ fn scope_after(rel: &str, text: Option<&str>) -> Option<fs::domain::Scope> {
 /// Own-write overlay, removal half.
 fn overlay_unlinked(cache: &WriteCache, rel: &str) -> Result<(), Box<ErrorBody>> {
     let path = FsPath::new(rel);
-    let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut cache = fs::lock_memo(cache);
     match scope_after(rel, None) {
         Some(scope) => cache.overlay_config(path, None, scope),
         None => cache.overlay_remove(path),
@@ -3644,7 +3644,8 @@ pub fn create_with_cache(
         if birth_mw.used_sql && birth_mw.sql_head.as_ref() != Some(&root_before) {
             drift_path = Some(args.path.clone());
         }
-        if drift_path.is_none() {
+        if drift_path.is_none() && !birth_mw.read_files.is_empty() {
+            let drift = timing::op::phase("write.drift");
             for (rel, expected) in &birth_mw.read_files {
                 if rel == &args.path.0 {
                     continue;
@@ -3656,6 +3657,7 @@ pub fn create_with_cache(
                     break;
                 }
             }
+            drift.stop();
         }
         if let Some(conflict_path) = drift_path {
             drop(flock);
@@ -3690,10 +3692,12 @@ pub fn create_with_cache(
         // The if_absent CAS lives at the disk edge: an occupied path is
         // `AlreadyExists`, mapped to `cas_mismatch{expected:absent,
         // actual:occupant-rev}` (row 13, recovery refresh).
+        let land = timing::op::phase("write.land");
         let land_result = match staged {
             Some(staged) => staged.commit(),
             None => fs::create_file(root, fs_path, &after_doc),
         };
+        land.stop();
         if let Err(e) = land_result {
             return Err(match e.kind() {
                 ErrorKind::AlreadyExists => cas_mismatch(
@@ -3703,11 +3707,20 @@ pub fn create_with_cache(
                 _ => io_to_wire(&e),
             });
         }
-        // The birth is this commit's own write: overlay the born leaf, and if
-        // it is a domain config, impose that membership on current leaves.
-        overlay_written(&door.cache, &[(&args.path.0, after_doc.raw())])?;
-        let root_after = overlaid_root(&door.cache)?;
+        // The birth is this commit's own write: overlay the born leaf, fold
+        // the chain root, and capture commit follow evidence under one
+        // instrumented memo hold (`memo.wait`).
+        let overlay = timing::op::phase("write.overlay");
+        let (root_after, publish) = {
+            let mut memo = fs::lock_memo(&door.cache);
+            overlay_reserved(&mut memo, &[(&args.path.0, after_doc.raw())])?;
+            let root_after = Root(memo.chain_root().map_err(|e| io_refusal(e.to_string()))?.0);
+            let publish = seq.map(|sink| sink.prepare_commit(&mut memo));
+            (root_after, publish)
+        };
+        overlay.stop();
 
+        let commit = timing::op::phase("write.commit");
         let committed = birth_death_delta(
             seq,
             &flock,
@@ -3719,7 +3732,10 @@ pub fn create_with_cache(
             model::delta::file_delta(None, Some(after_doc.document())).as_ref(),
         );
         // Under the flock, after the last fallible step — see `splice`.
-        crate::seq::committed(seq, &flock, &committed);
+        if let Some(publish) = publish {
+            publish(&committed);
+        }
+        commit.stop();
         return Ok(CreateOutcome {
             root_before,
             root_after: Some(root_after),
