@@ -6823,17 +6823,24 @@ fn resolve_live_scope_token(
                 model::RootVersion::law2(dom.version()).token(digest),
             ))
         }
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(fs::ScopeToken::Absent),
-        _ if !wide => {
-            let mut busy = ErrorBody::new(ErrorCode::WorkspaceBusy);
-            busy.message = Some(format!(
-                "`{}` became a folder while this write was prepared — nothing was committed; \
-                 transient, retry",
-                scope.display()
-            ));
-            Err(Box::new(busy))
+        Ok(meta) if meta.is_dir() => {
+            if wide {
+                Ok(cached_token)
+            } else {
+                let mut busy = ErrorBody::new(ErrorCode::WorkspaceBusy);
+                busy.message = Some(format!(
+                    "`{}` became a folder while this write was prepared — nothing was committed; \
+                     transient, retry",
+                    scope.display()
+                ));
+                Err(Box::new(busy))
+            }
         }
-        _ => Ok(cached_token),
+        Ok(_) => Ok(fs::ScopeToken::Absent),
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            Ok(fs::ScopeToken::Absent)
+        }
+        Err(e) => Err(io_refusal(e.to_string())),
     }
 }
 
