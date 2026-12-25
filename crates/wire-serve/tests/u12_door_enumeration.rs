@@ -217,8 +217,8 @@ const DOORS: &[DoorPin] = &[
     // door and leaves the discharge to `move.md`'s own gates (`move_cli`).
     DoorPin {
         file: "crates/wire-serve/src/relocate.rs",
-        door_fn: "relocate",
-        mint_fn: "relocate",
+        door_fn: "stage_page",
+        mint_fn: "stage_page",
         guard_fn: None,
         label: "the move door (wire_serve::relocate::relocate, the rename plus reference rewrite)",
         class: Door::OutsideThisUnit,

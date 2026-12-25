@@ -505,68 +505,41 @@ fn ask_store(store_root: &Path, objects: &[ObjectRef], plane: &mut PinPlane) -> 
         .zip(&paths)
         .map(|(o, p)| (o.blob_sha.as_str(), p.as_path()))
         .collect();
-    let at_head = repo.anchored_at_head(&asks).map_err(asked)?;
-    // Settle remaining pins against their own path history across anchoring
-    // refs before paying for a repository-wide reachability walk.
-    let unsettled_indices: Vec<usize> = at_head
-        .iter()
-        .enumerate()
-        .filter_map(|(i, hit)| (!*hit).then_some(i))
-        .collect();
-    let mut anchored = at_head;
-    if !unsettled_indices.is_empty() {
-        let unsettled_asks: Vec<(&str, &Path)> =
-            unsettled_indices.iter().map(|&i| asks[i]).collect();
-        if let Ok(in_history) = repo.anchored_in_path_history(&unsettled_asks) {
-            for (idx, hit) in unsettled_indices.iter().zip(in_history) {
-                if hit {
-                    anchored[*idx] = true;
-                }
-            }
-        }
-    }
+    let mut anchored = repo.anchored_at_head(&asks).map_err(asked)?;
     let oids: Vec<&str> = objects.iter().map(|o| o.blob_sha.as_str()).collect();
     let info = repo.object_info(&oids).map_err(asked)?;
 
-    // Hash live files for the remaining unsettled entries FIRST: if a file on
-    // disk still hashes to the pinned blob (the normal state of a staged re-pin
-    // before commit), committing it anchors it and it can NEVER be an orphan.
-    // Not asking `reached` for it keeps a staged target edit from walking
-    // history.
-    let still_unsettled: Vec<usize> = anchored
-        .iter()
-        .enumerate()
-        .filter_map(|(i, hit)| (!*hit).then_some(i))
-        .collect();
+    // The live files come before any history: a file on disk that still hashes to
+    // the pinned blob (the normal state of a staged re-pin before commit) is
+    // anchored by committing it and can NEVER be an orphan.
+    let unsettled: Vec<usize> = (0..objects.len()).filter(|&i| !anchored[i]).collect();
+    let live_files: Vec<&Path> = unsettled.iter().map(|&i| paths[i].as_path()).collect();
     let mut live_hashes: Vec<Option<Result<String, git::GitFail>>> =
         (0..objects.len()).map(|_| None).collect();
-    if !still_unsettled.is_empty() {
-        let live_files: Vec<&Path> = still_unsettled
-            .iter()
-            .map(|&i| paths[i].as_path())
-            .collect();
-        for (idx, live) in still_unsettled.into_iter().zip(repo.blob_oids(&live_files)) {
-            live_hashes[idx] = Some(live);
+    if !live_files.is_empty() {
+        for (&i, live) in unsettled.iter().zip(repo.blob_oids(&live_files)) {
+            live_hashes[i] = Some(live);
         }
     }
 
     // History is asked only for an unsettled blob that could actually be an
     // orphan (its live file no longer hashes to it) AND could still be reachable
-    // under another path (present in the local ODB, or in a partial clone where
-    // a reachable blob may be omitted from the local ODB).
+    // (present in the local ODB, or in a partial clone where a reachable blob may
+    // be omitted from the local ODB).
     let partial = std::cell::LazyCell::new(|| repo.is_partial_clone());
-    let in_question: Vec<usize> = (0..objects.len())
+    let in_question: Vec<usize> = unsettled
+        .into_iter()
         .filter(|&i| {
             let live_matches = live_hashes[i]
                 .as_ref()
                 .and_then(|r| r.as_ref().ok())
                 .is_some_and(|oid| oid.eq_ignore_ascii_case(&objects[i].blob_sha));
-            !anchored[i] && !live_matches && (info[i].is_some() || *partial)
+            !live_matches && (info[i].is_some() || *partial)
         })
         .collect();
     if !in_question.is_empty() {
-        let blobs: Vec<&str> = in_question.iter().map(|&i| oids[i]).collect();
-        let reached = repo.reached(&blobs).map_err(asked)?;
+        let open: Vec<(&str, &Path)> = in_question.iter().map(|&i| asks[i]).collect();
+        let reached = repo.reached(&open).map_err(asked)?;
         for (i, reached) in in_question.into_iter().zip(reached) {
             anchored[i] = reached;
         }
