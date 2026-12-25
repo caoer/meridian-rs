@@ -2661,3 +2661,61 @@ fn commit_gate_catches_staged_drifted_pin_in_excluded_holder() {
         );
     }
 }
+
+#[test]
+fn commit_gate_alias_fallback_survives_non_utf8_path_matching_file() {
+    let s = Sandbox::new();
+    git(&s.ws, &["init", "-q"]);
+    s.write(
+        "canonical.md",
+        "---\naliases: [foo]\n---\n\n# Canonical\n\n## Rule\n\nv1\n",
+    );
+    s.write("notes/a.md", "# Holder\n");
+    commit_all(&s.ws, "seed aliased canonical");
+
+    let pin = s.run(&["pin", "notes/a.md", "canonical.md#Canonical/Rule"]);
+    assert_eq!(pin.status.code(), Some(0), "{}", text(&pin));
+    let a_body = std::fs::read_to_string(s.ws.join("notes/a.md")).expect("read a");
+    let a_alias = a_body.replace("canonical", "foo");
+    assert_ne!(a_body, a_alias);
+    s.write("notes/a.md", &a_alias);
+    commit_all(&s.ws, "pin by alias foo");
+
+    // Case A (assess_scoped Diverges): untracked non-UTF-8 `foo.md` on disk
+    // alongside a staged edit to `notes/a.md`.
+    std::fs::write(s.ws.join("foo.md"), [0xff_u8, 0xfe, b'\n']).expect("write non-utf8 foo.md");
+    s.write("notes/a.md", &format!("{a_alias}\nstaged note\n"));
+    git(&s.ws, &["add", "notes/a.md"]);
+    s.write("notes/a.md", &a_alias);
+    common::reap_daemon(&s.home, &s.cache_home);
+    for verb in [
+        &["check", "--commit-gate"][..],
+        &["check", "--commit-gate", "--", "notes/a.md"],
+    ] {
+        let out = s.run(verb);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "untracked non-utf8 path decoy must not suppress alias fallback ({verb:?}): {}",
+            text(&out)
+        );
+    }
+
+    // Case B (recolor_indexed_holders_ambient Coincides): tracked non-UTF-8
+    // `foo.md` + untracked `sub/foo.md` decoy triggering recolor.
+    commit_all(&s.ws, "track non-utf8 foo.md");
+    s.write("sub/foo.md", "# Decoy\n\n## Rule\n\nuntracked decoy\n");
+    common::reap_daemon(&s.home, &s.cache_home);
+    for verb in [
+        &["check", "--commit-gate"][..],
+        &["check", "--commit-gate", "--", "notes/a.md"],
+    ] {
+        let out = s.run(verb);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "tracked non-utf8 path file must not suppress alias fallback on recolor ({verb:?}): {}",
+            text(&out)
+        );
+    }
+}

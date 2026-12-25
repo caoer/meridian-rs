@@ -1288,22 +1288,19 @@ fn assess_scoped(
                     Err(other) => git_status = Some(Interval::CannotAsk(other.to_string())),
                 }
             }
-            // If an untracked path-matching decoy suppressed alias lookup in
-            // `resolution_candidates` and was just evicted above, run alias
-            // lookup now for any unresolved key that lost a path match and has
-            // no indexed path match left.
+            // If a path-matching candidate suppressed alias lookup in
+            // `resolution_candidates` and none survived as a served page in
+            // `staged_docs` (evicted as unindexed, skipped as non-UTF-8, or
+            // absent), run alias lookup now for that key.
             if git_status.is_none() {
                 let mut alias_fallback_keys = BTreeSet::new();
                 for rel in &unresolved {
                     let key = model::link_key(rel);
-                    let evicted_path_match = candidates.iter().any(|cand| {
-                        names_page(&key, cand) && index_checked.get(cand.as_str()) == Some(&false)
+                    let had_path_match = candidates.iter().any(|cand| names_page(&key, cand));
+                    let has_served_path_match = candidates.iter().any(|cand| {
+                        names_page(&key, cand) && staged_docs.contains_key(cand.as_str())
                     });
-                    let has_indexed_path_match = candidates.iter().any(|cand| {
-                        names_page(&key, cand)
-                            && index_checked.get(cand.as_str()).copied().unwrap_or(false)
-                    });
-                    if evicted_path_match && !has_indexed_path_match {
+                    if had_path_match && !has_served_path_match {
                         alias_fallback_keys.insert(key);
                     }
                 }
@@ -2634,19 +2631,27 @@ fn recolor_indexed_holders_ambient(
                 unindexed_targets.insert(rel.clone());
             }
         }
-        // If an untracked path-matching decoy suppressed alias lookup in
-        // `resolution_candidates_uncapped` and was just evicted above, run
-        // alias lookup for any key that lost a path match and has no indexed
-        // path-matching candidate left.
+        if let Err(detail) = load_indexed_docs_from_blobs(
+            domain,
+            repo,
+            &indexed_candidates,
+            index_map,
+            &mut target_docs,
+        ) {
+            return Ok(Err(detail));
+        }
+        // If a path-matching candidate suppressed alias lookup in
+        // `resolution_candidates_uncapped` and none survived as a served page
+        // in `target_docs` (evicted as unindexed or skipped as non-UTF-8), run
+        // alias lookup for that key.
         let mut alias_fallback_keys = BTreeSet::new();
         for rel in &need_resolve {
             let key = model::link_key(rel);
-            let evicted_path_match = candidates.iter().any(|cand| {
-                names_page(&key, cand) && index_map.get(cand).and_then(Option::as_deref).is_none()
-            });
-            let has_indexed_path_match =
-                indexed_candidates.iter().any(|cand| names_page(&key, cand));
-            if evicted_path_match && !has_indexed_path_match {
+            let had_path_match = candidates.iter().any(|cand| names_page(&key, cand));
+            let has_served_path_match = candidates
+                .iter()
+                .any(|cand| names_page(&key, cand) && target_docs.contains_key(cand.as_str()));
+            if had_path_match && !has_served_path_match {
                 alias_fallback_keys.insert(key);
             }
         }
@@ -2682,23 +2687,24 @@ fn recolor_indexed_holders_ambient(
                     index_map.insert(rel, oid);
                 }
             }
+            let mut indexed_aliased = BTreeSet::new();
             for rel in aliased {
                 if index_map.get(&rel).and_then(Option::as_deref).is_some() {
-                    indexed_candidates.insert(rel);
+                    indexed_aliased.insert(rel);
                 } else if domain.contains(Path::new(&rel)) {
                     absent_in_index.insert(rel.clone());
                     unindexed_targets.insert(rel);
                 }
             }
-        }
-        if let Err(detail) = load_indexed_docs_from_blobs(
-            domain,
-            repo,
-            &indexed_candidates,
-            index_map,
-            &mut target_docs,
-        ) {
-            return Ok(Err(detail));
+            if let Err(detail) = load_indexed_docs_from_blobs(
+                domain,
+                repo,
+                &indexed_aliased,
+                index_map,
+                &mut target_docs,
+            ) {
+                return Ok(Err(detail));
+            }
         }
     }
 
@@ -2815,8 +2821,16 @@ fn reconcile_coinciding_staged(
         let exact = format!("{obj}.md");
         if is_corpus_spelling(&exact) && is_walked_file(&root.0, &exact) {
             if domain.contains(Path::new(&exact)) {
-                exact_in_domain_targets.insert(exact.clone());
-                target_query.insert(exact);
+                if std::fs::read(root.0.join(&exact))
+                    .is_ok_and(|bytes| std::str::from_utf8(&bytes).is_ok())
+                {
+                    exact_in_domain_targets.insert(exact.clone());
+                    target_query.insert(exact);
+                } else if row.reason.as_deref() != Some("file-not-found") {
+                    // Non-UTF-8 in-domain file is unserved in `build_corpus`;
+                    // resolve as non-exact so the actual served target is checked.
+                    non_exact_targets.push(exact);
+                }
             } else if row.reason.as_deref() == Some("outside-hash-domain") {
                 if worktree.report.pins.pending > 0 || worktree.report.pins.never > 0 {
                     ood_targets_to_check.push(exact.clone());
@@ -2843,16 +2857,35 @@ fn reconcile_coinciding_staged(
             &mut IndexSide::default(),
         )?;
         let all_candidates: Vec<String> = candidates.iter().cloned().collect();
+        let mut alias_names: Option<Vec<String>> = None;
         for exact in &non_exact_targets {
             let key = model::link_key(exact);
             let mut matched: Vec<String> = candidates
                 .iter()
-                .filter(|path| names_page(&key, path))
+                .filter(|path| {
+                    names_page(&key, path)
+                        && std::fs::read(root.0.join(path))
+                            .is_ok_and(|bytes| std::str::from_utf8(&bytes).is_ok())
+                })
                 .cloned()
                 .collect();
             if matched.is_empty() {
+                let had_unserved_path_match = candidates.iter().any(|path| names_page(&key, path));
+                let pool: &[String] = if had_unserved_path_match {
+                    if alias_names.is_none() {
+                        let mut names = PageNames {
+                            root,
+                            domain,
+                            walked: None,
+                        };
+                        alias_names = Some(names.declaring_aliases()?);
+                    }
+                    alias_names.as_deref().unwrap_or(&[])
+                } else {
+                    &all_candidates
+                };
                 let keys = BTreeSet::from([key]);
-                matched = match pages_with_alias(&root.0, &all_candidates, &keys) {
+                matched = match pages_with_alias(&root.0, pool, &keys) {
                     Ok(aliased) => aliased,
                     Err(err) => {
                         *interval = Interval::CannotAsk(format!(
