@@ -797,14 +797,23 @@ engine-side.
 | a dirty path that cannot be read and is not absent | no digest can be derived; the memo keeps its baseline, so a write door that already took its chain head can still commit, and the next pass is the full stat sweep, which reads the path or refuses naming it |
 | watcher instance change | one labeled re-baseline (1.45 s cold / 160 ms warm, measured) |
 
-  FSEvents names neither side of a rename nor that the path was a directory: a
-  renamed path that is gone is a departed prefix.
+  FSEvents and the helper say neither which side of a rename a path is, so a
+  renamed path that is gone or replaced by a file (and a `Remove(Any)` in the
+  same states) is a departed prefix unless the event carries the plain-file
+  node kind (`FSEVENT_FILE_INFO` on FSEvents, `wire::Node::File` on the
+  helper): plain-file atomic saves spend no prefix slot, while a directory
+  moved out (even if replaced by a file before admission) still drops its
+  members.
   A row that records a prefix checks that directory as a whole, and can meet a
   sweep that is still running and has read a file there which is gone since and
-  which no event names. The apply then also lists the directory as it is on
-  disk, and once the whole take is applied the sweep's commit leaves everything
-  under it to that check and brings the rest. An apply that gives up on a loss
-  takes nothing from the sweep: it answers with what it read, unvouched.
+  which no event names. The apply then also lists each prefix that is a
+  directory now for its markdown members (skipping symlinks as the domain walk
+  does, refusing unreadable/unsearchable directories and non-UTF-8 names,
+  bounded by a take-wide entry budget and `DIRTY_CAP` distinct pages across the
+  take's paths, held members and listed files), and once the whole take is
+  applied the sweep's commit leaves everything under it to that check and
+  brings the rest. An apply that gives up on a loss takes nothing from the
+  sweep: it answers with what it read, unvouched.
   The watcher never restarts across a rescan; a rebuilt index commits by swap.
   Self-echo dedupe is a cost saving only: overlay idempotence is the
   correctness. Closing a taken sweep-rung doubt (or a failed re-baseline)
