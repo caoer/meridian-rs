@@ -253,6 +253,10 @@ impl RescanCause {
 /// registry drops it only at `unregister` (or a labeled instance
 /// replacement), never at reap.
 pub(crate) struct WorkspaceFeed {
+    /// Process-unique monotonic instance identity carried in [`FeedAgeMark`]
+    /// so a mark from an evicted or retired feed never matches a newly armed
+    /// feed whose `(events, losses)` counters reset to `(0, 0)`.
+    id: u64,
     /// Keeps the kernel stream alive; the handler thread owns `sync`'s
     /// other [`Arc`]. On Linux/Android inotify, `watch_count` also reads its
     /// lock-free watch-count atomic.
@@ -983,9 +987,31 @@ struct FeedState {
     /// `MaxFilesWatch` when arming a new directory); surfaced as part of
     /// [`WorkspaceFeed::degraded_cause`] while `incomplete_watch_count() > 0`.
     last_watcher_error: Option<String>,
+    /// Monotonic timestamps of the most recent admitted filesystem changes
+    /// (`(events, Instant)`), used by `sql.snapshot.age` to bound how long the
+    /// workspace has diverged from a pinned generation without understating.
+    change_times: std::collections::VecDeque<(u64, Instant)>,
     /// The directories no watch covers, as the watcher last told them.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     unwatched: unwatched::Set,
+}
+
+/// Bounded history of admitted change timestamps kept per feed.
+const CHANGE_TIME_CAP: usize = 128;
+
+/// Process-unique monotonic counter for [`WorkspaceFeed::id`].
+static NEXT_FEED_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Point-in-time feed cursor captured right before a corpus observation so a
+/// later stale snapshot can ask when the engine first observed a change after
+/// that sample (`sql.snapshot.age`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FeedAgeMark {
+    feed_id: u64,
+    events: u64,
+    losses: u64,
+    unwatched_epochs: u64,
+    incomplete: bool,
 }
 
 /// Published feed counters (the card's "counter published" receipt, probe
@@ -1194,6 +1220,7 @@ impl WorkspaceFeed {
             (armed, handle)
         };
         let feed = WorkspaceFeed {
+            id: NEXT_FEED_ID.fetch_add(1, Ordering::Relaxed),
             watcher,
             #[cfg(any(target_os = "linux", target_os = "android"))]
             cookie_arm: Mutex::new(CookieArm {
@@ -1328,6 +1355,42 @@ impl WorkspaceFeed {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(crate) fn incomplete_watch_count(&self) -> usize {
         self.watcher.incomplete_watch_count()
+    }
+
+    /// Capture the feed's event/trust cursor right before a corpus observation.
+    #[must_use]
+    pub(crate) fn age_mark(&self) -> FeedAgeMark {
+        let incomplete = self.root_lost() || self.incomplete_watch_count() > 0;
+        let s = self
+            .sync
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let ordered = STREAM_ORDERED || s.helper;
+        s.age_mark_with_order(self.id, incomplete, ordered)
+    }
+
+    /// Return the monotonic instant of the first filesystem change observed
+    /// after `mark` when the feed remained complete and trusted throughout and
+    /// that event has not been evicted from the bounded ring; `None` otherwise
+    /// (the caller then falls back to its sample instant so age never
+    /// understates).
+    #[must_use]
+    pub(crate) fn first_change_since(&self, mark: FeedAgeMark) -> Option<Instant> {
+        if self.id != mark.feed_id
+            || mark.incomplete
+            || self.root_lost()
+            || self.incomplete_watch_count() > 0
+        {
+            return None;
+        }
+        let s = self
+            .sync
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let ordered = STREAM_ORDERED || s.helper;
+        s.first_change_since_with_order(self.id, mark, ordered)
     }
 
     /// Off inotify there is no per-directory incomplete-watch set.
@@ -2639,6 +2702,81 @@ impl FeedState {
         }
     }
 
+    /// Record the monotonic timestamp of the just-admitted change in the
+    /// bounded `change_times` ring for `sql.snapshot.age`.
+    fn record_change_time(&mut self) {
+        if self.change_times.len() >= CHANGE_TIME_CAP {
+            self.change_times.pop_front();
+        }
+        self.change_times.push_back((self.events, Instant::now()));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn unwatched_gap_and_epoch(&self) -> (bool, u64) {
+        (self.unwatched.has_active_gap(), self.unwatched.epochs())
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[allow(clippy::unused_self)]
+    const fn unwatched_gap_and_epoch(&self) -> (bool, u64) {
+        (false, 0)
+    }
+
+    /// Build a [`FeedAgeMark`] under the caller's stream-order trust flag
+    /// (`STREAM_ORDERED || self.helper`).
+    fn age_mark_with_order(
+        &self,
+        feed_id: u64,
+        incomplete_outer: bool,
+        ordered: bool,
+    ) -> FeedAgeMark {
+        let (unwatched_gap, unwatched_epochs) = self.unwatched_gap_and_epoch();
+        FeedAgeMark {
+            feed_id,
+            events: self.events,
+            losses: self.losses,
+            unwatched_epochs,
+            incomplete: incomplete_outer
+                || !ordered
+                || unwatched_gap
+                || self.doubt.is_some()
+                || self.cookie_timeout_at.is_some(),
+        }
+    }
+
+    /// Return the first admitted change instant after `mark` when the feed
+    /// identity, stream order, unwatched coverage, cookie holdoff, and loss
+    /// counters all remain intact; `None` otherwise so callers fall back to
+    /// `sampled_mono`.
+    fn first_change_since_with_order(
+        &self,
+        feed_id: u64,
+        mark: FeedAgeMark,
+        ordered: bool,
+    ) -> Option<Instant> {
+        let (unwatched_gap, unwatched_epochs) = self.unwatched_gap_and_epoch();
+        if feed_id != mark.feed_id
+            || mark.incomplete
+            || !ordered
+            || unwatched_gap
+            || unwatched_epochs != mark.unwatched_epochs
+            || self.doubt.is_some()
+            || self.cookie_timeout_at.is_some()
+            || self.losses != mark.losses
+            || self.events <= mark.events
+        {
+            return None;
+        }
+        let oldest = self.change_times.front()?;
+        if oldest.0 > mark.events.saturating_add(1) {
+            return None;
+        }
+        self.change_times
+            .iter()
+            .find(|(seq, _)| *seq > mark.events)
+            .map(|(_, at)| *at)
+    }
+
     /// Admit one rel path through the structural filter; collapse at the cap.
     /// Every accepted event advances the shared generation cell — the §6.2
     /// fence's watcher half (an event landing inside a read bracket spoils
@@ -2648,6 +2786,7 @@ impl FeedState {
             return;
         }
         self.events += 1;
+        self.record_change_time();
         self.feed.advance();
         if self.doubt.is_some() {
             return;
@@ -2665,6 +2804,7 @@ impl FeedState {
             return;
         }
         self.events += 1;
+        self.record_change_time();
         self.feed.advance();
         if self.doubt.is_some() {
             return;
@@ -8342,6 +8482,165 @@ mod tests {
         assert_eq!(
             cache.leaf_digest(Path::new("sub/new.md")),
             Some(model::leaf_digest(new_bytes))
+        );
+    }
+
+    /// PR #640 review P1 (`feed.rs:996,:1321`): a [`FeedAgeMark`] captured on
+    /// one [`WorkspaceFeed`] instance must never match events on a newly armed
+    /// feed instance whose `(events, losses)` counters reset to `(0, 0)`.
+    #[test]
+    fn p1_age_mark_rejects_different_feed_instance() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = workspace::canonicalize(dir.path()).unwrap();
+
+        let feed1 = WorkspaceFeed::start(&ws, fs::stable::FeedGen::default()).unwrap();
+        let mark_from_feed1 = feed1.age_mark();
+        drop(feed1);
+
+        let feed2 = WorkspaceFeed::start(&ws, fs::stable::FeedGen::default()).unwrap();
+        {
+            let mut s = feed2.sync.state.lock().unwrap();
+            s.insert(Path::new("a.md"));
+        }
+        assert!(
+            feed2.first_change_since(mark_from_feed1).is_none(),
+            "FeedAgeMark from an earlier WorkspaceFeed instance must return None on a new feed"
+        );
+    }
+
+    /// PR #640 review P1 (`feed.rs:1301,:1321`): cookie-timeout holdoff
+    /// (`s.cookie_timeout_at.is_some()` after `s.doubt` is consumed by `take`)
+    /// must mark `age_mark()` incomplete and make `first_change_since()` return
+    /// `None` so stale age falls back to `sampled_mono.elapsed()`.
+    #[test]
+    fn p1_age_mark_and_first_change_reject_cookie_timeout_holdoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = workspace::canonicalize(dir.path()).unwrap();
+
+        let feed = WorkspaceFeed::start(&ws, fs::stable::FeedGen::default()).unwrap();
+
+        // Case A: mark captured while holdoff is active (doubt already cleared).
+        {
+            let mut s = feed.sync.state.lock().unwrap();
+            s.doubt = None;
+            s.cookie_timeout_at = Some(Instant::now());
+        }
+        let mark_during_holdoff = feed.age_mark();
+        {
+            let mut s = feed.sync.state.lock().unwrap();
+            s.cookie_timeout_at = None;
+            s.insert(Path::new("a.md"));
+        }
+        assert!(
+            feed.first_change_since(mark_during_holdoff).is_none(),
+            "age_mark captured during cookie_timeout_at holdoff must be incomplete"
+        );
+
+        // Case B: clean mark, then holdoff becomes active before first_change_since.
+        let clean_mark = feed.age_mark();
+        {
+            let mut s = feed.sync.state.lock().unwrap();
+            s.doubt = None;
+            s.cookie_timeout_at = Some(Instant::now());
+            s.insert(Path::new("b.md"));
+        }
+        assert!(
+            feed.first_change_since(clean_mark).is_none(),
+            "first_change_since must return None while cookie_timeout_at holdoff is active"
+        );
+    }
+
+    /// PR #640 review P1 (`feed.rs:1301,:1321`): an unordered stream
+    /// (`!(STREAM_ORDERED || s.helper)`, e.g. macOS `FSEvents` without the
+    /// ordered helper) must mark `age_mark` incomplete and make
+    /// `first_change_since` return `None`.
+    #[test]
+    fn p1_age_mark_and_first_change_reject_unordered_stream() {
+        let mut s = FeedState::default();
+        let unordered_mark = s.age_mark_with_order(7, false, false);
+        assert!(
+            unordered_mark.incomplete,
+            "unordered stream must mark FeedAgeMark incomplete"
+        );
+        let ordered_mark = s.age_mark_with_order(7, false, true);
+        assert!(!ordered_mark.incomplete);
+
+        s.insert(Path::new("a.md"));
+        assert!(
+            s.first_change_since_with_order(7, unordered_mark, true)
+                .is_none(),
+            "incomplete mark from unordered stream must return None"
+        );
+        assert!(
+            s.first_change_since_with_order(7, ordered_mark, false)
+                .is_none(),
+            "unordered stream at query time must return None"
+        );
+        assert!(
+            s.first_change_since_with_order(7, ordered_mark, true)
+                .is_some(),
+            "ordered stream with matching feed_id must report first change"
+        );
+    }
+
+    /// PR #640 review R2 P1 (`feed.rs:1310-1340`): a non-root unwatched
+    /// directory that is later re-armed clears `incomplete_watch_count()` to 0
+    /// while `s.unwatched.left` / `s.unwatched.looked` still owe a look and
+    /// `enter_unlisted` later injects `s.insert(path)` with `Instant::now()`.
+    /// Both a mark taken before the gap and a mark taken while a departure look
+    /// is owed must return `None` from `first_change_since`.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn p1_unwatched_dir_rearm_and_late_insert_returns_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = workspace::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(ws.join("sub")).unwrap();
+
+        let feed = WorkspaceFeed::start(&ws, fs::stable::FeedGen::default()).unwrap();
+        let mark_before_gap = feed.age_mark();
+
+        {
+            let mut s = feed.sync.state.lock().unwrap();
+            let _ = s.unwatched.set(&ws, &[ws.join("sub")]);
+            // Re-arm clears `now` (and the watcher's `incomplete_watch_count()`
+            // returns to 0), moving `sub` into `left`.
+            let _ = s.unwatched.set(&ws, &[]);
+        }
+        let mark_while_left_owed = feed.age_mark();
+        {
+            let mut s = feed.sync.state.lock().unwrap();
+            // Late discovery from `enter_unlisted` inserts with `Instant::now()`.
+            s.insert(Path::new("sub/a.md"));
+        }
+
+        assert!(
+            feed.first_change_since(mark_before_gap).is_none(),
+            "mark captured before an unwatched-dir gap and re-arm must return None on late insert"
+        );
+        assert!(
+            feed.first_change_since(mark_while_left_owed).is_none(),
+            "mark captured while unwatched.left still owes a look must return None on late insert"
+        );
+
+        // Even after the departure look completes and no active unwatched gap
+        // remains, `mark_before_gap` must still return `None` because
+        // `unwatched_epochs` advanced, while a fresh mark after recovery works.
+        {
+            let mut s = feed.sync.state.lock().unwrap();
+            s.unwatched.clear_left_for_test();
+        }
+        assert!(
+            feed.first_change_since(mark_before_gap).is_none(),
+            "mark captured before an unwatched gap must stay invalidated after gap clears"
+        );
+        let mark_after_recovery = feed.age_mark();
+        {
+            let mut s = feed.sync.state.lock().unwrap();
+            s.insert(Path::new("sub/b.md"));
+        }
+        assert!(
+            feed.first_change_since(mark_after_recovery).is_some(),
+            "fresh mark after unwatched gap clears must resume reporting first change"
         );
     }
 

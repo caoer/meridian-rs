@@ -452,3 +452,363 @@ fn rooted_put_resolves_target_workspace_and_stripped_rel_path() {
         "resolver should receive mounted root and stripped rel path; expected `{expected}`, got:\n{log}"
     );
 }
+
+fn git_init(dir: &Path) {
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.email", "warn@example.invalid"][..],
+        &["config", "user.name", "warn"][..],
+    ] {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("git runs in test environment");
+        assert!(status.success(), "git {args:?}");
+    }
+}
+
+fn pin_sandbox() -> Sandbox {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    let ws = tmp.path().join("workspace");
+    let resolver = tmp.path().join("desk-of.sh");
+    let marker = tmp.path().join("invocations.log");
+
+    std::fs::create_dir_all(&home).expect("home");
+    std::fs::create_dir_all(&ws).expect("ws");
+    git_init(&ws);
+
+    std::fs::write(
+        home.join("MERIDIAN.md"),
+        format!(
+            "---\ntype: meridian-config\nversion: 1\n---\n\n# Test config\n\n```meridian-mount\nname: test-ws\npath: {}\nvault: test-ws-vault\n```\n",
+            ws.display()
+        ),
+    )
+    .expect("home config");
+
+    write_executable(
+        &resolver,
+        &format!(
+            "#!/bin/sh\nprintf '%s|%s\\n' \"$1\" \"$2\" >> '{}'\ncase \"$2\" in\n  plan.md) echo 'devstation-ag-4' ;;\n  roster.md) echo 'devstation-lax-2.tailnet.ts.net' ;;\n  *) echo 'devstation-ag-4' ;;\nesac\n",
+            marker.display()
+        ),
+    );
+
+    let ws_meridian = format!(
+        "---\ntype: meridian-root\nversion: 1\nname: test-ws\nwriting-desk-cmd: [\"{}\", \"{{root}}\", \"{{path}}\"]\nwriting-desk-hint: \"Switch to {{desk}} from {{host}} for {{path}}.\"\n---\n\n# Test Workspace\n",
+        resolver.display()
+    );
+    std::fs::write(ws.join("MERIDIAN.md"), ws_meridian).expect("ws MERIDIAN.md");
+    std::fs::write(
+        ws.join("roster.md"),
+        "# Advisor\n\n## Charter\n^charter\n\ncharter body\n\n## Standing context\n\nold standing context\n",
+    )
+    .expect("roster");
+    std::fs::write(ws.join("plan.md"), "# Agent Card\n\npinning the roster.\n").expect("plan");
+
+    let cache_home = tmp.path().join("xdg-cache");
+    Sandbox {
+        tmp,
+        cache_home,
+        home,
+        ws,
+        marker,
+    }
+}
+
+fn seed_roster_pins(sb: &Sandbox) {
+    for spec in [
+        "roster.md#Advisor/Charter",
+        "roster.md#Advisor/Standing context",
+    ] {
+        let out = sb.run_with_stdin("devstation-lax-2", &["pin", "plan.md", spec], None);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "seed pin {spec}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn pin_refresh_accept_warns_when_promoting_anchor_on_remote_desk_and_skips_dry() {
+    let sb = pin_sandbox();
+    seed_roster_pins(&sb);
+
+    // Simulate a writing-desk update whose Standing context drifted and lacks `^standing-context`.
+    std::fs::write(
+        sb.ws.join("roster.md"),
+        "# Advisor\n\n## Charter\n^charter\n\ncharter body\n\n## Standing context\n\nnew standing context\n",
+    )
+    .expect("drift roster without anchor");
+    let _ = std::fs::remove_file(&sb.marker);
+
+    // 1. `--dry --accept` skips the writing-desk check completely.
+    let dry = sb.run_with_stdin(
+        "devstation-ag-4",
+        &["pin", "--refresh", "plan.md", "--accept", "--dry", "--json"],
+        None,
+    );
+    assert_eq!(
+        dry.status.code(),
+        Some(0),
+        "dry refresh: {}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    let _ = parse_json(&dry);
+    let dry_err = String::from_utf8_lossy(&dry.stderr);
+    assert!(
+        !dry_err.contains("warning:"),
+        "dry pin refresh must be silent: {dry_err}"
+    );
+    assert_eq!(sb.invocation_count(), 0, "dry must not spawn resolver");
+
+    // 2. Live `mrd pin --refresh plan.md --accept --json` on devstation-ag-4 promotes
+    //    `^standing-context` into `roster.md` (writing desk devstation-lax-2): non-refusing
+    //    (exit 0, valid JSON) and emits the writing-desk warning on stderr.
+    let live = sb.run_with_stdin(
+        "devstation-ag-4",
+        &["pin", "--refresh", "plan.md", "--accept", "--json"],
+        None,
+    );
+    assert_eq!(
+        live.status.code(),
+        Some(0),
+        "live refresh must not refuse: {}",
+        String::from_utf8_lossy(&live.stderr)
+    );
+    let live_json = parse_json(&live);
+    assert!(
+        live_json["rows"]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .any(|r| r["target"] == "roster.md" && r["promoted"] == true),
+        "expected promoted row in {live_json}"
+    );
+    let live_err = String::from_utf8_lossy(&live.stderr);
+    assert!(
+        live_err.contains(
+            "mrd: warning: writing to `roster.md` on host `devstation-ag-4`, but its writing desk is `devstation-lax-2` — Switch to devstation-lax-2 from devstation-ag-4 for roster.md."
+        ),
+        "expected writing-desk warning for promoted remote target, got:\n{live_err}"
+    );
+}
+
+#[test]
+fn pin_refresh_accept_stays_silent_when_anchored_and_checks_pinning_page_desk() {
+    let sb = pin_sandbox();
+    seed_roster_pins(&sb);
+
+    // 1. With `^standing-context` already present, a drifted `--refresh --accept` writes
+    //    nothing to `roster.md` (only local `plan.md`, owned by devstation-ag-4) -> no warning.
+    let anchored = std::fs::read_to_string(sb.ws.join("roster.md"))
+        .expect("read anchored roster")
+        .replace("old standing context", "third standing context");
+    assert!(
+        anchored.contains("^standing-context"),
+        "anchor should be present: {anchored}"
+    );
+    std::fs::write(sb.ws.join("roster.md"), &anchored).expect("drift with anchor intact");
+    let _ = std::fs::remove_file(&sb.marker);
+
+    let no_promote = sb.run_with_stdin(
+        "devstation-ag-4",
+        &["pin", "--refresh", "plan.md", "--accept", "--json"],
+        None,
+    );
+    assert_eq!(
+        no_promote.status.code(),
+        Some(0),
+        "anchored refresh: {}",
+        String::from_utf8_lossy(&no_promote.stderr)
+    );
+    let _ = parse_json(&no_promote);
+    let no_promote_err = String::from_utf8_lossy(&no_promote.stderr);
+    assert!(
+        !no_promote_err.contains("warning:"),
+        "refresh without anchor promotion must not warn for remote target: {no_promote_err}"
+    );
+
+    // 2. On `roster.md`'s writing desk (`devstation-lax-2`), promoting a missing anchor into
+    //    `roster.md` stays silent for `roster.md`, while still warning for `plan.md` whose
+    //    writing desk is `devstation-ag-4`.
+    std::fs::write(
+        sb.ws.join("roster.md"),
+        "# Advisor\n\n## Charter\n^charter\n\ncharter body\n\n## Standing context\n\nfourth standing context\n",
+    )
+    .expect("drift roster without anchor again");
+    let matching = sb.run_with_stdin(
+        "devstation-lax-2.tailnet.ts.net",
+        &["pin", "--refresh", "plan.md", "--accept", "--json"],
+        None,
+    );
+    assert_eq!(
+        matching.status.code(),
+        Some(0),
+        "matching desk refresh: {}",
+        String::from_utf8_lossy(&matching.stderr)
+    );
+    let _ = parse_json(&matching);
+    let matching_err = String::from_utf8_lossy(&matching.stderr);
+    assert!(
+        !matching_err.contains("roster.md"),
+        "matching target desk must stay silent for roster.md: {matching_err}"
+    );
+    assert!(
+        matching_err.contains(
+            "mrd: warning: writing to `plan.md` on host `devstation-lax-2`, but its writing desk is `devstation-ag-4` — Switch to devstation-ag-4 from devstation-lax-2 for plan.md."
+        ),
+        "expected writing-desk warning for mismatched pinning page plan.md, got:\n{matching_err}"
+    );
+}
+
+#[test]
+fn single_pin_warns_on_remote_desk_anchor_promotion() {
+    let sb = pin_sandbox();
+    let _ = std::fs::remove_file(&sb.marker);
+
+    let dry = sb.run_with_stdin(
+        "devstation-ag-4",
+        &[
+            "pin",
+            "plan.md",
+            "roster.md#Advisor/Standing context",
+            "--dry",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(dry.status.code(), Some(0));
+    let _ = parse_json(&dry);
+    assert!(!String::from_utf8_lossy(&dry.stderr).contains("warning:"));
+    assert_eq!(sb.invocation_count(), 0);
+
+    let live = sb.run_with_stdin(
+        "devstation-ag-4",
+        &[
+            "pin",
+            "plan.md",
+            "roster.md#Advisor/Standing context",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(
+        live.status.code(),
+        Some(0),
+        "single pin: {}",
+        String::from_utf8_lossy(&live.stderr)
+    );
+    let _ = parse_json(&live);
+    let live_err = String::from_utf8_lossy(&live.stderr);
+    assert!(
+        live_err.contains(
+            "mrd: warning: writing to `roster.md` on host `devstation-ag-4`, but its writing desk is `devstation-lax-2` — Switch to devstation-lax-2 from devstation-ag-4 for roster.md."
+        ),
+        "single pin promotion should warn, got:\n{live_err}"
+    );
+
+    let repin = sb.run_with_stdin(
+        "devstation-ag-4",
+        &[
+            "pin",
+            "plan.md",
+            "roster.md#Advisor/Standing context",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(repin.status.code(), Some(0));
+    let _ = parse_json(&repin);
+    assert!(
+        !String::from_utf8_lossy(&repin.stderr).contains("warning:"),
+        "already-anchored single pin should stay silent: {}",
+        String::from_utf8_lossy(&repin.stderr)
+    );
+}
+
+#[test]
+fn cross_root_pin_refresh_warns_on_remote_desk_anchor_promotion() {
+    let sb = pin_sandbox();
+
+    // Pinning page in `local-ws` (no writing-desk-cmd) pins `test-ws:roster.md` in `test-ws`
+    // (writing desk devstation-lax-2).
+    let local_ws = sb.tmp.path().join("local-ws");
+    std::fs::create_dir_all(&local_ws).expect("local-ws");
+    git_init(&local_ws);
+    std::fs::write(
+        local_ws.join("MERIDIAN.md"),
+        "---\ntype: meridian-root\nversion: 1\nname: local-ws\n---\n\n# Local WS\n",
+    )
+    .expect("local-ws MERIDIAN.md");
+    std::fs::write(local_ws.join("card.md"), "# Card\n\ncross-root claim.\n").expect("card");
+    std::fs::write(
+        sb.home.join("MERIDIAN.md"),
+        format!(
+            "---\ntype: meridian-config\nversion: 1\n---\n\n# Test config\n\n```meridian-mount\nname: test-ws\npath: {}\nvault: test-ws-vault\n```\n\n```meridian-mount\nname: local-ws\npath: {}\nvault: local-ws-vault\n```\n",
+            sb.ws.display(),
+            local_ws.display()
+        ),
+    )
+    .expect("two-root config");
+
+    let seed = sb.run_in(
+        &local_ws,
+        "devstation-lax-2",
+        &[
+            "pin",
+            "card.md",
+            "test-ws:roster.md#Advisor/Standing context",
+        ],
+        None,
+    );
+    assert_eq!(
+        seed.status.code(),
+        Some(0),
+        "cross-root seed pin: {}",
+        String::from_utf8_lossy(&seed.stderr)
+    );
+
+    // Remove anchor and drift `test-ws:roster.md`, then refresh from `local-ws` on devstation-ag-4.
+    std::fs::write(
+        sb.ws.join("roster.md"),
+        "# Advisor\n\n## Charter\n^charter\n\ncharter body\n\n## Standing context\n\ncross-root drifted text\n",
+    )
+    .expect("drift cross-root target without anchor");
+    let _ = std::fs::remove_file(&sb.marker);
+
+    let xroot = sb.run_in(
+        &local_ws,
+        "devstation-ag-4",
+        &["pin", "--refresh", "card.md", "--accept", "--json"],
+        None,
+    );
+    assert_eq!(
+        xroot.status.code(),
+        Some(0),
+        "cross-root refresh: {}",
+        String::from_utf8_lossy(&xroot.stderr)
+    );
+    let _ = parse_json(&xroot);
+    let xroot_err = String::from_utf8_lossy(&xroot.stderr);
+    assert!(
+        xroot_err.contains(
+            "mrd: warning: writing to `roster.md` on host `devstation-ag-4`, but its writing desk is `devstation-lax-2` — Switch to devstation-lax-2 from devstation-ag-4 for roster.md."
+        ),
+        "cross-root refresh promotion should warn using target root's MERIDIAN.md, got:\n{xroot_err}"
+    );
+    let log = std::fs::read_to_string(&sb.marker).expect("marker log");
+    let canonical_ws = std::fs::canonicalize(&sb.ws).expect("canonical ws");
+    let expected = format!("{}|roster.md", canonical_ws.display());
+    assert!(
+        log.lines().any(|line| line == expected),
+        "cross-root resolver should receive target root and stripped rel path; expected `{expected}`, got:\n{log}"
+    );
+}

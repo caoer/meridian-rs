@@ -8,18 +8,28 @@
 //! rewritten first, the rename of OLD is the last act, so a crash anywhere
 //! leaves a tree the same command converges from.
 
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::io::Write;
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use query::relocate::{self as planner, FileRewrite, LinkCensus, MovePlan, MoveSpec};
 use wire::{ErrorBody, ErrorCode, Path};
 
 use crate::relocate_watch::{MoveWatch, VerifySignal};
+#[cfg(test)]
+use crate::write::referential_files;
 use crate::write::{
-    acquire_write_lock_within, io_refusal, io_to_wire, path_confined, referential_files,
-    stored_form_guard_lazy,
+    acquire_write_lock_within, io_refusal, io_to_wire, path_confined, stored_form_guard_lazy,
 };
+
+/// Staging directory under `.meridian/` for move rewrites (`move.md` §8):
+/// keeping staged temps out of referring folders prevents a concurrent rename
+/// of a referring directory from carrying a temp away, and lets a later run
+/// sweep leftovers of a dead process.
+const STAGING_DIR: &str = ".meridian/staging";
 
 /// The caller's request, already through the CLI's own admission (`[root:]path`
 /// peeled, the §1 path law at exit 2).
@@ -64,6 +74,384 @@ const MAX_DRIFT_FILES: usize = 64;
 /// How long the landing waits for another writer's hold to end.
 const LOCK_WAIT: Duration = Duration::from_secs(5);
 
+/// Directory holding per-move recovery journals under `.meridian/`
+/// (`move.md` §9): each `(OLD, NEW)` pair has its own file so unrelated moves
+/// never clobber one another's recovery state.
+const MOVE_JOURNAL_DIR: &str = ".meridian/move-journal";
+
+static JOURNAL_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Pre-image and post-image BLAKE3 hex digests recorded for one `mints_new`
+/// file in a move recovery journal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct JournalEntry {
+    pre: String,
+    post: String,
+}
+
+/// Recorded recovery state for `(old, new)`: each path that may have minted
+/// NEW mapped to its pre-image and post-image BLAKE3 digests.
+/// - `live == post` -> `confirmed`: definitely committed by this move.
+/// - `live == pre`  -> uncommitted (ignored): crash/ENOSPC never landed it.
+/// - `live != pre && live != post` -> `edited` (`path -> live_hex`): outside
+///   edit between runs; admitted into `resuming_paths` only when the live file
+///   carries no remaining ambient link to a moved page that `Ctx::decide` would
+///   rewrite or refuse. Storing `live_hex` ensures a second outside edit before
+///   `write.lock` fails `*raw_journal` equality and triggers a clean replan.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct MoveJournal {
+    confirmed: BTreeSet<String>,
+    edited: BTreeMap<String, String>,
+    entries: BTreeMap<String, JournalEntry>,
+}
+
+fn leaf_digest_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let digest = model::leaf_digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Deterministic 128-bit FNV-1a hex filename for `(old, new)`. Inside the JSON
+/// payload `old` and `new` are verified verbatim so collisions cannot alias.
+fn move_journal_filename(old: &str, new: &str) -> String {
+    const OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+    let mut h = OFFSET;
+    for &b in old.as_bytes().iter().chain([&0u8]).chain(new.as_bytes()) {
+        h ^= u128::from(b);
+        h = h.wrapping_mul(PRIME);
+    }
+    format!("{h:032x}.json")
+}
+
+fn move_journal_rel(old: &str, new: &str) -> String {
+    format!("{MOVE_JOURNAL_DIR}/{}", move_journal_filename(old, new))
+}
+
+fn is_directory_io_error(e: &std::io::Error) -> bool {
+    if e.kind() == std::io::ErrorKind::IsADirectory {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        e.raw_os_error() == Some(libc::EISDIR)
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+/// Read the recorded resuming state for `(old, new)` without blocking on FIFOs
+/// or following symlinks anywhere below `root`. Returns empty when absent,
+/// malformed, or when OLD no longer exists. Recovery never depends on OLD's
+/// POSIX inode (so atomic edits or OLD self-rewrites never invalidate an active
+/// journal) and never invalidates on occupied NEW (`Operands::check` refuses
+/// occupied NEW until cleared). Propagates non-absence I/O errors (`EACCES`,
+/// `EIO`, `EISDIR`) on the journal file itself; skips `EISDIR` on entry paths.
+fn read_move_journal(
+    root: &fs::WorkspaceRoot,
+    old: &str,
+    new: &str,
+    old_abs: &FsPath,
+) -> Result<MoveJournal, Box<ErrorBody>> {
+    match std::fs::symlink_metadata(old_abs) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(MoveJournal::default()),
+        Err(e) => return Err(io_to_wire(&e)),
+    }
+    let rel = move_journal_rel(old, new);
+    let Some(bytes) =
+        fs::read_member_nofollow(&root.0, FsPath::new(&rel)).map_err(|e| io_to_wire(&e))?
+    else {
+        return Ok(MoveJournal::default());
+    };
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return Ok(MoveJournal::default());
+    };
+    if val.get("old").and_then(serde_json::Value::as_str) != Some(old)
+        || val.get("new").and_then(serde_json::Value::as_str) != Some(new)
+    {
+        return Ok(MoveJournal::default());
+    }
+    let Some(entries) = val.get("entries").and_then(serde_json::Value::as_object) else {
+        return Ok(MoveJournal::default());
+    };
+    let mut journal = MoveJournal::default();
+    for (path, entry_val) in entries {
+        let Some(obj) = entry_val.as_object() else {
+            continue;
+        };
+        let (Some(pre_hex), Some(post_hex)) = (
+            obj.get("pre").and_then(serde_json::Value::as_str),
+            obj.get("post").and_then(serde_json::Value::as_str),
+        ) else {
+            continue;
+        };
+        let live = match fs::read_member_nofollow(&root.0, FsPath::new(path)) {
+            Ok(Some(live)) => live,
+            Ok(None) => continue,
+            Err(e) if is_directory_io_error(&e) => continue,
+            Err(e) => return Err(io_to_wire(&e)),
+        };
+        let live_hex = leaf_digest_hex(&live);
+        if live_hex == pre_hex {
+            continue;
+        }
+        let rec = JournalEntry {
+            pre: pre_hex.to_owned(),
+            post: post_hex.to_owned(),
+        };
+        if live_hex == post_hex {
+            journal.confirmed.insert(path.clone());
+        } else {
+            journal.edited.insert(path.clone(), live_hex);
+        }
+        journal.entries.insert(path.clone(), rec);
+    }
+    Ok(journal)
+}
+
+/// Resolve the set of paths treated as already resuming for this attempt:
+/// every `confirmed` path (`live == post`) plus any `edited` path (`live != pre
+/// && live != post`) carrying no remaining ambient link to a moved page that
+/// `Ctx::decide` would rewrite or refuse.
+fn resolve_resuming_paths(
+    journal: &MoveJournal,
+    index: &model::CorpusIndex,
+    docs: &model::Docs,
+    canvases: &planner::Canvases,
+    spec: &MoveSpec,
+) -> BTreeSet<String> {
+    let mut resuming = journal.confirmed.clone();
+    resuming.extend(planner::resolve_edited_resuming(
+        index,
+        docs,
+        canvases,
+        spec,
+        &journal.edited,
+    ));
+    resuming
+}
+
+/// Ensure a path segment under `root` is a real (non-symlink) directory,
+/// creating it if absent (and syncing its parent directory on creation).
+/// Refuses symlinks, FIFOs, and regular files.
+fn ensure_real_dir(path: &FsPath) -> Result<(), Box<ErrorBody>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_dir() => Ok(()),
+        Ok(_) => Err(io_refusal(format!(
+            "move journal directory {} is not a real directory",
+            path.display()
+        ))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir(path).map_err(|e| io_to_wire(&e))?;
+            let meta = std::fs::symlink_metadata(path).map_err(|e| io_to_wire(&e))?;
+            if !meta.file_type().is_dir() {
+                return Err(io_refusal(format!(
+                    "move journal directory {} is not a real directory",
+                    path.display()
+                )));
+            }
+            if let Some(parent) = path.parent() {
+                fs::honest_sync_path(parent).map_err(|e| io_to_wire(&e))?;
+            }
+            Ok(())
+        }
+        Err(e) => Err(io_to_wire(&e)),
+    }
+}
+
+/// Durably persist the per-move journal entry via a unique temp file +
+/// `fs::honest_sync` + atomic `rename(2)` + directory sync, never opening or
+/// following a symlink/FIFO at the destination path.
+fn write_move_journal(
+    root: &fs::WorkspaceRoot,
+    old: &str,
+    new: &str,
+    entries: &BTreeMap<String, JournalEntry>,
+    stranded_tmp: Option<&str>,
+) -> Result<(), Box<ErrorBody>> {
+    let meridian_dir = root.0.join(".meridian");
+    ensure_real_dir(&meridian_dir)?;
+    let journal_dir = root.0.join(MOVE_JOURNAL_DIR);
+    ensure_real_dir(&journal_dir)?;
+
+    let entries_json: serde_json::Map<String, serde_json::Value> = entries
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.clone(),
+                serde_json::json!({ "pre": v.pre, "post": v.post }),
+            )
+        })
+        .collect();
+    let mut obj = serde_json::Map::new();
+    obj.insert("old".to_owned(), serde_json::Value::String(old.to_owned()));
+    obj.insert("new".to_owned(), serde_json::Value::String(new.to_owned()));
+    obj.insert(
+        "entries".to_owned(),
+        serde_json::Value::Object(entries_json),
+    );
+    if let Some(tmp) = stranded_tmp {
+        obj.insert(
+            "stranded_tmp".to_owned(),
+            serde_json::Value::String(tmp.to_owned()),
+        );
+    }
+    let body = serde_json::Value::Object(obj).to_string();
+
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let seq = JOURNAL_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = journal_dir.join(format!(".tmp.{pid}.{nanos}.{seq}"));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let mut file = opts.open(&tmp).map_err(|e| io_to_wire(&e))?;
+    if let Err(e) = file
+        .write_all(body.as_bytes())
+        .and_then(|()| fs::honest_sync(&file))
+    {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(io_to_wire(&e));
+    }
+    drop(file);
+
+    let dest = journal_dir.join(move_journal_filename(old, new));
+    if let Err(e) = std::fs::rename(&tmp, &dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(io_to_wire(&e));
+    }
+    fs::honest_sync_path(&journal_dir).map_err(|e| io_to_wire(&e))
+}
+
+fn clear_move_journal(root: &fs::WorkspaceRoot, old: &str, new: &str) {
+    let meridian_dir = root.0.join(".meridian");
+    if !std::fs::symlink_metadata(&meridian_dir).is_ok_and(|m| m.file_type().is_dir()) {
+        return;
+    }
+    let journal_dir = root.0.join(MOVE_JOURNAL_DIR);
+    if !std::fs::symlink_metadata(&journal_dir).is_ok_and(|m| m.file_type().is_dir()) {
+        return;
+    }
+    let dest = journal_dir.join(move_journal_filename(old, new));
+    let _ = std::fs::remove_file(&dest);
+    let _ = fs::honest_sync_path(&journal_dir);
+    let _ = std::fs::remove_dir(&journal_dir);
+}
+
+/// Prune abandoned journal entries whose OLD no longer exists on disk (and has
+/// no stranded two-step case-rename temp). Never prunes while `old_alive` —
+/// even when NEW is occupied by an intruder (`taken_while_landing` or
+/// intruder-stranded case-only rename). Runs under `write.lock` in `mrd move`,
+/// `mrd remove`, and `mrd create`, reading every entry non-blocking and without
+/// following symlinks; O(1) stat no-op when `.meridian/move-journal` is absent.
+pub(crate) fn prune_stale_move_journals(root: &fs::WorkspaceRoot) {
+    let meridian_dir = root.0.join(".meridian");
+    if !std::fs::symlink_metadata(&meridian_dir).is_ok_and(|m| m.file_type().is_dir()) {
+        return;
+    }
+    let journal_dir = root.0.join(MOVE_JOURNAL_DIR);
+    if !std::fs::symlink_metadata(&journal_dir).is_ok_and(|m| m.file_type().is_dir()) {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(&journal_dir) else {
+        return;
+    };
+    let mut removed_any = false;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !FsPath::new(name_str)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+        {
+            continue;
+        }
+        let rel = format!("{MOVE_JOURNAL_DIR}/{name_str}");
+        let Ok(Some(bytes)) = fs::read_member_nofollow(&root.0, FsPath::new(&rel)) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            continue;
+        };
+        let Some(old) = val.get("old").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let old_abs = root.0.join(old);
+        let old_present = match std::fs::symlink_metadata(&old_abs) {
+            Ok(_) => !matches!(
+                inspect_old_spelling(root, old),
+                Ok(OldSpelling::Respelled { .. } | OldSpelling::OutsideRoot)
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => true,
+        };
+        let stranded_alive = val
+            .get("stranded_tmp")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|t| {
+                !matches!(
+                    std::fs::symlink_metadata(root.0.join(t)),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound
+                )
+            });
+        if !old_present && !stranded_alive {
+            let _ = std::fs::remove_file(entry.path());
+            removed_any = true;
+        }
+    }
+    if removed_any {
+        let _ = fs::honest_sync_path(&journal_dir);
+    }
+    let _ = std::fs::remove_dir(&journal_dir);
+}
+
+fn sync_journal_after_failure(
+    root: &fs::WorkspaceRoot,
+    ops: &Operands,
+    prior: &BTreeMap<String, JournalEntry>,
+    surviving_new: &BTreeMap<String, JournalEntry>,
+    stranded_tmp: Option<&str>,
+) {
+    let mut remaining = prior.clone();
+    for (path, rec) in surviving_new {
+        remaining
+            .entry(path.clone())
+            .and_modify(|existing| existing.post.clone_from(&rec.post))
+            .or_insert_with(|| rec.clone());
+    }
+    if remaining.is_empty() {
+        clear_move_journal(root, &ops.old, &ops.new);
+    } else {
+        let _ = write_move_journal(root, &ops.old, &ops.new, &remaining, stranded_tmp);
+    }
+}
+
+/// True when any ambient link rewrite in `file` (`Rewrite.ambient == true`:
+/// markdown wikilink/embed/frontmatter or `.canvas` text-node wikilink,
+/// excluding rooted spellings, lock rows, and `.canvas` `file` nodes) mints a
+/// spelling naming one of this move's NEW destination paths.
+fn file_mints_new(file: &FileRewrite, dest_keys: &HashSet<String>) -> bool {
+    file.links
+        .iter()
+        .any(|r| r.ambient && dest_keys.contains(&model::link_key(&r.new)))
+}
+
 /// Move OLD to NEW and rewrite every reference the plan names.
 ///
 /// # Errors
@@ -84,6 +472,8 @@ pub fn relocate(
 /// The moments another writer can land in, which the tests stand at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Step {
+    /// A plan is made off the lock, immediately before rewrites are staged.
+    BeforeStage,
     /// A plan is made and staged; the write lock is not taken yet.
     Planned,
     /// Under the lock, the plan is current and nothing has landed.
@@ -92,6 +482,8 @@ enum Step {
     Renaming,
     /// OLD is at NEW; the read-back has not run.
     Renamed,
+    /// The write lock has been released; the census has not run yet.
+    Released,
 }
 
 /// [`relocate`], calling `at` at every [`Step`].
@@ -110,6 +502,7 @@ struct VerifyObservation {
     member_stats_under_lock: u64,
 }
 
+#[allow(clippy::too_many_lines)]
 fn relocate_inner_observed(
     root: &fs::WorkspaceRoot,
     args: &RelocateArgs,
@@ -117,17 +510,37 @@ fn relocate_inner_observed(
     mut obs: Option<&mut VerifyObservation>,
 ) -> Result<RelocateOutcome, Box<ErrorBody>> {
     let ops = Operands::admit(root, args)?;
-    let spec = MoveSpec {
+    let mut spec = MoveSpec {
         old: ops.old.clone(),
         new: ops.new.clone(),
         is_dir: ops.is_dir,
         immutable: ops.immutable.clone(),
         root_names: args.root_names.clone(),
+        resuming_paths: BTreeSet::new(),
     };
     if args.dry {
-        let (index, docs, _unserved) = fs::build_corpus(referential_files(root)?);
-        let canvases = canvas_carriers(root, &fs::Listings::none())?;
-        return ops.unapplied(planner::plan(&index, &docs, &canvases, &spec), true);
+        let dry_journal = read_move_journal(root, &ops.old, &ops.new, &ops.old_abs)?;
+        let mut world = World::new();
+        let (fold, moves) = world.moves(root)?;
+        if !moves.is_empty() {
+            world.absorb(root, &fold, &moves)?;
+        }
+        let canvases = world.canvases(root)?;
+        spec.resuming_paths = resolve_resuming_paths(
+            &dry_journal,
+            &world.at.index,
+            &world.at.docs,
+            &canvases,
+            &spec,
+        );
+        let plan = planner::plan(&world.at.index, &world.at.docs, &canvases, &spec);
+        check_renames_in_domain(root, &plan.renames)?;
+        return ops.unapplied(plan, true);
+    }
+
+    let staging_dir = root.0.join(STAGING_DIR);
+    if staging_dir.is_dir() {
+        fs::sweep_dead_staged_temps(&staging_dir);
     }
 
     let watch_phase = timing::phase("move.watch");
@@ -135,15 +548,51 @@ fn relocate_inner_observed(
     watch_phase.stop();
 
     let mut world = World::new();
+    let mut last_discard: Option<String> = None;
     for attempt in 0..MAX_MOVE_ATTEMPTS {
+        let raw_journal = read_move_journal(root, &ops.old, &ops.new, &ops.old_abs)?;
         world.settle(root, watch.as_mut())?;
         let canvases = world.canvases(root)?;
+        spec.resuming_paths = resolve_resuming_paths(
+            &raw_journal,
+            &world.at.index,
+            &world.at.docs,
+            &canvases,
+            &spec,
+        );
         let planning = timing::phase("move.plan");
         let mut prepared = planner::prepare(&world.at.index, &world.at.docs, &canvases, &spec);
+        check_renames_in_domain(root, &prepared.plan.renames)?;
         if !prepared.plan.ambiguous.is_empty() {
             return ops.unapplied(prepared.plan, false);
         }
-        let staged = Staged::of(root, &prepared.plan, &world.at.docs, &canvases)?;
+        at(Step::BeforeStage);
+        let staged = match Staged::of(
+            root,
+            &staging_dir,
+            &prepared.plan,
+            &world.at.docs,
+            &canvases,
+        ) {
+            Ok(staged) => staged,
+            Err(StageError::Vanished(path)) => {
+                planning.stop();
+                // If OLD itself vanished, report OLD's FileNotFound; otherwise
+                // a referring page or directory moved off-lock — replan.
+                if std::fs::symlink_metadata(&ops.old_abs).is_err() {
+                    return Err(metadata_of(&ops.old, &ops.old_abs).unwrap_err());
+                }
+                let reason = format!("referrer {path} moved or vanished during staging");
+                timing::say!(
+                    "move: replan attempt {}/{} ({reason})",
+                    attempt + 1,
+                    MAX_MOVE_ATTEMPTS
+                );
+                last_discard = Some(reason);
+                continue;
+            }
+            Err(StageError::Wire(err)) => return Err(err),
+        };
         planning.stop();
         at(Step::Planned);
 
@@ -153,10 +602,12 @@ fn relocate_inner_observed(
         let case_only = ops.check(root)?;
         let plan = (&mut prepared, &canvases);
         let is_last_attempt = attempt + 1 == MAX_MOVE_ATTEMPTS;
-        let landed = land(
+        let outcome = land(
             root,
+            &staging_dir,
             &ops,
             &spec,
+            &raw_journal,
             &mut world,
             watch.as_mut(),
             is_last_attempt,
@@ -170,7 +621,19 @@ fn relocate_inner_observed(
             o.member_stats_under_lock += world.cache.member_stats().saturating_sub(stats_before);
         }
         drop(flock);
-        let Some(landed) = landed else { continue };
+        let landed = match outcome {
+            LandOutcome::Landed(landed) => landed,
+            LandOutcome::Replan(reason) => {
+                timing::say!(
+                    "move: replan attempt {}/{} ({reason})",
+                    attempt + 1,
+                    MAX_MOVE_ATTEMPTS
+                );
+                last_discard = Some(reason);
+                continue;
+            }
+        };
+        at(Step::Released);
 
         let census = timing::phase("move.census");
         // A plan the lock found current is the receipt; one it brought current
@@ -180,13 +643,7 @@ fn relocate_inner_observed(
         } else {
             planner::plan(&world.at.index, &world.at.docs, &canvases, &spec)
         };
-        let read_back = landed.read.census(
-            &world.at,
-            &ops,
-            &plan,
-            &canvas_carriers(root, &world.cache.kept_listings().open(root))
-                .map_err(|e| ops.moved_but(&e))?,
-        );
+        let read_back = landed.read.census(&world.at, &ops, &plan);
         census.stop();
         return Ok(RelocateOutcome {
             old: ops.old,
@@ -201,9 +658,10 @@ fn relocate_inner_observed(
     }
 
     let mut busy = ErrorBody::new(ErrorCode::WorkspaceBusy);
+    let detail = last_discard.map_or_else(String::new, |r| format!(" ({r})"));
     busy.message = Some(format!(
-        "the corpus kept moving across {MAX_MOVE_ATTEMPTS} plans of this move — transient, retry. \
-         Nothing was moved."
+        "the corpus kept moving across {MAX_MOVE_ATTEMPTS} plans of this move{detail} — \
+         transient, retry. Nothing was moved."
     ));
     Err(Box::new(busy))
 }
@@ -309,6 +767,7 @@ impl Operands {
             ));
         }
         check_old_spelling(root, &self.old)?;
+        check_new_ancestor_casing(root, &self.new)?;
         let case_only = match std::fs::symlink_metadata(&self.new_abs) {
             Ok(new_meta)
                 if is_case_only_rename(&self.old_abs, &self.new_abs, &old_meta, &new_meta) =>
@@ -438,7 +897,7 @@ impl Operands {
                 ),
             ));
         };
-        let mut segments = Vec::new();
+        let mut segments: Vec<String> = Vec::new();
         let non_utf8 = || {
             bad_path(
                 &self.new,
@@ -448,19 +907,37 @@ impl Operands {
                 ),
             )
         };
+        let mut walk = root_canon.clone();
         for comp in rel_parent.components() {
             if let std::path::Component::Normal(seg) = comp {
-                segments.push(seg.to_str().ok_or_else(non_utf8)?);
+                let seg_str = seg.to_str().ok_or_else(non_utf8)?;
+                let child = walk.join(seg_str);
+                let seg_exact = match std::fs::symlink_metadata(&child) {
+                    Ok(meta) => {
+                        exact_entry_name(&walk, seg_str, &meta).map_err(|e| io_to_wire(&e))?
+                    }
+                    Err(_) => seg_str.to_owned(),
+                };
+                walk = walk.join(&seg_exact);
+                segments.push(seg_exact);
             }
         }
         for seg in missing_tail.iter().rev() {
-            segments.push(seg.to_str().ok_or_else(non_utf8)?);
+            segments.push(seg.to_str().ok_or_else(non_utf8)?.to_owned());
         }
         if let Some(leaf) = self.new_abs.file_name() {
-            segments.push(leaf.to_str().ok_or_else(non_utf8)?);
+            segments.push(leaf.to_str().ok_or_else(non_utf8)?.to_owned());
         }
         let canon_new = segments.join("/");
-        check_machinery_floor("NEW", &canon_new)?;
+        if let Err(mut err) = check_machinery_floor("NEW", &canon_new) {
+            if canon_new != self.new {
+                err.path = Some(Path(self.new.clone()));
+                if let Some(msg) = err.message.as_mut() {
+                    *msg = format!("NEW {} (resolves to {canon_new}): {msg}", self.new);
+                }
+            }
+            return Err(err);
+        }
         for prefix in &self.immutable {
             if planner::under_prefix(prefix, &canon_new) {
                 return Err(bad_path(
@@ -584,7 +1061,7 @@ impl World {
             at: fs::CorpusUpdate {
                 index: Arc::default(),
                 docs: model::Docs::new(),
-                unserved: std::collections::BTreeMap::new(),
+                unserved: BTreeMap::new(),
                 leaves: model::Leaves::new(),
                 root: model::MerkleRoot(String::new()),
                 parsed: 0,
@@ -766,6 +1243,9 @@ struct StagedItem {
     staged: fs::StagedReplace,
     pre_image: Vec<u8>,
     post_image: Vec<u8>,
+    /// True when this rewrite mints a path naming one of this move's NEW
+    /// destinations (as opposed to disambiguating an unmoved twin).
+    mints_new: bool,
 }
 
 /// Every rewrite of a plan, composed, guarded and staged beside its
@@ -776,18 +1256,56 @@ struct Staged {
     /// A canvas carries no document to seal: its bytes land raw (`move.md` §4
     /// class 5).
     canvases: Vec<StagedItem>,
+    /// Normalized `model::link_key` of every NEW destination in this plan.
+    dest_keys: HashSet<String>,
+}
+
+/// Failure while staging a rewrite off `write.lock`.
+enum StageError {
+    /// The referring file or its parent directory vanished or moved away
+    /// between `settle` and `Staged::of`: the caller replans.
+    Vanished(String),
+    /// A real refusal (stored-form guard, permission denied, ENOSPC, …).
+    Wire(Box<ErrorBody>),
+}
+
+fn staging_io_error(path: &str, err: &std::io::Error) -> StageError {
+    if err.kind() == std::io::ErrorKind::NotFound {
+        return StageError::Vanished(path.to_owned());
+    }
+    let mut wire = io_to_wire(err);
+    wire.path = Some(Path(path.to_owned()));
+    let base = wire.message.unwrap_or_else(|| err.to_string());
+    wire.message = Some(format!("{base}. Nothing was moved."));
+    StageError::Wire(wire)
+}
+
+fn ensure_staging_dir(staging_dir: &FsPath) -> Result<(), Box<ErrorBody>> {
+    if !staging_dir.is_dir() {
+        std::fs::create_dir_all(staging_dir).map_err(|e| io_to_wire(&e))?;
+    }
+    Ok(())
 }
 
 impl Staged {
     fn of(
         root: &fs::WorkspaceRoot,
+        staging_dir: &FsPath,
         plan: &MovePlan,
         docs: &model::Docs,
         canvases: &planner::Canvases,
-    ) -> Result<Self, Box<ErrorBody>> {
+    ) -> Result<Self, StageError> {
+        if !plan.rewrites.is_empty() || !plan.canvases.is_empty() {
+            ensure_staging_dir(staging_dir).map_err(StageError::Wire)?;
+        }
+        let dest_keys: HashSet<String> = plan
+            .renames
+            .iter()
+            .map(|(_, new)| model::link_key(new))
+            .collect();
         let mut pages = Vec::with_capacity(plan.rewrites.len());
         for file in &plan.rewrites {
-            pages.push(stage_page(root, file, docs)?);
+            pages.push(stage_page(root, staging_dir, file, docs, &dest_keys)?);
         }
         let mut raw = Vec::with_capacity(plan.canvases.len());
         for file in &plan.canvases {
@@ -795,29 +1313,33 @@ impl Staged {
                 .get(&file.path)
                 .and_then(|bytes| std::str::from_utf8(bytes).ok())
                 .ok_or_else(|| {
-                    io_refusal(format!(
-                        "{} stopped reading as a canvas while the plan was being composed",
+                    StageError::Wire(io_refusal(format!(
+                        "{} stopped reading as a canvas while the plan was being composed. \
+                         Nothing was moved.",
                         file.path
-                    ))
+                    )))
                 })?;
             let rewritten = file.apply(planned);
-            let staged = fs::stage_replace_bytes(
+            let staged = fs::stage_replace_bytes_in(
                 root,
+                staging_dir,
                 FsPath::new(&file.path),
                 planned.as_bytes(),
                 rewritten.as_bytes(),
             )
-            .map_err(|e| io_to_wire(&e))?;
+            .map_err(|e| staging_io_error(&file.path, &e))?;
             raw.push(StagedItem {
                 path: file.path.clone(),
                 staged,
                 pre_image: planned.as_bytes().to_vec(),
                 post_image: rewritten.into_bytes(),
+                mints_new: file_mints_new(file, &dest_keys),
             });
         }
         Ok(Staged {
             pages,
             canvases: raw,
+            dest_keys,
         })
     }
 }
@@ -826,64 +1348,97 @@ impl Staged {
 /// the bytes its spans index.
 fn stage_page(
     root: &fs::WorkspaceRoot,
+    staging_dir: &FsPath,
     file: &FileRewrite,
     docs: &model::Docs,
-) -> Result<StagedItem, Box<ErrorBody>> {
+    dest_keys: &HashSet<String>,
+) -> Result<StagedItem, StageError> {
     let Some(doc) = docs.get(&file.path) else {
-        return Err(io_refusal(format!(
-            "{} left the corpus while the plan was being composed",
-            file.path
-        )));
+        return Err(StageError::Vanished(file.path.clone()));
     };
     let candidate = model::candidate_of_body(&file.path, file.apply(&doc.raw));
-    stored_form_guard_lazy(Some(doc), &candidate, &Path(file.path.clone()))?;
-    let staged = fs::stage_replace(
+    stored_form_guard_lazy(Some(doc), &candidate, &Path(file.path.clone()))
+        .map_err(StageError::Wire)?;
+    let staged = fs::stage_replace_in(
         root,
+        staging_dir,
         FsPath::new(&file.path),
         doc.raw.as_bytes(),
         &candidate,
     )
-    .map_err(|e| io_to_wire(&e))?;
+    .map_err(|e| staging_io_error(&file.path, &e))?;
     Ok(StagedItem {
         path: file.path.clone(),
         staged,
         pre_image: doc.raw.as_bytes().to_vec(),
         post_image: candidate.raw().as_bytes().to_vec(),
+        mints_new: file_mints_new(file, dest_keys),
     })
 }
 
+enum RefreshOutcome {
+    Current,
+    Updated,
+    Replan(String),
+}
+
 /// Absorb `moves` into `world`, refresh the prepared plan, and re-stage only
-/// the pages whose rewrites changed. Returns `Ok(None)` if the move must
-/// replan off the lock; `Ok(Some(current))` otherwise (`true` when `moves` was
-/// empty).
+/// the pages whose rewrites changed.
+#[allow(clippy::too_many_arguments)]
 fn refresh_staged(
     root: &fs::WorkspaceRoot,
+    staging_dir: &FsPath,
     spec: &MoveSpec,
     world: &mut World,
     prepared: &mut planner::Prepared,
     staged: &mut Staged,
     fold: &model::MerkleRoot,
     moves: &[fs::LeafMove],
-) -> Result<Option<bool>, Box<ErrorBody>> {
+) -> Result<RefreshOutcome, Box<ErrorBody>> {
     if moves.len() > MAX_DRIFT_FILES {
-        return Ok(None);
+        return Ok(RefreshOutcome::Replan(format!(
+            "{} members changed (limit {MAX_DRIFT_FILES})",
+            moves.len()
+        )));
     }
     if moves.is_empty() {
-        return Ok(Some(true));
+        return Ok(RefreshOutcome::Current);
     }
     let was = world.absorb(root, fold, moves)?;
     let now = &world.at;
     let Some(pages) = prepared.refresh(spec, &was.docs, &now.index, &now.docs, &now.touched) else {
-        return Ok(None);
+        let example = now
+            .touched
+            .first()
+            .map_or_else(String::new, |p| format!(", e.g. {p}"));
+        return Ok(RefreshOutcome::Replan(format!(
+            "concurrent change affected OLD or plan resolution keys{example}"
+        )));
     };
+    if pages.iter().any(|(_, r)| r.is_some()) {
+        ensure_staging_dir(staging_dir)?;
+    }
     for (path, rewrite) in pages {
         staged.pages.retain(|item| item.path != path);
         if let Some(file) = rewrite {
-            staged.pages.push(stage_page(root, &file, &now.docs)?);
+            match stage_page(root, staging_dir, &file, &now.docs, &staged.dest_keys) {
+                Ok(item) => staged.pages.push(item),
+                Err(StageError::Vanished(p)) => {
+                    return Ok(RefreshOutcome::Replan(format!(
+                        "referrer {p} moved or vanished during re-staging"
+                    )));
+                }
+                Err(StageError::Wire(e)) => return Err(e),
+            }
         }
     }
     staged.pages.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(Some(false))
+    Ok(RefreshOutcome::Updated)
+}
+
+enum LandOutcome {
+    Landed(Landed),
+    Replan(String),
 }
 
 /// What the lock's hold leaves for the receipt.
@@ -896,13 +1451,15 @@ struct Landed {
 }
 
 /// The landing, under the write lock: bring the plan current, land every
-/// referring page, rename OLD last (`move.md` §9), read back what was touched.
-/// `None` lands nothing: the plan has to be made again.
+/// referring page, fsync each distinct parent directory once, rename OLD last
+/// (`move.md` §9), and read back what was touched (rewritten canvases included).
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn land(
     root: &fs::WorkspaceRoot,
+    staging_dir: &FsPath,
     ops: &Operands,
     spec: &MoveSpec,
+    raw_journal: &MoveJournal,
     world: &mut World,
     watch: Option<&mut MoveWatch>,
     is_last_attempt: bool,
@@ -910,8 +1467,16 @@ fn land(
     mut staged: Staged,
     case_only: bool,
     at: &mut dyn FnMut(Step),
-) -> Result<Option<Landed>, Box<ErrorBody>> {
+) -> Result<LandOutcome, Box<ErrorBody>> {
     let verify = timing::phase("move.verify");
+    // Verify the recovery journal under write.lock still matches what the plan
+    // was built with (including observed live digests of any outside-edited
+    // entries); if anything changed meanwhile, replan.
+    if read_move_journal(root, &ops.old, &ops.new, &ops.old_abs)? != *raw_journal {
+        return Ok(LandOutcome::Replan(
+            "move recovery journal changed before write.lock".to_owned(),
+        ));
+    }
     let signal = match watch {
         Some(w) => w.verify_under_lock(),
         None => VerifySignal::Fallback,
@@ -919,57 +1484,89 @@ fn land(
     let verify_sweep = |world: &mut World,
                         prepared: &mut planner::Prepared,
                         staged: &mut Staged|
-     -> Result<Option<bool>, Box<ErrorBody>> {
+     -> Result<RefreshOutcome, Box<ErrorBody>> {
         let (fold, moves) = if is_last_attempt {
             world.moves(root)?
         } else {
             let Some(found) = world.moves_bounded(root, MAX_DRIFT_FILES)? else {
-                return Ok(None);
+                return Ok(RefreshOutcome::Replan(format!(
+                    "more than {MAX_DRIFT_FILES} members changed under write.lock"
+                )));
             };
             found
         };
-        refresh_staged(root, spec, world, prepared, staged, &fold, &moves)
+        refresh_staged(
+            root,
+            staging_dir,
+            spec,
+            world,
+            prepared,
+            staged,
+            &fold,
+            &moves,
+        )
     };
     let (current, canvases_verified) = match signal {
         VerifySignal::Clean if world.scope_unchanged(root) => (true, true),
-        VerifySignal::Replan => return Ok(None),
+        VerifySignal::Replan if !is_last_attempt => {
+            return Ok(LandOutcome::Replan(format!(
+                "more than {MAX_DRIFT_FILES} pages or a .canvas changed during planning"
+            )));
+        }
         VerifySignal::DirtyMd(dirty) => {
             if let Some((fold, moves)) = world.apply_dirty_md(root, &dirty) {
-                let Some(current) =
-                    refresh_staged(root, spec, world, prepared, &mut staged, &fold, &moves)?
-                else {
-                    return Ok(None);
-                };
-                (current, true)
+                match refresh_staged(
+                    root,
+                    staging_dir,
+                    spec,
+                    world,
+                    prepared,
+                    &mut staged,
+                    &fold,
+                    &moves,
+                )? {
+                    RefreshOutcome::Current => (true, true),
+                    RefreshOutcome::Updated => (false, true),
+                    RefreshOutcome::Replan(r) => return Ok(LandOutcome::Replan(r)),
+                }
             } else {
-                let Some(current) = verify_sweep(world, prepared, &mut staged)? else {
-                    return Ok(None);
-                };
-                (current, false)
+                match verify_sweep(world, prepared, &mut staged)? {
+                    RefreshOutcome::Current => (true, false),
+                    RefreshOutcome::Updated => (false, false),
+                    RefreshOutcome::Replan(r) => return Ok(LandOutcome::Replan(r)),
+                }
             }
         }
-        VerifySignal::Clean | VerifySignal::Fallback => {
-            let Some(current) = verify_sweep(world, prepared, &mut staged)? else {
-                return Ok(None);
-            };
-            (current, false)
+        VerifySignal::Clean | VerifySignal::Replan | VerifySignal::Fallback => {
+            match verify_sweep(world, prepared, &mut staged)? {
+                RefreshOutcome::Current => (true, false),
+                RefreshOutcome::Updated => (false, false),
+                RefreshOutcome::Replan(r) => return Ok(LandOutcome::Replan(r)),
+            }
         }
     };
-    // When verification used the bounded stat sweep, compare canvases too: a
-    // canvas is no corpus member, so the sweep did not read its bytes.
+    // When verification used the stat sweep, compare canvases too: a canvas is
+    // no corpus member, so the sweep did not read its bytes.
     if !canvases_verified && world.canvases(root)? != *canvases {
-        return Ok(None);
+        return Ok(LandOutcome::Replan(
+            "a .canvas file changed during planning".to_owned(),
+        ));
     }
     verify.stop();
     // NEW's directory is made before the first page names NEW: a move that
     // cannot have one has rewritten nothing, and any directory this call made
     // is removed on drop if the move exits without renaming.
+    // Verify canonical destination confinement BEFORE creating any missing
+    // parent directories so a TOCTOU symlink swap during verify cannot cause
+    // mkdir outside the root, into machinery, or into an --immutable prefix.
+    let old_meta = metadata_of(&ops.old, &ops.old_abs)?;
+    ops.check_rename_target(root, &old_meta)?;
     let mut created_dirs = match ops.new_abs.parent() {
         Some(parent) => create_dir_all_tracked(parent).map_err(|e| io_to_wire(&e))?,
         None => CreatedDirs::default(),
     };
-    let old_meta = metadata_of(&ops.old, &ops.old_abs)?;
     ops.check_rename_target(root, &old_meta)?;
+    check_renames_in_domain(root, &prepared.plan.renames)?;
     let total = staged.pages.len() + staged.canvases.len();
     if total > 0 {
         probe_rename_possible(&ops.old_abs, &ops.new_abs).map_err(|e| io_to_wire(&e))?;
@@ -978,34 +1575,112 @@ fn land(
 
     let commit = timing::phase("move.commit");
     let rewritten: Vec<String> = staged.pages.iter().map(|item| item.path.clone()).collect();
-    let mut committed: Vec<(String, Vec<u8>, Vec<u8>)> = Vec::with_capacity(total);
-    for item in staged.pages.into_iter().chain(staged.canvases) {
-        let Err(e) = item.staged.commit() else {
-            committed.push((item.path, item.pre_image, item.post_image));
-            continue;
-        };
-        if !fs::is_write_conflict(&e) {
-            committed.push((item.path.clone(), item.pre_image, item.post_image));
-            let kept = rollback_committed(root, &committed);
-            if kept == 0 {
-                return Err(io_to_wire(&e));
+    let mut rewritten_canvases: Vec<String> = staged
+        .canvases
+        .iter()
+        .map(|item| item.path.clone())
+        .collect();
+    rewritten_canvases.sort();
+    // Commit disambiguation-only rewrites ahead of rewrites that mint NEW, and
+    // persist the durable recovery journal before committing ANY file when at
+    // least one file mints NEW so an unwritable journal aborts with nothing
+    // written (`move.md` §9).
+    let (new_items, disambig_items): (Vec<StagedItem>, Vec<StagedItem>) = staged
+        .pages
+        .into_iter()
+        .chain(staged.canvases)
+        .partition(|item| item.mints_new);
+    // Carry forward ONLY entries admitted into `spec.resuming_paths` so
+    // uncommitted outside-edited files never keep a zero-commit journal alive
+    // across rollbacks and always record their fresh `pre` digest when they
+    // enter `new_items`.
+    let prior_entries: BTreeMap<String, JournalEntry> = raw_journal
+        .entries
+        .iter()
+        .filter(|(path, _)| spec.resuming_paths.contains(path.as_str()))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    if !new_items.is_empty() {
+        let mut planned_entries = prior_entries.clone();
+        for item in &new_items {
+            let post_hex = leaf_digest_hex(&item.post_image);
+            planned_entries
+                .entry(item.path.clone())
+                .and_modify(|existing| existing.post.clone_from(&post_hex))
+                .or_insert_with(|| JournalEntry {
+                    pre: leaf_digest_hex(&item.pre_image),
+                    post: post_hex,
+                });
+        }
+        if let Err(err) = write_move_journal(root, &ops.old, &ops.new, &planned_entries, None) {
+            sync_journal_after_failure(root, ops, &prior_entries, &BTreeMap::new(), None);
+            return Err(err);
+        }
+    }
+    let mut committed: Vec<(String, Vec<u8>, Vec<u8>, bool)> = Vec::with_capacity(total);
+    let mut dirs_to_sync: BTreeSet<PathBuf> = BTreeSet::new();
+    for item in disambig_items.into_iter().chain(new_items) {
+        match item.staged.commit_unsynced() {
+            Ok(parent) => {
+                if !parent.as_os_str().is_empty() {
+                    dirs_to_sync.insert(parent);
+                }
+                committed.push((item.path, item.pre_image, item.post_image, item.mints_new));
             }
-            return Err(io_refusal(format!(
-                "failed writing {} ({e}): {kept} of {total} file(s) already name {} and {} is not \
-                 renamed",
-                item.path, ops.new, ops.old
-            )));
+            Err(e) => {
+                if !fs::is_write_conflict(&e) {
+                    let (kept, surviving_new) = rollback_committed_tracked(root, &committed);
+                    sync_journal_after_failure(root, ops, &prior_entries, &surviving_new, None);
+                    if kept == 0 {
+                        return Err(io_to_wire(&e));
+                    }
+                    return Err(io_refusal(format!(
+                        "failed writing {} ({e}): {kept} of {total} file(s) already name {} and \
+                         {} is not renamed",
+                        item.path, ops.new, ops.old
+                    )));
+                }
+                let landed = committed.len();
+                if landed == 0 {
+                    sync_journal_after_failure(root, ops, &prior_entries, &BTreeMap::new(), None);
+                    return Ok(LandOutcome::Replan(format!(
+                        "{} changed outside .meridian/write.lock before landing",
+                        item.path
+                    )));
+                }
+                let committed_new: BTreeMap<String, JournalEntry> = committed
+                    .iter()
+                    .filter(|(_, _, _, mints_new)| *mints_new)
+                    .map(|(path, pre, post, _)| {
+                        (
+                            path.clone(),
+                            JournalEntry {
+                                pre: leaf_digest_hex(pre),
+                                post: leaf_digest_hex(post),
+                            },
+                        )
+                    })
+                    .collect();
+                sync_journal_after_failure(root, ops, &prior_entries, &committed_new, None);
+                return Err(io_refusal(format!(
+                    "{} was changed by a writer outside .meridian/write.lock while the move was \
+                     landing: {landed} of {total} files are rewritten and {} is not renamed. Run \
+                     the same move again to finish it",
+                    item.path, ops.old
+                )));
+            }
         }
-        let landed = committed.len();
-        if landed == 0 {
-            return Ok(None);
+    }
+    // Fsync each distinct parent directory once before renaming OLD so every
+    // rewritten referrer is durable in §9 crash order without O(referrers)
+    // redundant directory fsyncs.
+    for dir in dirs_to_sync {
+        if let Err(e) = fs::honest_sync_path(&dir) {
+            timing::say!(
+                "move: dir sync failed after commit on {}: {e}",
+                dir.display()
+            );
         }
-        return Err(io_refusal(format!(
-            "{} was changed by a writer outside .meridian/write.lock while the move was landing: \
-             {landed} of {total} files are rewritten and {} is not renamed. Run the same move \
-             again to finish it",
-            item.path, ops.old
-        )));
     }
 
     // The rename is the last act (`move.md` §9).
@@ -1016,7 +1691,7 @@ fn land(
         fs::rename_new(&ops.old_abs, &ops.new_abs).map_err(CaseRenameErr::Io)
     };
     if let Err(err) = rename_res {
-        let kept = rollback_committed(root, &committed);
+        let (kept, surviving_new) = rollback_committed_tracked(root, &committed);
         match err {
             CaseRenameErr::Stranded {
                 tmp,
@@ -1026,6 +1701,13 @@ fn land(
                 let rel_tmp = tmp
                     .strip_prefix(&root.0)
                     .map_or_else(|_| tmp.display().to_string(), |p| p.display().to_string());
+                sync_journal_after_failure(
+                    root,
+                    ops,
+                    &prior_entries,
+                    &surviving_new,
+                    Some(&rel_tmp),
+                );
                 let suffix = if kept == 0 {
                     "every rewritten file was restored".to_owned()
                 } else {
@@ -1039,6 +1721,7 @@ fn land(
                 )));
             }
             CaseRenameErr::Io(e) => {
+                sync_journal_after_failure(root, ops, &prior_entries, &surviving_new, None);
                 if e.kind() == std::io::ErrorKind::AlreadyExists {
                     return Err(ops.taken_while_landing(kept));
                 }
@@ -1059,16 +1742,27 @@ fn land(
         .into_iter()
         .flatten()
     {
-        sync_dir(dir).map_err(|e| ops.moved_but(&io_to_wire(&e)))?;
+        fs::honest_sync_path(dir).map_err(|e| ops.moved_but(&io_to_wire(&e)))?;
     }
+    // Clear and prune only after the rename's parent directories are synced so
+    // power loss cannot persist journal deletion while losing the rename.
+    clear_move_journal(root, &ops.old, &ops.new);
+    prune_stale_move_journals(root);
     let landed = Landed {
         current,
-        read: ReadBack::take(root, ops, &world.at.docs, &rewritten)
-            .map_err(|e| ops.moved_but(&e))?,
+        read: ReadBack::take(
+            root,
+            ops,
+            &world.at.docs,
+            &rewritten,
+            canvases,
+            &rewritten_canvases,
+        )
+        .map_err(|e| ops.moved_but(&e))?,
         on_disk: ops.count(&ops.new_abs).map_err(|e| ops.moved_but(&e))?,
     };
     commit.stop();
-    Ok(Some(landed))
+    Ok(LandOutcome::Landed(landed))
 }
 
 /// What the disk held, under the lock, at every path the move touched.
@@ -1077,6 +1771,10 @@ struct ReadBack {
     /// every rewritten page. `bytes` is `None` for a page the rename carried
     /// unchanged, whose document is the corpus's own.
     pages: Vec<(String, String, Option<Vec<u8>>)>,
+    /// The workspace's `.canvas` carriers at the generation the lock saw:
+    /// rewritten canvases re-read from disk under the lock, untouched canvases
+    /// carried from the locked snapshot (with moved canvases re-keyed to NEW).
+    canvases: planner::Canvases,
 }
 
 impl ReadBack {
@@ -1085,6 +1783,8 @@ impl ReadBack {
         ops: &Operands,
         docs: &model::Docs,
         rewritten: &[String],
+        locked_canvases: &planner::Canvases,
+        rewritten_canvases: &[String],
     ) -> Result<Self, Box<ErrorBody>> {
         let read = |path: &str| {
             fs::read_member_nofollow(&root.0, FsPath::new(path)).map_err(|e| io_to_wire(&e))
@@ -1118,19 +1818,32 @@ impl ReadBack {
                 pages.push((path.clone(), path.clone(), Some(bytes)));
             }
         }
-        Ok(ReadBack { pages })
+        let old_prefix = format!("{}/", ops.old);
+        let mut canvases = planner::Canvases::new();
+        for (path, bytes) in locked_canvases {
+            let now_path = if ops.is_dir {
+                path.strip_prefix(&old_prefix)
+                    .map_or_else(|| path.clone(), |rest| format!("{}/{rest}", ops.new))
+            } else if path == &ops.old {
+                ops.new.clone()
+            } else {
+                path.clone()
+            };
+            if rewritten_canvases.binary_search(path).is_ok() {
+                if let Some(fresh) = read(&now_path)? {
+                    canvases.insert(now_path, fresh);
+                }
+            } else {
+                canvases.insert(now_path, bytes.clone());
+            }
+        }
+        Ok(ReadBack { pages, canvases })
     }
 
     /// The census of the corpus `at`, the one the lock saw, with every page
     /// `plan` moved or rewrote (and every member at or under `ops.old`)
     /// replaced by what was read back.
-    fn census(
-        self,
-        at: &fs::CorpusUpdate,
-        ops: &Operands,
-        plan: &MovePlan,
-        canvases: &planner::Canvases,
-    ) -> LinkCensus {
+    fn census(self, at: &fs::CorpusUpdate, ops: &Operands, plan: &MovePlan) -> LinkCensus {
         let mut docs = at.docs.clone();
         let mut index = model::CorpusIndex::clone(&at.index);
         let mut under_old: Vec<&String> = Vec::new();
@@ -1169,7 +1882,7 @@ impl ReadBack {
                 docs.insert(now, doc);
             }
         }
-        planner::link_census(&index, &docs, canvases)
+        planner::link_census(&index, &docs, &self.canvases)
     }
 }
 
@@ -1191,7 +1904,7 @@ pub fn ambiguity_refusal(plan: &MovePlan) -> Box<ErrorBody> {
         })
         .collect();
     e.message = Some(format!(
-        "refused: the move would leave {} bare link(s) resolving between two files of one name — \
+        "refused: the move would leave {} link(s) resolving between two files of one name — \
          {}. Nothing was moved. Rename the destination, qualify those links, or move the twin \
          first.",
         pairs.len(),
@@ -1204,6 +1917,7 @@ pub fn ambiguity_refusal(plan: &MovePlan) -> Box<ErrorBody> {
 /// A carrier the walk found but could not read fails the whole move: the door
 /// is about to rewrite references, and it promises nothing it did not read.
 /// `kept` spares the listing of a directory that has not moved.
+#[cfg(test)]
 fn canvas_carriers(
     root: &fs::WorkspaceRoot,
     kept: &fs::Listings,
@@ -1273,6 +1987,17 @@ fn is_case_only_rename(
         return false;
     };
     if old_name == new_name || !same_inode(old_meta, new_meta) {
+        return false;
+    }
+    // Require case-folding equality of the leaf names so a sibling hard link
+    // with another name (`a/Bar.md` linked to `a/Foo.md`) is never mistaken
+    // for a case-only rename of `a/Foo.md`.
+    let (Some(old_str), Some(new_str)) = (old_name.to_str(), new_name.to_str()) else {
+        return false;
+    };
+    let fold_matches = old_str.eq_ignore_ascii_case(new_str)
+        || (!old_str.is_ascii() && old_str.to_lowercase() == new_str.to_lowercase());
+    if !fold_matches {
         return false;
     }
     // On a case-sensitive disk, a hard link at `new_name` appears verbatim in
@@ -1378,18 +2103,15 @@ fn probe_rename_possible(old_abs: &FsPath, new_abs: &FsPath) -> std::io::Result<
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let name = format!(".mrd-move-probe.{pid}.{nanos}.tmp");
-    let src = old_parent.join(&name);
-    let dst = new_parent.join(&name);
+    // Distinct src and dst names so aliasing parents (via symlink or letter
+    // case) still test rename permission without self-colliding with EEXIST.
+    let src = old_parent.join(format!(".mrd-move-probe-src.{pid}.{nanos}.tmp"));
+    let dst = new_parent.join(format!(".mrd-move-probe-dst.{pid}.{nanos}.tmp"));
     std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&src)?;
-    let res = if old_parent == new_parent {
-        Ok(())
-    } else {
-        fs::rename_new(&src, &dst)
-    };
+    let res = fs::rename_new(&src, &dst);
     let _ = std::fs::remove_file(&dst);
     let _ = std::fs::remove_file(&src);
     res
@@ -1455,22 +2177,43 @@ fn rename_case_only_two_step(
 
 /// Restore every committed file whose live bytes still match what this move
 /// wrote (compare-and-replace under the write lock), never overwriting a newer
-/// save by an outside writer. Returns how many files do not hold their
-/// pre-image on disk afterwards (verified by reading live bytes back, so an
-/// item that never landed or whose restore rename succeeded before a dir-fsync
-/// failure is not miscounted).
-fn rollback_committed(root: &fs::WorkspaceRoot, committed: &[(String, Vec<u8>, Vec<u8>)]) -> usize {
+/// save by an outside writer. Returns `(remaining, surviving_new)`: how many
+/// files do not hold their pre-image afterwards and the subset of `mints_new`
+/// paths that could not be restored.
+fn rollback_committed_tracked(
+    root: &fs::WorkspaceRoot,
+    committed: &[(String, Vec<u8>, Vec<u8>, bool)],
+) -> (usize, BTreeMap<String, JournalEntry>) {
     let mut remaining = 0;
-    for (path, pre_image, post_image) in committed.iter().rev() {
+    let mut surviving_new = BTreeMap::new();
+    for (path, pre_image, post_image, mints_new) in committed.iter().rev() {
         let _ = fs::stage_replace_bytes(root, FsPath::new(path), post_image, pre_image)
             .and_then(fs::StagedReplace::commit);
         let restored =
             fs::read_regular_nonblock(&root.0.join(path)).is_ok_and(|live| live == *pre_image);
         if !restored {
             remaining += 1;
+            if *mints_new {
+                surviving_new.insert(
+                    path.clone(),
+                    JournalEntry {
+                        pre: leaf_digest_hex(pre_image),
+                        post: leaf_digest_hex(post_image),
+                    },
+                );
+            }
         }
     }
-    remaining
+    (remaining, surviving_new)
+}
+
+#[cfg(test)]
+fn rollback_committed(root: &fs::WorkspaceRoot, committed: &[(String, Vec<u8>, Vec<u8>)]) -> usize {
+    let tracked: Vec<(String, Vec<u8>, Vec<u8>, bool)> = committed
+        .iter()
+        .map(|(p, pre, post)| (p.clone(), pre.clone(), post.clone(), false))
+        .collect();
+    rollback_committed_tracked(root, &tracked).0
 }
 
 /// How OLD's spelling compares to the path the corpus walk knows it by: no
@@ -1480,6 +2223,82 @@ enum OldSpelling {
     Exact,
     Respelled { real: String, via_symlink: bool },
     OutsideRoot,
+}
+
+/// Refuse `bad_path` if any corpus member under OLD maps to a NEW destination
+/// outside the workspace hash domain (`move.md` §2): moving a corpus member
+/// into a dot-prefixed folder, a custom-ignored folder, or a non-`.md` name
+/// would rewrite links to a path the engine cannot resolve.
+fn check_renames_in_domain(
+    root: &fs::WorkspaceRoot,
+    renames: &[(String, String)],
+) -> Result<(), Box<ErrorBody>> {
+    if renames.is_empty() {
+        return Ok(());
+    }
+    let domain = fs::domain::Domain::load(root).map_err(|e| io_refusal(e.to_string()))?;
+    for (old_path, new_path) in renames {
+        if let Some(reason) = domain.exclusion(FsPath::new(new_path)) {
+            return Err(bad_path(
+                new_path,
+                format!(
+                    "moving corpus member {old_path} to {new_path} would place it outside the \
+                     hash domain ({reason}) — links to it could no longer resolve. Use a plain \
+                     filesystem `mv` to remove it from the corpus. Nothing was moved."
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Refuse `bad_path` when any existing ancestor directory of NEW differs in
+/// letter case from its on-disk directory entry (`move.md` §2), naming the
+/// on-disk spelling so `--immutable` and rewritten links match the corpus.
+fn check_new_ancestor_casing(root: &fs::WorkspaceRoot, new: &str) -> Result<(), Box<ErrorBody>> {
+    let segments: Vec<&str> = new.split('/').collect();
+    if segments.len() <= 1 {
+        return Ok(());
+    }
+    let mut cursor = root.0.clone();
+    let mut exact: Vec<String> = Vec::with_capacity(segments.len());
+    let mut mismatched = false;
+
+    for (idx, &seg) in segments[..segments.len() - 1].iter().enumerate() {
+        let next = cursor.join(seg);
+        let meta = match std::fs::symlink_metadata(&next) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                exact.extend(segments[idx..].iter().map(|s| (*s).to_owned()));
+                break;
+            }
+            Err(_) => return Ok(()),
+        };
+        let on_disk = exact_entry_name(&cursor, seg, &meta).map_err(|e| io_to_wire(&e))?;
+        if on_disk != seg {
+            mismatched = true;
+        }
+        cursor.push(&on_disk);
+        exact.push(on_disk);
+        if !meta.file_type().is_dir() {
+            exact.extend(segments[idx + 1..].iter().map(|s| (*s).to_owned()));
+            break;
+        }
+    }
+    if exact.len() < segments.len() {
+        exact.push(segments[segments.len() - 1].to_owned());
+    }
+    if mismatched {
+        let real = exact.join("/");
+        return Err(bad_path(
+            new,
+            format!(
+                "{new} has an existing ancestor whose letter case differs from disk — spell NEW \
+                 as `{real}` so links and --immutable match the corpus. Nothing was moved."
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Refuse `bad_path` when OLD crosses a symlinked directory or differs in
@@ -1709,10 +2528,6 @@ fn count_files(dir: &FsPath) -> std::io::Result<usize> {
     Ok(count)
 }
 
-fn sync_dir(dir: &FsPath) -> std::io::Result<()> {
-    std::fs::File::open(dir)?.sync_all()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1887,13 +2702,20 @@ mod tests {
     fn a_corpus_that_never_settles_is_workspace_busy() {
         let (_tmp, root) = corpus(&[("a/one.md", "# One\n"), ("b/ref.md", "[[a/one]]\n")]);
         let mut plans = 0;
-        let err = relocate_inner(&root, &args("a", "c"), &mut |_| {
-            plans += 1;
-            write(&root, &format!("a/more{plans}.md"), "# More\n");
+        let err = relocate_inner(&root, &args("a", "c"), &mut |step| {
+            if step == Step::Planned {
+                plans += 1;
+                write(&root, &format!("a/more{plans}.md"), "# More\n");
+            }
         })
         .unwrap_err();
         assert_eq!(plans, MAX_MOVE_ATTEMPTS);
         assert_eq!(err.code, ErrorCode::WorkspaceBusy);
+        let msg = err.message.as_deref().unwrap_or("");
+        assert!(
+            msg.contains("a/more4.md"),
+            "expected workspace_busy to name last discard example path, got: {msg}"
+        );
         assert!(root.0.join("a/one.md").exists());
         assert_eq!(read(&root, "b/ref.md"), "[[a/one]]\n");
         assert_eq!(staged_temps(&root), 0);
@@ -2070,6 +2892,47 @@ mod tests {
             assert_eq!(read(&root, late), canvas("c/old.md"), "{late}");
             assert_eq!(out.read_back, Some(out.plan.after), "{late}");
         }
+    }
+
+    /// Card Row 2 (`move.md` §9): when an interrupted move already rewrote
+    /// `b/one.md` to `[[c/old]]` before stopping mid-landing, retrying the
+    /// same move sees `.meridian/move-in-progress` and preserves `[[c/old]]`
+    /// instead of retargeting it to `[[x/c/old]]`; a fresh move without that
+    /// marker still rewrites a legitimate `[[c/old]]` pointing to `x/c/old.md`.
+    #[test]
+    fn a_retry_keeps_links_the_first_run_already_moved() {
+        let (_tmp, root) = corpus(&[
+            ("a/old.md", "# Old\n"),
+            ("x/c/old.md", "# Unrelated\n"),
+            ("b/one.md", "[[a/old]]\n"),
+            ("b/two.md", "[[a/old]]\n"),
+        ]);
+        relocate_inner(&root, &args("a/old.md", "c/old.md"), &mut |step| {
+            if step == Step::Landing {
+                std::fs::write(root.0.join("b/two.md"), "[[a/old]] saved\n").unwrap();
+            }
+        })
+        .unwrap_err();
+        assert_eq!(read(&root, "b/one.md"), "[[c/old]]\n");
+        let jpath = root.0.join(move_journal_rel("a/old.md", "c/old.md"));
+        assert!(jpath.exists());
+
+        let out = relocate(&root, &args("a/old.md", "c/old.md")).unwrap();
+        assert!(out.applied);
+        assert_eq!(read(&root, "b/one.md"), "[[c/old]]\n");
+        assert_eq!(read(&root, "b/two.md"), "[[c/old]] saved\n");
+        assert!(!jpath.exists());
+
+        // Fresh move (no journal): pre-existing `[[c/old]]` names `x/c/old.md`
+        // and is rewritten to `[[x/c/old]]`, never silently flipped.
+        let (_tmp2, root2) = corpus(&[
+            ("a/old.md", "# Old\n"),
+            ("x/c/old.md", "# Unrelated\n"),
+            ("b/one.md", "[[c/old]]\n"),
+        ]);
+        let out2 = relocate(&root2, &args("a/old.md", "c/old.md")).unwrap();
+        assert!(out2.applied);
+        assert_eq!(read(&root2, "b/one.md"), "[[x/c/old]]\n");
     }
 
     /// The corpus walk follows no symlink: behind one the file is found at its
@@ -2551,7 +3414,7 @@ mod tests {
                 .write(true)
                 .create_new(true)
                 .open(&old_abs)
-                .and_then(|mut f| std::io::Write::write_all(&mut f, b"intruder-old\n"));
+                .and_then(|mut f| Write::write_all(&mut f, b"intruder-old\n"));
         })
         .unwrap_err();
         match err {
@@ -2561,6 +3424,465 @@ mod tests {
             }
             CaseRenameErr::Io(e) => panic!("expected CaseRenameErr::Stranded, got Io({e})"),
         }
+    }
+
+    /// PR #631 R2 P1 #1 (`relocate.rs:71`): a FIFO or symlink at the move
+    /// journal path (entry file or journal directory) must never hang
+    /// reads/writes or overwrite the symlink's target.
+    #[cfg(unix)]
+    #[test]
+    fn move_journal_fifo_does_not_block_and_symlink_does_not_overwrite_target() {
+        let (_tmp, root) = corpus(&[("a/old.md", "# Old\n"), ("b/ref.md", "[[a/old]]\n")]);
+        std::fs::create_dir_all(root.0.join(MOVE_JOURNAL_DIR)).unwrap();
+
+        // 1. Symlink at journal entry path: atomic rename replaces the symlink
+        //    without opening or clobbering victim.
+        let victim = root.0.join("victim.txt");
+        std::fs::write(&victim, "keep me\n").unwrap();
+        let jpath = root.0.join(move_journal_rel("a/old.md", "c/new.md"));
+        std::os::unix::fs::symlink(&victim, &jpath).unwrap();
+        let out = relocate(&root, &args("a/old.md", "c/new.md")).unwrap();
+        assert!(out.applied);
+        assert_eq!(
+            std::fs::read_to_string(&victim).unwrap(),
+            "keep me\n",
+            "journal write followed symlink and overwrote victim"
+        );
+
+        // 2. Symlink at journal directory itself: write refuses before touching
+        //    any referrer or victim.
+        let (_tmp_s, root_s) = corpus(&[("a/old.md", "# Old\n"), ("b/ref.md", "[[a/old]]\n")]);
+        std::fs::create_dir_all(root_s.0.join(".meridian")).unwrap();
+        let victim_dir = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(victim_dir.path(), root_s.0.join(MOVE_JOURNAL_DIR)).unwrap();
+        let err = relocate(&root_s, &args("a/old.md", "c/new.md")).unwrap_err();
+        assert_eq!(err.code, ErrorCode::IoError);
+        assert_eq!(read(&root_s, "b/ref.md"), "[[a/old]]\n");
+        assert!(
+            std::fs::read_dir(victim_dir.path())
+                .unwrap()
+                .next()
+                .is_none()
+        );
+
+        // 3. FIFO at journal entry path: --dry and real run must not hang.
+        let (_tmp2, root2) = corpus(&[("a/old.md", "# Old\n"), ("b/ref.md", "[[a/old]]\n")]);
+        std::fs::create_dir_all(root2.0.join(MOVE_JOURNAL_DIR)).unwrap();
+        let fifo = root2.0.join(move_journal_rel("a/old.md", "c/new.md"));
+        let c_fifo = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        let root2_clone = fs::WorkspaceRoot(root2.0.clone());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut dry = args("a/old.md", "c/new.md");
+            dry.dry = true;
+            let _ = relocate(&root2_clone, &dry);
+            let res = relocate(&root2_clone, &args("a/old.md", "c/new.md"));
+            let _ = tx.send(res.is_ok());
+        });
+        let ok = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("relocate hung on FIFO move journal");
+        assert!(ok);
+    }
+
+    /// PR #631 R2 P1 #2 (`relocate.rs:82`): if the move journal cannot be
+    /// durably written, `land()` must abort BEFORE committing any referrer.
+    #[test]
+    fn unwritable_move_journal_aborts_before_rewriting_referrers() {
+        let (_tmp, root) = corpus(&[("a/old.md", "# Old\n"), ("b/ref.md", "[[a/old]]\n")]);
+        // Put a directory at the entry path so atomic rename fails with EISDIR
+        // (works even as root).
+        std::fs::create_dir_all(root.0.join(move_journal_rel("a/old.md", "c/new.md"))).unwrap();
+        let err = relocate(&root, &args("a/old.md", "c/new.md")).unwrap_err();
+        assert_eq!(err.code, ErrorCode::IoError);
+        assert!(root.0.join("a/old.md").exists());
+        assert_eq!(read(&root, "b/ref.md"), "[[a/old]]\n");
+    }
+
+    /// PR #631 R2 P1 #3 (`relocate.rs:741`): an unrelated move between an
+    /// interrupted move and its retry, or a second failed retry of the same
+    /// move, must not wipe the first move's recovery journal.
+    #[test]
+    fn unrelated_move_and_failed_retry_preserve_interrupted_journal() {
+        // Case A: unrelated move between interrupted run 1 and retry run 2.
+        let (_tmp, root) = corpus(&[
+            ("a/old.md", "# Old\n"),
+            ("b/one.md", "[[a/old]]\n"),
+            ("b/two.md", "[[a/old]]\n"),
+            ("x/c/old.md", "# Other\n"),
+            ("d/other.md", "# Unrelated\n"),
+            ("e/ref.md", "[[d/other]]\n"),
+        ]);
+        let err = relocate_inner(&root, &args("a/old.md", "c/old.md"), &mut |step| {
+            if step == Step::Landing {
+                write(&root, "b/two.md", "[[a/old]]\n\n# Outside edit\n");
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::IoError);
+        assert_eq!(read(&root, "b/one.md"), "[[c/old]]\n");
+
+        // Unrelated move runs and succeeds.
+        let other = relocate(&root, &args("d/other.md", "f/other.md")).unwrap();
+        assert!(other.applied);
+
+        // Retry of a/old.md -> c/old.md must still keep b/one.md on [[c/old]].
+        let retry = relocate(&root, &args("a/old.md", "c/old.md")).unwrap();
+        assert!(retry.applied);
+        assert_eq!(read(&root, "b/one.md"), "[[c/old]]\n");
+
+        // Case B: resuming retry fails at rename (kept == 0 rollback), then
+        // third attempt succeeds and must still keep b/one.md on [[c/old]].
+        let (_tmp2, root2) = corpus(&[
+            ("a/old.md", "# Old\n"),
+            ("b/one.md", "[[a/old]]\n"),
+            ("b/two.md", "[[a/old]]\n"),
+            ("x/c/old.md", "# Other\n"),
+        ]);
+        let err1 = relocate_inner(&root2, &args("a/old.md", "c/old.md"), &mut |step| {
+            if step == Step::Landing {
+                write(&root2, "b/two.md", "[[a/old]]\n\n# Outside edit\n");
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err1.code, ErrorCode::IoError);
+        assert_eq!(read(&root2, "b/one.md"), "[[c/old]]\n");
+
+        // Second attempt fails at rename because an intruder took c/old.md
+        // (b/two.md rolls back so kept == 0 on this attempt, yet b/one.md from
+        // run 1 still names [[c/old]]).
+        let err2 = relocate_inner(&root2, &args("a/old.md", "c/old.md"), &mut |step| {
+            if step == Step::Renaming {
+                write(&root2, "c/old.md", "# Intruder\n");
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err2.code, ErrorCode::BadPath);
+        std::fs::remove_file(root2.0.join("c/old.md")).unwrap();
+
+        let run3 = relocate(&root2, &args("a/old.md", "c/old.md")).unwrap();
+        assert!(run3.applied);
+        assert_eq!(read(&root2, "b/one.md"), "[[c/old]]\n");
+    }
+
+    /// PR #631 R2 P1 #4 (`relocate.rs:142`): if a journal appears between
+    /// off-lock planning and acquiring `write.lock`, the move must detect the
+    /// mismatch under `write.lock` and replan with the live journal state.
+    #[test]
+    fn stale_resuming_flag_replans_when_journal_appears_before_lock() {
+        let (_tmp, root) = corpus(&[
+            ("a/old.md", "# Old\n"),
+            ("b/one.md", "[[a/old]]\n"),
+            ("b/two.md", "[[a/old]]\n"),
+            ("x/c/old.md", "# Other\n"),
+        ]);
+        let mut ran_inner = false;
+        let out = relocate_inner(&root, &args("a/old.md", "c/old.md"), &mut |step| {
+            if step == Step::Planned && !ran_inner {
+                ran_inner = true;
+                // Concurrent move commits b/one.md and conflicts on b/two.md.
+                let err = relocate_inner(&root, &args("a/old.md", "c/old.md"), &mut |s| {
+                    if s == Step::Landing {
+                        write(&root, "b/two.md", "[[a/old]]\n\n# Outside\n");
+                    }
+                })
+                .unwrap_err();
+                assert_eq!(err.code, ErrorCode::IoError);
+            }
+        })
+        .unwrap();
+        assert!(out.applied);
+        assert_eq!(read(&root, "b/one.md"), "[[c/old]]\n");
+    }
+
+    /// PR #631 R2 P2 #1 (`relocate.rs:744`): (1) disambiguation-only rewrites
+    /// (`b/two.md`: `[[c/old]] -> [[x/c/old]]`) commit ahead of `OLD -> NEW`
+    /// rewrites, so an outside edit on `b/two.md` at `Step::Landing` replans
+    /// cleanly with zero partial writes; (2) when an earlier run committed
+    /// `b/one.md` (`[[a/old]] -> [[c/old]]`) and aborted on `b/three.md`, a
+    /// legitimate `[[c/old]]` in another file `b/two.md` (not in the journal's
+    /// `paths`) is still disambiguated to `[[x/c/old]]` on retry while
+    /// `b/one.md` stays on `[[c/old]]`.
+    #[test]
+    fn interrupted_move_still_disambiguates_uncommitted_legitimate_new_link() {
+        // Sub-case 1: disambiguation file conflicts at Step::Landing ->
+        // committed ahead of NEW rewrites (landed == 0), so it replans cleanly.
+        let (_tmp, root) = corpus(&[
+            ("a/old.md", "# Old\n"),
+            ("b/one.md", "[[a/old]]\n"),
+            ("b/two.md", "[[c/old]]\n"),
+            ("x/c/old.md", "# Other\n"),
+        ]);
+        let mut edited = false;
+        let out = relocate_inner(&root, &args("a/old.md", "c/old.md"), &mut |step| {
+            if step == Step::Landing && !edited {
+                edited = true;
+                write(&root, "b/two.md", "[[c/old]]\n\n# Outside edit\n");
+            }
+        })
+        .unwrap();
+        assert!(out.applied);
+        assert_eq!(read(&root, "b/one.md"), "[[c/old]]\n");
+        assert!(
+            read(&root, "b/two.md").starts_with("[[x/c/old]]"),
+            "b/two.md must stay on x/c/old.md: {}",
+            read(&root, "b/two.md")
+        );
+
+        // Sub-case 2: interrupted run 1 commits b/one.md and aborts on
+        // b/three.md; an unrecorded file b/two.md holding legitimate [[c/old]]
+        // is still disambiguated to [[x/c/old]] on retry.
+        let (_tmp2, root2) = corpus(&[
+            ("a/old.md", "# Old\n"),
+            ("b/one.md", "[[a/old]]\n"),
+            ("b/three.md", "[[a/old]]\n"),
+            ("x/c/old.md", "# Other\n"),
+        ]);
+        let err = relocate_inner(&root2, &args("a/old.md", "c/old.md"), &mut |step| {
+            if step == Step::Landing {
+                write(&root2, "b/three.md", "[[a/old]]\n\n# Outside edit\n");
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::IoError);
+        assert_eq!(read(&root2, "b/one.md"), "[[c/old]]\n");
+
+        write(&root2, "b/two.md", "[[c/old]]\n");
+        let retry = relocate(&root2, &args("a/old.md", "c/old.md")).unwrap();
+        assert!(retry.applied);
+        assert_eq!(read(&root2, "b/one.md"), "[[c/old]]\n");
+        assert_eq!(read(&root2, "b/two.md"), "[[x/c/old]]\n");
+        assert!(read(&root2, "b/three.md").starts_with("[[c/old]]"));
+    }
+
+    /// PR #631 R2 P2 #2 / R4 P1 #2: an abandoned journal whose OLD was removed
+    /// (pruned on the next move) or whose NEW already exists does not cause a
+    /// later fresh move of `(old, new)` to skip disambiguating `[[c/old]]`.
+    #[test]
+    fn stale_journal_pruned_when_old_removed_or_new_created() {
+        let (_tmp, root) = corpus(&[
+            ("a/old.md", "# Old 1\n"),
+            ("b/one.md", "[[a/old]]\n"),
+            ("b/two.md", "[[a/old]]\n"),
+            ("x/c/old.md", "# Other\n"),
+            ("d/other.md", "# Unrelated\n"),
+            ("e/ref.md", "[[d/other]]\n"),
+        ]);
+        let err = relocate_inner(&root, &args("a/old.md", "c/old.md"), &mut |step| {
+            if step == Step::Landing {
+                write(&root, "b/two.md", "[[a/old]]\n\n# Outside edit\n");
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::IoError);
+
+        // Abandon the interrupted move by deleting a/old.md; an intervening
+        // unrelated move prunes the stale journal.
+        std::fs::remove_file(root.0.join("a/old.md")).unwrap();
+        let other = relocate(&root, &args("d/other.md", "f/other.md")).unwrap();
+        assert!(other.applied);
+        assert!(
+            !root
+                .0
+                .join(move_journal_rel("a/old.md", "c/old.md"))
+                .exists(),
+            "stale journal must be pruned after OLD is deleted"
+        );
+
+        // Later a brand new a/old.md is created and moved to c/old.md; b/one.md
+        // holds a legitimate link to x/c/old.md and must be disambiguated.
+        write(&root, "a/old.md", "# Brand new old\n");
+        write(&root, "b/one.md", "[[c/old]]\n");
+        write(&root, "b/two.md", "# Unrelated\n");
+
+        let fresh = relocate(&root, &args("a/old.md", "c/old.md")).unwrap();
+        assert!(fresh.applied);
+        assert_eq!(read(&root, "b/one.md"), "[[x/c/old]]\n");
+    }
+
+    /// PR #631 R3 P1 #1 (`relocate.rs:1007`): when OLD itself is in
+    /// `plan.rewrites` (self-link), committing or rolling back OLD gives it a
+    /// new inode; neither an intervening unrelated move (pruning) nor retry may
+    /// discard the active move journal — under write conflict, partial rollback,
+    /// or crash right after committing OLD + a referrer.
+    #[test]
+    fn interrupted_move_rewriting_old_itself_preserves_journal_on_retry() {
+        // Case A: OLD commits (new inode I_2) + b/one.md commits, then b/two.md
+        // hits write conflict; an intervening unrelated move runs pruning;
+        // retry must keep both b/one.md and OLD on [[c/old]].
+        let (_tmp, root) = corpus(&[
+            ("a/old.md", "# Old\n[[a/old#Old]]\n"),
+            ("b/one.md", "[[a/old]]\n"),
+            ("b/two.md", "[[a/old]]\n"),
+            ("x/c/old.md", "# Other\n"),
+            ("d/other.md", "# Unrelated\n"),
+            ("e/ref.md", "[[d/other]]\n"),
+        ]);
+        let err = relocate_inner(&root, &args("a/old.md", "c/old.md"), &mut |step| {
+            if step == Step::Landing {
+                write(&root, "b/two.md", "[[a/old]]\n\n# Outside edit\n");
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::IoError);
+        assert_eq!(read(&root, "b/one.md"), "[[c/old]]\n");
+
+        let other = relocate(&root, &args("d/other.md", "f/other.md")).unwrap();
+        assert!(other.applied);
+
+        let retry = relocate(&root, &args("a/old.md", "c/old.md")).unwrap();
+        assert!(retry.applied);
+        assert_eq!(read(&root, "b/one.md"), "[[c/old]]\n");
+        assert_eq!(read(&root, "c/old.md"), "# Old\n[[c/old#Old]]\n");
+
+        // Case B: simulated SIGKILL after OLD commits (inode I_2) and b/one.md
+        // commits — only the pre-commit journal is on disk.
+        let (_tmp2, root2) = corpus(&[
+            ("a/old.md", "# Old\n[[a/old#Old]]\n"),
+            ("b/one.md", "[[a/old]]\n"),
+            ("x/c/old.md", "# Other\n"),
+        ]);
+        let jpath2 = root2.0.join(move_journal_rel("a/old.md", "c/old.md"));
+        let mut pre_commit_journal = Vec::new();
+        let err2 = relocate_inner(&root2, &args("a/old.md", "c/old.md"), &mut |step| {
+            if step == Step::Renaming {
+                pre_commit_journal = std::fs::read(&jpath2).unwrap();
+                // Append in-place so a/old.md keeps its committed inode I_2 and
+                // rollback leaves both a/old.md and b/one.md committed.
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(root2.0.join("a/old.md"))
+                    .unwrap()
+                    .write_all(b"\n")
+                    .unwrap();
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(root2.0.join("b/one.md"))
+                    .unwrap()
+                    .write_all(b"\n")
+                    .unwrap();
+                write(&root2, "c/old.md", "# Intruder\n");
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err2.code, ErrorCode::BadPath);
+        std::fs::remove_file(root2.0.join("c/old.md")).unwrap();
+        std::fs::create_dir_all(jpath2.parent().unwrap()).unwrap();
+        std::fs::write(&jpath2, &pre_commit_journal).unwrap();
+
+        let retry2 = relocate(&root2, &args("a/old.md", "c/old.md")).unwrap();
+        assert!(retry2.applied);
+        assert!(
+            read(&root2, "b/one.md").starts_with("[[c/old]]"),
+            "b/one.md retargeted after crash: {}",
+            read(&root2, "b/one.md")
+        );
+        assert!(
+            read(&root2, "c/old.md").contains("[[c/old#Old]]"),
+            "c/old.md retargeted after crash: {}",
+            read(&root2, "c/old.md")
+        );
+
+        // Case C: rename fails, OLD rolls back to a third inode I_3 while
+        // b/one.md cannot roll back; retry must still keep b/one.md on [[c/old]].
+        let (_tmp3, root3) = corpus(&[
+            ("a/old.md", "# Old\n[[a/old#Old]]\n"),
+            ("b/one.md", "[[a/old]]\n"),
+            ("x/c/old.md", "# Other\n"),
+        ]);
+        let err3 = relocate_inner(&root3, &args("a/old.md", "c/old.md"), &mut |step| {
+            if step == Step::Renaming {
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(root3.0.join("b/one.md"))
+                    .unwrap()
+                    .write_all(b"\n")
+                    .unwrap();
+                write(&root3, "c/old.md", "# Intruder\n");
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err3.code, ErrorCode::BadPath);
+        std::fs::remove_file(root3.0.join("c/old.md")).unwrap();
+
+        let retry3 = relocate(&root3, &args("a/old.md", "c/old.md")).unwrap();
+        assert!(retry3.applied);
+        assert!(
+            read(&root3, "b/one.md").starts_with("[[c/old]]"),
+            "b/one.md retargeted after OLD rollback: {}",
+            read(&root3, "b/one.md")
+        );
+    }
+
+    /// PR #631 R3 P1 #2 (`relocate.rs:1018`): if a move crashes after writing
+    /// the pre-commit journal and committing `b/one.md`, before mixed file
+    /// `b/mixed.md` (carrying both `[[a/old]]` and legitimate `[[c/old]]` to
+    /// `x/c/old.md`) commits, retry must still disambiguate `b/mixed.md`'s
+    /// legitimate `[[c/old]]` to `[[x/c/old]]` while keeping `b/one.md` on
+    /// `[[c/old]]`.
+    #[test]
+    fn uncommitted_mixed_file_in_journal_still_disambiguates_on_retry() {
+        let (_tmp, root) = corpus(&[
+            ("a/old.md", "# Old\n"),
+            ("b/one.md", "[[a/old]]\n"),
+            ("b/mixed.md", "[[a/old]] and [[c/old]]\n"),
+            ("x/c/old.md", "# Other\n"),
+        ]);
+        let jpath = root.0.join(move_journal_rel("a/old.md", "c/old.md"));
+        let mut pre_commit_journal = Vec::new();
+        let err = relocate_inner(&root, &args("a/old.md", "c/old.md"), &mut |step| {
+            if step == Step::Renaming {
+                pre_commit_journal = std::fs::read(&jpath).unwrap();
+                // Keep b/one.md committed while letting b/mixed.md roll back to
+                // its exact untouched pre-image, then restore the pre-commit
+                // journal to reproduce SIGKILL before b/mixed.md committed.
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(root.0.join("b/one.md"))
+                    .unwrap()
+                    .write_all(b"\n")
+                    .unwrap();
+                write(&root, "c/old.md", "# Intruder\n");
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadPath);
+        std::fs::remove_file(root.0.join("c/old.md")).unwrap();
+        assert_eq!(read(&root, "b/mixed.md"), "[[a/old]] and [[c/old]]\n");
+        std::fs::create_dir_all(jpath.parent().unwrap()).unwrap();
+        std::fs::write(&jpath, &pre_commit_journal).unwrap();
+
+        let retry = relocate(&root, &args("a/old.md", "c/old.md")).unwrap();
+        assert!(retry.applied);
+        assert!(
+            read(&root, "b/one.md").starts_with("[[c/old]]"),
+            "b/one.md must stay on [[c/old]]: {}",
+            read(&root, "b/one.md")
+        );
+        assert_eq!(
+            read(&root, "b/mixed.md"),
+            "[[c/old]] and [[x/c/old]]\n",
+            "uncommitted mixed file must still disambiguate its legitimate [[c/old]]"
+        );
+    }
+
+    /// PR #631 R3 P2 (`relocate.rs:140`): a non-absence I/O error reading the
+    /// move journal (e.g. `EISDIR`) must abort even when `new_items` is empty,
+    /// never silently falling back to fresh-move semantics and retargeting
+    /// already-rewritten `[[c/old]]` links to `[[x/c/old]]`.
+    #[test]
+    fn unreadable_move_journal_aborts_resuming_retry() {
+        let (_tmp, root) = corpus(&[
+            ("a/old.md", "# Old\n"),
+            ("b/one.md", "[[c/old]]\n"),
+            ("x/c/old.md", "# Other\n"),
+        ]);
+        std::fs::create_dir_all(root.0.join(move_journal_rel("a/old.md", "c/old.md"))).unwrap();
+        let err = relocate(&root, &args("a/old.md", "c/old.md")).unwrap_err();
+        assert_eq!(err.code, ErrorCode::IoError);
+        assert!(root.0.join("a/old.md").exists());
+        assert_eq!(read(&root, "b/one.md"), "[[c/old]]\n");
     }
 
     /// On a quiet tree, `move.verify` under `write.lock` uses the vouched
@@ -2709,6 +4031,279 @@ mod tests {
         assert_eq!(out.read_back, Some(out.plan.after));
     }
 
+    /// Card Row 5: another writer touching a canvas (or completing a second
+    /// move) right after `drop(flock)` must not taint this move's read-back
+    /// census, because canvases are captured under `write.lock`.
+    #[test]
+    fn canvas_edit_after_lock_release_does_not_fail_census() {
+        const CANVAS: &str = "{\"nodes\":[{\"type\":\"file\",\"file\":\"p.md\"}]}";
+        let (_tmp, root) = corpus(&[
+            ("a/old.md", "# Old\n"),
+            ("p.md", "# P\n"),
+            ("b/ref.md", "[[a/old]]\n"),
+            ("map.canvas", CANVAS),
+        ]);
+        let out = relocate_inner(&root, &args("a/old.md", "c/new.md"), &mut |step| {
+            if step == Step::Released {
+                std::fs::rename(root.0.join("p.md"), root.0.join("q.md")).unwrap();
+                write(
+                    &root,
+                    "map.canvas",
+                    "{\"nodes\":[{\"type\":\"file\",\"file\":\"q.md\"}]}",
+                );
+            }
+        })
+        .unwrap();
+        assert!(out.applied);
+        assert_eq!(out.read_back, Some(out.plan.after));
+        assert_eq!(out.plan.after.dangling, 0);
+    }
+
+    /// Card Row 6 + P3 staged temps: if another writer renames a referrer's
+    /// directory before `Staged::of` (or after staging, before landing), the
+    /// door replans cleanly instead of returning a bare `file_not_found` and
+    /// leaves zero orphan `.tmp` files anywhere in the tree.
+    #[test]
+    fn referrer_directory_moved_during_staging_or_plan_replans_and_leaves_no_temps() {
+        // Case 1: directory moved right before `Staged::of`.
+        let (_tmp, root) = corpus(&[("a/old.md", "# Old\n"), ("b/ref.md", "[[a/old]]\n")]);
+        let mut moved = false;
+        let out = relocate_inner(&root, &args("a/old.md", "c/new.md"), &mut |step| {
+            if step == Step::BeforeStage && !moved {
+                moved = true;
+                std::fs::rename(root.0.join("b"), root.0.join("d")).unwrap();
+            }
+        })
+        .unwrap();
+        assert!(out.applied);
+        assert_eq!(read(&root, "d/ref.md"), "[[c/new]]\n");
+        assert_eq!(staged_temps(&root), 0);
+
+        // Case 2: directory moved right after `Staged::of` (temp lives in
+        // `.meridian/staging/`, so moving `b -> d` never carries a temp away).
+        let (_tmp2, root2) = corpus(&[("a/old.md", "# Old\n"), ("b/ref.md", "[[a/old]]\n")]);
+        let mut moved2 = false;
+        let out2 = relocate_inner(&root2, &args("a/old.md", "c/new.md"), &mut |step| {
+            if step == Step::Planned && !moved2 {
+                moved2 = true;
+                std::fs::rename(root2.0.join("b"), root2.0.join("d")).unwrap();
+            }
+        })
+        .unwrap();
+        assert!(out2.applied);
+        assert_eq!(read(&root2, "d/ref.md"), "[[c/new]]\n");
+        assert_eq!(staged_temps(&root2), 0);
+    }
+
+    /// PR #619 R2 advisory P2: on Linux with `MoveWatch` active (no directory
+    /// doubt), repeatedly touching >`MAX_DRIFT_FILES` pages with identical
+    /// bytes on every attempt still succeeds on `is_last_attempt` rather than
+    /// returning `WorkspaceBusy`.
+    #[test]
+    fn ordered_replan_with_over_drift_touched_unchanged_files_succeeds() {
+        let mut files: Vec<(String, String)> = vec![
+            ("a/old.md".into(), "# Old\n".into()),
+            ("b/ref.md".into(), "[[a/old]]\n".into()),
+        ];
+        for i in 0..=(MAX_DRIFT_FILES + 2) {
+            files.push((format!("noise/n{i}.md"), format!("# N{i}\n")));
+        }
+        let pairs: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(p, c)| (p.as_str(), c.as_str()))
+            .collect();
+        let (_tmp, root) = corpus(&pairs);
+        let out = relocate_inner(&root, &args("a/old.md", "d/new.md"), &mut |step| {
+            if step == Step::Planned {
+                for i in 0..=(MAX_DRIFT_FILES + 1) {
+                    write(&root, &format!("noise/n{i}.md"), &format!("# N{i}\n"));
+                }
+            }
+        })
+        .unwrap();
+        assert!(out.applied);
+        assert_eq!(read(&root, "b/ref.md"), "[[d/new]]\n");
+        assert_eq!(out.read_back, Some(out.plan.after));
+    }
+
+    /// Card Row 12 door test: a page born at `Step::Planned` carrying a
+    /// `meridian-lock` pin to OLD has its `object:` repointed under lock.
+    #[test]
+    fn a_pin_on_old_born_during_the_plan_is_repointed() {
+        let (_tmp, root) = corpus(&[("a/old.md", "# Old\n"), ("b/ref.md", "[[a/old]]\n")]);
+        let mut fired = false;
+        let out = relocate_inner(&root, &args("a/old.md", "c/new.md"), &mut |step| {
+            if step == Step::Planned && !fired {
+                fired = true;
+                let mut l = lock::Lock::new();
+                l.upsert_pin(lock::PinEntry::new(
+                    "a/old",
+                    "9ae3f1deadbeef",
+                    lock::Selector::Path(vec!["Old".to_owned()]),
+                    "fp1.span2.b3.a8222f5a",
+                ));
+                write(
+                    &root,
+                    "pinner/pin.md",
+                    &format!("# Pin\n\n{}\n", lock::render(&l)),
+                );
+            }
+        })
+        .unwrap();
+        assert!(out.applied);
+        assert!(
+            read(&root, "pinner/pin.md").contains("object: \"[[c/new]]\""),
+            "late pinner must be repointed: {}",
+            read(&root, "pinner/pin.md")
+        );
+        assert_eq!(out.read_back, Some(out.plan.after));
+    }
+
+    /// Card Row 8 (`--dry` via `moving_root`) + dead-PID temp sweep.
+    #[test]
+    fn dry_run_and_dead_pid_staging_sweep_work() {
+        let (_tmp, root) = corpus(&[("a/old.md", "# Old\n"), ("b/ref.md", "[[a/old]]\n")]);
+        let mut dry_args = args("a/old.md", "c/new.md");
+        dry_args.dry = true;
+        let dry_out = relocate(&root, &dry_args).unwrap();
+        assert!(dry_out.dry);
+        assert!(!dry_out.applied);
+        assert_eq!(dry_out.plan.rewrites.len(), 1);
+        assert_eq!(dry_out.plan.after.dangling, 0);
+
+        // Plant a dead-PID temp in `.meridian/staging/` and verify a real move
+        // sweeps it while leaving zero temps behind.
+        let staging = root.0.join(STAGING_DIR);
+        std::fs::create_dir_all(&staging).unwrap();
+        let dead = staging.join(".orphan.md.999999999.1700000000000.0.tmp");
+        std::fs::write(&dead, "stale").unwrap();
+        let out = relocate(&root, &args("a/old.md", "c/new.md")).unwrap();
+        assert!(out.applied);
+        assert!(!dead.exists(), "dead-PID staged temp should be swept");
+        assert_eq!(staged_temps(&root), 0);
+    }
+
+    /// Review Round 4 P1 (`relocate.rs:1111`): `probe_rename_possible` must not
+    /// self-collide with `EEXIST` when OLD's parent and NEW's parent alias the
+    /// same directory through a symlink or letter case.
+    #[cfg(unix)]
+    #[test]
+    fn probe_rename_possible_allows_aliased_old_and_new_parents() {
+        let (_tmp, root) = corpus(&[("a/old.md", "# Old\n"), ("b/ref.md", "[[a/old]]\n")]);
+        std::os::unix::fs::symlink(root.0.join("a"), root.0.join("link")).unwrap();
+        probe_rename_possible(&root.0.join("a/old.md"), &root.0.join("link/new.md"))
+            .expect("probe_rename_possible must not self-collide on aliased parent");
+    }
+
+    /// Review Round 4 P1 (`relocate.rs:990-1010`): `is_case_only_rename` must
+    /// require case-folding equality of leaf names so a sibling hard link with
+    /// another name (`a/Bar.md` linked to `a/Foo.md`) is refused as occupied.
+    #[test]
+    fn is_case_only_rename_rejects_sibling_hard_link_with_different_name() {
+        let (_tmp, root) = corpus(&[("a/Foo.md", "# Foo\n"), ("b/ref.md", "[[a/Foo]]\n")]);
+        std::fs::hard_link(root.0.join("a/Foo.md"), root.0.join("a/Bar.md")).unwrap();
+        let old_abs = root.0.join("a/Foo.md");
+        let bar_meta = std::fs::symlink_metadata(root.0.join("a/Bar.md")).unwrap();
+        let old_meta = std::fs::symlink_metadata(&old_abs).unwrap();
+        // Directly assert `is_case_only_rename` returns false when `new_abs`
+        // has a different leaf name (`bar.md` vs `Foo.md`), even though
+        // `bar.md` does not appear verbatim in `read_dir` and shares the inode.
+        assert!(!is_case_only_rename(
+            &old_abs,
+            &root.0.join("a/bar.md"),
+            &old_meta,
+            &bar_meta,
+        ));
+        // On a case-insensitive filesystem, also verify the full door refuses.
+        if std::fs::symlink_metadata(root.0.join("a/foo.md")).is_ok() {
+            let err = relocate(&root, &args("a/Foo.md", "a/bar.md")).unwrap_err();
+            assert_eq!(err.code, ErrorCode::BadPath);
+            assert_eq!(read(&root, "b/ref.md"), "[[a/Foo]]\n");
+        }
+    }
+
+    /// Review Round 4 P1 (`relocate.rs:718`): when the very first referrer
+    /// fails to commit with a non-conflict I/O error (e.g. replaced by a FIFO
+    /// before commit), `land()` must NOT count that unlanded item as committed
+    /// or claim `"already name NEW"`.
+    #[cfg(unix)]
+    #[test]
+    fn unlanded_commit_failure_does_not_claim_files_name_new() {
+        let (_tmp, root) = corpus(&[("a/old.md", "# Old\n"), ("b/ref.md", "[[a/old]]\n")]);
+        let err = relocate_inner(&root, &args("a/old.md", "c/new.md"), &mut |step| {
+            if step == Step::Landing {
+                let p = root.0.join("b/ref.md");
+                std::fs::remove_file(&p).unwrap();
+                let c = std::ffi::CString::new(p.as_os_str().as_encoded_bytes()).unwrap();
+                assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::IoError);
+        let msg = err.message.unwrap_or_default();
+        assert!(
+            !msg.contains("already name"),
+            "zero files landed, yet error claimed files already name NEW: {msg}"
+        );
+        assert!(root.0.join("a/old.md").exists());
+    }
+
+    /// Card Row 13 (`move.md` §2): moving a corpus member to a NEW path
+    /// outside the hash domain (dot-segment `.archive/`, non-`.md`, or
+    /// `meridian/domain.md` custom-ignore) must refuse `bad_path` before
+    /// writing anything — identically on `--dry` and real runs — while moving
+    /// a non-member asset (`.png`) still succeeds.
+    #[test]
+    fn move_corpus_member_outside_hash_domain_refuses_before_writing() {
+        let (_tmp, root) = corpus(&[
+            ("notes/old.md", "# Old\n"),
+            ("b/ref.md", "[[notes/old]]\n"),
+            ("meridian/domain.md", "---\nignore:\n  - ignored/**\n---\n"),
+        ]);
+        write(&root, "img/pic.png", "PNGDATA");
+
+        for dst in [".archive/old.md", "notes/old.txt", "ignored/old.md"] {
+            let mut dry = args("notes/old.md", dst);
+            dry.dry = true;
+            let err_dry = relocate(&root, &dry).unwrap_err();
+            assert_eq!(
+                err_dry.code,
+                ErrorCode::BadPath,
+                "dry dst={dst}: {err_dry:?}"
+            );
+
+            let err = relocate(&root, &args("notes/old.md", dst)).unwrap_err();
+            assert_eq!(err.code, ErrorCode::BadPath, "real dst={dst}: {err:?}");
+            assert!(root.0.join("notes/old.md").exists());
+            assert_eq!(read(&root, "b/ref.md"), "[[notes/old]]\n");
+        }
+
+        // Moving a non-member asset (not in the hash domain) still succeeds.
+        let out = relocate(&root, &args("img/pic.png", "img/moved.png")).unwrap();
+        assert!(out.applied);
+        assert!(root.0.join("img/moved.png").exists());
+    }
+
+    /// Review Round 4 P1 (`relocate.rs:257`): an existing ancestor of NEW
+    /// spelled in another letter case on a case-insensitive filesystem refuses
+    /// `bad_path` naming the on-disk spelling (protecting `--immutable` and
+    /// canvas/lock paths).
+    #[test]
+    fn new_ancestor_wrong_case_refuses_naming_real_path() {
+        let (_tmp, root) = corpus(&[("a/keep.md", "# Keep\n"), ("b/note.md", "# Note\n")]);
+        if std::fs::symlink_metadata(root.0.join("A")).is_err() {
+            return; // case-insensitive filesystem required
+        }
+        let mut imm = args("b/note.md", "A/note.md");
+        imm.immutable = vec!["a".to_owned()];
+        let err = relocate(&root, &imm).unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadPath);
+        let msg = err.message.unwrap_or_default();
+        assert!(msg.contains("a/note.md"), "{msg}");
+        assert!(root.0.join("b/note.md").exists());
+        assert!(!root.0.join("a/note.md").exists());
+    }
+
     /// Review Round 4 P1 (`relocate.rs:305`, `move.md` §1/§2/§6): a symlinked
     /// NEW parent must never escape the workspace root, land inside an engine
     /// machinery directory (`.git`, `.meridian`, `meridian`), or enter an
@@ -2792,5 +4387,626 @@ mod tests {
         assert!(root.0.join("a/old.md").exists());
         assert!(!outside.path().join("old.md").exists());
         assert_eq!(read(&root, "b/ref.md"), "[[a/old]]\n");
+    }
+
+    /// PR #631 R4 P1 #1 (`relocate.rs:1362`): on a resuming retry where
+    /// `new_items` is empty and OLD itself is in `disambig_items`, committing
+    /// OLD allocates a new inode; a crash before `rename_new` (plus an
+    /// intervening unrelated move) must not discard the active move journal.
+    #[test]
+    fn resuming_retry_with_old_in_disambig_items_and_empty_new_items_preserves_journal() {
+        let (_tmp, root) = corpus(&[
+            ("a/old.md", "# Old\n[[c/old]]\n"),
+            ("b/one.md", "[[a/old]]\n"),
+            ("x/c/old.md", "# Other\n"),
+            ("d/other.md", "# Unrelated\n"),
+            ("e/ref.md", "[[d/other]]\n"),
+        ]);
+        // Run 1: b/one.md stays committed on [[c/old]] while a/old.md rolls
+        // back to [[c/old]] (still needing disambiguation on run 2).
+        let err1 = relocate_inner(&root, &args("a/old.md", "c/old.md"), &mut |step| {
+            if step == Step::Renaming {
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(root.0.join("b/one.md"))
+                    .unwrap()
+                    .write_all(b"\n")
+                    .unwrap();
+                write(&root, "c/old.md", "# Intruder\n");
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err1.code, ErrorCode::BadPath);
+        std::fs::remove_file(root.0.join("c/old.md")).unwrap();
+        assert_eq!(read(&root, "a/old.md"), "# Old\n[[c/old]]\n");
+
+        // Run 2: new_items is empty, a/old.md is in disambig_items. Simulate
+        // SIGKILL right after a/old.md commits (new inode) and before rename.
+        let jpath = root.0.join(move_journal_rel("a/old.md", "c/old.md"));
+        let mut journal_at_renaming = Vec::new();
+        let err2 = relocate_inner(&root, &args("a/old.md", "c/old.md"), &mut |step| {
+            if step == Step::Renaming {
+                journal_at_renaming = std::fs::read(&jpath).unwrap();
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(root.0.join("a/old.md"))
+                    .unwrap()
+                    .write_all(b"\n")
+                    .unwrap();
+                write(&root, "c/old.md", "# Intruder\n");
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err2.code, ErrorCode::BadPath);
+        std::fs::remove_file(root.0.join("c/old.md")).unwrap();
+        std::fs::create_dir_all(jpath.parent().unwrap()).unwrap();
+        std::fs::write(&jpath, &journal_at_renaming).unwrap();
+
+        // Intervening unrelated move runs pruning.
+        let other = relocate(&root, &args("d/other.md", "f/other.md")).unwrap();
+        assert!(other.applied);
+
+        // Run 3 must still keep b/one.md on [[c/old]].
+        let run3 = relocate(&root, &args("a/old.md", "c/old.md")).unwrap();
+        assert!(run3.applied);
+        assert!(
+            read(&root, "b/one.md").starts_with("[[c/old]]"),
+            "b/one.md retargeted after disambig OLD commit crash: {}",
+            read(&root, "b/one.md")
+        );
+    }
+
+    /// PR #631 R4 P1 #2 (`relocate.rs:193,:353`): an ordinary atomic edit to
+    /// OLD (such as `mrd put` via temp + rename) between an interrupted move
+    /// and its retry must not invalidate or prune the active move journal.
+    #[test]
+    fn atomic_edit_on_old_preserves_move_journal_on_retry() {
+        let (_tmp, root) = corpus(&[
+            ("a/old.md", "# Old\n"),
+            ("b/one.md", "[[a/old]]\n"),
+            ("b/two.md", "[[a/old]]\n"),
+            ("x/c/old.md", "# Other\n"),
+            ("d/other.md", "# Unrelated\n"),
+            ("e/ref.md", "[[d/other]]\n"),
+        ]);
+        let err = relocate_inner(&root, &args("a/old.md", "c/old.md"), &mut |step| {
+            if step == Step::Landing {
+                write(&root, "b/two.md", "[[a/old]]\n\n# Outside edit\n");
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::IoError);
+        assert_eq!(read(&root, "b/one.md"), "[[c/old]]\n");
+
+        // Ordinary atomic edit (mrd put / temp+rename) replaces a/old.md with a
+        // fresh inode.
+        fs::stage_replace_bytes(
+            &root,
+            FsPath::new("a/old.md"),
+            b"# Old\n",
+            b"# Old edited\n",
+        )
+        .unwrap()
+        .commit()
+        .unwrap();
+
+        // Intervening unrelated move runs pruning.
+        let other = relocate(&root, &args("d/other.md", "f/other.md")).unwrap();
+        assert!(other.applied);
+
+        let retry = relocate(&root, &args("a/old.md", "c/old.md")).unwrap();
+        assert!(retry.applied);
+        assert_eq!(read(&root, "b/one.md"), "[[c/old]]\n");
+        assert_eq!(read(&root, "c/old.md"), "# Old edited\n");
+    }
+
+    /// PR #631 R4 P2 #1 (`relocate.rs:210`): if a crash leaves a mixed file
+    /// uncommitted in the journal AND an outside writer edits that file before
+    /// retry (changing its digest away from `pre_image` while leaving its
+    /// unrewritten `[[a/old]]` and legitimate `[[c/old]]`), retry must still
+    /// disambiguate its legitimate `[[c/old]]` to `[[x/c/old]]`.
+    #[test]
+    fn outside_edit_to_uncommitted_mixed_file_still_disambiguates_on_retry() {
+        let (_tmp, root) = corpus(&[
+            ("a/old.md", "# Old\n"),
+            ("b/one.md", "[[a/old]]\n"),
+            ("b/mixed.md", "[[a/old]] and [[c/old]]\n"),
+            ("x/c/old.md", "# Other\n"),
+        ]);
+        let jpath = root.0.join(move_journal_rel("a/old.md", "c/old.md"));
+        let mut pre_commit_journal = Vec::new();
+        let err = relocate_inner(&root, &args("a/old.md", "c/old.md"), &mut |step| {
+            if step == Step::Renaming {
+                pre_commit_journal = std::fs::read(&jpath).unwrap();
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(root.0.join("b/one.md"))
+                    .unwrap()
+                    .write_all(b"\n")
+                    .unwrap();
+                write(&root, "c/old.md", "# Intruder\n");
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadPath);
+        std::fs::remove_file(root.0.join("c/old.md")).unwrap();
+        std::fs::create_dir_all(jpath.parent().unwrap()).unwrap();
+        std::fs::write(&jpath, &pre_commit_journal).unwrap();
+
+        // Outside writer appends a note to the uncommitted mixed file.
+        write(
+            &root,
+            "b/mixed.md",
+            "[[a/old]] and [[c/old]]\n\n# Outside note\n",
+        );
+
+        let retry = relocate(&root, &args("a/old.md", "c/old.md")).unwrap();
+        assert!(retry.applied);
+        assert!(read(&root, "b/one.md").starts_with("[[c/old]]"));
+        assert_eq!(
+            read(&root, "b/mixed.md"),
+            "[[c/old]] and [[x/c/old]]\n\n# Outside note\n",
+            "outside-edited uncommitted mixed file must still disambiguate [[c/old]]"
+        );
+    }
+
+    /// PR #631 R5 P1 #1a (`relocate.rs:398`): `taken_while_landing` persists
+    /// an active recovery journal while an intruder occupies NEW; an unrelated
+    /// move running `prune_stale_move_journals` before the user clears NEW
+    /// must NOT prune that active journal while OLD is still alive.
+    #[test]
+    fn taken_while_landing_preserves_journal_across_unrelated_move() {
+        let (_tmp, root) = corpus(&[
+            ("a/old.md", "# Old\n"),
+            ("b/one.md", "[[a/old]]\n"),
+            ("x/c/old.md", "# Other\n"),
+            ("d/other.md", "# Unrelated\n"),
+            ("e/ref.md", "[[d/other]]\n"),
+        ]);
+        let err = relocate_inner(&root, &args("a/old.md", "c/old.md"), &mut |step| {
+            if step == Step::Renaming {
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(root.0.join("b/one.md"))
+                    .unwrap()
+                    .write_all(b"\n")
+                    .unwrap();
+                write(&root, "c/old.md", "# Intruder\n");
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadPath);
+        let jpath = root.0.join(move_journal_rel("a/old.md", "c/old.md"));
+        assert!(jpath.exists(), "taken_while_landing must keep journal");
+
+        // While intruder c/old.md STILL occupies NEW, an unrelated move lands
+        // and runs prune_stale_move_journals.
+        let other = relocate(&root, &args("d/other.md", "f/other.md")).unwrap();
+        assert!(other.applied);
+        assert!(
+            jpath.exists(),
+            "unrelated move must not prune active taken_while_landing journal while OLD is alive"
+        );
+
+        // User clears intruder and retries a/old.md -> c/old.md.
+        std::fs::remove_file(root.0.join("c/old.md")).unwrap();
+        let retry = relocate(&root, &args("a/old.md", "c/old.md")).unwrap();
+        assert!(retry.applied);
+        assert!(
+            read(&root, "b/one.md").starts_with("[[c/old]]"),
+            "b/one.md must stay on [[c/old]], got: {}",
+            read(&root, "b/one.md")
+        );
+    }
+
+    /// PR #631 R5 P1 #1b (`relocate.rs:398`): a stranded two-step case-only
+    /// rename journal (`stranded_tmp` still alive on disk) must survive an
+    /// unrelated move's pruning even when an intruder occupies NEW.
+    #[test]
+    fn stranded_case_rename_journal_survives_unrelated_move_with_intruder_at_new() {
+        let (_tmp, root) = corpus(&[
+            ("a/Old.md", "# Old\n"),
+            ("b/one.md", "[[a/Old]]\n"),
+            ("d/other.md", "# Unrelated\n"),
+            ("e/ref.md", "[[d/other]]\n"),
+        ]);
+        // Simulate step 1 moving a/Old.md -> stranded_tmp and an intruder
+        // creating a/old.md (distinct entry at NEW).
+        let stranded_rel = "a/.mrd-move-case.1.2.tmp";
+        std::fs::rename(root.0.join("a/Old.md"), root.0.join(stranded_rel)).unwrap();
+        write(&root, "a/old.md", "# Intruder\n");
+
+        let mut entries = BTreeMap::new();
+        entries.insert(
+            "b/one.md".to_owned(),
+            JournalEntry {
+                pre: leaf_digest_hex(b"[[a/Old]]\n"),
+                post: leaf_digest_hex(b"[[a/old]]\n"),
+            },
+        );
+        write_move_journal(&root, "a/Old.md", "a/old.md", &entries, Some(stranded_rel)).unwrap();
+        let jpath = root.0.join(move_journal_rel("a/Old.md", "a/old.md"));
+        assert!(jpath.exists());
+
+        let other = relocate(&root, &args("d/other.md", "f/other.md")).unwrap();
+        assert!(other.applied);
+        assert!(
+            jpath.exists(),
+            "unrelated move must not prune stranded case-rename journal while stranded_tmp is alive"
+        );
+    }
+
+    /// PR #631 R5 P1 #2 (`query/src/relocate.rs:392`): an outside edit to an
+    /// already-committed file that carries intentionally kept `Decision::Keep`
+    /// links (frontmatter alias, bare name, or unique suffix) must NOT drop it
+    /// from `resuming_paths` or silently retarget its `[[NEW]]` link on retry.
+    #[test]
+    fn outside_edit_to_committed_file_with_kept_links_preserves_resuming() {
+        // Subcase 1: single-file move with frontmatter alias + bare name winner.
+        let (_tmp, root) = corpus(&[
+            ("a/old.md", "---\naliases: [old-alias]\n---\n# Old\n"),
+            ("b/one.md", "[[a/old]] and [[old-alias]] and [[old]]\n"),
+            ("b/two.md", "[[a/old]]\n"),
+            ("x/c/old.md", "# Other\n"),
+        ]);
+        let err = relocate_inner(&root, &args("a/old.md", "c/old.md"), &mut |step| {
+            if step == Step::Landing {
+                write(&root, "b/two.md", "[[a/old]]\n\n# Conflict\n");
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::IoError);
+        assert_eq!(
+            read(&root, "b/one.md"),
+            "[[c/old]] and [[old-alias]] and [[old]]\n"
+        );
+
+        // Outside edit appends a note to the committed file.
+        write(
+            &root,
+            "b/one.md",
+            "[[c/old]] and [[old-alias]] and [[old]]\n\n# Note\n",
+        );
+
+        let retry = relocate(&root, &args("a/old.md", "c/old.md")).unwrap();
+        assert!(retry.applied);
+        assert_eq!(
+            read(&root, "b/one.md"),
+            "[[c/old]] and [[old-alias]] and [[old]]\n\n# Note\n",
+            "kept alias/bare links must not disqualify committed edited file"
+        );
+
+        // Subcase 2: directory move with kept bare name + unique suffix.
+        let (_tmp2, root2) = corpus(&[
+            ("a/p1.md", "# P1\n"),
+            ("a/sub/unique.md", "# Unique\n"),
+            ("b/one.md", "[[a/p1]] and [[unique]] and [[sub/unique]]\n"),
+            ("b/two.md", "[[a/p1]]\n"),
+            ("x/c/p1.md", "# Other\n"),
+        ]);
+        let err2 = relocate_inner(&root2, &args("a", "c"), &mut |step| {
+            if step == Step::Landing {
+                write(&root2, "b/two.md", "[[a/p1]]\n\n# Conflict\n");
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err2.code, ErrorCode::IoError);
+        assert_eq!(
+            read(&root2, "b/one.md"),
+            "[[c/p1]] and [[unique]] and [[sub/unique]]\n"
+        );
+
+        write(
+            &root2,
+            "b/one.md",
+            "[[c/p1]] and [[unique]] and [[sub/unique]]\n\n# Note\n",
+        );
+
+        let retry2 = relocate(&root2, &args("a", "c")).unwrap();
+        assert!(retry2.applied);
+        assert_eq!(
+            read(&root2, "b/one.md"),
+            "[[c/p1]] and [[unique]] and [[sub/unique]]\n\n# Note\n",
+            "kept bare/suffix links in dir move must not disqualify committed edited file"
+        );
+    }
+
+    /// PR #631 R5 P2 #1 (`relocate.rs:94,:1322`): a second outside edit to an
+    /// already-`edited` journaled file between `Step::Planned` and `write.lock`
+    /// must fail `*raw_journal` equality and trigger a clean replan.
+    #[test]
+    fn second_outside_edit_to_edited_journaled_file_between_plan_and_lock_replans() {
+        let (_tmp, root) = corpus(&[
+            ("a/old.md", "# Old\n"),
+            ("b/one.md", "[[a/old]]\n"),
+            ("b/mixed.md", "[[a/old]] and [[c/old]]\n"),
+            ("x/c/old.md", "# Other\n"),
+        ]);
+        let jpath = root.0.join(move_journal_rel("a/old.md", "c/old.md"));
+        let mut pre_commit_journal = Vec::new();
+        let err = relocate_inner(&root, &args("a/old.md", "c/old.md"), &mut |step| {
+            if step == Step::Renaming {
+                pre_commit_journal = std::fs::read(&jpath).unwrap();
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(root.0.join("b/one.md"))
+                    .unwrap()
+                    .write_all(b"\n")
+                    .unwrap();
+                write(&root, "c/old.md", "# Intruder\n");
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadPath);
+        std::fs::remove_file(root.0.join("c/old.md")).unwrap();
+        std::fs::create_dir_all(jpath.parent().unwrap()).unwrap();
+        std::fs::write(&jpath, &pre_commit_journal).unwrap();
+
+        // Edit #1: distinct from pre & post, with NO [[a/old]], so off-lock
+        // planning places b/mixed.md in `edited` and admits it to resuming_paths.
+        write(&root, "b/mixed.md", "[[c/old]]\n# edit 1\n");
+
+        // Edit #2 at Step::Planned (before write.lock): restores [[a/old]] and
+        // legitimate [[c/old]] with another digest still != pre && != post.
+        let mut edited_once = false;
+        let retry = relocate_inner(&root, &args("a/old.md", "c/old.md"), &mut |step| {
+            if step == Step::Planned && !edited_once {
+                edited_once = true;
+                write(&root, "b/mixed.md", "[[a/old]] and [[c/old]]\n# edit 2\n");
+            }
+        })
+        .unwrap();
+        assert!(retry.applied);
+        assert_eq!(
+            read(&root, "b/mixed.md"),
+            "[[c/old]] and [[x/c/old]]\n# edit 2\n",
+            "second edit between planning and write.lock must replan and disambiguate [[c/old]]"
+        );
+    }
+
+    /// PR #631 R5 P2 #2 (`relocate.rs:437` + `query/src/relocate.rs`): a
+    /// `.canvas` whose only NEW rewrite is a `file` node (not an ambient text
+    /// wikilink) must NOT enter `new_items` / the journal; even after an
+    /// interrupted run + outside edit to the canvas, retry must still
+    /// disambiguate its text-node `[[c/old]]` to `[[x/c/old]]`.
+    #[test]
+    fn canvas_with_only_file_node_to_old_not_journaled_and_preserves_disambig() {
+        let board_v1 = r#"{"nodes":[{"id":"1","type":"file","file":"a/old.md","x":0,"y":0,"width":100,"height":100},{"id":"2","type":"text","text":"[[c/old]]","x":200,"y":0,"width":100,"height":100}],"edges":[]}"#;
+        let board_v2 = r#"{"nodes":[{"id":"1","type":"file","file":"a/old.md","x":10,"y":0,"width":100,"height":100},{"id":"2","type":"text","text":"[[c/old]]","x":200,"y":0,"width":100,"height":100}],"edges":[]}"#;
+        let (_tmp, root) = corpus(&[
+            ("a/old.md", "# Old\n"),
+            ("b/one.md", "[[a/old]]\n"),
+            ("x/c/old.md", "# Other\n"),
+            ("board.canvas", board_v1),
+        ]);
+        let jpath = root.0.join(move_journal_rel("a/old.md", "c/old.md"));
+        let mut pre_commit_journal = Vec::new();
+        let err = relocate_inner(&root, &args("a/old.md", "c/old.md"), &mut |step| {
+            if step == Step::Renaming {
+                pre_commit_journal = std::fs::read(&jpath).unwrap();
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(root.0.join("b/one.md"))
+                    .unwrap()
+                    .write_all(b"\n")
+                    .unwrap();
+                write(&root, "c/old.md", "# Intruder\n");
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadPath);
+        std::fs::remove_file(root.0.join("c/old.md")).unwrap();
+        std::fs::create_dir_all(jpath.parent().unwrap()).unwrap();
+        std::fs::write(&jpath, &pre_commit_journal).unwrap();
+
+        let jval: serde_json::Value = serde_json::from_slice(&pre_commit_journal).unwrap();
+        assert!(
+            jval["entries"].get("board.canvas").is_none(),
+            "canvas with only file-node rewrite must not be journaled: {jval}"
+        );
+
+        // Outside edit tweaks layout coordinates of uncommitted board.canvas.
+        write(&root, "board.canvas", board_v2);
+        let retry = relocate(&root, &args("a/old.md", "c/old.md")).unwrap();
+        assert!(retry.applied);
+        let after_board = read(&root, "board.canvas");
+        assert!(
+            after_board.contains(r#""file":"c/old.md""#),
+            "file node should update to c/old.md: {after_board}"
+        );
+        assert!(
+            after_board.contains("[[x/c/old]]"),
+            "text node [[c/old]] must still disambiguate to [[x/c/old]]: {after_board}"
+        );
+    }
+
+    /// PR #631 R5 P2 #3 (`relocate.rs:147` + `write.rs`): `mrd remove` and
+    /// `mrd create` prune stale move journals under `write.lock` so abandoning
+    /// an interrupted move without an intervening `mrd move` does not leave a
+    /// stale journal to poison a subsequent fresh move.
+    #[test]
+    fn mrd_remove_and_mrd_create_prune_stale_move_journal() {
+        // Subcase 1: mrd remove prunes the stale journal immediately.
+        let (_tmp, root) = corpus(&[
+            ("a/old.md", "# Old 1\n"),
+            ("b/one.md", "[[a/old]]\n"),
+            ("b/two.md", "[[a/old]]\n"),
+            ("x/c/old.md", "# Other\n"),
+        ]);
+        let err = relocate_inner(&root, &args("a/old.md", "c/old.md"), &mut |step| {
+            if step == Step::Landing {
+                write(&root, "b/two.md", "[[a/old]]\n\n# Conflict\n");
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::IoError);
+        let jpath = root.0.join(move_journal_rel("a/old.md", "c/old.md"));
+        assert!(jpath.exists());
+
+        // Clear remaining inbound link so mrd remove admits deletion.
+        write(&root, "b/two.md", "# Unlinked\n");
+        let old_raw = read(&root, "a/old.md");
+        let old_rev = model::build(old_raw.clone(), syntax::parse(&old_raw))
+            .root
+            .node_rev
+            .0;
+        crate::write::remove(
+            &root,
+            None,
+            &crate::write::RemoveArgs {
+                id: None,
+                path: Path("a/old.md".to_owned()),
+                if_file_rev: Some(wire::NodeRev(old_rev)),
+                actor: Some("tester".to_owned()),
+                now: None,
+                if_root: None,
+                dry: false,
+            },
+            &[],
+        )
+        .unwrap();
+        assert!(
+            !jpath.exists(),
+            "mrd remove must prune stale move journal immediately"
+        );
+
+        // Recreate a/old.md with NO intervening unrelated mrd move; fresh move
+        // must disambiguate b/one.md's [[c/old]] to [[x/c/old]].
+        write(&root, "a/old.md", "# Fresh old\n");
+        let fresh = relocate(&root, &args("a/old.md", "c/old.md")).unwrap();
+        assert!(fresh.applied);
+        assert_eq!(read(&root, "b/one.md"), "[[x/c/old]]\n");
+
+        // Subcase 2: shell rm + mrd create prunes the stale journal before
+        // creating the new a/old.md.
+        let (_tmp2, root2) = corpus(&[
+            ("a/old.md", "# Old 2\n"),
+            ("b/one.md", "[[a/old]]\n"),
+            ("b/two.md", "[[a/old]]\n"),
+            ("x/c/old.md", "# Other\n"),
+        ]);
+        let err2 = relocate_inner(&root2, &args("a/old.md", "c/old.md"), &mut |step| {
+            if step == Step::Landing {
+                write(&root2, "b/two.md", "[[a/old]]\n\n# Conflict\n");
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err2.code, ErrorCode::IoError);
+        let jpath2 = root2.0.join(move_journal_rel("a/old.md", "c/old.md"));
+        assert!(jpath2.exists());
+
+        std::fs::remove_file(root2.0.join("a/old.md")).unwrap();
+        write(&root2, "b/two.md", "# Unlinked\n");
+        crate::write::create(
+            &root2,
+            None,
+            &crate::write::CreateArgs {
+                id: None,
+                path: Path("a/old.md".to_owned()),
+                body: "# Recreated via mrd create\n".to_owned(),
+                actor: Some("tester".to_owned()),
+                now: None,
+                if_root: None,
+                dry: false,
+                fields: BTreeMap::default(),
+                props: BTreeMap::default(),
+            },
+            &[],
+        )
+        .unwrap();
+        assert!(
+            !jpath2.exists(),
+            "mrd create must prune stale move journal for externally deleted OLD before birth"
+        );
+        let fresh2 = relocate(&root2, &args("a/old.md", "c/old.md")).unwrap();
+        assert!(fresh2.applied);
+        assert_eq!(read(&root2, "b/one.md"), "[[x/c/old]]\n");
+    }
+
+    /// PR #631 R5 P3 (`relocate.rs:211`): an uncommitted `edited` journal entry
+    /// (rejected from `resuming_paths`) must NOT keep a zero-commit journal
+    /// alive across rollbacks on a retry.
+    #[test]
+    fn uncommitted_edited_entry_does_not_keep_zero_commit_journal_alive() {
+        let (_tmp, root) = corpus(&[
+            ("a/old.md", "# Old\n"),
+            ("b/mixed.md", "[[a/old]] and [[c/old]]\n"),
+            ("x/c/old.md", "# Other\n"),
+        ]);
+        // Simulate crash before any file committed, leaving b/mixed.md in journal.
+        let mut entries = BTreeMap::new();
+        entries.insert(
+            "b/mixed.md".to_owned(),
+            JournalEntry {
+                pre: leaf_digest_hex(b"[[a/old]] and [[c/old]]\n"),
+                post: leaf_digest_hex(b"[[c/old]] and [[x/c/old]]\n"),
+            },
+        );
+        write_move_journal(&root, "a/old.md", "c/old.md", &entries, None).unwrap();
+        let jpath = root.0.join(move_journal_rel("a/old.md", "c/old.md"));
+        assert!(jpath.exists());
+
+        // Outside edit changes b/mixed.md while keeping [[a/old]], so it lands
+        // in raw_journal.edited but is NOT admitted into resuming_paths.
+        write(&root, "b/mixed.md", "[[a/old]] and [[c/old]]\n# note\n");
+
+        // Run 2 hits taken_while_landing and rolls back b/mixed.md completely
+        // (kept == 0). Zero files ever committed, so journal must be cleared.
+        let err = relocate_inner(&root, &args("a/old.md", "c/old.md"), &mut |step| {
+            if step == Step::Renaming {
+                write(&root, "c/old.md", "# Intruder\n");
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadPath);
+        assert!(
+            !jpath.exists(),
+            "zero-commit rollback must clear journal instead of keeping unadmitted edited entry"
+        );
+    }
+
+    /// PR #662 R1 P1 #2 (`relocate.rs:1839`): `ReadBack::take` reads rewritten
+    /// `.canvas` files under `.meridian/write.lock` via `fs::read_member_nofollow`,
+    /// never following a symlink outside the root or blocking on a FIFO.
+    #[cfg(unix)]
+    #[test]
+    fn read_back_rewritten_canvas_does_not_follow_symlink_or_block_on_fifo() {
+        let outside = tempfile::tempdir().unwrap();
+        let outside_canvas = outside.path().join("escape.canvas");
+        std::fs::write(
+            &outside_canvas,
+            r#"{"nodes":[{"id":"1","type":"text","text":"[[missing-escape]]"}],"edges":[]}"#,
+        )
+        .unwrap();
+
+        let board = r#"{"nodes":[{"id":"1","type":"file","file":"a/old.md","x":0,"y":0,"width":100,"height":100}],"edges":[]}"#;
+        let (_tmp, root) = corpus(&[("a/old.md", "# Old\n"), ("board.canvas", board)]);
+        let out = relocate_inner(&root, &args("a/old.md", "c/old.md"), &mut |step| {
+            if step == Step::Renamed {
+                let p = root.0.join("board.canvas");
+                std::fs::remove_file(&p).unwrap();
+                std::os::unix::fs::symlink(&outside_canvas, &p).unwrap();
+            }
+        })
+        .unwrap();
+        assert!(out.applied);
+        assert_eq!(
+            out.read_back.unwrap().dangling,
+            0,
+            "ReadBack::take must not follow symlinked rewritten canvas to outside target"
+        );
+
+        let (_tmp2, root2) = corpus(&[("a/old.md", "# Old\n"), ("board.canvas", board)]);
+        let out2 = relocate_inner(&root2, &args("a/old.md", "c/old.md"), &mut |step| {
+            if step == Step::Renamed {
+                let p = root2.0.join("board.canvas");
+                std::fs::remove_file(&p).unwrap();
+                let cpath = std::ffi::CString::new(p.as_os_str().as_encoded_bytes()).unwrap();
+                let rc = unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) };
+                assert_eq!(rc, 0, "mkfifo failed");
+            }
+        })
+        .unwrap();
+        assert!(out2.applied);
     }
 }

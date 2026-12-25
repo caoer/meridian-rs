@@ -1574,6 +1574,46 @@ fn fallback_keeps_scoped_wall_clock_bound_and_reports_reason() {
     );
 }
 
+/// Build a `git` wrapper in `slow_bin` whose first invocation (strictly after
+/// `Watchdog::arm` in `check_cmd::dispatch`) atomically creates
+/// `MRD_TEST_ARMED_FILE` and holds for `MRD_TEST_HOLD_SECS` before exec'ing
+/// real `git`.
+fn write_slow_git_wrapper(slow_bin: &Path) -> String {
+    let real_git = Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .expect("which git");
+    let real_git_path = String::from_utf8_lossy(&real_git.stdout).trim().to_owned();
+    std::fs::create_dir_all(slow_bin).expect("mkdir slow-bin");
+    let slow_git = slow_bin.join("git");
+    std::fs::write(
+        &slow_git,
+        format!(
+            "#!/bin/sh\n\
+             if [ -n \"${{MRD_TEST_ARMED_FILE:-}}\" ] && [ ! -e \"$MRD_TEST_ARMED_FILE\" ]; then\n\
+               tmp=\"${{MRD_TEST_ARMED_FILE}}.tmp.$$\"\n\
+               : >\"$tmp\" && mv -f \"$tmp\" \"$MRD_TEST_ARMED_FILE\"\n\
+               trap 'kill \"$pid\" 2>/dev/null; exit 143' TERM INT HUP\n\
+               sleep \"${{MRD_TEST_HOLD_SECS:-1}}\" &\n\
+               pid=$!\n\
+               wait \"$pid\"\n\
+             fi\n\
+             exec '{real_git_path}' \"$@\"\n"
+        ),
+    )
+    .expect("write slow git");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&slow_git, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+    format!(
+        "{}:{}",
+        slow_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    )
+}
+
 /// R2-1: backgrounded caller shape from `home-wiki/.githooks/pre-push:121` —
 /// `( mrd check; echo "EXIT=$?" ) &` where the parent shell exits immediately.
 /// Without `MRD_CHECK_ALLOW_DETACH=1`, `mrd check` aborts with exit 129; with
@@ -1586,36 +1626,11 @@ fn backgrounded_caller_aborts_without_opt_out_and_completes_with_allow_detach() 
         home: home.clone(),
         cache_home: cache.clone(),
     };
-
-    // Wrap real `git` with a 0.6s delay and have the parent hook exit after
-    // 0.15s so `mrd check` has armed its Watchdog while the parent shell is
-    // still alive, then observes parent death mid-run (deterministically
-    // exercising the 100ms ancestor-chain check).
-    let real_git = Command::new("sh")
-        .args(["-c", "command -v git"])
-        .output()
-        .expect("which git");
-    let real_git_path = String::from_utf8_lossy(&real_git.stdout).trim().to_owned();
-    let slow_bin = tmp.path().join("slow-bin");
-    std::fs::create_dir_all(&slow_bin).expect("mkdir slow-bin");
-    let slow_git = slow_bin.join("git");
-    std::fs::write(
-        &slow_git,
-        format!("#!/bin/sh\nsleep 0.6\nexec '{real_git_path}' \"$@\"\n"),
-    )
-    .expect("write slow git");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&slow_git, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-    }
-    let path_env = format!(
-        "{}:{}",
-        slow_bin.display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
+    let path_env = write_slow_git_wrapper(&tmp.path().join("slow-bin"));
 
     let run_bg = |allow_detach: bool, tag: &str| -> String {
+        let armed = tmp.path().join(format!("bg-{tag}.armed"));
+        let marker_tmp = tmp.path().join(format!("bg-{tag}.done.tmp"));
         let marker = tmp.path().join(format!("bg-{tag}.done"));
         let log = tmp.path().join(format!("bg-{tag}.log"));
         let lock = tmp.path().join(format!("bg-{tag}.lock"));
@@ -1624,10 +1639,25 @@ fn backgrounded_caller_aborts_without_opt_out_and_completes_with_allow_detach() 
         } else {
             ""
         };
+        // Hold long enough on `no-optout` that `watchdog_loop` (100ms poll)
+        // reliably observes parent death even under heavy load; `abort_now`
+        // kills `slow_git` right away so passing runs do not wait out 10s.
+        let hold_secs = if allow_detach { "0.3" } else { "10" };
         let script = format!(
-            "( {env_prefix}'{}' check --commit-gate --require-pins -- agents/card-a/card-a.md >'{}' 2>&1; rc=$?; echo \"EXIT=$rc\" >'{}' ) &\nsleep 0.15\nexit 0\n",
+            "( {env_prefix}'{}' check --commit-gate --require-pins -- agents/card-a/card-a.md >'{}' 2>&1; \
+             rc=$?; printf 'EXIT=%s\\n' \"$rc\" >'{}' && mv -f '{}' '{}' ) &\n\
+             i=0\n\
+             while [ ! -e '{}' ] && [ ! -e '{}' ] && [ \"$i\" -lt 600 ]; do\n\
+               sleep 0.1\n\
+               i=$((i + 1))\n\
+             done\n\
+             exit 0\n",
             mrd_bin().display(),
             log.display(),
+            marker_tmp.display(),
+            marker_tmp.display(),
+            marker.display(),
+            armed.display(),
             marker.display(),
         );
         let parent = Command::new("bash")
@@ -1637,6 +1667,8 @@ fn backgrounded_caller_aborts_without_opt_out_and_completes_with_allow_detach() 
             .env("XDG_CACHE_HOME", &cache)
             .env("PATH", &path_env)
             .env("MRD_CHECK_LOCK", &lock)
+            .env("MRD_TEST_ARMED_FILE", &armed)
+            .env("MRD_TEST_HOLD_SECS", hold_secs)
             .env("MERIDIAN_DAEMON_BIN", "/nonexistent/mrd-no-daemon")
             .env_remove("MRD_CHECK_ALLOW_DETACH")
             .env_remove("MERIDIAN_WORKSPACE")
@@ -1647,12 +1679,18 @@ fn backgrounded_caller_aborts_without_opt_out_and_completes_with_allow_detach() 
         assert!(parent.success());
 
         let start = std::time::Instant::now();
-        while !marker.exists() && start.elapsed().as_secs() < 15 {
+        while !marker.exists() && start.elapsed().as_secs() < 60 {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         assert!(
             marker.exists(),
-            "backgrounded mrd check ({tag}) did not finish in time; log: {}",
+            "backgrounded mrd check ({tag}) did not finish in time (armed={}); log: {}",
+            armed.exists(),
+            std::fs::read_to_string(&log).unwrap_or_default()
+        );
+        assert!(
+            armed.exists(),
+            "backgrounded mrd check ({tag}) exited before arming slow_git sentinel; log: {}",
             std::fs::read_to_string(&log).unwrap_or_default()
         );
         std::fs::read_to_string(&marker).expect("read marker")

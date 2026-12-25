@@ -409,6 +409,10 @@ pub struct Registry {
     /// Singleflight flights for out-of-domain link fallback index walks/patches
     /// per workspace.
     exclusion_flights: PlaneFlights<fs::domain::FallbackIndex>,
+    /// Bounded recent `(fingerprint, SampleStamp)` history per workspace for
+    /// `sql.snapshot.age`, read lock-free of `SqlStore`.
+    snapshot_samples:
+        RwLock<HashMap<PathBuf, std::collections::VecDeque<(String, crate::engine::SampleStamp)>>>,
     /// Strictly-linearizable wave singleflight for read-plane currency floor
     /// sweeps (`currency.floor.*`) so N concurrent callers on a vouch miss
     /// (e.g. `cookie_unproven`) coalesce into at most two unlocked sweeps
@@ -2433,6 +2437,7 @@ impl Registry {
             warm_flights_done: Condvar::new(),
             base_flights: PlaneFlights::default(),
             exclusion_flights: PlaneFlights::default(),
+            snapshot_samples: RwLock::new(HashMap::new()),
             floor_flights: WaveFlights::default(),
             base_unproven_flights: WaveFlights::default(),
             exclusion_unproven_flights: WaveFlights::default(),
@@ -3645,6 +3650,8 @@ impl Registry {
             // the old corpus under the new root's name.
             #[cfg(unix)]
             let root_id = feed::dir_identity(&canonical).ok();
+            let sample_mark = self.live_feed(&canonical).map(|f| f.age_mark());
+            let sample_stamp = crate::engine::SampleStamp::now(sample_mark);
             let cookie_timeout = deadline.map_or(DOOR_COOKIE_TIMEOUT, |end| {
                 DOOR_COOKIE_TIMEOUT.min(end.saturating_duration_since(Instant::now()))
             });
@@ -3813,6 +3820,7 @@ impl Registry {
                 parsed = Some(docs.len());
                 WorkspaceEngine::eager(Arc::new(index), docs, unserved, fingerprint, leaves)
             };
+            let engine = engine.with_sample_stamp(sample_stamp);
             drop(prior);
             drop(restored);
             building.stop();
@@ -3947,6 +3955,101 @@ impl Registry {
         let (cache, _) = self.published_memo(&canonical)?;
         let mut memo = fs::lock_memo(&cache);
         memo.overlay_root_with_delta(expected_root, delta)
+    }
+
+    /// Record the [`crate::engine::SampleStamp`] of a generation committed to
+    /// `workspace`'s SQL cache so concurrent `snapshot: true` queries can
+    /// bound age without taking the `SqlStore` mutex.
+    ///
+    /// Hot no-op syncs where `fingerprint` is already the newest recorded
+    /// entry return under the read lock without canonicalizing or taking the
+    /// write lock; a revert to an earlier fingerprint (`v1 -> v2 -> v1`)
+    /// replaces the stale older entry and promotes it to the back of the ring.
+    pub(crate) fn record_snapshot_sample(
+        &self,
+        workspace: &Path,
+        fingerprint: &str,
+        sample: crate::engine::SampleStamp,
+    ) {
+        const SNAPSHOT_SAMPLE_CAP: usize = 16;
+        {
+            let map = self
+                .snapshot_samples
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            if map
+                .get(workspace)
+                .and_then(|ring| ring.back())
+                .is_some_and(|(fp, _)| fp == fingerprint)
+            {
+                return;
+            }
+        }
+        let canonical =
+            workspace::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+        if canonical != workspace {
+            let map = self
+                .snapshot_samples
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            if map
+                .get(&canonical)
+                .and_then(|ring| ring.back())
+                .is_some_and(|(fp, _)| fp == fingerprint)
+            {
+                return;
+            }
+        }
+        let mut map = self
+            .snapshot_samples
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let ring = map.entry(canonical).or_default();
+        if ring.back().is_some_and(|(fp, _)| fp == fingerprint) {
+            return;
+        }
+        ring.retain(|(fp, _)| fp != fingerprint);
+        if ring.len() >= SNAPSHOT_SAMPLE_CAP {
+            ring.pop_front();
+        }
+        ring.push_back((fingerprint.to_owned(), sample));
+    }
+
+    /// Look up the in-process [`crate::engine::SampleStamp`] recorded for
+    /// `(workspace, fingerprint)` (`None` on a cold reopen).
+    #[must_use]
+    pub(crate) fn snapshot_sample(
+        &self,
+        workspace: &Path,
+        fingerprint: &str,
+    ) -> Option<crate::engine::SampleStamp> {
+        {
+            let map = self
+                .snapshot_samples
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(ring) = map.get(workspace) {
+                return ring
+                    .iter()
+                    .rev()
+                    .find(|(fp, _)| fp == fingerprint)
+                    .map(|(_, s)| *s);
+            }
+        }
+        let canonical =
+            workspace::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+        if canonical == workspace {
+            return None;
+        }
+        let map = self
+            .snapshot_samples
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        map.get(&canonical)?
+            .iter()
+            .rev()
+            .find(|(fp, _)| fp == fingerprint)
+            .map(|(_, s)| *s)
     }
 
     /// Record that the resident engine of `canonical` stands on
@@ -5113,6 +5216,10 @@ impl Registry {
         self.floor_flights.remove(workspace);
         self.base_unproven_flights.remove(workspace);
         self.exclusion_unproven_flights.remove(workspace);
+        self.snapshot_samples
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(workspace);
     }
 
     /// The workspace's published memo and its live feed, entering the
@@ -7784,6 +7891,10 @@ impl Registry {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&key);
+        self.snapshot_samples
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&key);
         let modules = self
             .modules
             .lock()
@@ -8332,6 +8443,15 @@ impl Registry {
                 .unwrap_or_else(PoisonError::into_inner);
             for key in victims {
                 signatures.remove(key);
+            }
+        }
+        {
+            let mut samples = self
+                .snapshot_samples
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            for key in victims {
+                samples.remove(key);
             }
         }
         for key in victims {
@@ -15432,6 +15552,32 @@ mod engine_tests {
                 .0,
             disk,
             "next refresh must observe the reverted D bytes"
+        );
+    }
+
+    /// PR #640 review P1 (`registry.rs:evict`): evicting a workspace must
+    /// remove its `snapshot_samples` entry so a later cold entry never reuses
+    /// an earlier feed's sample stamp or leaks evicted keys.
+    #[test]
+    fn p1_evict_clears_snapshot_samples() {
+        let home = tempfile::tempdir().unwrap();
+        let cache = home.path().join("cache");
+        fs::create_dir_all(&cache).unwrap();
+        let ws_dir = tempfile::tempdir().unwrap();
+        let ws = workspace::canonicalize(ws_dir.path()).unwrap();
+
+        let reg = Registry::new(
+            crate::state::StateStore::new(home.path().join("state.json")),
+            cache,
+            Vec::new(),
+        );
+        reg.record_snapshot_sample(&ws, "b3c:v1", crate::engine::SampleStamp::now(None));
+        assert!(reg.snapshot_sample(&ws, "b3c:v1").is_some());
+
+        reg.evict(std::slice::from_ref(&ws), true);
+        assert!(
+            reg.snapshot_sample(&ws, "b3c:v1").is_none(),
+            "evict must clear snapshot_samples for evicted workspaces"
         );
     }
 }

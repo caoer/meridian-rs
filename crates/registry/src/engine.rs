@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use model::catalog::{DocumentCatalog, DocumentLease};
 use view::walk::LockFacts;
@@ -391,6 +392,42 @@ pub struct WorkspaceEngine {
     /// before inotify delivers `DELETE_SELF` or on non-inotify Unix backends.
     #[cfg(unix)]
     root_id: Option<(u64, u64)>,
+    /// When the engine began observing the corpus for this generation
+    /// (`sql.snapshot.age`): monotonic instant, Rust UTC epoch ms (immune to
+    /// `DuckDB` `icu` / timezone shifts), and the live feed cursor at sample.
+    sample: SampleStamp,
+}
+
+/// Sample-time anchor captured right before the observation that produced a
+/// [`WorkspaceEngine`] generation.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SampleStamp {
+    pub(crate) sampled_mono: Instant,
+    pub(crate) sampled_utc_ms: Option<i64>,
+    pub(crate) feed_mark: Option<crate::feed::FeedAgeMark>,
+}
+
+impl SampleStamp {
+    /// Capture a fresh sample stamp at the current instant.
+    #[must_use]
+    pub(crate) fn now(feed_mark: Option<crate::feed::FeedAgeMark>) -> Self {
+        Self {
+            sampled_mono: Instant::now(),
+            sampled_utc_ms: unix_epoch_ms_now(),
+            feed_mark,
+        }
+    }
+}
+
+/// Current wall-clock UTC epoch in milliseconds from Rust's [`SystemTime`]
+/// (never `DuckDB`'s `now()` / naive `TIMESTAMP`), or `None` when the system
+/// clock precedes `UNIX_EPOCH` or overflows `i64`.
+#[must_use]
+pub(crate) fn unix_epoch_ms_now() -> Option<i64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
 }
 
 impl WorkspaceEngine {
@@ -415,6 +452,7 @@ impl WorkspaceEngine {
             generation_seq: 0,
             #[cfg(unix)]
             root_id: None,
+            sample: SampleStamp::now(None),
         }
     }
 
@@ -441,6 +479,7 @@ impl WorkspaceEngine {
             generation_seq: 0,
             #[cfg(unix)]
             root_id: None,
+            sample: SampleStamp::now(None),
         }
     }
 
@@ -482,6 +521,20 @@ impl WorkspaceEngine {
         self.generation_seq
     }
 
+    /// Stamp this generation with the [`SampleStamp`] captured right before
+    /// its observation began.
+    #[must_use]
+    pub(crate) fn with_sample_stamp(mut self, sample: SampleStamp) -> Self {
+        self.sample = sample;
+        self
+    }
+
+    /// Sample-time anchor captured right before this generation's observation.
+    #[must_use]
+    pub(crate) fn sample_stamp(&self) -> SampleStamp {
+        self.sample
+    }
+
     /// Requested heap this generation's metadata owns, each shared
     /// allocation counted once through `seen`: the name index, the bodies'
     /// map (a resident generation's slots and their facts; an eager one's map
@@ -500,6 +553,7 @@ impl WorkspaceEngine {
             generation_seq: _,
             #[cfg(unix)]
                 root_id: _,
+            sample: _,
         } = self;
         let bodies = match bodies {
             Bodies::Eager(docs, roots) => docs
@@ -543,6 +597,7 @@ impl WorkspaceEngine {
             generation_seq: 0,
             #[cfg(unix)]
             root_id: None,
+            sample: SampleStamp::now(None),
         }
     }
 
@@ -570,6 +625,7 @@ impl WorkspaceEngine {
             generation_seq: 0,
             #[cfg(unix)]
             root_id: None,
+            sample: SampleStamp::now(None),
         }
     }
 
