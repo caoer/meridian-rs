@@ -436,11 +436,11 @@ fn settled_root<'p>(
             .deadline
             .map(|end| end.saturating_duration_since(Instant::now()));
         let bound = left.map_or(FLOCKED_MEMO_WAIT, |left| left.min(FLOCKED_MEMO_WAIT));
-        let mut memo = match door.feed {
-            Some(feed) => feed.lock(&door.cache, bound),
-            None => fs::lock_within(&door.cache, Some(bound)),
-        }
-        .map_err(|e| door_memo_refusal(&e))?;
+        // Lock the memo directly here without draining the feed: `observed_root`
+        // below owns feed draining and loss/unvouched handling (including
+        // `remove_op`'s `DriftRetry` on `pending_losses() > 0`).
+        let mut memo =
+            fs::lock_within(&door.cache, Some(bound)).map_err(|e| door_memo_refusal(&e))?;
         take_in_live(root, &mut memo, &live).map_err(|e| io_to_wire(&e))?;
     }
     if let Some(sink) = seq {
