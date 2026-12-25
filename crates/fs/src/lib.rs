@@ -2975,11 +2975,11 @@ impl DomainCache {
             existing.finished_at = existing.finished_at.max(finished_at);
             return;
         }
-        self.prefix_seq += 1;
         if self.recent_overlays.prefixes.len() >= RECENT_OVERLAY_CAP {
             self.recent_overlays.prefixes.clear();
             self.evicted_prefix_seq = self.prefix_seq;
         }
+        self.prefix_seq += 1;
         self.recent_overlays.prefixes.insert(
             prefix.to_path_buf(),
             PrefixOverlay {
@@ -13519,6 +13519,50 @@ mod stable_trust_tests {
         assert_eq!(
             memo.evicted_prefix_seq, evicted_before,
             "in-place prefix update at cap must not clear the map"
+        );
+        drop(hold);
+    }
+
+    /// Evicting the prefix map at `RECENT_OVERLAY_CAP` must record the prior
+    /// `prefix_seq` (the highest evicted entry) in `evicted_prefix_seq`, not
+    /// the newly inserted entry's incremented `prefix_seq`. Otherwise a sweep
+    /// prepared right before the overflow entry (`since_prefix == cap`) suffers
+    /// a spurious eviction (`None`).
+    #[test]
+    fn prefix_cap_eviction_does_not_evict_newly_inserted_prefix_seq() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = WorkspaceRoot(dir.path().canonicalize().unwrap());
+        std::fs::write(root.0.join("a.md"), "# A\n").unwrap();
+
+        let mut memo = DomainCache::default();
+        memo.root(&root).unwrap();
+        let hold = memo.prepare_root_sweep(&root, crate::domain::Scope::load(&root).unwrap());
+        for i in 0..crate::RECENT_OVERLAY_CAP {
+            memo.note_concurrent_prefix(Path::new(&format!("p{i}")));
+        }
+        let seq_at_cap = memo.prefix_seq;
+        let sweep_at_cap_order = crate::ObservationOrder::now();
+
+        memo.note_concurrent_prefix(Path::new("p_overflow"));
+
+        assert_eq!(
+            memo.evicted_prefix_seq, seq_at_cap,
+            "evicted_prefix_seq must record the last evicted seq, not the newly inserted seq"
+        );
+        assert_eq!(memo.prefix_seq, seq_at_cap + 1);
+        let recent = memo.recent_prefixes_since(seq_at_cap, sweep_at_cap_order);
+        assert!(
+            recent.is_some(),
+            "a sweep prepared at seq_at_cap must see p_overflow without spurious eviction"
+        );
+        assert!(
+            recent.unwrap().suppress.contains(Path::new("p_overflow")),
+            "p_overflow must still be suppressed for the sweep prepared right before it"
+        );
+        assert!(
+            memo.recent_prefixes_since(seq_at_cap - 1, sweep_at_cap_order)
+                .is_none(),
+            "a sweep prepared before the evicted entries must still see eviction"
         );
         drop(hold);
     }

@@ -318,6 +318,12 @@ impl UnwatchedLooked {
 
     pub(crate) fn note_prefixes(&self, memo: &mut fs::DomainCache) {
         for (rel, listing) in &self.0 {
+            if !listing.shut.is_empty() {
+                if memo.sweep_in_flight() {
+                    memo.feed_gen().note_loss("unwatched-look-shut");
+                }
+                continue;
+            }
             memo.note_concurrent_prefix_window(rel, listing.started_at, listing.finished_at);
         }
     }
@@ -577,6 +583,13 @@ impl WorkspaceFeed {
         looked: &UnwatchedLooked,
     ) -> Vec<PathBuf> {
         self.diff_looked_map(memo, &looked.0)
+    }
+
+    /// Advance the unwatched epoch when a retry path merges synthetic unlisted
+    /// diffs discovered against a post-sweep memo, so prior `FeedAgeMark`s fall
+    /// back instead of understating `behind_ms`.
+    pub(crate) fn bump_unwatched_epoch(&self) {
+        self.lock_state().unwatched.bump_epoch();
     }
 
     /// Restore drained unwatched listings back into `unwatched.looked` on

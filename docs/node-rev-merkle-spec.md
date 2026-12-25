@@ -838,16 +838,24 @@ engine-side.
   a newer look) on `WouldBlock`, caller departure, or `skip_on_pending_loss`,
   and `CommitPathsOutcome::Retry` (when an older sweep committed while
   off-lock) re-compares them against the post-sweep memo under the same lock
-  hold and merges any newly-differing paths into the retry batch (escalating to
-  `Overflow` past `DIRTY_CAP`), while open doubt, cap overflow, unreadable
-  member, or domain-config escalations still never note the prefix. Against an
-  in-flight unlocked sweep prepared at `S.started_order`: `S < L.started_at`
-  suppresses the prefix so the older sweep cannot resurrect deleted files or
-  revert edits; `S >= L.finished_at` ignores the prefix so the newer sweep
-  keeps every fresher read as `Trusted`; and an overlapping window
-  `L.started_at <= S < L.finished_at` keeps the sweep's reads while noting
-  `unwatched-look-overlapped-sweep` so guard currency stays `Untrusted`. Prefix
-  notes track their own sequence separate from path overlays, so a
+  hold, advances the unwatched epoch (`bump_epoch`), and merges any
+  newly-differing paths into the retry batch (escalating to `Overflow` past
+  `DIRTY_CAP` counting both paths and `kept_prefixes`), while open doubt, cap
+  overflow, unreadable member, or domain-config escalations still never note
+  the prefix. An incomplete unwatched listing whose `shut` set is non-empty
+  (e.g. `EACCES`/`EMFILE` while walking a directory) never suppresses an
+  in-flight sweep via `note_concurrent_prefix_window`; while a sweep is in
+  flight it instead notes a fresh event loss (`unwatched-look-shut`) so the
+  sweep keeps its complete reads under the prefix while guard currency stays
+  `Untrusted`. Against an in-flight unlocked sweep prepared at
+  `S.started_order`: `S < L.started_at` suppresses the prefix so the older
+  sweep cannot resurrect deleted files or revert edits; `S >= L.finished_at`
+  ignores the prefix so the newer sweep keeps every fresher read as `Trusted`;
+  and an overlapping window `L.started_at <= S < L.finished_at` keeps the
+  sweep's reads while noting `unwatched-look-overlapped-sweep` so guard
+  currency stays `Untrusted`. Prefix notes track their own sequence separate
+  from path overlays (recording `evicted_prefix_seq` before incrementing
+  `prefix_seq` for the newly inserted entry on cap eviction), so a
   scope-changing sweep (`scope_seen != out.scope`) with no concurrent path or
   membership mutations never retries into `WouldBlock` on quiet or empty
   unwatched looks: it commits the new scope whole on attempt 1, staying

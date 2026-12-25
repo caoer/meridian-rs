@@ -1677,6 +1677,12 @@ fn row1_sweep_committing_during_feed_apply_does_not_drop_recreated_live_file() {
         .recv_timeout(Duration::from_secs(5))
         .expect("apply parked off-lock");
 
+    // Capture a clean FeedAgeMark after `late/` re-armed and `enter_unlisted`
+    // drained `unwatched.looked`. When `CommitPathsOutcome::Retry` merges
+    // `diff_looked_against_memo` extras into the retry batch, it must advance
+    // `unwatched.epochs` so prior marks fall back instead of understating age.
+    let mark_before_retry = b.feed.age_mark();
+
     sweep_release.send(()).unwrap();
     let _ = sweep.join().unwrap();
     apply_release.send(()).unwrap();
@@ -1691,6 +1697,18 @@ fn row1_sweep_committing_during_feed_apply_does_not_drop_recreated_live_file() {
         "live late/x.md recreated with identical bytes must not vanish after older sweep commits during apply"
     );
     assert_eq!(b.conn.docs(), json!([["a/one.md"], ["late/x.md"]]));
+
+    write(&b.ws, "a/one.md", "# T\n\none updated again\n");
+    assert_eq!(
+        b.feed
+            .cookie_barrier(&b.ws, crate::registry::DOOR_COOKIE_TIMEOUT),
+        crate::feed::CookieOutcome::Seen
+    );
+    assert_eq!(
+        b.feed.first_change_since(mark_before_retry),
+        None,
+        "CommitPathsOutcome::Retry merging diff_looked_against_memo extras must bump unwatched epoch"
+    );
     b.server.shutdown();
 }
 
@@ -1939,5 +1957,102 @@ fn row3_overlapping_unwatched_look_and_sweep_does_not_commit_phantom_file_as_tru
         b.conn.docs(),
         json!([["a/one.md"], ["late/keep.md"], ["late/x.md"]])
     );
+    b.server.shutdown();
+}
+
+/// R2 P1 (`unwatched.rs:319-323`): an incomplete unwatched-directory look whose
+/// `listing.shut` is non-empty (e.g. `EACCES`/`EMFILE` while listing `late/`)
+/// must NOT call `note_concurrent_prefix_window` and suppress an in-flight floor
+/// sweep's complete reads under `late/`, nor let that sweep vouch `Trusted`
+/// without `late/new.md`.
+#[cfg(unix)]
+#[test]
+fn r2_p1_shut_unwatched_look_does_not_suppress_in_flight_floor_sweep() {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct RestoreMode(PathBuf);
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    let mut b = bench();
+    // Warm the memo with `late/` containing only an empty `late/sub/` so an
+    // incomplete shut listing of `late/` (`shut = {"late/sub"}`, empty `files`)
+    // yields `differ.is_empty()` and reaches `Pending::Clean` -> `note_prefixes`.
+    std::fs::remove_file(b.ws.join("late/x.md")).unwrap();
+    let sub_dir = b.ws.join("late/sub");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+    let empty_disk = fs::domain_snapshot(&fs::WorkspaceRoot(b.ws.clone()))
+        .unwrap()
+        .1;
+    assert_eq!(b.conn.world(), empty_disk.0);
+
+    // Prime `before.shut = {"late/sub"}` via Look 1 so Look 2's repeated
+    // `EACCES` on `late/sub` (inside unwatched `late/`, so no watched-parent
+    // metadata event fires) keeps `doubt == None` and reaches `note_prefixes`.
+    let restore = RestoreMode(sub_dir.clone());
+    std::fs::set_permissions(&sub_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read_dir(&sub_dir).is_ok() {
+        // Running as root (DAC bypassed): cannot trigger EACCES; clean up.
+        drop(restore);
+        b.server.shutdown();
+        return;
+    }
+    let _ = b
+        .feed
+        .cookie_barrier(&b.ws, crate::registry::DOOR_COOKIE_TIMEOUT);
+    drop(b.server.registry.domain_cache(&b.ws));
+
+    // Temporarily open `late/sub`, create `late/sub/secret.md`, and run an
+    // unlocked floor sweep that walks it and parks before commit.
+    std::fs::set_permissions(&sub_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write(&b.ws, "late/sub/secret.md", "# T\n\nsecret\n");
+    b.feed.rescan(crate::feed::RescanCause::MissedEvent);
+
+    let (sweep_arrived_tx, sweep_arrived) = std::sync::mpsc::channel();
+    let (sweep_release, sweep_release_rx) = std::sync::mpsc::channel();
+    *b.server.registry.pause_in_floor_sweep.lock().unwrap() =
+        Some((b.ws.clone(), sweep_arrived_tx, sweep_release_rx));
+    let reg = Arc::clone(&b.server.registry);
+    let ws = b.ws.clone();
+    let sweep = std::thread::spawn(move || {
+        reg.currency_refresh(&ws, crate::registry::DOOR_COOKIE_TIMEOUT)
+            .unwrap()
+    });
+    sweep_arrived
+        .recv_timeout(Duration::from_secs(5))
+        .expect("sweep parked after walking late/sub/secret.md");
+
+    // Shut `late/sub` again while the sweep is parked, then run Look 2.
+    std::fs::set_permissions(&sub_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+    assert_eq!(
+        b.feed
+            .cookie_barrier(&b.ws, crate::registry::DOOR_COOKIE_TIMEOUT),
+        crate::feed::CookieOutcome::Seen
+    );
+    drop(b.server.registry.domain_cache(&b.ws));
+
+    // Restore permissions and let the parked floor sweep commit.
+    drop(restore);
+    sweep_release.send(()).unwrap();
+    let (root, _) = sweep.join().unwrap();
+
+    let disk = fs::domain_snapshot(&fs::WorkspaceRoot(b.ws.clone()))
+        .unwrap()
+        .1;
+    assert_eq!(
+        root, disk,
+        "incomplete shut unwatched look must not suppress in-flight floor sweep reads of late/sub/secret.md"
+    );
+    let cache = b.server.registry.domain_cache(&b.ws);
+    let memo = cache.lock().unwrap();
+    assert!(
+        memo.pending_losses() > 0,
+        "incomplete shut unwatched look racing an in-flight floor sweep must leave guard currency Untrusted"
+    );
+    drop(memo);
+    assert_eq!(b.conn.docs(), json!([["a/one.md"], ["late/sub/secret.md"]]));
     b.server.shutdown();
 }

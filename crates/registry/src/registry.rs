@@ -1712,9 +1712,10 @@ fn apply_paths_unlocked_inner<'a>(
                     } else {
                         let extra = feed.diff_looked_against_memo(&mut memo, &looked);
                         if !extra.is_empty() {
+                            feed.bump_unwatched_epoch();
                             let mut merged: BTreeSet<PathBuf> = paths.into_iter().collect();
                             merged.extend(extra);
-                            if merged.len() > feed::DIRTY_CAP {
+                            if merged.len().saturating_add(kept_prefixes.len()) > feed::DIRTY_CAP {
                                 memo.feed_gen()
                                     .note_loss(feed::RescanCause::Overflow.name());
                                 let outcome = feed::Applied::Sweep(feed::RescanCause::Overflow);
