@@ -653,8 +653,9 @@ impl WorkspaceRing {
             if strict_deadline && Instant::now() >= deadline {
                 break;
             }
-            let _ =
-                registry.door_observation_vouched(&ws_root.0, &cache, DETECT_CADENCE.min(rem()));
+            let vouched = registry
+                .door_observation_vouched(&ws_root.0, &cache, DETECT_CADENCE.min(rem()))
+                .is_some();
             let seen = memo_observation(&cache)?;
             told |= self.reconcile_seen(ws_root, &seen)?;
             if self.state().watch.root() == Some(&seen.root) {
@@ -667,7 +668,7 @@ impl WorkspaceRing {
                 }
                 return Ok(told);
             }
-            if Instant::now() >= deadline {
+            if !vouched || Instant::now() >= deadline {
                 break;
             }
         }
@@ -2013,24 +2014,26 @@ impl<'a> DoorPlane<'a> {
         // refuse before walking the tree (P2 of b98de886), and check again
         // after the observation.
         self.follow_feed()?;
-        self.observe_unlocked()?;
+        self.observe_unlocked(true)?;
         self.follow_feed()?;
         Ok(())
     }
 
     /// Give a memo that holds no observation its first one, outside the
-    /// flock: it walks and hashes the tree. O(1) on any other memo.
+    /// flock: it walks and hashes the tree. O(1) on any other memo. Never
+    /// puts the workspace in doubt on timeout (matching `ensure_memo_filled`).
     pub(crate) fn seed(&self) -> std::io::Result<()> {
+        self.require_published_pair()?;
         let seeded = fs::lock_within(self.cache, Some(door_budget(self.deadline)))?
             .overlay_scope()
             .is_ok();
         if seeded {
             return Ok(());
         }
-        self.observe_unlocked()
+        self.observe_unlocked(false)
     }
 
-    fn observe_unlocked(&self) -> std::io::Result<()> {
+    fn observe_unlocked(&self, allow_doubt: bool) -> std::io::Result<()> {
         // Observation has two waits, the cookie and the memo.
         let timeout = self
             .deadline
@@ -2040,7 +2043,7 @@ impl<'a> DoorPlane<'a> {
             });
         // A wait cut short by this write's own deadline says nothing about
         // the stream, so it must not put the whole workspace in doubt.
-        let full = timeout == crate::registry::DOOR_COOKIE_TIMEOUT;
+        let full = allow_doubt && timeout == crate::registry::DOOR_COOKIE_TIMEOUT;
         self.registry
             .door_observation_as(&self.ws_root.0, self.cache, timeout, full)?;
         Ok(())

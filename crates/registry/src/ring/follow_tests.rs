@@ -1421,7 +1421,7 @@ fn settle_after_single_outside_edit_does_not_enumerate_corpus() {
 
         // Write door calls WorkspaceRing::settle under flock.
         let before = ring.settle_leaves_touched.load(Ordering::SeqCst);
-        let settled_root = ring.settle(&root, &cache, None, None, true).unwrap();
+        let settled_root = ring.settle(&root, &cache, None, None).unwrap();
         let touched = ring.settle_leaves_touched.load(Ordering::SeqCst) - before;
         let frames = ring.frames_after(0);
         let watch_root = ring.state().watch.root().cloned();
@@ -1484,10 +1484,7 @@ fn settle_moved_matches_full_diff_for_adds_edits_removes_echo_and_rescope() {
             )
             .unwrap();
         }
-        world
-            .ring
-            .settle(&world.root, &cache, None, None, true)
-            .unwrap();
+        world.ring.settle(&world.root, &cache, None, None).unwrap();
 
         // 2. Domain config narrowing (drops drafts/*) settled via door.
         let cfg_rel = fs::domain::DOMAIN_CONFIG_PATH;
@@ -1503,10 +1500,7 @@ fn settle_moved_matches_full_diff_for_adds_edits_removes_echo_and_rescope() {
             )
             .unwrap();
         }
-        world
-            .ring
-            .settle(&world.root, &cache, None, None, true)
-            .unwrap();
+        world.ring.settle(&world.root, &cache, None, None).unwrap();
 
         // 3. Door commit after settle.
         world.files.insert("a.md".to_owned(), 99);
