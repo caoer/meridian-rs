@@ -23,6 +23,25 @@ impl Rng {
     }
 }
 
+/// How the memo takes in a change made behind the engine.
+#[derive(Debug, Clone, Copy)]
+enum Absorb {
+    /// A borrow applies the feed's pending set ([`crate::feed::apply`]).
+    Feed,
+    /// A reader makes a full observation.
+    Observation,
+}
+
+/// A change behind the engine, made and absorbed into the shared memo while
+/// a write door is between its chain head and its commit.
+#[derive(Debug, Clone, Copy)]
+struct MidDoor {
+    rel: &'static str,
+    /// The bytes it lands; `None` unlinks the file.
+    bytes: Option<&'static str>,
+    absorb: Absorb,
+}
+
 /// One workspace under one registry, and what the test knows of its files:
 /// each managed file's version, which its body spells.
 struct World {
@@ -36,6 +55,8 @@ struct World {
     delivered: u64,
     journal_follows: usize,
     trace: Vec<String>,
+    /// Armed for the next door call that reads a chain head.
+    mid_door: std::cell::Cell<Option<MidDoor>>,
 }
 
 fn body(rel: &str, version: u32) -> String {
@@ -75,6 +96,7 @@ impl World {
             delivered: 0,
             journal_follows: 0,
             trace: Vec::new(),
+            mid_door: std::cell::Cell::new(None),
         };
         world.fresh_ring();
         world.ring.prime(&world.root, &world.registry).unwrap();
@@ -97,13 +119,37 @@ impl World {
     ) -> Result<(), ErrorCode> {
         let cache = self.registry.write_door_cache(&self.root.0);
         let plane = DoorPlane::new(&self.registry, &self.root, &self.ring, &cache);
-        let observe = || plane.chain_head();
+        let observe = || {
+            let head = plane.chain_head()?;
+            if let Some(change) = self.mid_door.take() {
+                self.land_and_absorb(change);
+            }
+            Ok(head)
+        };
         let supplied = ResidentDoor {
             cache: &cache,
             observe: &observe,
             sql_world: None,
         };
         call(&plane, supplied).map(|_| ()).map_err(|e| e.code)
+    }
+
+    fn land_and_absorb(&self, change: MidDoor) {
+        let path = self.root.0.join(change.rel);
+        match change.bytes {
+            Some(bytes) => std::fs::write(path, bytes).unwrap(),
+            None => std::fs::remove_file(path).unwrap(),
+        }
+        let cache = self.registry.write_door_cache(&self.root.0);
+        match change.absorb {
+            Absorb::Feed => {
+                let pending = crate::feed::Pending::Paths(vec![change.rel.into()]);
+                crate::feed::apply(&self.root, &mut cache.lock().unwrap(), pending);
+            }
+            Absorb::Observation => {
+                cache.lock().unwrap().root(&self.root).unwrap();
+            }
+        }
     }
 
     fn put(&mut self, rel: &str) -> Result<(), ErrorCode> {
@@ -343,4 +389,63 @@ fn a_follow_step_on_the_journal_tells_what_the_whole_leaf_view_tells() {
         journal_follows >= 40,
         "the histories must exercise the journal's follow step, took it {journal_follows} times"
     );
+}
+
+/// A change behind the engine that the memo absorbs between a door's chain
+/// head and its commit (merkle-spec §6.1, §6.7): the commit's frame spans its
+/// own leaves alone, and the detector tells the other change once, in its own
+/// actor-absent frame chained onto the commit's.
+#[test]
+fn a_change_absorbed_inside_a_door_is_told_after_the_commit() {
+    type Door = fn(&mut World) -> Result<(), ErrorCode>;
+    let doors: [(&str, Door); 3] = [
+        ("a.md", |world| world.put("a.md")),
+        ("born.md", |world| {
+            world.create("born.md", body("born.md", 0))
+        }),
+        ("notes/c.md", |world| world.remove("notes/c.md")),
+    ];
+    let changes = [
+        ("notes/b.md", Some("# Edited behind the engine\n")),
+        ("late/new.md", Some("# Born behind the engine\n")),
+        ("notes/b.md", None),
+    ];
+    for (own, door) in doors {
+        for (rel, bytes) in changes {
+            for absorb in [Absorb::Feed, Absorb::Observation] {
+                let case = format!("{own} against {rel} {bytes:?} by {absorb:?}");
+                let mut world = World::new(false);
+                std::fs::create_dir_all(world.root.0.join("late")).unwrap();
+                let start = world.ring.state().watch.root().cloned().unwrap();
+                world.mid_door.set(Some(MidDoor { rel, bytes, absorb }));
+                door(&mut world).unwrap();
+                assert!(world.mid_door.take().is_none(), "{case}: the race ran");
+                world.ring.cycle_now(&world.root, &world.registry).unwrap();
+
+                let frames = world.ring.frames_after(0);
+                let told: Vec<(Option<&str>, Vec<&str>)> = frames
+                    .iter()
+                    .map(|frame| {
+                        let files = &frame.delta.files;
+                        (
+                            frame.delta.actor.as_deref(),
+                            files.iter().map(|file| file.path.0.as_str()).collect(),
+                        )
+                    })
+                    .collect();
+                assert_eq!(
+                    told,
+                    [(Some("alice"), vec![own]), (None, vec![rel])],
+                    "{case}"
+                );
+                let disk = Root(fs::domain_snapshot(&world.root).unwrap().1.0);
+                assert_eq!(frames[0].delta.root_before, start, "{case}");
+                assert_eq!(
+                    frames[1].delta.root_before, frames[0].delta.root_after,
+                    "{case}"
+                );
+                assert_eq!(frames[1].delta.root_after, disk, "{case}");
+            }
+        }
+    }
 }
