@@ -606,13 +606,26 @@ fn no_door_waits_past_its_budget_for_the_memo() {
     }
 }
 
-#[cfg(unix)]
 struct WideFeed;
 
-#[cfg(unix)]
 impl DoorFeed for WideFeed {
     fn refresh(&self, _if_root: Option<&Root>, _premises: &[Premise]) -> std::io::Result<bool> {
         Ok(true)
+    }
+    fn lock<'c>(
+        &self,
+        cache: &'c WriteCache,
+        budget: std::time::Duration,
+    ) -> std::io::Result<fs::MemoGuard<'c, fs::DomainCache>> {
+        fs::lock_within(cache, Some(budget))
+    }
+}
+
+struct NarrowFeed;
+
+impl DoorFeed for NarrowFeed {
+    fn refresh(&self, _if_root: Option<&Root>, _premises: &[Premise]) -> std::io::Result<bool> {
+        Ok(false)
     }
     fn lock<'c>(
         &self,
@@ -673,6 +686,7 @@ fn a_guarded_file_under_unreadable_dir_refuses_io_even_with_wide_guard() {
 
     let observe = || Ok(head.clone());
     let wide_feed = WideFeed;
+    let narrow_feed = NarrowFeed;
     let premise = Premise {
         scope: Some(PathBuf::from("sealed/guarded.md")),
         value: PremiseValue::Token(file_tok.0),
@@ -714,7 +728,7 @@ fn a_guarded_file_under_unreadable_dir_refuses_io_even_with_wide_guard() {
             cache: &cache,
             observe: &observe,
             sql_world: None,
-            feed: None,
+            feed: Some(&narrow_feed),
         }),
     )
     .expect_err("EACCES on guarded file must refuse when wide == false");
@@ -724,4 +738,114 @@ fn a_guarded_file_under_unreadable_dir_refuses_io_even_with_wide_guard() {
         "wide == false must refuse IoError (not WorkspaceBusy), got {err:?}"
     );
     assert_eq!(text(&root, "area/target.md"), READ);
+}
+
+/// Older P1 beside PR #652 (`crates/wire-serve/src/write.rs`
+/// `resolve_live_scope_token`): when a guarded file premise (cached as a file
+/// leaf in `DomainCache`) is replaced by a directory on disk, the door must
+/// refuse `WorkspaceBusy` even when `wide == true` (`if_root`, folder premise,
+/// or `feed == None`) — never return the stale file leaf's `cached_token` and
+/// admit the write on stale state. Genuine folder premises must still admit.
+#[test]
+fn a_guarded_file_replaced_by_a_directory_refuses_even_under_wide_guard() {
+    let (_dir, root, cache) = ws();
+    std::fs::write(root.0.join("area/guarded.md"), "# Guarded\n\nseed.\n").expect("seed guarded");
+
+    let (head, file_tok, area_tok) = {
+        let mut memo = cache.lock().unwrap();
+        memo.root(&root).expect("re-baseline");
+        let head = memo.overlay_root().expect("head");
+        let fs::ScopeToken::Token(file_tok) = memo
+            .scope_token(std::path::Path::new("area/guarded.md"))
+            .expect("file scope_token")
+        else {
+            panic!("expected token for area/guarded.md");
+        };
+        let fs::ScopeToken::Token(area_tok) = memo
+            .scope_token(std::path::Path::new("area"))
+            .expect("area scope_token")
+        else {
+            panic!("expected token for area");
+        };
+        (head, file_tok, area_tok)
+    };
+
+    // Replace the guarded file with a directory on disk without updating the memo.
+    let guarded = root.0.join("area/guarded.md");
+    std::fs::remove_file(&guarded).expect("remove file");
+    std::fs::create_dir(&guarded).expect("mkdir in its place");
+
+    let observe = || Ok(head.clone());
+    let wide_feed = WideFeed;
+    let premise = Premise {
+        scope: Some(PathBuf::from("area/guarded.md")),
+        value: PremiseValue::Token(file_tok.0),
+    };
+
+    // 1. wide == true via WideFeed + if_root: must refuse WorkspaceBusy, not admit.
+    let mut wide_args = args(premise.clone());
+    wide_args.if_root = Some(Root(head.0.clone()));
+    wide_args.force = true;
+    let err = splice(
+        &root,
+        None,
+        &wide_args,
+        &[],
+        Some(ResidentDoor {
+            cache: &cache,
+            observe: &observe,
+            sql_world: None,
+            feed: Some(&wide_feed),
+        }),
+    )
+    .expect_err("file replaced by dir must refuse even when wide == true via feed");
+    assert_eq!(
+        err.code,
+        ErrorCode::WorkspaceBusy,
+        "file replaced by dir under wide feed must refuse WorkspaceBusy, got {err:?}"
+    );
+    assert_eq!(text(&root, "area/target.md"), READ);
+
+    // 2. wide == true via feed: None: must also refuse WorkspaceBusy, not admit.
+    let mut no_feed_args = args(premise);
+    no_feed_args.force = true;
+    let err = splice(
+        &root,
+        None,
+        &no_feed_args,
+        &[],
+        Some(ResidentDoor {
+            cache: &cache,
+            observe: &observe,
+            sql_world: None,
+            feed: None,
+        }),
+    )
+    .expect_err("file replaced by dir must refuse even when feed == None");
+    assert_eq!(
+        err.code,
+        ErrorCode::WorkspaceBusy,
+        "file replaced by dir with feed: None must refuse WorkspaceBusy, got {err:?}"
+    );
+    assert_eq!(text(&root, "area/target.md"), READ);
+
+    // 3. Genuine folder premise (`area`, not a file leaf in memo) still admits under wide == true.
+    let mut folder_args = args(Premise {
+        scope: Some(PathBuf::from("area")),
+        value: PremiseValue::Token(area_tok.0),
+    });
+    folder_args.force = true;
+    splice(
+        &root,
+        None,
+        &folder_args,
+        &[],
+        Some(ResidentDoor {
+            cache: &cache,
+            observe: &observe,
+            sql_world: None,
+            feed: Some(&wide_feed),
+        }),
+    )
+    .expect("genuine folder premise must still admit under wide == true");
 }
