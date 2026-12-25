@@ -897,10 +897,9 @@ mod tests {
                     landings += 1;
                     if landings == 1 {
                         let abs = root.0.join(saved);
-                        let theirs = std::fs::read_to_string(&abs).unwrap().replace(
-                            "[[old]]",
-                            "[[old]] saved by an editor",
-                        );
+                        let theirs = std::fs::read_to_string(&abs)
+                            .unwrap()
+                            .replace("[[old]]", "[[old]] saved by an editor");
                         std::fs::write(abs, theirs).unwrap();
                     }
                 }
@@ -909,7 +908,10 @@ mod tests {
             assert_eq!(landings, 2, "{saved}: the first landing wrote nothing");
             assert!(out.applied);
             let now = read(&root, saved);
-            assert!(now.contains("[[fresh]] saved by an editor"), "{saved}: {now}");
+            assert!(
+                now.contains("[[fresh]] saved by an editor"),
+                "{saved}: {now}"
+            );
             assert_eq!(staged_temps(&root), 0);
         }
     }
