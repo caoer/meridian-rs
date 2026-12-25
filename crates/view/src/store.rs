@@ -357,6 +357,10 @@ CREATE TABLE hist.pin (
     -- append was handed no base walk.
     base_fold VARCHAR
 );
+CREATE TABLE IF NOT EXISTS hist.pin_meta (
+    gen BIGINT PRIMARY KEY,
+    sampled_utc_ms BIGINT NOT NULL
+);
 ";
 
 /// Append-only superseded ledgers shared verbatim between fresh v18 creation
@@ -739,6 +743,7 @@ struct AppendPlan<'a> {
     counts: AppendCounts,
     fingerprint: &'a str,
     base_fold: Option<&'a str>,
+    sampled_utc_ms: Option<i64>,
 }
 
 /// Membership is decided before BEGIN; a load fault never removes a row.
@@ -1535,6 +1540,11 @@ pub struct SqlStore {
     /// (in-process, preserved across reopens/swaps). Prevents a late caller
     /// carrying an older generation from reverting the shared store.
     synced_seq: u64,
+    /// Whether an explicit pre-handover [`SqlStore::checkpoint`] failed on this
+    /// store; when set, handover close disables `DuckDB`'s implicit shutdown
+    /// checkpoint (`PRAGMA disable_checkpoint_on_shutdown`) and drops the handle
+    /// without refusing handover, leaving the intact WAL for the successor.
+    checkpoint_failed: bool,
 }
 
 /// Running geometry of `hist.body_text`'s 2,048-row physical groups.
@@ -2474,7 +2484,13 @@ fn measure_body_text_rg(conn: &Connection) -> Result<BodyTextRg, ViewError> {
 /// The slot stays stable across instance replacement. Its mutex covers
 /// cloning and the swap's last-reader check, never an append or a query.
 #[derive(Clone, Default)]
-pub struct SnapshotReader(Arc<Mutex<Option<ReadSource>>>);
+pub struct SnapshotReader(Arc<Mutex<SnapshotSlot>>);
+
+#[derive(Default)]
+struct SnapshotSlot {
+    source: Option<ReadSource>,
+    paused: usize,
+}
 
 struct ReadSource {
     conn: Connection,
@@ -2503,7 +2519,10 @@ impl SnapshotReader {
                 .0
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Some(source) = slot.as_ref() else {
+            if slot.paused > 0 {
+                return Ok(None);
+            }
+            let Some(source) = slot.source.as_ref() else {
                 return Ok(None);
             };
             let Some(policy) = source.policy.upgrade() else {
@@ -2523,40 +2542,36 @@ impl SnapshotReader {
 
 /// Scoped guard that temporarily pauses [`SnapshotReader::begin`] on a
 /// [`SqlStore`] so concurrent `snapshot: true` queries cannot open new read
-/// transactions while handover drains active reads and runs `CHECKPOINT`.
-/// Holds only a `Weak<InstancePolicy>` so it never inflates
-/// [`SqlStore::wait_for_reads`]'s reference count; restores the reader on drop
-/// whenever the instance is still live.
+/// transactions while handover drains active reads, runs `CHECKPOINT`, or
+/// reopens a retired instance. Holds no `DuckDB` connection and no strong
+/// `InstancePolicy` reference, so it never inflates
+/// [`SqlStore::wait_for_reads`]'s reference count or holds the old database
+/// file open across [`SqlStore::recover_retired`].
 pub struct SnapshotReaderPause {
     snapshots: SnapshotReader,
-    policy: std::sync::Weak<InstancePolicy>,
-    saved: Option<ReadSource>,
 }
 
 impl Drop for SnapshotReaderPause {
     fn drop(&mut self) {
-        if let Some(source) = self.saved.take()
-            && self
-                .policy
-                .upgrade()
-                .is_some_and(|policy| !policy.is_retired())
-        {
-            let mut slot = self
-                .snapshots
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if slot.is_none() {
-                *slot = Some(source);
-            }
-        }
+        let mut slot = self
+            .snapshots
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        slot.paused = slot.paused.saturating_sub(1);
     }
 }
 
 impl fmt::Debug for SnapshotReaderPause {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let paused = self
+            .snapshots
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .paused;
         f.debug_struct("SnapshotReaderPause")
-            .field("paused", &self.saved.is_some())
+            .field("paused", &(paused > 0))
             .finish_non_exhaustive()
     }
 }
@@ -2572,8 +2587,8 @@ impl SqlStore {
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if slot.is_none() {
-            *slot = Some(ReadSource {
+        if slot.source.is_none() {
+            slot.source = Some(ReadSource {
                 conn: self.conn.try_clone()?,
                 policy: Arc::downgrade(&self.policy),
             });
@@ -2582,20 +2597,17 @@ impl SqlStore {
     }
 
     /// Temporarily pause [`SnapshotReader::begin`] so no new snapshot reads can
-    /// start while the caller drains active reads and checkpoints. Restores the
-    /// reader on drop while this instance remains live.
+    /// start while the caller drains active reads and checkpoints. Restores
+    /// admission on drop, including across [`SqlStore::recover_retired`].
     #[must_use]
     pub fn pause_snapshot_reader(&self) -> SnapshotReaderPause {
-        let saved = self
-            .snapshots
+        self.snapshots
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
+            .paused += 1;
         SnapshotReaderPause {
             snapshots: self.snapshots.clone(),
-            policy: Arc::downgrade(&self.policy),
-            saved,
         }
     }
 
@@ -2610,7 +2622,7 @@ impl SqlStore {
         if Arc::strong_count(&self.policy) != 1 {
             return Err(policy_error(busy));
         }
-        slot.take();
+        slot.source.take();
         Ok(())
     }
 
@@ -2798,6 +2810,7 @@ impl SqlStore {
             manifest: None,
             uncheckpointed: dirty || wal_nonempty(file),
             synced_seq: 0,
+            checkpoint_failed: false,
         };
         apply_spill_containment(&store.conn, &store.spill_dir())?;
         // One completed 2,048-row group is eligible for optimistic disk
@@ -2832,6 +2845,19 @@ impl SqlStore {
     /// the bloated-cache read gate, and capture the open-time GLOBAL restore
     /// baseline before publishing the store (see [`SqlStore::baseline`]).
     fn finalize_open(mut store: SqlStore, body_text_rg: BodyTextRg) -> Result<SqlStore, ViewError> {
+        let has_pin_meta: i64 = store.conn.query_row(
+            "SELECT count(*) FROM information_schema.tables \
+             WHERE table_catalog = ? AND table_schema = 'hist' AND table_name = 'pin_meta'",
+            [SQL_CACHE_CATALOG],
+            |row| row.get(0),
+        )?;
+        if has_pin_meta == 0 {
+            store.conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS hist.pin_meta \
+                 (gen BIGINT PRIMARY KEY, sampled_utc_ms BIGINT NOT NULL);",
+            )?;
+            store.uncheckpointed = true;
+        }
         warn_if_headroom_exceeds_limit(&store.file, store.memory_limit, body_text_rg.max_rg_bytes);
         let threads = store.target_threads(body_text_rg.max_rg_bytes);
         store.conn.execute_batch(&format!(
@@ -2902,6 +2928,7 @@ impl SqlStore {
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .source
             .take();
         if Arc::strong_count(&self.policy) != 1 {
             // Re-signal every open read in case an earlier interrupt landed
@@ -3013,6 +3040,30 @@ impl SqlStore {
         fingerprint: &str,
         base: Option<&BaseWalk<'_>>,
     ) -> Result<Option<AppendCounts>, ViewError> {
+        self.sync_catalog_at(docs, corpus, mounts, exclusion, fingerprint, base, None)
+    }
+
+    /// [`Self::sync_catalog`] carrying the UTC epoch milliseconds at which the
+    /// engine sampled the corpus for this generation (persisted outside
+    /// `DuckDB`'s naive `TIMESTAMP` so `sql.snapshot.age` survives cold reopen
+    /// and loaded `icu` without timezone shift).
+    ///
+    /// # Errors
+    /// As [`Self::sync_catalog`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "projection inputs plus optional sample epoch carried from the engine"
+    )]
+    pub fn sync_catalog_at(
+        &mut self,
+        docs: &dyn model::catalog::DocumentCatalog,
+        corpus: &dyn model::catalog::NameCorpus,
+        mounts: Option<&addr::MountSet>,
+        exclusion: Option<ExclusionProbe<'_>>,
+        fingerprint: &str,
+        base: Option<&BaseWalk<'_>>,
+        sampled_utc_ms: Option<i64>,
+    ) -> Result<Option<AppendCounts>, ViewError> {
         self.recover_retired()?;
         let base_fold = base.map(|b| b.fold);
         let mut pin = self.pin()?;
@@ -3097,6 +3148,7 @@ impl SqlStore {
         }
         let prev_max_rg_bytes = self.body_text_rg.max_rg_bytes;
         self.uncheckpointed = true;
+        self.checkpoint_failed = false;
         let body_text_rg = self.append_batched(
             AppendPlan {
                 docs,
@@ -3111,6 +3163,7 @@ impl SqlStore {
                 counts,
                 fingerprint,
                 base_fold,
+                sampled_utc_ms,
             },
             &mut manifest,
         )?;
@@ -3793,6 +3846,12 @@ impl SqlStore {
                 .iter(),
             ),
         )?;
+        if let Some(sampled_utc_ms) = plan.sampled_utc_ms {
+            self.conn.execute(
+                "INSERT OR REPLACE INTO hist.pin_meta (gen, sampled_utc_ms) VALUES (?, ?)",
+                duckdb::params![plan.counts.generation, sampled_utc_ms],
+            )?;
+        }
         Ok(())
     }
 
@@ -3957,6 +4016,19 @@ impl SqlStore {
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
+        let sampled_utc_ms = if pinned_gen > 0 {
+            match conn.query_row(
+                "SELECT sampled_utc_ms FROM hist.pin_meta WHERE gen = ?",
+                [pinned_gen],
+                |row| row.get::<_, i64>(0),
+            ) {
+                Ok(ms) => Some(ms),
+                Err(duckdb::Error::QueryReturnedNoRows) => None,
+                Err(err) => return Err(err.into()),
+            }
+        } else {
+            None
+        };
         let interrupt = conn.interrupt_handle();
         let read_id = policy.register_read(&interrupt, peer_pid);
         let read = SqlRead {
@@ -3964,6 +4036,7 @@ impl SqlStore {
             read_id,
             pinned_gen,
             fingerprint,
+            sampled_utc_ms,
             policy: Arc::clone(policy),
             hold: None,
         };
@@ -4159,12 +4232,52 @@ impl SqlStore {
     /// escalation policy instead of relying on `Drop`'s unescalated implicit
     /// checkpoint.
     ///
+    /// On `Err`, bundled `DuckDB` invalidates the `ATTACH`ed catalog
+    /// (`storage_manager.cpp`: "Detach and reattach it before using it again"),
+    /// so this method retires the instance and clears its snapshot source
+    /// immediately; [`SqlStore::recover_retired`] closes the invalidated
+    /// instance and reopens the file with its intact WAL.
+    ///
     /// # Errors
     /// `DuckDB` checkpoint failure (including memory-limit refusals).
     pub fn checkpoint(&mut self) -> Result<(), ViewError> {
-        self.conn.execute_batch("CHECKPOINT")?;
+        if let Err(err) = self.conn.execute_batch("CHECKPOINT") {
+            self.prepare_close_without_checkpoint();
+            InstancePolicy::retire(&self.policy, "sql cache checkpoint failed");
+            self.snapshots
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .source
+                .take();
+            return Err(err.into());
+        }
         self.uncheckpointed = wal_nonempty(&self.file);
+        self.checkpoint_failed = false;
         Ok(())
+    }
+
+    /// Record that an explicit pre-handover [`SqlStore::checkpoint`] failed on
+    /// this store, so handover close may drop it without running `DuckDB`'s
+    /// implicit shutdown checkpoint and leave the intact WAL for the successor.
+    pub fn mark_checkpoint_failed(&mut self) {
+        self.checkpoint_failed = true;
+    }
+
+    /// Whether an explicit pre-handover [`SqlStore::checkpoint`] failed on this
+    /// store and handover close should drop it without checkpointing.
+    #[must_use]
+    pub fn checkpoint_failed(&self) -> bool {
+        self.checkpoint_failed
+    }
+
+    /// Disable `DuckDB`'s implicit shutdown checkpoint immediately before
+    /// dropping a store whose explicit pre-handover `CHECKPOINT` already
+    /// failed, leaving the intact WAL on disk for the next opener.
+    pub fn prepare_close_without_checkpoint(&mut self) {
+        let _ = self
+            .conn
+            .execute_batch("PRAGMA disable_checkpoint_on_shutdown");
     }
 
     /// Whether this store is live and has neither uncheckpointed writes nor a
@@ -4306,6 +4419,7 @@ pub struct SqlRead {
     read_id: u64,
     pinned_gen: i64,
     fingerprint: String,
+    sampled_utc_ms: Option<i64>,
     policy: Arc<InstancePolicy>,
     /// The shared store this read was opened on
     /// ([`SqlStore::begin_held_read`]); declared after `conn`, so the read's
@@ -4334,6 +4448,13 @@ impl SqlRead {
     #[must_use]
     pub fn fingerprint(&self) -> &str {
         &self.fingerprint
+    }
+
+    /// UTC epoch milliseconds at which the engine sampled the corpus for this
+    /// pinned generation, when persisted in `hist.pin_meta`.
+    #[must_use]
+    pub fn sampled_utc_ms(&self) -> Option<i64> {
+        self.sampled_utc_ms
     }
 
     /// Finish the rollback lane: `statement → collect → ROLLBACK → restore
@@ -8639,6 +8760,82 @@ mod escalation_tests {
             .expect("restored snapshot read");
         assert!(r2.run("SELECT count(*) FROM doc").unwrap().is_ok());
     }
+
+    #[test]
+    fn failed_checkpoint_retires_reopens_under_pause_and_close_without_checkpoint_keeps_wal() {
+        use std::fmt::Write as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sql.duckdb");
+        // Build a corpus large enough that compressing/checkpointing its WAL
+        // exceeds a 4 MiB DuckDB memory limit while WAL replay and SELECT fit.
+        let mut docs = model::Docs::new();
+        for i in 0_u64..200 {
+            let mut body = format!("# Doc {i}\n\n");
+            for line in 0_u64..400 {
+                let _ = writeln!(
+                    body,
+                    "row-{i}-{line}-payload-{:016x}-{:016x}",
+                    i.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(line),
+                    line.wrapping_mul(0xBF58_476D_1CE4_E5B9) ^ i,
+                );
+            }
+            let parsed = syntax::parse(&body);
+            docs.insert(format!("d{i:03}.md"), Arc::new(model::build(body, parsed)));
+        }
+        let corpus = model::RootedCorpus::ambient(&docs);
+        {
+            let mut seed = SqlStore::open_limited(&file, Some(64 << 20)).unwrap();
+            seed.sync(&docs, &corpus, None, None, "b3b:g1", None)
+                .unwrap();
+            seed.prepare_close_without_checkpoint();
+        }
+        assert!(
+            wal_nonempty(&file),
+            "prepare_close_without_checkpoint must leave the WAL intact on disk"
+        );
+
+        let store = SqlStore::open_limited(&file, Some(4 << 20)).unwrap();
+        let reader = store.snapshot_reader().unwrap();
+        let shared = Arc::new(Mutex::new(store));
+        {
+            let mut guard = shared.lock().unwrap();
+            let _pause = guard.pause_snapshot_reader();
+            let err = guard
+                .checkpoint()
+                .expect_err("CHECKPOINT on multi-MiB WAL must fail under 4 MiB limit");
+            assert!(
+                err.is_memory_limit(),
+                "expected memory-limit failure, got: {err}"
+            );
+            assert!(
+                guard.is_retired(),
+                "failed CHECKPOINT must retire the invalidated DuckDB attachment"
+            );
+            // Reopening must succeed even while SnapshotReaderPause is held
+            // (no cloned connection may keep the old DB file open).
+            guard
+                .recover_retired()
+                .expect("recover_retired must reopen cleanly while snapshot reader is paused");
+            assert!(!guard.is_retired());
+            assert!(
+                reader.begin(&shared, None).unwrap().is_none(),
+                "snapshot reader must remain paused across recover_retired"
+            );
+        }
+        // After pause drops, both regular and snapshot queries succeed.
+        {
+            let guard = shared.lock().unwrap();
+            let (_, rows) = guard.query("SELECT count(*) FROM doc").unwrap().unwrap();
+            assert_eq!(rows[0][0], serde_json::json!(200));
+        }
+        let snap = reader
+            .begin(&shared, None)
+            .unwrap()
+            .expect("snapshot reader restored after reopen");
+        let (_, rows) = snap.run("SELECT count(*) FROM doc").unwrap().unwrap();
+        assert_eq!(rows[0][0], serde_json::json!(200));
+    }
 }
 
 #[cfg(test)]
@@ -8764,6 +8961,47 @@ mod column_miss_tests {
                 .expect_err("the probe refuses");
             assert_eq!(got, taught_alone(&store, query), "{query}");
         }
+    }
+
+    /// `sql.snapshot.age`: `hist.pin_meta.sampled_utc_ms` is stored as a UTC
+    /// epoch `BIGINT` independent of `hist.pin.applied_at` (naive `TIMESTAMP`),
+    /// so shifting `applied_at` by +8 h (as a loaded `icu` timezone flip does)
+    /// and reopening the store leaves `SqlRead::sampled_utc_ms()` untouched.
+    #[test]
+    fn pin_meta_sampled_utc_ms_survives_reopen_and_applied_at_skew() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let path = tmp_store(&dir);
+        let expected_utc_ms: i64 = 1_766_680_000_123;
+        {
+            let mut store = SqlStore::open(&path).expect("open");
+            let docs = fixture_v1();
+            let catalog = model::catalog::EagerCatalog::new(&docs);
+            let corpus = model::RootedCorpus::ambient(&docs);
+            store
+                .sync_catalog_at(
+                    &catalog,
+                    &corpus,
+                    None,
+                    None,
+                    "b3b:v1",
+                    None,
+                    Some(expected_utc_ms),
+                )
+                .expect("sync");
+            // Simulate a +8h timezone flip on naive `hist.pin.applied_at` and
+            // load `icu` if installed in this environment.
+            store
+                .conn
+                .execute_batch("UPDATE hist.pin SET applied_at = applied_at + INTERVAL 8 HOUR;")
+                .expect("skew applied_at");
+            let _ = store
+                .conn
+                .execute_batch("LOAD icu; SET TimeZone = 'Asia/Shanghai';");
+            store.checkpoint().expect("checkpoint");
+        }
+        let store = SqlStore::open(&path).expect("reopen");
+        let read = store.begin_read().expect("begin_read");
+        assert_eq!(read.sampled_utc_ms(), Some(expected_utc_ms));
     }
 }
 

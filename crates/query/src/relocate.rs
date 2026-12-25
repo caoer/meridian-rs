@@ -12,7 +12,7 @@
 //! an immutable prefix is reported instead of rewritten — its `meridian-lock`
 //! rows excepted, which the prefix does not reach (`move.md` §6).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use model::{ByteSpan, CorpusIndex, Docs, Document, Node, NodeKind, scan_wikilinks};
 
@@ -39,6 +39,12 @@ pub struct MoveSpec {
     /// alias — so a rooted spelling (`name:path`) naming THIS root is
     /// rewritten and one naming another root is left alone.
     pub root_names: Vec<String>,
+    /// Paths recorded in `.meridian/move-journal/` by a prior interrupted run
+    /// of this same `(old, new)` move (`move.md` §9): only in these files is a
+    /// path-bearing link already spelling a full NEW destination of this move
+    /// preserved instead of retargeted to a suffix twin `x/<NEW>`. Empty on a
+    /// fresh move.
+    pub resuming_paths: BTreeSet<String>,
 }
 
 /// The link classes a move rewrites in place (`move.md` §4 classes 1–3). The
@@ -82,6 +88,10 @@ pub struct Rewrite {
     pub span: ByteSpan,
     pub text: String,
     pub kind: RefKind,
+    /// True for ambient wikilink/embed/frontmatter and `.canvas` text-node
+    /// wikilink rewrites; false for rooted spellings (`RefKind::Rooted` or
+    /// `root:path` wikilinks) and `.canvas` `file` nodes.
+    pub ambient: bool,
     /// The spelling as written.
     pub old: String,
     /// The spelling the door mints.
@@ -248,6 +258,9 @@ pub fn plan(index: &CorpusIndex, docs: &Docs, canvases: &Canvases, spec: &MoveSp
 pub struct Prepared {
     pub plan: MovePlan,
     mapping: BTreeMap<String, String>,
+    /// Precomputed set of move destinations (`mapping.values()`) for O(1)
+    /// retry-guard membership checks in [`Ctx::decide`].
+    destinations: HashSet<String>,
     /// The post-move index.
     after: CorpusIndex,
     /// The index buckets the plan's answers were read from, as lookup keys:
@@ -294,8 +307,12 @@ impl Prepared {
                 .iter()
                 .filter(|a| !new_aliases.contains(a))
                 .chain(new_aliases.iter().filter(|a| !old_aliases.contains(a)));
-            if renamed.any(|key| self.keys.contains(key))
-                || (member_moved && self.keys.contains(&model::basename_lc(path)))
+            if renamed.any(|key| {
+                self.keys.contains(key)
+                    || key
+                        .rsplit_once('/')
+                        .is_some_and(|(_, base)| self.keys.contains(base))
+            }) || (member_moved && self.keys.contains(&model::basename_lc(path)))
             {
                 return None;
             }
@@ -311,6 +328,7 @@ impl Prepared {
             after: &self.after,
             docs,
             mapping: &self.mapping,
+            destinations: &self.destinations,
             spec,
         };
         let mut out = Vec::with_capacity(touched.len());
@@ -368,30 +386,101 @@ fn answer_keys(
     keys
 }
 
-/// [`plan`], kept with what [`Prepared::refresh`] needs.
-#[must_use]
-#[allow(clippy::too_many_lines)]
-pub fn prepare(index: &CorpusIndex, docs: &Docs, canvases: &Canvases, spec: &MoveSpec) -> Prepared {
-    let mapping = mapping_of(docs, spec);
-    // Unmoved pages in path order, then each moved page at its sorted place:
-    // the index a build over the moved tree would make.
+/// Build the post-move index: unmoved pages in path order, then each moved page
+/// at its sorted destination.
+fn build_after_index(docs: &Docs, mapping: &BTreeMap<String, String>) -> CorpusIndex {
     let mut after = CorpusIndex::new();
     for (path, doc) in docs {
         if !mapping.contains_key(path) {
             after.insert(path, doc);
         }
     }
-    for (old, new) in &mapping {
+    for (old, new) in mapping {
         if let Some(doc) = docs.get(old) {
             after.insert_ordered(new, doc);
         }
     }
+    after
+}
+
+/// Among outside-edited journaled paths (`live != pre && live != post`), return
+/// those carrying NO ambient link to a moved page that [`Ctx::decide`] would
+/// rewrite or refuse. Links intentionally kept (`Decision::Keep` — bare names,
+/// frontmatter aliases, or unique suffixes that still resolve to the moved page
+/// under the post-move index) never disqualify an already-committed file. Paths
+/// absent from both `docs` and readable `canvases` are conservatively excluded.
+#[must_use]
+pub fn resolve_edited_resuming(
+    index: &CorpusIndex,
+    docs: &Docs,
+    canvases: &Canvases,
+    spec: &MoveSpec,
+    edited: &BTreeMap<String, String>,
+) -> BTreeSet<String> {
+    let mut admitted = BTreeSet::new();
+    if edited.is_empty() {
+        return admitted;
+    }
+    let mapping = mapping_of(docs, spec);
+    let after = build_after_index(docs, &mapping);
+    let is_unrewritten = |target: &str, src: &str, src_after: &str| {
+        if addr::head_carries_root_separator(target) {
+            return false;
+        }
+        let Some(pre) = index.resolve_linkpath(target, src) else {
+            return false;
+        };
+        let Some(expected) = mapping.get(&pre) else {
+            return false;
+        };
+        let old_base_lc = model::basename_lc(&pre);
+        let renamed_bare = !split_md(target).0.contains('/')
+            && model::link_key(target) == old_base_lc
+            && old_base_lc != model::basename_lc(expected);
+        renamed_bare
+            || after.resolve_linkpath(target, src_after).as_deref() != Some(expected.as_str())
+    };
+    for path in edited.keys() {
+        if let Some(doc) = docs.get(path) {
+            let src_after = mapped(&mapping, path);
+            let has_unrewritten = occurrences(doc)
+                .into_iter()
+                .any(|occ| is_unrewritten(&occ.target, path, &src_after));
+            if !has_unrewritten {
+                admitted.insert(path.clone());
+            }
+        } else if let Some(bytes) = canvases.get(path)
+            && let Ok(raw) = std::str::from_utf8(bytes)
+            && let Some(slots) = canvas::slots(raw)
+        {
+            let src_after = map_string_path(spec, path).unwrap_or_else(|| path.clone());
+            let has_unrewritten = slots
+                .texts
+                .iter()
+                .flat_map(|slot| scan_wikilinks(&slot.value))
+                .any(|link| is_unrewritten(&link.target, path, &src_after));
+            if !has_unrewritten {
+                admitted.insert(path.clone());
+            }
+        }
+    }
+    admitted
+}
+
+/// [`plan`], kept with what [`Prepared::refresh`] needs.
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn prepare(index: &CorpusIndex, docs: &Docs, canvases: &Canvases, spec: &MoveSpec) -> Prepared {
+    let mapping = mapping_of(docs, spec);
+    let after = build_after_index(docs, &mapping);
     let after_keys: BTreeSet<String> = docs.keys().map(|p| mapped(&mapping, p)).collect();
+    let destinations: HashSet<String> = mapping.values().cloned().collect();
     let ctx = Ctx {
         index,
         after: &after,
         docs,
         mapping: &mapping,
+        destinations: &destinations,
         spec,
     };
 
@@ -457,6 +546,7 @@ pub fn prepare(index: &CorpusIndex, docs: &Docs, canvases: &Canvases, spec: &Mov
                         span: slot.raw.clone(),
                         text: canvas::escape(&new),
                         kind: RefKind::Canvas,
+                        ambient: false,
                         old: slot.value.clone(),
                         new: new.clone(),
                     });
@@ -493,6 +583,7 @@ pub fn prepare(index: &CorpusIndex, docs: &Docs, canvases: &Canvases, spec: &Mov
                                 span,
                                 text: canvas::escape(&new),
                                 kind: RefKind::Canvas,
+                                ambient,
                                 old: link.target.clone(),
                                 new: new.clone(),
                             });
@@ -533,6 +624,7 @@ pub fn prepare(index: &CorpusIndex, docs: &Docs, canvases: &Canvases, spec: &Mov
     Prepared {
         plan,
         mapping,
+        destinations,
         after,
         keys,
     }
@@ -585,6 +677,7 @@ struct Ctx<'a> {
     after: &'a CorpusIndex,
     docs: &'a Docs,
     mapping: &'a BTreeMap<String, String>,
+    destinations: &'a HashSet<String>,
     spec: &'a MoveSpec,
 }
 
@@ -629,6 +722,7 @@ impl Ctx<'_> {
                             span: occ.slot.clone(),
                             text: new.clone(),
                             kind: occ.kind,
+                            ambient,
                             old: occ.target.clone(),
                             new: new.clone(),
                         });
@@ -682,6 +776,7 @@ impl Ctx<'_> {
                         span: occ.slot.clone(),
                         text: new.clone(),
                         kind: RefKind::Rooted,
+                        ambient: false,
                         old: occ.path.clone(),
                         new,
                     });
@@ -754,14 +849,28 @@ impl Ctx<'_> {
         let expected = mapped(self.mapping, &pre);
         let (key, has_md) = split_md(target);
         let expected_key = strip_md(&expected);
+        let target_key = model::link_key(target);
 
         if key.contains('/') {
-            if self.after.resolve_linkpath(target, src_after).as_deref() == Some(expected.as_str())
+            let resolved_after = self.after.resolve_linkpath(target, src_after);
+            if resolved_after.as_deref() == Some(expected.as_str()) {
+                return Decision::Keep;
+            }
+            // Interrupted-retry protection (`move.md` §9): when resuming an
+            // interrupted move, keep a path-bearing link in a recorded
+            // previously-committed file that already spells the full NEW
+            // destination of a page this move carries (and resolves to that
+            // page after the move), even if another page `x/<NEW>` currently
+            // matches it by suffix before NEW exists.
+            if self.spec.resuming_paths.contains(src)
+                && let Some(dest) = resolved_after.as_deref()
+                && self.destinations.contains(dest)
+                && target_key == model::link_key(dest)
             {
                 return Decision::Keep;
             }
-            if key.eq_ignore_ascii_case(strip_md(&pre)) {
-                return Decision::Rewrite(with_md(expected_key, has_md));
+            if target_key == model::link_key(&pre) {
+                return self.checked_path_rewrite(expected_key, has_md, &expected, src_after);
             }
             let segments: Vec<&str> = expected_key.split('/').collect();
             for n in 2..=segments.len() {
@@ -770,18 +879,31 @@ impl Ctx<'_> {
                     return Decision::Rewrite(with_md(&suffix, has_md));
                 }
             }
-            return Decision::Rewrite(with_md(expected_key, has_md));
+            return self.checked_path_rewrite(expected_key, has_md, &expected, src_after);
         }
 
-        // A bare name (`move.md` §5). A basename the move changed is rewritten
-        // to the new name when that name is unique — a rename onto a basename
-        // another page carries is the ambiguity refusal. An unchanged basename
-        // keeps its bucket (a move never adds a file to one), so the only
-        // thing the move can change is the pick: an answer that flips to a
-        // twin refuses, never a silent retarget.
-        let old_base = basename(strip_md(&pre));
+        // A bare name (`move.md` §5).
+        // A link written through a frontmatter alias (not the file's basename,
+        // normalized through the same `model::link_key` / `model::basename_lc`
+        // owner as `CorpusIndex::candidates`) stays untouched whenever the
+        // post-move resolver still picks the moved page, and refuses under §5
+        // if a twin takes over.
+        let old_base_lc = model::basename_lc(&pre);
         let new_base = basename(expected_key);
-        if !old_base.eq_ignore_ascii_case(new_base) {
+        if target_key != old_base_lc {
+            if self.after.resolve_linkpath(target, src_after).as_deref() == Some(expected.as_str())
+            {
+                return Decision::Keep;
+            }
+            return Decision::Ambiguous(self.after.linkpath_candidates(target));
+        }
+        // A basename the move changed is rewritten to the new name when that
+        // name is unique — a rename onto a basename another page carries is the
+        // ambiguity refusal. An unchanged basename keeps its bucket (a move
+        // never adds a file to one), so the only thing the move can change is
+        // the pick: an answer that flips to a twin refuses, never a silent
+        // retarget.
+        if old_base_lc != model::basename_lc(&expected) {
             let candidates = self.after.linkpath_candidates(new_base);
             if candidates.as_slice() == [expected.clone()] {
                 return Decision::Rewrite(with_md(new_base, has_md));
@@ -792,6 +914,33 @@ impl Ctx<'_> {
             return Decision::Keep;
         }
         Decision::Ambiguous(self.after.linkpath_candidates(target))
+    }
+
+    /// Mint a full-path rewrite and verify it resolves to `expected` from
+    /// `src_after`. When `expected_key` is a bare root-level name (no `/`),
+    /// require uniqueness so the move never mints an ambiguous bare link that
+    /// breaks crash-retry convergence (`move.md` §5, §9).
+    fn checked_path_rewrite(
+        &self,
+        expected_key: &str,
+        has_md: bool,
+        expected: &str,
+        src_after: &str,
+    ) -> Decision {
+        let candidate = with_md(expected_key, has_md);
+        let ok = if expected_key.contains('/') {
+            self.after
+                .resolve_linkpath(&candidate, src_after)
+                .as_deref()
+                == Some(expected)
+        } else {
+            self.unique(&candidate, expected)
+        };
+        if ok {
+            Decision::Rewrite(candidate)
+        } else {
+            Decision::Ambiguous(self.after.linkpath_candidates(&candidate))
+        }
     }
 
     fn decide_rooted(&self, src: &str, target: &str) -> Decision {
@@ -908,12 +1057,16 @@ fn map_string_path(spec: &MoveSpec, path: &str) -> Option<String> {
 }
 
 /// `(spelling without one trailing .md, whether it carried one)`.
+/// Trims surrounding whitespace first so spaced links such as
+/// `[[old.md | label]]` preserve their `.md` extension (matching
+/// [`model::link_key`]).
 fn split_md(spelling: &str) -> (&str, bool) {
-    let bytes = spelling.as_bytes();
+    let trimmed = spelling.trim();
+    let bytes = trimmed.as_bytes();
     if bytes.len() >= 3 && bytes[bytes.len() - 3..].eq_ignore_ascii_case(b".md") {
-        (&spelling[..spelling.len() - 3], true)
+        (&trimmed[..trimmed.len() - 3], true)
     } else {
-        (spelling, false)
+        (trimmed, false)
     }
 }
 
@@ -1100,6 +1253,7 @@ mod tests {
             is_dir,
             immutable: Vec::new(),
             root_names: vec!["wiki".to_owned()],
+            resuming_paths: BTreeSet::new(),
         }
     }
 
@@ -1159,7 +1313,7 @@ mod tests {
         const LINKS: [&str; 10] = [
             "x", "y", "a/x", "n", "k", "w", "z", "s/x", "wiki:a/x", "a/k",
         ];
-        const ALIASES: [&str; 5] = ["k", "n", "a/k", "x", "q"];
+        const ALIASES: [&str; 7] = ["k", "n", "a/k", "x", "q", "s/x", "d/m"];
         let mut state = 0x9e37_79b9_7f4a_7c15_u64;
         let mut pick = |n: usize| {
             state ^= state << 13;
@@ -1173,13 +1327,31 @@ mod tests {
             } else {
                 String::new()
             };
+            let rooted = if pick(4) == 0 {
+                format!("source: \"wiki:{}\"\n", PATHS[pick(PATHS.len())])
+            } else {
+                String::new()
+            };
+            let pin = if pick(5) == 0 {
+                let obj = LINKS[pick(LINKS.len())];
+                let mut l = lock::Lock::new();
+                l.upsert_pin(lock::PinEntry::new(
+                    obj,
+                    "9ae3f1deadbeef",
+                    lock::Selector::Path(vec!["Top".to_owned()]),
+                    "fp1.span2.b3.a8222f5a",
+                ));
+                format!("\n{}\n", lock::render(&l))
+            } else {
+                String::new()
+            };
             let (one, two, three) = (pick(10), pick(10), pick(10));
             format!(
-                "---\n{alias}owner: \"[[{}]]\"\n---\n[[{}]] and [[{}]]\n",
+                "---\n{alias}{rooted}owner: \"[[{}]]\"\n---\n[[{}]] and [[{}]]\n{pin}",
                 LINKS[one], LINKS[two], LINKS[three]
             )
         };
-        let (mut kept, mut again) = (0, 0);
+        let (mut kept, mut again, mut lock_repoints, mut frozen_lock_repoints) = (0, 0, 0, 0);
         for _ in 0..4000 {
             let mut was: BTreeMap<&str, String> = BTreeMap::new();
             for path in PATHS {
@@ -1207,13 +1379,38 @@ mod tests {
                 .filter(|p| was.get(**p) != now.get(**p))
                 .map(|p| (*p).to_owned())
                 .collect();
-            let spec = match pick(3) {
+            let mut spec = match pick(3) {
                 0 => spec("a/x.md", "c/m.md", false),
                 1 => spec("a/x.md", "e/x.md", false),
                 _ => spec("a", "e", true),
             };
-            let none = Canvases::new();
-            let mut prepared = prepare(&was_index, &was_docs, &none, &spec);
+            if pick(3) == 0 {
+                spec.immutable.push("d".to_owned());
+            }
+            let mut carriers = Canvases::new();
+            if pick(2) == 0 {
+                let link = LINKS[pick(LINKS.len())];
+                let file_node = PATHS[pick(PATHS.len())];
+                let canvas_path = if pick(2) == 0 {
+                    "a/map.canvas"
+                } else {
+                    "d/map.canvas"
+                };
+                carriers.insert(
+                    canvas_path.to_owned(),
+                    format!(
+                        "{{\"nodes\":[{{\"type\":\"file\",\"file\":\"{file_node}\"}},\
+                         {{\"type\":\"text\",\"text\":\"see [[{link}]]\"}}]}}"
+                    )
+                    .into_bytes(),
+                );
+            }
+            let mut prepared = prepare(&was_index, &was_docs, &carriers, &spec);
+            assert!(
+                prepared.plan.lock_unreadable.is_empty(),
+                "generated lock blocks must parse cleanly: {:?}",
+                prepared.plan.lock_unreadable
+            );
             if !prepared.plan.ambiguous.is_empty() {
                 continue;
             }
@@ -1235,17 +1432,207 @@ mod tests {
                     landing.insert(path, file);
                 }
             }
-            let fresh = plan(&now_index, &now_docs, &none, &spec);
+            let fresh = plan(&now_index, &now_docs, &carriers, &spec);
+            assert!(
+                fresh.lock_unreadable.is_empty(),
+                "fresh lock blocks must parse cleanly: {:?}",
+                fresh.lock_unreadable
+            );
             assert!(fresh.ambiguous.is_empty(), "{was:#?}\n{now:#?}\n{fresh:#?}");
+            let landing_vec: Vec<FileRewrite> = landing.into_values().collect();
+            for f in &landing_vec {
+                if f.lock.is_some() {
+                    lock_repoints += 1;
+                    if spec.immutable.iter().any(|p| under_prefix(p, &f.path)) {
+                        frozen_lock_repoints += 1;
+                    }
+                }
+            }
+            assert_eq!(landing_vec, fresh.rewrites, "{was:#?}\n{now:#?}");
             assert_eq!(
-                landing.into_values().collect::<Vec<_>>(),
-                fresh.rewrites,
-                "{was:#?}\n{now:#?}"
+                prepared.plan.canvases, fresh.canvases,
+                "canvases diverged: {was:#?}\n{now:#?}"
             );
         }
         assert!(
-            kept > 300 && again > 300,
-            "both answers met: {kept} {again}"
+            kept > 300 && again > 300 && lock_repoints > 0 && frozen_lock_repoints > 0,
+            "all classes met: kept={kept} again={again} lock={lock_repoints} frozen_lock={frozen_lock_repoints}"
+        );
+    }
+
+    /// Card Row 2 (`move.md` §9): when `resuming` an interrupted move that
+    /// already rewrote `b/one.md` to `[[c/old]]`, re-running `a/old.md -> c/old.md`
+    /// while `x/c/old.md` exists keeps `[[c/old]]` untouched instead of
+    /// retargeting it to `[[x/c/old]]`. On a fresh move (`resuming: false`),
+    /// a pre-existing `[[c/old]]` meant `x/c/old.md` and IS rewritten to
+    /// `[[x/c/old]]` so fresh moves never silently retarget legitimate links.
+    #[test]
+    fn retry_keeps_link_already_rewritten_to_new_while_fresh_move_protects_twin() {
+        let (index, docs) = corpus(&[
+            ("a/old.md", "# Old\n"),
+            ("x/c/old.md", "# Unrelated\n"),
+            ("b/one.md", "[[c/old]]\n"),
+            ("b/two.md", "[[a/old]]\n"),
+        ]);
+        // Fresh move (`resuming: false`): `[[c/old]]` in `b/one.md` names
+        // `x/c/old.md` and must be rewritten to `[[x/c/old]]`.
+        let fresh = plan_md(&index, &docs, &spec("a/old.md", "c/old.md", false));
+        assert!(fresh.ambiguous.is_empty(), "{fresh:#?}");
+        let one_fresh = rewrites_of(&fresh, "b/one.md");
+        assert_eq!(one_fresh.apply(&docs["b/one.md"].raw), "[[x/c/old]]\n");
+
+        // Resuming an interrupted move with `b/one.md` recorded: `[[c/old]]` in
+        // `b/one.md` was already rewritten by run 1 and stays `[[c/old]]`.
+        let mut retry_spec = spec("a/old.md", "c/old.md", false);
+        retry_spec.resuming_paths.insert("b/one.md".to_owned());
+        let retry = plan_md(&index, &docs, &retry_spec);
+        assert!(retry.ambiguous.is_empty(), "{retry:#?}");
+        assert!(
+            retry.rewrites.iter().all(|f| f.path != "b/one.md"),
+            "b/one.md already names NEW and must not be retargeted on retry: {retry:#?}"
+        );
+        let two = rewrites_of(&retry, "b/two.md");
+        assert_eq!(two.apply(&docs["b/two.md"].raw), "[[c/old]]\n");
+        assert_eq!(retry.after.dangling, 0);
+    }
+
+    /// Card Row 11a + PR #631 P3 (`move.md` §5): when rewriting a full path
+    /// (`[[a/old]]`) OR a partial-path fallback (`[[a/old]]` for `d/a/old.md`)
+    /// in `x/c/ref.md` to `[[c/old]]` would resolve to sibling `x/c/old.md`
+    /// instead of `c/old.md`, the plan refuses as ambiguous rather than
+    /// silently retargeting.
+    #[test]
+    fn full_path_and_partial_fallback_refuse_ambiguous_when_sibling_wins() {
+        // Full-path branch.
+        let (index, docs) = corpus(&[
+            ("a/old.md", "# Old\n"),
+            ("x/c/old.md", "# Sibling\n"),
+            ("x/c/ref.md", "[[a/old]]\n"),
+        ]);
+        let p = plan_md(&index, &docs, &spec("a/old.md", "c/old.md", false));
+        assert_eq!(p.ambiguous.len(), 1, "{p:#?}");
+        assert_eq!(p.ambiguous[0].source, "x/c/ref.md");
+        assert_eq!(p.ambiguous[0].linkpath, "a/old");
+        assert_eq!(
+            p.ambiguous[0].candidates,
+            vec!["c/old.md".to_owned(), "x/c/old.md".to_owned()]
+        );
+
+        // Partial-path fallback branch (`d/a/old.md -> c/old.md`).
+        let (index2, docs2) = corpus(&[
+            ("d/a/old.md", "# Old\n"),
+            ("x/c/old.md", "# Sibling\n"),
+            ("x/c/ref.md", "[[a/old]]\n"),
+        ]);
+        let p2 = plan_md(&index2, &docs2, &spec("d/a/old.md", "c/old.md", false));
+        assert_eq!(p2.ambiguous.len(), 1, "{p2:#?}");
+        assert_eq!(p2.ambiguous[0].source, "x/c/ref.md");
+        assert_eq!(p2.ambiguous[0].linkpath, "a/old");
+        assert_eq!(
+            p2.ambiguous[0].candidates,
+            vec!["c/old.md".to_owned(), "x/c/old.md".to_owned()]
+        );
+    }
+
+    /// PR #631 P2 (`move.md` §5, §9): moving `a/old.md` to root-level `new.md`
+    /// while `x/new.md` exists refuses upfront as ambiguous instead of minting
+    /// a bare `[[new]]` that breaks crash-retry convergence.
+    #[test]
+    fn root_level_new_with_nested_twin_refuses_ambiguous_upfront() {
+        let (index, docs) = corpus(&[
+            ("a/old.md", "# Old\n"),
+            ("x/new.md", "# Nested Twin\n"),
+            ("b/one.md", "[[a/old]]\n"),
+        ]);
+        let p = plan_md(&index, &docs, &spec("a/old.md", "new.md", false));
+        assert_eq!(p.ambiguous.len(), 1, "{p:#?}");
+        assert_eq!(p.ambiguous[0].source, "b/one.md");
+        assert_eq!(
+            p.ambiguous[0].candidates,
+            vec!["new.md".to_owned(), "x/new.md".to_owned()]
+        );
+    }
+
+    /// Card Row 11b + PR #631 P1 (`move.md` §4/§5): a bare link written via a
+    /// frontmatter alias stays untouched when the move renames the basename
+    /// (refusing if a twin takes over), while bare basename links with spaces
+    /// (`[[old | label]]`) or non-ASCII case (`[[ÜBER]]`) are still recognized
+    /// as basename links via `model::link_key` and rewritten cleanly.
+    #[test]
+    fn bare_alias_kept_and_spaced_or_unicode_basename_links_rewritten() {
+        let (index, docs) = corpus(&[
+            ("a/old.md", "---\naliases: [k]\n---\n# Old\n"),
+            ("other/fresh.md", "# Other Fresh\n"),
+            ("b/ref.md", "[[k]]\n"),
+        ]);
+        let p = plan_md(&index, &docs, &spec("a/old.md", "c/fresh.md", false));
+        assert!(p.ambiguous.is_empty(), "{p:#?}");
+        assert!(p.rewrites.is_empty(), "alias link needs no rewrite: {p:#?}");
+        assert_eq!(p.after.dangling, 0);
+
+        // Shared alias whose sibling tie-break flips refuses as ambiguous.
+        let (index2, docs2) = corpus(&[
+            ("a/old.md", "---\naliases: [k]\n---\n# Old\n"),
+            ("d/twin.md", "---\naliases: [k]\n---\n# Twin\n"),
+            ("a/ref.md", "[[k]]\n"),
+        ]);
+        let p2 = plan_md(&index2, &docs2, &spec("a/old.md", "c/fresh.md", false));
+        assert_eq!(p2.ambiguous.len(), 1, "{p2:#?}");
+        assert_eq!(p2.ambiguous[0].source, "a/ref.md");
+        assert_eq!(p2.ambiguous[0].linkpath, "k");
+
+        // Spaced basename link `[[old | label]]` and non-ASCII uppercase
+        // `[[ÜBER]]` must be rewritten, never misclassified as aliases.
+        let (index3, docs3) = corpus(&[
+            ("a/old.md", "# Old\n"),
+            ("a/über.md", "# Über\n"),
+            ("b/ref.md", "[[old | label]] and [[ old ]] and [[ÜBER]]\n"),
+        ]);
+        let p3 = plan_md(&index3, &docs3, &spec("a/old.md", "c/fresh.md", false));
+        assert!(p3.ambiguous.is_empty(), "{p3:#?}");
+        let r3 = rewrites_of(&p3, "b/ref.md").apply(&docs3["b/ref.md"].raw);
+        assert_eq!(r3, "[[fresh| label]] and [[fresh]] and [[ÜBER]]\n");
+
+        let p4 = plan_md(&index3, &docs3, &spec("a/über.md", "c/neu.md", false));
+        assert!(p4.ambiguous.is_empty(), "{p4:#?}");
+        let r4 = rewrites_of(&p4, "b/ref.md").apply(&docs3["b/ref.md"].raw);
+        assert_eq!(r4, "[[old | label]] and [[ old ]] and [[neu]]\n");
+    }
+
+    /// Older P1 (`Prepared::refresh` slash-alias trailing segment): when a
+    /// concurrent writer adds or removes a slash-containing alias (`d/m`)
+    /// whose last segment matches a move destination's basename (`e/d/m.md`),
+    /// `Prepared::refresh` must return `None` to trigger a full replan.
+    #[test]
+    fn refresh_invalidates_when_slash_alias_matches_destination_basename() {
+        let (was_index, was_docs) = corpus(&[
+            ("a/x.md", "# X\n"),
+            ("u/ref.md", "[[d/m]]\n"),
+            ("z/other.md", "# Other\n"),
+        ]);
+        let (now_index, now_docs) = corpus(&[
+            ("a/x.md", "# X\n"),
+            ("u/ref.md", "[[d/m]]\n"),
+            ("z/other.md", "---\naliases: [d/m]\n---\n# Other\n"),
+        ]);
+        let s = spec("a/x.md", "e/d/m.md", false);
+        let none = Canvases::new();
+        let mut prepared = prepare(&was_index, &was_docs, &none, &s);
+        assert!(
+            prepared.plan.ambiguous.is_empty(),
+            "{:?}",
+            prepared.plan.ambiguous
+        );
+        let refreshed = prepared.refresh(
+            &s,
+            &was_docs,
+            &now_index,
+            &now_docs,
+            &["z/other.md".to_owned()],
+        );
+        assert!(
+            refreshed.is_none(),
+            "slash-alias d/m matching destination basename m must invalidate refresh"
         );
     }
 
@@ -1601,6 +1988,21 @@ mod tests {
         assert_eq!(split_md("目录/中"), ("目录/中", false));
         assert_eq!(split_md("a/中文.md"), ("a/中文", true));
         assert_eq!(split_md("a/中文.MD"), ("a/中文", true));
+        assert_eq!(split_md("old.md "), ("old", true));
+        assert_eq!(split_md(" old.MD "), ("old", true));
+    }
+
+    /// PR #631 R2 P3 (`query/relocate.rs:772`): a spaced `.md` link such as
+    /// `[[old.md | label]]` must preserve its `.md` extension on rewrite.
+    #[test]
+    fn spaced_md_link_preserves_extension_on_rewrite() {
+        let (index, docs) = corpus(&[
+            ("a/old.md", "# Old\n"),
+            ("b/ref.md", "See [[old.md | label]]\n"),
+        ]);
+        let plan = plan_md(&index, &docs, &spec("a/old.md", "a/fresh.md", false));
+        let applied = rewrites_of(&plan, "b/ref.md").apply(&docs["b/ref.md"].raw);
+        assert_eq!(applied, "See [[fresh.md| label]]\n");
     }
 
     #[test]

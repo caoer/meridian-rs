@@ -1229,10 +1229,14 @@ fn decode_remove(obj: &Map<String, Value>) -> Result<Op, Box<ErrorBody>> {
     })
 }
 
-/// Strict-decode `replicate` (§ A.14). Rev-agnostic; v3 gate at dispatch.
-/// Both premises decode as optional: the demand for exactly one is the door's.
+/// Strict-decode `replicate` (§ A.14, single or `files[]` batch form).
+/// Rev-agnostic; v3 gate at dispatch. Both premises decode as optional: the
+/// demand for exactly one is the door's.
 fn decode_replicate(obj: &Map<String, Value>) -> Result<Op, Box<ErrorBody>> {
     let op = "replicate";
+    if let Some(files_v) = obj.get("files") {
+        return decode_replicate_batch(obj, files_v);
+    }
     check_fields(
         obj,
         op,
@@ -1260,6 +1264,96 @@ fn decode_replicate(obj: &Map<String, Value>) -> Result<Op, Box<ErrorBody>> {
         rev: wire::NodeRev(req_str(obj, op, "rev")?),
         if_file_rev: opt_str(obj, op, "if_file_rev")?.map(wire::NodeRev),
         if_absent: opt_bool(obj, op, "if_absent")?,
+        actor: opt_str(obj, op, "actor")?,
+        now,
+    })
+}
+
+/// Strict-decode the § A.14 batch form (`files[]`, cap `replicate.batch`).
+fn decode_replicate_batch(obj: &Map<String, Value>, files_v: &Value) -> Result<Op, Box<ErrorBody>> {
+    let op = "replicate";
+    for single in ["path", "body", "rev", "if_file_rev", "if_absent"] {
+        if obj.contains_key(single) {
+            return Err(bad_request(format!(
+                "`files` and `{single}` are mutually exclusive on `replicate` — the batch \
+                 form carries each member's path, body, rev and premise inside `files[]` \
+                 (§ A.14)"
+            )));
+        }
+    }
+    check_fields(obj, op, &["files", "actor", "now"])?;
+    let now = opt_str(obj, op, "now")?;
+    if let Some(n) = &now
+        && !wire::now_is_rfc3339(n)
+    {
+        return Err(bad_request(format!(
+            "`now` must be RFC 3339 (§9, validated never generated): `{n}`"
+        )));
+    }
+    let Value::Array(items) = files_v else {
+        return Err(bad_request(
+            "`files` must be an array of `{path, body, rev, if_file_rev|if_absent}` members \
+             on `replicate` (§ A.14)",
+        ));
+    };
+    if items.is_empty() {
+        return Err(bad_request(
+            "`files` must carry at least one member on `replicate` (§ A.14). Nothing was \
+             written",
+        ));
+    }
+    if items.len() > crate::write::MAX_REPLICATE_BATCH_FILES {
+        return Err(bad_request(format!(
+            "refused: `replicate` batch has {} members, exceeding the bound of {} files \
+             (§ A.14). Split the batch and resend. Nothing was written",
+            items.len(),
+            crate::write::MAX_REPLICATE_BATCH_FILES
+        )));
+    }
+    let mut files = Vec::with_capacity(items.len());
+    let mut seen = std::collections::HashSet::with_capacity(items.len());
+    let mut total_bytes: usize = 0;
+    for (i, item) in items.iter().enumerate() {
+        let Value::Object(entry) = item else {
+            return Err(bad_request(format!(
+                "`files[{i}]` must be an object with `path`, `body`, `rev` and a premise on \
+                 `replicate`"
+            )));
+        };
+        check_fields(
+            entry,
+            "files[]",
+            &["path", "body", "rev", "if_file_rev", "if_absent"],
+        )?;
+        let path = req_path(entry, "files[]", "path")?;
+        if !seen.insert(path.0.clone()) {
+            let mut e = bad_request(format!(
+                "replicate batch paths must be pairwise distinct: `{}` appears twice \
+                 (§ A.14). Nothing was written",
+                path.0
+            ));
+            e.path = Some(path);
+            return Err(e);
+        }
+        let body = req_str(entry, "files[]", "body")?;
+        total_bytes = total_bytes.saturating_add(body.len());
+        if total_bytes > crate::write::MAX_REPLICATE_BATCH_BYTES {
+            return Err(bad_request(format!(
+                "refused: `replicate` batch body total exceeds the bound of 16 MiB ({} \
+                 bytes) (§ A.14). Split the batch and resend. Nothing was written",
+                crate::write::MAX_REPLICATE_BATCH_BYTES
+            )));
+        }
+        files.push(wire::ReplicateFile {
+            path,
+            body,
+            rev: wire::NodeRev(req_str(entry, "files[]", "rev")?),
+            if_file_rev: opt_str(entry, "files[]", "if_file_rev")?.map(wire::NodeRev),
+            if_absent: opt_bool(entry, "files[]", "if_absent")?,
+        });
+    }
+    Ok(Op::ReplicateBatch {
+        files,
         actor: opt_str(obj, op, "actor")?,
         now,
     })

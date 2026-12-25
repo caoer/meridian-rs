@@ -129,6 +129,17 @@ impl Step {
         &self.scope
     }
 
+    /// Of `bytes`, those of files this step ended at.
+    #[must_use]
+    pub fn own_bytes(&self, bytes: &Bodies) -> Bodies {
+        let own = bytes.iter().filter(|(path, bytes)| {
+            let after = self.moved.get(*path).and_then(|moved| moved.after);
+            after.is_some_and(|leaf| leaf == model::leaf_digest(bytes))
+        });
+        own.map(|(path, bytes)| (path.clone(), bytes.clone()))
+            .collect()
+    }
+
     /// Does `watch` still stand where this step starts?
     #[must_use]
     pub fn starts_at(&self, watch: &WatchState) -> bool {
@@ -735,7 +746,7 @@ pub fn reconcile_delta(
 }
 
 /// Bytes by path.
-type Bodies = BTreeMap<String, Vec<u8>>;
+pub type Bodies = BTreeMap<String, Vec<u8>>;
 
 /// The members of a baseline whose bodies lag, with where theirs belong.
 #[derive(Debug)]
@@ -861,9 +872,10 @@ pub struct Late {
 }
 
 impl Late {
-    /// Read `step`.
+    /// Read `step`. `kept` are the bytes of its files that the door numbering
+    /// it had in hand ([`Step::own_bytes`]).
     #[must_use]
-    pub fn read(ws_root: &fs::WorkspaceRoot, step: &Step) -> Self {
+    pub fn read(ws_root: &fs::WorkspaceRoot, step: &Step, kept: &Bodies) -> Self {
         let mut late = Late {
             before: Bodies::new(),
             after: Bodies::new(),
@@ -880,6 +892,11 @@ impl Late {
                 } else {
                     late.overtaken = true;
                 }
+            } else if let Some(bytes) = kept.get(path) {
+                late.after.insert(path.clone(), bytes.clone());
+                if !matches!(read_verified(ws_root, path, moved.after), Ok(Some(_))) {
+                    late.overtaken = true;
+                }
             } else if let Ok(Some(bytes)) = read_verified(ws_root, path, moved.after) {
                 late.after.insert(path.clone(), bytes);
             } else {
@@ -889,6 +906,18 @@ impl Late {
         }
         late.unseen.before = step.lagging(&late.before);
         late
+    }
+
+    /// Take the bytes of missing files from `kept`: a door that replaced one
+    /// since [`Self::read`] left them there before its rename.
+    pub fn recover(&mut self, kept: &Bodies) {
+        for path in std::mem::take(&mut self.unseen.after) {
+            if let Some(bytes) = kept.get(&path) {
+                self.after.insert(path, bytes.clone());
+            } else {
+                self.unseen.after.insert(path);
+            }
+        }
     }
 
     /// Read once more what was not there at [`Self::read`] and nobody told a
@@ -911,7 +940,6 @@ impl Late {
     pub fn premature(&self, since: &Since) -> bool {
         !self.unseen.after.is_disjoint(&since.standing)
     }
-
     /// Did another change reach a path of the step before [`Self::read`]? Its
     /// [`Since`] then has to wait out a commit in flight.
     #[must_use]

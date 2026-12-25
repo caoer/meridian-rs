@@ -1563,7 +1563,7 @@ fn scoped_check_reports_an_unreadable_mounted_page_like_the_whole_check() {
     let pin = s.run(&["pin", "notes/a.md", "ext:source.md#Source/Rule"]);
     assert_eq!(pin.status.code(), Some(0), "pin: {}", text(&pin));
     // `mrd pin` writes the target anchor into `ext/source.md`; commit that
-    // anchored blob in `ext` before moving `ext`'s live file past it.
+    // anchored blob in `ext` so it is anchored before `chmod 0000`.
     commit_all(&ext, "anchor");
     commit_all(&s.ws, "pin");
     common::reap_daemon(&s.home, &s.cache_home);
@@ -1824,4 +1824,236 @@ fn commit_gate_in_nested_workspace_handles_inherited_git_dir() {
             text(&with_gd)
         );
     }
+}
+
+#[test]
+fn commit_gate_ignores_inherited_glob_noglob_and_icase_pathspecs() {
+    let s = Sandbox::new();
+    git(&s.ws, &["init", "-q"]);
+    s.write("zz-target.md", "# Target\n\n## Rule\n\nv1\n");
+    commit_all(&s.ws, "seed");
+    let pin = s.run(&["pin", "notes/a.md", "zz-target.md#Target/Rule"]);
+    assert_eq!(pin.status.code(), Some(0), "{}", text(&pin));
+    commit_all(&s.ws, "pin");
+    common::reap_daemon(&s.home, &s.cache_home);
+
+    for var in [
+        "GIT_GLOB_PATHSPECS",
+        "GIT_NOGLOB_PATHSPECS",
+        "GIT_ICASE_PATHSPECS",
+    ] {
+        for verb in [
+            &["check", "--commit-gate"][..],
+            &["check", "--commit-gate", "--", "notes/a.md"],
+        ] {
+            let out = s.run_with(verb, &[(var, "1")]);
+            assert_eq!(
+                out.status.code(),
+                Some(0),
+                "clean pin under {var}=1 ({verb:?}): {}",
+                text(&out)
+            );
+        }
+    }
+}
+
+#[test]
+fn commit_gate_anchors_staged_target_from_index_not_disk() {
+    // E1: target edited to v2, pinned, both staged, then target edited on disk
+    // to v3 (unstaged). The index still holds v2, so committing WILL anchor v2:
+    // --commit-gate must PASS (exit 0) for both whole and scoped checks.
+    {
+        let s = Sandbox::new();
+        git(&s.ws, &["init", "-q"]);
+        s.write(
+            "source.md",
+            "# Source\n\n## Rule\n\nbody\n\n## Notes\n\nv1\n",
+        );
+        commit_all(&s.ws, "seed");
+        s.write(
+            "source.md",
+            "# Source\n\n## Rule\n\nbody\n\n## Notes\n\nv2\n",
+        );
+        let pin = s.run(&["pin", "notes/a.md", "source.md#Source/Rule"]);
+        assert_eq!(pin.status.code(), Some(0), "{}", text(&pin));
+        git(&s.ws, &["add", "source.md", "notes/a.md"]);
+        s.write(
+            "source.md",
+            "# Source\n\n## Rule\n\nbody\n\n## Notes\n\nv3\n",
+        );
+        common::reap_daemon(&s.home, &s.cache_home);
+
+        for verb in [
+            &["check", "--commit-gate"][..],
+            &["check", "--commit-gate", "--", "notes/a.md"],
+        ] {
+            let out = s.run(verb);
+            assert_eq!(
+                out.status.code(),
+                Some(0),
+                "E1: staged target matches pin despite later disk edit ({verb:?}): {}",
+                text(&out)
+            );
+        }
+    }
+
+    // E2: target edited to v2 (outside pinned section), pinned, ONLY holder
+    // staged (index still holds v1). Committing will NOT anchor v2:
+    // --commit-gate must REFUSE (exit 1) for both whole and scoped checks.
+    {
+        let s = Sandbox::new();
+        git(&s.ws, &["init", "-q"]);
+        s.write(
+            "source.md",
+            "# Source\n\n## Rule\n\nbody\n\n## Notes\n\nv1\n",
+        );
+        commit_all(&s.ws, "seed");
+        s.write(
+            "source.md",
+            "# Source\n\n## Rule\n\nbody\n\n## Notes\n\nv2\n",
+        );
+        let pin = s.run(&["pin", "notes/a.md", "source.md#Source/Rule"]);
+        assert_eq!(pin.status.code(), Some(0), "{}", text(&pin));
+        git(&s.ws, &["add", "notes/a.md"]);
+        common::reap_daemon(&s.home, &s.cache_home);
+
+        for verb in [
+            &["check", "--commit-gate"][..],
+            &["check", "--commit-gate", "--", "notes/a.md"],
+        ] {
+            let out = s.run(verb);
+            assert_eq!(
+                out.status.code(),
+                Some(1),
+                "E2: unstaged target edit must not pass --commit-gate ({verb:?}): {}",
+                text(&out)
+            );
+        }
+    }
+}
+
+#[test]
+fn commit_gate_refuses_untracked_target_when_index_coincides() {
+    // E3: brand-new untracked target pinned, ONLY holder staged (Interval::Coincides).
+    // Plain `check` still passes on the worktree, while `--commit-gate` must
+    // REFUSE until the target is staged too.
+    let s = Sandbox::new();
+    git(&s.ws, &["init", "-q"]);
+    commit_all(&s.ws, "seed");
+    s.write("untracked-target.md", "# Target\n\n## Rule\n\nbody\n");
+    let pin = s.run(&["pin", "notes/a.md", "untracked-target.md#Target/Rule"]);
+    assert_eq!(pin.status.code(), Some(0), "{}", text(&pin));
+    git(&s.ws, &["add", "notes/a.md"]);
+    common::reap_daemon(&s.home, &s.cache_home);
+
+    let plain = s.run(&["check"]);
+    assert_eq!(
+        plain.status.code(),
+        Some(0),
+        "E3: plain worktree check still accepts pre-add target: {}",
+        text(&plain)
+    );
+    for verb in [
+        &["check", "--commit-gate", "--json"][..],
+        &["check", "--commit-gate", "--json", "--", "notes/a.md"],
+    ] {
+        let out = s.run(verb);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "E3: untracked target must refuse under --commit-gate ({verb:?}): {}",
+            text(&out)
+        );
+        let json: Value = serde_json::from_slice(&out.stdout).expect("check --json");
+        assert_eq!(
+            json["pins"]["anchoring"]["orphaned"],
+            serde_json::json!([]),
+            "E3: worktree report stays clean ({verb:?}): {json}"
+        );
+        assert_eq!(
+            json["interval"]["state"], "diverges",
+            "E3: untracked target promotes staged divergence ({verb:?}): {json}"
+        );
+        assert_eq!(
+            json["commit_gate"]["gated_interval"], "staged",
+            "E3: gate names staged interval ({verb:?}): {json}"
+        );
+        assert_eq!(
+            json["interval"]["staged"]["pins"]["anchoring"]["orphaned"]
+                .as_array()
+                .map(Vec::len),
+            Some(1),
+            "E3: orphan belongs to staged report ({verb:?}): {json}"
+        );
+    }
+
+    git(&s.ws, &["add", "untracked-target.md"]);
+    common::reap_daemon(&s.home, &s.cache_home);
+    for verb in [
+        &["check", "--commit-gate"][..],
+        &["check", "--commit-gate", "--", "notes/a.md"],
+    ] {
+        let out = s.run(verb);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "E3: once target is staged, --commit-gate passes ({verb:?}): {}",
+            text(&out)
+        );
+    }
+}
+
+#[test]
+fn commit_gate_ignores_untracked_or_omitted_wip_holders() {
+    let s = Sandbox::new();
+    git(&s.ws, &["init", "-q"]);
+    s.write("notes/b.md", "---\ntags: [note]\n---\n\n# b\n");
+    commit_all(&s.ws, "seed");
+
+    // Untracked WIP holder pinning an untracked target must not block an
+    // unrelated commit — neither under Interval::Coincides nor Interval::Diverges.
+    s.write("wip-target.md", "# Target\n\n## Rule\n\nbody\n");
+    s.write("notes/wip.md", "---\ntags: [note]\n---\n\n# wip\n");
+    let pin = s.run(&["pin", "notes/wip.md", "wip-target.md#Target/Rule"]);
+    assert_eq!(pin.status.code(), Some(0), "{}", text(&pin));
+
+    s.write("notes/a.md", "---\ntags: [note]\n---\n\n# a\n\nupdated\n");
+    git(&s.ws, &["add", "notes/a.md"]);
+    common::reap_daemon(&s.home, &s.cache_home);
+
+    let coincides = s.run(&["check", "--commit-gate"]);
+    assert_eq!(
+        coincides.status.code(),
+        Some(0),
+        "untracked WIP holder must not block unrelated commit (coincides): {}",
+        text(&coincides)
+    );
+
+    s.write("notes/b.md", "---\ntags: [note]\n---\n\n# b\n\nunstaged\n");
+    let diverges = s.run(&["check", "--commit-gate"]);
+    assert_eq!(
+        diverges.status.code(),
+        Some(0),
+        "untracked WIP holder must not block unrelated commit (diverges): {}",
+        text(&diverges)
+    );
+
+    // Partial pathspec commit: `notes/wip.md` and `wip-target.md` are staged in
+    // the real index, but a temporary GIT_INDEX_FILE for `git commit -- notes/a.md`
+    // omits both. The gate reading that temporary index must pass.
+    let tmp_idx = s.ws.join(".git/next-index-partial.lock");
+    std::fs::copy(s.ws.join(".git/index"), &tmp_idx).expect("copy index before staging wip");
+    git(&s.ws, &["add", "notes/wip.md", "wip-target.md"]);
+    common::reap_daemon(&s.home, &s.cache_home);
+
+    let partial = s.run_with(
+        &["check", "--commit-gate"],
+        &[("GIT_INDEX_FILE", tmp_idx.to_str().expect("utf-8"))],
+    );
+    assert_eq!(
+        partial.status.code(),
+        Some(0),
+        "partial commit temp index omitting new holder+target must pass: {}",
+        text(&partial)
+    );
 }

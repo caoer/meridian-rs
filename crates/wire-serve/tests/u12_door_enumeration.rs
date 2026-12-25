@@ -103,13 +103,13 @@ const DOORS: &[DoorPin] = &[
     },
     DoorPin {
         file: WRITE_RS,
-        // Thin coat `create` delegates here so the daemon can pass
-        // `Registry::domain_cache`. Census follows the body that mints
-        // and discharges.
-        door_fn: "create_with_cache",
-        mint_fn: "create_with_cache",
-        guard_fn: Some("create_with_cache"),
-        label: "create_with_cache (the birth door)",
+        // Thin coats `create` and `create_with_cache` delegate here so the
+        // daemon can pass `Registry::domain_cache` and an admission deadline.
+        // Census follows the body that mints and discharges.
+        door_fn: "create_until",
+        mint_fn: "create_until",
+        guard_fn: Some("create_until"),
+        label: "create_until (the birth door)",
         class: Door::TranslatedAndGuarded,
     },
     DoorPin {
@@ -175,14 +175,14 @@ const DOORS: &[DoorPin] = &[
         label: "middleware member overlay (via member_overlay_candidate)",
         class: Door::ReadOnly,
     },
-    // The birth door's middleware transform: `create_with_cache` hands its
+    // The birth door's middleware transform: `create_until` hands its
     // pre-middleware candidate in, and each self `set_field` re-seals the
     // born bytes here. The transformed candidate IS the landing candidate,
     // so this site discharges its own stored-form guard over every re-seal
     // (the door's pre-middleware discharge stays on the create row).
     DoorPin {
         file: WRITE_RS,
-        door_fn: "create_with_cache",
+        door_fn: "create_until",
         mint_fn: "run_birth_middleware",
         guard_fn: Some("run_birth_middleware"),
         label: "create-door middleware transform (via run_birth_middleware)",
@@ -191,9 +191,9 @@ const DOORS: &[DoorPin] = &[
     DoorPin {
         file: "crates/wire-serve/src/write/replicate.rs",
         door_fn: "replicate",
-        mint_fn: "replicate",
+        mint_fn: "verbatim_candidate",
         guard_fn: None,
-        label: "replicate (a peer desk's committed bytes)",
+        label: "replicate (a peer desk's committed bytes, single and batch)",
         class: Door::Verbatim,
     },
     // ---- outside U12's named files ----
@@ -746,6 +746,7 @@ fn every_pinned_name_is_declared_exactly_once_in_its_file() {
 #[test]
 fn a_door_reaches_its_own_mint_and_its_own_guard() {
     assert!(body_calls(WRITE_RS, "splice", "splice_until"));
+    assert!(body_calls(WRITE_RS, "create_with_cache", "create_until"));
     let mut indirect = 0;
     for door in DOORS.iter().filter(|d| d.file == WRITE_RS) {
         if door.mint_fn != door.door_fn {
