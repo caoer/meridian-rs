@@ -14064,7 +14064,10 @@ mod c1_unit6_rule_before_lock_tests {
 
     use policy::SqlValue;
     use policy::armed::Mode;
-    use wire::{Edit, EditShape, ErrorCode, Path, PutAt, Recovery, ResponseBody, Root, SecRef};
+    use wire::{
+        Edit, EditShape, ErrorCode, HpathSeg, Path, PinSpec, PutAt, ReadSel, Recovery,
+        ResponseBody, Root, SecRef,
+    };
 
     use super::{MAX_MW_RETRIES, ResidentDoor, SpliceArgs, WriteCache, before_commit_lock, splice};
     use crate::middleware::{ResidentSqlSnapshot, ResidentSqlWorld, SqlProjection};
@@ -15222,6 +15225,140 @@ mod c1_unit6_rule_before_lock_tests {
             outside_d
         );
         assert_no_tmp_litter(dir.path());
+    }
+
+    fn run_ctx_sql_pin_hold_drain_case(with_member: bool, with_file_premise: bool, dry: bool) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let status = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(dir.path())
+            .status()
+            .expect("git init");
+        assert!(status.success(), "git init failed");
+
+        let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+        write_page(&root, "tasks/a.md", "---\nstatus: open\n---\n# A\n");
+        write_page(&root, "tasks/b.md", "---\nstatus: open\n---\n# B\n");
+        write_page(&root, "tasks/c.md", "---\nstatus: open\n---\n# C\n");
+        write_page(&root, "docs/target.md", "# Spec\n\n## Alpha\n^alpha\n\nbody.\n");
+        let starlark = if with_member {
+            "def middleware(ctx):\n    rows = ctx.sql(\"SELECT 1 AS n\")\n    set_field(path = \"tasks/c.md\", key = \"seen\", value = str(rows[0][\"n\"]))\n"
+        } else {
+            "def middleware(ctx):\n    rows = ctx.sql(\"SELECT 1 AS n\")\n    set_field(path = ctx.after.path, key = \"seen\", value = str(rows[0][\"n\"]))\n"
+        };
+        arm_mw(&root, "000-pr655-p1-pin", "tasks/a.md", starlark);
+
+        let (cache, head0) = seed_cache(&root);
+        let c_tok = match cache
+            .lock()
+            .unwrap()
+            .scope_token(std::path::Path::new("tasks/c.md"))
+            .expect("c token")
+        {
+            fs::ScopeToken::Token(tok) => tok.0,
+            fs::ScopeToken::Absent => panic!("tasks/c.md token missing"),
+        };
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let world = HookSqlWorld {
+            cache: Arc::clone(&cache),
+            attempts: Arc::clone(&attempts),
+            on_query: Arc::new(|attempt, _head| i64::try_from(attempt).unwrap_or(0)),
+        };
+
+        let moved = "---\nstatus: queued-event\n---\n# B\n";
+        std::fs::write(root.0.join("tasks/b.md"), moved).expect("write moved b");
+        let feed = GuardFeedGatedFeed {
+            root: root.clone(),
+            guard_feed_armed: AtomicBool::new(false),
+            queued_change: Mutex::new(Some((
+                std::path::PathBuf::from("tasks/b.md"),
+                model::leaf_digest(moved.as_bytes()),
+            ))),
+        };
+
+        let mut splice_args = status_splice("tasks/a.md", "review");
+        splice_args.actor = None;
+        splice_args.dry = dry;
+        splice_args.pin = Some(PinSpec {
+            target: Path("docs/target.md".into()),
+            selector: ReadSel::Hpath {
+                hpath: vec![
+                    HpathSeg { h: "Spec".into(), n: None },
+                    HpathSeg { h: "Alpha".into(), n: None },
+                ],
+            },
+            vibe: None,
+            fingerprint: None,
+            sec_rev: None,
+            retire: None,
+        });
+        if with_file_premise {
+            splice_args.premises.push(crate::guard::Premise {
+                scope: Some(std::path::PathBuf::from("tasks/c.md")),
+                value: crate::guard::PremiseValue::Token(c_tok),
+            });
+        }
+
+        let observe = || cache.lock().unwrap().overlay_root();
+        let out = splice(
+            &root,
+            None,
+            &splice_args,
+            &[],
+            Some(ResidentDoor {
+                cache: &cache,
+                observe: &observe,
+                sql_world: Some(&world),
+                feed: Some(&feed),
+            }),
+        )
+        .expect("pin+mw splice with ctx.sql must retry on drained feed event");
+
+        assert!(
+            feed.guard_feed_armed.load(Ordering::SeqCst),
+            "with_member={with_member} with_file_premise={with_file_premise} dry={dry}: \
+             ctx.sql must arm wide feed refresh on pin+mw"
+        );
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            2,
+            "with_member={with_member} with_file_premise={with_file_premise} dry={dry}: \
+             must re-evaluate ctx.sql after commit hold drained queued event"
+        );
+        if dry {
+            let cand = out.candidate.expect("dry candidate");
+            assert!(
+                cand.contains("seen: \"1\"") || cand.contains("seen: 1"),
+                "dry candidate must carry retry attempt's ctx.sql output: {cand}"
+            );
+        } else {
+            let delta = out.committed.expect("delta").delta;
+            assert_ne!(delta.root_before, head0, "must commit on post-drain head");
+            let check_path = if with_member { "tasks/c.md" } else { "tasks/a.md" };
+            let bytes = std::fs::read_to_string(dir.path().join(check_path)).unwrap();
+            assert!(
+                bytes.contains("seen: \"1\"") || bytes.contains("seen: 1"),
+                "must land retry attempt's ctx.sql output in {check_path}: {bytes}"
+            );
+        }
+        assert_no_tmp_litter(dir.path());
+    }
+
+    /// Older P1 beside PR #655 (`splice_pin_commit_only_lock`): a pin+mw splice
+    /// whose middleware runs `ctx.sql` (on `commit_batch`, `commit_set`, with
+    /// file-only premises, and on `dry: true`) must call `refresh_with_sql` AND
+    /// verify `mw.sql_head` against `memo.overlay_root()` inside the commit hold.
+    #[test]
+    fn ctx_sql_pin_splice_arms_wide_feed_refresh_and_retries_on_hold_drain() {
+        for (with_member, with_file_premise, dry) in [
+            (false, false, false),
+            (false, true, false),
+            (true, false, false),
+            (false, false, true),
+        ] {
+            run_ctx_sql_pin_hold_drain_case(with_member, with_file_premise, dry);
+        }
     }
 }
 
