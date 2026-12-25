@@ -3911,6 +3911,19 @@ fn dispatch_read(
                 peer.and_then(peer_pid),
             )
         }
+        // § A.11.1 the same SQL over another checkout of this workspace.
+        Op::SqlWorktree { worktree, queries } if v3 => {
+            // The asker is captured before the append hold, as for `sql`.
+            let asker = fs::caller::asker();
+            crate::sql_worktree::serve(
+                registry,
+                ws,
+                Path::new(&worktree),
+                &queries,
+                &|| asker.check().is_err(),
+                peer.and_then(peer_pid),
+            )
+        }
         // U20b §4.7 push channel. Arm here; convert after ack (`serve_conn`).
         // S2: stands behind the same bind + deny ceiling as composed reads.
         // No actor: delta stream is not actor-scoped (identities/revs/spans only).
@@ -4012,6 +4025,7 @@ fn dispatch_read(
         | Op::Walk { .. }
         | Op::Pins
         | Op::Sql { .. }
+        | Op::SqlWorktree { .. }
         | Op::Mounts => Err(Box::new(ErrorBody::new(ErrorCode::UnknownOp))),
     }
 }
