@@ -2,8 +2,8 @@
 //!
 //! **Owns:** the operational blob-sha path (`git hash-object`, and the eager `-w`
 //! write), the object-reachability probe (the `HEAD:<path>` batch
-//! [`Repo::anchored_at_head`], and the reachable set [`Repo::reachable_objects`]
-//! cached per repository — `reach`), object presence/size lookups (one batched
+//! [`Repo::anchored_at_head`], and [`Repo::reached`] over the
+//! cached history of each repository — `reach`), object presence/size lookups (one batched
 //! `git cat-file --batch-check`), and the write history — the first-parent
 //! `git log --name-status` walk ([`Repo::path_history`]) plus the batched blob
 //! read ([`Repo::blobs_at`]). Every call runs against a [`Repo`] handle — a path
@@ -27,25 +27,25 @@
 //! `--no-filters` would mint an id that never appears in the object database.
 //!
 //! The three-state anchoring check: this crate gathers the facts;
-//! `receipt::anchor::ObjectAnchor` classifies them. One check, one `rev-list`:
+//! `receipt::anchor::ObjectAnchor` classifies them. One check, one question:
 //!
 //! ```no_run
 //! # use std::path::Path;
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let repo = git::Repo::at("/path/to/root");
-//! let reachable = repo.reachable_objects()?; // ONCE per check, never per blob
 //! let oid = repo.blob_oid(Path::new("notes/plan.md"))?;
+//! let reached = repo.reached(&[&oid])?; // ONCE per check, with every blob
 //! let present = repo.object_exists(&oid)?;
 //! // receipt::anchor::ObjectAnchor::classify(&ObjectAnchorFacts {
 //! //     object_present: present,
-//! //     reachable_from_commit: reachable.contains(&oid),
+//! //     reachable_from_commit: reached[0],
 //! // })
-//! # let _ = (present, reachable.contains(&oid));
+//! # let _ = (present, reached);
 //! # Ok(())
 //! # }
 //! ```
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
@@ -439,22 +439,22 @@ impl Repo {
         Ok(text.to_ascii_lowercase())
     }
 
-    /// Every object reachable from the anchoring refs — every ref except
-    /// git-annex's — the anchoring check's reachable set.
+    /// For each of `oids`, whether a commit reaches it: any commit of the
+    /// anchoring refs, which are every ref except git-annex's. Input order.
     ///
-    /// Call this **once per check** and answer membership from the returned set
-    /// ([`ReachableSet::contains`] is a binary search). The set is cached per
-    /// repository and updated by what changed since it was built
-    /// (`docs/status.md` § How "a commit reaches it" is asked), so a call costs
-    /// the new history, not the whole. An empty repository (no commits) yields
-    /// an empty set, not a failure.
+    /// Call this **once per check**, with every blob in question. What the
+    /// published branch reaches is cached per repository and moved forward by
+    /// what changed since; the other refs are walked only for a blob it does
+    /// not hold (`docs/status.md` § How "a commit reaches it" is asked). An
+    /// empty repository reaches nothing, and a string that is not an object id
+    /// is never reached; neither is a failure.
     ///
     /// # Errors
     /// [`GitFail::Spawn`], [`GitFail::NotARepo`], or [`GitFail::Refused`] per
     /// [`Repo::blob_oid`]; [`GitFail::Unexpected`] when git's output is not the
     /// documented `<oid> [path]` shape.
-    pub fn reachable_objects(&self) -> Result<ReachableSet, GitFail> {
-        self.reachable_cached()
+    pub fn reached(&self, oids: &[&str]) -> Result<Vec<bool>, GitFail> {
+        self.reached_through_cache(oids)
     }
 
     /// For each `(oid, path)`, whether the file at `HEAD:<path>` is that blob —
@@ -462,12 +462,12 @@ impl Repo {
     /// once and read against the asked paths, which costs less than a tree
     /// descent per path once there are many. `path` is relative to
     /// [`Repo::root`]. A `true` is anchored (HEAD reaches it); a `false` settles
-    /// nothing, and only those need [`Repo::reachable_objects`]. An unborn HEAD
+    /// nothing, and only those need [`Repo::reached`]. An unborn HEAD
     /// or an absent path answers `false`. Only tree objects are read, so a blob
     /// a partial clone's filter left out is still matched.
     ///
     /// # Errors
-    /// As [`Repo::reachable_objects`].
+    /// As [`Repo::reached`].
     pub fn anchored_at_head(&self, asks: &[(&str, &Path)]) -> Result<Vec<bool>, GitFail> {
         const WHAT: &str = "ls-tree -r HEAD";
         if asks.is_empty() {
@@ -529,7 +529,7 @@ impl Repo {
     /// (it may be uncommitted or committed at another path).
     ///
     /// # Errors
-    /// As [`Repo::reachable_objects`].
+    /// As [`Repo::reached`].
     pub fn anchored_in_path_history(&self, asks: &[(&str, &Path)]) -> Result<Vec<bool>, GitFail> {
         const WHAT: &str = "log --raw";
         if asks.is_empty() {
@@ -625,7 +625,7 @@ impl Repo {
     /// # Errors
     /// [`GitFail::BadOid`] (before anything is spawned) when an entry is not a
     /// hex object id — a ref name like `HEAD` would otherwise resolve and answer
-    /// a question nobody asked. Otherwise as [`Repo::reachable_objects`].
+    /// a question nobody asked. Otherwise as [`Repo::reached`].
     pub fn object_info(&self, oids: &[&str]) -> Result<Vec<Option<ObjectInfo>>, GitFail> {
         for oid in oids {
             if !is_oid(oid) {
@@ -919,16 +919,56 @@ impl Repo {
         self.staged_divergence_inner(Some(paths))
     }
 
+    /// The names alone of [`Repo::staged_divergence`], sorted: no blob is read.
+    /// [`Repo::index_bytes`] answers what the index holds at the ones a caller
+    /// needs.
+    ///
+    /// # Errors
+    /// As [`Repo::staged_divergence`].
+    pub fn staged_divergence_names(&self) -> Result<Vec<String>, GitFail> {
+        self.require_repo()?;
+        let prefix = self.rev_parse("--show-prefix")?;
+        self.diverged_names(None, &prefix)
+    }
+
+    /// What the index holds at each of `paths` (relative to [`Repo::root`]):
+    /// its bytes, or `None` where it holds no entry. A recorded nested
+    /// repository has no bytes and is left out. One `git ls-files` and one
+    /// `git cat-file --batch`, however many paths are asked.
+    ///
+    /// # Errors
+    /// As [`Repo::staged_divergence`].
+    pub fn index_bytes(&self, paths: &[String]) -> Result<Vec<StagedPath>, GitFail> {
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.require_repo()?;
+        let prefix = self.rev_parse("--show-prefix")?;
+        self.index_bytes_under(paths, &prefix)
+    }
+
     fn staged_divergence_inner(
         &self,
         scope: Option<&[String]>,
     ) -> Result<Vec<StagedPath>, GitFail> {
         self.require_repo()?;
-
-        // git answers repo-relative; this handle may be rooted below the top
-        // level, and the prefix is what maps one onto the other.
         let prefix = self.rev_parse("--show-prefix")?;
+        let names = self.diverged_names(scope, &prefix)?;
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.index_bytes_under(&names, &prefix)
+    }
 
+    /// Every path under this handle's root where the index differs from the
+    /// worktree, or drops what `HEAD` carries. git answers repo-relative; this
+    /// handle may be rooted below the top level, and `prefix` maps one onto the
+    /// other.
+    fn diverged_names(
+        &self,
+        scope: Option<&[String]>,
+        prefix: &str,
+    ) -> Result<Vec<String>, GitFail> {
         let mut candidates: Vec<String> = Vec::new();
         // Worktree-vs-index: every path whose worktree bytes are not the index's,
         // including one deleted from the worktree while the index still carries it.
@@ -958,23 +998,49 @@ impl Repo {
         }
         candidates.sort();
         candidates.dedup();
-        if candidates.is_empty() {
-            return Ok(Vec::new());
-        }
+        // A path outside this handle's root is another workspace's.
+        Ok(candidates
+            .iter()
+            .filter_map(|path| strip_prefix(path, prefix))
+            .collect())
+    }
 
+    fn index_bytes_under(
+        &self,
+        paths: &[String],
+        prefix: &str,
+    ) -> Result<Vec<StagedPath>, GitFail> {
         // git's OWN answer to "is this path in the index, and as which blob" —
         // never inferred from a `cat-file` failure, which would read a refusal for
         // any other reason as "this commit removes the file" and weaken the check.
-        let staged = self.index_blobs(&candidates)?;
+        let full: Vec<String> = paths.iter().map(|rel| format!("{prefix}{rel}")).collect();
+        let staged = self.index_entries(&full)?;
+
+        let oids: Vec<&str> = staged
+            .values()
+            .filter(|entry| !entry.is_repository)
+            .map(|entry| entry.oid.as_str())
+            .collect();
+        let blobs = self.blobs_at(&oids)?;
+        let mut bytes_of: BTreeMap<&str, Vec<u8>> = BTreeMap::new();
+        for (oid, blob) in oids.into_iter().zip(blobs) {
+            let Some(bytes) = blob else {
+                return Err(GitFail::Unexpected {
+                    what: "cat-file --batch".to_owned(),
+                    detail: format!("the index names blob {oid}, and the store has no such blob"),
+                });
+            };
+            bytes_of.insert(oid, bytes);
+        }
 
         let mut out = Vec::new();
-        for path in candidates {
-            let Some(rel) = strip_prefix(&path, &prefix) else {
-                continue; // outside this handle's root — another workspace's path
-            };
-            match staged.iter().find(|(p, _)| *p == path) {
-                Some((_, oid)) => out.push((rel, Some(self.blob_bytes(oid)?))),
-                None => out.push((rel, None)),
+        for (rel, path) in paths.iter().zip(&full) {
+            match staged.get(path) {
+                Some(entry) if entry.is_repository => {}
+                Some(entry) => {
+                    out.push((rel.clone(), bytes_of.get(entry.oid.as_str()).cloned()));
+                }
+                None => out.push((rel.clone(), None)),
             }
         }
         Ok(out)
@@ -992,17 +1058,17 @@ impl Repo {
         Ok(out.status.success())
     }
 
-    /// The stage-0 `(repo-relative path, blob oid)` index entries among `paths`.
+    /// The stage-0 index entries among `paths`, by repo-relative path.
     /// `:(top)` makes each pathspec repo-root-relative, so this answers the same
     /// way from a nested root as from the top level.
-    fn index_blobs(&self, paths: &[String]) -> Result<Vec<(String, String)>, GitFail> {
+    fn index_entries(&self, paths: &[String]) -> Result<BTreeMap<String, IndexEntry>, GitFail> {
         let mut cmd = self.command();
         cmd.args(["ls-files", "-s", "-z", "--"]);
         for path in paths {
             cmd.arg(format!(":(top,literal){path}"));
         }
         let stdout = self.run(cmd, "ls-files -s")?;
-        let mut out = Vec::new();
+        let mut out = BTreeMap::new();
         for record in stdout.split(|b| *b == 0) {
             if record.is_empty() {
                 continue;
@@ -1013,7 +1079,7 @@ impl Repo {
                 continue;
             };
             let mut fields = meta.split(' ');
-            let (Some(_mode), Some(oid), Some(stage)) =
+            let (Some(mode), Some(oid), Some(stage)) =
                 (fields.next(), fields.next(), fields.next())
             else {
                 continue;
@@ -1027,21 +1093,15 @@ impl Repo {
                     detail: format!("index entry oid is not an object id: {oid:?}"),
                 });
             }
-            out.push((path.to_owned(), oid.to_ascii_lowercase()));
+            out.insert(
+                path.to_owned(),
+                IndexEntry {
+                    oid: oid.to_ascii_lowercase(),
+                    is_repository: mode == "160000",
+                },
+            );
         }
         Ok(out)
-    }
-
-    /// One blob's raw bytes, by oid.
-    fn blob_bytes(&self, oid: &str) -> Result<Vec<u8>, GitFail> {
-        if !is_oid(oid) {
-            return Err(GitFail::BadOid {
-                oid: oid.to_owned(),
-            });
-        }
-        let mut cmd = self.command();
-        cmd.args(["cat-file", "blob", oid]);
-        self.run(cmd, "cat-file blob")
     }
 
     /// A NUL-separated `--name-only` answer as repo-relative paths. `-z` is not
@@ -1089,6 +1149,22 @@ impl Repo {
     pub fn top_level(&self) -> Result<PathBuf, GitFail> {
         let text = self.rev_parse("--show-toplevel")?;
         Ok(self.absolutize(PathBuf::from(text)))
+    }
+
+    /// The top level of every worktree of this repository, the main one first,
+    /// this handle's own included: `git worktree list --porcelain -z`.
+    ///
+    /// # Errors
+    /// As [`Repo::common_dir`].
+    pub fn worktrees(&self) -> Result<Vec<PathBuf>, GitFail> {
+        let mut cmd = self.command();
+        cmd.args(["worktree", "list", "--porcelain", "-z"]);
+        let stdout = self.run(cmd, "worktree list")?;
+        Ok(stdout
+            .split(|b| *b == 0)
+            .filter_map(|line| line.strip_prefix(b"worktree "))
+            .map(|path| PathBuf::from(String::from_utf8_lossy(path).into_owned()))
+            .collect())
     }
 
     /// The configured `core.hooksPath`, or `None` when the repository leaves it
@@ -1556,42 +1632,6 @@ impl Repo {
     }
 }
 
-/// The set of objects reachable from the anchoring refs, from ONE
-/// [`Repo::reachable_objects`] call: sorted object ids, so membership is a
-/// binary search and two million objects hold 64 MiB. The whole point is that
-/// the anchoring check never asks git per blob.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ReachableSet {
-    oids: Vec<reach::Oid>,
-}
-
-impl ReachableSet {
-    fn from_unsorted(mut oids: Vec<reach::Oid>) -> ReachableSet {
-        oids.sort_unstable();
-        oids.dedup();
-        ReachableSet { oids }
-    }
-
-    /// Whether `oid` is reachable from an anchoring ref. Either case answers
-    /// the same; a string that is not an object id is never reachable.
-    #[must_use]
-    pub fn contains(&self, oid: &str) -> bool {
-        reach::parse_oid(oid.as_bytes()).is_some_and(|oid| self.oids.binary_search(&oid).is_ok())
-    }
-
-    /// How many objects are reachable.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.oids.len()
-    }
-
-    /// Whether nothing is reachable — an empty repository, or one with no refs.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.oids.is_empty()
-    }
-}
-
 /// What git knows about one object in its database: its type (`blob`, `tree`,
 /// `commit`, `tag`) and its size in bytes — the byte count the vibe-debt gauge
 /// sums without a second git call.
@@ -1872,6 +1912,14 @@ fn strip_prefix(repo_relative: &str, prefix: &str) -> Option<String> {
     repo_relative.strip_prefix(prefix).map(ToOwned::to_owned)
 }
 
+/// One stage-0 index entry.
+struct IndexEntry {
+    oid: String,
+    /// Mode `160000`: a submodule or nested checkout. The oid is a commit of
+    /// that repository, which this one's object store does not hold.
+    is_repository: bool,
+}
+
 /// State of one path in the git index for the no-op `filter=annex` check.
 enum IndexEntryState {
     /// Single stage-0 regular file (`100644` or `100755`) with its blob oid.
@@ -2062,17 +2110,6 @@ mod tests {
                 .is_none()
         );
         assert!(parse_batch_line("garbage").is_err());
-    }
-
-    #[test]
-    fn reachable_set_answers_either_hex_case() {
-        let oid = reach::parse_oid(b"fd3959e7e0fc6795a7d18e476c6e4e4fd386d8d5").expect("oid");
-        let set = ReachableSet::from_unsorted(vec![oid, oid]);
-        assert!(set.contains("fd3959e7e0fc6795a7d18e476c6e4e4fd386d8d5"));
-        assert!(set.contains("FD3959E7E0FC6795A7D18E476C6E4E4FD386D8D5"));
-        assert!(!set.contains(&"0".repeat(40)));
-        assert_eq!(set.len(), 1);
-        assert!(!set.is_empty());
     }
 
     /// The oid guard runs BEFORE git is spawned: a ref name is refused as
