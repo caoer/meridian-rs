@@ -3487,7 +3487,12 @@ fn dispatch_read(
             // observation or cookie barrier (C1 Option 1, SA R2714). Bounded:
             // a write door owes its own verdict before the caller's deadline
             // (`write_door_memo`).
-            let cache = write_door_memo(registry, ws)?;
+            let entry_timeout = if args.pin.is_none() {
+                SPLICE_ENTRY_TIMEOUT
+            } else {
+                DOOR_COOKIE_TIMEOUT
+            };
+            let cache = write_door_memo(registry, ws, entry_timeout)?;
             let plane = crate::ring::DoorPlane::new(registry, &ws_root, &ring, &cache);
             let observe = || plane.chain_head();
             let sql_world = crate::mw_sql::ResidentSql::new(registry, ws, &cache);
@@ -3534,7 +3539,7 @@ fn dispatch_read(
             };
             // Sink records inside the flock (`SeqSink::committed`) — see `Op::Splice`.
             let ring = registry.ring(ws);
-            let cache = write_door_memo(registry, ws)?;
+            let cache = write_door_memo(registry, ws, DOOR_COOKIE_TIMEOUT)?;
             let plane = crate::ring::DoorPlane::new(registry, &ws_root, &ring, &cache);
             let observe = || plane.chain_head();
             let out = wire_serve::write::splice_set_with_cache(
@@ -3578,7 +3583,7 @@ fn dispatch_read(
             // Birth is a root advance — owes the chain a seq. Sink records
             // inside the flock (`SeqSink::committed`) — see `Op::Splice`.
             let ring = registry.ring(ws);
-            let cache = write_door_memo(registry, ws)?;
+            let cache = write_door_memo(registry, ws, DOOR_COOKIE_TIMEOUT)?;
             let plane = crate::ring::DoorPlane::new(registry, &ws_root, &ring, &cache);
             let observe = || plane.chain_head();
             let sql_world = crate::mw_sql::ResidentSql::new(registry, ws, &cache);
@@ -3619,7 +3624,7 @@ fn dispatch_read(
             // Death is a root advance — owes the chain a seq. Sink records
             // inside the flock (`SeqSink::committed`) — see `Op::Splice`.
             let ring = registry.ring(ws);
-            let cache = write_door_memo(registry, ws)?;
+            let cache = write_door_memo(registry, ws, DOOR_COOKIE_TIMEOUT)?;
             let plane = crate::ring::DoorPlane::new(registry, &ws_root, &ring, &cache);
             let observe = || plane.chain_head();
             let out = wire_serve::write::remove_with_cache(
@@ -3857,25 +3862,20 @@ fn composed_read_warm(
     )
 }
 
-/// The write door's bounded entry on this workspace's shared memo (card
-/// `engine-splice-timeout-hits-rotation-seals`).
-///
-/// Borrowing the memo applies the feed's pending set under its lock, so the
-/// borrow parks behind any other holder — and whole-tree reads hold this same
-/// memo from outside the write flock (`Registry::currency_refresh` spans
-/// `DomainCache::root`, the full stat sweep). Unbounded, that park outlives
-/// the caller's per-op deadline, and a caller whose own deadline ended the
-/// call cannot tell a lost write from a landed one. Bounded, the engine owes
-/// the verdict, and here it is exact: no byte has moved yet.
-///
-/// Reads keep the unbounded borrow. A read that parks costs latency only —
-/// nothing was committed either way, so there is no ambiguity to remove.
+/// A put can reach splice while a reader still holds the memo because
+/// `check_write` reads the file directly. Wait before taking the write lock.
+/// With a 10 s client deadline this leaves 2 s for settle and 2 s for work.
+const SPLICE_ENTRY_TIMEOUT: Duration = Duration::from_secs(6);
+
+/// Bind the memo to the workspace ring before the write lock. A timeout here
+/// can report a definite refusal because the door has moved no bytes.
 fn write_door_memo(
     registry: &Registry,
     ws: &Path,
+    timeout: Duration,
 ) -> Result<Arc<std::sync::Mutex<fs::DomainCache>>, Box<ErrorBody>> {
     registry
-        .write_door_cache_within(ws, DOOR_COOKIE_TIMEOUT)
+        .write_door_cache_within(ws, timeout)
         .map_err(|e| wire_serve::write::door_memo_refusal(&e))
 }
 

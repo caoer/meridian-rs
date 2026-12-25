@@ -1783,6 +1783,10 @@ guarded put):**
   host policy (§5.3). Only `splice` authorizes a write. It independently runs
   the verdict on its own pre-image and candidate and checks that pre-image
   under the commit lock (`crates/wire-serve/src/write.rs`).
+- A single-file `splice` without a pin can wait for a reader holding the
+  workspace memo before taking the write lock. This entry wait has a longer
+  budget than the wait inside the lock. If entry times out, the daemon returns
+  `workspace_busy` and commits nothing.
 
 **Law A-1 at the create door — `create.rev`:**
 

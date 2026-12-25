@@ -1,46 +1,7 @@
-//! **A write door owes its own verdict before the caller's deadline.**
-//!
-//! The write door's stated lock discipline (`crates/wire-serve/src/write.rs`,
-//! "Lock discipline") rests on one premise: *"every door touches the cache
-//! only INSIDE the D9 write flock — cooperating writers serialize before
-//! their first cache touch … nothing outside this seam locks it."* If that
-//! held, the shared domain memo could never be contended at a door, and an
-//! unbounded `lock()` there would cost nothing.
-//!
-//! **The premise is false.** The READ path locks the same memo outside the
-//! flock: `Registry::warm_or_build` → `Registry::currency_refresh` holds
-//! `domain_cache(ws)` across `DomainCache::root()` — the §6.2 extent-refresh
-//! floor, a full stat sweep — on every vouch miss. So an ordinary read can
-//! hold the memo while a write door parks on it.
-//!
-//! A write op waits on that memo TWICE, and both waits were unbounded:
-//!
-//! 1. At the arm's entry, `registry.domain_cache(ws)` → `patched_cache`, which
-//!    locks the memo to apply the feed's pending set. This is BEFORE
-//!    `acquire_write_lock`, so no flock is held across it — it is the wait a
-//!    splice reaches first, and the one this file measures.
-//! 2. Inside the door, `observed_root` → `Registry::door_observation`. That
-//!    one runs *within* the D9 flock, which the door takes `LOCK_NB`
-//!    precisely "so a hung holder can never make callers hang"
-//!    (`crates/fs/src/lib.rs`, `WriteLock`) — an unbounded wait there hands
-//!    back the property the flock was written to guarantee, and holds the
-//!    workspace's one write token while it does. Bounded here too; not
-//!    separately reproduced.
-//!
-//! The consequence that makes this the CONTINUITY-RISK class: the engine
-//! returns no verdict, so the only thing that ends the call is the CLIENT's
-//! per-op deadline ([`CLIENT_D4_BOUND`]) — and a caller whose own deadline
-//! fired cannot say whether the write landed. A rotation SEAL put is how a
-//! seat hands its state to a successor; an ambiguous timeout there lands at
-//! exactly the moment nothing else can recover it.
-//!
-//! The contract asserted here: **the door owes its own verdict before the
-//! client's deadline, and that verdict must state what happened to the bytes.**
-//! The write half knows the answer — the observation runs before any byte
-//! moves — so "nothing was committed" is provable, not hedged (the same law
-//! `wedge_write_half.rs` puts on the transport half). The second test is the
-//! zero control: the bound must cost an uncontended write nothing, which is
-//! what makes it safe to put on every door.
+//! A reader can hold the workspace memo outside the write lock. A single-file
+//! splice waits at entry before taking that lock, then settles the memo inside
+//! the lock. A short hold must let the write through. A sustained hold must
+//! produce an unambiguous refusal before the caller gives up.
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -64,18 +25,8 @@ mod common;
 /// distinguish "nothing landed" from "landed, answer lost".
 const CLIENT_D4_BOUND: Duration = Duration::from_secs(10);
 
-/// The engine's own per-wait budget at a write door —
-/// `registry::DOOR_COOKIE_TIMEOUT`, the constant the arms already pass to
-/// `door_observation`. A door makes at most three such waits (arm entry,
-/// cookie barrier, door observation), so its worst-case QUEUEING is 3×this and
-/// stays under [`CLIENT_D4_BOUND`].
-///
-/// That bounds queueing, **not the op**. `door_observation` holds its guard
-/// across the `memo.root()` floor pass, which runs on any vouch miss and is
-/// O(corpus) — so a door can win every wait and still exceed the client's
-/// deadline while working. What the bound removes is the ambiguity from
-/// CONTENTION; the floor's is a separate lane.
-const DOOR_BUDGET: Duration = Duration::from_secs(2);
+/// An uncontended write should finish well inside even the shorter settle budget.
+const FAST_WRITE_BOUND: Duration = Duration::from_secs(2);
 
 /// How long the competing reader holds the shared memo. Comfortably past
 /// [`CLIENT_D4_BOUND`] so a door that answers in time cannot be an artifact of
@@ -200,9 +151,6 @@ fn splice_frame(conn: &mut Conn, path: &str, heading: &str) -> Value {
 /// `Arc<Mutex<DomainCache>>` a write door observes through. It stands in for
 /// what `currency_refresh` does for real on a vouch miss: hold this memo across
 /// `DomainCache::root()`, the full stat sweep, from OUTSIDE the write flock.
-///
-/// A holder, not a sleep: the test releases it explicitly, so the hold provably
-/// outlives every assertion instead of racing them.
 struct MemoHolder {
     release: Option<mpsc::Sender<()>>,
     thread: Option<thread::JoinHandle<()>>,
@@ -249,17 +197,33 @@ fn canonical(ws: &Path) -> PathBuf {
     std::fs::canonicalize(ws).expect("the workspace exists")
 }
 
-/// **THE REGRESSION.** A read holds the shared memo; a splice arrives. The door
-/// must answer with its own typed verdict before the client's deadline — and
-/// that verdict must say the bytes never moved.
-///
-/// Pre-fix this call does not return at all until the holder lets go: the door
-/// is parked in the arm's `patched_cache` entry borrow — UPSTREAM of
-/// `acquire_write_lock`, so no flock is held across it (module header, and the
-/// reading this file's first draft got wrong). What ends it in production is
-/// [`CLIENT_D4_BOUND`], which is
-/// the caller giving up, not the engine answering — and a caller that gave up
-/// cannot tell a lost seal from a landed one.
+/// A guarded put can reach splice immediately while a reader holds the memo.
+/// Release after the settle budget but within the pre-lock entry budget.
+#[test]
+fn splice_waits_out_a_reader_past_the_settle_budget() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ws = write_ws(&tmp, &[("plan.md", PLAN)]);
+    let server = RunningServer::start(test_config(&tmp)).expect("daemon");
+    let mut conn = Conn::open(server.socket_path());
+    conn.hello(&ws);
+    let frame = splice_frame(&mut conn, "plan.md", "Goals");
+
+    let holder = MemoHolder::take(&server, &canonical(&ws));
+    let release = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(2500));
+        drop(holder);
+    });
+    let resp = conn.call_once(&frame);
+    release.join().unwrap();
+
+    assert_eq!(resp["ok"], json!(true), "{resp}");
+    assert_eq!(
+        std::fs::read_to_string(ws.join("plan.md")).unwrap(),
+        PLAN_AFTER
+    );
+}
+
+/// Sustained contention must yield a definite refusal before the client deadline.
 #[test]
 fn a_held_shared_memo_makes_the_write_door_refuse_in_time_instead_of_parking() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -306,6 +270,7 @@ fn a_held_shared_memo_makes_the_write_door_refuse_in_time_instead_of_parking() {
          replacing it is the point: {resp}"
     );
 
+    assert_eq!(std::fs::read_to_string(ws.join("plan.md")).unwrap(), PLAN);
     drop(holder);
 }
 
@@ -337,7 +302,7 @@ fn an_uncontended_write_door_is_untouched_by_the_bound() {
         "an uncontended door commits — the bound refuses only a memo that is actually held: {resp}"
     );
     assert!(
-        elapsed < DOOR_BUDGET,
+        elapsed < FAST_WRITE_BOUND,
         "and it never reaches the budget, so no uncontended write pays for the bound: {elapsed:?}"
     );
     assert_eq!(
