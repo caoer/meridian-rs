@@ -875,8 +875,8 @@ fn superseded_ledger_tracks_edits_tombstones_readds_bases_and_pinned_overlay() {
         fold: "base:1",
     };
     sync(&mut store, &docs, "b3b:1", Some(&walk1));
-    assert!(query_superseded(&store, "doc_superseded").is_empty());
-    assert!(query_superseded(&store, "base_superseded").is_empty());
+    assert_eq!(query_superseded(&store, "doc_superseded"), Vec::new());
+    assert_eq!(query_superseded(&store, "base_superseded"), Vec::new());
     assert_matches(&store, &docs, Some(&walk1));
 
     // Gen 2: edit a.md, c.md, and f.md, delete b.md (tombstone), edit v.base (views + formulas).
