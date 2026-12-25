@@ -434,7 +434,7 @@ fn a_door_step_on_a_memo_moved_past_its_observation_tells_nothing() {
 /// between the door's observation and its settle step (with an edit pending
 /// at door entry when `pending`). The step classifies the memo's own pair,
 /// so the settle frame tells the late rewrite under the memo's root — the
-/// root a splice's or a set's `root_before` is taken from.
+/// root every door's `root_before` is taken from.
 fn settle_race(pending: bool) {
     let (_dir, root, registry) = setup();
     let ring = WorkspaceRing::new(&root);
@@ -460,7 +460,7 @@ fn settle_race(pending: bool) {
         resume.send(()).unwrap();
         (Root(door.join().unwrap().0), reader_saw)
     });
-    assert_ne!(door_saw, reader_saw);
+    assert_eq!(door_saw, reader_saw, "the door starts at the settled head");
     let frames = ring.frames_after(0);
     assert_eq!(frames.len(), 1, "one settle frame: {frames:?}");
     assert_eq!(frames[0].delta.root_before, baseline);

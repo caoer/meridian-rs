@@ -199,6 +199,9 @@ pub enum RescanCause {
     /// new config's leaf under the SUPERSEDED membership. Apply-born only;
     /// the intake never mints it.
     DomainConfig,
+    /// A dirty path could not be read, and not because it is absent: no
+    /// digest can be derived, and absence would be a lie. Apply-born only.
+    UnreadableMember,
 }
 
 /// Which rung of the ladder a cause climbs.
@@ -221,6 +224,7 @@ impl RescanCause {
             Self::VouchFailure => "vouch-failure",
             Self::CookieTimeout => "cookie-timeout",
             Self::DomainConfig => "domain-config",
+            Self::UnreadableMember => "unreadable-member",
         }
     }
 
@@ -233,7 +237,8 @@ impl RescanCause {
             | Self::Overflow
             | Self::VouchFailure
             | Self::CookieTimeout
-            | Self::DomainConfig => Rung::Sweep,
+            | Self::DomainConfig
+            | Self::UnreadableMember => Rung::Sweep,
         }
     }
 }
@@ -907,16 +912,23 @@ pub(crate) enum Pending {
 pub(crate) enum Applied {
     /// This many dirty members were re-derived against disk.
     Members(u64),
-    /// The resident memo was reset (an apply-time I/O failure that is not
-    /// absence): the next pass rebuilds from a full read — the pre-feed
-    /// baseline.
-    Reset,
     /// Rescan, sweep rung: the memo is kept; the next observation is the
     /// full stat sweep and absorbs the noted loss.
     Sweep(RescanCause),
     /// Rescan, re-baseline rung: the memo was re-derived from disk and
     /// committed by swap.
     Rebaselined(RescanCause),
+}
+
+impl Applied {
+    /// The memo lost its vouched baseline: no cookie may vouch for it until
+    /// an observation lands.
+    pub(crate) fn collapses_doubt(&self) -> bool {
+        match self {
+            Self::Members(_) => false,
+            Self::Sweep(_) | Self::Rebaselined(_) => true,
+        }
+    }
 }
 
 /// A [`WorkspaceFeed::cookie_barrier`] verdict.
@@ -1446,7 +1458,7 @@ impl WorkspaceFeed {
         s.take()
     }
 
-    /// Record an APPLY-BORN rescan (today only [`RescanCause::DomainConfig`])
+    /// Record an APPLY-BORN rescan ([`RescanCause::DomainConfig`], [`RescanCause::UnreadableMember`])
     /// in the counters and the cause record. The loss itself was already
     /// noted on the generation cell inside the apply, under the memo lock —
     /// this is the probe surface's bookkeeping, not the trust signal. No
@@ -2302,8 +2314,8 @@ fn relevant(kind: EventKind) -> bool {
 /// absorbs the loss the collapse noted; the re-baseline rung re-derives a
 /// fresh memo from disk and commits it by swap, keeping the old memo (and
 /// the unabsorbed loss) when the rebuild fails. An apply-time I/O failure
-/// other than absence resets the memo instead: the next pass re-reads the
-/// corpus, the pre-feed baseline. A memo with no observation baseline yet
+/// other than absence climbs the sweep rung: a write door between its chain
+/// head and its overlay still holds the memo's baseline. A memo with no observation baseline yet
 /// applies nothing (the cold first pass reads everything anyway).
 pub(crate) fn apply(
     root: &fs::WorkspaceRoot,
@@ -2393,11 +2405,14 @@ pub(crate) fn apply(
                 Err(_) => return Applied::Members(applied),
             },
             // Unreadable ≠ absent: no digest can be derived and absence would
-            // be a lie — reset to the loud, correct baseline, keeping the
-            // shared generation cell so the fence survives.
+            // be a lie. The loss is noted, so no answer is vouched until a
+            // full observation reads the path, or refuses naming it. That
+            // observation covers the rest of the take too.
             Err(_) => {
-                *cache = fs::DomainCache::with_feed(cache.feed_gen());
-                return Applied::Reset;
+                cache
+                    .feed_gen()
+                    .note_loss(RescanCause::UnreadableMember.name());
+                return Applied::Sweep(RescanCause::UnreadableMember);
             }
         }
     }
@@ -4065,6 +4080,7 @@ mod tests {
             RescanCause::VouchFailure,
             RescanCause::CookieTimeout,
             RescanCause::DomainConfig,
+            RescanCause::UnreadableMember,
         ];
         let mut names = BTreeSet::new();
         for cause in all {
@@ -4075,13 +4091,18 @@ mod tests {
                 cause.name()
             );
         }
-        assert_eq!(all.len(), 6, "the suspicious-only set is exactly these six");
+        assert_eq!(
+            all.len(),
+            7,
+            "the suspicious-only set is exactly these seven"
+        );
         assert_eq!(RescanCause::InstanceChange.rung(), Rung::Rebaseline);
         assert_eq!(RescanCause::Overflow.rung(), Rung::Sweep);
         assert_eq!(RescanCause::MissedEvent.rung(), Rung::Sweep);
         assert_eq!(RescanCause::VouchFailure.rung(), Rung::Sweep);
         assert_eq!(RescanCause::CookieTimeout.rung(), Rung::Sweep);
         assert_eq!(RescanCause::DomainConfig.rung(), Rung::Sweep);
+        assert_eq!(RescanCause::UnreadableMember.rung(), Rung::Sweep);
     }
 
     /// Cap breach collapses to all-dirty under the named overflow cause; the
@@ -4405,19 +4426,18 @@ mod tests {
         assert_eq!(cold2.leaves_read(), 1);
     }
 
-    /// An apply-time I/O failure that is not absence still resets, and the
-    /// shared generation cell survives the reset so the fence stays one
-    /// instrument.
+    /// An apply-time I/O failure that is not absence keeps the memo and its
+    /// baseline, and leaves it untrusted until a full observation.
     #[test]
-    fn an_io_failure_resets_and_keeps_the_feed_cell() {
+    fn an_io_failure_keeps_the_memo_untrusted_until_an_observation() {
         let dir = tempfile::tempdir().unwrap();
         let root = fs::WorkspaceRoot(dir.path().to_path_buf());
         std::fs::write(dir.path().join("a.md"), "# A\n").unwrap();
         let mut cache = fs::DomainCache::new();
-        cache.root(&root).unwrap();
-        let handle = cache.feed_gen();
+        let at = cache.root(&root).unwrap();
+        let losses = cache.feed_gen().losses();
         // A directory named like a member: read fails with IsADirectory, not
-        // NotFound — absence would be a lie, so the memo resets.
+        // NotFound — absence would be a lie.
         std::fs::create_dir(dir.path().join("ghost.md")).unwrap();
         assert_eq!(
             apply(
@@ -4425,13 +4445,15 @@ mod tests {
                 &mut cache,
                 Pending::Paths(vec![PathBuf::from("ghost.md")])
             ),
-            Applied::Reset
+            Applied::Sweep(RescanCause::UnreadableMember)
         );
-        handle.advance();
+        assert_eq!(cache.feed_gen().losses(), losses + 1, "the loss is noted");
+        assert_eq!(cache.overlay_root().unwrap(), at, "the baseline is kept");
+        assert_eq!(cache.root(&root).unwrap(), at);
         assert_eq!(
-            cache.feed_gen().generation(),
-            handle.generation(),
-            "the reset memo still rides the same generation cell"
+            cache.leaves_read(),
+            1,
+            "the sweep re-reads no unmoved member"
         );
     }
 

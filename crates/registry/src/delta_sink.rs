@@ -10,8 +10,8 @@
 //! root.
 //!
 //! The bracket rides the wire door's plane ([`DoorPlane`]) and its two steps:
-//! `root_before` is the door-entry observation through the workspace's
-//! resident memo, with the watcher baseline settled onto it; `root_after` is
+//! `root_before` is the settled head after the door-entry observation
+//! through the workspace's resident memo; `root_after` is
 //! the commit's own overlay of the page and receipt bytes onto that memo,
 //! and the baseline follows the frame. No corpus is read under the flock.
 //!
