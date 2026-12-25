@@ -231,6 +231,30 @@ fn a_kept_plane_drops_a_file_no_look_ever_listed() {
         assert_eq!(seen, crate::feed::CookieOutcome::Seen);
     };
     look();
+    let keep = || {
+        let bases = fs::base::base_snapshot_under(&root, &domain).unwrap();
+        let index = fs::domain::build_fallback_index(&root, &domain);
+        let (at, listings) = (b.feed.exclusion_epoch(), fs::IgnoredListings::default());
+        b.feed
+            .commit_base_full(b.feed.base_epoch(), domain.clone(), Arc::new(bases), 0);
+        b.feed
+            .commit_exclusion_full(at, domain.clone(), Arc::new(index), listings, 0);
+    };
+    // A quiet directory leaves both planes as they stand.
+    write(&b.ws, "late/w.base", "views: []\n");
+    write(&b.ws, "late/m.txt", "m\n");
+    look();
+    keep();
+    look();
+    assert!(
+        matches!(b.feed.plan_base_walk(&domain), PlanePlan::Reuse { .. })
+            && matches!(
+                b.feed.plan_exclusion_index(&domain),
+                PlanePlan::Reuse { .. }
+            ),
+        "nothing changed, nothing is patched"
+    );
+
     write(&b.ws, "late/v.base", "views: []\n");
     write(&b.ws, "late/n.txt", "n\n");
     let bases = fs::base::base_snapshot_under(&root, &domain).unwrap();

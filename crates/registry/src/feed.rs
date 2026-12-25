@@ -733,6 +733,16 @@ impl<T> PlaneCache<T> {
         self.removed_prefixes.clear();
     }
 
+    /// Whether a snapshot is kept at the latest count and `same` holds for it.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn stands_at(&self, same: impl FnOnce(&fs::domain::Domain, &T) -> bool) -> bool {
+        self.kept.as_ref().is_some_and(|kept| {
+            kept.epoch == self.epoch
+                && self.rescan_epoch <= kept.epoch
+                && same(&kept.domain, &kept.value)
+        })
+    }
+
     #[cfg(test)]
     fn kept_exact(&self, domain: &fs::domain::Domain) -> Option<Arc<T>> {
         self.kept

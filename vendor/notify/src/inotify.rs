@@ -491,8 +491,7 @@ impl EventLoop {
                             // directory without a watch and without a record,
                             // so no part of the tree counts as watched until
                             // it is walked again (`rearm_unwatched`).
-                            let root = self.watches.iter().find(|(_, w)| w.2);
-                            if let Some(root) = root.map(|(p, _)| p.clone()) {
+                            if let Some(root) = self.watched_root().cloned() {
                                 self.incomplete_watches.insert(root);
                                 self.sync_incomplete_watch_count();
                             }
@@ -897,7 +896,7 @@ impl EventLoop {
         // be a symlink by now. Its target is watched under its own path, and a
         // second arm through the link would take that watch's descriptor and
         // report its events under the link.
-        let through_links = watch_self || self.follow_links;
+        let through_links = watch_self || self.follow_links || self.is_watched_root(&path);
         if !through_links && self.reached_through_link(&path) {
             return Ok(());
         }
@@ -1144,11 +1143,23 @@ impl EventLoop {
         }
     }
 
-    // meridian-rs patch: whether a component of `path` below the recursively
-    // watched root is a symlink. The root's own spelling is its caller's.
+    // meridian-rs patch: the recursively watched root, the first recursive key
+    // in component order: every other lies in it.
+    fn watched_root(&self) -> Option<&PathBuf> {
+        self.watches.iter().find(|(_, w)| w.2).map(|(p, _)| p)
+    }
+
+    // meridian-rs patch: the root is its caller's to spell, a link included. A
+    // walk that arms it again goes where that path leads, or it would report
+    // a tree it never walked as watched.
+    fn is_watched_root(&self, path: &Path) -> bool {
+        self.watched_root().is_some_and(|root| root == path)
+    }
+
+    // meridian-rs patch: whether a component of `path` below the watched root
+    // is a symlink.
     fn reached_through_link(&self, path: &Path) -> bool {
-        // The first recursive key in component order: every other lies in it.
-        let root = self.watches.iter().find(|(_, w)| w.2).map(|(p, _)| p);
+        let root = self.watched_root();
         path.ancestors()
             .take_while(|p| root.map_or(*p == path, |root| *p != root && p.starts_with(root)))
             .any(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()))
@@ -1180,7 +1191,7 @@ impl EventLoop {
             | WatchMask::MOVED_TO;
 
         // meridian-rs patch: see `through_links` in `add_watch_entries`.
-        if !watch_self && !self.follow_links {
+        if !watch_self && !self.follow_links && !self.is_watched_root(&path) {
             watchmask.insert(WatchMask::DONT_FOLLOW);
             // The inode can be watched under another path: add to that mask.
             watchmask.insert(WatchMask::MASK_ADD);

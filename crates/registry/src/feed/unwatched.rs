@@ -132,14 +132,16 @@ struct File {
     key: fs::StatKey,
     /// An equal key at the next look proves equal bytes.
     settled: bool,
+    /// Neither a symlink nor a special file.
+    regular: bool,
     leaf: Leaf,
 }
 
-/// What a file means to the memo.
+/// The bytes of a file whose bytes a plane holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Leaf {
     Digest([u8; 32]),
-    /// No member can have this path: another extension, or no regular file.
+    /// No plane reads it: another extension, or no regular file.
     None,
     /// It could not be read; the apply gives that its name.
     Unread,
@@ -217,6 +219,9 @@ impl WorkspaceFeed {
             };
             differ.extend(memo.members_under(rel).into_iter().filter(gone));
             for (path, file) in &listing.files {
+                if !super::member_candidate(path) {
+                    continue;
+                }
                 let held = match file.leaf {
                     Leaf::None => continue,
                     Leaf::Digest(digest) => {
@@ -295,22 +300,41 @@ impl WorkspaceFeed {
 
 impl FeedState {
     /// Enter one look at the unwatched `rel` into the two planes beside the
-    /// memo. What they hold there is verified again each time, which also moves
-    /// their count past any walk still running: it may have read the directory
-    /// before this look. The memo is compared by
+    /// memo. A plane that stands at its latest count and holds there exactly
+    /// what the look found is left alone, so a quiet directory costs its reader
+    /// no patch. Any other verifies what it holds and takes in what is listed,
+    /// which also moves its count past a walk still running: that walk may
+    /// have read the directory before this look. The memo is compared by
     /// [`WorkspaceFeed::enter_unlisted`].
     fn enter_look(&mut self, rel: &Path, before: Option<&Listing>, now: &Listing) {
-        self.base.mark_removed_prefix(rel);
-        self.exclusion.mark_removed_prefix(rel);
-        for file in now.files.keys() {
-            if super::is_base_candidate(file) {
+        let quiet = before.is_some_and(|before| before.same_for_planes(now));
+        if !(quiet
+            && self
+                .base
+                .stands_at(|domain, held| now.is_held_by_base(rel, domain, held)))
+        {
+            self.base.mark_removed_prefix(rel);
+            for file in now
+                .files
+                .keys()
+                .filter(|file| super::is_base_candidate(file))
+            {
                 self.base.mark_dirty(file);
             }
-            let known = self.exclusion.kept.as_ref().is_some_and(|kept| {
-                kept.value.contains_path(file) || kept.domain.exclusion(file).is_none()
-            });
-            if !known {
-                self.exclusion.mark_dirty(file);
+        }
+        if !(quiet
+            && self
+                .exclusion
+                .stands_at(|domain, held| now.is_held_by_index(rel, domain, held)))
+        {
+            self.exclusion.mark_removed_prefix(rel);
+            for file in now.files.keys() {
+                let known = self.exclusion.kept.as_ref().is_some_and(|kept| {
+                    kept.value.contains_path(file) || kept.domain.exclusion(file).is_none()
+                });
+                if !known {
+                    self.exclusion.mark_dirty(file);
+                }
             }
         }
         let shut = now.shut.iter();
@@ -370,7 +394,13 @@ impl Listing {
                             Some(old) => old.leaf,
                             None => Leaf::of(workspace, &child, &meta),
                         };
-                        listing.files.insert(child, File { key, settled, leaf });
+                        let file = File {
+                            key,
+                            settled,
+                            regular: meta.is_file(),
+                            leaf,
+                        };
+                        listing.files.insert(child, file);
                     }
                     Err(e) if vanished(&e) => {}
                     Err(_) => {
@@ -381,11 +411,82 @@ impl Listing {
         }
         listing
     }
+
+    /// Whether two looks show the planes beside the memo the same directory:
+    /// the same files, and the same bytes of each `.base`.
+    fn same_for_planes(&self, other: &Listing) -> bool {
+        self.shut == other.shut
+            && self.files.len() == other.files.len()
+            && self.files.iter().zip(&other.files).all(|((a, x), (b, y))| {
+                a == b
+                    && x.regular == y.regular
+                    && (x.leaf == y.leaf || !super::is_base_candidate(a))
+            })
+    }
+
+    fn regular(&self) -> impl Iterator<Item = (&PathBuf, &File)> {
+        self.files.iter().filter(|(_, file)| file.regular)
+    }
+
+    /// Whether `held` has under `rel` the `.base` members listed here, with
+    /// these bytes, and no other.
+    fn is_held_by_base(
+        &self,
+        rel: &Path,
+        domain: &fs::domain::Domain,
+        held: &fs::base::BaseSnapshot,
+    ) -> bool {
+        let mut count = 0;
+        for member in &held.members {
+            let path = Path::new(&member.path);
+            if !path.starts_with(rel) {
+                continue;
+            }
+            count += 1;
+            let bytes = member.bytes.as_ref().ok();
+            let digest = bytes.map(|bytes| Leaf::Digest(model::leaf_digest(bytes)));
+            if digest.is_none() || self.files.get(path).map(|file| file.leaf) != digest {
+                return false;
+            }
+        }
+        let listed = self.regular();
+        listed
+            .filter(|(path, _)| fs::base::is_member_path(domain, path))
+            .count()
+            == count
+    }
+
+    /// Whether `held` has under `rel` the out-of-domain files listed here and
+    /// no other.
+    fn is_held_by_index(
+        &self,
+        rel: &Path,
+        domain: &fs::domain::Domain,
+        held: &fs::domain::FallbackIndex,
+    ) -> bool {
+        let mut count = 0;
+        for path in held.paths_under(rel) {
+            count += 1;
+            if !self
+                .files
+                .get(Path::new(path))
+                .is_some_and(|file| file.regular)
+            {
+                return false;
+            }
+        }
+        let listed = self.regular();
+        listed
+            .filter(|(path, _)| domain.exclusion(path).is_some())
+            .count()
+            == count
+    }
 }
 
 impl Leaf {
     fn of(workspace: &Path, rel: &Path, meta: &std::fs::Metadata) -> Leaf {
-        if !meta.is_file() || !super::member_candidate(rel) {
+        let read = super::member_candidate(rel) || super::is_base_candidate(rel);
+        if !meta.is_file() || !read {
             return Leaf::None;
         }
         match fs::read_member_nofollow(workspace, rel) {
