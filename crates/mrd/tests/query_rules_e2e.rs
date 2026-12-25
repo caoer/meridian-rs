@@ -685,7 +685,9 @@ fn a_worktree_check_over_the_held_checkout_answers_as_the_in_process_build() {
         serde_json::from_slice(&built.stdout).expect("json"),
     );
     let rows = |answer: &Value| -> Vec<String> {
-        answer["rules"][1]["rows"].as_array().expect("rows").iter().map(Value::to_string).collect()
+        let rules = answer["rules"].as_array().expect("rules");
+        let rule = rules.iter().find(|rule| rule["id"] == "every-row").expect("every-row");
+        rule["rows"].as_array().expect("rows").iter().map(Value::to_string).collect()
     };
     let (served_rows, built_rows) = (rows(&served), rows(&built));
     assert!(built_rows.len() > 60, "{built_rows:#?}");
