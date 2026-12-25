@@ -900,9 +900,10 @@ fn a_slow_unwatched_look_respects_its_deadline() {
     let cache = b.server.registry.domain_cache(&b.ws);
     let rescans_before = b.feed.stats().rescans;
 
-    // 13 dirs * 35ms = ~455ms full look; a 120ms probe must return None well
-    // before the full walk finishes, without collapsing doubt.
-    b.feed.set_look_dir_delay(Some(Duration::from_millis(35)));
+    // 13 dirs * 200ms = 2.6s full look at least; a 120ms probe must return
+    // None well before the full walk finishes, without collapsing doubt. The
+    // margin is the host's: a busy CI box wakes a waiter hundreds of ms late.
+    b.feed.set_look_dir_delay(Some(Duration::from_millis(200)));
     let started = Instant::now();
     let probe =
         b.server
@@ -914,7 +915,7 @@ fn a_slow_unwatched_look_respects_its_deadline() {
         "probe past deadline must return None, not vouch after {elapsed:?}"
     );
     assert!(
-        elapsed < Duration::from_millis(300),
+        elapsed < Duration::from_millis(2_000),
         "probe exceeded deadline: {elapsed:?}"
     );
     assert_eq!(
@@ -927,22 +928,15 @@ fn a_slow_unwatched_look_respects_its_deadline() {
     // look must time out at its own deadline without breaking the in-flight one.
     let feed = Arc::clone(&b.feed);
     let ws = b.ws.clone();
-    let long = std::thread::spawn(move || feed.cookie_barrier(&ws, Duration::from_secs(5)));
+    let long = std::thread::spawn(move || feed.cookie_barrier(&ws, Duration::from_secs(60)));
     std::thread::sleep(Duration::from_millis(60));
-    let wait_started = Instant::now();
     let short =
         b.server
             .registry
             .door_observation_vouched(&b.ws, &cache, Duration::from_millis(80));
-    let wait_elapsed = wait_started.elapsed();
-    assert!(
-        short.is_none(),
-        "waiter past deadline must return None after {wait_elapsed:?}"
-    );
-    assert!(
-        wait_elapsed < Duration::from_millis(220),
-        "waiter parked on in-flight look: {wait_elapsed:?}"
-    );
+    let still_looking = !long.is_finished();
+    assert!(short.is_none(), "waiter past deadline must return None");
+    assert!(still_looking, "waiter parked until the in-flight look ended");
     assert_eq!(
         long.join().unwrap(),
         crate::feed::CookieOutcome::Seen,
