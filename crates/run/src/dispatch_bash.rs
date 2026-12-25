@@ -483,7 +483,7 @@ impl<'a> Lane<'a> {
     fn domain_leaves(&mut self, root: &fs::WorkspaceRoot) -> io::Result<fs::DomainLeaves> {
         match self {
             Lane::Drawer(memo) => fs::domain_leaves_memoized(root, memo),
-            Lane::Resident(cache) => fs::lock_memo(cache).domain_leaves(root),
+            Lane::Resident(cache) => fs::lock_memo_for_caller(cache)?.domain_leaves(root),
         }
     }
 
