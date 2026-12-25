@@ -283,6 +283,20 @@ impl PinPlane {
     }
 }
 
+/// Where the orphan check reads the target file's live blob oid when asking
+/// whether committing the assessed interval will anchor a non-`HEAD` blob.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LiveSource {
+    /// Hash the file on disk ([`git::Repo::blob_oids`]). Used for worktree
+    /// passes and always for mounted foreign roots.
+    #[default]
+    Worktree,
+    /// Read the file's stage-0 entry from the git index
+    /// ([`git::Repo::index_blob_oids`]). Used for the ambient root on staged /
+    /// commit-gate passes.
+    Index,
+}
+
 /// Read the pin plane over one corpus's lock rows: sort the caller's pin
 /// colours, then ask each object store the corpus pins into — THIS root's for bare objects, and
 /// every MOUNTED root's for the form-3 objects that name it (cross-root
@@ -306,6 +320,21 @@ pub fn pin_plane(
     objects: &[LockObject],
     pins: &[PinRow],
     mounted: &BTreeMap<addr::MountName, PathBuf>,
+) -> PinPlane {
+    pin_plane_with(root, objects, pins, mounted, LiveSource::Worktree)
+}
+
+/// As [`pin_plane`], choosing where the ambient root's orphan check reads each
+/// non-`HEAD` target's live blob oid (`ambient_live`). Mounted foreign roots
+/// always read [`LiveSource::Worktree`] because a commit in the ambient
+/// repository never commits a mounted root's index.
+#[must_use]
+pub fn pin_plane_with(
+    root: &WorkspaceRoot,
+    objects: &[LockObject],
+    pins: &[PinRow],
+    mounted: &BTreeMap<addr::MountName, PathBuf>,
+    ambient_live: LiveSource,
 ) -> PinPlane {
     let mut plane = PinPlane {
         red: Vec::new(),
@@ -334,13 +363,13 @@ pub fn pin_plane(
         Ok(grouped) => {
             plane.out_of_jurisdiction = grouped.unmounted;
             if !grouped.ambient.is_empty()
-                && let Err(detail) = ask_store(&root.0, &grouped.ambient, &mut plane)
+                && let Err(detail) = ask_store(&root.0, &grouped.ambient, ambient_live, &mut plane)
             {
                 plane.cannot_ask = Some(detail);
             }
             for (name, objects) in &grouped.foreign {
                 let store = &mounted[name];
-                if let Err(detail) = ask_store(store, objects, &mut plane) {
+                if let Err(detail) = ask_store(store, objects, LiveSource::Worktree, &mut plane) {
                     // One unaskable store leaves the PLANE unread (grey,
                     // never falsely clean), and the refusal names WHICH
                     // root could not answer.
@@ -478,6 +507,16 @@ fn objects_in(
     Ok(out)
 }
 
+/// What the live target check observed for one non-`HEAD` pinned blob.
+enum LiveReading {
+    /// The file (on disk or in the git index) hashes to this blob oid.
+    Oid(String),
+    /// The file has no stage-0 blob entry in the git index.
+    AbsentFromIndex,
+    /// Hashing the worktree file failed with this error.
+    Unhashable(git::GitFail),
+}
+
 /// Ask ONE object store about every entry, in ONE pass, and classify.
 ///
 /// Three git calls at most, never a call per blob: one batched `HEAD:<path>`
@@ -491,9 +530,15 @@ fn objects_in(
 ///
 /// All three states are counted as a READING; only the ORPHAN is a finding.
 /// The orphan check reads the non-anchored entries' files through
-/// [`git::Repo::blob_oids`]: the index for an unchanged file, one batched
-/// `git hash-object` for the rest.
-fn ask_store(store_root: &Path, objects: &[ObjectRef], plane: &mut PinPlane) -> Result<(), String> {
+/// [`git::Repo::blob_oids`] for [`LiveSource::Worktree`] (the index for an
+/// unchanged file, one batched `git hash-object` for the rest) or through
+/// [`git::Repo::index_blob_oids`] for [`LiveSource::Index`].
+fn ask_store(
+    store_root: &Path,
+    objects: &[ObjectRef],
+    live_source: LiveSource,
+    plane: &mut PinPlane,
+) -> Result<(), String> {
     let asked = |e: git::GitFail| format!("the object store could not be asked: {e}");
     let repo = git::Repo::at(store_root.to_path_buf());
     let paths: Vec<PathBuf> = objects
@@ -509,31 +554,47 @@ fn ask_store(store_root: &Path, objects: &[ObjectRef], plane: &mut PinPlane) -> 
     let oids: Vec<&str> = objects.iter().map(|o| o.blob_sha.as_str()).collect();
     let info = repo.object_info(&oids).map_err(asked)?;
 
-    // The live files come before any history: a file on disk that still hashes to
-    // the pinned blob (the normal state of a staged re-pin before commit) is
-    // anchored by committing it and can NEVER be an orphan.
+    // The live target comes before any history: a target in the assessed
+    // interval (on disk for worktree, in the git index for staged) that still
+    // hashes to the pinned blob is anchored by committing it and can NEVER be
+    // an orphan.
     let unsettled: Vec<usize> = (0..objects.len()).filter(|&i| !anchored[i]).collect();
     let live_files: Vec<&Path> = unsettled.iter().map(|&i| paths[i].as_path()).collect();
-    let mut live_hashes: Vec<Option<Result<String, git::GitFail>>> =
-        (0..objects.len()).map(|_| None).collect();
+    let mut live_hashes: Vec<Option<LiveReading>> = (0..objects.len()).map(|_| None).collect();
     if !live_files.is_empty() {
-        for (&i, live) in unsettled.iter().zip(repo.blob_oids(&live_files)) {
-            live_hashes[i] = Some(live);
+        match live_source {
+            LiveSource::Worktree => {
+                for (&i, live) in unsettled.iter().zip(repo.blob_oids(&live_files)) {
+                    live_hashes[i] = Some(match live {
+                        Ok(oid) => LiveReading::Oid(oid),
+                        Err(e) => LiveReading::Unhashable(e),
+                    });
+                }
+            }
+            LiveSource::Index => {
+                let indexed = repo.index_blob_oids(&live_files).map_err(asked)?;
+                for (&i, live) in unsettled.iter().zip(indexed) {
+                    live_hashes[i] = Some(match live {
+                        Some(oid) => LiveReading::Oid(oid),
+                        None => LiveReading::AbsentFromIndex,
+                    });
+                }
+            }
         }
     }
 
     // History is asked only for an unsettled blob that could actually be an
-    // orphan (its live file no longer hashes to it) AND could still be reachable
-    // (present in the local ODB, or in a partial clone where a reachable blob may
-    // be omitted from the local ODB).
+    // orphan (its live target no longer hashes to it) AND could still be
+    // reachable (present in the local ODB, or in a partial clone where a
+    // reachable blob may be omitted from the local ODB).
     let partial = std::cell::LazyCell::new(|| repo.is_partial_clone());
     let in_question: Vec<usize> = unsettled
         .into_iter()
         .filter(|&i| {
-            let live_matches = live_hashes[i]
-                .as_ref()
-                .and_then(|r| r.as_ref().ok())
-                .is_some_and(|oid| oid.eq_ignore_ascii_case(&objects[i].blob_sha));
+            let live_matches = matches!(
+                &live_hashes[i],
+                Some(LiveReading::Oid(oid)) if oid.eq_ignore_ascii_case(&objects[i].blob_sha)
+            );
             !live_matches && (info[i].is_some() || *partial)
         })
         .collect();
@@ -559,12 +620,13 @@ fn ask_store(store_root: &Path, objects: &[ObjectRef], plane: &mut PinPlane) -> 
             ObjectAnchor::PendingAnchor => plane.pending += 1,
             ObjectAnchor::NeverAnchored => plane.never += 1,
         }
-        // If the file still hashes to this blob, committing it anchors it — a
-        // lifecycle moment, not a defect.
+        // If the target still hashes to this blob in the assessed interval,
+        // committing it anchors it — a lifecycle moment, not a defect.
         let live = match live_hashes[i].take() {
-            Some(Ok(oid)) if oid.eq_ignore_ascii_case(&object.blob_sha) => continue,
-            Some(Ok(oid)) => oid,
-            Some(Err(e)) => format!("the file could not be hashed ({e})"),
+            Some(LiveReading::Oid(oid)) if oid.eq_ignore_ascii_case(&object.blob_sha) => continue,
+            Some(LiveReading::Oid(oid)) => oid,
+            Some(LiveReading::AbsentFromIndex) => "nothing (not in the git index)".to_owned(),
+            Some(LiveReading::Unhashable(e)) => format!("the file could not be hashed ({e})"),
             None => continue,
         };
         plane.orphaned.push(OrphanedBlob {

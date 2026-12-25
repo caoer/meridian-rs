@@ -221,6 +221,7 @@ pub(crate) fn dispatch(args: &[String]) -> Result<(), Fail> {
                             &plane.rows,
                             &mounted_stores(&plane.rows),
                             &paths,
+                            worktree_live_source(&interval),
                         )?;
                         (interval, worktree, None, None)
                     }
@@ -253,6 +254,7 @@ pub(crate) fn dispatch(args: &[String]) -> Result<(), Fail> {
                         &plane.rows,
                         &mounted_stores(&plane.rows),
                         &paths,
+                        worktree_live_source(&interval),
                     )?;
                     (interval, worktree, None, Some(armed))
                 }
@@ -285,6 +287,7 @@ pub(crate) fn dispatch(args: &[String]) -> Result<(), Fail> {
                         &plane.rows,
                         &mounted_stores(&plane.rows),
                         &paths,
+                        worktree_live_source(&interval),
                     )?;
                     (interval, worktree, None, Some(armed))
                 }
@@ -1169,6 +1172,7 @@ fn assess_scoped(
         &rows_for(&worktree_docs, &worktree_in_domain),
         &mounted_stores,
         paths,
+        worktree_live_source(&interval),
     )?;
     let staged = match &interval {
         Interval::Diverges(_) => Some(Assessed {
@@ -1179,6 +1183,7 @@ fn assess_scoped(
                 &rows_for(&staged_docs, &staged_in_domain),
                 &mounted_stores,
                 paths,
+                check::LiveSource::Index,
             )?
             .report,
         }),
@@ -1808,11 +1813,26 @@ fn assess_in_process(
         colouring.stop();
         crate::pins_lane::rows(colors)
     };
-    let worktree = assess_rows(root, domain, &rows_of(&worktree_docs), &mounted, paths)?;
+    let worktree = assess_rows(
+        root,
+        domain,
+        &rows_of(&worktree_docs),
+        &mounted,
+        paths,
+        worktree_live_source(&interval),
+    )?;
     let staged = match (&interval, &staged_docs) {
         (Interval::Diverges(bytes), Some(docs)) => Some(Assessed {
             paths: bytes.paths.clone(),
-            report: assess_rows(root, domain, &rows_of(docs), &mounted, paths)?.report,
+            report: assess_rows(
+                root,
+                domain,
+                &rows_of(docs),
+                &mounted,
+                paths,
+                check::LiveSource::Index,
+            )?
+            .report,
         }),
         _ => None,
     };
@@ -1831,6 +1851,19 @@ fn assess_in_process(
     })
 }
 
+/// Live-blob source for the `worktree` pass: when `--staged` / `--commit-gate`
+/// saw no tracked divergence (`Interval::Coincides`), the single pass also
+/// answers for the staged interval, so ambient targets must still be verified
+/// against the git index (catching untracked targets that disk hashing would
+/// pass). Otherwise the worktree pass reads disk.
+fn worktree_live_source(interval: &Interval) -> check::LiveSource {
+    if matches!(interval, Interval::Coincides) {
+        check::LiveSource::Index
+    } else {
+        check::LiveSource::Worktree
+    }
+}
+
 /// Assess one interval off its pin rows — the resident daemon's
 /// (`wire-contract.md` § A.13) or this process's own, one shape: sort the
 /// colours and run the layer-0 core's anchoring questions.
@@ -1840,6 +1873,7 @@ fn assess_rows(
     rows: &[wire::PinRow],
     mounted: &BTreeMap<addr::MountName, PathBuf>,
     paths: &[String],
+    ambient_live: check::LiveSource,
 ) -> Result<Assessed, Fail> {
     let mut pins = Vec::new();
     // `-- PATH…`: a pin counts where its holding page lies under the paths.
@@ -1879,7 +1913,7 @@ fn assess_rows(
         })
         .collect();
     let core = timing::phase("check.core");
-    let report = check::core_of(root, &objects, &pins, mounted);
+    let report = check::core_of_with(root, &objects, &pins, mounted, ambient_live);
     core.stop();
     Ok(Assessed {
         paths: Vec::new(),
