@@ -2079,6 +2079,14 @@ guarded put):**
   an empty section. First-line-only: the same heading later refuses as a
   duplicate sibling, and a same-titled deeper heading is ordinary content,
   never normalized.
+- **The heading's own block id stays:** own-line `^id` lines flush under the
+  target's heading (no blank line between; the id a pin reads as the heading's)
+  belong to the heading's address, not to the payload. `replace_section` keeps
+  them byte-exact directly under the heading and composes the payload after
+  them; a payload whose leading lines echo those same `^id` lines (a read
+  serves them as content) has the echo stripped. An `^id` a blank line already
+  separates from the heading is body content and is replaced like any other.
+  Removing the heading's id is a `replace`.
 - **One refusal carries both facts:** the gate runs at plan lowering, before
   the §5.1 CAS comparison, against the same flocked pre-image CAS reads. A
   payload that escapes and a stale `rev` produce one refusal, carrying the

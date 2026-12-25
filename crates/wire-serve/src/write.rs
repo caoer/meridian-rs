@@ -6477,7 +6477,7 @@ fn pin_target_missing(target: &Path, message: String) -> Box<ErrorBody> {
 /// carries one. The idempotence probe against the promotion slot: the slot
 /// either already bears a stable id (reuse it, promote nothing) or it does not
 /// (mint the slug).
-fn anchor_on_line(doc: &model::Document, line_start: usize) -> Option<String> {
+pub(crate) fn anchor_on_line(doc: &model::Document, line_start: usize) -> Option<String> {
     // A RAW-line probe since F-R4: the promoted marker's anchor NODE keys the
     // block it attaches to (the heading above the slot), so node spans no
     // longer witness the marker's own line — the line's bytes do.

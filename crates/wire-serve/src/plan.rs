@@ -1183,7 +1183,9 @@ fn lower_match(
 /// contained body then composes with the § A.3 hygiene boundaries — one
 /// blank line under the section's own heading, one before a following
 /// heading, a bare terminator at EOF (an empty body keeps the boundary blank
-/// alone). `Put{content}` + `if_node_rev`.
+/// alone). `Put{content}` + `if_node_rev`. Own-line `^id` lines flush under
+/// the heading are the heading's id and stay where they are, above the
+/// composed body (§ A.3, the heading's own block id).
 ///
 /// At a `^id` block target the op keeps its face meaning — the payload is the
 /// CONTENT, the address is preserved by construction (`lower_replace_block`):
@@ -1221,10 +1223,37 @@ fn lower_replace_section(
     let (cs, e) = content_span_of(node);
     let raw = doc.raw.as_bytes();
     let followed = e < raw.len();
-    let payload = normalize_payload(body);
-    let mut text = String::with_capacity(payload.len() + 3);
+    // The heading's own block id: own-line `^id` lines flush under the heading
+    // line are its address, not the body — kept byte-exact, and their echo at
+    // the head of the payload (a read serves them as content) stripped. A blank
+    // line composed above them would detach the id from the heading.
+    let mut kept = cs;
+    let mut payload = normalize_payload(body);
+    let mut rest = payload.as_str();
+    let mut echoing = true;
+    while kept < e
+        && let Some(id) = crate::write::anchor_on_line(doc, kept)
+    {
+        kept = raw[kept..e]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(e, |p| kept + p + 1);
+        let (line, tail) = rest.split_once('\n').unwrap_or((rest, ""));
+        echoing = echoing && line.trim().strip_prefix('^') == Some(id.as_str());
+        if echoing {
+            rest = tail;
+        }
+    }
+    if rest.len() != payload.len() {
+        payload = normalize_payload(rest);
+    }
+    let mut text = String::with_capacity(kept - cs + payload.len() + 3);
     // A bare, unterminated heading line needs its own terminator first.
     if cs == e && cs > 0 && raw[cs - 1] != b'\n' {
+        text.push('\n');
+    }
+    text.push_str(&doc.raw[cs..kept]);
+    if kept > cs && !text.ends_with('\n') {
         text.push('\n');
     }
     if !payload.is_empty() {
