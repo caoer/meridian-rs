@@ -55,12 +55,11 @@ fn arm_mw(root: &fs::WorkspaceRoot, id: &str, path_glob: &str, starlark: &str) {
     let rel = format!("rules/{id}.md");
     write_page(root, &rel, &page);
     let pages = [(rel.as_str(), page.as_str(), id, Mode::Block)];
-    let index =
-        policy::RuleIndex::discover(pages.iter().map(|(p, bytes, ..)| policy::PageRef {
-            layer: policy::ScopeLayer::Workspace,
-            page: p,
-            bytes,
-        }));
+    let index = policy::RuleIndex::discover(pages.iter().map(|(p, bytes, ..)| policy::PageRef {
+        layer: policy::ScopeLayer::Workspace,
+        page: p,
+        bytes,
+    }));
     let source: BTreeMap<String, String> = pages
         .iter()
         .map(|(p, bytes, ..)| ((*p).to_string(), (*bytes).to_string()))
@@ -168,7 +167,10 @@ fn assert_no_tmp_litter(dir: &std::path::Path) {
     }
     let mut litter = Vec::new();
     walk(dir, &mut litter);
-    assert!(litter.is_empty(), "orphan temp files left behind: {litter:?}");
+    assert!(
+        litter.is_empty(),
+        "orphan temp files left behind: {litter:?}"
+    );
 }
 
 /// Refusal in `commit_set` (receipt path colliding with a middleware birth)
@@ -216,7 +218,14 @@ fn refused_promoting_pin_in_commit_set_leaves_target_and_memo_unchanged() {
         !dir.path().join("born.md").exists(),
         "refused pin must not birth middleware target"
     );
-    let memo_after = Root(cache.lock().expect("lock").overlay_root().expect("overlay").0);
+    let memo_after = Root(
+        cache
+            .lock()
+            .expect("lock")
+            .overlay_root()
+            .expect("overlay")
+            .0,
+    );
     assert_eq!(
         memo_after, root_before,
         "refused pin must not advance resident memo without a Delta"
@@ -263,7 +272,14 @@ fn refused_self_pin_in_commit_set_leaves_page_and_memo_unchanged() {
         !dir.path().join("born.md").exists(),
         "refused self-pin must not birth middleware target"
     );
-    let memo_after = Root(cache.lock().expect("lock").overlay_root().expect("overlay").0);
+    let memo_after = Root(
+        cache
+            .lock()
+            .expect("lock")
+            .overlay_root()
+            .expect("overlay")
+            .0,
+    );
     assert_eq!(
         memo_after, root_before,
         "refused self-pin must not advance resident memo without a Delta"
@@ -305,7 +321,14 @@ fn refused_promoting_pin_on_same_file_receipt_leaves_target_and_memo_unchanged()
         PINNER,
         "refused pin must leave pinning page byte-unchanged on disk"
     );
-    let memo_after = Root(cache.lock().expect("lock").overlay_root().expect("overlay").0);
+    let memo_after = Root(
+        cache
+            .lock()
+            .expect("lock")
+            .overlay_root()
+            .expect("overlay")
+            .0,
+    );
     assert_eq!(
         memo_after, root_before,
         "refused pin must not advance resident memo without a Delta"
@@ -348,7 +371,14 @@ fn refused_promoting_pin_on_receipt_input_io_error_leaves_target_and_memo_unchan
         PINNER,
         "refused pin must leave pinning page byte-unchanged on disk"
     );
-    let memo_after = Root(cache.lock().expect("lock").overlay_root().expect("overlay").0);
+    let memo_after = Root(
+        cache
+            .lock()
+            .expect("lock")
+            .overlay_root()
+            .expect("overlay")
+            .0,
+    );
     assert_eq!(
         memo_after, root_before,
         "refused pin must not advance resident memo without a Delta"
@@ -384,7 +414,10 @@ fn promoting_pin_with_middleware_editing_target_reports_pre_promotion_delta() {
     assert_eq!(frame.delta.root_before, root_before);
 
     let spec_after = std::fs::read_to_string(dir.path().join("spec.md")).expect("spec");
-    assert!(spec_after.contains("^rule"), "anchor promoted: {spec_after}");
+    assert!(
+        spec_after.contains("^rule"),
+        "anchor promoted: {spec_after}"
+    );
     assert!(
         spec_after.contains("status: pinned"),
         "middleware edit landed: {spec_after}"
@@ -412,7 +445,77 @@ fn promoting_pin_with_middleware_editing_target_reports_pre_promotion_delta() {
         Some(rev(&spec_after).as_str()),
     );
 
-    let memo_after = Root(cache.lock().expect("lock").overlay_root().expect("overlay").0);
+    let memo_after = Root(
+        cache
+            .lock()
+            .expect("lock")
+            .overlay_root()
+            .expect("overlay")
+            .0,
+    );
+    let (_, disk_root) = fs::domain_snapshot(&root).expect("snapshot");
+    assert_eq!(frame.delta.root_after, memo_after);
+    assert_eq!(memo_after.0, disk_root.0);
+    assert_no_tmp_litter(dir.path());
+}
+
+/// Positive parity: when a promoting pin's target is also the receipt file,
+/// both the promoted anchor and the receipt line land in one atomic rename
+/// with pre-promotion `file_rev_before` in the Delta and memo matching disk.
+#[test]
+fn promoting_pin_targeting_receipt_file_commits_atomically() {
+    let (dir, root) = workspace();
+    let (cache, root_before) = seed_cache(&root);
+    let proof = proof_read(&root, "spec.md", "Spec/Rule");
+    let mut args = pin_args("plan.md", "spec.md", "Spec/Rule", &proof);
+    args.receipt = Some(ReceiptAddr {
+        path: WPath("spec.md".into()),
+        anchor: "r-pin".into(),
+    });
+
+    let observe = || cache.lock().expect("lock").overlay_root();
+    let door = ResidentDoor {
+        cache: &cache,
+        observe: &observe,
+        sql_world: None,
+        feed: None,
+    };
+    let outcome = splice(&root, None, &args, &[], Some(door)).expect("pin + receipt on target");
+    let frame = outcome.committed.expect("committed frame");
+    assert_eq!(frame.delta.root_before, root_before);
+
+    let spec_after = std::fs::read_to_string(dir.path().join("spec.md")).expect("spec");
+    assert!(
+        spec_after.contains("^rule"),
+        "anchor promoted: {spec_after}"
+    );
+    assert!(
+        spec_after.contains("^r-pin"),
+        "receipt appended: {spec_after}"
+    );
+    let spec_rows: Vec<_> = frame
+        .delta
+        .files
+        .iter()
+        .filter(|f| f.path.0 == "spec.md")
+        .collect();
+    assert_eq!(spec_rows.len(), 1, "one file -> one delta row");
+    assert_eq!(
+        spec_rows[0].file_rev_before.as_ref().map(|r| r.0.as_str()),
+        Some(rev(TARGET).as_str()),
+    );
+    assert_eq!(
+        spec_rows[0].file_rev_after.as_ref().map(|r| r.0.as_str()),
+        Some(rev(&spec_after).as_str()),
+    );
+    let memo_after = Root(
+        cache
+            .lock()
+            .expect("lock")
+            .overlay_root()
+            .expect("overlay")
+            .0,
+    );
     let (_, disk_root) = fs::domain_snapshot(&root).expect("snapshot");
     assert_eq!(frame.delta.root_after, memo_after);
     assert_eq!(memo_after.0, disk_root.0);
