@@ -21,7 +21,7 @@ use policy::armed::{ArmedArtifact, ArmedRow, Mode, PageSource, parse_artifact};
 use policy::{ArmedFault, PageRef, ScopeLayer};
 use serde_json::{Value, json};
 
-use crate::pins_lane::{DaemonSession, HeldDaemon};
+use crate::pins_lane::{CheckoutConnect, DaemonSession, HeldDaemon};
 use crate::{Fail, Format};
 
 /// The interval the armed plane reads: the artifact, the rule pages and the
@@ -31,6 +31,12 @@ const INTERVAL: &str = "worktree";
 /// Maximum concurrent daemon connections used to fan out independent read-only
 /// `rules/query` statements after the first sync has settled the SQL cache.
 const MAX_DAEMON_SQL_WORKERS: usize = 4;
+
+/// Maximum total attempts for a `sql_worktree` call when the daemon answers a
+/// `retry`-class refusal other than `corpus_warming` (`lock_timeout`,
+/// `workspace_busy`, `corpus_race`). Those refusals occur after the daemon has
+/// already read the worktree, so only a few tries are made before falling back.
+const WORKTREE_BUSY_TRIES: usize = 3;
 
 /// Metadata probe sent on the primary daemon connection before fanning out
 /// rule queries: warms and syncs `sql.duckdb` once and verifies that the
@@ -234,8 +240,9 @@ impl PendingQueries {
     /// Returns [`DaemonEval::NotHeld`] when a running daemon does not hold
     /// `workspace` (never registering a throwaway worktree),
     /// [`DaemonEval::Unavailable`] when no daemon runs or it lacks the `sql`
-    /// cap, and `Err` when a daemon accepted the connection and then refused
-    /// or failed the exchange (CLI ladder § A.10).
+    /// cap, and `Err` when a stopping daemon still holds the corpus on this
+    /// host, `list` is lost, or a daemon that holds `workspace` refused or
+    /// failed the exchange (CLI ladder § A.10).
     pub(crate) fn eval_via_daemon(
         self,
         workspace: &Path,
@@ -247,10 +254,14 @@ impl PendingQueries {
                 .map(DaemonEval::Served),
             HeldDaemon::NotHeld(held) => {
                 match DaemonSession::connect_to_checkout_of(workspace, &held, &["sql_worktree"]) {
-                    Some((session, checkout)) => {
-                        self.eval_over_checkout(session, &checkout, workspace, format)
+                    CheckoutConnect::Connected(session, checkout) => {
+                        Ok(self.eval_over_checkout(session, &checkout, workspace))
                     }
-                    None => Ok(DaemonEval::NotHeld(self)),
+                    CheckoutConnect::Fallback(checkout, reason) => {
+                        voice_worktree_fallback(&checkout, &reason);
+                        Ok(DaemonEval::NotHeld(self))
+                    }
+                    CheckoutConnect::NoCheckout => Ok(DaemonEval::NotHeld(self)),
                 }
             }
             HeldDaemon::Unavailable => Ok(DaemonEval::Unavailable(self)),
@@ -258,52 +269,35 @@ impl PendingQueries {
     }
 
     /// Evaluate every firing query over `worktree` through `checkout`, a held
-    /// checkout of the same repository (`wire-contract.md` § A.11.1). A
-    /// worktree past that op's bound is [`DaemonEval::NotHeld`].
+    /// checkout of the same repository (`wire-contract.md` § A.11.1).
+    /// Retry-class refusals are waited out within their bound
+    /// ([`DaemonSession::call_worktree`]); `over_limit` falls back silently to
+    /// [`DaemonEval::NotHeld`], while a non-retry refusal, spent retry bound,
+    /// held-store memory refusal, or lost exchange voices one stderr line
+    /// naming the cause before falling back.
     fn eval_over_checkout(
         mut self,
-        mut session: DaemonSession,
+        session: DaemonSession,
         checkout: &Path,
         worktree: &Path,
-        format: Format,
-    ) -> Result<DaemonEval, Fail> {
+    ) -> DaemonEval {
         let phase = timing::phase("check.armed.daemon_sql_worktree");
-        let queries: Vec<&str> = self
-            .queries
-            .iter()
-            .filter_map(|query| Some(query.leg.as_ref().ok()?.sql()))
-            .collect();
-        let body = if queries.is_empty() {
-            json!({ "answers": [] })
-        } else {
-            let request = json!({
-                "op": "sql_worktree",
-                "worktree": worktree,
-                "queries": queries,
-            });
-            daemon_body(&session.call(checkout, request)?, checkout, format)?
-        };
+        let answers = self.checkout_answers(session, checkout, worktree);
         phase.stop();
-        if body.get("over_limit").and_then(Value::as_bool) == Some(true) {
-            return Ok(DaemonEval::NotHeld(self));
-        }
-        let mut answers = body
-            .get("answers")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten();
+        let mut answers = match answers {
+            Ok(Some(answers)) => answers.into_iter(),
+            Ok(None) => return DaemonEval::NotHeld(self),
+            Err(reason) => {
+                voice_worktree_fallback(checkout, &reason);
+                return DaemonEval::NotHeld(self);
+            }
+        };
         for pending in self.queries {
             let row = &self.artifact.rows()[pending.row_index];
             let rule = match pending.leg {
                 Err(error) => error_rule(row, error),
                 Ok(leg) => {
-                    let answer = answers.next().ok_or_else(|| {
-                        Fail::tool(
-                            "the resident daemon answered fewer queries than it was asked"
-                                .to_owned(),
-                        )
-                    })?;
-                    let result = match parse_sql_rows(answer)? {
+                    let result = match answers.next().expect("one answer per loaded query") {
                         DaemonSqlBody::QueryError(error) => Err(error),
                         DaemonSqlBody::Rows { columns, rows } => {
                             let refs: Vec<&str> = columns.iter().map(String::as_str).collect();
@@ -315,7 +309,70 @@ impl PendingQueries {
             };
             self.plane.rules.push(rule);
         }
-        Ok(DaemonEval::Served(self.plane))
+        DaemonEval::Served(self.plane)
+    }
+
+    /// One `sql_worktree` exchange (retrying `retry`-class refusals within
+    /// their bound): an answer per loaded query, in order, or `None` past the
+    /// op's bound.
+    fn checkout_answers(
+        &self,
+        mut session: DaemonSession,
+        checkout: &Path,
+        worktree: &Path,
+    ) -> Result<Option<Vec<DaemonSqlBody>>, String> {
+        let queries: Vec<&str> = self
+            .queries
+            .iter()
+            .filter_map(|query| Some(query.leg.as_ref().ok()?.sql()))
+            .collect();
+        if queries.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        let response = session
+            .call_worktree(
+                checkout,
+                json!({
+                    "op": "sql_worktree",
+                    "worktree": worktree,
+                    "queries": queries,
+                }),
+                WORKTREE_BUSY_TRIES,
+            )
+            .map_err(|error| error.to_string())?;
+        if response.get("ok").and_then(Value::as_bool) != Some(true) {
+            let refusal = response
+                .get("error")
+                .and_then(|e| serde_json::from_value::<wire::ErrorBody>(e.clone()).ok());
+            return Err(refusal.map_or_else(
+                || format!("a refusal this build cannot read: {response}"),
+                |error| crate::engine::refusal_text(&error),
+            ));
+        }
+        let body = response.get("body");
+        let field = |key: &str| body.and_then(|body| body.get(key));
+        if field("over_limit").and_then(Value::as_bool) == Some(true) {
+            return Ok(None);
+        }
+        let answers = field("answers")
+            .and_then(Value::as_array)
+            .filter(|answers| answers.len() == queries.len())
+            .ok_or("not one answer per query")?;
+        let parsed = answers
+            .iter()
+            .map(|answer| parse_sql_rows(answer).map_err(|fail| fail.message))
+            .collect::<Result<Vec<_>, _>>()?;
+        // A held-store memory refusal returned inside `answers[].error` by an
+        // older daemon is the daemon's own fault, never a finding on the
+        // worktree: fall back like a wire refusal.
+        for answer in &parsed {
+            if let DaemonSqlBody::QueryError(err) = answer
+                && view::store::is_memory_limit_message(err)
+            {
+                return Err(format!("the held sql store ran out of memory: {err}"));
+            }
+        }
+        Ok(Some(parsed))
     }
 
     /// Evaluate every firing query over an already-greeted [`DaemonSession`]
@@ -382,6 +439,17 @@ impl PendingQueries {
         phase.stop();
         Ok(self.plane)
     }
+}
+
+/// One stderr line explaining why a worktree check fell back from the daemon's
+/// held checkout to an in-process corpus build.
+fn voice_worktree_fallback(checkout: &Path, reason: &str) {
+    eprintln!(
+        "mrd: the daemon did not answer for this worktree through {}; its corpus is \
+         built in this process: {}",
+        checkout.display(),
+        reason.lines().collect::<Vec<_>>().join(" ")
+    );
 }
 
 /// Fan out independent read-only armed `sql` queries across up to

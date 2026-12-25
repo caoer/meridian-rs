@@ -29,7 +29,7 @@
 //! torn mid-batch state. Pre-check (unlocked fold vs baseline) keeps quiet
 //! cycles off the flock so writers are not spuriously `workspace_busy`.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -91,6 +91,10 @@ pub struct WorkspaceRing {
     retention: Option<Arc<dyn model::bytes::ByteRetention>>,
     /// Live subscriptions — drives detection and reaper exemption.
     subscribers: AtomicUsize,
+    /// Per live subscription, the `seq` its stream was served through: 0 until
+    /// its push loop starts. What the slowest was not served stays on the ring.
+    served: Mutex<BTreeMap<u64, u64>>,
+    next_sub: AtomicU64,
     /// Highest frame `seq` flushed to a live subscriber (or covered by an
     /// initial unprimed subscribe baseline) on this ring epoch.
     max_delivered_seq: AtomicU64,
@@ -246,6 +250,7 @@ pub(crate) enum SyncOutcome {
 #[derive(Debug)]
 pub struct SubGuard {
     ring: Arc<WorkspaceRing>,
+    id: u64,
 }
 
 impl SubGuard {
@@ -254,10 +259,24 @@ impl SubGuard {
     pub fn ring(&self) -> &Arc<WorkspaceRing> {
         &self.ring
     }
+
+    /// This subscription consumed every frame up to `seq`.
+    pub(crate) fn served(&self, seq: u64) {
+        let served = self.ring.served.lock();
+        let mut served = served.unwrap_or_else(PoisonError::into_inner);
+        served.insert(self.id, seq);
+    }
 }
 
 impl Drop for SubGuard {
     fn drop(&mut self) {
+        let mut served = self
+            .ring
+            .served
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        served.remove(&self.id);
+        drop(served);
         if self.ring.subscribers.fetch_sub(1, Ordering::SeqCst) == 1 {
             self.ring
                 .handover
@@ -310,6 +329,8 @@ impl WorkspaceRing {
             cycle_gate: Mutex::new(()),
             retention,
             subscribers: AtomicUsize::new(0),
+            served: Mutex::new(BTreeMap::new()),
+            next_sub: AtomicU64::new(0),
             max_delivered_seq: AtomicU64::new(0),
             prime_budget: PRIME_FLOCK_BUDGET,
             #[cfg(test)]
@@ -415,9 +436,12 @@ impl WorkspaceRing {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .handover_pending_since = None;
-        SubGuard {
+        let guard = SubGuard {
             ring: Arc::clone(self),
-        }
+            id: self.next_sub.fetch_add(1, Ordering::Relaxed),
+        };
+        guard.served(0);
+        guard
     }
 
     /// Anyone watching? Reaper and detector both ask this.
@@ -452,6 +476,26 @@ impl WorkspaceRing {
         self.has_subscribers() || self.awaited() && self.state().watch.root().is_some()
     }
 
+    /// [`Self::state`] for a caller that puts a place on the ring, which then
+    /// keeps what its readers were not served as of now.
+    fn state_to_push(&self) -> StateGuard<'_> {
+        let read = self.read_through();
+        let mut state = self.state();
+        state.ring.keep_after(read);
+        state
+    }
+
+    /// The `seq` up to which every reader of this ring was served, a reader
+    /// about to come back included. `None`: nobody reads.
+    fn read_through(&self) -> Option<u64> {
+        if self.has_subscribers() {
+            let served = self.served.lock().unwrap_or_else(PoisonError::into_inner);
+            return Some(served.values().copied().min().unwrap_or(0));
+        }
+        let back = || self.max_delivered_seq.load(Ordering::SeqCst);
+        self.awaited().then(back)
+    }
+
     /// Does anyone read this ring's frames, or is about to come back for them?
     fn awaited(&self) -> bool {
         if self.has_subscribers() {
@@ -482,7 +526,7 @@ impl WorkspaceRing {
         if frames.is_empty() {
             return;
         }
-        let mut state = self.state();
+        let mut state = self.state_to_push();
         for frame in frames {
             let mut seeded = frame.clone();
             seeded.delta.seq = state.ring.allocate_seq();
@@ -787,10 +831,8 @@ impl WorkspaceRing {
     /// The caller names no leaves, so the watch root follows the frame with
     /// its files unread ([`WatchState::follow_blind`]).
     pub fn advance(&self, frame: DeltaFrame) {
-        let awaited = self.awaited();
         let retired = {
-            let mut state = self.state();
-            state.ring.keep_open(awaited);
+            let mut state = self.state_to_push();
             let at_before = state.watch.root() == Some(&frame.delta.root_before);
             let retired = at_before.then(|| {
                 state
@@ -1012,6 +1054,7 @@ impl WorkspaceRing {
         // an unlocked stat pass whose findings reach the memo as dirty hints,
         // so the observation below folds them — the memo is never held
         // across the corpus walk (merkle-spec §6.7, detect row).
+        let mut unlocked_vouched = true;
         if was_unprimed || force_floor {
             if force_floor {
                 registry
@@ -1021,12 +1064,21 @@ impl WorkspaceRing {
             registry
                 .door_observation(&ws_root.0, &cache, crate::registry::DOOR_COOKIE_TIMEOUT)
                 .map_err(|e| io_error_body(&e))?;
-        } else if registry
-            .door_observation_vouched(&ws_root.0, &cache, DETECT_CADENCE)
-            .is_none()
-        {
-            self.state().last_detect = Some(Instant::now());
-            return Ok(told);
+        } else {
+            match registry.door_observation_probe(
+                &ws_root.0,
+                &cache,
+                crate::registry::DOOR_COOKIE_TIMEOUT,
+            ) {
+                crate::registry::VouchedProbe::Vouched(_) => {}
+                crate::registry::VouchedProbe::LookTimedOut => {
+                    unlocked_vouched = false;
+                }
+                crate::registry::VouchedProbe::Unproven => {
+                    self.state().last_detect = Some(Instant::now());
+                    return Ok(told);
+                }
+            }
         }
         // Quiet is the memo's root and its scope at the baseline's. A scope
         // that moved alone goes on to the flock: a door can hold a newer one.
@@ -1034,7 +1086,9 @@ impl WorkspaceRing {
             let mut state = self.state();
             let now = Instant::now();
             state.last_detect = Some(now);
-            state.watch.all_read(rescopes);
+            if unlocked_vouched {
+                state.watch.all_read(rescopes);
+            }
             if force_floor {
                 // A true floor pass found nothing — anchor the §6.6
                 // fallback clock.
@@ -1047,19 +1101,53 @@ impl WorkspaceRing {
         // §6.7). The resident generation's members when there is one, read by
         // nobody; the byte snapshot of the corpus otherwise.
         if was_unprimed {
-            let snapshot = match registry.priming_candidates(&ws_root.0, self.retention.as_ref()) {
-                Some(held) => held,
-                None => self.retention.as_ref().map_or_else(
-                    || PrimeSnapshot::take(ws_root),
-                    |retention| PrimeSnapshot::take_with_retention(ws_root, retention.clone()),
-                )?,
-            };
-            #[cfg(test)]
-            self.park_after_prime_snapshot(true);
-            let work = Work::Prime(snapshot);
-            let locked =
-                self.cycle_locked(ws_root, registry, &cache, force_floor, floor_started, work)?;
-            return Ok(matches!(locked, Locked::Done { told: true, .. }));
+            for attempt in 0..2 {
+                let cache = if attempt == 0 {
+                    Arc::clone(&cache)
+                } else {
+                    let fresh = registry.domain_cache(&ws_root.0);
+                    registry
+                        .door_observation(&ws_root.0, &fresh, crate::registry::DOOR_COOKIE_TIMEOUT)
+                        .map_err(|e| io_error_body(&e))?;
+                    fresh
+                };
+                let snapshot = match registry
+                    .priming_candidates(&ws_root.0, self.retention.as_ref())
+                {
+                    Some(held) => held,
+                    None => self.retention.as_ref().map_or_else(
+                        || PrimeSnapshot::take(ws_root),
+                        |retention| PrimeSnapshot::take_with_retention(ws_root, retention.clone()),
+                    )?,
+                };
+                #[cfg(test)]
+                self.park_after_prime_snapshot(true);
+                let work = Work::Prime(snapshot);
+                match self.cycle_locked(
+                    ws_root,
+                    registry,
+                    &cache,
+                    force_floor,
+                    floor_started,
+                    work,
+                )? {
+                    Locked::Done { told, .. } => return Ok(told),
+                    Locked::StalePair
+                        if attempt == 0
+                            && registry.is_live_or_unregistered_ring(&ws_root.0, self) => {}
+                    Locked::StalePair => {
+                        let mut busy = ErrorBody::new(ErrorCode::WorkspaceBusy);
+                        busy.message = Some(
+                            "workspace was evicted or its ring replaced while priming — \
+                             no baseline was observed and nothing was acked; transient, retry"
+                                .to_owned(),
+                        );
+                        return Err(Box::new(busy));
+                    }
+                    Locked::Raced(_) => return Ok(false),
+                }
+            }
+            return Ok(false);
         }
 
         // Steady state: mint the frame COMPLETELY UNLOCKED (disk reads,
@@ -1073,10 +1161,14 @@ impl WorkspaceRing {
                     registry
                         .door_observation(&ws_root.0, &cache, crate::registry::DOOR_COOKIE_TIMEOUT)
                         .map_err(|e| io_error_body(&e))?;
-                } else if registry
-                    .door_observation_vouched(&ws_root.0, &cache, DETECT_CADENCE)
-                    .is_none()
-                {
+                } else if matches!(
+                    registry.door_observation_probe(
+                        &ws_root.0,
+                        &cache,
+                        crate::registry::DOOR_COOKIE_TIMEOUT,
+                    ),
+                    crate::registry::VouchedProbe::Unproven
+                ) {
                     break;
                 }
                 if self.baseline_at_memo(&cache)? {
@@ -1106,6 +1198,7 @@ impl WorkspaceRing {
                     return Ok(told);
                 }
                 Locked::Raced(left) => told |= self.drain(ws_root, Some(left), false),
+                Locked::StalePair => return Ok(told),
             }
         }
         self.state().last_detect = Some(Instant::now());
@@ -1128,7 +1221,6 @@ impl WorkspaceRing {
     /// one: its bytes were read before the door's commit.
     fn drain(&self, ws_root: &fs::WorkspaceRoot, mut ready: Option<Staged>, flocked: bool) -> bool {
         let mut told = false;
-        let mut carried = fs::PreparedBaseline::default();
         loop {
             let (seq, step) = {
                 let mut state = self.state();
@@ -1151,7 +1243,7 @@ impl WorkspaceRing {
             let minted = match ready.take() {
                 Some(staged) if staged.0.is(&step) => staged.1,
                 _ => {
-                    let late = Late::read(ws_root, &step, &carried);
+                    let late = Late::read(ws_root, &step);
                     let still = if late.overtaken() && !flocked {
                         let Ok(lock) = fs::WriteLock::acquire_within(ws_root, DETECT_CADENCE)
                         else {
@@ -1171,11 +1263,15 @@ impl WorkspaceRing {
             };
             let released = {
                 let mut state = self.state();
-                minted.carry(&mut carried, &state.steps_after(seq));
                 let RingState {
                     ring, watch, holes, ..
                 } = &mut *state;
-                let (filled, retired) = wire_serve::watch::fill(ring, watch, seq, &step, minted);
+                let mut settled = BTreeSet::new();
+                for hole in holes.iter_mut().filter(|hole| hole.seq > seq) {
+                    Arc::make_mut(&mut hole.step).rebase(&step, &minted, &mut settled);
+                }
+                let (filled, retired) =
+                    wire_serve::watch::fill(ring, watch, seq, &step, minted, &settled);
                 told |= filled;
                 let ours = holes.front().is_some_and(|hole| hole.seq == seq);
                 let hole = if ours { holes.pop_front() } else { None };
@@ -1183,7 +1279,13 @@ impl WorkspaceRing {
             };
             drop(released);
         }
-        let behind = self.state().watch.behind();
+        // While a place is open its file's old body stays the lagging one: the
+        // step that moves the file next takes the open change to the hooks.
+        let behind = {
+            let state = self.state();
+            let settled = state.holes.is_empty();
+            settled.then(|| state.watch.behind()).flatten()
+        };
         if let Some(behind) = behind {
             let bodies = behind.read(ws_root);
             let retired = self.state().watch.absorb(bodies);
@@ -1269,11 +1371,14 @@ impl WorkspaceRing {
         // Under `.meridian/write.lock`, NEVER run a full-corpus `door_floor_sweep`.
         // Priming and backstop cycles already ran unlocked `door_observation`
         // before taking the flock; run the bounded vouched probe here and track
-        // whether disk currency was vouched under the flock.
-        let vouched = registry
-            .door_observation_vouched(&ws_root.0, cache, DETECT_CADENCE)
-            .is_some();
-        if !full && !vouched {
+        // whether disk currency was vouched under the flock. When only the
+        // unwatched-directory look exceeded `DETECT_CADENCE`, keep the 250 ms
+        // flock bound and still publish what the unlocked pass already staged
+        // (leaving `watch.unread` uncleared because `vouched` is false).
+        let probe = registry.door_observation_probe(&ws_root.0, cache, DETECT_CADENCE);
+        let vouched = matches!(probe, crate::registry::VouchedProbe::Vouched(_));
+        let publishable = vouched || matches!(probe, crate::registry::VouchedProbe::LookTimedOut);
+        if !full && !publishable {
             self.state().last_detect = Some(Instant::now());
             drop(write_lock);
             return Ok(unpublished(work));
@@ -1299,6 +1404,9 @@ impl WorkspaceRing {
 
         let (staged, last) = match work {
             Work::Prime(snapshot) => {
+                if !registry.is_published_prime_pair(&ws_root.0, self, cache) {
+                    return Ok(Locked::StalePair);
+                }
                 let seen = memo_observation(cache)?;
                 #[cfg(test)]
                 park(&self.pause_after_memo_observation);
@@ -1310,7 +1418,12 @@ impl WorkspaceRing {
                 converged(&mut self.state(), &seen.root, &seen.scope);
                 return Ok(Locked::Done { told, left: None });
             }
-            Work::Tell { staged, last } => (staged, last),
+            Work::Tell { staged, last } => {
+                if !registry.is_published_prime_pair(&ws_root.0, self, cache) {
+                    return Ok(Locked::StalePair);
+                }
+                (staged, last)
+            }
         };
         let mut left = None;
         if let Some(staged) = staged {
@@ -1329,7 +1442,7 @@ impl WorkspaceRing {
                 #[cfg(test)]
                 park(&self.pause_after_memo_observation);
                 let retired = {
-                    let mut state = self.state();
+                    let mut state = self.state_to_push();
                     let RingState { ring, watch, .. } = &mut *state;
                     let (step, minted) = *staged;
                     let (_, retired) = wire_serve::watch::publish(ring, watch, &step, minted);
@@ -1374,6 +1487,21 @@ impl WorkspaceRing {
         let (resume, resumed) = std::sync::mpsc::channel();
         *self
             .pause_after_door_observation
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some((announce, resumed));
+        (announced, resume)
+    }
+
+    /// Test seam: arm the one-shot pause after the next prime snapshot, before
+    /// `cycle_locked` acquires `.meridian/write.lock`.
+    #[cfg(test)]
+    pub(crate) fn pause_next_prime_snapshot(
+        &self,
+    ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (announce, announced) = std::sync::mpsc::channel();
+        let (resume, resumed) = std::sync::mpsc::channel();
+        *self
+            .pause_after_prime_snapshot
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some((announce, resumed));
         (announced, resume)
@@ -1449,10 +1577,8 @@ impl WorkspaceRing {
             }
             Follow::Journal(_) | Follow::Whole(_) => None,
         };
-        let awaited = self.awaited();
         let retired = {
-            let mut state = self.state();
-            state.ring.keep_open(awaited);
+            let mut state = self.state_to_push();
             let at_before = state.watch.root() == Some(since);
             state.ring.advance(frame.clone());
             at_before.then(|| match evidence {
@@ -1476,7 +1602,7 @@ impl WorkspaceRing {
         ws_root: &fs::WorkspaceRoot,
         seen: &Observation,
     ) -> Result<bool, Box<ErrorBody>> {
-        let mut state = self.state();
+        let mut state = self.state_to_push();
         let RingState { ring, watch, .. } = &mut *state;
         Ok(wire_serve::watch::reconcile_delta(ws_root, ring, watch, seen)?.is_some())
     }
@@ -1513,7 +1639,7 @@ impl WorkspaceRing {
         ws_root: &fs::WorkspaceRoot,
         root_after: &Root,
         scope: &fs::domain::Scope,
-        moves: &std::collections::BTreeMap<String, Option<[u8; 32]>>,
+        moves: &BTreeMap<String, Option<[u8; 32]>>,
     ) -> (bool, Option<wire_serve::watch::Retired>) {
         let (step, untold) = {
             let mut state = self.state();
@@ -1544,9 +1670,7 @@ impl WorkspaceRing {
         } else {
             None
         };
-        let awaited = self.awaited();
-        let mut state = self.state();
-        state.ring.keep_open(awaited);
+        let mut state = self.state_to_push();
         let RingState {
             ring, watch, holes, ..
         } = &mut *state;
@@ -1591,6 +1715,7 @@ impl WorkspaceRing {
         cache: &Arc<Mutex<fs::DomainCache>>,
         feed: Option<&crate::feed::WorkspaceFeed>,
         deadline: Option<Instant>,
+        allow_cold_fill: bool,
     ) -> std::io::Result<model::MerkleRoot> {
         let baseline = {
             let state = self.state();
@@ -1604,23 +1729,16 @@ impl WorkspaceRing {
         #[cfg(not(test))]
         let force_whole = false;
         let (head, behind) = {
-            let mut memo = fs::lock_within(cache, Some(door_budget(deadline)))?;
-            // A wider premise was refreshed before preparation. Include events
-            // delivered during prep. Loss needs a fresh pass outside the flock.
-            if let Some(feed) = feed {
-                if memo.pending_losses() == 0 {
-                    crate::registry::apply_pending(&ws_root.0, &mut memo, feed);
-                }
-                if memo.pending_losses() > 0 {
-                    return Err(std::io::ErrorKind::WouldBlock.into());
-                }
-            }
-            let head = match memo.overlay_root() {
-                Ok(root) => root,
-                Err(_) => memo.root(ws_root)?,
-            };
+            // Declare `cleanup` before `memo` so even on `?` early return or
+            // unwind, `memo` releases `Mutex<DomainCache>` before `cleanup` drops.
+            let cleanup;
+            let mut memo;
+            (memo, cleanup) = lock_current(ws_root, cache, feed, door_budget(deadline))?;
+            let head = settle_head(&mut memo, ws_root, allow_cold_fill)?;
             memo.mark_overlay_moves();
             let behind = settle_behind(&memo, &head, baseline, force_whole)?;
+            drop(memo);
+            drop(cleanup);
             (head, behind)
         };
         match behind {
@@ -1635,7 +1753,14 @@ impl WorkspaceRing {
                 #[cfg(test)]
                 self.settle_leaves_touched
                     .fetch_add(moves.len(), Ordering::SeqCst);
-                drop(self.settle_on_moved(ws_root, &root, &scope, &moves));
+                let rec = timing::op::phase("write.head.reconcile");
+                let (minted, retired) = self.settle_on_moved(ws_root, &root, &scope, &moves);
+                if !minted && retired.is_some() {
+                    rec.stop_as("write.head.reconcile.deferred");
+                } else {
+                    rec.stop();
+                }
+                drop(retired);
             }
             Some(SettleBehind::Snapshot {
                 root,
@@ -1645,16 +1770,48 @@ impl WorkspaceRing {
                 #[cfg(test)]
                 self.settle_leaves_touched
                     .fetch_add(snapshot.len(), Ordering::SeqCst);
+                let snap = timing::op::phase("write.head.snapshot");
                 let seen = Observation {
                     root,
                     leaves: snapshot.to_string_leaves(),
                     scope,
                 };
-                drop(self.settle_on(ws_root, &seen));
+                snap.stop();
+                let rec = timing::op::phase("write.head.reconcile");
+                let (minted, retired) = self.settle_on(ws_root, &seen);
+                if !minted && retired.is_some() {
+                    rec.stop_as("write.head.reconcile.deferred");
+                } else {
+                    rec.stop();
+                }
+                drop(retired);
             }
         }
         Ok(head)
     }
+}
+
+fn settle_head(
+    memo: &mut fs::DomainCache,
+    ws_root: &fs::WorkspaceRoot,
+    allow_cold_fill: bool,
+) -> std::io::Result<model::MerkleRoot> {
+    let overlay = timing::op::phase("write.head.root");
+    let overlay_root = memo.overlay_root();
+    overlay.stop();
+    if let Ok(root) = overlay_root {
+        return Ok(root);
+    }
+    if !allow_cold_fill {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "workspace memo unfilled under write.lock",
+        ));
+    }
+    let cold = timing::op::phase("write.head.cold");
+    let root = memo.root(ws_root)?;
+    cold.stop();
+    Ok(root)
 }
 
 enum SettleBehind {
@@ -1665,7 +1822,7 @@ enum SettleBehind {
     Moved {
         root: Root,
         scope: fs::domain::Scope,
-        moves: std::collections::BTreeMap<String, Option<[u8; 32]>>,
+        moves: BTreeMap<String, Option<[u8; 32]>>,
     },
     Snapshot {
         root: Root,
@@ -1696,29 +1853,71 @@ fn settle_behind(
     let scope = memo.overlay_scope()?.clone();
     let root = Root(head.0.clone());
     if force_whole || has_blind {
+        let snap = timing::op::phase("write.head.snapshot");
+        let snapshot = memo.leaves_snapshot();
+        snap.stop();
         return Ok(Some(SettleBehind::Snapshot {
             root,
             scope,
-            snapshot: memo.leaves_snapshot(),
+            snapshot,
         }));
     }
+    let plan = timing::op::phase("write.head.snapshot");
     match memo.root_moves_plan(&model::MerkleRoot(base_root.0)) {
-        fs::RootMovesPlan::Ready(moves) => Ok(Some(SettleBehind::Moved {
-            root,
-            scope,
-            moves: string_spelled(moves),
-        })),
-        fs::RootMovesPlan::Fallback(snapshot) => Ok(Some(SettleBehind::Snapshot {
-            root,
-            scope,
-            snapshot,
-        })),
+        fs::RootMovesPlan::Ready(moves) => {
+            let moves = string_spelled(moves);
+            plan.stop_as("write.head.moves");
+            Ok(Some(SettleBehind::Moved { root, scope, moves }))
+        }
+        fs::RootMovesPlan::Fallback(snapshot) => {
+            plan.stop();
+            Ok(Some(SettleBehind::Snapshot {
+                root,
+                scope,
+                snapshot,
+            }))
+        }
     }
 }
 
 enum Follow {
     Journal(fs::OverlayMoves),
     Whole(Result<RawObservation, Box<ErrorBody>>),
+}
+
+/// Lock the memo within `budget`, with the events `feed` has delivered
+/// applied off `Mutex<DomainCache>`. A loss needs a fresh pass outside the
+/// flock, so it refuses. Callers drop the returned [`crate::feed::ApplyCleanup`]
+/// after releasing the [`fs::MemoGuard`].
+fn lock_current<'c>(
+    ws_root: &fs::WorkspaceRoot,
+    cache: &'c Mutex<fs::DomainCache>,
+    feed: Option<&crate::feed::WorkspaceFeed>,
+    budget: Duration,
+) -> std::io::Result<(
+    fs::MemoGuard<'c, fs::DomainCache>,
+    Option<crate::feed::ApplyCleanup>,
+)> {
+    let Some(feed) = feed else {
+        let memo = fs::lock_within(cache, Some(budget))?;
+        return Ok((memo, None));
+    };
+    let apply = timing::op::phase("write.head.feed");
+    let res = crate::registry::apply_pending_if_no_losses_and_lock_memo(
+        &ws_root.0,
+        cache,
+        feed,
+        Some(budget),
+    );
+    apply.stop();
+    let (memo, _applied, cleanup) = res?;
+    if memo.pending_losses() > 0 {
+        drop(memo);
+        drop(cleanup);
+        return Err(std::io::ErrorKind::WouldBlock.into());
+    }
+    let deferred = (!cleanup.is_empty()).then_some(cleanup);
+    Ok((memo, deferred))
 }
 
 fn door_budget(deadline: Option<Instant>) -> Duration {
@@ -1741,8 +1940,10 @@ pub(crate) struct DoorPlane<'a> {
     ws_root: &'a fs::WorkspaceRoot,
     ring: &'a WorkspaceRing,
     cache: &'a Arc<Mutex<fs::DomainCache>>,
-    guard_feed: Option<Arc<crate::feed::WorkspaceFeed>>,
+    guard_feed: Mutex<Option<Arc<crate::feed::WorkspaceFeed>>>,
+    deferred_cleanup: Mutex<Vec<crate::feed::ApplyCleanup>>,
     deadline: Option<Instant>,
+    verify_published: bool,
 }
 
 impl<'a> DoorPlane<'a> {
@@ -1757,49 +1958,90 @@ impl<'a> DoorPlane<'a> {
             ws_root,
             ring,
             cache,
-            guard_feed: None,
+            guard_feed: Mutex::new(None),
+            deferred_cleanup: Mutex::new(Vec::new()),
             deadline: None,
+            verify_published: false,
         }
     }
 
-    /// Observe broad guards outside the flock, where a vouch miss can
-    /// safely walk the tree. File premises read live bytes at commit.
-    pub(crate) fn prepare_guards(
-        mut self,
-        world: Option<&Root>,
-        premises: &[wire_serve::guard::Premise],
-        deadline: Option<Instant>,
-    ) -> std::io::Result<Self> {
-        self.deadline = deadline;
-        let broad = world.is_some()
-            || premises.iter().any(|p| {
-                let Some(scope) = &p.scope else { return true };
-                if scope.is_absolute()
-                    || scope
-                        .components()
-                        .any(|c| c == std::path::Component::ParentDir)
-                {
-                    return false; // The premise checker reports scope_unresolved.
-                }
-                match std::fs::symlink_metadata(self.ws_root.0.join(scope)) {
-                    Ok(meta) => !meta.is_file(),
-                    Err(e) => {
-                        e.kind() != std::io::ErrorKind::NotFound
-                            || scope.extension().is_none_or(|ext| ext != "md")
-                    }
-                }
-            });
-        if broad {
-            // Observation has two waits, the cookie and the memo.
-            let timeout = deadline.map_or(crate::registry::DOOR_COOKIE_TIMEOUT, |end| {
-                crate::registry::DOOR_COOKIE_TIMEOUT
-                    .min(end.saturating_duration_since(Instant::now()) / 2)
-            });
-            self.registry
-                .door_observation(&self.ws_root.0, self.cache, timeout)?;
-            self.guard_feed = self.registry.live_feed(&self.ws_root.0);
+    /// Production door plane for a `(ring, cache)` pair resolved through
+    /// `Registry::door_pair_within` or `Registry::published_pair`: verifies
+    /// once under `.meridian/write.lock` that both halves are still published
+    /// together and refuses `WouldBlock` rather than walking an unfilled memo
+    /// under the flock.
+    pub(crate) fn published(
+        registry: &'a crate::Registry,
+        ws_root: &'a fs::WorkspaceRoot,
+        ring: &'a WorkspaceRing,
+        cache: &'a Arc<Mutex<fs::DomainCache>>,
+    ) -> Self {
+        DoorPlane {
+            registry,
+            ws_root,
+            ring,
+            cache,
+            guard_feed: Mutex::new(None),
+            deferred_cleanup: Mutex::new(Vec::new()),
+            deadline: None,
+            verify_published: true,
         }
-        Ok(self)
+    }
+
+    /// Check under `.meridian/write.lock` that the daemon is not stopping and
+    /// (for published planes) that `(ring, cache)` is still the workspace's
+    /// published pair before any byte lands.
+    pub(crate) fn require_published_pair(&self) -> std::io::Result<()> {
+        if self.registry.is_stopping() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "registry daemon is stopping",
+            ));
+        }
+        if self.verify_published
+            && !self
+                .registry
+                .is_published_pair(&self.ws_root.0, self.ring, self.cache)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "workspace ring or memo replaced before commit",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The splice door's one admission deadline, which bounds every wait.
+    pub(crate) fn until(mut self, deadline: Option<Instant>) -> Self {
+        self.deadline = deadline;
+        self
+    }
+
+    /// Take the events the feed delivers into the settle step and into the
+    /// commit's hold. [`DoorFeed::refresh`] turns this on for a wide guard;
+    /// `remove`, which observes under the flock, turns it on itself.
+    ///
+    /// # Errors
+    /// `WouldBlock` for a memo that is not the published one: it hears of no
+    /// later change, so a guard on the whole tree would hold against an old
+    /// world.
+    pub(crate) fn follow_feed(&self) -> std::io::Result<()> {
+        let feed = match self.registry.published_memo(&self.ws_root.0) {
+            Some((published, feed)) if Arc::ptr_eq(&published, self.cache) => feed,
+            _ => return Err(std::io::ErrorKind::WouldBlock.into()),
+        };
+        *self
+            .guard_feed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = feed;
+        Ok(())
+    }
+
+    fn followed(&self) -> Option<Arc<crate::feed::WorkspaceFeed>> {
+        self.guard_feed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// The run/script/birth plane's delta-mint bracket opening: tries a
@@ -1809,19 +2051,14 @@ impl<'a> DoorPlane<'a> {
     /// `.meridian/write.lock` when the cookie is unproven or the feed is in
     /// doubt (preventing multi-minute `door.floor.cookie_unproven` write-lock
     /// holds). Passes any `guard_feed` and `deadline` captured by
-    /// [`Self::prepare_guards`] to [`WorkspaceRing::settle`] so broad guards
+    /// [`DoorFeed::refresh`](wire_serve::write::DoorFeed::refresh) to [`WorkspaceRing::settle`] so broad guards
     /// still absorb queued feed events and refuse `WouldBlock` on pending
     /// losses even when the cookie misses or the stream is unordered.
     ///
     /// # Errors
     /// [`WorkspaceRing::settle`]'s refusal.
     pub(crate) fn observe(&self) -> std::io::Result<model::MerkleRoot> {
-        if self.registry.is_stopping() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::WouldBlock,
-                "registry daemon is stopping",
-            ));
-        }
+        self.require_published_pair()?;
         let probe = timing::op::phase("door.vouched");
         if self
             .registry
@@ -1834,12 +2071,16 @@ impl<'a> DoorPlane<'a> {
         }
         #[cfg(test)]
         park(&self.ring.pause_after_door_observation);
-        self.ring.settle(
+        let head = timing::op::phase("write.head");
+        let settled = self.ring.settle(
             self.ws_root,
             self.cache,
-            self.guard_feed.as_deref(),
+            self.followed().as_deref(),
             self.deadline,
-        )
+            !self.verify_published,
+        )?;
+        head.stop();
+        Ok(settled)
     }
 
     /// The write door's commit-instant chain head (C1 Option 1, SA R2714):
@@ -1857,23 +2098,90 @@ impl<'a> DoorPlane<'a> {
     /// `WouldBlock` when the memo lock stayed held for the door's budget, or
     /// an I/O failure seeding a cold baseline.
     pub(crate) fn chain_head(&self) -> std::io::Result<model::MerkleRoot> {
-        if self.registry.is_stopping() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::WouldBlock,
-                "registry daemon is stopping",
-            ));
-        }
+        self.require_published_pair()?;
         let phase = timing::op::phase("write.head");
         #[cfg(test)]
         park(&self.ring.pause_after_door_observation);
         let head = self.ring.settle(
             self.ws_root,
             self.cache,
-            self.guard_feed.as_deref(),
+            self.followed().as_deref(),
             self.deadline,
+            !self.verify_published,
         )?;
         phase.stop();
         Ok(head)
+    }
+}
+
+impl wire_serve::write::DoorFeed for DoorPlane<'_> {
+    /// A file on disk is judged on its live bytes and a missing page on its
+    /// absence; every other scope is judged on the memo, so it is observed.
+    /// Without a live feed the observation walks the tree.
+    fn refresh(
+        &self,
+        if_root: Option<&Root>,
+        premises: &[wire_serve::guard::Premise],
+    ) -> std::io::Result<bool> {
+        #[cfg(test)]
+        crate::server::run_during_preparation();
+        let wide = if_root.is_some()
+            || premises.iter().any(|p| {
+                let Some(scope) = &p.scope else { return true };
+                if scope.is_absolute()
+                    || scope
+                        .components()
+                        .any(|c| c == std::path::Component::ParentDir)
+                {
+                    return false; // The premise checker reports scope_unresolved.
+                }
+                match std::fs::symlink_metadata(self.ws_root.0.join(scope)) {
+                    Ok(meta) => !meta.is_file(),
+                    Err(e) => {
+                        e.kind() != std::io::ErrorKind::NotFound
+                            || scope.extension().is_none_or(|ext| ext != "md")
+                    }
+                }
+            });
+        if wide {
+            // A memo that is not the published one hears of no later change;
+            // refuse before walking the tree (P2 of b98de886), and check again
+            // after the observation.
+            self.follow_feed()?;
+            // Observation has two waits, the cookie and the memo.
+            let timeout = self
+                .deadline
+                .map_or(crate::registry::DOOR_COOKIE_TIMEOUT, |end| {
+                    crate::registry::DOOR_COOKIE_TIMEOUT
+                        .min(end.saturating_duration_since(Instant::now()) / 2)
+                });
+            // A wait cut short by this write's own deadline says nothing about
+            // the stream, so it must not put the whole workspace in doubt.
+            let full = timeout == crate::registry::DOOR_COOKIE_TIMEOUT;
+            self.registry
+                .door_observation_as(&self.ws_root.0, self.cache, timeout, full)?;
+            self.follow_feed()?;
+        }
+        #[cfg(test)]
+        crate::server::run_after_refresh();
+        Ok(wide)
+    }
+
+    fn lock<'c>(
+        &self,
+        cache: &'c wire_serve::write::WriteCache,
+        budget: Duration,
+    ) -> std::io::Result<fs::MemoGuard<'c, fs::DomainCache>> {
+        self.require_published_pair()?;
+        let (memo, cleanup) =
+            lock_current(self.ws_root, cache, self.followed().as_deref(), budget)?;
+        if let Some(cleanup) = cleanup {
+            self.deferred_cleanup
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(cleanup);
+        }
+        Ok(memo)
     }
 }
 
@@ -1891,7 +2199,7 @@ impl wire_serve::seq::SeqSink for DoorPlane<'_> {
     /// overlay, so a commit that moved the scope gets its `rescope` here
     /// (wire-contract § A.9).
     fn committed(&self, frame: &DeltaFrame) {
-        let mut memo = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut memo = fs::lock_memo(self.cache);
         let publish = self.prepare_commit(&mut memo);
         drop(memo);
         publish(frame);
@@ -1911,14 +2219,11 @@ impl wire_serve::seq::SeqSink for DoorPlane<'_> {
     }
 }
 
-/// A memo's leaves by String-spelled workspace-relative path.
-type LeafView = std::collections::BTreeMap<String, [u8; 32]>;
-
-/// The overlay journal's movers by String-spelled path, the spelling a
-/// [`LeafView`] keeps: a non-UTF-8 name stays baseline-invisible.
+/// The overlay journal's movers by String-spelled path, the spelling an
+/// [`Observation`] keeps: a non-UTF-8 name stays baseline-invisible.
 fn string_spelled(
     moved: impl IntoIterator<Item = (std::path::PathBuf, Option<[u8; 32]>)>,
-) -> std::collections::BTreeMap<String, Option<[u8; 32]>> {
+) -> BTreeMap<String, Option<[u8; 32]>> {
     moved
         .into_iter()
         .filter_map(|(rel, leaf)| rel.to_str().map(|s| (s.to_owned(), leaf)))
@@ -1997,18 +2302,20 @@ enum Locked {
     },
     /// The corpus or the watch root moved past what was staged.
     Raced(Staged),
+    /// An eviction or reap replaced the ring or memo before the flock was taken.
+    StalePair,
 }
 
 struct RawObservation {
     root: Root,
-    leaves: model::Leaves,
+    leaves: fs::LeafSnapshot,
     scope: fs::domain::Scope,
 }
 
-/// The memo's root, its leaf view and its scope, read under one lock hold so
-/// the root folds exactly those leaves under that scope (merkle-spec §6.7, the
-/// watch plane). The `PathBuf → String` conversion runs AFTER releasing the
-/// memo lock, reusing each `PathBuf`'s heap buffer without copying.
+/// The memo's root, its `O(1)` leaf snapshot and its scope, read under one
+/// lock hold so the root folds exactly those leaves under that scope
+/// (merkle-spec §6.7, the watch plane). Materializing the `String`-keyed
+/// leaf view runs AFTER releasing `Mutex<DomainCache>`.
 ///
 /// # Errors
 /// The memo holds no observation yet.
@@ -2026,20 +2333,15 @@ fn memo_observation(cache: &Arc<Mutex<fs::DomainCache>>) -> Result<Observation, 
 fn raw_observation_at(memo: &fs::DomainCache, root: Root) -> std::io::Result<RawObservation> {
     Ok(RawObservation {
         root,
-        leaves: memo.leaf_digests(),
+        leaves: memo.leaves_snapshot(),
         scope: memo.overlay_scope()?.clone(),
     })
 }
 
 fn into_observation(raw: RawObservation) -> Observation {
-    let leaves: LeafView = raw
-        .leaves
-        .into_iter()
-        .filter_map(|(rel, digest)| rel.into_os_string().into_string().ok().map(|s| (s, digest)))
-        .collect();
     Observation {
         root: raw.root,
-        leaves,
+        leaves: raw.leaves.to_string_leaves(),
         scope: raw.scope,
     }
 }
@@ -2083,6 +2385,7 @@ mod tests {
     use super::*;
     use std::path::Path;
     use std::sync::mpsc;
+    use wire_serve::write::DoorFeed as _;
 
     /// An in-process registry rooted under `tmp` (no socket, no threads).
     fn registry_in(tmp: &Path) -> crate::Registry {
@@ -2151,6 +2454,7 @@ mod tests {
             effects: vec![],
             rescope: None,
             overflow: None,
+            replicated: false,
         }
     }
 
@@ -2582,13 +2886,12 @@ mod tests {
         std::fs::write(&blocker, "").unwrap();
 
         let cache = reg.domain_cache(&ws.0);
-        let plane = DoorPlane::new(&reg, &ws, &ring, &cache)
-            .prepare_guards(Some(&guard), &[], None)
-            .unwrap();
+        let plane = DoorPlane::new(&reg, &ws, &ring, &cache);
+        plane.refresh(Some(&guard), &[]).unwrap();
         let sweeps_before = cache.lock().unwrap().sweeps();
 
-        // Outside edit lands between unlocked `prepare_guards` and under-lock `observe`.
-        write(&ws.0, "b.md", "# B edited after prepare_guards\n");
+        // Outside edit lands between unlocked `refresh` and under-lock `observe`.
+        write(&ws.0, "b.md", "# B edited after refresh\n");
         assert!(reg.note_dirty(&ws.0, &[std::path::PathBuf::from("b.md")]));
 
         let head = plane.observe().unwrap();
@@ -2603,7 +2906,7 @@ mod tests {
         );
 
         // End-to-end BirthDoor::create with stale `if_root` must refuse `RootMismatch`
-        // when the cookie misses and an outside edit lands between `prepare_guards` and flock.
+        // when the cookie misses and an outside edit lands between `refresh` and flock.
         let sink = crate::delta_sink::RingSink::new(&reg, &ws.0);
         let live_ring = reg.ring(&ws.0);
         let (announced, resume) = live_ring.pause_next_door_observation();
@@ -2615,8 +2918,8 @@ mod tests {
             now: None,
             if_root: Some(Root(head.0)),
             dry: false,
-            fields: std::collections::BTreeMap::new(),
-            props: std::collections::BTreeMap::new(),
+            fields: BTreeMap::new(),
+            props: BTreeMap::new(),
         };
         let result = std::thread::scope(|scope| {
             let door = scope.spawn(|| sink.create(&ws, &args));
@@ -2649,12 +2952,11 @@ mod tests {
         std::fs::write(&blocker, "").unwrap();
 
         let cache = reg.domain_cache(&ws.0);
-        let plane = DoorPlane::new(&reg, &ws, &ring, &cache)
-            .prepare_guards(Some(&guard), &[], None)
-            .unwrap();
+        let plane = DoorPlane::new(&reg, &ws, &ring, &cache);
+        plane.refresh(Some(&guard), &[]).unwrap();
         let sweeps_before = cache.lock().unwrap().sweeps();
 
-        // Feed loss occurs between unlocked `prepare_guards` and under-lock `observe`.
+        // Feed loss occurs between unlocked `refresh` and under-lock `observe`.
         cache.lock().unwrap().feed_gen().note_loss("test-overflow");
 
         let err = plane
@@ -2686,16 +2988,11 @@ mod tests {
             scope: Some(std::path::PathBuf::from("area")),
             value: wire_serve::guard::PremiseValue::Absent,
         };
-        let plane = DoorPlane::new(&reg, &ws, &ring, &cache)
-            .prepare_guards(None, &[premise], None)
-            .unwrap();
+        let plane = DoorPlane::new(&reg, &ws, &ring, &cache);
+        plane.refresh(None, &[premise]).unwrap();
         let sweeps_before = cache.lock().unwrap().sweeps();
 
-        write(
-            &ws.0,
-            "area/b.md",
-            "# B edited after folder prepare_guards\n",
-        );
+        write(&ws.0, "area/b.md", "# B edited after folder refresh\n");
         assert!(reg.note_dirty(&ws.0, &[std::path::PathBuf::from("area/b.md")]));
 
         let head = plane.observe().unwrap();

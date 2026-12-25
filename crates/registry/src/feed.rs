@@ -211,7 +211,7 @@ pub enum RescanCause {
 
 /// Which rung of the ladder a cause climbs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Rung {
+pub(crate) enum Rung {
     /// Memo kept; the next observation is the full stat sweep.
     Sweep,
     /// Memo re-derived from disk, committed by swap.
@@ -235,7 +235,7 @@ impl RescanCause {
 
     /// Only a broken stream continuity re-baselines; every other doubt is
     /// covered by the stat sweep the next observation already is.
-    const fn rung(self) -> Rung {
+    pub(crate) const fn rung(self) -> Rung {
         match self {
             Self::InstanceChange => Rung::Rebaseline,
             Self::MissedEvent
@@ -279,6 +279,8 @@ pub(crate) struct WorkspaceFeed {
     /// The next write carries `fetch_add + 1`; sightings max into
     /// [`FeedState::cookie_seen`].
     cookie_serial: AtomicU64,
+    /// [`FeedStats::unproven`].
+    unproven: AtomicU64,
     /// This feed's sentinel-name token ([`cookie_token`]): a sentinel whose
     /// name carries another token is no sighting of this feed.
     cookie_token: String,
@@ -287,6 +289,13 @@ pub(crate) struct WorkspaceFeed {
     helper: std::sync::OnceLock<Arc<helper::HelperLink>>,
     /// [`TAKE_MARK`]'s path in this feed's workspace.
     take_mark: PathBuf,
+    /// Serializes take-and-apply across concurrent callers so a taken pending
+    /// set stays visible to every §6.7 voucher until commit lands in
+    /// `Mutex<DomainCache>`, while `Mutex<DomainCache>` stays free across all
+    /// off-lock disk I/O.
+    ///
+    /// Strict lock order: `(optional write flock) -> apply_gate -> Mutex<DomainCache> -> sync.state`.
+    apply_gate: Mutex<()>,
     /// Test seam: the serial of the last sentinel write that landed.
     #[cfg(test)]
     cookie_written: AtomicU64,
@@ -422,10 +431,10 @@ impl FeedSync {
                             path.strip_prefix(root)
                                 .is_ok_and(|rel| s.rescan_directory(rel, path))
                         });
-                    if !folded {
+                    if folded {
+                        self.answer_parked(&s);
+                    } else {
                         self.overflowed(&mut s, event.info().unwrap_or("the watcher's stream"));
-                    } else if s.doubt.is_some() {
-                        self.cookie.notify_all();
                     }
                     return;
                 }
@@ -471,9 +480,7 @@ impl FeedSync {
                         hints,
                     );
                 }
-                if s.doubt.is_some() {
-                    self.cookie.notify_all();
-                }
+                self.answer_parked(&s);
             }
             Err(err) => {
                 // A watcher error is event loss until proven otherwise.
@@ -579,6 +586,14 @@ impl FeedSync {
         self.cookie_watch_lost.store(true, Ordering::Release);
         s.collapse_from(RescanCause::Overflow, source);
         self.cookie.notify_all();
+    }
+
+    /// Wake the parked barriers when the feed is in doubt: each then answers
+    /// `Unproven` instead of waiting for its own deadline.
+    fn answer_parked(&self, s: &FeedState) {
+        if s.doubt.is_some() {
+            self.cookie.notify_all();
+        }
     }
 
     /// The root watch is gone ([`Self::root_lost`]): collapse once as a
@@ -984,6 +999,9 @@ pub struct FeedStats {
     pub pending: usize,
     /// Whether the pending state is the all-dirty collapse.
     pub all_dirty: bool,
+    /// Barriers that answered [`CookieOutcome::Unproven`]: the caller took the
+    /// floor, or skipped its detect cycle.
+    pub unproven: u64,
     /// Full-tree `.base` walks paid (`base-projection.md` §7): each one a
     /// directory enumeration of the whole root.
     pub base_walks: u64,
@@ -1054,6 +1072,35 @@ pub(crate) enum CookieOutcome {
     /// plan §7 row): a member-candidate cookie would move the very root it
     /// is supposed to vouch for.
     Refused,
+}
+
+/// Verdict of [`WorkspaceFeed::cookie_probe`]: distinguishes a sighted cookie
+/// whose unwatched-directory look exceeded the caller's budget from an
+/// unproven stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProbeOutcome {
+    /// Cookie sighted and every unwatched directory looked at within budget.
+    Seen,
+    /// Cookie sighted (so watched-directory events ahead of it are delivered),
+    /// but the unwatched-directory look ran out of budget.
+    LookTimedOut,
+    /// Cookie was not sighted, doubt is open, or the workspace root is
+    /// unwatched.
+    Unproven,
+}
+
+/// Result of one [`WorkspaceFeed::barrier_attempt`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BarrierAttempt {
+    Seen,
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    LookTimedOut,
+    /// Waiting for the sighting (or Linux cookie re-arm IPC) exhausted this
+    /// attempt's deadline without standing doubt, root loss, or another loss.
+    TimedOut,
+    /// Definite non-timeout stop: standing doubt, root loss, concurrent loss,
+    /// holdoff, I/O error, unwatched root, or helper refusal.
+    Unproven,
 }
 
 impl WorkspaceFeed {
@@ -1151,9 +1198,11 @@ impl WorkspaceFeed {
             unwatched: unwatched::Looks::default(),
             sync,
             cookie_serial: AtomicU64::new(0),
+            unproven: AtomicU64::new(0),
             cookie_token: token,
             helper: std::sync::OnceLock::new(),
             take_mark: workspace.join(COOKIE_DIR).join(TAKE_MARK),
+            apply_gate: Mutex::new(()),
             #[cfg(test)]
             cookie_written: AtomicU64::new(0),
         };
@@ -1354,7 +1403,20 @@ impl WorkspaceFeed {
     /// here would send every write door to the floor for the holdoff's width
     /// whenever a probe's short budget lost a race with delivery.
     pub(crate) fn cookie_probe(&self, workspace: &Path, timeout: Duration) -> CookieOutcome {
-        self.barrier(workspace, Path::new(COOKIE_DIR), timeout, false)
+        self.counted(
+            self.barrier(workspace, Path::new(COOKIE_DIR), timeout, false)
+                .0,
+        )
+    }
+
+    /// Like [`Self::cookie_barrier`] without doubt on timeout, preserving
+    /// [`ProbeOutcome::LookTimedOut`] when the kernel cookie returned and only
+    /// the unwatched-directory look ran out of budget.
+    pub(crate) fn cookie_probe_outcome(&self, workspace: &Path, timeout: Duration) -> ProbeOutcome {
+        self.counted_probe(
+            self.barrier(workspace, Path::new(COOKIE_DIR), timeout, false)
+                .1,
+        )
     }
 
     /// The barrier with its sentinels under an explicit directory — the
@@ -1369,64 +1431,214 @@ impl WorkspaceFeed {
         dir: &Path,
         timeout: Duration,
     ) -> CookieOutcome {
-        self.barrier(workspace, dir, timeout, true)
+        self.counted(self.barrier(workspace, dir, timeout, true).0)
+    }
+
+    /// Count an `Unproven` answer ([`FeedStats::unproven`]).
+    fn counted(&self, outcome: CookieOutcome) -> CookieOutcome {
+        if outcome == CookieOutcome::Unproven {
+            self.unproven.fetch_add(1, Ordering::Relaxed);
+        }
+        outcome
+    }
+
+    /// Count an unproven or timed-out probe answer ([`FeedStats::unproven`]).
+    fn counted_probe(&self, outcome: ProbeOutcome) -> ProbeOutcome {
+        if matches!(outcome, ProbeOutcome::Unproven | ProbeOutcome::LookTimedOut) {
+            self.unproven.fetch_add(1, Ordering::Relaxed);
+        }
+        outcome
+    }
+
+    /// Pre-attempt gate shared by attempt 1 and the single retry: returns
+    /// `Some(losses)` when no doubt, root loss, unwatched root, or holdoff
+    /// already blocks vouching.
+    fn barrier_entry_losses(&self) -> Option<u64> {
+        // Ahead of the wait: arming a whole root holds the watcher's thread,
+        // and no sighting would vouch for that root anyway.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if self.root_unwatched() {
+            return None;
+        }
+        // Read before the sentinel is written: a loss from here on may have
+        // swallowed it.
+        let s = self
+            .sync
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if s.doubt.is_some() {
+            return None;
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if self.sync.root_lost.load(Ordering::Acquire) {
+            return None;
+        }
+        // §6.7 holdoff: a recent timeout already taught the stream is
+        // stalled — answer immediately so the caller floors without
+        // re-paying the timeout; one probe per window re-tests.
+        if s.cookie_timeout_at
+            .is_some_and(|at| at.elapsed() < s.cookie_holdoff)
+        {
+            return None;
+        }
+        Some(s.losses)
     }
 
     /// One barrier; `doubt_on_timeout` decides whether running out of
     /// `timeout` is the named `CookieTimeout` doubt plus the holdoff
     /// ([`Self::cookie_barrier_at`]) or only `Unproven` ([`Self::cookie_probe`]).
+    ///
+    /// When `doubt_on_timeout` is set and `timeout` is non-zero, a timed-out
+    /// first attempt gets one retry inside the same `timeout` budget before
+    /// collapsing to [`RescanCause::CookieTimeout`] and starting the holdoff,
+    /// unless doubt, root loss, holdoff, or a concurrent feed loss landed in
+    /// the meantime.
     fn barrier(
         &self,
         workspace: &Path,
         dir: &Path,
         timeout: Duration,
         doubt_on_timeout: bool,
-    ) -> CookieOutcome {
+    ) -> (CookieOutcome, ProbeOutcome) {
         if member_candidate(dir) || hideable_prefix(dir) {
-            return CookieOutcome::Refused;
+            return (CookieOutcome::Refused, ProbeOutcome::Unproven);
         }
-        // Ahead of the wait: arming a whole root holds the watcher's thread,
-        // and no sighting would vouch for that root anyway.
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        if self.root_unwatched() {
-            return CookieOutcome::Unproven;
-        }
-        // Read before the sentinel is written: a loss from here on may have
-        // swallowed it.
-        let losses = {
-            let s = self
-                .sync
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if s.doubt.is_some() {
-                return CookieOutcome::Unproven;
-            }
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            if self.sync.root_lost.load(Ordering::Acquire) {
-                return CookieOutcome::Unproven;
-            }
-            // §6.7 holdoff: a recent timeout already taught the stream is
-            // stalled — answer immediately so the caller floors without
-            // re-paying the timeout; one probe per window re-tests.
-            if s.cookie_timeout_at
-                .is_some_and(|at| at.elapsed() < s.cookie_holdoff)
-            {
-                return CookieOutcome::Unproven;
-            }
-            s.losses
+        let Some(losses) = self.barrier_entry_losses() else {
+            return (CookieOutcome::Unproven, ProbeOutcome::Unproven);
         };
-        let deadline = Instant::now() + timeout;
+        let start = Instant::now();
+        let deadline = start + timeout;
+        let retry_allowed = doubt_on_timeout && !timeout.is_zero();
+        let first_deadline = if retry_allowed {
+            start + timeout / 2
+        } else {
+            deadline
+        };
+        let mut vouch_serial = None;
+        let outcome = match self.barrier_attempt(
+            workspace,
+            dir,
+            losses,
+            (first_deadline, deadline),
+            &mut vouch_serial,
+            doubt_on_timeout && !retry_allowed,
+        ) {
+            BarrierAttempt::TimedOut if retry_allowed => {
+                if self
+                    .barrier_entry_losses()
+                    .is_none_or(|now_losses| now_losses != losses)
+                {
+                    BarrierAttempt::Unproven
+                } else if Instant::now() >= deadline {
+                    BarrierAttempt::TimedOut
+                } else {
+                    self.barrier_attempt(
+                        workspace,
+                        dir,
+                        losses,
+                        (deadline, deadline),
+                        &mut vouch_serial,
+                        doubt_on_timeout,
+                    )
+                }
+            }
+            other => other,
+        };
+        match outcome {
+            BarrierAttempt::Seen => (CookieOutcome::Seen, ProbeOutcome::Seen),
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            BarrierAttempt::LookTimedOut => (CookieOutcome::Unproven, ProbeOutcome::LookTimedOut),
+            BarrierAttempt::Unproven => (CookieOutcome::Unproven, ProbeOutcome::Unproven),
+            BarrierAttempt::TimedOut if doubt_on_timeout => {
+                self.finish_barrier_timeout(workspace, dir, losses, vouch_serial, deadline)
+            }
+            BarrierAttempt::TimedOut => (CookieOutcome::Unproven, ProbeOutcome::Unproven),
+        }
+    }
+
+    /// Finalize a barrier timeout that exited outside `await_sighting` (e.g.
+    /// Linux cookie re-arm IPC `TimedOut`, or deadline elapsed between
+    /// attempts): re-check `cookie_seen` under the lock before collapsing and
+    /// waking parked barriers.
+    fn finish_barrier_timeout(
+        &self,
+        workspace: &Path,
+        dir: &Path,
+        losses: u64,
+        vouch_serial: Option<u64>,
+        deadline: Instant,
+    ) -> (CookieOutcome, ProbeOutcome) {
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let _ = (workspace, dir, deadline);
+        let mut s = self
+            .sync
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let root_lost = self.sync.root_lost.load(Ordering::Acquire);
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let root_lost = false;
+        if s.doubt.is_none() && !root_lost && s.losses == losses {
+            if vouch_serial.is_some_and(|need| s.cookie_seen >= need) {
+                s.cookie_timeout_at = None;
+                drop(s);
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                {
+                    let sentinel = workspace.join(dir);
+                    return match self.look_at_unwatched(workspace, &sentinel, deadline) {
+                        ProbeOutcome::Seen => (CookieOutcome::Seen, ProbeOutcome::Seen),
+                        ProbeOutcome::LookTimedOut => {
+                            (CookieOutcome::Unproven, ProbeOutcome::LookTimedOut)
+                        }
+                        ProbeOutcome::Unproven => (CookieOutcome::Unproven, ProbeOutcome::Unproven),
+                    };
+                }
+                #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                return (CookieOutcome::Seen, ProbeOutcome::Seen);
+            }
+            s.collapse(RescanCause::CookieTimeout);
+            s.cookie_timeout_at = Some(Instant::now());
+            self.sync.answer_parked(&s);
+        }
+        (CookieOutcome::Unproven, ProbeOutcome::Unproven)
+    }
+
+    /// Execute one barrier attempt bounded by `deadlines.0` (with `deadlines.1`
+    /// as the full barrier deadline for `look_at_unwatched`).
+    ///
+    /// `vouch_serial` holds the first sentinel/fence serial emitted by this
+    /// barrier: a retry accepts `cookie_seen >=` that first serial (both were
+    /// emitted after the barrier began and `losses` is unchanged, §6.7), so a
+    /// lagging watcher that delivers the first sentinel during attempt 2 still
+    /// answers `Seen`. When `collapse_on_timeout` is `true`, an expiry inside
+    /// `await_sighting` collapses `CookieTimeout`, sets holdoff, and wakes
+    /// parked barriers under the same `sync.state` lock hold.
+    fn barrier_attempt(
+        &self,
+        workspace: &Path,
+        dir: &Path,
+        losses: u64,
+        deadlines: (Instant, Instant),
+        vouch_serial: &mut Option<u64>,
+        collapse_on_timeout: bool,
+    ) -> BarrierAttempt {
+        let (attempt_deadline, full_deadline) = deadlines;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let _ = full_deadline;
         let serial = self.cookie_serial.fetch_add(1, Ordering::Relaxed) + 1;
         // On the helper source the barrier is the helper's fence, and no
         // sentinel is written (`docs/fsevents-helper.md` §4). A source that
         // changes under the wait is a collapse, which answers `Unproven`.
         if let Some(link) = self.helper.get().filter(|_| self.on_helper()) {
             if !link.ask(serial) {
-                return CookieOutcome::Unproven;
+                return BarrierAttempt::Unproven;
             }
+            let target = *vouch_serial.get_or_insert(serial);
             let waiting = timing::op::phase("cookie.wait");
-            let outcome = self.await_sighting(serial, losses, deadline, doubt_on_timeout);
+            let outcome =
+                self.await_sighting(target, losses, attempt_deadline, collapse_on_timeout);
             waiting.stop();
             return outcome;
         }
@@ -1438,39 +1650,43 @@ impl WorkspaceFeed {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .arm_gen;
-        let write = cookie_dir_ready(&dir).and_then(|created| {
+        let written: Result<(), BarrierAttempt> = (|| {
+            let created = cookie_dir_ready(&dir).map_err(|_| BarrierAttempt::Unproven)?;
             #[cfg(any(target_os = "linux", target_os = "android"))]
-            if let Err(err) = self.ensure_cookie_watch(&dir, created, gen_before, deadline) {
-                if doubt_on_timeout && is_timeout_err(&err) {
-                    let mut s = self
-                        .sync
-                        .state
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    s.collapse(RescanCause::CookieTimeout);
-                    s.cookie_timeout_at = Some(Instant::now());
-                }
-                return Err(std::io::Error::other(err));
+            if let Err(err) = self.ensure_cookie_watch(&dir, created, gen_before, attempt_deadline)
+            {
+                return Err(if is_timeout_err(&err) {
+                    BarrierAttempt::TimedOut
+                } else {
+                    BarrierAttempt::Unproven
+                });
             }
             #[cfg(not(any(target_os = "linux", target_os = "android")))]
             let _ = created;
-            std::fs::write(&sentinel, serial.to_string())
-        });
-        if write.is_err() {
+            std::fs::write(&sentinel, serial.to_string()).map_err(|_| BarrierAttempt::Unproven)
+        })();
+        if let Err(stop) = written {
             let _ = std::fs::remove_file(&sentinel);
-            return CookieOutcome::Unproven;
+            return stop;
         }
+        let target = *vouch_serial.get_or_insert(serial);
         #[cfg(test)]
         self.cookie_written.fetch_max(serial, Ordering::Relaxed);
         // The slow-op ledger's `cookie.wait` (run-plane § The slow-op line):
         // the wait for the watcher to deliver the sentinel, the bounded one
         // a stalled stream spends in full.
         let waiting = timing::op::phase("cookie.wait");
-        let outcome = self.await_sighting(serial, losses, deadline, doubt_on_timeout);
+        let outcome = self.await_sighting(target, losses, attempt_deadline, collapse_on_timeout);
         waiting.stop();
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let outcome = match outcome {
-            CookieOutcome::Seen => self.look_at_unwatched(workspace, &sentinel),
+            BarrierAttempt::Seen => {
+                match self.look_at_unwatched(workspace, &sentinel, full_deadline) {
+                    ProbeOutcome::Seen => BarrierAttempt::Seen,
+                    ProbeOutcome::LookTimedOut => BarrierAttempt::LookTimedOut,
+                    ProbeOutcome::Unproven => BarrierAttempt::Unproven,
+                }
+            }
             other => other,
         };
         // The sighting reads the path, never the bytes, so removing the
@@ -1572,8 +1788,8 @@ impl WorkspaceFeed {
         serial: u64,
         losses: u64,
         deadline: Instant,
-        doubt_on_timeout: bool,
-    ) -> CookieOutcome {
+        collapse_on_timeout: bool,
+    ) -> BarrierAttempt {
         let mut s = self
             .sync
             .state
@@ -1581,27 +1797,28 @@ impl WorkspaceFeed {
             .unwrap_or_else(PoisonError::into_inner);
         loop {
             if s.doubt.is_some() {
-                return CookieOutcome::Unproven;
+                return BarrierAttempt::Unproven;
             }
             #[cfg(any(target_os = "linux", target_os = "android"))]
             if self.sync.root_lost.load(Ordering::Acquire) {
-                return CookieOutcome::Unproven;
+                return BarrierAttempt::Unproven;
             }
             if s.cookie_seen >= serial {
                 // The stream is live — a standing holdoff was transient.
                 s.cookie_timeout_at = None;
-                return CookieOutcome::Seen;
+                return BarrierAttempt::Seen;
             }
             // Another caller took the doubt before this barrier got the lock.
             if s.losses != losses {
-                return CookieOutcome::Unproven;
+                return BarrierAttempt::Unproven;
             }
             let Some(left) = deadline.checked_duration_since(Instant::now()) else {
-                if doubt_on_timeout {
+                if collapse_on_timeout {
                     s.collapse(RescanCause::CookieTimeout);
                     s.cookie_timeout_at = Some(Instant::now());
+                    self.sync.answer_parked(&s);
                 }
-                return CookieOutcome::Unproven;
+                return BarrierAttempt::TimedOut;
             };
             s = self
                 .sync
@@ -1625,6 +1842,7 @@ impl WorkspaceFeed {
         for path in paths {
             s.insert(path);
         }
+        self.sync.answer_parked(&s);
     }
 
     /// The suspicious-only trigger door (pre-merge ruling 3): mark a rescan
@@ -1637,6 +1855,7 @@ impl WorkspaceFeed {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         s.collapse(cause);
+        self.sync.answer_parked(&s);
     }
 
     /// Off inotify no directory is unwatched.
@@ -1644,6 +1863,112 @@ impl WorkspaceFeed {
     #[allow(clippy::unused_self)]
     pub(crate) const fn enter_unlisted(&self, _memo: &mut fs::DomainCache) {}
 
+    /// Whether any unwatched-directory look is queued for [`Self::enter_unlisted`].
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    pub(crate) const fn has_unwatched_looked(&self) -> bool {
+        false
+    }
+
+    /// Acquire this feed's take-and-apply gate, bounded by `budget` when set.
+    ///
+    /// Never called while holding `Mutex<DomainCache>`, `ring.state`, or any
+    /// registry map lock. Strict lock order:
+    /// `(optional write flock) -> apply_gate -> Mutex<DomainCache> -> sync.state`.
+    ///
+    /// # Errors
+    /// [`std::io::ErrorKind::WouldBlock`] when `budget` elapsed with another
+    /// caller's take-and-apply still in flight.
+    pub(crate) fn lock_apply(
+        &self,
+        budget: Option<Duration>,
+    ) -> std::io::Result<std::sync::MutexGuard<'_, ()>> {
+        let deadline = budget.map(|b| Instant::now() + b);
+        loop {
+            match self.apply_gate.try_lock() {
+                Ok(guard) => return Ok(guard),
+                Err(std::sync::TryLockError::Poisoned(e)) => return Ok(e.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    let step = match (budget, deadline) {
+                        (Some(budget), Some(deadline)) => {
+                            let left = deadline.saturating_duration_since(Instant::now());
+                            if left.is_zero() {
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::WouldBlock,
+                                    format!(
+                                        "feed apply gate stayed held for the whole {budget:?} budget"
+                                    ),
+                                ));
+                            }
+                            Duration::from_millis(1).min(left)
+                        }
+                        _ => Duration::from_millis(1),
+                    };
+                    fs::caller::check()?;
+                    std::thread::sleep(step);
+                }
+            }
+        }
+    }
+
+    /// Non-blocking attempt to acquire `apply_gate`. Used by callers that
+    /// already hold `Mutex<DomainCache>` (such as `apply_pending`) so they
+    /// never invert the `apply_gate -> Mutex<DomainCache>` lock order and
+    /// never call `take()` while an unlocked apply holds uncommitted events.
+    #[cfg(test)]
+    pub(crate) fn try_lock_apply(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
+        match self.apply_gate.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+
+    /// Put an uncommitted taken [`Pending`] back into the feed state before
+    /// releasing `apply_gate` (e.g. when a bounded commit lock expired) so no
+    /// taken event is ever lost and stats are not double-counted.
+    pub(crate) fn requeue_pending(&self, pending: Pending) {
+        let mut s = self
+            .sync
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match pending {
+            Pending::Clean => {}
+            Pending::All(cause) => s.restore_doubt(cause),
+            Pending::Paths(paths) => s.requeue_paths(paths, Vec::new()),
+            Pending::Updates {
+                paths,
+                removed_prefixes,
+            } => s.requeue_paths(paths, removed_prefixes),
+        }
+    }
+
+    /// Re-queue paths skipped at commit due to concurrent write-door overlays
+    /// so the next pass verifies them against disk without inflating `events`.
+    pub(crate) fn requeue_dirty(&self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        let mut s = self
+            .sync
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        s.requeue_paths(paths, Vec::new());
+    }
+
+    /// Whether a background detect cycle should probe unwatched directories
+    /// instead of treating the workspace as quiet on `vouched_quiet_under`.
+    pub(crate) fn unwatched_probe_due(&self) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            self.unwatched_probe_due_inotify()
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            false
+        }
+    }
     /// Take whatever is pending, leaving the set clean.
     ///
     /// On the helper source a take that returns something first writes
@@ -1768,6 +2093,7 @@ impl WorkspaceFeed {
             applied: s.applied,
             pending: s.dirty.len() + s.removed_prefixes.len(),
             all_dirty: s.doubt.is_some(),
+            unproven: self.unproven.load(Ordering::Relaxed),
             base_walks: s.base.walks,
             base_patches: s.base.patches,
             exclusion_walks: s.exclusion.walks,
@@ -2317,6 +2643,34 @@ impl FeedState {
             self.feed.note_loss(&format!("{}: {source}", cause.name()));
         }
     }
+
+    /// Restore an uncommitted doubt collapse without double-counting
+    /// `overflows`/`rescans_total` (already recorded when originally collapsed).
+    fn restore_doubt(&mut self, cause: RescanCause) {
+        self.doubt = Some(match self.doubt {
+            Some(open) if open.rung() >= cause.rung() => open,
+            _ => cause,
+        });
+        self.dirty.clear();
+        self.removed_prefixes.clear();
+    }
+
+    /// Put uncommitted or conflict-skipped paths and prefixes back into the
+    /// pending sets without incrementing `events`.
+    fn requeue_paths(&mut self, paths: Vec<PathBuf>, removed_prefixes: Vec<PathBuf>) {
+        if self.doubt.is_some() {
+            return;
+        }
+        for path in paths {
+            self.dirty.insert(path);
+        }
+        for prefix in removed_prefixes {
+            self.removed_prefixes.insert(prefix);
+        }
+        if self.dirty.len() + self.removed_prefixes.len() > DIRTY_CAP {
+            self.collapse(RescanCause::Overflow);
+        }
+    }
 }
 
 /// Could `rel` ever carry a member digest? The two §12.1 STRUCTURAL floors —
@@ -2668,8 +3022,11 @@ fn relevant(kind: EventKind) -> bool {
 /// fresh memo from disk and commits it by swap, keeping the old memo (and
 /// noting a fresh loss) when the rebuild fails. An apply-time I/O failure
 /// other than absence climbs the sweep rung: a write door between its chain
-/// head and its overlay still holds the memo's baseline. A memo with no observation baseline yet
-/// applies nothing (the cold first pass reads everything anyway).
+/// head and its overlay still holds the memo's baseline. A memo with no
+/// observation baseline yet applies no member overlays; when an unlocked
+/// sweep is already in flight it notes a fresh event loss so the cold sweep
+/// commits and warms the memo without retrying while staying untrusted for
+/// one follow-up warm sweep.
 pub(crate) fn apply(
     root: &fs::WorkspaceRoot,
     cache: &mut fs::DomainCache,
@@ -2744,6 +3101,17 @@ pub(crate) fn apply(
         }
         cache.note_concurrent_membership();
     }
+    // Cold memo (no observation baseline yet): member overlays cannot land,
+    // and any unlocked first sweep already in flight may have read pre-edit
+    // bytes. Note a fresh event loss instead of bumping membership_seq so the
+    // cold sweep still commits and warms the memo (never exhausting its retry
+    // budget under steady writes) while staying Untrusted for one warm sweep.
+    if cache.overlay_scope().is_err() {
+        if cache.sweep_in_flight() && (!paths.is_empty() || !kept_prefixes.is_empty()) {
+            cache.feed_gen().note_loss("cold-sweep-concurrent-update");
+        }
+        return Applied::Members(0);
+    }
     let mut applied = 0u64;
     let paths = match apply_removed_prefixes(root, cache, paths, &kept_prefixes, &mut applied) {
         Ok(paths) => paths,
@@ -2788,9 +3156,624 @@ pub(crate) fn apply(
     Applied::Members(applied)
 }
 
+/// Heavy objects superseded during an unlocked `feed::apply` commit (e.g. a
+/// replaced `DomainCache` on `Rung::Rebaseline`), returned to the caller so
+/// they drop AFTER `Mutex<DomainCache>` is released.
+#[derive(Default)]
+pub(crate) struct ApplyCleanup {
+    dropped_memo: Option<fs::DomainCache>,
+}
+
+impl ApplyCleanup {
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.dropped_memo.is_none()
+    }
+}
+
+impl std::fmt::Debug for ApplyCleanup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApplyCleanup")
+            .field("has_dropped_memo", &self.dropped_memo.is_some())
+            .finish()
+    }
+}
+
+/// Snapshot captured under `Mutex<DomainCache>` before an unlocked
+/// `Rung::Rebaseline` runs `fresh.root(root)` off-lock.
+pub(crate) struct PreparedRebaseline {
+    pub(crate) snap: fs::UnlockedApplySnap,
+    pub(crate) feed_gen: fs::stable::FeedGen,
+}
+
+/// Capture rebaseline inputs under `Mutex<DomainCache>` in `O(1)`.
+pub(crate) fn prepare_rebaseline(cache: &mut fs::DomainCache) -> PreparedRebaseline {
+    PreparedRebaseline {
+        snap: cache.begin_unlocked_apply(),
+        feed_gen: cache.feed_gen(),
+    }
+}
+
+/// Rebuild a fresh `DomainCache` from disk completely off `Mutex<DomainCache>`.
+pub(crate) fn run_rebaseline_off_lock(
+    root: &fs::WorkspaceRoot,
+    feed_gen: fs::stable::FeedGen,
+) -> std::io::Result<fs::DomainCache> {
+    let mut fresh = fs::DomainCache::with_feed(feed_gen);
+    fresh.root(root)?;
+    Ok(fresh)
+}
+
+/// Commit an unlocked `Rung::Rebaseline` under `Mutex<DomainCache>`, preserving
+/// any concurrent write-door overlays and returning the old memo to drop
+/// off-lock.
+pub(crate) fn commit_rebaseline(
+    cache: &mut fs::DomainCache,
+    snap: fs::UnlockedApplySnap,
+    mut fresh: fs::DomainCache,
+    cause: RescanCause,
+) -> (Applied, ApplyCleanup) {
+    match cache.finish_unlocked_apply(snap) {
+        fs::UnlockedApplyDiff::Clean => {}
+        fs::UnlockedApplyDiff::ConcurrentPaths(paths) => {
+            for rel in paths {
+                fresh.preserve_concurrent_leaf(&rel, cache.leaf_digest(&rel));
+            }
+        }
+        fs::UnlockedApplyDiff::Invalidated { .. } => {
+            cache.feed_gen().note_loss(cause.name());
+            return (
+                Applied::Sweep(cause),
+                ApplyCleanup {
+                    dropped_memo: Some(fresh),
+                },
+            );
+        }
+    }
+    fresh.adopt_overlay_journal(cache);
+    let old = std::mem::replace(cache, fresh);
+    (
+        Applied::Rebaselined(cause),
+        ApplyCleanup {
+            dropped_memo: Some(old),
+        },
+    )
+}
+
+/// Release the unlocked-apply guard under `Mutex<DomainCache>` when an
+/// unlocked rebaseline failed on disk.
+pub(crate) fn abort_rebaseline(cache: &mut fs::DomainCache, snap: fs::UnlockedApplySnap) {
+    let _ = cache.finish_unlocked_apply(snap);
+}
+
+/// Snapshot captured under `Mutex<DomainCache>` in `O(1)` before an unlocked
+/// `Pending::Paths` / `Pending::Updates` disk-read phase.
+pub(crate) struct PreparedPathsApply {
+    snap: fs::UnlockedApplySnap,
+    has_baseline: bool,
+    sweep_in_flight: bool,
+    config_touched: bool,
+    config_scope: Option<fs::domain::Scope>,
+    config_fold: Option<[u8; 32]>,
+    leaves_snapshot: Option<fs::LeafSnapshot>,
+    paths: Vec<PathBuf>,
+    kept_prefixes: Vec<PathBuf>,
+}
+
+/// Prepare a paths/prefixes batch under `Mutex<DomainCache>` in `O(1)` (zero
+/// disk I/O, zero map iteration).
+pub(crate) fn prepare_paths_apply(
+    cache: &mut fs::DomainCache,
+    paths: Vec<PathBuf>,
+    kept_prefixes: Vec<PathBuf>,
+) -> PreparedPathsApply {
+    let config_rel = Path::new(fs::domain::DOMAIN_CONFIG_PATH);
+    let config_touched = paths.iter().any(|rel| rel == config_rel)
+        || kept_prefixes.iter().any(|p| config_rel.starts_with(p));
+    let has_baseline = cache.overlay_scope().is_ok();
+    let sweep_in_flight = cache.sweep_in_flight();
+    let snap = cache.begin_unlocked_apply();
+    let (config_scope, config_fold) = if config_touched {
+        let scope = cache.overlay_scope().ok().cloned();
+        let fold = match cache.fold_at(config_rel) {
+            Ok(fs::resident::ScopeFold::Value(d)) => Some(d),
+            _ => None,
+        };
+        (scope, fold)
+    } else {
+        (None, None)
+    };
+    let leaves_snapshot = if has_baseline && (!kept_prefixes.is_empty() || !paths.is_empty()) {
+        Some(cache.leaves_snapshot())
+    } else {
+        None
+    };
+    PreparedPathsApply {
+        snap,
+        has_baseline,
+        sweep_in_flight,
+        config_touched,
+        config_scope,
+        config_fold,
+        leaves_snapshot,
+        paths,
+        kept_prefixes,
+    }
+}
+
+enum OffLockConfigCheck {
+    NotTouched,
+    Echo {
+        digest: [u8; 32],
+        scope: fs::domain::Scope,
+    },
+    Mismatch,
+}
+
+enum OffLockMemberRead {
+    Present([u8; 32]),
+    Echo([u8; 32]),
+    Absent,
+}
+
+/// Off-lock disk-read output ready to commit under `Mutex<DomainCache>`.
+pub(crate) struct OffLockPathsResult {
+    snap: fs::UnlockedApplySnap,
+    config_check: OffLockConfigCheck,
+    prefix_escalation: Option<RescanCause>,
+    enumerated_surviving: bool,
+    unreadable_path: Option<PathBuf>,
+    direct_removes: Vec<PathBuf>,
+    reads: Vec<(PathBuf, OffLockMemberRead)>,
+    original_paths: Vec<PathBuf>,
+    original_prefixes: Vec<PathBuf>,
+}
+
+/// Execute all disk I/O (`read_member_nofollow`, `symlink_metadata`, `blake3`
+/// hashing, domain-config echo check, and removed-prefix expansion) completely
+/// off `Mutex<DomainCache>`.
+pub(crate) fn read_paths_off_lock(
+    root: &fs::WorkspaceRoot,
+    prep: PreparedPathsApply,
+) -> OffLockPathsResult {
+    let PreparedPathsApply {
+        snap,
+        has_baseline,
+        sweep_in_flight,
+        config_touched,
+        config_scope,
+        config_fold,
+        leaves_snapshot,
+        paths,
+        kept_prefixes,
+    } = prep;
+
+    let original_paths = paths.clone();
+    let original_prefixes = kept_prefixes.clone();
+
+    let config_check =
+        check_config_off_lock(root, config_touched, config_fold, config_scope.as_ref());
+    if matches!(config_check, OffLockConfigCheck::Mismatch) {
+        return OffLockPathsResult {
+            snap,
+            config_check,
+            prefix_escalation: None,
+            enumerated_surviving: true,
+            unreadable_path: None,
+            direct_removes: Vec::new(),
+            reads: Vec::new(),
+            original_paths,
+            original_prefixes,
+        };
+    }
+
+    if !has_baseline {
+        return OffLockPathsResult {
+            snap,
+            config_check,
+            prefix_escalation: None,
+            enumerated_surviving: true,
+            unreadable_path: None,
+            direct_removes: Vec::new(),
+            reads: Vec::new(),
+            original_paths,
+            original_prefixes,
+        };
+    }
+
+    let (direct_removes, expanded_paths, enumerated_surviving) = match expand_prefixes_off_lock(
+        root,
+        leaves_snapshot.as_ref(),
+        paths,
+        &kept_prefixes,
+        sweep_in_flight,
+    ) {
+        Ok(expanded) => expanded,
+        Err(cause) => {
+            return OffLockPathsResult {
+                snap,
+                config_check,
+                prefix_escalation: Some(cause),
+                enumerated_surviving: true,
+                unreadable_path: None,
+                direct_removes: Vec::new(),
+                reads: Vec::new(),
+                original_paths,
+                original_prefixes,
+            };
+        }
+    };
+
+    let mut reads = Vec::with_capacity(expanded_paths.len());
+    let mut unreadable_path = None;
+    for rel in expanded_paths {
+        match fs::read_member_nofollow(&root.0, &rel) {
+            Ok(Some(bytes)) => {
+                let digest = model::leaf_digest(&bytes);
+                if leaves_snapshot.as_ref().and_then(|s| s.digest_of(&rel)) == Some(digest) {
+                    reads.push((rel, OffLockMemberRead::Echo(digest)));
+                } else {
+                    reads.push((rel, OffLockMemberRead::Present(digest)));
+                }
+            }
+            Ok(None) => reads.push((rel, OffLockMemberRead::Absent)),
+            Err(_) => {
+                unreadable_path = Some(rel);
+                break;
+            }
+        }
+    }
+
+    OffLockPathsResult {
+        snap,
+        config_check,
+        prefix_escalation: None,
+        enumerated_surviving,
+        unreadable_path,
+        direct_removes,
+        reads,
+        original_paths,
+        original_prefixes,
+    }
+}
+
+fn check_config_off_lock(
+    root: &fs::WorkspaceRoot,
+    config_touched: bool,
+    config_fold: Option<[u8; 32]>,
+    config_scope: Option<&fs::domain::Scope>,
+) -> OffLockConfigCheck {
+    if !config_touched {
+        return OffLockConfigCheck::NotTouched;
+    }
+    let config_rel = Path::new(fs::domain::DOMAIN_CONFIG_PATH);
+    let echo = fs::read_member_nofollow(&root.0, config_rel)
+        .ok()
+        .flatten()
+        .and_then(|bytes| {
+            let digest = model::leaf_digest(&bytes);
+            if config_fold != Some(digest) {
+                return None;
+            }
+            let text = std::str::from_utf8(&bytes).ok()?;
+            let parsed = fs::domain::Scope::markdown(text);
+            if config_scope == Some(&parsed) {
+                Some((digest, parsed))
+            } else {
+                None
+            }
+        });
+    match echo {
+        Some((digest, scope)) => OffLockConfigCheck::Echo { digest, scope },
+        None => OffLockConfigCheck::Mismatch,
+    }
+}
+
+fn expand_prefixes_off_lock(
+    root: &fs::WorkspaceRoot,
+    leaves_snapshot: Option<&fs::LeafSnapshot>,
+    paths: Vec<PathBuf>,
+    kept_prefixes: &[PathBuf],
+    sweep_in_flight: bool,
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>, bool), RescanCause> {
+    if kept_prefixes.is_empty() {
+        return Ok((Vec::new(), paths, true));
+    }
+    let mut direct_removes = Vec::new();
+    let mut expanded_total = paths.len();
+    let mut surviving = Vec::new();
+    let mut enumerated_surviving = true;
+    if let Some(leaves) = leaves_snapshot {
+        for prefix in kept_prefixes {
+            let remaining = DIRTY_CAP.saturating_sub(expanded_total);
+            let members = leaves
+                .members_under_capped(prefix, remaining)
+                .ok_or(RescanCause::Overflow)?;
+            expanded_total = expanded_total.saturating_add(members.len());
+            let abs = root.0.join(prefix);
+            let found = std::fs::symlink_metadata(&abs);
+            // A sweep that runs now leaves this directory to this check, so
+            // the check names every file there, those the memo never held too.
+            if found.as_ref().is_ok_and(std::fs::Metadata::is_dir) {
+                if sweep_in_flight {
+                    let entries = enumerate_new_directory(prefix, &abs)
+                        .map_err(|_| RescanCause::MissedEvent)?;
+                    expanded_total = expanded_total.saturating_add(entries.md.len());
+                    if expanded_total > DIRTY_CAP {
+                        return Err(RescanCause::Overflow);
+                    }
+                    surviving.extend(entries.md);
+                } else {
+                    enumerated_surviving = false;
+                }
+            }
+            let absent = found.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+            if absent {
+                direct_removes.extend(members);
+            } else {
+                surviving.extend(members);
+            }
+        }
+    }
+    if surviving.is_empty() {
+        return Ok((direct_removes, paths, enumerated_surviving));
+    }
+    let mut merged: BTreeSet<PathBuf> = paths.into_iter().collect();
+    merged.extend(surviving);
+    Ok((
+        direct_removes,
+        merged.into_iter().collect(),
+        enumerated_surviving,
+    ))
+}
+
+/// Outcome of committing an [`OffLockPathsResult`] under `Mutex<DomainCache>`.
+pub(crate) enum CommitPathsOutcome {
+    /// Commit completed (or escalated to a sweep). Any `requeue_dirty` paths
+    /// were concurrently overlaid by a write door and must be re-queued into
+    /// the feed before releasing `apply_gate`.
+    Done {
+        applied: Applied,
+        requeue_dirty: Vec<PathBuf>,
+    },
+    /// A concurrent floor sweep, membership change, memo swap, or overlay
+    /// tracker overflow invalidated the prepare baseline; retry unlocked.
+    Retry {
+        paths: Vec<PathBuf>,
+        kept_prefixes: Vec<PathBuf>,
+    },
+}
+
+/// Commit off-lock read results under `Mutex<DomainCache>` (zero disk I/O).
+pub(crate) fn commit_paths_apply(
+    cache: &mut fs::DomainCache,
+    out: OffLockPathsResult,
+) -> CommitPathsOutcome {
+    let config_rel = Path::new(fs::domain::DOMAIN_CONFIG_PATH);
+    let diff = cache.finish_unlocked_apply(out.snap);
+
+    if let Some(early) = verify_commit_config(
+        cache,
+        config_rel,
+        &out.config_check,
+        &diff,
+        &out.original_paths,
+        &out.original_prefixes,
+    ) {
+        return early;
+    }
+
+    let skip = match diff {
+        fs::UnlockedApplyDiff::Clean => None,
+        fs::UnlockedApplyDiff::ConcurrentPaths(paths) => Some(paths),
+        fs::UnlockedApplyDiff::Invalidated { .. } => {
+            return CommitPathsOutcome::Retry {
+                paths: out.original_paths,
+                kept_prefixes: out.original_prefixes,
+            };
+        }
+    };
+
+    // Cold memo (no observation baseline yet): mirror `apply()` (PR #607) so
+    // member overlays cannot land, and if an unlocked first sweep is in flight
+    // we note a fresh event loss instead of bumping `membership_seq` — the
+    // first sweep still commits and warms the memo while staying `Untrusted`
+    // for one warm follow-up sweep.
+    if cache.overlay_scope().is_err() {
+        if cache.sweep_in_flight()
+            && (!out.original_paths.is_empty() || !out.original_prefixes.is_empty())
+        {
+            cache.feed_gen().note_loss("cold-sweep-concurrent-update");
+        }
+        return CommitPathsOutcome::Done {
+            applied: Applied::Members(0),
+            requeue_dirty: Vec::new(),
+        };
+    }
+
+    if let Some(cause) = out.prefix_escalation {
+        cache.feed_gen().note_loss(cause.name());
+        return CommitPathsOutcome::Done {
+            applied: Applied::Sweep(cause),
+            requeue_dirty: Vec::new(),
+        };
+    }
+
+    // A floor sweep started after prepare while a surviving removed prefix was
+    // present; retry so the off-lock phase enumerates every file in that dir.
+    if !out.enumerated_surviving && cache.sweep_in_flight() {
+        return CommitPathsOutcome::Retry {
+            paths: out.original_paths,
+            kept_prefixes: out.original_prefixes,
+        };
+    }
+
+    // `read_paths_off_lock` breaks at the first unreadable path, leaving
+    // trailing `expanded_paths` unread. If a concurrent write door overlaid
+    // that unreadable path (`skip` contains it), retry the whole batch before
+    // mutating the memo or noting `original_prefixes` so no trailing dirty
+    // path is silently dropped.
+    if out
+        .unreadable_path
+        .as_ref()
+        .is_some_and(|p| skip.as_ref().is_some_and(|s| s.contains(p)))
+    {
+        return CommitPathsOutcome::Retry {
+            paths: out.original_paths,
+            kept_prefixes: out.original_prefixes,
+        };
+    }
+
+    let mut applied = 0u64;
+    let mut requeue_dirty = Vec::new();
+    if !apply_commit_entries(
+        cache,
+        out.direct_removes,
+        out.reads,
+        skip.as_ref(),
+        &mut applied,
+        &mut requeue_dirty,
+    ) {
+        return CommitPathsOutcome::Done {
+            applied: Applied::Members(applied),
+            requeue_dirty,
+        };
+    }
+
+    if out.unreadable_path.is_some() {
+        cache
+            .feed_gen()
+            .note_loss(RescanCause::UnreadableMember.name());
+        return CommitPathsOutcome::Done {
+            applied: Applied::Sweep(RescanCause::UnreadableMember),
+            requeue_dirty,
+        };
+    }
+
+    // Only a take applied whole speaks for a directory: on every return above,
+    // a sweep that runs now keeps what it read there.
+    for prefix in &out.original_prefixes {
+        cache.note_concurrent_prefix(prefix);
+    }
+
+    CommitPathsOutcome::Done {
+        applied: Applied::Members(applied),
+        requeue_dirty,
+    }
+}
+
+/// Apply off-lock `direct_removes` and `reads` into `cache`, returning `false`
+/// early when `cache` has no observation baseline yet.
+fn apply_commit_entries(
+    cache: &mut fs::DomainCache,
+    direct_removes: Vec<PathBuf>,
+    reads: Vec<(PathBuf, OffLockMemberRead)>,
+    skip: Option<&BTreeSet<PathBuf>>,
+    applied: &mut u64,
+    requeue_dirty: &mut Vec<PathBuf>,
+) -> bool {
+    for rel in direct_removes {
+        if skip.is_some_and(|s| s.contains(&rel)) {
+            requeue_dirty.push(rel);
+            continue;
+        }
+        if cache.absorb_remove(&rel).is_err() {
+            return false;
+        }
+        *applied += 1;
+    }
+
+    let fast_echo_skip = skip.is_none()
+        && !cache.has_active_unlocked_ops()
+        && !cache.has_collisions()
+        && cache.overlay_scope().is_ok();
+
+    for (rel, read) in reads {
+        if skip.is_some_and(|s| s.contains(&rel)) {
+            requeue_dirty.push(rel);
+            continue;
+        }
+        match read {
+            OffLockMemberRead::Echo(_) if fast_echo_skip => {}
+            OffLockMemberRead::Echo(digest) | OffLockMemberRead::Present(digest) => {
+                if cache.fold_at(&rel) == Ok(fs::resident::ScopeFold::Value(digest)) {
+                    cache.note_concurrent_path(&rel);
+                    continue;
+                }
+                if cache.absorb_leaf(&rel, digest).is_err() {
+                    return false;
+                }
+                *applied += 1;
+            }
+            OffLockMemberRead::Absent => {
+                if cache.absorb_remove(&rel).is_err() {
+                    return false;
+                }
+                *applied += 1;
+            }
+        }
+    }
+    true
+}
+
+fn verify_commit_config(
+    cache: &mut fs::DomainCache,
+    config_rel: &Path,
+    config_check: &OffLockConfigCheck,
+    diff: &fs::UnlockedApplyDiff,
+    original_paths: &[PathBuf],
+    original_prefixes: &[PathBuf],
+) -> Option<CommitPathsOutcome> {
+    match config_check {
+        OffLockConfigCheck::NotTouched => None,
+        OffLockConfigCheck::Echo { digest, scope } => {
+            let still_echo = cache.fold_at(config_rel)
+                == Ok(fs::resident::ScopeFold::Value(*digest))
+                && cache.overlay_scope().ok() == Some(scope);
+            if !still_echo {
+                if matches!(
+                    diff,
+                    fs::UnlockedApplyDiff::Invalidated {
+                        membership_changed: true
+                    }
+                ) {
+                    return Some(CommitPathsOutcome::Retry {
+                        paths: original_paths.to_vec(),
+                        kept_prefixes: original_prefixes.to_vec(),
+                    });
+                }
+                cache.feed_gen().note_loss(RescanCause::DomainConfig.name());
+                return Some(CommitPathsOutcome::Done {
+                    applied: Applied::Sweep(RescanCause::DomainConfig),
+                    requeue_dirty: Vec::new(),
+                });
+            }
+            cache.note_concurrent_membership();
+            None
+        }
+        OffLockConfigCheck::Mismatch => {
+            if matches!(
+                diff,
+                fs::UnlockedApplyDiff::Invalidated {
+                    membership_changed: true
+                }
+            ) {
+                return Some(CommitPathsOutcome::Retry {
+                    paths: original_paths.to_vec(),
+                    kept_prefixes: original_prefixes.to_vec(),
+                });
+            }
+            cache.feed_gen().note_loss(RescanCause::DomainConfig.name());
+            Some(CommitPathsOutcome::Done {
+                applied: Applied::Sweep(RescanCause::DomainConfig),
+                requeue_dirty: Vec::new(),
+            })
+        }
+    }
+}
+
 /// Drop child prefixes subsumed by an ancestor prefix (input is sorted by
 /// `BTreeSet` iteration order).
-fn dedup_sorted_prefixes(removed_prefixes: Vec<PathBuf>) -> Vec<PathBuf> {
+pub(crate) fn dedup_sorted_prefixes(removed_prefixes: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut kept: Vec<PathBuf> = Vec::with_capacity(removed_prefixes.len());
     for prefix in removed_prefixes {
         if kept.last().is_some_and(|last| prefix.starts_with(last)) {
@@ -4774,6 +5757,43 @@ mod tests {
         }
     }
 
+    /// Merkle-spec §6.4: a collapse no event brought, here the backstop's and
+    /// another barrier's own timeout, answers a parked barrier at once.
+    #[test]
+    fn a_collapse_no_event_brought_answers_a_waiting_barrier() {
+        let watched = tempfile::tempdir().unwrap();
+        let root = watched.path().canonicalize().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let elsewhere = elsewhere.path().canonicalize().unwrap();
+        let collapses: [fn(&WorkspaceFeed, &Path); 2] = [
+            |feed, _| feed.rescan(RescanCause::VouchFailure),
+            |feed, elsewhere| {
+                let outcome = feed.cookie_barrier(elsewhere, Duration::from_millis(50));
+                assert_eq!(outcome, CookieOutcome::Unproven);
+            },
+        ];
+        for collapse in collapses {
+            let feed = WorkspaceFeed::start(&root, fs::stable::FeedGen::default()).unwrap();
+            std::thread::scope(|scope| {
+                // The sentinel lands outside the watched root: its event never comes.
+                let waiting = scope.spawn(|| {
+                    let asked = Instant::now();
+                    let outcome = feed.cookie_barrier(&elsewhere, Duration::from_secs(20));
+                    (outcome, asked.elapsed())
+                });
+                while feed.cookie_written() == 0 && !waiting.is_finished() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                // Parked by now, or not yet and then answered without a wake.
+                std::thread::sleep(Duration::from_millis(100));
+                collapse(&feed, &elsewhere);
+                let (outcome, waited) = waiting.join().unwrap();
+                assert_eq!(outcome, CookieOutcome::Unproven);
+                assert!(waited < Duration::from_secs(10), "waited {waited:?}");
+            });
+        }
+    }
+
     /// Merkle-spec §6.4: a loss answers a waiting barrier even when another
     /// caller takes the doubt before the woken barrier gets the lock. One
     /// lock hold stands for that taker.
@@ -5480,6 +6500,172 @@ mod tests {
             "past the holdoff one probe re-tests the stream, and a live \
              watcher clears the mark"
         );
+    }
+
+    /// §6.7 cookie 1-retry: a transient stall that exhausts attempt 1's half
+    /// of the budget recovers on the single retry without collapsing to
+    /// `CookieTimeout` or starting the 60 s holdoff.
+    #[test]
+    fn a_transient_cookie_timeout_recovers_on_retry_without_holdoff() {
+        let watched = tempfile::tempdir().unwrap();
+        let root = watched.path().canonicalize().unwrap();
+        let feed = WorkspaceFeed::start(&root, fs::stable::FeedGen::default()).expect("watcher");
+
+        let (sighted, resume) = feed.park_after_sightings();
+        // Warm up serial 1 so the watcher parks right after sighting it.
+        assert_eq!(
+            feed.cookie_barrier(&root, Duration::from_secs(5)),
+            CookieOutcome::Seen
+        );
+        assert_eq!(sighted.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
+
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| feed.cookie_barrier(&root, Duration::from_millis(800)));
+            // Wait until attempt 1 (serial 2) times out at ~400 ms and the
+            // single retry writes sentinel 3 while the watcher is still parked.
+            let wait_limit = Instant::now() + Duration::from_secs(5);
+            while feed.cookie_written() < 3 && !waiting.is_finished() {
+                assert!(
+                    Instant::now() < wait_limit,
+                    "retry sentinel 3 was never written"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(
+                feed.cookie_written(),
+                3,
+                "attempt 1 (2) must time out and write retry sentinel (3)"
+            );
+            // Release the parked watcher: retry sentinel 3 is sighted.
+            drop(resume);
+            drop(sighted);
+            assert_eq!(
+                waiting.join().unwrap(),
+                CookieOutcome::Seen,
+                "single retry must recover without collapsing"
+            );
+        });
+        assert!(
+            feed.rescan_record().is_empty(),
+            "recovered retry must not record CookieTimeout"
+        );
+        assert!(
+            feed.sync.state.lock().unwrap().cookie_timeout_at.is_none(),
+            "recovered retry must not start holdoff"
+        );
+    }
+
+    /// §6.7 cookie 1-retry (steady lag between half and full budget): when the
+    /// first sentinel (`n`) arrives during attempt 2 while the second sentinel
+    /// (`n + 1`) is never delivered inside the budget, the barrier must still
+    /// answer `Seen` without collapsing to `CookieTimeout` or holdoff.
+    #[test]
+    fn a_lagging_first_sentinel_delivered_during_retry_answers_seen() {
+        let watched = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let root = watched.path().canonicalize().unwrap();
+        let elsewhere_root = elsewhere.path().canonicalize().unwrap();
+        let feed = WorkspaceFeed::start(&root, fs::stable::FeedGen::default()).expect("watcher");
+
+        // Writing under `elsewhere` guarantees the OS watcher delivers neither
+        // sentinel 1 nor sentinel 2 on its own.
+        std::thread::scope(|scope| {
+            let waiting =
+                scope.spawn(|| feed.cookie_barrier(&elsewhere_root, Duration::from_millis(800)));
+            // Wait until attempt 1 (serial 1) times out at ~400 ms and attempt
+            // 2 writes sentinel 2.
+            let wait_limit = Instant::now() + Duration::from_secs(5);
+            while feed.cookie_written() < 2 && !waiting.is_finished() {
+                assert!(
+                    Instant::now() < wait_limit,
+                    "retry sentinel 2 was never written"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(
+                feed.cookie_written(),
+                2,
+                "attempt 1 (1) must time out and write retry sentinel (2)"
+            );
+            // Deliver ONLY sentinel 1; sentinel 2 is never delivered.
+            let prefix = format!("{}-", feed.cookie_token);
+            let sentinel_1 = root.join(COOKIE_DIR).join(format!("{prefix}1"));
+            let event =
+                notify::Event::new(EventKind::Create(CreateKind::File)).add_path(sentinel_1);
+            feed.sync.handle_notify_event(&root, &prefix, Ok(event));
+            assert_eq!(
+                waiting.join().unwrap(),
+                CookieOutcome::Seen,
+                "sighting the first sentinel during attempt 2 must vouch the barrier"
+            );
+        });
+        assert!(
+            feed.rescan_record().is_empty(),
+            "lagging first sentinel must not record CookieTimeout"
+        );
+        assert!(
+            feed.sync.state.lock().unwrap().cookie_timeout_at.is_none(),
+            "lagging first sentinel must not start holdoff"
+        );
+    }
+
+    /// §6.7 cookie 1-retry: a persistent timeout tries exactly once more
+    /// within the same `timeout` budget, then collapses `CookieTimeout` and
+    /// starts the holdoff.
+    #[test]
+    fn a_persistent_cookie_timeout_retries_once_within_budget_then_collapses() {
+        let watched = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let root = watched.path().canonicalize().unwrap();
+        let feed = WorkspaceFeed::start(&root, fs::stable::FeedGen::default()).expect("watcher");
+
+        assert_eq!(
+            feed.cookie_barrier(
+                &elsewhere.path().canonicalize().unwrap(),
+                Duration::from_millis(120)
+            ),
+            CookieOutcome::Unproven
+        );
+        assert_eq!(
+            feed.cookie_written(),
+            2,
+            "persistent timeout must attempt once and retry exactly once"
+        );
+        assert_eq!(feed.rescan_record(), vec![RescanCause::CookieTimeout]);
+        assert!(feed.sync.state.lock().unwrap().cookie_timeout_at.is_some());
+    }
+
+    /// §6.7 cookie 1-retry: a concurrent feed loss during attempt 1 stops
+    /// immediately with no retry and no `CookieTimeout`.
+    #[test]
+    fn a_loss_during_first_attempt_skips_retry_and_cookie_timeout() {
+        let watched = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let root = watched.path().canonicalize().unwrap();
+        let elsewhere_root = elsewhere.path().canonicalize().unwrap();
+        let feed = WorkspaceFeed::start(&root, fs::stable::FeedGen::default()).expect("watcher");
+
+        std::thread::scope(|scope| {
+            let waiting =
+                scope.spawn(|| feed.cookie_barrier(&elsewhere_root, Duration::from_secs(10)));
+            let wait_limit = Instant::now() + Duration::from_secs(5);
+            while feed.cookie_written() < 1 && !waiting.is_finished() {
+                assert!(Instant::now() < wait_limit, "sentinel 1 never written");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            {
+                let mut s = feed.sync.state.lock().unwrap();
+                feed.sync.overflowed(&mut s, "test");
+            }
+            assert_eq!(waiting.join().unwrap(), CookieOutcome::Unproven);
+        });
+        assert_eq!(
+            feed.cookie_written(),
+            1,
+            "a feed loss during attempt 1 must not trigger a retry"
+        );
+        assert_eq!(feed.rescan_record(), vec![RescanCause::Overflow]);
+        assert!(feed.sync.state.lock().unwrap().cookie_timeout_at.is_none());
     }
 
     /// Apply, sweep rung: the memo is KEPT — the next observation re-verifies
@@ -6379,9 +7565,8 @@ mod tests {
         let ring = crate::ring::WorkspaceRing::new(&ws);
         let (guard, _) = ring.prime(&ws, &reg).unwrap();
         let cache = reg.domain_cache(&ws.0);
-        let plane = crate::ring::DoorPlane::new(&reg, &ws, &ring, &cache)
-            .prepare_guards(Some(&guard), &[], None)
-            .unwrap();
+        let plane = crate::ring::DoorPlane::new(&reg, &ws, &ring, &cache);
+        wire_serve::write::DoorFeed::refresh(&plane, Some(&guard), &[]).unwrap();
         let sweeps_before = cache.lock().unwrap().sweeps();
 
         // The collapse lands after a take, before a sweep snapshots losses.
@@ -6428,9 +7613,8 @@ mod tests {
         let ring = crate::ring::WorkspaceRing::new(&ws);
         let (guard, _) = ring.prime(&ws, &reg).unwrap();
         let cache = reg.domain_cache(&ws.0);
-        let plane = crate::ring::DoorPlane::new(&reg, &ws, &ring, &cache)
-            .prepare_guards(Some(&guard), &[], None)
-            .unwrap();
+        let plane = crate::ring::DoorPlane::new(&reg, &ws, &ring, &cache);
+        wire_serve::write::DoorFeed::refresh(&plane, Some(&guard), &[]).unwrap();
 
         reg.live_feed(&ws.0).unwrap().rescan(RescanCause::Overflow);
         cache.lock().unwrap().root(&ws).unwrap();
@@ -6634,5 +7818,352 @@ mod tests {
         assert_eq!(cache.root(&root).unwrap(), baseline);
         assert_eq!(cache.pending_losses(), 0);
         assert_eq!(cache.guard_currency(), fs::stable::GuardCurrency::Trusted);
+    }
+
+    /// Cold memo (`scope_seen` None): applying member edits, removals, or
+    /// removed prefixes while an unlocked first sweep is in flight notes a
+    /// fresh event loss so the sweep commits and warms the memo as `Untrusted`
+    /// without retrying; with no sweep in flight, no spurious loss is noted.
+    #[test]
+    fn cold_apply_notes_loss_only_when_first_sweep_is_in_flight() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::WorkspaceRoot(dir.path().canonicalize().unwrap());
+        std::fs::create_dir_all(root.0.join("d")).unwrap();
+        std::fs::write(root.0.join("a.md"), "# A v1\n").unwrap();
+        std::fs::write(root.0.join("d/x.md"), "# X\n").unwrap();
+
+        // No sweep in flight: taking dirty updates on a cold memo notes no loss.
+        let mut idle = fs::DomainCache::new();
+        assert_eq!(
+            apply(
+                &root,
+                &mut idle,
+                Pending::Paths(vec![PathBuf::from("a.md")])
+            ),
+            Applied::Members(0)
+        );
+        assert_eq!(idle.feed_gen().losses(), 0);
+
+        // Unlocked first sweep in flight: member edit, removal, and removed
+        // prefix each note a loss while letting the cold sweep commit as
+        // Untrusted (no Retry).
+        let mut cache = fs::DomainCache::new();
+        let scope = fs::domain::Scope::load(&root).unwrap();
+        let prep = cache.prepare_root_sweep(&root, scope);
+        let output = prep.run(&root).unwrap();
+        assert_eq!(cache.feed_gen().losses(), 0);
+
+        std::fs::write(root.0.join("a.md"), "# A v2\n").unwrap();
+        assert_eq!(
+            apply(
+                &root,
+                &mut cache,
+                Pending::Paths(vec![PathBuf::from("a.md")])
+            ),
+            Applied::Members(0)
+        );
+        assert_eq!(cache.feed_gen().losses(), 1);
+
+        std::fs::remove_dir_all(root.0.join("d")).unwrap();
+        assert_eq!(
+            apply(
+                &root,
+                &mut cache,
+                Pending::Updates {
+                    paths: Vec::new(),
+                    removed_prefixes: vec![PathBuf::from("d")],
+                },
+            ),
+            Applied::Members(0)
+        );
+        assert_eq!(cache.feed_gen().losses(), 2);
+
+        let commit = cache.try_commit_root_sweep(output).unwrap();
+        assert!(
+            matches!(commit, fs::SweepCommit::Committed(_)),
+            "cold sweep must still commit to warm the memo"
+        );
+        assert!(matches!(
+            cache.guard_currency(),
+            fs::stable::GuardCurrency::Untrusted { .. }
+        ));
+        let disk = fs::domain_snapshot(&root).unwrap().1;
+        assert_eq!(cache.root(&root).unwrap(), disk);
+        assert_eq!(cache.guard_currency(), fs::stable::GuardCurrency::Trusted);
+    }
+
+    /// Review P0 regression guard (red on `64fe86bb`):
+    /// 1. When a removed prefix's directory is gone during an in-flight floor
+    ///    sweep, `commit_paths_apply` calls `note_concurrent_prefix` so the
+    ///    stale floor sweep does not resurrect phantom `Trusted` members.
+    /// 2. When a removed prefix's directory still exists during an in-flight
+    ///    floor sweep (replaced dir), `expand_prefixes_off_lock` enumerates
+    ///    its new files so they are absorbed instead of dropped.
+    #[test]
+    fn unlocked_removed_prefix_notes_concurrent_prefix_and_enumerates_surviving_dir_during_sweep() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::WorkspaceRoot(dir.path().canonicalize().unwrap());
+        std::fs::create_dir_all(root.0.join("gone")).unwrap();
+        std::fs::create_dir_all(root.0.join("sub")).unwrap();
+        std::fs::write(root.0.join("gone/old.md"), "# Old\n").unwrap();
+        std::fs::write(root.0.join("sub/a.md"), "# A\n").unwrap();
+
+        let mut cache = fs::DomainCache::new();
+        let _ = cache.root(&root).unwrap();
+
+        // Case 1: directory removed while an unlocked floor sweep is in flight.
+        // Create `gone/unseen.md` AFTER `cache.root(&root)` so the memo never
+        // held it (and `absorb_remove` never records it in the overlay); only
+        // `note_concurrent_prefix("gone")` prevents the stale sweep from
+        // resurrecting it.
+        std::fs::write(root.0.join("gone/unseen.md"), "# Unseen\n").unwrap();
+        let scope = fs::domain::Scope::load(&root).unwrap();
+        let sweep_prep = cache.prepare_root_sweep(&root, scope);
+        let sweep_out = sweep_prep.run(&root).unwrap();
+
+        std::fs::remove_dir_all(root.0.join("gone")).unwrap();
+        let prep = prepare_paths_apply(&mut cache, Vec::new(), vec![PathBuf::from("gone")]);
+        let out = read_paths_off_lock(&root, prep);
+        let commit = commit_paths_apply(&mut cache, out);
+        assert!(matches!(
+            commit,
+            CommitPathsOutcome::Done {
+                applied: Applied::Members(1),
+                ..
+            }
+        ));
+        assert!(cache.leaf_digest(Path::new("gone/old.md")).is_none());
+        assert!(cache.leaf_digest(Path::new("gone/unseen.md")).is_none());
+
+        // Committing the stale floor sweep must NOT resurrect gone/old.md or
+        // gone/unseen.md.
+        let _ = cache.try_commit_root_sweep(sweep_out).unwrap();
+        assert!(
+            cache.leaf_digest(Path::new("gone/old.md")).is_none(),
+            "stale floor sweep must not resurrect a directory removed under note_concurrent_prefix"
+        );
+        assert!(
+            cache.leaf_digest(Path::new("gone/unseen.md")).is_none(),
+            "stale floor sweep must not resurrect an unseen member under a directory removed with note_concurrent_prefix"
+        );
+
+        // Case 2: directory replaced/surviving while a floor sweep is in flight;
+        // new file under `sub/` must be enumerated and absorbed.
+        let scope2 = fs::domain::Scope::load(&root).unwrap();
+        let sweep_prep2 = cache.prepare_root_sweep(&root, scope2);
+        let _sweep_out2 = sweep_prep2.run(&root).unwrap();
+
+        let new_bytes = b"# Born in replaced dir\n";
+        std::fs::write(root.0.join("sub/new.md"), new_bytes).unwrap();
+        let prep2 = prepare_paths_apply(&mut cache, Vec::new(), vec![PathBuf::from("sub")]);
+        let out2 = read_paths_off_lock(&root, prep2);
+        let commit2 = commit_paths_apply(&mut cache, out2);
+        assert!(matches!(
+            commit2,
+            CommitPathsOutcome::Done {
+                applied: Applied::Members(1),
+                ..
+            }
+        ));
+        assert_eq!(
+            cache.leaf_digest(Path::new("sub/new.md")),
+            Some(model::leaf_digest(new_bytes)),
+            "surviving removed prefix during floor sweep must enumerate and absorb new files"
+        );
+    }
+
+    /// Review P1 regression guard (red on `64fe86bb`):
+    /// When `commit_rebaseline` hits `UnlockedApplyDiff::Invalidated` (e.g. a
+    /// concurrent floor sweep landed while `run_rebaseline_off_lock` ran and
+    /// left `pending_losses() == 0` / `Trusted`), escalating to `Applied::Sweep`
+    /// must call `note_loss(cause.name())` so `pending_losses() > 0` and
+    /// `GuardCurrency::Untrusted` hold until a follow-up sweep lands.
+    #[test]
+    fn commit_rebaseline_invalidated_notes_loss_for_sweep_escalation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::WorkspaceRoot(dir.path().canonicalize().unwrap());
+        std::fs::write(root.0.join("a.md"), "# A v1\n").unwrap();
+
+        let mut cache = fs::DomainCache::new();
+        let _ = cache.root(&root).unwrap();
+        assert_eq!(cache.pending_losses(), 0);
+        assert_eq!(cache.guard_currency(), fs::stable::GuardCurrency::Trusted);
+
+        let prep = prepare_rebaseline(&mut cache);
+        let fresh = run_rebaseline_off_lock(&root, prep.feed_gen).unwrap();
+
+        // A concurrent floor sweep lands and leaves guard currency Trusted.
+        let _ = cache.root(&root).unwrap();
+        assert_eq!(cache.pending_losses(), 0);
+        assert_eq!(cache.guard_currency(), fs::stable::GuardCurrency::Trusted);
+
+        let (applied, _cleanup) =
+            commit_rebaseline(&mut cache, prep.snap, fresh, RescanCause::InstanceChange);
+        assert_eq!(applied, Applied::Sweep(RescanCause::InstanceChange));
+        assert!(
+            cache.pending_losses() > 0,
+            "Invalidated commit_rebaseline must note_loss so pending_losses() > 0"
+        );
+        assert!(matches!(
+            cache.guard_currency(),
+            fs::stable::GuardCurrency::Untrusted { .. }
+        ));
+    }
+
+    /// Review R2 P1 regression guard (red on `5373f654`):
+    /// When `read_paths_off_lock` hits an unreadable path (`EISDIR` on a dir
+    /// occupying a member path) and breaks early, trailing paths in
+    /// `expanded_paths` remain unread. If a concurrent write door overlaid that
+    /// unreadable path (`skip` contains it), `commit_paths_apply` must return
+    /// `CommitPathsOutcome::Retry` with `original_paths` and `original_prefixes`
+    /// instead of returning `Applied::Members` and silently dropping trailing
+    /// dirty paths while `GuardCurrency::Trusted`.
+    #[test]
+    fn commit_paths_apply_retries_whole_batch_when_skipped_unreadable_truncates_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::WorkspaceRoot(dir.path().canonicalize().unwrap());
+        std::fs::write(root.0.join("a.md"), "# A v0\n").unwrap();
+        std::fs::write(root.0.join("b.md"), "# B v0\n").unwrap();
+
+        let mut cache = fs::DomainCache::new();
+        let _ = cache.root(&root).unwrap();
+
+        // Make `a.md` unreadable (`EISDIR`) so `read_paths_off_lock` breaks
+        // before reading `b.md`, while `b.md` has a real pending edit on disk.
+        std::fs::remove_file(root.0.join("a.md")).unwrap();
+        std::fs::create_dir(root.0.join("a.md")).unwrap();
+        let b_new = b"# B v1\n";
+        std::fs::write(root.0.join("b.md"), b_new).unwrap();
+
+        let prep = prepare_paths_apply(
+            &mut cache,
+            vec![PathBuf::from("a.md"), PathBuf::from("b.md")],
+            Vec::new(),
+        );
+        let out = read_paths_off_lock(&root, prep);
+        assert_eq!(out.unreadable_path.as_deref(), Some(Path::new("a.md")));
+        assert!(
+            out.reads.is_empty(),
+            "read_paths_off_lock should break at unreadable a.md before reading b.md"
+        );
+
+        // Concurrent write door overlays `a.md` while off-lock (and restores it
+        // on disk), putting `a.md` into `skip`.
+        std::fs::remove_dir(root.0.join("a.md")).unwrap();
+        let a_door = b"# A door\n";
+        std::fs::write(root.0.join("a.md"), a_door).unwrap();
+        cache
+            .overlay_leaf(Path::new("a.md"), model::leaf_digest(a_door))
+            .unwrap();
+
+        let commit = commit_paths_apply(&mut cache, out);
+        let (retry_paths, retry_prefixes) = match commit {
+            CommitPathsOutcome::Retry {
+                paths,
+                kept_prefixes,
+            } => (paths, kept_prefixes),
+            CommitPathsOutcome::Done {
+                applied,
+                requeue_dirty,
+            } => panic!(
+                "expected Retry so trailing b.md is not dropped when skipped unreadable a.md broke read loop, got Done {{ applied: {applied:?}, requeue_dirty: {requeue_dirty:?} }}"
+            ),
+        };
+        assert_eq!(
+            retry_paths,
+            vec![PathBuf::from("a.md"), PathBuf::from("b.md")]
+        );
+        assert_eq!(retry_prefixes, Vec::<PathBuf>::new());
+
+        // Retrying the returned batch reads and absorbs `b.md`.
+        let prep2 = prepare_paths_apply(&mut cache, retry_paths, retry_prefixes);
+        let out2 = read_paths_off_lock(&root, prep2);
+        let commit2 = commit_paths_apply(&mut cache, out2);
+        assert!(matches!(
+            commit2,
+            CommitPathsOutcome::Done {
+                applied: Applied::Members(_),
+                ..
+            }
+        ));
+        assert_eq!(
+            cache.leaf_digest(Path::new("b.md")),
+            Some(model::leaf_digest(b_new)),
+            "retry after skipped-unreadable abort must apply trailing dirty path b.md"
+        );
+    }
+
+    /// Review R2 P2 regression guard:
+    /// `prepare_paths_apply` must sample `cache.sweep_in_flight()` BEFORE
+    /// `cache.begin_unlocked_apply()` increments `active_sweeps`, so a
+    /// surviving removed prefix does not enumerate unnecessarily when no floor
+    /// sweep is active, and a floor sweep started between `prepare_paths_apply`
+    /// and `commit_paths_apply` triggers `CommitPathsOutcome::Retry` whose
+    /// retry enumerates the surviving directory.
+    #[test]
+    fn commit_paths_apply_retries_when_floor_sweep_starts_mid_apply() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::WorkspaceRoot(dir.path().canonicalize().unwrap());
+        std::fs::create_dir_all(root.0.join("sub")).unwrap();
+        std::fs::write(root.0.join("sub/a.md"), "# A\n").unwrap();
+
+        let mut cache = fs::DomainCache::new();
+        let _ = cache.root(&root).unwrap();
+        assert!(!cache.sweep_in_flight());
+
+        let new_bytes = b"# Born before mid-apply sweep\n";
+        std::fs::write(root.0.join("sub/new.md"), new_bytes).unwrap();
+
+        // Prepare with no floor sweep in flight: `sweep_in_flight` must stay
+        // false, so `read_paths_off_lock` does not enumerate surviving `sub/`.
+        let prep = prepare_paths_apply(&mut cache, Vec::new(), vec![PathBuf::from("sub")]);
+        assert!(
+            !prep.sweep_in_flight,
+            "prepare_paths_apply must sample sweep_in_flight before begin_unlocked_apply"
+        );
+        let out = read_paths_off_lock(&root, prep);
+        assert!(
+            !out.enumerated_surviving,
+            "surviving prefix should not enumerate when no floor sweep was in flight at prepare"
+        );
+
+        // Start a floor sweep between prepare and commit.
+        let scope = fs::domain::Scope::load(&root).unwrap();
+        let _sweep_prep = cache.prepare_root_sweep(&root, scope);
+        assert!(cache.sweep_in_flight());
+
+        let commit = commit_paths_apply(&mut cache, out);
+        let (retry_paths, retry_prefixes) = match commit {
+            CommitPathsOutcome::Retry {
+                paths,
+                kept_prefixes,
+            } => (paths, kept_prefixes),
+            CommitPathsOutcome::Done {
+                applied,
+                requeue_dirty,
+            } => panic!(
+                "expected Retry when floor sweep started mid-apply, got Done {{ applied: {applied:?}, requeue_dirty: {requeue_dirty:?} }}"
+            ),
+        };
+        assert_eq!(retry_paths, Vec::<PathBuf>::new());
+        assert_eq!(retry_prefixes, vec![PathBuf::from("sub")]);
+
+        // Retry sees `sweep_in_flight == true`, enumerates `sub/`, and absorbs `sub/new.md`.
+        let prep2 = prepare_paths_apply(&mut cache, retry_paths, retry_prefixes);
+        assert!(prep2.sweep_in_flight);
+        let out2 = read_paths_off_lock(&root, prep2);
+        assert!(out2.enumerated_surviving);
+        let commit2 = commit_paths_apply(&mut cache, out2);
+        assert!(matches!(
+            commit2,
+            CommitPathsOutcome::Done {
+                applied: Applied::Members(1),
+                ..
+            }
+        ));
+        assert_eq!(
+            cache.leaf_digest(Path::new("sub/new.md")),
+            Some(model::leaf_digest(new_bytes))
+        );
     }
 }

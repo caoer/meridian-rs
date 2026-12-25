@@ -846,7 +846,16 @@ fn vibe_debt(workspace: &Path, rows: &[PinRow]) -> VibeDebt {
             Ok(hits) => hits,
             Err(fail) => return VibeDebt::unknown(store_fail(store, &fail)),
         };
-        let unsettled: Vec<usize> = (0..pins.len()).filter(|&i| !anchored[i]).collect();
+        let refs: Vec<&str> = pins.iter().map(|(oid, _)| oid.as_str()).collect();
+        let info = match repo.object_info(&refs) {
+            Ok(info) => info,
+            Err(fail) => return VibeDebt::unknown(store_fail(store, &fail)),
+        };
+        // Only a blob present in the local ODB can be `PendingAnchor` debt;
+        // skipping absent blobs avoids triggering a history walk for them.
+        let unsettled: Vec<usize> = (0..pins.len())
+            .filter(|&i| !anchored[i] && info[i].is_some())
+            .collect();
         if !unsettled.is_empty() {
             let open: Vec<(&str, &Path)> = unsettled.iter().map(|&i| asks[i]).collect();
             match repo.reached(&open) {
@@ -858,11 +867,6 @@ fn vibe_debt(workspace: &Path, rows: &[PinRow]) -> VibeDebt {
                 Err(fail) => return VibeDebt::unknown(store_fail(store, &fail)),
             }
         }
-        let refs: Vec<&str> = pins.iter().map(|(oid, _)| oid.as_str()).collect();
-        let info = match repo.object_info(&refs) {
-            Ok(info) => info,
-            Err(fail) => return VibeDebt::unknown(store_fail(store, &fail)),
-        };
 
         for (info, reached) in info.into_iter().zip(anchored) {
             let facts = ObjectAnchorFacts {

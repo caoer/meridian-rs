@@ -215,7 +215,7 @@ A connection opens with `hello`: the client names the proto it speaks and itself
   "fingerprint":"b3:74162a12ff0b323b52be37359cf5144fcc254ecf8801958402514a763829b5e9"}}
 ```
 
-`caps` is the complete set; no version sniffing. **v2** and **v3** name two served cap sets, never two constitutions: a frozen v2 session keeps its caps byte-identical, and a negotiated v3 session is pushed the additions this document marks v3-only. Shown: the sixteen-cap core; the daemon's base set (`crates/registry/src/server.rs` `CAPS`) adds `splice.fields`, `run.fields`, `run.ambient` — nineteen (v2 spelling identical minus the fingerprint renames). A negotiated v3 session is pushed twenty-seven more: `read`, `check_write`, `splice.plan_edits`, `splice.pin`, `pin-cross-root`, `splice.pin.proof`, `splice.pin.retire`, `splice.set`, `splice.fields`, `splice.create_rev`, `create`, `remove`, `mounts`, `mounts.primary`, `mounts.alias`, `hello.identity`, `script`, `run`, `run.mode`, `run.input`, `walk`, `sql`, `sql.snapshot.settled`, `sql_worktree`, `pins`, `splice.remove`, `scoped-guards` (§A.3/§A.5/§A.6.6/§A.7/§A.8/§A.10/§A.11/§A.13/§5.4). `wire-serve/src/rev.rs` is the authority; a count here that disagrees is this sentence's defect.
+`caps` is the complete set; no version sniffing. **v2** and **v3** name two served cap sets, never two constitutions: a frozen v2 session keeps its caps byte-identical, and a negotiated v3 session is pushed the additions this document marks v3-only. Shown: the sixteen-cap core; the daemon's base set (`crates/registry/src/server.rs` `CAPS`) adds `splice.fields`, `run.fields`, `run.ambient` — nineteen (v2 spelling identical minus the fingerprint renames). A negotiated v3 session is pushed twenty-eight more: `read`, `check_write`, `splice.plan_edits`, `splice.pin`, `pin-cross-root`, `splice.pin.proof`, `splice.pin.retire`, `splice.set`, `splice.fields`, `splice.create_rev`, `create`, `remove`, `replicate`, `mounts`, `mounts.primary`, `mounts.alias`, `hello.identity`, `script`, `run`, `run.mode`, `run.input`, `walk`, `sql`, `sql.snapshot.settled`, `sql_worktree`, `pins`, `splice.remove`, `scoped-guards` (§A.3/§A.5/§A.6.6/§A.7/§A.8/§A.10/§A.11/§A.13/§A.14/§5.4). `wire-serve/src/rev.rs` is the authority; a count here that disagrees is this sentence's defect.
 
 Field-only amendments are dotted `op.field` strings: `mounts.primary`/`mounts.alias` (the mounts row's primary designation and root alias, §A.5), `splice.fields` (the §A.2.1 middleware passthrough). `pin-cross-root` is a behavior cap on the existing `splice.pin` field (§A.3). `scoped-guards` (a behavior cap, same pattern) covers the whole scoped-premise family: `guards[]` entries' `scope`/`scope_bytes` pairs, the singular `scope` on `splice` (single and set form) and `script`, and the `fingerprint` op's mint arm with its own pair (§4.7, §5.4–§5.7). It is never pushed to a frozen v2 session, and un-negotiated use of any guard-family field refuses `bad_request` at the strict wall. Hello-body `fingerprint` is optional; when present it is the first ambient fingerprint.
 
@@ -245,7 +245,7 @@ The daemon's unix socket, speaking the §3.1 line dialogue, is the **only** wire
 
 ## §4 The op surface
 
-Eleven ops. The § A.3 additions (`read`, `create`, `remove`) and § A.7 `script` land on top, not re-tabled; the five-verb interface maps 1:1 onto the original ten (§4.8). A read op belongs on the wire only when it feeds an action; orientation reads are dashboard-only. `Rung` names the position on §14's rung ladder.
+Eleven ops. The § A.3 additions (`read`, `create`, `remove`), § A.7 `script` and § A.14 `replicate` land on top, not re-tabled; the five-verb interface maps 1:1 onto the original ten (§4.8). A read op belongs on the wire only when it feeds an action; orientation reads are dashboard-only. `Rung` names the position on §14's rung ladder.
 
 | Op | Rung | Class |
 |---|---|---|
@@ -747,12 +747,13 @@ The md rendering is a shipped default template any consumer replaces freely; the
 
 ### §6.5 Crash honesty
 
-The batch writes two files via tmp+fsync+rename each; a crash between the renames can land content without its receipt. Recovery is re-derive (cold rebuild → correct fingerprint, never wrong data), and the lint finds the missing receipt (§13.6).
+The batch writes two files via tmp+fsync+rename each; a crash between the renames can land content without its receipt. The receipt file is compared with its staged pre-image again right before its own rename; when another writer has added to it meanwhile, the content file goes back to its pre-image and the write refuses `write_conflict`. A batch whose rules edit or create other files (§ A.2.1) commits all of them as the set below. Recovery is re-derive (cold rebuild → correct fingerprint, never wrong data), and the lint finds the missing receipt (§13.6).
 
-**A set commit (§4.4 set form) widens the sequence and keeps the posture — in-memory rollback, no journal.** It stages every file, verifies every pre-image, then renames in member order with the receipt **last**. A rename failure mid-sequence (process alive) restores every already-renamed member from its held pre-image bytes, and the error names what failed and what was restored. Two limits:
+**A set commit (§4.4 set form) widens the sequence and keeps the posture — in-memory rollback, no journal.** It stages every file, verifies every pre-image, then renames in member order with the receipt **last**, comparing each file with its pre-image once more right before its own rename. A rename failure mid-sequence (process alive), or a file another writer saved after the first verify, restores every already-renamed member from its held pre-image bytes, and the error names what failed and what was restored. A moved file refuses `write_conflict`, and the other writer's save stands. Three limits:
 
 - a crash mid-sequence can land a prefix of the set (each file still fully old or fully new, since atomic renames never tear; cold rebuild yields the correct fingerprint of whatever landed);
-- the restore can itself fail; the error then lists which files hold the new bytes, so recovery is a statement, never a guess.
+- the restore can itself fail; the error then lists which files hold the new bytes, so recovery is a statement, never a guess. That answer is `io_error`, also when a moved file began the rollback;
+- a member another writer saves after its rename and before the rollback is left as saved, and the error names it: that text may hold the set's edit too.
 
 Because the receipt renames last, a resolvable receipt anchor implies the whole set landed, so the §6.6 collision door is the lost-answer probe for the whole set. This is the multi-file atomic commit.
 
@@ -834,7 +835,7 @@ Laws:
 - File `change ∈ {created, modified, deleted, renamed, unattested}`. `renamed` carries `from_path`; `unattested` (§ A.9's re-scope word) means the file left the attested set — the §12 hash domain — while its bytes remain on disk — v3-only, demoted to `deleted` for a frozen v2 session.
 - Node `change ∈ {added, edited, removed, anchored}`. `anchored` means the node moved solely by gaining an anchor id — a byte verdict, never an intent; content change plus a new anchor stays `edited`. v3-only, demoted to `edited` for a frozen v2 session.
 - Node entries name the **deepest section containing each changed byte range**; ancestor section revs change implicitly (rev = span hash), are re-readable via `toc`, never duplicated into the delta.
-- External changes (a human editing in Obsidian) produce deltas with `actor`/`now` **absent** — the engine never invents identity or time. `seq` is assigned at detection. Wire write doors hold the workspace tree lock for the commit instant only (loading, validating, checking record-scoped tokens against live file bytes, and staging + fsyncing temp files outside the lock for single-record writes) and take `root_before` from the chain's settled head. A whole-root or folder guard requires a fresh observation before preparation. The daemon applies pending changes, using the disk floor outside the write lock if the feed cannot vouch for the result. At commit it settles the head with any further pending changes before checking the guard. File-only guards check live file bytes, and writes without premises re-check their pre-lock loaded bytes at commit (refusing `write_conflict` on drift). Both keep the direct chain-head path. An outside change the memo holds past the root last told comes first: the door's settle step gives it a `seq` ahead of the commit's, in its own actor-absent Delta, and the commit's Delta chains onto that settled head. A small one is told inside the door. A larger one, or one whose file is still mid-write, only takes its number there, and the daemon mints its Delta right after, off the tree lock. The commit's `root_after` folds that head with the commit's own leaves alone: a change the shared memo absorbs between the head and the fold is never folded into it, and the detector tells it after the commit in its own Delta. **One order.** The frames of a subscription are one chain: each `root_before` is the `root_after` of the frame before it, the first one's is the acked root, and once the daemon has caught up the last `root_after` is the corpus as it stands. No subscriber is served a frame while one numbered before it is unminted, and a `sub` acked in between is acked ahead of it, so it receives both. A commit is told once, by its actor, and no `rules/hook` runs on it (§ A.2). In a Delta minted after its file was overwritten, that file's row carries no `file_rev_after` and no `nodes`: the later Delta that tells the overwriting bytes carries them. Where a commit did the overwriting, the hooks take the file as the commit left it, so an outside change under a commit still reaches them. The daemon gives up no numbered change a subscriber waits for while the ring holds at most 4096 places; a subscription whose next frame has left the ring is closed, and its cursor answers `fingerprint_unknown` → resync, never a stream with a gap. If a commit's file is overwritten from outside before the daemon re-read it, the outside Delta that follows has no `file_rev_before` for it and may name nodes the commit wrote. A change a reader observes after the settle step, while the door still holds the workspace, is told by the detector after the commit. An outside edit to the very file the commit writes is not told apart: the commit's row compares the bytes the door loaded with the bytes it wrote, so nodes the outside edit moved before that load are not named. The detector observes states, not writes: external writes inside one detect cycle are one change, and bytes returned to their previous value inside one cycle are no change.
+- External changes (a human editing in Obsidian) produce deltas with `actor`/`now` **absent** — the engine never invents identity or time. `seq` is assigned at detection. Wire write doors hold the workspace tree lock for the commit instant only (loading, validating, checking record-scoped tokens against live file bytes, and staging + fsyncing temp files outside the lock for single-record writes) and take `root_before` from the chain's settled head. A whole-root or folder guard requires a fresh observation, made after preparation and right before the write lock. The daemon applies pending changes, using the disk floor outside the write lock if the feed cannot vouch for the result. At commit it applies any further pending changes, compares the write's own targets with their live bytes, checks every guard and lands the files in one hold of the shared memo, so no change the memo takes in can pass between the check and the write. What stays outside such a guard is an outside edit to another file that lands after the observation has passed that file and whose event has not reached the daemon by the commit: no live feed, a directory the watcher does not cover, or a live feed that has not delivered it yet. File-only guards check live file bytes, and writes without premises re-check their pre-lock loaded bytes at commit (refusing `write_conflict` on drift). Both keep the direct chain-head path. An outside change the memo holds past the root last told comes first: the door's settle step gives it a `seq` ahead of the commit's, in its own actor-absent Delta, and the commit's Delta chains onto that settled head. A small one is told inside the door. A larger one, or one whose file is still mid-write, only takes its number there, and the daemon mints its Delta right after, off the tree lock. The commit's `root_after` folds that head with the commit's own leaves alone: a change the shared memo absorbs between the head and the fold is never folded into it, and the detector tells it after the commit in its own Delta. **One order.** The frames of a subscription are one chain: each `root_before` is the `root_after` of the frame before it, the first one's is the acked root, and once the daemon has caught up the last `root_after` is the corpus as it stands. No subscriber is served a frame while one numbered before it is unminted, and a `sub` acked in between is acked ahead of it, so it receives both. A commit is told once, by its actor, and no `rules/hook` runs on it (§ A.2). In a Delta minted after its file was overwritten, that file's row carries no `file_rev_after` and no `nodes`: the later Delta that tells the overwriting bytes carries them. Where a commit did the overwriting, the hooks take the file as the commit left it, so an outside change under a commit still reaches them. A frame or a numbered change a live subscription was not served yet stays on the ring past its 256, up to 4096; a subscription whose next frame has left the ring is closed, and its cursor answers `fingerprint_unknown` → resync, never a stream with a gap. If a commit's file is overwritten from outside before the daemon re-read it, the outside Delta that follows has no `file_rev_before` for it and may name nodes the commit wrote. A change a reader observes after the settle step, while the door still holds the workspace, is told by the detector after the commit. An outside edit to the very file the commit writes is not told apart: the commit's row compares the bytes the door loaded with the bytes it wrote, so nodes the outside edit moved before that load are not named. The detector observes states, not writes: external writes inside one detect cycle are one change, and bytes returned to their previous value inside one cycle are no change.
 
 ### §7.2 Node-grain at birth
 
@@ -1124,7 +1125,7 @@ Worked at **S0**, writing `meridian/domain.md` in the forms §0.3 prints. `draft
 2. **Staleness:** no lag bounds, ever (§10.1). `as_of_fingerprint` may trail `live_fingerprint` at any moment; `require_fingerprint` refuses, it does not synchronize.
 3. **Storage re-probe posture:** on major dependency bumps (pulldown-cmark fork rebase, blake3 major, any ratified view engine's format), conformance packs and measured envelopes are re-probed, never assumed to carry — the app-oracle re-probe rule extended to every measured claim.
 4. **Conformance unknowns are pack-pinned, never asserted:** stage-1 duplicate-basename tie-break, embed depth-cap constant, app version drift — pinned as `obsidian-compat@1.12.7` answers at default settings, re-generated per app version via the live oracle (`obsidian eval`). Pack and manual: `crates/testsuite/data/gt/obsidian-compat/`, replacing hand-frozen resolution fixtures.
-5. **Root-history ring bound 256:** older ranges answer `fingerprint_unknown` → full resync. Re-derive, never serve wrong data.
+5. **Root-history ring bound 256** (up to 4096 while a live subscription was not served what is on it, §7.1): older ranges answer `fingerprint_unknown` → full resync. Re-derive, never serve wrong data.
 6. **Crash window in two-file batches** (§6.5): content-without-receipt is possible; loud via lint, recovered via re-root.
 7. **No-self-rooting** (§6.2): receipts structurally cannot carry their own `fingerprint_after`.
 8. **`_` block ids:** the single ruled charset (§2.4) makes any `_`-bearing id unaddressable as a strict anchor (loud `bad_request`). No re-id migration ships; the implementation owns the mint-guard and the frozen-fixture exemption; the app's treatment of legacy ids stays pack-pinned.
@@ -1455,23 +1456,30 @@ it is `mrd daemon`.
 - **The drain.** Before raising `quiesce` (while callers keep being served
   and the listener keeps accepting), the resident takes its background-pass
   lock, waits out any `sql_compaction` look, refreshes subscribed observations
-  unlocked (without taking `.meridian/write.lock`), and then closes currently
-  idle sql caches (so DuckDB checkpointing and buffer-pool release run without
-  holding callers, with no observation warm left to reopen them before
-  `quiesce`; active stores proceed to `quiesce` so overlapping queries never
-  livelock handover). It then raises `quiesce`: stops accepting and stops
-  reading new request lines; each connection parks when its request in flight
-  is answered. A caller in that span is held, never refused: a connect waits
-  in the listener's queue and a request line waits in its socket buffer. Under
-  `quiesce`, the 5 s bound (`DRAIN_BOUND`) covers waiting for in-flight
-  requests, the subscribed-ring flush (bounded `cycle_gate` wait and, when a
-  live ordered feed can vouch, deadline-checked observation; a workspace whose
-  feed cannot vouch — failed watcher, unordered stream, or cookie holdoff —
-  lets its single unavoidable floor walk finish so handover still lands), and
-  push flush; past 5 s the resident abandons
-  the try and serves on. Closing any sql cache that stayed open past
-  preparation (`close_sql_stores`) runs synchronously before the grant without
-  a wall-clock cut.
+  unlocked (without taking `.meridian/write.lock`), checkpoints every open sql
+  cache that is retired or has uncheckpointed writes or a non-empty WAL (one
+  store at a time outside `sql_stores`, pausing snapshot reads on that store
+  only while draining its active reads up to `DRAIN_BOUND` so overlapping SQL
+  queries cannot livelock, and running `CHECKPOINT` under the SQL memory
+  escalation policy without holding non-SQL callers or other workspaces' SQL
+  queries), and then closes currently idle clean sql caches. It then raises
+  `quiesce`: stops accepting and stops reading new request lines; each
+  connection parks when its request in flight is answered. A caller in that
+  span is held, never refused: a connect waits in the listener's queue and a
+  request line waits in its socket buffer. Under `quiesce`, the 5 s bound
+  (`DRAIN_BOUND`) covers waiting for in-flight requests, the subscribed-ring
+  flush (bounded `cycle_gate` wait and, when a live ordered feed can vouch,
+  deadline-checked observation; a workspace whose feed cannot vouch — failed
+  watcher, unordered stream, or cookie holdoff — lets its single unavoidable
+  floor walk finish so handover still lands), and push flush; past 5 s the
+  resident abandons the try and serves on. Closing open sql caches under
+  `quiesce` (`close_clean_sql_stores`) runs only when every open cache is idle
+  and known clean (live, no uncheckpointed writes, empty or absent WAL), so no
+  `DuckDB` checkpoint runs while callers are held. If a cache is still in use
+  or became dirty between preparation and `quiesce`, the resident refuses
+  (`busy: "a sql cache in use"`), resumes parked callers immediately,
+  checkpoints the dirty cache(s) outside `quiesce`, and lets the successor ask
+  again.
 - **The commit.** The successor answers `{"adopted":true}`; the resident
   answers `{"released":true}` and exits 0 without saving and without removing
   the socket, pidfile or pointer. It ends the process without freeing its
@@ -1824,8 +1832,8 @@ guarded put):**
   workspace memo before taking the write lock. This entry wait has a longer
   budget than the wait inside the lock. Ordinary single-file splices have
   one 8 s admission deadline from dispatch, including up to 6 s for entry,
-  guard observation, preparation and middleware retries. The daemon reserves
-  the memo and checks the deadline before the first rename. If time runs
+  guard observation, preparation and middleware retries. The daemon takes
+  the memo, checks the deadline and judges the guards before the first rename. If time runs
   out before admission it returns `workspace_busy` and commits nothing.
   The remaining 2 s of a 10 s client request are headroom for commit and
   delivery. Filesystem and transport latency can still exceed that headroom.
@@ -1943,9 +1951,12 @@ guarded put):**
   retarget each named edge, then resend.
 - **Verification and unlink are one critical section:** referential verification,
   `if_file_rev` CAS and unlink all run under the workspace write flock, so no
-  cooperating writer lands a link in a TOCTOU window. Editors that never take
+  cooperating writer lands a link in a TOCTOU window. Right before the unlink,
+  after every wait, the live bytes are compared with the bytes those checks
+  read, and a difference refuses `cas_mismatch`. Editors that never take
   the flock (a human's editor, raw `rm`) stay outside every write door's
-  serialization — the residual every door carries.
+  serialization between that compare and the unlink — the residual every door
+  carries.
 - **No `force`, by ruling.** No `force` field; strict decode refuses a frame
   carrying one. Deletion is the one irreversible op, so the one door with no
   escape hatch — the forced-birth precedent applied to death. A stale rev →
@@ -2089,14 +2100,13 @@ containment law):**
   resident generation's fold). Sampling the head before reading the bytes
   forbids serving an older body under a newer root, so a world-guarded
   `splice` carrying that token cannot overwrite a concurrent door write.
-- At commit under the write lock, a world-guarded write (`if_fingerprint` /
-  `if_root` or a root-scoped `guards[]` entry) also compares each target
-  record's live on-disk leaf digest against the resident memo and absorbs any
-  unabsorbed outside edit on that target before checking the world guard, so
-  an unabsorbed outside edit on the target record refuses
-  `fingerprint_mismatch` instead of being overwritten. Unabsorbed outside
-  edits on unrelated records stay outside the world guard until the feed
-  absorbs them (§7.1).
+- At commit under the write lock, a write whose root or folder guard
+  (`if_fingerprint` / `if_root` or a `guards[]` entry) covers its target also
+  compares that target's live on-disk leaf digest against the resident memo and
+  absorbs any unabsorbed outside edit before checking the guard, so an
+  unabsorbed outside edit on the target record refuses `fingerprint_mismatch`
+  instead of being overwritten. This holds on every write door, with or without
+  a pin. Which outside edits to other records a guard sees: §7.1.
 - After a write-door commit (`splice`, `create`, `remove`), the chain head
   already reflects the commit, so `fingerprint` equals `fingerprint_after` and
   a subsequent world-guarded `splice` commits. After an outside edit on disk
@@ -3796,10 +3806,13 @@ projection, with only the pages that differ projected again. It exists for
 - **It holds nothing.** The worktree becomes no workspace: no registration, no
   watch, no engine, no cache. The overlay lives in connection-private temp
   tables and goes with the call; `sql.duckdb` is not written for the worktree.
-- **What it reads**: the bound workspace's entry path (§ A.11) supplies a
-  pinned generation. Then the worktree is walked under its own
-  `meridian/domain.md`, every member is read and hashed, and the leaves are
-  compared with the generation's. No stat is trusted.
+- **What it reads**: the worktree is walked under its own
+  `meridian/domain.md` and every member is read and hashed. No stat is trusted.
+  Only then does the bound workspace's entry path (§ A.11) supply the
+  generation the leaves are compared with, and the store is synced to it and the
+  read opened at once, as `sql` does. So a generation another caller publishes
+  while the worktree is read is never put back, and no read of the store is open
+  for as long as a tree takes to read.
 - **What it projects again**: every member whose bytes differ or that the
   generation lacks; and every unchanged page with a link, frontmatter link or
   pin that spells a name or alias the difference added or took away. A page the
@@ -3830,8 +3843,17 @@ projection, with only the pages that differ projected again. It exists for
 | `answers[]` | one per query, in request order: `{columns[], rows[], row_count, error?}` with § A.11's cell and error laws. A failing statement fails its own answer alone |
 
 A `worktree` that is not an absolute directory path → `bad_path`; an unreadable
-domain or member → `io_error`; the entry path's refusals are § A.11's. A caller
-that leaves ends its statement, as in § A.11.
+domain or member → `io_error`; a query that runs out of the held store's shared
+memory refuses `io_error` rather than answering in `answers[].error`; the entry
+path's refusals are § A.11's. A caller that leaves ends its statement, as in
+§ A.11. None of these is a verdict on the worktree: the bound workspace's own
+fault refuses here too. A retry-class refusal (`recovery: "retry"`:
+`corpus_warming`, `lock_timeout`, `workspace_busy`, `corpus_race`) is waited
+out within its bound rather than building a corpus beside the daemon —
+`corpus_warming` is refused before the worktree is read, so polling up to
+`WEDGE_CAP` is cheap, while busy refusals after the tree read take few retries.
+Only a non-retry refusal, a spent retry bound, a lost exchange, or
+`over_limit: true` falls back to building the worktree in-process.
 
 ### A.12 Rooted refs at every page-taking door
 
@@ -3904,13 +3926,16 @@ second copy of a corpus the daemon already holds. Workspace-bound, as § A.10
   — every reading but the ones below, `--commit-gate` and armed query checks
   included — dial the resident daemon and follow the § A.10 ladder: the
   in-process build serves a workspace no daemon serves and is voiced on stderr;
-  a daemon that accepted the connection is waited on or refuses, and no corpus
-  is built beside it. Before attaching a workspace, `mrd check` queries the
-  daemon's registered workspace list (`list`) and rides the daemon only when
-  the daemon already holds that workspace; a one-shot check never registers a
-  second corpus, watcher, or SQL store in the shared daemon. A path-scoped
-  check in an unregistered git worktree asks the daemon's held checkout of the
-  same repository for its armed queries through § A.11.1. When
+  for a held workspace, a daemon that accepted the connection is waited on or
+  refuses, and no corpus is built beside it. Before attaching a workspace,
+  `mrd check` queries the daemon's registered workspace list (`list`) and rides
+  the daemon only when the daemon already holds that workspace; a one-shot
+  check never registers a second corpus, watcher, or SQL store in the shared
+  daemon. A path-scoped check in an unregistered git worktree asks the daemon's
+  held checkout of the same repository for its armed queries through § A.11.1,
+  waiting out retry-class refusals within their bound before falling back to
+  the in-process build only on `over_limit`, a non-retry refusal, a spent retry
+  bound, or a lost exchange. When
   armed queries fire on a held workspace, `mrd check` runs them through the
   resident daemon's § A.11 `sql` door on its default entry-current lane
   (refusing any non-entry-current state word, a missing `_meridian_view.base_fold`
@@ -3955,6 +3980,72 @@ domain → `io_error`, never the default domain. `corpus_warming` and
 **The staleness triple does not apply**, as § A.10: the rows are served at one
 borrow of the warmed engine, and each row's `hash` and `color` are what a
 caller re-checks.
+
+### A.14 `replicate` — a peer desk's committed bytes
+
+One workspace lives on several desks, each with its own daemon. A record one
+desk committed reaches the others as whole-file bytes that already carry the
+pins that desk's engine minted. `replicate` lands those bytes verbatim. Every
+other door keeps the law that `meridian-lock` bytes change only as the pin the
+call itself minted (§ A.3).
+
+- **Request** `{"id":…,"op":"replicate","path":…,"body":…,
+  "if_file_rev":… | "if_absent":true,"rev":…,"actor":…?,"now":…?}`:
+  strict-decoded, v3-only at dispatch, cap `replicate` at op grain; v2 →
+  `unknown_op`, frozen v2 caps byte-identical. `body` is the whole file. `now`
+  is RFC 3339, validated never generated (§9). No `dry`: no rule runs, so
+  nothing can change the bytes. No `force`. A death or a rename on a peer is
+  not this op's.
+- **Who sends it:** the process that receives peers' records, for bytes a peer's
+  engine committed. The op and its capability are the whole admission: no
+  agent-facing door (`put`, `mrd put`, `mrd pin`, `script`, `run`) sends it, and
+  every one of them meets the lock artifact guard.
+- **The premise is mandatory, and it is the source's:** exactly one of
+  `if_file_rev`, the file rev the writing desk's commit replaced (its
+  `file_rev_before`), or `if_absent: true` when that commit was the birth.
+  Neither → `guard_required`; both → `bad_request`. A caller never sends a rev
+  it just read from the local file without knowing that the writing desk's
+  bytes descend from it: such a premise always holds and overwrites an edit
+  made here. The door judges it under the write flock against the live bytes.
+- **`rev` is mandatory: the file rev the writing desk's engine answered.** A
+  `body` that does not hash to it was cut or changed on the way: `bad_request`.
+- **Bytes that already stand here** under a premise that holds answer ok with
+  equal fingerprints, no `seq` and no Delta (§7.1). Under a premise that moved
+  they answer `cas_mismatch` with `actual` equal to `rev`: the caller counts
+  that as landed.
+- **One hold.** Staging and its fsync run before the write flock. Under it, one
+  hold of the shared memo covers the premise, the rename and the overlay, as at
+  every door (merkle-spec §6.1), inside the request's one deadline.
+- **What still judges the write:** path confinement and the machinery floor, as
+  for `create`, and the binding law: a rule page armed on this desk is
+  `binding_break`, because its attestation is this desk's own.
+- **What does not run:** the lock artifact guard, the `@fp` strip, the
+  stored-form translation, middleware (§ A.2.1), def conformance and the armed
+  conventions. They judged the write on the desk that took it, and a rule that
+  changed bytes here would fork the record.
+- **The Delta is an ordinary one** (§7.1): one file, `created` or `modified`,
+  `actor` and `now` as sent, on the same ring and `seq` as every other write;
+  `sql`, `pins` and `walk` see the bytes like a splice's. Its frame carries
+  `"replicated": true` beside `delta`, v3-additive and absent on every other
+  frame, so a subscriber can tell a write made here from one that was made and
+  told on another desk: it does not push such a write on, and an effect that
+  must happen once for the fleet does not run on it.
+- **Response** `{"path","file_rev_before"?,"file_rev_after",
+  "fingerprint_before","fingerprint_after","seq"?}`; `file_rev_before` is
+  absent on a birth. A caller that lost the answer reads the file: at `rev`, it
+  landed.
+- **`recovery` tells a refusal that never passes here from one to retry:**
+  `retry` and `refresh` can pass later; `bad_path` and `binding_break` are this
+  desk's own state, and the page reaches it through git.
+- **Refusal codes, complete:** `bad_request` (fix — `rev`, both premises, field
+  wall) · `guard_required` (fix) · `bad_path` (fix) · `binding_break`
+  (fix) · `cas_mismatch{expected,actual}` (refresh — the local file moved, or
+  the path of an `if_absent` is occupied) · `file_not_found` (env — nothing
+  stands at the path of an `if_file_rev`) · `write_conflict` (refresh — a
+  writer outside the flock landed between the check and the rename) ·
+  `workspace_busy` · `corpus_warming` (retry) · `invalid_utf8{path,message}`
+  (env — the local file) · `io_error{cause}` (env). In every one of them
+  nothing was written.
 
 ## § B. Process
 

@@ -983,8 +983,10 @@ fn finish_adopted_rings(
             continue;
         }
         let ring = registry.ring(&entry.workspace);
-        ring.seed_pending_frames(&entry.pending_frames);
+        // Marked first: the frames then have a reader about to come for them,
+        // and stay past the ring's bound.
         ring.mark_handover_pending();
+        ring.seed_pending_frames(&entry.pending_frames);
     }
 }
 
@@ -3086,6 +3088,7 @@ fn push_loop(
     probe.set_read_timeout(Some(PUSH_TICK))?;
     let ws_root = fs::WorkspaceRoot(ws.to_path_buf());
     let mut delivered = from_seq;
+    guard.served(delivered);
     // R2b: zero frames written for this long ⇒ drop. Any frame resets it.
     let mut last_write = Instant::now();
     // A handed-over daemon ends its subs: the client's redial reaches the
@@ -3116,6 +3119,7 @@ fn push_loop(
         }
         writer.flush()?;
         if wrote {
+            guard.served(delivered);
             ring.note_delivered(delivered);
             pushing.note_delivered(delivered);
         }
@@ -3639,6 +3643,7 @@ fn serve_wire(
                     | Op::SpliceSet { .. }
                     | Op::Create { .. }
                     | Op::Remove { .. }
+                    | Op::Replicate { .. }
                     | Op::Sub { .. }
             )
             .then(fs::caller::hold);
@@ -3831,14 +3836,12 @@ fn dispatch_read(
             // (`SeqSink::committed`), so no detect cycle can re-tell this
             // write as external between commit and record, and it keeps the
             // watcher baseline at the ring tip (`ring::DoorPlane`).
-            let ring = registry.ring(ws);
             let entry_timeout = deadline.map_or(DOOR_COOKIE_TIMEOUT, |end| {
                 SPLICE_ENTRY_TIMEOUT.min(end.saturating_duration_since(Instant::now()))
             });
-            let cache = write_door_memo(registry, ws, entry_timeout)?;
-            let plane = crate::ring::DoorPlane::new(registry, &ws_root, &ring, &cache)
-                .prepare_guards(args.if_root.as_ref(), &args.premises, deadline)
-                .map_err(|e| wire_serve::write::door_memo_refusal(&e))?;
+            let (ring, cache) = write_door_pair(registry, ws, entry_timeout)?;
+            let plane = crate::ring::DoorPlane::published(registry, &ws_root, &ring, &cache)
+                .until(deadline);
             let observe = || plane.chain_head();
             let sql_world = crate::mw_sql::ResidentSql::new(registry, ws, &cache);
             let out = wire_serve::write::splice_until(
@@ -3850,6 +3853,7 @@ fn dispatch_read(
                     cache: &cache,
                     observe: &observe,
                     sql_world: Some(&sql_world),
+                    feed: Some(&plane),
                 }),
                 deadline,
             )?;
@@ -3884,11 +3888,8 @@ fn dispatch_read(
                 force: force.unwrap_or(false),
             };
             // Sink records inside the flock (`SeqSink::committed`) — see `Op::Splice`.
-            let ring = registry.ring(ws);
-            let cache = write_door_memo(registry, ws, DOOR_COOKIE_TIMEOUT)?;
-            let plane = crate::ring::DoorPlane::new(registry, &ws_root, &ring, &cache)
-                .prepare_guards(args.if_root.as_ref(), &args.premises, None)
-                .map_err(|e| wire_serve::write::door_memo_refusal(&e))?;
+            let (ring, cache) = write_door_pair(registry, ws, DOOR_COOKIE_TIMEOUT)?;
+            let plane = crate::ring::DoorPlane::published(registry, &ws_root, &ring, &cache);
             let observe = || plane.chain_head();
             let out = wire_serve::write::splice_set_with_cache(
                 &ws_root,
@@ -3899,6 +3900,7 @@ fn dispatch_read(
                     cache: &cache,
                     observe: &observe,
                     sql_world: None,
+                    feed: Some(&plane),
                 }),
             )?;
             Ok(out.body)
@@ -3930,11 +3932,8 @@ fn dispatch_read(
             };
             // Birth is a root advance — owes the chain a seq. Sink records
             // inside the flock (`SeqSink::committed`) — see `Op::Splice`.
-            let ring = registry.ring(ws);
-            let cache = write_door_memo(registry, ws, DOOR_COOKIE_TIMEOUT)?;
-            let plane = crate::ring::DoorPlane::new(registry, &ws_root, &ring, &cache)
-                .prepare_guards(args.if_root.as_ref(), &[], None)
-                .map_err(|e| wire_serve::write::door_memo_refusal(&e))?;
+            let (ring, cache) = write_door_pair(registry, ws, DOOR_COOKIE_TIMEOUT)?;
+            let plane = crate::ring::DoorPlane::published(registry, &ws_root, &ring, &cache);
             let observe = || plane.chain_head();
             let sql_world = crate::mw_sql::ResidentSql::new(registry, ws, &cache);
             let out = wire_serve::write::create_with_cache(
@@ -3946,6 +3945,7 @@ fn dispatch_read(
                     cache: &cache,
                     observe: &observe,
                     sql_world: Some(&sql_world),
+                    feed: Some(&plane),
                 }),
             )?;
             Ok(wire_serve::write::create_response(path, &out))
@@ -3971,6 +3971,46 @@ fn dispatch_read(
                 dry: dry.unwrap_or(false),
             };
             crate::remove_op::serve(registry, ws, &args)
+        }
+        // § A.14 a peer desk's committed bytes, v3-only; numbered on the same
+        // ring as `splice`.
+        Op::Replicate {
+            path,
+            body,
+            rev,
+            if_file_rev,
+            if_absent,
+            actor,
+            now,
+        } if v3 => {
+            let deadline = Instant::now() + SPLICE_ADMISSION;
+            let args = wire_serve::write::ReplicateArgs {
+                path: path.clone(),
+                body,
+                rev,
+                if_file_rev,
+                if_absent: if_absent.unwrap_or(false),
+                actor,
+                now,
+            };
+            let ws_root = fs::WorkspaceRoot(ws.to_path_buf());
+            let (ring, cache) = write_door_pair(registry, ws, SPLICE_ENTRY_TIMEOUT)?;
+            let plane = crate::ring::DoorPlane::published(registry, &ws_root, &ring, &cache)
+                .until(Some(deadline));
+            let observe = || plane.chain_head();
+            let out = wire_serve::write::replicate(
+                &ws_root,
+                Some(&plane),
+                &args,
+                Some(wire_serve::write::ResidentDoor {
+                    cache: &cache,
+                    observe: &observe,
+                    sql_world: None,
+                    feed: Some(&plane),
+                }),
+                Some(deadline),
+            )?;
+            Ok(wire_serve::write::replicate_response(path, &out))
         }
         // I4 pre-flight mints no root. Use the same live pre-image loader
         // as splice. The verdict discovers definition layers from target.
@@ -4114,6 +4154,7 @@ fn dispatch_read(
         | Op::CheckWrite { .. }
         | Op::Create { .. }
         | Op::Remove { .. }
+        | Op::Replicate { .. }
         | Op::SpliceSet { .. }
         | Op::Walk { .. }
         | Op::Pins
@@ -4368,8 +4409,22 @@ const SPLICE_ADMISSION: Duration = Duration::from_secs(8);
 /// With a 10 s client deadline this leaves 2 s for settle and 2 s for work.
 const SPLICE_ENTRY_TIMEOUT: Duration = Duration::from_secs(6);
 
+/// Resolve `(ring, memo)` as one published pair and ensure the memo is filled
+/// before taking `.meridian/write.lock`. A timeout or concurrent eviction here
+/// can report a definite refusal because the door has moved no bytes.
+pub(crate) fn write_door_pair(
+    registry: &Registry,
+    ws: &Path,
+    timeout: Duration,
+) -> Result<crate::registry::DoorPair, Box<ErrorBody>> {
+    registry
+        .door_pair_within(ws, Some(timeout), false)
+        .map_err(|e| wire_serve::write::door_memo_refusal(&e))
+}
+
 /// Bind the memo to the workspace ring before the write lock. A timeout here
 /// can report a definite refusal because the door has moved no bytes.
+#[cfg(test)]
 pub(crate) fn write_door_memo(
     registry: &Registry,
     ws: &Path,
@@ -4701,6 +4756,45 @@ pub(crate) fn warm_err_to_wire(e: &io::Error) -> Box<ErrorBody> {
     let mut err = ErrorBody::new(ErrorCode::IoError);
     err.cause = Some(e.to_string());
     Box::new(err)
+}
+
+#[cfg(test)]
+thread_local! {
+    static DURING_PREPARATION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    static AFTER_REFRESH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Install a one-shot hook that runs on this thread when the next write door
+/// has prepared its write and is about to observe its guards: another writer
+/// during preparation. Production has no hook.
+#[cfg(test)]
+pub(crate) fn during_preparation(hook: impl FnOnce() + 'static) {
+    DURING_PREPARATION.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[cfg(test)]
+pub(crate) fn run_during_preparation() {
+    let hook = DURING_PREPARATION.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// [`during_preparation`]'s twin right after the guards were observed and
+/// before the flock: only an event the feed holds can tell this edit.
+#[cfg(test)]
+fn after_refresh(hook: impl FnOnce() + 'static) {
+    AFTER_REFRESH.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[cfg(test)]
+pub(crate) fn run_after_refresh() {
+    let hook = AFTER_REFRESH.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
 }
 
 #[cfg(test)]

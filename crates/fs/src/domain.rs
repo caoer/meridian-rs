@@ -23,7 +23,7 @@ use std::ops::Bound;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use crate::listing::scan_tree;
+use crate::listing::{Posture, scan_tree};
 use crate::{IgnoredListings, Listings, WorkspaceRoot};
 
 /// The legacy custom-ignore config file. Not markdown ⇒ never in its own
@@ -465,28 +465,33 @@ pub fn build_fallback_index_from(
     kept: &Listings,
 ) -> (FallbackIndex, IgnoredListings, u64) {
     let phase = timing::op::phase("exclusion.walk");
-    let scan = scan_tree(&kept.prior(), &root.0, true, |rel_dir, entries| {
-        let mut files: Vec<Arc<str>> = Vec::new();
-        let mut subdirs = Vec::new();
-        for entry in entries {
-            // A non-UTF-8 name can never match a UTF-8 target.
-            let Some(name) = entry.name.to_str().filter(|name| !dot_segment(name)) else {
-                continue;
-            };
-            let rel = rel_dir.join(name);
-            if entry.is_dir {
-                // No pruning of custom-ignored directories: their files are
-                // exactly what this index exists to find.
-                subdirs.push(rel);
-            } else if entry.is_file
-                && domain.exclusion(&rel).is_some()
-                && let Some(rel) = rel.to_str()
-            {
-                files.push(Arc::from(rel));
+    let scan = scan_tree(
+        &kept.prior(),
+        &root.0,
+        Posture::Lenient,
+        |rel_dir, entries| {
+            let mut files: Vec<Arc<str>> = Vec::new();
+            let mut subdirs = Vec::new();
+            for entry in entries {
+                // A non-UTF-8 name can never match a UTF-8 target.
+                let Some(name) = entry.name.to_str().filter(|name| !dot_segment(name)) else {
+                    continue;
+                };
+                let rel = rel_dir.join(name);
+                if entry.is_dir {
+                    // No pruning of custom-ignored directories: their files are
+                    // exactly what this index exists to find.
+                    subdirs.push(rel);
+                } else if entry.is_file
+                    && domain.exclusion(&rel).is_some()
+                    && let Some(rel) = rel.to_str()
+                {
+                    files.push(Arc::from(rel));
+                }
             }
-        }
-        (files, subdirs)
-    });
+            (files, subdirs)
+        },
+    );
     let mut by_name: BTreeMap<Arc<str>, Vec<Arc<str>>> = BTreeMap::new();
     let mut paths = BTreeSet::new();
     for path in scan.found.into_iter().flat_map(|(_, files)| files) {
@@ -981,12 +986,16 @@ fn is_markdown(p: &Path) -> bool {
     p.extension().is_some_and(|e| e.eq_ignore_ascii_case("md"))
 }
 
-/// Read a file that may legitimately not exist. `None` is absence; every other
-/// I/O failure stays an error rather than degrading into "no config", which
-/// would silently widen the attested surface on an unreadable file.
+/// Read a file that may legitimately not exist without waiting on a FIFO,
+/// socket, or device. `None` is absence; every other I/O failure (including
+/// `ENXIO` for a non-regular file) stays an error rather than degrading into
+/// "no config", which would silently widen the attested surface on an
+/// unreadable file.
 fn read_optional(path: &Path) -> io::Result<Option<String>> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => Ok(Some(text)),
+    match crate::read_regular_nonblock(path) {
+        Ok(bytes) => String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
@@ -1736,5 +1745,57 @@ mod tests {
                 "char arm: {pat:?} against {name:?}"
             );
         }
+    }
+
+    /// A pipe at `meridian/domain.md` or `mdfs_config.yaml` is refused by
+    /// `Scope::load` without waiting (never treated as absent, which would
+    /// widen the hash domain), while a symlink to a regular config file still
+    /// loads.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_as_the_domain_config_is_refused_not_awaited() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+
+        for rel in [DOMAIN_CONFIG_PATH, CONFIG_FILE_NAME] {
+            let dir = tempfile::tempdir().unwrap();
+            let ws = dir.path().to_path_buf();
+            std::fs::create_dir_all(ws.join("meridian")).unwrap();
+            let pipe_path = ws.join(rel);
+            let c = std::ffi::CString::new(pipe_path.as_os_str().as_bytes()).unwrap();
+            // SAFETY: `c` is a NUL-terminated path.
+            assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0);
+            let ws_t = ws.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(Scope::load(&WorkspaceRoot(ws_t)));
+            });
+            let res = rx.recv_timeout(std::time::Duration::from_secs(3));
+            if res.is_err() {
+                let _ = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&pipe_path);
+            }
+            let err = res
+                .unwrap_or_else(|_| panic!("the config pipe {rel} holds Scope::load"))
+                .expect_err("a config pipe must be refused, not treated as absent");
+            assert_eq!(
+                err.raw_os_error(),
+                Some(libc::ENXIO),
+                "{rel}: unexpected error: {err}"
+            );
+        }
+
+        // A symlink to a regular domain config still loads.
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().to_path_buf();
+        std::fs::create_dir_all(ws.join("meridian")).unwrap();
+        let real = ws.join("real-domain.md");
+        std::fs::write(&real, "---\nignore:\n  - \"scratch/**\"\n---\n# Domain\n").unwrap();
+        symlink(&real, ws.join(DOMAIN_CONFIG_PATH)).unwrap();
+        let scope = Scope::load(&WorkspaceRoot(ws)).expect("symlink to regular config loads");
+        assert_eq!(scope.config, Some(DOMAIN_CONFIG_PATH));
+        assert!(!scope.domain.contains(Path::new("scratch/a.md")));
     }
 }

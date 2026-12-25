@@ -277,7 +277,7 @@ impl policy::MwWorld for DoorWorld<'_> {
             .unwrap_or_else(PoisonError::into_inner);
         let bytes = read_files
             .entry(path.to_owned())
-            .or_insert_with(|| std::fs::read(self.root.0.join(path)).ok())
+            .or_insert_with(|| fs::read_regular_nonblock(&self.root.0.join(path)).ok())
             .clone();
         bytes.and_then(|b| String::from_utf8(b).ok())
     }
@@ -346,7 +346,7 @@ fn disk_docs(root: &fs::WorkspaceRoot) -> Result<model::Docs, String> {
         let Some(rel_str) = rel.to_str() else {
             continue;
         };
-        let Ok(bytes) = std::fs::read_to_string(root.0.join(&rel)) else {
+        let Ok(bytes) = fs::read_regular_nonblock_to_string(&root.0.join(&rel)) else {
             continue;
         };
         docs.insert(rel_str.to_owned(), Arc::new(doc_of(rel_str, &bytes)));
@@ -485,5 +485,38 @@ mod tests {
         assert_eq!(builds(), 2);
         world_of(&world);
         assert_eq!(builds(), 3, "the call after a spending one builds afresh");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_holds_no_door_world_read() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+        let pipe = dir.path().join("pipe.md");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&pipe)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let root_call = root.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let world = DoorWorld::new(&root_call);
+            let _ = tx.send(world.read("pipe.md"));
+        });
+        let res = rx.recv_timeout(std::time::Duration::from_secs(3));
+        if res.is_err() {
+            let _ = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&pipe);
+        }
+        assert_eq!(
+            res.expect("a FIFO holds DoorWorld::read"),
+            None,
+            "a FIFO must read as None without waiting"
+        );
     }
 }

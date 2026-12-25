@@ -426,14 +426,27 @@ cached 32-byte fold, a dirty bit, a `last_seq` stamp (§6.3).
   chain's current head (`DoorPlane::chain_head`) from the resident memo without
   a cookie barrier or whole-tree observation (seeding the baseline once if the
   memo is cold), settles a primed watcher baseline if a reader already advanced
-  the memo, re-checks `if_root` against the chain head, re-checks scoped
-  premises and the target file's pre-lock loaded bytes (refusing `write_conflict`
+  the memo, and then commits in **one memo hold**. In that hold it applies the
+  feed's pending events, reads the live bytes of every target a guard covers and
+  absorbs what the memo has not seen, checks `if_root` and every scoped premise,
+  re-checks the target's pre-lock loaded bytes (refusing `write_conflict`
   if the file moved, even with no token), atomically renames the pre-staged temp
-  file, overlays its written leaves onto the memo, folds `root_after` (~21 µs),
-  allocates `seq`, and emits the Delta and receipt. A root or folder premise also requires a
-  fresh observation before preparation. The feed barrier and any floor run
-  outside the flock. The guarded settle absorbs further pending changes
-  before comparing the premise. A file-only write checks live record bytes
+  file, overlays its written leaves onto the memo and folds `root_after`. The
+  memo is let go only then, so no reader can move it between check and rename;
+  `seq`, the Delta and the receipt follow under the flock. Every door commits
+  this way (`splice` with or without a pin or retire, `splice_set`, `create`,
+  `remove`, `lock_write`). The wait for the hold is bounded by the splice's
+  admission deadline, else by 2 s, and past it the door refuses `workspace_busy`
+  with nothing committed; after the rename no door waits for the memo. Temps are
+  staged and fsynced before the hold; a pin that promotes an anchor takes the
+  hold before that first write and stages the rest inside it. A root or folder
+  premise also requires a fresh observation, made after preparation and right
+  before the flock (`DoorFeed::refresh`). The feed barrier and any floor run
+  outside the flock. An edit whose event has not reached the daemon by the
+  hold (no live feed, a directory the watcher does not cover, or a live feed
+  that has not delivered it yet) is seen up to that observation: one made after
+  the observation passed it and before the rename is outside the guard, unless
+  it is to a target of the write. A file-only write checks live record bytes
   without that extra observation. The run plane's delta-mint bracket
   keeps `Registry::door_observation` so bash steps between targets remain
   separated from run frames. In-process callers with no registry fall back to a
@@ -463,7 +476,10 @@ in-place edit still refuses.
    no-follow walk is a directory-fd `openat(O_NOFOLLOW)` per component **from
    the workspace root down**: every component below the root refuses a symlink.
    The open never waits: a pipe, a socket or a device under a member's name is
-   no member, and is refused.
+   no member, and is refused — both on the no-follow walk (`open_nofollow`) and
+   on named, domain-config, and write-lock reads (`read_regular_nonblock`,
+   which keeps following symlinks to regular files while refusing any
+   non-regular target with `ENXIO`).
    The root — trust anchor, not member — opens as the caller named it, symlinks
    in its own prefix followed; production roots are canonical at bind
    (`workspace::canonicalize`).
@@ -563,6 +579,19 @@ engine-side.
   memo; after an eviction the registration survives and it enters afresh,
   except a write door, which refuses rather than lead the arm it waited on.
   A sticky failed start arms nothing on a later entry.
+- **A memo from before an eviction.** A reader or detect cycle that borrowed a
+  memo before an eviction keeps it privately, and the next cold entry publishes
+  another memo with a feed of its own. A feed hands its events over once, so
+  they go to the memo it reports to and to no other: a guard-grade
+  `door_observation` on a private memo has no feed and walks the disk, and a
+  guard on the whole tree is refused `workspace_busy` there. Every write door
+  and run resolves `(ring, memo)` as one published pair and fills a cold memo
+  before `.meridian/write.lock`, and checks once under the flock that the pair
+  is still published (`is_published_pair`), refusing `workspace_busy` with no
+  cold entry and no corpus walk under the flock if an eviction or idle reap
+  replaced either half meanwhile; `WorkspaceRing::prime` checks the same pair
+  under the flock so a subscribe overlapping an eviction never primes from a
+  dropped memo.
 - **The currency barrier (the cookie).** A guard-grade currency question writes
   its own sentinel, `.meridian/cookies/<token>-<serial>`, and waits for it to
   return through the ordered event stream. `Seen` — ordered delivery of all
@@ -673,20 +702,36 @@ engine-side.
   - *Cost.* One listing per directory and one `stat` per file under the
     unwatched directories, per barrier, plus the bytes of each file that
     changed since the last look or is younger than 2 s. It
-    grows with the unwatched part of the tree, not with the workspace. A
-    watch refused at the limit opens no doubt of its own, so it sends no
-    answer to the floor. Where the workspace root itself is in the set, a look
-    would be the whole sweep: the barrier answers unproven at once and the
-    floor answers, until the root is armed again, which is a missed-event
-    once. A kernel queue overflow puts the root there: the lost events can
-    hold a directory's create, which nobody then armed, so the tree is walked
-    and armed again before the feed vouches for any of it.
+    grows with the unwatched part of the tree, not with the workspace. The
+    look shares the barrier's deadline — both waiting for an in-flight look
+    and walking the unwatched directories. If the deadline expires before the
+    look finishes, settled digests already read are kept apart from the last
+    finished look so a cold look longer than the barrier timeout warms
+    incrementally across barriers without tainting plane comparisons, and the
+    barrier answers `Unproven` without opening a doubt or cookie holdoff, so a
+    probe under the write flock (`DETECT_CADENCE`) releases the lock in time
+    and an unlocked caller falls through to the parallel floor sweep. A watch
+    refused at the limit opens no doubt of its own, so it sends no answer to
+    the floor. Where the workspace root itself is in the set, a look would be
+    the whole sweep: the barrier answers unproven at once and the floor
+    answers, until the root is armed again, which is a missed-event once. A
+    kernel queue overflow puts the root there: the lost events can hold a
+    directory's create, which nobody then armed, so the tree is walked and
+    armed again before the feed vouches for any of it.
   - *The way back.* A barrier that finds the set non-empty asks the watcher to
     arm it again, at most once per 10 s. Where the limit still refuses, that
     costs one failed watch.
-  - A consumer that asks no barrier (the prewarm quiet check, the detect
-    pre-check) learns of a change there from the next barrier or from the
-    backstop.
+  - The prewarm quiet check asks no barrier and learns of a change there from
+    the next barrier or from the backstop. The detect pre-check
+    (`vouched_quiet_under`) does not skip while unwatched directories are owed
+    — paced by ten times the last look's duration so small unwatched subtrees
+    deliver subscriber frames at `DETECT_CADENCE` while large ones bound their
+    CPU share, and an unwatched root triggers its re-arm request without
+    waiting for the backstop. An ordinary detect cycle gives its unlocked
+    probe `DOOR_COOKIE_TIMEOUT` while keeping `DETECT_CADENCE` under the write
+    flock; when the kernel cookie was sighted and only the unwatched look ran
+    out of time, watched-directory events still fold and staged frames still
+    publish (leaving `watch.unread` uncleared).
 - **The stream that can vouch.** `Seen` is a proof only where the stream
   hands the engine events in the order the kernel raised them. inotify does:
   one queue per watch instance, read in order. FSEvents does not. Its kernel
@@ -775,7 +820,32 @@ engine-side.
   notes a fresh event loss under the memo lock so no sweep that started before
   the take can absorb it; the first full sweep started after the take observes
   every edit that arrived while the doubt was open and absorbs both losses in
-  one pass.
+  one pass. Likewise, when a cold memo (no observation baseline yet) takes
+  dirty paths, removed prefixes, or an unwatched look while its first unlocked
+  sweep is in flight, it notes a fresh event loss rather than forcing the cold
+  sweep to retry: the first sweep still commits and warms the memo, but guard
+  currency stays untrusted so the next pass runs one warm sweep and absorbs
+  every concurrent change. On a warm memo, comparing an unwatched directory
+  look (`enter_unlisted`) notes that directory as a concurrent prefix for any
+  in-flight unlocked sweep, so a file read by that sweep and deleted before
+  the look is never committed back as trusted.
+- **Take-and-apply lock grain.** Taking the feed's pending set and committing
+  its result into the resident memo stay atomic to every §6.7 voucher through
+  a per-feed apply gate (`WorkspaceFeed::apply_gate`), never by holding
+  `Mutex<DomainCache>` across disk I/O. Lock order is strictly
+  `(optional write flock) -> apply_gate -> Mutex<DomainCache> -> feed.state`,
+  and write-door callers bound both waits under one door budget. Between
+  prepare and commit, `Mutex<DomainCache>` stays free across member reads,
+  `lstat`s, leaf hashing, domain-config echo checks, and `Rung::Rebaseline`'s
+  `fresh.root` rebuild; any write door that lands concurrently updates the
+  memo without blocking on the apply gate. Before dropping `Mutex<DomainCache>`,
+  prepare arms the memo's concurrent-overlay tracker (`active_sweeps` /
+  `recent_overlay_paths`) and records the memo's identity and sequence numbers;
+  commit skips any path concurrently overlaid by a write door (preserving the
+  newer overlay and re-queuing the path for verification on the next pass),
+  retries on a concurrent floor sweep or membership change, and rolls any
+  uncommitted taken pending set back into the feed before releasing the apply
+  gate if a bounded commit lock expires.
 - **Idle re-check — suspicious-only, no timer.** Re-checks run only on a named
   doubt — a cause in the ladder above, a failed spot check (vouch failure), a
   cookie timeout, an outside edit of the domain config (§6.7) — and may ride a guard-path touch. Zero background
@@ -1832,8 +1902,8 @@ Two grades, bound to their consumers:
 | warm read pass — read family, `sql`, `script` entry (`Registry::warm_or_build`, cheap half) | engine current now? | current-as-of-the-question | cookie barrier (with its look at any unwatched subtree, §6.4) → take-and-apply → `Trusted` → overlay fold (`Registry::currency_refresh`); floor on a named miss. The barrier makes the stamp current for the ambient premise tokens a read mints (`wire-contract.md` §5.4 and its §2 mint law); it costs one sentinel write plus delivery, bounded by the door cookie budget |
 | `wire-contract.md` § A.11 post-result `live` | did the corpus move past the rows? | current-as-of-the-question | same call, same vouch |
 | `wire-contract.md` §4.7 scoped mint (`fingerprint {scope}`) | the scope's token now? | current-as-of-the-question | **file scope:** computed directly from that record's settled bytes (`model::leaf_digest`) and `Domain::load`'s version (`fs::file_scope_token`), without acquiring the workspace memo lock or running a whole-tree currency pass — byte-identical to `DomainCache::scope_token`. **folder scope** (and bare root mint): same call, same vouch; the scope folds from the memo under its lock (`Registry::currency_refresh_with`). A mint is a premise a write door re-checks at door grade, so it needs no grade above the read family's |
-| wire write door `root_before` (`splice`, `splice_set`, `create`, `remove`) | §6.1 commit-instant chain head | chain head + record bytes | `DoorPlane::chain_head` reads the resident memo's folded head at the commit instant without a cookie barrier or whole-tree walk (seeding once on a cold memo); a root or folder premise first refreshes the memo outside the flock and settles pending changes at commit (`remove` instead makes a vouched or floor observation under the flock on every attempt, §6.8), file-scoped premises check the file's live bytes on disk, and premise-less writes re-verify their pre-lock loaded bytes under the commit lock (refusing `write_conflict` on drift). `root_after` is the commit's own overlay |
-| `script` commit leg and run plane delta-mint bracket `root_before` | the settled chain head after the §6.1 door-entry observation | unlocked premise guard + bounded vouched probe under flock | when `if_root` or a folder/root-scoped premise is carried, `script_op::commit` and `BirthDoor::create` run `Registry::door_observation` UNLOCKED before acquiring `.meridian/write.lock` (so whole-tree premises never false-pass on an unvouched or unordered feed while keeping floor sweeps strictly off the write lock). Under `.meridian/write.lock`, `DoorPlane::observe` runs only the bounded vouched probe (`Registry::door_observation_vouched`, recording `door.vouched` or `door.unvouched`; skipped on unordered streams per §6.4) and settles small deltas inline — never running a full-corpus floor sweep under `.meridian/write.lock`. The bracket's `root_after` is the commit's own overlay |
+| wire write door `root_before` (`splice`, `splice_set`, `create`, `remove`) | §6.1 commit-instant chain head | chain head + record bytes | `DoorPlane::chain_head` reads the resident memo's folded head at the commit instant without a cookie barrier or whole-tree walk (seeding once on a cold memo); a root or folder premise first refreshes the memo right before the flock and applies pending changes in the commit's one memo hold (§6.1; `remove` instead makes a vouched or floor observation under the flock on every attempt, §6.8), file-scoped premises check the file's live bytes on disk, and premise-less writes re-verify their pre-lock loaded bytes under the commit lock (refusing `write_conflict` on drift). `root_after` is the commit's own overlay |
+| `script` commit leg and run plane delta-mint bracket `root_before` | the settled chain head after the §6.1 door-entry observation | unlocked premise guard + bounded vouched probe under flock | when `if_root` or a folder/root-scoped premise is carried, the door runs `Registry::door_observation` (`DoorFeed::refresh`) UNLOCKED right before acquiring `.meridian/write.lock` (so whole-tree premises never false-pass on an unvouched or unordered feed while keeping floor sweeps strictly off the write lock). Under `.meridian/write.lock`, `DoorPlane::observe` runs only the bounded vouched probe (`Registry::door_observation_vouched`, recording `door.vouched` or `door.unvouched`; skipped on unordered streams per §6.4) and settles small deltas inline — never running a full-corpus floor sweep under `.meridian/write.lock`. The bracket's `root_after` is the commit's own overlay |
 | prewarm quiet check | may this sweep be skipped? | latency-only | O(1), no cookie: nothing pending after take-and-apply, memo `Trusted`, cached served fold == the engine's stamp. `domain_stat_signature` walk survives only with no live feed (`FeedSlot::Failed`), under the quiet backoff |
 | `wire-contract.md` §4.7 detect pre-check (`WorkspaceRing::detect`) | root or scope moved since baseline? | latency-only + fallback clock | the same O(1) quiet check through the shared memo, against the baseline's root and its scope: a config can move the scope and no leaf. §6.6's poll survives: even under a quiet vouch the backstop runs once per `DETECT_FLOOR_CADENCE` (30 s) — the push plane's guard against silent capture loss. The backstop is a stat pass that holds no memo lock across its I/O: it snapshots the memo's member keys under the lock (`DomainCache::backstop_snapshot`), walks and stats the domain unlocked, reads bytes only for members the floor would not trust on a key match (`fs::backstop_movers`), and hands every disagreement to the feed as a dirty hint (§6.4 additional-feed door). It re-reads the domain config unlocked first; a config the memo has not observed (including a non-member legacy config, which raises no member event) marks `vouch-failure`, and the observation becomes the full sweep. The cycle's vouched observation then applies the hints at O(dirty). A hint only adds work and never grants trust. Without a live feed there is nothing to hint into, and the backstop is the true floor, as before. A floor held under the shared memo on a 63k-member root parks every reader for the whole sweep |
 
@@ -1862,12 +1932,11 @@ falling back to `engine.at_fingerprint`; kicking a single-flight background
 warm when a large batch is pending on the live feed and no rebuild is active)
 **before** reading any file bytes from disk. Sampling the head before the
 bytes forbids serving an older body under a newer root, so a guarded `put`
-carrying that root cannot overwrite a concurrent door write; at commit under
-the write lock, a world-guarded write (`if_fingerprint` / `if_root` or a
-root-scoped `guards[]` entry) also compares each target's live on-disk leaf
-digest against the resident memo and absorbs an unabsorbed outside edit on
-that target before checking the world guard, refusing `fingerprint_mismatch`
-instead of overwriting it. A `read.named_disk` read also hints the named path
+carrying that root cannot overwrite a concurrent door write; in the commit's
+memo hold (§6.1), a write whose root or folder guard covers its target also
+compares that target's live on-disk leaf digest against the resident memo and
+absorbs an unabsorbed outside edit before checking the guard, refusing
+`fingerprint_mismatch` instead of overwriting it. A `read.named_disk` read also hints the named path
 to the live feed as dirty without acquiring the memo lock. The read then takes
 one of two zero-rebuild paths without waiting on the memo, a warm flight, or
 the whole-tree currency pass — even when the feed is in doubt or guard
@@ -1915,11 +1984,15 @@ the named file directly from disk as `splice` does and resolves the candidate's
 definitions from disk. It needs neither a resident generation nor a currency
 pass, even when the named file itself changed (wire § A.3).
 
-**The cookie holdoff (posture, both doors).** A `CookieTimeout` collapse is
-sticky doubt until the next take, which converts it to a full sweep and clears
-it. Ruled posture: the barrier answers `Unproven` at once for `COOKIE_HOLDOFF`
-(60 s) and one probe per window re-tests the stream, so a dead watcher costs at
-most one timeout per window per workspace.
+**The cookie holdoff (posture, both doors).** Before declaring a
+`CookieTimeout`, a barrier (`doubt_on_timeout = true`) makes one retry within
+its `timeout` budget when the first attempt times out with no standing doubt,
+root loss, concurrent feed loss, or holdoff; the retry accepts sighting either
+the first or second sentinel once `losses` is unchanged. A `CookieTimeout`
+collapse is sticky doubt until the next take, which converts it to a full sweep
+and clears it. Ruled posture: the barrier answers `Unproven` at once for
+`COOKIE_HOLDOFF` (60 s) and one probe per window re-tests the stream, so a dead
+watcher costs at most one timeout per window per workspace.
 
 **Foreign domain-config edits collapse the vouch.** `meridian/domain.md`
 governs membership and version, and the overlay fold serves both from the last
@@ -1951,8 +2024,9 @@ member's bytes per external batch — measured ~1/s under foreign writes.
   there (`WatchState::behind`), and its body is read later: bodies lag, leaves
   do not.
 - On a moved root or a moved scope the steady-state detect cycle mints the frame
-  UNLOCKED before taking the workspace flock: it reads the memo pair under one
-  lock hold, copies only the lightweight baseline entry handles for movers under
+  UNLOCKED before taking the workspace flock: it takes an `O(1)` `LeafSnapshot`
+  plus root and scope under one brief memo lock hold (`raw_observation_at`) and
+  materializes the `String`-keyed view after releasing `Mutex<DomainCache>`, copies only the lightweight baseline entry handles for movers under
   a brief ring-state lock, and runs verified disk reads, `RawStore` retention,
   wire classification, and batched armed reaction hook evaluation (`ArmedBatch`,
   parsing the armed artifact and each firing rule page at most once per batch)
@@ -1966,7 +2040,10 @@ member's bytes per external batch — measured ~1/s under foreign writes.
 - A write door's settle step (`WorkspaceRing::settle`) brings the watch root onto
   the memo before the commit's bytes land. It classifies movers in `O(moved)`
   via `DomainCache::root_moves_plan` (`WatchState::step_moved`) without cloning
-  the full leaf map under the memo lock, falling back to an `O(1)`
+  the full leaf map under the memo lock — including after an overlapped commit
+  whose `chain_root` differs from the memo's served root, because `chain_root`
+  records the folded root alongside its ahead paths in the root-history table —
+  falling back to an `O(1)`
   `LeafSnapshot` materialized off the memo lock only when the watch root is
   outside the leaf-change log or carries blind entries. An outside change of at
   most 16 movers
@@ -1980,16 +2057,18 @@ member's bytes per external batch — measured ~1/s under foreign writes.
   mover whose bytes are gone from disk by then is told without rev or nodes. When the cycle had staged the same change
   before the door numbered it, that frame, its bytes read before the commit,
   goes in. `RootRing::frames_after` serves nothing from an open place on, and
-  `RootRing::batches_between` answers `root_unknown` across one. An open place
-  a subscriber waits for stays past the ring's 256, with what is behind it, up to
-  `OPEN_BOUND`; with nobody waiting it goes with its history. A live subscription
-  behind an evicted place is closed (`WorkspaceRing::frames_for`), and the client
+  `RootRing::batches_between` answers `root_unknown` across one. A place a live
+  subscription was not served yet, open or told, stays past the ring's 256, up to
+  `UNREAD_BOUND`; with nobody reading it goes at 256. A live subscription behind
+  an evicted place is closed (`WorkspaceRing::frames_for`), and the client
   resyncs.
 - The armed hooks take each outside change once, also when its frame is minted
   late. The step's own bytes come first. Where a commit took them, the hooks take
   the body that commit left, which the watch holds or the next numbered step
   does, never the disk. Where only an outside hand took them, the step that tells
-  the taking still holds the older body and compares with that. Which of the two
+  the taking still holds the older body and compares with that. So while a place is
+  open no lagging body is read ahead, and once one is told, the later steps and
+  the watch that lagged on its old body lag on its new one. Which of the two
   it was is asked after the read and under the workspace flock, so no commit is
   between its rename and its record; that is the one thing the late mint asks
   for under it, and only when a file was overtaken.

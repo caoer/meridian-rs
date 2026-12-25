@@ -27,10 +27,10 @@ use crate::rev::Position;
 /// (`root_unknown` → full resync), never to wrong data.
 pub const RING_BOUND: usize = 256;
 
-/// How far the history grows behind an open place someone waits for
-/// ([`RootRing::keep_open`]). Past it the place goes, and a reader that
-/// consumed nothing after it has a gap ([`RootRing::lost_after`]).
-pub const OPEN_BOUND: usize = 16 * RING_BOUND;
+/// How far the history grows for a reader that has not been served it yet
+/// ([`RootRing::keep_after`]). Past it the oldest place goes, and that reader
+/// has a gap ([`RootRing::lost_after`]).
+pub const UNREAD_BOUND: usize = 16 * RING_BOUND;
 
 /// A resumption cursor (B-01, §4.7): a position AND the numbering it was
 /// minted under. A ring `seq` is meaningful only within one tree instance
@@ -122,8 +122,8 @@ pub struct RootRing {
     entries: VecDeque<Entry>,
     /// The `seq` last evicted (0: none).
     evicted: u64,
-    /// Keep an open place past [`RING_BOUND`].
-    keep_open: bool,
+    /// Keep every place after this `seq` past [`RING_BOUND`].
+    keep_after: Option<u64>,
     /// This epoch's tree instance id (B-01): minted at birth, immutable for
     /// the ring's life, never persisted — so a restart or a reap-and-rebirth
     /// can never revive an old cursor's numbering. Opaque to clients; they
@@ -146,7 +146,7 @@ impl Default for RootRing {
         RootRing {
             entries: VecDeque::new(),
             evicted: 0,
-            keep_open: false,
+            keep_after: None,
             instance: mint_instance(),
             reserved: AtomicU64::new(0),
         }
@@ -178,6 +178,7 @@ fn frame_heap(frame: &DeltaFrame) -> usize {
         effects,
         rescope,
         overflow: _,
+        replicated: _,
     } = frame;
     let wire::Delta {
         seq: _,
@@ -339,7 +340,7 @@ impl RootRing {
             entries,
             instance,
             evicted: _,
-            keep_open: _,
+            keep_after: _,
             reserved: _,
         } = self;
         entries.iter().fold(
@@ -528,10 +529,11 @@ impl RootRing {
         self.push(Entry::Told(frame));
     }
 
-    /// Whether a reader waits for the open places. One it waits for stays past
-    /// [`RING_BOUND`], up to [`OPEN_BOUND`], with every place behind it.
-    pub fn keep_open(&mut self, keep: bool) {
-        self.keep_open = keep;
+    /// The slowest reader was served every place up to `after`; `None`: nobody
+    /// reads. A place it was not served, open or told, stays past
+    /// [`RING_BOUND`], up to [`UNREAD_BOUND`].
+    pub fn keep_after(&mut self, after: Option<u64>) {
+        self.keep_after = after;
     }
 
     /// Did a place numbered after `after` leave the history? A reader that
@@ -542,14 +544,15 @@ impl RootRing {
     }
 
     fn push(&mut self, entry: Entry) {
-        // A history grown behind an open place shrinks one frame a push once
-        // that place is told, so its readers can still take what waited.
-        for _ in 0..2 {
-            let len = self.entries.len();
-            let waited_for = self.keep_open
-                && len < OPEN_BOUND
-                && matches!(self.entries.front(), Some(Entry::Open { .. }));
-            if len < RING_BOUND || waited_for {
+        // A history grown past its bound shrinks as its readers catch up.
+        while self.entries.len() >= RING_BOUND {
+            let unread = self.entries.len() < UNREAD_BOUND
+                && self
+                    .entries
+                    .front()
+                    .zip(self.keep_after)
+                    .is_some_and(|(oldest, after)| oldest.seq() > after);
+            if unread {
                 break;
             }
             // The oldest falls outside retained history.
@@ -644,6 +647,7 @@ pub fn write_frame(output: &mut impl Write, frame: &DeltaFrame, v3: bool) -> io:
             effects: Vec::new(),
             rescope: None,
             overflow: None,
+            replicated: false,
         };
         for file in &mut demoted.delta.files {
             // § A.9 vocabulary demotion, not a field strip: v2's `change` set
@@ -677,6 +681,7 @@ fn v2_demotable(frame: &DeltaFrame) -> bool {
             && frame.rescope.is_some())
         || (crate::rev::is_reserved("overflow", Position::NotificationRoot)
             && frame.overflow.is_some())
+        || (crate::rev::is_reserved("replicated", Position::NotificationRoot) && frame.replicated)
         || frame.delta.files.iter().any(|f| {
             f.change == wire::FileChange::Unattested
                 || f.nodes
@@ -707,6 +712,7 @@ mod tests {
             effects: vec![],
             rescope: None,
             overflow: None,
+            replicated: false,
         }
     }
 
@@ -828,6 +834,7 @@ mod tests {
             effects: vec![],
             rescope: None,
             overflow: None,
+            replicated: false,
         });
 
         // The writer's flock drops and its frame lands last.
@@ -843,6 +850,7 @@ mod tests {
             effects: vec![],
             rescope: None,
             overflow: None,
+            replicated: false,
         });
 
         assert_ne!(
@@ -940,5 +948,32 @@ mod tests {
             ring.advance(frame(n));
         }
         assert_eq!(ring.batches_between(&root(3), &root(1), &root(3)), None);
+    }
+
+    /// A reader that was served up to a place keeps everything after it, up to
+    /// [`UNREAD_BOUND`]; the history shrinks to its bound as the reader
+    /// catches up, and a reader past that bound is told of its gap.
+    #[test]
+    fn unread_places_stay_until_their_reader_is_served() {
+        let mut ring = RootRing::new();
+        let push = |ring: &mut RootRing| {
+            let at = ring.seq();
+            ring.reserve(root(at), root(at + 1));
+        };
+        ring.keep_after(Some(3));
+        for _ in 0..RING_BOUND + 50 {
+            push(&mut ring);
+        }
+        assert_eq!(ring.oldest_seq(), Some(4));
+        assert!(!ring.lost_after(3));
+        ring.keep_after(Some(ring.seq()));
+        push(&mut ring);
+        assert_eq!(ring.entries.len(), RING_BOUND);
+        assert!(ring.lost_after(3));
+        ring.keep_after(Some(ring.seq()));
+        for _ in 0..=UNREAD_BOUND {
+            push(&mut ring);
+        }
+        assert_eq!(ring.entries.len(), UNREAD_BOUND);
     }
 }

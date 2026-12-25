@@ -1,7 +1,7 @@
 //! Query rules in `mrd check` and `mrd arm --remove` (`docs/armed-plane.md`
 //! § Part A3), driven through the real binary.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use serde_json::Value;
@@ -296,7 +296,7 @@ fn beside_a_staged_interval_the_armed_plane_names_the_worktree() {
     assert_eq!(json["armed_rows"]["interval"], "worktree", "{json}");
 }
 
-fn git(dir: &std::path::Path, args: &[&str]) {
+fn git(dir: &Path, args: &[&str]) {
     let status = Command::new("git")
         .arg("-C")
         .arg(dir)
@@ -693,6 +693,21 @@ fn verdicts(answer: &Value) -> Value {
     rules
 }
 
+/// `mrd check --json -- PATHS` in the worktree `wt` of `s`.
+fn worktree_check(s: &Sandbox, wt: &Path, paths: &[&str], daemon_bin: PathBuf) -> Output {
+    common::mrd_command(&s.home, &s.cache_home)
+        .args(["check", "--json", "--"])
+        .args(paths)
+        .current_dir(wt)
+        .env_remove("MERIDIAN_CONFIG")
+        .env_remove("MERIDIAN_WORKSPACE")
+        .env("MERIDIAN_DAEMON_BIN", daemon_bin)
+        .env("MRD_TIMING", "1")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run mrd in the worktree")
+}
+
 /// `mrd check -- PATH…` in a git worktree the daemon does not hold is answered
 /// through the daemon's held checkout (`docs/wire-contract.md` § A.11.1) with
 /// exactly the rows of the in-process build, and the daemon holds nothing more
@@ -700,18 +715,7 @@ fn verdicts(answer: &Value) -> Value {
 #[test]
 fn a_worktree_check_over_the_held_checkout_answers_as_the_in_process_build() {
     let (s, wt) = checkout_and_worktree();
-    let check = |daemon_bin: PathBuf| -> Output {
-        common::mrd_command(&s.home, &s.cache_home)
-            .args(["check", "--json", "--", "notes", "other", "bases"])
-            .current_dir(&wt)
-            .env_remove("MERIDIAN_CONFIG")
-            .env_remove("MERIDIAN_WORKSPACE")
-            .env("MERIDIAN_DAEMON_BIN", daemon_bin)
-            .env("MRD_TIMING", "1")
-            .stdin(std::process::Stdio::null())
-            .output()
-            .expect("run mrd in the worktree")
-    };
+    let check = |daemon_bin| worktree_check(&s, &wt, &["notes", "other", "bases"], daemon_bin);
     let workspaces = || -> Vec<PathBuf> {
         registry::Client::new(common::child_socket_path(&s.home, &s.cache_home))
             .list()
@@ -757,6 +761,291 @@ fn a_worktree_check_over_the_held_checkout_answers_as_the_in_process_build() {
     );
     assert_eq!(served_rows, built_rows);
     assert_eq!(verdicts(&served), verdicts(&built));
+}
+
+/// The stderr line of a worktree check the held checkout did not answer.
+const BUILT_HERE: &str = "its corpus is built in this process";
+
+/// A page of the held checkout that cannot be read is that checkout's fault: the
+/// worktree's check says so in one line and answers from its own files.
+#[cfg(unix)]
+#[test]
+fn a_fault_of_the_held_checkout_does_not_fail_a_worktree_check() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (s, wt) = checkout_and_worktree();
+    let warm = s.run(&["links", "MERIDIAN.md"]);
+    assert_eq!(warm.status.code(), Some(0), "warm: {}", text(&warm));
+    s.write("notes/locked.md", "# locked\n");
+    let locked = s.ws.join("notes/locked.md");
+    let mode = |bits| std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(bits));
+    mode(0o000).expect("chmod 000");
+    let served = worktree_check(&s, &wt, &["notes", "other"], mrd_bin());
+    mode(0o644).expect("chmod 644");
+    common::reap_daemon(&s.home, &s.cache_home);
+    let built = worktree_check(&s, &wt, &["notes", "other"], s.tmp.path().join("none"));
+
+    let stderr = String::from_utf8_lossy(&served.stderr).into_owned();
+    assert_eq!(stderr.matches(BUILT_HERE).count(), 1, "{stderr}");
+    assert_eq!(served.status.code(), built.status.code(), "{stderr}");
+    let json = |out: &Output| serde_json::from_slice::<Value>(&out.stdout).expect("json");
+    assert_eq!(verdicts(&json(&served)), verdicts(&json(&built)));
+}
+
+/// Two pages of the held checkout link one ignored file, one projected before
+/// the file came and one after, so their stored `exclusion` differs. The
+/// worktree has the file, and both of its rows say so.
+#[test]
+fn a_worktree_check_corrects_every_stored_exclusion_of_a_target() {
+    let s = Sandbox::new();
+    git(&s.ws, &["init", "-q"]);
+    git(&s.ws, &["config", "user.email", "test@example.invalid"]);
+    git(&s.ws, &["config", "user.name", "test"]);
+    s.write(".gitignore", "*.csv\n");
+    s.write("notes/first.md", "# first\n\n[[data.csv]]\n");
+    s.query(
+        "exclusions",
+        "SELECT src_path AS path, coalesce(exclusion, 'none') AS detail FROM link \
+         WHERE target_raw = 'data.csv' ORDER BY ALL",
+        "block",
+    );
+    let project = || {
+        let out = s.run(&["sql", "SELECT count(*) FROM link"]);
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    };
+    project();
+    s.write("notes/data.csv", "ignored\n");
+    s.write("notes/second.md", "# second\n\n[[data.csv]]\n");
+    project();
+    git(&s.ws, &["add", "-A"]);
+    git(&s.ws, &["commit", "-q", "-m", "seed"]);
+    let wt = s.tmp.path().join("wt");
+    let wt_arg = wt.to_str().expect("utf8");
+    git(
+        &s.ws,
+        &["worktree", "add", "--quiet", "--detach", wt_arg, "HEAD"],
+    );
+    std::fs::write(wt.join("notes/data.csv"), "ignored\n").expect("write");
+
+    let served = worktree_check(&s, &wt, &["notes"], mrd_bin());
+    common::reap_daemon(&s.home, &s.cache_home);
+    let built = worktree_check(&s, &wt, &["notes"], s.tmp.path().join("none"));
+    assert!(!text(&served).contains(BUILT_HERE), "{}", text(&served));
+    let json = |out: &Output| serde_json::from_slice::<Value>(&out.stdout).expect("json");
+    let (served, built) = (json(&served), json(&built));
+    assert!(!built.to_string().contains("none"), "{built}");
+    assert_eq!(verdicts(&served), verdicts(&built));
+}
+
+/// Proxy a running daemon's Unix socket, letting `intercept` answer any frame
+/// directly (`Some(reply)`) or forward it upstream (`None`). Returns the path
+/// of the moved real socket so the caller restores it before teardown.
+#[cfg(unix)]
+fn start_socket_proxy(
+    socket: &Path,
+    intercept: impl Fn(&Value) -> Option<Value> + Send + Sync + 'static,
+) -> PathBuf {
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::sync::Arc;
+
+    let real = socket.with_extension("real");
+    std::fs::rename(socket, &real).expect("move daemon socket");
+    let listener = UnixListener::bind(socket).expect("bind proxy socket");
+    let intercept = Arc::new(intercept);
+    let upstream = real.clone();
+    std::thread::spawn(move || {
+        for client in listener.incoming().flatten() {
+            let (intercept, upstream) = (Arc::clone(&intercept), upstream.clone());
+            std::thread::spawn(move || {
+                let Ok(mut to) = UnixStream::connect(&upstream) else {
+                    return;
+                };
+                let Ok(from_stream) = to.try_clone() else {
+                    return;
+                };
+                let Ok(mut back) = client.try_clone() else {
+                    return;
+                };
+                let mut from = BufReader::new(from_stream);
+                for line in BufReader::new(client).lines().map_while(Result::ok) {
+                    let Ok(frame) = serde_json::from_str::<Value>(&line) else {
+                        break;
+                    };
+                    if let Some(reply) = intercept(&frame) {
+                        if writeln!(back, "{reply}").is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                    if writeln!(to, "{line}").is_err() {
+                        break;
+                    }
+                    let mut answer = String::new();
+                    if from.read_line(&mut answer).is_err() || answer.is_empty() {
+                        break;
+                    }
+                    if back.write_all(answer.as_bytes()).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    real
+}
+
+/// A retry-class refusal (`corpus_warming`) from the held checkout's
+/// `sql_worktree` door must be waited out and retried rather than falling back
+/// immediately to an in-process whole-corpus build.
+#[cfg(unix)]
+#[test]
+fn a_warming_held_checkout_is_asked_again_and_no_corpus_is_built_here() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (s, wt) = checkout_and_worktree();
+    let warm = s.run(&["sql", "SELECT 1"]);
+    assert_eq!(warm.status.code(), Some(0), "{}", text(&warm));
+    let socket = common::child_socket_path(&s.home, &s.cache_home);
+    let asked = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&asked);
+    let real = start_socket_proxy(&socket, move |frame| {
+        if frame["op"] == "sql_worktree" && seen.fetch_add(1, Ordering::SeqCst) == 0 {
+            Some(serde_json::json!({
+                "id": frame["id"],
+                "ok": false,
+                "error": {
+                    "code": "corpus_warming",
+                    "recovery": "retry",
+                    "message": "warming"
+                }
+            }))
+        } else {
+            None
+        }
+    });
+
+    let out = worktree_check(&s, &wt, &["notes"], mrd_bin());
+    let _ = std::fs::remove_file(&socket);
+    std::fs::rename(&real, &socket).expect("restore daemon socket");
+    assert!(!text(&out).contains(BUILT_HERE), "{}", text(&out));
+    assert_eq!(asked.load(Ordering::SeqCst), 2);
+}
+
+/// A persistent busy refusal (`workspace_busy`, which happens after the daemon
+/// already read the worktree) retries only a few times (3 attempts total) and
+/// then falls back to the in-process build with one stderr line.
+#[cfg(unix)]
+#[test]
+fn a_busy_held_checkout_retries_a_few_times_then_falls_back() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (s, wt) = checkout_and_worktree();
+    let warm = s.run(&["sql", "SELECT 1"]);
+    assert_eq!(warm.status.code(), Some(0), "{}", text(&warm));
+    let socket = common::child_socket_path(&s.home, &s.cache_home);
+    let asked = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&asked);
+    let real = start_socket_proxy(&socket, move |frame| {
+        if frame["op"] == "sql_worktree" {
+            seen.fetch_add(1, Ordering::SeqCst);
+            Some(serde_json::json!({
+                "id": frame["id"],
+                "ok": false,
+                "error": {
+                    "code": "workspace_busy",
+                    "recovery": "retry",
+                    "message": "busy"
+                }
+            }))
+        } else {
+            None
+        }
+    });
+
+    let out = worktree_check(&s, &wt, &["notes"], mrd_bin());
+    let _ = std::fs::remove_file(&socket);
+    std::fs::rename(&real, &socket).expect("restore daemon socket");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(asked.load(Ordering::SeqCst), 3, "{stderr}");
+    assert_eq!(stderr.matches(BUILT_HERE).count(), 1, "{stderr}");
+}
+
+/// A held-store memory refusal (`Out of Memory`) in a `sql_worktree` answer
+/// falls back to the in-process build rather than reporting a false finding on
+/// the worktree; and a refused `hello` on the held checkout voices why it fell
+/// back instead of staying silent.
+#[cfg(unix)]
+#[test]
+fn a_store_memory_refusal_and_refused_hello_voice_fallback_without_false_findings() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (s, wt) = checkout_and_worktree();
+    let warm = s.run(&["sql", "SELECT 1"]);
+    assert_eq!(warm.status.code(), Some(0), "{}", text(&warm));
+    let socket = common::child_socket_path(&s.home, &s.cache_home);
+    let refuse_hello = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&refuse_hello);
+    let real = start_socket_proxy(&socket, move |frame| {
+        if frame["op"] == "hello" && flag.load(Ordering::SeqCst) {
+            return Some(serde_json::json!({
+                "id": frame["id"],
+                "ok": false,
+                "error": {
+                    "code": "bad_request",
+                    "recovery": "fix",
+                    "message": "hello rejected for test"
+                }
+            }));
+        }
+        if frame["op"] == "sql_worktree" {
+            let count = frame["queries"].as_array().map_or(1, Vec::len);
+            let answers: Vec<Value> = (0..count)
+                .map(|_| {
+                    serde_json::json!({
+                        "columns": [],
+                        "rows": [],
+                        "row_count": 0,
+                        "error": "Out of Memory Error: failed to allocate data of size 4.0 MiB (26.9 MiB/27.0 MiB used)"
+                    })
+                })
+                .collect();
+            return Some(serde_json::json!({
+                "id": frame["id"],
+                "ok": true,
+                "body": {
+                    "worktree_fingerprint": "b3b:test",
+                    "differing": 1,
+                    "answers": answers
+                }
+            }));
+        }
+        None
+    });
+
+    let oom = worktree_check(&s, &wt, &["notes"], mrd_bin());
+    refuse_hello.store(true, Ordering::SeqCst);
+    let refused = worktree_check(&s, &wt, &["notes"], mrd_bin());
+    let _ = std::fs::remove_file(&socket);
+    std::fs::rename(&real, &socket).expect("restore daemon socket");
+    common::reap_daemon(&s.home, &s.cache_home);
+    let built = worktree_check(&s, &wt, &["notes"], s.tmp.path().join("none"));
+
+    let oom_err = String::from_utf8_lossy(&oom.stderr);
+    assert_eq!(oom_err.matches(BUILT_HERE).count(), 1, "{oom_err}");
+    assert!(oom_err.contains("ran out of memory"), "{oom_err}");
+    let json = |out: &Output| serde_json::from_slice::<Value>(&out.stdout).expect("json");
+    assert_eq!(verdicts(&json(&oom)), verdicts(&json(&built)));
+
+    let refused_err = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused_err.matches(BUILT_HERE).count(), 1, "{refused_err}");
+    assert!(
+        refused_err.contains("daemon refused hello"),
+        "{refused_err}"
+    );
+    assert_eq!(verdicts(&json(&refused)), verdicts(&json(&built)));
 }
 
 /// P1 #2: `chmod 000` on a named page with a red pin must refuse with exit 2
@@ -851,7 +1140,7 @@ fn scoped_check_walks_nested_git_checkout_matching_whole_check() {
 }
 
 /// Commit `repo` as it stands.
-fn commit_all(repo: &std::path::Path, message: &str) {
+fn commit_all(repo: &Path, message: &str) {
     git(repo, &["config", "user.email", "test@example.invalid"]);
     git(repo, &["config", "user.name", "test"]);
     git(repo, &["add", "-A"]);

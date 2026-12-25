@@ -425,3 +425,322 @@ fn a_failed_start_arms_nothing_on_a_later_entry() {
         "and the memo is published without a feed"
     );
 }
+
+fn run_commit_a(
+    root: &fs::WorkspaceRoot,
+    ws: &Path,
+    sink: &crate::delta_sink::RingSink<'_>,
+    body: &str,
+) -> model::MerkleRoot {
+    use run::executor::{CommitFacts, DeltaSink as _};
+    let _flock = fs::WriteLock::acquire(root).unwrap();
+    let opened = sink.opening(root).unwrap();
+    let before = fs::load(root, Path::new("a.md")).unwrap();
+    std::fs::write(ws.join("a.md"), body).unwrap();
+    let after = fs::load(root, Path::new("a.md")).unwrap();
+    let fields = std::collections::BTreeMap::new();
+    sink.committed(
+        root,
+        &CommitFacts {
+            page: "a.md",
+            before: &before,
+            after: &after,
+            receipt_path: None,
+            receipt_before: None,
+            root_before: &opened,
+            actor: "run:t1",
+            now: None,
+            fields: &fields,
+        },
+    );
+    opened
+}
+
+/// A run keeps the memo of its first commit. Its workspace is evicted before
+/// the second and a reader/subscriber enters it afresh: the feed at that path
+/// reports to the new memo now, the run takes none of its events on its old
+/// memo, and its next commit lands on the live ring with its run actor.
+#[test]
+fn a_run_that_outlives_an_eviction_takes_no_event_from_the_new_memo() {
+    use run::executor::DeltaSink as _;
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry_in(home.path());
+    let ws = workspace(&reg, home.path(), "a");
+    let root = fs::WorkspaceRoot(ws.clone());
+    let sink = crate::delta_sink::RingSink::new(&reg, &ws);
+    sink.prepare(&root).unwrap();
+    sink.opening(&root).unwrap();
+    reg.rings.lock().unwrap().remove(&ws);
+    reg.evict(std::slice::from_ref(&ws), true);
+    let sub = reg.subscribe(&ws);
+    let (_, seq) = sub.ring().prime(&root, &reg).unwrap();
+    std::fs::write(ws.join("a.md"), "# A, outside\n").unwrap();
+    // The feed holds the change before the run prepares and opens again.
+    let feed = reg.live_feed(&ws).unwrap();
+    let seen = feed.cookie_barrier(&ws, ANSWERS_WITHIN);
+    assert_eq!(seen, feed::CookieOutcome::Seen);
+    let outside_disk = fs::domain_snapshot(&root).unwrap().1;
+    sink.prepare(&root).unwrap();
+    let opened = run_commit_a(&root, &ws, &sink, "# A, second commit\n");
+    assert_eq!(
+        opened.0, outside_disk.0,
+        "the run opens on the published memo"
+    );
+    sub.ring().cycle_now(&root, &reg).unwrap();
+    let frames = sub.ring().frames_after(seq);
+    let actors: Vec<_> = frames.into_iter().map(|f| f.delta.actor).collect();
+    assert_eq!(
+        actors.last(),
+        Some(&Some("run:t1".to_owned())),
+        "commit lands on the live ring with its run actor: {actors:?}"
+    );
+    let (head, _) = reg.currency_refresh(&ws, DOOR_COOKIE_TIMEOUT).unwrap();
+    let disk = fs::domain_snapshot(&root).unwrap().1;
+    assert_eq!(head.0, disk.0, "the published memo's root");
+}
+
+/// Any holder of a memo from before an eviction: its observation walks the
+/// disk, the new feed's events stay for the published memo, and a guard on the
+/// whole tree is refused.
+#[test]
+fn a_memo_from_before_an_eviction_takes_no_event_and_guards_no_tree() {
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry_in(home.path());
+    let ws = workspace(&reg, home.path(), "a");
+    let root = fs::WorkspaceRoot(ws.clone());
+    let private = reg.domain_cache(&ws);
+    reg.evict(std::slice::from_ref(&ws), true);
+    let (entered, _) = reg.currency_refresh(&ws, DOOR_COOKIE_TIMEOUT).unwrap();
+    std::fs::write(ws.join("a.md"), "# A, outside\n").unwrap();
+    let disk = fs::domain_snapshot(&root).unwrap().1;
+    let vouched = reg.door_observation_vouched(&ws, &private, DOOR_COOKIE_TIMEOUT);
+    assert!(vouched.is_none(), "no feed vouches for a private memo");
+    let walked = reg.door_observation(&ws, &private, DOOR_COOKIE_TIMEOUT);
+    assert_eq!(walked.unwrap().0, disk.0, "it walks instead");
+    let ring = reg.ring(&ws);
+    let guard = wire::Root(entered.0);
+    let plane = crate::ring::DoorPlane::new(&reg, &root, &ring, &private);
+    let sweeps_before_refresh = private.lock().unwrap().sweeps();
+    let refused = wire_serve::write::DoorFeed::refresh(&plane, Some(&guard), &[]);
+    assert_eq!(refused.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(
+        private.lock().unwrap().sweeps(),
+        sweeps_before_refresh,
+        "refresh refuses a private memo without walking the tree"
+    );
+    let (head, _) = reg.currency_refresh(&ws, DOOR_COOKIE_TIMEOUT).unwrap();
+    assert_eq!(head.0, disk.0, "the published memo's root");
+}
+
+/// A run whose workspace is evicted before its first commit takes the newly
+/// published memo AND the live ring when it first opens, so a subscriber on
+/// the live ring receives the commit once with its run actor rather than as an
+/// actor-less outside change.
+#[test]
+fn a_run_evicted_before_its_first_commit_tells_it_on_the_live_ring() {
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry_in(home.path());
+    let ws = workspace(&reg, home.path(), "a");
+    let root = fs::WorkspaceRoot(ws.clone());
+    let sink = crate::delta_sink::RingSink::new(&reg, &ws);
+    let _ = reg.domain_cache(&ws);
+    reg.rings.lock().unwrap().remove(&ws);
+    reg.evict(std::slice::from_ref(&ws), true);
+    let sub = reg.subscribe(&ws);
+    let (_, seq) = sub.ring().prime(&root, &reg).unwrap();
+    run_commit_a(&root, &ws, &sink, "# A, by the run\n");
+    sub.ring().cycle_now(&root, &reg).unwrap();
+    let frames = sub.ring().frames_after(seq);
+    let actors: Vec<_> = frames.into_iter().map(|f| f.delta.actor).collect();
+    assert_eq!(actors, [Some("run:t1".to_owned())]);
+}
+
+/// An idle reap under a live feed drops the workspace ring while keeping the
+/// published memo. A run that already committed once refreshes its held ring
+/// on the next opening so the commit lands on the new subscriber's live ring.
+#[test]
+fn a_run_whose_ring_was_reaped_after_a_first_commit_tells_the_next_on_the_live_ring() {
+    use run::executor::DeltaSink as _;
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry_in(home.path());
+    let ws = workspace(&reg, home.path(), "a");
+    let root = fs::WorkspaceRoot(ws.clone());
+    let sink = crate::delta_sink::RingSink::new(&reg, &ws);
+    sink.prepare(&root).unwrap();
+    run_commit_a(&root, &ws, &sink, "# A, first\n");
+    assert!(reg.live_feed(&ws).is_some(), "feed stays live across reap");
+    reg.reap(u64::MAX, 0);
+    assert!(
+        !reg.rings.lock().unwrap().contains_key(&ws),
+        "idle reap drops the workspace ring from the registry map"
+    );
+    assert!(
+        reg.domain_caches.lock().unwrap().contains_key(&ws),
+        "idle reap keeps the memo under a live feed"
+    );
+    let sub = reg.subscribe(&ws);
+    let (_, seq) = sub.ring().prime(&root, &reg).unwrap();
+    run_commit_a(&root, &ws, &sink, "# A, second\n");
+    sub.ring().cycle_now(&root, &reg).unwrap();
+    let frames = sub.ring().frames_after(seq);
+    let actors: Vec<_> = frames.into_iter().map(|f| f.delta.actor).collect();
+    assert_eq!(actors, [Some("run:t1".to_owned())]);
+}
+
+/// Under `.meridian/write.lock`, `RingSink::opening` never leads a cold entry
+/// after an eviction and never runs a full-corpus walk on an unfilled
+/// published memo: both refuse `WouldBlock` immediately, and `prepare` fills
+/// the pair outside the flock.
+#[test]
+fn a_run_opening_does_no_cold_entry_and_no_corpus_read_under_flock() {
+    use run::executor::DeltaSink as _;
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry_in(home.path());
+    let ws = workspace(&reg, home.path(), "a");
+    let root = fs::WorkspaceRoot(ws.clone());
+    let sink = crate::delta_sink::RingSink::new(&reg, &ws);
+    sink.prepare(&root).unwrap();
+
+    // 1. Evicted with no re-entry: opening under write.lock refuses WouldBlock
+    //    without touching the watcher arm or entering cold.
+    reg.rings.lock().unwrap().remove(&ws);
+    reg.evict(std::slice::from_ref(&ws), true);
+    let (arrived, mut release) = arm(&reg.pause_in_feed_start, &ws);
+    let hold_evicted = {
+        let _flock = fs::WriteLock::acquire(&root).unwrap();
+        let t = Instant::now();
+        let err = sink.opening(&root).unwrap_err();
+        let hold = t.elapsed();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        hold
+    };
+    assert!(
+        arrived.try_recv().is_err(),
+        "no cold entry under write.lock"
+    );
+    assert!(
+        !reg.domain_caches.lock().unwrap().contains_key(&ws),
+        "nothing entered under write.lock"
+    );
+    release.now();
+
+    // 2. Published but unfilled memo: opening under write.lock refuses
+    //    WouldBlock with zero corpus sweeps.
+    let cache = reg.domain_cache(&ws);
+    let _ring = reg.ring(&ws);
+    assert_eq!(cache.lock().unwrap().sweeps(), 0);
+    assert!(cache.lock().unwrap().overlay_root().is_err());
+    let hold_unfilled = {
+        let _flock = fs::WriteLock::acquire(&root).unwrap();
+        let t = Instant::now();
+        let err = sink.opening(&root).unwrap_err();
+        let hold = t.elapsed();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        hold
+    };
+    assert_eq!(
+        cache.lock().unwrap().sweeps(),
+        0,
+        "no corpus read under write.lock"
+    );
+    eprintln!("run_opening_under_flock: evicted={hold_evicted:?} unfilled={hold_unfilled:?}");
+
+    // 3. Preparing outside the flock fills the memo; opening under the flock
+    //    then succeeds with no sweep inside the flock.
+    sink.prepare(&root).unwrap();
+    let sweeps_after_prepare = cache.lock().unwrap().sweeps();
+    assert!(sweeps_after_prepare >= 1);
+    let _flock = fs::WriteLock::acquire(&root).unwrap();
+    let opened = sink.opening(&root).unwrap();
+    assert_eq!(cache.lock().unwrap().sweeps(), sweeps_after_prepare);
+    let disk = fs::domain_snapshot(&root).unwrap().1;
+    assert_eq!(opened.0, disk.0);
+}
+
+/// A published wire door checks its `(ring, memo)` pair once under
+/// `.meridian/write.lock` and refuses `WouldBlock` when an idle reap or
+/// eviction replaced either half after resolution.
+#[test]
+fn a_wire_door_refuses_when_its_pair_is_replaced_before_the_flock() {
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry_in(home.path());
+    let ws = workspace(&reg, home.path(), "a");
+    let root = fs::WorkspaceRoot(ws.clone());
+
+    let (ring, cache) = reg
+        .door_pair_within(&ws, Some(DOOR_COOKIE_TIMEOUT), false)
+        .unwrap();
+    let plane = crate::ring::DoorPlane::published(&reg, &root, &ring, &cache);
+    reg.reap(u64::MAX, 0);
+    assert_eq!(
+        plane.chain_head().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock,
+        "reaped ring refused under write.lock"
+    );
+
+    let (ring2, cache2) = reg
+        .door_pair_within(&ws, Some(DOOR_COOKIE_TIMEOUT), false)
+        .unwrap();
+    let plane2 = crate::ring::DoorPlane::published(&reg, &root, &ring2, &cache2);
+    reg.rings.lock().unwrap().remove(&ws);
+    reg.evict(std::slice::from_ref(&ws), true);
+    let _ = reg.door_pair_within(&ws, Some(DOOR_COOKIE_TIMEOUT), false);
+    assert_eq!(
+        plane2.chain_head().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock,
+        "evicted memo/ring pair refused under write.lock"
+    );
+}
+
+/// A subscribe whose prime overlaps an eviction never primes its ring from the
+/// dropped memo: under the flock it sees the memo was replaced, retries onto
+/// the newly published memo, and never emits a duplicate actor-less frame for
+/// a commit already on the ring.
+#[test]
+fn a_subscribe_overlapping_eviction_never_primes_from_dropped_memo() {
+    use run::executor::DeltaSink as _;
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry_in(home.path());
+    let ws = workspace(&reg, home.path(), "a");
+    let root = fs::WorkspaceRoot(ws.clone());
+    let _ = reg.domain_cache(&ws);
+    let sub = reg.subscribe(&ws);
+    let (announced, resume) = sub.ring().pause_next_prime_snapshot();
+
+    let (primed_root, primed_seq, disk) = std::thread::scope(|s| {
+        let ring_ref = sub.ring();
+        let (root_ref, reg_ref) = (&root, &reg);
+        let priming = s.spawn(move || ring_ref.prime(root_ref, reg_ref));
+        announced.recv_timeout(ANSWERS_WITHIN).unwrap();
+
+        // Evict the memo prime borrowed (ring stays live under `sub`), then
+        // land a run commit on the newly published memo and the live ring.
+        reg.evict(std::slice::from_ref(&ws), true);
+        let sink = crate::delta_sink::RingSink::new(&reg, &ws);
+        sink.prepare(&root).unwrap();
+        run_commit_a(&root, &ws, &sink, "# A, after eviction\n");
+        let disk = fs::domain_snapshot(&root).unwrap().1;
+        resume.send(()).unwrap();
+
+        let (primed_root, seq) = priming.join().unwrap().unwrap();
+        (primed_root, seq, disk)
+    });
+
+    assert_eq!(
+        primed_root.0, disk.0,
+        "prime must ack the post-eviction root, not the dropped memo's older root"
+    );
+    sub.ring().cycle_now(&root, &reg).unwrap();
+    assert!(
+        sub.ring().frames_after(primed_seq).is_empty(),
+        "no duplicate actor-less frame after priming at the post-eviction root"
+    );
+    let all_frames = sub.ring().frames_after(0);
+    let actors: Vec<_> = all_frames.iter().map(|f| f.delta.actor.clone()).collect();
+    assert_eq!(
+        actors,
+        [Some("run:t1".to_owned())],
+        "no duplicate actor-less frame from priming on dropped memo"
+    );
+    assert_eq!(all_frames[0].delta.root_after.0, disk.0);
+}

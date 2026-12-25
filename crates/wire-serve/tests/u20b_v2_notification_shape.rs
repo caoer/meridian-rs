@@ -29,6 +29,7 @@ fn frame_of(effects: Vec<EffectEnvelope>) -> DeltaFrame {
         effects,
         rescope: None,
         overflow: None,
+        replicated: false,
     }
 }
 
@@ -245,6 +246,37 @@ fn a_v3_session_still_receives_effects() {
         keys(&value).contains("effects"),
         "v3 is entitled to the reaction plane: {value}"
     );
+}
+
+/// § A.14: `replicated` is v3-additive at the notification root; v2 strips it
+/// and keeps the frozen `{delta}` key set, while v3 receives `"replicated": true`.
+#[test]
+fn a_v2_notification_frame_strips_replicated_and_v3_keeps_it() {
+    let mut frame = frame_of(vec![]);
+    frame.replicated = true;
+
+    let v2 = serialize_v2(&frame);
+    assert_eq!(
+        keys(&v2),
+        ["delta"]
+            .iter()
+            .map(ToString::to_string)
+            .collect::<BTreeSet<_>>(),
+        "a v2 session must never receive `replicated`: {v2}"
+    );
+
+    let mut out = Vec::new();
+    wire_serve::ring::write_frame(&mut out, &frame, true).expect("serializes");
+    let v3: serde_json::Value = serde_json::from_slice(&out).expect("JSON");
+    assert_eq!(
+        keys(&v3),
+        ["delta", "replicated"]
+            .iter()
+            .map(ToString::to_string)
+            .collect::<BTreeSet<_>>(),
+        "v3 receives `replicated` beside `delta`: {v3}"
+    );
+    assert_eq!(v3["replicated"], serde_json::json!(true));
 }
 
 // Vintage/provenance split in `demote_v2`.
