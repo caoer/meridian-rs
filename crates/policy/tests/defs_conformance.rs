@@ -316,6 +316,20 @@ fn defs_conformance_matches_the_u0_goldens() {
         "fast-terminal-guard",
     );
 
+    // 12b. the heading's own `^id` line is its address, not content: a section
+    // holding only that line is empty at a terminal status.
+    let anchored_only = REC_FAST.replace("# Answer\n\nwill be cleared\n", "# Answer\n^answer\n");
+    assert_refusal(
+        &run(
+            fast,
+            &anchored_only,
+            &anchored_only.replace("status: open", "status: done"),
+        ),
+        "write violates the probe def: # Answer: must be non-empty before a terminal status (guard: section-non-empty) — the write was refused; the file is unchanged. Fix the violation (`md def check $SESSION/records/fast.md` explains the def) — errors are never forceable",
+        &session,
+        "fast-terminal-guard-heading-id-only",
+    );
+
     // 13. preset def is nearer: priority is line-shaped for the fast record.
     assert_pass(
         &run(

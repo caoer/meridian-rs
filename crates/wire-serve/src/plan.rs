@@ -2109,6 +2109,41 @@ mod tests {
         );
     }
 
+    /// (d) The echo of the heading's own ids is dropped over the payload's
+    /// leading run of anchor lines in any order, subset or blank separation, so
+    /// each id stays once and keys the heading; an id the heading does not
+    /// carry stays as body.
+    #[test]
+    fn replace_section_strips_heading_id_echo_in_any_order() {
+        let raw = "# P\n\n## S\n^a\n^b\n\nold\n\n## T\n\nt\n";
+        let host = anchor_host(raw, "a");
+        for (body, want) in [
+            ("^b\n\nbody\n", "## S\n^a\n^b\n\nbody\n"),
+            ("^b\n^a\n\nbody\n", "## S\n^a\n^b\n\nbody\n"),
+            ("^a\n\n^b\n\nbody\n", "## S\n^a\n^b\n\nbody\n"),
+            ("^a\n^b\n\nbody\n", "## S\n^a\n^b\n\nbody\n"),
+            ("^other\n^b\nbody\n", "## S\n^a\n^b\n\n^other\nbody\n"),
+        ] {
+            let after = replace_section_applied(raw, &["P", "S"], body);
+            assert_eq!(
+                after,
+                format!("# P\n\n{want}\n## T\n\nt\n"),
+                "body {body:?}"
+            );
+            for id in ["a", "b"] {
+                assert_eq!(
+                    anchor_host(&after, id).start,
+                    host.start,
+                    "body {body:?}: ^{id} resolves once, to ## S"
+                );
+            }
+        }
+        let raw = "# P\n\n## S\n^a\n\nold\n";
+        let after = replace_section_applied(raw, &["P", "S"], "^other\n^a\nbody\n");
+        assert_eq!(after, "# P\n\n## S\n^a\n\n^other\nbody\n");
+        assert_eq!(anchor_host(&after, "a").start, anchor_host(raw, "a").start);
+    }
+
     /// Property dance: ONE edit per key, each on its OWN `fm_key` — existing as
     /// `Put{all}` over its line, absent as `Put{upsert}` carrying the caller's
     /// raw value for the § A.6.3a door to encode. The identity a receipt reads
