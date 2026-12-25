@@ -302,7 +302,8 @@ pub struct Config {
     /// The residency host's budget in allocated bytes (merkle-spec §6.4,
     /// [`RESIDENCY_HOST_BYTES_ENV`]): `0` installs no host; a positive value
     /// has [`RunningServer::start`] install one with that controller limit
-    /// when [`Config::residency`] is `None`.
+    /// when [`Config::residency`] is `None`. [`Config::resolve`] with the
+    /// variable unset sets it to [`default_residency_host_bytes`].
     pub residency_host_bytes: u64,
     /// Optional override for the residency controller's cap on reclaimable
     /// cached bodies in bytes (merkle-spec §6.4,
@@ -387,9 +388,10 @@ impl Config {
         if let Some(raw) = std::env::var_os(MAX_RESIDENT_BYTES_ENV) {
             config.max_resident_bytes = parse_max_resident_bytes(&raw)?;
         }
-        if let Some(raw) = std::env::var_os(RESIDENCY_HOST_BYTES_ENV) {
-            config.residency_host_bytes = parse_residency_host_bytes(&raw)?;
-        }
+        config.residency_host_bytes = match std::env::var_os(RESIDENCY_HOST_BYTES_ENV) {
+            Some(raw) => parse_residency_host_bytes(&raw)?,
+            None => default_residency_host_bytes(),
+        };
         if let Some(raw) = std::env::var_os(RESIDENCY_BODY_CAP_BYTES_ENV) {
             config.residency_body_cap_bytes = Some(parse_residency_body_cap_bytes(&raw)?);
         }
@@ -598,8 +600,21 @@ fn parse_sql_compaction(raw: &std::ffi::OsStr) -> io::Result<Option<u64>> {
 
 /// The environment variable that sets [`Config::residency_host_bytes`]: the
 /// residency host's budget in whole allocated bytes (merkle-spec §6.4).
-/// Unset or `0` installs no host, whatever [`MAX_RESIDENT_BYTES_ENV`] says.
+/// Unset installs a host of [`default_residency_host_bytes`]; `0` installs
+/// no host, whatever [`MAX_RESIDENT_BYTES_ENV`] says.
 pub const RESIDENCY_HOST_BYTES_ENV: &str = "MRD_RESIDENCY_HOST_BYTES";
+
+/// The residency host budget of a daemon whose [`RESIDENCY_HOST_BYTES_ENV`]
+/// is unset (merkle-spec §6.4): the machine's physical memory, the same B the
+/// SQL policy takes without a host, so the default body cap bounds cached
+/// bodies instead of the eager engine keeping every member's parse resident.
+/// `0` (no host) where physical memory cannot be read.
+#[must_use]
+pub fn default_residency_host_bytes() -> u64 {
+    crate::residency::physical_memory()
+        .and_then(|bytes| u64::try_from(bytes).ok())
+        .unwrap_or(0)
+}
 
 /// The environment variable that overrides [`Config::residency_body_cap_bytes`]:
 /// the residency controller's cap on reclaimable cached bodies in whole bytes
@@ -655,7 +670,8 @@ fn parse_residency_host_bytes(raw: &std::ffi::OsStr) -> io::Result<u64> {
                 io::ErrorKind::InvalidInput,
                 format!(
                     "{RESIDENCY_HOST_BYTES_ENV} must be a whole number of allocated bytes \
-                     (0 or unset installs no residency host), got {raw:?}"
+                     (0 installs no residency host; unset sizes it to physical memory), \
+                     got {raw:?}"
                 ),
             )
         })
@@ -1857,6 +1873,26 @@ impl RunningServer {
     /// and remove the socket. Idempotent via [`Drop`].
     pub fn shutdown(mut self) {
         self.stop();
+    }
+
+    /// Stop serving after a successor took over and end the process without
+    /// dropping the registry (`docs/wire-contract.md` §A.3, The commit): the
+    /// successor owns every file, and freeing an eager engine's heap pages
+    /// every swapped-out byte of it back in first. `before_exit` runs after
+    /// the stop, for the host's own last work (the cache sweeper's join).
+    /// The residency backing store is this process's own: it is removed here,
+    /// by path, since its drop never runs. The process ends with `_exit`, so
+    /// no C/C++ exit-time destructor (`DuckDB`'s) runs under the feed and
+    /// compaction threads still alive.
+    pub fn exit_after_handover(mut self, before_exit: impl FnOnce()) -> ! {
+        self.stop();
+        before_exit();
+        self.registry.abort_residency_store();
+        let _ = Write::flush(&mut io::stdout());
+        let _ = Write::flush(&mut io::stderr());
+        // SAFETY: `_exit` takes a plain status and never returns; every
+        // descriptor and mapping is the kernel's to reclaim.
+        unsafe { libc::_exit(0) }
     }
 
     fn stop(&mut self) {

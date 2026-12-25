@@ -1022,16 +1022,17 @@ impl WorkspaceRing {
         }
     }
 
-    /// The door's follow step, on the root `expected` its commit left the
-    /// memo at, from a baseline at `since`: classify what moved when the
-    /// memo still folds to `expected`. A memo a reader has moved past it
-    /// tells nothing and leaves the baseline to the detector, as a refused
-    /// reconcile does: a commit's own files must not be told with bytes past
-    /// its `root_after`.
+    /// The door's follow step, to the root `expected` its commit left on the
+    /// chain, from a baseline at `since`.
     ///
-    /// The movers are the overlay journal's when it starts at `since`
-    /// (merkle-spec §6.1) — the commit's own writes, O(what it wrote) — and
-    /// the memo's whole leaf view otherwise ([`Self::reconcile_pair`]).
+    /// The movers are the overlay journal's when it starts at `since` and
+    /// its chain root is `expected` (merkle-spec §6.1): the commit's own
+    /// leaves, O(what it wrote). Leaves a reader or the feed moved since stay
+    /// ahead of the baseline, for the detector to tell. With no such journal
+    /// they are the memo's whole leaf view ([`Self::reconcile_pair`]), and a
+    /// memo moved past `expected` tells nothing and leaves the baseline to
+    /// the detector, as a refused reconcile does: a commit's own files must
+    /// not be told with bytes past its `root_after`.
     fn reconcile_observed(
         &self,
         ws_root: &fs::WorkspaceRoot,
@@ -1039,18 +1040,12 @@ impl WorkspaceRing {
         since: &Root,
         expected: &Root,
     ) -> Result<bool, Box<ErrorBody>> {
-        // The journal's movers with the root they fold to, under one memo
-        // hold, as `memo_pair` reads its pair.
-        let journal = {
-            let mut memo = cache.lock().unwrap_or_else(PoisonError::into_inner);
-            let root = memo.overlay_root().map_err(|e| io_error_body(&e))?;
-            if root.0 != expected.0 {
-                return Ok(false);
-            }
-            memo.overlay_moves()
-                .filter(|journal| journal.since.0 == since.0)
-                .map(|journal| string_spelled(journal.moved))
-        };
+        let journal = cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .overlay_moves()
+            .filter(|journal| journal.since.0 == since.0 && journal.root.0 == expected.0)
+            .map(|journal| string_spelled(journal.moved));
         #[cfg(test)]
         let journal = journal.filter(|_| !self.follow_whole.load(Ordering::SeqCst));
         let Some(moved) = journal else {
@@ -1096,33 +1091,52 @@ impl WorkspaceRing {
     /// An unprimed watcher is left alone: priming is a full snapshot, a
     /// subscriber's cost, never a writer's.
     ///
-    /// Never fails the write. A refused reconcile is logged, and a writer
-    /// still mid-write holds the baseline (the race arm); either way
+    /// The overlay journal starts at that same pair (merkle-spec §6.1), under
+    /// the one memo hold that reads it, so a later mover is off the commit's
+    /// chain. Returns the pair's root, the chain's head.
+    ///
+    /// A refused reconcile is logged, never returned, and a writer still
+    /// mid-write holds the baseline (the race arm); either way
     /// [`Self::follow`] then leaves the baseline too, and the detector tells
     /// the change as external.
-    fn settle(&self, ws_root: &fs::WorkspaceRoot, cache: &Arc<Mutex<fs::DomainCache>>) {
-        let Some(baseline) = self.state().watch.root().cloned() else {
-            return;
+    ///
+    /// # Errors
+    /// `WouldBlock` when the memo lock stayed held for the door's budget, or
+    /// an I/O failure seeding a memo that holds no observation. No byte has
+    /// landed.
+    fn settle(
+        &self,
+        ws_root: &fs::WorkspaceRoot,
+        cache: &Arc<Mutex<fs::DomainCache>>,
+    ) -> std::io::Result<model::MerkleRoot> {
+        let baseline = self.state().watch.root().cloned();
+        let (head, behind) = {
+            let mut memo = fs::lock_within(cache, Some(crate::registry::DOOR_COOKIE_TIMEOUT))?;
+            let head = match memo.overlay_root() {
+                Ok(root) => root,
+                Err(_) => memo.root(ws_root)?,
+            };
+            memo.mark_overlay_moves();
+            let behind = baseline
+                .is_some_and(|baseline| baseline.0 != head.0)
+                .then(|| leaf_view(&memo));
+            (head, behind)
         };
-        let told = memo_root(cache).and_then(|root| {
-            if root == baseline {
-                return Ok(false);
-            }
-            let (root, leaves) = memo_pair(cache)?;
-            self.reconcile_pair(ws_root, &leaves, &root)
-        });
-        if let Err(e) = told {
+        if let Some(leaves) = behind
+            && let Err(e) = self.reconcile_pair(ws_root, &leaves, &Root(head.0.clone()))
+        {
             timing::say!("registry: write-door reconcile: {e:?}");
         }
+        Ok(head)
     }
 
-    /// Baseline law, at `committed`: `frame` is recorded and `cache` now
-    /// folds to `observed`. A baseline at the frame's `root_before`, with the
-    /// memo at its `root_after`, follows the commit: the movers are the
-    /// commit's own files, re-read and verified against the memo's leaves,
-    /// and the internal-commit arm syncs silently. Any other state stays for
-    /// the detector — a baseline the door could not settle, a disk already
-    /// past the commit, or a commit's file rewritten before the re-read.
+    /// Baseline law, at `committed`: `frame` is recorded. A baseline at the
+    /// frame's `root_before` follows the commit to `observed`, its
+    /// `root_after`: the movers are the commit's own files, re-read and
+    /// verified against the leaves it wrote, and the internal-commit arm
+    /// syncs silently. Any other state stays for the detector — a baseline
+    /// the door could not settle, or a commit's file rewritten before the
+    /// re-read.
     fn follow(
         &self,
         ws_root: &fs::WorkspaceRoot,
@@ -1176,7 +1190,7 @@ impl<'a> DoorPlane<'a> {
     /// delta-mint bracket where bash steps may have written outside the door.
     ///
     /// # Errors
-    /// The observation's own refusal; settling never adds one.
+    /// The observation's own refusal, or [`WorkspaceRing::settle`]'s.
     pub(crate) fn observe(&self) -> std::io::Result<model::MerkleRoot> {
         let observed = self.registry.door_observation(
             &self.ws_root.0,
@@ -1185,8 +1199,7 @@ impl<'a> DoorPlane<'a> {
         )?;
         #[cfg(test)]
         park(&self.ring.pause_after_door_observation);
-        self.ring.settle(self.ws_root, self.cache);
-        mark_overlay_moves(self.cache);
+        self.ring.settle(self.ws_root, self.cache)?;
         Ok(observed)
     }
 
@@ -1206,23 +1219,11 @@ impl<'a> DoorPlane<'a> {
     /// an I/O failure seeding a cold baseline.
     pub(crate) fn chain_head(&self) -> std::io::Result<model::MerkleRoot> {
         let phase = timing::op::phase("write.head");
-        let head = {
-            let mut memo = fs::lock_within(self.cache, Some(crate::registry::DOOR_COOKIE_TIMEOUT))?;
-            match memo.overlay_root() {
-                Ok(root) => root,
-                Err(_) => memo.root(self.ws_root)?,
-            }
-        };
         #[cfg(test)]
         park(&self.ring.pause_after_door_observation);
-        self.ring.settle(self.ws_root, self.cache);
-        mark_overlay_moves(self.cache);
-        let settled = {
-            let mut memo = fs::lock_within(self.cache, Some(crate::registry::DOOR_COOKIE_TIMEOUT))?;
-            memo.overlay_root().unwrap_or(head)
-        };
+        let head = self.ring.settle(self.ws_root, self.cache)?;
         phase.stop();
-        Ok(settled)
+        Ok(head)
     }
 }
 
@@ -1232,29 +1233,22 @@ impl wire_serve::seq::SeqSink for DoorPlane<'_> {
     }
 
     /// Recorded, then followed. The door's own-write overlay landed in this
-    /// memo, so it already folds to the frame's `root_after` — no second
-    /// observation. The journal restarts here: a door that commits again
-    /// under the same flock hold follows from this frame's `root_after`.
+    /// memo, whose journal names it — no second observation. The journal
+    /// restarts at this frame's `root_after`: a door that commits again under
+    /// the same flock hold chains and follows from there.
     fn committed(&self, frame: &DeltaFrame) {
         self.ring.advance(frame.clone());
         self.ring
             .follow(self.ws_root, self.cache, frame, &frame.delta.root_after);
-        mark_overlay_moves(self.cache);
+        self.cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .advance_overlay_mark();
     }
 }
 
 /// A memo's leaves by String-spelled workspace-relative path.
 type LeafView = std::collections::BTreeMap<String, [u8; 32]>;
-
-/// Start the memo's overlay journal at its current root (merkle-spec §6.1):
-/// the door's settle step has run, or its frame is recorded and followed,
-/// so the baseline sits at that root unless a step left it for the detector.
-fn mark_overlay_moves(cache: &Arc<Mutex<fs::DomainCache>>) {
-    cache
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .mark_overlay_moves();
-}
 
 /// The overlay journal's movers by String-spelled path, the spelling a
 /// [`LeafView`] keeps: a non-UTF-8 name stays baseline-invisible.
@@ -1265,13 +1259,6 @@ fn string_spelled(
         .into_iter()
         .filter_map(|(rel, leaf)| rel.to_str().map(|s| (s.to_owned(), leaf)))
         .collect()
-}
-
-/// The memo's root alone: the cheap test of whether a step has work.
-fn memo_root(cache: &Arc<Mutex<fs::DomainCache>>) -> Result<Root, Box<ErrorBody>> {
-    let mut memo = cache.lock().unwrap_or_else(PoisonError::into_inner);
-    let root = memo.overlay_root().map_err(|e| io_error_body(&e))?;
-    Ok(Root(root.0))
 }
 
 /// Test-only gate between [`memo_pair`]'s root read and its leaves read,
@@ -1331,12 +1318,14 @@ fn memo_pair(cache: &Arc<Mutex<fs::DomainCache>>) -> Result<(Root, LeafView), Bo
     let root = memo.overlay_root().map_err(|e| io_error_body(&e))?;
     #[cfg(test)]
     park_pair(cache);
-    let leaves = memo
-        .leaf_digests()
+    Ok((Root(root.0), leaf_view(&memo)))
+}
+
+fn leaf_view(memo: &fs::DomainCache) -> LeafView {
+    memo.leaf_digests()
         .into_iter()
         .filter_map(|(rel, digest)| rel.to_str().map(|s| (s.to_owned(), digest)))
-        .collect();
-    Ok((Root(root.0), leaves))
+        .collect()
 }
 
 /// Map a memo-pass `io::Error` into a wire error: `WouldBlock` becomes

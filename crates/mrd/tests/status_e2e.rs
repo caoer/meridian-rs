@@ -1032,8 +1032,8 @@ fn status_residency_prints_the_sql_escalation_counters() {
     );
 }
 
-/// Every fleet daemon runs without a residency host, and the SQL memory
-/// policy escalates its appends all the same: `status --residency` prints
+/// A daemon without a residency host (`MRD_RESIDENCY_HOST_BYTES=0`) still
+/// runs the SQL memory policy, which escalates its appends all the same: `status --residency` prints
 /// the counters a no-host daemon answers beside the no-host line, on both
 /// faces (merkle-spec §6.4, rv-m380).
 #[test]

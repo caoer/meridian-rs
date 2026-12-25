@@ -1819,14 +1819,21 @@ fn resident_update(
         let minted = memo.overlay_root().ok();
         (memo.leaf_delta(previous.leaves), minted)
     };
-    crate::residency::catalog::update(
+    // A generation with no resident prior is the cold build, the host's
+    // `corpus.build` (`docs/status.md` § The timing mode).
+    let building = prior.is_none().then(|| timing::phase("corpus.build"));
+    let generation = crate::residency::catalog::update(
         root,
         &previous,
         &moves,
         fresh_root.as_ref(),
         &host.controller,
         &host.store,
-    )
+    );
+    if let Some(building) = building {
+        building.stop();
+    }
+    generation
 }
 
 impl Registry {

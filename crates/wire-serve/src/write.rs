@@ -210,8 +210,9 @@ pub fn door_memo_refusal(e: &std::io::Error) -> Box<ErrorBody> {
     Box::new(w)
 }
 
-/// `root_after` from the commit's own overlay — no walk, no stat, no byte
-/// read; a lane-C refold only when the tree advanced.
+/// The chain root from the commit's own overlay (merkle-spec §6.1,
+/// [`fs::DomainCache::chain_root`]) — no walk, no stat, no byte read. A
+/// change the shared memo absorbed since the door's head is not in it.
 ///
 /// # Errors
 /// Wire `io_error` — only reachable as a caller-order defect (an overlay
@@ -219,7 +220,7 @@ pub fn door_memo_refusal(e: &std::io::Error) -> Box<ErrorBody> {
 fn overlaid_root(cache: &WriteCache) -> Result<Root, Box<ErrorBody>> {
     let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
     cache
-        .overlay_root()
+        .chain_root()
         .map(|folded| Root(folded.0))
         .map_err(|e| io_refusal(e.to_string()))
 }
