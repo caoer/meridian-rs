@@ -246,11 +246,7 @@ fn close_hold<'s>(
     mut memo: MutexGuard<'_, fs::DomainCache>,
     seq: Option<&'s dyn crate::seq::SeqSink>,
 ) -> Result<(Root, Option<crate::seq::Publish<'s>>), Box<ErrorBody>> {
-    let root_after = Root(
-        memo.chain_root()
-            .map_err(|e| io_refusal(e.to_string()))?
-            .0,
-    );
+    let root_after = Root(memo.chain_root().map_err(|e| io_refusal(e.to_string()))?.0);
     let publish = seq.map(|sink| sink.prepare_commit(&mut memo));
     Ok((root_after, publish))
 }
@@ -764,7 +760,14 @@ pub fn splice_until(
     // the hold this splice's writes run in.
     world_guard(args.if_root.as_ref(), &root_before)?;
     if args.if_root.is_some() {
-        drop(door.hold(root, Guards { premises: &[], ..guards }, &[&args.path])?);
+        drop(door.hold(
+            root,
+            Guards {
+                premises: &[],
+                ..guards
+            },
+            &[&args.path],
+        )?);
     }
 
     // §6.6 pre-flight: the requested receipt anchor is resolved against the
@@ -1350,9 +1353,7 @@ fn splice_commit_only_lock(
     // `premises`, check those wider guards first so §5.1 / §5.4 refusal
     // precedence holds identically to the in-lock path.
     let with_guard_precedence = |err: Box<ErrorBody>| -> Box<ErrorBody> {
-        if let Err(wider) =
-            check_guards_precedence(root, door, guards)
-        {
+        if let Err(wider) = check_guards_precedence(root, door, guards) {
             return wider;
         }
         err

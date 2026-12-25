@@ -309,7 +309,10 @@ fn no_door_waits_past_its_budget_for_the_memo() {
             Some(ErrorCode::WorkspaceBusy),
             "{door}"
         );
-        assert!(waited < std::time::Duration::from_secs(8), "{door}: {waited:?}");
+        assert!(
+            waited < std::time::Duration::from_secs(8),
+            "{door}: {waited:?}"
+        );
         drop(memo);
         assert_eq!(text(&root, "area/target.md"), READ, "{door}");
         assert_eq!(text(&root, "area/second.md"), READ, "{door}");

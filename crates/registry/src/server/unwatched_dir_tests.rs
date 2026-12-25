@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use super::{Config, ErrorCode, Rev, RunningServer, during_preparation, dispatch_read};
+use super::{Config, ErrorCode, Rev, RunningServer, dispatch_read, during_preparation};
 use crate::feed::{PlanePlan, WorkspaceFeed};
 
 #[allow(clippy::duration_suboptimal_units)]

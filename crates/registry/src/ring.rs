@@ -1825,10 +1825,10 @@ impl wire_serve::seq::SeqSink for WorkspaceRing {
 
 #[cfg(test)]
 mod tests {
-    use wire_serve::write::DoorFeed as _;
     use super::*;
     use std::path::Path;
     use std::sync::mpsc;
+    use wire_serve::write::DoorFeed as _;
 
     /// An in-process registry rooted under `tmp` (no socket, no threads).
     fn registry_in(tmp: &Path) -> crate::Registry {
@@ -2603,11 +2603,7 @@ mod tests {
         plane.refresh(None, &[premise]).unwrap();
         let sweeps_before = cache.lock().unwrap().sweeps();
 
-        write(
-            &ws.0,
-            "area/b.md",
-            "# B edited after folder refresh\n",
-        );
+        write(&ws.0, "area/b.md", "# B edited after folder refresh\n");
         assert!(reg.note_dirty(&ws.0, &[std::path::PathBuf::from("area/b.md")]));
 
         let head = plane.observe().unwrap();
