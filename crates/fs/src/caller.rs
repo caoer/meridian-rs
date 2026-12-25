@@ -55,10 +55,12 @@ type Wanted = Arc<dyn Fn() -> bool + Send + Sync>;
 /// One caller under watch, shared with the workers of a parallel scan.
 struct Watched {
     look: Look,
+    look_every: Duration,
     since: Instant,
     /// Microseconds after `since` before which nobody looks again.
     next_look: AtomicU64,
-    /// The look's last answer: a caller that left stays gone.
+    /// The gravest answer so far: a caller that left stays gone, and a stop
+    /// after it still counts.
     gone: AtomicU8,
     /// Some check ended work because of it.
     dropped: AtomicBool,
@@ -67,8 +69,8 @@ struct Watched {
 impl Watched {
     fn gone(&self) -> Option<Gone> {
         let now = u64::try_from(self.since.elapsed().as_micros()).unwrap_or(u64::MAX);
-        if self.gone.load(Ordering::Relaxed) == 0 && now >= self.next_look.load(Ordering::Relaxed) {
-            let every = u64::try_from(LOOK_EVERY.as_micros()).unwrap_or(u64::MAX);
+        if self.gone.load(Ordering::Relaxed) < 2 && now >= self.next_look.load(Ordering::Relaxed) {
+            let every = u64::try_from(self.look_every.as_micros()).unwrap_or(u64::MAX);
             self.next_look
                 .store(now.saturating_add(every), Ordering::Relaxed);
             let seen = match (self.look)() {
@@ -76,7 +78,7 @@ impl Watched {
                 Some(Gone::Left) => 1,
                 Some(Gone::Stopping) => 2,
             };
-            self.gone.store(seen, Ordering::Relaxed);
+            self.gone.fetch_max(seen, Ordering::Relaxed);
         }
         match self.gone.load(Ordering::Relaxed) {
             0 => None,
@@ -117,6 +119,21 @@ pub struct Watch {
 /// answers `Some` once nobody waits for it; it is asked at most every 50 ms,
 /// from this thread and from the workers of its scans.
 pub fn watch(look: impl Fn() -> Option<Gone> + Send + Sync + 'static) -> Watch {
+    watch_with_cadence(LOOK_EVERY, look)
+}
+
+#[cfg(test)]
+pub(crate) fn watch_every(
+    look_every: Duration,
+    look: impl Fn() -> Option<Gone> + Send + Sync + 'static,
+) -> Watch {
+    watch_with_cadence(look_every, look)
+}
+
+fn watch_with_cadence(
+    look_every: Duration,
+    look: impl Fn() -> Option<Gone> + Send + Sync + 'static,
+) -> Watch {
     let owner = CALLER
         .try_with(|cell| {
             let mut slot = cell.borrow_mut();
@@ -125,6 +142,7 @@ pub fn watch(look: impl Fn() -> Option<Gone> + Send + Sync + 'static) -> Watch {
             }
             let watched = Arc::new(Watched {
                 look: Box::new(look),
+                look_every,
                 since: Instant::now(),
                 next_look: AtomicU64::new(0),
                 gone: AtomicU8::new(0),
@@ -362,6 +380,25 @@ mod tests {
     }
 
     #[test]
+    fn a_stop_after_the_caller_left_ends_what_only_the_caller_would_not() {
+        let stopping = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&stopping);
+        let _watch = watch(move || {
+            Some(if seen.load(Ordering::Relaxed) {
+                Gone::Stopping
+            } else {
+                Gone::Left
+            })
+        });
+        let _wanted = while_wanted(|| true);
+        assert!(check().is_ok(), "finished though its caller left");
+        stopping.store(true, Ordering::Relaxed);
+        std::thread::sleep(super::LOOK_EVERY * 2);
+        assert!(check().is_err());
+        assert_eq!(dropped(), Some(Gone::Stopping));
+    }
+
+    #[test]
     fn a_wait_nobody_will_signal_ends_when_the_caller_leaves() {
         let (never, signal) = (Mutex::new(true), Condvar::new());
         let since = Instant::now();
@@ -390,5 +427,48 @@ mod tests {
             assert_eq!(kind, io::ErrorKind::ConnectionAborted);
         });
         drop(held);
+    }
+
+    #[test]
+    fn watched_memo_waiter_wakes_on_release_before_later_unwatched_waiter() {
+        let memo = &Mutex::new(Vec::<&'static str>::new());
+        let held = crate::lock_memo(memo);
+        let watched_queued = Arc::new(AtomicBool::new(false));
+        let unwatched_queued = Arc::new(AtomicBool::new(false));
+        let wq = Arc::clone(&watched_queued);
+        let uq = Arc::clone(&unwatched_queued);
+        std::thread::scope(|scope| {
+            let watched = scope.spawn(move || {
+                let _watch = watch(|| None);
+                wq.store(true, Ordering::Release);
+                let mut guard = crate::lock_memo_for_caller(memo).unwrap();
+                guard.push("watched");
+            });
+            while !watched_queued.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            // Give the watched waiter time to park in the queue (and on the
+            // old polling path, reach its 5 ms nap).
+            std::thread::sleep(Duration::from_millis(40));
+
+            let unwatched = scope.spawn(move || {
+                uq.store(true, Ordering::Release);
+                let mut guard = crate::lock_memo(memo);
+                guard.push("unwatched");
+            });
+            while !unwatched_queued.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            std::thread::sleep(Duration::from_millis(20));
+
+            drop(held);
+            watched.join().unwrap();
+            unwatched.join().unwrap();
+        });
+        assert_eq!(
+            *memo.lock().unwrap(),
+            vec!["watched", "unwatched"],
+            "earlier watched waiter must not be starved by a later unwatched waiter"
+        );
     }
 }

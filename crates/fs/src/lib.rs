@@ -622,9 +622,10 @@ fn walk_excluded_dir(
     rel_dir: &Path,
     domain: &domain::Domain,
     out: &mut Vec<ExcludedMarkdown>,
-) {
+) -> io::Result<()> {
+    caller::check()?;
     let Ok(entries) = fs::read_dir(abs_dir) else {
-        return;
+        return Ok(());
     };
     for entry in entries.flatten() {
         let rel = rel_dir.join(entry.file_name());
@@ -632,13 +633,14 @@ fn walk_excluded_dir(
             continue;
         };
         if file_type.is_dir() {
-            walk_excluded_dir(&entry.path(), &rel, domain, out);
+            walk_excluded_dir(&entry.path(), &rel, domain, out)?;
         } else if file_type.is_file()
             && let Some(why) = domain.exclusion(&rel)
         {
             note_excluded(&rel, why, out);
         }
     }
+    Ok(())
 }
 
 fn walk_domain_dir(
@@ -648,6 +650,7 @@ fn walk_domain_dir(
     out: &mut Vec<PathBuf>,
     mut excluded: Option<&mut Vec<ExcludedMarkdown>>,
 ) -> io::Result<()> {
+    caller::check()?;
     for entry in list_dir(abs_dir, rel_dir)? {
         let entry = entry.map_err(|e| corpus_listing_refusal(&e, rel_dir, "cannot be listed"))?;
         let name = entry.file_name();
@@ -659,7 +662,7 @@ fn walk_domain_dir(
             // Dot-segment: structurally outside the hash domain at any depth.
             if domain::dot_segment(&name.to_string_lossy()) || domain.prunes_dir(&rel) {
                 if let Some(excluded) = excluded.as_deref_mut() {
-                    walk_excluded_dir(&entry.path(), &rel, domain, excluded);
+                    walk_excluded_dir(&entry.path(), &rel, domain, excluded)?;
                 }
                 continue;
             }
@@ -775,8 +778,12 @@ pub fn domain_stat_signature(root: &WorkspaceRoot) -> io::Result<u64> {
             fold = fold.wrapping_mul(FNV_PRIME);
         }
     };
+    let asker = caller::asker();
     eat(&(rels.len() as u64).to_le_bytes());
-    for rel in &rels {
+    for (i, rel) in rels.iter().enumerate() {
+        if i.is_multiple_of(64) {
+            asker.check()?;
+        }
         let meta = fs::symlink_metadata(root.0.join(rel))?;
         let mtime = meta
             .modified()
@@ -919,6 +926,175 @@ impl StatKey {
 /// few hundred polls per door.
 const LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(5);
 
+/// Guard returned by [`lock_memo`], [`lock_memo_for_caller`], and
+/// [`lock_within`]. Releases the wrapped mutex on drop and wakes the next
+/// queued waiter on its [`std::sync::Condvar`] stripe immediately instead of
+/// letting watched callers sleep out a polling interval.
+pub struct MemoGuard<'a, T> {
+    guard: Option<std::sync::MutexGuard<'a, T>>,
+    stripe: &'static WaitStripe,
+}
+
+impl<T> std::ops::Deref for MemoGuard<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        self.guard.as_ref().expect("memo guard held until drop")
+    }
+}
+
+impl<T> std::ops::DerefMut for MemoGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.guard.as_mut().expect("memo guard held until drop")
+    }
+}
+
+impl<T> Drop for MemoGuard<'_, T> {
+    fn drop(&mut self) {
+        self.guard.take();
+        self.stripe.notify_release();
+    }
+}
+
+struct WaitState {
+    next_ticket: u64,
+    queues: std::collections::HashMap<usize, VecDeque<u64>>,
+}
+
+struct WaitStripe {
+    waiters: AtomicUsize,
+    state: std::sync::Mutex<WaitState>,
+    released: std::sync::Condvar,
+}
+
+impl WaitStripe {
+    fn notify_release(&self) {
+        if self.waiters.load(Ordering::SeqCst) > 0 {
+            let _guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            self.released.notify_all();
+        }
+    }
+}
+
+fn wait_stripe(addr: usize) -> &'static WaitStripe {
+    static STRIPES: std::sync::OnceLock<[WaitStripe; 64]> = std::sync::OnceLock::new();
+    let stripes = STRIPES.get_or_init(|| {
+        std::array::from_fn(|_| WaitStripe {
+            waiters: AtomicUsize::new(0),
+            state: std::sync::Mutex::new(WaitState {
+                next_ticket: 0,
+                queues: std::collections::HashMap::new(),
+            }),
+            released: std::sync::Condvar::new(),
+        })
+    });
+    let idx = ((addr >> 4) ^ (addr >> 12)) & 63;
+    &stripes[idx]
+}
+
+fn try_lock_adopted<T>(mutex: &std::sync::Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {
+    match mutex.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
+fn dequeue_ticket(state: &mut WaitState, stripe: &WaitStripe, addr: usize, ticket: u64) {
+    let mut was_front = false;
+    let mut empty = false;
+    if let Some(queue) = state.queues.get_mut(&addr) {
+        was_front = queue.front() == Some(&ticket);
+        if let Some(pos) = queue.iter().position(|entry| *entry == ticket) {
+            queue.remove(pos);
+        }
+        empty = queue.is_empty();
+    }
+    if empty {
+        state.queues.remove(&addr);
+    }
+    stripe.waiters.fetch_sub(1, Ordering::SeqCst);
+    if was_front && !empty {
+        stripe.released.notify_all();
+    }
+}
+
+fn lock_memo_queued<T>(
+    mutex: &std::sync::Mutex<T>,
+    budget: Option<std::time::Duration>,
+    check_caller: bool,
+) -> io::Result<MemoGuard<'_, T>> {
+    let wait = timing::op::phase("memo.wait");
+    let addr = std::ptr::from_ref(mutex).addr();
+    let stripe = wait_stripe(addr);
+    if stripe.waiters.load(Ordering::Acquire) == 0
+        && let Some(guard) = try_lock_adopted(mutex)
+    {
+        wait.stop();
+        return Ok(MemoGuard {
+            guard: Some(guard),
+            stripe,
+        });
+    }
+    let deadline = budget.map(|b| std::time::Instant::now() + b);
+    let mut state = stripe.state.lock().unwrap_or_else(PoisonError::into_inner);
+    if !state.queues.contains_key(&addr)
+        && let Some(guard) = try_lock_adopted(mutex)
+    {
+        drop(state);
+        wait.stop();
+        return Ok(MemoGuard {
+            guard: Some(guard),
+            stripe,
+        });
+    }
+    let ticket = state.next_ticket;
+    state.next_ticket = state.next_ticket.wrapping_add(1);
+    state.queues.entry(addr).or_default().push_back(ticket);
+    stripe.waiters.fetch_add(1, Ordering::SeqCst);
+    let taken = loop {
+        let is_front = state
+            .queues
+            .get(&addr)
+            .and_then(VecDeque::front)
+            .is_some_and(|front| *front == ticket);
+        if is_front && let Some(guard) = try_lock_adopted(mutex) {
+            break Ok(MemoGuard {
+                guard: Some(guard),
+                stripe,
+            });
+        }
+        if let (Some(budget), Some(deadline)) = (budget, deadline)
+            && deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .is_zero()
+        {
+            break Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!("the mutex stayed held for the whole {budget:?} budget"),
+            ));
+        }
+        if check_caller && let Err(gone) = caller::check() {
+            break Err(gone);
+        }
+        let step = match deadline {
+            Some(deadline) => {
+                LOCK_POLL.min(deadline.saturating_duration_since(std::time::Instant::now()))
+            }
+            None => LOCK_POLL,
+        };
+        state = stripe
+            .released
+            .wait_timeout(state, step)
+            .unwrap_or_else(PoisonError::into_inner)
+            .0;
+    };
+    dequeue_ticket(&mut state, stripe, addr, ticket);
+    drop(state);
+    wait.stop();
+    taken
+}
+
 /// Acquire `mutex`, waiting at most `budget` — `None` waits as long as someone
 /// waits for this thread's work ([`lock_memo_for_caller`], the read plane).
 ///
@@ -948,82 +1124,31 @@ const LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(5);
 pub fn lock_within<T>(
     mutex: &std::sync::Mutex<T>,
     budget: Option<std::time::Duration>,
-) -> io::Result<std::sync::MutexGuard<'_, T>> {
-    let Some(budget) = budget else {
-        return lock_memo_for_caller(mutex);
-    };
-    let wait = timing::op::phase("memo.wait");
-    let deadline = std::time::Instant::now() + budget;
-    loop {
-        match mutex.try_lock() {
-            Ok(guard) => {
-                wait.stop();
-                return Ok(guard);
-            }
-            Err(std::sync::TryLockError::Poisoned(e)) => {
-                wait.stop();
-                return Ok(e.into_inner());
-            }
-            Err(std::sync::TryLockError::WouldBlock) => {
-                let left = deadline.saturating_duration_since(std::time::Instant::now());
-                if left.is_zero() {
-                    wait.stop();
-                    return Err(io::Error::new(
-                        io::ErrorKind::WouldBlock,
-                        format!("the mutex stayed held for the whole {budget:?} budget"),
-                    ));
-                }
-                if let Err(gone) = caller::check() {
-                    wait.stop();
-                    return Err(gone);
-                }
-                std::thread::sleep(LOCK_POLL.min(left));
-            }
-        }
+) -> io::Result<MemoGuard<'_, T>> {
+    match budget {
+        None => lock_memo_for_caller(mutex),
+        Some(budget) => lock_memo_queued(mutex, Some(budget), true),
     }
 }
 
 /// Acquire a domain memo for as long as someone waits for this thread's work.
-/// An unwatched thread ([`caller`]) parks on the mutex as [`lock_memo`] does; a
-/// watched one tries again after short naps, so it can leave a queue that
-/// would outlive its caller.
+/// Watched and unwatched callers share one FIFO [`std::sync::Condvar`] queue
+/// per mutex so an unlock wakes the next waiter directly and parked threads
+/// cannot starve watched readers.
 ///
 /// # Errors
 /// The error of [`caller::check`].
-pub fn lock_memo_for_caller<T>(
-    mutex: &std::sync::Mutex<T>,
-) -> io::Result<std::sync::MutexGuard<'_, T>> {
-    if !caller::watched() {
-        return Ok(lock_memo(mutex));
-    }
-    let wait = timing::op::phase("memo.wait");
-    let mut nap = std::time::Duration::from_micros(50);
-    let taken = loop {
-        match mutex.try_lock() {
-            Ok(guard) => break Ok(guard),
-            Err(std::sync::TryLockError::Poisoned(e)) => break Ok(e.into_inner()),
-            Err(std::sync::TryLockError::WouldBlock) => {
-                if let Err(gone) = caller::check() {
-                    break Err(gone);
-                }
-                std::thread::sleep(nap);
-                nap = (nap * 2).min(LOCK_POLL);
-            }
-        }
-    };
-    wait.stop();
-    taken
+pub fn lock_memo_for_caller<T>(mutex: &std::sync::Mutex<T>) -> io::Result<MemoGuard<'_, T>> {
+    lock_memo_queued(mutex, None, caller::watched())
 }
 
 /// Acquire a domain memo with no bound and no way out: for work that is
 /// finished whoever waits for it. A poisoned memo is adopted, as at every
 /// other acquisition.
 /// The wait is the slow-op ledger's `memo.wait` phase.
-pub fn lock_memo<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    let wait = timing::op::phase("memo.wait");
-    let guard = mutex.lock().unwrap_or_else(PoisonError::into_inner);
-    wait.stop();
-    guard
+pub fn lock_memo<T>(mutex: &std::sync::Mutex<T>) -> MemoGuard<'_, T> {
+    lock_memo_queued(mutex, None, false)
+        .unwrap_or_else(|e| unreachable!("an unbounded unwatched memo lock cannot fail: {e}"))
 }
 
 /// Maximum distinct overlay path mutations tracked for lock-free sweep merges.
@@ -1467,6 +1592,28 @@ fn trust_context_with(
     }
 }
 
+/// A memo's directory listings as [`DomainCache::kept_listings`] took them,
+/// not yet opened for a walk.
+#[derive(Debug)]
+pub struct KeptListings {
+    dirs: DirMemo,
+    calibration: Option<stable::Calibration>,
+}
+
+impl KeptListings {
+    /// Capture the watermark the walk about to start trusts these listings
+    /// under. It writes the probe file, and may calibrate, so it is called
+    /// with no lock held; a memo that has listed nothing writes nothing.
+    #[must_use]
+    pub fn open(mut self, root: &WorkspaceRoot) -> Listings {
+        if self.dirs.iter().next().is_none() {
+            return Listings::none();
+        }
+        let trust = trust_context_with(root, &mut self.calibration);
+        Listings::new(self.dirs, trust)
+    }
+}
+
 /// Snapshot taken under `Mutex<DomainCache>` in `O(1)` before an unlocked
 /// floor sweep (zero disk I/O, zero map cloning under the mutex).
 #[derive(Debug)]
@@ -1509,6 +1656,26 @@ pub struct RootSweepOutput {
     /// The scope on disk after the reads is the one the sweep ran under.
     scope_held: bool,
     guard: SweepGuard,
+}
+
+/// Settled, fence-clean member reads completed by a dropped first sweep before
+/// its caller left, carried back to [`DomainCache::retain_unobserved_reads`] so
+/// the next caller starts where this one stopped instead of re-reading from
+/// zero.
+#[derive(Debug)]
+pub struct PartialSweep {
+    moved: Vec<(PathBuf, LeafSeen)>,
+    calibration: Option<stable::Calibration>,
+    reads: u64,
+    guard: SweepGuard,
+}
+
+fn is_caller_left(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::ConnectionAborted
+        && err
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<caller::Gone>())
+            == Some(&caller::Gone::Left)
 }
 
 impl RootSweepPrep {
@@ -1554,7 +1721,21 @@ impl RootSweepPrep {
     /// # Errors
     /// I/O failure traversing `root`, statting a member, or reading a moved
     /// member.
-    pub fn run(mut self, root: &WorkspaceRoot) -> io::Result<RootSweepOutput> {
+    pub fn run(self, root: &WorkspaceRoot) -> io::Result<RootSweepOutput> {
+        self.run_retaining(root).map_err(|(err, _)| err)
+    }
+
+    /// [`Self::run`], also returning any settled, fence-clean reads completed
+    /// before a caller left (`Gone::Left`) so a caller with no committed
+    /// baseline can keep them via [`DomainCache::retain_unobserved_reads`].
+    ///
+    /// # Errors
+    /// The same error as [`Self::run`], paired with any partial reads worth
+    /// retaining when the caller closed its connection mid-sweep.
+    pub fn run_retaining(
+        mut self,
+        root: &WorkspaceRoot,
+    ) -> Result<RootSweepOutput, (io::Error, Option<PartialSweep>)> {
         let trust = trust_context_with(root, &mut self.calibration);
         let (mut rels, _offenders, fresh_dirs, listings) = DomainCache::walk_tree(
             &self.dirs,
@@ -1562,9 +1743,11 @@ impl RootSweepPrep {
             &self.scope.domain,
             ObserveLaw::Plain,
             trust,
-        )?;
+        )
+        .map_err(|err| (err, None))?;
         rels.sort();
-        let identities = member_identities(&root.0, &rels, PARALLEL_STAT_FLOOR)?;
+        let identities =
+            member_identities(&root.0, &rels, PARALLEL_STAT_FLOOR).map_err(|err| (err, None))?;
         let member_stats = identities.len() as u64;
         let (movers, vanished) = Self::diff_identities(&self.leaves, identities, trust);
 
@@ -1575,19 +1758,16 @@ impl RootSweepPrep {
             &self.feed,
             PARALLEL_READ_FLOOR,
         );
-        let attempted = reads_done.len() + usize::from(refusal.is_some());
-        let mut reads = 0u64;
+        let reads = (reads_done.len() + usize::from(refusal.is_some())) as u64;
         let mut watermark_rereads = 0u64;
-        for mover in &movers[..attempted] {
-            reads += 1;
-            if mover.key_matched {
-                watermark_rereads += 1;
-            }
-        }
         let mut suspect_reads = 0u64;
         let mut fenced_reads = 0u64;
         let mut moved = Vec::with_capacity(reads_done.len());
-        for (mover, read) in movers.into_iter().zip(reads_done) {
+        for (idx, read) in reads_done {
+            let candidate = &movers[idx];
+            if candidate.key_matched {
+                watermark_rereads += 1;
+            }
             if !read.settled {
                 suspect_reads += 1;
             }
@@ -1600,7 +1780,7 @@ impl RootSweepPrep {
                 None
             };
             moved.push((
-                mover.rel,
+                candidate.rel.clone(),
                 LeafSeen {
                     key: read.key,
                     digest: read.digest,
@@ -1609,7 +1789,15 @@ impl RootSweepPrep {
             ));
         }
         if let Some(refusal) = refusal {
-            return Err(plain_refusal(refusal));
+            let err = plain_refusal(refusal);
+            let partial = (is_caller_left(&err) && moved.iter().any(|(_, e)| e.seen.is_some()))
+                .then_some(PartialSweep {
+                    moved,
+                    calibration: self.calibration,
+                    reads,
+                    guard: self.guard,
+                });
+            return Err((err, partial));
         }
         let scope_held = scope_on_disk(root, &self.scope);
         Ok(RootSweepOutput {
@@ -2074,6 +2262,40 @@ impl DomainCache {
         }
     }
 
+    /// Keep the settled, fence-clean member reads from a dropped first sweep
+    /// so the next caller starts where this one stopped instead of re-reading
+    /// the corpus from zero. Never publishes a baseline (`scope_seen` stays
+    /// `None`) and does nothing if a baseline has already landed or another
+    /// unlocked sweep is concurrently in flight (so an abandoned reader never
+    /// forces a live sibling's sweep to retry).
+    pub fn retain_unobserved_reads(&mut self, mut partial: PartialSweep) {
+        self.reads += partial.reads;
+        if self.calibration.is_none()
+            && let Some(cal) = partial.calibration.take()
+        {
+            self.calibration = Some(cal);
+        }
+        if self.scope_seen.is_none() && self.active_sweeps.load(Ordering::Acquire) == 1 {
+            self.retain_partial_leaves(partial.moved);
+        }
+        self.release_sweep_guard(partial.guard);
+    }
+
+    fn retain_partial_leaves(&mut self, moved: Vec<(PathBuf, LeafSeen)>) {
+        let mut kept = false;
+        for (rel, entry) in moved {
+            if entry.seen.is_none() {
+                continue;
+            }
+            self.tree.set_leaf(&rel, entry.digest);
+            self.insert_leaf_entry(rel, entry, false);
+            kept = true;
+        }
+        if kept {
+            self.served = None;
+        }
+    }
+
     /// Attempt to commit an unlocked [`RootSweepOutput`] back into this memo
     /// under its mutex, returning any replaced [`DirMemo`] inside
     /// [`SweepCleanup`] so the caller drops it after releasing the mutex.
@@ -2487,7 +2709,7 @@ impl DomainCache {
         }
         // Movers are read in parallel across members (on a cold memo every
         // member is one). A refusal leaves the leaf memo as it was.
-        let moved = self.read_moved(root, movers, law, trust, read_floor)?;
+        let moved = self.read_moved(root, &movers, law, trust, read_floor)?;
         // The memo takes nothing of a pass whose rules the disk has left: the
         // members were chosen by the old ones and the config read by the new.
         if !scope_on_disk(root, scope) {
@@ -2560,22 +2782,20 @@ impl DomainCache {
     fn read_moved(
         &mut self,
         root: &WorkspaceRoot,
-        movers: Vec<Mover>,
+        movers: &[Mover],
         law: ObserveLaw,
         trust: stable::TrustCtx,
         read_floor: usize,
     ) -> Result<Vec<(PathBuf, LeafSeen)>, ObserveRefusal> {
-        let (reads, refusal) = read_movers(root, &movers, law, &self.feed, read_floor);
-        let attempted = reads.len() + usize::from(refusal.is_some());
-        for mover in &movers[..attempted] {
-            self.reads += 1;
-            if mover.key_matched {
+        let (reads, refusal) = read_movers(root, movers, law, &self.feed, read_floor);
+        self.reads += (reads.len() + usize::from(refusal.is_some())) as u64;
+        let mut moved = Vec::with_capacity(reads.len());
+        for (idx, read) in reads {
+            let candidate = &movers[idx];
+            if candidate.key_matched {
                 // The watermark's own re-read — the trust close's instrument.
                 self.watermark_rereads += 1;
             }
-        }
-        let mut moved = Vec::with_capacity(reads.len());
-        for (mover, read) in movers.into_iter().zip(reads) {
             if !read.settled {
                 // A still-open in-place writer (§6.2 row 5): the leaf is
                 // SUSPECT — served this pass, never trusted.
@@ -2592,7 +2812,7 @@ impl DomainCache {
             // The fd-true identity of the bytes actually hashed — never the
             // walk's path stat, which the minting write can race.
             moved.push((
-                mover.rel,
+                candidate.rel.clone(),
                 LeafSeen {
                     key: read.key,
                     digest: read.digest,
@@ -2601,7 +2821,15 @@ impl DomainCache {
             ));
         }
         match refusal {
-            Some(refusal) => Err(refusal),
+            Some(refusal) => {
+                if self.scope_seen.is_none()
+                    && self.active_sweeps.load(Ordering::Acquire) == 0
+                    && matches!(&refusal, ObserveRefusal::Io(err) if is_caller_left(err))
+                {
+                    self.retain_partial_leaves(moved);
+                }
+                Err(refusal)
+            }
             None => Ok(moved),
         }
     }
@@ -2660,7 +2888,8 @@ impl DomainCache {
             files.append(&mut dir_files);
             offenders.append(&mut dir_offenders);
         }
-        Ok((files, offenders, scan.dirs, scan.enumerated))
+        let dirs = scan.dirs.into_iter().collect();
+        Ok((files, offenders, dirs, scan.enumerated))
     }
 
     /// How many directories this memo has ENUMERATED (`read_dir`) over its
@@ -2760,9 +2989,14 @@ impl DomainCache {
     /// The directory listings this memo keeps, for a walk of a plane beside it
     /// (`base-projection.md` §7). They are evidence, checked per directory by
     /// the walk that uses them, so they may be taken at any time and are never
-    /// stale to it. One watermark write, no walk.
-    pub fn kept_listings(&mut self, root: &WorkspaceRoot) -> Listings {
-        Listings::new(self.dirs.clone(), self.trust_context(root))
+    /// stale to it. `O(1)`, zero disk I/O: [`KeptListings::open`] captures the
+    /// watermark once the memo is released.
+    #[must_use]
+    pub fn kept_listings(&self) -> KeptListings {
+        KeptListings {
+            dirs: self.dirs.clone(),
+            calibration: self.calibration.clone(),
+        }
     }
 
     /// What the push plane's backstop (merkle-spec §6.7, detect row) compares
@@ -3772,30 +4006,34 @@ fn read_movers(
     law: ObserveLaw,
     feed: &stable::FeedGen,
     floor: usize,
-) -> (Vec<MoverRead>, Option<ObserveRefusal>) {
+) -> (Vec<(usize, MoverRead)>, Option<ObserveRefusal>) {
     let asker = &caller::asker();
-    let read_chunk = |chunk: &[Mover]| {
+    let read_chunk = |base: usize, chunk: &[Mover]| {
         let mut reads = Vec::with_capacity(chunk.len());
-        for mover in chunk {
+        for (offset, mover) in chunk.iter().enumerate() {
             if let Err(gone) = asker.check() {
                 return (reads, Some(ObserveRefusal::Io(gone)));
             }
             match read_mover(root, &mover.rel, law, feed) {
-                Ok(read) => reads.push(read),
+                Ok(read) => reads.push((base + offset, read)),
                 Err(refusal) => return (reads, Some(refusal)),
             }
         }
         (reads, None)
     };
     if movers.is_empty() || movers.len() < floor {
-        return read_chunk(movers);
+        return read_chunk(0, movers);
     }
     let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
-    let chunk = movers.len().div_ceil(workers);
+    let chunk_size = movers.len().div_ceil(workers);
     std::thread::scope(|scope| {
         let handles: Vec<_> = movers
-            .chunks(chunk)
-            .map(|chunk| scope.spawn(move || read_chunk(chunk)))
+            .chunks(chunk_size)
+            .enumerate()
+            .map(|(chunk_idx, chunk)| {
+                let base = chunk_idx * chunk_size;
+                scope.spawn(move || read_chunk(base, chunk))
+            })
             .collect();
         let mut out = Vec::with_capacity(movers.len());
         let mut first = None;
@@ -3805,6 +4043,9 @@ fn read_movers(
                     if first.is_none() {
                         out.extend(reads);
                         first = refusal;
+                    } else if matches!(&first, Some(ObserveRefusal::Io(err)) if is_caller_left(err))
+                    {
+                        out.extend(reads);
                     }
                 }
                 Err(panic) => std::panic::resume_unwind(panic),
@@ -4146,6 +4387,20 @@ pub fn served_root(leaves: &[(&[u8], [u8; 32])], domain: u32) -> model::MerkleRo
     model::RootVersion::law2(domain).token(tree.fingerprint())
 }
 
+fn try_served_root(leaves: &[(&[u8], [u8; 32])], domain: u32) -> io::Result<model::MerkleRoot> {
+    let asker = caller::asker();
+    asker.check()?;
+    let mut tree = resident::ResidentTree::new();
+    for (i, (name, digest)) in leaves.iter().enumerate() {
+        if i.is_multiple_of(64) {
+            asker.check()?;
+        }
+        tree.set_leaf(Path::new(std::ffi::OsStr::from_bytes(name)), *digest);
+    }
+    let fp = tree.try_fingerprint(&asker)?;
+    Ok(model::RootVersion::law2(domain).token(fp))
+}
+
 /// Outcome of probing a normalized relative file scope on disk without
 /// following symlinks.
 enum DiskFileProbe {
@@ -4383,6 +4638,7 @@ fn snapshot_listing(
     let read = timing::phase("snapshot.read");
     let members = read_and_digest_members(root, &rels, PARALLEL_READ_FLOOR)?;
     read.stop();
+    caller::check()?;
     let fold = timing::phase("snapshot.fold");
     let digests = members.iter().map(|(_, digest)| *digest);
     let leaves: model::Leaves = rels.iter().cloned().zip(digests).collect();
@@ -4393,7 +4649,7 @@ fn snapshot_listing(
         .collect();
     let leaf_refs: Vec<(&[u8], [u8; 32])> =
         leaves.iter().map(|(rel, d)| (hash_name(rel), *d)).collect();
-    let folded = served_root(&leaf_refs, scope.domain.version());
+    let folded = try_served_root(&leaf_refs, scope.domain.version())?;
     fold.stop();
     whole.stop();
     Ok(ListedSnapshot {
@@ -4425,17 +4681,20 @@ pub fn domain_snapshot_streamed(
     let rels = hash_domain(root, &scope.domain)?;
     walk.stop();
     let read = timing::phase("snapshot.read");
+    let asker = caller::asker();
     let mut leaves: BTreeMap<PathBuf, [u8; 32]> = BTreeMap::new();
     for rel in rels {
+        asker.check()?;
         let (bytes, digest) = read_and_digest_member(root, &rel)?;
         each(&rel, bytes, digest)?;
         leaves.insert(rel, digest);
     }
     read.stop();
+    asker.check()?;
     let fold = timing::phase("snapshot.fold");
     let leaf_refs: Vec<(&[u8], [u8; 32])> =
         leaves.iter().map(|(rel, d)| (hash_name(rel), *d)).collect();
-    let folded = served_root(&leaf_refs, scope.domain.version());
+    let folded = try_served_root(&leaf_refs, scope.domain.version())?;
     fold.stop();
     whole.stop();
     Ok((folded, scope))
@@ -4542,8 +4801,15 @@ fn digest_members(
     rels: &[PathBuf],
     floor: usize,
 ) -> io::Result<Vec<[u8; 32]>> {
+    let asker = &caller::asker();
     if rels.is_empty() || rels.len() < floor {
-        return rels.iter().map(|rel| digest_member(root, rel)).collect();
+        return rels
+            .iter()
+            .map(|rel| {
+                asker.check()?;
+                digest_member(root, rel)
+            })
+            .collect();
     }
     let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
     let chunk = rels.len().div_ceil(workers);
@@ -4554,7 +4820,10 @@ fn digest_members(
                 scope.spawn(move || {
                     chunk
                         .iter()
-                        .map(|rel| digest_member(root, rel))
+                        .map(|rel| {
+                            asker.check()?;
+                            digest_member(root, rel)
+                        })
                         .collect::<io::Result<Vec<_>>>()
                 })
             })
@@ -4604,6 +4873,8 @@ pub fn domain_fold(root: &WorkspaceRoot) -> io::Result<model::MerkleRoot> {
     let read = timing::phase("snapshot.read");
     let digests = digest_members(root, &rels, PARALLEL_READ_FLOOR)?;
     read.stop();
+    let asker = caller::asker();
+    asker.check()?;
     let fold = timing::phase("snapshot.fold");
     // Keyed and ordered exactly as `domain_snapshot_with_leaves` keys and
     // orders its own leaves — a `BTreeMap` over the raw name bytes is the
@@ -4611,12 +4882,15 @@ pub fn domain_fold(root: &WorkspaceRoot) -> io::Result<model::MerkleRoot> {
     // produces there, because `hash_name` is order-preserving on the paths
     // `hash_domain` returns.
     let mut leaves: BTreeMap<PathBuf, [u8; 32]> = BTreeMap::new();
-    for (rel, digest) in rels.iter().zip(digests) {
+    for (i, (rel, digest)) in rels.iter().zip(digests).enumerate() {
+        if i.is_multiple_of(64) {
+            asker.check()?;
+        }
         leaves.insert(rel.clone(), digest);
     }
     let leaf_refs: Vec<(&[u8], [u8; 32])> =
         leaves.iter().map(|(rel, d)| (hash_name(rel), *d)).collect();
-    let folded = served_root(&leaf_refs, domain.version());
+    let folded = try_served_root(&leaf_refs, domain.version())?;
     fold.stop();
     whole.stop();
     Ok(folded)
@@ -4652,10 +4926,14 @@ fn read_and_digest_members(
     rels: &[PathBuf],
     floor: usize,
 ) -> io::Result<Vec<(Vec<u8>, [u8; 32])>> {
+    let asker = &caller::asker();
     if rels.is_empty() || rels.len() < floor {
         return rels
             .iter()
-            .map(|rel| read_and_digest_member(root, rel))
+            .map(|rel| {
+                asker.check()?;
+                read_and_digest_member(root, rel)
+            })
             .collect();
     }
     // Clamped LOWER than the stat sweep's (2, 8): reads move bytes through
@@ -4673,7 +4951,10 @@ fn read_and_digest_members(
                 scope.spawn(move || {
                     chunk
                         .iter()
-                        .map(|rel| read_and_digest_member(root, rel))
+                        .map(|rel| {
+                            asker.check()?;
+                            read_and_digest_member(root, rel)
+                        })
                         .collect::<io::Result<Vec<_>>>()
                 })
             })
@@ -6983,6 +7264,20 @@ impl LeafDiff {
     }
 }
 
+/// The map's nodes, each path, and each body's buffer or handle.
+fn entries_heap(entries: &BTreeMap<String, BaselineEntry>) -> usize {
+    let nodes = model::allocation::btree_bytes::<String, BaselineEntry>(entries.len());
+    entries.iter().fold(nodes, |bytes, (path, entry)| {
+        let BaselineEntry { identity: _, body } = entry;
+        bytes
+            .saturating_add(path.capacity())
+            .saturating_add(match body {
+                BaselineBody::Memory(raw) => raw.heap_bytes(),
+                BaselineBody::Retained(handle) => model::allocation::arc_dyn_bytes(&**handle),
+            })
+    })
+}
+
 fn diff_baseline_entries(
     baseline: &BTreeMap<String, BaselineEntry>,
     leaves: &BTreeMap<String, [u8; 32]>,
@@ -7046,6 +7341,23 @@ impl PreparedBaseline {
             .retain(|path, entry| leaves.get(path) == Some(&entry.identity.digest));
     }
 
+    /// The members whose digest is the one `leaves` names, and the rest: the
+    /// caller releases those once it holds no lock.
+    pub fn split_matching(self, leaves: &BTreeMap<String, [u8; 32]>) -> (Self, Self) {
+        let (matching, rest) = self
+            .0
+            .into_iter()
+            .partition(|(path, entry)| leaves.get(path) == Some(&entry.identity.digest));
+        (Self(matching), Self(rest))
+    }
+
+    /// Requested heap these members own, as [`Watcher::heap_bytes`] counts
+    /// them. A body shared with a watcher is counted in both.
+    #[must_use]
+    pub fn heap_bytes(&self) -> usize {
+        entries_heap(&self.0)
+    }
+
     /// Add already-prepared replacements to an unpublished snapshot.
     pub fn extend(&mut self, replacements: Self) {
         // Insert only movers; BTreeMap::append rebuilds the entire tree when
@@ -7067,6 +7379,20 @@ impl PreparedBaseline {
                 Ok((path, (bytes, entry.identity.digest)))
             })
             .collect()
+    }
+
+    /// The digest and length of one member's body, without reading it.
+    #[must_use]
+    pub fn identity(&self, path: &str) -> Option<model::bytes::ByteIdentity> {
+        self.0.get(path).map(|entry| entry.identity)
+    }
+
+    /// Hold `path` as `other` does: its handle, no bytes. Without effect when
+    /// `other` lacks it.
+    pub fn share(&mut self, other: &Self, path: &str) {
+        if let Some(entry) = other.0.get(path) {
+            self.0.insert(path.to_owned(), entry.clone());
+        }
     }
 
     /// Lease one retained member's bytes from this prepared/cloned set without
@@ -7094,20 +7420,7 @@ impl Watcher {
         } = self;
         let mut bytes = root.0.capacity();
         if let Some(baseline) = baseline {
-            bytes = bytes.saturating_add(model::allocation::btree_bytes::<String, BaselineEntry>(
-                baseline.len(),
-            ));
-            for (path, entry) in baseline {
-                let BaselineEntry { identity: _, body } = entry;
-                bytes = bytes
-                    .saturating_add(path.capacity())
-                    .saturating_add(match body {
-                        BaselineBody::Memory(raw) => raw.heap_bytes(),
-                        BaselineBody::Retained(handle) => {
-                            model::allocation::arc_dyn_bytes(&**handle)
-                        }
-                    });
-            }
+            bytes = bytes.saturating_add(entries_heap(baseline));
         }
         bytes
     }
@@ -7246,6 +7559,15 @@ impl Watcher {
             }
         }
         PreparedBaseline(cloned)
+    }
+
+    /// The digest of a baseline member's retained body, without reading it.
+    #[must_use]
+    pub fn entry_leaf(&self, path: &str) -> Option<[u8; 32]> {
+        self.baseline
+            .as_ref()
+            .and_then(|baseline| baseline.get(path))
+            .map(|entry| entry.identity.digest)
     }
 
     /// The byte length of a baseline member's retained body, without pinning or
@@ -11370,5 +11692,184 @@ mod stable_trust_tests {
             plan_post.into_moves(&after_leaves),
             cache.leaf_delta(&after_leaves)
         );
+    }
+
+    #[test]
+    fn domain_fold_and_snapshots_end_when_caller_leaves() {
+        use std::io;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = WorkspaceRoot(tmp.path().to_path_buf());
+        for i in 0..80 {
+            let dir = root.0.join(format!("d{}", i / 20));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(format!("f{i}.md")), format!("# F{i}\n")).unwrap();
+        }
+        std::fs::create_dir_all(root.0.join(".hidden")).unwrap();
+        std::fs::write(root.0.join(".hidden/x.md"), "# Hidden\n").unwrap();
+        let domain = crate::domain::Domain::load(&root).unwrap();
+        let rels = crate::hash_domain(&root, &domain).unwrap();
+        assert_eq!(rels.len(), 80);
+
+        let _watch = crate::caller::watch(|| Some(crate::caller::Gone::Left));
+        assert_eq!(
+            crate::domain_fold(&root).unwrap_err().kind(),
+            io::ErrorKind::ConnectionAborted,
+            "domain_fold must stop when its caller left"
+        );
+        assert_eq!(
+            crate::hash_domain(&root, &domain).unwrap_err().kind(),
+            io::ErrorKind::ConnectionAborted,
+            "hash_domain / walk_domain_dir must stop when its caller left"
+        );
+        assert_eq!(
+            crate::domain_snapshot(&root).unwrap_err().kind(),
+            io::ErrorKind::ConnectionAborted,
+            "domain_snapshot must stop when its caller left"
+        );
+        assert_eq!(
+            crate::digest_members(&root, &rels, 0).unwrap_err().kind(),
+            io::ErrorKind::ConnectionAborted,
+            "parallel digest_members must stop when its caller left"
+        );
+        assert_eq!(
+            crate::read_and_digest_members(&root, &rels, 0)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::ConnectionAborted,
+            "parallel read_and_digest_members must stop when its caller left"
+        );
+        assert_eq!(
+            crate::excluded_markdown(&root).unwrap_err().kind(),
+            io::ErrorKind::ConnectionAborted,
+            "excluded_markdown must stop when its caller left"
+        );
+        let leaf_refs: Vec<(&[u8], [u8; 32])> = rels
+            .iter()
+            .map(|rel| (crate::hash_name(rel), [0u8; 32]))
+            .collect();
+        assert_eq!(
+            crate::try_served_root(&leaf_refs, domain.version())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::ConnectionAborted,
+            "try_served_root must stop when its caller left"
+        );
+    }
+
+    /// Review row 5: a dropped first sweep retains its settled, fence-clean
+    /// reads without publishing a baseline, so the next caller reads only the
+    /// remaining members (and still picks up edits/deletes among retained ones).
+    #[test]
+    fn retained_unobserved_reads_avoid_rereading_and_stay_exact() {
+        let files: Vec<(String, Vec<u8>)> = (0..10)
+            .map(|i| (format!("f{i:02}.md"), format!("# File {i}\n").into_bytes()))
+            .collect();
+        let borrowed: Vec<(&str, &[u8])> = files
+            .iter()
+            .map(|(p, b)| (p.as_str(), b.as_slice()))
+            .collect();
+        let (_tmp, root) = workspace(&borrowed);
+
+        let mut cache = DomainCache::new();
+        let trust = cache.trust_context(&root);
+        let seen = trust.record_seen();
+        assert!(seen.is_some(), "workspace fixture calibrates a watermark");
+
+        // Simulate a dropped first sweep that finished reading the first 6
+        // members before its caller closed the connection.
+        let mut partial_moved = Vec::new();
+        for (rel_str, bytes) in &files[..6] {
+            let rel = PathBuf::from(rel_str);
+            let key = StatKey::of_path(&root.0.join(&rel)).unwrap().unwrap();
+            partial_moved.push((
+                rel,
+                LeafSeen {
+                    key,
+                    digest: model::leaf_digest(bytes),
+                    seen,
+                },
+            ));
+        }
+        cache.retain_partial_leaves(partial_moved);
+        assert!(
+            cache.overlay_root().is_err(),
+            "retained partial reads must never publish a baseline"
+        );
+        assert!(
+            matches!(
+                cache.guard_currency(),
+                stable::GuardCurrency::Untrusted { .. }
+            ),
+            "memo stays untrusted until a full sweep lands"
+        );
+
+        // Edit one retained file (size changes so StatKey moves immediately)
+        // and remove another before the next sweep.
+        std::fs::write(root.0.join("f01.md"), b"# File 1 edited\n").unwrap();
+        std::fs::remove_file(root.0.join("f02.md")).unwrap();
+
+        let root_after = cache.root(&root).unwrap();
+        // 4 unread files (f06..f09) + 1 edited retained file (f01) = 5 reads,
+        // NOT all 9 remaining files.
+        assert_eq!(
+            cache.leaves_read(),
+            5,
+            "second sweep should skip the 4 unchanged retained files"
+        );
+        assert_eq!(
+            root_after,
+            crate::domain_snapshot(&root).unwrap().1,
+            "final root must match a fresh disk snapshot"
+        );
+    }
+
+    /// Review row 5 (end-to-end through `caller::watch`): a first unlocked
+    /// sweep aborted mid-read by `Gone::Left` returns `PartialSweep` across
+    /// workers; retaining it keeps those reads for the next caller.
+    #[test]
+    fn dropped_first_sweep_via_caller_watch_retains_reads_for_next_caller() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let files: Vec<(String, Vec<u8>)> = (0..80)
+            .map(|i| (format!("f{i:03}.md"), format!("# File {i}\n").into_bytes()))
+            .collect();
+        let borrowed: Vec<(&str, &[u8])> = files
+            .iter()
+            .map(|(p, b)| (p.as_str(), b.as_slice()))
+            .collect();
+        let (_tmp, root) = workspace(&borrowed);
+
+        let mut cache = DomainCache::new();
+        let scope = crate::domain::Scope::load(&root).unwrap();
+        let prep = cache.prepare_root_sweep(&root, scope);
+        // `walk_tree` (1 dir) + `member_identities` (80 stats) ask ~81 times
+        // before `read_movers` starts; flipping to `Gone::Left` at check 110
+        // lets ~29 member reads finish across workers before aborting.
+        let looks = AtomicUsize::new(0);
+        let outcome = {
+            let _watch = crate::caller::watch_every(std::time::Duration::ZERO, move || {
+                (looks.fetch_add(1, Ordering::Relaxed) >= 110).then_some(crate::caller::Gone::Left)
+            });
+            prep.run_retaining(&root)
+        };
+        let (err, partial) = outcome.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::ConnectionAborted);
+        let partial = partial.expect("first sweep read members before caller left");
+        let kept = partial
+            .moved
+            .iter()
+            .filter(|(_, e)| e.seen.is_some())
+            .count();
+        assert!(kept > 0 && kept < 80, "expected partial reads, got {kept}");
+        cache.retain_unobserved_reads(partial);
+        assert!(cache.overlay_root().is_err(), "still no baseline");
+
+        let reads_before = cache.leaves_read();
+        let root_after = cache.root(&root).unwrap();
+        let second_reads = cache.leaves_read() - reads_before;
+        assert!(
+            second_reads <= (80 - kept) as u64,
+            "second sweep re-read retained files: second={second_reads}, kept={kept}"
+        );
+        assert_eq!(root_after, crate::domain_snapshot(&root).unwrap().1);
     }
 }

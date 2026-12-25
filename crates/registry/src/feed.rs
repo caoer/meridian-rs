@@ -898,6 +898,12 @@ struct FeedState {
     /// Doubt collapse under its named cause. Sticky until taken; a second
     /// cause landing on an open doubt keeps the higher rung.
     doubt: Option<RescanCause>,
+    /// Collapses over the feed's life, raised by [`Self::collapse_from`]
+    /// alone. A take clears [`Self::doubt`], never this: a barrier that
+    /// parked before a loss sees it here whoever took the doubt first. Not
+    /// [`Self::rescans_total`], which also counts apply-born rescans, and
+    /// those lose no sentinel.
+    losses: u64,
     /// The shared feed-generation cell: advanced per accepted event, loss
     /// noted per collapse — the watcher half of the §6.2 fence.
     feed: fs::stable::FeedGen,
@@ -1376,7 +1382,9 @@ impl WorkspaceFeed {
         if self.root_unwatched() {
             return CookieOutcome::Unproven;
         }
-        {
+        // Read before the sentinel is written: a loss from here on may have
+        // swallowed it.
+        let losses = {
             let s = self
                 .sync
                 .state
@@ -1397,7 +1405,8 @@ impl WorkspaceFeed {
             {
                 return CookieOutcome::Unproven;
             }
-        }
+            s.losses
+        };
         let deadline = Instant::now() + timeout;
         let serial = self.cookie_serial.fetch_add(1, Ordering::Relaxed) + 1;
         // On the helper source the barrier is the helper's fence, and no
@@ -1408,7 +1417,7 @@ impl WorkspaceFeed {
                 return CookieOutcome::Unproven;
             }
             let waiting = timing::op::phase("cookie.wait");
-            let outcome = self.await_sighting(serial, deadline, doubt_on_timeout);
+            let outcome = self.await_sighting(serial, losses, deadline, doubt_on_timeout);
             waiting.stop();
             return outcome;
         }
@@ -1448,7 +1457,7 @@ impl WorkspaceFeed {
         // the wait for the watcher to deliver the sentinel, the bounded one
         // a stalled stream spends in full.
         let waiting = timing::op::phase("cookie.wait");
-        let outcome = self.await_sighting(serial, deadline, doubt_on_timeout);
+        let outcome = self.await_sighting(serial, losses, deadline, doubt_on_timeout);
         waiting.stop();
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let outcome = match outcome {
@@ -1547,10 +1556,12 @@ impl WorkspaceFeed {
         res
     }
 
-    /// Wait (bounded) until a sighting vouches `serial` ([`Self::barrier`]).
+    /// Wait (bounded) until a sighting vouches `serial` ([`Self::barrier`]),
+    /// or a loss since the barrier read `losses` says none may come.
     fn await_sighting(
         &self,
         serial: u64,
+        losses: u64,
         deadline: Instant,
         doubt_on_timeout: bool,
     ) -> CookieOutcome {
@@ -1571,6 +1582,10 @@ impl WorkspaceFeed {
                 // The stream is live — a standing holdoff was transient.
                 s.cookie_timeout_at = None;
                 return CookieOutcome::Seen;
+            }
+            // Another caller took the doubt before this barrier got the lock.
+            if s.losses != losses {
+                return CookieOutcome::Unproven;
             }
             let Some(left) = deadline.checked_duration_since(Instant::now()) else {
                 if doubt_on_timeout {
@@ -1652,24 +1667,38 @@ impl WorkspaceFeed {
         &self,
         budget: Option<Duration>,
     ) -> std::io::Result<std::sync::MutexGuard<'_, ()>> {
-        let Some(budget) = budget else {
-            return fs::lock_memo_for_caller(&self.apply_gate);
-        };
-        let deadline = Instant::now() + budget;
+        let deadline = budget.map(|b| Instant::now() + b);
+        let watched = fs::caller::watched();
+        if deadline.is_none() && !watched {
+            return Ok(self
+                .apply_gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner));
+        }
         loop {
             match self.apply_gate.try_lock() {
                 Ok(guard) => return Ok(guard),
                 Err(std::sync::TryLockError::Poisoned(e)) => return Ok(e.into_inner()),
                 Err(std::sync::TryLockError::WouldBlock) => {
-                    let left = deadline.saturating_duration_since(Instant::now());
-                    if left.is_zero() {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::WouldBlock,
-                            format!("feed apply gate stayed held for the whole {budget:?} budget"),
-                        ));
+                    let step = match (budget, deadline) {
+                        (Some(budget), Some(deadline)) => {
+                            let left = deadline.saturating_duration_since(Instant::now());
+                            if left.is_zero() {
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::WouldBlock,
+                                    format!(
+                                        "feed apply gate stayed held for the whole {budget:?} budget"
+                                    ),
+                                ));
+                            }
+                            Duration::from_millis(1).min(left)
+                        }
+                        _ => Duration::from_millis(1),
+                    };
+                    if watched {
+                        fs::caller::check()?;
                     }
-                    fs::caller::check()?;
-                    std::thread::sleep(Duration::from_millis(1).min(left));
+                    std::thread::sleep(step);
                 }
             }
         }
@@ -2096,8 +2125,12 @@ impl FeedState {
         if dir_event {
             match new_directory_entries(rel, abs, kind, hints.rearmed) {
                 Ok(entries) => {
-                    // What left while nothing watched raised nothing.
-                    if hints.rearmed {
+                    // What left while nothing watched raised nothing. A new
+                    // directory had no watch either until this event was read:
+                    // a sweep or a write door can hold a file from it that was
+                    // removed since.
+                    if hints.rearmed || !matches!(kind, EventKind::Modify(ModifyKind::Metadata(_)))
+                    {
                         self.insert_removed_prefix(rel);
                         self.base.mark_removed_prefix(rel);
                         self.exclusion.mark_removed_prefix(rel);
@@ -2320,6 +2353,7 @@ impl FeedState {
         self.removed_prefixes.clear();
         self.base.mark_rescan();
         self.exclusion.mark_rescan();
+        self.losses += 1;
         self.overflows += 1;
         self.rescans_total += 1;
         if self.rescans.len() == RESCAN_RECORD_CAP {
@@ -2699,10 +2733,13 @@ fn relevant(kind: EventKind) -> bool {
 /// concurrent `overlay_root` fold stays truthful at every instant.
 ///
 /// All-dirty climbs the rescan ladder by cause (module doc): the sweep rung
-/// keeps the memo — the next observation is already the full stat sweep and
-/// absorbs the loss the collapse noted; the re-baseline rung re-derives a
+/// keeps the memo and notes a fresh event loss under the caller's memo lock
+/// so no sweep that started before this take (after the original collapse) can
+/// acknowledge the doubt and leave edits dropped while `doubt` was open
+/// invisible to later vouches; the first full observation started after the
+/// take absorbs both losses in one pass. The re-baseline rung re-derives a
 /// fresh memo from disk and commits it by swap, keeping the old memo (and
-/// the unabsorbed loss) when the rebuild fails. An apply-time I/O failure
+/// noting a fresh loss) when the rebuild fails. An apply-time I/O failure
 /// other than absence climbs the sweep rung: a write door between its chain
 /// head and its overlay still holds the memo's baseline. A memo with no observation baseline yet
 /// applies nothing (the cold first pass reads everything anyway).
@@ -2714,7 +2751,10 @@ pub(crate) fn apply(
     let resolved = match pending {
         Pending::Clean => return Applied::Members(0),
         Pending::All(cause) => match cause.rung() {
-            Rung::Sweep => return Applied::Sweep(cause),
+            Rung::Sweep => {
+                cache.feed_gen().note_loss(cause.name());
+                return Applied::Sweep(cause);
+            }
             Rung::Rebaseline => {
                 // The fresh memo adopts the SAME generation cell, so the
                 // fence and the loss ledger survive the swap.
@@ -2726,6 +2766,7 @@ pub(crate) fn apply(
                         Applied::Rebaselined(cause)
                     }
                     Err(e) => {
+                        cache.feed_gen().note_loss(cause.name());
                         timing::say!(
                             "feed: re-baseline for {} failed ({e}) — old memo kept, guard \
                              currency stays untrusted until a full observation lands",
@@ -3572,16 +3613,25 @@ mod tests {
             "content writes move no exclusion index"
         );
 
-        // An empty new directory moves neither plane (no full rescan!).
+        // An empty new directory has each plane verify what it holds there,
+        // and no more (no full rescan!).
         s.admit(
             Path::new("empty_dir"),
             &root.join("empty_dir"),
             EventKind::Create(CreateKind::Folder),
         );
-        assert_eq!(s.base.epoch, 0, "empty mkdir moves no base plane");
-        assert_eq!(s.base.rescan_epoch, 0);
-        assert_eq!(s.exclusion.epoch, 0, "empty mkdir moves no exclusion plane");
-        assert_eq!(s.exclusion.rescan_epoch, 0);
+        for (dirty, prefixes, rescan) in [
+            (&s.base.dirty, &s.base.removed_prefixes, s.base.rescan_epoch),
+            (
+                &s.exclusion.dirty,
+                &s.exclusion.removed_prefixes,
+                s.exclusion.rescan_epoch,
+            ),
+        ] {
+            assert!(dirty.is_empty(), "empty mkdir names no file");
+            assert_eq!(prefixes.len(), 1);
+            assert_eq!(rescan, 0);
+        }
 
         // A new directory holding a `.base` file dirties only that child.
         s.admit(
@@ -3686,6 +3736,46 @@ mod tests {
             Arc::ptr_eq(&kept, &newer),
             "an older walk never displaces a newer one"
         );
+    }
+
+    /// A file a sweep read in a new directory, removed before the directory had
+    /// a watch: no event names the removal, so the directory's own arrival
+    /// checks what is held under it.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn an_arrived_directory_drops_what_left_before_its_watch() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let ws = fs::WorkspaceRoot(root.clone());
+        std::fs::write(root.join("seed.md"), "# Seed\n").unwrap();
+        for (kind, is_dir) in [
+            (EventKind::Create(CreateKind::Folder), false),
+            (EventKind::Modify(ModifyKind::Name(RenameMode::To)), true),
+        ] {
+            std::fs::create_dir(root.join("p")).unwrap();
+            std::fs::write(root.join("p/x.md"), "# X\n").unwrap();
+            let mut cache = fs::DomainCache::new();
+            cache.root(&ws).unwrap();
+            std::fs::remove_file(root.join("p/x.md")).unwrap();
+
+            let mut s = FeedState::default();
+            let hints = EventHints {
+                is_dir,
+                ..EventHints::default()
+            };
+            s.admit_with_hints(Path::new("p"), &root.join("p"), kind, hints);
+            assert!(s.doubt.is_none(), "{kind:?}: no sweep is owed");
+            for prefixes in [&s.base.removed_prefixes, &s.exclusion.removed_prefixes] {
+                assert!(prefixes.contains_key(Path::new("p")), "{kind:?}");
+            }
+            let _ = apply(&ws, &mut cache, s.take());
+            assert_eq!(
+                cache.overlay_root().unwrap(),
+                fs::DomainCache::new().root(&ws).unwrap(),
+                "{kind:?}: the removed file is held"
+            );
+            std::fs::remove_dir(root.join("p")).unwrap();
+        }
     }
 
     /// A hideable directory is named doubt, not a silent drop. A non-md
@@ -4053,7 +4143,11 @@ mod tests {
             CookieOutcome::Seen
         );
         match feed.take() {
-            Pending::Paths(paths) => {
+            Pending::Updates {
+                paths,
+                removed_prefixes,
+            } => {
+                assert_eq!(removed_prefixes, [PathBuf::from("visible/newdir")]);
                 assert!(
                     paths.contains(&PathBuf::from("visible/nested/a.md")),
                     "existing non-dot dir event lost: {paths:?}"
@@ -4063,7 +4157,7 @@ mod tests {
                     "new non-dot dir event lost: {paths:?}"
                 );
             }
-            other => panic!("expected Pending::Paths for regular writes, got {other:?}"),
+            other => panic!("expected Pending::Updates for a new directory, got {other:?}"),
         }
         assert!(
             feed.base_epoch() > base_before,
@@ -4647,6 +4741,29 @@ mod tests {
         );
     }
 
+    /// Merkle-spec §6.4 ladder, the `MustScanSubDirs` row, at the vendored
+    /// backend's own filter: a rescan reported above the root reaches it, and
+    /// no other event from outside the watch does.
+    #[test]
+    fn a_rescan_above_the_root_passes_the_stream_filter() {
+        let reaches = |path: &str, recursive: bool, rescan: bool| {
+            notify::fsevent_filter::reaches(Path::new("/a/b"), recursive, Path::new(path), rescan)
+        };
+        for (path, plain, rescan) in [
+            ("/", false, true),
+            ("/a", false, true),
+            ("/a/b", true, true),
+            ("/a/b/c/d", true, true),
+            ("/a/bc", false, false),
+            ("/x", false, false),
+        ] {
+            assert_eq!(reaches(path, true, false), plain, "{path}");
+            assert_eq!(reaches(path, true, true), rescan, "{path}, a rescan");
+        }
+        assert!(reaches("/a/b/c", false, false), "a direct child");
+        assert!(!reaches("/a/b/c/d", false, false), "deeper, not recursive");
+    }
+
     /// Merkle-spec §6.4 ladder: a rescan folded onto the cookie directory, or
     /// onto `.meridian`, may have swallowed a waiting barrier's sentinel: the
     /// barrier is answered by that rescan, never by its own deadline.
@@ -4682,6 +4799,42 @@ mod tests {
                 "{folded}: the rescan answers the barrier, not a CookieTimeout"
             );
         }
+    }
+
+    /// Merkle-spec §6.4: a loss answers a waiting barrier even when another
+    /// caller takes the doubt before the woken barrier gets the lock. One
+    /// lock hold stands for that taker.
+    #[test]
+    fn a_loss_taken_by_another_caller_still_answers_a_waiting_barrier() {
+        let watched = tempfile::tempdir().unwrap();
+        let root = watched.path().canonicalize().unwrap();
+        // The sentinel lands outside the watched root, so its event never comes.
+        let elsewhere = tempfile::tempdir().unwrap();
+        let elsewhere = elsewhere.path().canonicalize().unwrap();
+        let feed = WorkspaceFeed::start(&root, fs::stable::FeedGen::default()).unwrap();
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| {
+                let asked = Instant::now();
+                let outcome = feed.cookie_barrier(&elsewhere, Duration::from_secs(10));
+                (outcome, asked.elapsed())
+            });
+            while feed.cookie_written() == 0 && !waiting.is_finished() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            {
+                let mut s = feed.sync.state.lock().unwrap();
+                feed.sync.overflowed(&mut s, "test");
+                assert_eq!(s.take(), Pending::All(RescanCause::Overflow));
+            }
+            let (outcome, waited) = waiting.join().unwrap();
+            eprintln!("loss taken by another caller: barrier waited {waited:?}");
+            assert_eq!(outcome, CookieOutcome::Unproven);
+        });
+        assert_eq!(
+            feed.rescan_record(),
+            vec![RescanCause::Overflow],
+            "the loss answers the barrier, not a CookieTimeout"
+        );
     }
 
     /// Merkle-spec §6.4 ladder: a rescan that names a directory re-verifies
@@ -4991,11 +5144,15 @@ mod tests {
             "a new directory opens no doubt"
         );
         assert_eq!(feed.rescan_record(), Vec::<RescanCause>::new());
-        let stats = feed.stats();
-        assert!(!stats.all_dirty);
+        assert!(!feed.stats().all_dirty);
+        let pending = feed.take();
+        let Pending::Updates { paths, .. } = &pending else {
+            panic!("expected Pending::Updates, got {pending:?}");
+        };
         assert_eq!(
-            stats.pending, 2,
-            "both members are pending hints: {stats:?}"
+            paths,
+            &["agents/abcd1234/abcd1234.md", "agents/abcd1234/memos/m.md"].map(PathBuf::from),
+            "both members are pending hints"
         );
     }
 
@@ -6210,5 +6367,298 @@ mod tests {
         );
         assert_eq!(s.doubt, Some(RescanCause::MissedEvent));
         assert!(s.dirty.is_empty());
+    }
+
+    fn doubt_test_registry(tmp: &Path) -> crate::Registry {
+        let dir = tmp.join("registry");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut config = crate::Config::for_cache_root(tmp.join("cache"));
+        config.socket_path = dir.join("daemon.sock");
+        config.state_path = dir.join("state.json");
+        let reg = crate::in_process_registry(&config).expect("in-process registry");
+        // Exercise the ordered-stream vouching path on every platform (macOS
+        // without the helper defaults `STREAM_ORDERED` to false).
+        reg.stream_ordered.store(true, Ordering::Relaxed);
+        reg
+    }
+
+    fn doubt_test_workspace(tmp: &Path, files: &[(&str, &str)]) -> fs::WorkspaceRoot {
+        let ws = tmp.join("ws");
+        for (rel, body) in files {
+            let path = ws.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        }
+        fs::WorkspaceRoot(std::fs::canonicalize(&ws).unwrap())
+    }
+
+    /// A feed doubt whose initial collapse loss was already acknowledged by a
+    /// sweep that started before `take()` must not be swallowed silently by
+    /// `settle` (`DoorPlane::chain_head`), nor leave later observations
+    /// vouching the stale root.
+    #[test]
+    fn a_doubt_a_sweep_already_acked_is_not_swallowed_by_settle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = doubt_test_workspace(tmp.path(), &[("a.md", "# A\n"), ("b.md", "# B\n")]);
+        let reg = doubt_test_registry(tmp.path());
+        reg.register(&ws.0);
+        let ring = crate::ring::WorkspaceRing::new(&ws);
+        let (guard, _) = ring.prime(&ws, &reg).unwrap();
+        let cache = reg.domain_cache(&ws.0);
+        let plane = crate::ring::DoorPlane::new(&reg, &ws, &ring, &cache)
+            .prepare_guards(Some(&guard), &[], None)
+            .unwrap();
+        let sweeps_before = cache.lock().unwrap().sweeps();
+
+        // The collapse lands after a take, before a sweep snapshots losses.
+        reg.live_feed(&ws.0).unwrap().rescan(RescanCause::Overflow);
+        cache.lock().unwrap().root(&ws).unwrap(); // the sweep acks it; doubt stays open
+        assert_eq!(cache.lock().unwrap().pending_losses(), 0);
+        assert_eq!(cache.lock().unwrap().sweeps(), sweeps_before + 1);
+
+        // An outside edit lands while the doubt is still open: dropped by
+        // `FeedState::insert`, neither queued nor counted as a loss.
+        std::fs::write(ws.0.join("b.md"), "# B outside\n").unwrap();
+        assert!(reg.note_dirty(&ws.0, &[PathBuf::from("b.md")]));
+        std::thread::sleep(Duration::from_millis(300));
+
+        match plane.chain_head() {
+            Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::WouldBlock),
+            Ok(head) => assert_ne!(head.0, guard.0, "stale guard admitted"),
+        }
+        let disk = fs::domain_snapshot(&ws).unwrap().1;
+        let served = reg
+            .door_observation(&ws.0, &cache, crate::registry::DOOR_COOKIE_TIMEOUT)
+            .unwrap();
+        assert_eq!(served.0, disk.0, "a later vouch serves the stale root");
+        // One sweep acked the pre-edit collapse; one recovery sweep observed
+        // the post-take disk state. A third observation must vouch cleanly.
+        let sweeps_after = cache.lock().unwrap().sweeps();
+        assert_eq!(sweeps_after, sweeps_before + 2);
+        let served_again = reg
+            .door_observation(&ws.0, &cache, crate::registry::DOOR_COOKIE_TIMEOUT)
+            .unwrap();
+        assert_eq!(served_again.0, disk.0);
+        assert_eq!(cache.lock().unwrap().sweeps(), sweeps_after);
+    }
+
+    /// A feed doubt whose initial collapse loss was already acknowledged by an
+    /// earlier sweep must not be swallowed by `DoorPlane::observe`'s settle
+    /// step nor leave later vouches serving the stale root.
+    #[test]
+    fn a_doubt_a_sweep_already_acked_is_not_swallowed_by_observe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = doubt_test_workspace(tmp.path(), &[("a.md", "# A\n"), ("b.md", "# B\n")]);
+        let reg = doubt_test_registry(tmp.path());
+        reg.register(&ws.0);
+        let ring = crate::ring::WorkspaceRing::new(&ws);
+        let (guard, _) = ring.prime(&ws, &reg).unwrap();
+        let cache = reg.domain_cache(&ws.0);
+        let plane = crate::ring::DoorPlane::new(&reg, &ws, &ring, &cache)
+            .prepare_guards(Some(&guard), &[], None)
+            .unwrap();
+
+        reg.live_feed(&ws.0).unwrap().rescan(RescanCause::Overflow);
+        cache.lock().unwrap().root(&ws).unwrap();
+        assert_eq!(cache.lock().unwrap().pending_losses(), 0);
+
+        std::fs::write(ws.0.join("b.md"), "# B outside\n").unwrap();
+        assert!(reg.note_dirty(&ws.0, &[PathBuf::from("b.md")]));
+        std::thread::sleep(Duration::from_millis(300));
+
+        match plane.observe() {
+            Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::WouldBlock),
+            Ok(head) => assert_ne!(head.0, guard.0, "stale guard admitted"),
+        }
+        let disk = fs::domain_snapshot(&ws).unwrap().1;
+        let served = reg
+            .door_observation(&ws.0, &cache, crate::registry::DOOR_COOKIE_TIMEOUT)
+            .unwrap();
+        assert_eq!(served.0, disk.0, "a later vouch serves the stale root");
+    }
+
+    /// The same already-acked doubt taken by `domain_cache_within` (which drops
+    /// `apply_pending`'s `Applied` outcome) must still leave the memo untrusted
+    /// so subsequent `door_observation` and `currency_refresh` cannot vouch a
+    /// stale root.
+    #[test]
+    fn a_doubt_a_sweep_already_acked_is_not_swallowed_by_domain_cache_within() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = doubt_test_workspace(tmp.path(), &[("a.md", "# A\n"), ("b.md", "# B\n")]);
+        let reg = doubt_test_registry(tmp.path());
+        reg.register(&ws.0);
+        let cache = reg.domain_cache(&ws.0);
+        let _ = reg
+            .door_observation(&ws.0, &cache, crate::registry::DOOR_COOKIE_TIMEOUT)
+            .unwrap();
+
+        reg.live_feed(&ws.0).unwrap().rescan(RescanCause::Overflow);
+        cache.lock().unwrap().root(&ws).unwrap();
+        assert_eq!(cache.lock().unwrap().pending_losses(), 0);
+
+        std::fs::write(ws.0.join("b.md"), "# B outside\n").unwrap();
+        assert!(reg.note_dirty(&ws.0, &[PathBuf::from("b.md")]));
+        std::thread::sleep(Duration::from_millis(300));
+
+        let _ = reg
+            .domain_cache_within(&ws.0, crate::registry::DOOR_COOKIE_TIMEOUT)
+            .unwrap();
+        assert!(
+            cache.lock().unwrap().pending_losses() > 0,
+            "taking an already-acked doubt must leave a pending loss"
+        );
+        let disk = fs::domain_snapshot(&ws).unwrap().1;
+        let (served, vouched) = reg
+            .currency_refresh(&ws.0, crate::registry::DOOR_COOKIE_TIMEOUT)
+            .unwrap();
+        assert!(!vouched, "must sweep rather than vouch the stale root");
+        assert_eq!(served.0, disk.0, "currency_refresh served a stale root");
+    }
+
+    /// Even when `pending_losses() > 0` at the instant `apply_pending` takes
+    /// `Pending::All`, an unlocked sweep that already captured `losses_at_start`
+    /// before the edit must not be able to ack that doubt when it commits later.
+    #[test]
+    fn a_doubt_taken_during_an_in_flight_sweep_is_not_acked_by_that_sweep() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = doubt_test_workspace(tmp.path(), &[("a.md", "# A\n"), ("b.md", "# B\n")]);
+        let reg = doubt_test_registry(tmp.path());
+        reg.register(&ws.0);
+        let cache = reg.domain_cache(&ws.0);
+        let _ = reg
+            .door_observation(&ws.0, &cache, crate::registry::DOOR_COOKIE_TIMEOUT)
+            .unwrap();
+
+        // Collapse opens doubt and records loss #1.
+        reg.live_feed(&ws.0).unwrap().rescan(RescanCause::Overflow);
+        assert_eq!(cache.lock().unwrap().pending_losses(), 1);
+
+        // An unlocked sweep captures `losses_at_start = 1` and reads the old
+        // `b.md`, before committing (so `pending_losses()` is still 1).
+        let scope = fs::domain::Scope::load(&ws).unwrap();
+        let prep = cache.lock().unwrap().prepare_root_sweep(&ws, scope);
+        let output = prep.run(&ws).unwrap();
+        assert_eq!(cache.lock().unwrap().pending_losses(), 1);
+
+        // Outside edit lands after the sweep read `b.md`, while doubt is open.
+        std::fs::write(ws.0.join("b.md"), "# B after in-flight sweep\n").unwrap();
+        assert!(reg.note_dirty(&ws.0, &[PathBuf::from("b.md")]));
+        std::thread::sleep(Duration::from_millis(300));
+
+        // Another caller takes the doubt while `pending_losses()` is still 1.
+        let _ = reg.domain_cache(&ws.0);
+
+        // Now the earlier sweep commits and acks `losses_at_start = 1`.
+        let (commit, cleanup) = cache
+            .lock()
+            .unwrap()
+            .try_commit_root_sweep_deferred(output)
+            .unwrap();
+        drop(cleanup);
+        assert!(matches!(commit, fs::SweepCommit::Committed(_)));
+
+        // The take's own loss must still be unabsorbed, so the next pass sweeps
+        // and observes the outside edit.
+        assert!(
+            cache.lock().unwrap().pending_losses() > 0,
+            "an earlier in-flight sweep must not ack a doubt taken after it started"
+        );
+        let disk = fs::domain_snapshot(&ws).unwrap().1;
+        let served = reg
+            .door_observation(&ws.0, &cache, crate::registry::DOOR_COOKIE_TIMEOUT)
+            .unwrap();
+        assert_eq!(served.0, disk.0, "later vouch served the pre-edit root");
+    }
+
+    /// Steady-state floor sweep count: re-noting loss on take does not double
+    /// the floor sweep count for a normal collapse — the single sweep started
+    /// after the take absorbs both the collapse loss and the take loss.
+    #[test]
+    fn renoting_loss_on_take_does_not_add_extra_floor_sweeps() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = doubt_test_workspace(tmp.path(), &[("a.md", "# A\n"), ("b.md", "# B\n")]);
+        let reg = doubt_test_registry(tmp.path());
+        reg.register(&ws.0);
+        let cache = reg.domain_cache(&ws.0);
+        let _ = reg
+            .door_observation(&ws.0, &cache, crate::registry::DOOR_COOKIE_TIMEOUT)
+            .unwrap();
+
+        let sweeps_before_door = cache.lock().unwrap().sweeps();
+        reg.live_feed(&ws.0).unwrap().rescan(RescanCause::Overflow);
+        let _ = reg
+            .door_observation(&ws.0, &cache, crate::registry::DOOR_COOKIE_TIMEOUT)
+            .unwrap();
+        assert_eq!(
+            cache.lock().unwrap().sweeps(),
+            sweeps_before_door + 1,
+            "normal collapse costs exactly one door floor sweep"
+        );
+        assert_eq!(
+            cache.lock().unwrap().guard_currency(),
+            fs::stable::GuardCurrency::Trusted
+        );
+        let _ = reg
+            .door_observation(&ws.0, &cache, crate::registry::DOOR_COOKIE_TIMEOUT)
+            .unwrap();
+        assert_eq!(
+            cache.lock().unwrap().sweeps(),
+            sweeps_before_door + 1,
+            "the follow-up door observation vouches with zero extra sweeps"
+        );
+
+        let sweeps_before_currency = cache.lock().unwrap().sweeps();
+        reg.live_feed(&ws.0).unwrap().rescan(RescanCause::Overflow);
+        let (_, vouched_first) = reg
+            .currency_refresh(&ws.0, crate::registry::DOOR_COOKIE_TIMEOUT)
+            .unwrap();
+        assert!(!vouched_first);
+        assert_eq!(
+            cache.lock().unwrap().sweeps(),
+            sweeps_before_currency + 1,
+            "normal collapse costs exactly one currency floor sweep"
+        );
+        let (_, vouched_second) = reg
+            .currency_refresh(&ws.0, crate::registry::DOOR_COOKIE_TIMEOUT)
+            .unwrap();
+        assert!(vouched_second);
+        assert_eq!(
+            cache.lock().unwrap().sweeps(),
+            sweeps_before_currency + 1,
+            "the follow-up currency refresh vouches with zero extra sweeps"
+        );
+    }
+
+    /// When a re-baseline (`Rung::Rebaseline`) fails to rebuild a fresh memo,
+    /// the old memo is kept and a fresh event loss is noted on its `FeedGen`
+    /// so no earlier sweep can have acknowledged the doubt.
+    #[test]
+    fn a_failed_rebaseline_notes_a_loss_on_the_kept_memo() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+        std::fs::write(dir.path().join("a.md"), "# A\n").unwrap();
+        let mut cache = fs::DomainCache::new();
+        let baseline = cache.root(&root).unwrap();
+        assert_eq!(cache.pending_losses(), 0);
+        assert_eq!(cache.guard_currency(), fs::stable::GuardCurrency::Trusted);
+
+        // Make `Scope::load` fail on the re-baseline (`IsADirectory` on the
+        // domain config path) so `fresh.root` returns `Err`.
+        std::fs::create_dir_all(dir.path().join(fs::domain::DOMAIN_CONFIG_PATH)).unwrap();
+        assert_eq!(
+            apply(&root, &mut cache, Pending::All(RescanCause::InstanceChange)),
+            Applied::Sweep(RescanCause::InstanceChange)
+        );
+        assert_eq!(cache.pending_losses(), 1);
+        assert!(matches!(
+            cache.guard_currency(),
+            fs::stable::GuardCurrency::Untrusted { .. }
+        ));
+        assert_eq!(cache.overlay_root().unwrap(), baseline);
+
+        std::fs::remove_dir_all(dir.path().join("meridian")).unwrap();
+        assert_eq!(cache.root(&root).unwrap(), baseline);
+        assert_eq!(cache.pending_losses(), 0);
+        assert_eq!(cache.guard_currency(), fs::stable::GuardCurrency::Trusted);
     }
 }
