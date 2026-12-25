@@ -1244,8 +1244,12 @@ impl EventLoop {
                     let mut inotify_watches = inotify.watches();
                     log::trace!("removing inotify watch for {path:?}, remove_recursive: {remove_recursive:?}");
 
-                    Self::remove_single_descriptor(&mut inotify_watches, w.clone());
-                    self.paths.remove(&w);
+                    // meridian-rs patch: a descriptor another path now owns (a
+                    // rename nobody was told of) stays armed for it, as below.
+                    if self.paths.get(&w) == Some(&path) {
+                        Self::remove_single_descriptor(&mut inotify_watches, w.clone());
+                        self.paths.remove(&w);
+                    }
 
                     if is_recursive || remove_recursive {
                         let under: Vec<PathBuf> = self
