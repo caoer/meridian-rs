@@ -290,11 +290,11 @@ impl Prepared {
             if under_prefix(&spec.old, path) {
                 return None;
             }
-            let renamed = old_aliases
+            let mut renamed = old_aliases
                 .iter()
                 .filter(|a| !new_aliases.contains(a))
                 .chain(new_aliases.iter().filter(|a| !old_aliases.contains(a)));
-            if renamed.into_iter().any(|key| self.keys.contains(key))
+            if renamed.any(|key| self.keys.contains(key))
                 || (member_moved && self.keys.contains(&model::basename_lc(path)))
             {
                 return None;
@@ -1150,6 +1150,7 @@ mod tests {
     /// over the changed corpus has. Small name pools make basename, alias and
     /// qualified-path collisions common.
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn a_refreshed_plan_is_the_plan_made_again() {
         const PATHS: [&str; 10] = [
             "a/x.md", "a/y.md", "a/s/x.md", "b/x.md", "b/z.md", "x.md", "c/w.md", "c/n.md",
@@ -1166,7 +1167,7 @@ mod tests {
             state ^= state << 17;
             usize::try_from(state % 1_000_003).unwrap() % n
         };
-        let mut page = |pick: &mut dyn FnMut(usize) -> usize| {
+        let page = |pick: &mut dyn FnMut(usize) -> usize| {
             let alias = if pick(4) == 0 {
                 format!("aliases: [{}]\n", ALIASES[pick(ALIASES.len())])
             } else {
