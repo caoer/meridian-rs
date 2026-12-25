@@ -1007,6 +1007,10 @@ impl std::fmt::Debug for BeforeOverlay<'_> {
 }
 
 impl run::executor::DeltaSink for BeforeOverlay<'_> {
+    fn prepare(&self, root: &fs::WorkspaceRoot) -> std::io::Result<()> {
+        self.sink.prepare(root)
+    }
+
     fn opening(&self, root: &fs::WorkspaceRoot) -> std::io::Result<model::MerkleRoot> {
         self.sink.opening(root)
     }
@@ -1417,7 +1421,7 @@ fn settle_after_single_outside_edit_does_not_enumerate_corpus() {
 
         // Write door calls WorkspaceRing::settle under flock.
         let before = ring.settle_leaves_touched.load(Ordering::SeqCst);
-        let settled_root = ring.settle(&root, &cache, None, None).unwrap();
+        let settled_root = ring.settle(&root, &cache, None, None, true).unwrap();
         let touched = ring.settle_leaves_touched.load(Ordering::SeqCst) - before;
         let frames = ring.frames_after(0);
         let watch_root = ring.state().watch.root().cloned();
@@ -1480,7 +1484,10 @@ fn settle_moved_matches_full_diff_for_adds_edits_removes_echo_and_rescope() {
             )
             .unwrap();
         }
-        world.ring.settle(&world.root, &cache, None, None).unwrap();
+        world
+            .ring
+            .settle(&world.root, &cache, None, None, true)
+            .unwrap();
 
         // 2. Domain config narrowing (drops drafts/*) settled via door.
         let cfg_rel = fs::domain::DOMAIN_CONFIG_PATH;
@@ -1496,7 +1503,10 @@ fn settle_moved_matches_full_diff_for_adds_edits_removes_echo_and_rescope() {
             )
             .unwrap();
         }
-        world.ring.settle(&world.root, &cache, None, None).unwrap();
+        world
+            .ring
+            .settle(&world.root, &cache, None, None, true)
+            .unwrap();
 
         // 3. Door commit after settle.
         world.files.insert("a.md".to_owned(), 99);
@@ -1515,5 +1525,143 @@ fn settle_moved_matches_full_diff_for_adds_edits_removes_echo_and_rescope() {
     let (frames_whole, root_whole, scope_whole) = run_history(true);
     assert_eq!(root_moved, root_whole);
     assert_eq!(scope_moved, scope_whole);
+    assert_eq!(frames_moved, frames_whole);
+}
+
+fn splice_p000_args() -> SpliceArgs {
+    SpliceArgs {
+        premises: Vec::new(),
+        id: None,
+        path: wire::Path("p000.md".to_owned()),
+        origin: wire_serve::guard::Origin::Wire,
+        actor: Some("alice".to_owned()),
+        now: Some("2026-08-15T00:00:00Z".to_owned()),
+        receipt: None,
+        if_root: None,
+        dry: false,
+        force: true,
+        edits: vec![wire::Edit {
+            target: wire::SecRef::Anchor {
+                anchor: "t1".to_owned(),
+            },
+            edit: wire::EditShape::Match {
+                old: "v0".to_owned(),
+                new: "v1".to_owned(),
+            },
+            if_node_rev: None,
+        }],
+        plan_edits: Vec::new(),
+        pin: None,
+        fields: BTreeMap::default(),
+    }
+}
+
+/// Regression + cost-shape gate (Round 10 P2): when an outside edit overlaps a
+/// door commit, `chain_root()` folds a root the memo never stood on as its
+/// served root. Recording that chain root alongside its `ahead` paths keeps
+/// the very next `WorkspaceRing::settle` in `O(moved)` instead of falling back
+/// to a full-corpus `LeafSnapshot` diff, while matching full diff identically.
+#[test]
+fn settle_after_overlapped_commit_chain_root_stays_o_moved_and_matches_full_diff() {
+    const CORPUS_FILES: usize = 200;
+
+    fn run_case(force_whole: bool) -> (usize, Vec<DeltaFrame>, Option<Root>) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::WorkspaceRoot(dir.path().canonicalize().unwrap());
+        for i in 0..CORPUS_FILES {
+            let name = format!("p{i:03}.md");
+            std::fs::write(root.0.join(&name), format!("# {name}\n\n- v0 ^t1\n")).unwrap();
+        }
+
+        let reg_dir = dir.path().join(".reg");
+        std::fs::create_dir_all(&reg_dir).unwrap();
+        let mut config = crate::Config::for_cache_root(reg_dir.join("cache"));
+        config.socket_path = reg_dir.join("daemon.sock");
+        config.state_path = reg_dir.join("state.json");
+        let registry = crate::in_process_registry(&config).unwrap();
+        registry.register(&root.0);
+
+        let ring = Arc::new(WorkspaceRing::new(&root));
+        let _sub = ring.subscribe();
+        let _ = ring.prime(&root, &registry).unwrap();
+        let cache = registry.write_door_cache(&root.0);
+
+        // 1. Real write-door splice on p000.md overlapping outside changes
+        //    (edit p001.md + add born.md + remove p002.md) absorbed into the
+        //    memo right after chain_head() opens the overlay journal.
+        let plane = DoorPlane::new(&registry, &root, &ring, &cache);
+        let observe = || {
+            let head = plane.chain_head()?;
+            let outside_edit = b"# p001.md\n\n- outside-edit ^t1\n";
+            let outside_born = b"# born.md\n\n- outside-born ^t1\n";
+            std::fs::write(root.0.join("p001.md"), outside_edit).unwrap();
+            std::fs::write(root.0.join("born.md"), outside_born).unwrap();
+            std::fs::remove_file(root.0.join("p002.md")).unwrap();
+            let mut memo = cache.lock().unwrap();
+            memo.absorb_leaf(Path::new("p001.md"), model::leaf_digest(outside_edit))
+                .unwrap();
+            memo.absorb_leaf(Path::new("born.md"), model::leaf_digest(outside_born))
+                .unwrap();
+            memo.absorb_remove(Path::new("p002.md")).unwrap();
+            Ok(head)
+        };
+        let supplied = ResidentDoor {
+            cache: &cache,
+            observe: &observe,
+            sql_world: None,
+            feed: None,
+        };
+        wire_serve::write::splice(
+            &root,
+            Some(&plane),
+            &splice_p000_args(),
+            &[],
+            Some(supplied),
+        )
+        .unwrap();
+
+        let served_root = cache.lock().unwrap().overlay_root().unwrap();
+        let watch_after_commit = ring.state().watch.root().cloned().unwrap();
+        assert_ne!(
+            watch_after_commit.0, served_root.0,
+            "overlapped commit must leave watch root on chain_root distinct from overlay_root"
+        );
+
+        // 2. One more outside edit lands after the commit, before the next settle.
+        let later_edit = b"# p003.md\n\n- later-outside ^t1\n";
+        std::fs::write(root.0.join("p003.md"), later_edit).unwrap();
+        {
+            let mut memo = cache.lock().unwrap();
+            memo.absorb_leaf(Path::new("p003.md"), model::leaf_digest(later_edit))
+                .unwrap();
+        }
+
+        // 3. Next write door runs settle: must classify all 4 movers in O(moved)
+        //    (compare against force_whole from the exact same chain_root watch state).
+        ring.follow_whole.store(force_whole, Ordering::SeqCst);
+        let before = ring.settle_leaves_touched.load(Ordering::SeqCst);
+        let settled_root = ring.settle(&root, &cache, None, None, true).unwrap();
+        let touched = ring.settle_leaves_touched.load(Ordering::SeqCst) - before;
+        let frames = ring.frames_after(0);
+        let watch_root = ring.state().watch.root().cloned();
+        assert_eq!(
+            watch_root.as_ref().map(|r| r.0.as_str()),
+            Some(settled_root.0.as_str())
+        );
+        (touched, frames, watch_root)
+    }
+
+    let (touched_moved, frames_moved, root_moved) = run_case(false);
+    let (touched_whole, frames_whole, root_whole) = run_case(true);
+
+    assert_eq!(
+        touched_whole, CORPUS_FILES,
+        "whole-view baseline must enumerate all {CORPUS_FILES} leaves"
+    );
+    assert_eq!(
+        touched_moved, 4,
+        "settle after overlapped chain_root must touch only the 3 ahead + 1 later movers, not {CORPUS_FILES}; touched {touched_moved}"
+    );
+    assert_eq!(root_moved, root_whole);
     assert_eq!(frames_moved, frames_whole);
 }

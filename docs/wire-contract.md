@@ -1456,23 +1456,30 @@ it is `mrd daemon`.
 - **The drain.** Before raising `quiesce` (while callers keep being served
   and the listener keeps accepting), the resident takes its background-pass
   lock, waits out any `sql_compaction` look, refreshes subscribed observations
-  unlocked (without taking `.meridian/write.lock`), and then closes currently
-  idle sql caches (so DuckDB checkpointing and buffer-pool release run without
-  holding callers, with no observation warm left to reopen them before
-  `quiesce`; active stores proceed to `quiesce` so overlapping queries never
-  livelock handover). It then raises `quiesce`: stops accepting and stops
-  reading new request lines; each connection parks when its request in flight
-  is answered. A caller in that span is held, never refused: a connect waits
-  in the listener's queue and a request line waits in its socket buffer. Under
-  `quiesce`, the 5 s bound (`DRAIN_BOUND`) covers waiting for in-flight
-  requests, the subscribed-ring flush (bounded `cycle_gate` wait and, when a
-  live ordered feed can vouch, deadline-checked observation; a workspace whose
-  feed cannot vouch — failed watcher, unordered stream, or cookie holdoff —
-  lets its single unavoidable floor walk finish so handover still lands), and
-  push flush; past 5 s the resident abandons
-  the try and serves on. Closing any sql cache that stayed open past
-  preparation (`close_sql_stores`) runs synchronously before the grant without
-  a wall-clock cut.
+  unlocked (without taking `.meridian/write.lock`), checkpoints every open sql
+  cache that is retired or has uncheckpointed writes or a non-empty WAL (one
+  store at a time outside `sql_stores`, pausing snapshot reads on that store
+  only while draining its active reads up to `DRAIN_BOUND` so overlapping SQL
+  queries cannot livelock, and running `CHECKPOINT` under the SQL memory
+  escalation policy without holding non-SQL callers or other workspaces' SQL
+  queries), and then closes currently idle clean sql caches. It then raises
+  `quiesce`: stops accepting and stops reading new request lines; each
+  connection parks when its request in flight is answered. A caller in that
+  span is held, never refused: a connect waits in the listener's queue and a
+  request line waits in its socket buffer. Under `quiesce`, the 5 s bound
+  (`DRAIN_BOUND`) covers waiting for in-flight requests, the subscribed-ring
+  flush (bounded `cycle_gate` wait and, when a live ordered feed can vouch,
+  deadline-checked observation; a workspace whose feed cannot vouch — failed
+  watcher, unordered stream, or cookie holdoff — lets its single unavoidable
+  floor walk finish so handover still lands), and push flush; past 5 s the
+  resident abandons the try and serves on. Closing open sql caches under
+  `quiesce` (`close_clean_sql_stores`) runs only when every open cache is idle
+  and known clean (live, no uncheckpointed writes, empty or absent WAL), so no
+  `DuckDB` checkpoint runs while callers are held. If a cache is still in use
+  or became dirty between preparation and `quiesce`, the resident refuses
+  (`busy: "a sql cache in use"`), resumes parked callers immediately,
+  checkpoints the dirty cache(s) outside `quiesce`, and lets the successor ask
+  again.
 - **The commit.** The successor answers `{"adopted":true}`; the resident
   answers `{"released":true}` and exits 0 without saving and without removing
   the socket, pidfile or pointer. It ends the process without freeing its
@@ -3836,10 +3843,17 @@ projection, with only the pages that differ projected again. It exists for
 | `answers[]` | one per query, in request order: `{columns[], rows[], row_count, error?}` with § A.11's cell and error laws. A failing statement fails its own answer alone |
 
 A `worktree` that is not an absolute directory path → `bad_path`; an unreadable
-domain or member → `io_error`; the entry path's refusals are § A.11's. A caller
-that leaves ends its statement, as in § A.11. None of these is a verdict on the
-worktree: the bound workspace's own fault refuses here too, so a caller that can
-build the worktree itself does that on any refusal and sends the op once.
+domain or member → `io_error`; a query that runs out of the held store's shared
+memory refuses `io_error` rather than answering in `answers[].error`; the entry
+path's refusals are § A.11's. A caller that leaves ends its statement, as in
+§ A.11. None of these is a verdict on the worktree: the bound workspace's own
+fault refuses here too. A retry-class refusal (`recovery: "retry"`:
+`corpus_warming`, `lock_timeout`, `workspace_busy`, `corpus_race`) is waited
+out within its bound rather than building a corpus beside the daemon —
+`corpus_warming` is refused before the worktree is read, so polling up to
+`WEDGE_CAP` is cheap, while busy refusals after the tree read take few retries.
+Only a non-retry refusal, a spent retry bound, a lost exchange, or
+`over_limit: true` falls back to building the worktree in-process.
 
 ### A.12 Rooted refs at every page-taking door
 
@@ -3912,13 +3926,16 @@ second copy of a corpus the daemon already holds. Workspace-bound, as § A.10
   — every reading but the ones below, `--commit-gate` and armed query checks
   included — dial the resident daemon and follow the § A.10 ladder: the
   in-process build serves a workspace no daemon serves and is voiced on stderr;
-  a daemon that accepted the connection is waited on or refuses, and no corpus
-  is built beside it. Before attaching a workspace, `mrd check` queries the
-  daemon's registered workspace list (`list`) and rides the daemon only when
-  the daemon already holds that workspace; a one-shot check never registers a
-  second corpus, watcher, or SQL store in the shared daemon. A path-scoped
-  check in an unregistered git worktree asks the daemon's held checkout of the
-  same repository for its armed queries through § A.11.1. When
+  for a held workspace, a daemon that accepted the connection is waited on or
+  refuses, and no corpus is built beside it. Before attaching a workspace,
+  `mrd check` queries the daemon's registered workspace list (`list`) and rides
+  the daemon only when the daemon already holds that workspace; a one-shot
+  check never registers a second corpus, watcher, or SQL store in the shared
+  daemon. A path-scoped check in an unregistered git worktree asks the daemon's
+  held checkout of the same repository for its armed queries through § A.11.1,
+  waiting out retry-class refusals within their bound before falling back to
+  the in-process build only on `over_limit`, a non-retry refusal, a spent retry
+  bound, or a lost exchange. When
   armed queries fire on a held workspace, `mrd check` runs them through the
   resident daemon's § A.11 `sql` door on its default entry-current lane
   (refusing any non-entry-current state word, a missing `_meridian_view.base_fold`
