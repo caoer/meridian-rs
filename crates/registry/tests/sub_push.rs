@@ -1081,6 +1081,8 @@ fn an_armed_sub_with_zero_frames_written_is_dropped_after_the_idle_horizon() {
 /// — this subscriber dies mid-stream despite being drained continuously.
 #[test]
 fn a_frame_written_inside_the_horizon_resets_it() {
+    use std::fmt::Write as _;
+
     let tmp = TempDir::new().unwrap();
     let ws = write_ws(&tmp.path().join("ws"), &[("plan.md", PLAN)]);
     let mut config = test_config(&tmp);
@@ -1098,9 +1100,35 @@ fn a_frame_written_inside_the_horizon_resets_it() {
     // Each delivered frame must push the deadline out.
     let started = Instant::now();
     let mut delivered = 0;
+    let mut rounds = String::new();
     for round in 0..10 {
+        let at = started.elapsed();
         external_edit(&ws, "plan.md", &format!("# Goals\n\nrevision {round}\n"));
-        delivered += sub.frames(1).len();
+        let wrote = started.elapsed();
+        let got = sub.frames(1).len();
+        let answered = started.elapsed();
+        // An edit the feed counts no event for was missed; one it counts,
+        // with its frame past the horizon, was late. `unproven` counts the
+        // detect cycles that skipped because their cookie was not sighted.
+        writeln!(
+            rounds,
+            "round {round}: edit at {at:?}, written {wrote:?}, {got} frame(s) by {answered:?}, {:?}",
+            server.registry().feed_stats(&canonical)
+        )
+        .unwrap();
+        if got == 0 {
+            let mut ops = Conn::open(server.socket_path());
+            ops.hello(&ws);
+            let served = ops.call(&json!({"op": "toc", "path": "plan.md"}));
+            panic!(
+                "a subscriber that is being written to must survive the idle-write \
+                 horizon — the timer bounds silence, not lifetime\n{rounds}\
+                 served at {:?}: {served}\non disk: {:?}",
+                started.elapsed(),
+                fs::read_to_string(ws.join("plan.md"))
+            );
+        }
+        delivered += got;
         std::thread::sleep(Duration::from_millis(500));
     }
     let spanned = started.elapsed();
@@ -1117,7 +1145,7 @@ fn a_frame_written_inside_the_horizon_resets_it() {
     assert!(
         ring.has_subscribers(),
         "a subscriber that is being written to must survive the idle-write \
-         horizon — the timer bounds silence, not lifetime"
+         horizon — the timer bounds silence, not lifetime\n{rounds}"
     );
     drop(sub);
     server.shutdown();
