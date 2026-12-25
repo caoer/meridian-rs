@@ -10,10 +10,12 @@ use wire::{
 };
 
 use super::{
-    CreateArgs, DoorFeed, GUARDED_READS_IN_HOLD, LockWriteArgs, ReferrerCheck, RemoveArgs,
+    Admission, CommitRequest, CommitSetEntry, CommitSetRequest, CreateArgs, DoorFeed,
+    GUARDED_READS_IN_HOLD, Guards, LockWriteArgs, PendingPromotion, ReferrerCheck, RemoveArgs,
     RemoveGuardOutcome, ResidentDoor, ResidentRemoveGuard, SpliceArgs, SpliceSetArgs, WriteCache,
-    before_guarded_fallback_read, before_memo_hold, create_with_cache, lock_write_with_cache,
-    remove_with_guard, splice, splice_set_with_cache,
+    before_guarded_fallback_read, before_memo_hold, commit_batch, commit_set, create_with_cache,
+    door_cache, lock_write_with_cache, mint_fingerprint, remove_with_guard, span_range, splice,
+    splice_set_with_cache,
 };
 use crate::guard::{Origin, Premise, PremiseValue};
 
@@ -729,14 +731,14 @@ fn no_door_waits_past_its_budget_for_the_memo() {
 
 /// Assert that `run` performs exactly `expected_dirs` parent-dir fsyncs, all
 /// AFTER `Mutex<DomainCache>` is released and WHILE `.meridian/write.lock` is
-/// still held.
+/// still held, returning the synced directories in call order.
 fn assert_dir_fsyncs_off_memo_under_flock(
     door: &str,
     root: &fs::WorkspaceRoot,
     cache: &WriteCache,
     expected_dirs: usize,
     run: impl FnOnce(),
-) {
+) -> Vec<PathBuf> {
     let synced = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
     let memo_held = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flock_missing = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -763,7 +765,7 @@ fn assert_dir_fsyncs_off_memo_under_flock(
         run,
     );
 
-    let dirs = synced.lock().unwrap();
+    let dirs = synced.lock().unwrap().clone();
     assert!(
         !memo_held.load(std::sync::atomic::Ordering::SeqCst),
         "{door}: fsync_dir ran while Mutex<DomainCache> was held (synced {dirs:?})"
@@ -777,6 +779,7 @@ fn assert_dir_fsyncs_off_memo_under_flock(
         expected_dirs,
         "{door}: expected {expected_dirs} deduplicated dir fsync(s), got {dirs:?}"
     );
+    dirs
 }
 
 /// PR 558 review row 7: `splice_set` must deduplicate parent-dir fsyncs and
@@ -919,6 +922,363 @@ fn single_file_doors_defer_dir_fsyncs_off_memo() {
     };
     assert_dir_fsyncs_off_memo_under_flock("remove", &root, &cache, 1, || {
         remove_with_guard(&root, None, &death, &[], resident(), None).expect("remove");
+    });
+}
+
+/// PR #678 R1 P1 (b): leading anchor-promotion G3 barriers in `commit_batch`
+/// (`splice` with pin) and `commit_set` (`prepend_replace`) must flush the
+/// promoted target directory OFF `Mutex<DomainCache>` while `.meridian/write.lock`
+/// stays held, and strictly BEFORE the pinning page's parent directory.
+#[test]
+fn leading_promotion_barrier_runs_off_memo_under_flock() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+    std::fs::create_dir_all(dir.path().join("a_pin")).expect("mkdir a_pin");
+    std::fs::create_dir_all(dir.path().join("z_target")).expect("mkdir z_target");
+    std::fs::write(dir.path().join("a_pin/card.md"), "# Card\n\nbody.\n").expect("seed card");
+    std::fs::write(dir.path().join("z_target/spec.md"), "# Spec\n\nlaw.\n").expect("seed spec");
+    for git_args in [
+        &["init", "-q"][..],
+        &["add", "."][..],
+        &["commit", "-q", "-m", "init"][..],
+    ] {
+        let out = std::process::Command::new("git")
+            .current_dir(dir.path())
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .args(git_args)
+            .output()
+            .expect("git");
+        assert!(out.status.success(), "git {git_args:?}: {out:?}");
+    }
+
+    let cache = Arc::new(Mutex::new(fs::DomainCache::default()));
+    let head = {
+        let mut memo = cache.lock().unwrap();
+        memo.root(&root).expect("seed");
+        memo.overlay_root().expect("root")
+    };
+    let observe = || Ok(head.clone());
+    let resident = || {
+        Some(ResidentDoor {
+            cache: &cache,
+            observe: &observe,
+            sql_world: None,
+            feed: None,
+        })
+    };
+
+    // 1. `commit_batch` via `splice` with a pin promoting `z_target/spec.md`.
+    let spec_doc = crate::load_doc(&root, &Path("z_target/spec.md".into())).expect("load spec");
+    let spec_facts = wire_map::facts::read_facts(
+        &wire_map::project_toc(&spec_doc),
+        spec_doc.raw.as_bytes(),
+    );
+    let spec_fact = &spec_facts[0];
+    let proof = mint_fingerprint(
+        &spec_doc,
+        &span_range(spec_fact.span),
+        &Path("z_target/spec.md".into()),
+        "Spec",
+    )
+    .expect("mint proof");
+    let pin_args = SpliceArgs {
+        id: None,
+        origin: Origin::InProcess,
+        path: Path("a_pin/card.md".into()),
+        actor: Some("test-pin".into()),
+        now: Some("2026-12-25T22:00:00Z".into()),
+        receipt: None,
+        if_root: None,
+        premises: Vec::new(),
+        dry: false,
+        force: true,
+        edits: Vec::new(),
+        plan_edits: Vec::new(),
+        pin: Some(wire::PinSpec {
+            target: Path("z_target/spec.md".into()),
+            selector: wire::ReadSel::Hpath {
+                hpath: vec![HpathSeg {
+                    h: "Spec".into(),
+                    n: None,
+                }],
+            },
+            fingerprint: Some(proof),
+            sec_rev: None,
+            vibe: None,
+            retire: None,
+        }),
+        fields: BTreeMap::new(),
+    };
+    let batch_dirs =
+        assert_dir_fsyncs_off_memo_under_flock("commit_batch_leading_promotion", &root, &cache, 2, || {
+            splice(&root, None, &pin_args, &[], resident()).expect("splice pin");
+        });
+    assert_eq!(
+        batch_dirs,
+        vec![dir.path().join("z_target"), dir.path().join("a_pin")],
+        "commit_batch must fsync promoted target dir z_target before pinning dir a_pin"
+    );
+
+    // 2. `commit_set` with a standalone `PendingPromotion` (`prepend_replace`).
+    std::fs::create_dir_all(dir.path().join("b_peer")).expect("mkdir b_peer");
+    std::fs::write(dir.path().join("z_target/spec2.md"), "# Spec2\n\nlaw.\n")
+        .expect("seed spec2");
+    std::fs::write(dir.path().join("b_peer/peer.md"), "# Peer\n\nold.\n").expect("seed peer");
+    let head2 = {
+        let mut memo = cache.lock().unwrap();
+        memo.root(&root).expect("reseed");
+        memo.overlay_root().expect("root2")
+    };
+    let observe2 = || Ok(head2.clone());
+    let door = door_cache(
+        &root,
+        Some(ResidentDoor {
+            cache: &cache,
+            observe: &observe2,
+            sql_world: None,
+            feed: None,
+        }),
+    );
+    let card_doc = crate::load_doc(&root, &Path("a_pin/card.md".into())).expect("load card");
+    let peer_doc = crate::load_doc(&root, &Path("b_peer/peer.md".into())).expect("load peer");
+    let spec2_doc = crate::load_doc(&root, &Path("z_target/spec2.md".into())).expect("load spec2");
+    let promo = PendingPromotion {
+        root: root.clone(),
+        target: Path("z_target/spec2.md".into()),
+        before: spec2_doc,
+        candidate: model::candidate_of_body(
+            "z_target/spec2.md",
+            "# Spec2\n^spec2\n\nlaw.\n".into(),
+        ),
+    };
+    let mk_batch = |doc: &model::Document, text: &str| model::SpliceRequest {
+        if_root: None,
+        edits: Vec::new(),
+        engine: Some(model::EngineEdit {
+            span: model::ByteSpan {
+                start: doc.raw.len(),
+                end: doc.raw.len(),
+            },
+            text: text.into(),
+        }),
+    };
+    let req = CommitSetRequest {
+        entries: vec![
+            CommitSetEntry::Edit {
+                content_path: "a_pin/card.md".into(),
+                planned: Box::new(card_doc.clone()),
+                batch: mk_batch(&card_doc, "\nmore.\n"),
+            },
+            CommitSetEntry::Edit {
+                content_path: "b_peer/peer.md".into(),
+                planned: Box::new(peer_doc.clone()),
+                batch: mk_batch(&peer_doc, "\nmore.\n"),
+            },
+        ],
+        receipt: None,
+        actor: Some("test-set-promo".into()),
+        now: Some("2026-12-25T22:00:00Z".into()),
+        promotion: None,
+    };
+    let card_path = Path("a_pin/card.md".into());
+    let peer_path = Path("b_peer/peer.md".into());
+    let spec2_path = Path("z_target/spec2.md".into());
+    let set_dirs =
+        assert_dir_fsyncs_off_memo_under_flock("commit_set_leading_promotion", &root, &cache, 3, || {
+            let flock = fs::WriteLock::acquire(&root).expect("flock");
+            let admission = Admission {
+                door: &door,
+                guards: Guards {
+                    if_root: None,
+                    premises: &[],
+                },
+                targets: vec![&card_path, &peer_path, &spec2_path],
+            };
+            commit_set(
+                None,
+                &flock,
+                &req,
+                &Root(head2.0.clone()),
+                admission,
+                Some(&promo),
+            )
+            .expect("commit_set with promotion");
+        });
+    assert_eq!(
+        set_dirs,
+        vec![
+            dir.path().join("z_target"),
+            dir.path().join("a_pin"),
+            dir.path().join("b_peer"),
+        ],
+        "commit_set must fsync promoted target dir z_target before member dirs"
+    );
+}
+
+/// PR #678 R1 P1 (b): cross-mount receipt barriers in `splice`
+/// (`splice_commit_only_lock`), `splice_set` (`commit_set`), and `commit_batch`
+/// must flush prerequisite content directories OFF `Mutex<DomainCache>` while
+/// `.meridian/write.lock` stays held, strictly before the receipt directory.
+#[test]
+fn cross_mount_receipt_barrier_runs_off_memo_under_flock() {
+    let (_dir, root, cache) = ws();
+    std::fs::create_dir_all(root.0.join("a_receipts")).expect("mkdir a_receipts");
+    std::fs::write(root.0.join("a_receipts/log.md"), "# Receipts\n").expect("seed receipt");
+    let head = {
+        let mut memo = cache.lock().unwrap();
+        memo.root(&root).expect("seed");
+        memo.overlay_root().expect("root")
+    };
+    let observe = || Ok(head.clone());
+    let resident = || {
+        Some(ResidentDoor {
+            cache: &cache,
+            observe: &observe,
+            sql_world: None,
+            feed: None,
+        })
+    };
+
+    fs::with_force_cross_mount_receipt(|| {
+        // 1. `splice` (`splice_commit_only_lock`) with cross-mount receipt.
+        let mut sp = args(Premise {
+            scope: None,
+            value: PremiseValue::Absent,
+        });
+        sp.premises.clear();
+        sp.force = true;
+        sp.receipt = Some(ReceiptAddr {
+            path: Path("a_receipts/log.md".into()),
+            anchor: "r-000010".into(),
+        });
+        let sp_dirs = assert_dir_fsyncs_off_memo_under_flock(
+            "splice_cross_mount_receipt",
+            &root,
+            &cache,
+            2,
+            || {
+                splice(&root, None, &sp, &[], resident()).expect("splice with receipt");
+            },
+        );
+        assert_eq!(
+            sp_dirs,
+            vec![root.0.join("area"), root.0.join("a_receipts")],
+            "splice cross-mount receipt must fsync content dir before receipt dir"
+        );
+
+        // 2. `splice_set_with_cache` (`commit_set`) with cross-mount receipt.
+        let forced = |rel: &str| SpliceFile {
+            path: Path(rel.into()),
+            edits: edits(),
+            plan_edits: Vec::new(),
+        };
+        let set = SpliceSetArgs {
+            id: None,
+            files: vec![forced("area/target.md"), forced("area/second.md")],
+            origin: Origin::Wire,
+            actor: None,
+            now: None,
+            receipt: Some(ReceiptAddr {
+                path: Path("a_receipts/log.md".into()),
+                anchor: "r-000011".into(),
+            }),
+            if_root: None,
+            premises: Vec::new(),
+            dry: false,
+            force: true,
+        };
+        let set_dirs = assert_dir_fsyncs_off_memo_under_flock(
+            "commit_set_cross_mount_receipt",
+            &root,
+            &cache,
+            2,
+            || {
+                splice_set_with_cache(&root, None, &set, &[], resident())
+                    .expect("splice_set with receipt");
+            },
+        );
+        assert_eq!(
+            set_dirs,
+            vec![root.0.join("area"), root.0.join("a_receipts")],
+            "commit_set cross-mount receipt must fsync content dir before receipt dir"
+        );
+
+        // 3. `commit_batch` with cross-mount receipt.
+        let head3 = {
+            let mut memo = cache.lock().unwrap();
+            memo.root(&root).expect("reseed");
+            memo.overlay_root().expect("root3")
+        };
+        let observe3 = || Ok(head3.clone());
+        let door = door_cache(
+            &root,
+            Some(ResidentDoor {
+                cache: &cache,
+                observe: &observe3,
+                sql_world: None,
+                feed: None,
+            }),
+        );
+        let doc = crate::load_doc(&root, &Path("area/target.md".into())).expect("load target");
+        let receipt_before =
+            crate::load_doc(&root, &Path("a_receipts/log.md".into())).expect("load receipt");
+        let target_path = Path("area/target.md".into());
+        let receipt_path = Path("a_receipts/log.md".into());
+        let req = CommitRequest {
+            content_path: "area/target.md".into(),
+            planned_on: Arc::clone(&doc.raw),
+            batch: model::SpliceRequest {
+                if_root: None,
+                edits: Vec::new(),
+                engine: Some(model::EngineEdit {
+                    span: model::ByteSpan {
+                        start: doc.raw.len(),
+                        end: doc.raw.len(),
+                    },
+                    text: "\nvia commit_batch.\n".into(),
+                }),
+            },
+            receipt: Some((
+                "a_receipts/log.md".into(),
+                model::ReceiptAppend {
+                    span: model::ByteSpan {
+                        start: receipt_before.raw.len(),
+                        end: receipt_before.raw.len(),
+                    },
+                    text: "- batch receipt line\n".into(),
+                },
+            )),
+            actor: Some("test-batch".into()),
+            now: Some("2026-12-25T22:00:00Z".into()),
+            promotion: None,
+        };
+        let batch_dirs = assert_dir_fsyncs_off_memo_under_flock(
+            "commit_batch_cross_mount_receipt",
+            &root,
+            &cache,
+            2,
+            || {
+                let flock = fs::WriteLock::acquire(&root).expect("flock");
+                let admission = Admission {
+                    door: &door,
+                    guards: Guards {
+                        if_root: None,
+                        premises: &[],
+                    },
+                    targets: vec![&target_path, &receipt_path],
+                };
+                commit_batch(None, &flock, &req, &Root(head3.0.clone()), admission, None)
+                    .expect("commit_batch with receipt");
+            },
+        );
+        assert_eq!(
+            batch_dirs,
+            vec![root.0.join("area"), root.0.join("a_receipts")],
+            "commit_batch cross-mount receipt must fsync content dir before receipt dir"
+        );
     });
 }
 

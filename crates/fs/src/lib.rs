@@ -8414,6 +8414,10 @@ impl PendingDirSyncs {
         if self.dirs.is_empty() {
             return false;
         }
+        #[cfg(any(test, feature = "test-hooks"))]
+        if FORCE_CROSS_MOUNT_RECEIPT.with(std::cell::Cell::get) {
+            return true;
+        }
         let parent = dst.parent().unwrap_or_else(|| Path::new("."));
         let Ok(dst_dev) = fs::metadata(parent).map(|m| m.dev()) else {
             return true;
@@ -8425,6 +8429,13 @@ impl PendingDirSyncs {
 
     #[cfg(not(unix))]
     fn has_other_device(&self, dst: &Path) -> bool {
+        if self.dirs.is_empty() {
+            return false;
+        }
+        #[cfg(any(test, feature = "test-hooks"))]
+        if FORCE_CROSS_MOUNT_RECEIPT.with(std::cell::Cell::get) {
+            return true;
+        }
         let parent = dst.parent().unwrap_or_else(|| Path::new("."));
         self.dirs.iter().any(|dir| dir != parent)
     }
@@ -8538,6 +8549,23 @@ type DirFsyncHook = Box<dyn FnMut(&Path)>;
 thread_local! {
     static ON_FSYNC_DIR: std::cell::RefCell<Option<DirFsyncHook>> =
         const { std::cell::RefCell::new(None) };
+    static FORCE_CROSS_MOUNT_RECEIPT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `body` with [`PendingDirSyncs::has_other_device`] forced true whenever
+/// prerequisite content directories are pending, so single-mount unit tests
+/// exercise the cross-mount receipt durability barrier deterministically.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn with_force_cross_mount_receipt<T>(body: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            FORCE_CROSS_MOUNT_RECEIPT.with(|cell| cell.set(self.0));
+        }
+    }
+    let prev = FORCE_CROSS_MOUNT_RECEIPT.with(|cell| cell.replace(true));
+    let _reset = Reset(prev);
+    body()
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
@@ -10905,6 +10933,86 @@ mod tests {
         assert!(
             target_sync < pin_rename,
             "leading promotion dir z_target must fsync BEFORE pinning page rename; log={log:?}"
+        );
+        assert!(
+            pin_rename < pin_sync,
+            "pinning page dir a_pin must fsync after its rename; log={log:?}"
+        );
+    }
+
+    /// PR #678 R1 P1 (a): `StagedSet::prepend_replace` must increment
+    /// `leading_count` so a standalone anchor promotion in `commit_set` fires
+    /// the G3 barrier and fsyncs the promoted target dir BEFORE renaming the
+    /// dependent pinning page (`a_pin` < `z_target`).
+    #[test]
+    fn prepend_replace_flushes_leading_promotion_dir_before_pinning_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = WorkspaceRoot(dir.path().to_path_buf());
+        fs::create_dir_all(dir.path().join("a_pin")).unwrap();
+        fs::create_dir_all(dir.path().join("b_peer")).unwrap();
+        fs::create_dir_all(dir.path().join("z_target")).unwrap();
+        fs::write(dir.path().join("a_pin/card.md"), SET_S0).unwrap();
+        fs::write(dir.path().join("b_peer/peer.md"), SET_S0).unwrap();
+        fs::write(dir.path().join("z_target/spec.md"), SET_S0).unwrap();
+
+        let rels = vec![PathBuf::from("a_pin/card.md"), PathBuf::from("b_peer/peer.md")];
+        let owned = set_batches(&rels);
+        let members = set_members(&rels, &owned);
+        let mut staged = stage_set(&root, &members, None).unwrap();
+
+        let promo_cand = model::candidate_of_batch("z_target/spec.md", &set_validated("promoted"));
+        let staged_promo = stage_replace(
+            &root,
+            Path::new("z_target/spec.md"),
+            SET_S0.as_bytes(),
+            &promo_cand,
+        )
+        .unwrap();
+        staged.prepend_replace(staged_promo);
+
+        let events =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::<(&'static str, PathBuf)>::new()));
+        let rename_events = std::sync::Arc::clone(&events);
+        let sync_events = std::sync::Arc::clone(&events);
+        super::with_on_fsync_dir(
+            move |p| {
+                sync_events
+                    .lock()
+                    .unwrap()
+                    .push(("fsync_dir", p.to_path_buf()));
+            },
+            || {
+                with_before_rename(
+                    move |p| {
+                        rename_events
+                            .lock()
+                            .unwrap()
+                            .push(("rename", p.to_path_buf()));
+                    },
+                    || {
+                        let pending = staged.commit_defer_dir_sync().unwrap();
+                        pending.flush();
+                    },
+                );
+            },
+        );
+
+        let log = events.lock().unwrap();
+        let target_sync = log
+            .iter()
+            .position(|(kind, p)| *kind == "fsync_dir" && *p == dir.path().join("z_target"))
+            .expect("z_target dir must be fsync'd");
+        let pin_rename = log
+            .iter()
+            .position(|(kind, p)| *kind == "rename" && *p == dir.path().join("a_pin/card.md"))
+            .expect("a_pin/card.md must be renamed");
+        let pin_sync = log
+            .iter()
+            .position(|(kind, p)| *kind == "fsync_dir" && *p == dir.path().join("a_pin"))
+            .expect("a_pin dir must be fsync'd");
+        assert!(
+            target_sync < pin_rename,
+            "prepended leading promotion dir z_target must fsync BEFORE pinning page rename; log={log:?}"
         );
         assert!(
             pin_rename < pin_sync,
