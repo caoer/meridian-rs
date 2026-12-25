@@ -7924,6 +7924,7 @@ mod read_during_batch_apply_tests {
     /// no `warm.build`, no `warm.flight.wait`, and no `currency.*` phase, even
     /// while another rebuild is parked inside `WarmFlight::Build`.
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn named_read_of_just_written_file_serves_without_warm_build_or_flight() {
         let tmp = tempfile::tempdir().unwrap();
         let ws = write_ws(
