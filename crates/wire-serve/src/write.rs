@@ -7992,12 +7992,14 @@ struct DomainConfigKeys {
 }
 
 impl DomainConfigKeys {
+    /// Digest one domain-config file as `fs::domain`'s `read_optional` reads
+    /// it: never waiting on a pipe, socket, or device, and with absence the
+    /// only "no config". `ENXIO` (non-regular file) and `ENOTDIR` (`meridian`
+    /// is a regular file) stay errors, so no caller reads them as "unchanged".
     fn digest_opt(path: &FsPath) -> Result<Option<[u8; 32]>, Box<ErrorBody>> {
-        match std::fs::read(path) {
+        match fs::read_regular_nonblock(path) {
             Ok(bytes) => Ok(Some(model::leaf_digest(&bytes))),
-            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-                Ok(None)
-            }
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
             Err(e) => Err(io_refusal(e.to_string())),
         }
     }
@@ -15665,5 +15667,110 @@ mod preverified_premise_tests {
             std::fs::read_to_string(dir.path().join("target.md")).unwrap(),
             target_initial
         );
+    }
+
+    /// A pipe at `meridian/domain.md` never holds a multi-premise splice:
+    /// premise pre-verification digests the domain config without waiting in
+    /// `open(2)`, and the splice refuses with the wire error `Domain::load`
+    /// gives for that pipe.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_at_domain_config_holds_no_premise_preverify() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().canonicalize().unwrap();
+        std::fs::write(ws.join("target.md"), "# Target\n\ninitial\n").unwrap();
+        std::fs::write(ws.join("sibling.md"), "# Sibling\n\ninitial\n").unwrap();
+
+        let root = fs::WorkspaceRoot(ws.clone());
+        let mut memo = fs::DomainCache::new();
+        memo.root(&root).unwrap();
+        let fs::ScopeToken::Token(target_tok) =
+            memo.scope_token(std::path::Path::new("target.md")).unwrap()
+        else {
+            panic!("expected target file scope token");
+        };
+        let fs::ScopeToken::Token(sib_tok) = memo
+            .scope_token(std::path::Path::new("sibling.md"))
+            .unwrap()
+        else {
+            panic!("expected sibling file scope token");
+        };
+
+        std::fs::create_dir(ws.join("meridian")).unwrap();
+        let pipe = ws.join(fs::domain::DOMAIN_CONFIG_PATH);
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&pipe)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let want = fs::domain::Domain::load(&root)
+            .map(|_| ())
+            .map_err(|e| super::io_refusal(e.to_string()))
+            .expect_err("Domain::load must refuse a pipe at the domain config");
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let cache = Arc::new(Mutex::new(memo));
+            let observe = || cache.lock().unwrap().overlay_root();
+            let args = simple_splice_args(vec![
+                Premise {
+                    scope: Some(PathBuf::from("target.md")),
+                    value: PremiseValue::Token(target_tok.0),
+                },
+                Premise {
+                    scope: Some(PathBuf::from("sibling.md")),
+                    value: PremiseValue::Token(sib_tok.0),
+                },
+            ]);
+            let res = splice(
+                &root,
+                None,
+                &args,
+                &[],
+                Some(ResidentDoor {
+                    cache: &cache,
+                    observe: &observe,
+                    sql_world: None,
+                    feed: None,
+                }),
+            )
+            .map(|_| ());
+            let _ = tx.send(res);
+        });
+        let res = rx.recv_timeout(std::time::Duration::from_secs(3));
+        if res.is_err() {
+            // Release the blocked open(2) so the thread can end.
+            let _ = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&pipe);
+        }
+        let err = res
+            .expect("a pipe at meridian/domain.md holds the splice")
+            .expect_err("a pipe at the domain config must refuse the splice");
+        assert_eq!(err.code, want.code, "{err:?} vs {want:?}");
+        assert_eq!(err.cause, want.cause, "{err:?} vs {want:?}");
+    }
+
+    /// A regular file named `meridian` makes `meridian/domain.md` `ENOTDIR`,
+    /// which `Domain::load` refuses; the config digest must refuse it too and
+    /// never read it as "no config, unchanged".
+    #[cfg(unix)]
+    #[test]
+    fn domain_config_digest_refuses_enotdir_like_domain_load() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("meridian"), "not a folder\n").unwrap();
+        let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+
+        let want = fs::domain::Domain::load(&root)
+            .map(|_| ())
+            .map_err(|e| super::io_refusal(e.to_string()))
+            .expect_err("Domain::load must refuse ENOTDIR at the domain config");
+        let got = super::DomainConfigKeys::read(&root)
+            .expect_err("ENOTDIR at the domain config must not read as no config");
+        assert_eq!(got.code, want.code, "{got:?} vs {want:?}");
+        assert_eq!(got.code, ErrorCode::IoError, "{got:?}");
     }
 }
