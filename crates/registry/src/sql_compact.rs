@@ -155,8 +155,10 @@ enum ProbeOomOutcome {
 /// The daemon's compaction state, held by the registry.
 #[derive(Debug, Default)]
 pub(crate) struct State {
-    /// Set while a look or a rebuild runs: one at a time per daemon.
+    /// Set while a look runs, its rebuild included: one at a time per daemon.
     running: AtomicBool,
+    /// Set while a look rebuilds a cache, which takes minutes on a large one.
+    rebuilding: AtomicBool,
     /// The caches a failed rebuild left out of the looks, each with the Unix
     /// second it comes back.
     paused: Mutex<HashMap<PathBuf, u64>>,
@@ -539,6 +541,16 @@ pub(crate) fn cache_bloat(store: &Arc<Mutex<SqlStore>>) -> Result<CacheBloat, St
     }
 }
 
+/// Clears a [`State`] flag when its work ends, a panicking one included: a
+/// handover waits for it.
+struct Clears<'a>(&'a AtomicBool);
+
+impl Drop for Clears<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 /// The reaper's look, once a reap interval: unless a rebuild is running,
 /// pick the open cache most due at `multiple` and rebuild it, on a thread of
 /// its own so the reaper stays prompt.
@@ -551,11 +563,8 @@ pub(crate) fn tick(registry: &Arc<Registry>, multiple: u64) {
     let spawned = thread::Builder::new()
         .name("mrd-sql-compact".to_owned())
         .spawn(move || {
+            let _running = Clears(&worker.sql_compaction().running);
             look(&worker, multiple);
-            worker
-                .sql_compaction()
-                .running
-                .store(false, Ordering::Release);
         });
     if let Err(error) = spawned {
         timing::say!("sql compaction: no thread ({error})");
@@ -658,6 +667,9 @@ fn look_with(
             bloat.max_rg_dead_bytes
         );
     }
+    let rebuilding = &registry.sql_compaction().rebuilding;
+    rebuilding.store(true, Ordering::Release);
+    let _rebuilding = Clears(rebuilding);
     match compact(registry, &ws) {
         Ok(done) => {
             let state = registry.sql_compaction();
@@ -684,6 +696,25 @@ fn look_with(
             );
             registry.sql_compaction().pause(&ws);
         }
+    }
+}
+
+impl State {
+    /// Is a look or a rebuild running? Its swap reopens and replaces a sql
+    /// cache, so a handover does not commit under it.
+    pub(crate) fn is_running(&self) -> bool {
+        self.running.load(Ordering::Acquire)
+    }
+
+    /// Is that look rebuilding a cache, and so far from its end?
+    pub(crate) fn is_rebuilding(&self) -> bool {
+        self.rebuilding.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_running(&self, running: bool, rebuilding: bool) {
+        self.running.store(running, Ordering::Release);
+        self.rebuilding.store(rebuilding, Ordering::Release);
     }
 }
 

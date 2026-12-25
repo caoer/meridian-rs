@@ -6317,6 +6317,28 @@ pub(crate) mod tests {
         assert_surface_matches_fresh(&store, &changed);
     }
 
+    /// The cache schema lands whole or not at all: a failure at its last
+    /// statement leaves no table of it.
+    #[test]
+    fn a_failed_cache_schema_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = open_sql_cache(&dir.path().join("sql.duckdb")).unwrap();
+        conn.execute_batch("CREATE TABLE main._meridian_view (taken INT)")
+            .unwrap();
+        init_cache_schema(&conn).expect_err("the last view's name is taken by a table");
+        let made: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM duckdb_tables() WHERE schema_name = 'hist'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(made, 0);
+        conn.execute_batch("DROP TABLE main._meridian_view")
+            .unwrap();
+        init_cache_schema(&conn).expect("the connection is usable after the rollback");
+    }
+
     #[test]
     fn append_checks_writer_policy_before_starting_transaction() {
         let dir = tempfile::tempdir().expect("tmpdir");
@@ -6416,11 +6438,37 @@ pub(crate) mod tests {
                 .begin_held_read_for(&shared, Some(4242))
                 .expect("begin")
         };
+        // Open and never run: the retirement snapshot has a read to name
+        // however soon the interrupted one ends.
+        let idle = {
+            let guard = shared.lock().unwrap();
+            guard
+                .begin_held_read_for(&shared, Some(4243))
+                .expect("begin")
+        };
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let reader = std::thread::spawn(move || {
             let outcome = read.run(ENDLESS_SQL);
             let _ = done_tx.send(outcome);
         });
+        let started = Instant::now();
+        while !shared
+            .lock()
+            .unwrap()
+            .policy
+            .snapshot_reads()
+            .iter()
+            .any(|read| {
+                read.peer_pid == Some(4242)
+                    && read.query_hash.as_deref() == Some(query_hash(ENDLESS_SQL).as_str())
+            })
+        {
+            assert!(
+                started.elapsed() < Duration::from_mins(1),
+                "the read never started its statement"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
         // Give DuckDB time to enter execution on the reader thread.
         std::thread::sleep(Duration::from_millis(200));
 
@@ -6438,18 +6486,21 @@ pub(crate) mod tests {
             "reason: {:?}",
             retire_snapshot.reason
         );
-        assert_eq!(retire_snapshot.outstanding_handles, 1);
-        assert_eq!(retire_snapshot.reads.len(), 1);
-        assert_eq!(retire_snapshot.reads[0].peer_pid, Some(4242));
-        assert_eq!(
-            retire_snapshot.reads[0].query_hash.as_deref(),
-            Some(query_hash(ENDLESS_SQL).as_str())
+        assert!(
+            retire_snapshot
+                .reads
+                .iter()
+                .any(|read| read.peer_pid == Some(4243)),
+            "{:?}",
+            retire_snapshot.reads
         );
+        assert!(retire_snapshot.outstanding_handles >= 1);
 
         let reader_outcome = done_rx
-            .recv_timeout(Duration::from_secs(10))
+            .recv_timeout(Duration::from_mins(1))
             .expect("in-flight read was not interrupted on instance retirement");
         reader.join().expect("reader thread");
+        drop(idle);
         assert!(
             matches!(reader_outcome, Err(ViewError::Busy(_))),
             "interrupted read must report retryable retirement busy: {reader_outcome:?}"

@@ -234,6 +234,7 @@ fn a_successor_says_serving_and_the_daemon_it_replaced_exits_zero() {
         assert!(started.elapsed() < BUDGET, "still warming: {answer}");
         thread::sleep(Duration::from_millis(20));
     }
+    let old_store = wait_for_pid_backing(&sb.backing_dir(), old.child.id());
 
     let mut new = sb.daemon(true);
     assert_eq!(new.first_line(), "serving\n", "the successor's one line");
@@ -246,6 +247,10 @@ fn a_successor_says_serving_and_the_daemon_it_replaced_exits_zero() {
     // The replaced daemon exits by itself and says nothing on stdout.
     let status = old.exit();
     assert_eq!(status.code(), Some(0), "the replaced daemon: {status}");
+    assert!(
+        !sb.backing_dir().join(&old_store).exists(),
+        "the replaced daemon removes its own backing store"
+    );
     assert_eq!(old.first_line(), "", "the replaced daemon's stdout");
 
     // Its exit took nothing with it: one ask each, no retry through warming.
@@ -567,6 +572,26 @@ fn a_stopped_successor_removes_its_backing_store_and_leaves_the_serving_ones_alo
     assert_eq!(backing_stores(&sb.backing_dir()), vec![old_store]);
 
     let (status, _) = old.stop();
+    assert_eq!(status.code(), Some(0));
+}
+
+/// A successor without a host has no store of its own, and still leaves none
+/// of its predecessor's behind.
+#[test]
+fn a_host_daemon_replaced_by_an_eager_one_leaves_no_backing_store() {
+    let sb = Sandbox::new();
+    let mut old = sb.daemon_with_residency(false, None);
+    wait_bound(&sb.socket());
+    warm_workspace(&sb.socket(), &sb.ws);
+    wait_for_pid_backing(&sb.backing_dir(), old.child.id());
+
+    let mut new = sb.daemon_with_residency(true, Some(0));
+    assert_eq!(new.first_line(), "serving\n");
+    let status = old.exit();
+    assert_eq!(status.code(), Some(0), "the replaced daemon: {status}");
+    assert_eq!(backing_stores(&sb.backing_dir()), Vec::<String>::new());
+
+    let (status, _) = new.stop();
     assert_eq!(status.code(), Some(0));
 }
 

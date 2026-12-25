@@ -12,7 +12,6 @@ use super::{Access, BodyPin, LoadError, Phase, Resident, lock};
 use model::bytes::{ByteIdentity, ByteSource, SharedBytes};
 use std::fmt;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 
 mod ledger;
 use ledger::{Ledger, Permit, Row, descriptor_bytes};
@@ -536,7 +535,7 @@ fn open_or_refuse(
         && bytes as u128 > (state.limit as u128).saturating_sub(floor);
     // While another member's oversized load waits, a new load that is
     // not oversized pauses, so the live loads drain (merkle-spec §6.4).
-    let now = Instant::now();
+    let now = state.now();
     if let Some(key) = key
         && !unpaused
         && !oversized
@@ -632,7 +631,8 @@ fn refusal(
         // Refused oversized: it becomes the one waiting member, or renews its
         // record. Another member's record or hold of the slot kept it out
         // before (`Ledger::keeps_out`).
-        state.wait_oversized(key, Instant::now());
+        let now = state.now();
+        state.wait_oversized(key, now);
         return Some(if slot_waits_for_retirement {
             AdmissionError::Retiring
         } else {
@@ -655,7 +655,8 @@ fn refusal(
             && state.transient != Some(key)
             && !unpaused
         {
-            state.owe(key, Instant::now());
+            let now = state.now();
+            state.owe(key, now);
             return Some(AdmissionError::Paused);
         }
         return Some(AdmissionError::Busy);

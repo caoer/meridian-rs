@@ -77,7 +77,7 @@ use std::path::{Path, PathBuf};
 
 use crate::WorkspaceRoot;
 use crate::digestmemo::DigestMemo;
-use crate::domain::{CONFIG_FILE_NAME, DOMAIN_CONFIG_PATH, Domain, RESERVED_PATHS};
+use crate::domain::{CONFIG_FILE_NAME, DOMAIN_CONFIG_PATH, Domain, RESERVED_PATHS, Scope};
 
 /// The detection bracket around one exec window: pre-step domain snapshot +
 /// captured config state, consumed by [`StepGuard::close`] (one bracket, one
@@ -94,7 +94,7 @@ use crate::domain::{CONFIG_FILE_NAME, DOMAIN_CONFIG_PATH, Domain, RESERVED_PATHS
 #[must_use = "an unclosed guard detects nothing — close() renders the verdict"]
 pub struct StepGuard {
     root: WorkspaceRoot,
-    domain: Domain,
+    scope: Scope,
     config: ConfigState,
     /// Keyed by raw name bytes (merkle-spec §4/§9): two names that would
     /// merge under a lossy decode stay two entries, so the residual compare
@@ -263,8 +263,8 @@ impl StepGuard {
     /// [`GuardError::Io`].
     pub fn probe(root: &WorkspaceRoot) -> Result<(), GuardError> {
         let config = read_config(root)?;
-        let domain = config.parse_domain()?;
-        let (_members, links) = walk_strict(root, &domain)?;
+        let scope = config.parse_scope()?;
+        let (_members, links) = walk_strict(root, &scope.domain)?;
         refuse_reserved_links(&links)?;
         Ok(())
     }
@@ -294,12 +294,12 @@ impl StepGuard {
         memo: &mut DigestMemo,
     ) -> Result<StepGuard, GuardError> {
         let config = read_config(root)?;
-        let domain = config.parse_domain()?;
-        let (pre, links) = strict_domain_digests(root, &domain, memo)?;
+        let scope = config.parse_scope()?;
+        let (pre, links) = strict_domain_digests(root, &scope.domain, memo)?;
         refuse_reserved_links(&links)?;
         Ok(StepGuard {
             root: root.clone(),
-            domain,
+            scope,
             config,
             pre,
             pre_links: links.into_iter().collect(),
@@ -320,14 +320,14 @@ impl StepGuard {
         cache: &mut crate::DomainCache,
     ) -> Result<StepGuard, GuardError> {
         let config = read_config(root)?;
-        let domain = config.parse_domain()?;
+        let scope = config.parse_scope()?;
         let (pre, links) = cache
-            .observe(root, &domain, crate::ObserveLaw::Guarded)
+            .observe(root, &scope, crate::ObserveLaw::Guarded)
             .map_err(observe_refusal)?;
         refuse_reserved_links(&links)?;
         Ok(StepGuard {
             root: root.clone(),
-            domain,
+            scope,
             config,
             pre,
             pre_links: links.into_iter().collect(),
@@ -351,7 +351,7 @@ impl StepGuard {
     pub fn pre_root(&self) -> model::MerkleRoot {
         let refs: Vec<(&[u8], [u8; 32])> =
             self.pre.iter().map(|(p, d)| (p.as_slice(), *d)).collect();
-        crate::served_root(&refs, self.domain.version())
+        crate::served_root(&refs, self.scope.domain.version())
     }
 
     /// Cross-step continuity (the bracket is mid-RUN, not just mid-step):
@@ -398,7 +398,7 @@ impl StepGuard {
         if read_config(&self.root)? != self.config {
             return Err(GuardError::ConfigChanged);
         }
-        let (actual, links) = strict_domain_digests(&self.root, &self.domain, memo)?;
+        let (actual, links) = strict_domain_digests(&self.root, &self.scope.domain, memo)?;
         self.verdict(edits, &actual, links)
     }
 
@@ -418,7 +418,7 @@ impl StepGuard {
             return Err(GuardError::ConfigChanged);
         }
         let (actual, links) = cache
-            .observe(&self.root, &self.domain, crate::ObserveLaw::Guarded)
+            .observe(&self.root, &self.scope, crate::ObserveLaw::Guarded)
             .map_err(observe_refusal)?;
         self.verdict(edits, &actual, links)
     }
@@ -449,7 +449,7 @@ impl StepGuard {
         }
         let mut expected = self.pre;
         for edit in edits {
-            if self.domain.contains(Path::new(&edit.path)) {
+            if self.scope.domain.contains(Path::new(&edit.path)) {
                 // A governed edit's path is a String (run-plane input, UTF-8);
                 // its UTF-8 bytes are its raw name bytes — identity. The
                 // expected value is the edit's own §12.2 leaf.
@@ -464,7 +464,7 @@ impl StepGuard {
             return Err(GuardError::OutOfBand(delta));
         }
         let refs: Vec<(&[u8], [u8; 32])> = actual.iter().map(|(p, d)| (p.as_slice(), *d)).collect();
-        Ok(crate::served_root(&refs, self.domain.version()))
+        Ok(crate::served_root(&refs, self.scope.domain.version()))
     }
 }
 
@@ -498,10 +498,10 @@ fn observe_refusal(refusal: crate::ObserveRefusal) -> GuardError {
 }
 
 impl ConfigState {
-    /// Parse the captured bytes into a [`Domain`] (absent ⇒ default domain).
+    /// Parse the captured bytes into a [`Scope`] (absent ⇒ built-in scope).
     /// Non-UTF-8 config is refused as `InvalidData` — the same refusal
     /// [`Domain::load`] makes.
-    fn parse_domain(&self) -> Result<Domain, GuardError> {
+    fn parse_scope(&self) -> Result<Scope, GuardError> {
         // Same precedence and same ambiguity refusal as `Domain::load`. If the
         // guard resolved a config differently from the read path, the bracket
         // would be detecting against a domain nothing else uses.
@@ -515,9 +515,9 @@ impl ConfigState {
                      {CONFIG_FILE_NAME}."
                 ),
             ))),
-            (Some(bytes), None) => Ok(Domain::from_markdown(config_text(bytes)?)),
-            (None, Some(bytes)) => Ok(Domain::from_config(config_text(bytes)?)),
-            (None, None) => Ok(Domain::new()),
+            (Some(bytes), None) => Ok(Scope::markdown(config_text(bytes)?)),
+            (None, Some(bytes)) => Ok(Scope::legacy(config_text(bytes)?)),
+            (None, None) => Ok(Scope::builtin()),
         }
     }
 }

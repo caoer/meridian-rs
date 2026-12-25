@@ -1235,16 +1235,9 @@ fn apply_pending(
                 workspace.display()
             );
         }
-        feed::Applied::Reset => {
-            timing::say!(
-                "feed: apply-time I/O failure for {} — resident memo reset, next \
-                 pass re-reads the corpus",
-                workspace.display()
-            );
-        }
         feed::Applied::Sweep(cause) => {
-            // Apply-born sweeps (§6.7 domain-config, or removed-prefix DIRTY_CAP
-            // overflow) get their probe-surface record here — a taken
+            // Apply-born sweeps (§6.7 domain-config, an unreadable member, or
+            // removed-prefix DIRTY_CAP overflow) get their probe-surface record here — a taken
             // `Pending::All` was already recorded by its own collapse.
             if !was_pending_all {
                 feed.note_rescan(*cause);
@@ -1312,7 +1305,7 @@ pub(crate) enum FloorTrigger {
     /// The cookie was refused by construction
     /// ([`feed::CookieOutcome::Refused`]): the rel would enter the hash domain.
     CookieRefused,
-    /// The applied set collapsed doubt (`Reset` / `Sweep` / `Rebaselined`).
+    /// The applied set collapsed doubt (`Sweep` / `Rebaselined`).
     Collapse,
     /// The §6.2 close does not hold the memo trusted.
     Untrusted,
@@ -1825,7 +1818,8 @@ fn resident_update(
         &host.controller,
         &host.store,
     );
-    if let Some(building) = building {
+    // A failed build completed no phase.
+    if let (Some(building), Ok(_)) = (building, &generation) {
         building.stop();
     }
     generation
@@ -2437,8 +2431,8 @@ impl Registry {
     }
 
     /// Close this daemon's residency store against further writes and remove
-    /// its backing directory immediately (used when a successor aborts before
-    /// taking over).
+    /// its backing directory immediately: a successor that aborts before taking
+    /// over, and a resident that handed over, as it exits.
     pub(crate) fn abort_residency_store(&self) {
         if let Some(host) = &self.residency {
             host.store.abort();
@@ -3556,7 +3550,7 @@ impl Registry {
     /// [`Self::domain_cache`] plus the borrow's feed outcome (`None`:
     /// nothing was pending). The currency fast path
     /// ([`Self::currency_refresh`]) needs the distinction — a doubt collapse
-    /// (`Applied::Reset` / `Sweep` / `Rebaselined`) inside the borrow means
+    /// (`Applied::Sweep` / `Rebaselined`) inside the borrow means
     /// the memo just lost its vouched baseline, so no cookie may vouch for
     /// it this pass.
     ///
@@ -4026,8 +4020,8 @@ impl Registry {
         for _ in 0..Self::MAX_UNLOCKED_SWEEP_ATTEMPTS {
             let prep = {
                 let mut memo = fs::lock_memo(cache);
-                let domain = fs::domain::Domain::load(ws_root)?;
-                memo.prepare_root_sweep(ws_root, domain)
+                let scope = fs::domain::Scope::load(ws_root)?;
+                memo.prepare_root_sweep(ws_root, scope)
             };
             let output = prep.run(ws_root)?;
             #[cfg(test)]
@@ -4100,12 +4094,7 @@ impl Registry {
                 None
             };
             Self::bind_memo_stamps(&mut memo, ring);
-            let collapse = matches!(
-                applied,
-                Some(
-                    feed::Applied::Reset | feed::Applied::Sweep(_) | feed::Applied::Rebaselined(_)
-                )
-            );
+            let collapse = applied.as_ref().is_some_and(feed::Applied::collapses_doubt);
             match vouch(cookie, collapse, &mut memo) {
                 Ok(root) => {
                     vouched_span.stop();
@@ -4462,10 +4451,7 @@ impl Registry {
         let applied = feed
             .as_ref()
             .and_then(|feed| apply_pending(workspace, &mut memo, feed));
-        let collapse = matches!(
-            applied,
-            Some(feed::Applied::Reset | feed::Applied::Sweep(_) | feed::Applied::Rebaselined(_))
-        );
+        let collapse = applied.as_ref().is_some_and(feed::Applied::collapses_doubt);
         let trigger = if feed.is_some() && !ordered {
             FloorTrigger::StreamUnordered
         } else {
@@ -4503,15 +4489,15 @@ impl Registry {
         let ws_root = fs::WorkspaceRoot(workspace.to_path_buf());
         let mut remaining = commit_budget;
         for _ in 0..Self::MAX_UNLOCKED_SWEEP_ATTEMPTS {
-            let domain = match fs::domain::Domain::load(&ws_root) {
-                Ok(domain) => domain,
+            let scope = match fs::domain::Scope::load(&ws_root) {
+                Ok(scope) => scope,
                 Err(e) => {
                     drop(memo);
                     floor_span.stop_as(refused);
                     return Err(e);
                 }
             };
-            let prep = memo.prepare_root_sweep(&ws_root, domain);
+            let prep = memo.prepare_root_sweep(&ws_root, scope);
             drop(memo);
             let output = match prep.run(&ws_root) {
                 Ok(output) => output,
@@ -4583,10 +4569,7 @@ impl Registry {
         let mut memo =
             fs::lock_within(cache, Some(budget.saturating_sub(started.elapsed()))).ok()?;
         let applied = apply_pending(workspace, &mut memo, &feed);
-        let collapse = matches!(
-            applied,
-            Some(feed::Applied::Reset | feed::Applied::Sweep(_) | feed::Applied::Rebaselined(_))
-        );
+        let collapse = applied.as_ref().is_some_and(feed::Applied::collapses_doubt);
         vouch(Some(cookie), collapse, &mut memo).ok()
     }
 

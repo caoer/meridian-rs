@@ -20,13 +20,15 @@ use std::io::{BufRead, Write};
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use mrd::script::ScriptOutcome;
 use mrd::script::cmd::attempt;
 use mrd::script::wire_host::{GREET_CAP, SocketDoor};
+use mrd::script::{ScriptOutcome, ScriptTrace};
 use registry::{Config, RunningServer};
 use tempfile::TempDir;
+
+mod common;
 
 /// A real daemon config: the reaper never evicts a warm engine mid-test, and
 /// the idle-exit clock is the test's (the `script_golden_live` precedent).
@@ -64,6 +66,27 @@ fn write_ws(tmp: &TempDir, files: &[(&str, &[u8])]) -> PathBuf {
 const HEALTHY: &[u8] = b"---\nowner:\nstatus: todo\n---\n\n# Goals\n\nship the fix\n";
 const POISON: &[u8] = b"# Poison\n\n\xff\xfe raw bytes\n";
 
+/// [`attempt`], re-issued while the daemon answers `corpus_warming`. The
+/// workspace is cold at its first attempt, the refusal's recovery class is
+/// `retry`, and nothing was evaluated, so the same attempt runs again.
+fn attempt_when_warm(
+    argv: &[String],
+    source: &str,
+    door: &mut SocketDoor,
+) -> Result<ScriptTrace, String> {
+    let started = Instant::now();
+    loop {
+        match attempt(argv, source, door) {
+            Err(why)
+                if why.contains("corpus_warming") && started.elapsed() < common::WARMING_BUDGET =>
+            {
+                thread::sleep(Duration::from_millis(20));
+            }
+            answer => return answer,
+        }
+    }
+}
+
 /// **The e2e gate.** With a poison member present, the production dial binds
 /// (daemon hello over the socket) and the script face serves a healthy card —
 /// the fleet-killing "cannot dial the daemon" shape is gone.
@@ -81,7 +104,7 @@ fn the_script_entry_serves_with_a_poison_member_present() {
     });
 
     let argv = vec!["--actor".to_owned(), "e50dfd13".to_owned()];
-    let trace = attempt(&argv, r#"card = read("tasks/0011-card.md")"#, &mut door)
+    let trace = attempt_when_warm(&argv, r#"card = read("tasks/0011-card.md")"#, &mut door)
         .expect("a read-only attempt runs");
     assert_eq!(
         trace.outcome,
@@ -108,7 +131,7 @@ fn a_script_read_of_the_poison_member_faults_naming_the_file() {
     let mut door = SocketDoor::connect(server.socket_path(), &ws, GREET_CAP)
         .expect("the workspace binds — degradation is per-file");
     let argv = vec!["--actor".to_owned(), "e50dfd13".to_owned()];
-    let trace = attempt(&argv, r#"bad = read("notes/poison.md")"#, &mut door)
+    let trace = attempt_when_warm(&argv, r#"bad = read("notes/poison.md")"#, &mut door)
         .expect("the attempt runs — the refusal is an outcome, not a transport failure");
     assert_eq!(trace.outcome, ScriptOutcome::Fault);
     let fault = trace.fault.expect("a fault outcome carries its fault");

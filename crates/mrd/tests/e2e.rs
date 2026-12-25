@@ -651,8 +651,7 @@ fn e2e_links_cold_auto_spawns_and_answers_warm() {
     // pidfile.
     let pid = sb.wait_daemon_pid(Duration::from_secs(5));
     if let Some(pid) = pid {
-        signal(pid, libc::SIGTERM);
-        wait_dead(pid, Duration::from_secs(5));
+        common::stop_daemon(pid);
     }
     // With the daemon gone, the same query degrades to the in-process engine.
     let cold = sb
