@@ -226,7 +226,7 @@ Field-only amendments are dotted `op.field` strings: `mounts.primary`/`mounts.al
 - Drawer lands inside the wait: serves on first contact; an ordinary workspace never changes shape.
 - Still rebuilding when the wait expires: `corpus_warming` (§8, retry); further corpus reads during the rebuild refuse the same in milliseconds; the first read after it lands serves.
 - Rebuild fails: `io_error{cause}` (env) to the read that started it if the failure lands inside the wait, else to the next corpus read; a later read starts a fresh rebuild, so warming never masks a broken corpus.
-- Warm workspace: the currency pass stays inline at every read, at the vouched grade — O(dirty) via the event feed's cookie proof, with an extent-refresh floor of O(domain) `stat`s and O(delta) parses on a named miss (`node-rev-merkle-spec.md` §6.7; `run-plane.md` § What an entry costs). Only the cold whole-corpus build leaves the read door.
+- Warm workspace: whole-tree reads (`links`, `walk`, `sql`, `diff`, `root`, folder-scope/bare `fingerprint`) run the currency pass inline at the vouched grade — O(dirty) via the event feed's cookie proof, with an extent-refresh floor of O(domain) `stat`s and O(delta) parses on a named miss (`node-rev-merkle-spec.md` §6.7; `run-plane.md` § What an entry costs). Named-document reads (`toc`, `cat`, `extract`, `read`) depend on the named record: while `meridian/domain.md` still matches the resident generation (and no legacy `mdfs_config.yaml` is present), they serve from the resident generation when the record matches on disk, or directly from that one file on disk when it moved, appeared, or vanished — never entering `warm_or_build` or waiting in `warm.flight.wait`. Only the cold whole-corpus build leaves the read door.
 - In-process registries (CLI direct lane, test fixtures): inline build; no daemon, no deadline, blocking is honest.
 
 **Rev-presence law:** `node_rev` is MUST on every `toc`/`cat`/`extract` node whenever `splice ∈ caps`.
@@ -1352,7 +1352,7 @@ the wire shape is ruled here.)*
 
 | Surface | Role |
 |---|---|
-| `read` | Addressing, content, render and frontmatter props at one snapshot; section selectors are §2.1 segments (or anchor / dewey), never a joined string. |
+| `read` | Addressing, content, render and frontmatter props from one document read; section selectors are §2.1 segments (or anchor / dewey), never a joined string. |
 | `check_write` | Write pre-flight: the splice verdict without writing. Read-only. |
 | `mounts` | Mount-table discovery: the live root registry, machine-scoped. Read-only (§ A.5). |
 | `splice.plan_edits` | Plan-level batch shapes; addresses are **segment arrays** — a heading path, or a `^id` block ref as the single segment. The lane resolves the read face's own anchor plane: a toc-listed anchor is writeable by its id, a host-excluded or absent id misses at both doors. That plane covers every body host Obsidian addresses (paragraph, list item, task, callout, table, fence, heading); the frontmatter caret is the one host-excluded miss. `match` edits block-leaf bytes; `replace_section` replaces block content, keeping the `^id` marker; `append` refuses toward the containing section. |
@@ -2039,9 +2039,35 @@ containment law):**
 **Frontmatter-properties plane on the composed `read`:**
 
 - The composed-read reply gains a `props` plane: the document's top-level
-  frontmatter key facts, at the same engine snapshot as the rest of the body —
+  frontmatter key facts, at the same document read as the rest of the body —
   one row per key, document order, first occurrence wins (the model's flat
   parse is the keys authority; the v2 toc `keys` echo serves the same order).
+
+**Named-document read freshness and fingerprint law (`read`, `toc`, `cat`, `extract`):**
+
+- `file_rev`, `node_rev`, `sec_rev`, `prop_rev`, and section `fp1.…` tokens
+  always describe the exact bytes served in the reply, whether the record was
+  served from the resident generation or parsed directly from disk.
+- The header `fingerprint` (`root` in v2) on `read` and `toc` is the
+  workspace chain's current head, sampled **before** the file's bytes are read
+  (from the workspace memo or its lock-free mirror, falling back to the
+  resident generation's fold). Sampling the head before reading the bytes
+  forbids serving an older body under a newer root, so a world-guarded
+  `splice` carrying that token can never overwrite a concurrent write.
+- After a write-door commit (`splice`, `create`, `remove`), the chain head
+  already reflects the commit, so `fingerprint` equals `fingerprint_after` and
+  a subsequent world-guarded `splice` commits. After an outside edit on disk
+  that the daemon has not yet absorbed into its memo, the chain head may
+  predate the served bytes: node-level guards (`if_node_rev`) and file-scoped
+  guards (`scope` + `fingerprint {scope}`) match the served bytes, while a
+  world-level `if_fingerprint` may refuse `fingerprint_mismatch` once the
+  daemon absorbs the outside edit (cured by re-reading).
+- Claim-link decorations on `read` evaluate the served document's own
+  `meridian-lock` pins (including self-pins and newly created hash-domain
+  pages) against live target bytes on disk, falling through to the full
+  currency pass only when `meridian/domain.md` changed, legacy
+  `mdfs_config.yaml` is present, the workspace is cold/vanished, or an ambient
+  pin target is unresolved, removed, non-UTF-8, symlinked, or changed aliases.
 - Row shape `{key, value, span, prop_rev}`:
   - `key` — the top-level key, the string the §2.1 `fm_key` form addresses;
     the read→set loop closes off this row.

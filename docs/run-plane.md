@@ -2125,7 +2125,8 @@ registry: slow op run duration_us=10310944 started_unix_ms=1792405850330 on /ws 
 | `warm.flight.wait` | `Registry::enter_warm_flight` | waiting for another caller's rebuild of the same `(workspace, fingerprint)` (the prewarm sweep's, after a batch moved the root) instead of running a second one |
 | `warm.build` | `Registry::warm_generation` | rebuilding the resident engine generation for a moved fingerprint (`resident_pass`, `fs::update_corpus`, or cold `fs::build_corpus`) |
 | `warm.release` | `Registry::warm_generation` | releasing the replaced engine generation and charging the residency host floor after publishing the new generation |
-| `read.last_vouched` | `server::warm_engine_read_named` | serving an untouched named-document read (`toc`, `cat`, `extract`, `read`) from the last vouched resident engine while a batch apply or corpus rebuild is active |
+| `read.last_vouched` | `server::warm_engine_read_named` | serving an untouched named-document read (`toc`, `cat`, `extract`, `read`) from the last vouched resident engine without entering `warm_or_build` or `warm.flight.wait` |
+| `read.named_disk` | `server::warm_engine_read_named` | serving a moved, newly created, out-of-domain, or removed named-document read (`toc`, `cat`, `extract`, `read`), or a `read` whose resolved ambient pin target moved, directly from disk without entering `warm_or_build` or `warm.flight.wait` |
 | `read.serve` | `server::warm_engine_read`, `server::warm_engine_read_named` | hydrating and projecting the response from the selected engine generation |
 | `run.gate` | `registry::run_op` | a mode-bearing `run`'s § 3.2 cold gate: the workspace path's canonicalization and the engines-map read that finds the resident engine |
 | `run.sink` | `registry::run_op` | the workspace ring's lookup in the ring map, for the submission's frame mint |

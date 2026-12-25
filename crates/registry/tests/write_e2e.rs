@@ -181,8 +181,8 @@ fn splice_lands_on_disk_and_the_next_read_reflects_it() {
 
     assert_eq!(
         server.registry().warm_or_build(&ws).unwrap(),
-        registry::WarmOutcome::Reused,
-        "the post-splice read rebuilt once; the engine is warm at the new root"
+        registry::WarmOutcome::Built { docs: 1 },
+        "the post-splice cat served directly from disk without rebuilding; warm_or_build rebuilds only the one moved doc"
     );
 
     server.shutdown();
