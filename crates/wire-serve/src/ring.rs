@@ -17,6 +17,7 @@
 
 use std::collections::VecDeque;
 use std::io::{self, Write};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use wire::{DeltaFrame, Root};
@@ -31,6 +32,10 @@ pub const RING_BOUND: usize = 256;
 /// ([`RootRing::keep_after`]). Past it the oldest place goes, and that reader
 /// has a gap ([`RootRing::lost_after`]).
 pub const UNREAD_BOUND: usize = 16 * RING_BOUND;
+
+/// Heap-byte cap on unread frame retention past [`RING_BOUND`] (R1 row 6):
+/// prevents one slow subscription from pinning gigabytes of full frames.
+pub const UNREAD_BYTES_BOUND: usize = 64 * 1024 * 1024;
 
 /// A resumption cursor (B-01, §4.7): a position AND the numbering it was
 /// minted under. A ring `seq` is meaningful only within one tree instance
@@ -62,8 +67,9 @@ pub enum Anchor {
 /// One place of the history, in `seq` order.
 #[derive(Debug)]
 enum Entry {
-    /// A recorded frame.
-    Told(DeltaFrame),
+    /// A recorded frame, reference-counted so live push loops do not deep-clone
+    /// frames under `ring.state`, paired with its cached [`frame_heap`] charge.
+    Told { frame: Arc<DeltaFrame>, heap: usize },
     /// A numbered change whose frame is not minted yet
     /// ([`RootRing::reserve`]). It and every later place wait.
     Open {
@@ -74,24 +80,39 @@ enum Entry {
 }
 
 impl Entry {
+    fn told(frame: DeltaFrame) -> Self {
+        let heap = frame_heap(&frame);
+        Entry::Told {
+            frame: Arc::new(frame),
+            heap,
+        }
+    }
+
     fn seq(&self) -> u64 {
         match self {
-            Entry::Told(frame) => frame.delta.seq,
+            Entry::Told { frame, .. } => frame.delta.seq,
             Entry::Open { seq, .. } => *seq,
         }
     }
 
     fn root_before(&self) -> &Root {
         match self {
-            Entry::Told(frame) => &frame.delta.root_before,
+            Entry::Told { frame, .. } => &frame.delta.root_before,
             Entry::Open { root_before, .. } => root_before,
         }
     }
 
     fn root_after(&self) -> &Root {
         match self {
-            Entry::Told(frame) => &frame.delta.root_after,
+            Entry::Told { frame, .. } => &frame.delta.root_after,
             Entry::Open { root_after, .. } => root_after,
+        }
+    }
+
+    fn told_heap(&self) -> usize {
+        match self {
+            Entry::Told { heap, .. } => *heap,
+            Entry::Open { .. } => 0,
         }
     }
 }
@@ -120,6 +141,8 @@ impl Entry {
 #[derive(Debug)]
 pub struct RootRing {
     entries: VecDeque<Entry>,
+    /// Running sum of [`frame_heap`] across all [`Entry::Told`] entries.
+    told_bytes: usize,
     /// The `seq` last evicted (0: none).
     evicted: u64,
     /// Keep every place after this `seq` past [`RING_BOUND`].
@@ -145,6 +168,7 @@ impl Default for RootRing {
     fn default() -> Self {
         RootRing {
             entries: VecDeque::new(),
+            told_bytes: 0,
             evicted: 0,
             keep_after: None,
             instance: mint_instance(),
@@ -338,6 +362,7 @@ impl RootRing {
     pub fn heap_bytes(&self) -> usize {
         let Self {
             entries,
+            told_bytes: _,
             instance,
             evicted: _,
             keep_after: _,
@@ -350,7 +375,7 @@ impl RootRing {
                 .saturating_add(instance.capacity()),
             |bytes, entry| {
                 bytes.saturating_add(match entry {
-                    Entry::Told(frame) => frame_heap(frame),
+                    Entry::Told { heap, .. } => *heap,
                     Entry::Open {
                         seq: _,
                         root_before,
@@ -381,7 +406,7 @@ impl RootRing {
     /// the epoch, never compared across epochs (§7.1 late law).
     #[must_use]
     pub fn seq(&self) -> u64 {
-        self.entries.back().map_or(0, Entry::seq)
+        self.entries.back().map_or(self.evicted, Entry::seq)
     }
 
     /// Issue the next `seq` — the only place either producer may get one.
@@ -422,18 +447,29 @@ impl RootRing {
     }
 
     /// Frames with `delta.seq > after` up to the first open place, emission
-    /// order — the push path's read (§7.3: the same stored objects `diff`
-    /// replays; no second serialization site).
+    /// order, as reference-counted handles so push loops clone pointers rather
+    /// than whole frames under the ring-state lock.
     #[must_use]
-    pub fn frames_after(&self, after: u64) -> Vec<DeltaFrame> {
+    pub fn shared_frames_after(&self, after: u64) -> Vec<Arc<DeltaFrame>> {
         self.entries
             .iter()
             .map_while(|entry| match entry {
-                Entry::Told(frame) => Some(frame),
+                Entry::Told { frame, .. } => Some(frame),
                 Entry::Open { .. } => None,
             })
             .filter(|frame| frame.delta.seq > after)
             .cloned()
+            .collect()
+    }
+
+    /// Frames with `delta.seq > after` up to the first open place, emission
+    /// order — the push path's read (§7.3: the same stored objects `diff`
+    /// replays; no second serialization site).
+    #[must_use]
+    pub fn frames_after(&self, after: u64) -> Vec<DeltaFrame> {
+        self.shared_frames_after(after)
+            .into_iter()
+            .map(|frame| (*frame).clone())
             .collect()
     }
 
@@ -442,7 +478,7 @@ impl RootRing {
     #[must_use]
     pub fn first_open(&self) -> Option<(u64, &Root)> {
         self.entries.iter().find_map(|entry| match entry {
-            Entry::Told(_) => None,
+            Entry::Told { .. } => None,
             Entry::Open {
                 seq, root_before, ..
             } => Some((*seq, root_before)),
@@ -469,6 +505,18 @@ impl RootRing {
         seq
     }
 
+    /// Advance the numbering across a change no reader is owed (Row C):
+    /// allocates a `seq` and marks every place through it evicted, clearing
+    /// retained entries so no open place is kept and any later resume from
+    /// before it answers `OutsideHistory` (`root_unknown` → resync).
+    pub fn skip_unread(&mut self) -> u64 {
+        let seq = self.allocate_seq();
+        self.entries.clear();
+        self.told_bytes = 0;
+        self.evicted = seq;
+        seq
+    }
+
     /// Put `frame` in the open place that carries its `seq`. `false`, and
     /// nothing changed, when that place is past the retained history.
     pub fn fill(&mut self, frame: DeltaFrame) -> bool {
@@ -479,7 +527,10 @@ impl RootRing {
             .find(|entry| matches!(entry, Entry::Open { seq: at, .. } if *at == seq));
         match place {
             Some(place) => {
-                *place = Entry::Told(frame);
+                let entry = Entry::told(frame);
+                self.told_bytes = self.told_bytes.saturating_add(entry.told_heap());
+                *place = entry;
+                self.trim(RING_BOUND);
                 true
             }
             None => false,
@@ -526,12 +577,13 @@ impl RootRing {
     /// `frame.delta.root_before` extends the chain, `frame.delta.seq` is this
     /// epoch's next seq.
     pub fn advance(&mut self, frame: DeltaFrame) {
-        self.push(Entry::Told(frame));
+        self.push(Entry::told(frame));
     }
 
     /// The slowest reader was served every place up to `after`; `None`: nobody
     /// reads. A place it was not served, open or told, stays past
-    /// [`RING_BOUND`], up to [`UNREAD_BOUND`].
+    /// [`RING_BOUND`], up to [`UNREAD_BOUND`] places and [`UNREAD_BYTES_BOUND`]
+    /// bytes.
     pub fn keep_after(&mut self, after: Option<u64>) {
         self.keep_after = after;
     }
@@ -543,10 +595,10 @@ impl RootRing {
         after < self.evicted
     }
 
-    fn push(&mut self, entry: Entry) {
-        // A history grown past its bound shrinks as its readers catch up.
-        while self.entries.len() >= RING_BOUND {
-            let unread = self.entries.len() < UNREAD_BOUND
+    fn trim(&mut self, target_len: usize) {
+        while self.entries.len() > target_len {
+            let unread = self.entries.len() <= UNREAD_BOUND
+                && self.told_bytes <= UNREAD_BYTES_BOUND
                 && self
                     .entries
                     .front()
@@ -555,12 +607,20 @@ impl RootRing {
             if unread {
                 break;
             }
-            // The oldest falls outside retained history.
             if let Some(oldest) = self.entries.pop_front() {
+                self.told_bytes = self.told_bytes.saturating_sub(oldest.told_heap());
                 self.evicted = oldest.seq();
             }
         }
+    }
+
+    fn push(&mut self, entry: Entry) {
+        self.told_bytes = self.told_bytes.saturating_add(entry.told_heap());
         self.entries.push_back(entry);
+        // A history grown past its bound shrinks as its readers catch up, or
+        // when unread retention hits `UNREAD_BOUND` places or
+        // `UNREAD_BYTES_BOUND` bytes.
+        self.trim(RING_BOUND);
     }
 
     /// §7.3 replay: the byte-identical frames emitted between `from` and
@@ -596,7 +656,7 @@ impl RootRing {
             .skip(i)
             .take(j - i)
             .map(|entry| match entry {
-                Entry::Told(frame) => Some(frame.clone()),
+                Entry::Told { frame, .. } => Some((**frame).clone()),
                 Entry::Open { .. } => None,
             })
             .collect::<Option<_>>()?;
@@ -975,5 +1035,74 @@ mod tests {
             push(&mut ring);
         }
         assert_eq!(ring.entries.len(), UNREAD_BOUND);
+    }
+
+    /// Row C: `skip_unread` clears retained entries, advances `seq()` through
+    /// the evicted numbering, and refuses resumes from before it as
+    /// `OutsideHistory`.
+    #[test]
+    fn skip_unread_evicts_entries_and_advances_seq_so_resumes_fail() {
+        let mut ring = RootRing::new();
+        for n in 1..=3 {
+            ring.advance(frame(n));
+        }
+        let skipped = ring.skip_unread();
+        assert_eq!(skipped, 4);
+        assert_eq!(ring.seq(), 4);
+        assert_eq!(ring.oldest_seq(), None);
+        assert!(ring.lost_after(3));
+        assert!(!ring.lost_after(4));
+        assert_eq!(
+            ring.can_anchor(&Cursor {
+                tree_instance: ring.instance().to_string(),
+                seq: 3,
+            }),
+            Anchor::OutsideHistory
+        );
+        assert_eq!(
+            ring.can_anchor(&Cursor {
+                tree_instance: ring.instance().to_string(),
+                seq: 4,
+            }),
+            Anchor::Anchored
+        );
+    }
+
+    /// R1 row 6: unread retention past `RING_BOUND` is bounded by
+    /// `UNREAD_BYTES_BOUND` as well as `UNREAD_BOUND` places, and
+    /// `shared_frames_after` hands out reference-counted handles without
+    /// deep-cloning frames.
+    #[test]
+    fn unread_retention_is_bounded_by_bytes_as_well_as_places() {
+        let mut ring = RootRing::new();
+        ring.keep_after(Some(0));
+        // Each frame carries ~256 KiB of owned path text, so ~260 frames
+        // exceed UNREAD_BYTES_BOUND (64 MiB) well before UNREAD_BOUND (4096).
+        let payload = "x".repeat(256 * 1024);
+        let total = RING_BOUND + 80;
+        for n in 1..=(total as u64) {
+            let mut f = frame(n);
+            f.delta.actor = Some(payload.clone());
+            ring.advance(f);
+        }
+        assert!(
+            ring.entries.len() < total,
+            "byte bound must evict before reaching {} places (kept {})",
+            total,
+            ring.entries.len()
+        );
+        assert!(
+            ring.lost_after(0),
+            "slow reader behind byte-bounded eviction must see a gap"
+        );
+        assert!(
+            ring.told_bytes <= UNREAD_BYTES_BOUND + 512 * 1024,
+            "told_bytes {} exceeded byte bound {}",
+            ring.told_bytes,
+            UNREAD_BYTES_BOUND
+        );
+        let shared = ring.shared_frames_after(ring.seq() - 2);
+        assert_eq!(shared.len(), 2);
+        assert!(Arc::strong_count(&shared[0]) >= 2);
     }
 }

@@ -1350,3 +1350,73 @@ fn baseline_an_external_edit_after_a_wire_commit_names_only_its_own_file() {
     }
     server.shutdown();
 }
+
+/// R1 row 7: the push loop reports `guard.served(delivered)` as a live
+/// subscriber consumes frames, so once more than `RING_BOUND` frames have been
+/// delivered the ring shrinks back to `RING_BOUND` and evicts older frames
+/// (proving `guard.served` is wired end-to-end over the socket).
+///
+/// *Mutation:* remove `guard.served(delivered);` from `push_loop` in
+/// `crates/registry/src/server.rs` — `keep_after` stays 0, all 277 frames stay
+/// retained up to `UNREAD_BOUND`, and `sub_at(tree_instance, 1)` succeeds.
+#[test]
+fn push_loop_reports_served_so_ring_shrinks_back_to_ring_bound() {
+    let tmp = TempDir::new().unwrap();
+    let ws = write_ws(&tmp.path().join("ws"), &[("plan.md", PLAN)]);
+    let server = RunningServer::start(test_config(&tmp)).unwrap();
+
+    let mut ops = Conn::open(server.socket_path());
+    assert_eq!(ops.hello(&ws)["ok"], json!(true));
+
+    let mut sub = Conn::open(server.socket_path());
+    assert_eq!(sub.hello(&ws)["ok"], json!(true));
+    let ack = sub.sub();
+    assert_eq!(ack["ok"], json!(true), "{ack}");
+    let instance = ack["body"]["tree_instance"].as_str().unwrap().to_owned();
+
+    let total = wire_serve::ring::RING_BOUND + 20;
+    for i in 0..total {
+        let put = splice_notes(&mut ops, &format!("served round {i}\n"));
+        assert_eq!(put["ok"], json!(true), "round {i}: {put}");
+        let frame = sub.next_frame().expect("subscriber receives each frame");
+        assert_eq!(frame["delta"]["seq"], json!(i as u64 + 1));
+    }
+    // One more push after `sub` has been served past `RING_BOUND + 20` lets
+    // `state_to_push()` update `keep_after` and trim the ring to `RING_BOUND`.
+    let final_put = splice_notes(&mut ops, "trigger trim\n");
+    assert_eq!(final_put["ok"], json!(true), "{final_put}");
+    let _ = sub.next_frame().expect("final frame delivered");
+
+    // Sequence 1 must now be evicted: resuming at seq 1 returns `root_unknown`.
+    let mut resumer = Conn::open(server.socket_path());
+    assert_eq!(resumer.hello(&ws)["ok"], json!(true));
+    let resumed = resumer.sub_at(&instance, 1);
+    assert_eq!(
+        resumed["ok"],
+        json!(false),
+        "seq 1 must be evicted once the live subscriber was served past RING_BOUND: {resumed}"
+    );
+    assert_eq!(resumed["error"]["code"], json!("root_unknown"), "{resumed}");
+    // R1 row 8: OutsideHistory directs clients to re-subscribe without a cursor
+    // and re-read what they hold, never to diff-by-root.
+    let msg = resumed["error"]["message"].as_str().unwrap_or("");
+    assert!(
+        msg.contains("re-subscribe without a cursor") && !msg.contains("diff-by-root"),
+        "OutsideHistory message must direct re-subscribe without cursor: {msg:?}"
+    );
+
+    // R1 row 8: Op::Diff `RootUnknown` carries the same actionable guidance.
+    let diff = ops.call(&json!({
+        "op": "diff",
+        "from_root": "b3:0000000000000000000000000000000000000000000000000000000000000000",
+        "to_root": "b3:1111111111111111111111111111111111111111111111111111111111111111",
+    }));
+    assert_eq!(diff["ok"], json!(false), "{diff}");
+    assert_eq!(diff["error"]["code"], json!("root_unknown"), "{diff}");
+    let diff_msg = diff["error"]["message"].as_str().unwrap_or("");
+    assert!(
+        diff_msg.contains("re-subscribe without a cursor") && !diff_msg.contains("diff-by-root"),
+        "Op::Diff RootUnknown must direct re-subscribe without cursor: {diff_msg:?}"
+    );
+    server.shutdown();
+}

@@ -318,9 +318,10 @@ impl<'a> Admission<'a> {
 fn close_hold<'s>(
     mut memo: fs::MemoGuard<'_, fs::DomainCache>,
     seq: Option<&'s dyn crate::seq::SeqSink>,
+    written: &[(&str, &str)],
 ) -> Result<(Root, Option<crate::seq::Publish<'s>>), Box<ErrorBody>> {
     let root_after = Root(memo.chain_root().map_err(|e| io_refusal(e.to_string()))?.0);
-    let publish = seq.map(|sink| sink.prepare_commit(&mut memo));
+    let publish = seq.map(|sink| sink.prepare_commit_written(&mut memo, written));
     Ok((root_after, publish))
 }
 
@@ -1959,6 +1960,18 @@ fn splice_commit_only_lock(
                     .map_err(|e| commit_io_to_wire_in_root(root, &e, path))?,
             });
         }
+        crate::seq::pre_commit(seq, &flock, || {
+            let mut list = vec![(args.path.0.as_str(), doc.raw.as_bytes())];
+            list.extend(
+                mw_entries
+                    .iter()
+                    .map(|entry| (entry.path.0.as_str(), entry.doc.raw.as_bytes())),
+            );
+            if let Some((rp, _, Some(before))) = &receipt_state {
+                list.push((rp.as_str(), before.raw.as_bytes()));
+            }
+            list
+        });
         guard
             .take()
             .expect("staged commit present")
@@ -1987,7 +2000,7 @@ fn splice_commit_only_lock(
             written.push((rp, composed));
         }
         overlay_reserved(&mut memo, &written)?;
-        let (root_after, publish) = close_hold(memo, seq)?;
+        let (root_after, publish) = close_hold(memo, seq, &written)?;
 
         let mut files: Vec<DeltaFile> = Vec::new();
         if let Some(fd) = model::delta::file_delta(Some(&doc), Some(after_doc.document())) {
@@ -4031,17 +4044,54 @@ fn commit_set<'s>(
             return Err(CommitSetError::Env(refusal));
         }
     };
+    let promo_path_for_pre = if promo_standalone
+        && let Some(p) = &pending_promotion
+        && promotion_under(root, p)
+    {
+        promotion_frame_path(root, p)
+    } else {
+        None
+    };
+    crate::seq::pre_commit(seq, flock, || {
+        let mut list = Vec::new();
+        if let (Some(path), Some(p)) = (promo_path_for_pre.as_deref(), &pending_promotion) {
+            list.push((path, p.before.raw.as_bytes()));
+        }
+        for (idx, (entry, before)) in req.entries.iter().zip(&befores).enumerate() {
+            let effective_before = if entry_promo_idx == Some(idx) {
+                pending_promotion.as_ref().map(|p| &p.before)
+            } else {
+                before.as_ref()
+            };
+            if let Some(before) = effective_before {
+                list.push((entry.content_path(), before.raw.as_bytes()));
+            }
+        }
+        if let Some((rp, _)) = &req.receipt {
+            let effective_before = if receipt_promo {
+                pending_promotion.as_ref().map(|p| &p.before)
+            } else {
+                before_receipt.as_ref()
+            };
+            if let Some(before) = effective_before {
+                list.push((rp.as_str(), before.raw.as_bytes()));
+            }
+        }
+        list
+    });
     staged.commit().map_err(CommitSetError::Io)?;
 
     // The set's own overlay (§6.1): runs only AFTER the commit succeeded, so a
     // refusal never mutates the shared resident memo.
     let mut promotion_row = req.promotion.clone();
+    let mut promo_written: Option<(String, &str)> = None;
     if promo_standalone
         && let Some(p) = &pending_promotion
         && promotion_under(root, p)
         && let Some(path) = promotion_frame_path(root, p)
     {
         overlay_reserved(&mut memo, &[(&path, p.candidate.raw())]).map_err(CommitSetError::Env)?;
+        promo_written = Some((path.clone(), p.candidate.raw()));
         let advanced = memo
             .chain_root()
             .map_err(|e| CommitSetError::Env(io_refusal(e.to_string())))?;
@@ -4071,7 +4121,10 @@ fn commit_set<'s>(
         written.push((rp, composed));
     }
     overlay_reserved(&mut memo, &written).map_err(CommitSetError::Env)?;
-    let (root_after, publish) = close_hold(memo, seq).map_err(CommitSetError::Env)?;
+    if let Some((path, raw)) = &promo_written {
+        written.push((path.as_str(), raw));
+    }
+    let (root_after, publish) = close_hold(memo, seq, &written).map_err(CommitSetError::Env)?;
     let mut files: Vec<DeltaFile> = Vec::new();
     for (idx, (entry, (before, (_, candidate)))) in req
         .entries
@@ -4601,8 +4654,9 @@ pub fn create_until(
         // The birth is this commit's own write: overlay the born leaf, and if
         // it is a domain config, impose that membership on current leaves.
         let overlay = timing::op::phase("write.overlay");
-        overlay_reserved(&mut memo, &[(&args.path.0, after_doc.raw())])?;
-        let (root_after, publish) = close_hold(memo, seq)?;
+        let written = [(&args.path.0 as &str, after_doc.raw())];
+        overlay_reserved(&mut memo, &written)?;
+        let (root_after, publish) = close_hold(memo, seq, &written)?;
         overlay.stop();
 
         let commit = timing::op::phase("write.commit");
@@ -4924,10 +4978,13 @@ pub fn remove_with_guard_until(
             &NodeRev(live.root.node_rev.0.clone()),
         ));
     }
+    crate::seq::pre_commit(seq, &flock, || {
+        vec![(args.path.0.as_str(), before_doc.raw.as_bytes())]
+    });
     fs::remove_file(root, fs_path).map_err(|e| io_to_wire(&e))?;
     // Death lands through the overlay, never a second observe.
     overlay_unlinked(&mut memo, &args.path.0)?;
-    let (root_after, publish) = close_hold(memo, seq)?;
+    let (root_after, publish) = close_hold(memo, seq, &[])?;
 
     let committed = birth_death_delta(
         seq,
@@ -5225,6 +5282,9 @@ pub fn lock_write_with_cache(
         });
     }
 
+    crate::seq::pre_commit(seq, &flock, || {
+        vec![(args.path.0.as_str(), before_doc.raw.as_bytes())]
+    });
     if let Some(staged) = staged {
         staged
             .commit()
@@ -5232,8 +5292,9 @@ pub fn lock_write_with_cache(
     } else {
         fs::replace_file(root, fs_path, &after_doc).map_err(|e| io_to_wire(&e))?;
     }
-    overlay_reserved(&mut memo, &[(&args.path.0, after_doc.raw())])?;
-    let (root_after, publish) = close_hold(memo, seq)?;
+    let written = [(&args.path.0 as &str, after_doc.raw())];
+    overlay_reserved(&mut memo, &written)?;
+    let (root_after, publish) = close_hold(memo, seq, &written)?;
 
     let files = model::delta::file_delta(Some(&before_doc), Some(after_doc.document()))
         .map(|fd| vec![wire_map::project_file_delta(&args.path.0, &fd)])
@@ -9841,6 +9902,31 @@ fn commit_batch<'s>(
     };
 
     let mut memo = admission.hold(root).map_err(CommitError::Env)?;
+    let promo_path_for_pre = if promo_standalone
+        && let Some(p) = &pending_promotion
+        && promotion_under(root, p)
+    {
+        promotion_frame_path(root, p)
+    } else {
+        None
+    };
+    crate::seq::pre_commit(seq, flock, || {
+        let mut list = vec![(req.content_path.as_str(), before_content.raw.as_bytes())];
+        if let (Some(path), Some(p)) = (promo_path_for_pre.as_deref(), &pending_promotion) {
+            list.push((path, p.before.raw.as_bytes()));
+        }
+        if let Some((rp, _)) = &req.receipt {
+            let effective_before = if receipt_promo {
+                pending_promotion.as_ref().map(|p| &p.before)
+            } else {
+                before_receipt.as_ref()
+            };
+            if let Some(before) = effective_before {
+                list.push((rp.as_str(), before.raw.as_bytes()));
+            }
+        }
+        list
+    });
     staged
         .take()
         .expect("staged commit present")
@@ -9850,12 +9936,14 @@ fn commit_batch<'s>(
     // Overlay from the engine's own bytes — ONLY after the commit succeeded,
     // never on a refusal and never a post-apply reload.
     let mut promotion_row = req.promotion.clone();
+    let mut promo_written: Option<(String, &str)> = None;
     if promo_standalone
         && let Some(p) = &pending_promotion
         && promotion_under(root, p)
         && let Some(path) = promotion_frame_path(root, p)
     {
         overlay_reserved(&mut memo, &[(&path, p.candidate.raw())]).map_err(CommitError::Env)?;
+        promo_written = Some((path.clone(), p.candidate.raw()));
         let advanced = memo
             .chain_root()
             .map_err(|e| CommitError::Env(io_refusal(e.to_string())))?;
@@ -9880,7 +9968,10 @@ fn commit_batch<'s>(
         written.push((rp, composed));
     }
     overlay_reserved(&mut memo, &written).map_err(CommitError::Env)?;
-    let (root_after, publish) = close_hold(memo, seq).map_err(CommitError::Env)?;
+    if let Some((path, raw)) = &promo_written {
+        written.push((path.as_str(), raw));
+    }
+    let (root_after, publish) = close_hold(memo, seq, &written).map_err(CommitError::Env)?;
     let after_receipt = receipt_state.map(|(rp, composed)| build_doc(&Path(rp.clone()), &composed));
 
     // Change facts → wire projection, in §7.1 print order: content file first,

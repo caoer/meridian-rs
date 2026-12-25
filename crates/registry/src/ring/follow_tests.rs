@@ -55,7 +55,8 @@ struct World {
     _dir: tempfile::TempDir,
     root: fs::WorkspaceRoot,
     registry: crate::Registry,
-    ring: WorkspaceRing,
+    ring: Arc<WorkspaceRing>,
+    _sub: Option<SubGuard>,
     whole: bool,
     files: BTreeMap<String, u32>,
     born: usize,
@@ -93,7 +94,8 @@ impl World {
         let registry = crate::in_process_registry(&config).unwrap();
         let root = fs::WorkspaceRoot(std::fs::canonicalize(ws).unwrap());
         let mut world = World {
-            ring: WorkspaceRing::new(&root),
+            ring: Arc::new(WorkspaceRing::new(&root)),
+            _sub: None,
             _dir: dir,
             root,
             registry,
@@ -113,9 +115,18 @@ impl World {
     /// A new epoch: the subscriber left and another arrives, unprimed.
     fn fresh_ring(&mut self) {
         self.journal_follows += self.ring.journal_follows.load(Ordering::SeqCst);
-        self.ring = WorkspaceRing::new(&self.root);
+        self._sub = None;
+        self.ring = Arc::new(WorkspaceRing::new(&self.root));
+        self._sub = Some(self.ring.subscribe());
         self.ring.follow_whole.store(self.whole, Ordering::SeqCst);
         self.delivered = 0;
+    }
+
+    /// Drop the live subscriber and clear the redial grace so `read_through()`
+    /// is `None` (nobody reads).
+    fn unsubscribe(&mut self) {
+        self._sub = None;
+        self.ring.handover.lock().unwrap().last_unsubscribed = None;
     }
 
     /// One write door call, as the server's arms make it: the workspace
@@ -916,6 +927,7 @@ fn a_change_absorbed_inside_a_run_bracket_is_told_after_the_commit() {
     use run::executor::DeltaSink as _;
     let world = World::new(false);
     let ring = world.registry.ring(&world.root.0);
+    let _sub = ring.subscribe();
     let (start, _) = ring.prime(&world.root, &world.registry).unwrap();
     let sink = crate::delta_sink::RingSink::new(&world.registry, &world.root.0);
     let flock = fs::WriteLock::acquire(&world.root).unwrap();
@@ -948,6 +960,7 @@ fn a_change_the_run_bracket_could_not_settle_is_told_by_the_detector() {
     const LANDED: &str = "# Edited behind the engine\n";
     let world = World::new(false);
     let ring = world.registry.ring(&world.root.0);
+    let _sub = ring.subscribe();
     let (start, _) = ring.prime(&world.root, &world.registry).unwrap();
     let cache = world.registry.domain_cache(&world.root.0);
     let sink = crate::delta_sink::RingSink::new(&world.registry, &world.root.0);

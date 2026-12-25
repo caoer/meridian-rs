@@ -3767,7 +3767,12 @@ fn dispatch_read(
                     batches: Vec::new(),
                 })
             } else {
-                Err(Box::new(ErrorBody::new(ErrorCode::RootUnknown)))
+                let mut e = ErrorBody::new(ErrorCode::RootUnknown);
+                e.message = Some(
+                    "diff does not replay retained history — re-subscribe without a cursor (`sub`) and re-read what you hold"
+                        .into(),
+                );
+                Err(Box::new(e))
             }
         }),
         Op::Resolve {
@@ -4172,7 +4177,7 @@ fn dispatch_read(
                     wire_serve::ring::Anchor::OutsideHistory => {
                         let mut e = ErrorBody::new(ErrorCode::RootUnknown);
                         e.message = Some(
-                            "from_seq outside this tree instance's retained history — catch up by diff-by-root (§7.1)"
+                            "from_seq outside this tree instance's retained history — re-subscribe without a cursor (`sub`) and re-read what you hold"
                                 .into(),
                         );
                         return Err(Box::new(e));
@@ -9367,5 +9372,55 @@ mod read_during_batch_apply_tests {
             "outside edit Y2 must remain intact on disk"
         );
         server.shutdown();
+    }
+
+    /// R9 row 4: `finish_adopted_rings` marks the ring handover-pending BEFORE
+    /// seeding carried frames, so more than `RING_BOUND` (256) pending frames
+    /// survive on the adopted ring.
+    #[test]
+    fn finish_adopted_rings_retains_more_than_ring_bound_pending_frames() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("plan.md"), "# Plan\n\nseed\n").unwrap();
+        let ws = std::fs::canonicalize(ws).unwrap();
+
+        let mut config = Config::for_cache_root(tmp.path().join("cache"));
+        config.socket_path = tmp.path().join("daemon.sock");
+        config.state_path = tmp.path().join("state.json");
+        let registry = crate::in_process_registry(&config).unwrap();
+
+        let count = wire_serve::ring::RING_BOUND + 10;
+        let pending_frames: Vec<wire::DeltaFrame> = (1..=(count as u64))
+            .map(|n| wire::DeltaFrame {
+                delta: wire::Delta {
+                    seq: n,
+                    root_before: wire::Root(format!("b3:{:064x}", n - 1)),
+                    root_after: wire::Root(format!("b3:{n:064x}")),
+                    actor: None,
+                    now: None,
+                    files: Vec::new(),
+                },
+                effects: Vec::new(),
+                rescope: None,
+                overflow: None,
+                replicated: false,
+            })
+            .collect();
+
+        let entry = crate::succession::SubscribedState {
+            workspace: ws.clone(),
+            root: None,
+            pending_frames,
+        };
+        super::finish_adopted_rings(&registry, &[entry], &[]);
+
+        let retained = registry.ring(&ws).pending_undelivered_frames();
+        assert_eq!(
+            retained.len(),
+            count,
+            "finish_adopted_rings must retain all {} carried pending frames past RING_BOUND",
+            count
+        );
     }
 }

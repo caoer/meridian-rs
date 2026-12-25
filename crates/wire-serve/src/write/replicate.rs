@@ -233,13 +233,16 @@ pub fn replicate(
     let mut memo = door.hold(root, guards, &[&args.path])?;
     if let Some(doc) = &before {
         still_at_premise(root, &args.path, doc)?;
+        let pre = || vec![(args.path.0.as_str(), doc.raw.as_bytes())];
+        crate::seq::pre_commit(seq, &flock, pre);
     }
     let land_phase = timing::op::phase("replicate.land");
     commit_staged(root, fs_path, &args.path, staged, &after_doc)?;
     land_phase.stop();
     let overlay_phase = timing::op::phase("replicate.overlay");
-    overlay_reserved(&mut memo, &[(&args.path.0, after_doc.raw())])?;
-    let (root_after, publish) = close_hold(memo, seq)?;
+    let written = [(&args.path.0 as &str, after_doc.raw())];
+    overlay_reserved(&mut memo, &written)?;
+    let (root_after, publish) = close_hold(memo, seq, &written)?;
     overlay_phase.stop();
     hold_phase.stop();
 
@@ -426,6 +429,16 @@ pub fn replicate_batch(
         }
     }
 
+    crate::seq::pre_commit(seq, &flock, || {
+        prepared
+            .iter()
+            .filter_map(|m| {
+                let doc = m.before.as_ref()?;
+                (doc.raw.as_str() != m.item.body.as_str())
+                    .then_some((m.item.path.0.as_str(), doc.raw.as_bytes()))
+            })
+            .collect()
+    });
     fs::StagedSet::from_staged(entries).commit().map_err(|e| {
         let moved = fs::write_conflict_path(&e)
             .and_then(|p| p.strip_prefix(&root.0).ok())
@@ -446,7 +459,7 @@ pub fn replicate_batch(
         .map(|m| (m.item.path.0.as_str(), m.after_doc.raw()))
         .collect();
     overlay_reserved(&mut memo, &written)?;
-    let (root_after, publish) = close_hold(memo, seq)?;
+    let (root_after, publish) = close_hold(memo, seq, &written)?;
     overlay_phase.stop();
     hold_phase.stop();
 

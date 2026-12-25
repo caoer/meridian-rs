@@ -29,8 +29,8 @@
 //! torn mid-batch state. Pre-check (unlocked fold vs baseline) keeps quiet
 //! cycles off the flock so writers are not spuriously `workspace_busy`.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -76,6 +76,11 @@ pub struct WorkspaceRing {
     /// Tip `seq` of `state.ring`, synced on every `state` guard release so
     /// stamp-clock reads (`DomainCache::stamp_advance`) never lock `state`.
     seq: AtomicU64,
+    /// Mirror of `!state.holes.is_empty()`, synced on every `state` guard
+    /// release so write doors skip pre-commit work lock-free in the common case.
+    untold: AtomicBool,
+    /// Mirror of `state.watch.has_debt()`, synced on every `state` guard release.
+    has_debt: AtomicBool,
     /// Handover / unsubscribe grace timestamps, kept off `state` so
     /// `Registry::subscribe` (under the global `rings` map lock) and
     /// `SubGuard::drop` never block on an active reconcile.
@@ -143,7 +148,7 @@ pub struct WorkspaceRing {
     /// the memo's whole leaf view — the oracle the journal's movers are held
     /// to.
     #[cfg(test)]
-    follow_whole: std::sync::atomic::AtomicBool,
+    follow_whole: AtomicBool,
     /// Test-only: how many follow steps classified the journal's movers.
     #[cfg(test)]
     journal_follows: AtomicUsize,
@@ -191,6 +196,9 @@ struct Hole {
     step: Arc<Step>,
     /// How many drains left it open for a file that was off the disk.
     waits: u8,
+    /// Pre-commit bytes handed by a write door before renaming or unlinking a
+    /// path this hole moved (Row E), each matching `step.moved[path].after`.
+    handed: fs::PreparedBaseline,
 }
 
 impl RingState {
@@ -201,7 +209,11 @@ impl RingState {
     }
 
     fn heap_bytes(&self) -> usize {
-        let holes = self.holes.iter().map(|hole| hole.step.heap_bytes());
+        let holes = self.holes.iter().map(|hole| {
+            hole.step
+                .heap_bytes()
+                .saturating_add(hole.handed.heap_bytes())
+        });
         holes
             .fold(
                 self.holes.capacity().saturating_mul(size_of::<Hole>()),
@@ -212,11 +224,13 @@ impl RingState {
     }
 }
 
-/// Guard over [`RingState`] that mirrors `ring.seq()` into the lock-free
-/// atomic mirror before releasing the mutex.
+/// Guard over [`RingState`] that mirrors `ring.seq()`, `!holes.is_empty()`,
+/// and `watch.has_debt()` into lock-free atomics before releasing the mutex.
 struct StateGuard<'a> {
     guard: MutexGuard<'a, RingState>,
     seq: &'a AtomicU64,
+    untold: &'a AtomicBool,
+    has_debt: &'a AtomicBool,
 }
 
 impl std::ops::Deref for StateGuard<'_> {
@@ -236,6 +250,10 @@ impl std::ops::DerefMut for StateGuard<'_> {
 impl Drop for StateGuard<'_> {
     fn drop(&mut self) {
         self.seq.store(self.guard.ring.seq(), Ordering::Release);
+        self.untold
+            .store(!self.guard.holes.is_empty(), Ordering::Release);
+        self.has_debt
+            .store(self.guard.watch.has_debt(), Ordering::Release);
     }
 }
 
@@ -332,6 +350,8 @@ impl WorkspaceRing {
             }),
             instance,
             seq: AtomicU64::new(seq),
+            untold: AtomicBool::new(false),
+            has_debt: AtomicBool::new(false),
             handover: Mutex::new(HandoverTiming::default()),
             cycle_gate: Mutex::new(()),
             retention,
@@ -356,7 +376,7 @@ impl WorkspaceRing {
             #[cfg(test)]
             pause_after_door_observation: Mutex::new(None),
             #[cfg(test)]
-            follow_whole: std::sync::atomic::AtomicBool::new(false),
+            follow_whole: AtomicBool::new(false),
             #[cfg(test)]
             journal_follows: AtomicUsize::new(0),
             #[cfg(test)]
@@ -374,6 +394,8 @@ impl WorkspaceRing {
         StateGuard {
             guard,
             seq: &self.seq,
+            untold: &self.untold,
+            has_debt: &self.has_debt,
         }
     }
 
@@ -489,10 +511,14 @@ impl WorkspaceRing {
     /// [`Self::state`] for a caller that puts a place on the ring, which then
     /// keeps what its readers were not served as of now.
     fn state_to_push(&self) -> StateGuard<'_> {
+        self.state_to_push_with_reader().0
+    }
+
+    fn state_to_push_with_reader(&self) -> (StateGuard<'_>, bool) {
         let read = self.read_through();
         let mut state = self.state();
         state.ring.keep_after(read);
-        state
+        (state, read.is_some())
     }
 
     /// The `seq` up to which every reader of this ring was served, a reader
@@ -825,11 +851,12 @@ impl WorkspaceRing {
 
     /// [`Self::frames_after`] for a live subscription, or `None` when the ring
     /// gave up a place after `delivered`: the stream has a gap, and only a
-    /// resync by root closes it.
+    /// resync by root closes it. Returns reference-counted frames so the push
+    /// loop never deep-clones frames under `ring.state` (R1 row 6).
     #[must_use]
-    pub(crate) fn frames_for(&self, delivered: u64) -> Option<Vec<DeltaFrame>> {
+    pub(crate) fn frames_for(&self, delivered: u64) -> Option<Vec<Arc<DeltaFrame>>> {
         let state = self.state();
-        (!state.ring.lost_after(delivered)).then(|| state.ring.frames_after(delivered))
+        (!state.ring.lost_after(delivered)).then(|| state.ring.shared_frames_after(delivered))
     }
 
     /// Record an emitted frame (detector records its own inside reconcile).
@@ -862,7 +889,59 @@ impl WorkspaceRing {
     /// serves less than the ring holds?
     #[must_use]
     pub(crate) fn has_untold(&self) -> bool {
-        !self.state().holes.is_empty()
+        self.untold.load(Ordering::Acquire)
+    }
+
+    /// Does the watch hold any path whose numbered outside change was told
+    /// without reaching the armed hooks (R1 rows 1 & 2)?
+    #[must_use]
+    pub(crate) fn has_debt(&self) -> bool {
+        self.has_debt.load(Ordering::Acquire)
+    }
+
+    /// Hand loaded pre-commit bytes of files a write door is about to overwrite
+    /// or unlink into every open [`Hole`] whose `step.moved[path].after`
+    /// matches `leaf_digest(bytes)` (Row E / Row D). Retention work runs off
+    /// `ring.state`.
+    pub(crate) fn hand_pre_commit(&self, ws_root: &fs::WorkspaceRoot, files: &[(&str, &[u8])]) {
+        if !self.has_untold() || files.is_empty() {
+            return;
+        }
+        let wanted: Vec<(String, Vec<u8>)> = {
+            let state = self.state();
+            if state.holes.is_empty() {
+                return;
+            }
+            let mut list = Vec::new();
+            for &(path, bytes) in files {
+                let digest = model::leaf_digest(bytes);
+                let needed = state.holes.iter().any(|hole| {
+                    hole.step.wants_after(path, digest)
+                        && hole.handed.identity(path).map(|body| body.digest) != Some(digest)
+                });
+                if needed {
+                    list.push((path.to_owned(), bytes.to_vec()));
+                }
+            }
+            list
+        };
+        if wanted.is_empty() {
+            return;
+        }
+        let prepared = wire_serve::watch::prepare_bodies(ws_root, self.retention.as_ref(), wanted);
+        {
+            let mut state = self.state();
+            for hole in &mut state.holes {
+                for &(path, _) in files {
+                    if let Some(identity) = prepared.identity(path)
+                        && hole.step.wants_after(path, identity.digest)
+                    {
+                        hole.handed.share(&prepared, path);
+                    }
+                }
+            }
+        }
+        drop(prepared);
     }
 
     /// One detection cycle unless another subscriber ran within [`DETECT_CADENCE`].
@@ -1074,10 +1153,18 @@ impl WorkspaceRing {
                 registry
                     .backstop(&ws_root.0, &cache)
                     .map_err(|e| io_error_body(&e))?;
+                // Row A: drain open places between the unlocked backstop and
+                // door_observation passes so subscribers do not wait through both.
+                if !was_unprimed {
+                    told |= self.drain_counted(ws_root, None, false, Some(&mut waited));
+                }
             }
             registry
                 .door_observation(&ws_root.0, &cache, crate::registry::DOOR_COOKIE_TIMEOUT)
                 .map_err(|e| io_error_body(&e))?;
+            if !was_unprimed {
+                told |= self.drain_counted(ws_root, None, false, Some(&mut waited));
+            }
         } else {
             match registry.door_observation_probe(
                 &ws_root.0,
@@ -1198,8 +1285,12 @@ impl WorkspaceRing {
                 None => None,
                 Some(step) => match wire_serve::watch::stage(ws_root, &step)? {
                     Some(minted) => Some(Box::new((step, minted))),
-                    // A mover is mid-write: hold the baseline.
-                    None => continue,
+                    // Row B / R1 row 5: hold the baseline for one round when a
+                    // mover is mid-write; on the second round go on to the flock
+                    // with nothing staged so `settle_on` numbers what the memo
+                    // holds.
+                    None if !last => continue,
+                    None => None,
                 },
             };
             #[cfg(test)]
@@ -1240,6 +1331,7 @@ impl WorkspaceRing {
         self.drain_counted(ws_root, ready, flocked, None)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn drain_counted(
         &self,
         ws_root: &fs::WorkspaceRoot,
@@ -1249,12 +1341,12 @@ impl WorkspaceRing {
     ) -> bool {
         let mut told = false;
         loop {
-            let (seq, step) = {
+            let (seq, step, handed) = {
                 let mut state = self.state();
                 let Some(hole) = state.holes.front() else {
                     break;
                 };
-                let (seq, step) = (hole.seq, Arc::clone(&hole.step));
+                let (seq, step, handed) = (hole.seq, Arc::clone(&hole.step), hole.handed.clone());
                 if !state.ring.is_open(seq) {
                     // Given up with nobody waiting, or past every bound: a
                     // subscriber that lacks it is told by `frames_for`.
@@ -1263,14 +1355,14 @@ impl WorkspaceRing {
                     drop(past);
                     continue;
                 }
-                (seq, step)
+                (seq, step, handed)
             };
             #[cfg(test)]
             park(&self.pause_before_late_read);
             let minted = match ready.take() {
                 Some(staged) if staged.0.is(&step) => staged.1,
                 _ => {
-                    let mut late = Late::read(ws_root, &step);
+                    let mut late = Late::read(ws_root, &step, Some(&handed));
                     let still = if late.overtaken() && !flocked {
                         let Ok(lock) = fs::WriteLock::acquire_within(ws_root, DETECT_CADENCE)
                         else {
@@ -1282,7 +1374,14 @@ impl WorkspaceRing {
                     };
                     let since = {
                         let state = self.state();
-                        state.watch.since(&step, &state.steps_after(seq))
+                        let live_handed = state
+                            .holes
+                            .front()
+                            .filter(|hole| hole.seq == seq)
+                            .map(|hole| &hole.handed);
+                        state
+                            .watch
+                            .since(&step, &state.steps_after(seq), live_handed)
                     };
                     drop(still);
                     if !flocked && late.premature(&since) {
@@ -1320,16 +1419,16 @@ impl WorkspaceRing {
                 let RingState {
                     ring, watch, holes, ..
                 } = &mut *state;
-                let mut settled = BTreeSet::new();
+                let new_ver = watch.bump_ver();
                 for hole in holes.iter_mut().filter(|hole| hole.seq > seq) {
-                    Arc::make_mut(&mut hole.step).rebase(&step, &minted, &mut settled);
+                    Arc::make_mut(&mut hole.step).rebase(&step, &minted, new_ver);
                 }
                 let (filled, retired) =
-                    wire_serve::watch::fill(ring, watch, seq, &step, minted, &settled);
+                    wire_serve::watch::fill(ring, watch, seq, &step, minted, new_ver);
                 told |= filled;
                 let ours = holes.front().is_some_and(|hole| hole.seq == seq);
                 let hole = if ours { holes.pop_front() } else { None };
-                (hole, retired)
+                (hole, retired, handed)
             };
             drop(released);
         }
@@ -1342,7 +1441,75 @@ impl WorkspaceRing {
         };
         if let Some(behind) = behind {
             let bodies = behind.read(ws_root);
-            let retired = self.state().watch.absorb(bodies);
+            // R1 row 1: settle hook debt for any path whose returning bytes are
+            // about to be absorbed off disk, running hooks off `ring.state`.
+            let debt_handles = if self.has_debt() {
+                let state = self.state();
+                if state.holes.is_empty() {
+                    state.watch.matching_debt_handles(&bodies)
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+            let mut per_path_effects: Vec<(String, Vec<wire::EffectEnvelope>)> = Vec::new();
+            for (path, before_handle) in &debt_handles {
+                let before = match before_handle.pin_bytes(path) {
+                    Ok(Some(b)) => b.bytes().to_vec(),
+                    _ => continue,
+                };
+                let after = match bodies.pin_bytes(path) {
+                    Ok(Some(b)) => b.bytes().to_vec(),
+                    _ => continue,
+                };
+                let effects = wire_serve::watch::settle_debt_effects(
+                    ws_root,
+                    &[(path.clone(), before, after)],
+                );
+                per_path_effects.push((path.clone(), effects));
+            }
+            let retired = {
+                let mut state = self.state_to_push();
+                let mut debt_retired = wire_serve::watch::Retired::default();
+                if !per_path_effects.is_empty() && state.holes.is_empty() {
+                    let mut owed_paths = Vec::new();
+                    let mut effects = Vec::new();
+                    for (path, envs) in per_path_effects {
+                        if !state
+                            .watch
+                            .debt_handles(std::slice::from_ref(&path))
+                            .is_empty()
+                        {
+                            owed_paths.push(path);
+                            effects.extend(envs);
+                        }
+                    }
+                    if !owed_paths.is_empty() {
+                        if !effects.is_empty()
+                            && let Some(root) = state.watch.root().cloned()
+                        {
+                            let seq = state.ring.allocate_seq();
+                            let mut frame = wire_serve::write::assemble_delta(
+                                seq,
+                                root.clone(),
+                                root,
+                                None,
+                                None,
+                                Vec::new(),
+                            );
+                            frame.effects = effects;
+                            state.ring.advance(frame);
+                            told = true;
+                        }
+                        debt_retired = state
+                            .watch
+                            .clear_debt(owed_paths.iter().map(String::as_str));
+                    }
+                }
+                let absorbed_retired = state.watch.absorb(bodies);
+                (debt_retired, absorbed_retired, debt_handles)
+            };
             drop(retired);
         }
         told
@@ -1613,15 +1780,25 @@ impl WorkspaceRing {
     /// With evidence that is not this commit's, the leaves of the files the
     /// frame names are unknown at `root_after`, so the next outside change
     /// names those files again.
-    fn record(&self, ws_root: &fs::WorkspaceRoot, evidence: Follow, frame: &DeltaFrame) {
-        let (since, onto) = (&frame.delta.root_before, &frame.delta.root_after);
+    fn record(
+        &self,
+        ws_root: &fs::WorkspaceRoot,
+        evidence: Follow,
+        written: Vec<(String, Vec<u8>)>,
+        pre_commit: BTreeMap<String, Vec<u8>>,
+        frame: &mut DeltaFrame,
+    ) {
+        let (since, onto) = (
+            frame.delta.root_before.clone(),
+            frame.delta.root_after.clone(),
+        );
         let evidence = match evidence {
             Follow::Journal(journal) if journal.since.0 == since.0 && journal.root.0 == onto.0 => {
                 #[cfg(test)]
                 self.journal_follows.fetch_add(1, Ordering::SeqCst);
                 Some((Ok(string_spelled(journal.moved)), journal.scope))
             }
-            Follow::Whole(Ok(raw)) if raw.root == *onto => {
+            Follow::Whole(Ok(raw)) if raw.root == onto => {
                 let seen = into_observation(raw);
                 Some((Err(seen.leaves), seen.scope))
             }
@@ -1631,17 +1808,77 @@ impl WorkspaceRing {
             }
             Follow::Journal(_) | Follow::Whole(_) => None,
         };
+        let written_prepared =
+            wire_serve::watch::prepare_bodies(ws_root, self.retention.as_ref(), written);
+        // R1 row 2: settle any hook debt on paths this commit is absorbing,
+        // using the door's pre-commit bytes (off `ring.state` lock) so the hook
+        // sees the outside change under the commit and never the door's edit.
+        let debt_handles = if self.has_debt() {
+            let mut moved_paths: Vec<String> = frame
+                .delta
+                .files
+                .iter()
+                .map(|file| file.path.0.clone())
+                .collect();
+            if let Some((Ok(ref moved), _)) = evidence {
+                for path in moved.keys() {
+                    if !moved_paths.contains(path) {
+                        moved_paths.push(path.clone());
+                    }
+                }
+            }
+            self.state().watch.debt_handles(&moved_paths)
+        } else {
+            Vec::new()
+        };
+        let mut per_path_effects: Vec<(String, Vec<wire::EffectEnvelope>)> = Vec::new();
+        for (path, before_handle) in &debt_handles {
+            let before = match before_handle.pin_bytes(path) {
+                Ok(Some(b)) => b.bytes().to_vec(),
+                _ => continue,
+            };
+            let after = if let Some(bytes) = pre_commit.get(path) {
+                bytes.clone()
+            } else if let Ok(Some(body)) = written_prepared.pin_bytes(path) {
+                body.bytes().to_vec()
+            } else {
+                continue;
+            };
+            let effects =
+                wire_serve::watch::settle_debt_effects(ws_root, &[(path.clone(), before, after)]);
+            per_path_effects.push((path.clone(), effects));
+        }
         let retired = {
             let mut state = self.state_to_push();
-            let at_before = state.watch.root() == Some(since);
+            let at_before = state.watch.root() == Some(&since);
+            let mut debt_retired = wire_serve::watch::Retired::default();
+            if !per_path_effects.is_empty() {
+                let mut owed = Vec::new();
+                for (path, envs) in per_path_effects {
+                    if !state
+                        .watch
+                        .debt_handles(std::slice::from_ref(&path))
+                        .is_empty()
+                    {
+                        owed.push(path);
+                        frame.effects.extend(envs);
+                    }
+                }
+                if !owed.is_empty() {
+                    debt_retired = state.watch.clear_debt(owed.iter().map(String::as_str));
+                }
+            }
             state.ring.advance(frame.clone());
-            at_before.then(|| match evidence {
+            let follow_retired = at_before.then(|| match evidence {
                 Some((moved, scope)) => {
                     let moved = moved.unwrap_or_else(|leaves| state.watch.moves_onto(&leaves));
-                    state.watch.follow(ws_root, moved, &scope, onto)
+                    state
+                        .watch
+                        .follow_written(ws_root, moved, written_prepared, &scope, &onto)
                 }
-                None => state.watch.follow_blind(&frame.delta.files, onto),
-            })
+                None => state.watch.follow_blind(&frame.delta.files, &onto),
+            });
+            (debt_retired, follow_retired, debt_handles)
         };
         drop(retired);
     }
@@ -1673,17 +1910,47 @@ impl WorkspaceRing {
         ws_root: &fs::WorkspaceRoot,
         seen: &Observation,
     ) -> (bool, Option<wire_serve::watch::Retired>) {
-        let (step, untold) = {
-            let mut state = self.state();
+        let step = {
+            let (mut state, has_reader) = self.state_to_push_with_reader();
             let Some(step) = state.watch.step(seen) else {
                 if state.watch.root() == Some(&seen.root) {
                     state.watch.take_scope(&seen.scope);
                 }
                 return (false, None);
             };
-            (step, !state.holes.is_empty())
+            if !has_reader {
+                let RingState {
+                    ring, watch, holes, ..
+                } = &mut *state;
+                let dropped_holes = std::mem::take(holes);
+                let (_, retired) = wire_serve::watch::skip(ring, watch, &step);
+                drop(state);
+                drop(dropped_holes);
+                return (false, Some(retired));
+            }
+            // R9 row 11 / R1 row 4: when an earlier hole is open, build and
+            // reserve in one `ring.state` hold so a drain cannot fill between
+            // the two holds without rebasing this step.
+            if !state.holes.is_empty() {
+                let RingState {
+                    ring, watch, holes, ..
+                } = &mut *state;
+                let (seq, retired) = wire_serve::watch::reserve(ring, watch, &step);
+                while holes.front().is_some_and(|hole| !ring.is_open(hole.seq)) {
+                    holes.pop_front();
+                }
+                holes.push_back(Hole {
+                    seq,
+                    step: Arc::new(step),
+                    waits: 0,
+                    handed: fs::PreparedBaseline::default(),
+                });
+                drop(state);
+                return (false, Some(retired));
+            }
+            step
         };
-        self.settle_step(ws_root, step, untold)
+        self.settle_step(ws_root, step)
     }
 
     /// `O(moved)` counterpart of [`Self::settle_on`]: builds `Step` from the
@@ -1695,28 +1962,54 @@ impl WorkspaceRing {
         scope: &fs::domain::Scope,
         moves: &BTreeMap<String, Option<[u8; 32]>>,
     ) -> (bool, Option<wire_serve::watch::Retired>) {
-        let (step, untold) = {
-            let mut state = self.state();
+        let step = {
+            let (mut state, has_reader) = self.state_to_push_with_reader();
             let Some(step) = state.watch.step_moved(root_after, scope, moves) else {
                 if state.watch.root() == Some(root_after) {
                     state.watch.take_scope(scope);
                 }
                 return (false, None);
             };
-            (step, !state.holes.is_empty())
+            if !has_reader {
+                let RingState {
+                    ring, watch, holes, ..
+                } = &mut *state;
+                let dropped_holes = std::mem::take(holes);
+                let (_, retired) = wire_serve::watch::skip(ring, watch, &step);
+                drop(state);
+                drop(dropped_holes);
+                return (false, Some(retired));
+            }
+            if !state.holes.is_empty() {
+                let RingState {
+                    ring, watch, holes, ..
+                } = &mut *state;
+                let (seq, retired) = wire_serve::watch::reserve(ring, watch, &step);
+                while holes.front().is_some_and(|hole| !ring.is_open(hole.seq)) {
+                    holes.pop_front();
+                }
+                holes.push_back(Hole {
+                    seq,
+                    step: Arc::new(step),
+                    waits: 0,
+                    handed: fs::PreparedBaseline::default(),
+                });
+                drop(state);
+                return (false, Some(retired));
+            }
+            step
         };
-        self.settle_step(ws_root, step, untold)
+        self.settle_step(ws_root, step)
     }
 
     fn settle_step(
         &self,
         ws_root: &fs::WorkspaceRoot,
-        step: Step,
-        untold: bool,
+        mut step: Step,
     ) -> (bool, Option<wire_serve::watch::Retired>) {
         // The watch root moves under the flock alone, so `step` still starts
         // at it below.
-        let minted = if !untold && step.within(ws_root, SETTLE_MAX_MOVERS, SETTLE_MAX_BYTES) {
+        let minted = if step.within(ws_root, SETTLE_MAX_MOVERS, SETTLE_MAX_BYTES) {
             wire_serve::watch::stage(ws_root, &step).unwrap_or_else(|e| {
                 timing::say!("registry: write-door reconcile: {e:?}");
                 None
@@ -1724,7 +2017,7 @@ impl WorkspaceRing {
         } else {
             None
         };
-        let mut state = self.state_to_push();
+        let (mut state, has_reader) = self.state_to_push_with_reader();
         let RingState {
             ring, watch, holes, ..
         } = &mut *state;
@@ -1732,6 +2025,16 @@ impl WorkspaceRing {
             let (_, retired) = wire_serve::watch::publish(ring, watch, &step, minted);
             return (true, Some(retired));
         }
+        if !has_reader {
+            let dropped_holes = std::mem::take(holes);
+            let (_, retired) = wire_serve::watch::skip(ring, watch, &step);
+            drop(state);
+            drop(dropped_holes);
+            return (false, Some(retired));
+        }
+        // Fallback path: refresh `step.held` / `step.held_ver` under the lock
+        // in case a concurrent lagging absorb updated `watch` while `stage` ran.
+        watch.refresh_step(&mut step);
         let (seq, retired) = wire_serve::watch::reserve(ring, watch, &step);
         while holes.front().is_some_and(|hole| !ring.is_open(hole.seq)) {
             holes.pop_front();
@@ -1740,6 +2043,7 @@ impl WorkspaceRing {
             seq,
             step: Arc::new(step),
             waits: 0,
+            handed: fs::PreparedBaseline::default(),
         });
         (false, Some(retired))
     }
@@ -1979,6 +2283,7 @@ pub(crate) struct DoorPlane<'a> {
     cache: &'a Arc<Mutex<fs::DomainCache>>,
     guard_feed: Mutex<Option<Arc<crate::feed::WorkspaceFeed>>>,
     deferred_cleanup: Mutex<Vec<crate::feed::ApplyCleanup>>,
+    pre_commit_bytes: Mutex<BTreeMap<String, Vec<u8>>>,
     deadline: Option<Instant>,
     verify_published: bool,
 }
@@ -1997,6 +2302,7 @@ impl<'a> DoorPlane<'a> {
             cache,
             guard_feed: Mutex::new(None),
             deferred_cleanup: Mutex::new(Vec::new()),
+            pre_commit_bytes: Mutex::new(BTreeMap::new()),
             deadline: None,
             verify_published: false,
         }
@@ -2020,8 +2326,21 @@ impl<'a> DoorPlane<'a> {
             cache,
             guard_feed: Mutex::new(None),
             deferred_cleanup: Mutex::new(Vec::new()),
+            pre_commit_bytes: Mutex::new(BTreeMap::new()),
             deadline: None,
             verify_published: true,
+        }
+    }
+
+    /// Record pre-commit bytes on this plane for hook-debt settlement at
+    /// `record` (used by `delta_sink` on the run plane).
+    pub(crate) fn record_pre_commit_for_debt(&self, files: &[(&str, &[u8])]) {
+        let mut map = self
+            .pre_commit_bytes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for &(path, bytes) in files {
+            map.insert(path.to_owned(), bytes.to_vec());
         }
     }
 
@@ -2270,16 +2589,53 @@ impl wire_serve::seq::SeqSink for DoorPlane<'_> {
     }
 
     fn prepare_commit(&self, memo: &mut fs::DomainCache) -> wire_serve::seq::Publish<'_> {
+        self.prepare_commit_written(memo, &[])
+    }
+
+    fn prepare_commit_written(
+        &self,
+        memo: &mut fs::DomainCache,
+        written: &[(&str, &str)],
+    ) -> wire_serve::seq::Publish<'_> {
         let moved = memo.overlay_rescope();
         let evidence = self.ring.capture_follow(memo);
         memo.advance_overlay_mark();
+        let written_owned: Vec<(String, Vec<u8>)> = written
+            .iter()
+            .map(|(path, raw)| ((*path).to_owned(), raw.as_bytes().to_vec()))
+            .collect();
         Box::new(move |frame| {
             let mut frame = frame.clone();
             if let Some(moved) = moved {
                 frame.rescope = wire_serve::watch::door_rescope(&moved, &mut frame.delta.files);
             }
-            self.ring.record(self.ws_root, evidence, &frame);
+            let pre_commit = std::mem::take(
+                &mut *self
+                    .pre_commit_bytes
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner),
+            );
+            self.ring.record(
+                self.ws_root,
+                evidence,
+                written_owned,
+                pre_commit,
+                &mut frame,
+            );
         })
+    }
+
+    fn needs_pre_commit(&self) -> bool {
+        self.ring.has_untold() || self.ring.has_debt()
+    }
+
+    fn pre_commit(&self, files: &[(&str, &[u8])]) {
+        if self.ring.has_untold() {
+            self.ring.hand_pre_commit(self.ws_root, files);
+        }
+        if self.ring.has_debt() {
+            self.record_pre_commit_for_debt(files);
+        }
     }
 }
 
@@ -2870,7 +3226,8 @@ mod tests {
             .collect();
         let ws = workspace(tmp.path(), &refs);
         let reg = registry_in(tmp.path());
-        let ring = WorkspaceRing::new(&ws);
+        let ring = Arc::new(WorkspaceRing::new(&ws));
+        let _sub = ring.subscribe();
         let (baseline, seq0) = ring.prime(&ws, &reg).unwrap();
 
         // Externally modify 20 files (> SETTLE_MAX_MOVERS = 16).

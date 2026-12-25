@@ -164,7 +164,7 @@ fn overlay_and_prepare<'a>(
         if *root_before == root_after && !rescoped {
             None
         } else {
-            let publish = plane.prepare_commit(&mut memo);
+            let publish = plane.prepare_commit_written(&mut memo, &written);
             Some((root_after, publish))
         }
     });
@@ -185,6 +185,13 @@ impl DeltaSink for RingSink<'_> {
     fn opening(&self, root: &fs::WorkspaceRoot) -> std::io::Result<model::MerkleRoot> {
         let (ring, cache) = self.open_under_flock(root)?;
         DoorPlane::published(self.registry, root, &ring, &cache).observe()
+    }
+
+    fn pre_commit(&self, root: &fs::WorkspaceRoot, files: &[(&str, &[u8])]) {
+        let Held { ring, .. } = self.held();
+        if ring.has_untold() {
+            ring.hand_pre_commit(root, files);
+        }
     }
 
     fn committed(&self, root: &fs::WorkspaceRoot, facts: &CommitFacts<'_>) {
@@ -211,6 +218,13 @@ impl DeltaSink for RingSink<'_> {
         };
         let root_before = Root(facts.root_before.0.clone());
         let plane = DoorPlane::new(self.registry, root, ring, cache);
+        if ring.has_debt() {
+            let mut pre = vec![(facts.page, facts.before.raw.as_bytes())];
+            if let (Some(rp), Some(before)) = (facts.receipt_path, facts.receipt_before) {
+                pre.push((rp, before.raw.as_bytes()));
+            }
+            plane.record_pre_commit_for_debt(&pre);
+        }
         let overlay = timing::op::phase("write.overlay");
         let prepared = match overlay_and_prepare(
             self.registry,

@@ -586,8 +586,9 @@ fn a_ring_full_of_commits_does_not_push_out_an_untold_burst() {
     for subscribed in [true, false] {
         let mut world = World::new(false);
         let (root, seq) = world.ring.prime(&world.root, &world.registry).unwrap();
-        let live = usize::from(subscribed);
-        world.ring.subscribers.fetch_add(live, Ordering::SeqCst);
+        if !subscribed {
+            world.unsubscribe();
+        }
         land_burst(&mut world);
         let commits = wire_serve::ring::RING_BOUND + 10;
         for _ in 0..commits {
@@ -611,7 +612,6 @@ fn a_ring_full_of_commits_does_not_push_out_an_untold_burst() {
 fn a_told_burst_stays_until_its_subscriber_was_served() {
     let mut world = World::new(false);
     let (root, seq) = world.ring.prime(&world.root, &world.registry).unwrap();
-    world.ring.subscribers.fetch_add(1, Ordering::SeqCst);
     land_burst(&mut world);
     for _ in 0..=wire_serve::ring::RING_BOUND {
         world.put("notes/b.md").unwrap();
@@ -624,12 +624,14 @@ fn a_told_burst_stays_until_its_subscriber_was_served() {
 
 /// The burst's frame cannot be minted while a writer holds the flock, and its
 /// card is edited outside once more before the next cycle. Only another file
-/// of the burst was overtaken when the first cycle gave up.
+/// of the burst was overtaken (by an outside edit) when the first cycle gave up.
 #[test]
 fn a_hook_sees_the_change_after_a_cycle_that_gave_up() {
     let mut world = World::new(false);
     let (root, seq) = numbered_review(&mut world);
-    world.put_at("a.md", world.files["a.md"]).unwrap();
+    let next_v = world.files["a.md"] + 1;
+    std::fs::write(world.root.0.join("a.md"), body("a.md", next_v)).unwrap();
+    world.files.insert("a.md".to_owned(), next_v);
     let flock = fs::WriteLock::acquire(&world.root).unwrap();
     world.ring.cycle_now(&world.root, &world.registry).unwrap();
     assert!(world.ring.frames_after(seq).is_empty(), "minted");
@@ -875,4 +877,241 @@ fn a_cycle_with_other_outside_edits_spends_at_most_one_wait_per_cycle() {
         .ring
         .drain_counted(&world.root, None, false, Some(&mut waited));
     assert_eq!(world.ring.frames_after(seq).len(), 2);
+}
+
+/// Row E / Row D: a burst changes `THEIRS` without moving `status` to
+/// `review`, and a write door commits `status: review` over it before the
+/// burst is drained. Because the door hands its pre-commit bytes to the open
+/// hole before renaming, the burst's late mint uses its own bytes (carrying
+/// its rev, needing no flock wait) and the armed hook does NOT fire on the
+/// door's own edit as an external event.
+#[test]
+fn a_door_commit_hands_pre_commit_bytes_so_hook_does_not_fire_on_door_edit() {
+    let mut world = World::new(false);
+    arm_hook(&world);
+    world.fresh_ring();
+    let (root, seq) = world.ring.prime(&world.root, &world.registry).unwrap();
+    let theirs = world.root.0.join(THEIRS);
+    std::fs::write(&theirs, format!("{}\nOutside note.\n", card("todo"))).unwrap();
+    land_burst(&mut world);
+    let burst_rev = rev_on_disk(&world, THEIRS);
+    // Door settles the burst as an open hole, then changes status to `review`.
+    set_key(&world, THEIRS, "status", "review");
+    // Hold the flock while draining: Row D/E needs no flock for committed bytes!
+    let flock = fs::WriteLock::acquire(&world.root).unwrap();
+    world.ring.drain(&world.root, None, false);
+    drop(flock);
+    let frames = receive(&world, "row E pre-commit handoff", &root, seq);
+    assert_eq!(frames.len(), 2, "burst frame + door commit frame");
+    assert!(
+        frames[0].effects.is_empty(),
+        "external burst frame must NOT fire armed hook on the door's status edit: {:?}",
+        frames[0].effects
+    );
+    let told = rows(&frames, THEIRS);
+    assert_eq!(
+        told[0],
+        (None, Some(burst_rev)),
+        "burst frame carries its own pre-commit rev"
+    );
+}
+
+/// R1 row 1: a numbered change whose bytes stay off disk past `LATE_WAITS`
+/// mints without running the armed hook, recording hook debt. When its bytes
+/// return to disk before the lagging absorb, the debt settles and the hook
+/// fires once on a contiguous chain.
+#[test]
+fn a_hook_debt_settles_when_returning_bytes_are_absorbed_past_late_waits() {
+    let mut world = World::new(false);
+    let (root, seq) = numbered_review(&mut world);
+    let path = world.root.0.join(THEIRS);
+    let numbered = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, "").unwrap();
+    for _ in 0..=LATE_WAITS {
+        world.ring.drain(&world.root, None, false);
+    }
+    let before_return = world.ring.frames_after(seq);
+    assert_eq!(before_return.len(), 2, "burst + door frames minted");
+    assert_eq!(intents(&before_return), 0);
+    assert!(
+        world.ring.has_debt(),
+        "unfed path must be tracked as hook debt"
+    );
+    // Bytes return to disk; next drain absorbs lagging body and settles debt.
+    std::fs::write(&path, numbered).unwrap();
+    world.ring.drain(&world.root, None, false);
+    assert!(!world.ring.has_debt(), "debt cleared after settlement");
+    let frames = receive(&world, "settled on lagging absorb", &root, seq);
+    assert_eq!(
+        intents(&frames),
+        1,
+        "hook must fire once when returning bytes settle the debt"
+    );
+}
+
+/// R1 row 2: a numbered change overtaken by an unnumbered outside edit mints
+/// late without running the armed hook (recording hook debt); a write door
+/// then commits over that file without observing the outside edit in the memo.
+/// The commit settles the debt against the door's pre-commit bytes so the hook
+/// runs once on the outside change.
+#[test]
+fn a_hook_debt_settles_at_a_commit_over_an_unnumbered_outside_edit() {
+    let mut world = World::new(false);
+    let (root, seq) = numbered_review(&mut world);
+    let path = world.root.0.join(THEIRS);
+    // Unnumbered outside edit overtakes `THEIRS` (do NOT call `read(&world)`).
+    std::fs::write(&path, format!("{}\nSecond outside edit.\n", card("review"))).unwrap();
+    for _ in 0..=LATE_WAITS {
+        world.ring.drain(&world.root, None, false);
+    }
+    assert_eq!(
+        intents(&world.ring.frames_after(seq)),
+        0,
+        "overtaken burst minted without hook"
+    );
+    assert!(
+        world.ring.has_debt(),
+        "overtaken burst recorded as hook debt"
+    );
+    // Write door commits over `THEIRS` using chain_head (memo never saw the
+    // second outside edit, so no Step 2 is numbered).
+    set_key(&world, THEIRS, "owner", "alice");
+    assert!(!world.ring.has_debt(), "debt cleared at commit");
+    let frames = receive(&world, "debt settled at commit", &root, seq);
+    assert_eq!(
+        intents(&frames),
+        1,
+        "external hook must settle on the commit's pre-commit bytes"
+    );
+}
+
+/// R1 row 3 & R9 row 5: a commit puts the original `todo` body back after a
+/// burst moved it to `review`, then a later outside change moves it to
+/// `review` again; `rebase` decides provenance by body version, so the second
+/// move to `review` is not swallowed.
+#[test]
+fn rebase_does_not_misattribute_a_commit_that_restores_old_bytes() {
+    let mut world = World::new(false);
+    let (root, seq) = numbered_review(&mut world);
+    // Commit restores the original `todo` status (same digest as before burst).
+    set_key(&world, THEIRS, "status", "todo");
+    // Outside edit moves `THEIRS` back to `review` and a second door numbers it.
+    std::fs::write(world.root.0.join(THEIRS), card("review")).unwrap();
+    read(&world);
+    world.put_at("notes/c.md", 0).unwrap();
+    world.ring.cycle_now(&world.root, &world.registry).unwrap();
+    let frames = receive(&world, "restored old digest then moved again", &root, seq);
+    assert_eq!(
+        intents(&frames),
+        2,
+        "both outside moves to review must reach the armed hook"
+    );
+}
+
+/// Row B / R1 row 5: when one file is mid-write during both rounds of `cycle`,
+/// the second round still proceeds to the flock with nothing staged and
+/// `settle_on` numbers what the memo holds instead of withholding the entire
+/// burst until a pause or a door commit.
+#[test]
+fn a_continuously_rewritten_file_does_not_withhold_a_burst_past_two_rounds() {
+    let world = World::new(false);
+    let (root, seq) = world.ring.prime(&world.root, &world.registry).unwrap();
+    // Write a mover whose disk bytes are already ahead of what the memo observed,
+    // so `stage` returns `Ok(None)` (mid-write) on every round.
+    std::fs::write(world.root.0.join("notes/b.md"), body("notes/b.md", 1)).unwrap();
+    std::fs::write(world.root.0.join("notes/c.md"), body("notes/c.md", 1)).unwrap();
+    read(&world);
+    let stop = AtomicBool::new(false);
+    let b_path = world.root.0.join("notes/b.md");
+    let (ring, ws_root, registry) = (&world.ring, &world.root, &world.registry);
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            let mut n = 2u32;
+            while !stop.load(Ordering::Relaxed) {
+                let _ = std::fs::write(&b_path, body("notes/b.md", n));
+                n = n.wrapping_add(1);
+                std::thread::yield_now();
+            }
+        });
+        std::thread::sleep(Duration::from_millis(5));
+        let _ = ring.cycle_now(ws_root, registry).unwrap();
+        stop.store(true, Ordering::Relaxed);
+        writer.join().unwrap();
+    });
+    // Drain any open hole numbered by the second round, then reconcile final disk.
+    world.ring.cycle_now(&world.root, &world.registry).unwrap();
+    let frames = receive(&world, "row B continuously rewritten", &root, seq);
+    assert!(
+        !rows(&frames, "notes/c.md").is_empty(),
+        "sibling change must be told rather than withheld"
+    );
+}
+
+/// Row C: a primed ring with nobody reading (`read_through` is `None`) skips
+/// keeping open places on `settle_on` / `settle_on_moved`, advances the watch
+/// root, and marks the numbering evicted so resumes from before it answer
+/// `OutsideHistory`.
+#[test]
+fn an_unsubscribed_primed_ring_evicts_instead_of_keeping_open_holes() {
+    let mut world = World::new(false);
+    let (_, seq0) = world.ring.prime(&world.root, &world.registry).unwrap();
+    let instance = world.ring.instance();
+    world.unsubscribe();
+    land_burst(&mut world);
+    world.put("notes/b.md").unwrap();
+    assert!(
+        !world.ring.has_untold(),
+        "unsubscribed ring must not keep open holes"
+    );
+    assert!(
+        world.ring.state().holes.is_empty(),
+        "holes deque must stay empty with nobody reading"
+    );
+    assert_eq!(
+        world.ring.can_anchor(&wire_serve::ring::Cursor {
+            tree_instance: instance,
+            seq: seq0,
+        }),
+        wire_serve::ring::Anchor::OutsideHistory,
+        "resume from before evicted burst must answer OutsideHistory"
+    );
+}
+
+/// Row A: a floor cycle (`force_floor = true`) drains open holes during its
+/// unlocked passes (between `backstop` and `door_observation` and after
+/// `door_observation`) even when `door_observation` finds a quiet disk.
+#[test]
+fn floor_cycle_drains_open_holes_during_backstop_pass() {
+    let mut world = World::new(false);
+    let (root, seq) = numbered_review(&mut world);
+    assert!(world.ring.has_untold(), "open hole waiting before cycle");
+    assert!(
+        world.ring.cycle_now(&world.root, &world.registry).unwrap(),
+        "floor cycle must drain the open hole"
+    );
+    assert!(!world.ring.has_untold(), "open hole drained by floor cycle");
+    let frames = receive(&world, "row A floor cycle drain", &root, seq);
+    assert_eq!(intents(&frames), 1);
+}
+
+/// R9 row 11 / R1 row 4: settling a second change behind an open hole builds
+/// and reserves in one `ring.state` hold so a concurrent drain cannot fill the
+/// first hole between build and reserve without rebasing the second step.
+#[test]
+fn settle_behind_an_open_hole_does_not_fire_a_hook_twice() {
+    let mut world = World::new(false);
+    let (root, seq) = numbered_review(&mut world);
+    // Park drain right before late read of hole 1; while hole 1 is open, edit
+    // THEIRS again (still `review`) and have a door settle hole 2 behind it.
+    append_outside(&world, "Follow-up edit.");
+    cycle_past(&world, &world.ring.pause_before_late_read, || {
+        world.put_at("notes/c.md", 0).unwrap();
+    });
+    world.ring.cycle_now(&world.root, &world.registry).unwrap();
+    let frames = receive(&world, "settle behind open hole", &root, seq);
+    assert_eq!(
+        intents(&frames),
+        1,
+        "second step behind an open hole must rebase cleanly and never double-fire"
+    );
 }

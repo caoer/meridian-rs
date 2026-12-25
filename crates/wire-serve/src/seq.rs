@@ -43,6 +43,47 @@ pub trait SeqSink: std::fmt::Debug {
     fn prepare_commit(&self, _memo: &mut fs::DomainCache) -> Publish<'_> {
         Box::new(|frame| self.committed(frame))
     }
+
+    /// Like [`Self::prepare_commit`], carrying the files this commit just
+    /// wrote (`(rel_path, raw_bytes)`) so the watcher baseline absorbs them
+    /// directly without losing a body to a racing outside overwrite on disk
+    /// (R9 row 12).
+    fn prepare_commit_written(
+        &self,
+        memo: &mut fs::DomainCache,
+        _written: &[(&str, &str)],
+    ) -> Publish<'_> {
+        self.prepare_commit(memo)
+    }
+
+    /// Does this sink hold open places or hook debt that need pre-commit bytes
+    /// before the door renames or unlinks its targets?
+    fn needs_pre_commit(&self) -> bool {
+        false
+    }
+
+    /// Offer loaded pre-commit bytes (`(rel_path, raw_bytes)`) before rename
+    /// or unlink, under the workspace write flock (Row E, R1 row 2).
+    fn pre_commit(&self, _files: &[(&str, &[u8])]) {}
+}
+
+/// Offer pre-commit bytes to `sink` before a door renames or unlinks files,
+/// computing the slice only when [`SeqSink::needs_pre_commit`] is true.
+///
+/// `_flock` witnesses that the workspace write flock is held.
+pub(crate) fn pre_commit<'a>(
+    sink: Option<&dyn SeqSink>,
+    _flock: &fs::WriteLock,
+    files: impl FnOnce() -> Vec<(&'a str, &'a [u8])>,
+) {
+    if let Some(sink) = sink
+        && sink.needs_pre_commit()
+    {
+        let list = files();
+        if !list.is_empty() {
+            sink.pre_commit(&list);
+        }
+    }
 }
 
 /// The allocation call, with the in-process default folded in (`None` ⇒ `0`).

@@ -4,9 +4,9 @@ use std::io;
 use std::sync::atomic::AtomicUsize;
 
 #[derive(Debug, Default)]
-struct Counting(AtomicUsize, Arc<std::sync::atomic::AtomicBool>);
+struct Counting(AtomicUsize, Arc<AtomicBool>);
 #[derive(Debug)]
-struct Version(SharedBytes, Arc<std::sync::atomic::AtomicBool>);
+struct Version(SharedBytes, Arc<AtomicBool>);
 impl Drop for Version {
     fn drop(&mut self) {
         assert!(
@@ -426,7 +426,7 @@ fn a_commit_recorded_past_its_evidence_keeps_the_chain() {
         nodes: Vec::new(),
     };
     let seq = ring.state().ring.allocate_seq();
-    let frame = wire_serve::write::assemble_delta(
+    let mut frame = wire_serve::write::assemble_delta(
         seq,
         baseline,
         door_saw.clone(),
@@ -434,7 +434,7 @@ fn a_commit_recorded_past_its_evidence_keeps_the_chain() {
         None,
         vec![own],
     );
-    ring.record(&root, evidence, &frame);
+    ring.record(&root, evidence, Vec::new(), BTreeMap::new(), &mut frame);
     assert_eq!(ring.state().watch.root(), Some(&door_saw));
 
     assert!(ring.cycle(&root, &registry, true).unwrap());
@@ -458,7 +458,8 @@ fn a_commit_recorded_past_its_evidence_keeps_the_chain() {
 /// root every door's `root_before` is taken from.
 fn settle_race(pending: bool) {
     let (_dir, root, registry) = setup();
-    let ring = WorkspaceRing::new(&root);
+    let ring = Arc::new(WorkspaceRing::new(&root));
+    let _sub = ring.subscribe();
     let (baseline, _) = ring.prime(&root, &registry).unwrap();
     let cache = registry.domain_cache(&root.0);
     if pending {
@@ -514,7 +515,8 @@ fn a_door_settles_onto_the_memo_a_reader_moved_past_a_quiet_observation() {
 #[test]
 fn a_detect_cycle_classifies_the_memo_a_reader_moved_after_its_observation() {
     let (_dir, root, registry) = setup();
-    let ring = WorkspaceRing::new(&root);
+    let ring = Arc::new(WorkspaceRing::new(&root));
+    let _sub = ring.subscribe();
     let (baseline, _) = ring.prime(&root, &registry).unwrap();
     let cache = registry.domain_cache(&root.0);
     std::fs::write(root.0.join("a.md"), b"# Seen by the cycle\n").unwrap();
