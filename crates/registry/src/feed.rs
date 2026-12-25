@@ -2229,6 +2229,7 @@ impl FeedState {
                     if base_name {
                         self.base.mark_dirty(rel);
                     }
+                    self.exclusion.mark_dirty(rel);
                     if !known_file {
                         self.base.mark_removed_prefix(rel);
                         self.exclusion.mark_removed_prefix(rel);
@@ -3795,6 +3796,53 @@ mod tests {
         }
         assert_eq!(s.doubt, None);
         assert!(s.removed_prefixes.is_empty());
+    }
+
+    /// A plain-file rename departure (`known_file: true`, missing on disk)
+    /// spends no prefix slot while still dirtying the exclusion plane so
+    /// `FallbackIndex::patch` drops the vanished out-of-domain file.
+    #[test]
+    fn plain_file_rename_departure_dirties_exclusion_plane() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::WorkspaceRoot(dir.path().canonicalize().unwrap());
+        std::fs::create_dir_all(root.0.join("docs")).unwrap();
+        std::fs::write(root.0.join("docs/spec.pdf"), "pdf\n").unwrap();
+        let domain = fs::domain::Domain::load(&root).unwrap();
+        let index = fs::domain::build_fallback_index(&root, &domain);
+        assert!(index.contains_path(Path::new("docs/spec.pdf")));
+
+        let mut s = FeedState::default();
+        s.exclusion
+            .commit_full(0, domain.clone(), Arc::new(index), true, 0);
+
+        std::fs::remove_file(root.0.join("docs/spec.pdf")).unwrap();
+        s.admit_with_hints(
+            Path::new("docs/spec.pdf"),
+            &root.0.join("docs/spec.pdf"),
+            EventKind::Modify(ModifyKind::Name(RenameMode::Any)),
+            EventHints {
+                rearmed: false,
+                is_dir: false,
+                known_file: true,
+            },
+        );
+        assert!(s.removed_prefixes.is_empty());
+        assert!(s.exclusion.removed_prefixes.is_empty());
+        assert!(s.exclusion.dirty.contains_key(Path::new("docs/spec.pdf")));
+
+        let PlanePlan::Patch {
+            base,
+            dirty,
+            removed_prefixes,
+            ..
+        } = s.exclusion.plan(&domain)
+        else {
+            panic!("expected exclusion plane patch after plain-file rename departure");
+        };
+        let patched = base
+            .patch(&root, &domain, &dirty, &removed_prefixes)
+            .expect("fallback index patch");
+        assert!(!patched.contains_path(Path::new("docs/spec.pdf")));
     }
 
     /// While a sweep runs, a prefix holding symlinks and >`NEW_DIR_ENUM_CAP`

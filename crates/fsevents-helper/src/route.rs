@@ -81,7 +81,20 @@ pub fn records_for(prefix: &[u8], ev: &Event<'_>, out: &mut Vec<u8>) -> Outcome 
         _ => {}
     }
     let subjects = match ev.kind {
-        fse::RENAME | fse::EXCHANGE => [first, second],
+        fse::RENAME => {
+            // POSIX rename preserves node type (and EISDIR forbids a non-dir
+            // from replacing a dir); XNU /dev/fsevents omits ARG_MODE on the
+            // destination path, so inherit `first`'s known node kind when
+            // `second` carries `Node::Unknown`.
+            let second = match (first, second) {
+                (Some((_, node)), Some((p, Node::Unknown))) if node != Node::Unknown => {
+                    Some((p, node))
+                }
+                _ => second,
+            };
+            [first, second]
+        }
+        fse::EXCHANGE => [first, second],
         fse::CLONE => [second, None],
         _ => [first, None],
     };
@@ -183,6 +196,33 @@ mod tests {
         assert_eq!(
             route("/a/b", fse::RENAME, "/a/bc", Some("/z")).0,
             Outcome::Nothing
+        );
+    }
+
+    #[test]
+    fn rename_propagates_source_node_to_unknown_destination() {
+        let ev = Event {
+            kind: fse::RENAME,
+            pid: 1,
+            lost: false,
+            paths: [
+                Some((b"/a/b/tmp.md", Node::File)),
+                Some((b"/a/b/dest.md", Node::Unknown)),
+            ],
+        };
+        let mut out = Vec::new();
+        assert_eq!(records_for(b"/a/b", &ev, &mut out), Outcome::Sent);
+        let mut d = Decoder::default();
+        d.push(&out);
+        let recs: Vec<_> = std::iter::from_fn(|| d.next_record())
+            .map(|Record { kind, node, path }| (kind, node, String::from_utf8(path).unwrap()))
+            .collect();
+        assert_eq!(
+            recs,
+            vec![
+                (fse::RENAME, Node::File, "tmp.md".into()),
+                (fse::RENAME, Node::File, "dest.md".into()),
+            ]
         );
     }
 }

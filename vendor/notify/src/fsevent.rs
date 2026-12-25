@@ -1100,4 +1100,26 @@ mod tests {
         let result = paths.commit();
         assert!(result.is_err());
     }
+
+    #[test]
+    fn translate_flags_tags_rename_node_kind() {
+        let file_ev = translate_flags(StreamFlags::ITEM_RENAMED | StreamFlags::IS_FILE, false);
+        assert_eq!(file_ev.len(), 1);
+        assert_eq!(file_ev[0].info(), Some(FSEVENT_FILE_INFO));
+
+        let dir_ev = translate_flags(StreamFlags::ITEM_RENAMED | StreamFlags::IS_DIR, false);
+        assert_eq!(dir_ev.len(), 1);
+        assert_eq!(dir_ev[0].info(), Some(FSEVENT_DIR_INFO));
+
+        let both_ev = translate_flags(
+            StreamFlags::ITEM_RENAMED | StreamFlags::IS_DIR | StreamFlags::IS_FILE,
+            false,
+        );
+        assert_eq!(both_ev.len(), 1);
+        assert_eq!(both_ev[0].info(), Some(FSEVENT_DIR_INFO));
+
+        let bare_ev = translate_flags(StreamFlags::ITEM_RENAMED, false);
+        assert_eq!(bare_ev.len(), 1);
+        assert_eq!(bare_ev[0].info(), None);
+    }
 }
