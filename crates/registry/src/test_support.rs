@@ -213,7 +213,8 @@ impl TestServer {
     }
 }
 
-/// Run a resident middleware query without any pending overlay edits.
+/// Run a resident middleware query without any pending overlay edits, over
+/// the memo borrow the write door makes: it applies nothing the feed holds.
 ///
 /// # Errors
 /// Returns the middleware's snapshot, projection or query error.
@@ -224,7 +225,7 @@ pub fn resident_query(
 ) -> Result<Vec<policy::SqlRow>, String> {
     use wire_serve::middleware::ResidentSqlWorld as _;
 
-    let cache = registry.domain_cache(ws);
+    let cache = registry.write_door_cache(ws);
     let world = crate::mw_sql::ResidentSql::new(registry, ws, &cache);
     let snapshot = world.open_snapshot()?.ok_or("no resident snapshot")?;
     snapshot

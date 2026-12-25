@@ -14,8 +14,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
-use crate::WorkspaceRoot;
 use crate::domain::{self, Domain, PathVerifyCache, VerifiedFile};
+use crate::{Listings, WorkspaceRoot};
 
 /// One `.base` member as the walk found it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,12 +70,24 @@ pub fn base_snapshot(root: &WorkspaceRoot) -> io::Result<BaseSnapshot> {
 /// # Errors
 /// As [`base_snapshot`].
 pub fn base_snapshot_under(root: &WorkspaceRoot, domain: &Domain) -> io::Result<BaseSnapshot> {
-    let span = timing::op::phase("base.snapshot");
-    let mut rels: Vec<PathBuf> = Vec::new();
-    let listed = crate::walk_extension_dir(&root.0, Path::new(""), domain, "base", &mut rels);
-    rels.sort();
+    base_snapshot_from(root, domain, &Listings::none()).map(|(walk, _)| walk)
+}
 
-    let members: Vec<BaseMember> = rels
+/// [`base_snapshot_under`], listing only the directories that moved since
+/// `kept` (§7). Every member is read either way. Also answers how many
+/// directories it listed.
+///
+/// # Errors
+/// As [`base_snapshot`].
+pub fn base_snapshot_from(
+    root: &WorkspaceRoot,
+    domain: &Domain,
+    kept: &Listings,
+) -> io::Result<(BaseSnapshot, u64)> {
+    let span = timing::op::phase("base.snapshot");
+    let found = crate::walk_extension(root, domain, "base", kept);
+    let members: Vec<BaseMember> = found
+        .rels
         .iter()
         .filter_map(|rel| {
             let path = rel.to_str()?.to_owned();
@@ -85,13 +97,14 @@ pub fn base_snapshot_under(root: &WorkspaceRoot, domain: &Domain) -> io::Result<
         .collect();
 
     let fold = fold_members(&members);
-    let complete = listed && members.iter().all(|m| m.bytes.is_ok());
+    let complete = found.complete && members.iter().all(|m| m.bytes.is_ok());
     span.stop();
-    Ok(BaseSnapshot {
+    let snapshot = BaseSnapshot {
         members,
         fold,
         complete,
-    })
+    };
+    Ok((snapshot, found.enumerated))
 }
 
 /// Incrementally update a complete [`BaseSnapshot`] from a feed's dirty `.base`
@@ -257,5 +270,5 @@ fn probe_base_member(
 }
 
 // Membership itself — the case-exact extension match and the two rules that
-// survive the swapped floor — is [`crate::walk_extension_dir`], shared with the
+// survive the swapped floor — is [`crate::walk_extension`], shared with the
 // `.canvas` carrier walk so one edit moves both.
