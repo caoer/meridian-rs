@@ -346,10 +346,11 @@ The append-only cache carries the base relations under the protocol of every
 other projection table:
 
 - **`hist.base`** (§4 columns + `gen BIGINT` + `tombstone BOOLEAN`),
+  **`hist.base_superseded`** (`path, gen, superseded_at`),
   **`hist.base_view`**, **`hist.base_formula`** (+ `gen`); latest views
   `main.base` / `main.base_view` / `main.base_formula` pick each path's newest
-  generation and drop tombstones (the `hist.doc` QUALIFY-window pattern;
-  children by `(path, gen)` semi-join).
+  generation via `ANTI JOIN hist.base_superseded` (and `WHERE NOT tombstone`
+  on `main.base`).
 - **The cache stays its own manifest.** The latest `base(path, file_rev)` map
   is diffed against the live base walk, as `doc(path, file_rev)` is against
   the live parsed corpus: added/changed/removed append rows and tombstones.

@@ -788,9 +788,14 @@ caches, while clean/compacted caches with groups ≤ 32 MiB stay at
 measured after pin and schema validation from `pragma_storage_info('hist.body_text')`
 cumulative physical row-group row counts (`start` is row-group-relative) joined
 by range to `hist.body_text.rowid` and `hist.body` spans without decompressing
-`text` (corrupt or missing-schema cache tables recreate empty; memory refusals
-and transient IO/unknown probe errors keep the file intact and clamp
-conservatively to T = 1 gated), set with L before the restore baseline, and
+`text` (corrupt or missing-schema cache tables recreate empty; v17 caches
+upgrade atomically in place to v18 by backfilling `hist.doc_superseded` /
+`hist.base_superseded`, replacing views, and stamping a zero-delta `gen + 1`
+v18 pin row, falling back to recreate on corruption or memory-limit refusal;
+fresh v18 files stamp an atomic `gen = 0` schema sentinel in `hist.pin` so
+pre-v18 binaries safely recreate on downgrade; memory refusals and transient
+IO/unknown probe errors during row-group measurement keep the file intact and
+clamp conservatively to T = 1 gated), set with L before the restore baseline, and
 updated on append commit across both aligned and transaction-local row-group
 boundaries so misaligned bulk appends after a partial tail do not
 under-estimate; tightening patches only `threads` and `worker_threads` in the
@@ -828,8 +833,14 @@ L is a steady limit, not a bound on what an append needs. The append that
 brings a cache to the generation a call answers from runs before the
 caller's statement, and it reads the whole store: the manifest over every
 `doc`, the link union over every link, frontmatter-link and lock row, the
-aliases over all frontmatter and the base links, each latest view a window
-over all of `hist.doc`. Its appended rows stay in the same pool until
+aliases over all frontmatter and the base links, each latest view resolving
+current rows against `hist.doc_superseded` / `hist.base_superseded` via
+`ANTI JOIN`. Separately, `main.record` pre-aggregates `main.frontmatter`
+filtered to `key IN ('type', 'status', 'owner', 'session')` before joining to
+`main.doc`, and gen-1 cold builds (including background compaction rebuilds)
+run a post-commit best-effort `(key, path, ord)` clustering of
+`hist.frontmatter` so `DuckDB` row-group zonemaps prune key-filtered queries.
+Its appended rows stay in the same pool until
 `DuckDB` checkpoints them. What one append holds at once therefore grows
 with the store and with `DuckDB`'s thread count, and not with the delta it
 carries; by the latest views' definition rather than by measurement, it

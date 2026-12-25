@@ -469,6 +469,11 @@ pub struct Registry {
     /// last write is the newest state — which is what lets `persist` run with
     /// no `inner` guard held instead of writing disk under the map lock.
     persist_gate: Mutex<()>,
+    /// Sticky: the registry directory this registry's daemon serves is gone
+    /// or replaced ([`Registry::retire`]). Every state, sentinel, parsed and
+    /// checkpoint write refuses from then on — each would recreate a deleted
+    /// root or land in another daemon's drawer.
+    retired: AtomicBool,
     cache_root: PathBuf,
     /// The residency host every engine generation of this registry is built
     /// through (merkle-spec §6.8); `None` builds generations that own their
@@ -1979,6 +1984,7 @@ impl Registry {
             myself: Weak::new(),
             state,
             persist_gate: Mutex::new(()),
+            retired: AtomicBool::new(false),
             cache_root,
             residency: None,
             floor_over: AtomicBool::new(false),
@@ -2443,7 +2449,9 @@ impl Registry {
         // takes. Still written BEFORE the insert, so a sentinel failure leaves
         // no dangling registry entry — one entry iff one sentinel.
         let drawer = cache::drawer_dir(&self.cache_root, &canonical);
-        if let Err(e) = cache::register(&drawer, &canonical) {
+        if !self.retired()
+            && let Err(e) = cache::register(&drawer, &canonical)
+        {
             return RegisterOutcome::Error(format!(
                 "drawer sentinel write failed for {} ({e})",
                 canonical.display()
@@ -4941,6 +4949,9 @@ impl Registry {
     /// One saver, no request locks over I/O, and no queued engine references.
     /// A busy memo or failed write costs future recovery work, never service.
     fn persist_workspace(&self, workspace: &Path, parsed: bool) -> bool {
+        if self.retired() {
+            return true; // the drawer is no longer this daemon's to write
+        }
         let Ok(_save) = self.persistence_gate.try_lock() else {
             return false;
         };
@@ -5072,6 +5083,9 @@ impl Registry {
     /// The small observation checkpoint is eligible for periodic coalescing.
     /// Parsed corpora are NOT rewritten by this timer.
     pub(crate) fn save_observation_checkpoints(&self) {
+        if self.retired() {
+            return;
+        }
         self.save_resident(false);
         let workspaces: Vec<_> = self
             .engines
@@ -6374,6 +6388,9 @@ impl Registry {
             .persist_gate
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        if self.retired() {
+            return;
+        }
         let entries: Vec<WorkspaceEntry> = {
             let map = self.inner.read().unwrap_or_else(PoisonError::into_inner);
             map.values().map(Slot::snapshot).collect()
@@ -6381,6 +6398,23 @@ impl Registry {
         if let Err(e) = self.state.save(&entries) {
             timing::say!("registry: state save failed ({e}); warm set may not survive restart");
         }
+    }
+
+    /// Retire this registry's disk: its daemon's registry directory is gone
+    /// or replaced, so no state, sentinel, parsed or checkpoint write happens
+    /// from here on, on any path. Taken under the state-file gate, so a state
+    /// save already running finishes before this returns and none starts
+    /// after.
+    pub(crate) fn retire(&self) {
+        let _gate = self
+            .persist_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.retired.store(true, Ordering::SeqCst);
+    }
+
+    fn retired(&self) -> bool {
+        self.retired.load(Ordering::SeqCst)
     }
 
     /// Persist the current map to the state file (used at graceful shutdown to
