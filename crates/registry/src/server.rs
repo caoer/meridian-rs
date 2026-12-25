@@ -382,7 +382,7 @@ impl Config {
         if let Some(raw) = std::env::var_os(IDLE_EXIT_ENV) {
             config.idle_exit = cap_idle_exit(
                 parse_idle_exit(&raw)?,
-                is_default_cache_root(&config.cache_root),
+                cache::is_live_root(&config.cache_root),
             );
         }
         if let Some(raw) = std::env::var_os(MAX_RESIDENT_BYTES_ENV) {
@@ -506,9 +506,9 @@ fn parse_drain_cold_builds(raw: &std::ffi::OsStr) -> io::Result<Duration> {
 /// exit-and-respawn cycle costs far more than the residency it reclaims.
 /// Such a manager raises the horizon and owns the daemon's death itself.
 ///
-/// The raised horizon belongs to the DEFAULT cache root alone
-/// (`$HOME/.cache/meridian`) — the managed fleet daemon's. Under any other
-/// cache root (a test lane's or a fixture's private `XDG_CACHE_HOME`) nobody
+/// The raised horizon belongs to the account's live cache root alone
+/// ([`cache::is_live_root`]) — the managed fleet daemon's. Under any other
+/// cache root (a private `XDG_CACHE_HOME`, a moved `HOME`) nobody
 /// manages the daemon, and an inherited long horizon kept such daemons on a
 /// host for days at GiB RSS; there a value above [`DEFAULT_IDLE_EXIT`], `0`
 /// included, is capped at the default, and a shorter one still wins
@@ -526,19 +526,6 @@ fn cap_idle_exit(parsed: Option<Duration>, default_root: bool) -> Option<Duratio
         Some(horizon) if horizon <= DEFAULT_IDLE_EXIT => Some(horizon),
         _ => Some(DEFAULT_IDLE_EXIT),
     }
-}
-
-/// Whether `cache_root` is the default cache root, `$HOME/.cache/meridian`
-/// ([`cache::cache_root`] with `XDG_CACHE_HOME` unset), compared by canonical
-/// path so a symlinked home or an explicit `XDG_CACHE_HOME=$HOME/.cache`
-/// reads as the default. No `HOME` means no default root.
-fn is_default_cache_root(cache_root: &Path) -> bool {
-    let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) else {
-        return false;
-    };
-    let default = PathBuf::from(home).join(".cache").join("meridian");
-    let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    canonical(cache_root) == canonical(&default)
 }
 
 /// Parse [`IDLE_EXIT_ENV`]'s value as whole seconds; `0` is the documented
@@ -5444,23 +5431,6 @@ mod socket_placement_tests {
             Some(DEFAULT_IDLE_EXIT)
         );
         assert_eq!(cap_idle_exit(shorter, false), shorter);
-    }
-
-    /// The default cache root is `$HOME/.cache/meridian` by canonical path; a
-    /// private `XDG_CACHE_HOME` root is not.
-    #[test]
-    fn the_default_cache_root_is_home_cache_meridian() {
-        use super::is_default_cache_root;
-
-        let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) else {
-            return;
-        };
-        let default = std::path::PathBuf::from(home)
-            .join(".cache")
-            .join("meridian");
-        assert!(is_default_cache_root(&default));
-        let private = tempfile::tempdir().unwrap();
-        assert!(!is_default_cache_root(&private.path().join("meridian")));
     }
 
     /// The resident-budget knob: `0` is the documented unbounded spelling,
