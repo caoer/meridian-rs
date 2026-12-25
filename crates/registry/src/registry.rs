@@ -1252,6 +1252,10 @@ impl ColdEntry {
     }
 }
 
+/// A workspace's published `(ring, memo)` pair, resolved together before
+/// `.meridian/write.lock` and verified under it.
+pub(crate) type DoorPair = (Arc<crate::ring::WorkspaceRing>, Arc<Mutex<fs::DomainCache>>);
+
 /// A workspace's published memo and the live feed behind it (`None`: its
 /// watcher start failed, the pre-feed semantics).
 type Resident = (
@@ -4187,10 +4191,7 @@ impl Registry {
     /// The workspace's currently published `(ring, memo)` pair when both maps
     /// hold an entry — non-blocking, never leads a cold entry or mints a ring.
     /// Lock order: `rings` → `domain_caches`.
-    pub(crate) fn published_pair(
-        &self,
-        workspace: &Path,
-    ) -> Option<(Arc<crate::ring::WorkspaceRing>, Arc<Mutex<fs::DomainCache>>)> {
+    pub(crate) fn published_pair(&self, workspace: &Path) -> Option<DoorPair> {
         let rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
         let caches = self
             .domain_caches
@@ -4216,7 +4217,7 @@ impl Registry {
         workspace: &Path,
         budget: Option<Duration>,
         apply_pending: bool,
-    ) -> io::Result<(Arc<crate::ring::WorkspaceRing>, Arc<Mutex<fs::DomainCache>>)> {
+    ) -> io::Result<DoorPair> {
         let deadline = budget.map(|b| Instant::now() + b);
         let rem = || match deadline {
             Some(end) => {

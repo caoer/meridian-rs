@@ -1122,10 +1122,7 @@ impl WorkspaceRing {
                     Locked::Done { told, .. } => return Ok(told),
                     Locked::StalePair
                         if attempt == 0
-                            && registry.is_live_or_unregistered_ring(&ws_root.0, self) =>
-                    {
-                        continue;
-                    }
+                            && registry.is_live_or_unregistered_ring(&ws_root.0, self) => {}
                     Locked::StalePair => {
                         let mut busy = ErrorBody::new(ErrorCode::WorkspaceBusy);
                         busy.message = Some(

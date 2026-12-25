@@ -1003,13 +1003,7 @@ fn commit_premises(
 fn borrow_script_pair(
     registry: &Registry,
     ws: &Path,
-) -> Result<
-    (
-        std::sync::Arc<crate::ring::WorkspaceRing>,
-        std::sync::Arc<std::sync::Mutex<fs::DomainCache>>,
-    ),
-    CommitLeg,
-> {
+) -> Result<crate::registry::DoorPair, CommitLeg> {
     registry
         .door_pair_within(ws, Some(crate::registry::DOOR_COOKIE_TIMEOUT), true)
         .map_err(|_| {

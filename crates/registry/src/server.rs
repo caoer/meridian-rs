@@ -4374,13 +4374,7 @@ pub(crate) fn write_door_pair(
     registry: &Registry,
     ws: &Path,
     timeout: Duration,
-) -> Result<
-    (
-        Arc<crate::ring::WorkspaceRing>,
-        Arc<std::sync::Mutex<fs::DomainCache>>,
-    ),
-    Box<ErrorBody>,
-> {
+) -> Result<crate::registry::DoorPair, Box<ErrorBody>> {
     registry
         .door_pair_within(ws, Some(timeout), false)
         .map_err(|e| wire_serve::write::door_memo_refusal(&e))
