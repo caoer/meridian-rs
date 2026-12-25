@@ -14453,9 +14453,7 @@ mod engine_tests {
             !reg.vouched_quiet(&canonical, &first_root),
             "a first sweep whose concurrent edit was taken must not vouch its pre-edit root"
         );
-        let (second_root, vouched_second) = reg
-            .currency_refresh(&canonical, WAIT)
-            .unwrap();
+        let (second_root, vouched_second) = reg.currency_refresh(&canonical, WAIT).unwrap();
         assert!(
             !vouched_second,
             "untrusted cold commit requires one warm sweep"
@@ -14464,9 +14462,7 @@ mod engine_tests {
             second_root, disk,
             "after the first sweep, the next refresh must serve the new bytes"
         );
-        let (third_root, vouched_third) = reg
-            .currency_refresh(&canonical, WAIT)
-            .unwrap();
+        let (third_root, vouched_third) = reg.currency_refresh(&canonical, WAIT).unwrap();
         assert!(
             vouched_third,
             "after the single warm sweep, guard currency is trusted"
