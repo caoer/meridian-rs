@@ -760,3 +760,62 @@ fn the_ring_keeps_what_the_slowest_subscription_was_not_served() {
         Some(ring.seq() + 1 - bound as u64)
     );
 }
+
+/// An outside change, its outside undo, then a door's own move on the same
+/// card, before either outside frame is minted: no hook runs on the commit.
+#[test]
+fn a_hook_does_not_see_a_commit_over_an_undone_outside_change() {
+    let mut world = World::new(false);
+    arm_hook(&world);
+    world.fresh_ring();
+    let (root, seq) = world.ring.prime(&world.root, &world.registry).unwrap();
+    let theirs = world.root.0.join(THEIRS);
+    std::fs::write(&theirs, format!("{}\nOutside.\n", card("todo"))).unwrap();
+    land_burst(&mut world);
+    world.put_at("notes/b.md", 0).unwrap();
+    std::fs::write(&theirs, card("todo")).unwrap();
+    read(&world);
+    world.put_at("notes/c.md", 0).unwrap();
+    set_key(&world, THEIRS, "status", "review");
+    world.ring.cycle_now(&world.root, &world.registry).unwrap();
+    let frames = receive(&world, "commit over an undo", &root, seq);
+    assert_eq!(intents(&frames), 0);
+}
+
+/// The burst's card is empty while its frame is minted, as in the middle of a
+/// save in place, and has the same bytes again before anyone observed the gap:
+/// the hook sees its move, and its row carries the rev.
+#[test]
+fn a_hook_sees_a_change_that_was_off_the_disk_during_the_mint() {
+    let mut world = World::new(false);
+    let (root, seq) = numbered_review(&mut world);
+    let path = world.root.0.join(THEIRS);
+    let numbered = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, "").unwrap();
+    world.ring.drain(&world.root, None, false);
+    assert!(world.ring.frames_after(seq).is_empty(), "minted too early");
+    std::fs::write(&path, numbered).unwrap();
+    world.ring.cycle_now(&world.root, &world.registry).unwrap();
+    let frames = receive(&world, "back before the drain ended", &root, seq);
+    assert_eq!(intents(&frames), 1);
+    let told = rows(&frames, THEIRS);
+    assert_eq!(told, [(None, Some(rev_on_disk(&world, THEIRS)))]);
+}
+
+/// A card that stays off the disk with no event of it holds the frames back
+/// for a bounded number of cycles.
+#[test]
+fn a_file_that_stays_off_the_disk_holds_the_frames_back_for_a_while_only() {
+    let mut world = World::new(false);
+    let (_, seq) = numbered_review(&mut world);
+    std::fs::write(world.root.0.join(THEIRS), "").unwrap();
+    for _ in 0..LATE_WAITS {
+        world.ring.drain(&world.root, None, false);
+        assert!(
+            world.ring.frames_after(seq).is_empty(),
+            "held back while off disk"
+        );
+    }
+    world.ring.drain(&world.root, None, false);
+    assert_eq!(world.ring.frames_after(seq).len(), 2);
+}

@@ -184,6 +184,8 @@ struct RingState {
 struct Hole {
     seq: u64,
     step: Arc<Step>,
+    /// How many drains left it open for a file that was off the disk.
+    waits: u8,
 }
 
 impl RingState {
@@ -1180,7 +1182,8 @@ impl WorkspaceRing {
     /// file and not recorded its frame would answer wrong, so that question
     /// alone is asked under the write flock (`flocked`: the caller holds it).
     /// With a writer on it for a whole cadence the place stays open for the
-    /// next cycle.
+    /// next cycle. So does, [`LATE_WAITS`] times, one with a file off the disk
+    /// that nobody told a change of.
     ///
     /// `ready` is a change this cycle staged before a door numbered the same
     /// one: its bytes were read before the door's commit.
@@ -1208,7 +1211,7 @@ impl WorkspaceRing {
             let minted = match ready.take() {
                 Some(staged) if staged.0.is(&step) => staged.1,
                 _ => {
-                    let late = Late::read(ws_root, &step);
+                    let mut late = Late::read(ws_root, &step);
                     let still = if late.overtaken() && !flocked {
                         let Ok(lock) = fs::WriteLock::acquire_within(ws_root, DETECT_CADENCE)
                         else {
@@ -1218,11 +1221,25 @@ impl WorkspaceRing {
                     } else {
                         None
                     };
-                    let since = {
-                        let state = self.state();
-                        state.watch.since(&step, &state.steps_after(seq))
+                    if late.overtaken() {
+                        late.read_again(ws_root, &step);
+                    }
+                    let (since, wait) = {
+                        let mut state = self.state();
+                        let since = state.watch.since(&step, &state.steps_after(seq));
+                        let front = state.holes.front_mut().filter(|hole| hole.seq == seq);
+                        let wait = !flocked
+                            && late.premature(&since)
+                            && front.is_some_and(|hole| {
+                                hole.waits += 1;
+                                hole.waits <= LATE_WAITS
+                            });
+                        (since, wait)
                     };
                     drop(still);
+                    if wait {
+                        break;
+                    }
                     late.mint(ws_root, &step, &since)
                 }
             };
@@ -1627,6 +1644,7 @@ impl WorkspaceRing {
         holes.push_back(Hole {
             seq,
             step: Arc::new(step),
+            waits: 0,
         });
         (false, Some(retired))
     }
@@ -2138,6 +2156,11 @@ fn park(gate: &Mutex<Option<PauseGate>>) {
 /// detector mints its frame off the lock.
 const SETTLE_MAX_MOVERS: usize = 16;
 const SETTLE_MAX_BYTES: u64 = 512 * 1024;
+
+/// How many cycles a numbered change waits for a file that is off the disk
+/// with nothing told of it. The memo sees a rewrite well within these, and the
+/// step that tells it takes the change over.
+const LATE_WAITS: u8 = 4;
 
 /// A change and its frame, minted before the flock.
 type Staged = Box<(Step, Minted)>;

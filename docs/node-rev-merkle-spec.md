@@ -2017,7 +2017,9 @@ member's bytes per external batch — measured ~1/s under foreign writes.
   does, never the disk. Where only an outside hand took them, the step that tells
   the taking still holds the older body and compares with that. So while a place is
   open no lagging body is read ahead, and once one is told, the later steps and
-  the watch that lagged on its old body lag on its new one. Which of the two
+  the watch that lagged on its old body lag on its new one. A file off the disk that nobody
+  told a change of, one saved in place, keeps the place open for up to four
+  cycles: its bytes may come back, and no step would follow then. Which of the two
   it was is asked after the read and under the workspace flock, so no commit is
   between its rename and its record; that is the one thing the late mint asks
   for under it, and only when a file was overtaken.
