@@ -1255,7 +1255,7 @@ impl WorkspaceRing {
         }
         Follow::Whole(
             memo.overlay_root()
-                .and_then(|head| observation_at(memo, Root(head.0)))
+                .and_then(|head| raw_observation_at(memo, Root(head.0)))
                 .map_err(|e| io_error_body(&e)),
         )
     }
@@ -1270,11 +1270,12 @@ impl WorkspaceRing {
         expected: &Root,
     ) -> Result<bool, Box<ErrorBody>> {
         let journal = match evidence {
-            Follow::Whole(seen) => {
-                let seen = seen?;
-                if seen.root != *expected {
+            Follow::Whole(raw) => {
+                let raw = raw?;
+                if raw.root != *expected {
                     return Ok(false);
                 }
+                let seen = into_observation(raw);
                 return self.reconcile_seen(ws_root, &seen);
             }
             Follow::Journal(journal) => journal,
@@ -1440,7 +1441,7 @@ impl WorkspaceRing {
 
 enum Follow {
     Journal(fs::OverlayMoves),
-    Whole(Result<wire_serve::watch::Observation, Box<ErrorBody>>),
+    Whole(Result<RawObservation, Box<ErrorBody>>),
 }
 
 fn door_budget(deadline: Option<Instant>) -> Duration {
