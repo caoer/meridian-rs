@@ -893,10 +893,11 @@ enum ScopedOutcome {
 
 /// Bounded path-scoped pin assessment (`-- PATH…`, with or without
 /// `--staged`/`--commit-gate`): reads only the markdown holders under `paths`
-/// and the direct targets their `meridian-lock` blocks pin (ambient and bound
-/// mounted roots), without scanning or parsing the whole corpus or entering
-/// the `.build` gate. Only queries git for staged divergence when `staged` is
-/// true.
+/// and the pages their `meridian-lock` blocks pin (ambient and bound mounted
+/// roots), without parsing the whole corpus or entering the `.build` gate. A
+/// target that is not a served page at its exact path is looked up by name
+/// ([`resolution_candidates`]). Only queries git for staged divergence when
+/// `staged` is true.
 #[allow(clippy::too_many_lines)] // linear staged+worktree assembly over bounded paths
 fn assess_scoped(
     root: &fs::WorkspaceRoot,
@@ -1019,7 +1020,11 @@ fn assess_scoped(
     }
 
     if staged && git_status.is_none() && !ambient_targets.is_empty() {
-        let target_list: Vec<String> = ambient_targets.iter().cloned().collect();
+        let target_list: Vec<String> = ambient_targets
+            .iter()
+            .filter(|rel| is_corpus_spelling(rel))
+            .cloned()
+            .collect();
         match repo.staged_divergence_paths(&target_list) {
             Ok(entries) => {
                 for (rel, bytes) in entries {
@@ -1059,24 +1064,25 @@ fn assess_scoped(
         .cloned()
         .collect();
     if !unresolved.is_empty() {
-        // The index names pages the worktree walk cannot meet, and drops pages
-        // it can, so its whole divergence takes part in the lookup.
-        let mut divergence: BTreeMap<String, Option<Vec<u8>>> = BTreeMap::new();
-        if staged && git_status.is_none() {
-            match repo.staged_divergence() {
-                Ok(entries) => divergence.extend(entries),
-                Err(other) => git_status = Some(Interval::CannotAsk(other.to_string())),
-            }
-        }
-        let candidates = match resolution_candidates(root, domain, &unresolved, &divergence)? {
+        // The index names pages the worktree cannot show, and drops pages it
+        // can, so its divergence takes part in the lookup.
+        let mut index = if staged && git_status.is_none() {
+            IndexSide::of(&repo, domain)
+        } else {
+            IndexSide::default()
+        };
+        let candidates = match resolution_candidates(root, domain, &unresolved, &mut index)? {
             Ok(candidates) => candidates,
             Err(reason) => {
                 scoped_phase.stop();
                 return Ok(ScopedOutcome::Fallback(reason));
             }
         };
+        if let Some(fail) = index.failed {
+            git_status = Some(Interval::CannotAsk(fail.to_string()));
+        }
         for rel in &candidates {
-            if let Some(bytes) = divergence.remove(rel) {
+            if let Some(bytes) = index.read.remove(rel) {
                 div_map.entry(rel.clone()).or_insert(bytes);
             }
         }
@@ -1123,48 +1129,16 @@ fn assess_scoped(
     for (name, targets) in &mounted_targets {
         let mount_root = &bound_roots[name];
         mounted_stores.insert(name.clone(), mount_root.clone());
-        let mount_ws = fs::WorkspaceRoot(mount_root.clone());
-        let Ok(mount_domain) = fs::domain::Domain::load(&mount_ws) else {
-            scoped_phase.stop();
-            return Ok(ScopedOutcome::Fallback(format!(
-                "cannot read domain for mounted root `{name}`"
-            )));
-        };
-        let label = format!("{name}:");
-        let mut docs = model::Docs::new();
         let mut mount_unserved = BTreeMap::new();
-        load_targets(
-            &mount_ws,
-            &mount_domain,
-            &label,
-            targets,
-            &mut docs,
-            &mut mount_unserved,
-        )?;
-        let unresolved: Vec<String> = targets
-            .iter()
-            .filter(|rel| !docs.contains_key(rel.as_str()))
-            .cloned()
-            .collect();
-        if !unresolved.is_empty() {
-            let found =
-                resolution_candidates(&mount_ws, &mount_domain, &unresolved, &BTreeMap::new())?;
-            let candidates = match found {
-                Ok(candidates) => candidates,
-                Err(reason) => {
-                    scoped_phase.stop();
-                    return Ok(ScopedOutcome::Fallback(format!("{label} {reason}")));
-                }
-            };
-            load_targets(
-                &mount_ws,
-                &mount_domain,
-                &label,
-                &candidates,
-                &mut docs,
-                &mut mount_unserved,
-            )?;
-        }
+        // What this lane cannot read of a mounted root is the whole check's to
+        // report, as a pin it cannot see.
+        let docs = match mounted_target_docs(name, mount_root, targets, &mut mount_unserved) {
+            Ok(docs) => docs,
+            Err(reason) => {
+                scoped_phase.stop();
+                return Ok(ScopedOutcome::Fallback(reason));
+            }
+        };
         crate::voice_unserved(&mount_unserved);
         mounted_docs.insert(name.clone(), docs);
     }
@@ -1225,6 +1199,37 @@ fn is_md_path(rel: &str) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
 }
 
+/// The pages of the mounted root `name` that `targets` can name, or the reason
+/// to leave the bounded lane.
+fn mounted_target_docs(
+    name: &addr::MountName,
+    root: &Path,
+    targets: &BTreeSet<String>,
+    unserved: &mut BTreeMap<String, String>,
+) -> Result<model::Docs, String> {
+    let root = fs::WorkspaceRoot(root.to_path_buf());
+    let Ok(domain) = fs::domain::Domain::load(&root) else {
+        return Err(format!("cannot read domain for mounted root `{name}`"));
+    };
+    let label = format!("{name}:");
+    let in_root = |fail: Fail| format!("mounted root `{name}`: {}", fail.message);
+    let mut docs = model::Docs::new();
+    load_targets(&root, &domain, &label, targets, &mut docs, unserved).map_err(in_root)?;
+    let unresolved: Vec<String> = targets
+        .iter()
+        .filter(|rel| !docs.contains_key(rel.as_str()))
+        .cloned()
+        .collect();
+    if !unresolved.is_empty() {
+        let candidates =
+            resolution_candidates(&root, &domain, &unresolved, &mut IndexSide::default())
+                .map_err(in_root)?
+                .map_err(|reason| format!("{label} {reason}"))?;
+        load_targets(&root, &domain, &label, &candidates, &mut docs, unserved).map_err(in_root)?;
+    }
+    Ok(docs)
+}
+
 /// Most pages one unresolved spelling may name before the bounded lane gives way.
 const MAX_CANDIDATES_PER_TARGET: usize = 16;
 
@@ -1240,6 +1245,7 @@ fn load_targets(
 ) -> Result<(), Fail> {
     for rel in targets {
         if docs.contains_key(rel)
+            || !is_corpus_spelling(rel)
             || !domain.contains(Path::new(rel))
             || !is_walked_file(&root.0, rel)
         {
@@ -1285,70 +1291,206 @@ fn overlay_targets(
     }
 }
 
-/// Every page of `root`, on disk or in the index's `divergence`, that
+/// Whether a corpus key can be spelled `rel`. The filesystem reads `./a`,
+/// `a//b` and `a/../b` as other pages; no corpus holds a page by such a name.
+fn is_corpus_spelling(rel: &str) -> bool {
+    !rel.split('/').any(|seg| matches!(seg, "" | "." | ".."))
+}
+
+/// Where the git index differs from the worktree, read by name: the blobs come
+/// only for the pages a lookup asks about. Empty where no index takes part.
+#[derive(Default)]
+struct IndexSide<'a> {
+    repo: Option<&'a git::Repo>,
+    names: BTreeSet<String>,
+    /// What the index holds at the names asked so far; `None` where it drops
+    /// the page.
+    read: BTreeMap<String, Option<Vec<u8>>>,
+    /// The first refusal: the staged interval could not be read.
+    failed: Option<git::GitFail>,
+}
+
+impl<'a> IndexSide<'a> {
+    fn of(repo: &'a git::Repo, domain: &fs::domain::Domain) -> Self {
+        let mut side = IndexSide {
+            repo: Some(repo),
+            ..IndexSide::default()
+        };
+        match repo.staged_divergence_names() {
+            Ok(names) => side.names.extend(
+                names
+                    .into_iter()
+                    .filter(|rel| domain.contains(Path::new(rel))),
+            ),
+            Err(fail) => side.failed = Some(fail),
+        }
+        side
+    }
+
+    /// Read the diverged ones of `rels` not read yet.
+    fn load<'r>(&mut self, rels: impl IntoIterator<Item = &'r String>) {
+        let wanted: Vec<String> = rels
+            .into_iter()
+            .filter(|rel| self.names.contains(*rel) && !self.read.contains_key(*rel))
+            .cloned()
+            .collect();
+        let Some(repo) = self.repo else { return };
+        match repo.index_bytes(&wanted) {
+            Ok(entries) => self.read.extend(entries),
+            Err(fail) => {
+                self.failed.get_or_insert(fail);
+            }
+        }
+    }
+
+    fn holds(&self, rel: &str) -> bool {
+        matches!(self.read.get(rel), Some(Some(_)))
+    }
+}
+
+/// The page names of one root, for a lookup: asked of a daemon that holds the
+/// root ([`crate::pins_lane::held_pages`]), else listed once by the
+/// hash-domain walk.
+struct PageNames<'a> {
+    root: &'a fs::WorkspaceRoot,
+    domain: &'a fs::domain::Domain,
+    walked: Option<Vec<String>>,
+}
+
+impl PageNames<'_> {
+    /// At least every page [`names_page`] accepts for one of `keys`.
+    fn naming(&mut self, keys: &BTreeSet<String>) -> Result<Vec<String>, Fail> {
+        self.ask(names_query(keys))
+    }
+
+    /// At least every page whose frontmatter declares an alias.
+    fn declaring_aliases(&mut self) -> Result<Vec<String>, Fail> {
+        self.ask(
+            "SELECT DISTINCT path FROM frontmatter WHERE key IN ('alias', 'aliases')".to_owned(),
+        )
+    }
+
+    fn ask(&mut self, query: String) -> Result<Vec<String>, Fail> {
+        // A walk means the daemon gave no answer; it is not asked again.
+        if let Some(walked) = &self.walked {
+            return Ok(walked.clone());
+        }
+        if let Some(pages) = crate::pins_lane::held_pages(&self.root.0, query) {
+            return Ok(pages);
+        }
+        let walking = timing::phase("check.resolve.walk");
+        let walked: Vec<String> = fs::hash_domain(self.root, self.domain)
+            .map_err(|e| Fail::tool(format!("cannot read the corpus: {e}")))?
+            .into_iter()
+            .filter_map(|rel| rel.into_os_string().into_string().ok())
+            .collect();
+        walking.stop();
+        self.walked = Some(walked.clone());
+        Ok(walked)
+    }
+}
+
+/// The `sql` question for the pages one of `keys` can name. It may answer more
+/// than [`names_page`] accepts, never less: a character SQL could fold or read
+/// otherwise than the resolver does becomes a wildcard.
+fn names_query(keys: &BTreeSet<String>) -> String {
+    let arms: Vec<String> = keys
+        .iter()
+        .map(|key| {
+            let pattern: String = key
+                .chars()
+                .map(|c| {
+                    let caseless =
+                        c.is_alphanumeric() && c.to_lowercase().eq([c]) && c.to_uppercase().eq([c]);
+                    if c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '.' | ' ') || caseless {
+                        c
+                    } else {
+                        '%'
+                    }
+                })
+                .collect();
+            format!("lower(path) LIKE '{pattern}.md%' OR lower(path) LIKE '%/{pattern}.md%'")
+        })
+        .collect();
+    format!("SELECT path FROM doc WHERE {}", arms.join(" OR "))
+}
+
+/// Whether the resolver answers the link key `key` with the page at `path`, by
+/// basename or by path tail.
+fn names_page(key: &str, path: &str) -> bool {
+    if key.contains('/') {
+        model::matches_qualified_path(path, &format!("{key}.md"))
+    } else {
+        model::basename_lc(path) == key
+    }
+}
+
+/// Every page of `root`, on disk or in the `index`, that
 /// [`model::CorpusIndex`] could answer one of `targets` with: by basename, by
 /// path tail, or by a frontmatter alias when no path matches. Over the holders
 /// and these pages the resolver picks what it picks over the whole corpus. The
-/// lookup walks names and reads frontmatter; it parses no body.
+/// lookup reads names and frontmatter; it parses no body.
 ///
 /// The inner error is the reason to leave the bounded lane.
 fn resolution_candidates(
     root: &fs::WorkspaceRoot,
     domain: &fs::domain::Domain,
     targets: &[String],
-    divergence: &BTreeMap<String, Option<Vec<u8>>>,
+    index: &mut IndexSide<'_>,
 ) -> Result<Result<BTreeSet<String>, String>, Fail> {
     let resolving = timing::phase("check.resolve");
-    let walked: Vec<String> = fs::hash_domain(root, domain)
-        .map_err(|e| Fail::tool(format!("cannot read the corpus: {e}")))?
-        .into_iter()
-        .filter_map(|rel| rel.into_os_string().into_string().ok())
-        .collect();
-    let staged: Vec<(&String, &Vec<u8>)> = divergence
-        .iter()
-        .filter(|(rel, _)| domain.contains(Path::new(rel)))
-        .filter_map(|(rel, bytes)| Some((rel, bytes.as_ref()?)))
-        .collect();
+    let keys: BTreeSet<String> = targets.iter().map(|rel| model::link_key(rel)).collect();
+    let mut names = PageNames {
+        root,
+        domain,
+        walked: None,
+    };
+    let on_disk = names.naming(&keys)?;
 
     let mut candidates = BTreeSet::new();
     let mut alias_keys = BTreeSet::new();
-    for target in targets {
-        let key = model::link_key(target);
-        let qualified = format!("{key}.md");
-        let answers = |path: &str| {
-            if key.contains('/') {
-                model::matches_qualified_path(path, &qualified)
-            } else {
-                model::basename_lc(path) == key
-            }
-        };
-        let on_disk: BTreeSet<&String> = walked.iter().filter(|path| answers(path)).collect();
-        let in_index: BTreeSet<&String> = on_disk
+    for key in keys {
+        let of_index: Vec<String> = index
+            .names
             .iter()
-            .copied()
-            .filter(|path| !divergence.contains_key(*path))
-            .chain(staged.iter().map(|(path, _)| *path).filter(|p| answers(p)))
+            .filter(|path| names_page(&key, path))
+            .cloned()
+            .collect();
+        index.load(&of_index);
+        let mut matching: BTreeSet<String> = on_disk
+            .iter()
+            .filter(|path| names_page(&key, path))
+            .cloned()
             .collect();
         // An alias answers only where no path does, and the two intervals may
         // differ on that.
-        if on_disk.is_empty() || in_index.is_empty() {
-            alias_keys.insert(key);
+        if matching.is_empty()
+            || !(matching.iter().any(|path| !index.names.contains(path))
+                || of_index.iter().any(|path| index.holds(path)))
+        {
+            alias_keys.insert(key.clone());
         }
-        let matching: BTreeSet<String> = on_disk.union(&in_index).copied().cloned().collect();
+        matching.extend(of_index.into_iter().filter(|path| index.holds(path)));
         if matching.len() > MAX_CANDIDATES_PER_TARGET {
             return Ok(Err(format!(
-                "ambiguous target `{target}` ({} matching pages)",
+                "ambiguous target `{key}` ({} matching pages)",
                 matching.len()
             )));
         }
         candidates.extend(matching);
     }
     if !alias_keys.is_empty() {
-        let mut aliased = pages_with_alias(&root.0, &walked, &alias_keys)
-            .map_err(|e| Fail::tool(format!("cannot read the corpus: {e}")))?;
-        for (rel, bytes) in staged {
-            if declares_alias(bytes.as_slice(), &alias_keys).unwrap_or(false) {
-                aliased.push(rel.clone());
+        let mut aliased: BTreeSet<String> =
+            pages_with_alias(&root.0, &names.declaring_aliases()?, &alias_keys)
+                .map_err(|e| Fail::tool(format!("cannot read the corpus: {e}")))?
+                .into_iter()
+                .collect();
+        index.load(&index.names.clone());
+        for (rel, bytes) in &index.read {
+            if let Some(bytes) = bytes
+                && declares_alias(bytes.as_slice(), &alias_keys).unwrap_or(false)
+            {
+                aliased.insert(rel.clone());
             }
         }
         if aliased.len() > MAX_CANDIDATES_PER_TARGET * alias_keys.len() {
@@ -1359,6 +1501,7 @@ fn resolution_candidates(
         }
         candidates.extend(aliased);
     }
+    index.load(&candidates);
     resolving.stop();
     Ok(Ok(candidates))
 }

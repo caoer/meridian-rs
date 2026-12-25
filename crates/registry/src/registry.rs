@@ -132,33 +132,7 @@ impl Slot {
 /// foreign burst (sweep merge, git pull) as a batch apply for named reads.
 pub(crate) const BATCH_APPLY_THRESHOLD: usize = 32;
 
-/// True iff `rel` walks strictly through regular directories under `canonical`
-/// to a regular file (no `..`, no leading root, no symlink component).
-pub(crate) fn regular_file_without_symlinks(canonical: &Path, rel: &Path) -> bool {
-    let mut cursor = canonical.to_path_buf();
-    let mut components = rel.components().peekable();
-    if components.peek().is_none() {
-        return false;
-    }
-    while let Some(comp) = components.next() {
-        let std::path::Component::Normal(seg) = comp else {
-            return false;
-        };
-        cursor.push(seg);
-        let Ok(meta) = std::fs::symlink_metadata(&cursor) else {
-            return false;
-        };
-        let is_last = components.peek().is_none();
-        if is_last {
-            if !meta.file_type().is_file() {
-                return false;
-            }
-        } else if !meta.file_type().is_dir() {
-            return false;
-        }
-    }
-    true
-}
+pub(crate) use fs::regular_file_without_symlinks;
 
 /// True iff `rel` is a member of `engine` and its current regular-file bytes
 /// on disk match `engine.leaves[rel]` byte-for-byte.
@@ -1317,6 +1291,13 @@ impl Drop for Leading<'_> {
 /// re-derives instead of trusting. Two seconds bounds the stall a dead
 /// watcher adds to a write while staying far above delivery latency.
 pub(crate) const DOOR_COOKIE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long a walk of a plane beside the md memo waits for the memo's
+/// directory listings ([`Registry::plane_listings`]). They only spare the walk
+/// its `read_dir`s, and every other `sql` caller of the plane waits behind it,
+/// so a memo held longer than this, by a run step's bracket or a sweep, is
+/// walked without.
+const LISTINGS_WAIT: Duration = Duration::from_millis(250);
 
 /// Take-and-apply the feed's pending set into `memo` — the atomic §6.4
 /// apply every cache borrow ([`Registry::domain_cache`]) and every
@@ -4273,7 +4254,20 @@ impl Registry {
                 let mut memo = fs::lock_memo_for_caller(cache)?;
                 memo.prepare_root_sweep(ws_root, scope)
             };
-            let output = prep.run(ws_root)?;
+            let output = match prep.run_retaining(ws_root) {
+                Ok(output) => output,
+                Err((err, partial)) => {
+                    if let Some(partial) = partial {
+                        let _hold = fs::caller::hold();
+                        if let Ok(mut memo) =
+                            fs::lock_within(cache, Some(Duration::from_millis(50)))
+                        {
+                            memo.retain_unobserved_reads(partial);
+                        }
+                    }
+                    return Err(err);
+                }
+            };
             #[cfg(test)]
             park_at(&self.pause_in_floor_sweep, &ws_root.0);
             let mut memo = fs::lock_memo_for_caller(cache)?;
@@ -4583,7 +4577,7 @@ impl Registry {
             return Ok(0);
         };
         let (snapshot, audit) = {
-            let mut memo = cache.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut memo = fs::lock_memo(cache);
             let snap = memo.backstop_snapshot(&root);
             let audit = snap.as_ref().and_then(|_| {
                 let audit_root = memo.overlay_root().ok()?;
@@ -4673,8 +4667,12 @@ impl Registry {
                 return false;
             }
         }
-        let (cache, applied) = self.patched_cache(workspace);
-        let memo = fs::lock_memo(&cache);
+        let Ok((cache, applied)) = self.patched_cache_within(workspace, None) else {
+            return false;
+        };
+        let Ok(memo) = fs::lock_memo_for_caller(&cache) else {
+            return false;
+        };
         matches!(applied, None | Some(feed::Applied::Members(0)))
             && matches!(memo.guard_currency(), fs::stable::GuardCurrency::Trusted)
             && stands(&memo)
@@ -4700,8 +4698,12 @@ impl Registry {
         if feed.on_helper() {
             return;
         }
-        let recorded = fs::StatKey::of_path(&workspace.join(rel))
-            .is_ok_and(|on_disk| fs::lock_memo(&cache).records_member(rel, on_disk.as_ref()));
+        let on_disk = fs::StatKey::of_path(&workspace.join(rel));
+        let Ok(memo) = fs::lock_memo_for_caller(&cache) else {
+            return;
+        };
+        let recorded = on_disk.is_ok_and(|key| memo.records_member(rel, key.as_ref()));
+        drop(memo);
         if !recorded {
             feed.note_dirty([rel]);
         }
@@ -4890,7 +4892,7 @@ impl Registry {
     fn door_floor_sweep<'a>(
         workspace: &Path,
         cache: &'a Arc<Mutex<fs::DomainCache>>,
-        memo: std::sync::MutexGuard<'a, fs::DomainCache>,
+        memo: fs::MemoGuard<'a, fs::DomainCache>,
         commit_budget: Duration,
         trigger: FloorTrigger,
         floor_span: timing::Phase,
@@ -4919,9 +4921,17 @@ impl Registry {
             remaining = remaining.saturating_sub(wait_started.elapsed());
             let prep = memo.prepare_root_sweep(&ws_root, scope);
             drop(memo);
-            let output = match prep.run(&ws_root) {
+            let output = match prep.run_retaining(&ws_root) {
                 Ok(output) => output,
-                Err(e) => {
+                Err((e, partial)) => {
+                    if let Some(partial) = partial {
+                        let _hold = fs::caller::hold();
+                        if let Ok(mut memo) =
+                            fs::lock_within(cache, Some(Duration::from_millis(50)))
+                        {
+                            memo.retain_unobserved_reads(partial);
+                        }
+                    }
                     floor_span.stop_as(refused);
                     return Err(e);
                 }
@@ -5302,7 +5312,9 @@ impl Registry {
 
     /// The directory listings a walk of a plane beside the md memo may reuse
     /// (`base-projection.md` §7): the memo's own, and the feed's for the
-    /// directories the memo does not descend. None without a memo.
+    /// directories the memo does not descend. None without a memo, and none
+    /// when its holder outlasts [`LISTINGS_WAIT`]: the walk then lists for
+    /// itself.
     fn plane_listings(
         &self,
         workspace: &Path,
@@ -5312,7 +5324,12 @@ impl Registry {
         let Some((cache, _)) = self.published_memo(workspace) else {
             return fs::Listings::none();
         };
-        let kept = fs::lock_memo(&cache).kept_listings(root);
+        let Ok(kept) =
+            fs::lock_within(&cache, Some(LISTINGS_WAIT)).map(|memo| memo.kept_listings())
+        else {
+            return fs::Listings::none();
+        };
+        let kept = kept.open(root);
         match feed {
             Some(feed) => kept.with_ignored(feed.ignored_listings()),
             None => kept,
@@ -5448,8 +5465,8 @@ impl Registry {
                             )
                             .map(Arc::new);
                             patch.stop();
-                            let result = patched.clone().unwrap_or(base);
-                            feed.commit_base_patch(epoch, domain.clone(), patched);
+                            feed.commit_base_patch(epoch, domain.clone(), &base, patched.clone());
+                            let result = patched.unwrap_or(base);
                             guard.finish(epoch, Arc::clone(&result));
                             Ok(Some(result))
                         }
@@ -5485,8 +5502,8 @@ impl Registry {
                     fs::base::patch_base_snapshot(&root, domain, &base, &dirty, &removed_prefixes)
                         .map(Arc::new);
                 patch.stop();
-                let result = patched.clone().unwrap_or(base);
-                feed.commit_base_patch(epoch, domain.clone(), patched);
+                feed.commit_base_patch(epoch, domain.clone(), &base, patched.clone());
+                let result = patched.unwrap_or(base);
                 Ok(Some(result))
             }
             feed::PlanePlan::FullWalk { epoch } => self
@@ -5585,8 +5602,13 @@ impl Registry {
                                 .patch(&root, domain, &dirty, &removed_prefixes)
                                 .map(Arc::new);
                             patch.stop();
-                            let result = patched.clone().unwrap_or(base);
-                            feed.commit_exclusion_patch(epoch, domain.clone(), patched);
+                            feed.commit_exclusion_patch(
+                                epoch,
+                                domain.clone(),
+                                &base,
+                                patched.clone(),
+                            );
+                            let result = patched.unwrap_or(base);
                             guard.finish(epoch, Arc::clone(&result));
                             result
                         }
@@ -5627,9 +5649,8 @@ impl Registry {
                     .patch(&root, domain, &dirty, &removed_prefixes)
                     .map(Arc::new);
                 patch.stop();
-                let result = patched.clone().unwrap_or(base);
-                feed.commit_exclusion_patch(epoch, domain.clone(), patched);
-                result
+                feed.commit_exclusion_patch(epoch, domain.clone(), &base, patched.clone());
+                patched.unwrap_or(base)
             }
             feed::PlanePlan::FullWalk { epoch } => {
                 self.walk_exclusion(workspace, &root, domain, Some(&feed), Some(epoch))
@@ -5765,6 +5786,9 @@ impl Registry {
         };
         let mut rebuilt = Vec::new();
         for (workspace, stamped) in warm {
+            if fs::caller::check().is_err() {
+                break;
+            }
             let live = {
                 let feeds = self.feeds.lock().unwrap_or_else(PoisonError::into_inner);
                 matches!(feeds.get(&workspace), Some(FeedSlot::Live(_)))
@@ -10068,6 +10092,40 @@ mod engine_tests {
         serve();
         serve();
         assert_eq!(walks(), settled, "quiet calls reuse the kept walk");
+    }
+
+    /// `base-projection.md` §7: the memo's listings only spare a plane walk
+    /// its enumerations, so a walk that finds the memo held, as a run step's
+    /// bracket holds it across an observation, lists for itself and answers.
+    #[test]
+    fn a_plane_walk_does_not_wait_out_a_held_memo() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = registry_in(home.path());
+        let ws = write_ws(
+            home.path(),
+            &[("a.md", "# A\n"), ("bases/x.base", "views: []\n")],
+        );
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        reg.warm_or_build(&canonical).unwrap();
+        let root = ::fs::WorkspaceRoot(canonical.clone());
+        let domain = ::fs::domain::Domain::load(&root).unwrap();
+        let cache = reg.domain_cache(&canonical);
+
+        std::thread::scope(|scope| {
+            let held = cache.lock().unwrap_or_else(PoisonError::into_inner);
+            let (answer, answered) = std::sync::mpsc::channel();
+            let (reg, canonical, root, domain) = (&reg, &canonical, &root, &domain);
+            scope.spawn(move || {
+                let walk = reg.walk_base(canonical, root, domain, None, None);
+                answer.send(walk.map(|walk| walk.complete)).unwrap();
+            });
+            let walked = answered.recv_timeout(Duration::from_secs(20));
+            drop(held);
+            assert!(
+                matches!(walked, Ok(Ok(true))),
+                "the walk answers while the memo is held: {walked:?}"
+            );
+        });
     }
 
     /// Merkle-spec §6.4 ladder, `base-projection.md` §7: a burst of event

@@ -28,12 +28,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::io::ErrorKind;
 use std::path::{Path as FsPath, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Instant;
 
 // The uniform § A.6.3a refusal sentence — one owner beside the `MultiLineValue`
 // it renders, so this door, `set_property` and the preset birth door cannot
 // drift into three dialects of one law.
+use fs::regular_file_without_symlinks;
 use policy::defs::multi_line_value_refusal;
 use wire::{
     Armed, ArmedEdit, Delta, DeltaFile, DeltaFrame, Edit, EditShape, ErrorBody, ErrorCode,
@@ -110,7 +111,7 @@ impl WriteCacheHandle<'_> {
         Ok(())
     }
 
-    fn reserve_memo(&self) -> Result<MutexGuard<'_, fs::DomainCache>, Box<ErrorBody>> {
+    fn reserve_memo(&self) -> Result<fs::MemoGuard<'_, fs::DomainCache>, Box<ErrorBody>> {
         let left = self
             .deadline
             .map(|end| end.saturating_duration_since(Instant::now()));
@@ -402,7 +403,11 @@ pub fn overlay_written(cache: &WriteCache, written: &[(&str, &str)]) -> Result<(
     overlay_reserved(&mut cache, written)
 }
 
-fn overlay_reserved(
+/// [`overlay_written`] inside a memo hold its caller already has.
+///
+/// # Errors
+/// As [`overlay_written`].
+pub fn overlay_reserved(
     cache: &mut fs::DomainCache,
     written: &[(&str, &str)],
 ) -> Result<(), Box<ErrorBody>> {
@@ -637,7 +642,7 @@ pub fn splice_until(
     // never enters the mint prologue: no target load, no proof, no promotion.
     let retiring = args.pin.as_ref().filter(|spec| spec.retire == Some(true));
     if retiring.is_some() {
-        retire_guard(args)?;
+        retire_guard(root, args)?;
     }
     let mut pin = match minting {
         Some(spec) => Some(mint_pin(
@@ -5437,33 +5442,55 @@ fn lock_engine_edit(
 }
 
 /// The § A.3 retire law's requiredness rung: a retire changes existing
-/// content, so a wire splice carries a premise covering the pinning page, or
-/// `force`. A supplied premise is checked later, as on every splice.
+/// content, so a wire splice carries a premise covering the pinning page when
+/// the tree holds it, or `force`. On a page outside the hash domain no tree
+/// premise sees it change and a retire carries no rev slot, so `force` is the
+/// only guard that covers it. A supplied premise is checked later, as on every
+/// splice.
 ///
 /// # Errors
-/// `guard_required` — a wire retire with no `if_root`, no premise covering
-/// the page, and no `force`.
-fn retire_guard(args: &SpliceArgs) -> Result<(), Box<ErrorBody>> {
-    if args.origin != crate::guard::Origin::Wire
-        || args.force
-        || args.if_root.is_some()
-        || args.premises.iter().any(|p| p.covers(&args.path))
-    {
+/// `guard_required` — a wire retire with no covering premise on an in-domain
+/// page, or any unforced wire retire on a page outside the hash domain.
+fn retire_guard(root: &fs::WorkspaceRoot, args: &SpliceArgs) -> Result<(), Box<ErrorBody>> {
+    if args.origin != crate::guard::Origin::Wire || args.force {
         return Ok(());
     }
-    let file = args.path.0.as_str();
-    let mut e = ErrorBody::new(ErrorCode::GuardRequired);
-    e.path = Some(args.path.clone());
-    e.message = Some(format!(
-        "retiring a pin row in {file} changes existing content with no fingerprint — a wire \
-         retire carries a premise covering the page (`if_root`, or a scoped premise at the \
-         page or an ancestor), or an explicit `force`. {} Fix: the token is the read you \
-         already did — send that read's fingerprint of {file} as the premise (MCP `put`: \
-         the read's `mint {{path}}` token as `if_fingerprint`, that path as `scope`; CLI: \
-         `mrd read {file} --json` mints one).",
-        crate::NO_PARTIAL_WRITE_CLAUSE
-    ));
-    Err(Box::new(e))
+    match crate::guard::tree_premise_covers(
+        &args.path,
+        &args.premises,
+        args.if_root.is_some(),
+        || in_hash_domain(root, &args.path),
+    )? {
+        crate::guard::TreeCover::Covered => Ok(()),
+        crate::guard::TreeCover::Unhashed => {
+            let file = args.path.0.as_str();
+            let mut e = ErrorBody::new(ErrorCode::GuardRequired);
+            e.path = Some(args.path.clone());
+            e.message = Some(format!(
+                "retiring a pin row in {file} changes existing content with no guard that sees it \
+                 change — {file} is outside the hash domain, so no root, folder or `absent` \
+                 premise sees another writer's commit, and a wire retire carries no rev slot. {} \
+                 Fix: pass `force` to retire a pin row on a page outside the hash domain.",
+                crate::NO_PARTIAL_WRITE_CLAUSE
+            ));
+            Err(Box::new(e))
+        }
+        crate::guard::TreeCover::Uncovered => {
+            let file = args.path.0.as_str();
+            let mut e = ErrorBody::new(ErrorCode::GuardRequired);
+            e.path = Some(args.path.clone());
+            e.message = Some(format!(
+                "retiring a pin row in {file} changes existing content with no fingerprint — a \
+                 wire retire carries a premise covering the page (`if_root`, or a scoped premise \
+                 at the page or an ancestor), or an explicit `force`. {} Fix: the token is the \
+                 read you already did — send that read's fingerprint of {file} as the premise \
+                 (MCP `put`: the read's `mint {{path}}` token as `if_fingerprint`, that path as \
+                 `scope`; CLI: `mrd read {file} --json` mints one).",
+                crate::NO_PARTIAL_WRITE_CLAUSE
+            ));
+            Err(Box::new(e))
+        }
+    }
 }
 
 /// Compose the pinning page's lock with one row retired (§ A.3 retire law):
@@ -6235,34 +6262,6 @@ fn has_world_guard(if_root: Option<&Root>, premises: &[crate::guard::Premise]) -
     if_root.is_some() || premises.iter().any(|p| p.scope.is_none())
 }
 
-/// True iff `rel` walks strictly through regular directories under `canonical`
-/// to a regular file (no `..`, no leading root, no symlink component).
-fn regular_file_without_symlinks(canonical: &FsPath, rel: &FsPath) -> bool {
-    let mut cursor = canonical.to_path_buf();
-    let mut components = rel.components().peekable();
-    if components.peek().is_none() {
-        return false;
-    }
-    while let Some(comp) = components.next() {
-        let std::path::Component::Normal(seg) = comp else {
-            return false;
-        };
-        cursor.push(seg);
-        let Ok(meta) = std::fs::symlink_metadata(&cursor) else {
-            return false;
-        };
-        let is_last = components.peek().is_none();
-        if is_last {
-            if !meta.file_type().is_file() {
-                return false;
-            }
-        } else if !meta.file_type().is_dir() {
-            return false;
-        }
-    }
-    true
-}
-
 /// Before checking a world-grain fingerprint guard under the write lock,
 /// compare each target's live on-disk leaf digest against the resident memo
 /// and absorb any unabsorbed outside edit or removal on that target.
@@ -6335,12 +6334,13 @@ fn cached_domain<'a>(
 }
 
 /// Whether the bytes at `path` move the workspace fingerprint (§12.1): a
-/// member of the hash domain, reached through real directories. The tree
-/// holds no leaf at a path that runs through a symlink.
+/// member of the hash domain (including ancestor pruning), reached through
+/// real directories. The tree holds no leaf at a path that runs through a
+/// symlink or beneath a pruned directory.
 fn in_hash_domain(root: &fs::WorkspaceRoot, path: &Path) -> Result<bool, Box<ErrorBody>> {
     let rel = FsPath::new(&path.0);
     let domain = fs::domain::Domain::load(root).map_err(|e| io_refusal(e.to_string()))?;
-    Ok(domain.contains(rel) && regular_file_without_symlinks(&root.0, rel))
+    Ok(fs::tree_holds_file(root, &domain, rel))
 }
 
 /// Compare one resolved [`fs::ScopeToken`] against a caller's [`PremiseValue`].
@@ -6396,9 +6396,10 @@ fn resolve_live_scope_token(
     };
     let abs = root.0.join(scope);
     match std::fs::symlink_metadata(&abs) {
+        Ok(meta) if meta.file_type().is_symlink() => Ok(fs::ScopeToken::Absent),
         Ok(meta) if meta.is_file() => {
             let dom = cached_domain(root, loaded_domain)?;
-            if !dom.contains(scope) {
+            if !fs::tree_holds_file(root, dom, scope) {
                 return Ok(fs::ScopeToken::Absent);
             }
             let bytes_owned;
@@ -6441,12 +6442,15 @@ fn preflight_target_file_premises(
         if scope != target_fs {
             continue;
         }
-        if !std::fs::symlink_metadata(root.0.join(scope)).is_ok_and(|m| m.is_file()) {
+        let Ok(meta) = std::fs::symlink_metadata(root.0.join(scope)) else {
+            continue;
+        };
+        if !meta.is_file() && !meta.file_type().is_symlink() {
             continue;
         }
         let dom = cached_domain(root, &mut domain)?;
         let scope_str = scope.to_string_lossy();
-        let outcome = if dom.contains(scope) {
+        let outcome = if fs::tree_holds_file(root, dom, scope) {
             fs::ScopeToken::Token(
                 model::RootVersion::law2(dom.version()).token(model::leaf_digest(target_bytes)),
             )

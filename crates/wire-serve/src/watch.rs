@@ -333,27 +333,72 @@ impl WatchState {
             .collect()
     }
 
+    /// Whether any lagging entry carries [`Self::follow_blind`]'s zero
+    /// sentinel digest (so an `O(moved)` journal cannot prove that path's
+    /// real digest matches the baseline).
+    #[must_use]
+    pub fn has_blind_leaves(&self) -> bool {
+        self.behind.values().any(|digest| *digest == [0; 32])
+    }
+
     /// The change from the watch root to `seen`. `None` when the watch is
     /// unprimed or stands on that root.
     #[must_use]
     pub fn step(&self, seen: &Observation) -> Option<Step> {
         let root_before = self.root.clone().filter(|root| *root != seen.root)?;
         let moved = self.moves(&seen.leaves)?;
+        Some(self.build_step(root_before, seen.root.clone(), seen.scope.clone(), moved))
+    }
+
+    /// `O(moved)` counterpart of [`Self::step`]: constructs the exact same
+    /// [`Step`] from only the paths whose leaf moved in the memo since
+    /// `self.root`, without cloning or diffing the full corpus leaf map.
+    ///
+    /// Caller must ensure `self.root` matches the root from which
+    /// `moved_leaves` was derived and `!self.has_blind_leaves()`.
+    #[must_use]
+    pub fn step_moved(
+        &self,
+        root_after: &Root,
+        scope: &fs::domain::Scope,
+        moved_leaves: &BTreeMap<String, Option<[u8; 32]>>,
+    ) -> Option<Step> {
+        let root_before = self.root.clone().filter(|root| *root != *root_after)?;
+        if !self.watcher.is_primed() {
+            return None;
+        }
+        let mut moved = BTreeMap::new();
+        for (path, &after) in moved_leaves {
+            let before = self.told_leaf(path);
+            if before != after {
+                moved.insert(path.clone(), Moved { before, after });
+            }
+        }
+        Some(self.build_step(root_before, root_after.clone(), scope.clone(), moved))
+    }
+
+    fn build_step(
+        &self,
+        root_before: Root,
+        root_after: Root,
+        scope: fs::domain::Scope,
+        moved: BTreeMap<String, Moved>,
+    ) -> Step {
         let before = moved.iter().filter(|(_, moved)| moved.before.is_some());
         let held = self
             .watcher
             .clone_entries(before.map(|(path, _)| path.as_str()));
-        Some(Step {
+        Step {
             root_before,
-            root_after: seen.root.clone(),
+            root_after,
             scope_before: self.scope.clone(),
-            scope: seen.scope.clone(),
+            scope,
             unread: self.unread.clone(),
             rescopes: self.rescopes,
             moved,
             held,
             retention: self.watcher.retention().cloned(),
-        })
+        }
     }
 
     /// Move the watch root over `step`. `after` are the bodies read for it;
