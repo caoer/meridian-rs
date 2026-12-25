@@ -1990,16 +1990,18 @@ member's bytes per external batch — measured ~1/s under foreign writes.
   mover whose bytes are gone from disk by then is told without rev or nodes. When the cycle had staged the same change
   before the door numbered it, that frame, its bytes read before the commit,
   goes in. `RootRing::frames_after` serves nothing from an open place on, and
-  `RootRing::batches_between` answers `root_unknown` across one. An open place
-  a subscriber waits for stays past the ring's 256, with what is behind it, up to
-  `OPEN_BOUND`; with nobody waiting it goes with its history. A live subscription
-  behind an evicted place is closed (`WorkspaceRing::frames_for`), and the client
+  `RootRing::batches_between` answers `root_unknown` across one. A place a live
+  subscription was not served yet, open or told, stays past the ring's 256, up to
+  `UNREAD_BOUND`; with nobody reading it goes at 256. A live subscription behind
+  an evicted place is closed (`WorkspaceRing::frames_for`), and the client
   resyncs.
 - The armed hooks take each outside change once, also when its frame is minted
   late. The step's own bytes come first. Where a commit took them, the hooks take
   the body that commit left, which the watch holds or the next numbered step
   does, never the disk. Where only an outside hand took them, the step that tells
-  the taking still holds the older body and compares with that. Which of the two
+  the taking still holds the older body and compares with that. So while a place is
+  open no lagging body is read ahead, and once one is told, the later steps and
+  the watch that lagged on its old body lag on its new one. Which of the two
   it was is asked after the read and under the workspace flock, so no commit is
   between its rename and its record; that is the one thing the late mint asks
   for under it, and only when a file was overtaken.
