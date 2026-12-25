@@ -414,7 +414,7 @@ pub fn user_rule_pages(anchor: &Path) -> io::Result<DomainFiles> {
         // Named for the same reason the non-UTF-8 arm above names its page:
         // the rung reads a whole tree, so an unnamed errno here indicts every
         // rule page at once.
-        let bytes = fs::read(user_scope.join(&rel))
+        let bytes = read_regular_nonblock(&user_scope.join(&rel))
             .map_err(|e| corpus_listing_refusal(&e, &rel, "cannot be read"))?;
         pages.push((rel_str.to_owned(), bytes));
     }
@@ -660,7 +660,7 @@ pub fn backstop_movers(
         if seen.key == key && !reread {
             continue;
         }
-        match fs::read(root.0.join(rel)) {
+        match read_regular_nonblock(&root.0.join(rel)) {
             Ok(bytes) if model::leaf_digest(&bytes) == seen.digest => {}
             _ => movers.push(rel.clone()),
         }
@@ -12718,6 +12718,18 @@ mod stable_trust_tests {
             None
         );
         assert!(super::read_member_nofollow(&ws, Path::new("dir_as_md.md")).is_err());
+
+        // A Unix domain socket is not a member: `open_nofollow` refuses with
+        // `ENXIO` and `read_member_nofollow` returns `Ok(None)`.
+        let sock_path = ws.join("sock.md");
+        let _listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+        let err = super::open_nofollow(&ws, Path::new("sock.md"))
+            .expect_err("open_nofollow must refuse a Unix domain socket");
+        assert_eq!(err.raw_os_error(), Some(libc::ENXIO), "{err}");
+        assert_eq!(
+            super::read_member_nofollow(&ws, Path::new("sock.md")).unwrap(),
+            None
+        );
     }
 
     /// A pipe under a member's name is no member, and nobody waits for its
