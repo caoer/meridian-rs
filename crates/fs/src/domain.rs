@@ -465,28 +465,33 @@ pub fn build_fallback_index_from(
     kept: &Listings,
 ) -> (FallbackIndex, IgnoredListings, u64) {
     let phase = timing::op::phase("exclusion.walk");
-    let scan = scan_tree(&kept.prior(), &root.0, Posture::Lenient, |rel_dir, entries| {
-        let mut files: Vec<Arc<str>> = Vec::new();
-        let mut subdirs = Vec::new();
-        for entry in entries {
-            // A non-UTF-8 name can never match a UTF-8 target.
-            let Some(name) = entry.name.to_str().filter(|name| !dot_segment(name)) else {
-                continue;
-            };
-            let rel = rel_dir.join(name);
-            if entry.is_dir {
-                // No pruning of custom-ignored directories: their files are
-                // exactly what this index exists to find.
-                subdirs.push(rel);
-            } else if entry.is_file
-                && domain.exclusion(&rel).is_some()
-                && let Some(rel) = rel.to_str()
-            {
-                files.push(Arc::from(rel));
+    let scan = scan_tree(
+        &kept.prior(),
+        &root.0,
+        Posture::Lenient,
+        |rel_dir, entries| {
+            let mut files: Vec<Arc<str>> = Vec::new();
+            let mut subdirs = Vec::new();
+            for entry in entries {
+                // A non-UTF-8 name can never match a UTF-8 target.
+                let Some(name) = entry.name.to_str().filter(|name| !dot_segment(name)) else {
+                    continue;
+                };
+                let rel = rel_dir.join(name);
+                if entry.is_dir {
+                    // No pruning of custom-ignored directories: their files are
+                    // exactly what this index exists to find.
+                    subdirs.push(rel);
+                } else if entry.is_file
+                    && domain.exclusion(&rel).is_some()
+                    && let Some(rel) = rel.to_str()
+                {
+                    files.push(Arc::from(rel));
+                }
             }
-        }
-        (files, subdirs)
-    });
+            (files, subdirs)
+        },
+    );
     let mut by_name: BTreeMap<Arc<str>, Vec<Arc<str>>> = BTreeMap::new();
     let mut paths = BTreeSet::new();
     for path in scan.found.into_iter().flat_map(|(_, files)| files) {
