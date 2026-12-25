@@ -153,6 +153,7 @@ fn tune_allocator() {
 /// (`docs/wire-contract.md` §A.3, Succession) and then says `serving` on
 /// stdout, the one line this process ever writes there.
 pub(crate) fn run(successor: bool) -> Result<(), Fail> {
+    timing::enable_say_timestamps();
     tune_allocator();
     raise_open_file_limit();
     let mut config = Config::resolve()
@@ -185,8 +186,10 @@ pub(crate) fn run(successor: bool) -> Result<(), Fail> {
             .map_err(|e| Fail::tool(format!("cannot start the registry daemon: {e}")))?
     };
     timing::say!(
-        "meridian registry daemon listening on {}",
-        server.socket_path().display()
+        "meridian registry daemon listening on {} ({}, pid {})",
+        server.socket_path().display(),
+        crate::version(),
+        std::process::id()
     );
     timing::say!("press Ctrl-C to stop");
     // Started only once the singleton is held, so a losing second daemon never sweeps.

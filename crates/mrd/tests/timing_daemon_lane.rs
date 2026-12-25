@@ -506,6 +506,16 @@ fn the_mode_off_still_gives_the_daemon_a_lane_but_no_measurements() {
         sb.voice().display(),
         String::from_utf8_lossy(&out.stderr)
     );
+    let banner = said
+        .lines()
+        .find(|line| line.starts_with("meridian registry daemon listening on "))
+        .unwrap_or_else(|| panic!("daemon banner must stay start-anchored: {said}"));
+    assert!(
+        banner.contains(concat!("(mrd ", env!("CARGO_PKG_VERSION"), " (git "))
+            && banner.contains(", pid ")
+            && banner.contains(") ts="),
+        "daemon startup banner must name version, git sha, pid, and UTC timestamp: {banner}"
+    );
 
     // And nothing the mode is gated for: no measurements, no diagnostics.
     assert!(
