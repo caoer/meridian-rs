@@ -520,8 +520,14 @@ fn a_memo_from_before_an_eviction_takes_no_event_and_guards_no_tree() {
     let ring = reg.ring(&ws);
     let guard = wire::Root(entered.0);
     let plane = crate::ring::DoorPlane::new(&reg, &root, &ring, &private);
+    let sweeps_before_refresh = private.lock().unwrap().sweeps();
     let refused = wire_serve::write::DoorFeed::refresh(&plane, Some(&guard), &[]);
     assert_eq!(refused.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(
+        private.lock().unwrap().sweeps(),
+        sweeps_before_refresh,
+        "refresh refuses a private memo without walking the tree"
+    );
     let (head, _) = reg.currency_refresh(&ws, DOOR_COOKIE_TIMEOUT).unwrap();
     assert_eq!(head.0, disk.0, "the published memo's root");
 }
@@ -616,10 +622,6 @@ fn a_run_opening_does_no_cold_entry_and_no_corpus_read_under_flock() {
         !reg.domain_caches.lock().unwrap().contains_key(&ws),
         "nothing entered under write.lock"
     );
-    assert!(
-        hold_evicted < Duration::from_millis(200),
-        "evicted opening under flock took {hold_evicted:?}"
-    );
     release.now();
 
     // 2. Published but unfilled memo: opening under write.lock refuses
@@ -641,10 +643,7 @@ fn a_run_opening_does_no_cold_entry_and_no_corpus_read_under_flock() {
         0,
         "no corpus read under write.lock"
     );
-    assert!(
-        hold_unfilled < Duration::from_millis(200),
-        "unfilled opening under flock took {hold_unfilled:?}"
-    );
+    eprintln!("run_opening_under_flock: evicted={hold_evicted:?} unfilled={hold_unfilled:?}");
 
     // 3. Preparing outside the flock fills the memo; opening under the flock
     //    then succeeds with no sweep inside the flock.

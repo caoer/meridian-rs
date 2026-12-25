@@ -80,10 +80,11 @@ impl<'a> RingSink<'a> {
         {
             let cache = Arc::clone(cache);
             drop(held);
-            let mut memo = fs::lock_within(&cache, Some(crate::registry::DOOR_COOKIE_TIMEOUT))?;
-            if memo.overlay_root().is_err() {
-                let _ = memo.root(root)?;
-            }
+            self.registry.ensure_memo_filled(
+                &root.0,
+                &cache,
+                crate::registry::DOOR_COOKIE_TIMEOUT,
+            )?;
             return Ok(());
         }
         drop(held);

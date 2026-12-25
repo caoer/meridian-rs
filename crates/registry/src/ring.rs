@@ -1126,7 +1126,16 @@ impl WorkspaceRing {
                     {
                         continue;
                     }
-                    Locked::StalePair | Locked::Raced(_) => return Ok(false),
+                    Locked::StalePair => {
+                        let mut busy = ErrorBody::new(ErrorCode::WorkspaceBusy);
+                        busy.message = Some(
+                            "workspace was evicted or its ring replaced while priming — \
+                             no baseline was observed and nothing was acked; transient, retry"
+                                .to_owned(),
+                        );
+                        return Err(Box::new(busy));
+                    }
+                    Locked::Raced(_) => return Ok(false),
                 }
             }
             return Ok(false);

@@ -4231,7 +4231,6 @@ impl Registry {
             }
             None => Ok(None),
         };
-        let ws_root = fs::WorkspaceRoot(workspace.to_path_buf());
         for attempt in 0..2 {
             let (cache, _) = self.cache_within(workspace, rem()?, apply_pending)?;
             let paired = {
@@ -4264,16 +4263,38 @@ impl Registry {
                 ));
             };
             // Bind §6.3 stamps to this exact live ring and fill any cold
-            // (empty) memo OUTSIDE `.meridian/write.lock`.
-            let mut memo = fs::lock_within(&cache, rem()?)?;
-            Self::bind_memo_stamps(&mut memo, Some(Arc::clone(&ring)));
-            if memo.overlay_root().is_err() {
-                let _ = memo.root(&ws_root)?;
+            // (empty) memo OUTSIDE `.meridian/write.lock` and without holding
+            // the memo mutex across the filesystem walk.
+            let unfilled = {
+                let mut memo = fs::lock_within(&cache, rem()?)?;
+                Self::bind_memo_stamps(&mut memo, Some(Arc::clone(&ring)));
+                memo.overlay_root().is_err()
+            };
+            if unfilled {
+                let fill_budget = rem()?.unwrap_or(DOOR_COOKIE_TIMEOUT);
+                self.door_observation_as(workspace, &cache, fill_budget, false)?;
             }
-            drop(memo);
             return Ok((ring, cache));
         }
         unreachable!("loop returns on attempt 1")
+    }
+
+    /// Fill a cold (unfilled) memo OUTSIDE `.meridian/write.lock` without
+    /// holding `Mutex<DomainCache>` across the corpus walk.
+    pub(crate) fn ensure_memo_filled(
+        &self,
+        workspace: &Path,
+        cache: &Arc<Mutex<fs::DomainCache>>,
+        budget: Duration,
+    ) -> io::Result<()> {
+        let unfilled = {
+            let mut memo = fs::lock_within(cache, Some(budget))?;
+            memo.overlay_root().is_err()
+        };
+        if unfilled {
+            self.door_observation_as(workspace, cache, budget, false)?;
+        }
+        Ok(())
     }
 
     /// Lead the workspace's cold entry with no registry-map lock held across
