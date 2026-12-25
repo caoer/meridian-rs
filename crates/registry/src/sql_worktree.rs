@@ -203,7 +203,9 @@ impl Reading {
                 rel.display()
             ))
         };
-        let bytes = std::fs::read(self.root.0.join(rel)).map_err(|e| refuse(e.to_string()))?;
+        let bytes = fs::read_member_nofollow(&self.root.0, rel)
+            .map_err(|e| refuse(e.to_string()))?
+            .ok_or_else(|| refuse("it left while it was read".to_owned()))?;
         if model::leaf_digest(&bytes) != *leaf {
             return Err(refuse("it changed while it was read".to_owned()));
         }
