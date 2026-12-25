@@ -46,7 +46,7 @@
 //! # }
 //! ```
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
@@ -136,6 +136,17 @@ const GIT_FOREIGN_LOCAL_ENV_VARS: &[&str] = &[
     "GIT_CONFIG",
     "GIT_CONFIG_PARAMETERS",
     "GIT_CONFIG_COUNT",
+];
+
+/// Global pathspec environment variables that git rejects as mutually
+/// incompatible (`exit 128`) whenever a plumbing call passes
+/// `GIT_LITERAL_PATHSPECS=1`, `--literal-pathspecs`, or `:(top,literal)`
+/// pathspec magic. Cleared unconditionally in [`Repo::command`].
+const GIT_PATHSPEC_ENV_VARS: &[&str] = &[
+    "GIT_LITERAL_PATHSPECS",
+    "GIT_GLOB_PATHSPECS",
+    "GIT_NOGLOB_PATHSPECS",
+    "GIT_ICASE_PATHSPECS",
 ];
 
 /// One path in an interval that is not the worktree's, as
@@ -900,6 +911,37 @@ impl Repo {
         self.index_bytes_under(paths, &prefix)
     }
 
+    /// The stage-0 index blob oid for each of `paths` (relative to
+    /// [`Repo::root`]), or `None` where the index carries no regular blob entry
+    /// (untracked, removed from the index, unmerged, symlink, or a gitlink
+    /// submodule). Batched through [`Repo::index_entries`] so a workspace below
+    /// the repository top still resolves its repo-relative index entries in one
+    /// `git ls-files` call.
+    ///
+    /// # Errors
+    /// As [`Repo::staged_divergence`].
+    pub fn index_blob_oids(&self, paths: &[&Path]) -> Result<Vec<Option<String>>, GitFail> {
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.require_repo()?;
+        let prefix = self.rev_parse("--show-prefix")?;
+        let full: Vec<String> = paths
+            .iter()
+            .map(|path| format!("{prefix}{}", normalize_rel_str(self.relative(path))))
+            .collect();
+        let staged = self.index_entries(&full)?;
+        Ok(full
+            .iter()
+            .map(|path| {
+                staged
+                    .get(path)
+                    .filter(|entry| entry.is_regular_file)
+                    .map(|entry| entry.oid.clone())
+            })
+            .collect())
+    }
+
     fn staged_divergence_inner(
         &self,
         scope: Option<&[String]>,
@@ -1011,19 +1053,33 @@ impl Repo {
         Ok(out.status.success())
     }
 
-    /// The stage-0 index entries among `paths`, by repo-relative path.
-    /// `:(top,literal)` makes each pathspec repo-root-relative and literal,
-    /// `--full-name` prints repo-relative paths even from a nested root, and
-    /// clearing `GIT_LITERAL_PATHSPECS` keeps the `:(top,literal)` magic active
-    /// when a hook inherits `GIT_LITERAL_PATHSPECS=1` from
-    /// `git --literal-pathspecs commit`.
+    /// The stage-0 index entries among `paths`, by repo-relative path, in ONE
+    /// `git ls-files` call. Deduplicates `paths`, narrows by `:(top,literal)`
+    /// pathspecs for small batches (<= 64 unique paths), and runs one
+    /// unfiltered `ls-files --full-name -s -z` filtered in memory for larger
+    /// sets. `--full-name` prints repo-relative paths even from a nested root,
+    /// and [`Repo::command`] clears inherited global pathspec variables so
+    /// `:(top,literal)` stays active under `git --literal-pathspecs commit`,
+    /// `--glob-pathspecs`, `--noglob-pathspecs`, or `--icase-pathspecs`.
     fn index_entries(&self, paths: &[String]) -> Result<BTreeMap<String, IndexEntry>, GitFail> {
-        let mut cmd = self.command();
-        cmd.env_remove("GIT_LITERAL_PATHSPECS")
-            .env_remove("GIT_ICASE_PATHSPECS");
-        cmd.args(["ls-files", "--full-name", "-s", "-z", "--"]);
+        let mut wanted: HashSet<&str> = HashSet::new();
+        let mut unique: Vec<&str> = Vec::new();
         for path in paths {
-            cmd.arg(format!(":(top,literal){path}"));
+            if wanted.insert(path.as_str()) {
+                unique.push(path.as_str());
+            }
+        }
+        if unique.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let narrow = unique.len() <= 64;
+        let mut cmd = self.command();
+        cmd.args(["ls-files", "--full-name", "-s", "-z"]);
+        if narrow {
+            cmd.arg("--");
+            for path in &unique {
+                cmd.arg(format!(":(top,literal){path}"));
+            }
         }
         let stdout = self.run(cmd, "ls-files -s")?;
         let mut out = BTreeMap::new();
@@ -1036,6 +1092,9 @@ impl Repo {
             let Some((meta, path)) = text.split_once('\t') else {
                 continue;
             };
+            if !narrow && !wanted.contains(path) {
+                continue;
+            }
             let mut fields = meta.split(' ');
             let (Some(mode), Some(oid), Some(stage)) =
                 (fields.next(), fields.next(), fields.next())
@@ -1056,6 +1115,7 @@ impl Repo {
                 IndexEntry {
                     oid: oid.to_ascii_lowercase(),
                     is_repository: mode == "160000",
+                    is_regular_file: mode == "100644" || mode == "100755",
                 },
             );
         }
@@ -1210,6 +1270,9 @@ impl Repo {
     fn command(&self) -> Command {
         let mut cmd = Command::new(&self.program);
         cmd.arg("-C").arg(&self.root).env("LC_ALL", "C");
+        for var in GIT_PATHSPEC_ENV_VARS {
+            cmd.env_remove(var);
+        }
         self.sanitize_git_env(&mut cmd);
         #[cfg(target_os = "linux")]
         if CHILD_PDEATHSIG.load(Ordering::Relaxed) {
@@ -1913,6 +1976,8 @@ struct IndexEntry {
     /// Mode `160000`: a submodule or nested checkout. The oid is a commit of
     /// that repository, which this one's object store does not hold.
     is_repository: bool,
+    /// Mode `100644` or `100755`: a regular file blob (not a symlink or gitlink).
+    is_regular_file: bool,
 }
 
 /// State of one path in the git index for the no-op `filter=annex` check.
@@ -1928,6 +1993,13 @@ fn normalize_rel_bytes(rel: &Path) -> &[u8] {
         .unwrap_or(rel)
         .as_os_str()
         .as_encoded_bytes()
+}
+
+fn normalize_rel_str(mut rel: &Path) -> std::borrow::Cow<'_, str> {
+    while let Ok(stripped) = rel.strip_prefix(".") {
+        rel = stripped;
+    }
+    rel.to_string_lossy()
 }
 
 /// Parse `git config --get-regexp` output for the annex bypass gate: returns
@@ -2150,7 +2222,12 @@ fn plan_inherited_git_env(
     let abs_index = inherited_index_file.map(|raw| absolutize_against(Path::new(raw), cwd));
     let caller_git_dir = match inherited_git_dir {
         Some(raw) => Some(canonical_or_self(&absolutize_against(Path::new(raw), cwd))),
-        None => cwd.and_then(discover_git_dir),
+        None => abs_index
+            .as_deref()
+            .and_then(Path::parent)
+            .filter(|parent| parent.join("HEAD").is_file())
+            .map(canonical_or_self)
+            .or_else(|| cwd.and_then(discover_git_dir)),
     };
     let same_repo = caller_git_dir.as_deref() == Some(repo_git_dir.as_path());
     let index_under_repo = inherited_git_dir.is_none()
@@ -2311,9 +2388,22 @@ mod tests {
             let prog = sleeper.clone();
             let mut child = std::thread::spawn(move || {
                 let repo = Repo::at_with_program(&dir, &prog);
-                let mut cmd = repo.command();
-                cmd.stdout(Stdio::null()).stderr(Stdio::null());
-                cmd.spawn().expect("spawn sleeper")
+                let give_up = Instant::now() + Duration::from_secs(30);
+                loop {
+                    let mut cmd = repo.command();
+                    cmd.stdout(Stdio::null()).stderr(Stdio::null());
+                    match cmd.spawn() {
+                        // A child another test forked while the script was
+                        // open for writing holds it until that child execs.
+                        Err(error)
+                            if error.kind() == io::ErrorKind::ExecutableFileBusy
+                                && Instant::now() < give_up =>
+                        {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        spawned => break spawned.expect("spawn sleeper"),
+                    }
+                }
             })
             .join()
             .expect("join spawner");
@@ -2438,6 +2528,22 @@ mod tests {
         assert_eq!(
             plan_inherited_git_env(&ext, Some(&main_repo), None, Some(OsStr::new(".git/index"))),
             InheritedEnvPlan::IsolateForeign
+        );
+
+        // GIT_DIR unset with explicit GIT_INDEX_FILE inside main_git while cwd
+        // lies inside a mounted foreign repo: main_git owns the index, so ext
+        // must stay isolated.
+        fs::write(main_git.join("HEAD"), "ref: refs/heads/main\n").expect("write HEAD");
+        let main_idx = main_git.join("index");
+        assert_eq!(
+            plan_inherited_git_env(&ext, Some(&ext), None, Some(main_idx.as_os_str())),
+            InheritedEnvPlan::IsolateForeign
+        );
+        assert_eq!(
+            plan_inherited_git_env(&main_repo, Some(&ext), None, Some(main_idx.as_os_str())),
+            InheritedEnvPlan::KeepCommitting {
+                index_file: Some(main_idx),
+            }
         );
 
         let _ = fs::remove_dir_all(&base);

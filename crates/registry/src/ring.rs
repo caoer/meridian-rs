@@ -101,6 +101,9 @@ pub struct WorkspaceRing {
     /// How long priming waits for the flock: [`PRIME_FLOCK_BUDGET`]; tests
     /// shorten it.
     prime_budget: Duration,
+    /// How long a cycle that holds the flock may take to prove it has read the
+    /// disk: [`DETECT_CADENCE`]; tests lengthen it.
+    probe_budget: Duration,
     /// Test-only pause gate for priming's unlocked window: when armed, the
     /// next priming cycle announces itself on the first channel after its
     /// unlocked byte snapshot, then parks on the second — before it takes
@@ -337,6 +340,7 @@ impl WorkspaceRing {
             next_sub: AtomicU64::new(0),
             max_delivered_seq: AtomicU64::new(0),
             prime_budget: PRIME_FLOCK_BUDGET,
+            probe_budget: DETECT_CADENCE,
             #[cfg(test)]
             pause_after_prime_snapshot: Mutex::new(None),
             #[cfg(test)]
@@ -1425,7 +1429,7 @@ impl WorkspaceRing {
         // unwatched-directory look exceeded `DETECT_CADENCE`, keep the 250 ms
         // flock bound and still publish what the unlocked pass already staged
         // (leaving `watch.unread` uncleared because `vouched` is false).
-        let probe = registry.door_observation_probe(&ws_root.0, cache, DETECT_CADENCE);
+        let probe = registry.door_observation_probe(&ws_root.0, cache, self.probe_budget);
         let vouched = matches!(probe, crate::registry::VouchedProbe::Vouched(_));
         let publishable = vouched || matches!(probe, crate::registry::VouchedProbe::LookTimedOut);
         if !full && !publishable {

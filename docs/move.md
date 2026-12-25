@@ -342,26 +342,37 @@ OLD is the last act. A crash before the last act leaves rewritten links naming
 a NEW that does not exist yet: visible as dangling, repaired by running the
 same command again, whose plan finds nothing left to rewrite and performs the
 rename. A crash mid-rewrite leaves some pages rewritten; the re-run rewrites
-the rest. Before committing any referrer that mints a NEW path under `write.lock`, the
-door durably records `(OLD, NEW)`, OLD's valid file identities (pre-commit and,
-when OLD itself is rewritten, its staged temp file's identity), and each
-referring path minting NEW alongside the BLAKE3 digest of its pre-image in a
-per-move entry under `.meridian/move-journal/` (written via temp file +
-`fsync` + atomic `rename` + directory sync, syncing newly created parent
-directories, read non-blocking without following symlinks and propagating
-non-absence I/O errors, aborting before any write if the journal cannot be
-persisted); disambiguation-only rewrites commit ahead of rewrites that mint
-NEW. The entry is removed only after OLD is renamed and its parent directories
-are synced (or on a fresh move's full rollback, never wiping a prior
-interrupted run's entry or another move's entry, and re-stating OLD after
-partial failure/rollback), and stale entries whose OLD vanished or changed
-identity are ignored and pruned. When a retry of the same `(OLD, NEW)` matches
-that entry (verified again under `write.lock`), only recorded paths whose live
-bytes no longer match their recorded pre-image digest are treated as resuming;
-in those paths, a path-bearing link whose spelling is already the full NEW path
-of a page this move carries (and resolves to that page after the move) is kept
-untouched — even when another page whose path ends in NEW's (`x/<NEW>`)
-currently matches it by suffix before NEW exists — while uncommitted files,
+the rest. Before committing any referrer that mints a NEW ambient link path (markdown
+wikilink/embed/frontmatter or `.canvas` text-node wikilink — excluding rooted
+spellings, lock rows, and `.canvas` `file` nodes) under `write.lock`, the
+door durably records `(OLD, NEW)` and each such referring path alongside
+the BLAKE3 digests of its pre-image and post-image in a per-move entry under
+`.meridian/move-journal/` (written via temp file + `fsync` + atomic `rename` +
+directory sync, syncing newly created parent directories, read non-blocking
+without following symlinks and propagating non-absence I/O errors on the
+journal file, aborting before any write if the journal cannot be persisted);
+disambiguation-only rewrites commit ahead of rewrites that mint NEW. Recovery
+never depends on OLD's POSIX inode, so atomic edits (`mrd put`, editor saves,
+or OLD self-rewrites) between interruption and retry never invalidate an active
+journal, nor does an intruder occupying NEW (`taken_while_landing` or an
+intruder-stranded case-only rename). The entry is removed only after OLD is
+renamed and its parent directories are synced (or on a failure rolling back
+with zero admitted prior entries surviving, never wiping a prior interrupted
+run's admitted entries or another move's entry), and stale entries whose OLD
+vanished on disk (with no stranded case-only rename temp) are ignored and
+pruned under `write.lock` by `mrd move`, `mrd remove`, and `mrd create`. When
+a retry of the same `(OLD, NEW)` matches that entry (verified again under
+`write.lock`, including the live digest of each outside-edited entry), a
+recorded path is treated as resuming when its live bytes match its recorded
+post-image digest (or, after an outside edit away from both pre-image and
+post-image, when it carries no remaining ambient link to a moved page that
+would be rewritten or refused under the post-move index — intentionally kept
+links such as aliases, bare names, or unique suffixes never disqualify an
+already-committed file); in those paths, a path-bearing link whose spelling is
+already the full NEW path of a page this move carries (and resolves to that
+page after the move) is kept untouched — even when another page whose path ends
+in NEW's (`x/<NEW>`) currently matches it by suffix before NEW exists — while
+uncommitted files (including outside-edited uncommitted mixed files),
 unrecorded files, and fresh moves still protect legitimate partial-path links
 to `x/<NEW>` under §4. Multi-file atomicity is absent, as `wire §6.5` says of
 every multi-file write, and a rename-first order would have left the origin

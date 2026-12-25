@@ -1290,3 +1290,125 @@ fn inherited_git_dir_isolates_foreign_repo_and_keeps_committing_index() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn git_plumbing_ignores_inherited_glob_noglob_icase_pathspecs() {
+    if let Ok(root) = std::env::var("MRD_TEST_ROW_F_ROOT") {
+        let oid = std::env::var("MRD_TEST_ROW_F_OID").expect("oid");
+        let repo = Repo::at(root);
+        let want = vec![("notes/a.md".to_owned(), Some(b"staged\n".to_vec()))];
+        assert_eq!(
+            repo.staged_divergence_paths(&["notes/a.md".to_owned()])
+                .expect("staged_divergence_paths"),
+            want
+        );
+        assert_eq!(
+            repo.anchored_at_head(&[(oid.as_str(), Path::new("notes/a.md"))])
+                .expect("anchored_at_head"),
+            vec![true]
+        );
+        assert!(
+            repo.blob_oids(&[Path::new("notes/a.md")])[0].is_ok(),
+            "blob_oids"
+        );
+        assert_eq!(
+            repo.index_bytes(&["notes/a.md".to_owned()])
+                .expect("index_bytes"),
+            want
+        );
+        return;
+    }
+
+    let dir = empty_repo();
+    fs::create_dir_all(dir.path().join("notes")).expect("mkdir");
+    write(dir.path(), "notes/a.md", "v1\n");
+    commit(dir.path(), "seed");
+    let head_oid = Repo::at(dir.path())
+        .blob_oid(Path::new("notes/a.md"))
+        .expect("head oid");
+    write(dir.path(), "notes/a.md", "staged\n");
+    git_in(dir.path(), &["add", "notes/a.md"]);
+    write(dir.path(), "notes/a.md", "edited\n");
+
+    let exe = std::env::current_exe().expect("current_exe");
+    for var in [
+        "GIT_GLOB_PATHSPECS",
+        "GIT_NOGLOB_PATHSPECS",
+        "GIT_ICASE_PATHSPECS",
+    ] {
+        let out = Command::new(&exe)
+            .args([
+                "--exact",
+                "git_plumbing_ignores_inherited_glob_noglob_icase_pathspecs",
+                "--nocapture",
+            ])
+            .env("MRD_TEST_ROW_F_ROOT", dir.path())
+            .env("MRD_TEST_ROW_F_OID", &head_oid)
+            .env(var, "1")
+            .output()
+            .expect("spawn child test");
+        assert!(
+            out.status.success(),
+            "child failed under {var}=1:\n{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn index_blob_oids_reads_staged_oids_and_none_for_untracked_or_removed() {
+    let dir = empty_repo();
+    fs::create_dir_all(dir.path().join("ws/notes")).expect("mkdir");
+    write(dir.path(), "ws/notes/a.md", "v1\n");
+    write(dir.path(), "ws/notes/removed.md", "gone\n");
+    commit(dir.path(), "seed");
+
+    write(dir.path(), "ws/notes/a.md", "staged\n");
+    git_in(dir.path(), &["add", "ws/notes/a.md"]);
+    let staged_oid = Repo::at(dir.path())
+        .blob_oid(Path::new("ws/notes/a.md"))
+        .expect("staged oid");
+    write(dir.path(), "ws/notes/a.md", "edited-after-add\n");
+    write(dir.path(), "ws/notes/untracked.md", "untracked\n");
+    git_in(dir.path(), &["rm", "--cached", "-q", "ws/notes/removed.md"]);
+
+    let repo = Repo::at(dir.path().join("ws"));
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("a.md", dir.path().join("ws/notes/link.md")).expect("symlink");
+        git_in(dir.path(), &["add", "ws/notes/link.md"]);
+    }
+    let got = repo
+        .index_blob_oids(&[
+            Path::new("notes/a.md"),
+            Path::new("./notes/a.md"),
+            Path::new("notes/untracked.md"),
+            Path::new("notes/removed.md"),
+        ])
+        .expect("index_blob_oids");
+    assert_eq!(
+        got,
+        vec![Some(staged_oid.clone()), Some(staged_oid), None, None]
+    );
+    #[cfg(unix)]
+    assert_eq!(
+        repo.index_blob_oids(&[Path::new("notes/link.md")])
+            .expect("symlink index_blob_oids"),
+        vec![None]
+    );
+
+    // Past the 64-path narrow threshold: falls back to a single unfiltered
+    // `ls-files --full-name -s -z` and still filters to requested paths.
+    let mut bulk = Vec::new();
+    for i in 0..70 {
+        let rel = format!("notes/bulk-{i:02}.md");
+        write(dir.path(), &format!("ws/{rel}"), &format!("bulk {i}\n"));
+        bulk.push(std::path::PathBuf::from(rel));
+    }
+    git_in(dir.path(), &["add", "ws/notes"]);
+    let refs: Vec<&Path> = bulk.iter().map(std::path::PathBuf::as_path).collect();
+    let bulk_oids = repo.index_blob_oids(&refs).expect("bulk index_blob_oids");
+    assert_eq!(bulk_oids.len(), 70);
+    assert!(bulk_oids.iter().all(Option::is_some));
+}

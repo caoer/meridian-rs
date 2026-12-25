@@ -88,6 +88,10 @@ pub struct Rewrite {
     pub span: ByteSpan,
     pub text: String,
     pub kind: RefKind,
+    /// True for ambient wikilink/embed/frontmatter and `.canvas` text-node
+    /// wikilink rewrites; false for rooted spellings (`RefKind::Rooted` or
+    /// `root:path` wikilinks) and `.canvas` `file` nodes.
+    pub ambient: bool,
     /// The spelling as written.
     pub old: String,
     /// The spelling the door mints.
@@ -382,24 +386,93 @@ fn answer_keys(
     keys
 }
 
-/// [`plan`], kept with what [`Prepared::refresh`] needs.
-#[must_use]
-#[allow(clippy::too_many_lines)]
-pub fn prepare(index: &CorpusIndex, docs: &Docs, canvases: &Canvases, spec: &MoveSpec) -> Prepared {
-    let mapping = mapping_of(docs, spec);
-    // Unmoved pages in path order, then each moved page at its sorted place:
-    // the index a build over the moved tree would make.
+/// Build the post-move index: unmoved pages in path order, then each moved page
+/// at its sorted destination.
+fn build_after_index(docs: &Docs, mapping: &BTreeMap<String, String>) -> CorpusIndex {
     let mut after = CorpusIndex::new();
     for (path, doc) in docs {
         if !mapping.contains_key(path) {
             after.insert(path, doc);
         }
     }
-    for (old, new) in &mapping {
+    for (old, new) in mapping {
         if let Some(doc) = docs.get(old) {
             after.insert_ordered(new, doc);
         }
     }
+    after
+}
+
+/// Among outside-edited journaled paths (`live != pre && live != post`), return
+/// those carrying NO ambient link to a moved page that [`Ctx::decide`] would
+/// rewrite or refuse. Links intentionally kept (`Decision::Keep` — bare names,
+/// frontmatter aliases, or unique suffixes that still resolve to the moved page
+/// under the post-move index) never disqualify an already-committed file. Paths
+/// absent from both `docs` and readable `canvases` are conservatively excluded.
+#[must_use]
+pub fn resolve_edited_resuming(
+    index: &CorpusIndex,
+    docs: &Docs,
+    canvases: &Canvases,
+    spec: &MoveSpec,
+    edited: &BTreeMap<String, String>,
+) -> BTreeSet<String> {
+    let mut admitted = BTreeSet::new();
+    if edited.is_empty() {
+        return admitted;
+    }
+    let mapping = mapping_of(docs, spec);
+    let after = build_after_index(docs, &mapping);
+    let is_unrewritten = |target: &str, src: &str, src_after: &str| {
+        if addr::head_carries_root_separator(target) {
+            return false;
+        }
+        let Some(pre) = index.resolve_linkpath(target, src) else {
+            return false;
+        };
+        let Some(expected) = mapping.get(&pre) else {
+            return false;
+        };
+        let old_base_lc = model::basename_lc(&pre);
+        let renamed_bare = !split_md(target).0.contains('/')
+            && model::link_key(target) == old_base_lc
+            && old_base_lc != model::basename_lc(expected);
+        renamed_bare
+            || after.resolve_linkpath(target, src_after).as_deref() != Some(expected.as_str())
+    };
+    for path in edited.keys() {
+        if let Some(doc) = docs.get(path) {
+            let src_after = mapped(&mapping, path);
+            let has_unrewritten = occurrences(doc)
+                .into_iter()
+                .any(|occ| is_unrewritten(&occ.target, path, &src_after));
+            if !has_unrewritten {
+                admitted.insert(path.clone());
+            }
+        } else if let Some(bytes) = canvases.get(path)
+            && let Ok(raw) = std::str::from_utf8(bytes)
+            && let Some(slots) = canvas::slots(raw)
+        {
+            let src_after = map_string_path(spec, path).unwrap_or_else(|| path.clone());
+            let has_unrewritten = slots
+                .texts
+                .iter()
+                .flat_map(|slot| scan_wikilinks(&slot.value))
+                .any(|link| is_unrewritten(&link.target, path, &src_after));
+            if !has_unrewritten {
+                admitted.insert(path.clone());
+            }
+        }
+    }
+    admitted
+}
+
+/// [`plan`], kept with what [`Prepared::refresh`] needs.
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn prepare(index: &CorpusIndex, docs: &Docs, canvases: &Canvases, spec: &MoveSpec) -> Prepared {
+    let mapping = mapping_of(docs, spec);
+    let after = build_after_index(docs, &mapping);
     let after_keys: BTreeSet<String> = docs.keys().map(|p| mapped(&mapping, p)).collect();
     let destinations: HashSet<String> = mapping.values().cloned().collect();
     let ctx = Ctx {
@@ -473,6 +546,7 @@ pub fn prepare(index: &CorpusIndex, docs: &Docs, canvases: &Canvases, spec: &Mov
                         span: slot.raw.clone(),
                         text: canvas::escape(&new),
                         kind: RefKind::Canvas,
+                        ambient: false,
                         old: slot.value.clone(),
                         new: new.clone(),
                     });
@@ -509,6 +583,7 @@ pub fn prepare(index: &CorpusIndex, docs: &Docs, canvases: &Canvases, spec: &Mov
                                 span,
                                 text: canvas::escape(&new),
                                 kind: RefKind::Canvas,
+                                ambient,
                                 old: link.target.clone(),
                                 new: new.clone(),
                             });
@@ -647,6 +722,7 @@ impl Ctx<'_> {
                             span: occ.slot.clone(),
                             text: new.clone(),
                             kind: occ.kind,
+                            ambient,
                             old: occ.target.clone(),
                             new: new.clone(),
                         });
@@ -700,6 +776,7 @@ impl Ctx<'_> {
                         span: occ.slot.clone(),
                         text: new.clone(),
                         kind: RefKind::Rooted,
+                        ambient: false,
                         old: occ.path.clone(),
                         new,
                     });
