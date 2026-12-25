@@ -181,6 +181,7 @@ pub fn project_response(frame: &mut Value) {
                 // dotted sql.<field> at birth).
                 caps.push(Value::String("sql".to_string()));
                 caps.push(Value::String("sql.snapshot.settled".to_string()));
+                caps.push(Value::String("sql.snapshot.age".to_string()));
                 caps.push(Value::String("sql_worktree".to_string()));
                 // The identity edit shape (§ A.6.6), dotted per §3.2's
                 // field-amendment convention. DISCOVERY only — there is no
@@ -482,6 +483,7 @@ mod tests {
                 "pins",
                 "sql",
                 "sql.snapshot.settled",
+                "sql.snapshot.age",
                 "sql_worktree",
                 "splice.remove",
                 "scoped-guards"

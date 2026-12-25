@@ -8,9 +8,9 @@ use std::sync::{Arc, Mutex};
 use wire::{Edit, EditShape, ErrorCode, HpathSeg, Path, PutAt, Root, SecRef, SpliceFile};
 
 use super::{
-    CreateArgs, GUARDED_READS_IN_HOLD, LockWriteArgs, RemoveArgs, ResidentDoor, SpliceArgs,
-    SpliceSetArgs, WriteCache, before_guarded_fallback_read, before_memo_hold, create_with_cache,
-    lock_write_with_cache, remove_with_guard, splice, splice_set_with_cache,
+    CreateArgs, DoorFeed, GUARDED_READS_IN_HOLD, LockWriteArgs, RemoveArgs, ResidentDoor,
+    SpliceArgs, SpliceSetArgs, WriteCache, before_guarded_fallback_read, before_memo_hold,
+    create_with_cache, lock_write_with_cache, remove_with_guard, splice, splice_set_with_cache,
 };
 use crate::guard::{Origin, Premise, PremiseValue};
 
@@ -604,4 +604,324 @@ fn no_door_waits_past_its_budget_for_the_memo() {
             .count();
         assert_eq!(litter, 0, "{door}: a refused write leaves no temp");
     }
+}
+
+struct RefreshFeed {
+    root: fs::WorkspaceRoot,
+    cache: WriteCache,
+}
+
+impl DoorFeed for RefreshFeed {
+    fn refresh(&self, _if_root: Option<&Root>, _premises: &[Premise]) -> std::io::Result<bool> {
+        self.cache.lock().unwrap().root(&self.root)?;
+        Ok(true)
+    }
+    fn lock<'c>(
+        &self,
+        cache: &'c WriteCache,
+        budget: std::time::Duration,
+    ) -> std::io::Result<fs::MemoGuard<'c, fs::DomainCache>> {
+        fs::lock_within(cache, Some(budget))
+    }
+}
+
+/// Owed `lock_write` `if_root` coverage (`tasks/write-door-one-hold`):
+/// `lock_write_with_cache` must judge `if_root` inside the commit hold —
+/// refusing `RootMismatch` (and leaving the target untouched) when either the
+/// target file or a sibling in the memo moved after the caller's read, and
+/// admitting when `if_root` matches the live head even if the memo was behind
+/// disk before `door.hold`.
+#[test]
+fn lock_write_if_root_judges_live_target_and_memo_in_hold() {
+    // 1. Sibling moves in memo while waiting for hold => stale if_root refuses RootMismatch.
+    let (_dir, root, cache) = ws();
+    let head0 = Root(cache.lock().unwrap().overlay_root().expect("head0").0);
+    let path = Path("area/target.md".into());
+    let rev = wire::NodeRev(
+        crate::load_doc(&root, &path)
+            .expect("load")
+            .root
+            .node_rev
+            .0
+            .clone(),
+    );
+    let reader = Arc::clone(&cache);
+    let sibling = root.0.join("area/sibling.md");
+    before_memo_hold(move || {
+        std::fs::write(&sibling, SIBLING).expect("sibling edit");
+        reader
+            .lock()
+            .unwrap()
+            .absorb_leaf(
+                std::path::Path::new("area/sibling.md"),
+                model::leaf_digest(SIBLING.as_bytes()),
+            )
+            .expect("absorb sibling");
+    });
+    let observe = || cache.lock().unwrap().overlay_root();
+    let args_stale = LockWriteArgs {
+        id: None,
+        path: path.clone(),
+        lock: lock::Lock::new(),
+        actor: None,
+        now: None,
+        if_root: Some(head0),
+        if_file_rev: rev,
+        dry: false,
+    };
+    let err = lock_write_with_cache(
+        &root,
+        None,
+        &args_stale,
+        Some(ResidentDoor {
+            cache: &cache,
+            observe: &observe,
+            sql_world: None,
+            feed: None,
+        }),
+    )
+    .expect_err("stale if_root must refuse lock_write");
+    assert_eq!(err.code, ErrorCode::RootMismatch);
+    assert_eq!(text(&root, "area/target.md"), READ);
+
+    // 2. Target edited on disk (unreported to memo); caller supplies fresh
+    //    if_root matching disk => lock_write's refuse_stale_root refreshes via
+    //    feed instead of falsely refusing against the stale memo, and admits.
+    let (_dir2, root2, cache2) = ws();
+    std::fs::write(root2.0.join("area/target.md"), THEIRS).expect("outside edit");
+    let fresh_root = Root(fs::domain_snapshot(&root2).expect("snap").1.0);
+    let rev2 = wire::NodeRev(
+        crate::load_doc(&root2, &path)
+            .expect("load 2")
+            .root
+            .node_rev
+            .0
+            .clone(),
+    );
+    let feed2 = RefreshFeed {
+        root: root2.clone(),
+        cache: Arc::clone(&cache2),
+    };
+    let observe2 = || cache2.lock().unwrap().overlay_root();
+    let args_fresh = LockWriteArgs {
+        id: None,
+        path,
+        lock: lock::Lock::new(),
+        actor: None,
+        now: None,
+        if_root: Some(fresh_root),
+        if_file_rev: rev2,
+        dry: false,
+    };
+    let out = lock_write_with_cache(
+        &root2,
+        None,
+        &args_fresh,
+        Some(ResidentDoor {
+            cache: &cache2,
+            observe: &observe2,
+            sql_world: None,
+            feed: Some(&feed2),
+        }),
+    )
+    .expect("fresh if_root must admit lock_write even when memo lagged disk");
+    assert_eq!(
+        out.root_after.expect("root_after").0,
+        cache2.lock().unwrap().overlay_root().unwrap().0
+    );
+}
+
+#[cfg(unix)]
+struct WideFeed;
+
+#[cfg(unix)]
+impl DoorFeed for WideFeed {
+    fn refresh(&self, _if_root: Option<&Root>, _premises: &[Premise]) -> std::io::Result<bool> {
+        Ok(true)
+    }
+    fn lock<'c>(
+        &self,
+        cache: &'c WriteCache,
+        budget: std::time::Duration,
+    ) -> std::io::Result<fs::MemoGuard<'c, fs::DomainCache>> {
+        fs::lock_within(cache, Some(budget))
+    }
+}
+
+#[cfg(unix)]
+struct RestoreDirMode(PathBuf);
+
+#[cfg(unix)]
+impl Drop for RestoreDirMode {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+    }
+}
+
+/// Round 6 P1 (`crates/wire-serve/src/write.rs` `resolve_live_scope_token`):
+/// a non-`NotFound` error from `symlink_metadata` on a guarded file premise
+/// (e.g. `EACCES` on an unreadable parent directory) must refuse `Io` whether
+/// `wide` is true or false — never swallow the error into `cached_token` when
+/// `wide == true` or misreport `"became a folder"` (`WorkspaceBusy`) when
+/// `wide == false`.
+#[cfg(unix)]
+#[test]
+fn a_guarded_file_under_unreadable_dir_refuses_io_even_with_wide_guard() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_dir, root, cache) = ws();
+    let sealed_dir = root.0.join("sealed");
+    std::fs::create_dir(&sealed_dir).expect("mkdir sealed");
+    std::fs::write(sealed_dir.join("guarded.md"), "# Guarded\n\nseed.\n").expect("seed guarded");
+
+    let (head, file_tok) = {
+        let mut memo = cache.lock().unwrap();
+        memo.root(&root).expect("re-baseline");
+        let head = memo.overlay_root().expect("head");
+        let fs::ScopeToken::Token(tok) = memo
+            .scope_token(std::path::Path::new("sealed/guarded.md"))
+            .expect("scope_token")
+        else {
+            panic!("expected token for sealed/guarded.md");
+        };
+        (head, tok)
+    };
+
+    let _restore = RestoreDirMode(sealed_dir.clone());
+    std::fs::set_permissions(&sealed_dir, std::fs::Permissions::from_mode(0o000))
+        .expect("chmod 000");
+    assert!(
+        std::fs::symlink_metadata(sealed_dir.join("guarded.md")).is_err(),
+        "PRECONDITION FAILED: sealed/guarded.md still stat-able at mode 000 (running as root?)"
+    );
+
+    let observe = || Ok(head.clone());
+    let wide_feed = WideFeed;
+    let premise = Premise {
+        scope: Some(PathBuf::from("sealed/guarded.md")),
+        value: PremiseValue::Token(file_tok.0),
+    };
+
+    // wide == true: must refuse IoError, never admit using stale cached_token.
+    let mut wide_args = args(premise.clone());
+    wide_args.if_root = Some(Root(head.0.clone()));
+    wide_args.force = true;
+    let err = splice(
+        &root,
+        None,
+        &wide_args,
+        &[],
+        Some(ResidentDoor {
+            cache: &cache,
+            observe: &observe,
+            sql_world: None,
+            feed: Some(&wide_feed),
+        }),
+    )
+    .expect_err("EACCES on guarded file must refuse even when wide == true");
+    assert_eq!(
+        err.code,
+        ErrorCode::IoError,
+        "wide == true must refuse IoError, got {err:?}"
+    );
+    assert_eq!(text(&root, "area/target.md"), READ);
+
+    // wide == false: must refuse IoError, never misreport WorkspaceBusy ("became a folder").
+    let mut narrow_args = args(premise);
+    narrow_args.force = true;
+    let err = splice(
+        &root,
+        None,
+        &narrow_args,
+        &[],
+        Some(ResidentDoor {
+            cache: &cache,
+            observe: &observe,
+            sql_world: None,
+            feed: None,
+        }),
+    )
+    .expect_err("EACCES on guarded file must refuse when wide == false");
+    assert_eq!(
+        err.code,
+        ErrorCode::IoError,
+        "wide == false must refuse IoError (not WorkspaceBusy), got {err:?}"
+    );
+    assert_eq!(text(&root, "area/target.md"), READ);
+}
+
+/// Older P1 (2) beside PR #652 (`crates/wire-serve/src/write.rs`
+/// `absorb_live_leaf`): when a covered target's parent directory becomes
+/// unreadable (`EACCES`) before `door.hold`, `absorb_live_leaf` must refuse
+/// `IoError` and leave the shared `DomainCache` untouched — never swallow
+/// `EACCES` via `regular_file_without_symlinks`, call `memo.absorb_remove`,
+/// drop the live file from `DomainCache`, and misreport `RootMismatch`.
+#[cfg(unix)]
+#[test]
+fn absorb_live_leaf_eacces_refuses_io_without_dropping_file_from_memo() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_dir, root, cache) = ws();
+    let sealed_dir = root.0.join("sealed");
+    std::fs::create_dir(&sealed_dir).expect("mkdir sealed");
+    std::fs::write(sealed_dir.join("target.md"), READ).expect("seed sealed/target.md");
+
+    let (head0, digest0) = {
+        let mut memo = cache.lock().unwrap();
+        memo.root(&root).expect("re-baseline");
+        let head = memo.overlay_root().expect("head0");
+        let digest = memo
+            .leaf_digest(std::path::Path::new("sealed/target.md"))
+            .expect("sealed/target.md leaf digest");
+        (head, digest)
+    };
+
+    let _restore = RestoreDirMode(sealed_dir.clone());
+    let seal_hook_dir = sealed_dir.clone();
+    before_memo_hold(move || {
+        std::fs::set_permissions(&seal_hook_dir, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod 000 before hold");
+    });
+
+    let observe = || Ok(head0.clone());
+    let mut sp = args(Premise {
+        scope: None,
+        value: PremiseValue::Absent,
+    });
+    sp.path = Path("sealed/target.md".into());
+    sp.premises.clear();
+    sp.if_root = Some(Root(head0.0.clone()));
+    sp.force = true;
+
+    let err = splice(
+        &root,
+        None,
+        &sp,
+        &[],
+        Some(ResidentDoor {
+            cache: &cache,
+            observe: &observe,
+            sql_world: None,
+            feed: None,
+        }),
+    )
+    .expect_err("EACCES during absorb_live_leaf must refuse");
+
+    assert_eq!(
+        err.code,
+        ErrorCode::IoError,
+        "EACCES in absorb_live_leaf must refuse IoError, not RootMismatch, got {err:?}"
+    );
+    let mut memo = cache.lock().unwrap();
+    assert_eq!(
+        memo.leaf_digest(std::path::Path::new("sealed/target.md")),
+        Some(digest0),
+        "EACCES must not drop a live file from shared DomainCache"
+    );
+    assert_eq!(
+        memo.overlay_root().expect("memo root").0,
+        head0.0,
+        "shared DomainCache root must stay unchanged on EACCES"
+    );
 }

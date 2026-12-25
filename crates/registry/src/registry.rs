@@ -396,6 +396,10 @@ pub struct Registry {
     /// Singleflight flights for out-of-domain link fallback index walks/patches
     /// per workspace.
     exclusion_flights: PlaneFlights<fs::domain::FallbackIndex>,
+    /// Bounded recent `(fingerprint, SampleStamp)` history per workspace for
+    /// `sql.snapshot.age`, read lock-free of `SqlStore`.
+    snapshot_samples:
+        RwLock<HashMap<PathBuf, std::collections::VecDeque<(String, crate::engine::SampleStamp)>>>,
     /// Strictly-linearizable wave singleflight for read-plane currency floor
     /// sweeps (`currency.floor.*`) so N concurrent callers on a vouch miss
     /// (e.g. `cookie_unproven`) coalesce into at most two unlocked sweeps
@@ -584,7 +588,25 @@ fn park_at(gate: &WorkspaceGate, workspace: &Path) {
 /// refusal exists for. Engine-internal on purpose — the contract publishes
 /// the bound's ORDER, never its value: well under any sane host op deadline
 /// (an MCP client's per-request floor is 10 s), well over a small corpus build.
-const COLD_BUILD_WAIT: Duration = Duration::from_secs(2);
+pub(crate) const COLD_BUILD_WAIT: Duration = Duration::from_secs(2);
+
+fn deadline_would_block() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::WouldBlock,
+        "splice deadline elapsed before commit — nothing was committed; retry",
+    )
+}
+
+fn remaining_budget(deadline: Option<Instant>) -> io::Result<Option<Duration>> {
+    let Some(end) = deadline else {
+        return Ok(None);
+    };
+    let rem = end.saturating_duration_since(Instant::now());
+    if rem.is_zero() {
+        return Err(deadline_would_block());
+    }
+    Ok(Some(rem))
+}
 
 /// §3.2 cold-read state: which workspaces have a background drawer rebuild
 /// running, and the cause of the last rebuild that failed.
@@ -636,6 +658,8 @@ enum WarmFlight<'a> {
     Retry,
     /// A snapshot caller can answer without joining this rebuild.
     Busy,
+    /// The caller's admission deadline elapsed while waiting for this rebuild.
+    TimedOut,
     /// Nobody waits for this caller's work any more: it left the wait.
     Gone(io::Error),
 }
@@ -2366,6 +2390,19 @@ fn resident_update(
     generation
 }
 
+/// Pre-quiesce subscribe preparation sets returned by
+/// [`Registry::prepare_subscribed_rings_unquiesced`].
+#[derive(Debug, Default)]
+pub(crate) struct PreparedRings {
+    /// Unvouchable workspaces whose pre-quiesce walk and reconcile converged;
+    /// settled under `quiesce` via `flush_detect_prewalked` without re-walking.
+    pub(crate) prewalked: std::collections::HashSet<PathBuf>,
+    /// Workspaces that hit a persistent environmental I/O error outside
+    /// `quiesce` (e.g. an unreadable file); skipped under `quiesce` so one
+    /// unprimable workspace does not block succession or re-walk under quiesce.
+    pub(crate) skipped_io: std::collections::HashSet<PathBuf>,
+}
+
 /// Why [`Registry::close_clean_sql_stores`] declined to close open SQL caches
 /// under `quiesce`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2460,6 +2497,7 @@ impl Registry {
             warm_flights_done: Condvar::new(),
             base_flights: PlaneFlights::default(),
             exclusion_flights: PlaneFlights::default(),
+            snapshot_samples: RwLock::new(HashMap::new()),
             floor_flights: WaveFlights::default(),
             cold_fill_flights: WaveFlights::default(),
             base_unproven_flights: WaveFlights::default(),
@@ -2874,6 +2912,19 @@ impl Registry {
     /// # Errors
     /// Canonicalize failure only — the gate itself does no corpus I/O.
     pub fn cold_gate(&self, workspace: &Path) -> io::Result<ColdGate> {
+        self.cold_gate_within(workspace, COLD_BUILD_WAIT)
+    }
+
+    /// As [`Self::cold_gate`], bounding the kicker's wait to `wait` so a write
+    /// door with a remaining admission deadline never outlasts it.
+    ///
+    /// # Errors
+    /// Canonicalize failure only — the gate itself does no corpus I/O.
+    pub(crate) fn cold_gate_within(
+        &self,
+        workspace: &Path,
+        wait: Duration,
+    ) -> io::Result<ColdGate> {
         let canonical = workspace::canonicalize(workspace)
             .map_err(|e| io::Error::new(io::ErrorKind::NotFound, e))?;
         {
@@ -2963,9 +3014,7 @@ impl Registry {
             .unwrap_or_else(PoisonError::into_inner);
         let (mut builds, timeout) = self
             .cold_builds_done
-            .wait_timeout_while(builds, COLD_BUILD_WAIT, |builds| {
-                builds.in_flight.contains(&key)
-            })
+            .wait_timeout_while(builds, wait, |builds| builds.in_flight.contains(&key))
             .unwrap_or_else(PoisonError::into_inner);
         if timeout.timed_out() {
             return Ok(ColdGate::Warming);
@@ -3273,24 +3322,81 @@ impl Registry {
         closed
     }
 
-    /// Pre-quiesce observation warm for subscribed workspaces: run unlocked
-    /// `door_observation` outside `quiesce` (never taking `.meridian/write.lock`)
-    /// so an unordered or untrusted feed pays any slow floor sweep while
-    /// callers keep serving, letting the subsequent quiesced `flush_detect`
-    /// complete within `DRAIN_BOUND`.
-    pub(crate) fn warm_subscribed_observations(&self) {
-        let live: Vec<PathBuf> = {
+    /// Pre-quiesce handover preparation for subscribed / un-redialed workspaces
+    /// (`docs/wire-contract.md` §A.3): probes each live subscribed workspace
+    /// with `cookie_probe` (`doubt_on_timeout: false`, never starting a new
+    /// §6.7 holdoff).
+    ///
+    /// - A live ordered feed in transient §6.7 cookie holdoff (or whose
+    ///   pre-quiesce probe timed out transiently) refuses the try BEFORE
+    ///   `quiesce` (`Err`), holding zero callers.
+    /// - A workspace whose feed cannot vouch without a floor walk (absent or
+    ///   failed watcher, unordered stream, unwatched or lost root, non-holdoff
+    ///   standing doubt, or unwritable `.meridian/cookies`) runs its floor
+    ///   walk and ring reconcile OUTSIDE `quiesce`, and is returned in the
+    ///   `prewalked` set so `flush_subscribed_rings` settles it under `quiesce`
+    ///   from that pre-quiesce memo and ring with no floor walk under `quiesce`.
+    /// - A vouched workspace needs no pre-walk and runs strictly bounded
+    ///   `flush_detect` under `quiesce`.
+    pub(crate) fn prepare_subscribed_rings_unquiesced(&self) -> Result<PreparedRings, String> {
+        let live: Vec<(PathBuf, Arc<crate::ring::WorkspaceRing>)> = {
             let rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
             rings
                 .iter()
                 .filter(|(ws, ring)| ring.needs_handover() && ws.is_dir())
-                .map(|(ws, _)| ws.clone())
+                .map(|(ws, ring)| (ws.clone(), Arc::clone(ring)))
                 .collect()
         };
-        for ws in live {
-            let cache = self.domain_cache(&ws);
-            let _ = self.door_observation(&ws, &cache, DOOR_COOKIE_TIMEOUT);
+        let mut prepared = PreparedRings::default();
+        for (ws, ring) in live {
+            match self.probe_subscribed_vouch(&ws, DOOR_COOKIE_TIMEOUT) {
+                feed::VouchProbe::Vouched => {}
+                feed::VouchProbe::TransientHoldoff => {
+                    return Err(format!(
+                        "subscribed workspace {} feed is in transient cookie holdoff or probe \
+                         timeout; refusing before quiesce",
+                        ws.display()
+                    ));
+                }
+                feed::VouchProbe::NeedsUnquiescedFloor => {
+                    match ring.prepare_unvouchable_unquiesced(&fs::WorkspaceRoot(ws.clone()), self)
+                    {
+                        Ok(_) => {
+                            // If the pre-walk restored a healthy vouchable feed and a
+                            // trusted memo (e.g. absorbed a standing doubt collapse on
+                            // an otherwise healthy watcher whose cookie dir is writable),
+                            // let quiesced settle take the fast vouched `flush_detect`
+                            // path instead of skipping the cookie barrier.
+                            if self.probe_subscribed_vouch(&ws, DOOR_COOKIE_TIMEOUT)
+                                != feed::VouchProbe::Vouched
+                            {
+                                prepared.prewalked.insert(ws);
+                            }
+                        }
+                        Err(e) if e.code == wire::ErrorCode::WorkspaceBusy => {
+                            return Err(format!(
+                                "subscribed workspace {} pre-quiesce unvouchable walk busy ({}); \
+                                 refusing before quiesce",
+                                ws.display(),
+                                e.message.as_deref().unwrap_or("busy")
+                            ));
+                        }
+                        Err(e) => {
+                            // Persistent environmental I/O error (e.g. an unreadable
+                            // member on one workspace) must not block succession of
+                            // healthy workspaces, nor re-walk under quiesce.
+                            timing::say!(
+                                "registry: pre-quiesce unvouchable walk hit persistent error for \
+                                 {} ({e:?}); skipping quiesced flush (may LOSS)",
+                                ws.display()
+                            );
+                            prepared.skipped_io.insert(ws);
+                        }
+                    }
+                }
+            }
         }
+        Ok(prepared)
     }
 
     /// Close every open sql cache that no query or compaction currently holds,
@@ -3567,20 +3673,41 @@ impl Registry {
         &self,
         workspace: &Path,
     ) -> io::Result<(WarmOutcome, Arc<WorkspaceEngine>)> {
-        self.warm_for_read(workspace, false)
+        self.warm_generation_until(workspace, None)
+    }
+
+    /// [`Self::warm_generation`] bounded by an admission `deadline`: every
+    /// internal wait (memo borrow, cookie barrier, floor sweep, warm flight)
+    /// caps itself to what remains and returns [`io::ErrorKind::WouldBlock`]
+    /// if the deadline expires.
+    pub(crate) fn warm_generation_until(
+        &self,
+        workspace: &Path,
+        deadline: Option<Instant>,
+    ) -> io::Result<(WarmOutcome, Arc<WorkspaceEngine>)> {
+        self.warm_for_read_until(workspace, false, deadline)
             .map(|generation| generation.expect("a waiting warm always returns a generation"))
     }
 
     /// A snapshot caller can decline a flight under the same lock that
     /// chooses its leader. A separate preflight check would race a new build.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one loop whose arms share the witness, the prior and the flight; splitting it hides the lock order"
-    )]
     pub(crate) fn warm_for_read(
         &self,
         workspace: &Path,
         allow_snapshot: bool,
+    ) -> io::Result<Option<(WarmOutcome, Arc<WorkspaceEngine>)>> {
+        self.warm_for_read_until(workspace, allow_snapshot, None)
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one loop whose arms share the witness, the prior and the flight; splitting it hides the lock order"
+    )]
+    fn warm_for_read_until(
+        &self,
+        workspace: &Path,
+        allow_snapshot: bool,
+        deadline: Option<Instant>,
     ) -> io::Result<Option<(WarmOutcome, Arc<WorkspaceEngine>)>> {
         let canonical = workspace::canonicalize(workspace)
             .map_err(|e| io::Error::new(io::ErrorKind::NotFound, e))?;
@@ -3600,9 +3727,22 @@ impl Registry {
         // flooring as `no_feed` over a memo the restore already proved. When
         // already published, skip the redundant memo lock.
         if self.published_memo(&canonical).is_none() {
-            drop(self.domain_cache_for_caller(&canonical)?);
+            if let Some(end) = deadline {
+                let rem = end.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return Err(deadline_would_block());
+                }
+                drop(self.domain_cache_within(&canonical, rem)?);
+            } else {
+                drop(self.domain_cache_for_caller(&canonical)?);
+            }
         }
         loop {
+            if let Some(end) = deadline
+                && Instant::now() >= end
+            {
+                return Err(deadline_would_block());
+            }
             // Cheap half (no parse, and no re-read of anything that did not
             // move): the workspace's current content hash at the §6.7 vouched
             // grade — cookie proof + take-and-apply + trusted memo serve the
@@ -3627,12 +3767,17 @@ impl Registry {
             // and a borrow taken before the pass can be that memo, unswept —
             // its leaves are the old root's, and a delta read from it builds
             // the old corpus under the new root's name.
+            let sample_mark = self.live_feed(&canonical).map(|f| f.age_mark());
+            let sample_stamp = crate::engine::SampleStamp::now(sample_mark);
+            let cookie_timeout = deadline.map_or(DOOR_COOKIE_TIMEOUT, |end| {
+                DOOR_COOKIE_TIMEOUT.min(end.saturating_duration_since(Instant::now()))
+            });
             let CurrencyPass {
                 root: fingerprint,
                 cache,
                 observation,
                 ..
-            } = self.currency_pass(&canonical, DOOR_COOKIE_TIMEOUT, |_| ())?;
+            } = self.currency_pass_until(&canonical, cookie_timeout, deadline, |_| ())?;
 
             // Warm + unchanged → done. Nothing is copied out of the memo on
             // this path: it is the hot one, and a 20k-entry clone per currency
@@ -3664,8 +3809,14 @@ impl Registry {
             let flight = if waited_at.contains(&fingerprint) {
                 None
             } else {
-                match self.enter_warm_flight(&canonical, &fingerprint, allow_snapshot) {
+                match self.enter_warm_flight_until(
+                    &canonical,
+                    &fingerprint,
+                    allow_snapshot,
+                    deadline,
+                ) {
                     WarmFlight::Busy => return Ok(None),
+                    WarmFlight::TimedOut => return Err(deadline_would_block()),
                     WarmFlight::Gone(gone) => return Err(gone),
                     WarmFlight::Build(guard) => Some(guard),
                     WarmFlight::Adopted(engine) => {
@@ -3763,6 +3914,7 @@ impl Registry {
                 parsed = Some(docs.len());
                 WorkspaceEngine::eager(Arc::new(index), docs, unserved, fingerprint, leaves)
             };
+            let engine = engine.with_sample_stamp(sample_stamp);
             drop(prior);
             drop(restored);
             building.stop();
@@ -3887,6 +4039,101 @@ impl Registry {
         memo.overlay_root_with_delta(expected_root, delta)
     }
 
+    /// Record the [`crate::engine::SampleStamp`] of a generation committed to
+    /// `workspace`'s SQL cache so concurrent `snapshot: true` queries can
+    /// bound age without taking the `SqlStore` mutex.
+    ///
+    /// Hot no-op syncs where `fingerprint` is already the newest recorded
+    /// entry return under the read lock without canonicalizing or taking the
+    /// write lock; a revert to an earlier fingerprint (`v1 -> v2 -> v1`)
+    /// replaces the stale older entry and promotes it to the back of the ring.
+    pub(crate) fn record_snapshot_sample(
+        &self,
+        workspace: &Path,
+        fingerprint: &str,
+        sample: crate::engine::SampleStamp,
+    ) {
+        const SNAPSHOT_SAMPLE_CAP: usize = 16;
+        {
+            let map = self
+                .snapshot_samples
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            if map
+                .get(workspace)
+                .and_then(|ring| ring.back())
+                .is_some_and(|(fp, _)| fp == fingerprint)
+            {
+                return;
+            }
+        }
+        let canonical =
+            workspace::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+        if canonical != workspace {
+            let map = self
+                .snapshot_samples
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            if map
+                .get(&canonical)
+                .and_then(|ring| ring.back())
+                .is_some_and(|(fp, _)| fp == fingerprint)
+            {
+                return;
+            }
+        }
+        let mut map = self
+            .snapshot_samples
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let ring = map.entry(canonical).or_default();
+        if ring.back().is_some_and(|(fp, _)| fp == fingerprint) {
+            return;
+        }
+        ring.retain(|(fp, _)| fp != fingerprint);
+        if ring.len() >= SNAPSHOT_SAMPLE_CAP {
+            ring.pop_front();
+        }
+        ring.push_back((fingerprint.to_owned(), sample));
+    }
+
+    /// Look up the in-process [`crate::engine::SampleStamp`] recorded for
+    /// `(workspace, fingerprint)` (`None` on a cold reopen).
+    #[must_use]
+    pub(crate) fn snapshot_sample(
+        &self,
+        workspace: &Path,
+        fingerprint: &str,
+    ) -> Option<crate::engine::SampleStamp> {
+        {
+            let map = self
+                .snapshot_samples
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(ring) = map.get(workspace) {
+                return ring
+                    .iter()
+                    .rev()
+                    .find(|(fp, _)| fp == fingerprint)
+                    .map(|(_, s)| *s);
+            }
+        }
+        let canonical =
+            workspace::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+        if canonical == workspace {
+            return None;
+        }
+        let map = self
+            .snapshot_samples
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        map.get(&canonical)?
+            .iter()
+            .rev()
+            .find(|(fp, _)| fp == fingerprint)
+            .map(|(_, s)| *s)
+    }
+
     /// Record that the resident engine of `canonical` stands on
     /// `observation`, when that is newer than what it stood on: true when
     /// it was. Called under `engines`, so a rebuild's install guard and a
@@ -3921,11 +4168,12 @@ impl Registry {
     /// answers [`WarmFlight::Busy`]. Under steady writes the caller's own fold
     /// is usually newer than the running rebuild's, and keying on it would
     /// make the caller run a second rebuild beside the first.
-    fn enter_warm_flight(
+    fn enter_warm_flight_until(
         &self,
         canonical: &Path,
         fingerprint: &model::MerkleRoot,
         allow_snapshot: bool,
+        deadline: Option<Instant>,
     ) -> WarmFlight<'_> {
         let key = (canonical.to_path_buf(), fingerprint.0.clone());
         let mut flights = self
@@ -3940,14 +4188,33 @@ impl Registry {
             #[cfg(test)]
             self.warm_flight_waits.fetch_add(1, Ordering::SeqCst);
             let waiting = timing::op::phase("warm.flight.wait");
-            let (flights, waited) =
-                fs::caller::wait_while(&self.warm_flights_done, flights, |flights| {
-                    flights.live.get(&key) == Some(&held)
-                });
-            drop(flights);
-            waiting.stop();
-            if let Err(gone) = waited {
-                return WarmFlight::Gone(gone);
+            if let Some(end) = deadline {
+                let rem = end.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    waiting.stop();
+                    return WarmFlight::TimedOut;
+                }
+                let (flights, timeout) = self
+                    .warm_flights_done
+                    .wait_timeout_while(flights, rem, |flights| {
+                        flights.live.get(&key) == Some(&held)
+                    })
+                    .unwrap_or_else(PoisonError::into_inner);
+                drop(flights);
+                waiting.stop();
+                if timeout.timed_out() {
+                    return WarmFlight::TimedOut;
+                }
+            } else {
+                let (flights, waited) =
+                    fs::caller::wait_while(&self.warm_flights_done, flights, |flights| {
+                        flights.live.get(&key) == Some(&held)
+                    });
+                drop(flights);
+                waiting.stop();
+                if let Err(gone) = waited {
+                    return WarmFlight::Gone(gone);
+                }
             }
             None
         } else {
@@ -4780,6 +5047,10 @@ impl Registry {
         self.cold_fill_flights.remove(workspace);
         self.base_unproven_flights.remove(workspace);
         self.exclusion_unproven_flights.remove(workspace);
+        self.snapshot_samples
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(workspace);
     }
 
     /// The workspace's published memo and its live feed, entering the
@@ -5481,14 +5752,35 @@ impl Registry {
         cache: &Arc<Mutex<fs::DomainCache>>,
         then: impl FnOnce(&mut fs::DomainCache) -> R,
     ) -> io::Result<(model::MerkleRoot, R, u64)> {
+        self.run_unlocked_floor_sweep_until(ws_root, cache, None, then)
+    }
+
+    fn run_unlocked_floor_sweep_until<R>(
+        &self,
+        ws_root: &fs::WorkspaceRoot,
+        cache: &Arc<Mutex<fs::DomainCache>>,
+        deadline: Option<Instant>,
+        then: impl FnOnce(&mut fs::DomainCache) -> R,
+    ) -> io::Result<(model::MerkleRoot, R, u64)> {
         // Always run disk walks unlocked and retry on baseline invalidation;
         // never fall back to holding `Mutex<DomainCache>` across a full-corpus
         // `memo.root(ws_root)` walk, which stalls concurrent readers, write
         // doors, and seat lookups behind `memo.wait`.
         for _ in 0..Self::MAX_UNLOCKED_SWEEP_ATTEMPTS {
+            let lock_memo = || -> io::Result<fs::MemoGuard<'_, fs::DomainCache>> {
+                if let Some(end) = deadline {
+                    let rem = end.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        return Err(deadline_would_block());
+                    }
+                    fs::lock_within(cache, Some(rem))
+                } else {
+                    fs::lock_memo_for_caller(cache)
+                }
+            };
             let scope = fs::domain::Scope::load(ws_root)?;
             let prep = {
-                let mut memo = fs::lock_memo_for_caller(cache)?;
+                let mut memo = lock_memo()?;
                 memo.prepare_root_sweep(ws_root, scope)
             };
             let output = match prep.run_retaining(ws_root) {
@@ -5507,7 +5799,7 @@ impl Registry {
             };
             #[cfg(test)]
             park_at(&self.pause_in_floor_sweep, &ws_root.0);
-            let mut memo = match fs::lock_memo_for_caller(cache) {
+            let mut memo = match lock_memo() {
                 Ok(memo) => memo,
                 Err(err) => {
                     if fs::is_caller_left(&err) {
@@ -5549,6 +5841,16 @@ impl Registry {
         timeout: Duration,
         then: impl FnOnce(&mut fs::DomainCache) -> R,
     ) -> io::Result<CurrencyPass<R>> {
+        self.currency_pass_until(workspace, timeout, None, then)
+    }
+
+    fn currency_pass_until<R>(
+        &self,
+        workspace: &Path,
+        timeout: Duration,
+        deadline: Option<Instant>,
+        then: impl FnOnce(&mut fs::DomainCache) -> R,
+    ) -> io::Result<CurrencyPass<R>> {
         // Both arms are timed FROM ENTRY, because the floor's cost includes
         // everything the vouched path also pays (barrier, take-and-apply,
         // memo borrow) plus the sweep — two spans that started anywhere else
@@ -5571,10 +5873,24 @@ impl Registry {
         // The outcome is kept UNCOLLAPSED. `None` is "no live feed" — a cold
         // start; `Unproven` is a two-second timeout under contention. Folding
         // both into one bool is what left the floor's rate unattributable.
-        let cookie = feed
-            .as_ref()
-            .map(|feed| feed.cookie_barrier(workspace, timeout));
-        let ((cache, cache_feed), ring) = self.resolve_memo_and_ring(workspace, &|| None)?;
+        if deadline.is_some_and(|end| Instant::now() >= end) {
+            return Err(deadline_would_block());
+        }
+        // A wait cut short by this write's own deadline says nothing about
+        // the stream, so it must not put the whole workspace in doubt.
+        let full = deadline.is_none() || timeout == DOOR_COOKIE_TIMEOUT;
+        let cookie = feed.as_ref().map(|feed| {
+            if full {
+                feed.cookie_barrier(workspace, timeout)
+            } else {
+                feed.cookie_probe(workspace, timeout)
+            }
+        });
+        let left = || deadline.map(|end| end.saturating_duration_since(Instant::now()));
+        if deadline.is_some_and(|end| Instant::now() >= end) {
+            return Err(deadline_would_block());
+        }
+        let ((cache, cache_feed), ring) = self.resolve_memo_and_ring(workspace, &left)?;
         // Never vouch a newly-entered feed with a `Seen` from a replaced feed,
         // while preserving `None` (`FloorTrigger::NoFeed`) on cold starts where
         // no barrier ran.
@@ -5585,16 +5901,17 @@ impl Registry {
         };
         let trigger = {
             let (mut memo, applied, cleanup) = if let Some(feed) = &cache_feed {
+                let budget = remaining_budget(deadline)?;
                 let applying = timing::op::phase("memo.apply");
-                let res = self.apply_pending_and_lock(workspace, &cache, feed, None)?;
+                let res = self.apply_pending_and_lock(workspace, &cache, feed, budget)?;
                 applying.stop();
                 res
             } else {
-                (
-                    fs::lock_memo_for_caller(&cache)?,
-                    None,
-                    feed::ApplyCleanup::default(),
-                )
+                let memo = match remaining_budget(deadline)? {
+                    Some(rem) => fs::lock_within(&cache, Some(rem))?,
+                    None => fs::lock_memo_for_caller(&cache)?,
+                };
+                (memo, None, feed::ApplyCleanup::default())
             };
             Self::bind_memo_stamps(&mut memo, ring);
             let collapse = applied.as_ref().is_some_and(feed::Applied::collapses_doubt);
@@ -5626,10 +5943,35 @@ impl Registry {
         if let Some(feed) = cache_feed.filter(|feed| feed.root_lost()) {
             self.retire_lost_feed(workspace, &feed, &cache);
         }
+        if deadline.is_some_and(|end| Instant::now() >= end) {
+            return Err(deadline_would_block());
+        }
         // The FALLBACK. Coalesced through strictly-linearizable wave
         // singleflight and run with `Mutex<DomainCache>` released across the
         // filesystem walk, stat pass, and mover reads so concurrent readers,
         // write doors, and watch reconciles do not form a `memo.wait` convoy.
+        if deadline.is_some() {
+            let (completed, refused) = trigger.currency();
+            let ws_root = fs::WorkspaceRoot(workspace.to_path_buf());
+            let (root, answer, observation) =
+                match self.run_unlocked_floor_sweep_until(&ws_root, &cache, deadline, then) {
+                    Ok(res) => {
+                        floor_span.stop_as(completed);
+                        res
+                    }
+                    Err(e) => {
+                        floor_span.stop_as(refused);
+                        return Err(e);
+                    }
+                };
+            return Ok(CurrencyPass {
+                root,
+                vouched: false,
+                answer,
+                cache,
+                observation,
+            });
+        }
         self.currency_floor_pass(workspace, cache, trigger, floor_span, then)
     }
 
@@ -5897,6 +6239,34 @@ impl Registry {
         self.vouched_where(workspace, |memo| memo.served_cached() == Some(at))
     }
 
+    /// Bounded [`Self::vouched_quiet`] for middleware `ctx.sql` under a write
+    /// door's admission deadline: uses [`Self::patched_cache_within`] and
+    /// [`fs::lock_within`] so a held memo never parks the fast path past the
+    /// door's remaining budget.
+    pub(crate) fn vouched_quiet_within(
+        &self,
+        workspace: &Path,
+        at: &model::MerkleRoot,
+        budget: Option<Duration>,
+    ) -> io::Result<bool> {
+        let deadline = budget.map(|b| Instant::now() + b);
+        {
+            let feeds = self.feeds.lock().unwrap_or_else(PoisonError::into_inner);
+            if !matches!(feeds.get(workspace), Some(FeedSlot::Live(_))) {
+                return Ok(false);
+            }
+        }
+        let (cache, applied) = self.patched_cache_within(workspace, budget)?;
+        let rem = deadline.map(|end| end.saturating_duration_since(Instant::now()));
+        if rem.is_some_and(|d| d.is_zero()) {
+            return Err(deadline_would_block());
+        }
+        let memo = fs::lock_within(&cache, rem)?;
+        Ok(matches!(applied, None | Some(feed::Applied::Members(0)))
+            && matches!(memo.guard_currency(), fs::stable::GuardCurrency::Trusted)
+            && memo.served_cached() == Some(at))
+    }
+
     /// [`Self::vouched_quiet`] for the detect pre-check: a config can move
     /// the scope and no leaf, so the memo must also stand on the scope the
     /// watch's baseline was taken under, and an unwatched subtree whose probe
@@ -6006,9 +6376,10 @@ impl Registry {
         feed.is_some() && self.stream_ordered(feed.as_deref())
     }
 
-    /// Whether `workspace` currently has a live ordered feed that is not in
-    /// §6.7 cookie holdoff, so `door_observation` can vouch without a full
-    /// floor sweep.
+    /// Whether `workspace` currently has a live ordered feed with no unwatched
+    /// or lost root, no §6.7 cookie holdoff, and no standing doubt collapse, so
+    /// a cookie barrier can vouch without falling to a floor sweep.
+    #[cfg(test)]
     pub(crate) fn feed_can_vouch_now(&self, workspace: &Path) -> bool {
         let feed = {
             let feeds = self.feeds.lock().unwrap_or_else(PoisonError::into_inner);
@@ -6020,7 +6391,64 @@ impl Registry {
         let Some(feed) = feed else {
             return false;
         };
-        self.stream_ordered(Some(&feed)) && !feed.in_cookie_holdoff()
+        self.stream_ordered(Some(&feed)) && feed.vouch_state() == feed::VouchProbe::Vouched
+    }
+
+    /// Whether `workspace` currently has a live ordered feed in transient §6.7
+    /// cookie holdoff.
+    pub(crate) fn feed_in_cookie_holdoff(&self, workspace: &Path) -> bool {
+        let feed = {
+            let feeds = self.feeds.lock().unwrap_or_else(PoisonError::into_inner);
+            match feeds.get(workspace) {
+                Some(FeedSlot::Live(feed)) => Some(Arc::clone(feed)),
+                _ => None,
+            }
+        };
+        feed.is_some_and(|feed| self.stream_ordered(Some(&feed)) && feed.in_cookie_holdoff())
+    }
+
+    /// Pre-quiesce non-collapsing vouch probe for `workspace`.
+    ///
+    /// Inspects the published `(memo, feed)` pair WITHOUT calling
+    /// `domain_cache` (which would drain `s.doubt` into `memo` as a side
+    /// effect). Checks transient §6.7 cookie holdoff first, then
+    /// `feed_can_vouch_now` (`root_unwatched`, `root_lost`, standing doubt),
+    /// then whether the resident memo is already `Untrusted`, before running
+    /// the non-collapsing cookie probe.
+    pub(crate) fn probe_subscribed_vouch(
+        &self,
+        workspace: &Path,
+        timeout: Duration,
+    ) -> feed::VouchProbe {
+        let deadline = Instant::now() + timeout;
+        let rem = || deadline.saturating_duration_since(Instant::now());
+        let Some((cache, Some(feed))) = self.published_memo(workspace) else {
+            return feed::VouchProbe::NeedsUnquiescedFloor;
+        };
+        if !self.stream_ordered(Some(&feed)) {
+            return feed::VouchProbe::NeedsUnquiescedFloor;
+        }
+        // Coordinate with unlocked `feed::apply` in strict lock order
+        // (`apply_gate -> Mutex<DomainCache> -> sync.state`) so a mid-rebaseline
+        // or mid-collapse apply that already called `feed.take()` cannot make
+        // the feed look clean while `memo.guard_currency()` is still `Trusted`.
+        let Ok(apply_guard) = feed.lock_apply(Some(rem())) else {
+            return feed::VouchProbe::TransientHoldoff;
+        };
+        let Ok(memo) = fs::lock_within(&cache, Some(rem())) else {
+            return feed::VouchProbe::TransientHoldoff;
+        };
+        let state = feed.vouch_state();
+        if state != feed::VouchProbe::Vouched {
+            return state;
+        }
+        let memo_trusted = matches!(memo.guard_currency(), fs::stable::GuardCurrency::Trusted);
+        drop(memo);
+        drop(apply_guard);
+        if !memo_trusted {
+            return feed::VouchProbe::NeedsUnquiescedFloor;
+        }
+        feed.probe_vouch_status(workspace, rem().max(Duration::from_millis(1)))
     }
 
     /// The write door's §6.1 door-entry observation. Its floor walks the
@@ -6659,8 +7087,24 @@ impl Registry {
         workspace: &Path,
         timeout: Duration,
     ) -> Option<feed::CookieOutcome> {
+        self.cookie_barrier_as(workspace, timeout, true)
+    }
+
+    /// [`Self::cookie_barrier`] for a caller short of its own time:
+    /// `doubt_on_timeout` false asks the barrier as a probe, whose timeout
+    /// says nothing about the stream ([`feed::WorkspaceFeed::cookie_probe`]).
+    pub(crate) fn cookie_barrier_as(
+        &self,
+        workspace: &Path,
+        timeout: Duration,
+        doubt_on_timeout: bool,
+    ) -> Option<feed::CookieOutcome> {
         let feed = self.live_feed(workspace)?;
-        Some(feed.cookie_barrier(workspace, timeout))
+        Some(if doubt_on_timeout {
+            feed.cookie_barrier(workspace, timeout)
+        } else {
+            feed.cookie_probe(workspace, timeout)
+        })
     }
 
     /// The workspace's `.base` snapshot for one `sql` sync (`base-projection.md`
@@ -7198,7 +7642,7 @@ impl Registry {
     /// appended the newer generation, and an older append would move the pin
     /// back. Latency only: a skipped or failed append leaves the cache where
     /// it was, and the next call's pin check appends as before.
-    fn prewarm_sql(&self, workspace: &Path, engine: &Arc<WorkspaceEngine>) {
+    pub(crate) fn prewarm_sql(&self, workspace: &Path, engine: &Arc<WorkspaceEngine>) {
         if fs::caller::check().is_err() {
             return;
         }
@@ -7219,10 +7663,15 @@ impl Registry {
             let current = self
                 .engine_snapshot(workspace)
                 .is_some_and(|now| Arc::ptr_eq(&now, engine));
-            if !current || guard.is_retired() {
+            if !current || guard.is_retired() || guard.synced_seq() > engine.generation_seq() {
                 return Ok(None);
             }
-            crate::sql_op::append_escalating(self, &mut guard, append)
+            let res = crate::sql_op::append_escalating(self, &mut guard, append);
+            if res.is_ok() {
+                guard.record_synced_seq(engine.generation_seq());
+                self.record_sql_synced_seq(workspace, engine.generation_seq());
+            }
+            res
         });
     }
 
@@ -7343,29 +7792,39 @@ impl Registry {
     /// Force a synchronous pre-handover detect pass on every live subscribed
     /// or un-redialed handover workspace so dirty external edits are classified
     /// and recorded (with `effects` / hook intents) before the handover commits.
-    pub(crate) fn flush_subscribed_rings(&self, deadline: Instant) -> Result<(), String> {
-        let mut live: Vec<(bool, PathBuf, Arc<crate::ring::WorkspaceRing>)> = {
+    ///
+    /// Strictly bounded by `deadline`: workspaces in `prewalked` already ran
+    /// their unvouchable floor walk and reconcile outside `quiesce` and settle
+    /// from their memo + ring without walking disk again; all other workspaces
+    /// run strictly bounded `flush_detect` with `doubt_on_timeout: false`.
+    pub(crate) fn flush_subscribed_rings(
+        &self,
+        deadline: Instant,
+        prepared: &PreparedRings,
+    ) -> Result<(), String> {
+        let live: Vec<(PathBuf, Arc<crate::ring::WorkspaceRing>)> = {
             let rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
             rings
                 .iter()
                 .filter(|(ws, ring)| ring.needs_handover() && ws.is_dir())
-                .map(|(ws, ring)| (self.feed_can_vouch_now(ws), ws.clone(), Arc::clone(ring)))
+                .map(|(ws, ring)| (ws.clone(), Arc::clone(ring)))
                 .collect()
         };
-        // Flush healthy/vouchable workspaces FIRST so an unvouchable
-        // workspace's unavoidable floor walk (> DRAIN_BOUND) cannot starve a
-        // healthy workspace's remaining deadline.
-        live.sort_by_key(|(strict, _, _)| !*strict);
-        for (strict_deadline, ws, ring) in live {
+        for (ws, ring) in live {
+            if prepared.skipped_io.contains(&ws) {
+                continue;
+            }
             let rem = deadline.saturating_duration_since(Instant::now());
-            if strict_deadline && rem.is_zero() {
+            if rem.is_zero() {
                 return Err("flushing subscribed workspace changes".to_owned());
             }
-            if let Err(e) = ring.flush_detect(
-                &fs::WorkspaceRoot(ws.clone()),
-                self,
-                rem.max(Duration::from_millis(1)),
-            ) {
+            let ws_root = fs::WorkspaceRoot(ws.clone());
+            let res = if prepared.prewalked.contains(&ws) {
+                ring.flush_detect_prewalked(&ws_root, self, rem)
+            } else {
+                ring.flush_detect(&ws_root, self, rem)
+            };
+            if let Err(e) = res {
                 if e.code == wire::ErrorCode::WorkspaceBusy {
                     return Err(format!(
                         "flushing subscribed workspace {}: {e:?}",
@@ -7377,7 +7836,7 @@ impl Registry {
                     ws.display()
                 );
             }
-            if strict_deadline && Instant::now() >= deadline {
+            if Instant::now() >= deadline {
                 return Err(format!(
                     "flushing subscribed workspace {} exceeded drain deadline",
                     ws.display()
@@ -7477,6 +7936,10 @@ impl Registry {
             .remove(&key);
         self.sql_synced_seqs
             .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&key);
+        self.snapshot_samples
+            .write()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&key);
         let modules = self
@@ -8071,6 +8534,15 @@ impl Registry {
                 signatures.remove(key);
             }
         }
+        {
+            let mut samples = self
+                .snapshot_samples
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            for key in victims {
+                samples.remove(key);
+            }
+        }
         for key in victims {
             self.floor_flights.remove(key);
             self.cold_fill_flights.remove(key);
@@ -8563,24 +9035,39 @@ mod engine_tests {
     }
 
     /// The head, the engine and the pin all stand at the fold from before the
-    /// edit until something applies the feed. A rule must not be judged on
-    /// that row.
+    /// edit until something applies the feed (or another borrower applied the
+    /// feed without folding, clearing `served` while `served_mirror` still
+    /// holds the old head). A rule must not be judged on that row.
     #[test]
     fn middleware_observes_an_outside_edit_nothing_has_applied() {
-        let home = tempfile::tempdir().unwrap();
-        let reg = registry_in(home.path());
-        let ws = write_ws(home.path(), &[("a.md", "---\nstatus: old\n---\n# A\n")]);
-        let ws = workspace::canonicalize(&ws).unwrap();
-        let query = "SELECT value FROM frontmatter WHERE key = 'status'";
-        crate::sql_op::serve_warm(&reg, &ws, query).unwrap();
-        for status in ["new", "newer"] {
-            fs::write(
-                ws.join("a.md"),
-                format!("---\nstatus: {status}\n---\n# A\n"),
-            )
-            .unwrap();
-            let rows = crate::test_support::resident_query(&reg, &ws, query).unwrap();
-            assert_eq!(rows[0][0].1, policy::SqlValue::Text(status.into()));
+        for applied_by_other in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let reg = registry_in(home.path());
+            let ws = write_ws(home.path(), &[("a.md", "---\nstatus: old\n---\n# A\n")]);
+            let ws = workspace::canonicalize(&ws).unwrap();
+            let query = "SELECT value FROM frontmatter WHERE key = 'status'";
+            crate::sql_op::serve_warm(&reg, &ws, query).unwrap();
+            for status in ["new", "newer"] {
+                fs::write(
+                    ws.join("a.md"),
+                    format!("---\nstatus: {status}\n---\n# A\n"),
+                )
+                .unwrap();
+                if applied_by_other {
+                    let feed = reg.live_feed(&ws).expect("live feed");
+                    assert_eq!(
+                        feed.cookie_barrier(&ws, DOOR_COOKIE_TIMEOUT),
+                        feed::CookieOutcome::Seen
+                    );
+                    drop(reg.domain_cache(&ws));
+                }
+                let rows = crate::test_support::resident_query(&reg, &ws, query).unwrap();
+                assert_eq!(
+                    rows[0][0].1,
+                    policy::SqlValue::Text(status.into()),
+                    "applied_by_other={applied_by_other}"
+                );
+            }
         }
     }
 
@@ -15155,6 +15642,32 @@ mod engine_tests {
                 .0,
             disk,
             "next refresh must observe the reverted D bytes"
+        );
+    }
+
+    /// PR #640 review P1 (`registry.rs:evict`): evicting a workspace must
+    /// remove its `snapshot_samples` entry so a later cold entry never reuses
+    /// an earlier feed's sample stamp or leaks evicted keys.
+    #[test]
+    fn p1_evict_clears_snapshot_samples() {
+        let home = tempfile::tempdir().unwrap();
+        let cache = home.path().join("cache");
+        fs::create_dir_all(&cache).unwrap();
+        let ws_dir = tempfile::tempdir().unwrap();
+        let ws = workspace::canonicalize(ws_dir.path()).unwrap();
+
+        let reg = Registry::new(
+            crate::state::StateStore::new(home.path().join("state.json")),
+            cache,
+            Vec::new(),
+        );
+        reg.record_snapshot_sample(&ws, "b3c:v1", crate::engine::SampleStamp::now(None));
+        assert!(reg.snapshot_sample(&ws, "b3c:v1").is_some());
+
+        reg.evict(std::slice::from_ref(&ws), true);
+        assert!(
+            reg.snapshot_sample(&ws, "b3c:v1").is_none(),
+            "evict must clear snapshot_samples for evicted workspaces"
         );
     }
 }

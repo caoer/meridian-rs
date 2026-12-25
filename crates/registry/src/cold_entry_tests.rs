@@ -434,7 +434,7 @@ fn run_commit_a(
 ) -> model::MerkleRoot {
     use run::executor::{CommitFacts, DeltaSink as _};
     let _flock = fs::WriteLock::acquire(root).unwrap();
-    let opened = sink.opening(root).unwrap();
+    let opened = sink.opening(root, &["a.md"]).unwrap();
     let before = fs::load(root, Path::new("a.md")).unwrap();
     std::fs::write(ws.join("a.md"), body).unwrap();
     let after = fs::load(root, Path::new("a.md")).unwrap();
@@ -469,7 +469,7 @@ fn a_run_that_outlives_an_eviction_takes_no_event_from_the_new_memo() {
     let root = fs::WorkspaceRoot(ws.clone());
     let sink = crate::delta_sink::RingSink::new(&reg, &ws);
     sink.prepare(&root).unwrap();
-    sink.opening(&root).unwrap();
+    sink.opening(&root, &["a.md"]).unwrap();
     reg.rings.lock().unwrap().remove(&ws);
     reg.evict(std::slice::from_ref(&ws), true);
     let sub = reg.subscribe(&ws);
@@ -609,7 +609,7 @@ fn a_run_opening_does_no_cold_entry_and_no_corpus_read_under_flock() {
     let hold_evicted = {
         let _flock = fs::WriteLock::acquire(&root).unwrap();
         let t = Instant::now();
-        let err = sink.opening(&root).unwrap_err();
+        let err = sink.opening(&root, &["a.md"]).unwrap_err();
         let hold = t.elapsed();
         assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
         hold
@@ -633,7 +633,7 @@ fn a_run_opening_does_no_cold_entry_and_no_corpus_read_under_flock() {
     let hold_unfilled = {
         let _flock = fs::WriteLock::acquire(&root).unwrap();
         let t = Instant::now();
-        let err = sink.opening(&root).unwrap_err();
+        let err = sink.opening(&root, &["a.md"]).unwrap_err();
         let hold = t.elapsed();
         assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
         hold
@@ -651,7 +651,7 @@ fn a_run_opening_does_no_cold_entry_and_no_corpus_read_under_flock() {
     let sweeps_after_prepare = cache.lock().unwrap().sweeps();
     assert!(sweeps_after_prepare >= 1);
     let _flock = fs::WriteLock::acquire(&root).unwrap();
-    let opened = sink.opening(&root).unwrap();
+    let opened = sink.opening(&root, &["a.md"]).unwrap();
     assert_eq!(cache.lock().unwrap().sweeps(), sweeps_after_prepare);
     let disk = fs::domain_snapshot(&root).unwrap().1;
     assert_eq!(opened.0, disk.0);
@@ -1008,7 +1008,7 @@ fn ring_sink_opening_error_releases_eviction_pin() {
 
     let sink = crate::delta_sink::RingSink::new(&reg, &ws);
     assert!(
-        sink.opening(&root).is_err(),
+        sink.opening(&root, &["a.md"]).is_err(),
         "opening on unfilled published memo must refuse WouldBlock"
     );
     assert_eq!(
@@ -1033,7 +1033,7 @@ fn ring_sink_aborted_releases_eviction_pin() {
         .unwrap();
 
     let sink = crate::delta_sink::RingSink::new(&reg, &ws);
-    sink.opening(&root).unwrap();
+    sink.opening(&root, &["a.md"]).unwrap();
     assert!(
         reg.floor_victim(&[]).is_none(),
         "successful RingSink::opening pins the workspace until commit or abort"
