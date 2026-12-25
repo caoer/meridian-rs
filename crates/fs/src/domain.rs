@@ -828,10 +828,20 @@ impl Domain {
         if segments.iter().any(|s| dot_segment(s)) {
             return Some(ExclusionReason::DotSegment);
         }
-        // 3. custom ignore — gitignore last-match-wins. `rel` names a FILE
-        //    here (the hash domain is a set of files), so dir-only rules match
-        //    through `matches_file`; dir-context callers (`prunes_dir`) keep
-        //    the raw form.
+        // 3. custom ignore — gitignore last-match-wins. First, if any proper
+        //    ancestor directory is pruned by the tree walk (`prunes_dir`), the
+        //    walk never descends into it, so the file cannot enter the hash
+        //    domain (e.g. a slash-less directory ignore like `"drafts"`).
+        if !self.rules.is_empty() && segments.len() > 1 {
+            for len in 1..segments.len() {
+                if self.prunes_dir_segments(&segments[..len]) {
+                    return Some(ExclusionReason::CustomIgnore);
+                }
+            }
+        }
+        //    `rel` names a FILE here (the hash domain is a set of files), so
+        //    dir-only rules match through `matches_file`; dir-context callers
+        //    (`prunes_dir`) keep the raw form.
         let mut ignored = false;
         for rule in &self.rules {
             if rule.matches_file(&segments) {
@@ -881,6 +891,9 @@ impl Domain {
     /// what the ignore list says about the directory holding them.
     #[must_use]
     pub fn prunes_dir(&self, rel_dir: &Path) -> bool {
+        if self.rules.is_empty() {
+            return false;
+        }
         let segments: Vec<&str> = rel_dir
             .components()
             .filter_map(|c| match c {
@@ -888,20 +901,24 @@ impl Domain {
                 _ => None,
             })
             .collect();
+        self.prunes_dir_segments(&segments)
+    }
+
+    fn prunes_dir_segments(&self, segments: &[&str]) -> bool {
         // Never prune the workspace root itself.
-        if segments.is_empty() {
+        if segments.is_empty() || self.rules.is_empty() {
             return false;
         }
         // Never prune a directory on the way to a reserved path.
         if RESERVED_PATHS
             .iter()
-            .any(|reserved| is_prefix_of_reserved(&segments, reserved))
+            .any(|reserved| is_prefix_of_reserved(segments, reserved))
         {
             return false;
         }
         let mut ignored = false;
         for rule in &self.rules {
-            if rule.matches(&segments) {
+            if rule.matches(segments) {
                 ignored = !rule.negate;
             }
         }
@@ -911,7 +928,7 @@ impl Domain {
         !self
             .rules
             .iter()
-            .any(|rule| rule.negate && rule.could_reinclude_under(&segments))
+            .any(|rule| rule.negate && rule.could_reinclude_under(segments))
     }
 }
 

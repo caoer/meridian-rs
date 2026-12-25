@@ -215,7 +215,7 @@ A connection opens with `hello`: the client names the proto it speaks and itself
   "fingerprint":"b3:74162a12ff0b323b52be37359cf5144fcc254ecf8801958402514a763829b5e9"}}
 ```
 
-`caps` is the complete set; no version sniffing. **v2** and **v3** name two served cap sets, never two constitutions: a frozen v2 session keeps its caps byte-identical, and a negotiated v3 session is pushed the additions this document marks v3-only. Shown: the sixteen-cap core; the daemon's base set (`crates/registry/src/server.rs` `CAPS`) adds `splice.fields`, `run.fields`, `run.ambient` — nineteen (v2 spelling identical minus the fingerprint renames). A negotiated v3 session is pushed twenty-six more: `read`, `check_write`, `splice.plan_edits`, `splice.pin`, `pin-cross-root`, `splice.pin.proof`, `splice.pin.retire`, `splice.set`, `splice.fields`, `splice.create_rev`, `create`, `remove`, `mounts`, `mounts.primary`, `mounts.alias`, `hello.identity`, `script`, `run`, `run.mode`, `run.input`, `walk`, `sql`, `sql.snapshot.settled`, `pins`, `splice.remove`, `scoped-guards` (§A.3/§A.5/§A.6.6/§A.7/§A.8/§A.10/§A.11/§A.13/§5.4). `wire-serve/src/rev.rs` is the authority; a count here that disagrees is this sentence's defect.
+`caps` is the complete set; no version sniffing. **v2** and **v3** name two served cap sets, never two constitutions: a frozen v2 session keeps its caps byte-identical, and a negotiated v3 session is pushed the additions this document marks v3-only. Shown: the sixteen-cap core; the daemon's base set (`crates/registry/src/server.rs` `CAPS`) adds `splice.fields`, `run.fields`, `run.ambient` — nineteen (v2 spelling identical minus the fingerprint renames). A negotiated v3 session is pushed twenty-seven more: `read`, `check_write`, `splice.plan_edits`, `splice.pin`, `pin-cross-root`, `splice.pin.proof`, `splice.pin.retire`, `splice.set`, `splice.fields`, `splice.create_rev`, `create`, `remove`, `mounts`, `mounts.primary`, `mounts.alias`, `hello.identity`, `script`, `run`, `run.mode`, `run.input`, `walk`, `sql`, `sql.snapshot.settled`, `sql_worktree`, `pins`, `splice.remove`, `scoped-guards` (§A.3/§A.5/§A.6.6/§A.7/§A.8/§A.10/§A.11/§A.13/§5.4). `wire-serve/src/rev.rs` is the authority; a count here that disagrees is this sentence's defect.
 
 Field-only amendments are dotted `op.field` strings: `mounts.primary`/`mounts.alias` (the mounts row's primary designation and root alias, §A.5), `splice.fields` (the §A.2.1 middleware passthrough). `pin-cross-root` is a behavior cap on the existing `splice.pin` field (§A.3). `scoped-guards` (a behavior cap, same pattern) covers the whole scoped-premise family: `guards[]` entries' `scope`/`scope_bytes` pairs, the singular `scope` on `splice` (single and set form) and `script`, and the `fingerprint` op's mint arm with its own pair (§4.7, §5.4–§5.7). It is never pushed to a frozen v2 session, and un-negotiated use of any guard-family field refuses `bad_request` at the strict wall. Hello-body `fingerprint` is optional; when present it is the first ambient fingerprint.
 
@@ -434,7 +434,7 @@ Frontmatter-plane write, dry (the `fm_key` node is the full key line: span `[4,1
 **The set form (dotted cap `splice.set`, v3-only; any v3 client holding the cap).** A request MAY carry `files:[{path, edits|plan_edits}, …]` instead of `path` + `edits`/`plan_edits`; strictly one form (`bad_request` at decode when both or neither appear).
 
 - Two or more entries, paths pairwise distinct; one request-level `if_fingerprint` (or `guards[]`, §5.4), `actor`, `now`, `receipt`, `dry`, `force`; per-edit guards inside each entry unchanged; no `pin` (it rides the single form, whose `path` is the pinning page).
-- Batch laws apply per file (one reparse per file). Guard law: §5.1 unchanged — a scope-less `if_fingerprint` is checked first and covers every entry; scoped premises answer the §5.5 Coverage Law at admission.
+- Batch laws apply per file (one reparse per file). Guard law: §5.1 unchanged — a scope-less `if_fingerprint` is checked first and covers every entry in the hash domain (§5.5); scoped premises answer the §5.5 Coverage Law at admission.
 - **The commit is sealed across the set**: every entry validates before any byte lands; one fingerprint advance covers all files plus the receipt; one receipt entry (one anchor, §6.6 checked once) names every file; one Delta (§7.1) carries every file. A validation refusal anywhere lands nothing and names the entry (`files[i]` and its path).
 - Response: `armed` is an array of per-file groups (`[{path, file_rev_after, edits:[…]}, …]`, request order); one `fingerprint_before`/`fingerprint_after` pair; one `seq`.
 - Crash posture, including a failed in-memory restore: §6.5's set paragraph; no journal on any set path.
@@ -669,14 +669,14 @@ The § A.7 field wall (12 → 14: `guards`, `scope`) is this matrix; no fifteent
 Two questions, two laws:
 
 - **Legality:** every addressable node — root, folder, file leaf — and `absent` is a legal premise (§5.4); the engine checks every premise supplied.
-- **Sufficiency (the Coverage Law):** let `W` be the caller-authored write set (every path the caller's own edits publish) and `G` the caller's premise list (no engine premise ever enters `G`). Requiredness holds iff **for every `w` in `W` some `g` in `G` has a scope ancestor-or-self of `w`** (an exact-section or absence premise covering `w` suffices). A premise need not cover every target; one covering none is legal widening — checked, strictest wins, never sufficient alone. Failure refuses `scope_does_not_cover` naming the uncovered caller-authored targets; the engine never promotes to a common ancestor (LCA) or to root.
+- **Sufficiency (the Coverage Law):** let `W` be the caller-authored write set (every path the caller's own edits publish) and `G` the caller's premise list (no engine premise ever enters `G`). Requiredness holds iff **for every `w` in `W` inside the hash domain, some `g` in `G` has a scope ancestor-or-self of `w`** (an exact-section or absence premise covering `w` suffices). A premise need not cover every target; one covering none is legal widening — checked, strictest wins, never sufficient alone. Failure refuses `scope_does_not_cover` naming the uncovered caller-authored targets; the engine never promotes to a common ancestor (LCA) or to root.
 - **Placement:** at transaction/set admission, where complete `W` and `G` exist, before per-member validation or any byte move.
 - **Door scope:** the doors under A.1's pure-write demand, which declare their write set in the request (`splice` in every form, `create`, `remove`). The script door (§ A.7) is admitted by its own law — its commit premise is the engine-computed touch set, which always contains the armed writes, so a guardless pure script passes with an empty `G`, and caller premises there are widening only. Effects doors hold no premise (§ A.8).
 - **Engine-generated writes outside `W`** (the receipt rider, crossing scopes in one commit) are verified by the engine against the live tree at commit; `G` covers the caller-authored targets only.
 
 A content edit's `if_node_rev` is such an exact-section premise, so A.1's demand is unchanged in effect; the set form's natural cover is each target file's own leaf token (one per file, membership-safe within it); a root premise covers every file in the hash domain (today's `if_fingerprint`).
 
-**A file outside the hash domain (§12.1) is covered by its own rev alone.** Its bytes move no fold: the root and every folder stand still when it changes, and its own scope answers `absent` while the file is there. A path that runs through a symlinked directory holds no leaf in the tree either; its own file scope is compared with the live bytes, so there a file token covers too. Any other root, folder or `absent` premise is still checked, and satisfies no demand on such a target. An edit that needs a token and carries none refuses `guard_required`, naming the rev to send.
+**A file outside the hash domain (§12.1) — including a path beneath a pruned directory, through a symlinked directory, or at a symlink leaf — is covered by its own rev alone.** Its bytes hold no leaf in the tree and move no fold: the root and every folder stand still when it changes, and both mint (§4.7) and the write door resolve its own scope to `absent` while the file is there. Any root, folder or own-scope premise is still checked against that truth, and satisfies no demand on such a target. An edit that needs a token and carries none refuses `guard_required`, naming the rev to send.
 
 ### §5.6 `absent`
 
@@ -886,7 +886,7 @@ Reads are idempotent: after a lost answer, re-send freely.
 
 A caller that gives up closes its connection, and that close is the signal: its deadline stays its own and never crosses the wire. The daemon looks at the connection of a request in dispatch at most every 50 ms and, once the peer has closed it, drops the work at the next point where nothing is half done. A half-close (`shutdown(SHUT_WR)`) is no close (§ A.11). A client that stops waiting and keeps the connection open is still a caller, and its request is worked to the end.
 
-- **Which requests:** `run` and every op that writes nothing in the workspace (`toc`, `cat`, `extract`, `read`, `resolve`, `links`, `root`, `diff`, `walk`, `pins`, `check_write`, `sql`). `splice`, `create`, `remove` and `script` run to their own verdict, whoever still waits for it. So does a `run` with a `fire` target, except at a stop: some fires are notices nobody sends again, and the engine cannot tell them from the others. A sender that fires again after no answer may so run a hook twice.
+- **Which requests:** `run` and every op that writes nothing in the workspace (`toc`, `cat`, `extract`, `read`, `resolve`, `links`, `root`, `diff`, `walk`, `pins`, `check_write`, `sql`, `sql_worktree`). `splice`, `create`, `remove` and `script` run to their own verdict, whoever still waits for it. So does a `run` with a `fire` target, except at a stop: some fires are notices nobody sends again, and the engine cannot tell them from the others. A sender that fires again after no answer may so run a hook twice.
 - **Where it ends:** waiting for the resident memo, for the workspace's cold entry, for another call's floor sweep or rebuild, for `write.lock`; between two files or folders of a floor sweep; between two targets of a `run`.
 - **Where it never ends:** from the first byte a `run` target moves, or the child it starts, to the end of that target. Its batch, receipt and frame are whole, and the targets after it do not start. A dropped target leaves what a refused one leaves: nothing in the corpus. A complete `run` carrying a `fire` target already pipelined behind an earlier request on the same connection is still read and executed when the peer closes (while the daemon stays up), while non-fire pipelined requests behind a closed peer are skipped. A generation being rebuilt is finished, and so are a workspace's cold entry (the checkpoint restore and its sweep) and a floor sweep another call waits for: they serve everyone. A departure is never evidence about the corpus: nothing is deleted or re-read because of one.
 - **A daemon that is stopping** answers nobody, so the same requests end at the same points for every caller, a floor sweep others wait for included. Their connections close without an answer (§8.1). Before it releases its lock the daemon takes each served workspace's `write.lock`, for at most 5 s in all, so a batch in its commit is whole when the process ends.
@@ -1267,7 +1267,7 @@ These are **current law**, not optional history. Implementation detail may lag; 
 
 Content-mutating writes on the **wire door** (the daemon socket, the only door, §3.3) require fingerprint match **or** `force`. Guard fields stay **schema-optional**: a guardless frame still **decodes**, and a write with neither fingerprint nor `force` is refused **after decode** as `guard_required` (recovery: `fix`) — a semantic refusal, not a frame rejection. `force` is any client's refuse→rewrite path; MCP is not a separate trust plane. In-process paths (`mrd` without the wire door) are out of scope, not out of trust.
 
-The satisfying set is the §5.4 premise vocabulary: any legal tree token, judged by the Coverage Law at admission. `guard_required` means no premise and no `force`; premises that fail coverage refuse `scope_does_not_cover{uncovered}` (§5.5, §8.2). `if_node_rev` covers its own edit; `if_fingerprint` covers every file in the hash domain. A write to a file outside the hash domain (§12.1) carries its node or file rev, or `force`: with neither it refuses `guard_required`, whatever tree premises ride with it (§5.5).
+The satisfying set is the §5.4 premise vocabulary: any legal tree token, judged by the Coverage Law at admission. `guard_required` means no premise that can cover the target and no `force`; premises on an in-domain target that fail coverage refuse `scope_does_not_cover{uncovered}` (§5.5, §8.2). `if_node_rev` covers its own edit; `if_fingerprint` covers every file in the hash domain. An edit of existing content in a file outside the hash domain (§12.1) carries its node or file rev, or `force`: with neither it refuses `guard_required`, whatever tree premises ride with it (§5.5).
 
 The demand binds every op that lands content by declaring its write set in the request: `splice` in every form with its composed fields (§ A.3/§ A.5), `create`, `remove`. It does not bind the effects lane: `run` (§ A.8) and `script` carrying `effects` (§ A.7) are unguarded by ruling — no CAS premise, no fingerprint requiredness, no synthesized touch-set guard. Execution is something `mrd` cannot bound, so a guard there would promise what it cannot keep. A guard field there refuses `bad_request` at the §3.2 strict wall (inapplicable to the op — § A.8; teaching: §8.2), never `guard_required`, a pure-write-door refusal only. `script` without `effects` satisfies the demand by construction: its commit premise is the engine-computed touch set (§ A.7), caller premises legal as widening. The one-door transport law (§3.3) is untouched — the limit is op scope, not transport scope.
 
@@ -1663,10 +1663,13 @@ renamed, split or deleted, and the row walks red with nothing left to re-pin.
   of the page that minted it, and only a write to that page retires it.
 - **The retire is a guarded write.** It changes existing content, so a wire
   splice carries a premise covering the page (`if_root`, or a scoped premise
-  at the page or an ancestor), or `force`; absent → `guard_required`. A
-  supplied premise is checked as on every splice. It carries no proof:
-  `fingerprint`, `sec_rev` and `vibe` beside `retire` refuse `bad_request` — a
-  retire attests nothing.
+  at the page or an ancestor) when the page is in the hash domain (§12.1), or
+  `force`; absent → `guard_required`. On a page outside the hash domain no
+  tree premise sees it change and a retire carries no rev slot, so a wire
+  retire requires `force` (else `guard_required`, whatever tree premises ride
+  with it). A supplied premise is checked as on every splice. It carries no
+  proof: `fingerprint`, `sec_rev` and `vibe` beside `retire` refuse
+  `bad_request` — a retire attests nothing.
 - **What lands.** The lock re-renders without the row, every sibling row in
   its place; a lock left with no rows stays as the canonical empty block
   (`version: 2`). The target's promoted `^anchor` stays: it is a stable block
@@ -3762,6 +3765,58 @@ the lower rungs. A refused socket whose pidfile is absent, or names no running
 process, or (on Linux) names a process whose executable is not `mrd`, is a
 daemon gone without cleanup, and the lower rungs serve.
 
+#### A.11.1 `sql_worktree` — the same SQL over another checkout of the workspace
+
+A linked git worktree carries nearly the pages of the checkout it was made
+from. This op answers queries about the worktree from the bound workspace's
+projection, with only the pages that differ projected again. It exists for
+`mrd check` in a worktree the daemon does not hold (§ A.13).
+
+- **Request** `{worktree, queries[]}` (strict field wall): `worktree` is the
+  absolute path of a directory on this machine, `queries[]` the statements, one
+  or more, all answered over one reading of the worktree.
+- **Caps**: workspace-bound; v3-only at dispatch, cap `sql_worktree` at op
+  grain; v2 → `unknown_op`.
+- **It holds nothing.** The worktree becomes no workspace: no registration, no
+  watch, no engine, no cache. The overlay lives in connection-private temp
+  tables and goes with the call; `sql.duckdb` is not written for the worktree.
+- **What it reads**: the bound workspace's entry path (§ A.11) supplies a
+  pinned generation. Then the worktree is walked under its own
+  `meridian/domain.md`, every member is read and hashed, and the leaves are
+  compared with the generation's. No stat is trusted.
+- **What it projects again**: every member whose bytes differ or that the
+  generation lacks; and every unchanged page with a link, frontmatter link or
+  pin that spells a name or alias the difference added or took away. A page the
+  worktree lacks answers no row. `link.exclusion` of the unchanged pages is
+  asked again of the worktree's own files, because an ignored or untracked file
+  exists in one checkout and not the other. The `.base` plane is the
+  worktree's own walk, whole.
+- **The rows are those of a cold projection of the worktree**: every face
+  relation answers what an in-process build of the worktree answers
+  (`_meridian_view.as_of_fingerprint` and `base_fold` are the worktree's).
+  `hist.*` stays the bound workspace's history and is outside that claim.
+- **Bound**: past 64 MiB of differing member bytes the op projects nothing and
+  answers `over_limit:true` with no answers. The caller builds the worktree in
+  its own process.
+
+```json
+{"id":15,"op":"sql_worktree","worktree":"/work/wt","queries":["SELECT path FROM doc ORDER BY path"]}
+{"id":15,"ok":true,"body":{
+ "worktree_fingerprint":"b3b:…","differing":2,
+ "answers":[{"columns":[{"name":"path","type":"VARCHAR"}],"rows":[["a.md"],["b.md"]],"row_count":2}]}}
+```
+
+| Field | Law |
+|---|---|
+| `worktree_fingerprint` | the worktree's fold under its own domain |
+| `differing` | members added, changed or absent against the generation |
+| `over_limit` | true when the difference passes the bound; omitted otherwise |
+| `answers[]` | one per query, in request order: `{columns[], rows[], row_count, error?}` with § A.11's cell and error laws. A failing statement fails its own answer alone |
+
+A `worktree` that is not an absolute directory path → `bad_path`; an unreadable
+domain or member → `io_error`; the entry path's refusals are § A.11's. A caller
+that leaves ends its statement, as in § A.11.
+
 ### A.12 Rooted refs at every page-taking door
 
 Every agent-facing door that names a page resolves the agent-plane
@@ -3836,9 +3891,10 @@ second copy of a corpus the daemon already holds. Workspace-bound, as § A.10
   a daemon that accepted the connection is waited on or refuses, and no corpus
   is built beside it. Before attaching a workspace, `mrd check` queries the
   daemon's registered workspace list (`list`) and rides the daemon only when
-  the daemon already holds that workspace; an unregistered workspace (such as
-  a throwaway git worktree) stays in-process so a one-shot check never
-  registers a second corpus, watcher, or SQL store in the shared daemon. When
+  the daemon already holds that workspace; a one-shot check never registers a
+  second corpus, watcher, or SQL store in the shared daemon. A path-scoped
+  check in an unregistered git worktree asks the daemon's held checkout of the
+  same repository for its armed queries through § A.11.1. When
   armed queries fire on a held workspace, `mrd check` runs them through the
   resident daemon's § A.11 `sql` door on its default entry-current lane
   (refusing any non-entry-current state word, a missing `_meridian_view.base_fold`
@@ -3850,7 +3906,8 @@ second copy of a corpus the daemon already holds. Workspace-bound, as § A.10
   when the daemon already holds the workspace. Readings that stay
   in-process: an unscoped staged interval whose index bytes diverge from the
   worktree (the daemon holds worktree bytes), any check on a workspace not
-  already held by the running daemon, and any check when no daemon serves (or
+  already held by the running daemon save the path-scoped one § A.11.1 serves,
+  and any check when no daemon serves (or
   whose daemon lacks the `sql` cap when armed queries fire). Both are decided
   before any corpus is read: the first from git, the second from the armed
   artifact and its pages. `mrd status` reads the rows of the holders the hash

@@ -424,12 +424,15 @@ misses: a multi-file script, a move, a file a tool writes to disk.
   advertises `sql` — verifying the projection's `_meridian_view.base_fold`
   witness is present (failing closed when the base walk did not run or when
   the daemon reports `base_complete: false`) and refusing any non-entry-current
-  state word — or against one `:memory:` projection built from the check's own
-  snapshot when the workspace is not held by the daemon (e.g. a throwaway git
-  worktree), no daemon serves, the daemon lacks `sql`, or an unscoped
-  `--staged` interval diverges from the worktree. Both lanes run the rule's
+  state word. With `-- PATH…` in a git worktree the daemon does not hold, the
+  queries go to the daemon's held checkout of the same repository, which
+  answers them over the worktree's own pages (`wire-contract.md` § A.11.1). In
+  every other case (no such checkout, no daemon, a daemon without the cap, a
+  worktree past that op's bound, an unscoped `--staged` interval that diverges
+  from the worktree) they run against one `:memory:` projection built from the
+  check's own snapshot. Every lane runs the rule's
   SQL verbatim over the same corpus projection (mounts, link-target exclusion,
-  base plane) and apply the same row rules. The result must carry a column
+  base plane) and applies the same row rules. The result must carry a column
   named `path`; `detail` is optional. A result row is the rule's finding only
   where that row's arm root governs its path (`ArmedArtifact::select_at`).
 - **The control.** The path `control:` names is expected among the rows: it

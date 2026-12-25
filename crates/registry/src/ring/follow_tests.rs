@@ -1374,3 +1374,145 @@ fn a_birth_after_a_scope_that_moved_alone_is_told_by_name() {
     );
     assert_eq!(rescopes_on(&world.ring)[seen..], [None]);
 }
+
+/// Cost-shape gate for O(moved) `WorkspaceRing::settle`: after a 1-file
+/// outside edit on a 200-file corpus, a door's settle must touch O(1) leaves
+/// (never enumerating all 200 leaves) and produce the exact same frames and
+/// baseline root as the whole-view path.
+#[test]
+fn settle_after_single_outside_edit_does_not_enumerate_corpus() {
+    const CORPUS_FILES: usize = 200;
+
+    fn run_case(force_whole: bool) -> (usize, Vec<DeltaFrame>, Option<Root>) {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        for i in 0..CORPUS_FILES {
+            std::fs::write(
+                ws.join(format!("p{i:03}.md")),
+                format!("# Page {i}\n\n- item v0 ^t1\n"),
+            )
+            .unwrap();
+        }
+        let mut config = crate::Config::for_cache_root(dir.path().join("cache"));
+        config.socket_path = dir.path().join("daemon.sock");
+        config.state_path = dir.path().join("state.json");
+        let registry = crate::in_process_registry(&config).unwrap();
+        let root = fs::WorkspaceRoot(std::fs::canonicalize(ws).unwrap());
+        let ring = WorkspaceRing::new(&root);
+        ring.follow_whole.store(force_whole, Ordering::SeqCst);
+        ring.prime(&root, &registry).unwrap();
+
+        // One outside edit, absorbed into the resident memo (so memo head moves
+        // past watch.root).
+        let edited = b"# Page 0\n\n- item v1 ^t1\n";
+        std::fs::write(root.0.join("p000.md"), edited).unwrap();
+        let cache = registry.domain_cache(&root.0);
+        {
+            let mut memo = cache.lock().unwrap();
+            memo.absorb_leaf(Path::new("p000.md"), model::leaf_digest(edited))
+                .unwrap();
+        }
+
+        // Write door calls WorkspaceRing::settle under flock.
+        let before = ring.settle_leaves_touched.load(Ordering::SeqCst);
+        let settled_root = ring.settle(&root, &cache, None, None).unwrap();
+        let touched = ring.settle_leaves_touched.load(Ordering::SeqCst) - before;
+        let frames = ring.frames_after(0);
+        let watch_root = ring.state().watch.root().cloned();
+        assert_eq!(
+            watch_root.as_ref().map(|r| r.0.as_str()),
+            Some(settled_root.0.as_str())
+        );
+        (touched, frames, watch_root)
+    }
+
+    let (touched_moved, frames_moved, root_moved) = run_case(false);
+    let (touched_whole, frames_whole, root_whole) = run_case(true);
+
+    assert_eq!(
+        touched_whole, CORPUS_FILES,
+        "whole-view baseline must enumerate all {CORPUS_FILES} leaves"
+    );
+    assert!(
+        touched_moved <= 4,
+        "1-file outside edit settle must not enumerate corpus ({CORPUS_FILES} leaves); touched {touched_moved}"
+    );
+    assert_eq!(touched_moved, 1, "expected exactly 1 leaf touched");
+    assert_eq!(root_moved, root_whole);
+    assert_eq!(frames_moved, frames_whole);
+}
+
+/// Equivalence gate: O(moved) `WorkspaceRing::settle` produces the exact same
+/// frames and baseline state as the full diff across adds, edits, removes,
+/// echo-back reverts, domain rescope, and `follow_blind` fallback.
+#[test]
+fn settle_moved_matches_full_diff_for_adds_edits_removes_echo_and_rescope() {
+    fn run_history(
+        force_whole: bool,
+    ) -> (Vec<DeltaFrame>, Option<Root>, Option<fs::domain::Scope>) {
+        let mut world = World::new(force_whole);
+        let cache = world.registry.domain_cache(&world.root.0);
+
+        // 1. Add + edit + remove + echo-back outside edits absorbed into memo.
+        let born = b"# Born\n\n- item v0 ^t1\n";
+        let edited = b"# a.md\n\n- item v99 ^t1\n";
+        let temp = b"# notes/b.md\n\n- temp ^t1\n";
+        let orig_b = body("notes/b.md", 0);
+        std::fs::write(world.root.0.join("born.md"), born).unwrap();
+        std::fs::write(world.root.0.join("a.md"), edited).unwrap();
+        std::fs::remove_file(world.root.0.join("notes/c.md")).unwrap();
+        {
+            let mut memo = cache.lock().unwrap();
+            memo.absorb_leaf(Path::new("born.md"), model::leaf_digest(born))
+                .unwrap();
+            memo.absorb_leaf(Path::new("a.md"), model::leaf_digest(edited))
+                .unwrap();
+            memo.absorb_remove(Path::new("notes/c.md")).unwrap();
+            // Echo-back: move notes/b.md away and back so leaf_log names it
+            // with its original digest.
+            memo.absorb_leaf(Path::new("notes/b.md"), model::leaf_digest(temp))
+                .unwrap();
+            memo.absorb_leaf(
+                Path::new("notes/b.md"),
+                model::leaf_digest(orig_b.as_bytes()),
+            )
+            .unwrap();
+        }
+        world.ring.settle(&world.root, &cache, None, None).unwrap();
+
+        // 2. Domain config narrowing (drops drafts/*) settled via door.
+        let cfg_rel = fs::domain::DOMAIN_CONFIG_PATH;
+        let cfg_path = world.root.0.join(cfg_rel);
+        std::fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+        std::fs::write(&cfg_path, DOMAIN_CONFIG).unwrap();
+        {
+            let mut memo = cache.lock().unwrap();
+            memo.overlay_config(
+                Path::new(cfg_rel),
+                Some(model::leaf_digest(DOMAIN_CONFIG.as_bytes())),
+                fs::domain::Scope::markdown(DOMAIN_CONFIG),
+            )
+            .unwrap();
+        }
+        world.ring.settle(&world.root, &cache, None, None).unwrap();
+
+        // 3. Door commit after settle.
+        world.files.insert("a.md".to_owned(), 99);
+        world.put("a.md").unwrap();
+
+        let frames = world.ring.frames_after(0);
+        let state = world.ring.state();
+        (
+            frames,
+            state.watch.root().cloned(),
+            state.watch.scope().cloned(),
+        )
+    }
+
+    let (frames_moved, root_moved, scope_moved) = run_history(false);
+    let (frames_whole, root_whole, scope_whole) = run_history(true);
+    assert_eq!(root_moved, root_whole);
+    assert_eq!(scope_moved, scope_whole);
+    assert_eq!(frames_moved, frames_whole);
+}

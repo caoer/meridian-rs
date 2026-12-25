@@ -379,7 +379,7 @@ impl LinkTargetIndex {
     }
 }
 
-fn push_resolution_keys(target: &str, out: &mut Vec<String>) {
+pub(crate) fn push_resolution_keys(target: &str, out: &mut Vec<String>) {
     let key = target.trim().trim_end_matches(".md").to_lowercase();
     let base = key.rsplit('/').next().unwrap_or(key.as_str());
     if base != key {

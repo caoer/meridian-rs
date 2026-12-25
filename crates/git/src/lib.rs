@@ -1151,6 +1151,22 @@ impl Repo {
         Ok(self.absolutize(PathBuf::from(text)))
     }
 
+    /// The top level of every worktree of this repository, the main one first,
+    /// this handle's own included: `git worktree list --porcelain -z`.
+    ///
+    /// # Errors
+    /// As [`Repo::common_dir`].
+    pub fn worktrees(&self) -> Result<Vec<PathBuf>, GitFail> {
+        let mut cmd = self.command();
+        cmd.args(["worktree", "list", "--porcelain", "-z"]);
+        let stdout = self.run(cmd, "worktree list")?;
+        Ok(stdout
+            .split(|b| *b == 0)
+            .filter_map(|line| line.strip_prefix(b"worktree "))
+            .map(|path| PathBuf::from(String::from_utf8_lossy(path).into_owned()))
+            .collect())
+    }
+
     /// The configured `core.hooksPath`, or `None` when the repository leaves it
     /// unset — `git config --get core.hooksPath`, resolved against
     /// [`Repo::root`] when it is relative (git resolves it against the worktree
