@@ -177,7 +177,7 @@ pub fn dot_segment(name: &str) -> bool {
 /// construction. Built once per workspace domain and patched incrementally from
 /// the daemon's event feed so `sql` appends never walk the tree under the
 /// `SqlStore` mutex.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FallbackIndex {
     /// Exact basename → tie-break-sorted rel paths (shared via `Arc<str>` with
     /// `paths` so incremental patches clone references rather than path bytes).
@@ -452,6 +452,56 @@ impl<'a> LinkTargetProbe<'a> {
 #[must_use]
 pub fn build_fallback_index(root: &WorkspaceRoot, domain: &Domain) -> FallbackIndex {
     build_fallback_index_from(root, domain, &Listings::none()).0
+}
+
+/// Every non-dot-segment regular file at or under `rel` that `domain` excludes
+/// (matching [`build_fallback_index`]'s walk rules). Used to expand a changed
+/// directory when incrementally patching a [`FallbackIndex`] for another
+/// checkout.
+#[must_use]
+pub fn excluded_files_under(root: &WorkspaceRoot, domain: &Domain, rel: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Some(rel_str) = normalized_non_dot_rel(rel) else {
+        return out;
+    };
+    let rel_clean = PathBuf::from(rel_str);
+    let abs = root.0.join(&rel_clean);
+    let Ok(meta) = std::fs::symlink_metadata(&abs) else {
+        return out;
+    };
+    if meta.file_type().is_file() {
+        if domain.exclusion(&rel_clean).is_some() {
+            out.push(rel_clean);
+        }
+        return out;
+    }
+    if !meta.file_type().is_dir() {
+        return out;
+    }
+    let mut stack = vec![(abs, rel_clean)];
+    while let Some((dir_abs, dir_rel)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir_abs) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if dot_segment(&name) {
+                continue;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            let child_rel = dir_rel.join(&name);
+            if ft.is_dir() {
+                stack.push((entry.path(), child_rel));
+            } else if ft.is_file() && domain.exclusion(&child_rel).is_some() {
+                out.push(child_rel);
+            }
+        }
+    }
+    out
 }
 
 /// [`build_fallback_index`], listing only the directories that moved since
@@ -986,12 +1036,16 @@ fn is_markdown(p: &Path) -> bool {
     p.extension().is_some_and(|e| e.eq_ignore_ascii_case("md"))
 }
 
-/// Read a file that may legitimately not exist. `None` is absence; every other
-/// I/O failure stays an error rather than degrading into "no config", which
-/// would silently widen the attested surface on an unreadable file.
+/// Read a file that may legitimately not exist without waiting on a FIFO,
+/// socket, or device. `None` is absence; every other I/O failure (including
+/// `ENXIO` for a non-regular file) stays an error rather than degrading into
+/// "no config", which would silently widen the attested surface on an
+/// unreadable file.
 fn read_optional(path: &Path) -> io::Result<Option<String>> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => Ok(Some(text)),
+    match crate::read_regular_nonblock(path) {
+        Ok(bytes) => String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
@@ -1741,5 +1795,57 @@ mod tests {
                 "char arm: {pat:?} against {name:?}"
             );
         }
+    }
+
+    /// A pipe at `meridian/domain.md` or `mdfs_config.yaml` is refused by
+    /// `Scope::load` without waiting (never treated as absent, which would
+    /// widen the hash domain), while a symlink to a regular config file still
+    /// loads.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_as_the_domain_config_is_refused_not_awaited() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+
+        for rel in [DOMAIN_CONFIG_PATH, CONFIG_FILE_NAME] {
+            let dir = tempfile::tempdir().unwrap();
+            let ws = dir.path().to_path_buf();
+            std::fs::create_dir_all(ws.join("meridian")).unwrap();
+            let pipe_path = ws.join(rel);
+            let c = std::ffi::CString::new(pipe_path.as_os_str().as_bytes()).unwrap();
+            // SAFETY: `c` is a NUL-terminated path.
+            assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0);
+            let ws_t = ws.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(Scope::load(&WorkspaceRoot(ws_t)));
+            });
+            let res = rx.recv_timeout(std::time::Duration::from_secs(3));
+            if res.is_err() {
+                let _ = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&pipe_path);
+            }
+            let err = res
+                .unwrap_or_else(|_| panic!("the config pipe {rel} holds Scope::load"))
+                .expect_err("a config pipe must be refused, not treated as absent");
+            assert_eq!(
+                err.raw_os_error(),
+                Some(libc::ENXIO),
+                "{rel}: unexpected error: {err}"
+            );
+        }
+
+        // A symlink to a regular domain config still loads.
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().to_path_buf();
+        std::fs::create_dir_all(ws.join("meridian")).unwrap();
+        let real = ws.join("real-domain.md");
+        std::fs::write(&real, "---\nignore:\n  - \"scratch/**\"\n---\n# Domain\n").unwrap();
+        symlink(&real, ws.join(DOMAIN_CONFIG_PATH)).unwrap();
+        let scope = Scope::load(&WorkspaceRoot(ws)).expect("symlink to regular config loads");
+        assert_eq!(scope.config, Some(DOMAIN_CONFIG_PATH));
+        assert!(!scope.domain.contains(Path::new("scratch/a.md")));
     }
 }

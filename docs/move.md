@@ -50,16 +50,19 @@ Refusals, each exit 1 with nothing written: OLD absent (`file_not_found`); OLD
 reached through a symlinked directory, or spelled in another letter case than
 the disk holds (`bad_path`, naming the on-disk spelling when it lies inside the
 root); an existing ancestor directory of NEW spelled in another letter case
-than the disk holds (`bad_path`, naming the on-disk spelling); any corpus
+than the disk holds (`bad_path`, naming the on-disk spelling); NEW resolving
+outside this workspace through a symlinked directory (`bad_path`); any corpus
 member under OLD whose destination lies outside the hash domain (dot-segment,
 non-markdown, or custom ignore in `meridian/domain.md`, `bad_path`); OLD or NEW
-touching an engine machinery directory (`.git` or `.meridian`
-at any depth, or `meridian` at the root, case-insensitively, `bad_path`); NEW
+touching an engine machinery directory (`.git` or `.meridian` at any depth, or
+`meridian` at the root, case-insensitively, lexically or through a symlinked
+directory, `bad_path`); NEW
 occupied — a file already there, or the into-form landing on an existing path
 (`bad_path`); NEW below a file or broken symlink (`bad_path`); NEW inside OLD
 (lexically, through a symlinked directory, or in another letter case), on
 another filesystem, or equal to OLD (`bad_path`); OLD or NEW under an immutable
-prefix (§6, `bad_path`); the ambiguity class (§5); the workspace write lock
+prefix (lexically or through a symlinked directory, §6, `bad_path`); the
+ambiguity class (§5); the workspace write lock
 still held by another writer at the end of the door's wait for it, or a corpus
 that kept moving under the plan (`workspace_busy`, §8).
 
@@ -150,10 +153,10 @@ inline code (not a link, by the parse's own law).
 
 | the author wrote | the door writes |
 |---|---|
-| the full path (case-insensitively, with or without `.md`) | the new full path |
-| a partial path (carries `/`, not the full path) | the shortest suffix of the new path of at least two segments that resolves uniquely — never a longer path than needed |
+| the full path (case-insensitively, with or without `.md`) | the new full path (or §5 when a sibling of the referring page wins) |
+| a partial path (carries `/`, not the full path) | the shortest suffix of the new path of at least two segments that resolves uniquely — never a longer path than needed (or §5 when even the full path loses to a sibling) |
 | a bare name whose basename the move changed | the new basename, when unique after the move; otherwise §5 |
-| a bare name whose basename did not change | never rewritten — an answer that flipped is §5, not a retarget |
+| a bare name whose basename did not change, or a frontmatter alias | never rewritten — an answer that flipped is §5, not a retarget |
 
 *Uniquely* means the resolver's candidate set for that spelling, read off the
 post-move index, is exactly the moved file — no source-relative tie-break
@@ -166,14 +169,22 @@ the full-path row.
 Two files of one basename make a bare link a coin the resolver decides by rule
 (`pick_source_relative`: the source's own directory, then the shortest path).
 This door never lets the move flip that coin silently. It refuses — exit 1,
-nothing written — when after the move a bare spelling's candidate set would
-hold more than one file AND the move changed that set or that spelling's
-answer: a page renamed onto a basename another page carries, a page moved so
-that a bare link now lands elsewhere, a bare link whose source moved out of the
-directory that decided the pick. Every pair is named — `(source, linkpath,
-candidates[])` — under `ambiguous_ref`, in the `--json` frame beside the error
-and on the human face. A collision the move neither creates nor moves into is
-the corpus's standing state, not this door's finding.
+nothing written — when after the move:
+
+- a bare spelling's candidate set would hold more than one file AND the move
+  changed that set or that spelling's answer: a page renamed onto a basename
+  another page carries, a page moved so that a bare link or frontmatter alias
+  now lands elsewhere, a bare link whose source moved out of the directory that
+  decided the pick; or
+- a path-bearing rewrite's minted full path would resolve to a sibling of the
+  referring page (`x/<NEW>`) instead of the moved file (`<NEW>`), or would mint
+  a bare root-level filename (`<NEW>` without `/`) whose candidate set holds
+  more than one file.
+
+Every pair is named — `(source, linkpath, candidates[])` — under
+`ambiguous_ref`, in the `--json` frame beside the error and on the human face.
+A collision the move neither creates nor moves into is the corpus's standing
+state, not this door's finding.
 
 ## §6 `--immutable PREFIX` (repeatable)
 
@@ -306,9 +317,11 @@ its links. Any such OLD refuses `bad_path` before anything is written, naming
 the real path when it lies inside the root (§2). A symlink at OLD's leaf
 itself (with real ancestor directories) still moves as a symlink.
 
-NEW may lie in a directory reached through a symlink. The corpus walk follows
-none: it finds the file at its real path, so a link that names NEW dangles, the
-census read back counts it so, and the exit is 1.
+NEW may lie in a directory reached through a symlink, provided the canonical
+destination stays inside this workspace root and outside engine machinery
+directories and `--immutable` prefixes (§2). The corpus walk follows no
+symlinks: it finds the file at its real path, so a link that names NEW dangles,
+the census read back counts it so, and the exit is 1.
 
 The in-process consequences are stated, not hidden: there is no seq sink, so
 no Delta is minted and `changes_seq` does not move (the fingerprint does —
@@ -329,9 +342,30 @@ OLD is the last act. A crash before the last act leaves rewritten links naming
 a NEW that does not exist yet: visible as dangling, repaired by running the
 same command again, whose plan finds nothing left to rewrite and performs the
 rename. A crash mid-rewrite leaves some pages rewritten; the re-run rewrites
-the rest. Multi-file atomicity is absent, as `wire §6.5` says of every
-multi-file write, and a rename-first order would have left the origin gone with
-no command that converges.
+the rest. Before committing any referrer that mints a NEW path under `write.lock`, the
+door durably records `(OLD, NEW)`, OLD's valid file identities (pre-commit and,
+when OLD itself is rewritten, its staged temp file's identity), and each
+referring path minting NEW alongside the BLAKE3 digest of its pre-image in a
+per-move entry under `.meridian/move-journal/` (written via temp file +
+`fsync` + atomic `rename` + directory sync, syncing newly created parent
+directories, read non-blocking without following symlinks and propagating
+non-absence I/O errors, aborting before any write if the journal cannot be
+persisted); disambiguation-only rewrites commit ahead of rewrites that mint
+NEW. The entry is removed only after OLD is renamed and its parent directories
+are synced (or on a fresh move's full rollback, never wiping a prior
+interrupted run's entry or another move's entry, and re-stating OLD after
+partial failure/rollback), and stale entries whose OLD vanished or changed
+identity are ignored and pruned. When a retry of the same `(OLD, NEW)` matches
+that entry (verified again under `write.lock`), only recorded paths whose live
+bytes no longer match their recorded pre-image digest are treated as resuming;
+in those paths, a path-bearing link whose spelling is already the full NEW path
+of a page this move carries (and resolves to that page after the move) is kept
+untouched — even when another page whose path ends in NEW's (`x/<NEW>`)
+currently matches it by suffix before NEW exists — while uncommitted files,
+unrecorded files, and fresh moves still protect legitimate partial-path links
+to `x/<NEW>` under §4. Multi-file atomicity is absent, as `wire §6.5` says of
+every multi-file write, and a rename-first order would have left the origin
+gone with no command that converges.
 
 Each rewritten page and canvas is compared with the bytes its plan indexed
 immediately before it is replaced. A file some writer outside the lock changed in that

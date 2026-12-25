@@ -1144,3 +1144,52 @@ fn an_unnameable_leaf_falls_back_to_a_legal_parent_glob() {
         "the unparseable exact spelling must not be printed: {message}"
     );
 }
+
+/// A FIFO at the receipt path must refuse without blocking `executor::apply`
+/// while `WorkspaceLock` (`run.lock`) is held, leaving `run.lock` free for the
+/// next execution.
+#[cfg(unix)]
+#[test]
+fn a_pipe_as_the_receipt_page_refuses_and_frees_run_lock() {
+    let (tmp, root) = workspace();
+    let now = current_root(&root);
+    let receipt_path = tmp.path().join("receipts/2026-07-22.md");
+    std::fs::create_dir_all(receipt_path.parent().unwrap()).unwrap();
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&receipt_path)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let root_call = root.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(apply(
+            &root_call,
+            &Req {
+                effects: &[set_field("status", "done", 0)],
+                caps: write_caps(),
+                observed: now,
+                receipt: Some(receipt_addr(1)),
+            },
+        ));
+    });
+    let res = rx.recv_timeout(std::time::Duration::from_secs(3));
+    let next_lock = run::WorkspaceLock::acquire(&root.0);
+    if res.is_err() {
+        let _ = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&receipt_path);
+    }
+    let err = res
+        .expect("a FIFO at the receipt path holds executor::apply under run.lock")
+        .expect_err("a non-regular receipt page must be refused");
+    assert!(
+        matches!(err, ExecError::Io { .. }),
+        "expected Io refusal for FIFO receipt page, got: {err:?}"
+    );
+    drop(next_lock.expect("run.lock must be free after FIFO receipt refusal"));
+}

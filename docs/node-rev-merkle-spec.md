@@ -476,7 +476,10 @@ in-place edit still refuses.
    no-follow walk is a directory-fd `openat(O_NOFOLLOW)` per component **from
    the workspace root down**: every component below the root refuses a symlink.
    The open never waits: a pipe, a socket or a device under a member's name is
-   no member, and is refused.
+   no member, and is refused — both on the no-follow walk (`open_nofollow`) and
+   on named, domain-config, and write-lock reads (`read_regular_nonblock`,
+   which keeps following symlinks to regular files while refusing any
+   non-regular target with `ENXIO`).
    The root — trust anchor, not member — opens as the caller named it, symlinks
    in its own prefix followed; production roots are canonical at bind
    (`workspace::canonicalize`).
@@ -794,14 +797,23 @@ engine-side.
 | a dirty path that cannot be read and is not absent | no digest can be derived; the memo keeps its baseline, so a write door that already took its chain head can still commit, and the next pass is the full stat sweep, which reads the path or refuses naming it |
 | watcher instance change | one labeled re-baseline (1.45 s cold / 160 ms warm, measured) |
 
-  FSEvents names neither side of a rename nor that the path was a directory: a
-  renamed path that is gone is a departed prefix.
+  FSEvents and the helper say neither which side of a rename a path is, so a
+  renamed path that is gone or replaced by a file (and a `Remove(Any)` in the
+  same states) is a departed prefix unless the event carries the plain-file
+  node kind (`FSEVENT_FILE_INFO` on FSEvents, `wire::Node::File` on the
+  helper): plain-file atomic saves spend no prefix slot, while a directory
+  moved out (even if replaced by a file before admission) still drops its
+  members.
   A row that records a prefix checks that directory as a whole, and can meet a
   sweep that is still running and has read a file there which is gone since and
-  which no event names. The apply then also lists the directory as it is on
-  disk, and once the whole take is applied the sweep's commit leaves everything
-  under it to that check and brings the rest. An apply that gives up on a loss
-  takes nothing from the sweep: it answers with what it read, unvouched.
+  which no event names. The apply then also lists each prefix that is a
+  directory now for its markdown members (skipping symlinks as the domain walk
+  does, refusing unreadable/unsearchable directories and non-UTF-8 names,
+  bounded by a take-wide entry budget and `DIRTY_CAP` distinct pages across the
+  take's paths, held members and listed files), and once the whole take is
+  applied the sweep's commit leaves everything under it to that check and
+  brings the rest. An apply that gives up on a loss takes nothing from the
+  sweep: it answers with what it read, unvouched.
   The watcher never restarts across a rescan; a rebuilt index commits by swap.
   Self-echo dedupe is a cost saving only: overlay idempotence is the
   correctness. Closing a taken sweep-rung doubt (or a failed re-baseline)
@@ -817,6 +829,23 @@ engine-side.
   look (`enter_unlisted`) notes that directory as a concurrent prefix for any
   in-flight unlocked sweep, so a file read by that sweep and deleted before
   the look is never committed back as trusted.
+- **Take-and-apply lock grain.** Taking the feed's pending set and committing
+  its result into the resident memo stay atomic to every §6.7 voucher through
+  a per-feed apply gate (`WorkspaceFeed::apply_gate`), never by holding
+  `Mutex<DomainCache>` across disk I/O. Lock order is strictly
+  `(optional write flock) -> apply_gate -> Mutex<DomainCache> -> feed.state`,
+  and write-door callers bound both waits under one door budget. Between
+  prepare and commit, `Mutex<DomainCache>` stays free across member reads,
+  `lstat`s, leaf hashing, domain-config echo checks, and `Rung::Rebaseline`'s
+  `fresh.root` rebuild; any write door that lands concurrently updates the
+  memo without blocking on the apply gate. Before dropping `Mutex<DomainCache>`,
+  prepare arms the memo's concurrent-overlay tracker (`active_sweeps` /
+  `recent_overlay_paths`) and records the memo's identity and sequence numbers;
+  commit skips any path concurrently overlaid by a write door (preserving the
+  newer overlay and re-queuing the path for verification on the next pass),
+  retries on a concurrent floor sweep or membership change, and rolls any
+  uncommitted taken pending set back into the feed before releasing the apply
+  gate if a bounded commit lock expires.
 - **Idle re-check — suspicious-only, no timer.** Re-checks run only on a named
   doubt — a cause in the ladder above, a failed spot check (vouch failure), a
   cookie timeout, an outside edit of the domain config (§6.7) — and may ride a guard-path touch. Zero background
@@ -1873,7 +1902,7 @@ Two grades, bound to their consumers:
 | warm read pass — read family, `sql`, `script` entry (`Registry::warm_or_build`, cheap half) | engine current now? | current-as-of-the-question | cookie barrier (with its look at any unwatched subtree, §6.4) → take-and-apply → `Trusted` → overlay fold (`Registry::currency_refresh`); floor on a named miss. The barrier makes the stamp current for the ambient premise tokens a read mints (`wire-contract.md` §5.4 and its §2 mint law); it costs one sentinel write plus delivery, bounded by the door cookie budget |
 | `wire-contract.md` § A.11 post-result `live` | did the corpus move past the rows? | current-as-of-the-question | same call, same vouch |
 | `wire-contract.md` §4.7 scoped mint (`fingerprint {scope}`) | the scope's token now? | current-as-of-the-question | **file scope:** computed directly from that record's settled bytes (`model::leaf_digest`) and `Domain::load`'s version (`fs::file_scope_token`), without acquiring the workspace memo lock or running a whole-tree currency pass — byte-identical to `DomainCache::scope_token`. **folder scope** (and bare root mint): same call, same vouch; the scope folds from the memo under its lock (`Registry::currency_refresh_with`). A mint is a premise a write door re-checks at door grade, so it needs no grade above the read family's |
-| wire write door `root_before` (`splice`, `splice_set`, `create`, `remove`) | §6.1 commit-instant chain head | chain head + record bytes | `DoorPlane::chain_head` reads the resident memo's folded head at the commit instant without a cookie barrier or whole-tree walk (seeding once on a cold memo); a root or folder premise first refreshes the memo right before the flock and applies pending changes in the commit's one memo hold (§6.1; `remove` instead makes a vouched or floor observation under the flock on every attempt, §6.8), file-scoped premises check the file's live bytes on disk, and premise-less writes re-verify their pre-lock loaded bytes under the commit lock (refusing `write_conflict` on drift). `root_after` is the commit's own overlay |
+| wire write door `root_before` (`splice`, `splice_set`, `create`, `remove`) | §6.1 commit-instant chain head | chain head + record bytes | `DoorPlane::chain_head` reads the resident memo's folded head at the commit instant without a cookie barrier or whole-tree walk, and never walks under the flock: a memo that holds no observation is seeded right before the flock (`Registry::door_pair_within` / `ensure_memo_filled`, and `DoorFeed::refresh` when called), and one still without refuses `workspace_busy`; a root or folder premise first refreshes the memo right before the flock and applies pending changes in the commit's one memo hold (§6.1; `remove` always runs a bounded vouched observation under the flock, never a walk — on a stream that does not prove order, and on its last attempt, it first runs the full observation right before the flock and settles what the feed delivered since under the flock, with a degraded window for non-daemon writers on failed or unordered streams where no in-flock barrier exists, §6.8), file-scoped premises check the file's live bytes on disk, and premise-less writes re-verify their pre-lock loaded bytes under the commit lock (refusing `write_conflict` on drift). `root_after` is the commit's own overlay |
 | `script` commit leg and run plane delta-mint bracket `root_before` | the settled chain head after the §6.1 door-entry observation | unlocked premise guard + bounded vouched probe under flock | when `if_root` or a folder/root-scoped premise is carried, the door runs `Registry::door_observation` (`DoorFeed::refresh`) UNLOCKED right before acquiring `.meridian/write.lock` (so whole-tree premises never false-pass on an unvouched or unordered feed while keeping floor sweeps strictly off the write lock). Under `.meridian/write.lock`, `DoorPlane::observe` runs only the bounded vouched probe (`Registry::door_observation_vouched`, recording `door.vouched` or `door.unvouched`; skipped on unordered streams per §6.4) and settles small deltas inline — never running a full-corpus floor sweep under `.meridian/write.lock`. The bracket's `root_after` is the commit's own overlay |
 | prewarm quiet check | may this sweep be skipped? | latency-only | O(1), no cookie: nothing pending after take-and-apply, memo `Trusted`, cached served fold == the engine's stamp. `domain_stat_signature` walk survives only with no live feed (`FeedSlot::Failed`), under the quiet backoff |
 | `wire-contract.md` §4.7 detect pre-check (`WorkspaceRing::detect`) | root or scope moved since baseline? | latency-only + fallback clock | the same O(1) quiet check through the shared memo, against the baseline's root and its scope: a config can move the scope and no leaf. §6.6's poll survives: even under a quiet vouch the backstop runs once per `DETECT_FLOOR_CADENCE` (30 s) — the push plane's guard against silent capture loss. The backstop is a stat pass that holds no memo lock across its I/O: it snapshots the memo's member keys under the lock (`DomainCache::backstop_snapshot`), walks and stats the domain unlocked, reads bytes only for members the floor would not trust on a key match (`fs::backstop_movers`), and hands every disagreement to the feed as a dirty hint (§6.4 additional-feed door). It re-reads the domain config unlocked first; a config the memo has not observed (including a non-member legacy config, which raises no member event) marks `vouch-failure`, and the observation becomes the full sweep. The cycle's vouched observation then applies the hints at O(dirty). A hint only adds work and never grants trust. Without a live feed there is nothing to hint into, and the backstop is the true floor, as before. A floor held under the shared memo on a 63k-member root parks every reader for the whole sweep |
@@ -1995,8 +2024,9 @@ member's bytes per external batch — measured ~1/s under foreign writes.
   there (`WatchState::behind`), and its body is read later: bodies lag, leaves
   do not.
 - On a moved root or a moved scope the steady-state detect cycle mints the frame
-  UNLOCKED before taking the workspace flock: it reads the memo pair under one
-  lock hold, copies only the lightweight baseline entry handles for movers under
+  UNLOCKED before taking the workspace flock: it takes an `O(1)` `LeafSnapshot`
+  plus root and scope under one brief memo lock hold (`raw_observation_at`) and
+  materializes the `String`-keyed view after releasing `Mutex<DomainCache>`, copies only the lightweight baseline entry handles for movers under
   a brief ring-state lock, and runs verified disk reads, `RawStore` retention,
   wire classification, and batched armed reaction hook evaluation (`ArmedBatch`,
   parsing the armed artifact and each firing rule page at most once per batch)
@@ -2010,7 +2040,10 @@ member's bytes per external batch — measured ~1/s under foreign writes.
 - A write door's settle step (`WorkspaceRing::settle`) brings the watch root onto
   the memo before the commit's bytes land. It classifies movers in `O(moved)`
   via `DomainCache::root_moves_plan` (`WatchState::step_moved`) without cloning
-  the full leaf map under the memo lock, falling back to an `O(1)`
+  the full leaf map under the memo lock — including after an overlapped commit
+  whose `chain_root` differs from the memo's served root, because `chain_root`
+  records the folded root alongside its ahead paths in the root-history table —
+  falling back to an `O(1)`
   `LeafSnapshot` materialized off the memo lock only when the watch root is
   outside the leaf-change log or carries blind entries. An outside change of at
   most 16 movers
@@ -2035,7 +2068,9 @@ member's bytes per external batch — measured ~1/s under foreign writes.
   does, never the disk. Where only an outside hand took them, the step that tells
   the taking still holds the older body and compares with that. So while a place is
   open no lagging body is read ahead, and once one is told, the later steps and
-  the watch that lagged on its old body lag on its new one. Which of the two
+  the watch that lagged on its old body lag on its new one. A file off the disk that nobody
+  told a change of, one saved in place, keeps the place open for up to four
+  cycles: its bytes may come back, and no step would follow then. Which of the two
   it was is asked after the read and under the workspace flock, so no commit is
   between its rename and its record; that is the one thing the late mint asks
   for under it, and only when a file was overtaken.

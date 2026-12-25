@@ -190,6 +190,15 @@ pub fn load_doc(root: &fs::WorkspaceRoot, path: &Path) -> Result<model::Document
                 ));
                 err
             }
+            _ if fs::is_non_regular_error(&e) => {
+                let mut err = ErrorBody::new(ErrorCode::IoError);
+                err.cause = Some(format!(
+                    "{} is not a regular file (pipe, socket, or device) — nothing was served and \
+                     nothing was written; replace or remove it, or choose another path",
+                    path.0
+                ));
+                err
+            }
             _ => {
                 let mut err = ErrorBody::new(ErrorCode::IoError);
                 err.cause = Some(e.to_string());

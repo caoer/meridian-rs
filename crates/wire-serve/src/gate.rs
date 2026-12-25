@@ -947,4 +947,98 @@ mod scenarios {
             "the marker floor is structural, not a force-escapable binding break: {d:?}"
         );
     }
+
+    #[cfg(unix)]
+    fn make_fifo(path: &std::path::Path) {
+        if path.exists() {
+            std::fs::remove_file(path).unwrap();
+        }
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(path)
+                .status()
+                .unwrap()
+                .success(),
+            "mkfifo {}",
+            path.display()
+        );
+    }
+
+    /// A FIFO at `meridian/armed-rules.md` must fail closed without blocking
+    /// `remove` while `.meridian/write.lock` is held.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_as_the_armed_artifact_refuses_and_frees_the_write_lock() {
+        let (dir, root) = armed_block_ws();
+        write_page(&root, "tasks/victim.md", "# Victim\n\nbody\n");
+        let rev = live_rev(&root, "tasks/victim.md");
+        let pipe = dir.path().join(fs::domain::ARMED_RULES_PATH);
+        make_fifo(&pipe);
+
+        let root_call = root.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(remove(
+                &root_call,
+                None,
+                &remove_args("tasks/victim.md", rev),
+                &[],
+            ));
+        });
+        let res = rx.recv_timeout(std::time::Duration::from_secs(3));
+        let lock = fs::WriteLock::acquire(&root);
+        if res.is_err() {
+            let _ = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&pipe);
+        }
+        let err = res
+            .expect("a FIFO at meridian/armed-rules.md holds remove under .meridian/write.lock")
+            .expect_err("a non-regular armed artifact must fail closed");
+        drop(lock.expect("the write flock must be free after armed-artifact refusal"));
+        assert!(
+            dir.path().join("tasks/victim.md").exists(),
+            "refused remove must not delete victim: {err:?}"
+        );
+    }
+
+    /// A FIFO at a pinned armed rule page must fail closed without blocking
+    /// `remove` while `.meridian/write.lock` is held.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_as_a_pinned_rule_page_refuses_and_frees_the_write_lock() {
+        let (dir, root) = armed_block_ws();
+        write_page(&root, "tasks/victim.md", "# Victim\n\nbody\n");
+        let rev = live_rev(&root, "tasks/victim.md");
+        let pipe = dir.path().join(RULE_PATH);
+        make_fifo(&pipe);
+
+        let root_call = root.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(remove(
+                &root_call,
+                None,
+                &remove_args("tasks/victim.md", rev),
+                &[],
+            ));
+        });
+        let res = rx.recv_timeout(std::time::Duration::from_secs(3));
+        let lock = fs::WriteLock::acquire(&root);
+        if res.is_err() {
+            let _ = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&pipe);
+        }
+        let err = res
+            .expect("a FIFO at a pinned rule page holds remove under .meridian/write.lock")
+            .expect_err("a non-regular pinned rule page must fail closed");
+        drop(lock.expect("the write flock must be free after pinned-rule-page refusal"));
+        assert!(
+            dir.path().join("tasks/victim.md").exists(),
+            "refused remove must not delete victim: {err:?}"
+        );
+    }
 }

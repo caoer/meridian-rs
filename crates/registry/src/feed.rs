@@ -211,7 +211,7 @@ pub enum RescanCause {
 
 /// Which rung of the ladder a cause climbs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Rung {
+pub(crate) enum Rung {
     /// Memo kept; the next observation is the full stat sweep.
     Sweep,
     /// Memo re-derived from disk, committed by swap.
@@ -235,7 +235,7 @@ impl RescanCause {
 
     /// Only a broken stream continuity re-baselines; every other doubt is
     /// covered by the stat sweep the next observation already is.
-    const fn rung(self) -> Rung {
+    pub(crate) const fn rung(self) -> Rung {
         match self {
             Self::InstanceChange => Rung::Rebaseline,
             Self::MissedEvent
@@ -289,6 +289,13 @@ pub(crate) struct WorkspaceFeed {
     helper: std::sync::OnceLock<Arc<helper::HelperLink>>,
     /// [`TAKE_MARK`]'s path in this feed's workspace.
     take_mark: PathBuf,
+    /// Serializes take-and-apply across concurrent callers so a taken pending
+    /// set stays visible to every §6.7 voucher until commit lands in
+    /// `Mutex<DomainCache>`, while `Mutex<DomainCache>` stays free across all
+    /// off-lock disk I/O.
+    ///
+    /// Strict lock order: `(optional write flock) -> apply_gate -> Mutex<DomainCache> -> sync.state`.
+    apply_gate: Mutex<()>,
     /// Test seam: the serial of the last sentinel write that landed.
     #[cfg(test)]
     cookie_written: AtomicU64,
@@ -378,9 +385,13 @@ struct EventHints {
     /// Linux/Android `IN_ATTRIB | IN_ISDIR` on a directory that was previously
     /// unwatched or incompletely watched and was just re-armed before delivery.
     rearmed: bool,
-    /// Linux/Android `IN_ISDIR` carried on a rename event (`MOVED_FROM` /
-    /// `MOVED_TO`), distinguishing directory renames from file renames.
+    /// Backend directory hint (`IN_ISDIR` on inotify, `FSEVENT_DIR_INFO` on
+    /// `FSEvents`, `wire::Node::Dir` on the macOS helper).
     is_dir: bool,
+    /// Backend plain-file hint (`FSEVENT_FILE_INFO` on `FSEvents`,
+    /// `wire::Node::File` on the macOS helper), suppressing directory-prefix
+    /// slots on file renames.
+    known_file: bool,
 }
 
 impl FeedSync {
@@ -446,8 +457,15 @@ impl FeedSync {
                 let hints = EventHints {
                     rearmed: event.info() == Some(notify::inotify::INOTIFY_REARMED_INFO),
                     is_dir: event.info() == Some(notify::inotify::INOTIFY_DIR_INFO),
+                    known_file: false,
                 };
-                #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                #[cfg(target_os = "macos")]
+                let hints = EventHints {
+                    rearmed: false,
+                    is_dir: event.info() == Some(notify::fsevent::FSEVENT_DIR_INFO),
+                    known_file: event.info() == Some(notify::fsevent::FSEVENT_FILE_INFO),
+                };
+                #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
                 let hints = EventHints::default();
                 for path in &event.paths {
                     let Ok(rel) = path.strip_prefix(root) else {
@@ -496,18 +514,7 @@ impl FeedSync {
     /// of this feed's sentinels was raised after its barrier began, so its
     /// serial, read from the path, vouches exactly that barrier. A removal
     /// and another feed's sentinel prove nothing. Any other path is admitted
-    /// ([`FeedState::admit`]).
-    fn path_event<'a>(
-        &'a self,
-        s: std::sync::MutexGuard<'a, FeedState>,
-        rel: &Path,
-        abs: &Path,
-        kind: EventKind,
-        sentinel_prefix: &str,
-    ) -> std::sync::MutexGuard<'a, FeedState> {
-        self.path_event_with_hints(s, rel, abs, kind, sentinel_prefix, EventHints::default())
-    }
-
+    /// ([`FeedState::admit_with_hints`]).
     fn path_event_with_hints<'a>(
         &'a self,
         mut s: std::sync::MutexGuard<'a, FeedState>,
@@ -1195,6 +1202,7 @@ impl WorkspaceFeed {
             cookie_token: token,
             helper: std::sync::OnceLock::new(),
             take_mark: workspace.join(COOKIE_DIR).join(TAKE_MARK),
+            apply_gate: Mutex::new(()),
             #[cfg(test)]
             cookie_written: AtomicU64::new(0),
         };
@@ -1855,6 +1863,100 @@ impl WorkspaceFeed {
     #[allow(clippy::unused_self)]
     pub(crate) const fn enter_unlisted(&self, _memo: &mut fs::DomainCache) {}
 
+    /// Whether any unwatched-directory look is queued for [`Self::enter_unlisted`].
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    pub(crate) const fn has_unwatched_looked(&self) -> bool {
+        false
+    }
+
+    /// Acquire this feed's take-and-apply gate, bounded by `budget` when set.
+    ///
+    /// Never called while holding `Mutex<DomainCache>`, `ring.state`, or any
+    /// registry map lock. Strict lock order:
+    /// `(optional write flock) -> apply_gate -> Mutex<DomainCache> -> sync.state`.
+    ///
+    /// # Errors
+    /// [`std::io::ErrorKind::WouldBlock`] when `budget` elapsed with another
+    /// caller's take-and-apply still in flight.
+    pub(crate) fn lock_apply(
+        &self,
+        budget: Option<Duration>,
+    ) -> std::io::Result<std::sync::MutexGuard<'_, ()>> {
+        let deadline = budget.map(|b| Instant::now() + b);
+        loop {
+            match self.apply_gate.try_lock() {
+                Ok(guard) => return Ok(guard),
+                Err(std::sync::TryLockError::Poisoned(e)) => return Ok(e.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    let step = match (budget, deadline) {
+                        (Some(budget), Some(deadline)) => {
+                            let left = deadline.saturating_duration_since(Instant::now());
+                            if left.is_zero() {
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::WouldBlock,
+                                    format!(
+                                        "feed apply gate stayed held for the whole {budget:?} budget"
+                                    ),
+                                ));
+                            }
+                            Duration::from_millis(1).min(left)
+                        }
+                        _ => Duration::from_millis(1),
+                    };
+                    fs::caller::check()?;
+                    std::thread::sleep(step);
+                }
+            }
+        }
+    }
+
+    /// Non-blocking attempt to acquire `apply_gate`. Used by callers that
+    /// already hold `Mutex<DomainCache>` (such as `apply_pending`) so they
+    /// never invert the `apply_gate -> Mutex<DomainCache>` lock order and
+    /// never call `take()` while an unlocked apply holds uncommitted events.
+    #[cfg(test)]
+    pub(crate) fn try_lock_apply(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
+        match self.apply_gate.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+
+    /// Put an uncommitted taken [`Pending`] back into the feed state before
+    /// releasing `apply_gate` (e.g. when a bounded commit lock expired) so no
+    /// taken event is ever lost and stats are not double-counted.
+    pub(crate) fn requeue_pending(&self, pending: Pending) {
+        let mut s = self
+            .sync
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match pending {
+            Pending::Clean => {}
+            Pending::All(cause) => s.restore_doubt(cause),
+            Pending::Paths(paths) => s.requeue_paths(paths, Vec::new()),
+            Pending::Updates {
+                paths,
+                removed_prefixes,
+            } => s.requeue_paths(paths, removed_prefixes),
+        }
+    }
+
+    /// Re-queue paths skipped at commit due to concurrent write-door overlays
+    /// so the next pass verifies them against disk without inflating `events`.
+    pub(crate) fn requeue_dirty(&self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        let mut s = self
+            .sync
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        s.requeue_paths(paths, Vec::new());
+    }
+
     /// Whether a background detect cycle should probe unwatched directories
     /// instead of treating the workspace as quiet on `vouched_quiet_under`.
     pub(crate) fn unwatched_probe_due(&self) -> bool {
@@ -1867,7 +1969,6 @@ impl WorkspaceFeed {
             false
         }
     }
-
     /// Take whatever is pending, leaving the set clean.
     ///
     /// On the helper source a take that returns something first writes
@@ -2243,7 +2344,7 @@ impl FeedState {
             || (hints.is_dir
                 && matches!(kind, EventKind::Modify(ModifyKind::Name(RenameMode::From))));
         if dir_departure {
-            self.admit_non_dir_planes(rel, kind, disk);
+            self.admit_non_dir_planes(rel, kind, disk, false);
             self.insert_removed_prefix(rel);
             if member_candidate(rel) {
                 self.insert(rel);
@@ -2308,16 +2409,25 @@ impl FeedState {
             }
         }
 
-        self.admit_non_dir_planes(rel, kind, disk);
+        self.admit_non_dir_planes(rel, kind, disk, hints.known_file);
         if rel == Path::new(fs::domain::CONFIG_FILE_NAME) {
             self.collapse(RescanCause::DomainConfig);
             return;
         }
-        // FSEvents says neither which side of a rename a path is nor that it
-        // was a directory. A path that is gone left the tree, and so did
-        // everything held under it: a directory moved out raises no more.
-        if matches!(disk, DiskState::Missing | DiskState::Other)
-            && matches!(kind, EventKind::Modify(ModifyKind::Name(RenameMode::Any)))
+        // FSEvents and the helper say neither which side of a rename a path is
+        // nor always what node left on `Remove(Any)`. Unless the event names a
+        // plain file, everything held under a path that is gone or replaced by
+        // a file may have left without child events.
+        if !hints.known_file
+            && matches!(
+                disk,
+                DiskState::Missing | DiskState::Other | DiskState::File
+            )
+            && matches!(
+                kind,
+                EventKind::Modify(ModifyKind::Name(RenameMode::Any))
+                    | EventKind::Remove(RemoveKind::Any)
+            )
         {
             self.insert_removed_prefix(rel);
         }
@@ -2374,7 +2484,13 @@ impl FeedState {
         true
     }
 
-    fn admit_non_dir_planes(&mut self, rel: &Path, kind: EventKind, disk: DiskState) {
+    fn admit_non_dir_planes(
+        &mut self,
+        rel: &Path,
+        kind: EventKind,
+        disk: DiskState,
+        known_file: bool,
+    ) {
         let base_name = is_base_candidate(rel);
         match kind {
             EventKind::Access(AccessKind::Close(AccessMode::Write))
@@ -2423,12 +2539,14 @@ impl FeedState {
                     // sits at `rel` may reflect a directory replaced by a file;
                     // `RenameMode::To` onto a file cannot replace a directory
                     // (POSIX EISDIR), so atomic `.tmp -> .md` writes stay cheap.
-                    if matches!(
-                        kind,
-                        EventKind::Modify(ModifyKind::Name(
-                            RenameMode::From | RenameMode::Any | RenameMode::Both
-                        )) | EventKind::Remove(RemoveKind::Any)
-                    ) {
+                    if !known_file
+                        && matches!(
+                            kind,
+                            EventKind::Modify(ModifyKind::Name(
+                                RenameMode::From | RenameMode::Any | RenameMode::Both
+                            )) | EventKind::Remove(RemoveKind::Any)
+                        )
+                    {
                         self.base.mark_removed_prefix(rel);
                         self.exclusion.mark_removed_prefix(rel);
                     }
@@ -2437,8 +2555,12 @@ impl FeedState {
                     if base_name {
                         self.base.mark_dirty(rel);
                     }
-                    self.base.mark_removed_prefix(rel);
-                    self.exclusion.mark_removed_prefix(rel);
+                    if known_file {
+                        self.exclusion.mark_dirty(rel);
+                    } else {
+                        self.base.mark_removed_prefix(rel);
+                        self.exclusion.mark_removed_prefix(rel);
+                    }
                 }
                 DiskState::Unreadable => {
                     self.base.mark_rescan();
@@ -2520,6 +2642,34 @@ impl FeedState {
             self.feed.note_loss(cause.name());
         } else {
             self.feed.note_loss(&format!("{}: {source}", cause.name()));
+        }
+    }
+
+    /// Restore an uncommitted doubt collapse without double-counting
+    /// `overflows`/`rescans_total` (already recorded when originally collapsed).
+    fn restore_doubt(&mut self, cause: RescanCause) {
+        self.doubt = Some(match self.doubt {
+            Some(open) if open.rung() >= cause.rung() => open,
+            _ => cause,
+        });
+        self.dirty.clear();
+        self.removed_prefixes.clear();
+    }
+
+    /// Put uncommitted or conflict-skipped paths and prefixes back into the
+    /// pending sets without incrementing `events`.
+    fn requeue_paths(&mut self, paths: Vec<PathBuf>, removed_prefixes: Vec<PathBuf>) {
+        if self.doubt.is_some() {
+            return;
+        }
+        for path in paths {
+            self.dirty.insert(path);
+        }
+        for prefix in removed_prefixes {
+            self.removed_prefixes.insert(prefix);
+        }
+        if self.dirty.len() + self.removed_prefixes.len() > DIRTY_CAP {
+            self.collapse(RescanCause::Overflow);
         }
     }
 }
@@ -3007,9 +3157,633 @@ pub(crate) fn apply(
     Applied::Members(applied)
 }
 
+/// Heavy objects superseded during an unlocked `feed::apply` commit (e.g. a
+/// replaced `DomainCache` on `Rung::Rebaseline`), returned to the caller so
+/// they drop AFTER `Mutex<DomainCache>` is released.
+#[derive(Default)]
+pub(crate) struct ApplyCleanup {
+    dropped_memo: Option<fs::DomainCache>,
+}
+
+impl ApplyCleanup {
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.dropped_memo.is_none()
+    }
+}
+
+impl std::fmt::Debug for ApplyCleanup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApplyCleanup")
+            .field("has_dropped_memo", &self.dropped_memo.is_some())
+            .finish()
+    }
+}
+
+/// Snapshot captured under `Mutex<DomainCache>` before an unlocked
+/// `Rung::Rebaseline` runs `fresh.root(root)` off-lock.
+pub(crate) struct PreparedRebaseline {
+    pub(crate) snap: fs::UnlockedApplySnap,
+    pub(crate) feed_gen: fs::stable::FeedGen,
+}
+
+/// Capture rebaseline inputs under `Mutex<DomainCache>` in `O(1)`.
+pub(crate) fn prepare_rebaseline(cache: &mut fs::DomainCache) -> PreparedRebaseline {
+    PreparedRebaseline {
+        snap: cache.begin_unlocked_apply(),
+        feed_gen: cache.feed_gen(),
+    }
+}
+
+/// Rebuild a fresh `DomainCache` from disk completely off `Mutex<DomainCache>`.
+pub(crate) fn run_rebaseline_off_lock(
+    root: &fs::WorkspaceRoot,
+    feed_gen: fs::stable::FeedGen,
+) -> std::io::Result<fs::DomainCache> {
+    let mut fresh = fs::DomainCache::with_feed(feed_gen);
+    fresh.root(root)?;
+    Ok(fresh)
+}
+
+/// Commit an unlocked `Rung::Rebaseline` under `Mutex<DomainCache>`, preserving
+/// any concurrent write-door overlays and returning the old memo to drop
+/// off-lock.
+pub(crate) fn commit_rebaseline(
+    cache: &mut fs::DomainCache,
+    snap: fs::UnlockedApplySnap,
+    mut fresh: fs::DomainCache,
+    cause: RescanCause,
+) -> (Applied, ApplyCleanup) {
+    match cache.finish_unlocked_apply(snap) {
+        fs::UnlockedApplyDiff::Clean => {}
+        fs::UnlockedApplyDiff::ConcurrentPaths(paths) => {
+            for rel in paths {
+                fresh.preserve_concurrent_leaf(&rel, cache.leaf_digest(&rel));
+            }
+        }
+        fs::UnlockedApplyDiff::Invalidated { .. } => {
+            cache.feed_gen().note_loss(cause.name());
+            return (
+                Applied::Sweep(cause),
+                ApplyCleanup {
+                    dropped_memo: Some(fresh),
+                },
+            );
+        }
+    }
+    fresh.adopt_overlay_journal(cache);
+    let old = std::mem::replace(cache, fresh);
+    (
+        Applied::Rebaselined(cause),
+        ApplyCleanup {
+            dropped_memo: Some(old),
+        },
+    )
+}
+
+/// Release the unlocked-apply guard under `Mutex<DomainCache>` when an
+/// unlocked rebaseline failed on disk.
+pub(crate) fn abort_rebaseline(cache: &mut fs::DomainCache, snap: fs::UnlockedApplySnap) {
+    let _ = cache.finish_unlocked_apply(snap);
+}
+
+/// Snapshot captured under `Mutex<DomainCache>` in `O(1)` before an unlocked
+/// `Pending::Paths` / `Pending::Updates` disk-read phase.
+pub(crate) struct PreparedPathsApply {
+    snap: fs::UnlockedApplySnap,
+    has_baseline: bool,
+    sweep_in_flight: bool,
+    config_touched: bool,
+    config_scope: Option<fs::domain::Scope>,
+    config_fold: Option<[u8; 32]>,
+    leaves_snapshot: Option<fs::LeafSnapshot>,
+    paths: Vec<PathBuf>,
+    kept_prefixes: Vec<PathBuf>,
+}
+
+/// Prepare a paths/prefixes batch under `Mutex<DomainCache>` in `O(1)` (zero
+/// disk I/O, zero map iteration).
+pub(crate) fn prepare_paths_apply(
+    cache: &mut fs::DomainCache,
+    paths: Vec<PathBuf>,
+    kept_prefixes: Vec<PathBuf>,
+) -> PreparedPathsApply {
+    let config_rel = Path::new(fs::domain::DOMAIN_CONFIG_PATH);
+    let config_touched = paths.iter().any(|rel| rel == config_rel)
+        || kept_prefixes.iter().any(|p| config_rel.starts_with(p));
+    let has_baseline = cache.overlay_scope().is_ok();
+    let sweep_in_flight = cache.sweep_in_flight();
+    let snap = cache.begin_unlocked_apply();
+    let (config_scope, config_fold) = if config_touched {
+        let scope = cache.overlay_scope().ok().cloned();
+        let fold = match cache.fold_at(config_rel) {
+            Ok(fs::resident::ScopeFold::Value(d)) => Some(d),
+            _ => None,
+        };
+        (scope, fold)
+    } else {
+        (None, None)
+    };
+    let leaves_snapshot = if has_baseline && (!kept_prefixes.is_empty() || !paths.is_empty()) {
+        Some(cache.leaves_snapshot())
+    } else {
+        None
+    };
+    PreparedPathsApply {
+        snap,
+        has_baseline,
+        sweep_in_flight,
+        config_touched,
+        config_scope,
+        config_fold,
+        leaves_snapshot,
+        paths,
+        kept_prefixes,
+    }
+}
+
+enum OffLockConfigCheck {
+    NotTouched,
+    Echo {
+        digest: [u8; 32],
+        scope: fs::domain::Scope,
+    },
+    Mismatch,
+}
+
+enum OffLockMemberRead {
+    Present([u8; 32]),
+    Echo([u8; 32]),
+    Absent,
+}
+
+/// Off-lock disk-read output ready to commit under `Mutex<DomainCache>`.
+pub(crate) struct OffLockPathsResult {
+    snap: fs::UnlockedApplySnap,
+    config_check: OffLockConfigCheck,
+    prefix_escalation: Option<RescanCause>,
+    enumerated_surviving: bool,
+    unreadable_path: Option<PathBuf>,
+    direct_removes: Vec<PathBuf>,
+    reads: Vec<(PathBuf, OffLockMemberRead)>,
+    original_paths: Vec<PathBuf>,
+    original_prefixes: Vec<PathBuf>,
+}
+
+/// Execute all disk I/O (`read_member_nofollow`, `symlink_metadata`, `blake3`
+/// hashing, domain-config echo check, and removed-prefix expansion) completely
+/// off `Mutex<DomainCache>`.
+pub(crate) fn read_paths_off_lock(
+    root: &fs::WorkspaceRoot,
+    prep: PreparedPathsApply,
+) -> OffLockPathsResult {
+    let PreparedPathsApply {
+        snap,
+        has_baseline,
+        sweep_in_flight,
+        config_touched,
+        config_scope,
+        config_fold,
+        leaves_snapshot,
+        paths,
+        kept_prefixes,
+    } = prep;
+
+    let original_paths = paths.clone();
+    let original_prefixes = kept_prefixes.clone();
+
+    let config_check =
+        check_config_off_lock(root, config_touched, config_fold, config_scope.as_ref());
+    if matches!(config_check, OffLockConfigCheck::Mismatch) {
+        return OffLockPathsResult {
+            snap,
+            config_check,
+            prefix_escalation: None,
+            enumerated_surviving: true,
+            unreadable_path: None,
+            direct_removes: Vec::new(),
+            reads: Vec::new(),
+            original_paths,
+            original_prefixes,
+        };
+    }
+
+    if !has_baseline {
+        return OffLockPathsResult {
+            snap,
+            config_check,
+            prefix_escalation: None,
+            enumerated_surviving: true,
+            unreadable_path: None,
+            direct_removes: Vec::new(),
+            reads: Vec::new(),
+            original_paths,
+            original_prefixes,
+        };
+    }
+
+    let (direct_removes, expanded_paths, enumerated_surviving) = match expand_prefixes_off_lock(
+        root,
+        leaves_snapshot.as_ref(),
+        paths,
+        &kept_prefixes,
+        sweep_in_flight,
+    ) {
+        Ok(expanded) => expanded,
+        Err(cause) => {
+            return OffLockPathsResult {
+                snap,
+                config_check,
+                prefix_escalation: Some(cause),
+                enumerated_surviving: true,
+                unreadable_path: None,
+                direct_removes: Vec::new(),
+                reads: Vec::new(),
+                original_paths,
+                original_prefixes,
+            };
+        }
+    };
+
+    let mut reads = Vec::with_capacity(expanded_paths.len());
+    let mut unreadable_path = None;
+    for rel in expanded_paths {
+        match fs::read_member_nofollow(&root.0, &rel) {
+            Ok(Some(bytes)) => {
+                let digest = model::leaf_digest(&bytes);
+                if leaves_snapshot.as_ref().and_then(|s| s.digest_of(&rel)) == Some(digest) {
+                    reads.push((rel, OffLockMemberRead::Echo(digest)));
+                } else {
+                    reads.push((rel, OffLockMemberRead::Present(digest)));
+                }
+            }
+            Ok(None) => reads.push((rel, OffLockMemberRead::Absent)),
+            Err(_) => {
+                unreadable_path = Some(rel);
+                break;
+            }
+        }
+    }
+
+    OffLockPathsResult {
+        snap,
+        config_check,
+        prefix_escalation: None,
+        enumerated_surviving,
+        unreadable_path,
+        direct_removes,
+        reads,
+        original_paths,
+        original_prefixes,
+    }
+}
+
+fn check_config_off_lock(
+    root: &fs::WorkspaceRoot,
+    config_touched: bool,
+    config_fold: Option<[u8; 32]>,
+    config_scope: Option<&fs::domain::Scope>,
+) -> OffLockConfigCheck {
+    if !config_touched {
+        return OffLockConfigCheck::NotTouched;
+    }
+    let config_rel = Path::new(fs::domain::DOMAIN_CONFIG_PATH);
+    let echo = fs::read_member_nofollow(&root.0, config_rel)
+        .ok()
+        .flatten()
+        .and_then(|bytes| {
+            let digest = model::leaf_digest(&bytes);
+            if config_fold != Some(digest) {
+                return None;
+            }
+            let text = std::str::from_utf8(&bytes).ok()?;
+            let parsed = fs::domain::Scope::markdown(text);
+            if config_scope == Some(&parsed) {
+                Some((digest, parsed))
+            } else {
+                None
+            }
+        });
+    match echo {
+        Some((digest, scope)) => OffLockConfigCheck::Echo { digest, scope },
+        None => OffLockConfigCheck::Mismatch,
+    }
+}
+
+fn expand_prefixes_off_lock(
+    root: &fs::WorkspaceRoot,
+    leaves_snapshot: Option<&fs::LeafSnapshot>,
+    paths: Vec<PathBuf>,
+    kept_prefixes: &[PathBuf],
+    sweep_in_flight: bool,
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>, bool), RescanCause> {
+    if kept_prefixes.is_empty() {
+        return Ok((Vec::new(), paths, true));
+    }
+    let mut merged: BTreeSet<PathBuf> = paths.into_iter().collect();
+    let mut direct_removes: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut enum_entries_seen = 0usize;
+    let mut enumerated_surviving = true;
+    if let Some(leaves) = leaves_snapshot {
+        for prefix in kept_prefixes {
+            let members = leaves
+                .members_under_capped(prefix, DIRTY_CAP)
+                .ok_or(RescanCause::Overflow)?;
+            let abs = root.0.join(prefix);
+            let found = std::fs::symlink_metadata(&abs);
+            // A sweep that runs now leaves this directory to this check, so
+            // the check names every markdown file there, those the memo never
+            // held too.
+            if found.as_ref().is_ok_and(std::fs::Metadata::is_dir) {
+                if sweep_in_flight {
+                    match enumerate_sweep_prefix_md(
+                        prefix,
+                        &abs,
+                        &mut enum_entries_seen,
+                        APPLY_PREFIX_ENUM_ENTRY_CAP,
+                        &mut merged,
+                    ) {
+                        Ok(()) => {}
+                        Err(SweepPrefixEnumError::Overflow) => {
+                            return Err(RescanCause::Overflow);
+                        }
+                        Err(SweepPrefixEnumError::Missed(detail)) => {
+                            timing::say!("feed: missed-event ({detail}) rel={}", prefix.display());
+                            return Err(RescanCause::MissedEvent);
+                        }
+                    }
+                } else {
+                    enumerated_surviving = false;
+                }
+            }
+            let absent = found.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+            if absent {
+                for rel in members {
+                    merged.remove(&rel);
+                    direct_removes.insert(rel);
+                }
+            } else {
+                merged.extend(members);
+            }
+            if merged.len().saturating_add(direct_removes.len()) > DIRTY_CAP {
+                return Err(RescanCause::Overflow);
+            }
+        }
+    }
+    Ok((
+        direct_removes.into_iter().collect(),
+        merged.into_iter().collect(),
+        enumerated_surviving,
+    ))
+}
+
+/// Outcome of committing an [`OffLockPathsResult`] under `Mutex<DomainCache>`.
+pub(crate) enum CommitPathsOutcome {
+    /// Commit completed (or escalated to a sweep). Any `requeue_dirty` paths
+    /// were concurrently overlaid by a write door and must be re-queued into
+    /// the feed before releasing `apply_gate`.
+    Done {
+        applied: Applied,
+        requeue_dirty: Vec<PathBuf>,
+    },
+    /// A concurrent floor sweep, membership change, memo swap, or overlay
+    /// tracker overflow invalidated the prepare baseline; retry unlocked.
+    Retry {
+        paths: Vec<PathBuf>,
+        kept_prefixes: Vec<PathBuf>,
+    },
+}
+
+/// Commit off-lock read results under `Mutex<DomainCache>` (zero disk I/O).
+pub(crate) fn commit_paths_apply(
+    cache: &mut fs::DomainCache,
+    out: OffLockPathsResult,
+) -> CommitPathsOutcome {
+    let config_rel = Path::new(fs::domain::DOMAIN_CONFIG_PATH);
+    let diff = cache.finish_unlocked_apply(out.snap);
+
+    if let Some(early) = verify_commit_config(
+        cache,
+        config_rel,
+        &out.config_check,
+        &diff,
+        &out.original_paths,
+        &out.original_prefixes,
+    ) {
+        return early;
+    }
+
+    let skip = match diff {
+        fs::UnlockedApplyDiff::Clean => None,
+        fs::UnlockedApplyDiff::ConcurrentPaths(paths) => Some(paths),
+        fs::UnlockedApplyDiff::Invalidated { .. } => {
+            return CommitPathsOutcome::Retry {
+                paths: out.original_paths,
+                kept_prefixes: out.original_prefixes,
+            };
+        }
+    };
+
+    // Cold memo (no observation baseline yet): mirror `apply()` (PR #607) so
+    // member overlays cannot land, and if an unlocked first sweep is in flight
+    // we note a fresh event loss instead of bumping `membership_seq` — the
+    // first sweep still commits and warms the memo while staying `Untrusted`
+    // for one warm follow-up sweep.
+    if cache.overlay_scope().is_err() {
+        if cache.sweep_in_flight()
+            && (!out.original_paths.is_empty() || !out.original_prefixes.is_empty())
+        {
+            cache.feed_gen().note_loss("cold-sweep-concurrent-update");
+        }
+        return CommitPathsOutcome::Done {
+            applied: Applied::Members(0),
+            requeue_dirty: Vec::new(),
+        };
+    }
+
+    if let Some(cause) = out.prefix_escalation {
+        cache.feed_gen().note_loss(cause.name());
+        return CommitPathsOutcome::Done {
+            applied: Applied::Sweep(cause),
+            requeue_dirty: Vec::new(),
+        };
+    }
+
+    // A floor sweep started after prepare while a surviving removed prefix was
+    // present; retry so the off-lock phase enumerates every file in that dir.
+    if !out.enumerated_surviving && cache.sweep_in_flight() {
+        return CommitPathsOutcome::Retry {
+            paths: out.original_paths,
+            kept_prefixes: out.original_prefixes,
+        };
+    }
+
+    // `read_paths_off_lock` breaks at the first unreadable path, leaving
+    // trailing `expanded_paths` unread. If a concurrent write door overlaid
+    // that unreadable path (`skip` contains it), retry the whole batch before
+    // mutating the memo or noting `original_prefixes` so no trailing dirty
+    // path is silently dropped.
+    if out
+        .unreadable_path
+        .as_ref()
+        .is_some_and(|p| skip.as_ref().is_some_and(|s| s.contains(p)))
+    {
+        return CommitPathsOutcome::Retry {
+            paths: out.original_paths,
+            kept_prefixes: out.original_prefixes,
+        };
+    }
+
+    let mut applied = 0u64;
+    let mut requeue_dirty = Vec::new();
+    if !apply_commit_entries(
+        cache,
+        out.direct_removes,
+        out.reads,
+        skip.as_ref(),
+        &mut applied,
+        &mut requeue_dirty,
+    ) {
+        return CommitPathsOutcome::Done {
+            applied: Applied::Members(applied),
+            requeue_dirty,
+        };
+    }
+
+    if out.unreadable_path.is_some() {
+        cache
+            .feed_gen()
+            .note_loss(RescanCause::UnreadableMember.name());
+        return CommitPathsOutcome::Done {
+            applied: Applied::Sweep(RescanCause::UnreadableMember),
+            requeue_dirty,
+        };
+    }
+
+    // Only a take applied whole speaks for a directory: on every return above,
+    // a sweep that runs now keeps what it read there.
+    for prefix in &out.original_prefixes {
+        cache.note_concurrent_prefix(prefix);
+    }
+
+    CommitPathsOutcome::Done {
+        applied: Applied::Members(applied),
+        requeue_dirty,
+    }
+}
+
+/// Apply off-lock `direct_removes` and `reads` into `cache`, returning `false`
+/// early when `cache` has no observation baseline yet.
+fn apply_commit_entries(
+    cache: &mut fs::DomainCache,
+    direct_removes: Vec<PathBuf>,
+    reads: Vec<(PathBuf, OffLockMemberRead)>,
+    skip: Option<&BTreeSet<PathBuf>>,
+    applied: &mut u64,
+    requeue_dirty: &mut Vec<PathBuf>,
+) -> bool {
+    for rel in direct_removes {
+        if skip.is_some_and(|s| s.contains(&rel)) {
+            requeue_dirty.push(rel);
+            continue;
+        }
+        if cache.absorb_remove(&rel).is_err() {
+            return false;
+        }
+        *applied += 1;
+    }
+
+    let fast_echo_skip = skip.is_none()
+        && !cache.has_active_unlocked_ops()
+        && !cache.has_collisions()
+        && cache.overlay_scope().is_ok();
+
+    for (rel, read) in reads {
+        if skip.is_some_and(|s| s.contains(&rel)) {
+            requeue_dirty.push(rel);
+            continue;
+        }
+        match read {
+            OffLockMemberRead::Echo(_) if fast_echo_skip => {}
+            OffLockMemberRead::Echo(digest) | OffLockMemberRead::Present(digest) => {
+                if cache.fold_at(&rel) == Ok(fs::resident::ScopeFold::Value(digest)) {
+                    cache.note_concurrent_path(&rel);
+                    continue;
+                }
+                if cache.absorb_leaf(&rel, digest).is_err() {
+                    return false;
+                }
+                *applied += 1;
+            }
+            OffLockMemberRead::Absent => {
+                if cache.absorb_remove(&rel).is_err() {
+                    return false;
+                }
+                *applied += 1;
+            }
+        }
+    }
+    true
+}
+
+fn verify_commit_config(
+    cache: &mut fs::DomainCache,
+    config_rel: &Path,
+    config_check: &OffLockConfigCheck,
+    diff: &fs::UnlockedApplyDiff,
+    original_paths: &[PathBuf],
+    original_prefixes: &[PathBuf],
+) -> Option<CommitPathsOutcome> {
+    match config_check {
+        OffLockConfigCheck::NotTouched => None,
+        OffLockConfigCheck::Echo { digest, scope } => {
+            let still_echo = cache.fold_at(config_rel)
+                == Ok(fs::resident::ScopeFold::Value(*digest))
+                && cache.overlay_scope().ok() == Some(scope);
+            if !still_echo {
+                if matches!(
+                    diff,
+                    fs::UnlockedApplyDiff::Invalidated {
+                        membership_changed: true
+                    }
+                ) {
+                    return Some(CommitPathsOutcome::Retry {
+                        paths: original_paths.to_vec(),
+                        kept_prefixes: original_prefixes.to_vec(),
+                    });
+                }
+                cache.feed_gen().note_loss(RescanCause::DomainConfig.name());
+                return Some(CommitPathsOutcome::Done {
+                    applied: Applied::Sweep(RescanCause::DomainConfig),
+                    requeue_dirty: Vec::new(),
+                });
+            }
+            cache.note_concurrent_membership();
+            None
+        }
+        OffLockConfigCheck::Mismatch => {
+            if matches!(
+                diff,
+                fs::UnlockedApplyDiff::Invalidated {
+                    membership_changed: true
+                }
+            ) {
+                return Some(CommitPathsOutcome::Retry {
+                    paths: original_paths.to_vec(),
+                    kept_prefixes: original_prefixes.to_vec(),
+                });
+            }
+            cache.feed_gen().note_loss(RescanCause::DomainConfig.name());
+            Some(CommitPathsOutcome::Done {
+                applied: Applied::Sweep(RescanCause::DomainConfig),
+                requeue_dirty: Vec::new(),
+            })
+        }
+    }
+}
+
 /// Drop child prefixes subsumed by an ancestor prefix (input is sorted by
 /// `BTreeSet` iteration order).
-fn dedup_sorted_prefixes(removed_prefixes: Vec<PathBuf>) -> Vec<PathBuf> {
+pub(crate) fn dedup_sorted_prefixes(removed_prefixes: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut kept: Vec<PathBuf> = Vec::with_capacity(removed_prefixes.len());
     for prefix in removed_prefixes {
         if kept.last().is_some_and(|last| prefix.starts_with(last)) {
@@ -3020,13 +3794,94 @@ fn dedup_sorted_prefixes(removed_prefixes: Vec<PathBuf>) -> Vec<PathBuf> {
     kept
 }
 
-/// Expand `kept_prefixes` against `cache` bounded by [`DIRTY_CAP`]: prefixes
-/// absent on disk drop their cached leaves directly via `absorb_remove`
-/// without per-file syscalls; prefixes still present on disk (e.g. replaced
-/// by a new dir, file, or symlink) are merged into `paths` for no-follow
-/// verification. While a sweep runs, a prefix that is a directory now is also
-/// listed. Returns `Err(Applied)` on cap overflow, a directory that cannot be
-/// listed, or cold cache.
+/// Total directory entries inspected across all prefixes in one [`apply`] call
+/// while a sweep is in flight. Bounds lock-hold work under `Mutex<DomainCache>`
+/// while allowing clones or unpacks of non-markdown trees beside a sweep to
+/// apply without tripping a loss.
+const APPLY_PREFIX_ENUM_ENTRY_CAP: usize = 32_768;
+
+enum SweepPrefixEnumError {
+    Overflow,
+    Missed(&'static str),
+}
+
+/// Markdown members currently under `rel`, listed during [`apply`] while a
+/// sweep is in flight so `note_concurrent_prefix` hides no file from the sweep.
+///
+/// Unlike [`enumerate_new_directory`]:
+/// - skips symlinks (as `fs`'s domain walk does; symlinks are never members),
+/// - does not allocate or collect non-markdown paths,
+/// - shares one entry budget across every prefix in the take, and
+/// - inserts directly into `merged` so each distinct page counts once against
+///   [`DIRTY_CAP`].
+fn enumerate_sweep_prefix_md(
+    rel: &Path,
+    abs: &Path,
+    entries_seen: &mut usize,
+    entry_cap: usize,
+    merged: &mut BTreeSet<PathBuf>,
+) -> Result<(), SweepPrefixEnumError> {
+    let mut stack = vec![(abs.to_path_buf(), rel.to_path_buf())];
+    while let Some((dir, rel_dir)) = stack.pop() {
+        let listing = match std::fs::read_dir(&dir) {
+            Ok(listing) => listing,
+            // Gone before we looked: it hid nothing.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && dir == abs => {
+                return Ok(());
+            }
+            Err(_) => return Err(SweepPrefixEnumError::Missed("dir-unreadable")),
+        };
+        let mut probed_search = false;
+        for entry in listing {
+            let entry = entry.map_err(|_| SweepPrefixEnumError::Missed("dir-unreadable"))?;
+            if !probed_search {
+                match std::fs::symlink_metadata(entry.path()) {
+                    Ok(_) => probed_search = true,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        probed_search = true;
+                        continue;
+                    }
+                    Err(_) => return Err(SweepPrefixEnumError::Missed("dir-unwalkable")),
+                }
+            }
+            *entries_seen += 1;
+            if *entries_seen > entry_cap {
+                return Err(SweepPrefixEnumError::Overflow);
+            }
+            // The feed names paths in UTF-8 and a sweep reads the others too.
+            if entry.file_name().to_str().is_none() {
+                return Err(SweepPrefixEnumError::Missed("dir-name-not-utf8"));
+            }
+            let child = rel_dir.join(entry.file_name());
+            let file_type = entry
+                .file_type()
+                .map_err(|_| SweepPrefixEnumError::Missed("dir-unreadable"))?;
+            if file_type.is_symlink() {
+                continue;
+            }
+            if file_type.is_dir() {
+                if hideable_prefix(&child) {
+                    stack.push((entry.path(), child));
+                }
+            } else if file_type.is_file() && member_candidate(&child) {
+                merged.insert(child);
+                if merged.len() > DIRTY_CAP {
+                    return Err(SweepPrefixEnumError::Overflow);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Expand `kept_prefixes` against `cache` bounded by [`DIRTY_CAP`] distinct
+/// pages: prefixes absent on disk drop their cached leaves directly via
+/// `absorb_remove` without per-file syscalls; prefixes still present on disk
+/// (e.g. replaced by a new dir, file, or symlink) are merged into `paths` for
+/// no-follow verification. While a sweep runs, a prefix that is a directory
+/// now is also listed for its markdown members under a take-wide entry budget.
+/// Returns `Err(Applied)` on cap overflow, a directory that cannot be listed,
+/// or cold cache.
 fn apply_removed_prefixes(
     root: &fs::WorkspaceRoot,
     cache: &mut fs::DomainCache,
@@ -3037,39 +3892,50 @@ fn apply_removed_prefixes(
     if kept_prefixes.is_empty() {
         return Ok(paths);
     }
-    let mut expanded_total = paths.len();
-    let mut surviving: Vec<PathBuf> = Vec::new();
-    let mut direct_removes: Vec<PathBuf> = Vec::new();
+    let mut merged: BTreeSet<PathBuf> = paths.into_iter().collect();
+    let mut direct_removes: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut enum_entries_seen = 0usize;
     for prefix in kept_prefixes {
-        let remaining = DIRTY_CAP.saturating_sub(expanded_total);
-        let Some(members) = cache.members_under_capped(prefix, remaining) else {
+        let Some(members) = cache.members_under_capped(prefix, DIRTY_CAP) else {
             cache.feed_gen().note_loss(RescanCause::Overflow.name());
             return Err(Applied::Sweep(RescanCause::Overflow));
         };
-        expanded_total = expanded_total.saturating_add(members.len());
         let abs = root.0.join(prefix);
         let found = std::fs::symlink_metadata(&abs);
         // A sweep that runs now leaves this directory to this check, so the
-        // check names every file there, those the memo never held too.
+        // check names every markdown file there, those the memo never held too.
         if cache.sweep_in_flight() && found.as_ref().is_ok_and(std::fs::Metadata::is_dir) {
-            let cause = match enumerate_new_directory(prefix, &abs) {
-                Ok(entries) => {
-                    expanded_total = expanded_total.saturating_add(entries.md.len());
-                    surviving.extend(entries.md);
-                    (expanded_total > DIRTY_CAP).then_some(RescanCause::Overflow)
+            match enumerate_sweep_prefix_md(
+                prefix,
+                &abs,
+                &mut enum_entries_seen,
+                APPLY_PREFIX_ENUM_ENTRY_CAP,
+                &mut merged,
+            ) {
+                Ok(()) => {}
+                Err(SweepPrefixEnumError::Overflow) => {
+                    cache.feed_gen().note_loss(RescanCause::Overflow.name());
+                    return Err(Applied::Sweep(RescanCause::Overflow));
                 }
-                Err(_) => Some(RescanCause::MissedEvent),
-            };
-            if let Some(cause) = cause {
-                cache.feed_gen().note_loss(cause.name());
-                return Err(Applied::Sweep(cause));
+                Err(SweepPrefixEnumError::Missed(detail)) => {
+                    timing::say!("feed: missed-event ({detail}) rel={}", prefix.display());
+                    cache.feed_gen().note_loss(RescanCause::MissedEvent.name());
+                    return Err(Applied::Sweep(RescanCause::MissedEvent));
+                }
             }
         }
         let absent = found.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
         if absent {
-            direct_removes.extend(members);
+            for rel in members {
+                merged.remove(&rel);
+                direct_removes.insert(rel);
+            }
         } else {
-            surviving.extend(members);
+            merged.extend(members);
+        }
+        if merged.len().saturating_add(direct_removes.len()) > DIRTY_CAP {
+            cache.feed_gen().note_loss(RescanCause::Overflow.name());
+            return Err(Applied::Sweep(RescanCause::Overflow));
         }
     }
     for rel in direct_removes {
@@ -3078,11 +3944,6 @@ fn apply_removed_prefixes(
             Err(_) => return Err(Applied::Members(*applied)),
         }
     }
-    if surviving.is_empty() {
-        return Ok(paths);
-    }
-    let mut merged: BTreeSet<PathBuf> = paths.into_iter().collect();
-    merged.extend(surviving);
     Ok(merged.into_iter().collect())
 }
 
@@ -3875,6 +4736,285 @@ mod tests {
             memo.overlay_root().unwrap(),
             fs::DomainCache::default().root(&root).unwrap()
         );
+    }
+
+    /// A directory moved out and replaced by a regular file before admission
+    /// still drops its cached members on `RenameMode::Any` and `Remove(Any)`.
+    #[test]
+    fn a_directory_renamed_out_and_replaced_by_a_file_drops_its_members() {
+        for kind in [
+            EventKind::Modify(ModifyKind::Name(RenameMode::Any)),
+            EventKind::Remove(RemoveKind::Any),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = fs::WorkspaceRoot(dir.path().canonicalize().unwrap());
+            let elsewhere = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(root.0.join("d/sub")).unwrap();
+            for rel in ["d/a.md", "d/sub/b.md", "da.md"] {
+                std::fs::write(root.0.join(rel), "x\n").unwrap();
+            }
+            let mut memo = fs::DomainCache::default();
+            memo.root(&root).unwrap();
+            std::fs::rename(root.0.join("d"), elsewhere.path().join("d")).unwrap();
+            std::fs::write(root.0.join("d"), "file\n").unwrap();
+
+            let mut s = FeedState::default();
+            s.admit(Path::new("d"), &root.0.join("d"), kind);
+            assert_eq!(s.doubt, None);
+            assert_eq!(apply(&root, &mut memo, s.take()), Applied::Members(2));
+            assert_eq!(
+                memo.overlay_root().unwrap(),
+                fs::DomainCache::default().root(&root).unwrap()
+            );
+        }
+    }
+
+    /// Plain-file renames carrying `known_file` (`FSEvents` `IS_FILE` without
+    /// `IS_DIR`, helper `wire::Node::File`) do not spend prefix slots or trip
+    /// `DIRTY_CAP` on bursts of atomic saves.
+    #[test]
+    fn plain_file_renames_do_not_spend_prefix_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let mut s = FeedState::default();
+        let hints = EventHints {
+            rearmed: false,
+            is_dir: false,
+            known_file: true,
+        };
+        let kind = EventKind::Modify(ModifyKind::Name(RenameMode::Any));
+        for i in 0..=DIRTY_CAP + 100 {
+            let rel = PathBuf::from(format!("build/tmp_{i}.json"));
+            s.admit_with_hints(&rel, &root.join(&rel), kind, hints);
+        }
+        assert_eq!(s.doubt, None);
+        assert!(s.removed_prefixes.is_empty());
+    }
+
+    /// A plain-file rename departure (`known_file: true`, missing on disk)
+    /// spends no prefix slot while still dirtying the exclusion plane so
+    /// `FallbackIndex::patch` drops the vanished out-of-domain file.
+    #[test]
+    fn plain_file_rename_departure_dirties_exclusion_plane() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::WorkspaceRoot(dir.path().canonicalize().unwrap());
+        std::fs::create_dir_all(root.0.join("docs")).unwrap();
+        std::fs::write(root.0.join("docs/spec.pdf"), "pdf\n").unwrap();
+        let domain = fs::domain::Domain::load(&root).unwrap();
+        let index = fs::domain::build_fallback_index(&root, &domain);
+        assert!(index.contains_path(Path::new("docs/spec.pdf")));
+
+        let mut s = FeedState::default();
+        s.exclusion
+            .commit_full(0, domain.clone(), Arc::new(index), true, 0);
+
+        std::fs::remove_file(root.0.join("docs/spec.pdf")).unwrap();
+        s.admit_with_hints(
+            Path::new("docs/spec.pdf"),
+            &root.0.join("docs/spec.pdf"),
+            EventKind::Modify(ModifyKind::Name(RenameMode::Any)),
+            EventHints {
+                rearmed: false,
+                is_dir: false,
+                known_file: true,
+            },
+        );
+        assert!(s.removed_prefixes.is_empty());
+        assert!(s.exclusion.removed_prefixes.is_empty());
+        assert!(s.exclusion.dirty.contains_key(Path::new("docs/spec.pdf")));
+
+        let PlanePlan::Patch {
+            base,
+            dirty,
+            removed_prefixes,
+            ..
+        } = s.exclusion.plan(&domain)
+        else {
+            panic!("expected exclusion plane patch after plain-file rename departure");
+        };
+        let patched = base
+            .patch(&root, &domain, &dirty, &removed_prefixes)
+            .expect("fallback index patch");
+        assert!(!patched.contains_path(Path::new("docs/spec.pdf")));
+    }
+
+    /// While a sweep runs, a prefix holding symlinks and >`NEW_DIR_ENUM_CAP`
+    /// non-markdown entries (a clone or unpack beside a sweep) still applies
+    /// without noting a loss or committing ghosts.
+    #[cfg(unix)]
+    #[test]
+    fn a_sweep_prefix_with_symlinks_and_many_non_md_entries_applies_without_loss() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::WorkspaceRoot(dir.path().canonicalize().unwrap());
+        std::fs::write(root.0.join("outside.md"), "o\n").unwrap();
+        let mut memo = fs::DomainCache::default();
+        memo.root(&root).unwrap();
+
+        let top = root.0.join("top");
+        std::fs::create_dir(&top).unwrap();
+        std::fs::write(top.join("kept.md"), "k\n").unwrap();
+        std::fs::write(top.join("ghost.md"), "g\n").unwrap();
+        std::os::unix::fs::symlink(root.0.join("outside.md"), top.join("link")).unwrap();
+        for i in 0..30 {
+            let sub = top.join(format!("d{i}"));
+            std::fs::create_dir(&sub).unwrap();
+            for j in 0..50 {
+                std::fs::write(sub.join(format!("f{j}.txt")), "t\n").unwrap();
+            }
+        }
+
+        let scope = fs::domain::Scope::load(&root).unwrap();
+        let sweep = memo.prepare_root_sweep(&root, scope).run(&root).unwrap();
+        std::fs::remove_file(top.join("ghost.md")).unwrap();
+
+        let mut s = FeedState::default();
+        s.insert_removed_prefix(Path::new("top"));
+        s.insert(Path::new("top/kept.md"));
+        let applied = apply(&root, &mut memo, s.take());
+        assert!(
+            matches!(applied, Applied::Members(_)),
+            "expected incremental apply, got {applied:?}"
+        );
+        let fs::SweepCommit::Committed(answer) = memo.try_commit_root_sweep(sweep).unwrap() else {
+            panic!("sweep sent back");
+        };
+        assert_eq!(answer, fs::DomainCache::default().root(&root).unwrap());
+        assert_eq!(memo.pending_losses(), 0);
+    }
+
+    /// While a sweep runs, each distinct page across `paths`, cached members,
+    /// and the apply-time directory listing counts once against `DIRTY_CAP`.
+    #[test]
+    fn a_sweep_prefix_counts_each_distinct_page_once_against_dirty_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::WorkspaceRoot(dir.path().canonicalize().unwrap());
+        for d in 0..3 {
+            let sub = root.0.join(format!("p{d}"));
+            std::fs::create_dir(&sub).unwrap();
+            for i in 0..700 {
+                std::fs::write(sub.join(format!("f{i}.md")), "a\n").unwrap();
+            }
+        }
+        let mut memo = fs::DomainCache::default();
+        memo.root(&root).unwrap();
+        let scope = fs::domain::Scope::load(&root).unwrap();
+        let sweep = memo.prepare_root_sweep(&root, scope).run(&root).unwrap();
+
+        // 2,100 distinct pages present in all three sets (6,300 raw > DIRTY_CAP).
+        let mut s = FeedState::default();
+        for d in 0..3 {
+            s.insert_removed_prefix(Path::new(&format!("p{d}")));
+            for i in 0..700 {
+                s.insert(Path::new(&format!("p{d}/f{i}.md")));
+            }
+        }
+        let applied = apply(&root, &mut memo, s.take());
+        assert!(
+            matches!(applied, Applied::Members(_)),
+            "2100 distinct pages should stay within DIRTY_CAP, got {applied:?}"
+        );
+        let fs::SweepCommit::Committed(_) = memo.try_commit_root_sweep(sweep).unwrap() else {
+            panic!("sweep sent back");
+        };
+        assert_eq!(memo.pending_losses(), 0);
+    }
+
+    /// Production unlocked apply (`prepare_paths_apply -> read_paths_off_lock ->
+    /// commit_paths_apply`) bounds surviving-prefix listing via
+    /// `enumerate_sweep_prefix_md` (skipping symlinks and non-markdown entries
+    /// under `APPLY_PREFIX_ENUM_ENTRY_CAP`) without noting a loss or committing
+    /// ghosts.
+    #[cfg(unix)]
+    #[test]
+    fn unlocked_apply_sweep_prefix_with_symlinks_and_many_non_md_entries_applies_without_loss() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::WorkspaceRoot(dir.path().canonicalize().unwrap());
+        std::fs::write(root.0.join("outside.md"), "o\n").unwrap();
+        let mut memo = fs::DomainCache::default();
+        memo.root(&root).unwrap();
+
+        let top = root.0.join("top");
+        std::fs::create_dir(&top).unwrap();
+        std::fs::write(top.join("kept.md"), "k\n").unwrap();
+        std::fs::write(top.join("ghost.md"), "g\n").unwrap();
+        std::os::unix::fs::symlink(root.0.join("outside.md"), top.join("link")).unwrap();
+        for i in 0..30 {
+            let sub = top.join(format!("d{i}"));
+            std::fs::create_dir(&sub).unwrap();
+            for j in 0..50 {
+                std::fs::write(sub.join(format!("f{j}.txt")), "t\n").unwrap();
+            }
+        }
+
+        let scope = fs::domain::Scope::load(&root).unwrap();
+        let sweep = memo.prepare_root_sweep(&root, scope).run(&root).unwrap();
+        std::fs::remove_file(top.join("ghost.md")).unwrap();
+
+        let prep = prepare_paths_apply(
+            &mut memo,
+            vec![PathBuf::from("top/kept.md")],
+            vec![PathBuf::from("top")],
+        );
+        assert!(prep.sweep_in_flight);
+        let out = read_paths_off_lock(&root, prep);
+        assert!(out.enumerated_surviving);
+        let outcome = commit_paths_apply(&mut memo, out);
+        assert!(matches!(
+            outcome,
+            CommitPathsOutcome::Done {
+                applied: Applied::Members(_),
+                ..
+            }
+        ));
+        let fs::SweepCommit::Committed(answer) = memo.try_commit_root_sweep(sweep).unwrap() else {
+            panic!("sweep sent back");
+        };
+        assert_eq!(answer, fs::DomainCache::default().root(&root).unwrap());
+        assert_eq!(memo.pending_losses(), 0);
+    }
+
+    /// Production unlocked apply counts each distinct page once against
+    /// `DIRTY_CAP` across `paths`, cached members, and the off-lock listing.
+    #[test]
+    fn unlocked_apply_sweep_prefix_counts_each_distinct_page_once_against_dirty_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::WorkspaceRoot(dir.path().canonicalize().unwrap());
+        for d in 0..3 {
+            let sub = root.0.join(format!("p{d}"));
+            std::fs::create_dir(&sub).unwrap();
+            for i in 0..700 {
+                std::fs::write(sub.join(format!("f{i}.md")), "a\n").unwrap();
+            }
+        }
+        let mut memo = fs::DomainCache::default();
+        memo.root(&root).unwrap();
+        let scope = fs::domain::Scope::load(&root).unwrap();
+        let sweep = memo.prepare_root_sweep(&root, scope).run(&root).unwrap();
+
+        let mut paths = Vec::new();
+        let mut prefixes = Vec::new();
+        for d in 0..3 {
+            prefixes.push(PathBuf::from(format!("p{d}")));
+            for i in 0..700 {
+                paths.push(PathBuf::from(format!("p{d}/f{i}.md")));
+            }
+        }
+        let prep = prepare_paths_apply(&mut memo, paths, prefixes);
+        assert!(prep.sweep_in_flight);
+        let out = read_paths_off_lock(&root, prep);
+        assert!(out.enumerated_surviving);
+        let outcome = commit_paths_apply(&mut memo, out);
+        assert!(matches!(
+            outcome,
+            CommitPathsOutcome::Done {
+                applied: Applied::Members(_),
+                ..
+            }
+        ));
+        let fs::SweepCommit::Committed(_) = memo.try_commit_root_sweep(sweep).unwrap() else {
+            panic!("sweep sent back");
+        };
+        assert_eq!(memo.pending_losses(), 0);
     }
 
     /// `Seen` is illegal while a capture-gap doubt is open: the barrier
@@ -6463,6 +7603,7 @@ mod tests {
             EventHints {
                 rearmed: false,
                 is_dir: true,
+                known_file: false,
             },
         );
         assert!(s.doubt.is_none());
@@ -6857,5 +7998,280 @@ mod tests {
         let disk = fs::domain_snapshot(&root).unwrap().1;
         assert_eq!(cache.root(&root).unwrap(), disk);
         assert_eq!(cache.guard_currency(), fs::stable::GuardCurrency::Trusted);
+    }
+
+    /// Review P0 regression guard (red on `64fe86bb`):
+    /// 1. When a removed prefix's directory is gone during an in-flight floor
+    ///    sweep, `commit_paths_apply` calls `note_concurrent_prefix` so the
+    ///    stale floor sweep does not resurrect phantom `Trusted` members.
+    /// 2. When a removed prefix's directory still exists during an in-flight
+    ///    floor sweep (replaced dir), `expand_prefixes_off_lock` enumerates
+    ///    its new files so they are absorbed instead of dropped.
+    #[test]
+    fn unlocked_removed_prefix_notes_concurrent_prefix_and_enumerates_surviving_dir_during_sweep() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::WorkspaceRoot(dir.path().canonicalize().unwrap());
+        std::fs::create_dir_all(root.0.join("gone")).unwrap();
+        std::fs::create_dir_all(root.0.join("sub")).unwrap();
+        std::fs::write(root.0.join("gone/old.md"), "# Old\n").unwrap();
+        std::fs::write(root.0.join("sub/a.md"), "# A\n").unwrap();
+
+        let mut cache = fs::DomainCache::new();
+        let _ = cache.root(&root).unwrap();
+
+        // Case 1: directory removed while an unlocked floor sweep is in flight.
+        // Create `gone/unseen.md` AFTER `cache.root(&root)` so the memo never
+        // held it (and `absorb_remove` never records it in the overlay); only
+        // `note_concurrent_prefix("gone")` prevents the stale sweep from
+        // resurrecting it.
+        std::fs::write(root.0.join("gone/unseen.md"), "# Unseen\n").unwrap();
+        let scope = fs::domain::Scope::load(&root).unwrap();
+        let sweep_prep = cache.prepare_root_sweep(&root, scope);
+        let sweep_out = sweep_prep.run(&root).unwrap();
+
+        std::fs::remove_dir_all(root.0.join("gone")).unwrap();
+        let prep = prepare_paths_apply(&mut cache, Vec::new(), vec![PathBuf::from("gone")]);
+        let out = read_paths_off_lock(&root, prep);
+        let commit = commit_paths_apply(&mut cache, out);
+        assert!(matches!(
+            commit,
+            CommitPathsOutcome::Done {
+                applied: Applied::Members(1),
+                ..
+            }
+        ));
+        assert!(cache.leaf_digest(Path::new("gone/old.md")).is_none());
+        assert!(cache.leaf_digest(Path::new("gone/unseen.md")).is_none());
+
+        // Committing the stale floor sweep must NOT resurrect gone/old.md or
+        // gone/unseen.md.
+        let _ = cache.try_commit_root_sweep(sweep_out).unwrap();
+        assert!(
+            cache.leaf_digest(Path::new("gone/old.md")).is_none(),
+            "stale floor sweep must not resurrect a directory removed under note_concurrent_prefix"
+        );
+        assert!(
+            cache.leaf_digest(Path::new("gone/unseen.md")).is_none(),
+            "stale floor sweep must not resurrect an unseen member under a directory removed with note_concurrent_prefix"
+        );
+
+        // Case 2: directory replaced/surviving while a floor sweep is in flight;
+        // new file under `sub/` must be enumerated and absorbed.
+        let scope2 = fs::domain::Scope::load(&root).unwrap();
+        let sweep_prep2 = cache.prepare_root_sweep(&root, scope2);
+        let _sweep_out2 = sweep_prep2.run(&root).unwrap();
+
+        let new_bytes = b"# Born in replaced dir\n";
+        std::fs::write(root.0.join("sub/new.md"), new_bytes).unwrap();
+        let prep2 = prepare_paths_apply(&mut cache, Vec::new(), vec![PathBuf::from("sub")]);
+        let out2 = read_paths_off_lock(&root, prep2);
+        let commit2 = commit_paths_apply(&mut cache, out2);
+        assert!(matches!(
+            commit2,
+            CommitPathsOutcome::Done {
+                applied: Applied::Members(1),
+                ..
+            }
+        ));
+        assert_eq!(
+            cache.leaf_digest(Path::new("sub/new.md")),
+            Some(model::leaf_digest(new_bytes)),
+            "surviving removed prefix during floor sweep must enumerate and absorb new files"
+        );
+    }
+
+    /// Review P1 regression guard (red on `64fe86bb`):
+    /// When `commit_rebaseline` hits `UnlockedApplyDiff::Invalidated` (e.g. a
+    /// concurrent floor sweep landed while `run_rebaseline_off_lock` ran and
+    /// left `pending_losses() == 0` / `Trusted`), escalating to `Applied::Sweep`
+    /// must call `note_loss(cause.name())` so `pending_losses() > 0` and
+    /// `GuardCurrency::Untrusted` hold until a follow-up sweep lands.
+    #[test]
+    fn commit_rebaseline_invalidated_notes_loss_for_sweep_escalation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::WorkspaceRoot(dir.path().canonicalize().unwrap());
+        std::fs::write(root.0.join("a.md"), "# A v1\n").unwrap();
+
+        let mut cache = fs::DomainCache::new();
+        let _ = cache.root(&root).unwrap();
+        assert_eq!(cache.pending_losses(), 0);
+        assert_eq!(cache.guard_currency(), fs::stable::GuardCurrency::Trusted);
+
+        let prep = prepare_rebaseline(&mut cache);
+        let fresh = run_rebaseline_off_lock(&root, prep.feed_gen).unwrap();
+
+        // A concurrent floor sweep lands and leaves guard currency Trusted.
+        let _ = cache.root(&root).unwrap();
+        assert_eq!(cache.pending_losses(), 0);
+        assert_eq!(cache.guard_currency(), fs::stable::GuardCurrency::Trusted);
+
+        let (applied, _cleanup) =
+            commit_rebaseline(&mut cache, prep.snap, fresh, RescanCause::InstanceChange);
+        assert_eq!(applied, Applied::Sweep(RescanCause::InstanceChange));
+        assert!(
+            cache.pending_losses() > 0,
+            "Invalidated commit_rebaseline must note_loss so pending_losses() > 0"
+        );
+        assert!(matches!(
+            cache.guard_currency(),
+            fs::stable::GuardCurrency::Untrusted { .. }
+        ));
+    }
+
+    /// Review R2 P1 regression guard (red on `5373f654`):
+    /// When `read_paths_off_lock` hits an unreadable path (`EISDIR` on a dir
+    /// occupying a member path) and breaks early, trailing paths in
+    /// `expanded_paths` remain unread. If a concurrent write door overlaid that
+    /// unreadable path (`skip` contains it), `commit_paths_apply` must return
+    /// `CommitPathsOutcome::Retry` with `original_paths` and `original_prefixes`
+    /// instead of returning `Applied::Members` and silently dropping trailing
+    /// dirty paths while `GuardCurrency::Trusted`.
+    #[test]
+    fn commit_paths_apply_retries_whole_batch_when_skipped_unreadable_truncates_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::WorkspaceRoot(dir.path().canonicalize().unwrap());
+        std::fs::write(root.0.join("a.md"), "# A v0\n").unwrap();
+        std::fs::write(root.0.join("b.md"), "# B v0\n").unwrap();
+
+        let mut cache = fs::DomainCache::new();
+        let _ = cache.root(&root).unwrap();
+
+        // Make `a.md` unreadable (`EISDIR`) so `read_paths_off_lock` breaks
+        // before reading `b.md`, while `b.md` has a real pending edit on disk.
+        std::fs::remove_file(root.0.join("a.md")).unwrap();
+        std::fs::create_dir(root.0.join("a.md")).unwrap();
+        let b_new = b"# B v1\n";
+        std::fs::write(root.0.join("b.md"), b_new).unwrap();
+
+        let prep = prepare_paths_apply(
+            &mut cache,
+            vec![PathBuf::from("a.md"), PathBuf::from("b.md")],
+            Vec::new(),
+        );
+        let out = read_paths_off_lock(&root, prep);
+        assert_eq!(out.unreadable_path.as_deref(), Some(Path::new("a.md")));
+        assert!(
+            out.reads.is_empty(),
+            "read_paths_off_lock should break at unreadable a.md before reading b.md"
+        );
+
+        // Concurrent write door overlays `a.md` while off-lock (and restores it
+        // on disk), putting `a.md` into `skip`.
+        std::fs::remove_dir(root.0.join("a.md")).unwrap();
+        let a_door = b"# A door\n";
+        std::fs::write(root.0.join("a.md"), a_door).unwrap();
+        cache
+            .overlay_leaf(Path::new("a.md"), model::leaf_digest(a_door))
+            .unwrap();
+
+        let commit = commit_paths_apply(&mut cache, out);
+        let (retry_paths, retry_prefixes) = match commit {
+            CommitPathsOutcome::Retry {
+                paths,
+                kept_prefixes,
+            } => (paths, kept_prefixes),
+            CommitPathsOutcome::Done {
+                applied,
+                requeue_dirty,
+            } => panic!(
+                "expected Retry so trailing b.md is not dropped when skipped unreadable a.md broke read loop, got Done {{ applied: {applied:?}, requeue_dirty: {requeue_dirty:?} }}"
+            ),
+        };
+        assert_eq!(
+            retry_paths,
+            vec![PathBuf::from("a.md"), PathBuf::from("b.md")]
+        );
+        assert_eq!(retry_prefixes, Vec::<PathBuf>::new());
+
+        // Retrying the returned batch reads and absorbs `b.md`.
+        let prep2 = prepare_paths_apply(&mut cache, retry_paths, retry_prefixes);
+        let out2 = read_paths_off_lock(&root, prep2);
+        let commit2 = commit_paths_apply(&mut cache, out2);
+        assert!(matches!(
+            commit2,
+            CommitPathsOutcome::Done {
+                applied: Applied::Members(_),
+                ..
+            }
+        ));
+        assert_eq!(
+            cache.leaf_digest(Path::new("b.md")),
+            Some(model::leaf_digest(b_new)),
+            "retry after skipped-unreadable abort must apply trailing dirty path b.md"
+        );
+    }
+
+    /// Review R2 P2 regression guard:
+    /// `prepare_paths_apply` must sample `cache.sweep_in_flight()` BEFORE
+    /// `cache.begin_unlocked_apply()` increments `active_sweeps`, so a
+    /// surviving removed prefix does not enumerate unnecessarily when no floor
+    /// sweep is active, and a floor sweep started between `prepare_paths_apply`
+    /// and `commit_paths_apply` triggers `CommitPathsOutcome::Retry` whose
+    /// retry enumerates the surviving directory.
+    #[test]
+    fn commit_paths_apply_retries_when_floor_sweep_starts_mid_apply() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::WorkspaceRoot(dir.path().canonicalize().unwrap());
+        std::fs::create_dir_all(root.0.join("sub")).unwrap();
+        std::fs::write(root.0.join("sub/a.md"), "# A\n").unwrap();
+
+        let mut cache = fs::DomainCache::new();
+        let _ = cache.root(&root).unwrap();
+        assert!(!cache.sweep_in_flight());
+
+        let new_bytes = b"# Born before mid-apply sweep\n";
+        std::fs::write(root.0.join("sub/new.md"), new_bytes).unwrap();
+
+        // Prepare with no floor sweep in flight: `sweep_in_flight` must stay
+        // false, so `read_paths_off_lock` does not enumerate surviving `sub/`.
+        let prep = prepare_paths_apply(&mut cache, Vec::new(), vec![PathBuf::from("sub")]);
+        assert!(
+            !prep.sweep_in_flight,
+            "prepare_paths_apply must sample sweep_in_flight before begin_unlocked_apply"
+        );
+        let out = read_paths_off_lock(&root, prep);
+        assert!(
+            !out.enumerated_surviving,
+            "surviving prefix should not enumerate when no floor sweep was in flight at prepare"
+        );
+
+        // Start a floor sweep between prepare and commit.
+        let scope = fs::domain::Scope::load(&root).unwrap();
+        let _sweep_prep = cache.prepare_root_sweep(&root, scope);
+        assert!(cache.sweep_in_flight());
+
+        let commit = commit_paths_apply(&mut cache, out);
+        let (retry_paths, retry_prefixes) = match commit {
+            CommitPathsOutcome::Retry {
+                paths,
+                kept_prefixes,
+            } => (paths, kept_prefixes),
+            CommitPathsOutcome::Done {
+                applied,
+                requeue_dirty,
+            } => panic!(
+                "expected Retry when floor sweep started mid-apply, got Done {{ applied: {applied:?}, requeue_dirty: {requeue_dirty:?} }}"
+            ),
+        };
+        assert_eq!(retry_paths, Vec::<PathBuf>::new());
+        assert_eq!(retry_prefixes, vec![PathBuf::from("sub")]);
+
+        // Retry sees `sweep_in_flight == true`, enumerates `sub/`, and absorbs `sub/new.md`.
+        let prep2 = prepare_paths_apply(&mut cache, retry_paths, retry_prefixes);
+        assert!(prep2.sweep_in_flight);
+        let out2 = read_paths_off_lock(&root, prep2);
+        assert!(out2.enumerated_surviving);
+        let commit2 = commit_paths_apply(&mut cache, out2);
+        assert!(matches!(
+            commit2,
+            CommitPathsOutcome::Done {
+                applied: Applied::Members(1),
+                ..
+            }
+        ));
+        assert_eq!(
+            cache.leaf_digest(Path::new("sub/new.md")),
+            Some(model::leaf_digest(new_bytes))
+        );
     }
 }

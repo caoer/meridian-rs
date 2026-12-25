@@ -262,6 +262,26 @@ fn guarded_files_are_read_before_the_hold_and_again_only_when_they_moved() {
         let mut splice_args = args(file("area/target.md"));
         splice_args.premises.push(file("area/second.md"));
         splice_args.premises.push(file("area/sibling.md"));
+        // Let the seeded files age past one calibrated timestamp granule so
+        // this test exercises the non-racy pre-hold reuse path (merkle-spec
+        // §6.2); same-tick edits are covered by the racy test below.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        loop {
+            let wm = fs::guarded_watermark(&root);
+            let mut memo = cache.lock().unwrap();
+            let ready = ["area/second.md", "area/sibling.md"].iter().all(|rel| {
+                let p = std::path::Path::new(rel);
+                fs::read_guarded_leaf(&root, p, wm).is_ok_and(|read| {
+                    std::fs::symlink_metadata(root.0.join(p))
+                        .is_ok_and(|meta| memo.trusts_guarded_read(&root, &read, &meta))
+                })
+            });
+            if ready || std::time::Instant::now() >= deadline {
+                break;
+            }
+            drop(memo);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
         if moved {
             let sibling = root.0.join("area/sibling.md");
             before_memo_hold(move || std::fs::write(&sibling, SIBLING).expect("sibling edit"));
@@ -286,6 +306,89 @@ fn guarded_files_are_read_before_the_hold_and_again_only_when_they_moved() {
             assert_eq!(err.code, ErrorCode::RootMismatch);
         } else {
             result.expect("every guard holds");
+        }
+    }
+}
+
+/// Round 5 row 5 (merkle-spec §6.2): a same-tick, same-size in-place edit to a
+/// guarded file between `read_guarded_files` and the memo hold keeps an
+/// identical `StatKey`, so `resolve_live_scope_token` must apply the
+/// calibrated racy-timestamp check and re-read instead of trusting raw
+/// `StatKey` equality.
+#[test]
+fn a_same_tick_same_size_edit_of_a_guarded_file_is_not_trusted_from_stat_alone() {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const SIB_A: &str = "# Sibling A\n";
+    const SIB_B: &str = "# Sibling B\n";
+    assert_eq!(SIB_A.len(), SIB_B.len());
+
+    for attempt in 0..8 {
+        let (_dir, root, cache) = ws();
+        let sibling = root.0.join("area/sibling.md");
+        let scope = PathBuf::from("area/sibling.md");
+        let target_scope = PathBuf::from("area/target.md");
+        // Seed `SIB_A` and mint tokens without calling `memo.root` (which would
+        // touch the probe and risk crossing a tick boundary before `splice`).
+        std::fs::write(&sibling, SIB_A).expect("seed sibling A");
+        let key_before = fs::StatKey::of(&std::fs::symlink_metadata(&sibling).unwrap());
+        let (target_token, token) = {
+            let mut memo = cache.lock().unwrap();
+            memo.overlay_leaf(&scope, model::leaf_digest(SIB_A.as_bytes()))
+                .expect("overlay sibling A");
+            let fs::ScopeToken::Token(target_tok) =
+                memo.scope_token(&target_scope).expect("mint target")
+            else {
+                panic!("target is there");
+            };
+            let fs::ScopeToken::Token(tok) = memo.scope_token(&scope).expect("mint") else {
+                panic!("the file is there");
+            };
+            (target_tok.0, tok.0)
+        };
+        let mut splice_args = args(Premise {
+            scope: Some(target_scope),
+            value: PremiseValue::Token(target_token),
+        });
+        splice_args.premises.push(Premise {
+            scope: Some(scope),
+            value: PremiseValue::Token(token),
+        });
+        splice_args.if_root = None;
+
+        let same_stat = Arc::new(AtomicBool::new(false));
+        let hook_sibling = sibling.clone();
+        let hook_same = Arc::clone(&same_stat);
+        before_memo_hold(move || {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&hook_sibling)
+                .expect("open in place");
+            file.write_all(SIB_B.as_bytes()).expect("in-place write");
+            let key_after = fs::StatKey::of(&std::fs::symlink_metadata(&hook_sibling).unwrap());
+            hook_same.store(key_after == key_before, Ordering::Release);
+        });
+
+        GUARDED_READS_IN_HOLD.with(|n| n.set(0));
+        let observe = || cache.lock().unwrap().overlay_root();
+        let door = ResidentDoor {
+            cache: &cache,
+            observe: &observe,
+            sql_world: None,
+            feed: None,
+        };
+        let result = splice(&root, None, &splice_args, &[], Some(door));
+        let err = result.expect_err("same-tick same-size edit of guarded file must refuse");
+        assert_eq!(err.code, ErrorCode::RootMismatch, "{err:?}");
+        assert_eq!(text(&root, "area/target.md"), READ);
+        assert_eq!(
+            GUARDED_READS_IN_HOLD.with(std::cell::Cell::get),
+            1,
+            "guarded file must be re-read under hold"
+        );
+        if same_stat.load(Ordering::Acquire) || attempt == 7 {
+            return;
         }
     }
 }

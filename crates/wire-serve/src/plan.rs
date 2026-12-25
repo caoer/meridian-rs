@@ -458,6 +458,205 @@ fn continues_table(payload: &str) -> bool {
         })
 }
 
+/// Whether every line of a table-continuing payload is a table row (no trailing
+/// prose block), so it can splice into a table above trailing content in the
+/// section.
+fn is_pure_table_rows(payload: &str) -> bool {
+    continues_table(payload) && payload.lines().all(is_table_row)
+}
+
+/// Find the container node in `doc.root` for `span`: `None` is the document
+/// root (headingless document); `Some((s, e))` is the heading node spanning
+/// `s..e`.
+fn find_container(node: &model::Node, span: Option<(usize, usize)>) -> Option<&model::Node> {
+    let Some((s, e)) = span else {
+        return Some(node);
+    };
+    if matches!(node.kind, model::NodeKind::Section { .. })
+        && node.span.start == s
+        && node.span.end == e
+    {
+        return Some(node);
+    }
+    for child in &node.children {
+        if child.span.start <= s
+            && e <= child.span.end
+            && let Some(found) = find_container(child, Some((s, e)))
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// When an `append` payload is pure table row(s) and the section does not end
+/// with a table row, splice the row(s) flush onto the section's sole direct
+/// GFM table (e.g. a table followed by a paragraph). Refuses `bad_request`
+/// when the section holds two or more direct tables; returns `Ok(None)` when
+/// the section already ends with a table row or holds no direct table.
+fn compose_into_non_trailing_table(
+    doc: &model::Document,
+    hpath: &[HpathSeg],
+    section_span: Option<(usize, usize)>,
+    content_span: (usize, usize),
+    payload: &str,
+) -> Result<Option<(PutAt, String)>, Box<ErrorBody>> {
+    if !is_pure_table_rows(payload) {
+        return Ok(None);
+    }
+    let (cs, e) = content_span;
+    let content = &doc.raw[cs..e];
+    if let Some(i) = content.rfind(|c: char| !c.is_whitespace()) {
+        let ink_end = i + content[i..].chars().next().map_or(1, char::len_utf8);
+        let tail_line_start = content[..i].rfind('\n').map_or(0, |p| p + 1);
+        let tail = &content[tail_line_start..ink_end];
+        if is_table_row(tail) && !offset_inside_fence(&doc.root, cs + i) {
+            return Ok(None);
+        }
+    }
+    let Some(container) = find_container(&doc.root, section_span) else {
+        return Ok(None);
+    };
+    let tables: Vec<&model::Node> = container
+        .children
+        .iter()
+        .filter(|c| matches!(c.kind, model::NodeKind::Table))
+        .collect();
+    match tables.as_slice() {
+        [] => Ok(None),
+        [table] => {
+            if table.span.end < cs || table.span.end > e {
+                return Ok(None);
+            }
+            let rel_end = table.span.end - cs;
+            let after_row = if content[rel_end..].starts_with("\r\n") {
+                rel_end + 2
+            } else if content[rel_end..].starts_with('\n') {
+                rel_end + 1
+            } else {
+                rel_end
+            };
+            let mut out = String::with_capacity(content.len() + payload.len() + 2);
+            out.push_str(&content[..after_row]);
+            if after_row == rel_end {
+                out.push('\n');
+            }
+            out.push_str(payload);
+            out.push_str(&content[after_row..]);
+            Ok(Some((PutAt::Content, out)))
+        }
+        many => {
+            let target_label = if hpath.is_empty() {
+                "the document".to_string()
+            } else {
+                policy::defs::go_quote(&crate::display_hpath(hpath))
+            };
+            Err(bad_request(format!(
+                "append of a table row at {target_label} is ambiguous: the section holds {} \
+                 tables and does not end with one, so append cannot place the row into the right \
+                 table. {} Fix: use `replace` on the last row of the table you want to extend.",
+                many.len(),
+                crate::NO_PARTIAL_WRITE_CLAUSE,
+            )))
+        }
+    }
+}
+
+/// The §A.3 containment gate for an `append` payload: an append targets the
+/// section's subtree, so an ATX heading in `body` at or above the target's own
+/// level would land outside the section as a sibling or ancestor while the
+/// receipt still claims the target. Judged on the parsed payload
+/// (`syntax::parse`), so `#`-lines inside code fences never fire.
+fn contain_append_payload(
+    idx: &PlanIndex,
+    node: &HeadingFacts,
+    hpath: &[HpathSeg],
+    body: &str,
+    rev_given: Option<&str>,
+) -> Result<(), Box<ErrorBody>> {
+    use std::fmt::Write as _;
+
+    let title = node.raw_hpath.last().map(|s| &*s.h).unwrap_or_default();
+    let headings = syntax::parse(body).into_iter().filter_map(|n| {
+        if let syntax::DialectKind::Heading { level, text } = n.kind {
+            Some(PayloadHeading {
+                line: 1 + body[..n.span.start].matches('\n').count(),
+                level: u32::from(level),
+                text,
+            })
+        } else {
+            None
+        }
+    });
+
+    for h in headings {
+        if h.level <= node.level {
+            let own_name = h.level == node.level && h.text == title;
+            let mut msg = format!(
+                "payload_escapes_section — body line {} is a level-{} heading ({}{}); target {} \
+                 is level {}, so append here can hold only level {}+ headings. {}",
+                h.line,
+                h.level,
+                policy::defs::go_quote(&h.text),
+                if own_name {
+                    " — the target's own name, so it would mint a duplicate sibling"
+                } else {
+                    ""
+                },
+                policy::defs::go_quote(&crate::display_hpath(hpath)),
+                node.level,
+                node.level + 1,
+                crate::NO_PARTIAL_WRITE_CLAUSE,
+            );
+            if own_name {
+                let _ = write!(
+                    msg,
+                    " Fix: omit the heading line to append into {}.",
+                    policy::defs::go_quote(title),
+                );
+            } else {
+                let mut target_path: Vec<HpathSeg> = idx
+                    .headings
+                    .iter()
+                    .filter(|anc| {
+                        anc.span.0 <= node.span.0
+                            && node.span.1 <= anc.span.1
+                            && anc.level < h.level
+                    })
+                    .max_by_key(|anc| anc.level)
+                    .map(|anc| anc.raw_hpath.clone())
+                    .unwrap_or_default();
+                target_path.push(HpathSeg {
+                    h: h.text.clone().into(),
+                    n: None,
+                });
+                let hpath_json =
+                    serde_json::to_string(&target_path).unwrap_or_else(|_| "[]".to_string());
+                let _ = write!(
+                    msg,
+                    " Fix: to create {} as a new section instead, use op:create_section with \
+                     hpath:{hpath_json} and the body without its heading line (or use level {}+ \
+                     to nest under {}).",
+                    policy::defs::go_quote(&h.text),
+                    node.level + 1,
+                    policy::defs::go_quote(title),
+                );
+            }
+            if let Some(given) = rev_given.filter(|r| !r.is_empty() && *r != node.sec_rev) {
+                let _ = write!(
+                    msg,
+                    " Separately, the rev you passed is stale: you sent {} but the section is now \
+                     {} — fix the payload and resend with the current rev.",
+                    policy::defs::go_quote(given),
+                    policy::defs::go_quote(&node.sec_rev),
+                );
+            }
+            return Err(bad_request(msg));
+        }
+    }
+    Ok(())
+}
+
 /// Whether the payload's first non-blank line opens a list item — bullet
 /// (`-`/`*`/`+`) or ordered (`1.`/`1)`), marker then space or end of line.
 fn opens_list_item(payload: &str) -> bool {
@@ -595,15 +794,24 @@ fn lower_append(
              create_section for a new one.",
         ));
     }
-    let (content_span, target) = if hpath.is_empty() {
-        ((0, doc.raw.len()), Vec::new())
+    let (section_span, content_span, target) = if hpath.is_empty() {
+        (None, (0, doc.raw.len()), Vec::new())
     } else {
         let node = idx.get(hpath).map_err(|m| section_miss(hpath, &m))?;
-        (content_span_of(node), node.raw_hpath.clone())
+        contain_append_payload(idx, node, hpath, body, rev)?;
+        (
+            Some(node.span),
+            content_span_of(node),
+            node.raw_hpath.clone(),
+        )
     };
     let payload = normalize_payload(body);
     let (at, text) = if payload.is_empty() || doc.raw.is_empty() {
         (PutAt::End, payload)
+    } else if let Some(spliced) =
+        compose_into_non_trailing_table(doc, hpath, section_span, content_span, &payload)?
+    {
+        spliced
     } else {
         let (at, text, _) = compose_at_subtree_end(doc, content_span, &payload);
         (at, text)

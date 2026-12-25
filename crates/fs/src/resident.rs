@@ -382,6 +382,84 @@ impl ResidentTree {
         self.node(&[]).fold
     }
 
+    /// Compute the law-2 workspace fingerprint with `delta` (`path -> Some(digest)`
+    /// to insert/replace, `None` to remove) overlaid on `self`, leaving `self`
+    /// unchanged (leaves, folds, and ancestor `last_seq` stamps preserved).
+    /// Cost is `O(|delta| * depth)`, independent of total tree size.
+    pub fn fingerprint_with_delta(
+        &mut self,
+        delta: &BTreeMap<std::path::PathBuf, Option<[u8; 32]>>,
+    ) -> [u8; 32] {
+        struct LeafChange<'a> {
+            rel: &'a Path,
+            prev: Option<[u8; 32]>,
+            next: Option<[u8; 32]>,
+        }
+        if delta.is_empty() {
+            return self.fingerprint();
+        }
+        // Save prior leaf values and ancestor `last_seq` stamps before mutating
+        // so any directory temporarily pruned during a removal is restored verbatim.
+        let mut saved_leaves: Vec<LeafChange<'_>> = Vec::with_capacity(delta.len());
+        let mut saved_stamps: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
+        for (rel, next) in delta {
+            let prev = self.file_leaf(rel);
+            if prev == *next {
+                continue;
+            }
+            let path = crate::hash_name(rel);
+            let segs: Vec<&[u8]> = split_segments(path);
+            if let Some((_, dirs)) = segs.split_last() {
+                let mut key = Vec::new();
+                if let Some(node) = self.nodes.get(&key) {
+                    saved_stamps.entry(key.clone()).or_insert(node.last_seq);
+                }
+                for seg in dirs {
+                    push_segment(&mut key, seg);
+                    if let Some(node) = self.nodes.get(&key) {
+                        saved_stamps.entry(key.clone()).or_insert(node.last_seq);
+                    }
+                }
+            }
+            saved_leaves.push(LeafChange {
+                rel: rel.as_path(),
+                prev,
+                next: *next,
+            });
+        }
+        // Apply removals before insertions so a clean directory-to-file or
+        // file-to-directory replacement never triggers a transient §4.4 collision.
+        for change in &saved_leaves {
+            if change.next.is_none() {
+                self.remove_leaf(change.rel);
+            }
+        }
+        for change in &saved_leaves {
+            if let Some(digest) = change.next {
+                self.set_leaf(change.rel, digest);
+            }
+        }
+        let fp = self.fingerprint();
+        // Restore: remove newly added leaves before re-inserting prior leaves.
+        for change in &saved_leaves {
+            if change.prev.is_none() {
+                self.remove_leaf(change.rel);
+            }
+        }
+        for change in &saved_leaves {
+            if let Some(digest) = change.prev {
+                self.set_leaf(change.rel, digest);
+            }
+        }
+        for (key, stamp) in saved_stamps {
+            if let Some(node) = self.nodes.get_mut(&key) {
+                node.last_seq = stamp;
+            }
+        }
+        self.refold(&[]);
+        fp
+    }
+
     /// [`Self::fingerprint`], asking `asker` between dirty directories so a
     /// full-corpus fold for a caller that left stops between subtrees.
     ///
@@ -567,6 +645,12 @@ impl ResidentTree {
             .map
             .get(name, ChildKind::File)
             .map(|_| parent.last_seq)
+    }
+
+    /// Whether any §4.4 collision keys are active in this resident tree.
+    #[must_use]
+    pub fn has_collisions(&self) -> bool {
+        !self.collisions.is_empty()
     }
 
     /// Live §4.4 collision keys, display-spelled — the lint's queryable
@@ -1011,5 +1095,61 @@ mod tests {
         assert_eq!(tree.stamp_at(&p("a/b")), None, "pruned — no node revives");
         assert_eq!(tree.stamp_at(&p("a")), None, "pruned too");
         assert_eq!(tree.stamp_at(Path::new("")), Some(9), "the root records it");
+    }
+
+    #[test]
+    fn fingerprint_with_delta_matches_flat_and_leaves_tree_unchanged() {
+        let mut tree = ResidentTree::new();
+        tree.set_leaf(&p("a/b/x.md"), h(1));
+        tree.set_leaf(&p("c/y.md"), h(2));
+        tree.stamp_chain(&p("a/b/x.md"), 41);
+        let before_fp = tree.fingerprint();
+        let before_bytes = tree.heap_bytes();
+
+        let mut delta = BTreeMap::new();
+        delta.insert(p("a/b/x.md"), None); // prunes a/b and a
+        delta.insert(p("c/y.md"), Some(h(20))); // modifies
+        delta.insert(p("d/z.md"), Some(h(30))); // inserts new dir
+
+        let overlay_fp = tree.fingerprint_with_delta(&delta);
+
+        let mut expected = ResidentTree::new();
+        expected.set_leaf(&p("c/y.md"), h(20));
+        expected.set_leaf(&p("d/z.md"), h(30));
+        assert_eq!(overlay_fp, expected.fingerprint());
+
+        // Original tree, stamps, and memory accounting are unchanged.
+        assert_eq!(tree.fingerprint(), before_fp);
+        assert_eq!(tree.stamp_at(&p("a/b")), Some(41));
+        assert_eq!(tree.stamp_at(&p("a")), Some(41));
+        assert_eq!(tree.heap_bytes(), before_bytes);
+    }
+
+    /// P3 #1 (`resident.rs:420`): clean directory-to-file (`a/b.md` -> `a`)
+    /// and file-to-directory (`f` -> `f/c.md`) replacements apply removals
+    /// before insertions in both forward and restore passes, matching a fresh
+    /// tree without transient §4.4 collisions.
+    #[test]
+    fn fingerprint_with_delta_replaces_dir_and_file_without_collision() {
+        let mut tree = ResidentTree::new();
+        tree.set_leaf(&p("a/b.md"), h(1));
+        tree.set_leaf(&p("f"), h(2));
+        let before_fp = tree.fingerprint();
+        let before_bytes = tree.heap_bytes();
+
+        let mut delta = BTreeMap::new();
+        delta.insert(p("a/b.md"), None);
+        delta.insert(p("a"), Some(h(10)));
+        delta.insert(p("f"), None);
+        delta.insert(p("f/c.md"), Some(h(20)));
+
+        let overlay_fp = tree.fingerprint_with_delta(&delta);
+
+        let mut expected = ResidentTree::new();
+        expected.set_leaf(&p("a"), h(10));
+        expected.set_leaf(&p("f/c.md"), h(20));
+        assert_eq!(overlay_fp, expected.fingerprint());
+        assert_eq!(tree.fingerprint(), before_fp);
+        assert_eq!(tree.heap_bytes(), before_bytes);
     }
 }

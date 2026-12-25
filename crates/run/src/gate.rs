@@ -68,7 +68,7 @@ pub fn once_armed(root: &fs::WorkspaceRoot) -> bool {
 /// empty page, which the resolver refuses as corrupt — fail closed either way.
 #[must_use]
 pub fn read_artifact(root: &fs::WorkspaceRoot) -> Option<String> {
-    match std::fs::read_to_string(root.0.join(fs::domain::ARMED_RULES_PATH)) {
+    match fs::read_regular_nonblock_to_string(&root.0.join(fs::domain::ARMED_RULES_PATH)) {
         Ok(page) => Some(page),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(_) => Some(String::new()),
@@ -92,7 +92,7 @@ impl policy::armed::PageSource for DiskPages<'_> {
         if let Some(held) = self.seen.borrow().get(page) {
             return Ok(held.clone());
         }
-        let bytes = std::fs::read_to_string(self.root.0.join(page))?;
+        let bytes = fs::read_regular_nonblock_to_string(&self.root.0.join(page))?;
         self.seen
             .borrow_mut()
             .insert(page.to_string(), bytes.clone());
@@ -672,6 +672,79 @@ mod scenario {
                 .unwrap()
                 .contains("status: done"),
             "the apply committed"
+        );
+    }
+
+    /// A FIFO at `meridian/armed-rules.md` or a pinned rule page fails closed
+    /// without blocking `run::gate::resolve_at`.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_in_armed_artifact_or_rule_page_holds_no_run_gate() {
+        let (tmp, root) = workspace();
+        arm_ws(&root);
+
+        let artifact = tmp.path().join(fs::domain::ARMED_RULES_PATH);
+        std::fs::remove_file(&artifact).unwrap();
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&artifact)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let root_a = root.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(
+                super::resolve_at(&root_a, "tasks/board.md")
+                    .refusing()
+                    .next()
+                    .is_some(),
+            );
+        });
+        let res = rx.recv_timeout(std::time::Duration::from_secs(3));
+        if res.is_err() {
+            let _ = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&artifact);
+        }
+        assert!(
+            res.expect("a FIFO at meridian/armed-rules.md holds run::gate::resolve_at"),
+            "non-regular armed artifact must fail closed with a refusing fault"
+        );
+
+        let (tmp2, root2) = workspace();
+        arm_ws(&root2);
+        let rule_page = tmp2.path().join(RULE_PAGE_PATH);
+        std::fs::remove_file(&rule_page).unwrap();
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&rule_page)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let root_b = root2.clone();
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx2.send(
+                super::resolve_at(&root_b, "tasks/board.md")
+                    .refusing()
+                    .next()
+                    .is_some(),
+            );
+        });
+        let res2 = rx2.recv_timeout(std::time::Duration::from_secs(3));
+        if res2.is_err() {
+            let _ = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&rule_page);
+        }
+        assert!(
+            res2.expect("a FIFO at a pinned rule page holds run::gate::resolve_at"),
+            "non-regular pinned rule page must fail closed with a refusing fault"
         );
     }
 }

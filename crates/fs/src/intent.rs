@@ -238,7 +238,7 @@ impl Found {
 /// I/O other than `NotFound`.
 pub fn classify(root: &WorkspaceRoot, member: &IntentMember) -> io::Result<DestClass> {
     let dest = root.0.join(&member.rel);
-    match fs::read(&dest) {
+    match crate::read_regular_nonblock(&dest) {
         Ok(bytes) => {
             let d = digest(&bytes);
             if d == member.old {
