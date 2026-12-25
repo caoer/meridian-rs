@@ -4091,7 +4091,11 @@ mod tests {
                 cause.name()
             );
         }
-        assert_eq!(all.len(), 6, "the suspicious-only set is exactly these six");
+        assert_eq!(
+            all.len(),
+            7,
+            "the suspicious-only set is exactly these seven"
+        );
         assert_eq!(RescanCause::InstanceChange.rung(), Rung::Rebaseline);
         assert_eq!(RescanCause::Overflow.rung(), Rung::Sweep);
         assert_eq!(RescanCause::MissedEvent.rung(), Rung::Sweep);
