@@ -294,7 +294,7 @@ fn admit_record(
 ) -> bool {
     if record.kind == fse::DROPPED {
         let mut s = sync.state.lock().unwrap_or_else(PoisonError::into_inner);
-        s.collapse(RescanCause::Overflow);
+        s.collapse_from(RescanCause::Overflow, "the fsevents helper");
         drop(s);
         sync.cookie.notify_all();
         return true;

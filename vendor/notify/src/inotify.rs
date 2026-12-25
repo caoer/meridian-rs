@@ -893,6 +893,16 @@ impl EventLoop {
     where
         F: FnMut(&Path, usize),
     {
+        // meridian-rs patch: a directory an event named can be a symlink by
+        // now. Its target is watched under its own path, and a second arm
+        // through the link would take that watch's descriptor and report its
+        // events under the link.
+        let through_links = watch_self || self.follow_links;
+        if !through_links
+            && std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink())
+        {
+            return Ok(());
+        }
         let root_is_dir = match metadata(&path) {
             Ok(meta) => meta.is_dir(),
             Err(e) => {
@@ -934,6 +944,7 @@ impl EventLoop {
         let first_arm = watch_self;
         let mut walk = WalkDir::new(path)
             .follow_links(self.follow_links)
+            .follow_root_links(through_links)
             .into_iter()
             .filter_entry(move |e| {
                 !skip_dot_dirs
@@ -973,13 +984,14 @@ impl EventLoop {
             let depth = entry.depth();
             let entry_path = entry.into_path();
             // Past the limit no new watch is admitted: record each topmost
-            // directory that has none and leave its subtree unvisited.
-            if limit_err.is_some() {
-                if !self.watches.contains_key(&entry_path) {
-                    self.incomplete_watches.insert(entry_path);
-                    self.sync_incomplete_watch_count();
-                    walk.skip_current_dir();
-                }
+            // directory that has none and leave its subtree unvisited. One on
+            // the books is still asked for below: the kernel takes a live
+            // inode again at the limit, and refuses when the path names
+            // another directory than the one watched.
+            if limit_err.is_some() && !self.watches.contains_key(&entry_path) {
+                self.incomplete_watches.insert(entry_path);
+                self.sync_incomplete_watch_count();
+                walk.skip_current_dir();
                 continue;
             }
             before_add(&entry_path, depth);
@@ -1004,8 +1016,15 @@ impl EventLoop {
                     continue;
                 }
                 Err(e) => {
+                    let limit = matches!(e.kind, ErrorKind::MaxFilesWatch);
+                    // Refused at the limit, so the watch on the books for this
+                    // path is another inode's, and so are those under it. They
+                    // go before the record, which the removal would clear.
+                    if limit && self.watches.contains_key(&entry_path) {
+                        let _ = self.remove_watch(entry_path.clone(), true);
+                    }
                     self.mark_incomplete(&entry_path, depth);
-                    if matches!(e.kind, ErrorKind::MaxFilesWatch) {
+                    if limit {
                         // `watch()` itself fails whole; its caller holds no
                         // watcher the record could serve.
                         if first_arm {
@@ -1141,7 +1160,10 @@ impl EventLoop {
         is_dir: bool,
     ) -> Result<()> {
         #[cfg(feature = "test-hooks")]
-        if self.fail_adds_with_max_watches.load(Ordering::Relaxed) {
+        if self.fail_adds_with_max_watches.load(Ordering::Relaxed)
+            // As the kernel at its limit: a live inode is taken again.
+            && !self.still_watched(&path).unwrap_or(false)
+        {
             return Err(Error::new(ErrorKind::MaxFilesWatch).add_path(path));
         }
 
@@ -1154,6 +1176,11 @@ impl EventLoop {
             | WatchMask::MODIFY
             | WatchMask::MOVED_FROM
             | WatchMask::MOVED_TO;
+
+        // meridian-rs patch: see `through_links` in `add_watch_entries`.
+        if !watch_self && !self.follow_links {
+            watchmask.insert(WatchMask::DONT_FOLLOW);
+        }
 
         if watch_self {
             watchmask.insert(WatchMask::DELETE_SELF);
@@ -1244,8 +1271,12 @@ impl EventLoop {
                     let mut inotify_watches = inotify.watches();
                     log::trace!("removing inotify watch for {path:?}, remove_recursive: {remove_recursive:?}");
 
-                    Self::remove_single_descriptor(&mut inotify_watches, w.clone());
-                    self.paths.remove(&w);
+                    // meridian-rs patch: a descriptor another path now owns (a
+                    // rename nobody was told of) stays armed for it, as below.
+                    if self.paths.get(&w) == Some(&path) {
+                        Self::remove_single_descriptor(&mut inotify_watches, w.clone());
+                        self.paths.remove(&w);
+                    }
 
                     if is_recursive || remove_recursive {
                         let under: Vec<PathBuf> = self

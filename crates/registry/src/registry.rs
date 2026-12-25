@@ -1300,6 +1300,7 @@ pub(crate) fn apply_pending(
     memo: &mut fs::DomainCache,
     feed: &feed::WorkspaceFeed,
 ) -> Option<feed::Applied> {
+    feed.enter_unlisted(memo);
     let pending = feed.take();
     if pending == feed::Pending::Clean {
         return None;
@@ -5233,6 +5234,67 @@ impl Registry {
             .map(|walk| walk.expect("waiting base walk"))
     }
 
+    /// The directory listings a walk of a plane beside the md memo may reuse
+    /// (`base-projection.md` §7): the memo's own, and the feed's for the
+    /// directories the memo does not descend. None without a memo.
+    fn plane_listings(
+        &self,
+        workspace: &Path,
+        root: &fs::WorkspaceRoot,
+        feed: Option<&Arc<feed::WorkspaceFeed>>,
+    ) -> fs::Listings {
+        let Some((cache, _)) = self.published_memo(workspace) else {
+            return fs::Listings::none();
+        };
+        let kept = fs::lock_memo(&cache).kept_listings(root);
+        match feed {
+            Some(feed) => kept.with_ignored(feed.ignored_listings()),
+            None => kept,
+        }
+    }
+
+    /// One full `.base` walk, kept on `feed` as of `epoch` (`None`: as of
+    /// now, read before the walk begins).
+    ///
+    /// # Errors
+    /// The walk's own error.
+    fn walk_base(
+        &self,
+        workspace: &Path,
+        root: &fs::WorkspaceRoot,
+        domain: &fs::domain::Domain,
+        feed: Option<&Arc<feed::WorkspaceFeed>>,
+        epoch: Option<u64>,
+    ) -> io::Result<Arc<fs::base::BaseSnapshot>> {
+        let epoch = epoch.or_else(|| feed.map(|f| f.base_epoch()));
+        let kept = self.plane_listings(workspace, root, feed);
+        let (walk, listed) = fs::base::base_snapshot_from(root, domain, &kept)?;
+        let walk = Arc::new(walk);
+        if let (Some(feed), Some(epoch)) = (feed, epoch) {
+            feed.commit_base_full(epoch, domain.clone(), Arc::clone(&walk), listed);
+        }
+        Ok(walk)
+    }
+
+    /// [`Self::walk_base`] for the link fallback index.
+    fn walk_exclusion(
+        &self,
+        workspace: &Path,
+        root: &fs::WorkspaceRoot,
+        domain: &fs::domain::Domain,
+        feed: Option<&Arc<feed::WorkspaceFeed>>,
+        epoch: Option<u64>,
+    ) -> Arc<fs::domain::FallbackIndex> {
+        let epoch = epoch.or_else(|| feed.map(|f| f.exclusion_epoch()));
+        let kept = self.plane_listings(workspace, root, feed);
+        let (index, ignored, listed) = fs::domain::build_fallback_index_from(root, domain, &kept);
+        let index = Arc::new(index);
+        if let (Some(feed), Some(epoch)) = (feed, epoch) {
+            feed.commit_exclusion_full(epoch, domain.clone(), Arc::clone(&index), ignored, listed);
+        }
+        index
+    }
+
     /// [`Self::base_walk`] against a pre-taken [`Self::cookie_barrier`]
     /// verdict so a caller consulting multiple planes pays one barrier.
     ///
@@ -5259,22 +5321,13 @@ impl Registry {
             WaveEntry::Lead(guard) => {
                 #[cfg(test)]
                 park_at(&self.pause_in_base_walk, workspace);
-                let epoch = feed.map(|f| f.base_epoch());
-                let walk = Arc::new(fs::base::base_snapshot_under(root, domain)?);
-                if let (Some(feed), Some(epoch)) = (feed, epoch) {
-                    feed.commit_base_full(epoch, domain.clone(), Arc::clone(&walk));
-                }
+                let walk = self.walk_base(workspace, root, domain, feed, None)?;
                 guard.finish(Arc::clone(&walk));
                 Ok(Some(walk))
             }
-            WaveEntry::RunDirect => {
-                let epoch = feed.map(|f| f.base_epoch());
-                let walk = Arc::new(fs::base::base_snapshot_under(root, domain)?);
-                if let (Some(feed), Some(epoch)) = (feed, epoch) {
-                    feed.commit_base_full(epoch, domain.clone(), Arc::clone(&walk));
-                }
-                Ok(Some(walk))
-            }
+            WaveEntry::RunDirect => self
+                .walk_base(workspace, root, domain, feed, None)
+                .map(Some),
         }
     }
 
@@ -5336,8 +5389,8 @@ impl Registry {
                         feed::PlanePlan::FullWalk { epoch } => {
                             #[cfg(test)]
                             park_at(&self.pause_in_base_walk, workspace);
-                            let walk = Arc::new(fs::base::base_snapshot_under(&root, domain)?);
-                            feed.commit_base_full(epoch, domain.clone(), Arc::clone(&walk));
+                            let walk =
+                                self.walk_base(workspace, &root, domain, Some(&feed), Some(epoch))?;
                             guard.finish(epoch, Arc::clone(&walk));
                             Ok(Some(walk))
                         }
@@ -5369,11 +5422,9 @@ impl Registry {
                 feed.commit_base_patch(epoch, domain.clone(), patched);
                 Ok(Some(result))
             }
-            feed::PlanePlan::FullWalk { epoch } => {
-                let walk = Arc::new(fs::base::base_snapshot_under(&root, domain)?);
-                feed.commit_base_full(epoch, domain.clone(), Arc::clone(&walk));
-                Ok(Some(walk))
-            }
+            feed::PlanePlan::FullWalk { epoch } => self
+                .walk_base(workspace, &root, domain, Some(&feed), Some(epoch))
+                .map(Some),
         }
     }
 
@@ -5401,22 +5452,11 @@ impl Registry {
                 WaveEntry::Lead(guard) => {
                     #[cfg(test)]
                     park_at(&self.pause_in_exclusion_walk, workspace);
-                    let epoch = feed.map(|f| f.exclusion_epoch());
-                    let index = Arc::new(fs::domain::build_fallback_index(root, domain));
-                    if let (Some(feed), Some(epoch)) = (feed, epoch) {
-                        feed.commit_exclusion_full(epoch, domain.clone(), Arc::clone(&index));
-                    }
+                    let index = self.walk_exclusion(workspace, root, domain, feed, None);
                     guard.finish(Arc::clone(&index));
                     index
                 }
-                WaveEntry::RunDirect => {
-                    let epoch = feed.map(|f| f.exclusion_epoch());
-                    let index = Arc::new(fs::domain::build_fallback_index(root, domain));
-                    if let (Some(feed), Some(epoch)) = (feed, epoch) {
-                        feed.commit_exclusion_full(epoch, domain.clone(), Arc::clone(&index));
-                    }
-                    index
-                }
+                WaveEntry::RunDirect => self.walk_exclusion(workspace, root, domain, feed, None),
             },
         )
     }
@@ -5482,8 +5522,13 @@ impl Registry {
                         feed::PlanePlan::FullWalk { epoch } => {
                             #[cfg(test)]
                             park_at(&self.pause_in_exclusion_walk, workspace);
-                            let index = Arc::new(fs::domain::build_fallback_index(&root, domain));
-                            feed.commit_exclusion_full(epoch, domain.clone(), Arc::clone(&index));
+                            let index = self.walk_exclusion(
+                                workspace,
+                                &root,
+                                domain,
+                                Some(&feed),
+                                Some(epoch),
+                            );
                             guard.finish(epoch, Arc::clone(&index));
                             index
                         }
@@ -5516,9 +5561,7 @@ impl Registry {
                 result
             }
             feed::PlanePlan::FullWalk { epoch } => {
-                let index = Arc::new(fs::domain::build_fallback_index(&root, domain));
-                feed.commit_exclusion_full(epoch, domain.clone(), Arc::clone(&index));
-                index
+                self.walk_exclusion(workspace, &root, domain, Some(&feed), Some(epoch))
             }
         })
     }
@@ -9932,6 +9975,94 @@ mod engine_tests {
         serve();
         serve();
         assert_eq!(walks(), settled, "quiet calls reuse the kept walk");
+    }
+
+    /// Merkle-spec §6.4 ladder, `base-projection.md` §7: a burst of event
+    /// losses costs one floor sweep and one re-check per plane that lists only
+    /// the directories that moved, and what it answers is what a walk with
+    /// nothing remembered answers.
+    #[test]
+    fn a_burst_of_overflows_costs_one_sweep_and_lists_only_what_moved() {
+        const DIRS: usize = 40;
+        let home = tempfile::tempdir().unwrap();
+        let reg = registry_in(home.path());
+        let ws = write_ws(
+            home.path(),
+            &[(
+                "meridian/domain.md",
+                "---\nignore:\n  - \"archive/**\"\n---\n# Domain\n",
+            )],
+        );
+        for i in 0..DIRS {
+            for (dir, file) in [
+                ("notes", "n.md"),
+                ("notes", "v.base"),
+                ("archive", "old.md"),
+            ] {
+                let dir = ws.join(format!("{dir}/d{i}"));
+                fs::create_dir_all(&dir).unwrap();
+                fs::write(dir.join(file), format!("# {i}\n")).unwrap();
+            }
+        }
+        // Past the stamp granule, so the first sweep's listings are trusted.
+        std::thread::sleep(Duration::from_millis(100));
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        reg.warm_or_build(&canonical).unwrap();
+        let root = ::fs::WorkspaceRoot(canonical.clone());
+        let domain = ::fs::domain::Domain::load(&root).unwrap();
+        let timeout = Duration::from_secs(10);
+        let stats = || reg.feed_stats(&canonical).expect("live feed");
+        // What one sql call asks: the refreshed root, one barrier, both planes.
+        let ask = || {
+            let (at, _) = reg.currency_refresh(&canonical, timeout).unwrap();
+            let barrier = reg.cookie_barrier(&canonical, timeout);
+            assert_eq!(barrier, Some(feed::CookieOutcome::Seen));
+            let base = reg
+                .base_walk_with_barrier(&canonical, &domain, barrier, false)
+                .unwrap()
+                .expect("a waiting walk");
+            let index = reg
+                .exclusion_index_with_barrier(&canonical, &domain, barrier, false)
+                .expect("a waiting walk");
+            (at, base, index)
+        };
+        ask();
+        // Every directory of both trees is listed at most once from here on.
+        reg.rescan(&canonical, crate::RescanCause::Overflow);
+        ask();
+
+        let cache = reg.domain_cache(&canonical);
+        let sweeps = cache.lock().unwrap().sweeps();
+        let before = stats();
+        fs::write(canonical.join("notes/d3/new.md"), "# New\n").unwrap();
+        fs::remove_file(canonical.join("notes/d4/v.base")).unwrap();
+        fs::write(canonical.join("notes/d5/v.base"), "views: []\n").unwrap();
+        fs::write(canonical.join("archive/d6/late.md"), "# Late\n").unwrap();
+        for _ in 0..5 {
+            reg.rescan(&canonical, crate::RescanCause::Overflow);
+        }
+        let (at, base, index) = ask();
+        ask();
+
+        let after = stats();
+        assert_eq!(cache.lock().unwrap().sweeps() - sweeps, 1, "one sweep");
+        assert_eq!(after.base_walks - before.base_walks, 1);
+        assert_eq!(after.exclusion_walks - before.exclusion_walks, 1);
+        // Three directories moved, and the root is always young: the engine
+        // makes `.meridian` in it.
+        let listed = after.plane_listings - before.plane_listings;
+        assert!(listed <= 8, "listed {listed} of {} directories", 4 * DIRS);
+
+        let fresh = ::fs::base::base_snapshot_under(&root, &domain).unwrap();
+        assert_eq!(base.fold, fresh.fold);
+        assert_eq!(base.members, fresh.members);
+        assert_eq!(
+            *index,
+            ::fs::domain::build_fallback_index(&root, &domain),
+            "the index equals one built from nothing"
+        );
+        assert_eq!(index.first_for_name("late.md"), Some("archive/d6/late.md"));
+        assert_eq!(at, ::fs::DomainCache::new().root(&root).unwrap());
     }
 
     /// `base-projection.md` §7: the kept `.base` walk follows base-plane

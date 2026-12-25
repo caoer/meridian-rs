@@ -562,6 +562,15 @@ unsafe fn callback_impl(
             }
         }
 
+        // A rescan of a directory above a watched root covers the root:
+        // events folded upward, or dropped, are reported on the ancestor.
+        if flag.contains(StreamFlags::MUST_SCAN_SUBDIRS) {
+            handle_event |= (*info)
+                .recursive_info
+                .iter()
+                .any(|(watched, _)| watched.starts_with(&path));
+        }
+
         if !handle_event {
             continue;
         }

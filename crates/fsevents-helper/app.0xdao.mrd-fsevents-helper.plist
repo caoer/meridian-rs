@@ -16,6 +16,8 @@
 	<true/>
 	<key>KeepAlive</key>
 	<true/>
+	<key>ProcessType</key>
+	<string>Interactive</string>
 	<key>StandardErrorPath</key>
 	<string>/var/log/mrd-fsevents-helper.log</string>
 </dict>
