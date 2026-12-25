@@ -244,12 +244,14 @@ use crate::{BaseWalk, ExclusionProbe, Rows, ViewError, collect_doc, fill_exclusi
 /// `SCHEMA_SALT` where it stood.
 ///
 /// `18`: append-only `hist.doc_superseded` and `hist.base_superseded` ledgers,
-/// `ANTI JOIN` latest views, key-pruned `main.record`, and best-effort
-/// `(key, path, ord)` cold clustering of `hist.frontmatter`. Keeps
+/// `ANTI JOIN` latest views, key-pruned pre-aggregated `main.record`, and
+/// best-effort `(key, path, ord)` cold clustering of `hist.frontmatter`. Keeps
 /// `SCHEMA_SALT = "s17"` and accepts `17` as a one-way atomic in-place
 /// upgrade (stamping a zero-delta v18 pin row) so existing v17 caches upgrade
-/// without a blocking cold rebuild while pre-v18 binaries safely recreate on
-/// downgrade instead of silently corrupting `ANTI JOIN` views.
+/// without a blocking cold rebuild; fresh files write an atomic `gen = 0`
+/// sentinel row in `hist.pin` (removed on gen-1 commit) so pre-v18 binaries
+/// safely recreate even an unpopulated v18 file on downgrade instead of
+/// silently corrupting `ANTI JOIN` views.
 pub const CACHE_SCHEMA_VERSION: i64 = 18;
 
 const MIGRATABLE_V17_SCHEMA_VERSION: i64 = 17;
@@ -363,7 +365,7 @@ CREATE TABLE IF NOT EXISTS hist.base_superseded (
 ";
 
 /// Latest-generation views shared verbatim between fresh schema initialization
-/// and idempotent in-place migration of existing v17 cache files.
+/// and one-way in-place v17 → v18 upgrade of existing v17 cache files.
 ///
 /// Every child row `(path, gen)` belongs to a live `hist.doc` / `hist.base`
 /// generation (tombstone generations write no child rows), so `ANTI JOIN`
@@ -443,49 +445,75 @@ CREATE OR REPLACE VIEW main.base_formula AS
     SELECT f.path, f.ord, f.name, f.expr
     FROM hist.base_formula f
     ANTI JOIN hist.base_superseded b ON f.path = b.path AND f.gen = b.gen;
-CREATE OR REPLACE VIEW main.record AS
-    SELECT d.path,
-        max(fm.value) FILTER (fm.key = 'type')    AS type,
-        max(fm.value) FILTER (fm.key = 'status')  AS status,
-        max(fm.value) FILTER (fm.key = 'owner')   AS owner,
-        max(fm.value) FILTER (fm.key = 'session') AS session
-    FROM main.doc d
-    LEFT JOIN main.frontmatter fm
-        ON d.path = fm.path AND fm.key IN ('type', 'status', 'owner', 'session')
-    GROUP BY d.path;
 ";
 
-/// Convenience views over `main.*` and the `_meridian_view` stamp.
+/// Convenience views over `main.*` and the `_meridian_view` stamp, shared
+/// between fresh v18 creation and one-way in-place v17 → v18 upgrade.
 const CACHE_CONVENIENCE_VIEWS_SQL: &str = r"
-CREATE VIEW main.backlink AS
+CREATE OR REPLACE VIEW main.backlink AS
     SELECT dest_path AS path, src_path, kind, alias, NULL::TEXT AS key FROM main.link
     WHERE dest_path IS NOT NULL
     UNION ALL
     SELECT dest_path AS path, src_path, 'frontmatter' AS kind, NULL::TEXT AS alias, key
     FROM main.frontmatter_link WHERE dest_path IS NOT NULL;
-CREATE VIEW main.dangling AS
+CREATE OR REPLACE VIEW main.dangling AS
     SELECT src_path, target_raw FROM main.link
     WHERE kind IN ('wikilink','embed') AND dest_path IS NULL AND dest_root IS NULL
       AND exclusion IS NULL;
-CREATE VIEW main.tag_all AS
+CREATE OR REPLACE VIEW main.record AS
+    SELECT d.path, fm.type, fm.status, fm.owner, fm.session
+    FROM main.doc d
+    LEFT JOIN (
+        SELECT path,
+            max(value) FILTER (key = 'type')    AS type,
+            max(value) FILTER (key = 'status')  AS status,
+            max(value) FILTER (key = 'owner')   AS owner,
+            max(value) FILTER (key = 'session') AS session
+        FROM main.frontmatter
+        WHERE key IN ('type', 'status', 'owner', 'session')
+        GROUP BY path
+    ) fm USING (path);
+CREATE OR REPLACE VIEW main.tag_all AS
     SELECT path, tag, 'inline'      AS source, span_start, span_end, node_rev FROM main.tag
     UNION ALL
     SELECT path, tag, 'frontmatter' AS source, span_start, span_end, node_rev FROM main.frontmatter_tag;
 
--- The stamp is a view over the pin ledger: the highest-generation pin row IS the pin.
-CREATE VIEW main._meridian_view AS
+-- The stamp is a view over the pin ledger: the highest committed (gen > 0) pin row IS the pin.
+CREATE OR REPLACE VIEW main._meridian_view AS
     SELECT fingerprint AS as_of_fingerprint, gen, applied_at, cache_schema_version,
            base_fold
     FROM hist.pin
+    WHERE gen > 0
     QUALIFY row_number() OVER (ORDER BY gen DESC) = 1;
 ";
 
 fn init_cache_schema(conn: &Connection) -> Result<(), duckdb::Error> {
-    conn.execute_batch(CACHE_TABLES_SQL)?;
-    conn.execute_batch(CACHE_SUPERSEDED_TABLES_SQL)?;
-    conn.execute_batch(CACHE_LATEST_VIEWS_SQL)?;
-    conn.execute_batch(CACHE_CONVENIENCE_VIEWS_SQL)?;
-    Ok(())
+    conn.execute_batch("BEGIN")?;
+    let res = (|| -> Result<(), duckdb::Error> {
+        conn.execute_batch(CACHE_TABLES_SQL)?;
+        conn.execute_batch(CACHE_SUPERSEDED_TABLES_SQL)?;
+        conn.execute_batch(CACHE_LATEST_VIEWS_SQL)?;
+        conn.execute_batch(CACHE_CONVENIENCE_VIEWS_SQL)?;
+        // Stamp an atomic gen-0 schema sentinel row so even an empty-but-initialized
+        // v18 file in the shared s17 drawer exposes cache_schema_version = 18 to
+        // pre-v18 binaries (which recreate on mismatch instead of silently corrupting
+        // ANTI JOIN views). Removed atomically when gen 1 commits.
+        conn.execute(
+            "INSERT INTO hist.pin \
+             (gen, fingerprint, applied_at, files_added, files_changed, files_removed, \
+              engine_version, cache_schema_version, base_fold) \
+             VALUES (0, '', now(), 0, 0, 0, ?, ?, NULL)",
+            duckdb::params![env!("CARGO_PKG_VERSION"), CACHE_SCHEMA_VERSION],
+        )?;
+        Ok(())
+    })();
+    match res {
+        Ok(()) => conn.execute_batch("COMMIT"),
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(err)
+        }
+    }
 }
 
 enum OpenSchema {
@@ -494,23 +522,12 @@ enum OpenSchema {
     Recreate,
 }
 
-fn has_superseded_tables(conn: &Connection) -> Result<bool, ViewError> {
-    let count: i64 = conn.query_row(
-        "SELECT count(*) FROM duckdb_tables() \
-         WHERE database_name = current_database() \
-           AND schema_name = 'hist' \
-           AND table_name IN ('doc_superseded', 'base_superseded')",
-        [],
-        |r| r.get(0),
-    )?;
-    Ok(count == 2)
-}
-
 /// Atomically upgrade an existing v17 cache file in place to v18: recreate and
 /// backfill `hist.doc_superseded` / `hist.base_superseded`, replace all latest
-/// views (plus key-pruned `main.record`), and append one zero-delta v18 pin
-/// row preserving `pin.fingerprint` and `pin.base_fold` so pre-v18 binaries
-/// refuse the file instead of silently corrupting `ANTI JOIN` views.
+/// and convenience views (including key-pruned `main.record` and `gen > 0`
+/// `_meridian_view`), and append one zero-delta v18 pin row preserving
+/// `pin.fingerprint` and `pin.base_fold` so pre-v18 binaries refuse the file
+/// instead of silently corrupting `ANTI JOIN` views.
 fn migrate_v17_to_v18(conn: &Connection, pin: &Pin) -> Result<(), ViewError> {
     conn.execute_batch("BEGIN")?;
     let res = (|| -> Result<(), ViewError> {
@@ -519,13 +536,17 @@ fn migrate_v17_to_v18(conn: &Connection, pin: &Pin) -> Result<(), ViewError> {
              DROP TABLE IF EXISTS hist.base_superseded;",
         )?;
         conn.execute_batch(CACHE_SUPERSEDED_TABLES_SQL)?;
+        // `lead(gen)` ordered by `gen ASC` with `next_gen > gen` already emits
+        // each superseded `(path, gen, next_gen)` at most once even if duplicate
+        // `(path, gen)` rows exist (earlier duplicates see `next_gen == gen`),
+        // avoiding a redundant HashAggregate over `hist.doc` / `hist.base`.
         conn.execute_batch(
             "INSERT INTO hist.doc_superseded (path, gen, superseded_at) \
                  SELECT path, gen, next_gen \
                  FROM ( \
                      SELECT path, gen, \
                             lead(gen) OVER (PARTITION BY path ORDER BY gen ASC) AS next_gen \
-                     FROM (SELECT DISTINCT path, gen FROM hist.doc) \
+                     FROM hist.doc \
                  ) \
                  WHERE next_gen IS NOT NULL AND next_gen > gen; \
              INSERT INTO hist.base_superseded (path, gen, superseded_at) \
@@ -533,11 +554,12 @@ fn migrate_v17_to_v18(conn: &Connection, pin: &Pin) -> Result<(), ViewError> {
                  FROM ( \
                      SELECT path, gen, \
                             lead(gen) OVER (PARTITION BY path ORDER BY gen ASC) AS next_gen \
-                     FROM (SELECT DISTINCT path, gen FROM hist.base) \
+                     FROM hist.base \
                  ) \
                  WHERE next_gen IS NOT NULL AND next_gen > gen;",
         )?;
         conn.execute_batch(CACHE_LATEST_VIEWS_SQL)?;
+        conn.execute_batch(CACHE_CONVENIENCE_VIEWS_SQL)?;
         conn.execute(
             "INSERT INTO hist.pin \
              (gen, fingerprint, applied_at, files_added, files_changed, files_removed, \
@@ -572,17 +594,27 @@ fn migrate_v17_to_v18(conn: &Connection, pin: &Pin) -> Result<(), ViewError> {
 
 /// Best-effort clustering of `hist.frontmatter` by `(key, path, ord)` in its
 /// own transaction so `DuckDB` row-group zonemaps prune key-filtered queries.
-/// Failures (including memory-limit or spill refusals) roll back cleanly and
-/// never abort a committed cold build, compaction, or v17 → v18 migration.
+/// Flushes uncheckpointed pages before sorting and after commit so sort buffers
+/// do not contend with gen-1 dirty pages or prevent `Raised::drop` from
+/// lowering `memory_limit`. Failures roll back cleanly and never abort a
+/// committed cold build or compaction.
 fn try_cluster_frontmatter_best_effort(conn: &Connection, file: &Path) {
-    let has_rows = conn
-        .query_row("SELECT EXISTS(SELECT 1 FROM hist.frontmatter)", [], |r| {
-            r.get::<_, bool>(0)
-        })
-        .unwrap_or(false);
+    let has_rows = match conn.query_row("SELECT EXISTS(SELECT 1 FROM hist.frontmatter)", [], |r| {
+        r.get::<_, bool>(0)
+    }) {
+        Ok(b) => b,
+        Err(err) => {
+            timing::say!(
+                "sql-cache: {} frontmatter clustering skipped (probe: {err})",
+                file.display(),
+            );
+            return;
+        }
+    };
     if !has_rows {
         return;
     }
+    let _ = conn.execute_batch("CHECKPOINT");
     if let Err(err) = conn.execute_batch("BEGIN") {
         timing::say!(
             "sql-cache: {} frontmatter clustering skipped (BEGIN: {err})",
@@ -604,7 +636,9 @@ fn try_cluster_frontmatter_best_effort(conn: &Connection, file: &Path) {
                     "sql-cache: {} frontmatter clustering rolled back (COMMIT: {err})",
                     file.display(),
                 );
+                return;
             }
+            let _ = conn.execute_batch("CHECKPOINT");
         }
         Err(err) => {
             let _ = conn.execute_batch("ROLLBACK");
@@ -2487,7 +2521,11 @@ impl SqlStore {
                 if let OpenSchema::MigrateV17(ref pin) = open_schema {
                     match migrate_v17_to_v18(&store.conn, pin) {
                         Ok(()) => {
-                            try_cluster_frontmatter_best_effort(&store.conn, &store.file);
+                            // Do NOT cluster multi-generation hist.frontmatter
+                            // synchronously during open() (held under the global
+                            // sql_stores lock at threads=1); cold builds and
+                            // background compaction cluster the live-only gen-1
+                            // table off the hot open path.
                             return Self::finalize_open(store, body_text_rg);
                         }
                         Err(ViewError::Duckdb(ref e))
@@ -2510,25 +2548,21 @@ impl SqlStore {
     }
 
     fn classify_open_schema(store: &SqlStore) -> Result<OpenSchema, ViewError> {
-        match store.pin() {
+        // Inspect the raw latest hist.pin row (including the atomic gen-0
+        // schema sentinel written by init_cache_schema). An unpinned file with
+        // no pin row (pre-sentinel v17 empty file or interrupted init) always
+        // recreates cleanly and instantly.
+        match store.raw_pin() {
             Ok(Some(pin)) if pin.cache_schema_version == CACHE_SCHEMA_VERSION => {
                 Ok(OpenSchema::Current)
             }
-            Ok(Some(pin)) if pin.cache_schema_version == MIGRATABLE_V17_SCHEMA_VERSION => {
+            Ok(Some(pin))
+                if pin.generation > 0
+                    && pin.cache_schema_version == MIGRATABLE_V17_SCHEMA_VERSION =>
+            {
                 Ok(OpenSchema::MigrateV17(pin))
             }
-            Ok(Some(_)) => Ok(OpenSchema::Recreate),
-            // Empty-but-initialised (a cold build never landed): keep only if
-            // it already carries the v18 superseded tables; recreating an
-            // empty v17 file is instant and avoids mixed-version ambiguity.
-            Ok(None) => match has_superseded_tables(&store.conn) {
-                Ok(true) => Ok(OpenSchema::Current),
-                Ok(false) => Ok(OpenSchema::Recreate),
-                Err(ViewError::Duckdb(e)) if !is_corrupt_or_schema_error(&e) => {
-                    Err(ViewError::Duckdb(e))
-                }
-                Err(_) => Ok(OpenSchema::Recreate),
-            },
+            Ok(Some(_) | None) => Ok(OpenSchema::Recreate),
             Err(ViewError::Duckdb(e)) if !is_corrupt_or_schema_error(&e) => {
                 Err(ViewError::Duckdb(e))
             }
@@ -2690,16 +2724,30 @@ impl SqlStore {
         Ok(())
     }
 
-    /// The file's current pin, `None` for a fresh (never-appended) file.
+    /// The file's current committed pin (`gen > 0`), `None` for a fresh
+    /// (never-appended) file carrying only the `gen = 0` schema sentinel.
     ///
     /// # Errors
     /// The pin ledger cannot be read (treated by [`SqlStore::open`] as a
     /// delete-and-recreate condition).
     pub fn pin(&self) -> Result<Option<Pin>, ViewError> {
-        let mut stmt = self.conn.prepare(
+        self.pin_query(
+            "SELECT gen, fingerprint, cache_schema_version, base_fold \
+             FROM hist.pin WHERE gen > 0 ORDER BY gen DESC LIMIT 1",
+        )
+    }
+
+    /// Raw highest-generation row in `hist.pin`, including the `gen = 0`
+    /// schema sentinel written by `init_cache_schema`.
+    fn raw_pin(&self) -> Result<Option<Pin>, ViewError> {
+        self.pin_query(
             "SELECT gen, fingerprint, cache_schema_version, base_fold \
              FROM hist.pin ORDER BY gen DESC LIMIT 1",
-        )?;
+        )
+    }
+
+    fn pin_query(&self, sql: &str) -> Result<Option<Pin>, ViewError> {
+        let mut stmt = self.conn.prepare(sql)?;
         let mut rows = stmt.query([])?;
         match rows.next()? {
             Some(row) => Ok(Some(Pin {
@@ -2863,9 +2911,6 @@ impl SqlStore {
             &mut manifest,
         )?;
         self.body_text_rg = body_text_rg;
-        if counts.generation == 1 && self.policy.check().is_ok() {
-            try_cluster_frontmatter_best_effort(&self.conn, &self.file);
-        }
         Self::update_doc_manifest_after_append(
             manifest
                 .doc_state
@@ -2883,6 +2928,9 @@ impl SqlStore {
         manifest.generation = counts.generation;
         self.manifest = Some(manifest);
         self.tighten_threads_if_needed(prev_max_rg_bytes)?;
+        if counts.generation == 1 && self.policy.check().is_ok() {
+            try_cluster_frontmatter_best_effort(&self.conn, &self.file);
+        }
         Ok(Some(counts))
     }
 
@@ -3518,6 +3566,11 @@ impl SqlStore {
             &generation,
         )?;
 
+        if plan.counts.generation == 1 {
+            // Atomically replace the gen-0 schema sentinel with the first real pin.
+            self.conn
+                .execute("DELETE FROM hist.pin WHERE gen = 0", [])?;
+        }
         self.conn.execute(
             "INSERT INTO hist.pin \
              (gen, fingerprint, applied_at, files_added, files_changed, files_removed, \
@@ -4528,10 +4581,12 @@ pub(crate) mod tests {
             .expect("sync")
     }
 
-    /// Per-surface digest over every column of every row — the 8 base tables
-    /// plus the 4 convenience views, so the acceptance is the whole caller
-    /// surface, not just storage.
-    const SURFACE_DIGESTS: [(&str, &str); 15] = [
+    /// Per-surface digest over every column of every row across all 18
+    /// caller-facing views (`doc`, `frontmatter`, `section`, `link`,
+    /// `frontmatter_link`, `lock`, `tag`, `frontmatter_tag`,
+    /// `frontmatter_fault`, `task`, `body`, `backlink`, `dangling`, `record`,
+    /// `tag_all`, `base`, `base_view`, `base_formula`).
+    const SURFACE_DIGESTS: &[(&str, &str)] = &[
         (
             "doc",
             "SELECT coalesce(md5(string_agg(path || '|' || file_rev || '|' || line_count::VARCHAR || '|' || bytes::VARCHAR, chr(10) ORDER BY path)), 'EMPTY') FROM doc",

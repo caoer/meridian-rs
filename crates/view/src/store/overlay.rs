@@ -306,15 +306,18 @@ CREATE TEMP VIEW dangling AS
     WHERE kind IN ('wikilink','embed') AND dest_path IS NULL AND dest_root IS NULL
       AND exclusion IS NULL;
 CREATE TEMP VIEW record AS
-    SELECT d.path,
-        max(fm.value) FILTER (fm.key = 'type')    AS type,
-        max(fm.value) FILTER (fm.key = 'status')  AS status,
-        max(fm.value) FILTER (fm.key = 'owner')   AS owner,
-        max(fm.value) FILTER (fm.key = 'session') AS session
+    SELECT d.path, fm.type, fm.status, fm.owner, fm.session
     FROM temp.main.doc d
-    LEFT JOIN temp.main.frontmatter fm
-        ON d.path = fm.path AND fm.key IN ('type', 'status', 'owner', 'session')
-    GROUP BY d.path;
+    LEFT JOIN (
+        SELECT path,
+            max(value) FILTER (key = 'type')    AS type,
+            max(value) FILTER (key = 'status')  AS status,
+            max(value) FILTER (key = 'owner')   AS owner,
+            max(value) FILTER (key = 'session') AS session
+        FROM temp.main.frontmatter
+        WHERE key IN ('type', 'status', 'owner', 'session')
+        GROUP BY path
+    ) fm USING (path);
 CREATE TEMP VIEW tag_all AS
     SELECT path, tag, 'inline'      AS source, span_start, span_end, node_rev FROM temp.main.tag
     UNION ALL
@@ -322,7 +325,7 @@ CREATE TEMP VIEW tag_all AS
 CREATE TEMP VIEW _meridian_view AS
     SELECT fingerprint AS as_of_fingerprint, gen, applied_at, cache_schema_version, base_fold
     FROM {cat}.hist.pin
-    WHERE gen <= {pinned_gen}
+    WHERE gen > 0 AND gen <= {pinned_gen}
     QUALIFY row_number() OVER (ORDER BY gen DESC) = 1;
 "
     )

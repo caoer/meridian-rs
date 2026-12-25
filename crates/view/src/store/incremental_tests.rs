@@ -836,8 +836,9 @@ fn superseded_ledger_tracks_edits_tombstones_readds_bases_and_pinned_overlay() {
             .expect("rows")
     };
 
-    // Gen 1: cold build with three docs (including rich c.md with every child
-    // surface) and one .base with both views and formulas.
+    // Gen 1: cold build with four docs (including rich c.md with links,
+    // dangling wikilink, lock block, tags, tasks, body, and f.md with a
+    // strict-YAML frontmatter fault) and one .base with both views and formulas.
     let mut docs = model::Docs::new();
     docs.insert(
         "a.md".to_owned(),
@@ -849,8 +850,9 @@ fn superseded_ledger_tracks_edits_tombstones_readds_bases_and_pinned_overlay() {
     );
     docs.insert(
         "c.md".to_owned(),
-        doc("---\ntype: task\nstatus: Active\nowner: \"[[a]]\"\ntags: [alpha]\n---\n# C1\nSee [[a]] #inline\n- [ ] task one\nBody v1\n"),
+        doc("---\ntype: task\nstatus: Active\nowner: \"[[a]]\"\ntags: [alpha]\n---\n# C1\nSee [[a]] [[missing-v1]] #inline\n- [ ] task one\n\n```meridian-lock\n- object: a\n  selector: [document]\n  fingerprint: \"0000000000000000\"\n  hash: \"1111111111111111\"\n```\nBody v1\n"),
     );
+    docs.insert("f.md".to_owned(), doc("---\nfoo: [unclosed\n---\n# F1\n"));
     let b1 = vec![base_member(
         "v.base",
         "formulas:\n  score: \"1 + 1\"\nviews:\n  - type: table\n    name: V1\n",
@@ -864,14 +866,18 @@ fn superseded_ledger_tracks_edits_tombstones_readds_bases_and_pinned_overlay() {
     assert!(query_superseded(&store, "base_superseded").is_empty());
     assert_matches(&store, &docs, Some(&walk1));
 
-    // Gen 2: edit a.md and c.md, delete b.md (tombstone), edit v.base (views + formulas).
+    // Gen 2: edit a.md, c.md, and f.md, delete b.md (tombstone), edit v.base (views + formulas).
     docs.insert(
         "a.md".to_owned(),
         doc("---\ntype: task\nstatus: Done\n---\n# A2\n"),
     );
     docs.insert(
         "c.md".to_owned(),
-        doc("---\ntype: task\nstatus: Review\nowner: \"[[a]]\"\ntags: [beta]\n---\n# C2\nSee [[a]] #inline2\n- [x] task two\nBody v2\n"),
+        doc("---\ntype: task\nstatus: Review\nowner: \"[[a]]\"\ntags: [beta]\n---\n# C2\nSee [[a]] [[missing-v2]] #inline2\n- [x] task two\n\n```meridian-lock\n- object: a\n  selector: [document]\n  fingerprint: \"2222222222222222\"\n  hash: \"3333333333333333\"\n```\nBody v2\n"),
+    );
+    docs.insert(
+        "f.md".to_owned(),
+        doc("---\nbar: [still-unclosed\n---\n# F2\n"),
     );
     docs.remove("b.md");
     let b2 = vec![base_member(
@@ -883,12 +889,20 @@ fn superseded_ledger_tracks_edits_tombstones_readds_bases_and_pinned_overlay() {
         fold: "base:2",
     };
     sync(&mut store, &docs, "b3b:2", Some(&walk2));
+    for surface in ["lock", "frontmatter_fault", "dangling"] {
+        let n: i64 = store
+            .connection()
+            .query_row(&format!("SELECT count(*) FROM {surface}"), [], |r| r.get(0))
+            .expect("count surface");
+        assert!(n > 0, "expected non-empty {surface} rows in gen 2");
+    }
     assert_eq!(
         query_superseded(&store, "doc_superseded"),
         vec![
             ("a.md".to_owned(), 1, 2),
             ("b.md".to_owned(), 1, 2),
             ("c.md".to_owned(), 1, 2),
+            ("f.md".to_owned(), 1, 2),
         ]
     );
     assert_eq!(
@@ -928,7 +942,7 @@ fn superseded_ledger_tracks_edits_tombstones_readds_bases_and_pinned_overlay() {
         tests::surface_digests(&fresh)
     };
 
-    // Gen 3: re-add b.md (superseding its gen-2 tombstone!), edit c.md again, and delete v.base.
+    // Gen 3: re-add b.md (superseding its gen-2 tombstone!), edit c.md and f.md again, and delete v.base.
     docs.insert(
         "b.md".to_owned(),
         doc("---\ntype: note\nstatus: Reborn\n---\n# B3\n"),
@@ -937,6 +951,7 @@ fn superseded_ledger_tracks_edits_tombstones_readds_bases_and_pinned_overlay() {
         "c.md".to_owned(),
         doc("---\ntype: task\nstatus: Closed\ntags: [gamma]\n---\n# C3\nBody v3\n"),
     );
+    docs.insert("f.md".to_owned(), doc("---\ntype: note\n---\n# F3 fixed\n"));
     let b3: Vec<BaseMember> = Vec::new();
     let walk3 = BaseWalk {
         members: &b3,
@@ -951,6 +966,8 @@ fn superseded_ledger_tracks_edits_tombstones_readds_bases_and_pinned_overlay() {
             ("b.md".to_owned(), 2, 3),
             ("c.md".to_owned(), 1, 2),
             ("c.md".to_owned(), 2, 3),
+            ("f.md".to_owned(), 1, 2),
+            ("f.md".to_owned(), 2, 3),
         ],
         "re-adding a tombstoned doc must supersede its tombstone row"
     );
@@ -998,6 +1015,8 @@ fn superseded_ledger_tracks_edits_tombstones_readds_bases_and_pinned_overlay() {
             ("b.md".to_owned(), 3, 4),
             ("c.md".to_owned(), 1, 2),
             ("c.md".to_owned(), 2, 3),
+            ("f.md".to_owned(), 1, 2),
+            ("f.md".to_owned(), 2, 3),
         ]
     );
     assert_eq!(
@@ -1145,18 +1164,21 @@ fn in_place_v17_migration_backfills_superseded_and_replaces_views_idempotently()
                         max(fm.value) FILTER (fm.key = 'session') AS session \
                  FROM main.doc d LEFT JOIN main.frontmatter fm USING (path) GROUP BY d.path; \
              UPDATE hist.pin SET cache_schema_version = 17; \
+             INSERT INTO hist.doc SELECT * FROM hist.doc WHERE path = 'a.md' AND gen = 1; \
              DROP TABLE hist.doc_superseded; \
              DROP TABLE hist.base_superseded;",
         )
         .expect("downgrade to pre-superseded v17");
     }
 
-    // Reopen: must upgrade in place v17 -> v18 without rebuilding (fingerprint preserved,
-    // zero-delta migration pin stamped at gen 4 with cache_schema_version = 18).
+    // Reopen: must upgrade in place v17 -> v18 without rebuilding (fingerprint +
+    // base_fold preserved, zero-delta migration pin stamped at gen 4 with
+    // cache_schema_version = 18).
     let mut store = SqlStore::open(&file).expect("migrated open");
     let pin = store.pin().expect("pin").expect("pin preserved");
     assert_eq!(pin.generation, 4);
     assert_eq!(pin.fingerprint, "b3b:3");
+    assert_eq!(pin.base_fold.as_deref(), Some("base:2"));
     assert_eq!(pin.cache_schema_version, super::CACHE_SCHEMA_VERSION);
 
     let legacy_views: Vec<String> = {
@@ -1188,8 +1210,13 @@ fn in_place_v17_migration_backfills_superseded_and_replaces_views_idempotently()
         )
         .expect("record view sql");
     assert!(
-        record_sql.contains("'type'") && record_sql.contains("'session'"),
-        "migrated main.record must prune frontmatter keys: {record_sql}"
+        record_sql.contains("where (key in ('type', 'status', 'owner', 'session'))")
+            || record_sql.contains("where key in ('type', 'status', 'owner', 'session')"),
+        "migrated main.record must pre-filter frontmatter keys before joining: {record_sql}"
+    );
+    assert!(
+        !record_sql.contains("from main.doc d left join main.frontmatter fm using (path)"),
+        "migrated main.record must not keep the legacy unpruned join: {record_sql}"
     );
 
     let doc_sup: Vec<(String, i64, i64)> = {
@@ -1237,6 +1264,16 @@ fn in_place_v17_migration_backfills_superseded_and_replaces_views_idempotently()
     assert_eq!(
         tests::surface_digests(store.connection()),
         fresh_digests(&docs, Some(&walk2))
+    );
+
+    // Preserved base_fold + fingerprint must make an immediate re-sync a pure no-op.
+    let corpus = model::RootedCorpus::ambient(&docs);
+    assert!(
+        store
+            .sync(&docs, &corpus, None, None, "b3b:3", Some(&walk2))
+            .expect("noop sync")
+            .is_none(),
+        "preserved fingerprint and base_fold must prevent a spurious post-migration append"
     );
 
     // Incremental append after upgrade: re-add the doc and .base that were
@@ -1333,5 +1370,118 @@ fn cold_build_clusters_hist_frontmatter_by_key_path_ord() {
     assert_eq!(
         tests::surface_digests(store.connection()),
         tests::surface_digests(&fresh)
+    );
+}
+
+#[test]
+fn empty_v18_sentinel_protects_downgrade_and_partial_init_recreates() {
+    let dir = tempfile::tempdir().expect("tmpdir");
+    let file = tests::tmp_store(&dir);
+    {
+        let store = SqlStore::open(&file).expect("fresh v18 open");
+        assert!(
+            store.pin().expect("pin").is_none(),
+            "fresh v18 store reports no committed pin"
+        );
+        let view_rows: i64 = store
+            .connection()
+            .query_row("SELECT count(*) FROM _meridian_view", [], |r| r.get(0))
+            .expect("count _meridian_view");
+        assert_eq!(view_rows, 0, "_meridian_view must ignore gen-0 sentinel");
+        let (raw_gen, raw_ver): (i64, i64) = store
+            .connection()
+            .query_row(
+                "SELECT gen, cache_schema_version FROM hist.pin ORDER BY gen DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("raw sentinel row");
+        assert_eq!((raw_gen, raw_ver), (0, super::CACHE_SCHEMA_VERSION));
+    }
+
+    // Reopening the empty v18 file keeps it as Current; gen-1 commit atomically
+    // removes gen-0 so hist.pin has exactly one row.
+    let mut store = SqlStore::open(&file).expect("reopen empty v18");
+    let mut docs = model::Docs::new();
+    docs.insert(
+        "a.md".to_owned(),
+        std::sync::Arc::new(model::build(
+            "---\ntype: note\n---\n# A\n".to_owned(),
+            syntax::parse("---\ntype: note\n---\n# A\n"),
+        )),
+    );
+    let corpus = model::RootedCorpus::ambient(&docs);
+    store
+        .sync(&docs, &corpus, None, None, "b3b:g1", None)
+        .expect("gen-1 sync");
+    let pin_rows: i64 = store
+        .connection()
+        .query_row("SELECT count(*) FROM hist.pin", [], |r| r.get(0))
+        .expect("pin count");
+    assert_eq!(pin_rows, 1, "gen-1 commit must replace gen-0 sentinel");
+    drop(store);
+
+    // Simulate a partial-init / empty v17 file: empty hist.pin AND missing main.doc view.
+    {
+        let raw = duckdb::Connection::open(&file).expect("raw open");
+        raw.execute_batch("DELETE FROM hist.pin; DROP VIEW main.doc;")
+            .expect("corrupt to partial init");
+    }
+    let repaired = SqlStore::open(&file).expect("reopen partial-init must recreate");
+    assert!(repaired.pin().expect("pin").is_none());
+    let doc_count: i64 = repaired
+        .connection()
+        .query_row("SELECT count(*) FROM main.doc", [], |r| r.get(0))
+        .expect("recreated main.doc must exist");
+    assert_eq!(doc_count, 0);
+}
+
+#[test]
+fn v17_migration_corrupt_schema_falls_back_to_recreate_and_cluster_failure_rolls_back() {
+    let dir = tempfile::tempdir().expect("tmpdir");
+    let file = tests::tmp_store(&dir);
+    let doc = |raw: &str| std::sync::Arc::new(model::build(raw.to_owned(), syntax::parse(raw)));
+    let mut docs = model::Docs::new();
+    docs.insert(
+        "a.md".to_owned(),
+        doc("---\ntype: note\nstatus: Live\n---\n# A\n"),
+    );
+    {
+        let mut store = SqlStore::open(&file).expect("open");
+        let corpus = model::RootedCorpus::ambient(&docs);
+        store
+            .sync(&docs, &corpus, None, None, "b3b:1", None)
+            .expect("sync");
+
+        // Pre-create hist._frontmatter_sorted so try_cluster_frontmatter_best_effort
+        // fails and must roll back cleanly without damaging hist.frontmatter.
+        store
+            .connection()
+            .execute_batch("CREATE TABLE hist._frontmatter_sorted (x INT);")
+            .expect("blocker table");
+        super::try_cluster_frontmatter_best_effort(store.connection(), &file);
+        let fm_rows: i64 = store
+            .connection()
+            .query_row("SELECT count(*) FROM main.frontmatter", [], |r| r.get(0))
+            .expect("frontmatter intact after rollback");
+        assert_eq!(fm_rows, 2);
+    }
+
+    // Downgrade pin to v17 and drop hist.base so migrate_v17_to_v18 hits a
+    // schema error; open() must fall back cleanly to Self::recreate.
+    {
+        let raw = duckdb::Connection::open(&file).expect("raw open");
+        raw.execute_batch(
+            "UPDATE hist.pin SET cache_schema_version = 17; \
+             DROP VIEW IF EXISTS main.base; \
+             DROP VIEW IF EXISTS hist.base_latest; \
+             DROP TABLE hist.base;",
+        )
+        .expect("break v17 schema");
+    }
+    let recreated = SqlStore::open(&file).expect("fallback recreate");
+    assert!(
+        recreated.pin().expect("pin").is_none(),
+        "broken v17 migration must fall back to fresh v18 recreate"
     );
 }

@@ -132,6 +132,15 @@ pub use sweep::{DrawerInfo, GcReport, gc, list_drawers, remove_drawer};
 /// before 2.0 cannot open a file in the 2.0 storage format, so a pre-2.0
 /// binary and a 2.0 binary sharing one drawer would cold-rebuild each other's
 /// `sql.duckdb` on every open. Their own drawers keep both builds warm.
+///
+/// Exception (`CACHE_SCHEMA_VERSION = 18` sharing `"s17"`): v18 adds
+/// `hist.doc_superseded` / `hist.base_superseded` and replaces latest views
+/// with `ANTI JOIN` views while intentionally keeping `"s17"` so existing v17
+/// caches upgrade in place without a blocking cold rebuild. Fresh v18 files
+/// write an atomic `gen = 0` sentinel row with `cache_schema_version = 18` in
+/// `hist.pin` (removed on gen-1 commit), so any pre-v18 binary opening the
+/// shared drawer sees version `18 != 17` and safely recreates rather than
+/// corrupting `ANTI JOIN` views (accepting recreate on intentional rollback).
 pub const SCHEMA_SALT: &str = "s17";
 
 /// Default GC threshold: a drawer whose last-use is older than this is reapable.
