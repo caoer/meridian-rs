@@ -1196,6 +1196,42 @@ fn an_id_line_after_a_blank_line_refuses_naming_the_blank_line() {
     splice(&root, None, &args, &[], None).expect("the fix the refusal names works");
 }
 
+/// A detached id whose name differs from the minted slug (e.g. `^anch` under
+/// `## Anchored`) must still refuse naming the blank line instead of minting a
+/// second id `^anchored`.
+#[test]
+fn a_different_id_line_after_a_blank_line_refuses_without_minting_a_second_id() {
+    let (_dir, root) = workspace();
+    let seeded = "# Guide\n\n## Anchored\n\n^anch\n\nbody.\n";
+    std::fs::write(root.0.join("guide.md"), seeded).expect("detached custom id");
+    let args = pin_args("Guide/Anchored");
+    let err = splice(&root, None, &args, &[], None).expect_err("detached ^anch must refuse");
+    assert_eq!(err.code, ErrorCode::BadRequest);
+    let message = err.message.unwrap_or_default();
+    assert!(
+        message.contains("delete the blank line between the heading and ^anch"),
+        "{message}"
+    );
+    assert_eq!(
+        read_page(&root, "guide.md"),
+        seeded,
+        "file must stay byte-untouched — no second ^anchored minted"
+    );
+
+    std::fs::write(
+        root.0.join("guide.md"),
+        "# Guide\n\n## Anchored\n^anch\n\nbody.\n",
+    )
+    .expect("the taught fix");
+    let fact = pin_fact(
+        &splice(&root, None, &args, &[], None)
+            .expect("reuses ^anch")
+            .body,
+    );
+    assert!(!fact.promoted);
+    assert_eq!(fact.anchor, "anch");
+}
+
 /// Trailing-whitespace heading still promotes rev-neutrally (marker is own line).
 #[test]
 fn a_trailing_whitespace_heading_promotes_rev_neutrally() {
