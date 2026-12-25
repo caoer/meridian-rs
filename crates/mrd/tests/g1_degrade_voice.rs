@@ -96,28 +96,6 @@ impl Sandbox {
     }
 }
 
-/// Send `signal` to `pid` (a detached daemon we do not own as a child).
-fn signal(pid: i32, signal: libc::c_int) {
-    // SAFETY: a plain `kill(2)` on a pid the daemon wrote to its own pidfile.
-    unsafe {
-        libc::kill(pid, signal);
-    }
-}
-
-/// Poll until `pid` is gone, so the killed daemon has released its socket
-/// before the next client dials.
-fn wait_dead(pid: i32, timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        // SAFETY: signal 0 probes existence without delivering a signal.
-        if unsafe { libc::kill(pid, 0) } == -1 {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    false
-}
-
 fn stderr(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
@@ -168,8 +146,7 @@ fn g1_warm_is_silent_and_stdout_is_byte_identical_to_the_degrade() {
     // never leaks it — it is detached, so it is signalled by its own pidfile.
     let pid = sb.wait_daemon_pid(Duration::from_secs(5));
     if let Some(pid) = pid {
-        signal(pid, libc::SIGTERM);
-        wait_dead(pid, Duration::from_secs(5));
+        common::stop_daemon(pid);
     }
 
     // B: the same read with no daemon reachable at all.
@@ -181,7 +158,12 @@ fn g1_warm_is_silent_and_stdout_is_byte_identical_to_the_degrade() {
         "arm A must really be daemon-backed, or this gate compares two degrades: {}",
         String::from_utf8_lossy(&warm_json.stdout)
     );
-    assert_eq!(warm.status.code(), degraded.status.code(), "same exit code");
+    assert_eq!(
+        warm.status.code(),
+        degraded.status.code(),
+        "same exit code; degraded: {:?}",
+        stderr(&degraded)
+    );
     assert_eq!(
         warm.stdout, degraded.stdout,
         "the ANSWER is byte-identical across warm and degrade"
@@ -237,8 +219,7 @@ fn g1_deep_cache_root_still_binds_and_serves_warm() {
     // Reap BEFORE asserting so a failed assertion never leaks the daemon.
     let pid = sb.wait_daemon_pid(Duration::from_secs(5));
     if let Some(pid) = pid {
-        signal(pid, libc::SIGTERM);
-        wait_dead(pid, Duration::from_secs(5));
+        common::stop_daemon(pid);
     }
 
     assert_eq!(out.status.code(), Some(0), "read exits 0: {}", stderr(&out));
