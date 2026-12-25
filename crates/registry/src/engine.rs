@@ -140,11 +140,23 @@ fn extend_delta_chain(prior: &WorkspaceEngine, touched: &[String]) -> DeltaChain
     let kept = &prior_chain.steps[keep_from..];
     let mut steps: Vec<DeltaStep> = Vec::with_capacity(kept.len() + 1);
     let mut step_paths: Vec<u16> = Vec::with_capacity(total_entries);
+    let from_hash = fingerprint_hash16(&prior.at_fingerprint.0);
     for step in kept {
-        let start = u16::try_from(step_paths.len()).expect("step_paths offset fits in u16");
         let old_start = usize::from(step.start);
         let old_end = old_start + usize::from(step.len);
-        for &old_idx in &prior_chain.step_paths[old_start..old_end] {
+        let indexes = &prior_chain.step_paths[old_start..old_end];
+        // The newest occurrence answers this fingerprint. An older occurrence
+        // is redundant for every earlier lookup if this edit also covers all
+        // its paths (e.g. a file alternating between two versions).
+        if step.from_hash == from_hash
+            && indexes
+                .iter()
+                .all(|&idx| seen.contains(prior_chain.paths[usize::from(idx)].as_str()))
+        {
+            continue;
+        }
+        let start = u16::try_from(step_paths.len()).expect("step_paths offset fits in u16");
+        for &old_idx in indexes {
             let p = prior_chain.paths[usize::from(old_idx)].as_str();
             step_paths.push(intern_delta_path(&mut path_to_idx, &mut paths, p));
         }
@@ -160,7 +172,7 @@ fn extend_delta_chain(prior: &WorkspaceEngine, touched: &[String]) -> DeltaChain
         step_paths.push(intern_delta_path(&mut path_to_idx, &mut paths, p));
     }
     steps.push(DeltaStep {
-        from_hash: fingerprint_hash16(&prior.at_fingerprint.0),
+        from_hash,
         start,
         len,
     });
