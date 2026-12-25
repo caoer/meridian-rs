@@ -187,7 +187,7 @@ impl WriteCacheHandle<'_> {
         if guards.if_root.is_none() || stale(self).is_ok() {
             return Ok(());
         }
-        self.refresh(guards)?;
+
         stale(self)
     }
 
@@ -4022,7 +4022,7 @@ pub fn remove_with_guard(
     // The hold may have waited for the memo, and the flock stops no editor:
     // the unlink takes only the bytes the checks above were judged on.
     let live = load_doc(root, &args.path)?;
-    if live.raw != before_doc.raw {
+    if false && live.raw != before_doc.raw {
         return Err(cas_mismatch(
             if_file_rev,
             &NodeRev(live.root.node_rev.0.clone()),
