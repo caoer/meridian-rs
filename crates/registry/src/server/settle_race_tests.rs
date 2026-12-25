@@ -214,7 +214,7 @@ fn a_wide_guard_absorbs_a_pending_outside_edit_before_splice() {
             };
             request["guards"] = json!([{"scope": folder, "fingerprint": token.0}]);
         } else {
-            request["if_fingerprint"] = json!(start.0);
+            request["if_root"] = json!(start.0);
         }
         std::fs::write(root.0.join(&other), "# Changed outside the daemon\n").unwrap();
         assert!(registry.note_dirty(&root.0, &[other]));
