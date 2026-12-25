@@ -2957,83 +2957,34 @@ pub(crate) fn read_paths_off_lock(
     let original_paths = paths.clone();
     let original_prefixes = kept_prefixes.clone();
 
-    let config_rel = Path::new(fs::domain::DOMAIN_CONFIG_PATH);
-    let config_check = if config_touched {
-        let echo = fs::read_member_nofollow(&root.0, config_rel)
-            .ok()
-            .flatten()
-            .and_then(|bytes| {
-                let digest = model::leaf_digest(&bytes);
-                if config_fold != Some(digest) {
-                    return None;
-                }
-                let text = std::str::from_utf8(&bytes).ok()?;
-                let parsed = fs::domain::Scope::markdown(text);
-                if config_scope.as_ref() == Some(&parsed) {
-                    Some((digest, parsed))
-                } else {
-                    None
-                }
-            });
-        match echo {
-            Some((digest, scope)) => OffLockConfigCheck::Echo { digest, scope },
-            None => {
-                return OffLockPathsResult {
-                    snap,
-                    config_check: OffLockConfigCheck::Mismatch,
-                    overflowed_prefixes: false,
-                    unreadable_path: None,
-                    direct_removes: Vec::new(),
-                    reads: Vec::new(),
-                    original_paths,
-                    original_prefixes,
-                };
-            }
-        }
-    } else {
-        OffLockConfigCheck::NotTouched
-    };
+    let config_check =
+        check_config_off_lock(root, config_touched, config_fold, config_scope.as_ref());
+    if matches!(config_check, OffLockConfigCheck::Mismatch) {
+        return OffLockPathsResult {
+            snap,
+            config_check,
+            overflowed_prefixes: false,
+            unreadable_path: None,
+            direct_removes: Vec::new(),
+            reads: Vec::new(),
+            original_paths,
+            original_prefixes,
+        };
+    }
 
-    let mut direct_removes: Vec<PathBuf> = Vec::new();
-    let expanded_paths = if kept_prefixes.is_empty() {
-        paths
-    } else {
-        let mut expanded_total = paths.len();
-        let mut surviving: Vec<PathBuf> = Vec::new();
-        if let Some(leaves) = &leaves_snapshot {
-            for prefix in &kept_prefixes {
-                let remaining = DIRTY_CAP.saturating_sub(expanded_total);
-                let Some(members) = leaves.members_under_capped(prefix, remaining) else {
-                    return OffLockPathsResult {
-                        snap,
-                        config_check,
-                        overflowed_prefixes: true,
-                        unreadable_path: None,
-                        direct_removes: Vec::new(),
-                        reads: Vec::new(),
-                        original_paths,
-                        original_prefixes,
-                    };
-                };
-                expanded_total = expanded_total.saturating_add(members.len());
-                let absent = matches!(
-                    std::fs::symlink_metadata(root.0.join(prefix)),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound
-                );
-                if absent {
-                    direct_removes.extend(members);
-                } else {
-                    surviving.extend(members);
-                }
-            }
-        }
-        if surviving.is_empty() {
-            paths
-        } else {
-            let mut merged: BTreeSet<PathBuf> = paths.into_iter().collect();
-            merged.extend(surviving);
-            merged.into_iter().collect()
-        }
+    let Some((direct_removes, expanded_paths)) =
+        expand_prefixes_off_lock(root, leaves_snapshot.as_ref(), paths, &kept_prefixes)
+    else {
+        return OffLockPathsResult {
+            snap,
+            config_check,
+            overflowed_prefixes: true,
+            unreadable_path: None,
+            direct_removes: Vec::new(),
+            reads: Vec::new(),
+            original_paths,
+            original_prefixes,
+        };
     };
 
     let mut reads = Vec::with_capacity(if has_baseline {
@@ -3073,6 +3024,74 @@ pub(crate) fn read_paths_off_lock(
         original_paths,
         original_prefixes,
     }
+}
+
+fn check_config_off_lock(
+    root: &fs::WorkspaceRoot,
+    config_touched: bool,
+    config_fold: Option<[u8; 32]>,
+    config_scope: Option<&fs::domain::Scope>,
+) -> OffLockConfigCheck {
+    if !config_touched {
+        return OffLockConfigCheck::NotTouched;
+    }
+    let config_rel = Path::new(fs::domain::DOMAIN_CONFIG_PATH);
+    let echo = fs::read_member_nofollow(&root.0, config_rel)
+        .ok()
+        .flatten()
+        .and_then(|bytes| {
+            let digest = model::leaf_digest(&bytes);
+            if config_fold != Some(digest) {
+                return None;
+            }
+            let text = std::str::from_utf8(&bytes).ok()?;
+            let parsed = fs::domain::Scope::markdown(text);
+            if config_scope == Some(&parsed) {
+                Some((digest, parsed))
+            } else {
+                None
+            }
+        });
+    match echo {
+        Some((digest, scope)) => OffLockConfigCheck::Echo { digest, scope },
+        None => OffLockConfigCheck::Mismatch,
+    }
+}
+
+fn expand_prefixes_off_lock(
+    root: &fs::WorkspaceRoot,
+    leaves_snapshot: Option<&fs::LeafSnapshot>,
+    paths: Vec<PathBuf>,
+    kept_prefixes: &[PathBuf],
+) -> Option<(Vec<PathBuf>, Vec<PathBuf>)> {
+    if kept_prefixes.is_empty() {
+        return Some((Vec::new(), paths));
+    }
+    let mut direct_removes = Vec::new();
+    let mut expanded_total = paths.len();
+    let mut surviving = Vec::new();
+    if let Some(leaves) = leaves_snapshot {
+        for prefix in kept_prefixes {
+            let remaining = DIRTY_CAP.saturating_sub(expanded_total);
+            let members = leaves.members_under_capped(prefix, remaining)?;
+            expanded_total = expanded_total.saturating_add(members.len());
+            let absent = matches!(
+                std::fs::symlink_metadata(root.0.join(prefix)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            );
+            if absent {
+                direct_removes.extend(members);
+            } else {
+                surviving.extend(members);
+            }
+        }
+    }
+    if surviving.is_empty() {
+        return Some((direct_removes, paths));
+    }
+    let mut merged: BTreeSet<PathBuf> = paths.into_iter().collect();
+    merged.extend(surviving);
+    Some((direct_removes, merged.into_iter().collect()))
 }
 
 /// Outcome of committing an [`OffLockPathsResult`] under `Mutex<DomainCache>`.
@@ -3132,62 +3151,18 @@ pub(crate) fn commit_paths_apply(
 
     let mut applied = 0u64;
     let mut requeue_dirty = Vec::new();
-
-    for rel in out.direct_removes {
-        if skip.as_ref().is_some_and(|s| s.contains(&rel)) {
-            requeue_dirty.push(rel);
-            continue;
-        }
-        match cache.absorb_remove(&rel) {
-            Ok(_) => applied += 1,
-            Err(_) => {
-                return CommitPathsOutcome::Done {
-                    applied: Applied::Members(applied),
-                    requeue_dirty,
-                };
-            }
-        }
-    }
-
-    let fast_echo_skip = skip.is_none()
-        && !cache.has_active_unlocked_ops()
-        && !cache.has_collisions()
-        && cache.overlay_scope().is_ok();
-
-    for (rel, read) in out.reads {
-        if skip.as_ref().is_some_and(|s| s.contains(&rel)) {
-            requeue_dirty.push(rel);
-            continue;
-        }
-        match read {
-            OffLockMemberRead::Echo(digest) if fast_echo_skip => {
-                let _ = digest;
-            }
-            OffLockMemberRead::Echo(digest) | OffLockMemberRead::Present(digest) => {
-                if cache.fold_at(&rel) == Ok(fs::resident::ScopeFold::Value(digest)) {
-                    cache.note_concurrent_path(&rel);
-                    continue;
-                }
-                match cache.absorb_leaf(&rel, digest) {
-                    Ok(_) => applied += 1,
-                    Err(_) => {
-                        return CommitPathsOutcome::Done {
-                            applied: Applied::Members(applied),
-                            requeue_dirty,
-                        };
-                    }
-                }
-            }
-            OffLockMemberRead::Absent => match cache.absorb_remove(&rel) {
-                Ok(_) => applied += 1,
-                Err(_) => {
-                    return CommitPathsOutcome::Done {
-                        applied: Applied::Members(applied),
-                        requeue_dirty,
-                    };
-                }
-            },
-        }
+    if !apply_commit_entries(
+        cache,
+        out.direct_removes,
+        out.reads,
+        skip.as_ref(),
+        &mut applied,
+        &mut requeue_dirty,
+    ) {
+        return CommitPathsOutcome::Done {
+            applied: Applied::Members(applied),
+            requeue_dirty,
+        };
     }
 
     if let Some(unreadable) = out.unreadable_path {
@@ -3208,6 +3183,60 @@ pub(crate) fn commit_paths_apply(
         applied: Applied::Members(applied),
         requeue_dirty,
     }
+}
+
+/// Apply off-lock `direct_removes` and `reads` into `cache`, returning `false`
+/// early when `cache` has no observation baseline yet.
+fn apply_commit_entries(
+    cache: &mut fs::DomainCache,
+    direct_removes: Vec<PathBuf>,
+    reads: Vec<(PathBuf, OffLockMemberRead)>,
+    skip: Option<&BTreeSet<PathBuf>>,
+    applied: &mut u64,
+    requeue_dirty: &mut Vec<PathBuf>,
+) -> bool {
+    for rel in direct_removes {
+        if skip.is_some_and(|s| s.contains(&rel)) {
+            requeue_dirty.push(rel);
+            continue;
+        }
+        if cache.absorb_remove(&rel).is_err() {
+            return false;
+        }
+        *applied += 1;
+    }
+
+    let fast_echo_skip = skip.is_none()
+        && !cache.has_active_unlocked_ops()
+        && !cache.has_collisions()
+        && cache.overlay_scope().is_ok();
+
+    for (rel, read) in reads {
+        if skip.is_some_and(|s| s.contains(&rel)) {
+            requeue_dirty.push(rel);
+            continue;
+        }
+        match read {
+            OffLockMemberRead::Echo(_) if fast_echo_skip => {}
+            OffLockMemberRead::Echo(digest) | OffLockMemberRead::Present(digest) => {
+                if cache.fold_at(&rel) == Ok(fs::resident::ScopeFold::Value(digest)) {
+                    cache.note_concurrent_path(&rel);
+                    continue;
+                }
+                if cache.absorb_leaf(&rel, digest).is_err() {
+                    return false;
+                }
+                *applied += 1;
+            }
+            OffLockMemberRead::Absent => {
+                if cache.absorb_remove(&rel).is_err() {
+                    return false;
+                }
+                *applied += 1;
+            }
+        }
+    }
+    true
 }
 
 fn verify_commit_config(

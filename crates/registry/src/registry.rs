@@ -3959,6 +3959,13 @@ impl Registry {
         }
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(
+            clippy::unused_self,
+            reason = "test build reads self.pause_in_feed_apply"
+        )
+    )]
     #[expect(
         clippy::too_many_arguments,
         reason = "internal unlocked rebaseline leg"
@@ -4006,6 +4013,13 @@ impl Registry {
         Ok((memo, Some(outcome), cleanup))
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(
+            clippy::unused_self,
+            reason = "test build reads self.pause_in_feed_apply"
+        )
+    )]
     #[expect(
         clippy::too_many_arguments,
         reason = "internal unlocked paths apply leg"
@@ -12728,6 +12742,7 @@ mod engine_tests {
     /// 4. A concurrent `sql` query waits and returns the new row after commit.
     /// 5. A `splice` with the stale `if_root = R1` refuses after commit.
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn feed_apply_unlocked_s1_atomicity_blocks_second_vouch_sql_and_stale_if_root() {
         let home = tempfile::tempdir().unwrap();
         let reg = Arc::new(registry_in(home.path()));
@@ -13083,6 +13098,7 @@ mod engine_tests {
     /// `heavy env CARGO_BUILD_JOBS=16 cargo test --release -j 16 -p meridian-registry measure_feed_apply_lock_hold_unlocked -- --ignored --nocapture`
     #[test]
     #[ignore = "release-mode benchmark; run explicitly on heavy"]
+    #[allow(clippy::too_many_lines, clippy::print_stdout)]
     fn measure_feed_apply_lock_hold_unlocked() {
         let dir = tempfile::tempdir().unwrap();
         let root_path = dir.path().join("ws");
@@ -13134,7 +13150,8 @@ mod engine_tests {
                 feed::Pending::Paths(subset.clone()),
             );
             let before_changed = t0.elapsed();
-            assert_eq!(applied_before, feed::Applied::Members(n as u64));
+            let n_u64 = u64::try_from(n).unwrap();
+            assert_eq!(applied_before, feed::Applied::Members(n_u64));
 
             let tp = Instant::now();
             let prep = feed::prepare_paths_apply(&mut cache_after, subset.clone(), Vec::new());
@@ -13150,7 +13167,7 @@ mod engine_tests {
                 feed::CommitPathsOutcome::Done {
                     applied: feed::Applied::Members(m),
                     ..
-                } if m == n as u64
+                } if m == n_u64
             ));
             assert_eq!(
                 cache_before.overlay_root().unwrap(),
