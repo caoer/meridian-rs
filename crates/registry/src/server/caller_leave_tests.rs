@@ -1,7 +1,8 @@
 //! The caller-leave gate (`docs/wire-contract.md` § A.11), over a real
 //! daemon socket: a `sql` whose caller hangs up mid-statement stops within a
 //! bounded time and lets go of the workspace's projection cache, and a caller
-//! that only half-closes still gets its answer.
+//! that only half-closes still gets its answer. And the requests that wait on
+//! the memo or run page tasks (§8.1.1): where they end, and where they do not.
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::Shutdown;
@@ -290,4 +291,240 @@ fn slow_op_line_carries_peer_pid_and_query_hash() {
         line.contains(&format!(" query_hash={hash} ")),
         "query_hash missing from slow-op line: {line}"
     );
+}
+
+/// The dropped lines this process printed about `ws`.
+fn dropped(ws: &Path) -> Vec<String> {
+    let ws = std::fs::canonicalize(ws).unwrap();
+    super::DROPPED_LINES
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|line| line.contains(&format!(" on {} ", ws.display())))
+        .cloned()
+        .collect()
+}
+
+fn memo(server: &RunningServer, ws: &Path) -> std::sync::Arc<std::sync::Mutex<fs::DomainCache>> {
+    server
+        .registry()
+        .domain_cache(&std::fs::canonicalize(ws).unwrap())
+}
+
+/// A read and a run parked on the memo end while it is still held, and the
+/// run leaves nothing.
+#[test]
+fn requests_parked_on_the_memo_end_when_their_callers_leave() {
+    let tmp = TempDir::new().unwrap();
+    let ws = workspace(&tmp);
+    std::fs::write(
+        ws.join("tasks.md"),
+        "---\ntask.touch: \"[[#^touch]]\"\n---\n# Tasks\n\n```bash\ntouch ran\n```\n^touch\n",
+    )
+    .unwrap();
+    let server = RunningServer::start(test_config(&tmp)).unwrap();
+    let (mut reader, reader_in) = bound(server.socket_path(), &ws);
+    let (mut runner, runner_in) = bound(server.socket_path(), &ws);
+
+    let memo = memo(&server, &ws);
+    let held = memo.lock().unwrap();
+    send(&mut reader, &json!({"id": 2, "op": "walk", "path": "a.md"}));
+    send(
+        &mut runner,
+        &json!({"id": 2, "op": "run", "invocation": "gone",
+            "targets": [{"page": "tasks.md", "task": "touch"}]}),
+    );
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(
+        dropped(&ws),
+        Vec::<String>::new(),
+        "both callers still wait"
+    );
+    drop((reader, reader_in, runner, runner_in));
+    assert!(
+        until(STOP_BOUND, || dropped(&ws).len() == 2),
+        "still parked: {:?}",
+        dropped(&ws)
+    );
+    drop(held);
+    let lines = dropped(&ws).join("\n");
+    assert!(lines.contains("dropped walk on "), "{lines}");
+    assert!(
+        lines.contains("its caller closed the connection; 0 of 1 targets answered"),
+        "{lines}"
+    );
+    assert!(!ws.join("ran").exists(), "the step never started");
+    assert!(!ws.join(".meridian/receipts/run.md").exists(), "no receipt");
+}
+
+/// A target that began is finished with both its receipts, though its caller
+/// left while its step ran; the target after it does not start.
+#[test]
+fn a_run_finishes_the_target_it_began_and_starts_no_other() {
+    let tmp = TempDir::new().unwrap();
+    let ws = workspace(&tmp);
+    std::fs::write(
+        ws.join("tasks.md"),
+        "---\ntask.first: \"[[#^first]]\"\ntask.second: \"[[#^second]]\"\n---\n# Tasks\n\n\
+         ```bash\ntouch started\nuntil [ -e go ]; do sleep 0.05; done\ntouch finished\n```\n^first\n\n\
+         ```bash\ntouch second\n```\n^second\n",
+    )
+    .unwrap();
+    let server = RunningServer::start(test_config(&tmp)).unwrap();
+    let (mut runner, runner_in) = bound(server.socket_path(), &ws);
+    send(
+        &mut runner,
+        &json!({"id": 2, "op": "run", "invocation": "half",
+            "targets": [{"page": "tasks.md", "task": "first"},
+                        {"page": "tasks.md", "task": "second"}]}),
+    );
+    assert!(
+        until(Duration::from_secs(30), || ws.join("started").exists()),
+        "the first step never started"
+    );
+    drop((runner, runner_in));
+    std::thread::sleep(Duration::from_millis(200));
+    std::fs::write(ws.join("go"), "").unwrap();
+    assert!(
+        until(Duration::from_secs(30), || !dropped(&ws).is_empty()),
+        "the run never ended"
+    );
+    let lines = dropped(&ws);
+    assert!(lines[0].contains("; 1 of 2 targets answered"), "{lines:?}");
+    assert!(ws.join("finished").exists(), "the step ran to its end");
+    let ledger = std::fs::read_to_string(ws.join(".meridian/receipts/run.md")).unwrap();
+    assert!(
+        ledger.contains("^p-half-t0") && ledger.contains("^r-half-t0"),
+        "both receipts of the target that began: {ledger}"
+    );
+    assert!(!ledger.contains("half-t1"), "{ledger}");
+    assert!(!ws.join("second").exists());
+}
+
+/// A stop ends the requests parked on the memo though their callers still
+/// wait, closing without an answer, and waits out a write in its commit.
+#[test]
+fn a_stop_ends_parked_requests_and_waits_out_a_commit() {
+    let tmp = TempDir::new().unwrap();
+    let ws = workspace(&tmp);
+    let server = RunningServer::start(test_config(&tmp)).unwrap();
+    let (mut stream, mut reader) = bound(server.socket_path(), &ws);
+    let canonical = std::fs::canonicalize(&ws).unwrap();
+    let _ring = server.registry().ring(&canonical);
+    let commit = fs::WriteLock::acquire(&fs::WorkspaceRoot(canonical)).unwrap();
+
+    let memo = memo(&server, &ws);
+    let held = memo.lock().unwrap();
+    send(&mut stream, &json!({"id": 2, "op": "walk", "path": "a.md"}));
+    std::thread::sleep(Duration::from_millis(300));
+    std::thread::scope(|scope| {
+        let stopped = scope.spawn(|| server.shutdown());
+        let mut answer = String::new();
+        assert_eq!(reader.read_line(&mut answer).unwrap(), 0, "{answer}");
+        assert!(
+            dropped(&ws)[0].contains("the engine is stopping"),
+            "{:?}",
+            dropped(&ws)
+        );
+        drop(held);
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!stopped.is_finished(), "a batch is still in its commit");
+        drop(commit);
+        stopped.join().unwrap();
+    });
+}
+
+/// A hook that ran a child lands what it asked for after it, though its caller
+/// left while the child ran and another writer holds the lock.
+#[test]
+fn a_fire_whose_child_ran_lands_its_effects_though_its_caller_left() {
+    let tmp = TempDir::new().unwrap();
+    let ws = workspace(&tmp);
+    std::fs::write(ws.join("HOOKS.md"), "---\ncaps: [md.create]\n---\n\n# Hooks\n\n```starlark\ndeclare(on = \"Join\")\n\ndef run(event):\n    bash(cmd = \"touch started; until [ -e go ]; do sleep 0.05; done\")\n    create(path = \"born.md\", body = \"# Born\\n\")\n```\n^late\n").unwrap();
+    let server = RunningServer::start(test_config(&tmp)).unwrap();
+    let (mut c, c_in) = bound(server.socket_path(), &ws);
+    let root = fs::WorkspaceRoot(std::fs::canonicalize(&ws).unwrap());
+    send(
+        &mut c,
+        &json!({"id": 2, "op": "run", "invocation": "late", "targets": [{"page": "HOOKS.md", "block": "late", "mode": "fire", "input": {}}]}),
+    );
+    assert!(until(Duration::from_secs(30), || ws
+        .join("started")
+        .exists()));
+    drop((c, c_in)); // the caller leaves while the child runs
+    let busy = fs::WriteLock::acquire(&root).unwrap(); // another writer is in its commit
+    std::fs::write(ws.join("go"), "").unwrap();
+    std::thread::sleep(Duration::from_millis(1000));
+    drop(busy); // well inside the 10 s busy wait
+    assert!(
+        until(Duration::from_secs(15), || ws.join("born.md").exists()),
+        "child ran, its md effect was dropped: {:?}",
+        dropped(&ws)
+    );
+}
+
+/// One `run` of two fires whose caller leaves while the first one's child
+/// waits for the file `go`; the second births `born.md`.
+fn a_run_of_two_fires_whose_caller_left(tmp: &TempDir) -> (RunningServer, std::path::PathBuf) {
+    let ws = workspace(tmp);
+    let hook = |body: &str| {
+        format!(
+            "---\ncaps: [md.create]\n---\n\n# Hooks\n\n```starlark\ndeclare(on = \"Join\")\n\n\
+             def run(event):\n    {body}\n```\n^hook\n"
+        )
+    };
+    let wait = "bash(cmd = \"touch started; until [ -e go ]; do sleep 0.05; done\")";
+    std::fs::write(ws.join("first.md"), hook(wait)).unwrap();
+    let born = "create(path = \"born.md\", body = \"# Born\\n\")";
+    std::fs::write(ws.join("second.md"), hook(born)).unwrap();
+    let server = RunningServer::start(test_config(tmp)).unwrap();
+    let (mut c, c_in) = bound(server.socket_path(), &ws);
+    let fire = |page: &str| json!({"page": page, "block": "hook", "mode": "fire", "input": {}});
+    send(
+        &mut c,
+        &json!({"id": 2, "op": "run", "invocation": "once",
+            "targets": [fire("first.md"), fire("second.md")]}),
+    );
+    assert!(
+        until(Duration::from_secs(30), || ws.join("started").exists()),
+        "the first hook never ran"
+    );
+    drop((c, c_in));
+    std::thread::sleep(Duration::from_millis(200));
+    (server, ws)
+}
+
+/// A fire that had not begun when its caller left runs all the same: it may be
+/// one nobody sends again.
+#[test]
+fn a_fire_whose_caller_left_before_it_began_still_runs() {
+    let tmp = TempDir::new().unwrap();
+    let (_server, ws) = a_run_of_two_fires_whose_caller_left(&tmp);
+    std::fs::write(ws.join("go"), "").unwrap();
+    assert!(
+        until(Duration::from_secs(15), || ws.join("born.md").exists()),
+        "the second hook never ran: {:?}",
+        dropped(&ws)
+    );
+}
+
+/// A stop is no departure: the fire that had not begun starts no child under a
+/// process that is ending.
+#[test]
+fn a_stop_starts_no_further_fire() {
+    let tmp = TempDir::new().unwrap();
+    let (server, ws) = a_run_of_two_fires_whose_caller_left(&tmp);
+    server.shutdown();
+    std::fs::write(ws.join("go"), "").unwrap();
+    assert!(
+        until(Duration::from_secs(15), || !dropped(&ws).is_empty()),
+        "the run was not ended by the stop; born: {}",
+        ws.join("born.md").exists()
+    );
+    let lines = dropped(&ws);
+    assert!(
+        lines[0].contains("the engine is stopping; 1 of 2 targets answered"),
+        "{lines:?}"
+    );
+    assert!(!ws.join("born.md").exists());
 }

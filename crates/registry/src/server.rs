@@ -137,6 +137,44 @@ pub(crate) fn log_slow_op_with_meta(
     }
 }
 
+/// Test-only: every dropped line of this process; a test finds its own by its
+/// workspace path.
+#[cfg(test)]
+static DROPPED_LINES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// The dropped line (`docs/run-plane.md` § The slow-op line), printed when the
+/// op this thread just served was ended because nobody waited for it any more
+/// (`docs/wire-contract.md` §8.1.1). `targets` is a run's answered and asked.
+pub(crate) fn log_dropped(
+    op: &str,
+    attached: Option<&Path>,
+    peer_pid: Option<u32>,
+    elapsed: Duration,
+    targets: Option<(usize, usize)>,
+) {
+    let Some(gone) = fs::caller::dropped() else {
+        return;
+    };
+    let ws = attached.map_or_else(
+        || "(no workspace)".to_owned(),
+        |ws| ws.display().to_string(),
+    );
+    let peer = peer_pid.map_or_else(String::new, |pid| format!(" peer_pid={pid}"));
+    let count = targets.map_or_else(String::new, |(answered, asked)| {
+        format!("; {answered} of {asked} targets answered")
+    });
+    let line = format!(
+        "registry: dropped {op} on {ws}{peer} after_us={}: {gone}{count}",
+        elapsed.as_micros()
+    );
+    #[cfg(test)]
+    DROPPED_LINES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(line.clone());
+    timing::say!("{line}");
+}
+
 /// Test-only: the threshold a test on this thread lowers, so a real op driven
 /// past it prints without a 5 s wait, and the lines this thread printed.
 #[cfg(test)]
@@ -1510,6 +1548,9 @@ pub struct RunningServer {
     /// parsed caches or checkpoints any more.
     drawer: Arc<ServedDrawer>,
     drain_cold_builds: Duration,
+    /// The served workspaces' write locks, taken by the stop
+    /// ([`Self::end_commits`]): no batch is in its commit from then on.
+    commits_ended: Vec<fs::WriteLock>,
     /// The singleton flock and a copy of the listening socket, held until
     /// this daemon stops or hands both to a successor
     /// ([`crate::succession`]), with the quiesce state its threads share.
@@ -1781,6 +1822,7 @@ impl RunningServer {
             socket_file,
             drawer,
             drain_cold_builds: config.drain_cold_builds,
+            commits_ended: Vec::new(),
             succession,
         })
     }
@@ -1852,6 +1894,8 @@ impl RunningServer {
         self.stop();
         before_exit();
         if !self.handed_over() {
+            // Held until the kernel closes them with the process.
+            std::mem::forget(std::mem::take(&mut self.commits_ended));
             return;
         }
         self.registry.abort_residency_store();
@@ -1874,7 +1918,31 @@ impl RunningServer {
         self.succession.close_listener();
         self.shutdown.store(true, Ordering::SeqCst);
         self.stop_serving();
+        if !self.succession.handed() {
+            self.end_commits();
+        }
         self.succession.release_singleton();
+    }
+
+    /// Take each served workspace's `write.lock`, at most 5 s in all: a batch
+    /// another thread is committing is whole before the process ends, and none
+    /// begins after (`docs/wire-contract.md` §8.1.1). A lock that stays held
+    /// past the bound is some other process's, or a batch the exit may cut.
+    fn end_commits(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        for workspace in self.registry.ring_workspaces() {
+            if !workspace.join(".meridian/write.lock").exists() {
+                continue;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            match fs::WriteLock::acquire_within(&fs::WorkspaceRoot(workspace.clone()), left) {
+                Ok(lock) => self.commits_ended.push(lock),
+                Err(e) => timing::say!(
+                    "registry: stopping while a write is still in flight on {}: {e}",
+                    workspace.display()
+                ),
+            }
+        }
     }
 
     fn stop_serving(&mut self) {
@@ -2422,7 +2490,15 @@ fn spawn_prewarm(
                 continue;
             };
             elapsed = Duration::ZERO;
+            // The stop joins this thread, so a pass must not outlast it.
+            let stopping = Arc::clone(&shutdown);
+            let watch = fs::caller::watch(move || {
+                stopping
+                    .load(Ordering::SeqCst)
+                    .then_some(fs::caller::Gone::Stopping)
+            });
             let rebuilt = registry.prewarm();
+            drop(watch);
             if !rebuilt.is_empty() {
                 timing::say!(
                     "registry: pre-warmed {} changed workspace(s)",
@@ -2559,7 +2635,7 @@ fn serve_conn(
                 line,
                 &mut writer,
                 ctx.build_sha.as_deref(),
-                Some(&stream),
+                Some((&stream, &ctx.shutdown)),
             )?;
             // U20b framing: the request loop is left for good; the connection
             // is push-only from here. Desync is unrepresentable. Dual planes ⇒
@@ -2599,20 +2675,42 @@ fn serve_conn(
 /// Serve one request line: count it, dispatch it, write the one response
 /// line. `Some` when an accepted `sub` armed the connection for push.
 /// `peer` is the socket the line arrived on, watched for the caller leaving
-/// while a `sql` statement runs ([`caller_left`]); `None` on a socketless
-/// door, whose caller cannot leave mid-call.
+/// ([`caller_left`]) and with it the daemon's stop flag; `None` on a
+/// socketless door, whose caller cannot leave mid-call.
+///
+/// # Errors
+/// The write's own failure, and [`io::ErrorKind::ConnectionAborted`] for a
+/// request that was dropped (`docs/wire-contract.md` §8.1.1): the connection
+/// closes with no answer on it.
 fn serve_one(
     registry: &Registry,
     session: &mut Session,
     line: &str,
     writer: &mut impl Write,
     build_sha: Option<&str>,
-    peer: Option<&UnixStream>,
+    peer: Option<(&UnixStream, &Arc<AtomicBool>)>,
 ) -> io::Result<Option<ArmedSub>> {
     // Activity clock: every frame counts, before dispatch, success or not.
     registry.note_request();
     // Set by an accepted `sub` only — carries the claim into `push_loop`.
     let mut armed: Option<ArmedSub> = None;
+    let (peer, stopping) = peer.unzip();
+    // The watch outlives this frame's borrow of the socket, so it asks a copy
+    // of the descriptor. Without one the request is worked to its end.
+    let _watch = peer
+        .and_then(|peer| peer.try_clone().ok())
+        .zip(stopping.cloned())
+        .map(|(peer, stopping)| {
+            fs::caller::watch(move || {
+                if stopping.load(Ordering::SeqCst) {
+                    Some(fs::caller::Gone::Stopping)
+                } else if caller_left(&peer) {
+                    Some(fs::caller::Gone::Left)
+                } else {
+                    None
+                }
+            })
+        });
     let out = handle_line(
         registry,
         &mut session.attached,
@@ -2622,6 +2720,9 @@ fn serve_one(
         build_sha,
         peer,
     );
+    if let Some(gone) = fs::caller::dropped() {
+        return Err(io::Error::new(io::ErrorKind::ConnectionAborted, gone));
+    }
     writer.write_all(out.as_bytes())?;
     writer.flush()?;
     Ok(armed)
@@ -2795,7 +2896,16 @@ fn push_loop(
             timing::say!("registry: watch reconcile ({}): {e:?}", ws.display());
         }
         let mut wrote = false;
-        for frame in ring.frames_after(delivered) {
+        // A gap ends the subscription: the client redials with its cursor, is
+        // refused `root_unknown`, and resyncs by root (§7.1).
+        let Some(frames) = ring.frames_for(delivered) else {
+            timing::say!(
+                "registry: subscription past the ring's history after seq {delivered} ({}); closed",
+                ws.display()
+            );
+            return Ok(());
+        };
+        for frame in frames {
             wire_serve::ring::write_frame(writer, &frame, rev == Rev::V3)?;
             delivered = frame.delta.seq;
             last_write = Instant::now();
@@ -2821,7 +2931,7 @@ fn push_loop(
         // subscriber reads them strictly before EOF.
         let _ = writer.set_write_timeout(Some(deadlines.write.min(Duration::from_secs(2))));
         let mut wrote = false;
-        for frame in ring.frames_after(delivered) {
+        for frame in ring.frames_for(delivered).unwrap_or_default() {
             wire_serve::ring::write_frame(writer, &frame, rev == Rev::V3)?;
             delivered = frame.delta.seq;
             wrote = true;
@@ -3005,6 +3115,9 @@ fn handle_line(
             if *rev == Rev::V3 {
                 wire_serve::rev::rename_request(&mut obj);
             }
+            // A script lands where its own program says; it runs to its
+            // verdict like a put (`docs/wire-contract.md` §8.1.1).
+            let _finish = fs::caller::hold();
             crate::script_op::serve_line_with_peer(
                 registry,
                 attached.as_deref(),
@@ -3315,11 +3428,29 @@ fn serve_wire(
                 .get("actor")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty());
+            // A put runs to its own verdict, inside its own bounds, and a
+            // `sub` arms in one (`docs/wire-contract.md` §8.1.1).
+            let _finish = matches!(
+                op,
+                Op::Splice { .. }
+                    | Op::SpliceSet { .. }
+                    | Op::Create { .. }
+                    | Op::Remove { .. }
+                    | Op::Sub { .. }
+            )
+            .then(fs::caller::hold);
             let ledger = timing::op::begin();
             let started = Instant::now();
             let body = dispatch_read(registry, attached, armed, id, op, rev == Rev::V3, peer);
             let elapsed = started.elapsed();
             let duration_us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+            log_dropped(
+                obj.get("op").and_then(Value::as_str).unwrap_or("?"),
+                attached,
+                client_pid,
+                elapsed,
+                None,
+            );
             log_slow_op_with_meta(
                 obj.get("op").and_then(Value::as_str).unwrap_or("?"),
                 elapsed,

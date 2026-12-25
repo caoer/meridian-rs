@@ -31,6 +31,7 @@ use std::sync::{Arc, PoisonError};
 pub mod base;
 #[cfg(target_os = "macos")]
 mod bulkstat;
+pub mod caller;
 pub mod canvas;
 pub mod checkpoint;
 mod cow_map;
@@ -918,8 +919,8 @@ impl StatKey {
 /// few hundred polls per door.
 const LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(5);
 
-/// Acquire `mutex`, waiting at most `budget` — `None` waits as long as it
-/// takes (the read plane's existing, unbounded behaviour).
+/// Acquire `mutex`, waiting at most `budget` — `None` waits as long as someone
+/// waits for this thread's work ([`lock_memo_for_caller`], the read plane).
 ///
 /// # Why a bound exists at all
 ///
@@ -938,7 +939,8 @@ const LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(5);
 /// # Errors
 /// [`io::ErrorKind::WouldBlock`] when `budget` elapsed without the mutex
 /// coming free — the same kind the flock refuses with, so one mapping at the
-/// wire edge serves both.
+/// wire edge serves both. The error of [`caller::check`] when nobody waits for
+/// this thread's work any more.
 ///
 /// The wait is the `memo.wait` phase of the served op's slow-op ledger
 /// (`docs/run-plane.md` § The slow-op line); a wait that expires is charged
@@ -948,7 +950,7 @@ pub fn lock_within<T>(
     budget: Option<std::time::Duration>,
 ) -> io::Result<std::sync::MutexGuard<'_, T>> {
     let Some(budget) = budget else {
-        return Ok(lock_memo(mutex));
+        return lock_memo_for_caller(mutex);
     };
     let wait = timing::op::phase("memo.wait");
     let deadline = std::time::Instant::now() + budget;
@@ -971,14 +973,51 @@ pub fn lock_within<T>(
                         format!("the mutex stayed held for the whole {budget:?} budget"),
                     ));
                 }
+                if let Err(gone) = caller::check() {
+                    wait.stop();
+                    return Err(gone);
+                }
                 std::thread::sleep(LOCK_POLL.min(left));
             }
         }
     }
 }
 
-/// Acquire a domain memo with no bound — [`lock_within`] with `None`, which
-/// cannot fail. A poisoned memo is adopted, as at every other acquisition.
+/// Acquire a domain memo for as long as someone waits for this thread's work.
+/// An unwatched thread ([`caller`]) parks on the mutex as [`lock_memo`] does; a
+/// watched one tries again after short naps, so it can leave a queue that
+/// would outlive its caller.
+///
+/// # Errors
+/// The error of [`caller::check`].
+pub fn lock_memo_for_caller<T>(
+    mutex: &std::sync::Mutex<T>,
+) -> io::Result<std::sync::MutexGuard<'_, T>> {
+    if !caller::watched() {
+        return Ok(lock_memo(mutex));
+    }
+    let wait = timing::op::phase("memo.wait");
+    let mut nap = std::time::Duration::from_micros(50);
+    let taken = loop {
+        match mutex.try_lock() {
+            Ok(guard) => break Ok(guard),
+            Err(std::sync::TryLockError::Poisoned(e)) => break Ok(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if let Err(gone) = caller::check() {
+                    break Err(gone);
+                }
+                std::thread::sleep(nap);
+                nap = (nap * 2).min(LOCK_POLL);
+            }
+        }
+    };
+    wait.stop();
+    taken
+}
+
+/// Acquire a domain memo with no bound and no way out: for work that is
+/// finished whoever waits for it. A poisoned memo is adopted, as at every
+/// other acquisition.
 /// The wait is the slow-op ledger's `memo.wait` phase.
 pub fn lock_memo<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     let wait = timing::op::phase("memo.wait");
@@ -3607,9 +3646,13 @@ fn read_movers(
     feed: &stable::FeedGen,
     floor: usize,
 ) -> (Vec<MoverRead>, Option<ObserveRefusal>) {
+    let asker = &caller::asker();
     let read_chunk = |chunk: &[Mover]| {
         let mut reads = Vec::with_capacity(chunk.len());
         for mover in chunk {
+            if let Err(gone) = asker.check() {
+                return (reads, Some(ObserveRefusal::Io(gone)));
+            }
             match read_mover(root, &mover.rel, law, feed) {
                 Ok(read) => reads.push(read),
                 Err(refusal) => return (reads, Some(refusal)),
@@ -3862,11 +3905,13 @@ fn member_identities(
     rels: &[PathBuf],
     floor: usize,
 ) -> io::Result<Vec<(PathBuf, StatKey)>> {
+    let asker = caller::asker();
     let identities_of = |chunk: &[PathBuf]| -> io::Result<Vec<(PathBuf, StatKey)>> {
         let mut source = IdentitySource::new(root);
         chunk
             .iter()
             .map(|rel| {
+                asker.check()?;
                 let key = source
                     .key(rel)
                     // A stat that FAILS names its member for the same reason the
@@ -5726,6 +5771,7 @@ pub fn create_file(
 /// failure at unlink or the parent fsync.
 pub fn remove_file(root: &WorkspaceRoot, rel_path: &Path) -> io::Result<()> {
     let dst = root.0.join(rel_path);
+    caller::landed();
     fs::remove_file(&dst)?;
     fsync_dir(dst.parent().unwrap_or_else(|| Path::new(".")))
 }
@@ -6309,6 +6355,7 @@ impl StagedCommit {
 /// Rename a staged temp onto its destination (a POSIX-atomic replace) and fsync
 /// the parent directory so the rename survives a crash.
 fn commit_rename(staged: &StagedFile) -> io::Result<()> {
+    caller::landed();
     fs::rename(&staged.tmp, &staged.dst)?;
     fsync_dir(staged.dst.parent().unwrap_or_else(|| Path::new(".")))
 }
@@ -6809,6 +6856,20 @@ impl LeafDiff {
     }
 }
 
+/// The map's nodes, each path, and each body's buffer or handle.
+fn entries_heap(entries: &BTreeMap<String, BaselineEntry>) -> usize {
+    let nodes = model::allocation::btree_bytes::<String, BaselineEntry>(entries.len());
+    entries.iter().fold(nodes, |bytes, (path, entry)| {
+        let BaselineEntry { identity: _, body } = entry;
+        bytes
+            .saturating_add(path.capacity())
+            .saturating_add(match body {
+                BaselineBody::Memory(raw) => raw.heap_bytes(),
+                BaselineBody::Retained(handle) => model::allocation::arc_dyn_bytes(&**handle),
+            })
+    })
+}
+
 fn diff_baseline_entries(
     baseline: &BTreeMap<String, BaselineEntry>,
     leaves: &BTreeMap<String, [u8; 32]>,
@@ -6872,6 +6933,23 @@ impl PreparedBaseline {
             .retain(|path, entry| leaves.get(path) == Some(&entry.identity.digest));
     }
 
+    /// The members whose digest is the one `leaves` names, and the rest: the
+    /// caller releases those once it holds no lock.
+    pub fn split_matching(self, leaves: &BTreeMap<String, [u8; 32]>) -> (Self, Self) {
+        let (matching, rest) = self
+            .0
+            .into_iter()
+            .partition(|(path, entry)| leaves.get(path) == Some(&entry.identity.digest));
+        (Self(matching), Self(rest))
+    }
+
+    /// Requested heap these members own, as [`Watcher::heap_bytes`] counts
+    /// them. A body shared with a watcher is counted in both.
+    #[must_use]
+    pub fn heap_bytes(&self) -> usize {
+        entries_heap(&self.0)
+    }
+
     /// Add already-prepared replacements to an unpublished snapshot.
     pub fn extend(&mut self, replacements: Self) {
         // Insert only movers; BTreeMap::append rebuilds the entire tree when
@@ -6893,6 +6971,20 @@ impl PreparedBaseline {
                 Ok((path, (bytes, entry.identity.digest)))
             })
             .collect()
+    }
+
+    /// The digest and length of one member's body, without reading it.
+    #[must_use]
+    pub fn identity(&self, path: &str) -> Option<model::bytes::ByteIdentity> {
+        self.0.get(path).map(|entry| entry.identity)
+    }
+
+    /// Hold `path` as `other` does: its handle, no bytes. Without effect when
+    /// `other` lacks it.
+    pub fn share(&mut self, other: &Self, path: &str) {
+        if let Some(entry) = other.0.get(path) {
+            self.0.insert(path.to_owned(), entry.clone());
+        }
     }
 
     /// Lease one retained member's bytes from this prepared/cloned set without
@@ -6920,20 +7012,7 @@ impl Watcher {
         } = self;
         let mut bytes = root.0.capacity();
         if let Some(baseline) = baseline {
-            bytes = bytes.saturating_add(model::allocation::btree_bytes::<String, BaselineEntry>(
-                baseline.len(),
-            ));
-            for (path, entry) in baseline {
-                let BaselineEntry { identity: _, body } = entry;
-                bytes = bytes
-                    .saturating_add(path.capacity())
-                    .saturating_add(match body {
-                        BaselineBody::Memory(raw) => raw.heap_bytes(),
-                        BaselineBody::Retained(handle) => {
-                            model::allocation::arc_dyn_bytes(&**handle)
-                        }
-                    });
-            }
+            bytes = bytes.saturating_add(entries_heap(baseline));
         }
         bytes
     }
@@ -7072,6 +7151,15 @@ impl Watcher {
             }
         }
         PreparedBaseline(cloned)
+    }
+
+    /// The digest of a baseline member's retained body, without reading it.
+    #[must_use]
+    pub fn entry_leaf(&self, path: &str) -> Option<[u8; 32]> {
+        self.baseline
+            .as_ref()
+            .and_then(|baseline| baseline.get(path))
+            .map(|entry| entry.identity.digest)
     }
 
     /// The byte length of a baseline member's retained body, without pinning or

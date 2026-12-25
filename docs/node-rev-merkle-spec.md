@@ -593,9 +593,13 @@ engine-side.
   event on it is no sighting. A non-member-candidate
   path that can hide members and is not enumerated (the new-directory row of
   the rescan ladder below) is a missed-event: `Seen` is then illegal, and the
-  barrier answers unproven at once, without spending the cookie timeout. An
-  enumerated directory create opens no doubt: its children are hints in the
-  dirty set, and the watch covered the directory before the enumeration ran.
+  barrier answers unproven at once, without spending the cookie timeout. So
+  does a barrier already waiting when the feed collapses, whichever caller
+  takes the doubt first: the feed counts its collapses, a take clears the
+  doubt and not the count, and a barrier compares the count it read before it
+  wrote its sentinel. An enumerated directory create opens no doubt: its
+  children are hints in the dirty set, and the watch covered the directory
+  before the enumeration ran.
   On inotify the recursive walk prunes dot-prefixed directories, so
   `.meridian/cookies/` carries its own direct watch, re-armed by the next
   barrier when that directory is removed, renamed or recreated, and after a
@@ -643,13 +647,23 @@ engine-side.
   equal. For the memo, each member's leaf digest is compared under the memo
   lock before the take, and a member listed with other bytes, listed and not
   held, or held and not listed enters the dirty set, as an event would have
-  entered it. The planes verify what they hold under the directory at every
-  look, which also moves their count past a walk still running. The previous
+  entered it. A plane that stands at its latest count and holds under the
+  directory exactly what the look found is confirmed; any other verifies what
+  it holds there. Either way its count moves past a walk still running, whose
+  older answer is then refused. The previous
   look spares bytes only: a file is not read again when its stat is equal and
   its newest stamp was more than 2 s older than the sentinel's then. A directory that
   leaves the set gets one more look, for what changed before its watch armed.
   A directory inside an unwatched one that newly refuses to be listed is a
   missed-event.
+  - *A departure is older than the disk.* When a removal or a rename away is
+    read, its path can hold a directory again that an earlier step armed: an
+    exchange of two directories names one of them as arrived first and as
+    departed after, and an overflow loses the create behind a removal. So the
+    disk decides. A watch that is still the kernel's watch on the directory at
+    the path stays, with the records under it. Any other goes, and a directory
+    there now is armed and enumerated as a re-armed one, ahead of the events of
+    the same step.
   - *Cost.* One listing per directory and one `stat` per file under the
     unwatched directories, per barrier, plus the bytes of each file that
     changed since the last look or is younger than 2 s. It
@@ -727,8 +741,8 @@ engine-side.
 | Cause | Response |
 |---|---|
 | kernel event overflow | mark-all-dirty; the next pass is the full stat sweep (160 ms warm, measured). Losses that arrive before that pass share it. The planes beside the md memo re-check the directories the memo already lists (`base-projection.md` §7). The log line names the source: the kernel's own queue, the helper's loss record, or the dirty set's cap. On inotify the root is then unwatched until it is walked and armed again (the unwatched subtree, above) |
-| an FSEvents event that asks for a scan of one directory (`MustScanSubDirs`, with no dropped flag) | events under it were folded into it, and nothing outside it is in doubt: the directory is a departed prefix and a new one at once, so its cached members are re-verified and its entries enumerated, under the cap and the refusals of the row below. The root itself, a directory above it, or a refusal is the overflow row. A dropped flag is the overflow row whatever the path |
-| a new directory (or other hideable non-member) | a directory create is enumerated (capped): its member candidates enter the dirty set as hints, which also covers a tree that arrived whole (a clone) with no child events, and later children raise their own. The enumeration is complete only if every child lands either before it runs or after the watch covers the directory. FSEvents watches one path-prefix stream with no per-directory arm, so that holds by construction. inotify arms per directory, and upstream notify arms a new directory only after delivering the batch that carries its create, so a child landing between the enumeration and the arm would raise nothing; `vendor/notify` therefore arms a created, moved-in (`MOVED_TO\|ISDIR`), or permission-restored (`IN_ATTRIB\|ISDIR` on an unwatched or incomplete directory, tagged `INOTIFY_REARMED_INFO`) directory's whole subtree before it delivers that batch, continuing across healthy sibling subtrees on per-subdirectory errors and delivering any arm failure on a still-existing directory as a watcher error, which is a missed-event, except a watch refused at the limit: that directory is in the unwatched set (the unwatched subtree, above). On inotify, `MOVED_TO\|ISDIR` and re-armed `IN_ATTRIB\|ISDIR` enumerate the destination subtree up to the cap; a walkable `IN_ATTRIB\|ISDIR` on an already-watched directory passes without collapsing (an unwalkable `chmod 000` or `r--` still collapses and records the directory incomplete); and a directory removal (`Remove(Folder)`) or rename-away (`MOVED_FROM\|ISDIR`, tagged `INOTIFY_DIR_INFO`) records the departed prefix (`removed_prefixes`) so `feed::apply` drops cached members under `DomainCache::members_under(prefix)` without a full sweep (capped at `DIRTY_CAP`, checking `meridian/domain.md` and reading no symlinks). On FSEvents, a directory renamed into the tree still collapses (children carry no events), and a metadata change collapses only when the walk cannot pass through the directory (not listable or not searchable). Any create, rename-in, or re-arm that cannot be listed/searched, contains a hideable symlink, or exceeds the cap collapses too. Every other hideable path marks all dirty under missed-event, and the next pass is the full stat sweep |
+| an FSEvents event that asks for a scan of one directory (`MustScanSubDirs`, with no dropped flag) | events under it were folded into it, and nothing outside it is in doubt: the directory is a departed prefix and a new one at once, so its cached members are re-verified and its entries enumerated, under the cap and the refusals of the row below. The root itself, a directory above it, or a refusal is the overflow row, and so is the cookie directory or `.meridian` above it: a sentinel's event may be among the folded, and a barrier waiting for it is answered `Unproven` at once instead of at its deadline. A dropped flag is the overflow row whatever the path |
+| a new directory (or other hideable non-member) | a directory create is enumerated (capped): its member candidates enter the dirty set as hints, which also covers a tree that arrived whole (a clone) with no child events, and later children raise their own. What the memo and the planes already hold under it is verified again: a sweep or a write door can have read a file there that left before the watch, and nothing told of it. The enumeration is complete only if every child lands either before it runs or after the watch covers the directory. FSEvents watches one path-prefix stream with no per-directory arm, so that holds by construction. inotify arms per directory, and upstream notify arms a new directory only after delivering the batch that carries its create, so a child landing between the enumeration and the arm would raise nothing; `vendor/notify` therefore arms a created, moved-in (`MOVED_TO\|ISDIR`), or permission-restored (`IN_ATTRIB\|ISDIR` on an unwatched or incomplete directory, tagged `INOTIFY_REARMED_INFO`) directory's whole subtree before it delivers that batch, continuing across healthy sibling subtrees on per-subdirectory errors and delivering any arm failure on a still-existing directory as a watcher error, which is a missed-event, except a watch refused at the limit: that directory is in the unwatched set (the unwatched subtree, above). On inotify, `MOVED_TO\|ISDIR` and re-armed `IN_ATTRIB\|ISDIR` enumerate the destination subtree up to the cap; a walkable `IN_ATTRIB\|ISDIR` on an already-watched directory passes without collapsing (an unwalkable `chmod 000` or `r--` still collapses and records the directory incomplete); and a directory removal (`Remove(Folder)`) or rename-away (`MOVED_FROM\|ISDIR`, tagged `INOTIFY_DIR_INFO`) records the departed prefix (`removed_prefixes`) so `feed::apply` drops cached members under `DomainCache::members_under(prefix)` without a full sweep (capped at `DIRTY_CAP`, checking `meridian/domain.md` and reading no symlinks). On FSEvents, a directory renamed into the tree still collapses (children carry no events), and a metadata change collapses only when the walk cannot pass through the directory (not listable or not searchable). Any create, rename-in, or re-arm that cannot be listed/searched, contains a hideable symlink, or exceeds the cap collapses too. Every other hideable path marks all dirty under missed-event, and the next pass is the full stat sweep |
 | a dirty path that cannot be read and is not absent | no digest can be derived; the memo keeps its baseline, so a write door that already took its chain head can still commit, and the next pass is the full stat sweep, which reads the path or refuses naming it |
 | watcher instance change | one labeled re-baseline (1.45 s cold / 160 ms warm, measured) |
 
@@ -1901,41 +1915,65 @@ The memo takes nothing of a pass that did not stand on one scope.
 frame-parity gated. The alternative — one full corpus snapshot of every
 member's bytes per external batch — measured ~1/s under foreign writes.
 
-- On a moved root or a moved scope the steady-state detect cycle stages the
-  reconcile UNLOCKED before taking the workspace flock: it reads the memo pair
-  under one lock hold, copies only the lightweight baseline entry handles for
-  movers under a brief ring-state lock, and runs verified disk reads, `RawStore`
-  retention, wire classification, and batched armed reaction hook evaluation
-  (`ArmedBatch`, parsing the armed artifact and each firing rule page at most
-  once per batch) off `.meridian/write.lock` and `ring.state`. It then takes the
-  workspace flock, runs a bounded vouched probe (`door_observation_vouched`),
-  verifies the memo still matches `staged.disk_root` (or that only chained
-  internal write-door commits landed on top of `staged.disk_root`), and commits
-  the transition in O(movers) with retired baseline handles dropped after
-  releasing the locks. A write door's settle step (`WorkspaceRing::settle`)
-  bounds inline reconcile under `.meridian/write.lock` (at most 16 movers and
-  512 KiB total planned/read bytes): small external deltas settle inline so the
-  door's frame chains directly onto the settle frame, while bulk bursts defer
-  and record a deferred baseline marker so subsequent write doors skip corpus
-  diffs in O(1) until the detector commits the staged external prefix. Every
-  write door takes `root_before` from the settled chain head: the wire write
-  doors (`splice`, `splice_set`, `create`, `remove`, `lock_write`) with no
+- **The watch root is the root last told.** Quiet is one comparison, the memo's
+  root and scope against the watch's. Every change is a step from the watch root:
+  the paths whose leaf in the memo is not their leaf there. Taking a step moves
+  the watch root at once, in the same hold of the ring that records or numbers
+  its frame, so no frame starts anywhere but at the ring's tip. A member whose
+  retained body is not the one at the watch root is kept by name with its leaf
+  there (`WatchState::behind`), and its body is read later: bodies lag, leaves
+  do not.
+- On a moved root or a moved scope the steady-state detect cycle mints the frame
+  UNLOCKED before taking the workspace flock: it reads the memo pair under one
+  lock hold, copies only the lightweight baseline entry handles for movers under
+  a brief ring-state lock, and runs verified disk reads, `RawStore` retention,
+  wire classification, and batched armed reaction hook evaluation (`ArmedBatch`,
+  parsing the armed artifact and each firing rule page at most once per batch)
+  off `.meridian/write.lock` and `ring.state`. It then takes the workspace flock,
+  runs a bounded vouched probe (`door_observation_vouched`), verifies that the
+  memo is still at the minted root and the watch at its start, and publishes in
+  O(movers); retired baseline handles drop after the locks are released. When
+  either moved, the cycle goes round once more, and the second time it numbers
+  what the memo holds, as a write door does: outside edits that keep coming
+  delay a frame by a round, never for good.
+- A write door's settle step (`WorkspaceRing::settle`) brings the watch root onto
+  the memo before the commit's bytes land. An outside change of at most 16 movers
+  and 512 KiB, by file metadata and held bodies, is told inline. Any other takes
+  its place on the ring without its frame (`RootRing::reserve`): its `seq`, its
+  two roots, its movers with both leaves, and the handles of the bodies before
+  it. So does one behind a place still open, and one with a file mid-write. The
+  watch root is then at the door's head, and the next door compares two roots.
+  The next cycle, prime or handover flush mints the open places in order with no
+  lock held (`WorkspaceRing::drain`; one question below takes a brief flock). A
+  mover whose bytes are gone from disk by then is told without rev or nodes. When the cycle had staged the same change
+  before the door numbered it, that frame, its bytes read before the commit,
+  goes in. `RootRing::frames_after` serves nothing from an open place on, and
+  `RootRing::batches_between` answers `root_unknown` across one. An open place
+  a subscriber waits for stays past the ring's 256, with what is behind it, up to
+  `OPEN_BOUND`; with nobody waiting it goes with its history. A live subscription
+  behind an evicted place is closed (`WorkspaceRing::frames_for`), and the client
+  resyncs.
+- The armed hooks take each outside change once, also when its frame is minted
+  late. The step's own bytes come first. Where a commit took them, the hooks take
+  the body that commit left, which the watch holds or the next numbered step
+  does, never the disk. Where only an outside hand took them, the step that tells
+  the taking still holds the older body and compares with that. Which of the two
+  it was is asked after the read and under the workspace flock, so no commit is
+  between its rename and its record; that is the one thing the late mint asks
+  for under it, and only when a file was overtaken.
+- Every write door takes `root_before` from the settled chain head: the wire
+  write doors (`splice`, `splice_set`, `create`, `remove`, `lock_write`) with no
   observation of their own (`DoorPlane::chain_head`), and the run plane's
   delta-mint bracket and script doors after a bounded vouched probe that never
   runs a full-corpus floor sweep under `.meridian/write.lock`
-  (`DoorPlane::observe`). A settle step that refuses or defers leaves the
-  baseline behind that head, and the detector tells the gap; `RootRing::batches_between`
-  validates strict frame contiguity and falls back to `root_unknown` across any
-  unsettled gap rather than omitting external files. The door's follow step
-  moves the baseline to the commit's `root_after`. It classifies the commit's
-  own leaves, as the overlay journal names them (§6.1), when the journal
-  starts at the frame's `root_before`, the root the baseline is at; leaves
-  other observers moved stay ahead of the baseline, and the detector tells
-  them in a frame that chains onto the commit's. With no such journal it
-  classifies the memo's whole leaf set, and a memo that has moved past
-  `root_after` skips the step. A commit's file whose bytes on disk are past
-  its leaf also leaves the baseline to the detector, as a refused reconcile
-  does: a commit's own files are never told with bytes past its `root_after`.
+  (`DoorPlane::observe`). Recording the commit's frame moves the watch root to
+  its `root_after` (`WorkspaceRing::record`): the commit's own leaves, as the
+  overlay journal names them (§6.1). Leaves other observers moved stay ahead of
+  the watch root, and the detector tells them in a frame that chains onto the
+  commit's. With no journal the memo's whole leaf set names them. The commit's
+  files are re-read then; one whose bytes on disk are past its leaf lags, and the
+  next frame tells the rewrite: a commit's own files are never told with bytes
+  past its `root_after`.
 - An ordinary cycle observes vouched-only under the flock
   (`Registry::door_observation_vouched`): cookie probe, take-and-apply, vouch,
   all inside one `DETECT_CADENCE`. Any miss releases the flock and skips the
@@ -1955,10 +1993,14 @@ member's bytes per external batch — measured ~1/s under foreign writes.
   movers, and mints the same frames. Renames pair by digest (byte-equality's
   proxy); removed and `unattested` rows parse retained baseline bytes; modified
   rows diff retained-old against read-new.
-- A transition already chained by the ring is a silent internal-commit sync.
-  It reads and retains only the new mover bytes, never the unused before
+- A commit already told is no step: recording its frame moved the watch root over
+  it, and nothing else decides that a change was told. An old frame on the ring
+  that spans the same two roots says nothing about a later change between them.
+  A sink that holds no memo names no leaves; its frame's files stay unread, and
+  the next outside change names them once more. A successor's silent sync reads
+  and retains only the new mover bytes, never the unused before
   bodies. Required replacement backing must still succeed before the baseline
-  advances; a fault in unused old backing cannot refuse the silent sync. 
+  advances; a fault in unused old backing cannot refuse the silent sync.
 - The baseline's scope, the config file in effect and its rules, moves with its
   leaves, primed, told or silent: it is the scope the memo holds with the leaves
   it folds (for a follow step, the journal's), never read from disk for the
@@ -1976,7 +2018,8 @@ member's bytes per external batch — measured ~1/s under foreign writes.
   is counted as `attested`, any other is a birth.
 - A mover whose re-read digest disagrees with the observed leaf is a mid-cycle
   race: the cycle emits nothing and holds its baseline; the racing write's event
-  re-fires detection.
+  re-fires detection. A write door does not wait for it: the change takes its
+  place, and that mover is told without rev or nodes.
 - The frame's `root_after` is the memo's root — what the read plane stamps, so
   push and read planes cannot disagree.
 - Priming (the subscribe-time baseline) takes its members before the flock,

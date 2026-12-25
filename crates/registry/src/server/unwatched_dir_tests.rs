@@ -196,6 +196,28 @@ fn a_file_no_look_ever_listed_leaves_with_the_disk() {
     b.server.shutdown();
 }
 
+/// A domain config that ignores itself is no member, and its edit still moves
+/// what the domain holds.
+#[test]
+fn an_unwatched_config_that_ignores_itself_is_still_obeyed() {
+    let mut b = bench();
+    let config =
+        |ignored: &str| format!("---\nignore:\n  - \"meridian/**\"\n{ignored}---\n# Domain\n");
+    std::fs::create_dir(b.ws.join("meridian")).unwrap();
+    write(&b.ws, "meridian/domain.md", &config(""));
+    assert_eq!(b.conn.docs(), json!([["a/one.md"], ["late/x.md"]]));
+    write(&b.ws, "meridian/domain.md", &config("  - \"a/**\"\n"));
+    assert_eq!(b.conn.docs(), json!([["late/x.md"]]));
+    let sweeps = b.feed.stats().rescans;
+    assert_eq!(b.conn.docs(), json!([["late/x.md"]]));
+    assert_eq!(
+        b.feed.stats().rescans,
+        sweeps,
+        "obeyed once, not swept again"
+    );
+    b.server.shutdown();
+}
+
 /// Two looks list the same file, and between them a sweep read another one in
 /// its place: the look answers to what the memo holds, not to the look before.
 #[test]
@@ -231,6 +253,44 @@ fn a_kept_plane_drops_a_file_no_look_ever_listed() {
         assert_eq!(seen, crate::feed::CookieOutcome::Seen);
     };
     look();
+    let keep = || {
+        let bases = fs::base::base_snapshot_under(&root, &domain).unwrap();
+        let index = fs::domain::build_fallback_index(&root, &domain);
+        let (at, listings) = (b.feed.exclusion_epoch(), fs::IgnoredListings::default());
+        b.feed
+            .commit_base_full(b.feed.base_epoch(), domain.clone(), Arc::new(bases), 0);
+        b.feed
+            .commit_exclusion_full(at, domain.clone(), Arc::new(index), listings, 0);
+    };
+    // A quiet directory leaves both planes as they stand.
+    write(&b.ws, "late/w.base", "views: []\n");
+    write(&b.ws, "late/m.txt", "m\n");
+    look();
+    let older_walk = (
+        b.feed.base_epoch(),
+        fs::base::base_snapshot_under(&root, &domain).unwrap(),
+    );
+    keep();
+    look();
+    // A walk begun before that look no longer replaces what it confirmed.
+    let kept = |b: &Bench| match b.feed.plan_base_walk(&domain) {
+        PlanePlan::Reuse { value, .. } => value,
+        _ => panic!("the quiet plane is reused"),
+    };
+    let confirmed = kept(&b);
+    let (began, snapshot) = older_walk;
+    b.feed
+        .commit_base_full(began, domain.clone(), Arc::new(snapshot), 0);
+    assert!(Arc::ptr_eq(&kept(&b), &confirmed));
+    assert!(
+        matches!(b.feed.plan_base_walk(&domain), PlanePlan::Reuse { .. })
+            && matches!(
+                b.feed.plan_exclusion_index(&domain),
+                PlanePlan::Reuse { .. }
+            ),
+        "nothing changed, nothing is patched"
+    );
+
     write(&b.ws, "late/v.base", "views: []\n");
     write(&b.ws, "late/n.txt", "n\n");
     let bases = fs::base::base_snapshot_under(&root, &domain).unwrap();
@@ -439,20 +499,36 @@ fn a_replaced_directory_hears_nothing_from_the_old_one() {
 /// the link must not take that directory's watch.
 #[test]
 fn a_link_in_place_of_a_new_directory_takes_no_watch() {
+    real_sub_is_heard_after(|ws| {
+        std::fs::create_dir(ws.join("d")).unwrap();
+        std::fs::remove_dir(ws.join("d")).unwrap();
+        std::os::unix::fs::symlink("real", ws.join("d")).unwrap();
+    });
+}
+
+/// The same with the link above the new directory.
+#[test]
+fn a_link_above_a_new_directory_takes_no_watch() {
+    real_sub_is_heard_after(|ws| {
+        std::fs::create_dir(ws.join("z/sub")).unwrap();
+        std::fs::rename(ws.join("z"), ws.join(".trash/z")).unwrap();
+        std::os::unix::fs::symlink("real", ws.join("z")).unwrap();
+    });
+}
+
+fn real_sub_is_heard_after(unread: impl FnOnce(&Path)) {
     let mut b = bench();
+    std::fs::create_dir(b.ws.join(".trash")).unwrap();
     b.feed.set_fail_adds_max_watches(false);
     b.feed.set_rearm_every(Duration::ZERO);
     std::fs::create_dir_all(b.ws.join("real/sub")).unwrap();
+    std::fs::create_dir(b.ws.join("z")).unwrap();
     write(&b.ws, "real/sub/x.md", "# T\n\nversion one\n");
     until("every directory to be watched", || {
         b.conn.world();
         b.feed.incomplete_watch_count() == 0
     });
-    while_the_watcher_waits(&b, |ws| {
-        std::fs::create_dir(ws.join("d")).unwrap();
-        std::fs::remove_dir(ws.join("d")).unwrap();
-        std::os::unix::fs::symlink("real", ws.join("d")).unwrap();
-    });
+    while_the_watcher_waits(&b, unread);
     b.conn.world();
     for body in ["version two", "version three"] {
         let before = b.conn.world();
@@ -551,6 +627,132 @@ fn a_directory_whose_create_overflowed_the_queue_serves_the_disk() {
     });
     write(&b.ws, "lost/x.md", "# T\n\nversion four\n");
     assert!(b.conn.read("lost/x.md").contains("version four"));
+    b.server.shutdown();
+}
+
+fn every_directory_watched(b: &mut Bench) {
+    b.feed.set_fail_adds_max_watches(false);
+    b.feed.set_rearm_every(Duration::ZERO);
+    until("every directory to be watched", || {
+        b.conn.world();
+        b.feed.incomplete_watch_count() == 0
+    });
+}
+
+fn exchange(ws: &Path, a: &str, b: &str) {
+    let [a, b] = [a, b].map(|rel| {
+        std::ffi::CString::new(ws.join(rel).into_os_string().into_encoded_bytes()).unwrap()
+    });
+    // SAFETY: both are NUL-terminated path strings that outlive the call.
+    let rc = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            a.as_ptr(),
+            libc::AT_FDCWD,
+            b.as_ptr(),
+            libc::RENAME_EXCHANGE,
+        )
+    };
+    assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+}
+
+/// An exchange names `b` as arrived and then as departed. Where one read of the
+/// queue ends between the two, the departure is read after `b` was armed.
+#[test]
+fn exchanged_directories_keep_their_watches() {
+    const PAIRS: usize = 40;
+    let mut b = bench();
+    for n in 0..PAIRS {
+        for dir in ["a", "b"] {
+            std::fs::create_dir(b.ws.join(format!("{dir}{n}"))).unwrap();
+            write(&b.ws, &format!("{dir}{n}/x.md"), &format!("# T\n\n{dir}\n"));
+        }
+    }
+    every_directory_watched(&mut b);
+    while_the_watcher_waits(&b, |ws| {
+        for n in 0..PAIRS {
+            exchange(ws, &format!("a{n}"), &format!("b{n}"));
+            // 5 events of 32 bytes a round against 32 in a read: the reads end
+            // at every place in a round.
+            std::fs::create_dir(ws.join(format!(".f{n}"))).unwrap();
+        }
+    });
+    b.conn.world();
+    let mut unseen = Vec::new();
+    for n in 0..PAIRS {
+        for dir in ["a", "b"] {
+            let rel = format!("{dir}{n}/x.md");
+            let before = b.conn.world();
+            write(&b.ws, &rel, "# T\n\nedited after the exchange\n");
+            if b.conn.world() == before {
+                unseen.push(rel);
+            }
+        }
+    }
+    assert_eq!(unseen, Vec::<String>::new(), "edits no answer saw");
+    b.server.shutdown();
+}
+
+/// Behind an overflow wait a change of the root's metadata, which arms the
+/// whole tree at once, and an older removal of `p`. The `p` made after it, its
+/// create lost, is armed by then and must stay so.
+#[test]
+fn a_removal_older_than_the_walk_after_an_overflow_drops_no_watch() {
+    let mut b = bench();
+    std::fs::create_dir(b.ws.join("p")).unwrap();
+    every_directory_watched(&mut b);
+    let slots: usize = std::fs::read_to_string("/proc/sys/fs/inotify/max_queued_events")
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // Two files in turn, so the kernel merges no two events.
+    let mut files =
+        ["a/f.txt", "a/g.txt"].map(|rel| std::fs::File::create(b.ws.join(rel)).unwrap());
+    let mut events = |count: usize| {
+        for n in 0..count {
+            files[n % 2].write_all(b"x").unwrap();
+        }
+    };
+    let barrier = || {
+        let (feed, ws) = (Arc::clone(&b.feed), b.ws.clone());
+        std::thread::spawn(move || feed.cookie_barrier(&ws, Duration::from_secs(60)))
+    };
+
+    let (sighted, resume) = b.feed.park_after_sightings();
+    let first = barrier();
+    let serial = sighted.recv().unwrap();
+    // Read before the second stop, which leaves these slots free there.
+    events(200);
+    let second = barrier();
+    until("the second sentinel", || b.feed.cookie_written() > serial);
+    events(slots + 1);
+    resume.send(()).unwrap();
+    sighted.recv().unwrap();
+    let mode = std::fs::metadata(&b.ws).unwrap().permissions();
+    std::fs::set_permissions(&b.ws, mode).unwrap();
+    events(40); // the removal comes in a later read than the change above
+    std::fs::remove_dir(b.ws.join("p")).unwrap();
+    events(400);
+    std::fs::create_dir(b.ws.join("p")).unwrap();
+    write(&b.ws, "p/x.md", "# T\n\nversion one\n");
+    drop(resume);
+    drop(sighted);
+    first.join().unwrap();
+    second.join().unwrap();
+
+    until("the feed to vouch again", || {
+        let pass = b
+            .server
+            .registry
+            .currency_refresh(&b.ws, Duration::from_secs(5));
+        pass.unwrap().1
+    });
+    for body in ["version two", "version three"] {
+        let before = b.conn.world();
+        write(&b.ws, "p/x.md", &format!("# T\n\n{body}\n"));
+        assert_ne!(b.conn.world(), before, "{body} moves the world");
+    }
     b.server.shutdown();
 }
 
