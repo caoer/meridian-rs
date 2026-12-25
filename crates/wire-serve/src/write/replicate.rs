@@ -20,7 +20,7 @@ use wire::{
 use super::{
     Guards, ResidentDoor, absent_rev, acquire_write_lock, assemble_delta, cas_mismatch, close_hold,
     commit_io_to_wire_in_root, door_cache, io_to_wire, machinery_contained, observed_root,
-    occupant_rev, overlay_reserved, path_confined, read_live_bytes,
+    occupant_rev, overlay_reserved, path_confined, read_live_bytes, settled_root,
 };
 use crate::{bad_request, load_doc};
 
@@ -225,7 +225,7 @@ pub fn replicate(
     let hold_phase = timing::op::phase("replicate.hold");
     no_symlink_in_path(root, &args.path)?;
     refuse_armed_page(root, &args.path)?;
-    let root_before = observed_root(root, &door)?;
+    let root_before = settled_root(root, seq, &door, [&args.path])?;
     let guards = Guards {
         if_root: None,
         premises: &[],
@@ -403,7 +403,7 @@ pub fn replicate_batch(
         no_symlink_in_path(root, path)?;
     }
     refuse_armed_pages(root, &path_refs)?;
-    let root_before = observed_root(root, &door)?;
+    let root_before = settled_root(root, seq, &door, path_refs.iter().copied())?;
     let guards = Guards {
         if_root: None,
         premises: &[],

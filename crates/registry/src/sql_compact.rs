@@ -964,8 +964,7 @@ pub(crate) fn compact(registry: &Registry, ws: &Path) -> Result<Compacted, Stopp
         .map_err(|e| Stopped::Failed(format!("cannot make {}: {e}", dir.display())))?;
     let file = dir.join(view::store::SQL_CACHE_FILENAME);
     let started = Instant::now();
-    let swapped =
-        build(registry, ws, &file).and_then(|built_sample| swap(registry, ws, &file, built_sample));
+    let swapped = build(registry, ws, &file).and_then(|built| swap(registry, ws, &file, &built));
     let _ = std::fs::remove_dir_all(&dir);
     crate::trim_allocator_throttled();
     let swap_took = swapped?;
@@ -989,12 +988,14 @@ fn still_served(registry: &Registry, ws: &Path) -> Result<Arc<WorkspaceEngine>, 
         .ok_or(Stopped::Gone("the workspace is no longer warm"))
 }
 
+struct BuiltCompact {
+    synced_seq: u64,
+    sample: Option<(String, crate::engine::SampleStamp)>,
+}
+
 /// Cold-build `file` at the newest generation, then catch up, then close it.
-fn build(
-    registry: &Registry,
-    ws: &Path,
-    file: &Path,
-) -> Result<Option<(String, crate::engine::SampleStamp)>, Stopped> {
+/// Returns the highest `engine.generation_seq()` and last sample appended to `file`.
+fn build(registry: &Registry, ws: &Path, file: &Path) -> Result<BuiltCompact, Stopped> {
     let steady_limit = registry.sql_cache_limit();
     let build_limit = compact_memory_limit(steady_limit);
     let build_cap = compact_append_cap(steady_limit, build_limit);
@@ -1006,6 +1007,7 @@ fn build(
         hook(&built);
     }
     let mut at: Option<(String, crate::engine::SampleStamp)> = None;
+    let mut synced_seq = 0u64;
     for _ in 0..=CATCH_UP {
         let engine = still_served(registry, ws)?;
         if at.as_ref().map(|(fp, _)| fp.as_str()) == Some(engine.at_fingerprint.0.as_str()) {
@@ -1015,6 +1017,7 @@ fn build(
             crate::sql_op::append_escalating_capped(registry, &mut built, build_cap, append)
         })
         .map_err(|e| Stopped::Failed(format!("the rebuild's append failed: {}", describe(&e))))?;
+        synced_seq = synced_seq.max(engine.generation_seq());
         at = Some((engine.at_fingerprint.0.clone(), engine.sample_stamp()));
         #[cfg(test)]
         if let Some(hook) = AFTER_COLD_BUILD.take() {
@@ -1050,7 +1053,10 @@ fn build(
             "the rebuild file did not close cleanly".to_owned(),
         ));
     }
-    Ok(at)
+    Ok(BuiltCompact {
+        synced_seq,
+        sample: at,
+    })
 }
 
 /// Swap `file` in for the handle open now, opening the cache if a
@@ -1064,7 +1070,7 @@ fn swap(
     registry: &Registry,
     ws: &Path,
     file: &Path,
-    built_sample: Option<(String, crate::engine::SampleStamp)>,
+    built: &BuiltCompact,
 ) -> Result<Duration, Stopped> {
     let give_up = Instant::now() + SWAP_GIVE_UP;
     loop {
@@ -1077,14 +1083,18 @@ fn swap(
             let started = Instant::now();
             return match registry.while_open_sql_store(ws, &live, || {
                 store.swap_in(file)?;
-                if let Some((fp, sample)) = &built_sample {
+                if let Some((fp, sample)) = &built.sample {
                     registry.record_snapshot_sample_under_sql_stores_lock(ws, fp, *sample);
                 }
                 Ok::<(), view::ViewError>(())
             }) {
                 None => Err(Stopped::Gone("the sql cache closed as the swap began")),
                 Some(Err(e)) => Err(Stopped::Failed(format!("the swap failed: {e}"))),
-                Some(Ok(())) => Ok(started.elapsed()),
+                Some(Ok(())) => {
+                    store.record_synced_seq(built.synced_seq);
+                    registry.record_sql_synced_seq(ws, built.synced_seq);
+                    Ok(started.elapsed())
+                }
             };
         }
         drop(store);
