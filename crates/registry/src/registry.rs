@@ -4102,7 +4102,7 @@ impl Registry {
     /// order every path holding both takes, so the pair is one published
     /// state. A memo with no live feed belongs to a workspace whose watcher
     /// start failed, which keeps the pre-feed semantics.
-    fn published_memo(&self, workspace: &Path) -> Option<Resident> {
+    pub(crate) fn published_memo(&self, workspace: &Path) -> Option<Resident> {
         let feeds = self.feeds.lock().unwrap_or_else(PoisonError::into_inner);
         let caches = self
             .domain_caches
@@ -4114,6 +4114,25 @@ impl Registry {
             _ => None,
         };
         Some((cache, feed))
+    }
+
+    /// The live feed that reports to `cache`. A caller that borrowed before an
+    /// eviction, an `unregister` or a §6.4 retire holds a private memo: the
+    /// feed at that path now, if there is one, belongs to the memo published
+    /// since. Its events are taken once, so none may go to any other memo.
+    pub(crate) fn feed_of(
+        &self,
+        workspace: &Path,
+        cache: &Arc<Mutex<fs::DomainCache>>,
+    ) -> Option<Arc<feed::WorkspaceFeed>> {
+        let (published, feed) = self.published_memo(workspace)?;
+        feed.filter(|_| Arc::ptr_eq(&published, cache))
+    }
+
+    /// Whether another memo was published in place of `cache`.
+    pub(crate) fn replaced(&self, workspace: &Path, cache: &Arc<Mutex<fs::DomainCache>>) -> bool {
+        self.published_memo(workspace)
+            .is_some_and(|(published, _)| !Arc::ptr_eq(&published, cache))
     }
 
     /// Lead the workspace's cold entry with no registry-map lock held across
@@ -4618,14 +4637,7 @@ impl Registry {
         cache: &Arc<Mutex<fs::DomainCache>>,
     ) -> io::Result<usize> {
         let root = fs::WorkspaceRoot(workspace.to_path_buf());
-        let feed = {
-            let feeds = self.feeds.lock().unwrap_or_else(PoisonError::into_inner);
-            match feeds.get(workspace) {
-                Some(FeedSlot::Live(feed)) => Some(Arc::clone(feed)),
-                _ => None,
-            }
-        };
-        let Some(feed) = feed else {
+        let Some(feed) = self.feed_of(workspace, cache) else {
             return Ok(0);
         };
         let (snapshot, audit) = {
@@ -4823,7 +4835,8 @@ impl Registry {
     /// The observation lands in the SUPPLIED handle, never a re-borrow: a
     /// door that borrowed before an idle-reap must observe through the memo
     /// its own-write overlay will land in, or `root_before` and
-    /// `root_after` would fold from two different trees.
+    /// `root_after` would fold from two different trees. The feed is that
+    /// memo's own ([`Self::feed_of`]); a memo without one takes the floor.
     ///
     /// **Which arm ran is emitted** on the `MRD_TIMING` lane, as
     /// `phase=door.vouched` / `phase=door.floor.*` — the WRITE plane's own
@@ -4856,14 +4869,7 @@ impl Registry {
         // the branch that decides — see `currency_refresh`.
         let vouched_span = timing::phase("door.vouched");
         let floor_span = timing::phase("door.floor");
-        let feed = {
-            let feeds = self.feeds.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(FeedSlot::Live(feed)) = feeds.get(workspace) {
-                Some(Arc::clone(feed))
-            } else {
-                None
-            }
-        };
+        let feed = self.feed_of(workspace, cache);
         // Barrier FIRST, take-and-apply second (`currency_refresh`'s order):
         // `Seen` proves every event before the sentinel is delivered, so the
         // apply that follows folds in everything this door must guard
@@ -5062,13 +5068,7 @@ impl Registry {
         budget: Duration,
     ) -> Option<model::MerkleRoot> {
         let started = Instant::now();
-        let feed = {
-            let feeds = self.feeds.lock().unwrap_or_else(PoisonError::into_inner);
-            match feeds.get(workspace) {
-                Some(FeedSlot::Live(feed)) => Arc::clone(feed),
-                _ => return None,
-            }
-        };
+        let feed = self.feed_of(workspace, cache)?;
         if !self.stream_ordered(Some(&feed)) {
             return None;
         }

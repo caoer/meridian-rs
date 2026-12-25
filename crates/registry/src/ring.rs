@@ -1797,7 +1797,12 @@ impl<'a> DoorPlane<'a> {
             });
             self.registry
                 .door_observation(&self.ws_root.0, self.cache, timeout)?;
-            self.guard_feed = self.registry.live_feed(&self.ws_root.0);
+            // A memo that is not the published one hears of no later change,
+            // so a guard on the whole tree would hold against an old world.
+            self.guard_feed = match self.registry.published_memo(&self.ws_root.0) {
+                Some((published, feed)) if Arc::ptr_eq(&published, self.cache) => feed,
+                _ => return Err(std::io::ErrorKind::WouldBlock.into()),
+            };
         }
         Ok(self)
     }
