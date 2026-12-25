@@ -991,7 +991,6 @@ fn scoped_check_resolves_a_target_like_the_whole_check() {
 #[cfg(unix)]
 #[test]
 fn scoped_lookup_does_not_grow_with_the_workspace() {
-    use std::os::unix::fs::PermissionsExt as _;
     const WALK: &str = "phase=check.resolve.walk";
     const GATE: &[&str] = &["check", "--commit-gate", "--", "notes/a.md"];
     let s = Sandbox::new();
@@ -1009,33 +1008,27 @@ fn scoped_lookup_does_not_grow_with_the_workspace() {
     std::fs::rename(s.ws.join("zz-target.md"), s.ws.join("docs/zz-target.md")).expect("move");
     git(&s.ws, &["add", "-A"]);
 
-    // A `git` that writes a line for each run of the real one.
-    let bin = s.tmp.path().join("bin");
+    // The `git` in this directory writes a line for each run of the real one.
+    let counted = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/counted-git");
     let log = s.tmp.path().join("git.log");
-    std::fs::create_dir_all(&bin).expect("mkdir");
+    let log_env = log.to_str().expect("utf-8 path");
     let real = Command::new("sh")
         .args(["-c", "command -v git"])
         .output()
         .expect("find git");
-    std::fs::write(
-        bin.join("git"),
-        format!(
-            "#!/bin/sh\necho run >> '{}'\nexec '{}' \"$@\"\n",
-            log.display(),
-            String::from_utf8_lossy(&real.stdout).trim()
-        ),
-    )
-    .expect("git wrapper");
-    std::fs::set_permissions(bin.join("git"), std::fs::Permissions::from_mode(0o755))
-        .expect("chmod");
-    let path = format!(
-        "{}:{}",
-        bin.display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
+    let real = String::from_utf8_lossy(&real.stdout).trim().to_owned();
+    let path = format!("{counted}:{}", std::env::var("PATH").unwrap_or_default());
     let gate = || {
         let _ = std::fs::remove_file(&log);
-        let out = s.run_with(GATE, &[("PATH", &path), ("MRD_TIMING", "1")]);
+        let out = s.run_with(
+            GATE,
+            &[
+                ("PATH", &path),
+                ("COUNTED_GIT_LOG", log_env),
+                ("COUNTED_GIT_REAL", &real),
+                ("MRD_TIMING", "1"),
+            ],
+        );
         assert_eq!(out.status.code(), Some(0), "{}", text(&out));
         let runs = std::fs::read_to_string(&log)
             .expect("git log")
