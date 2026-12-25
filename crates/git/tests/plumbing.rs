@@ -485,6 +485,18 @@ fn object_info_in_a_partial_clone_answers_from_the_local_store_alone() {
         .output()
         .expect("run git");
     assert!(!still_absent.status.success(), "nothing was fetched");
+
+    // The reachable set holds the absent blob, and building it fetches nothing.
+    let reachable = repo.reachable_objects().expect("reachable set");
+    assert!(reachable.contains(&oid), "the filtered blob is in history");
+    let still_absent = Command::new("git")
+        .arg("-C")
+        .arg(&clone)
+        .args(["cat-file", "-e", &oid])
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .output()
+        .expect("run git");
+    assert!(!still_absent.status.success(), "the walk fetched nothing");
 }
 
 /// The batched presence query answers in input order, and a repository with no
