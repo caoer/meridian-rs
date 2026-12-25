@@ -4959,6 +4959,32 @@ pub fn remove_with_guard_until(
             &NodeRev(live.root.node_rev.0.clone()),
         ));
     }
+    // Round 3 row 5: `door.hold` may have waited for the memo and applied
+    // queued feed events (such as a new inbound link to `args.path`). The
+    // referrer check above was verified against `root_before`; if the memo
+    // moved past `root_before`, do not unlink without re-checking referrers.
+    let hold_root = Root(
+        memo.overlay_root()
+            .map_err(|e| io_refusal(e.to_string()))?
+            .0,
+    );
+    if hold_root != root_before {
+        if check_referrers.is_some() {
+            return Ok(RemoveGuardOutcome::DriftRetry);
+        }
+        drop(memo);
+        let fresh_referrers = inbound_referrers(&args.path.0, referential_files(root)?);
+        if !fresh_referrers.is_empty() {
+            return Err(remove_refused(&args.path, fresh_referrers));
+        }
+        let mut busy = ErrorBody::new(ErrorCode::WorkspaceBusy);
+        busy.message = Some(
+            "workspace moved while remove waited for the memo — nothing was removed; transient, \
+             retry"
+                .to_owned(),
+        );
+        return Err(Box::new(busy));
+    }
     fs::remove_file(root, fs_path).map_err(|e| io_to_wire(&e))?;
     // Prune any move journal whose OLD was this unlinked file (`move.md` §9).
     // O(1) stat no-op when `.meridian/move-journal` does not exist.
