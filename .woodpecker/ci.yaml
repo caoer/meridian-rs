@@ -64,7 +64,15 @@
 # does, and is the only step here that does — so this block is the ceiling on
 # what runs, not the answer to "on which events does step X run".
 when:
-  - event: [push, pull_request, manual]
+  # Limit `push` to `main` and `land/*` so pushes to an agent branch with an
+  # open PR do not spawn a duplicate full suite beside the `pull_request` run
+  # (Woodpecker cannot tell from a push webhook whether a PR is open). Feature
+  # branches run via `pull_request`; `cut/*` and ad-hoc runs use `manual`.
+  - event: push
+    branch:
+      - main
+      - land/*
+  - event: [pull_request, manual]
   # `tag` is here so the RELEASE route has a verdict to depend on: every v* tag
   # lane (`tag-linux-amd64.yaml`, `tag-darwin-arm64.yaml`, `tag-linux-arm64.yaml`) declares
   # `depends_on: [ci]`, and a workflow cannot depend on one that never ran.
