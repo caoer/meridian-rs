@@ -1669,6 +1669,30 @@ mod tests {
             other => panic!("unexpected snapshot sql response: {other:?}"),
         }
 
+        // Directly exercise the quiesced `close_clean_sql_stores` branch for a
+        // `checkpoint_failed` store (as happens when a reader kept the store
+        // active past `close_idle_clean_sql_stores_locked`): it must close
+        // without running a checkpoint and leave the WAL intact for reopen.
+        assert_eq!(
+            registry.close_clean_sql_stores(),
+            Ok(()),
+            "quiesced close_clean_sql_stores must accept a checkpoint_failed store"
+        );
+        assert_eq!(registry.open_sql_workspaces(), Vec::<PathBuf>::new());
+
+        // Reopen the cache on the tight-limit registry so full `grant()` below
+        // exercises `prepare_unquiesced` -> `close_idle_clean_sql_stores_locked`
+        // -> `Granted::Handed` end-to-end.
+        let reopened =
+            crate::sql_op::serve_warm(&registry, &canonical, "SELECT count(*) FROM doc")
+                .expect("reopen after quiesced checkpoint-failed close must replay WAL");
+        match reopened {
+            wire::ResponseBody::Sql {
+                error: None, rows, ..
+            } => assert_eq!(rows[0][0], serde_json::json!(doc_count)),
+            other => panic!("unexpected reopened sql response: {other:?}"),
+        }
+
         // Full handover grant must succeed instead of refusing across all
         // retries, closing the cache without running a blocking checkpoint.
         let (resident, successor) = UnixStream::pair().unwrap();
@@ -1698,7 +1722,7 @@ mod tests {
             res
         });
         assert!(
-            matches!(granted, Granted::HandedOff),
+            matches!(granted, Granted::Handed),
             "handover must succeed when pre-handover checkpoint fails"
         );
         assert_eq!(

@@ -4179,6 +4179,7 @@ impl SqlStore {
     /// `DuckDB` checkpoint failure (including memory-limit refusals).
     pub fn checkpoint(&mut self) -> Result<(), ViewError> {
         if let Err(err) = self.conn.execute_batch("CHECKPOINT") {
+            self.prepare_close_without_checkpoint();
             InstancePolicy::retire(&self.policy, "sql cache checkpoint failed");
             self.snapshots
                 .0

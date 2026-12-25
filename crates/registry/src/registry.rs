@@ -3054,8 +3054,11 @@ impl Registry {
     /// workspaces' SQL queries. For each dirty store, locks that store alone
     /// (up to `wait`), pauses its `SnapshotReader` while draining active reads
     /// up to `wait` so overlapping SQL queries cannot livelock handover, and
-    /// runs `CHECKPOINT` under the SQL memory escalation policy. Returns `true`
-    /// when every open store reached a clean state.
+    /// runs `CHECKPOINT` under the SQL memory escalation policy. When
+    /// `CHECKPOINT` fails, reopens the invalidated attachment (replaying the
+    /// intact WAL) and marks the store `checkpoint_failed` so handover closes
+    /// it without a checkpoint instead of refusing. Returns `true` when every
+    /// open store is ready for handover close (clean or checkpoint-failed).
     pub(crate) fn checkpoint_dirty_sql_stores_unquiesced(&self, wait: Duration) -> bool {
         let open: Vec<(PathBuf, Arc<Mutex<view::store::SqlStore>>)> = self
             .sql_stores
