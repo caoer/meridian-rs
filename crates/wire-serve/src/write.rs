@@ -1842,15 +1842,20 @@ fn splice_commit_only_lock(
 
         // C1 Unit 6 bounded re-validation at commit:
         // - If middleware ran `ctx.sql` (whole-tree read), the evaluation
-        //   holds ONLY while `root_before == mw.sql_head`.
+        //   holds ONLY while the live hold head (`memo.overlay_root()`) still
+        //   equals `mw.sql_head` (not pre-hold `root_before`, which misses
+        //   changes absorbed while waiting for `door.hold`).
         // - Regardless of `used_sql`, any file read via `ctx.read`, any
         //   secondary member edited by a rule, and any birth path must still
         //   match their pre-lock state.
         // On drift, drop the flock and staged temps, then re-evaluate outside
         // the lock up to `MAX_MW_RETRIES` times.
         let mut drift_path: Option<Path> = None;
-        if mw.used_sql && mw.sql_head.as_ref() != Some(&root_before) {
-            drift_path = Some(args.path.clone());
+        if mw.used_sql {
+            let live_head = memo.overlay_root().ok().map(|r| Root(r.0));
+            if mw.sql_head != live_head {
+                drift_path = Some(args.path.clone());
+            }
         }
         if drift_path.is_none() {
             for (rel, expected) in &mw.read_files {
@@ -3875,8 +3880,11 @@ pub fn create_with_cache(
         let mut memo = door.hold(root, guards, &[&args.path])?;
 
         let mut drift_path: Option<Path> = None;
-        if birth_mw.used_sql && birth_mw.sql_head.as_ref() != Some(&root_before) {
-            drift_path = Some(args.path.clone());
+        if birth_mw.used_sql {
+            let live_head = memo.overlay_root().ok().map(|r| Root(r.0));
+            if birth_mw.sql_head != live_head {
+                drift_path = Some(args.path.clone());
+            }
         }
         if drift_path.is_none() && !birth_mw.read_files.is_empty() {
             let drift = timing::op::phase("write.drift");
