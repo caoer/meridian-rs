@@ -1729,10 +1729,16 @@ impl WorkspaceRing {
         #[cfg(not(test))]
         let force_whole = false;
         let (head, behind) = {
-            let mut memo = lock_current(ws_root, cache, feed, door_budget(deadline))?;
+            // Declare `cleanup` before `memo` so even on `?` early return or
+            // unwind, `memo` releases `Mutex<DomainCache>` before `cleanup` drops.
+            let cleanup;
+            let mut memo;
+            (memo, cleanup) = lock_current(ws_root, cache, feed, door_budget(deadline))?;
             let head = settle_head(&mut memo, ws_root, allow_cold_fill)?;
             memo.mark_overlay_moves();
             let behind = settle_behind(&memo, &head, baseline, force_whole)?;
+            drop(memo);
+            drop(cleanup);
             (head, behind)
         };
         match behind {
@@ -1880,25 +1886,38 @@ enum Follow {
 }
 
 /// Lock the memo within `budget`, with the events `feed` has delivered
-/// applied. A loss needs a fresh pass outside the flock, so it refuses.
+/// applied off `Mutex<DomainCache>`. A loss needs a fresh pass outside the
+/// flock, so it refuses. Callers drop the returned [`crate::feed::ApplyCleanup`]
+/// after releasing the [`fs::MemoGuard`].
 fn lock_current<'c>(
     ws_root: &fs::WorkspaceRoot,
     cache: &'c Mutex<fs::DomainCache>,
     feed: Option<&crate::feed::WorkspaceFeed>,
     budget: Duration,
-) -> std::io::Result<fs::MemoGuard<'c, fs::DomainCache>> {
-    let mut memo = fs::lock_within(cache, Some(budget))?;
-    if let Some(feed) = feed {
-        if memo.pending_losses() == 0 {
-            let apply = timing::op::phase("write.head.feed");
-            crate::registry::apply_pending(&ws_root.0, &mut memo, feed);
-            apply.stop();
-        }
-        if memo.pending_losses() > 0 {
-            return Err(std::io::ErrorKind::WouldBlock.into());
-        }
+) -> std::io::Result<(
+    fs::MemoGuard<'c, fs::DomainCache>,
+    Option<crate::feed::ApplyCleanup>,
+)> {
+    let Some(feed) = feed else {
+        let memo = fs::lock_within(cache, Some(budget))?;
+        return Ok((memo, None));
+    };
+    let apply = timing::op::phase("write.head.feed");
+    let res = crate::registry::apply_pending_if_no_losses_and_lock_memo(
+        &ws_root.0,
+        cache,
+        feed,
+        Some(budget),
+    );
+    apply.stop();
+    let (memo, _applied, cleanup) = res?;
+    if memo.pending_losses() > 0 {
+        drop(memo);
+        drop(cleanup);
+        return Err(std::io::ErrorKind::WouldBlock.into());
     }
-    Ok(memo)
+    let deferred = (!cleanup.is_empty()).then_some(cleanup);
+    Ok((memo, deferred))
 }
 
 fn door_budget(deadline: Option<Instant>) -> Duration {
@@ -1922,6 +1941,7 @@ pub(crate) struct DoorPlane<'a> {
     ring: &'a WorkspaceRing,
     cache: &'a Arc<Mutex<fs::DomainCache>>,
     guard_feed: Mutex<Option<Arc<crate::feed::WorkspaceFeed>>>,
+    deferred_cleanup: Mutex<Vec<crate::feed::ApplyCleanup>>,
     deadline: Option<Instant>,
     verify_published: bool,
 }
@@ -1939,6 +1959,7 @@ impl<'a> DoorPlane<'a> {
             ring,
             cache,
             guard_feed: Mutex::new(None),
+            deferred_cleanup: Mutex::new(Vec::new()),
             deadline: None,
             verify_published: false,
         }
@@ -1961,6 +1982,7 @@ impl<'a> DoorPlane<'a> {
             ring,
             cache,
             guard_feed: Mutex::new(None),
+            deferred_cleanup: Mutex::new(Vec::new()),
             deadline: None,
             verify_published: true,
         }
@@ -2151,7 +2173,15 @@ impl wire_serve::write::DoorFeed for DoorPlane<'_> {
         budget: Duration,
     ) -> std::io::Result<fs::MemoGuard<'c, fs::DomainCache>> {
         self.require_published_pair()?;
-        lock_current(self.ws_root, cache, self.followed().as_deref(), budget)
+        let (memo, cleanup) =
+            lock_current(self.ws_root, cache, self.followed().as_deref(), budget)?;
+        if let Some(cleanup) = cleanup {
+            self.deferred_cleanup
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(cleanup);
+        }
+        Ok(memo)
     }
 }
 

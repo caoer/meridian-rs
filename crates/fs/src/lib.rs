@@ -1370,6 +1370,62 @@ impl LeafSnapshot {
     pub fn leaf_delta(&self, prior: &model::Leaves) -> Vec<LeafMove> {
         leaf_delta(prior, self.iter_digests())
     }
+
+    /// Look up one cached member's leaf digest in the snapshot without holding
+    /// `Mutex<DomainCache>`.
+    #[must_use]
+    pub fn digest_of(&self, rel: &Path) -> Option<[u8; 32]> {
+        self.leaves.get(rel).map(|entry| entry.digest)
+    }
+
+    /// Bounded prefix lookup over the snapshot's leaves: returns `None` as soon
+    /// as more than `limit` cached members match `prefix`.
+    #[must_use]
+    pub fn members_under_capped(&self, prefix: &Path, limit: usize) -> Option<Vec<PathBuf>> {
+        let mut out = Vec::new();
+        for (rel, _) in self
+            .leaves
+            .range_from(prefix)
+            .take_while(|(rel, _)| rel.starts_with(prefix))
+        {
+            if out.len() >= limit {
+                return None;
+            }
+            out.push(rel.clone());
+        }
+        Some(out)
+    }
+}
+
+/// Snapshot captured under `Mutex<DomainCache>` before dropping the mutex for
+/// an unlocked `feed::apply` disk-read phase. Reuses `active_sweeps` and
+/// `recent_overlay_paths` so concurrent write-door overlays are detected at
+/// commit and never regressed by older off-lock reads.
+#[derive(Debug)]
+pub struct UnlockedApplySnap {
+    instance_id: u64,
+    observe_seq: u64,
+    membership_seq: u64,
+    mut_seq: u64,
+    guard: SweepGuard,
+}
+
+/// What changed on [`DomainCache`] between [`DomainCache::begin_unlocked_apply`]
+/// and [`DomainCache::finish_unlocked_apply`].
+#[derive(Debug)]
+pub enum UnlockedApplyDiff {
+    /// No concurrent mutation touched the memo while unlocked.
+    Clean,
+    /// Only leaf overlays/removals landed while unlocked (no floor sweep,
+    /// membership change, or memo swap). Any path in this set must not be
+    /// overwritten with an older off-lock read.
+    ConcurrentPaths(std::collections::BTreeSet<PathBuf>),
+    /// A floor sweep (`observe_seq`), membership change (`membership_seq`),
+    /// memo swap (`instance_id`), or overlay-tracker overflow occurred.
+    Invalidated {
+        /// `true` when `membership_seq` advanced (e.g. concurrent `overlay_config`).
+        membership_changed: bool,
+    },
 }
 
 /// Result of [`DomainCache::root_moves_plan`]: either the exact `O(moved)`
@@ -2380,6 +2436,76 @@ impl DomainCache {
         drop(guard);
         if self.active_sweeps.load(Ordering::Acquire) == 0 {
             self.clear_idle_overlay_tracking();
+        }
+    }
+
+    /// Arm concurrent-overlay tracking before dropping `Mutex<DomainCache>` for
+    /// an unlocked `feed::apply` disk-read phase. `O(1)`, zero disk I/O.
+    pub fn begin_unlocked_apply(&mut self) -> UnlockedApplySnap {
+        if self.active_sweeps.load(Ordering::Acquire) == 0 {
+            self.clear_idle_overlay_tracking();
+        }
+        self.active_sweeps.fetch_add(1, Ordering::AcqRel);
+        UnlockedApplySnap {
+            instance_id: self.instance_id,
+            observe_seq: self.observe_seq,
+            membership_seq: self.membership_seq,
+            mut_seq: self.mut_seq,
+            guard: SweepGuard(Arc::clone(&self.active_sweeps)),
+        }
+    }
+
+    /// Inspect what mutated on this memo since `snap` was captured and release
+    /// the unlocked-apply guard under `Mutex<DomainCache>`.
+    pub fn finish_unlocked_apply(&mut self, snap: UnlockedApplySnap) -> UnlockedApplyDiff {
+        if self.instance_id != snap.instance_id
+            || self.observe_seq != snap.observe_seq
+            || self.membership_seq != snap.membership_seq
+        {
+            let membership_changed = self.membership_seq != snap.membership_seq;
+            self.release_sweep_guard(snap.guard);
+            return UnlockedApplyDiff::Invalidated { membership_changed };
+        }
+        if self.mut_seq == snap.mut_seq {
+            self.release_sweep_guard(snap.guard);
+            return UnlockedApplyDiff::Clean;
+        }
+        let overlaid = self.recent_overlays_since(snap.mut_seq);
+        self.release_sweep_guard(snap.guard);
+        match overlaid {
+            Some(overlaid) if overlaid.prefixes.is_empty() => {
+                UnlockedApplyDiff::ConcurrentPaths(overlaid.paths)
+            }
+            _ => UnlockedApplyDiff::Invalidated {
+                membership_changed: false,
+            },
+        }
+    }
+
+    /// Whether any unlocked floor sweep or unlocked feed apply is still active
+    /// on this memo.
+    #[must_use]
+    pub fn has_active_unlocked_ops(&self) -> bool {
+        self.active_sweeps.load(Ordering::Acquire) > 0
+    }
+
+    /// Whether this memo's resident tree holds any §4.4 collision keys.
+    #[must_use]
+    pub fn has_collisions(&self) -> bool {
+        self.tree.has_collisions()
+    }
+
+    /// Preserve a leaf state overlaid concurrently by a write door onto a
+    /// freshly rebuilt `DomainCache` before swapping it in (and before
+    /// [`Self::adopt_overlay_journal`]), without mutating the overlay journal.
+    pub fn preserve_concurrent_leaf(&mut self, rel: &Path, digest: Option<[u8; 32]>) {
+        match digest {
+            Some(digest) => {
+                let _ = self.set_overlay_leaf(rel, digest);
+            }
+            None => {
+                let _ = self.remove_overlay_leaf(rel);
+            }
         }
     }
 

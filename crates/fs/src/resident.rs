@@ -569,6 +569,12 @@ impl ResidentTree {
             .map(|_| parent.last_seq)
     }
 
+    /// Whether any §4.4 collision keys are active in this resident tree.
+    #[must_use]
+    pub fn has_collisions(&self) -> bool {
+        !self.collisions.is_empty()
+    }
+
     /// Live §4.4 collision keys, display-spelled — the lint's queryable
     /// face (the loud half prints once per key at composition time).
     #[must_use]
