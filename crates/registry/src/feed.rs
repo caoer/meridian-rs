@@ -451,11 +451,7 @@ impl FeedSync {
             Err(err) => {
                 // A watcher error is event loss until proven otherwise.
                 let message = err.to_string();
-                timing::say!(
-                    "feed: missed-event (watcher-error: {message}) for {}",
-                    root.display()
-                );
-                s.last_watcher_error = Some(message);
+                s.last_watcher_error = Some(message.clone());
                 // A directory the watch limit refused is in the unwatched set
                 // already, told ahead of this error: every barrier looks into
                 // it, so nothing outside it is in doubt.
@@ -463,8 +459,13 @@ impl FeedSync {
                 if matches!(err.kind, notify::ErrorKind::MaxFilesWatch)
                     && s.unwatched.covers(root, &err.paths)
                 {
+                    timing::say!("feed: watch refused ({message}) for {}", root.display());
                     return;
                 }
+                timing::say!(
+                    "feed: missed-event (watcher-error: {message}) for {}",
+                    root.display()
+                );
                 s.collapse(RescanCause::MissedEvent);
                 self.cookie.notify_all();
             }

@@ -59,6 +59,19 @@ impl Set {
             self.left.insert(gone.clone(), self.departures);
         }
         self.now = now;
+        match self.now.first() {
+            Some(first) => timing::say!(
+                "feed: {} unwatched director{} under {} (first: {:?}) — each barrier looks there",
+                self.now.len(),
+                if self.now.len() == 1 { "y" } else { "ies" },
+                root.display(),
+                first.display()
+            ),
+            None => timing::say!(
+                "feed: every directory of {} is watched again",
+                root.display()
+            ),
+        }
         root_left
     }
 
