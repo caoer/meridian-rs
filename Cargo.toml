@@ -249,7 +249,11 @@ pulldown-cmark = { git = "https://github.com/caoer/pulldown-cmark", rev = "164b2
 #    path or above it up to the watched root (`reached_through_link`): the
 #    target has its own watch, and the second arm would take over its
 #    descriptor.
-# 12. Its FSEvents backend delivers a rescan reported on a directory above a
+# 12. A `MOVED_FROM`/`DELETE` drops the path's watch only when the disk no
+#    longer holds the directory that watch is on (`rewatch_departed`); a
+#    directory there without one is armed again (merkle-spec §6.4, the
+#    unwatched subtree).
+# 13. Its FSEvents backend delivers a rescan reported on a directory above a
 #    watched path (`fsevent_filter::reaches`, called by `callback_impl`).
 #    Upstream drops it with every other event outside the watch, so a loss the
 #    kernel folds onto an ancestor was never told (merkle-spec §6.4, the
