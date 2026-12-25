@@ -5633,8 +5633,7 @@ impl Registry {
                     .map(Arc::new);
                 patch.stop();
                 feed.commit_exclusion_patch(epoch, domain.clone(), &base, patched.clone());
-                let result = patched.unwrap_or(base);
-                result
+                patched.unwrap_or(base)
             }
             feed::PlanePlan::FullWalk { epoch } => {
                 self.walk_exclusion(workspace, &root, domain, Some(&feed), Some(epoch))
