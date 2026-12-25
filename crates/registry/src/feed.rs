@@ -398,6 +398,11 @@ struct FeedSync {
 /// the sighted serial, then wait to be resumed.
 #[cfg(test)]
 struct SightingGate {
+    /// The last serial issued when the gate was armed. One sentinel raises
+    /// more than one event (its creation, then its write), and its barrier
+    /// returns at the first: a later one must not park the watcher ahead of
+    /// the next barrier's sentinel.
+    after: u64,
     announce: std::sync::mpsc::Sender<u64>,
     resume: std::sync::mpsc::Receiver<()>,
 }
@@ -641,9 +646,9 @@ impl FeedSync {
             .sighting_gate
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let parked = gate
-            .as_ref()
-            .is_some_and(|g| g.announce.send(serial).is_ok() && g.resume.recv().is_ok());
+        let parked = gate.as_ref().is_some_and(|g| {
+            serial <= g.after || (g.announce.send(serial).is_ok() && g.resume.recv().is_ok())
+        });
         if !parked {
             *gate = None;
         }
@@ -1486,9 +1491,9 @@ impl WorkspaceFeed {
         }
     }
 
-    /// Test seam: park the watcher thread after every cookie sighting. Each
-    /// sighting's serial arrives on the receiver; one send resumes the
-    /// watcher. Dropping both ends disarms the gate.
+    /// Test seam: park the watcher thread after every sighting of a sentinel
+    /// written from now on. Each sighting's serial arrives on the receiver;
+    /// one send resumes the watcher. Dropping both ends disarms the gate.
     #[cfg(test)]
     pub(crate) fn park_after_sightings(
         &self,
@@ -1500,6 +1505,7 @@ impl WorkspaceFeed {
             .sighting_gate
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(SightingGate {
+            after: self.cookie_serial.load(Ordering::Relaxed),
             announce,
             resume: resumed,
         });
@@ -6988,6 +6994,35 @@ mod tests {
             "past the holdoff one probe re-tests the stream, and a live \
              watcher clears the mark"
         );
+    }
+
+    /// A sentinel raises more than one event and its barrier returns at the
+    /// first: an event of it that arrives after the gate is armed does not
+    /// park the watcher, so the next barrier's sentinel is delivered.
+    #[test]
+    fn a_late_event_of_an_older_sentinel_does_not_park_the_watcher() {
+        let watched = tempfile::tempdir().unwrap();
+        let root = watched.path().canonicalize().unwrap();
+        let feed = WorkspaceFeed::start(&root, fs::stable::FeedGen::default()).expect("watcher");
+        assert_eq!(
+            feed.cookie_barrier(&root, Duration::from_secs(5)),
+            CookieOutcome::Seen
+        );
+        let older = feed.cookie_written();
+
+        let (sighted, resume) = feed.park_after_sightings();
+        let prefix = format!("{}-", feed.cookie_token);
+        let late = notify::Event::new(EventKind::Modify(ModifyKind::Data(
+            notify::event::DataChange::Any,
+        )))
+        .add_path(root.join(COOKIE_DIR).join(format!("{prefix}{older}")));
+        std::thread::scope(|scope| {
+            let delivery = scope.spawn(|| feed.sync.handle_notify_event(&root, &prefix, Ok(late)));
+            let parked = sighted.recv_timeout(Duration::from_millis(500)).ok();
+            drop((sighted, resume));
+            delivery.join().unwrap();
+            assert_eq!(parked, None, "parked on sentinel {older}, written before");
+        });
     }
 
     /// §6.7 cookie 1-retry: a transient stall that exhausts attempt 1's half
