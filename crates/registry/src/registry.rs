@@ -6754,6 +6754,42 @@ mod engine_tests {
     }
 
     #[test]
+    fn snapshot_waits_for_a_rebuild_when_the_store_is_closed() {
+        for on_disk in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let reg = Arc::new(registry_in(home.path()));
+            let ws = write_ws(home.path(), &[("a.md", "# A\n")]);
+            let ws = workspace::canonicalize(&ws).unwrap();
+            let query = "SELECT path FROM doc ORDER BY path";
+            if on_disk {
+                crate::sql_op::serve_warm(&reg, &ws, query).unwrap();
+                assert!(reg.close_sql_stores());
+            } else {
+                reg.warm_or_build(&ws).unwrap();
+            }
+            fs::write(ws.join("b.md"), "# B\n").unwrap();
+            let (release, leader) = a_rebuild_parked_before_its_insert(&reg, &ws);
+            let reader = Arc::clone(&reg);
+            let waiter = std::thread::spawn(move || {
+                crate::sql_op::serve(&reader, &ws, query, true, &|| false, None)
+            });
+            until_flight_waits(&reg, 1);
+            release.send(()).unwrap();
+            leader.recv_timeout(ANSWERS).unwrap().unwrap();
+            let wire::ResponseBody::Sql { rows, .. } = waiter.join().unwrap().unwrap() else {
+                panic!()
+            };
+            assert_eq!(
+                rows,
+                vec![
+                    vec![serde_json::json!("a.md")],
+                    vec![serde_json::json!("b.md")]
+                ]
+            );
+        }
+    }
+
+    #[test]
     fn snapshot_serves_the_committed_pin_during_either_sql_walk() {
         for base in [true, false] {
             let home = tempfile::tempdir().unwrap();

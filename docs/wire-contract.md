@@ -3445,7 +3445,8 @@ one borrow; per-row `rev` and `revs_read` carry falsifiability.
   inside the transaction that supplies the rows. It still samples the ambient
   corpus after the query. That comparison covers only the ambient fingerprint,
   so changes to mounts and the base plane can lag even when fingerprints agree.
-  A first caller builds an empty projection inline. A competing snapshot caller
+  With no open store the caller waits for entry currency, opening or
+  building the projection inline. A caller meeting a busy open store
   with no committed generation gets retryable `workspace_busy`.
   Requests omitting the field or sending false and all middleware reads
   require entry currency. Middleware overlays its own pending changes.

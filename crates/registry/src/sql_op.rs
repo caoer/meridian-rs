@@ -254,10 +254,17 @@ pub(crate) fn serve(
     caller_left: &(dyn Fn() -> bool + Sync),
     peer_pid: Option<u32>,
 ) -> Result<ResponseBody, Box<ErrorBody>> {
-    let held = if snapshot
-        && registry
-            .open_sql_store(ws)
-            .is_some_and(|store| matches!(store.try_lock(), Err(TryLockError::WouldBlock)))
+    // Only an open store can supply a fallback. Keep its lease through
+    // admission so idle close cannot take it between the check and the read.
+    let lease = if snapshot {
+        registry.open_sql_store(ws)
+    } else {
+        None
+    };
+    let snapshot = lease.is_some();
+    let held = if lease
+        .as_ref()
+        .is_some_and(|store| matches!(store.try_lock(), Err(TryLockError::WouldBlock)))
     {
         committed_read(registry, ws, peer_pid)?
     } else {
