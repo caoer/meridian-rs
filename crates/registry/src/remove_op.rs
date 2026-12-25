@@ -31,7 +31,9 @@ use wire_serve::write::{
 
 use crate::engine::WorkspaceEngine;
 use crate::registry::{DOOR_COOKIE_TIMEOUT, Registry};
-use crate::server::{cold_gate_wire, warm_err_to_wire, write_door_memo};
+#[cfg(test)]
+use crate::server::write_door_memo;
+use crate::server::{cold_gate_wire, warm_err_to_wire, write_door_pair};
 
 /// Bounded outer warm-and-verify attempts when concurrent writers continuously
 /// trigger resolution-affecting, domain-config, unvouched-feed, or bulk
@@ -98,11 +100,10 @@ fn serve_inner(
         };
         before_lock(attempt, &engine);
 
-        let ring = registry.ring(ws);
-        let cache = write_door_memo(registry, ws, DOOR_COOKIE_TIMEOUT)?;
+        let (ring, cache) = write_door_pair(registry, ws, DOOR_COOKIE_TIMEOUT)?;
         let final_attempt = attempt + 1 == MAX_REMOVE_ATTEMPTS;
         let vouching = !final_attempt && registry.has_ordered_live_feed(ws);
-        let plane = crate::ring::DoorPlane::new(registry, &ws_root, &ring, &cache);
+        let plane = crate::ring::DoorPlane::published(registry, &ws_root, &ring, &cache);
         if vouching {
             if args.if_root.is_some() {
                 plane
@@ -181,6 +182,7 @@ fn observe_for_remove(
     unvouched: &Cell<bool>,
     vouching: bool,
 ) -> std::io::Result<model::MerkleRoot> {
+    plane.require_published_pair()?;
     if vouching
         && registry
             .door_observation_vouched(ws, cache, crate::ring::DETECT_CADENCE)

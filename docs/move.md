@@ -36,7 +36,10 @@ root refuses `cross_root` with nothing moved. The §1 path law of `addr`
   `a/dir` → `b/dir2`), or the **into-form** — NEW ends in `/`, or names an
   existing directory — which lands OLD under it by its own basename
   (`mrd move a/X.md b/` lands `b/X.md`; `mrd move a/dir b/` lands `b/dir`).
-  Missing parent directories of NEW are created.
+  On a case-insensitive filesystem, a case-only rename of OLD's leaf within the
+  same parent (`a/Foo.md` → `a/foo.md`, `Foo` → `foo`) is admitted as a rename
+  of OLD itself rather than occupied or into-form. Missing parent directories
+  of NEW are created.
 - A directory OLD moves its whole subtree: every file under it, markdown or
   not, in or out of the hash domain (`wire §12.1`). References are computed for
   the corpus members; the other files move with their directory and are
@@ -46,12 +49,15 @@ root refuses `cross_root` with nothing moved. The §1 path law of `addr`
 Refusals, each exit 1 with nothing written: OLD absent (`file_not_found`); OLD
 reached through a symlinked directory, or spelled in another letter case than
 the disk holds (`bad_path`, naming the on-disk spelling when it lies inside the
-root); NEW occupied — a file already there, or the into-form landing on an
-existing path (`bad_path`); NEW below a file (`bad_path`); NEW inside OLD, or
-equal to it (`bad_path`); OLD or NEW under an immutable prefix (§6, `bad_path`);
-the ambiguity class (§5); the workspace write lock still held by another writer
-at the end of the door's wait for it, or a corpus that kept moving under the
-plan (`workspace_busy`, §8).
+root); OLD or NEW touching an engine machinery directory (`.git` or `.meridian`
+at any depth, or `meridian` at the root, case-insensitively, `bad_path`); NEW
+occupied — a file already there, or the into-form landing on an existing path
+(`bad_path`); NEW below a file or broken symlink (`bad_path`); NEW inside OLD
+(lexically, through a symlinked directory, or in another letter case), on
+another filesystem, or equal to OLD (`bad_path`); OLD or NEW under an immutable
+prefix (§6, `bad_path`); the ambiguity class (§5); the workspace write lock
+still held by another writer at the end of the door's wait for it, or a corpus
+that kept moving under the plan (`workspace_busy`, §8).
 
 ## §3 The rename
 
@@ -289,15 +295,18 @@ preset lane still refuses (`addr §4.6`): it selects the workspace the way a
 
 ## §9 Crash honesty
 
-Order: NEW's directory is made, then every referring page is rewritten — one
-atomic replace each, tmp + fsync + rename — and the rename of OLD is the last
-act. A crash before the last act leaves rewritten links naming a NEW that does
-not exist yet: visible as dangling, repaired by running the same command again,
-whose plan finds nothing left to rewrite and performs the rename. A crash
-mid-rewrite leaves some pages rewritten; the re-run rewrites the rest.
-Multi-file atomicity is absent, as `wire §6.5` says of every multi-file write,
-and a rename-first order would have left the origin gone with no command that
-converges.
+Order: NEW's directory is made (and any empty directory this run created is
+removed on any exit before the rename), the door verifies canonical NEW's
+parent is not inside canonical OLD, shares OLD's filesystem, and admits a
+probe rename from OLD's parent to NEW's parent, then every referring page is
+rewritten — one atomic replace each, tmp + fsync + rename — and the rename of
+OLD is the last act. A crash before the last act leaves rewritten links naming
+a NEW that does not exist yet: visible as dangling, repaired by running the
+same command again, whose plan finds nothing left to rewrite and performs the
+rename. A crash mid-rewrite leaves some pages rewritten; the re-run rewrites
+the rest. Multi-file atomicity is absent, as `wire §6.5` says of every
+multi-file write, and a rename-first order would have left the origin gone with
+no command that converges.
 
 Each rewritten page and canvas is compared with the bytes its plan indexed
 immediately before it is replaced. A file some writer outside the lock changed in that
@@ -305,10 +314,31 @@ moment is not overwritten: when nothing has landed yet the door plans again;
 when some pages have, it refuses, says how many, and the same command run again
 converges as above.
 
-The rename never replaces what is at NEW: a file a writer outside the lock put
-there after the check stays, and the door refuses `bad_path`, says how many
-files already name NEW, and finishes on a second run once NEW is free. A
-failure after the rename — a directory sync, the read-back — is an error that
+The rename never replaces what is at NEW: a file or directory a writer outside
+the lock put there after the check stays, and the door refuses `bad_path`. On
+that refusal — or any other rename failure after pages landed — every committed
+file whose live bytes still match what this move just wrote is restored to its
+pre-image under `write.lock`, never overwriting a newer outside save. When all
+are restored, nothing on disk names NEW and freeing NEW by any means (including
+`mrd move`) leaves every link intact; if NEW is now occupied by a directory,
+the refusal warns to move or remove that directory before retrying so the same
+command does not take the into-form and land OLD inside it. If any file could
+not be restored because an outside writer saved to it in that window, the error
+says how many files still name NEW and tells the caller to move what is at NEW
+away with a plain filesystem `mv` (not `mrd move`, which would retarget those
+links) before retrying.
+
+On a case-insensitive filesystem, a case-only rename of OLD's leaf uses one
+atomic `rename(2)` where the OS updates directory casing in place (macOS).
+Where plain `rename(2)` is a case-preserving no-op (Linux `casefold`), the door
+renames through a sibling `.mrd-move-case.<pid>.<ns>.tmp`: if step 2 fails and
+restoring OLD also fails (e.g., an outside writer recreated OLD in that
+two-syscall window), the error names the `.mrd-move-case.*` path where OLD's
+bytes remain so the caller can restore it with a plain filesystem `mv`; a kill
+between the two syscalls leaves the same dot-prefixed temp file beside OLD for
+the same manual `mv` back before retrying.
+
+A failure after the rename — a directory sync, the read-back — is an error that
 says OLD was moved: the move stands and is not to be run again.
 
 ## §10 Jurisdiction and stated limits

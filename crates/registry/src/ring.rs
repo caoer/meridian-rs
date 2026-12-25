@@ -1103,19 +1103,53 @@ impl WorkspaceRing {
         // §6.7). The resident generation's members when there is one, read by
         // nobody; the byte snapshot of the corpus otherwise.
         if was_unprimed {
-            let snapshot = match registry.priming_candidates(&ws_root.0, self.retention.as_ref()) {
-                Some(held) => held,
-                None => self.retention.as_ref().map_or_else(
-                    || PrimeSnapshot::take(ws_root),
-                    |retention| PrimeSnapshot::take_with_retention(ws_root, retention.clone()),
-                )?,
-            };
-            #[cfg(test)]
-            self.park_after_prime_snapshot(true);
-            let work = Work::Prime(snapshot);
-            let locked =
-                self.cycle_locked(ws_root, registry, &cache, force_floor, floor_started, work)?;
-            return Ok(matches!(locked, Locked::Done { told: true, .. }));
+            for attempt in 0..2 {
+                let cache = if attempt == 0 {
+                    Arc::clone(&cache)
+                } else {
+                    let fresh = registry.domain_cache(&ws_root.0);
+                    registry
+                        .door_observation(&ws_root.0, &fresh, crate::registry::DOOR_COOKIE_TIMEOUT)
+                        .map_err(|e| io_error_body(&e))?;
+                    fresh
+                };
+                let snapshot = match registry
+                    .priming_candidates(&ws_root.0, self.retention.as_ref())
+                {
+                    Some(held) => held,
+                    None => self.retention.as_ref().map_or_else(
+                        || PrimeSnapshot::take(ws_root),
+                        |retention| PrimeSnapshot::take_with_retention(ws_root, retention.clone()),
+                    )?,
+                };
+                #[cfg(test)]
+                self.park_after_prime_snapshot(true);
+                let work = Work::Prime(snapshot);
+                match self.cycle_locked(
+                    ws_root,
+                    registry,
+                    &cache,
+                    force_floor,
+                    floor_started,
+                    work,
+                )? {
+                    Locked::Done { told, .. } => return Ok(told),
+                    Locked::StalePair
+                        if attempt == 0
+                            && registry.is_live_or_unregistered_ring(&ws_root.0, self) => {}
+                    Locked::StalePair => {
+                        let mut busy = ErrorBody::new(ErrorCode::WorkspaceBusy);
+                        busy.message = Some(
+                            "workspace was evicted or its ring replaced while priming — \
+                             no baseline was observed and nothing was acked; transient, retry"
+                                .to_owned(),
+                        );
+                        return Err(Box::new(busy));
+                    }
+                    Locked::Raced(_) => return Ok(false),
+                }
+            }
+            return Ok(false);
         }
 
         // Steady state: mint the frame COMPLETELY UNLOCKED (disk reads,
@@ -1166,6 +1200,7 @@ impl WorkspaceRing {
                     return Ok(told);
                 }
                 Locked::Raced(left) => told |= self.drain(ws_root, Some(left), false),
+                Locked::StalePair => return Ok(told),
             }
         }
         self.state().last_detect = Some(Instant::now());
@@ -1371,6 +1406,9 @@ impl WorkspaceRing {
 
         let (staged, last) = match work {
             Work::Prime(snapshot) => {
+                if !registry.is_published_prime_pair(&ws_root.0, self, cache) {
+                    return Ok(Locked::StalePair);
+                }
                 let seen = memo_observation(cache)?;
                 #[cfg(test)]
                 park(&self.pause_after_memo_observation);
@@ -1382,7 +1420,12 @@ impl WorkspaceRing {
                 converged(&mut self.state(), &seen.root, &seen.scope);
                 return Ok(Locked::Done { told, left: None });
             }
-            Work::Tell { staged, last } => (staged, last),
+            Work::Tell { staged, last } => {
+                if !registry.is_published_prime_pair(&ws_root.0, self, cache) {
+                    return Ok(Locked::StalePair);
+                }
+                (staged, last)
+            }
         };
         let mut left = None;
         if let Some(staged) = staged {
@@ -1446,6 +1489,21 @@ impl WorkspaceRing {
         let (resume, resumed) = std::sync::mpsc::channel();
         *self
             .pause_after_door_observation
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some((announce, resumed));
+        (announced, resume)
+    }
+
+    /// Test seam: arm the one-shot pause after the next prime snapshot, before
+    /// `cycle_locked` acquires `.meridian/write.lock`.
+    #[cfg(test)]
+    pub(crate) fn pause_next_prime_snapshot(
+        &self,
+    ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (announce, announced) = std::sync::mpsc::channel();
+        let (resume, resumed) = std::sync::mpsc::channel();
+        *self
+            .pause_after_prime_snapshot
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some((announce, resumed));
         (announced, resume)
@@ -1848,6 +1906,7 @@ pub(crate) struct DoorPlane<'a> {
     cache: &'a Arc<Mutex<fs::DomainCache>>,
     guard_feed: Mutex<Option<Arc<crate::feed::WorkspaceFeed>>>,
     deadline: Option<Instant>,
+    verify_published: bool,
 }
 
 impl<'a> DoorPlane<'a> {
@@ -1864,7 +1923,53 @@ impl<'a> DoorPlane<'a> {
             cache,
             guard_feed: Mutex::new(None),
             deadline: None,
+            verify_published: false,
         }
+    }
+
+    /// Production door plane for a `(ring, cache)` pair resolved through
+    /// `Registry::door_pair_within` or `Registry::published_pair`: verifies
+    /// once under `.meridian/write.lock` that both halves are still published
+    /// together and refuses `WouldBlock` rather than walking an unfilled memo
+    /// under the flock.
+    pub(crate) fn published(
+        registry: &'a crate::Registry,
+        ws_root: &'a fs::WorkspaceRoot,
+        ring: &'a WorkspaceRing,
+        cache: &'a Arc<Mutex<fs::DomainCache>>,
+    ) -> Self {
+        DoorPlane {
+            registry,
+            ws_root,
+            ring,
+            cache,
+            guard_feed: Mutex::new(None),
+            deadline: None,
+            verify_published: true,
+        }
+    }
+
+    /// Check under `.meridian/write.lock` that the daemon is not stopping and
+    /// (for published planes) that `(ring, cache)` is still the workspace's
+    /// published pair before any byte lands.
+    pub(crate) fn require_published_pair(&self) -> std::io::Result<()> {
+        if self.registry.is_stopping() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "registry daemon is stopping",
+            ));
+        }
+        if self.verify_published
+            && !self
+                .registry
+                .is_published_pair(&self.ws_root.0, self.ring, self.cache)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "workspace ring or memo replaced before commit",
+            ));
+        }
+        Ok(())
     }
 
     /// The splice door's one admission deadline, which bounds every wait.
@@ -1904,6 +2009,10 @@ impl<'a> DoorPlane<'a> {
     /// floor. The step under the flock then settles what the feed has
     /// delivered since, and refuses when it lost events in between.
     pub(crate) fn refreshed(&self) -> std::io::Result<()> {
+        // A memo that is not the published one hears of no later change;
+        // refuse before walking the tree (P2 of b98de886), and check again
+        // after the observation.
+        self.follow_feed()?;
         self.observe_unlocked()?;
         self.follow_feed()?;
         Ok(())
@@ -1951,12 +2060,7 @@ impl<'a> DoorPlane<'a> {
     /// # Errors
     /// [`WorkspaceRing::settle`]'s refusal.
     pub(crate) fn observe(&self) -> std::io::Result<model::MerkleRoot> {
-        if self.registry.is_stopping() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::WouldBlock,
-                "registry daemon is stopping",
-            ));
-        }
+        self.require_published_pair()?;
         let probe = timing::op::phase("door.vouched");
         if self
             .registry
@@ -1995,12 +2099,7 @@ impl<'a> DoorPlane<'a> {
     /// `WouldBlock` when the memo lock stayed held for the door's budget, or
     /// when the memo holds no observation.
     pub(crate) fn chain_head(&self) -> std::io::Result<model::MerkleRoot> {
-        if self.registry.is_stopping() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::WouldBlock,
-                "registry daemon is stopping",
-            ));
-        }
+        self.require_published_pair()?;
         let phase = timing::op::phase("write.head");
         #[cfg(test)]
         park(&self.ring.pause_after_door_observation);
@@ -2059,6 +2158,7 @@ impl wire_serve::write::DoorFeed for DoorPlane<'_> {
         cache: &'c wire_serve::write::WriteCache,
         budget: Duration,
     ) -> std::io::Result<fs::MemoGuard<'c, fs::DomainCache>> {
+        self.require_published_pair()?;
         lock_current(self.ws_root, cache, self.followed().as_deref(), budget)
     }
 }
@@ -2183,6 +2283,8 @@ enum Locked {
     },
     /// The corpus or the watch root moved past what was staged.
     Raced(Staged),
+    /// An eviction or reap replaced the ring or memo before the flock was taken.
+    StalePair,
 }
 
 struct RawObservation {

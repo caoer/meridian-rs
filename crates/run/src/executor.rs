@@ -170,13 +170,15 @@ impl ApplyRequest<'_> {
 /// the plane stays free of the wire graph; the one production implementor is
 /// the registry's ring sink.
 pub trait DeltaSink: std::fmt::Debug {
-    /// A batch is about to take the workspace flock for [`Self::opening`]:
-    /// the host does here, unlocked, what it cannot do there in bounded time
-    /// (seeding a memo that holds no observation walks the tree).
+    /// Resolve and warm the host's ring/memo pair BEFORE acquiring
+    /// `.meridian/write.lock`, so [`Self::opening`] under the flock never
+    /// leads a cold entry or walks the corpus. Default is a no-op for sinks
+    /// that hold no resident memo.
     ///
     /// # Errors
-    /// As [`Self::opening`]; nothing has landed.
-    fn preparing(&self, _root: &fs::WorkspaceRoot) -> io::Result<()> {
+    /// [`io::ErrorKind::WouldBlock`] when the host's memo stayed held or its
+    /// cold entry was still running past the budget. Nothing has landed.
+    fn prepare(&self, _root: &fs::WorkspaceRoot) -> io::Result<()> {
         Ok(())
     }
 
@@ -1404,6 +1406,11 @@ pub fn apply_under(
         }
     };
 
+    // 7a. Resolve and warm the sink's ring/memo pair BEFORE acquiring the
+    // workspace write flock so nothing under `write.lock` leads a cold entry
+    // or walks the corpus.
+    prepare_delta_sink(root, req)?;
+
     // 7b. The delta-mint bracket (§ A.8 run-delta ruling), only when the
     // host armed a sink: the commit and its frame mint hold the workspace
     // WRITE flock — the detector's and the wire choke-point's own
@@ -1414,10 +1421,7 @@ pub fn apply_under(
     // kill. The pre-commit facts are taken under the same flock; nothing has
     // landed yet, so a failure here refuses cleanly.
     let _delta_bracket = match req.delta {
-        Some(sink) => {
-            sink.preparing(root).map_err(|e| observation_refusal(&e))?;
-            Some(acquire_write_flock(root)?)
-        }
+        Some(_) => Some(acquire_write_flock(root)?),
         None => None,
     };
     let delta_pre = delta_pre_facts(root, req)?;
@@ -1535,6 +1539,23 @@ fn acquire_write_flock(root: &fs::WorkspaceRoot) -> Result<fs::WriteLock, ExecEr
     }
 }
 
+/// Resolve and warm the armed sink's ring/memo pair BEFORE acquiring
+/// `.meridian/write.lock`. A no-op when no sink is armed.
+fn prepare_delta_sink(root: &fs::WorkspaceRoot, req: &ApplyRequest<'_>) -> Result<(), ExecError> {
+    let Some(sink) = req.delta else {
+        return Ok(());
+    };
+    sink.prepare(root).map_err(|e| {
+        if e.kind() == io::ErrorKind::WouldBlock {
+            ExecError::WorkspaceBusy
+        } else {
+            ExecError::Io {
+                reason: format!("pre-commit sink prepare: {e}"),
+            }
+        }
+    })
+}
+
 /// The frame mint's pre-commit facts (step 7b): the receipt file's before
 /// tense and the workspace root the batch advances from — the sink's own
 /// observation ([`DeltaSink::opening`]) — both under the flock, before
@@ -1550,19 +1571,16 @@ fn delta_pre_facts(
         Some(addr) => load_receipt_before(root, &addr.path)?,
         None => None,
     };
-    let root_before = sink.opening(root).map_err(|e| observation_refusal(&e))?;
-    Ok(Some((receipt_before, root_before)))
-}
-
-/// A sink's refused observation as the apply's own refusal.
-fn observation_refusal(e: &io::Error) -> ExecError {
-    if e.kind() == io::ErrorKind::WouldBlock {
-        ExecError::WorkspaceBusy
-    } else {
-        ExecError::Io {
-            reason: format!("pre-commit root observation: {e}"),
+    let root_before = sink.opening(root).map_err(|e| {
+        if e.kind() == io::ErrorKind::WouldBlock {
+            ExecError::WorkspaceBusy
+        } else {
+            ExecError::Io {
+                reason: format!("pre-commit root observation: {e}"),
+            }
         }
-    }
+    })?;
+    Ok(Some((receipt_before, root_before)))
 }
 
 /// Step 8b: hand the committed batch's facts to the armed sink, actor

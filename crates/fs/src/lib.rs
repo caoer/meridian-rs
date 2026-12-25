@@ -1057,6 +1057,45 @@ fn dequeue_ticket(state: &mut WaitState, stripe: &WaitStripe, addr: usize, ticke
     }
 }
 
+#[cfg(test)]
+pub(crate) struct TestQueuedWaiter {
+    stripe: &'static WaitStripe,
+    addr: usize,
+    ticket: u64,
+}
+
+#[cfg(test)]
+impl Drop for TestQueuedWaiter {
+    fn drop(&mut self) {
+        let mut state = self
+            .stripe
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        dequeue_ticket(&mut state, self.stripe, self.addr, self.ticket);
+    }
+}
+
+/// Deterministically park a queued ticket on `mutex`'s wait stripe without
+/// holding `mutex` itself, modeling the window between an unlock and the front
+/// waiter waking up.
+#[cfg(test)]
+pub(crate) fn enqueue_parked_waiter_for_test<T>(mutex: &std::sync::Mutex<T>) -> TestQueuedWaiter {
+    let addr = std::ptr::from_ref(mutex).addr();
+    let stripe = wait_stripe(addr);
+    let mut state = stripe.state.lock().unwrap_or_else(PoisonError::into_inner);
+    let ticket = state.next_ticket;
+    state.next_ticket = state.next_ticket.wrapping_add(1);
+    state.queues.entry(addr).or_default().push_back(ticket);
+    stripe.waiters.fetch_add(1, Ordering::SeqCst);
+    drop(state);
+    TestQueuedWaiter {
+        stripe,
+        addr,
+        ticket,
+    }
+}
+
 fn lock_memo_queued<T>(
     mutex: &std::sync::Mutex<T>,
     budget: Option<std::time::Duration>,
@@ -1107,6 +1146,12 @@ fn lock_memo_queued<T>(
                 .saturating_duration_since(std::time::Instant::now())
                 .is_zero()
         {
+            if let Some(guard) = try_lock_adopted(mutex) {
+                break Ok(MemoGuard {
+                    guard: Some(guard),
+                    stripe,
+                });
+            }
             break Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 format!("the mutex stayed held for the whole {budget:?} budget"),
@@ -1710,7 +1755,9 @@ pub struct PartialSweep {
     guard: SweepGuard,
 }
 
-fn is_caller_left(err: &io::Error) -> bool {
+/// True when `err` is the `ConnectionAborted` carrying [`caller::Gone::Left`].
+#[must_use]
+pub fn is_caller_left(err: &io::Error) -> bool {
     err.kind() == io::ErrorKind::ConnectionAborted
         && err
             .get_ref()
@@ -2250,18 +2297,27 @@ impl DomainCache {
     }
 
     fn retain_partial_leaves(&mut self, moved: Vec<(PathBuf, LeafSeen)>) {
-        let mut kept = false;
         for (rel, entry) in moved {
             if entry.seen.is_none() {
                 continue;
             }
-            self.tree.set_leaf(&rel, entry.digest);
             self.insert_leaf_entry(rel, entry, false);
-            kept = true;
         }
-        if kept {
-            self.served = None;
+    }
+
+    fn index_retained_leaves(&mut self, stamp_seq: Option<u64>, skip: Option<&Overlaid>) -> bool {
+        let mut advanced = false;
+        for (rel, entry) in self.leaves.iter() {
+            if skip.is_some_and(|s| s.holds(rel)) {
+                continue;
+            }
+            let set = self.tree.set_leaf(rel, entry.digest);
+            if set && let Some(seq) = stamp_seq {
+                self.tree.stamp_chain(rel, seq);
+            }
+            advanced |= set;
         }
+        advanced
     }
 
     /// Attempt to commit an unlocked [`RootSweepOutput`] back into this memo
@@ -2381,7 +2437,8 @@ impl DomainCache {
         moved: Vec<(PathBuf, LeafSeen)>,
         skip: Option<&Overlaid>,
     ) -> bool {
-        let bulk = vanished.len().saturating_add(moved.len()) > LEAF_LOG_CAP;
+        let had_retained = self.scope_seen.is_none() && !self.leaves.is_empty();
+        let bulk = had_retained || vanished.len().saturating_add(moved.len()) > LEAF_LOG_CAP;
         let record_log = !bulk;
         let mut advanced = false;
         let stamp_seq = self.stamps.as_ref().map(|s| (s.clock)() + 1);
@@ -2408,6 +2465,9 @@ impl DomainCache {
             }
             advanced |= set;
             self.insert_leaf_entry(rel, entry, record_log);
+        }
+        if had_retained {
+            advanced |= self.index_retained_leaves(stamp_seq, skip);
         }
         if bulk {
             self.reset_leaf_log();
@@ -2472,7 +2532,7 @@ impl DomainCache {
     /// the in-flight sweep never commits a stale intermediate observation.
     /// No-op with zero allocation when no unlocked sweep is active.
     pub fn note_concurrent_path(&mut self, rel: &Path) {
-        if self.active_sweeps.load(Ordering::Acquire) > 0 {
+        if self.scope_seen.is_some() && self.active_sweeps.load(Ordering::Acquire) > 0 {
             self.record_overlay_path(rel);
         }
     }
@@ -2741,7 +2801,8 @@ impl DomainCache {
         // clock read serves the pass — every stamped value is one past the
         // tip as of the pass, which stays strictly greater than any token
         // minted before the change was absorbed.
-        let bulk = vanished.len().saturating_add(moved.len()) > LEAF_LOG_CAP;
+        let had_retained = self.scope_seen.is_none() && !self.leaves.is_empty();
+        let bulk = had_retained || vanished.len().saturating_add(moved.len()) > LEAF_LOG_CAP;
         let record_log = !bulk;
         let mut advanced = false;
         let stamp_seq = self.stamps.as_ref().map(|s| (s.clock)() + 1);
@@ -2762,6 +2823,9 @@ impl DomainCache {
             }
             advanced |= set;
             self.insert_leaf_entry(rel, entry, record_log);
+        }
+        if had_retained {
+            advanced |= self.index_retained_leaves(stamp_seq, None);
         }
         if bulk {
             self.reset_leaf_log();
@@ -6357,18 +6421,19 @@ pub fn apply_batch(
 /// The bytes ARE [`model::CandidateDocument::raw`], so the document the caller
 /// gated and the bytes that land are the same object by construction.
 ///
-/// # `if_absent` is a logical CAS, not a hardware one (stated limit)
+/// # `if_absent` is enforced in the kernel
 /// The occupancy check (`symlink_metadata`, so a symlink or a dangling link
-/// counts as occupied) runs BEFORE staging, then the rename lands the bytes.
-/// A concurrent writer creating the path between the check and the rename is
-/// the same serialized-write-path window every CAS on this engine assumes
-/// (splice's `if_root`/`if_node_rev` are checked-then-applied too); the guard
-/// is a precondition, not a lock.
+/// counts as occupied) runs BEFORE staging so an already-occupied path stages
+/// nothing, and the landing rename uses [`rename_new`]
+/// (`renameat2(RENAME_NOREPLACE)` / `renamex_np(RENAME_EXCL)`) so a file
+/// created between the check and the rename is never overwritten. On a
+/// filesystem without an exclusive rename, [`rename_new`] falls back to a
+/// stat immediately before a plain rename.
 ///
 /// # Errors
 /// [`io::ErrorKind::AlreadyExists`] when the destination is occupied (the
-/// `if_absent` violation) — no byte is staged; any I/O failure at mkdir,
-/// tmp-write, fsync, or rename.
+/// `if_absent` violation); any I/O failure at mkdir, tmp-write, fsync, or
+/// rename.
 pub fn create_file(
     root: &WorkspaceRoot,
     rel_path: &Path,
@@ -6384,23 +6449,29 @@ pub fn create_file(
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
     }
-    commit_rename(&stage_file(&dst, candidate.raw().as_bytes())?)
+    let staged = stage_file(&dst, candidate.raw().as_bytes())?;
+    if let Err(e) = commit_rename_new(&staged) {
+        let _ = fs::remove_file(&staged.tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
-/// Death of one file: remove `rel_path`, then fsync its parent directory so
-/// the deletion survives a crash (the rename-durability discipline, applied
-/// to unlink). The rev-CAS (remove-what-you-read) is the CALLER's — it
+/// Death of one file: remove `rel_path`, then best-effort fsync its parent
+/// directory so the deletion survives a crash (`docs/laws.md` § Amendment —
+/// the fsync class). The rev-CAS (remove-what-you-read) is the CALLER's — it
 /// compares the read rev against the live file before calling; this only
 /// executes the death.
 ///
 /// # Errors
 /// [`io::ErrorKind::NotFound`] when the path is already gone; any other I/O
-/// failure at unlink or the parent fsync.
+/// failure at unlink.
 pub fn remove_file(root: &WorkspaceRoot, rel_path: &Path) -> io::Result<()> {
     let dst = root.0.join(rel_path);
     caller::landed();
     fs::remove_file(&dst)?;
-    fsync_dir(dst.parent().unwrap_or_else(|| Path::new(".")))
+    fsync_dir(dst.parent().unwrap_or_else(|| Path::new(".")));
+    Ok(())
 }
 
 /// Overwrite one existing file's whole bytes with the sealed `candidate`'s,
@@ -6474,11 +6545,12 @@ pub fn stage_replace_bytes(
 
 impl StagedReplace {
     /// Verify the live destination still holds the pre-image loaded before the
-    /// commit lock, then atomically rename and fsync the parent directory.
+    /// commit lock, then atomically rename and best-effort fsync the parent
+    /// directory.
     ///
     /// # Errors
     /// [`write_conflict`] when the destination moved or vanished; any I/O
-    /// failure reading the destination, renaming, or fsyncing the directory.
+    /// failure reading the destination or renaming.
     pub fn commit(mut self) -> io::Result<()> {
         let Some(staged) = self.file.take() else {
             return Err(io::Error::new(
@@ -6571,11 +6643,11 @@ pub fn stage_create(
 
 impl StagedCreate {
     /// Verify the destination is still absent (`if_absent`), then atomically
-    /// rename and fsync the parent directory.
+    /// rename via [`rename_new`] and best-effort fsync the parent directory.
     ///
     /// # Errors
     /// [`io::ErrorKind::AlreadyExists`] when the destination is occupied; any
-    /// I/O failure at rename or directory fsync.
+    /// I/O failure at rename.
     pub fn commit(mut self) -> io::Result<()> {
         let Some(staged) = self.file.take() else {
             return Err(io::Error::new(
@@ -6590,7 +6662,7 @@ impl StagedCreate {
                 "create refused: the path is already occupied (if_absent)",
             ));
         }
-        if let Err(e) = commit_rename(&staged) {
+        if let Err(e) = commit_rename_new(&staged) {
             let _ = fs::remove_file(&staged.tmp);
             return Err(e);
         }
@@ -7040,22 +7112,43 @@ fn rename_exclusive(_from: &Path, _to: &Path) -> io::Result<()> {
     Err(io::Error::from_raw_os_error(libc::ENOSYS))
 }
 
-/// Rename a staged temp onto its destination (a POSIX-atomic replace) and fsync
-/// the parent directory so the rename survives a crash.
+/// Rename a staged temp onto its destination (a POSIX-atomic replace) and
+/// best-effort fsync the parent directory so the rename survives a crash.
 fn commit_rename(staged: &StagedFile) -> io::Result<()> {
     caller::landed();
+    #[cfg(test)]
+    run_before_rename(&staged.dst);
     fs::rename(&staged.tmp, &staged.dst)?;
-    fsync_dir(staged.dst.parent().unwrap_or_else(|| Path::new(".")))
+    fsync_dir(staged.dst.parent().unwrap_or_else(|| Path::new(".")));
+    Ok(())
 }
 
-/// Fsync a directory so a just-completed rename (a directory metadata change) is
-/// durable. An empty path means the destination carried no parent component (the
-/// current directory); there is nothing to sync.
-fn fsync_dir(dir: &Path) -> io::Result<()> {
+/// Rename a staged temp onto an absent destination atomically ([`rename_new`],
+/// refusing [`io::ErrorKind::AlreadyExists`] in the kernel when anything is
+/// already there), then best-effort fsync the parent directory.
+fn commit_rename_new(staged: &StagedFile) -> io::Result<()> {
+    caller::landed();
+    #[cfg(test)]
+    run_before_rename(&staged.dst);
+    rename_new(&staged.tmp, &staged.dst)?;
+    fsync_dir(staged.dst.parent().unwrap_or_else(|| Path::new(".")));
+    Ok(())
+}
+
+/// Fsync a directory so a just-completed rename or unlink (a directory
+/// metadata change) is durable at the ruled fsync class (`docs/laws.md` §
+/// Amendment — the fsync class). Best-effort: the entry is already visible
+/// to readers, so a failed directory sync only weakens durability and never
+/// turns a committed write into a reported failure. An empty path means the
+/// destination carried no parent component (the current directory); there is
+/// nothing to sync.
+fn fsync_dir(dir: &Path) {
     if dir.as_os_str().is_empty() {
-        return Ok(());
+        return;
     }
-    honest_sync_path(dir)
+    if let Err(e) = honest_sync_path(dir) {
+        timing::say!("fs: dir sync failed after commit on {}: {e}", dir.display());
+    }
 }
 
 /// The ruled durability class (`docs/laws.md` § Amendment — the fsync
@@ -7089,7 +7182,55 @@ pub fn honest_sync(file: &File) -> io::Result<()> {
 /// # Errors
 /// Open failure, or the underlying sync failure.
 pub fn honest_sync_path(path: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    if let Some(err) = take_injected_sync_path_error() {
+        return Err(err);
+    }
     honest_sync(&File::open(path)?)
+}
+
+#[cfg(test)]
+type BeforeRenameHook = Box<dyn FnMut(&Path)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Countdown of upcoming [`honest_sync_path`] calls on this thread:
+    /// `Some((skip, fail))` lets `skip` calls pass, then fails `fail` calls
+    /// with an injected I/O error.
+    static INJECT_SYNC_PATH_ERR: std::cell::Cell<Option<(usize, usize)>> =
+        const { std::cell::Cell::new(None) };
+    /// Test hook run inside `commit_rename` / `commit_rename_new` right before
+    /// the OS rename, so birth-race tests exercise the kernel guard without
+    /// timing sleeps.
+    static BEFORE_RENAME: std::cell::RefCell<Option<BeforeRenameHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn run_before_rename(dst: &Path) {
+    BEFORE_RENAME.with(|cell| {
+        if let Some(hook) = cell.borrow_mut().as_mut() {
+            hook(dst);
+        }
+    });
+}
+
+#[cfg(test)]
+fn take_injected_sync_path_error() -> Option<io::Error> {
+    INJECT_SYNC_PATH_ERR.with(|cell| {
+        let (skip, fail) = cell.get()?;
+        if skip > 0 {
+            cell.set(Some((skip - 1, fail)));
+            None
+        } else if fail > 0 {
+            let left = fail - 1;
+            cell.set((left > 0).then_some((0, left)));
+            Some(io::Error::other("injected dir fsync failure"))
+        } else {
+            cell.set(None);
+            None
+        }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -7217,7 +7358,16 @@ impl StagedMember {
         if self.unchanged() {
             return fs::remove_file(&self.file.tmp);
         }
-        commit_rename(&self.file)
+        match &self.pre_image {
+            StagedPreImage::Bytes(_) => commit_rename(&self.file),
+            StagedPreImage::Absent => commit_rename_new(&self.file).map_err(|e| {
+                if e.kind() == io::ErrorKind::AlreadyExists {
+                    write_conflict(&self.file.dst)
+                } else {
+                    e
+                }
+            }),
+        }
     }
 
     /// Put the pre-image back. `Ok(false)` leaves the destination alone: it no
@@ -8696,6 +8846,224 @@ mod tests {
                 assert!(!dir.path().join(rel).exists(), "{} is gone", rel.display());
             }
         }
+    }
+
+    /// Run `body` with `honest_sync_path` failing `fail` calls after letting
+    /// `skip` calls pass on this thread, restoring the slot even on panic.
+    fn with_failing_dir_sync<T>(skip: usize, fail: usize, body: impl FnOnce() -> T) -> T {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                super::INJECT_SYNC_PATH_ERR.with(|cell| cell.set(None));
+            }
+        }
+        let _reset = Reset;
+        super::INJECT_SYNC_PATH_ERR.with(|cell| cell.set(Some((skip, fail))));
+        body()
+    }
+
+    /// `docs/laws.md` (the fsync class): a failed parent-directory fsync after
+    /// a visible rename never turns a committed plain write into a reported
+    /// failure (nor a false "nothing landed" rollback message while the new
+    /// bytes sit on disk).
+    #[test]
+    fn plain_commit_succeeds_when_parent_dir_fsync_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = WorkspaceRoot(dir.path().to_path_buf());
+        fs::create_dir_all(dir.path().join("notes")).unwrap();
+        fs::write(dir.path().join(content_rel()), PLAN_S0).unwrap();
+
+        let vb = validated(None);
+        let cand = candidate(&vb);
+        let expected_after = cand.raw().to_owned();
+        let staged =
+            stage_batch(&root, &content_rel(), None, &vb, PLAN_S0.as_bytes(), &cand).unwrap();
+
+        let res = with_failing_dir_sync(0, 1, || staged.commit());
+        assert!(
+            res.is_ok(),
+            "parent dir fsync after visible rename must not fail commit: {res:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join(content_rel())).unwrap(),
+            expected_after
+        );
+    }
+
+    /// `docs/laws.md` (the fsync class): in a multi-member set, a failed
+    /// parent-directory fsync after a member's rename never triggers a
+    /// rollback of earlier members while leaving the already-renamed member
+    /// with its new bytes on disk.
+    #[test]
+    fn set_commit_succeeds_when_parent_dir_fsync_fails() {
+        let (dir, root, rels) = set_workspace();
+        let owned = set_batches(&rels);
+        let members = set_members(&rels[..2], &owned[..2]);
+        let want0 = owned[0].1.raw().to_owned();
+        let want1 = owned[1].1.raw().to_owned();
+        let staged = stage_set(&root, &members, None).unwrap();
+
+        // Let member 0's dir fsync pass, fail member 1's dir fsync.
+        let outcome = with_failing_dir_sync(1, 1, || staged.commit());
+        assert!(
+            outcome.is_ok(),
+            "parent dir fsync after visible rename must not fail or roll back set: {outcome:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join(&rels[0])).unwrap(),
+            want0
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join(&rels[1])).unwrap(),
+            want1
+        );
+    }
+
+    /// `docs/laws.md` (the fsync class): a failed parent-directory fsync after
+    /// `remove_file` unlinked the file never reports the deletion as failed.
+    #[test]
+    fn remove_file_succeeds_when_parent_dir_fsync_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = WorkspaceRoot(dir.path().to_path_buf());
+        fs::create_dir_all(dir.path().join("notes")).unwrap();
+        fs::write(dir.path().join(content_rel()), PLAN_S0).unwrap();
+
+        let res = with_failing_dir_sync(0, 1, || super::remove_file(&root, &content_rel()));
+        assert!(
+            res.is_ok(),
+            "parent dir fsync after visible unlink must not fail remove_file: {res:?}"
+        );
+        assert!(!dir.path().join(content_rel()).exists());
+    }
+
+    /// Run `body` with `hook` invoked right before each OS rename on this
+    /// thread, clearing the slot even on panic.
+    fn with_before_rename<T>(hook: impl FnMut(&Path) + 'static, body: impl FnOnce() -> T) -> T {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                super::BEFORE_RENAME.with(|cell| *cell.borrow_mut() = None);
+            }
+        }
+        let _reset = Reset;
+        super::BEFORE_RENAME.with(|cell| *cell.borrow_mut() = Some(Box::new(hook)));
+        body()
+    }
+
+    /// `create_file` lands via `rename_new`: a file another writer creates
+    /// between the absence check and the rename stands untouched, the create
+    /// refuses `AlreadyExists`, and its temp file is removed.
+    #[test]
+    fn create_file_keeps_a_file_born_before_its_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = WorkspaceRoot(dir.path().to_path_buf());
+        let rel = Path::new("new/born.md");
+        let dst = root.0.join(rel);
+        let cand = model::candidate_of_batch("new/born.md", &set_validated("our birth"));
+
+        let res = with_before_rename(
+            move |target| {
+                if target == dst {
+                    fs::write(target, OUTSIDE).unwrap();
+                }
+            },
+            || super::create_file(&root, rel, &cand),
+        );
+
+        let err = res.expect_err("a file born before the rename must refuse AlreadyExists");
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{err:?}");
+        assert_eq!(fs::read_to_string(root.0.join(rel)).unwrap(), OUTSIDE);
+        let leftovers: Vec<_> = fs::read_dir(root.0.join("new"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(leftovers, vec!["born.md"], "temp file must be cleaned up");
+    }
+
+    /// `StagedCreate::commit` lands via `rename_new`: a file another writer
+    /// creates between the absence check and the rename stands untouched and
+    /// refuses `AlreadyExists`.
+    #[test]
+    fn staged_create_keeps_a_file_born_before_its_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = WorkspaceRoot(dir.path().to_path_buf());
+        fs::create_dir_all(root.0.join("notes")).unwrap();
+        let rel = Path::new("notes/born.md");
+        let dst = root.0.join(rel);
+        let cand = model::candidate_of_batch("notes/born.md", &set_validated("our birth"));
+        let staged = stage_create(&root, rel, &cand).unwrap();
+
+        let res = with_before_rename(
+            move |target| {
+                if target == dst {
+                    fs::write(target, OUTSIDE).unwrap();
+                }
+            },
+            || staged.commit(),
+        );
+
+        let err = res.expect_err("a file born before the rename must refuse AlreadyExists");
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{err:?}");
+        assert_eq!(fs::read_to_string(root.0.join(rel)).unwrap(), OUTSIDE);
+        let leftovers: Vec<_> = fs::read_dir(root.0.join("notes"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(leftovers, vec!["born.md"], "temp file must be cleaned up");
+    }
+
+    /// A set's birth arm lands via `rename_new`: a file another writer creates
+    /// between `verify_pre_image` and the rename stands untouched, earlier
+    /// members roll back, and the refusal is a typed `write_conflict` naming
+    /// the colliding birth path.
+    #[test]
+    fn set_birth_keeps_a_file_born_before_its_rename() {
+        let (_dir, root, rels) = set_workspace();
+        let owned = set_batches(&rels);
+        let born_rel = Path::new("notes/born.md");
+        let born_dst = root.0.join(born_rel);
+        let born_cand = model::candidate_of_batch("notes/born.md", &set_validated("our birth"));
+        let members = vec![
+            SetMember {
+                content_path: &rels[0],
+                payload: SetPayload::Edit {
+                    batch: &owned[0].0,
+                    expected_content: SET_S0.as_bytes(),
+                    candidate: &owned[0].1,
+                },
+            },
+            SetMember {
+                content_path: born_rel,
+                payload: SetPayload::Birth {
+                    candidate: &born_cand,
+                },
+            },
+        ];
+        let staged = stage_set(&root, &members, None).unwrap();
+
+        let target_dst = born_dst.clone();
+        let outcome = with_before_rename(
+            move |target| {
+                if target == target_dst {
+                    fs::write(target, OUTSIDE).unwrap();
+                }
+            },
+            || staged.commit(),
+        );
+
+        let err = outcome.expect_err("a birth colliding at rename must refuse write_conflict");
+        assert!(is_write_conflict(&err), "typed write_conflict, got {err:?}");
+        assert_eq!(
+            super::write_conflict_path(&err),
+            Some(born_dst.as_path()),
+            "conflict must name the colliding birth path"
+        );
+        assert_eq!(fs::read_to_string(&born_dst).unwrap(), OUTSIDE);
+        assert_eq!(
+            fs::read_to_string(root.0.join(&rels[0])).unwrap(),
+            SET_S0,
+            "earlier member must roll back"
+        );
     }
 
     /// SET GATE 5: the seam contract refuses fail-loud before any byte —
@@ -12624,6 +12992,9 @@ mod stable_trust_tests {
             .map(|(p, b)| (p.as_str(), b.as_slice()))
             .collect();
         let (_tmp, root) = workspace(&borrowed);
+        // Settle stamps past a ms-class filesystem granule so retained reads
+        // clear `stable::racy`.
+        std::thread::sleep(std::time::Duration::from_millis(30));
 
         let mut cache = DomainCache::new();
         let trust = cache.trust_context(&root);
@@ -12692,6 +13063,9 @@ mod stable_trust_tests {
             .map(|(p, b)| (p.as_str(), b.as_slice()))
             .collect();
         let (_tmp, root) = workspace(&borrowed);
+        // Settle stamps past a ms-class filesystem granule so retained reads
+        // clear `stable::racy`.
+        std::thread::sleep(std::time::Duration::from_millis(30));
 
         let mut cache = DomainCache::new();
         let scope = crate::domain::Scope::load(&root).unwrap();
@@ -12726,5 +13100,52 @@ mod stable_trust_tests {
             "second sweep re-read retained files: second={second_reads}, kept={kept}"
         );
         assert_eq!(root_after, crate::domain_snapshot(&root).unwrap().1);
+    }
+
+    /// Round 5 Row 2: a touch or equal rewrite of a retained leaf during the
+    /// next first sweep must not bump `mut_seq` without a baseline and force
+    /// `try_commit_root_sweep` to discard the whole sweep as `Retry`.
+    #[test]
+    fn touch_or_equal_rewrite_of_retained_leaf_does_not_drop_first_sweep() {
+        let (_tmp, root) = workspace(&[("f00.md", b"# Zero\n"), ("f01.md", b"# One\n")]);
+        // Settle stamps past a ms-class filesystem granule.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+
+        let mut cache = DomainCache::new();
+        let trust = cache.trust_context(&root);
+        let seen = trust.record_seen();
+        assert!(seen.is_some());
+        let rel = PathBuf::from("f00.md");
+        let key = StatKey::of_path(&root.0.join(&rel)).unwrap().unwrap();
+        let digest = model::leaf_digest(b"# Zero\n");
+        cache.retain_partial_leaves(vec![(rel.clone(), LeafSeen { key, digest, seen })]);
+
+        // No baseline has landed yet, so `fold_at` must not expose retained
+        // leaves as observed baseline state.
+        assert_eq!(cache.fold_at(&rel), Ok(crate::resident::ScopeFold::Absent));
+
+        let scope = crate::domain::Scope::load(&root).unwrap();
+        let prep = cache.prepare_root_sweep(&root, scope);
+        let out = prep.run(&root).unwrap();
+
+        // Even if a caller calls `note_concurrent_path` while no baseline has
+        // landed, the first sweep must commit instead of answering `Retry`.
+        cache.note_concurrent_path(&rel);
+        let committed = cache.try_commit_root_sweep(out).unwrap();
+        match committed {
+            crate::SweepCommit::Committed(root_after) => {
+                assert_eq!(
+                    cache.leaves_read(),
+                    1,
+                    "only the unretained file should be read on the first sweep"
+                );
+                assert_eq!(root_after, crate::domain_snapshot(&root).unwrap().1);
+            }
+            crate::SweepCommit::Retry => {
+                panic!(
+                    "first sweep was dropped as Retry after equal-rewrite touch on retained leaf"
+                )
+            }
+        }
     }
 }
