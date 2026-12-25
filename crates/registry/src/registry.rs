@@ -3648,10 +3648,8 @@ impl Registry {
             // and a borrow taken before the pass can be that memo, unswept —
             // its leaves are the old root's, and a delta read from it builds
             // the old corpus under the new root's name.
-            #[cfg(unix)]
-            let root_id = feed::dir_identity(&canonical).ok();
             let sample_mark = self.live_feed(&canonical).map(|f| f.age_mark());
-            let sample_stamp = crate::engine::SampleStamp::now(sample_mark);
+            let mut sample_stamp = crate::engine::SampleStamp::now(sample_mark);
             let cookie_timeout = deadline.map_or(DOOR_COOKIE_TIMEOUT, |end| {
                 DOOR_COOKIE_TIMEOUT.min(end.saturating_duration_since(Instant::now()))
             });
@@ -3661,6 +3659,13 @@ impl Registry {
                 observation,
                 ..
             } = self.currency_pass_until(&canonical, cookie_timeout, deadline, |_| ())?;
+            #[cfg(unix)]
+            let root_id = self.memo_root_id_of(&canonical, &cache);
+            if let Some(after_mark) = self.live_feed(&canonical).map(|f| f.age_mark())
+                && sample_mark.is_none_or(|before| before.feed_id() != after_mark.feed_id())
+            {
+                sample_stamp = crate::engine::SampleStamp::now(Some(after_mark));
+            }
 
             // Warm + unchanged → done. Nothing is copied out of the memo on
             // this path: it is the hot one, and a 20k-entry clone per currency
@@ -4292,6 +4297,24 @@ impl Registry {
                 Arc::ptr_eq(published, cache)
                     && *recorded == Some(feed::dir_identity_from_meta(meta))
             })
+    }
+
+    /// Unix `(dev, ino)` recorded for `cache` when it is still the workspace's
+    /// published memo (`Arc::ptr_eq` in `memo_root_ids`), or `None` otherwise.
+    #[cfg(unix)]
+    fn memo_root_id_of(
+        &self,
+        workspace: &Path,
+        cache: &Arc<Mutex<fs::DomainCache>>,
+    ) -> Option<(u64, u64)> {
+        let root_ids = self
+            .memo_root_ids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match root_ids.get(workspace) {
+            Some((published, id)) if Arc::ptr_eq(published, cache) => *id,
+            _ => None,
+        }
     }
 
     /// True iff `cache` is STILL the workspace's published memo (`Arc::ptr_eq`
@@ -5127,6 +5150,10 @@ impl Registry {
         self.floor_flights.remove(workspace);
         self.base_unproven_flights.remove(workspace);
         self.exclusion_unproven_flights.remove(workspace);
+        self.snapshot_samples
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(workspace);
     }
 
     /// Retire an unwatched (`FeedSlot::Failed`) published memo whose workspace

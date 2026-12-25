@@ -814,3 +814,54 @@ fn enter_cold_racing_rm_rf_before_feed_start_does_not_resurrect_or_persist_faile
         "recreated workspace arms a live watcher after PathNotFound race"
     );
 }
+
+/// Retiring a root-lost live feed must clear `snapshot_samples` alongside the
+/// retired feed, memo, mirror, and engine (PR #640 + PR #658 merge invariant).
+#[cfg(unix)]
+#[test]
+fn retire_lost_feed_clears_snapshot_samples() {
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry_in(home.path());
+    let ws = workspace(&reg, home.path(), "sample-retire");
+    let _ = reg.currency_refresh(&ws, DOOR_COOKIE_TIMEOUT).unwrap();
+    let (cache, feed) = reg.published_memo(&ws).unwrap();
+    let feed = feed.expect("live feed");
+    reg.snapshot_samples.write().unwrap().insert(
+        ws.clone(),
+        std::collections::VecDeque::from([(
+            "snap-1".to_owned(),
+            crate::engine::SampleStamp::now(Some(feed.age_mark())),
+        )]),
+    );
+    assert!(reg.snapshot_samples.read().unwrap().contains_key(&ws));
+
+    std::fs::remove_dir_all(&ws).unwrap();
+    assert!(feed.detect_root_lost());
+    reg.retire_lost_feed(&ws, &feed, &cache);
+    assert!(
+        !reg.snapshot_samples.read().unwrap().contains_key(&ws),
+        "retire_lost_feed must clear snapshot_samples for the retired workspace"
+    );
+}
+
+/// A cookie barrier running against a deleted workspace root must never
+/// resurrect the workspace directory via `.meridian/cookies` creation.
+#[cfg(unix)]
+#[test]
+fn cookie_barrier_on_deleted_workspace_does_not_resurrect_root() {
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry_in(home.path());
+    let ws = workspace(&reg, home.path(), "barrier-gone");
+    let _ = reg.currency_refresh(&ws, DOOR_COOKIE_TIMEOUT).unwrap();
+    let (_, feed) = reg.published_memo(&ws).unwrap();
+    let feed = feed.expect("live feed");
+
+    std::fs::remove_dir_all(&ws).unwrap();
+    assert!(!ws.exists());
+    let outcome = feed.cookie_barrier(&ws, Duration::from_millis(200));
+    assert_eq!(outcome, feed::CookieOutcome::Unproven);
+    assert!(
+        !ws.exists(),
+        "cookie_barrier must not resurrect a deleted workspace directory"
+    );
+}

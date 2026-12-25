@@ -1014,6 +1014,13 @@ pub(crate) struct FeedAgeMark {
     incomplete: bool,
 }
 
+impl FeedAgeMark {
+    #[must_use]
+    pub(crate) fn feed_id(self) -> u64 {
+        self.feed_id
+    }
+}
+
 /// Published feed counters (the card's "counter published" receipt, probe
 /// surface class): what arrived, what collapsed, what applied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3153,16 +3160,40 @@ fn sighting(name: &Path, prefix: &str, kind: EventKind) -> Option<u64> {
     name.to_str()?.strip_prefix(prefix)?.parse().ok()
 }
 
-/// Create the sentinels' directory `dir` and keep git out of it (§6.4): a
-/// `.gitignore` of `*`, written when absent. Without it `git add -A` lists a
-/// live sentinel, its barrier removes it, and git's stat of the listed entry
-/// fails the whole walk (`fatal: unable to stat`). The ignore file carries no
-/// token, so [`sighting`] reads an event on it as nothing; failing to write it
-/// costs git hygiene, never the barrier. Returns `true` when `dir` was absent
+/// Create a single directory level if absent without ever creating missing
+/// ancestor directories. Succeeds if `path` already exists as a directory;
+/// returns `NotFound` when its parent is absent so a deleted workspace root is
+/// never resurrected.
+fn create_dir_level(path: &Path) -> std::io::Result<()> {
+    match std::fs::create_dir(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && path.is_dir() => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+/// Create the sentinels' directory `dir` (`.meridian/cookies`) and keep git
+/// out of it (§6.4): a `.gitignore` of `*`, written when absent. Without it
+/// `git add -A` lists a live sentinel, its barrier removes it, and git's stat
+/// of the listed entry fails the whole walk (`fatal: unable to stat`). The
+/// ignore file carries no token, so [`sighting`] reads an event on it as
+/// nothing; failing to write it costs git hygiene, never the barrier.
+///
+/// Creates `.meridian` then `.meridian/cookies` one level at a time (never
+/// `create_dir_all`), so calling this from `WorkspaceFeed::start` or
+/// `barrier_attempt` against a deleted workspace returns `NotFound` and never
+/// resurrects the workspace directory. Returns `true` when `dir` was absent
 /// before this call.
 fn cookie_dir_ready(dir: &Path) -> std::io::Result<bool> {
     let existed = dir.is_dir();
-    std::fs::create_dir_all(dir)?;
+    let meridian_dir = dir.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "cookie directory has no .meridian parent",
+        )
+    })?;
+    create_dir_level(meridian_dir)?;
+    create_dir_level(dir)?;
     let ignore = dir.join(".gitignore");
     if !ignore.exists() {
         let _ = std::fs::write(ignore, "*\n");
