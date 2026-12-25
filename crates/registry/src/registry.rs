@@ -5056,7 +5056,7 @@ impl Registry {
 
     /// Maximum open `DuckDB` SQL caches admitted by the configured SQL budget.
     pub(crate) fn sql_budget_max_open(&self) -> Option<usize> {
-        self.sql_budget.map(|budget| budget.max_open)
+        self.sql_budget.map(|budget| budget.open_caches)
     }
 
     /// Whether `workspace`'s drawer already has an on-disk `sql.duckdb` file.
