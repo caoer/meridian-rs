@@ -6975,6 +6975,59 @@ impl StagedCommit {
     }
 }
 
+/// Rename `from` to `to`, refusing with [`io::ErrorKind::AlreadyExists`] when
+/// anything is at `to`: the kernel answers both in one step, so a file put
+/// there a moment before is never replaced. On a filesystem without that
+/// rename the check is a `stat` immediately before a plain one.
+///
+/// # Errors
+/// [`io::ErrorKind::AlreadyExists`] as above; any other failure of the rename.
+pub fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    match rename_exclusive(from, to) {
+        Err(e)
+            if matches!(
+                e.raw_os_error(),
+                Some(libc::EINVAL | libc::ENOSYS | libc::ENOTSUP)
+            ) => {}
+        answered => return answered,
+    }
+    match fs::symlink_metadata(to) {
+        Ok(_) => Err(io::Error::from(io::ErrorKind::AlreadyExists)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => fs::rename(from, to),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn rename_exclusive(from: &Path, to: &Path) -> io::Result<()> {
+    let from = std::ffi::CString::new(from.as_os_str().as_bytes())?;
+    let to = std::ffi::CString::new(to.as_os_str().as_bytes())?;
+    // SAFETY: both paths are NUL-terminated and outlive the call.
+    #[cfg(target_os = "linux")]
+    let answer = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    // SAFETY: as above.
+    #[cfg(target_os = "macos")]
+    let answer = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
+    if answer == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn rename_exclusive(_from: &Path, _to: &Path) -> io::Result<()> {
+    Err(io::Error::from_raw_os_error(libc::ENOSYS))
+}
+
 /// Rename a staged temp onto its destination (a POSIX-atomic replace) and fsync
 /// the parent directory so the rename survives a crash.
 fn commit_rename(staged: &StagedFile) -> io::Result<()> {
@@ -7428,7 +7481,7 @@ impl BaselineEntry {
 /// Fully prepared baseline entries, or retired entries to release after the
 /// host publishes its complete ring/root/scope transition. Owns no live-path
 /// lookup and cannot acquire new backing during commit.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 #[must_use]
 pub struct PreparedBaseline(BTreeMap<String, BaselineEntry>);
 

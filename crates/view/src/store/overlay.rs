@@ -769,14 +769,14 @@ fn pages_naming(conn: &Connection, names: &BTreeSet<String>) -> duckdb::Result<B
 }
 
 /// Ask `exclusion` again for every dangling target of the views on `conn`, and
-/// stage the ones it answers differently from the stored row.
+/// stage the ones it answers differently from any stored row: pages projected
+/// before and after a file came or went hold different answers for one target.
 fn stage_exclusions(conn: &Connection, exclusion: ExclusionProbe<'_>) -> duckdb::Result<()> {
-    let mut moved: Vec<Vec<Value>> = Vec::new();
+    let mut moved: BTreeMap<String, Vec<Value>> = BTreeMap::new();
     {
         let mut stmt = conn.prepare(
-            "SELECT target_raw, any_value(exclusion), any_value(exclusion_path) \
-             FROM temp.main.link WHERE dest_path IS NULL AND dest_root IS NULL \
-             GROUP BY target_raw",
+            "SELECT DISTINCT target_raw, exclusion, exclusion_path \
+             FROM temp.main.link WHERE dest_path IS NULL AND dest_root IS NULL",
         )?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
@@ -785,14 +785,16 @@ fn stage_exclusions(conn: &Connection, exclusion: ExclusionProbe<'_>) -> duckdb:
             let live =
                 exclusion(&target).map_or((None, None), |(path, why)| (Some(why), Some(path)));
             if live != stored {
-                moved.push(vec![
-                    Value::Text(target),
+                let row = vec![
+                    Value::Text(target.clone()),
                     crate::opt_text(live.0.as_deref()),
                     crate::opt_text(live.1.as_deref()),
-                ]);
+                ];
+                moved.insert(target, row);
             }
         }
     }
+    let moved: Vec<Vec<Value>> = moved.into_values().collect();
     append_temp_rows(conn, "_ov_exclusion", &moved)
 }
 

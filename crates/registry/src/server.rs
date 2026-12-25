@@ -983,8 +983,10 @@ fn finish_adopted_rings(
             continue;
         }
         let ring = registry.ring(&entry.workspace);
-        ring.seed_pending_frames(&entry.pending_frames);
+        // Marked first: the frames then have a reader about to come for them,
+        // and stay past the ring's bound.
         ring.mark_handover_pending();
+        ring.seed_pending_frames(&entry.pending_frames);
     }
 }
 
@@ -3086,6 +3088,7 @@ fn push_loop(
     probe.set_read_timeout(Some(PUSH_TICK))?;
     let ws_root = fs::WorkspaceRoot(ws.to_path_buf());
     let mut delivered = from_seq;
+    guard.served(delivered);
     // R2b: zero frames written for this long ⇒ drop. Any frame resets it.
     let mut last_write = Instant::now();
     // A handed-over daemon ends its subs: the client's redial reaches the
@@ -3116,6 +3119,7 @@ fn push_loop(
         }
         writer.flush()?;
         if wrote {
+            guard.served(delivered);
             ring.note_delivered(delivered);
             pushing.note_delivered(delivered);
         }

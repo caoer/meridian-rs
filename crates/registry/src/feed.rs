@@ -279,6 +279,8 @@ pub(crate) struct WorkspaceFeed {
     /// The next write carries `fetch_add + 1`; sightings max into
     /// [`FeedState::cookie_seen`].
     cookie_serial: AtomicU64,
+    /// [`FeedStats::unproven`].
+    unproven: AtomicU64,
     /// This feed's sentinel-name token ([`cookie_token`]): a sentinel whose
     /// name carries another token is no sighting of this feed.
     cookie_token: String,
@@ -984,6 +986,9 @@ pub struct FeedStats {
     pub pending: usize,
     /// Whether the pending state is the all-dirty collapse.
     pub all_dirty: bool,
+    /// Barriers that answered [`CookieOutcome::Unproven`]: the caller took the
+    /// floor, or skipped its detect cycle.
+    pub unproven: u64,
     /// Full-tree `.base` walks paid (`base-projection.md` §7): each one a
     /// directory enumeration of the whole root.
     pub base_walks: u64,
@@ -1166,6 +1171,7 @@ impl WorkspaceFeed {
             unwatched: unwatched::Looks::default(),
             sync,
             cookie_serial: AtomicU64::new(0),
+            unproven: AtomicU64::new(0),
             cookie_token: token,
             helper: std::sync::OnceLock::new(),
             take_mark: workspace.join(COOKIE_DIR).join(TAKE_MARK),
@@ -1370,16 +1376,20 @@ impl WorkspaceFeed {
     /// whenever a probe's short budget lost a race with delivery.
     #[cfg(test)]
     pub(crate) fn cookie_probe(&self, workspace: &Path, timeout: Duration) -> CookieOutcome {
-        self.barrier(workspace, Path::new(COOKIE_DIR), timeout, false)
-            .0
+        self.counted(
+            self.barrier(workspace, Path::new(COOKIE_DIR), timeout, false)
+                .0,
+        )
     }
 
     /// Like [`Self::cookie_barrier`] without doubt on timeout, preserving
     /// [`ProbeOutcome::LookTimedOut`] when the kernel cookie returned and only
     /// the unwatched-directory look ran out of budget.
     pub(crate) fn cookie_probe_outcome(&self, workspace: &Path, timeout: Duration) -> ProbeOutcome {
-        self.barrier(workspace, Path::new(COOKIE_DIR), timeout, false)
-            .1
+        self.counted_probe(
+            self.barrier(workspace, Path::new(COOKIE_DIR), timeout, false)
+                .1,
+        )
     }
 
     /// The barrier with its sentinels under an explicit directory — the
@@ -1394,7 +1404,23 @@ impl WorkspaceFeed {
         dir: &Path,
         timeout: Duration,
     ) -> CookieOutcome {
-        self.barrier(workspace, dir, timeout, true).0
+        self.counted(self.barrier(workspace, dir, timeout, true).0)
+    }
+
+    /// Count an `Unproven` answer ([`FeedStats::unproven`]).
+    fn counted(&self, outcome: CookieOutcome) -> CookieOutcome {
+        if outcome == CookieOutcome::Unproven {
+            self.unproven.fetch_add(1, Ordering::Relaxed);
+        }
+        outcome
+    }
+
+    /// Count an unproven or timed-out probe answer ([`FeedStats::unproven`]).
+    fn counted_probe(&self, outcome: ProbeOutcome) -> ProbeOutcome {
+        if matches!(outcome, ProbeOutcome::Unproven | ProbeOutcome::LookTimedOut) {
+            self.unproven.fetch_add(1, Ordering::Relaxed);
+        }
+        outcome
     }
 
     /// One barrier; `doubt_on_timeout` decides whether running out of
@@ -1821,6 +1847,7 @@ impl WorkspaceFeed {
             applied: s.applied,
             pending: s.dirty.len() + s.removed_prefixes.len(),
             all_dirty: s.doubt.is_some(),
+            unproven: self.unproven.load(Ordering::Relaxed),
             base_walks: s.base.walks,
             base_patches: s.base.patches,
             exclusion_walks: s.exclusion.walks,
