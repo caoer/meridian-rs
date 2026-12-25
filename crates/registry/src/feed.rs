@@ -2710,6 +2710,9 @@ fn apply_removed_prefixes(
     let mut surviving: Vec<PathBuf> = Vec::new();
     let mut direct_removes: Vec<PathBuf> = Vec::new();
     for prefix in kept_prefixes {
+        // A sweep that runs now may have read a file under it that no event
+        // names and the memo does not hold.
+        cache.note_concurrent_prefix(prefix);
         let remaining = DIRTY_CAP.saturating_sub(expanded_total);
         let Some(members) = cache.members_under_capped(prefix, remaining) else {
             cache.feed_gen().note_loss(RescanCause::Overflow.name());
@@ -3211,6 +3214,71 @@ mod tests {
             if !searchable {
                 assert_eq!(listonly.doubt, Some(RescanCause::MissedEvent));
             }
+        }
+    }
+
+    /// Merkle-spec §6.4 ladder: a file that came and went in a directory with
+    /// no event of its own, read by a sweep that still runs when the
+    /// directory's prefix is applied, is not in what the sweep commits. The
+    /// sweep commits at once, still trusted, and brings what it read elsewhere.
+    #[test]
+    fn a_prefix_applied_during_a_sweep_leaves_no_ghost() {
+        let folded: fn(&mut FeedState, &Path) = |s, abs| {
+            assert!(s.rescan_directory(Path::new("d"), abs));
+        };
+        // `d` arrives: its prefix and its files, as admission enters them.
+        let arrived: fn(&mut FeedState, &Path) = |s, abs| {
+            let entries = enumerate_new_directory(Path::new("d"), abs).unwrap();
+            s.insert_removed_prefix(Path::new("d"));
+            s.admit_enumerated(&entries);
+        };
+        let gone: fn(&mut FeedState, &Path) = |s, abs| {
+            std::fs::remove_dir_all(abs).unwrap();
+            let kind = EventKind::Remove(RemoveKind::Folder);
+            s.admit(Path::new("d"), abs, kind);
+        };
+        // `held`: the memo has a member under `d` before the sweep starts.
+        for (name, admit, held) in [
+            ("folded", folded, true),
+            ("folded, nothing held", folded, false),
+            ("arrived", arrived, true),
+            ("arrived, nothing held", arrived, false),
+            ("gone", gone, true),
+            ("gone, nothing held", gone, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = fs::WorkspaceRoot(dir.path().canonicalize().unwrap());
+            let keep = || {
+                std::fs::create_dir_all(root.0.join("d/sub")).unwrap();
+                std::fs::write(root.0.join("d/kept.md"), "k\n").unwrap();
+            };
+            if held {
+                keep();
+            }
+            let mut memo = fs::DomainCache::default();
+            memo.root(&root).unwrap();
+            let trusted = memo.guard_currency();
+            assert_eq!(!memo.members_under(Path::new("d")).is_empty(), held);
+            keep();
+
+            for ghost in ["d/ghost.md", "d/sub/ghost.md", "outside.md"] {
+                std::fs::write(root.0.join(ghost), "g\n").unwrap();
+            }
+            let scope = fs::domain::Scope::load(&root).unwrap();
+            let sweep = memo.prepare_root_sweep(&root, scope).run(&root).unwrap();
+            std::fs::remove_file(root.0.join("d/ghost.md")).unwrap();
+            std::fs::remove_file(root.0.join("d/sub/ghost.md")).unwrap();
+
+            let mut s = FeedState::default();
+            admit(&mut s, &root.0.join("d"));
+            apply(&root, &mut memo, s.take());
+            let commit = memo.try_commit_root_sweep(sweep).unwrap();
+            assert!(matches!(commit, fs::SweepCommit::Committed(_)), "{name}");
+            let truth = fs::DomainCache::default().root(&root).unwrap();
+            assert_eq!(memo.overlay_root().unwrap(), truth, "{name}");
+            assert_eq!(memo.guard_currency(), trusted, "{name}");
+            // The listings it kept do not bring the file back either.
+            assert_eq!(memo.root(&root).unwrap(), truth, "{name}");
         }
     }
 

@@ -1127,6 +1127,20 @@ pub struct SweepCleanup {
     _old_dirs: Option<DirMemo>,
 }
 
+/// What the memo took from the disk itself while a sweep ran: the sweep's
+/// commit leaves it alone.
+struct Overlaid {
+    paths: std::collections::BTreeSet<PathBuf>,
+    prefixes: std::collections::BTreeSet<PathBuf>,
+}
+
+impl Overlaid {
+    fn holds(&self, rel: &Path) -> bool {
+        self.paths.contains(rel)
+            || !self.prefixes.is_empty() && rel.ancestors().any(|dir| self.prefixes.contains(dir))
+    }
+}
+
 #[derive(Debug)]
 pub struct DomainCache {
     instance_id: u64,
@@ -1141,6 +1155,9 @@ pub struct DomainCache {
     evicted_mut_seq: u64,
     active_sweeps: Arc<AtomicUsize>,
     recent_overlay_paths: std::collections::HashMap<PathBuf, u64>,
+    /// Directories whose whole content was checked against the disk while a
+    /// sweep ran ([`Self::note_concurrent_prefix`]), beside the single paths.
+    recent_overlay_prefixes: std::collections::HashMap<PathBuf, u64>,
     leaves: cow_map::CowMap<PathBuf, LeafSeen>,
     dirs: DirMemo,
     /// Number of leaf paths containing `\n` (`O(1)` gate for `checkpoint::prepare`).
@@ -1593,6 +1610,7 @@ impl Default for DomainCache {
             evicted_mut_seq: 0,
             active_sweeps: Arc::new(AtomicUsize::new(0)),
             recent_overlay_paths: std::collections::HashMap::new(),
+            recent_overlay_prefixes: std::collections::HashMap::new(),
             leaves: cow_map::CowMap::new(),
             dirs: DirMemo::new(),
             newline_paths: 0,
@@ -1658,6 +1676,7 @@ impl DomainCache {
             evicted_mut_seq: _,
             active_sweeps: _,
             recent_overlay_paths,
+            recent_overlay_prefixes,
             leaves,
             dirs,
             newline_paths: _,
@@ -1745,7 +1764,8 @@ impl DomainCache {
         }
         bytes = bytes
             .saturating_add(model::allocation::arc_bytes::<AtomicUsize>())
-            .saturating_add(Self::recent_overlay_heap_bytes(recent_overlay_paths));
+            .saturating_add(Self::recent_overlay_heap_bytes(recent_overlay_paths))
+            .saturating_add(Self::recent_overlay_heap_bytes(recent_overlay_prefixes));
         bytes.saturating_add(feed.heap_bytes())
     }
 
@@ -1909,11 +1929,8 @@ impl DomainCache {
         self.sweeps += 1;
         self.next_sweep_start_seq += 1;
         let sweep_start_seq = self.next_sweep_start_seq;
-        if self.active_sweeps.load(Ordering::Acquire) == 0
-            && (!self.recent_overlay_paths.is_empty() || self.recent_overlay_paths.capacity() > 0)
-        {
-            self.recent_overlay_paths = std::collections::HashMap::new();
-            self.evicted_mut_seq = self.mut_seq;
+        if self.active_sweeps.load(Ordering::Acquire) == 0 {
+            self.clear_idle_overlay_tracking();
         }
         self.active_sweeps.fetch_add(1, Ordering::AcqRel);
         let guard = SweepGuard(Arc::clone(&self.active_sweeps));
@@ -1939,11 +1956,8 @@ impl DomainCache {
 
     fn release_sweep_guard(&mut self, guard: SweepGuard) {
         drop(guard);
-        if self.active_sweeps.load(Ordering::Acquire) == 0
-            && (!self.recent_overlay_paths.is_empty() || self.recent_overlay_paths.capacity() > 0)
-        {
-            self.recent_overlay_paths = std::collections::HashMap::new();
-            self.evicted_mut_seq = self.mut_seq;
+        if self.active_sweeps.load(Ordering::Acquire) == 0 {
+            self.clear_idle_overlay_tracking();
         }
     }
 
@@ -2008,11 +2022,11 @@ impl DomainCache {
             return Ok((SweepCommit::Retry, cleanup));
         }
 
-        let skip: Option<std::collections::BTreeSet<PathBuf>> = if self.mut_seq == out.mut_seq {
+        let skip: Option<Overlaid> = if self.mut_seq == out.mut_seq {
             None
         } else if self.scope_seen.as_ref() == Some(&out.scope) {
-            if let Some(paths) = self.recent_overlays_since(out.mut_seq) {
-                Some(paths)
+            if let Some(overlaid) = self.recent_overlays_since(out.mut_seq) {
+                Some(overlaid)
             } else {
                 let cleanup = SweepCleanup {
                     _old_dirs: Some(out.fresh_dirs),
@@ -2062,14 +2076,14 @@ impl DomainCache {
         &mut self,
         vanished: &[PathBuf],
         moved: Vec<(PathBuf, LeafSeen)>,
-        skip: Option<&std::collections::BTreeSet<PathBuf>>,
+        skip: Option<&Overlaid>,
     ) -> bool {
         let bulk = vanished.len().saturating_add(moved.len()) > LEAF_LOG_CAP;
         let record_log = !bulk;
         let mut advanced = false;
         let stamp_seq = self.stamps.as_ref().map(|s| (s.clock)() + 1);
         for rel in vanished {
-            if skip.is_some_and(|s| s.contains(rel)) {
+            if skip.is_some_and(|s| s.holds(rel)) {
                 continue;
             }
             self.journal_foreign_move(rel, None);
@@ -2081,7 +2095,7 @@ impl DomainCache {
             self.remove_leaf_entry(rel, record_log);
         }
         for (rel, entry) in moved {
-            if skip.is_some_and(|s| s.contains(&rel)) {
+            if skip.is_some_and(|s| s.holds(&rel)) {
                 continue;
             }
             self.journal_foreign_move(&rel, Some(entry.digest));
@@ -2125,8 +2139,19 @@ impl DomainCache {
         }
     }
 
-    fn strip_overlay_dir_ancestors(dirs: &mut DirMemo, skip: &std::collections::BTreeSet<PathBuf>) {
-        for rel in skip {
+    fn strip_overlay_dir_ancestors(dirs: &mut DirMemo, skip: &Overlaid) {
+        for prefix in &skip.prefixes {
+            let under: Vec<PathBuf> = dirs
+                .range_from(prefix.as_path())
+                .map(|(dir, _)| dir)
+                .take_while(|dir| dir.starts_with(prefix))
+                .cloned()
+                .collect();
+            for dir in under {
+                dirs.remove(dir.as_path());
+            }
+        }
+        for rel in skip.paths.iter().chain(&skip.prefixes) {
             let mut parent = rel.parent();
             while let Some(dir) = parent {
                 dirs.remove(dir);
@@ -2149,6 +2174,26 @@ impl DomainCache {
         }
     }
 
+    /// Record that everything under `prefix` is being checked against the disk
+    /// while an unlocked floor sweep is in flight: the members held there are
+    /// verified and the files listed there absorbed, each by its own path. A
+    /// file that sweep read there and the disk no longer has is named by
+    /// neither, so the sweep's commit leaves the whole directory to this
+    /// check. No-op when no unlocked sweep is active, and on a memo with no
+    /// observation, which absorbs nothing.
+    pub fn note_concurrent_prefix(&mut self, prefix: &Path) {
+        if self.active_sweeps.load(Ordering::Acquire) == 0 || self.scope_seen.is_none() {
+            return;
+        }
+        self.mut_seq += 1;
+        if self.recent_overlay_prefixes.len() >= RECENT_OVERLAY_CAP {
+            self.recent_overlay_prefixes.clear();
+            self.evicted_mut_seq = self.mut_seq;
+        }
+        self.recent_overlay_prefixes
+            .insert(prefix.to_path_buf(), self.mut_seq);
+    }
+
     /// Record that the domain config was touched while an unlocked floor sweep
     /// is in flight (even if the config echoed back to the current digest), so
     /// any in-flight sweep that loaded an intermediate domain retries cleanly.
@@ -2160,8 +2205,9 @@ impl DomainCache {
     }
 
     fn clear_idle_overlay_tracking(&mut self) {
-        if self.recent_overlay_paths.capacity() > 0 {
+        if self.recent_overlay_paths.capacity() + self.recent_overlay_prefixes.capacity() > 0 {
             self.recent_overlay_paths = std::collections::HashMap::new();
+            self.recent_overlay_prefixes = std::collections::HashMap::new();
             self.evicted_mut_seq = self.mut_seq;
         }
     }
@@ -2191,17 +2237,20 @@ impl DomainCache {
         }
     }
 
-    fn recent_overlays_since(&self, since: u64) -> Option<std::collections::BTreeSet<PathBuf>> {
+    fn recent_overlays_since(&self, since: u64) -> Option<Overlaid> {
         if since < self.evicted_mut_seq {
             return None;
         }
-        Some(
-            self.recent_overlay_paths
-                .iter()
+        let after = |seen: &std::collections::HashMap<PathBuf, u64>| {
+            seen.iter()
                 .filter(|(_, seq)| **seq > since)
                 .map(|(path, _)| path.clone())
-                .collect(),
-        )
+                .collect()
+        };
+        Some(Overlaid {
+            paths: after(&self.recent_overlay_paths),
+            prefixes: after(&self.recent_overlay_prefixes),
+        })
     }
 
     /// The served fold of the current resident state (merkle-spec §6.8): the
