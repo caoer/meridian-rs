@@ -27,6 +27,11 @@ use crate::rev::Position;
 /// (`root_unknown` → full resync), never to wrong data.
 pub const RING_BOUND: usize = 256;
 
+/// How far the history grows behind an open place someone waits for
+/// ([`RootRing::keep_open`]). Past it the place goes, and a reader that
+/// consumed nothing after it has a gap ([`RootRing::lost_after`]).
+pub const OPEN_BOUND: usize = 16 * RING_BOUND;
+
 /// A resumption cursor (B-01, §4.7): a position AND the numbering it was
 /// minted under. A ring `seq` is meaningful only within one tree instance
 /// (§7.1 late law), so the pair travels together — a bare number is not a
@@ -115,6 +120,10 @@ impl Entry {
 #[derive(Debug)]
 pub struct RootRing {
     entries: VecDeque<Entry>,
+    /// The `seq` last evicted (0: none).
+    evicted: u64,
+    /// Keep an open place past [`RING_BOUND`].
+    keep_open: bool,
     /// This epoch's tree instance id (B-01): minted at birth, immutable for
     /// the ring's life, never persisted — so a restart or a reap-and-rebirth
     /// can never revive an old cursor's numbering. Opaque to clients; they
@@ -136,6 +145,8 @@ impl Default for RootRing {
     fn default() -> Self {
         RootRing {
             entries: VecDeque::new(),
+            evicted: 0,
+            keep_open: false,
             instance: mint_instance(),
             reserved: AtomicU64::new(0),
         }
@@ -327,6 +338,8 @@ impl RootRing {
         let Self {
             entries,
             instance,
+            evicted: _,
+            keep_open: _,
             reserved: _,
         } = self;
         entries.iter().fold(
@@ -515,9 +528,34 @@ impl RootRing {
         self.push(Entry::Told(frame));
     }
 
+    /// Whether a reader waits for the open places. One it waits for stays past
+    /// [`RING_BOUND`], up to [`OPEN_BOUND`], with every place behind it.
+    pub fn keep_open(&mut self, keep: bool) {
+        self.keep_open = keep;
+    }
+
+    /// Did a place numbered after `after` leave the history? A reader that
+    /// consumed up to `after` then has a gap no later frame fills.
+    #[must_use]
+    pub fn lost_after(&self, after: u64) -> bool {
+        after < self.evicted
+    }
+
     fn push(&mut self, entry: Entry) {
-        if self.entries.len() == RING_BOUND {
-            self.entries.pop_front(); // oldest falls outside retained history
+        // A history grown behind an open place shrinks one frame a push once
+        // that place is told, so its readers can still take what waited.
+        for _ in 0..2 {
+            let len = self.entries.len();
+            let waited_for = self.keep_open
+                && len < OPEN_BOUND
+                && matches!(self.entries.front(), Some(Entry::Open { .. }));
+            if len < RING_BOUND || waited_for {
+                break;
+            }
+            // The oldest falls outside retained history.
+            if let Some(oldest) = self.entries.pop_front() {
+                self.evicted = oldest.seq();
+            }
         }
         self.entries.push_back(entry);
     }
