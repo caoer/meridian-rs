@@ -850,3 +850,78 @@ fn a_guarded_file_under_unreadable_dir_refuses_io_even_with_wide_guard() {
     );
     assert_eq!(text(&root, "area/target.md"), READ);
 }
+
+/// Older P1 (2) beside PR #652 (`crates/wire-serve/src/write.rs`
+/// `absorb_live_leaf`): when a covered target's parent directory becomes
+/// unreadable (`EACCES`) before `door.hold`, `absorb_live_leaf` must refuse
+/// `IoError` and leave the shared `DomainCache` untouched — never swallow
+/// `EACCES` via `regular_file_without_symlinks`, call `memo.absorb_remove`,
+/// drop the live file from `DomainCache`, and misreport `RootMismatch`.
+#[cfg(unix)]
+#[test]
+fn absorb_live_leaf_eacces_refuses_io_without_dropping_file_from_memo() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_dir, root, cache) = ws();
+    let sealed_dir = root.0.join("sealed");
+    std::fs::create_dir(&sealed_dir).expect("mkdir sealed");
+    std::fs::write(sealed_dir.join("target.md"), READ).expect("seed sealed/target.md");
+
+    let (head0, digest0) = {
+        let mut memo = cache.lock().unwrap();
+        memo.root(&root).expect("re-baseline");
+        let head = memo.overlay_root().expect("head0");
+        let digest = memo
+            .leaf_digest(std::path::Path::new("sealed/target.md"))
+            .expect("sealed/target.md leaf digest");
+        (head, digest)
+    };
+
+    let _restore = RestoreDirMode(sealed_dir.clone());
+    let seal_hook_dir = sealed_dir.clone();
+    before_memo_hold(move || {
+        std::fs::set_permissions(&seal_hook_dir, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod 000 before hold");
+    });
+
+    let observe = || Ok(head0.clone());
+    let mut sp = args(Premise {
+        scope: None,
+        value: PremiseValue::Absent,
+    });
+    sp.path = Path("sealed/target.md".into());
+    sp.premises.clear();
+    sp.if_root = Some(Root(head0.0.clone()));
+    sp.force = true;
+
+    let err = splice(
+        &root,
+        None,
+        &sp,
+        &[],
+        Some(ResidentDoor {
+            cache: &cache,
+            observe: &observe,
+            sql_world: None,
+            feed: None,
+        }),
+    )
+    .expect_err("EACCES during absorb_live_leaf must refuse");
+
+    assert_eq!(
+        err.code,
+        ErrorCode::IoError,
+        "EACCES in absorb_live_leaf must refuse IoError, not RootMismatch, got {err:?}"
+    );
+    let mut memo = cache.lock().unwrap();
+    assert_eq!(
+        memo.leaf_digest(std::path::Path::new("sealed/target.md")),
+        Some(digest0),
+        "EACCES must not drop a live file from shared DomainCache"
+    );
+    assert_eq!(
+        memo.overlay_root().expect("memo root").0,
+        head0.0,
+        "shared DomainCache root must stay unchanged on EACCES"
+    );
+}

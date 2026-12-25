@@ -35,7 +35,6 @@ use std::time::{Duration, Instant};
 // The uniform § A.6.3a refusal sentence — one owner beside the `MultiLineValue`
 // it renders, so this door, `set_property` and the preset birth door cannot
 // drift into three dialects of one law.
-use fs::regular_file_without_symlinks;
 use policy::defs::multi_line_value_refusal;
 use wire::{
     Armed, ArmedEdit, Delta, DeltaFile, DeltaFrame, Edit, EditShape, ErrorBody, ErrorCode,
@@ -7392,13 +7391,14 @@ fn absorb_live_leaf(
     path: &Path,
 ) -> Result<Option<LiveLeaf>, Box<ErrorBody>> {
     let rel = FsPath::new(&path.0);
-    let live = if regular_file_without_symlinks(&root.0, rel) {
-        read_live_bytes(root, path)?.map(|bytes| {
+    let live = match fs::read_member_nofollow(&root.0, rel) {
+        Ok(Some(bytes)) => {
             let digest = model::leaf_digest(&bytes);
-            LiveLeaf { bytes, digest }
-        })
-    } else {
-        None
+            Some(LiveLeaf { bytes, digest })
+        }
+        Ok(None) => None,
+        Err(e) if e.kind() == ErrorKind::IsADirectory => None,
+        Err(e) => return Err(io_to_wire(&e)),
     };
     let live_digest = live.as_ref().map(|leaf| leaf.digest);
     let recorded = memo.leaf_digest(rel);
