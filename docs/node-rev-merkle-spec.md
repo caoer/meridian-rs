@@ -2033,8 +2033,8 @@ omitted from `always_check`. Under `.meridian/write.lock`, inside
 
 - When `DoorFeed::vouch_for_premises` completes a fresh hold-instant ordered,
   non-degraded cookie probe right before locking the memo, and `instance_id`,
-  `pending_losses`, `overlay_scope`, and the domain-config `StatKey`s are
-  unchanged, `GuardCurrency::Trusted`, `collisions` is empty, and
+  `pending_losses`, `overlay_scope`, and the domain-config blake3 leaf
+  digests are unchanged, `GuardCurrency::Trusted`, `collisions` is empty, and
   `DomainCache::changed_paths_since(pre_leaf_seq)` returns the exact changed
   paths, the door re-verifies only those changed paths (plus `always_check`
   and `absorbed` targets) — keeping `flock.hold.door` independent of the glob
@@ -2048,6 +2048,13 @@ omitted from `always_check`. Under `.meridian/write.lock`, inside
   parent-directory symlink swaps are still refused under a failed watcher with
   zero corpus byte reads under `Mutex<DomainCache>` for settled unchanged
   files.
+
+The domain-config digests (`meridian/domain.md`, `mdfs_config.yaml`) are read
+as `Domain::load` reads them: without waiting on a pipe, socket, or device, and
+with absence (`ENOENT`) the only "no config". Any other read failure — `ENXIO`
+for a non-regular file, `ENOTDIR` when `meridian` is a regular file — is an
+error: pre-verification is skipped, an under-lock re-read counts as "config
+changed", and the locked door refuses with the `io_error` `Domain::load` gives.
 
 **Standalone write pre-flight.** `check_write` mints no fingerprint. It loads
 the named file directly from disk as `splice` does and resolves the candidate's

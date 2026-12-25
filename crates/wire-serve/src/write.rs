@@ -7880,12 +7880,14 @@ struct DomainConfigKeys {
 }
 
 impl DomainConfigKeys {
+    /// Digest one domain-config file as `fs::domain`'s `read_optional` reads
+    /// it: never waiting on a pipe, socket, or device, and with absence the
+    /// only "no config". `ENXIO` (non-regular file) and `ENOTDIR` (`meridian`
+    /// is a regular file) stay errors, so no caller reads them as "unchanged".
     fn digest_opt(path: &FsPath) -> Result<Option<[u8; 32]>, Box<ErrorBody>> {
-        match std::fs::read(path) {
+        match fs::read_regular_nonblock(path) {
             Ok(bytes) => Ok(Some(model::leaf_digest(&bytes))),
-            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-                Ok(None)
-            }
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
             Err(e) => Err(io_refusal(e.to_string())),
         }
     }
