@@ -58,7 +58,8 @@ struct Watched {
     since: Instant,
     /// Microseconds after `since` before which nobody looks again.
     next_look: AtomicU64,
-    /// The look's last answer: a caller that left stays gone.
+    /// The gravest answer so far: a caller that left stays gone, and a stop
+    /// after it still counts.
     gone: AtomicU8,
     /// Some check ended work because of it.
     dropped: AtomicBool,
@@ -67,7 +68,7 @@ struct Watched {
 impl Watched {
     fn gone(&self) -> Option<Gone> {
         let now = u64::try_from(self.since.elapsed().as_micros()).unwrap_or(u64::MAX);
-        if self.gone.load(Ordering::Relaxed) == 0 && now >= self.next_look.load(Ordering::Relaxed) {
+        if self.gone.load(Ordering::Relaxed) < 2 && now >= self.next_look.load(Ordering::Relaxed) {
             let every = u64::try_from(LOOK_EVERY.as_micros()).unwrap_or(u64::MAX);
             self.next_look
                 .store(now.saturating_add(every), Ordering::Relaxed);
@@ -76,7 +77,7 @@ impl Watched {
                 Some(Gone::Left) => 1,
                 Some(Gone::Stopping) => 2,
             };
-            self.gone.store(seen, Ordering::Relaxed);
+            self.gone.fetch_max(seen, Ordering::Relaxed);
         }
         match self.gone.load(Ordering::Relaxed) {
             0 => None,
@@ -222,6 +223,8 @@ pub fn check() -> io::Result<()> {
 
 /// A byte is about to move in the workspace, or a child to start: from here to
 /// the request's next part the work is finished, whoever still waits for it.
+/// Marks the calling thread: when a helper thread starts the child, the thread
+/// that opened the watch says it again before its own next wait.
 pub fn landed() {
     with(|state| state.landed = true);
 }
@@ -357,6 +360,25 @@ mod tests {
         assert!(check().is_err(), "a stopping process answers nobody");
         let _hold = hold();
         assert!(check().is_ok());
+    }
+
+    #[test]
+    fn a_stop_after_the_caller_left_ends_what_only_the_caller_would_not() {
+        let stopping = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&stopping);
+        let _watch = watch(move || {
+            Some(if seen.load(Ordering::Relaxed) {
+                Gone::Stopping
+            } else {
+                Gone::Left
+            })
+        });
+        let _wanted = while_wanted(|| true);
+        assert!(check().is_ok(), "finished though its caller left");
+        stopping.store(true, Ordering::Relaxed);
+        std::thread::sleep(super::LOOK_EVERY * 2);
+        assert!(check().is_err());
+        assert_eq!(dropped(), Some(Gone::Stopping));
     }
 
     #[test]

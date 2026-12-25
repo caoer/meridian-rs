@@ -683,14 +683,21 @@ fn fire_row(
         }
     };
     let started = std::time::Instant::now();
-    let fired = match fire_entry(
+    let fired = fire_entry(
         &loaded.module,
         &entry,
         target.input.as_ref().unwrap_or(&Value::Null),
         &ctx,
         &seam,
         eval_limits(target),
-    ) {
+    );
+    // The program ran on the evaluator's thread, so a child it started marked
+    // that one: from the child on, this target is finished
+    // (`docs/wire-contract.md` §8.1.1).
+    if !seam.dry && !seam.rows().is_empty() {
+        fs::caller::landed();
+    }
+    let fired = match fired {
         Ok(fired) => fired,
         Err(e) => {
             return refused_row(target, invocation, "missing_entry", &e.to_string(), None);

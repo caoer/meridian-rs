@@ -400,35 +400,55 @@ fn priming_on_a_warm_hosted_drawer_reads_only_its_movers() {
     ))));
 }
 
+/// A commit recorded with a memo that already stands past it: the frame's
+/// leaves are unknown, so the next frame starts at its root and names its file
+/// again with the bytes on disk.
 #[test]
-fn a_door_step_on_a_memo_moved_past_its_observation_tells_nothing() {
+fn a_commit_recorded_past_its_evidence_keeps_the_chain() {
     let (_dir, root, registry) = setup();
     let ring = WorkspaceRing::new(&root);
     let (baseline, _) = ring.prime(&root, &registry).unwrap();
     let cache = registry.domain_cache(&root.0);
-    std::fs::write(root.0.join("a.md"), b"# Seen by the door\n").unwrap();
+    std::fs::write(root.0.join("a.md"), b"# Written by the door\n").unwrap();
     let door_saw = observe(&registry, &root, &cache);
-    // A reader observes a later edit before the door's step reads the memo.
+    // A reader observes a later edit before the door records its frame.
     std::fs::write(root.0.join("a.md"), b"# Seen by a reader, later\n").unwrap();
     let reader_saw = observe(&registry, &root, &cache);
     assert_ne!(door_saw, reader_saw);
 
     let evidence = ring.capture_follow(&mut cache.lock().unwrap());
-    let told = ring
-        .reconcile_observed(&root, evidence, &baseline, &door_saw)
-        .unwrap();
-    assert!(
-        !told && ring.frames_after(0).is_empty(),
-        "a frame stamped {door_saw:?} over bytes the memo folds to {reader_saw:?}: {:?}",
-        ring.frames_after(0)
+    let own = wire::DeltaFile {
+        path: wire::Path("a.md".to_owned()),
+        change: wire::FileChange::Modified,
+        from_path: None,
+        file_rev_before: None,
+        file_rev_after: None,
+        nodes: Vec::new(),
+    };
+    let seq = ring.state().ring.allocate_seq();
+    let frame = wire_serve::write::assemble_delta(
+        seq,
+        baseline,
+        door_saw.clone(),
+        Some("alice".to_owned()),
+        None,
+        vec![own],
     );
-    assert_eq!(ring.state().watch.root(), Some(&baseline));
+    ring.record(&root, evidence, &frame);
+    assert_eq!(ring.state().watch.root(), Some(&door_saw));
 
     assert!(ring.cycle(&root, &registry, true).unwrap());
     let frames = ring.frames_after(0);
-    assert_eq!(frames.len(), 1);
-    assert_eq!(frames[0].delta.root_before, baseline);
-    assert_eq!(frames[0].delta.root_after, reader_saw);
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[1].delta.root_before, door_saw);
+    assert_eq!(frames[1].delta.root_after, reader_saw);
+    assert_eq!(
+        frame_rows(&frames[1]),
+        [("a.md".to_owned(), wire::FileChange::Modified)]
+    );
+    let rev = fs::load(&root, std::path::Path::new("a.md")).unwrap();
+    let told = frames[1].delta.files[0].file_rev_after.as_ref().unwrap();
+    assert_eq!(told.0, rev.root.node_rev.0);
 }
 
 /// A write door's settle step, raced: a reader observes a late rewrite

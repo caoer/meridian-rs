@@ -208,9 +208,42 @@ fn a_tree_guard_that_holds_admits_the_write() {
     }
 }
 
+/// An editor saves the page while a remove waits for the memo. The remove was
+/// planned on the bytes before that save, so the page stays.
+#[test]
+fn a_remove_keeps_an_edit_saved_while_it_waits_for_the_memo() {
+    let (_dir, root, cache) = ws();
+    let path = Path("area/target.md".into());
+    let read = crate::load_doc(&root, &path).expect("load");
+    let page = root.0.join("area/target.md");
+    // The first hold a remove without a tree guard takes is the unlink's.
+    before_memo_hold(move || std::fs::write(&page, THEIRS).expect("their save"));
+    let observe = || cache.lock().unwrap().overlay_root();
+    let door = ResidentDoor {
+        cache: &cache,
+        observe: &observe,
+        sql_world: None,
+        feed: None,
+    };
+    let death = RemoveArgs {
+        id: None,
+        path,
+        if_file_rev: Some(wire::NodeRev(read.root.node_rev.0.clone())),
+        actor: None,
+        now: None,
+        if_root: None,
+        dry: false,
+    };
+    let result = remove_with_guard(&root, None, &death, &[], Some(door), None);
+    assert_eq!(text(&root, "area/target.md"), THEIRS);
+    let err = result.err().expect("the page moved since the read");
+    assert_eq!(err.code, ErrorCode::CasMismatch);
+}
+
 /// Somebody else keeps the memo: every door gives up within its budget and
 /// has written nothing, so a client never outlives a write it cannot place.
 #[test]
+#[allow(clippy::too_many_lines)]
 fn no_door_waits_past_its_budget_for_the_memo() {
     for door in ["splice", "set", "create", "remove", "lock"] {
         let (_dir, root, cache) = ws();

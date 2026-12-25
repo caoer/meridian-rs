@@ -374,6 +374,28 @@ fn a_wide_guard_that_holds_is_admitted_without_a_feed() {
     assert!(landed.is_ok(), "the guard holds: {landed:?}");
 }
 
+/// The memo is behind the disk and the caller is not: its token names the
+/// disk as it stands, so the door brings the memo up to date and admits it.
+#[test]
+fn a_root_newer_than_the_memo_is_admitted() {
+    for door in ["splice", "create"] {
+        let (_dir, root, registry) = setup();
+        registry.ring(&root.0).prime(&root, &registry).unwrap();
+        registry.fail_feed(&root.0);
+        std::fs::write(root.0.join("other.md"), "# Other, moved\n").unwrap();
+        let now = fs::domain_snapshot(&root).unwrap().1.0;
+        let mut request = match door {
+            "splice" => edit("notes.md"),
+            _ => json!({"path": "born.md", "body": "# Born\n"}),
+        };
+        request["op"] = json!(door);
+        request["if_root"] = json!(now);
+        let op = wire_serve::decode::decode(request.as_object().unwrap(), Rev::V3).unwrap();
+        let landed = dispatch_read(&registry, Some(&root.0), &mut None, Some(1), op, true, None);
+        assert!(landed.is_ok(), "{door}: the guard holds: {landed:?}");
+    }
+}
+
 /// A guard that says a folder is absent, and another writer who creates it
 /// during preparation with its event queued: the folder is there at commit.
 #[test]
@@ -465,8 +487,7 @@ fn a_world_guard_sees_an_unreported_edit_of_its_target_beside_a_retire() {
         let op = wire_serve::decode::decode(request.as_object().unwrap(), Rev::V3).unwrap();
         dispatch_read(&registry, Some(&root.0), &mut None, Some(1), op, true, None)
     };
-    send(json!({"op": "splice", "path": "plan.md", "edits": [], "pin": pin.clone()}))
-        .expect("the pin lands");
+    send(json!({"op": "splice", "path": "plan.md", "pin": pin.clone()})).expect("the pin lands");
     let (start, _) = registry.ring(&root.0).prime(&root, &registry).unwrap();
     registry.fail_feed(&root.0);
     let target = root.0.join("plan.md");
@@ -478,7 +499,7 @@ fn a_world_guard_sees_an_unreported_edit_of_its_target_beside_a_retire() {
     let mut retire = pin;
     retire["retire"] = json!(true);
     let refusal = send(json!({
-        "op": "splice", "path": "plan.md", "if_root": start.0, "edits": [], "pin": retire,
+        "op": "splice", "path": "plan.md", "if_root": start.0, "pin": retire,
     }))
     .expect_err("the guard is stale");
     assert_eq!(refusal.code, ErrorCode::RootMismatch, "{refusal:?}");
