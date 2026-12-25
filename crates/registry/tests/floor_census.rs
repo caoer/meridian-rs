@@ -2,8 +2,8 @@
 //! an owner is built, censused, then dropped, and the bytes its drop frees
 //! are the measurement. A census must not be below it (the floor never
 //! under-charges) and stays within `SLACK` times it (the `BTreeMap` node
-//! bound is the loose term). One test, so no other test thread allocates
-//! while it measures.
+//! bound is the loose term). The count is this thread's own: the registry it
+//! opens runs threads that allocate and free while it measures.
 //!
 //! Each owner is measured twice where it can be: at a few hundred members,
 //! where the bound holds against real node fill, and tiny — every map at most
@@ -13,37 +13,45 @@
 //! node bounds cancel and the census must cover what the term adds.
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 struct Counting;
-static LIVE: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    /// Bytes this thread allocated less those it freed.
+    static LIVE: Cell<isize> = const { Cell::new(0) };
+}
+
+fn live(bytes: isize) {
+    LIVE.with(|live| live.set(live.get() + bytes));
+}
 
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let pointer = unsafe { System.alloc(layout) };
         if !pointer.is_null() {
-            LIVE.fetch_add(layout.size(), Ordering::SeqCst);
+            live(layout.size().cast_signed());
         }
         pointer
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         let pointer = unsafe { System.alloc_zeroed(layout) };
         if !pointer.is_null() {
-            LIVE.fetch_add(layout.size(), Ordering::SeqCst);
+            live(layout.size().cast_signed());
         }
         pointer
     }
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
-        LIVE.fetch_sub(layout.size(), Ordering::SeqCst);
+        live(-layout.size().cast_signed());
         unsafe { System.dealloc(pointer, layout) };
     }
     unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
         let next = unsafe { System.realloc(pointer, layout, size) };
         if !next.is_null() {
-            LIVE.fetch_add(size, Ordering::SeqCst);
-            LIVE.fetch_sub(layout.size(), Ordering::SeqCst);
+            live(size.cast_signed());
+            live(-layout.size().cast_signed());
         }
         next
     }
@@ -69,11 +77,11 @@ fn observation(root: &fs::WorkspaceRoot) -> wire_serve::watch::Observation {
     }
 }
 
-/// The bytes dropping `owner` frees.
+/// The bytes dropping `owner` frees on this thread.
 fn freed<T>(owner: T) -> usize {
-    let before = LIVE.load(Ordering::SeqCst);
+    let before = LIVE.get();
     drop(owner);
-    before.saturating_sub(LIVE.load(Ordering::SeqCst))
+    usize::try_from(before - LIVE.get()).unwrap_or(0)
 }
 
 fn check(owner: &str, census: usize, measured: usize) {

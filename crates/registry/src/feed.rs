@@ -1865,6 +1865,7 @@ impl WorkspaceFeed {
 
     /// Whether any unwatched-directory look is queued for [`Self::enter_unlisted`].
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[allow(clippy::unused_self)]
     pub(crate) const fn has_unwatched_looked(&self) -> bool {
         false
     }
@@ -3681,6 +3682,7 @@ fn apply_commit_entries(
     applied: &mut u64,
     requeue_dirty: &mut Vec<PathBuf>,
 ) -> bool {
+    let had_direct_removes = !direct_removes.is_empty();
     for rel in direct_removes {
         if skip.is_some_and(|s| s.contains(&rel)) {
             requeue_dirty.push(rel);
@@ -3693,6 +3695,7 @@ fn apply_commit_entries(
     }
 
     let fast_echo_skip = skip.is_none()
+        && !had_direct_removes
         && !cache.has_active_unlocked_ops()
         && !cache.has_collisions()
         && cache.overlay_scope().is_ok();
@@ -6730,7 +6733,7 @@ mod tests {
         assert_eq!(
             feed.cookie_barrier(
                 &elsewhere.path().canonicalize().unwrap(),
-                Duration::from_millis(120)
+                Duration::from_secs(2)
             ),
             CookieOutcome::Unproven
         );
@@ -8272,6 +8275,62 @@ mod tests {
         assert_eq!(
             cache.leaf_digest(Path::new("sub/new.md")),
             Some(model::leaf_digest(new_bytes))
+        );
+    }
+
+    /// Review R3 P2 regression guard (red on `9b64a6b4`):
+    /// If a path appears in both `direct_removes` (its directory was absent at
+    /// `symlink_metadata`) and `reads` as `OffLockMemberRead::Echo(digest)`
+    /// (the directory and file were recreated with identical bytes before
+    /// `read_member_nofollow`), `direct_removes` removes the leaf from `cache`.
+    /// `fast_echo_skip` must NOT skip the `Echo` read when `direct_removes`
+    /// was non-empty, or the recreated file is dropped from the memo while
+    /// `GuardCurrency::Trusted`.
+    #[test]
+    fn apply_commit_entries_does_not_fast_skip_echo_after_direct_remove() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::WorkspaceRoot(dir.path().canonicalize().unwrap());
+        std::fs::create_dir_all(root.0.join("gone")).unwrap();
+        let a_bytes = b"# A\n";
+        std::fs::write(root.0.join("gone/a.md"), a_bytes).unwrap();
+        let a_digest = model::leaf_digest(a_bytes);
+
+        let mut cache = fs::DomainCache::new();
+        let _ = cache.root(&root).unwrap();
+        assert_eq!(cache.leaf_digest(Path::new("gone/a.md")), Some(a_digest));
+
+        let prep = prepare_paths_apply(
+            &mut cache,
+            vec![PathBuf::from("gone/a.md")],
+            vec![PathBuf::from("gone")],
+        );
+        let out = OffLockPathsResult {
+            snap: prep.snap,
+            config_check: OffLockConfigCheck::NotTouched,
+            prefix_escalation: None,
+            enumerated_surviving: true,
+            unreadable_path: None,
+            direct_removes: vec![PathBuf::from("gone/a.md")],
+            reads: vec![(
+                PathBuf::from("gone/a.md"),
+                OffLockMemberRead::Echo(a_digest),
+            )],
+            original_paths: vec![PathBuf::from("gone/a.md")],
+            original_prefixes: vec![PathBuf::from("gone")],
+        };
+
+        let commit = commit_paths_apply(&mut cache, out);
+        assert!(matches!(
+            commit,
+            CommitPathsOutcome::Done {
+                applied: Applied::Members(_),
+                ..
+            }
+        ));
+        assert_eq!(
+            cache.leaf_digest(Path::new("gone/a.md")),
+            Some(a_digest),
+            "recreated file with Echo digest must be re-absorbed after direct_removes removed it"
         );
     }
 }

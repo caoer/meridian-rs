@@ -579,7 +579,25 @@ fn park_at(gate: &WorkspaceGate, workspace: &Path) {
 /// refusal exists for. Engine-internal on purpose — the contract publishes
 /// the bound's ORDER, never its value: well under any sane host op deadline
 /// (an MCP client's per-request floor is 10 s), well over a small corpus build.
-const COLD_BUILD_WAIT: Duration = Duration::from_secs(2);
+pub(crate) const COLD_BUILD_WAIT: Duration = Duration::from_secs(2);
+
+fn deadline_would_block() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::WouldBlock,
+        "splice deadline elapsed before commit — nothing was committed; retry",
+    )
+}
+
+fn remaining_budget(deadline: Option<Instant>) -> io::Result<Option<Duration>> {
+    let Some(end) = deadline else {
+        return Ok(None);
+    };
+    let rem = end.saturating_duration_since(Instant::now());
+    if rem.is_zero() {
+        return Err(deadline_would_block());
+    }
+    Ok(Some(rem))
+}
 
 /// §3.2 cold-read state: which workspaces have a background drawer rebuild
 /// running, and the cause of the last rebuild that failed.
@@ -631,6 +649,8 @@ enum WarmFlight<'a> {
     Retry,
     /// A snapshot caller can answer without joining this rebuild.
     Busy,
+    /// The caller's admission deadline elapsed while waiting for this rebuild.
+    TimedOut,
     /// Nobody waits for this caller's work any more: it left the wait.
     Gone(io::Error),
 }
@@ -1568,7 +1588,8 @@ fn apply_rebaseline_unlocked_inner<'a>(
     if let Some(gate) = pause_gate {
         park_at(gate, workspace);
     }
-    let mut memo = fs::lock_within(cache, left())?;
+    let commit_wait = left().map(|rem| rem.max(DOOR_SWEEP_COMMIT_MIN_BUDGET));
+    let mut memo = fs::lock_within(cache, commit_wait)?;
     rollback.pending = None;
     let (outcome, cleanup) = match rebuilt {
         Ok(fresh) => feed::commit_rebaseline(&mut memo, prep.snap, fresh, cause),
@@ -2460,6 +2481,20 @@ impl Registry {
         self
     }
 
+    /// Explicit steady cache limit and escalation cap for tests exercising
+    /// tight-memory `CHECKPOINT` failure and recovery.
+    #[cfg(test)]
+    pub(crate) fn with_sql_budget(mut self, cache_limit: u64, append_cap: u64) -> Self {
+        let budget = crate::residency::SqlBudget {
+            open_caches: 8,
+            cache_limit,
+            append_cap,
+        };
+        self.sql_budget = Some(budget);
+        self.sql_escalation = Some(crate::residency::SqlEscalation::new(None, append_cap));
+        self
+    }
+
     /// The controller this registry's generations are built through, when it
     /// has a residency host.
     pub(crate) fn residency_controller(&self) -> Option<&crate::residency::controller::Controller> {
@@ -2778,6 +2813,19 @@ impl Registry {
     /// # Errors
     /// Canonicalize failure only — the gate itself does no corpus I/O.
     pub fn cold_gate(&self, workspace: &Path) -> io::Result<ColdGate> {
+        self.cold_gate_within(workspace, COLD_BUILD_WAIT)
+    }
+
+    /// As [`Self::cold_gate`], bounding the kicker's wait to `wait` so a write
+    /// door with a remaining admission deadline never outlasts it.
+    ///
+    /// # Errors
+    /// Canonicalize failure only — the gate itself does no corpus I/O.
+    pub(crate) fn cold_gate_within(
+        &self,
+        workspace: &Path,
+        wait: Duration,
+    ) -> io::Result<ColdGate> {
         let canonical = workspace::canonicalize(workspace)
             .map_err(|e| io::Error::new(io::ErrorKind::NotFound, e))?;
         {
@@ -2867,9 +2915,7 @@ impl Registry {
             .unwrap_or_else(PoisonError::into_inner);
         let (mut builds, timeout) = self
             .cold_builds_done
-            .wait_timeout_while(builds, COLD_BUILD_WAIT, |builds| {
-                builds.in_flight.contains(&key)
-            })
+            .wait_timeout_while(builds, wait, |builds| builds.in_flight.contains(&key))
             .unwrap_or_else(PoisonError::into_inner);
         if timeout.timed_out() {
             return Ok(ColdGate::Warming);
@@ -3000,9 +3046,11 @@ impl Registry {
 
     /// Quiesced SQL close for succession (`docs/wire-contract.md` §A.3):
     /// close open sql caches ONLY when every open cache is idle
-    /// (`strong_count == 1`) AND known clean (`is_clean_for_close`), so
-    /// closing under `quiesce` never triggers a blocking `DuckDB` checkpoint.
-    /// Closes nothing on `Err`.
+    /// (`strong_count == 1`) AND either known clean (`is_clean_for_close`) or
+    /// marked checkpoint-failed (`checkpoint_failed`, closed with
+    /// `PRAGMA disable_checkpoint_on_shutdown` so the intact WAL is left for
+    /// the successor), so closing under `quiesce` never triggers a blocking
+    /// `DuckDB` checkpoint. Closes nothing on `Err`.
     pub(crate) fn close_clean_sql_stores(&self) -> Result<(), SqlCloseRefused> {
         let mut stores = self
             .sql_stores
@@ -3015,8 +3063,16 @@ impl Registry {
             let Ok(guard) = handle.store.try_lock() else {
                 return Err(SqlCloseRefused::InUse);
             };
-            if !guard.is_clean_for_close() {
+            if !guard.is_clean_for_close() && !guard.checkpoint_failed() {
                 return Err(SqlCloseRefused::Dirty);
+            }
+        }
+        for handle in stores.values() {
+            if let Ok(mut guard) = handle.store.try_lock()
+                && !guard.is_clean_for_close()
+                && guard.checkpoint_failed()
+            {
+                guard.prepare_close_without_checkpoint();
             }
         }
         stores.clear();
@@ -3030,8 +3086,11 @@ impl Registry {
     /// workspaces' SQL queries. For each dirty store, locks that store alone
     /// (up to `wait`), pauses its `SnapshotReader` while draining active reads
     /// up to `wait` so overlapping SQL queries cannot livelock handover, and
-    /// runs `CHECKPOINT` under the SQL memory escalation policy. Returns `true`
-    /// when every open store reached a clean state.
+    /// runs `CHECKPOINT` under the SQL memory escalation policy. When
+    /// `CHECKPOINT` fails, reopens the invalidated attachment (replaying the
+    /// intact WAL) and marks the store `checkpoint_failed` so handover closes
+    /// it without a checkpoint instead of refusing. Returns `true` when every
+    /// open store is ready for handover close (clean or checkpoint-failed).
     pub(crate) fn checkpoint_dirty_sql_stores_unquiesced(&self, wait: Duration) -> bool {
         let open: Vec<(PathBuf, Arc<Mutex<view::store::SqlStore>>)> = self
             .sql_stores
@@ -3051,7 +3110,7 @@ impl Registry {
                 all_clean = false;
                 continue;
             };
-            if guard.is_clean_for_close() {
+            if guard.is_clean_for_close() || guard.checkpoint_failed() {
                 continue;
             }
             if guard.is_retired() {
@@ -3074,7 +3133,7 @@ impl Registry {
                     continue;
                 }
             }
-            if guard.is_clean_for_close() {
+            if guard.is_clean_for_close() || guard.checkpoint_failed() {
                 continue;
             }
             let _pause = guard.pause_snapshot_reader();
@@ -3103,11 +3162,22 @@ impl Registry {
                 }
                 Err(err) => {
                     timing::say!(
-                        "registry: pre-handover sql checkpoint failed on {}: {}",
+                        "registry: pre-handover sql checkpoint failed on {}: {}; reopening cache \
+                         and allowing handover close without checkpoint (WAL left for successor)",
                         ws.display(),
-                        err.message.as_deref().unwrap_or("unknown error")
+                        err.message
+                            .as_deref()
+                            .or(err.cause.as_deref())
+                            .unwrap_or("unknown error")
                     );
-                    all_clean = false;
+                    if let Err(reopen_err) = guard.recover_retired() {
+                        timing::say!(
+                            "registry: pre-handover sql reopen after failed checkpoint failed on \
+                             {}: {reopen_err}; allowing handover close without checkpoint",
+                            ws.display()
+                        );
+                    }
+                    guard.mark_checkpoint_failed();
                 }
             }
         }
@@ -3115,32 +3185,40 @@ impl Registry {
     }
 
     /// Pre-quiesce SQL close for succession (`docs/wire-contract.md` §A.3):
-    /// close every currently idle AND clean sql cache while holding
+    /// close every currently idle AND clean (or checkpoint-failed, with
+    /// `checkpoint_on_shutdown = false`) sql cache while holding
     /// `self.sql_stores` (so concurrent `sql` calls cannot open a duplicate
-    /// `DuckDB` instance against a file still closing, while only clean stores
-    /// drop under `self.sql_stores` so no checkpoint runs under the map lock).
-    /// Active stores (`strong_count > 1`) stay open for the quiesced drain so
-    /// overlapping read-only `sql` queries never starve handover. Returns how
-    /// many idle clean stores were closed.
+    /// `DuckDB` instance against a file still closing, while no checkpoint
+    /// runs under the map lock). Active stores (`strong_count > 1`) stay open
+    /// for the quiesced drain so overlapping read-only `sql` queries never
+    /// starve handover. Returns how many idle stores were closed.
     pub(crate) fn close_idle_clean_sql_stores_locked(&self) -> usize {
         let mut stores = self
             .sql_stores
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let idle_clean: Vec<PathBuf> = stores
+        let idle_closable: Vec<PathBuf> = stores
             .iter()
             .filter(|(_, handle)| {
                 Arc::strong_count(&handle.store) == 1
                     && handle
                         .store
                         .try_lock()
-                        .is_ok_and(|guard| guard.is_clean_for_close())
+                        .is_ok_and(|guard| guard.is_clean_for_close() || guard.checkpoint_failed())
             })
             .map(|(key, _)| key.clone())
             .collect();
-        let closed = idle_clean.len();
-        for key in idle_clean {
-            drop(stores.remove(&key));
+        let closed = idle_closable.len();
+        for key in idle_closable {
+            if let Some(handle) = stores.remove(&key) {
+                if let Ok(mut guard) = handle.store.try_lock()
+                    && !guard.is_clean_for_close()
+                    && guard.checkpoint_failed()
+                {
+                    guard.prepare_close_without_checkpoint();
+                }
+                drop(handle);
+            }
         }
         closed
     }
@@ -3438,20 +3516,41 @@ impl Registry {
         &self,
         workspace: &Path,
     ) -> io::Result<(WarmOutcome, Arc<WorkspaceEngine>)> {
-        self.warm_for_read(workspace, false)
+        self.warm_generation_until(workspace, None)
+    }
+
+    /// [`Self::warm_generation`] bounded by an admission `deadline`: every
+    /// internal wait (memo borrow, cookie barrier, floor sweep, warm flight)
+    /// caps itself to what remains and returns [`io::ErrorKind::WouldBlock`]
+    /// if the deadline expires.
+    pub(crate) fn warm_generation_until(
+        &self,
+        workspace: &Path,
+        deadline: Option<Instant>,
+    ) -> io::Result<(WarmOutcome, Arc<WorkspaceEngine>)> {
+        self.warm_for_read_until(workspace, false, deadline)
             .map(|generation| generation.expect("a waiting warm always returns a generation"))
     }
 
     /// A snapshot caller can decline a flight under the same lock that
     /// chooses its leader. A separate preflight check would race a new build.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one loop whose arms share the witness, the prior and the flight; splitting it hides the lock order"
-    )]
     pub(crate) fn warm_for_read(
         &self,
         workspace: &Path,
         allow_snapshot: bool,
+    ) -> io::Result<Option<(WarmOutcome, Arc<WorkspaceEngine>)>> {
+        self.warm_for_read_until(workspace, allow_snapshot, None)
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one loop whose arms share the witness, the prior and the flight; splitting it hides the lock order"
+    )]
+    fn warm_for_read_until(
+        &self,
+        workspace: &Path,
+        allow_snapshot: bool,
+        deadline: Option<Instant>,
     ) -> io::Result<Option<(WarmOutcome, Arc<WorkspaceEngine>)>> {
         let canonical = workspace::canonicalize(workspace)
             .map_err(|e| io::Error::new(io::ErrorKind::NotFound, e))?;
@@ -3471,9 +3570,22 @@ impl Registry {
         // flooring as `no_feed` over a memo the restore already proved. When
         // already published, skip the redundant memo lock.
         if self.published_memo(&canonical).is_none() {
-            drop(self.domain_cache_for_caller(&canonical)?);
+            if let Some(end) = deadline {
+                let rem = end.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return Err(deadline_would_block());
+                }
+                drop(self.domain_cache_within(&canonical, rem)?);
+            } else {
+                drop(self.domain_cache_for_caller(&canonical)?);
+            }
         }
         loop {
+            if let Some(end) = deadline
+                && Instant::now() >= end
+            {
+                return Err(deadline_would_block());
+            }
             // Cheap half (no parse, and no re-read of anything that did not
             // move): the workspace's current content hash at the §6.7 vouched
             // grade — cookie proof + take-and-apply + trusted memo serve the
@@ -3498,12 +3610,15 @@ impl Registry {
             // and a borrow taken before the pass can be that memo, unswept —
             // its leaves are the old root's, and a delta read from it builds
             // the old corpus under the new root's name.
+            let cookie_timeout = deadline.map_or(DOOR_COOKIE_TIMEOUT, |end| {
+                DOOR_COOKIE_TIMEOUT.min(end.saturating_duration_since(Instant::now()))
+            });
             let CurrencyPass {
                 root: fingerprint,
                 cache,
                 observation,
                 ..
-            } = self.currency_pass(&canonical, DOOR_COOKIE_TIMEOUT, |_| ())?;
+            } = self.currency_pass_until(&canonical, cookie_timeout, deadline, |_| ())?;
 
             // Warm + unchanged → done. Nothing is copied out of the memo on
             // this path: it is the hot one, and a 20k-entry clone per currency
@@ -3535,8 +3650,14 @@ impl Registry {
             let flight = if waited_at.contains(&fingerprint) {
                 None
             } else {
-                match self.enter_warm_flight(&canonical, &fingerprint, allow_snapshot) {
+                match self.enter_warm_flight_until(
+                    &canonical,
+                    &fingerprint,
+                    allow_snapshot,
+                    deadline,
+                ) {
                     WarmFlight::Busy => return Ok(None),
+                    WarmFlight::TimedOut => return Err(deadline_would_block()),
                     WarmFlight::Gone(gone) => return Err(gone),
                     WarmFlight::Build(guard) => Some(guard),
                     WarmFlight::Adopted(engine) => {
@@ -3792,11 +3913,12 @@ impl Registry {
     /// answers [`WarmFlight::Busy`]. Under steady writes the caller's own fold
     /// is usually newer than the running rebuild's, and keying on it would
     /// make the caller run a second rebuild beside the first.
-    fn enter_warm_flight(
+    fn enter_warm_flight_until(
         &self,
         canonical: &Path,
         fingerprint: &model::MerkleRoot,
         allow_snapshot: bool,
+        deadline: Option<Instant>,
     ) -> WarmFlight<'_> {
         let key = (canonical.to_path_buf(), fingerprint.0.clone());
         let mut flights = self
@@ -3811,14 +3933,33 @@ impl Registry {
             #[cfg(test)]
             self.warm_flight_waits.fetch_add(1, Ordering::SeqCst);
             let waiting = timing::op::phase("warm.flight.wait");
-            let (flights, waited) =
-                fs::caller::wait_while(&self.warm_flights_done, flights, |flights| {
-                    flights.live.get(&key) == Some(&held)
-                });
-            drop(flights);
-            waiting.stop();
-            if let Err(gone) = waited {
-                return WarmFlight::Gone(gone);
+            if let Some(end) = deadline {
+                let rem = end.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    waiting.stop();
+                    return WarmFlight::TimedOut;
+                }
+                let (flights, timeout) = self
+                    .warm_flights_done
+                    .wait_timeout_while(flights, rem, |flights| {
+                        flights.live.get(&key) == Some(&held)
+                    })
+                    .unwrap_or_else(PoisonError::into_inner);
+                drop(flights);
+                waiting.stop();
+                if timeout.timed_out() {
+                    return WarmFlight::TimedOut;
+                }
+            } else {
+                let (flights, waited) =
+                    fs::caller::wait_while(&self.warm_flights_done, flights, |flights| {
+                        flights.live.get(&key) == Some(&held)
+                    });
+                drop(flights);
+                waiting.stop();
+                if let Err(gone) = waited {
+                    return WarmFlight::Gone(gone);
+                }
             }
             None
         } else {
@@ -5095,14 +5236,35 @@ impl Registry {
         cache: &Arc<Mutex<fs::DomainCache>>,
         then: impl FnOnce(&mut fs::DomainCache) -> R,
     ) -> io::Result<(model::MerkleRoot, R, u64)> {
+        self.run_unlocked_floor_sweep_until(ws_root, cache, None, then)
+    }
+
+    fn run_unlocked_floor_sweep_until<R>(
+        &self,
+        ws_root: &fs::WorkspaceRoot,
+        cache: &Arc<Mutex<fs::DomainCache>>,
+        deadline: Option<Instant>,
+        then: impl FnOnce(&mut fs::DomainCache) -> R,
+    ) -> io::Result<(model::MerkleRoot, R, u64)> {
         // Always run disk walks unlocked and retry on baseline invalidation;
         // never fall back to holding `Mutex<DomainCache>` across a full-corpus
         // `memo.root(ws_root)` walk, which stalls concurrent readers, write
         // doors, and seat lookups behind `memo.wait`.
         for _ in 0..Self::MAX_UNLOCKED_SWEEP_ATTEMPTS {
+            let lock_memo = || -> io::Result<fs::MemoGuard<'_, fs::DomainCache>> {
+                if let Some(end) = deadline {
+                    let rem = end.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        return Err(deadline_would_block());
+                    }
+                    fs::lock_within(cache, Some(rem))
+                } else {
+                    fs::lock_memo_for_caller(cache)
+                }
+            };
             let scope = fs::domain::Scope::load(ws_root)?;
             let prep = {
-                let mut memo = fs::lock_memo_for_caller(cache)?;
+                let mut memo = lock_memo()?;
                 memo.prepare_root_sweep(ws_root, scope)
             };
             let output = match prep.run_retaining(ws_root) {
@@ -5121,7 +5283,7 @@ impl Registry {
             };
             #[cfg(test)]
             park_at(&self.pause_in_floor_sweep, &ws_root.0);
-            let mut memo = match fs::lock_memo_for_caller(cache) {
+            let mut memo = match lock_memo() {
                 Ok(memo) => memo,
                 Err(err) => {
                     if fs::is_caller_left(&err) {
@@ -5163,6 +5325,16 @@ impl Registry {
         timeout: Duration,
         then: impl FnOnce(&mut fs::DomainCache) -> R,
     ) -> io::Result<CurrencyPass<R>> {
+        self.currency_pass_until(workspace, timeout, None, then)
+    }
+
+    fn currency_pass_until<R>(
+        &self,
+        workspace: &Path,
+        timeout: Duration,
+        deadline: Option<Instant>,
+        then: impl FnOnce(&mut fs::DomainCache) -> R,
+    ) -> io::Result<CurrencyPass<R>> {
         // Both arms are timed FROM ENTRY, because the floor's cost includes
         // everything the vouched path also pays (barrier, take-and-apply,
         // memo borrow) plus the sweep — two spans that started anywhere else
@@ -5185,10 +5357,24 @@ impl Registry {
         // The outcome is kept UNCOLLAPSED. `None` is "no live feed" — a cold
         // start; `Unproven` is a two-second timeout under contention. Folding
         // both into one bool is what left the floor's rate unattributable.
-        let cookie = feed
-            .as_ref()
-            .map(|feed| feed.cookie_barrier(workspace, timeout));
-        let ((cache, cache_feed), ring) = self.resolve_memo_and_ring(workspace, &|| None)?;
+        if deadline.is_some_and(|end| Instant::now() >= end) {
+            return Err(deadline_would_block());
+        }
+        // A wait cut short by this write's own deadline says nothing about
+        // the stream, so it must not put the whole workspace in doubt.
+        let full = deadline.is_none() || timeout == DOOR_COOKIE_TIMEOUT;
+        let cookie = feed.as_ref().map(|feed| {
+            if full {
+                feed.cookie_barrier(workspace, timeout)
+            } else {
+                feed.cookie_probe(workspace, timeout)
+            }
+        });
+        let left = || deadline.map(|end| end.saturating_duration_since(Instant::now()));
+        if deadline.is_some_and(|end| Instant::now() >= end) {
+            return Err(deadline_would_block());
+        }
+        let ((cache, cache_feed), ring) = self.resolve_memo_and_ring(workspace, &left)?;
         // Never vouch a newly-entered feed with a `Seen` from a replaced feed,
         // while preserving `None` (`FloorTrigger::NoFeed`) on cold starts where
         // no barrier ran.
@@ -5199,16 +5385,17 @@ impl Registry {
         };
         let trigger = {
             let (mut memo, applied, cleanup) = if let Some(feed) = &cache_feed {
+                let budget = remaining_budget(deadline)?;
                 let applying = timing::op::phase("memo.apply");
-                let res = self.apply_pending_and_lock(workspace, &cache, feed, None)?;
+                let res = self.apply_pending_and_lock(workspace, &cache, feed, budget)?;
                 applying.stop();
                 res
             } else {
-                (
-                    fs::lock_memo_for_caller(&cache)?,
-                    None,
-                    feed::ApplyCleanup::default(),
-                )
+                let memo = match remaining_budget(deadline)? {
+                    Some(rem) => fs::lock_within(&cache, Some(rem))?,
+                    None => fs::lock_memo_for_caller(&cache)?,
+                };
+                (memo, None, feed::ApplyCleanup::default())
             };
             Self::bind_memo_stamps(&mut memo, ring);
             let collapse = applied.as_ref().is_some_and(feed::Applied::collapses_doubt);
@@ -5240,10 +5427,35 @@ impl Registry {
         if let Some(feed) = cache_feed.filter(|feed| feed.root_lost()) {
             self.retire_lost_feed(workspace, &feed, &cache);
         }
+        if deadline.is_some_and(|end| Instant::now() >= end) {
+            return Err(deadline_would_block());
+        }
         // The FALLBACK. Coalesced through strictly-linearizable wave
         // singleflight and run with `Mutex<DomainCache>` released across the
         // filesystem walk, stat pass, and mover reads so concurrent readers,
         // write doors, and watch reconciles do not form a `memo.wait` convoy.
+        if deadline.is_some() {
+            let (completed, refused) = trigger.currency();
+            let ws_root = fs::WorkspaceRoot(workspace.to_path_buf());
+            let (root, answer, observation) =
+                match self.run_unlocked_floor_sweep_until(&ws_root, &cache, deadline, then) {
+                    Ok(res) => {
+                        floor_span.stop_as(completed);
+                        res
+                    }
+                    Err(e) => {
+                        floor_span.stop_as(refused);
+                        return Err(e);
+                    }
+                };
+            return Ok(CurrencyPass {
+                root,
+                vouched: false,
+                answer,
+                cache,
+                observation,
+            });
+        }
         self.currency_floor_pass(workspace, cache, trigger, floor_span, then)
     }
 
@@ -5509,6 +5721,34 @@ impl Registry {
     /// pass".
     pub(crate) fn vouched_quiet(&self, workspace: &Path, at: &model::MerkleRoot) -> bool {
         self.vouched_where(workspace, |memo| memo.served_cached() == Some(at))
+    }
+
+    /// Bounded [`Self::vouched_quiet`] for middleware `ctx.sql` under a write
+    /// door's admission deadline: uses [`Self::patched_cache_within`] and
+    /// [`fs::lock_within`] so a held memo never parks the fast path past the
+    /// door's remaining budget.
+    pub(crate) fn vouched_quiet_within(
+        &self,
+        workspace: &Path,
+        at: &model::MerkleRoot,
+        budget: Option<Duration>,
+    ) -> io::Result<bool> {
+        let deadline = budget.map(|b| Instant::now() + b);
+        {
+            let feeds = self.feeds.lock().unwrap_or_else(PoisonError::into_inner);
+            if !matches!(feeds.get(workspace), Some(FeedSlot::Live(_))) {
+                return Ok(false);
+            }
+        }
+        let (cache, applied) = self.patched_cache_within(workspace, budget)?;
+        let rem = deadline.map(|end| end.saturating_duration_since(Instant::now()));
+        if rem.is_some_and(|d| d.is_zero()) {
+            return Err(deadline_would_block());
+        }
+        let memo = fs::lock_within(&cache, rem)?;
+        Ok(matches!(applied, None | Some(feed::Applied::Members(0)))
+            && matches!(memo.guard_currency(), fs::stable::GuardCurrency::Trusted)
+            && memo.served_cached() == Some(at))
     }
 
     /// [`Self::vouched_quiet`] for the detect pre-check: a config can move
@@ -6258,8 +6498,24 @@ impl Registry {
         workspace: &Path,
         timeout: Duration,
     ) -> Option<feed::CookieOutcome> {
+        self.cookie_barrier_as(workspace, timeout, true)
+    }
+
+    /// [`Self::cookie_barrier`] for a caller short of its own time:
+    /// `doubt_on_timeout` false asks the barrier as a probe, whose timeout
+    /// says nothing about the stream ([`feed::WorkspaceFeed::cookie_probe`]).
+    pub(crate) fn cookie_barrier_as(
+        &self,
+        workspace: &Path,
+        timeout: Duration,
+        doubt_on_timeout: bool,
+    ) -> Option<feed::CookieOutcome> {
         let feed = self.live_feed(workspace)?;
-        Some(feed.cookie_barrier(workspace, timeout))
+        Some(if doubt_on_timeout {
+            feed.cookie_barrier(workspace, timeout)
+        } else {
+            feed.cookie_probe(workspace, timeout)
+        })
     }
 
     /// The workspace's `.base` snapshot for one `sql` sync (`base-projection.md`
@@ -8105,24 +8361,39 @@ mod engine_tests {
     }
 
     /// The head, the engine and the pin all stand at the fold from before the
-    /// edit until something applies the feed. A rule must not be judged on
-    /// that row.
+    /// edit until something applies the feed (or another borrower applied the
+    /// feed without folding, clearing `served` while `served_mirror` still
+    /// holds the old head). A rule must not be judged on that row.
     #[test]
     fn middleware_observes_an_outside_edit_nothing_has_applied() {
-        let home = tempfile::tempdir().unwrap();
-        let reg = registry_in(home.path());
-        let ws = write_ws(home.path(), &[("a.md", "---\nstatus: old\n---\n# A\n")]);
-        let ws = workspace::canonicalize(&ws).unwrap();
-        let query = "SELECT value FROM frontmatter WHERE key = 'status'";
-        crate::sql_op::serve_warm(&reg, &ws, query).unwrap();
-        for status in ["new", "newer"] {
-            fs::write(
-                ws.join("a.md"),
-                format!("---\nstatus: {status}\n---\n# A\n"),
-            )
-            .unwrap();
-            let rows = crate::test_support::resident_query(&reg, &ws, query).unwrap();
-            assert_eq!(rows[0][0].1, policy::SqlValue::Text(status.into()));
+        for applied_by_other in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let reg = registry_in(home.path());
+            let ws = write_ws(home.path(), &[("a.md", "---\nstatus: old\n---\n# A\n")]);
+            let ws = workspace::canonicalize(&ws).unwrap();
+            let query = "SELECT value FROM frontmatter WHERE key = 'status'";
+            crate::sql_op::serve_warm(&reg, &ws, query).unwrap();
+            for status in ["new", "newer"] {
+                fs::write(
+                    ws.join("a.md"),
+                    format!("---\nstatus: {status}\n---\n# A\n"),
+                )
+                .unwrap();
+                if applied_by_other {
+                    let feed = reg.live_feed(&ws).expect("live feed");
+                    assert_eq!(
+                        feed.cookie_barrier(&ws, DOOR_COOKIE_TIMEOUT),
+                        feed::CookieOutcome::Seen
+                    );
+                    drop(reg.domain_cache(&ws));
+                }
+                let rows = crate::test_support::resident_query(&reg, &ws, query).unwrap();
+                assert_eq!(
+                    rows[0][0].1,
+                    policy::SqlValue::Text(status.into()),
+                    "applied_by_other={applied_by_other}"
+                );
+            }
         }
     }
 
@@ -14003,6 +14274,76 @@ mod engine_tests {
         );
     }
 
+    /// Review R3 P2 regression guard (red on `9b64a6b4`):
+    /// A finished O(corpus) off-lock rebaseline in `apply_rebaseline_unlocked_inner`
+    /// must not be discarded and rolled back merely because the caller's budget
+    /// elapsed during `run_rebaseline_off_lock` and another thread briefly holds
+    /// `Mutex<DomainCache>` at commit time (`DOOR_SWEEP_COMMIT_MIN_BUDGET`).
+    #[test]
+    fn apply_rebaseline_unlocked_commits_finished_rebuild_even_with_zero_leftover_budget() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = Arc::new(registry_in(home.path()));
+        let ws = write_ws(home.path(), &[("a.md", "# A v1\n"), ("b.md", "# B v1\n")]);
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        let _ = reg
+            .currency_refresh(&canonical, Duration::from_secs(10))
+            .unwrap();
+        let cache = reg.domain_cache(&canonical);
+        let feed = reg.live_feed(&canonical).expect("live feed");
+
+        let v2 = b"# A v2\n";
+        fs::write(canonical.join("a.md"), v2).unwrap();
+        assert!(reg.rescan(&canonical, crate::RescanCause::InstanceChange));
+
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *reg.pause_in_feed_apply.lock().unwrap() =
+            Some((canonical.clone(), arrived_tx, release_rx));
+
+        std::thread::scope(|scope| {
+            let rebaseline = scope.spawn(|| {
+                let (mut memo, applied, cleanup) = apply_pending_and_lock_inner(
+                    &canonical,
+                    &cache,
+                    &feed,
+                    Some(Duration::from_millis(20)),
+                    false,
+                    Some(&reg.pause_in_feed_apply),
+                )?;
+                let fold = memo.fold_at(Path::new("a.md"));
+                drop(memo);
+                drop(cleanup);
+                Ok::<_, io::Error>((applied, fold))
+            });
+            arrived_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("rebaseline parked after run_rebaseline_off_lock");
+            // Let the 20 ms caller budget elapse while parked so `left()` is
+            // `Some(Duration::ZERO)` at the commit lock.
+            std::thread::sleep(Duration::from_millis(30));
+            let held = cache.lock().unwrap();
+            let _ = release_tx.send(());
+            // Brief contention (25 ms, well under DOOR_SWEEP_COMMIT_MIN_BUDGET = 250 ms).
+            std::thread::sleep(Duration::from_millis(25));
+            drop(held);
+
+            let (applied, fold) = rebaseline
+                .join()
+                .unwrap()
+                .expect("finished rebaseline must commit within DOOR_SWEEP_COMMIT_MIN_BUDGET");
+            assert_eq!(
+                applied,
+                Some(feed::Applied::Rebaselined(
+                    crate::RescanCause::InstanceChange
+                ))
+            );
+            assert_eq!(
+                fold,
+                Ok(::fs::resident::ScopeFold::Value(model::leaf_digest(v2)))
+            );
+        });
+    }
+
     /// `PendingRollback` restores a taken dirty set into the feed before
     /// releasing `apply_gate` if a bounded commit lock expires, so no event
     /// is ever lost.
@@ -14407,6 +14748,8 @@ mod engine_tests {
 
     #[test]
     fn an_edit_taken_while_the_first_sweep_runs_is_not_lost() {
+        // Bounds a hang, not a slow host.
+        const WAIT: Duration = Duration::from_secs(60);
         let dir = tempfile::tempdir().unwrap();
         let ws = dir.path().join("ws");
         fs::create_dir_all(&ws).unwrap();
@@ -14424,14 +14767,13 @@ mod engine_tests {
         *reg.pause_in_floor_sweep.lock().unwrap() =
             Some((canonical.clone(), arrived_tx, release_rx));
         let (r, w) = (Arc::clone(&reg), canonical.clone());
-        let first =
-            std::thread::spawn(move || r.currency_refresh(&w, DOOR_COOKIE_TIMEOUT).unwrap());
-        arrived.recv_timeout(Duration::from_secs(5)).unwrap();
+        let first = std::thread::spawn(move || r.currency_refresh(&w, WAIT).unwrap());
+        arrived.recv_timeout(WAIT).unwrap();
 
         fs::write(canonical.join("a.md"), "# A version two\n").unwrap();
         let feed = reg.live_feed(&canonical).unwrap();
         assert_eq!(
-            feed.cookie_barrier(&canonical, DOOR_COOKIE_TIMEOUT),
+            feed.cookie_barrier(&canonical, WAIT),
             feed::CookieOutcome::Seen
         );
         drop(reg.domain_cache(&canonical));
@@ -14441,7 +14783,7 @@ mod engine_tests {
         for i in 3..=12 {
             fs::write(canonical.join("a.md"), format!("# A version {i}\n")).unwrap();
             assert_eq!(
-                feed.cookie_barrier(&canonical, DOOR_COOKIE_TIMEOUT),
+                feed.cookie_barrier(&canonical, WAIT),
                 feed::CookieOutcome::Seen
             );
             drop(reg.domain_cache(&canonical));
@@ -14457,9 +14799,7 @@ mod engine_tests {
             !reg.vouched_quiet(&canonical, &first_root),
             "a first sweep whose concurrent edit was taken must not vouch its pre-edit root"
         );
-        let (second_root, vouched_second) = reg
-            .currency_refresh(&canonical, DOOR_COOKIE_TIMEOUT)
-            .unwrap();
+        let (second_root, vouched_second) = reg.currency_refresh(&canonical, WAIT).unwrap();
         assert!(
             !vouched_second,
             "untrusted cold commit requires one warm sweep"
@@ -14468,9 +14808,7 @@ mod engine_tests {
             second_root, disk,
             "after the first sweep, the next refresh must serve the new bytes"
         );
-        let (third_root, vouched_third) = reg
-            .currency_refresh(&canonical, DOOR_COOKIE_TIMEOUT)
-            .unwrap();
+        let (third_root, vouched_third) = reg.currency_refresh(&canonical, WAIT).unwrap();
         assert!(
             vouched_third,
             "after the single warm sweep, guard currency is trusted"

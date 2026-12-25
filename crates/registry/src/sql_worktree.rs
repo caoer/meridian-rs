@@ -2046,9 +2046,16 @@ mod tests {
         else {
             panic!("late v2 caller must be rejected as superseded after prewarm_sql");
         };
+        assert_eq!(
+            err.code,
+            wire::ErrorCode::WorkspaceBusy,
+            "expected WorkspaceBusy superseded rejection, got: {err:?}"
+        );
         assert!(
-            err.contains("newer generation"),
-            "expected superseded rejection, got: {err}"
+            err.message
+                .as_deref()
+                .is_some_and(|m| m.contains("generation advanced")),
+            "expected superseded rejection message, got: {err:?}"
         );
         assert_eq!(
             store.lock().unwrap().pin().unwrap().unwrap().fingerprint,

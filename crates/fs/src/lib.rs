@@ -4030,28 +4030,21 @@ impl DomainCache {
     /// `StatKey` equality, a settled pre-hold read with a captured watermark,
     /// a calibrated granule (`Calibration::Measured`), and
     /// `!stable::racy(&read.key, seen, granule_ns)`. Under
+    /// `calibration: None` (e.g. after `checkpoint::restore`),
     /// `Calibration::Unavailable`, an unsettled read, or a racy stamp, returns
-    /// `false` so the caller re-reads live bytes (never silent trust).
-    pub fn trusts_guarded_read(
-        &mut self,
-        root: &WorkspaceRoot,
-        read: &GuardedLeafRead,
-        live_meta: &fs::Metadata,
-    ) -> bool {
+    /// `false` so the caller re-reads live bytes. O(1): no I/O, no probe, no
+    /// sleeping under `Mutex<DomainCache>` (matching [`Self::records_member`]).
+    #[must_use]
+    pub fn trusts_guarded_read(&self, read: &GuardedLeafRead, live_meta: &fs::Metadata) -> bool {
         if read.key != StatKey::of(live_meta) {
             return false;
         }
-        let Some(seen) = read.seen else {
-            return false;
-        };
-        let dir = stable::meridian_dir(root);
-        let cal = self
-            .calibration
-            .get_or_insert_with(|| stable::calibrate(&dir));
-        let stable::Calibration::Measured { granule_ns } = *cal else {
-            return false;
-        };
-        !stable::racy(&read.key, seen, granule_ns)
+        match (&self.calibration, read.seen) {
+            (Some(stable::Calibration::Measured { granule_ns }), Some(seen)) => {
+                !stable::racy(&read.key, seen, *granule_ns)
+            }
+            _ => false,
+        }
     }
 
     /// The SPELLED §5.4 premise token at `scope` — [`Self::fold_at`]'s raw
@@ -7187,6 +7180,32 @@ pub fn stage_batch(
     expected_content: &[u8],
     candidate: &model::CandidateDocument,
 ) -> io::Result<StagedCommit> {
+    stage_batch_expected(
+        root,
+        content_path,
+        receipt_path,
+        batch,
+        expected_content,
+        None,
+        candidate,
+    )
+}
+
+/// [`stage_batch`] with an explicit byte pre-image for the receipt file
+/// (absent file ⇒ `&[]`): refuses [`write_conflict`] if the live receipt
+/// bytes changed in content even when the byte length stayed equal.
+///
+/// # Errors
+/// As [`stage_batch`].
+pub fn stage_batch_expected(
+    root: &WorkspaceRoot,
+    content_path: &Path,
+    receipt_path: Option<&Path>,
+    batch: &model::ValidatedBatch,
+    expected_content: &[u8],
+    expected_receipt: Option<&[u8]>,
+    candidate: &model::CandidateDocument,
+) -> io::Result<StagedCommit> {
     // Seam contract, enforced BEFORE any disk write (fail-loud).
     match (receipt_path, batch.receipt()) {
         (Some(rp), Some(_)) if rp == content_path => {
@@ -7233,7 +7252,7 @@ pub fn stage_batch(
     let (receipt, receipt_expected) = match (receipt_path, batch.receipt()) {
         (Some(rp), Some(append)) => {
             let receipt_dst = root.0.join(rp);
-            match stage_receipt(&receipt_dst, append) {
+            match stage_receipt(&receipt_dst, append, expected_receipt) {
                 Ok((staged, old)) => (Some(staged), Some(old)),
                 Err(e) => {
                     let _ = fs::remove_file(&content.tmp);
@@ -7254,7 +7273,8 @@ pub fn stage_batch(
 }
 
 /// Stage the receipt file: read its pre-batch bytes (missing ⇒ empty),
-/// reconcile the append span against them, and stage the appended bytes.
+/// reconcile the append span (and, when supplied, exact pre-image bytes)
+/// against them, and stage the appended bytes.
 /// Returns the staged handle plus the pre-image read (the commit's verify
 /// baseline). Factored out so content-temp cleanup on error has one site.
 ///
@@ -7262,13 +7282,14 @@ pub fn stage_batch(
 /// The append span was computed as `len..len` when the receipt line was
 /// rendered — against the receipt file as it stood THEN. A non-empty span is
 /// seam misuse (`InvalidInput`); an empty span whose offset no longer equals
-/// the live length means the receipt file moved between render and commit (an
-/// out-of-band append or truncation) — the typed [`write_conflict`] refusal,
-/// never a blind splice that would misplace the row (or panic on a shrunk
-/// file).
+/// the live length — or whose live bytes differ from `expected` even at the
+/// same length — means the receipt file moved between render and commit — the
+/// typed [`write_conflict`] refusal, never a blind splice that would diverge
+/// disk from the engine's memo and Delta.
 fn stage_receipt(
     receipt_dst: &Path,
     append: &model::ReceiptAppend,
+    expected: Option<&[u8]>,
 ) -> io::Result<(StagedFile, Vec<u8>)> {
     if append.span.start != append.span.end {
         return Err(io::Error::new(
@@ -7277,7 +7298,7 @@ fn stage_receipt(
         ));
     }
     let old = read_or_empty(receipt_dst)?;
-    if append.span.start != old.len() {
+    if append.span.start != old.len() || expected.is_some_and(|exp| old.as_slice() != exp) {
         return Err(write_conflict(receipt_dst));
     }
     let new = apply_spans(&old, std::iter::once((&append.span, append.text.as_str())));
@@ -7454,6 +7475,33 @@ impl StagedCommit {
         receipt_path: &Path,
         append: &model::ReceiptAppend,
     ) -> io::Result<()> {
+        self.attach_receipt_inner(root, receipt_path, append, None)
+    }
+
+    /// [`Self::attach_receipt`] verifying the live receipt file byte-for-byte
+    /// against `expected` (absent file ⇒ `&[]`) so a same-length outside edit
+    /// refuses [`write_conflict`] rather than diverging disk from the caller's
+    /// memo and Delta.
+    ///
+    /// # Errors
+    /// As [`Self::attach_receipt`].
+    pub fn attach_receipt_expected(
+        &mut self,
+        root: &WorkspaceRoot,
+        receipt_path: &Path,
+        append: &model::ReceiptAppend,
+        expected: &[u8],
+    ) -> io::Result<()> {
+        self.attach_receipt_inner(root, receipt_path, append, Some(expected))
+    }
+
+    fn attach_receipt_inner(
+        &mut self,
+        root: &WorkspaceRoot,
+        receipt_path: &Path,
+        append: &model::ReceiptAppend,
+        expected: Option<&[u8]>,
+    ) -> io::Result<()> {
         if self.receipt.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -7467,7 +7515,7 @@ impl StagedCommit {
                 "receipt_path equals content_path: the two-file commit would clobber (§6.5)",
             ));
         }
-        let (staged, old) = stage_receipt(&receipt_dst, append)?;
+        let (staged, old) = stage_receipt(&receipt_dst, append, expected)?;
         self.receipt = Some(staged);
         self.receipt_expected = Some(old);
         Ok(())
@@ -7971,7 +8019,37 @@ pub fn stage_set(
     members: &[SetMember<'_>],
     receipt: Option<(&Path, &model::ReceiptAppend)>,
 ) -> io::Result<StagedSet> {
-    validate_set_contract(members, receipt.map(|(rp, _)| rp))?;
+    stage_set_inner(
+        root,
+        members,
+        receipt.map(|(rp, append)| (rp, append, None)),
+    )
+}
+
+/// [`stage_set`] with an explicit byte pre-image for the receipt file (absent
+/// file ⇒ `&[]`): refuses [`write_conflict`] on any live byte change, even at
+/// the same length.
+///
+/// # Errors
+/// As [`stage_set`].
+pub fn stage_set_expected(
+    root: &WorkspaceRoot,
+    members: &[SetMember<'_>],
+    receipt: Option<(&Path, &model::ReceiptAppend, &[u8])>,
+) -> io::Result<StagedSet> {
+    stage_set_inner(
+        root,
+        members,
+        receipt.map(|(rp, append, expected)| (rp, append, Some(expected))),
+    )
+}
+
+fn stage_set_inner(
+    root: &WorkspaceRoot,
+    members: &[SetMember<'_>],
+    receipt: Option<(&Path, &model::ReceiptAppend, Option<&[u8]>)>,
+) -> io::Result<StagedSet> {
+    validate_set_contract(members, receipt.map(|(rp, _, _)| rp))?;
 
     let mut contents: Vec<StagedMember> = Vec::with_capacity(members.len());
     let discard_staged = |contents: &[StagedMember]| {
@@ -8035,7 +8113,7 @@ pub fn stage_set(
     }
 
     let receipt = match receipt {
-        Some((rp, append)) => match stage_receipt(&root.0.join(rp), append) {
+        Some((rp, append, expected)) => match stage_receipt(&root.0.join(rp), append, expected) {
             Ok((staged, old)) => Some((staged, old)),
             Err(e) => {
                 discard_staged(&contents);
@@ -8048,7 +8126,44 @@ pub fn stage_set(
     Ok(StagedSet { contents, receipt })
 }
 
+/// One pre-staged member for [`StagedSet::from_staged`], preserving the
+/// caller's request order across mixed edits and births.
+pub enum StagedEntry {
+    /// Replace an existing file (staged via [`stage_replace`]).
+    Replace(StagedReplace),
+    /// Birth a new file (staged via [`stage_create`] or
+    /// [`stage_create_if_parent_exists`]).
+    Create(StagedCreate),
+}
+
 impl StagedSet {
+    /// Assemble a [`StagedSet`] from caller-staged [`StagedEntry`] members in
+    /// request order, reusing [`Self::commit`]'s per-member pre-rename verify
+    /// and safe in-memory rollback. Unlike [`stage_set`], this admits any
+    /// non-empty batch (one or more members) and carries no receipt.
+    #[must_use]
+    pub fn from_staged(entries: Vec<StagedEntry>) -> Self {
+        let contents = entries
+            .into_iter()
+            .filter_map(|entry| match entry {
+                StagedEntry::Replace(mut replace) => Some(StagedMember {
+                    file: replace.file.take()?,
+                    pre_image: StagedPreImage::Bytes(std::mem::take(&mut replace.expected)),
+                    new_bytes: std::mem::take(&mut replace.new_bytes),
+                }),
+                StagedEntry::Create(mut create) => Some(StagedMember {
+                    file: create.file.take()?,
+                    pre_image: StagedPreImage::Absent,
+                    new_bytes: std::mem::take(&mut create.new_bytes),
+                }),
+            })
+            .collect();
+        Self {
+            contents,
+            receipt: None,
+        }
+    }
+
     /// Commit the set: verify every live destination still equals its
     /// pre-image (refuse [`write_conflict`] with nothing landed), then rename
     /// member order, receipt last, each compared once more right before its
@@ -8069,7 +8184,7 @@ impl StagedSet {
     /// [`Self::commit`] with `before_step` called ahead of each step: step `i`
     /// renames member `i`, the step after the last member renames the receipt.
     /// The tests put another writer's save between two renames through it.
-    fn commit_stepped(self, mut before_step: impl FnMut(usize)) -> io::Result<()> {
+    fn commit_stepped(mut self, mut before_step: impl FnMut(usize)) -> io::Result<()> {
         if let Err(conflict) = self.verify_pre_images() {
             self.discard();
             return Err(conflict);
@@ -8099,6 +8214,8 @@ impl StagedSet {
             self.discard();
             return Err(rollback_error(&e, &staged.dst, "receipt rename", &restore));
         }
+        self.contents.clear();
+        self.receipt = None;
         Ok(())
     }
 
@@ -8205,6 +8322,12 @@ impl StagedSet {
     }
 }
 
+impl Drop for StagedSet {
+    fn drop(&mut self) {
+        self.discard();
+    }
+}
+
 /// What an in-memory rollback managed to undo, for the loud error.
 #[derive(Default)]
 struct RestoreOutcome {
@@ -8217,8 +8340,10 @@ struct RestoreOutcome {
 /// The loud rollback error: names the rename that failed, what was restored,
 /// what was left to another writer, and — when a restore itself failed —
 /// exactly which files remain in their NEW state, so recovery is a statement,
-/// never a guess. A [`write_conflict`] stays one ([`is_write_conflict`]) unless
-/// a restore failed: "re-read and retry" is not the way out of that.
+/// never a guess. A [`write_conflict`] stays one ([`is_write_conflict`]) only
+/// when every already-renamed member was restored cleanly (`failed` and `left`
+/// both empty): "re-read and retry" is not the way out when a restore failed
+/// or another writer's save may already carry this set's edit.
 fn rollback_error(
     cause: &io::Error,
     dst: &Path,
@@ -8235,7 +8360,8 @@ fn rollback_error(
     if !restore.left.is_empty() {
         undone.push(format!(
             "Left as another writer saved them after this set had renamed them, so they may \
-             hold this set's edit too: {}.",
+             hold this set's edit too — inspect them before re-planning rather than blindly \
+             retrying: {}.",
             restore.left.join(", ")
         ));
     }
@@ -8251,16 +8377,23 @@ fn rollback_error(
         undone.push("No member had renamed yet — nothing landed.".to_string());
     }
     let undone = undone.join(" ");
-    if is_write_conflict(cause) && restore.failed.is_empty() {
+    if is_write_conflict(cause) && restore.failed.is_empty() && restore.left.is_empty() {
         return io::Error::other(WriteConflict {
             path: dst.to_path_buf(),
             undone: Some(undone),
         });
     }
+    let cause_summary = match write_conflict_path(cause) {
+        Some(path) => format!(
+            "{} changed on disk between validate and commit",
+            path.display()
+        ),
+        None => cause.to_string(),
+    };
     io::Error::new(
         cause.kind(),
         format!(
-            "commit failed at the {step} for `{}`: {cause}. {undone}",
+            "commit failed at the {step} for `{}`: {cause_summary}. {undone}",
             dst.display()
         ),
     )
@@ -9362,8 +9495,46 @@ mod tests {
                 fs::read_to_string(dir.path().join(receipt_rel())).unwrap(),
                 RECEIPT_OLD
             );
-            assert!(is_write_conflict(&err), "typed write-conflict, got {err:?}");
+            assert!(
+                !is_write_conflict(&err),
+                "left-to-other-writer rollback must not advise refresh/retry, got {err:?}"
+            );
+            assert!(
+                err.to_string()
+                    .contains("Left as another writer saved them"),
+                "error names the left file: {err}"
+            );
         }
+    }
+
+    /// Round 5 Row 8: when rollback leaves an already-renamed member as
+    /// another writer saved it (`restore.left` non-empty), returning typed
+    /// `WriteConflict` tells the caller `recovery: refresh` ("re-read and
+    /// retry") on the failing member alone, risking a double-apply on the left
+    /// file whose text may already hold this set's edit.
+    #[test]
+    fn rollback_leaving_saved_member_does_not_emit_refresh_re_read_and_retry() {
+        let (dir, root, rels) = set_workspace();
+        let births = [Path::new("notes/d2/a.md"), Path::new("notes/d3/b.md")];
+        let (plan, replaces, creates) = staged_with_rules(dir.path(), &root, &rels[0], births);
+        let err = plan
+            .into_set(replaces, creates)
+            .commit_stepped(|step| {
+                if step == 3 {
+                    fs::write(dir.path().join(content_rel()), OUTSIDE).unwrap();
+                    fs::write(dir.path().join(births[1]), OUTSIDE).unwrap();
+                }
+            })
+            .expect_err("taken birth refuses");
+        assert!(
+            !is_write_conflict(&err),
+            "partial-persistence rollback (left non-empty) must not map to refresh/re-read-and-retry: {err}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("Left as another writer saved them") && !msg.contains("re-read and retry"),
+            "error must name left file and not instruct blind retry: {msg}"
+        );
     }
 
     /// Another writer appends to the receipt file after the content rename,
@@ -9409,6 +9580,58 @@ mod tests {
                 assert!(!dir.path().join(rel).exists(), "{} is gone", rel.display());
             }
         }
+    }
+
+    #[test]
+    fn from_staged_rolls_back_on_mid_rename_outside_edit() {
+        use crate::{StagedEntry, StagedSet, write_conflict_path};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = WorkspaceRoot(tmp.path().to_path_buf());
+        fs::write(root.0.join("a.md"), b"# A\n\nbefore\n").unwrap();
+        fs::write(root.0.join("b.md"), b"# B\n\nbefore\n").unwrap();
+
+        let a_after = model::candidate_of_body("a.md", "# A\n\nafter\n".to_string());
+        let b_after = model::candidate_of_body("b.md", "# B\n\nafter\n".to_string());
+        let c_after = model::candidate_of_body("c.md", "# C\n\nborn\n".to_string());
+        let staged_a =
+            stage_replace(&root, Path::new("a.md"), b"# A\n\nbefore\n", &a_after).expect("stage a");
+        let staged_c = stage_create(&root, Path::new("c.md"), &c_after).expect("stage c");
+        let staged_b =
+            stage_replace(&root, Path::new("b.md"), b"# B\n\nbefore\n", &b_after).expect("stage b");
+
+        let set = StagedSet::from_staged(vec![
+            StagedEntry::Replace(staged_a),
+            StagedEntry::Create(staged_c),
+            StagedEntry::Replace(staged_b),
+        ]);
+        let b_path = root.0.join("b.md");
+        let err = set
+            .commit_stepped(|step| {
+                // After member 0 (a.md) and member 1 (c.md) have renamed, an
+                // outside writer saves b.md right before member 2 renames.
+                if step == 2 {
+                    fs::write(&b_path, "# B\n\noutside save\n").expect("outside");
+                }
+            })
+            .expect_err("mid-rename outside save must refuse write_conflict");
+
+        assert!(is_write_conflict(&err), "{err}");
+        assert_eq!(write_conflict_path(&err), Some(b_path.as_path()));
+        assert_eq!(
+            fs::read_to_string(root.0.join("a.md")).unwrap(),
+            "# A\n\nbefore\n",
+            "member 0 rolled back to its pre-image"
+        );
+        assert!(
+            !root.0.join("c.md").exists(),
+            "member 1 birth removed on rollback"
+        );
+        assert_eq!(
+            fs::read_to_string(&b_path).unwrap(),
+            "# B\n\noutside save\n",
+            "outside save on member 2 preserved"
+        );
     }
 
     /// Run `body` with `honest_sync_path` failing `fail` calls after letting
@@ -12614,7 +12837,7 @@ mod stable_trust_tests {
             seen: Some((newest_sec, mtime.1.max(ctime.1))),
         };
         assert!(
-            !cache.trusts_guarded_read(&root, &racy_read, &meta),
+            !cache.trusts_guarded_read(&racy_read, &meta),
             "same-tick guarded read must not be trusted from StatKey alone"
         );
 
@@ -12624,7 +12847,7 @@ mod stable_trust_tests {
             seen: None,
         };
         assert!(
-            !cache.trusts_guarded_read(&root, &unsettled, &meta),
+            !cache.trusts_guarded_read(&unsettled, &meta),
             "unsettled/spoiled guarded read must not be trusted"
         );
 
@@ -12634,7 +12857,7 @@ mod stable_trust_tests {
             seen: Some((newest_sec + 10, 0)),
         };
         assert!(
-            cache.trusts_guarded_read(&root, &aged_read, &meta),
+            cache.trusts_guarded_read(&aged_read, &meta),
             "guarded read aged clear of granule must be trusted when StatKey matches"
         );
 
@@ -12642,8 +12865,44 @@ mod stable_trust_tests {
             reason: "injected unavailable".into(),
         });
         assert!(
-            !cache.trusts_guarded_read(&root, &aged_read, &meta),
+            !cache.trusts_guarded_read(&aged_read, &meta),
             "Calibration::Unavailable must never trust StatKey"
+        );
+    }
+
+    /// PR #620 review P2 (`crates/fs/src/lib.rs`): `trusts_guarded_read` must
+    /// stay O(1) with zero I/O or calibration sleep under `Mutex<DomainCache>`.
+    /// When `calibration` is `None` (e.g. after `checkpoint::restore`), it must
+    /// return `false` without calibrating or touching `.meridian/`.
+    #[test]
+    fn trusts_guarded_read_with_no_calibration_returns_false_without_io() {
+        let (_tmp, root) = workspace(&[("notes/a.md", b"# A\n")]);
+        let abs = root.0.join("notes/a.md");
+        let meta = std::fs::symlink_metadata(&abs).expect("stat");
+        let key = StatKey::of(&meta);
+        let (_, _, _, mtime, ctime) = key.raw_parts();
+        let newest_sec = mtime.0.max(ctime.0);
+
+        let cache = DomainCache::new();
+        assert!(cache.calibration.is_none());
+        assert!(!root.0.join(".meridian").exists());
+
+        let aged_read = super::GuardedLeafRead {
+            key,
+            digest: model::leaf_digest(b"# A\n"),
+            seen: Some((newest_sec + 10, 0)),
+        };
+        assert!(
+            !cache.trusts_guarded_read(&aged_read, &meta),
+            "uncalibrated cache must not trust StatKey"
+        );
+        assert!(
+            cache.calibration.is_none(),
+            "trusts_guarded_read must not calibrate under Mutex<DomainCache>"
+        );
+        assert!(
+            !root.0.join(".meridian").exists(),
+            "trusts_guarded_read must not touch .meridian/ under Mutex<DomainCache>"
         );
     }
 
