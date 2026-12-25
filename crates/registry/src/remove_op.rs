@@ -613,7 +613,7 @@ mod tests {
         );
         let checked = scan_resident_referrers(&engine, "target.md").unwrap();
         assert!(checked.counts.is_empty());
-        let after = host.controller().report();
+        let after = host.controller.report();
         assert_eq!(
             after.bodies, 0,
             "non-referring cold slots and unrelated lock holders must not be hydrated"

@@ -7526,6 +7526,9 @@ mod read_during_batch_apply_tests {
 
     #[test]
     fn slow_op_line_includes_actor_and_escapes_non_graphic_chars() {
+        use super::{SLOW_OP_LOG, SlowOpMeta, slow_op_line};
+        use std::time::UNIX_EPOCH;
+
         let ledger = timing::op::begin();
         let line_with_actor = slow_op_line(
             "remove",
