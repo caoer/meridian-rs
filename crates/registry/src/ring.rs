@@ -1504,7 +1504,13 @@ impl<'a> DoorPlane<'a> {
                 {
                     return false; // The premise checker reports scope_unresolved.
                 }
-                std::fs::symlink_metadata(self.ws_root.0.join(scope)).is_ok_and(|m| m.is_dir())
+                match std::fs::symlink_metadata(self.ws_root.0.join(scope)) {
+                    Ok(meta) => !meta.is_file(),
+                    Err(e) => {
+                        e.kind() != std::io::ErrorKind::NotFound
+                            || scope.extension().is_none_or(|ext| ext != "md")
+                    }
+                }
             });
         if broad {
             // Observation has two waits, the cookie and the memo.
@@ -1519,13 +1525,16 @@ impl<'a> DoorPlane<'a> {
         Ok(self)
     }
 
-    /// The run plane's delta-mint bracket opening (`delta_sink`): tries a
+    /// The run/script/birth plane's delta-mint bracket opening: tries a
     /// bounded vouched probe ([`Registry::door_observation_vouched`]) so any
     /// bash-step edit is folded into the memo in milliseconds when the feed is
     /// healthy, and NEVER falls back to a full-corpus `door_floor_sweep` under
     /// `.meridian/write.lock` when the cookie is unproven or the feed is in
     /// doubt (preventing multi-minute `door.floor.cookie_unproven` write-lock
-    /// holds). Settles small deltas onto the memo head via [`WorkspaceRing::settle`].
+    /// holds). Passes any `guard_feed` and `deadline` captured by
+    /// [`Self::prepare_guards`] to [`WorkspaceRing::settle`] so broad guards
+    /// still absorb queued feed events and refuse `WouldBlock` on pending
+    /// losses even when the cookie misses or the stream is unordered.
     ///
     /// # Errors
     /// [`WorkspaceRing::settle`]'s refusal.
@@ -1542,7 +1551,12 @@ impl<'a> DoorPlane<'a> {
         }
         #[cfg(test)]
         park(&self.ring.pause_after_door_observation);
-        self.ring.settle(self.ws_root, self.cache, None, None)
+        self.ring.settle(
+            self.ws_root,
+            self.cache,
+            self.guard_feed.as_deref(),
+            self.deadline,
+        )
     }
 
     /// The write door's commit-instant chain head (C1 Option 1, SA R2714):
@@ -2417,6 +2431,150 @@ mod tests {
         );
         assert_eq!(ring.seq(), seq_before + 1);
         assert_eq!(ring.state().watch.root(), Some(&int_root));
+    }
+
+    #[test]
+    fn guarded_observe_applies_pending_edit_when_cookie_misses() {
+        use run::executor::BirthDoor as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = workspace(tmp.path(), &[("a.md", "# A\n"), ("b.md", "# B\n")]);
+        let reg = registry_in(tmp.path());
+        reg.register(&ws.0);
+        let ring = WorkspaceRing::new(&ws);
+        let (guard, _) = ring.prime(&ws, &reg).unwrap();
+
+        // Force cookie miss (`CookieUnproven`) by blocking `.meridian/cookies`.
+        let blocker = ws.0.join(crate::feed::COOKIE_DIR);
+        let _ = std::fs::remove_dir_all(&blocker);
+        std::fs::create_dir_all(blocker.parent().unwrap()).unwrap();
+        std::fs::write(&blocker, "").unwrap();
+
+        let cache = reg.domain_cache(&ws.0);
+        let plane = DoorPlane::new(&reg, &ws, &ring, &cache)
+            .prepare_guards(Some(&guard), &[], None)
+            .unwrap();
+        let sweeps_before = cache.lock().unwrap().sweeps();
+
+        // Outside edit lands between unlocked `prepare_guards` and under-lock `observe`.
+        write(&ws.0, "b.md", "# B edited after prepare_guards\n");
+        assert!(reg.note_dirty(&ws.0, &[std::path::PathBuf::from("b.md")]));
+
+        let head = plane.observe().unwrap();
+        let sweeps_after = cache.lock().unwrap().sweeps();
+        assert_eq!(
+            sweeps_after, sweeps_before,
+            "DoorPlane::observe must not run a full-corpus floor sweep under write.lock"
+        );
+        assert_ne!(
+            head.0, guard.0,
+            "guarded DoorPlane::observe must apply queued feed edits even when the cookie misses"
+        );
+
+        // End-to-end BirthDoor::create with stale `if_root` must refuse `RootMismatch`
+        // when the cookie misses and an outside edit lands between `prepare_guards` and flock.
+        let sink = crate::delta_sink::RingSink::new(&reg, &ws.0);
+        let live_ring = reg.ring(&ws.0);
+        let (announced, resume) = live_ring.pause_next_door_observation();
+        let args = wire_serve::write::CreateArgs {
+            id: None,
+            path: wire::Path("born.md".to_owned()),
+            body: "# Born\n".to_owned(),
+            actor: None,
+            now: None,
+            if_root: Some(Root(head.0)),
+            dry: false,
+            fields: std::collections::BTreeMap::new(),
+            props: std::collections::BTreeMap::new(),
+        };
+        let result = std::thread::scope(|scope| {
+            let door = scope.spawn(|| sink.create(&ws, &args));
+            announced
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+            write(&ws.0, "b.md", "# B edited again mid-birth\n");
+            assert!(reg.note_dirty(&ws.0, &[std::path::PathBuf::from("b.md")]));
+            resume.send(()).unwrap();
+            door.join().unwrap()
+        });
+        let err = result.expect_err("BirthDoor::create must refuse stale if_root on cookie miss");
+        assert_eq!(err.code, ErrorCode::RootMismatch);
+        assert!(
+            !ws.0.join("born.md").exists(),
+            "refused BirthDoor::create must not create the target file"
+        );
+    }
+
+    #[test]
+    fn guarded_observe_refuses_would_block_on_pending_loss_when_cookie_misses() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = workspace(tmp.path(), &[("a.md", "# A\n"), ("b.md", "# B\n")]);
+        let reg = registry_in(tmp.path());
+        reg.register(&ws.0);
+        let ring = WorkspaceRing::new(&ws);
+        let (guard, _) = ring.prime(&ws, &reg).unwrap();
+
+        let blocker = ws.0.join(crate::feed::COOKIE_DIR);
+        let _ = std::fs::remove_dir_all(&blocker);
+        std::fs::create_dir_all(blocker.parent().unwrap()).unwrap();
+        std::fs::write(&blocker, "").unwrap();
+
+        let cache = reg.domain_cache(&ws.0);
+        let plane = DoorPlane::new(&reg, &ws, &ring, &cache)
+            .prepare_guards(Some(&guard), &[], None)
+            .unwrap();
+        let sweeps_before = cache.lock().unwrap().sweeps();
+
+        // Feed loss occurs between unlocked `prepare_guards` and under-lock `observe`.
+        cache.lock().unwrap().feed_gen().note_loss("test-overflow");
+
+        let err = plane
+            .observe()
+            .expect_err("pending feed loss with broad guard must refuse WouldBlock");
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(cache.lock().unwrap().sweeps(), sweeps_before);
+    }
+
+    #[test]
+    fn guarded_observe_applies_pending_edit_for_folder_premise_when_cookie_misses() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = workspace(
+            tmp.path(),
+            &[("area/a.md", "# A\n"), ("area/b.md", "# B\n")],
+        );
+        let reg = registry_in(tmp.path());
+        reg.register(&ws.0);
+        let ring = WorkspaceRing::new(&ws);
+        let (guard, _) = ring.prime(&ws, &reg).unwrap();
+
+        let blocker = ws.0.join(crate::feed::COOKIE_DIR);
+        let _ = std::fs::remove_dir_all(&blocker);
+        std::fs::create_dir_all(blocker.parent().unwrap()).unwrap();
+        std::fs::write(&blocker, "").unwrap();
+
+        let cache = reg.domain_cache(&ws.0);
+        let premise = wire_serve::guard::Premise {
+            scope: Some(std::path::PathBuf::from("area")),
+            value: wire_serve::guard::PremiseValue::Absent,
+        };
+        let plane = DoorPlane::new(&reg, &ws, &ring, &cache)
+            .prepare_guards(None, &[premise], None)
+            .unwrap();
+        let sweeps_before = cache.lock().unwrap().sweeps();
+
+        write(
+            &ws.0,
+            "area/b.md",
+            "# B edited after folder prepare_guards\n",
+        );
+        assert!(reg.note_dirty(&ws.0, &[std::path::PathBuf::from("area/b.md")]));
+
+        let head = plane.observe().unwrap();
+        assert_eq!(cache.lock().unwrap().sweeps(), sweeps_before);
+        assert_ne!(
+            head.0, guard.0,
+            "folder-guarded DoorPlane::observe must apply queued feed edits on cookie miss"
+        );
     }
 }
 
