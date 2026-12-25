@@ -70,28 +70,57 @@ impl<'a> RingSink<'a> {
             .clone()
     }
 
-    /// The ring and the memo the next commit goes through, the memo borrowed
-    /// bounded as a write door borrows it (`server::write_door_memo`).
-    ///
-    /// A run can outlive an eviction of its workspace. Once another memo is
-    /// published, the run takes that one and its ring. Until then it keeps its
-    /// own: an entry would be led under the executor's flock.
-    fn open(
+    /// Resolve `(ring, memo)` as one published pair and fill a cold memo
+    /// BEFORE `.meridian/write.lock` is taken, so [`DeltaSink::opening`] under
+    /// the flock never leads a cold entry or walks the corpus.
+    fn prepare_pair(&self, root: &fs::WorkspaceRoot) -> std::io::Result<()> {
+        let held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(cache) = &held.cache
+            && self.registry.is_published_pair(&root.0, &held.ring, cache)
+        {
+            let cache = Arc::clone(cache);
+            drop(held);
+            self.registry.ensure_memo_filled(
+                &root.0,
+                &cache,
+                crate::registry::DOOR_COOKIE_TIMEOUT,
+            )?;
+            return Ok(());
+        }
+        drop(held);
+        let (ring, cache) = self.registry.door_pair_within(
+            &root.0,
+            Some(crate::registry::DOOR_COOKIE_TIMEOUT),
+            false,
+        )?;
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        held.ring = ring;
+        held.cache = Some(cache);
+        Ok(())
+    }
+
+    /// Resolve the workspace's published `(ring, memo)` pair UNDER
+    /// `.meridian/write.lock`, without ever leading a cold entry or walking
+    /// the corpus.
+    fn open_under_flock(
         &self,
         root: &fs::WorkspaceRoot,
-    ) -> std::io::Result<(Arc<WorkspaceRing>, Arc<Mutex<fs::DomainCache>>)> {
+    ) -> std::io::Result<crate::registry::DoorPair> {
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(cache) = &held.cache {
-            if !self.registry.replaced(&root.0, cache) {
-                return Ok((Arc::clone(&held.ring), Arc::clone(cache)));
-            }
-            held.ring = self.registry.ring(&root.0);
+        if let Some(cache) = &held.cache
+            && self.registry.is_published_pair(&root.0, &held.ring, cache)
+        {
+            return Ok((Arc::clone(&held.ring), Arc::clone(cache)));
         }
-        let cache = self
-            .registry
-            .domain_cache_within(&root.0, crate::registry::DOOR_COOKIE_TIMEOUT)?;
+        let Some((ring, cache)) = self.registry.published_pair(&root.0) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "workspace has no published ring/memo pair under write.lock",
+            ));
+        };
+        held.ring = Arc::clone(&ring);
         held.cache = Some(Arc::clone(&cache));
-        Ok((Arc::clone(&held.ring), cache))
+        Ok((ring, cache))
     }
 }
 
@@ -149,9 +178,13 @@ fn overlay_and_prepare<'a>(
 }
 
 impl DeltaSink for RingSink<'_> {
+    fn prepare(&self, root: &fs::WorkspaceRoot) -> std::io::Result<()> {
+        self.prepare_pair(root)
+    }
+
     fn opening(&self, root: &fs::WorkspaceRoot) -> std::io::Result<model::MerkleRoot> {
-        let (ring, cache) = self.open(root)?;
-        DoorPlane::new(self.registry, root, &ring, &cache).observe()
+        let (ring, cache) = self.open_under_flock(root)?;
+        DoorPlane::published(self.registry, root, &ring, &cache).observe()
     }
 
     fn committed(&self, root: &fs::WorkspaceRoot, facts: &CommitFacts<'_>) {
@@ -237,12 +270,11 @@ impl run::executor::BirthDoor for RingSink<'_> {
         root: &fs::WorkspaceRoot,
         args: &wire_serve::write::CreateArgs,
     ) -> Result<wire_serve::write::CreateOutcome, Box<wire::ErrorBody>> {
-        let ring = self.registry.ring(&root.0);
-        let cache = self
+        let (ring, cache) = self
             .registry
-            .domain_cache_within(&root.0, crate::registry::DOOR_COOKIE_TIMEOUT)
+            .door_pair_within(&root.0, Some(crate::registry::DOOR_COOKIE_TIMEOUT), true)
             .map_err(|e| wire_serve::write::door_memo_refusal(&e))?;
-        let plane = DoorPlane::new(self.registry, root, &ring, &cache);
+        let plane = DoorPlane::published(self.registry, root, &ring, &cache);
         let observe = || plane.observe();
         let sql_world = crate::mw_sql::ResidentSql::new(self.registry, &root.0, &cache);
         wire_serve::write::create_with_cache(

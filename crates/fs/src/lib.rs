@@ -1057,6 +1057,45 @@ fn dequeue_ticket(state: &mut WaitState, stripe: &WaitStripe, addr: usize, ticke
     }
 }
 
+#[cfg(test)]
+pub(crate) struct TestQueuedWaiter {
+    stripe: &'static WaitStripe,
+    addr: usize,
+    ticket: u64,
+}
+
+#[cfg(test)]
+impl Drop for TestQueuedWaiter {
+    fn drop(&mut self) {
+        let mut state = self
+            .stripe
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        dequeue_ticket(&mut state, self.stripe, self.addr, self.ticket);
+    }
+}
+
+/// Deterministically park a queued ticket on `mutex`'s wait stripe without
+/// holding `mutex` itself, modeling the window between an unlock and the front
+/// waiter waking up.
+#[cfg(test)]
+pub(crate) fn enqueue_parked_waiter_for_test<T>(mutex: &std::sync::Mutex<T>) -> TestQueuedWaiter {
+    let addr = std::ptr::from_ref(mutex).addr();
+    let stripe = wait_stripe(addr);
+    let mut state = stripe.state.lock().unwrap_or_else(PoisonError::into_inner);
+    let ticket = state.next_ticket;
+    state.next_ticket = state.next_ticket.wrapping_add(1);
+    state.queues.entry(addr).or_default().push_back(ticket);
+    stripe.waiters.fetch_add(1, Ordering::SeqCst);
+    drop(state);
+    TestQueuedWaiter {
+        stripe,
+        addr,
+        ticket,
+    }
+}
+
 fn lock_memo_queued<T>(
     mutex: &std::sync::Mutex<T>,
     budget: Option<std::time::Duration>,
@@ -1107,6 +1146,12 @@ fn lock_memo_queued<T>(
                 .saturating_duration_since(std::time::Instant::now())
                 .is_zero()
         {
+            if let Some(guard) = try_lock_adopted(mutex) {
+                break Ok(MemoGuard {
+                    guard: Some(guard),
+                    stripe,
+                });
+            }
             break Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 format!("the mutex stayed held for the whole {budget:?} budget"),
@@ -1721,7 +1766,9 @@ pub struct PartialSweep {
     guard: SweepGuard,
 }
 
-fn is_caller_left(err: &io::Error) -> bool {
+/// True when `err` is the `ConnectionAborted` carrying [`caller::Gone::Left`].
+#[must_use]
+pub fn is_caller_left(err: &io::Error) -> bool {
     err.kind() == io::ErrorKind::ConnectionAborted
         && err
             .get_ref()
@@ -2295,18 +2342,27 @@ impl DomainCache {
     }
 
     fn retain_partial_leaves(&mut self, moved: Vec<(PathBuf, LeafSeen)>) {
-        let mut kept = false;
         for (rel, entry) in moved {
             if entry.seen.is_none() {
                 continue;
             }
-            self.tree.set_leaf(&rel, entry.digest);
             self.insert_leaf_entry(rel, entry, false);
-            kept = true;
         }
-        if kept {
-            self.served = None;
+    }
+
+    fn index_retained_leaves(&mut self, stamp_seq: Option<u64>, skip: Option<&Overlaid>) -> bool {
+        let mut advanced = false;
+        for (rel, entry) in self.leaves.iter() {
+            if skip.is_some_and(|s| s.holds(rel)) {
+                continue;
+            }
+            let set = self.tree.set_leaf(rel, entry.digest);
+            if set && let Some(seq) = stamp_seq {
+                self.tree.stamp_chain(rel, seq);
+            }
+            advanced |= set;
         }
+        advanced
     }
 
     /// Attempt to commit an unlocked [`RootSweepOutput`] back into this memo
@@ -2426,7 +2482,8 @@ impl DomainCache {
         moved: Vec<(PathBuf, LeafSeen)>,
         skip: Option<&Overlaid>,
     ) -> bool {
-        let bulk = vanished.len().saturating_add(moved.len()) > LEAF_LOG_CAP;
+        let had_retained = self.scope_seen.is_none() && !self.leaves.is_empty();
+        let bulk = had_retained || vanished.len().saturating_add(moved.len()) > LEAF_LOG_CAP;
         let record_log = !bulk;
         let mut advanced = false;
         let stamp_seq = self.stamps.as_ref().map(|s| (s.clock)() + 1);
@@ -2453,6 +2510,9 @@ impl DomainCache {
             }
             advanced |= set;
             self.insert_leaf_entry(rel, entry, record_log);
+        }
+        if had_retained {
+            advanced |= self.index_retained_leaves(stamp_seq, skip);
         }
         if bulk {
             self.reset_leaf_log();
@@ -2517,7 +2577,7 @@ impl DomainCache {
     /// the in-flight sweep never commits a stale intermediate observation.
     /// No-op with zero allocation when no unlocked sweep is active.
     pub fn note_concurrent_path(&mut self, rel: &Path) {
-        if self.active_sweeps.load(Ordering::Acquire) > 0 {
+        if self.scope_seen.is_some() && self.active_sweeps.load(Ordering::Acquire) > 0 {
             self.record_overlay_path(rel);
         }
     }
@@ -2786,7 +2846,8 @@ impl DomainCache {
         // clock read serves the pass — every stamped value is one past the
         // tip as of the pass, which stays strictly greater than any token
         // minted before the change was absorbed.
-        let bulk = vanished.len().saturating_add(moved.len()) > LEAF_LOG_CAP;
+        let had_retained = self.scope_seen.is_none() && !self.leaves.is_empty();
+        let bulk = had_retained || vanished.len().saturating_add(moved.len()) > LEAF_LOG_CAP;
         let record_log = !bulk;
         let mut advanced = false;
         let stamp_seq = self.stamps.as_ref().map(|s| (s.clock)() + 1);
@@ -2807,6 +2868,9 @@ impl DomainCache {
             }
             advanced |= set;
             self.insert_leaf_entry(rel, entry, record_log);
+        }
+        if had_retained {
+            advanced |= self.index_retained_leaves(stamp_seq, None);
         }
         if bulk {
             self.reset_leaf_log();
@@ -12671,6 +12735,9 @@ mod stable_trust_tests {
             .map(|(p, b)| (p.as_str(), b.as_slice()))
             .collect();
         let (_tmp, root) = workspace(&borrowed);
+        // Settle stamps past a ms-class filesystem granule so retained reads
+        // clear `stable::racy`.
+        std::thread::sleep(std::time::Duration::from_millis(30));
 
         let mut cache = DomainCache::new();
         let trust = cache.trust_context(&root);
@@ -12739,6 +12806,9 @@ mod stable_trust_tests {
             .map(|(p, b)| (p.as_str(), b.as_slice()))
             .collect();
         let (_tmp, root) = workspace(&borrowed);
+        // Settle stamps past a ms-class filesystem granule so retained reads
+        // clear `stable::racy`.
+        std::thread::sleep(std::time::Duration::from_millis(30));
 
         let mut cache = DomainCache::new();
         let scope = crate::domain::Scope::load(&root).unwrap();
@@ -12841,5 +12911,52 @@ mod stable_trust_tests {
             cache.root_moves_plan(&chain),
             RootMovesPlan::Fallback(_)
         ));
+    }
+
+    /// Round 5 Row 2: a touch or equal rewrite of a retained leaf during the
+    /// next first sweep must not bump `mut_seq` without a baseline and force
+    /// `try_commit_root_sweep` to discard the whole sweep as `Retry`.
+    #[test]
+    fn touch_or_equal_rewrite_of_retained_leaf_does_not_drop_first_sweep() {
+        let (_tmp, root) = workspace(&[("f00.md", b"# Zero\n"), ("f01.md", b"# One\n")]);
+        // Settle stamps past a ms-class filesystem granule.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+
+        let mut cache = DomainCache::new();
+        let trust = cache.trust_context(&root);
+        let seen = trust.record_seen();
+        assert!(seen.is_some());
+        let rel = PathBuf::from("f00.md");
+        let key = StatKey::of_path(&root.0.join(&rel)).unwrap().unwrap();
+        let digest = model::leaf_digest(b"# Zero\n");
+        cache.retain_partial_leaves(vec![(rel.clone(), LeafSeen { key, digest, seen })]);
+
+        // No baseline has landed yet, so `fold_at` must not expose retained
+        // leaves as observed baseline state.
+        assert_eq!(cache.fold_at(&rel), Ok(crate::resident::ScopeFold::Absent));
+
+        let scope = crate::domain::Scope::load(&root).unwrap();
+        let prep = cache.prepare_root_sweep(&root, scope);
+        let out = prep.run(&root).unwrap();
+
+        // Even if a caller calls `note_concurrent_path` while no baseline has
+        // landed, the first sweep must commit instead of answering `Retry`.
+        cache.note_concurrent_path(&rel);
+        let committed = cache.try_commit_root_sweep(out).unwrap();
+        match committed {
+            crate::SweepCommit::Committed(root_after) => {
+                assert_eq!(
+                    cache.leaves_read(),
+                    1,
+                    "only the unretained file should be read on the first sweep"
+                );
+                assert_eq!(root_after, crate::domain_snapshot(&root).unwrap().1);
+            }
+            crate::SweepCommit::Retry => {
+                panic!(
+                    "first sweep was dropped as Retry after equal-rewrite touch on retained leaf"
+                )
+            }
+        }
     }
 }
