@@ -792,12 +792,21 @@ pub(crate) fn call_through_retries_bounded(
         }
         if !voiced && waited >= RETRY_VOICE_AFTER {
             voiced = true;
-            eprintln!(
-                "mrd: the resident daemon is still building {} and answers `retry`; waiting \
-                 for it (up to {}s) — the corpus is not built in-process beside it.",
-                workspace.display(),
-                registry::wedge::WEDGE_CAP.as_secs()
-            );
+            if max_non_warming_tries.is_some() {
+                eprintln!(
+                    "mrd: the resident daemon is still busy or building {} and answers `retry`; \
+                     waiting for it (up to {}s).",
+                    workspace.display(),
+                    registry::wedge::WEDGE_CAP.as_secs()
+                );
+            } else {
+                eprintln!(
+                    "mrd: the resident daemon is still building {} and answers `retry`; waiting \
+                     for it (up to {}s) — the corpus is not built in-process beside it.",
+                    workspace.display(),
+                    registry::wedge::WEDGE_CAP.as_secs()
+                );
+            }
         }
         std::thread::sleep(RETRY_POLL);
     }

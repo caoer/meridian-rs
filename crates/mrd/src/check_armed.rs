@@ -271,9 +271,10 @@ impl PendingQueries {
     /// Evaluate every firing query over `worktree` through `checkout`, a held
     /// checkout of the same repository (`wire-contract.md` § A.11.1).
     /// Retry-class refusals are waited out within their bound
-    /// ([`DaemonSession::call_worktree`]); `over_limit`, a non-retry refusal, a
-    /// spent retry bound, a held-store memory refusal, or a lost exchange falls
-    /// back to [`DaemonEval::NotHeld`] with one stderr line naming the cause.
+    /// ([`DaemonSession::call_worktree`]); `over_limit` falls back silently to
+    /// [`DaemonEval::NotHeld`], while a non-retry refusal, spent retry bound,
+    /// held-store memory refusal, or lost exchange voices one stderr line
+    /// naming the cause before falling back.
     fn eval_over_checkout(
         mut self,
         session: DaemonSession,

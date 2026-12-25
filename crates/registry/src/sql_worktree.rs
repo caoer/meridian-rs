@@ -482,4 +482,42 @@ mod tests {
             "the store went back"
         );
     }
+
+    /// A statement that hits `DuckDB`'s shared-store memory limit inside
+    /// `serve_reading` must refuse as a wire `io_error` rather than returning
+    /// `ok: true` with `answers[].error` (which callers read as a rule finding
+    /// on the worktree).
+    #[test]
+    fn a_store_memory_refusal_in_serve_reading_returns_io_error() {
+        let home = tempfile::tempdir().unwrap();
+        let cache = home.path().join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let registry = Registry::new(
+            StateStore::new(home.path().join("state.json")),
+            cache,
+            Vec::new(),
+        );
+        let (held, wt) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let ws = workspace::canonicalize(held.path()).unwrap();
+        for root in [ws.as_path(), wt.path()] {
+            std::fs::write(root.join("a.md"), "# page\n").unwrap();
+        }
+        crate::sql_op::serve_warm(&registry, &ws, "SELECT 1").unwrap();
+
+        let reading = Reading::take(&registry, &ws, wt.path()).unwrap();
+        let query = [
+            "SELECT error('failed to allocate data of size 4.0 MiB (26.9 MiB/27.0 MiB used)')"
+                .to_owned(),
+        ];
+        let err = serve_reading(&registry, &ws, reading, &query, &|| false, None)
+            .expect_err("memory refusal must not come back as ok:true answers[].error");
+        assert_eq!(err.code, wire::ErrorCode::IoError);
+        assert!(
+            err.message
+                .as_deref()
+                .is_some_and(|m| m.contains("ran out of memory")),
+            "unexpected message: {:?}",
+            err.message
+        );
+    }
 }
