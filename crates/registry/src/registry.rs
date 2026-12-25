@@ -4076,7 +4076,7 @@ impl Registry {
     /// order every path holding both takes, so the pair is one published
     /// state. A memo with no live feed belongs to a workspace whose watcher
     /// start failed, which keeps the pre-feed semantics.
-    fn published_memo(&self, workspace: &Path) -> Option<Resident> {
+    pub(crate) fn published_memo(&self, workspace: &Path) -> Option<Resident> {
         let feeds = self.feeds.lock().unwrap_or_else(PoisonError::into_inner);
         let caches = self
             .domain_caches
@@ -4101,16 +4101,6 @@ impl Registry {
     ) -> Option<Arc<feed::WorkspaceFeed>> {
         let (published, feed) = self.published_memo(workspace)?;
         feed.filter(|_| Arc::ptr_eq(&published, cache))
-    }
-
-    /// Whether `cache` is the workspace's published memo.
-    pub(crate) fn publishes(
-        &self,
-        workspace: &Path,
-        cache: &Arc<Mutex<fs::DomainCache>>,
-    ) -> bool {
-        self.published_memo(workspace)
-            .is_some_and(|(published, _)| Arc::ptr_eq(&published, cache))
     }
 
     /// Whether another memo was published in place of `cache`.
