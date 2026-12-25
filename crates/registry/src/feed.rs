@@ -6730,7 +6730,7 @@ mod tests {
         assert_eq!(
             feed.cookie_barrier(
                 &elsewhere.path().canonicalize().unwrap(),
-                Duration::from_millis(120)
+                Duration::from_secs(2)
             ),
             CookieOutcome::Unproven
         );

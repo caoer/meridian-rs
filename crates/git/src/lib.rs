@@ -2311,13 +2311,17 @@ mod tests {
             let prog = sleeper.clone();
             let mut child = std::thread::spawn(move || {
                 let repo = Repo::at_with_program(&dir, &prog);
+                let give_up = Instant::now() + Duration::from_secs(30);
                 loop {
                     let mut cmd = repo.command();
                     cmd.stdout(Stdio::null()).stderr(Stdio::null());
                     match cmd.spawn() {
                         // A child another test forked while the script was
                         // open for writing holds it until that child execs.
-                        Err(error) if error.kind() == io::ErrorKind::ExecutableFileBusy => {
+                        Err(error)
+                            if error.kind() == io::ErrorKind::ExecutableFileBusy
+                                && Instant::now() < give_up =>
+                        {
                             std::thread::sleep(Duration::from_millis(5));
                         }
                         spawned => break spawned.expect("spawn sleeper"),
