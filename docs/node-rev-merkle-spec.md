@@ -646,7 +646,9 @@ engine-side.
     exchange of two directories names one of them as arrived first and as
     departed after, and an overflow loses the create behind a removal. So the
     disk decides. A watch that is still the kernel's watch on the directory at
-    the path stays, with the records under it. Any other goes, and a directory
+    the path stays, with the records under it. Where a directory above cannot be
+    searched the disk says nothing: the watch stays and the path is unwatched
+    until it can be read. Any other goes, and a directory
     there now is armed and enumerated as a re-armed one, ahead of the events of
     the same step. An unmount is a departure too: the kernel drops every watch
     on the filesystem that left, and the directory it covered is armed. A mount
