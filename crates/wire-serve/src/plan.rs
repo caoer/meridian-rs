@@ -1968,6 +1968,118 @@ mod tests {
         assert_eq!(text, "", "echo-only payload lowers to the empty write");
     }
 
+    /// Lower one `replace_section` on `title` and splice its `Put{content}`
+    /// into `raw` the way the kernel applies it: the heading line stays, the
+    /// bytes after its terminator through the section end are the text.
+    fn replace_section_applied(raw: &str, path: &[&str], body: &str) -> String {
+        let e = lower1(
+            raw,
+            PlanEdit::ReplaceSection {
+                hpath: path
+                    .iter()
+                    .map(|h| HpathSeg {
+                        h: (*h).into(),
+                        n: None,
+                    })
+                    .collect(),
+                body: body.into(),
+                rev: Some("cafebabecafebabe".into()),
+            },
+        )
+        .expect("lowers");
+        let (at, text) = put_text(&e);
+        assert_eq!(*at, PutAt::Content);
+        let d = doc(raw);
+        let span = model::resolve(
+            &d,
+            &model::Ref::Hpath(
+                path.iter()
+                    .map(|h| model::HpathSeg {
+                        h: (*h).into(),
+                        n: None,
+                    })
+                    .collect(),
+            ),
+        )
+        .expect("section resolves")
+        .span;
+        let cs = model::content_span(find_section(&d.root, span.start), raw.as_bytes());
+        format!("{}{text}{}", &raw[..cs.start], &raw[cs.end..])
+    }
+
+    fn find_section(node: &model::Node, start: usize) -> &model::Node {
+        if matches!(node.kind, model::NodeKind::Section { .. }) && node.span.start == start {
+            return node;
+        }
+        node.children
+            .iter()
+            .find_map(|c| {
+                (c.span.start <= start && start < c.span.end).then(|| find_section(c, start))
+            })
+            .expect("section node")
+    }
+
+    /// The span `^id` resolves to on the mint plane (the node the id keys).
+    fn anchor_host(raw: &str, id: &str) -> std::ops::Range<usize> {
+        model::resolve(&doc(raw), &model::Ref::Anchor(id.into()))
+            .expect("anchor resolves")
+            .span
+    }
+
+    /// (a) A block anchor on the line directly under the heading is the
+    /// heading's own id: `replace_section` keeps it there, flush under the
+    /// heading, whether the caller's body omits the anchor line or echoes it
+    /// back the way a read served it, and the id still keys the section.
+    #[test]
+    fn replace_section_keeps_anchor_directly_under_heading() {
+        let raw = "# Roster\n\n## Standing context\n^standing-context\n\n- first bullet\n\n## Gates\n\ng\n";
+        let before_host = anchor_host(raw, "standing-context");
+        for body in [
+            "- new bullet\n",
+            "^standing-context\n\n- new bullet\n",
+            "## Standing context\n^standing-context\n\n- new bullet\n",
+        ] {
+            let after = replace_section_applied(raw, &["Roster", "Standing context"], body);
+            assert_eq!(
+                after,
+                "# Roster\n\n## Standing context\n^standing-context\n\n- new bullet\n\n## Gates\n\ng\n",
+                "body {body:?}: heading through anchor line unchanged, no blank between them"
+            );
+            let host = anchor_host(&after, "standing-context");
+            assert_eq!(
+                host.start, before_host.start,
+                "body {body:?}: ^standing-context keys the same heading after the write"
+            );
+        }
+    }
+
+    /// (b) An anchor already separated from its heading by a blank line is
+    /// body content, as the caller sends it: kept as found, not attached.
+    #[test]
+    fn replace_section_keeps_detached_anchor_as_found() {
+        let raw = "# Roster\n\n## Standing context\n\n^standing-context\n\n- first bullet\n";
+        let after = replace_section_applied(
+            raw,
+            &["Roster", "Standing context"],
+            "^standing-context\n\n- new bullet\n",
+        );
+        assert_eq!(
+            after,
+            "# Roster\n\n## Standing context\n\n^standing-context\n\n- new bullet\n"
+        );
+    }
+
+    /// (c) No anchor under the heading: the § A.3 composition as before.
+    #[test]
+    fn replace_section_without_anchor_unchanged() {
+        let raw = "# Roster\n\n## Standing context\n\n- first bullet\n\n## Gates\n\ng\n";
+        let after = replace_section_applied(raw, &["Roster", "Standing context"], "- new bullet\n");
+        assert_eq!(
+            after,
+            "# Roster\n\n## Standing context\n\n- new bullet\n\n## Gates\n\ng\n"
+        );
+    }
+
     /// Property dance: ONE edit per key, each on its OWN `fm_key` — existing as
     /// `Put{all}` over its line, absent as `Put{upsert}` carrying the caller's
     /// raw value for the § A.6.3a door to encode. The identity a receipt reads
