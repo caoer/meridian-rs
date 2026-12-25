@@ -2522,6 +2522,9 @@ fn lock_current<'c>(
         let memo = fs::lock_within(cache, Some(budget))?;
         return Ok((memo, None));
     };
+    if feed.detect_root_lost() {
+        return Err(std::io::ErrorKind::WouldBlock.into());
+    }
     let apply = timing::op::phase("write.head.feed");
     let res = crate::registry::apply_pending_if_no_losses_and_lock_memo(
         &ws_root.0,
@@ -2670,6 +2673,9 @@ impl<'a> DoorPlane<'a> {
             Some((published, feed)) if Arc::ptr_eq(&published, self.cache) => feed,
             _ => return Err(std::io::ErrorKind::WouldBlock.into()),
         };
+        if feed.as_ref().is_some_and(|feed| feed.detect_root_lost()) {
+            return Err(std::io::ErrorKind::WouldBlock.into());
+        }
         *self
             .guard_feed
             .lock()
