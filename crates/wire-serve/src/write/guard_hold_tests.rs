@@ -2070,3 +2070,278 @@ fn splice_set_with_in_domain_receipt_absorbs_receipt_in_hold() {
     assert_eq!(text(&root, "area/second.md"), READ);
     assert_eq!(text(&root, "area/receipt.md"), outside);
 }
+
+/// PR #686 R2 P1 #1: a same-mount (non-barrier) commit rollback drops
+/// `Mutex<DomainCache>` on `BeforeRollback` before `restore_renamed` runs; if a
+/// concurrent reader observes the already-renamed file during rollback,
+/// `reconcile_memo_after_rollback` must STILL run (not be skipped because no
+/// `Barrier` fired) so neither `DomainCache` nor `served_mirror` retains the
+/// rolled-back state.
+#[test]
+fn non_barrier_rollback_reconciles_memo_and_mirror() {
+    let (_dir, root, cache) = ws();
+    std::fs::create_dir_all(root.0.join("a_receipts")).expect("mkdir a_receipts");
+    std::fs::write(root.0.join("a_receipts/log.md"), "# Receipts\n").expect("seed receipt");
+    let head = {
+        let mut memo = cache.lock().unwrap();
+        memo.root(&root).expect("seed");
+        memo.overlay_root().expect("root")
+    };
+    let observe = || Ok(head.clone());
+    let resident = Some(ResidentDoor {
+        cache: &cache,
+        observe: &observe,
+        sql_world: None,
+        feed: None,
+    });
+    let mut sp = args(Premise {
+        scope: None,
+        value: PremiseValue::Absent,
+    });
+    sp.premises.clear();
+    sp.force = true;
+    sp.receipt = Some(ReceiptAddr {
+        path: Path("a_receipts/log.md".into()),
+        anchor: "r-000101".into(),
+    });
+
+    let rename_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let memo_unlocked_in_rollback = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let rename_calls_h = Arc::clone(&rename_calls);
+    let memo_unlocked_h = Arc::clone(&memo_unlocked_in_rollback);
+    let cache_h = Arc::clone(&cache);
+    let root_h = root.clone();
+
+    let err = fs::with_before_rename(
+        move |dst| {
+            if dst.ends_with("area/target.md") {
+                let n = rename_calls_h.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n == 0 {
+                    // Forward rename of area/target.md is about to land; mutate
+                    // the receipt so same-mount verify_receipt fails and enters
+                    // BeforeRollback with NO prior Barrier.
+                    std::fs::write(
+                        root_h.0.join("a_receipts/log.md"),
+                        "# Receipts\n- outsider\n",
+                    )
+                    .expect("outsider receipt edit");
+                } else if n == 1 {
+                    // Rollback restore rename of area/target.md: BeforeRollback
+                    // has dropped Mutex<DomainCache>, and disk still holds the
+                    // renamed bytes. Simulate a concurrent reader observing them.
+                    if let Ok(mut memo) = cache_h.try_lock() {
+                        memo_unlocked_h.store(true, std::sync::atomic::Ordering::SeqCst);
+                        let _ = memo.root(&root_h).expect("reader root during rollback");
+                    }
+                }
+            }
+        },
+        || {
+            splice(&root, None, &sp, &[], resident)
+                .expect_err("outsider receipt edit must conflict and roll back")
+        },
+    );
+    assert_eq!(err.code, ErrorCode::WriteConflict, "{err:?}");
+    assert!(
+        memo_unlocked_in_rollback.load(std::sync::atomic::Ordering::SeqCst),
+        "BeforeRollback must drop Mutex<DomainCache> before restore_renamed"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.0.join("area/target.md")).unwrap(),
+        READ,
+        "area/target.md must be restored on disk"
+    );
+    let memo = cache.lock().unwrap();
+    assert_eq!(
+        memo.leaf_digest(std::path::Path::new("area/target.md")),
+        Some(model::leaf_digest(READ.as_bytes())),
+        "non-barrier rollback must reconcile area/target.md in DomainCache"
+    );
+    let mirrored = memo.served_mirror().read().unwrap().clone();
+    assert_eq!(
+        mirrored,
+        Some(head),
+        "non-barrier rollback must refresh served_mirror to the restored root"
+    );
+}
+
+/// PR #686 R2 P1 #2: `reconcile_memo_after_rollback` must refresh
+/// `served_mirror` (via `overlay_root()`) after re-absorbing restored leaves so
+/// lock-free readers (`mirrored_head` / `door.refuse_stale_root`) never see the
+/// rolled-back phantom root.
+#[test]
+fn cross_mount_receipt_rollback_refreshes_served_mirror() {
+    let (_dir, root, cache) = ws();
+    std::fs::create_dir_all(root.0.join("a_receipts")).expect("mkdir a_receipts");
+    std::fs::write(root.0.join("a_receipts/log.md"), "# Receipts\n").expect("seed receipt");
+    let head = {
+        let mut memo = cache.lock().unwrap();
+        memo.root(&root).expect("seed");
+        memo.overlay_root().expect("root")
+    };
+    let observe = || Ok(head.clone());
+    let resident = Some(ResidentDoor {
+        cache: &cache,
+        observe: &observe,
+        sql_world: None,
+        feed: None,
+    });
+    let mut sp = args(Premise {
+        scope: None,
+        value: PremiseValue::Absent,
+    });
+    sp.premises.clear();
+    sp.force = true;
+    sp.receipt = Some(ReceiptAddr {
+        path: Path("a_receipts/log.md".into()),
+        anchor: "r-000102".into(),
+    });
+
+    let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fired_h = Arc::clone(&fired);
+    let cache_h = Arc::clone(&cache);
+    let root_h = root.clone();
+    let head_h = head.clone();
+
+    let err = fs::with_force_cross_mount_receipt(|| {
+        fs::with_on_fsync_dir(
+            move |_dir| {
+                if !fired_h.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    // Concurrent reader observes renamed area/target.md into
+                    // DomainCache and stamps served_mirror with the phantom root.
+                    let phantom = cache_h.lock().unwrap().root(&root_h).expect("reader root");
+                    assert_ne!(phantom, head_h, "reader must observe phantom root");
+                    std::fs::write(
+                        root_h.0.join("a_receipts/log.md"),
+                        "# Receipts\n- outsider\n",
+                    )
+                    .expect("outsider receipt edit");
+                }
+            },
+            || {
+                splice(&root, None, &sp, &[], resident)
+                    .expect_err("outsider receipt edit must conflict and roll back")
+            },
+        )
+    });
+    assert_eq!(err.code, ErrorCode::WriteConflict, "{err:?}");
+    let mirrored = cache.lock().unwrap().served_mirror().read().unwrap().clone();
+    assert_eq!(
+        mirrored,
+        Some(head),
+        "reconcile_memo_after_rollback must update served_mirror off the rolled-back phantom root"
+    );
+}
+
+/// PR #686 R2 P1 #2 (scope case): when a rolled-back commit touched
+/// `meridian/domain.md` and a concurrent reader observed the rolled-back scope
+/// (pruning previously attested leaves), `reconcile_memo_after_rollback` must
+/// re-observe the restored scope so domain membership and `served_mirror` both
+/// return to the pre-commit state.
+#[test]
+fn domain_config_rollback_restores_scope_and_mirror() {
+    let (_dir, root, cache) = ws();
+    std::fs::create_dir_all(root.0.join("a_receipts")).expect("mkdir a_receipts");
+    std::fs::write(root.0.join("a_receipts/log.md"), "# Receipts\n").expect("seed receipt");
+    let head = {
+        let mut memo = cache.lock().unwrap();
+        memo.root(&root).expect("seed");
+        memo.overlay_root().expect("root")
+    };
+    let observe = || Ok(head.clone());
+    let door = door_cache(
+        &root,
+        Some(ResidentDoor {
+            cache: &cache,
+            observe: &observe,
+            sql_world: None,
+            feed: None,
+        }),
+    );
+
+    let cfg_path = Path(fs::domain::DOMAIN_CONFIG_PATH.into());
+    let born_path = Path("area/born.md".into());
+    let receipt_path = Path("a_receipts/log.md".into());
+    let narrowed_raw = "---\nignore:\n  - \"area/**\"\n---\n\n# Domain\n\nbody.\n";
+    let append = model::ReceiptAppend {
+        span: model::ByteSpan { start: 11, end: 11 },
+        text: "- r-000103 test\n".into(),
+    };
+    let req = CommitSetRequest {
+        entries: vec![
+            CommitSetEntry::Birth {
+                content_path: cfg_path.0.clone(),
+                body: narrowed_raw.into(),
+            },
+            CommitSetEntry::Birth {
+                content_path: born_path.0.clone(),
+                body: "# Born\n".into(),
+            },
+        ],
+        receipt: Some((receipt_path.0.clone(), append)),
+        actor: Some("agent:test".into()),
+        now: Some("2026-12-25T23:45:00Z".into()),
+        promotion: None,
+    };
+
+    let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fired_h = Arc::clone(&fired);
+    let cache_h = Arc::clone(&cache);
+    let root_h = root.clone();
+
+    let err = fs::with_force_cross_mount_receipt(|| {
+        fs::with_on_fsync_dir(
+            move |_dir| {
+                if !fired_h.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    // Concurrent reader observes the newly born meridian/domain.md
+                    // (which ignores area/**) during the barrier, pruning
+                    // area/target.md from DomainCache and updating served_mirror.
+                    let mut memo = cache_h.lock().unwrap();
+                    let _ = memo.root(&root_h).expect("reader root with narrowed scope");
+                    assert!(
+                        memo.leaf_digest(std::path::Path::new("area/target.md"))
+                            .is_none(),
+                        "reader must have pruned area/target.md under the narrowed scope"
+                    );
+                    std::fs::write(
+                        root_h.0.join("a_receipts/log.md"),
+                        "# Receipts\n- outsider\n",
+                    )
+                    .expect("outsider receipt edit");
+                }
+            },
+            || {
+                let flock = fs::WriteLock::acquire(&root).expect("flock");
+                let admission = Admission {
+                    door: &door,
+                    guards: Guards {
+                        if_root: None,
+                        premises: &[],
+                    },
+                    targets: vec![&cfg_path, &born_path, &receipt_path],
+                };
+                match commit_set(None, &flock, &req, &Root(head.0.clone()), admission, None) {
+                    Ok(_) => panic!("outsider receipt edit must conflict and roll back"),
+                    Err(e) => e,
+                }
+            },
+        )
+    });
+    assert!(matches!(err, super::CommitSetError::Io(_)), "{err:?}");
+    assert!(
+        !root.0.join(fs::domain::DOMAIN_CONFIG_PATH).exists(),
+        "meridian/domain.md birth must be rolled back on disk"
+    );
+    let memo = cache.lock().unwrap();
+    assert_eq!(
+        memo.leaf_digest(std::path::Path::new("area/target.md")),
+        Some(model::leaf_digest(READ.as_bytes())),
+        "reconcile_memo_after_rollback must restore domain membership after domain config rollback"
+    );
+    let mirrored = memo.served_mirror().read().unwrap().clone();
+    assert_eq!(
+        mirrored,
+        Some(head),
+        "reconcile_memo_after_rollback must restore served_mirror after domain config rollback"
+    );
+}

@@ -8511,7 +8511,7 @@ impl Drop for PendingDirSyncs {
 /// syncing the parent directory yet.
 fn rename_only(staged: &StagedFile) -> io::Result<()> {
     caller::landed();
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     run_before_rename(&staged.dst);
     fs::rename(&staged.tmp, &staged.dst)
 }
@@ -8521,7 +8521,7 @@ fn rename_only(staged: &StagedFile) -> io::Result<()> {
 /// already there) without syncing the parent directory yet.
 fn rename_new_only(staged: &StagedFile) -> io::Result<()> {
     caller::landed();
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     run_before_rename(&staged.dst);
     rename_new(&staged.tmp, &staged.dst)
 }
@@ -8594,10 +8594,18 @@ pub fn honest_sync_path(path: &Path) -> io::Result<()> {
 type DirFsyncHook = Box<dyn FnMut(&Path)>;
 
 #[cfg(any(test, feature = "test-hooks"))]
+type BeforeRenameHook = Box<dyn FnMut(&Path)>;
+
+#[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
     static ON_FSYNC_DIR: std::cell::RefCell<Option<DirFsyncHook>> =
         const { std::cell::RefCell::new(None) };
     static FORCE_CROSS_MOUNT_RECEIPT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Test hook run inside `rename_only` / `rename_new_only` right before the
+    /// OS rename, so birth-race and mid-commit rollback tests run without
+    /// timing sleeps.
+    static BEFORE_RENAME: std::cell::RefCell<Option<BeforeRenameHook>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Run `body` with [`PendingDirSyncs::has_other_device`] forced true whenever
@@ -8641,8 +8649,30 @@ pub fn with_on_fsync_dir<T>(hook: impl FnMut(&Path) + 'static, body: impl FnOnce
     body()
 }
 
-#[cfg(test)]
-type BeforeRenameHook = Box<dyn FnMut(&Path)>;
+#[cfg(any(test, feature = "test-hooks"))]
+fn run_before_rename(dst: &Path) {
+    BEFORE_RENAME.with(|cell| {
+        if let Some(hook) = cell.borrow_mut().as_mut() {
+            hook(dst);
+        }
+    });
+}
+
+/// Run `body` with `hook` invoked right before each OS rename on this thread,
+/// clearing the slot even on panic. Available only under `test` or the opt-in
+/// `test-hooks` dev-dependency feature.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn with_before_rename<T>(hook: impl FnMut(&Path) + 'static, body: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            BEFORE_RENAME.with(|cell| *cell.borrow_mut() = None);
+        }
+    }
+    let _reset = Reset;
+    BEFORE_RENAME.with(|cell| *cell.borrow_mut() = Some(Box::new(hook)));
+    body()
+}
 
 #[cfg(test)]
 thread_local! {
@@ -8651,20 +8681,6 @@ thread_local! {
     /// with an injected I/O error.
     static INJECT_SYNC_PATH_ERR: std::cell::Cell<Option<(usize, usize)>> =
         const { std::cell::Cell::new(None) };
-    /// Test hook run inside `commit_rename` / `commit_rename_new` right before
-    /// the OS rename, so birth-race tests exercise the kernel guard without
-    /// timing sleeps.
-    static BEFORE_RENAME: std::cell::RefCell<Option<BeforeRenameHook>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(test)]
-fn run_before_rename(dst: &Path) {
-    BEFORE_RENAME.with(|cell| {
-        if let Some(hook) = cell.borrow_mut().as_mut() {
-            hook(dst);
-        }
-    });
 }
 
 #[cfg(test)]
@@ -11187,15 +11203,7 @@ mod tests {
     /// Run `body` with `hook` invoked right before each OS rename on this
     /// thread, clearing the slot even on panic.
     fn with_before_rename<T>(hook: impl FnMut(&Path) + 'static, body: impl FnOnce() -> T) -> T {
-        struct Reset;
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                super::BEFORE_RENAME.with(|cell| *cell.borrow_mut() = None);
-            }
-        }
-        let _reset = Reset;
-        super::BEFORE_RENAME.with(|cell| *cell.borrow_mut() = Some(Box::new(hook)));
-        body()
+        super::with_before_rename(hook, body)
     }
 
     /// `create_file` lands via `rename_new`: a file another writer creates
