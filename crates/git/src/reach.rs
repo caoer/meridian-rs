@@ -11,7 +11,7 @@
 //! time under an exclusive lock beside it; an unusable cache costs speed, never
 //! the answer.
 //!
-//! Before a cache that has to move, the history of the asked pages alone is read
+//! Before a long move of the cache, the history of the asked pages alone is read
 //! for a short while: most pins are blobs their own page once was. It cannot be
 //! left to run: git took 119 s for one page of a sessions root, and a gate killed
 //! in it would leave the next one nothing.
@@ -103,10 +103,6 @@ impl Cached {
         self.oids.binary_search(&oid).is_ok()
     }
 
-    fn holds_all(&self, oids: &[Oid]) -> bool {
-        oids.iter().all(|oid| self.holds(*oid))
-    }
-
     fn add(&mut self, oids: Vec<Oid>) {
         self.oids.extend(oids);
         self.oids.sort_unstable();
@@ -149,12 +145,16 @@ impl Repo {
         }
         if let Some(base) = self.base(&tips)?
             && !held.tips.contains(&base)
-            && (held.tips.is_empty() || self.commits(&base, &held.tips)?.len() >= pieces.commits)
+            && let ahead = self.commits(&base, &held.tips)?.len()
+            && (held.tips.is_empty() || ahead >= pieces.commits)
         {
-            let pages: Vec<&Path> = open.iter().map(|(i, _)| asks[*i].1).collect();
-            let seen = self.blobs_seen_at(&pages, pieces.page_history);
-            if settle(&mut open, &|oid| seen.contains(&oid)) {
-                return Ok(reached);
+            // Not before a short move: one round of pieces takes no longer.
+            if held.tips.is_empty() || ahead > pieces.commits.saturating_mul(pieces.abreast) {
+                let pages: Vec<&Path> = open.iter().map(|(i, _)| asks[*i].1).collect();
+                let seen = self.blobs_seen_at(&pages, pieces.page_history);
+                if settle(&mut open, &|oid| seen.contains(&oid)) {
+                    return Ok(reached);
+                }
             }
             held = self.move_to(&base, &tips, pieces)?;
             if settle(&mut open, &|oid| held.holds(oid)) {
@@ -274,6 +274,11 @@ impl Repo {
         let mut held = self.held(tips);
         if held.tips.iter().any(|tip| tip == base) {
             return Ok(held);
+        }
+        // The cache is what the base reaches. One that followed another branch, or
+        // this one before it was rewritten, holds more than that.
+        if !self.covers(&[base.to_owned()], &held.tips) {
+            held = Cached::default();
         }
         // A failed write leaves the old file or none; the answer stands.
         let write = |held: &Cached| {
@@ -812,6 +817,23 @@ mod tests {
         };
         assert_eq!(ask(no_time).expect("answer"), [true]);
         assert!(file.exists());
+    }
+
+    /// A cache that followed another branch keeps nothing of it: once that branch
+    /// is gone, no commit reaches its blobs.
+    #[test]
+    fn a_cache_that_changes_branch_keeps_nothing_of_the_old_one() {
+        let dir = history();
+        let repo = Repo::at(dir.path());
+        let (a, f) = (blob(&repo, "a"), blob(&repo, "f"));
+        let ask = || repo.reached_in(EACH_COMMIT, &nowhere(&[&a, &f, &"0".repeat(40)]));
+        git(dir.path(), &["switch", "-q", "alone"]);
+        assert_eq!(ask().expect("answer"), [true, true, false]);
+
+        git(dir.path(), &["switch", "-q", "main"]);
+        assert_eq!(ask().expect("answer"), [true, true, false]);
+        git(dir.path(), &["branch", "-q", "-D", "alone"]);
+        assert_eq!(ask().expect("answer"), [true, false, false]);
     }
 
     /// The cache stays put while the base is less than a piece ahead, and the

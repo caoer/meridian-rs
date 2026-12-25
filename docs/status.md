@@ -1376,14 +1376,16 @@ Debt never enters the findings verdict and never refuses a write; zero renders
   branch `refs/remotes/origin/HEAD` names, else the one checked out.
   `<git common dir>/meridian/reach-v2.bin` holds one or more of its commits and
   the sorted ids of every object they reach. It is good while the anchoring refs
-  still reach those commits, whichever other branches come and go; otherwise (a
-  rewritten base) it is built anew. A blob it holds is answered from it, and no
+  still reach those commits, whichever other branches come and go; otherwise, and
+  where the base no longer reaches them (a rewritten base, another branch checked
+  out), it is built anew. A blob it holds is answered from it, and no
   history is walked.
 - **The other refs are walked only for a blob the cache does not hold**, once
   for all such blobs of a check: `git rev-list --objects <refs> ^<cached
   commits>`, which also covers the base's newest commits. This part is never
   written.
-- **Before a cache that has to move, the asked pages' own history**: one
+- **Before a cache that has to be built, or to move by more than 1,000 commits,
+  the asked pages' own history**: one
   `git log --all --raw -- <pages>` over the anchoring refs, stopped after 5 s.
   A blob it names is reached; what it names before the stop counts. Above 64
   pages it is not asked.
