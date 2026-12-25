@@ -17002,7 +17002,7 @@ mod engine_tests {
             "cancelled unregister open must return Err, not leak an untracked store"
         );
         assert!(unreg.join().unwrap());
-        assert!(reg.open_sql_workspaces().is_empty());
+        assert_eq!(reg.open_sql_workspaces(), Vec::<PathBuf>::new());
     }
 
     /// PR #674 R1 P1 #5: a waiter parked on an in-flight `SqlOpenFlight` must
