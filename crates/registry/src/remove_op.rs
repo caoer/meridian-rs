@@ -103,8 +103,11 @@ fn serve_inner(
         let final_attempt = attempt + 1 == MAX_REMOVE_ATTEMPTS;
         let vouching = !final_attempt && registry.has_ordered_live_feed(ws);
         let plane = crate::ring::DoorPlane::new(registry, &ws_root, &ring, &cache);
-        let plane = if vouching {
-            plane.prepare_guards(None, &[], None)
+        if vouching {
+            if args.if_root.is_some() {
+                plane.follow_feed();
+            }
+            plane.seed()
         } else {
             plane.refreshed()
         }
@@ -134,6 +137,7 @@ fn serve_inner(
                 cache: &cache,
                 observe: &observe,
                 sql_world: None,
+                feed: Some(&plane),
             }),
             Some(&guard),
         )? {
@@ -742,9 +746,8 @@ mod tests {
         let cache = write_door_memo(&registry, &ws, DOOR_COOKIE_TIMEOUT).unwrap();
         let sweeps = || cache.lock().unwrap().sweeps();
         let before = sweeps();
-        let plane = crate::ring::DoorPlane::new(&registry, &ws_root, &ring, &cache)
-            .refreshed()
-            .unwrap();
+        let plane = crate::ring::DoorPlane::new(&registry, &ws_root, &ring, &cache);
+        plane.refreshed().unwrap();
         let walked = sweeps();
         assert_eq!(walked, before + 1);
 

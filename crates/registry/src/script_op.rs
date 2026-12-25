@@ -692,9 +692,6 @@ impl ScriptHost for LiveHost<'_> {
         let ring = self.registry.ring(&self.ws_path);
         let cache = self.registry.domain_cache(&self.ws_path);
         let plane = crate::ring::DoorPlane::new(self.registry, &self.ws, &ring, &cache);
-        plane
-            .seed()
-            .map_err(|e| refuse(format!("put: the workspace's first observation: {e}")))?;
         let observe = || plane.observe();
         let sql_world = crate::mw_sql::ResidentSql::new(self.registry, &self.ws_path, &cache);
         let outcome = wire_serve::write::splice(
@@ -706,6 +703,7 @@ impl ScriptHost for LiveHost<'_> {
                 cache: &cache,
                 observe: &observe,
                 sql_world: Some(&sql_world),
+                feed: Some(&plane),
             }),
         )
         .map_err(|e| refuse(format!("put: {}", error_text(&e))))?;
@@ -1000,43 +998,6 @@ fn commit_premises(
     Ok((if_root, premises))
 }
 
-fn borrow_script_memo(
-    registry: &Registry,
-    ws: &Path,
-) -> Result<std::sync::Arc<std::sync::Mutex<fs::DomainCache>>, CommitLeg> {
-    registry
-        .domain_cache_within(ws, crate::registry::DOOR_COOKIE_TIMEOUT)
-        .map_err(|_| {
-            CommitLeg::Refused(Refusal::minted(
-                Recovery::Retry,
-                "the workspace's shared domain memo stayed held, or the workspace was still \
-                 entering cold, for this door's whole budget, so NO splice was issued — nothing \
-                 was sent, nothing landed, no fingerprint advanced. retry: re-run the entry",
-            ))
-        })
-}
-
-fn prepare_script_plane<'a>(
-    registry: &'a Registry,
-    ws_root: &'a fs::WorkspaceRoot,
-    ring: &'a crate::ring::WorkspaceRing,
-    cache: &'a std::sync::Arc<std::sync::Mutex<fs::DomainCache>>,
-    if_root: Option<&wire::Root>,
-    premises: &[wire_serve::guard::Premise],
-) -> Result<crate::ring::DoorPlane<'a>, CommitLeg> {
-    crate::ring::DoorPlane::new(registry, ws_root, ring, cache)
-        .prepare_guards(if_root, premises, None)
-        .map_err(|e| {
-            CommitLeg::Refused(Refusal::minted(
-                Recovery::Retry,
-                format!(
-                    "whole-tree premise currency pass failed before acquiring write.lock ({e}); \
-                     no bytes landed — retry"
-                ),
-            ))
-        })
-}
-
 /// The one guarded splice, issued daemon-side through the same choke-point
 /// every wire splice takes — `Origin::Wire`, the ring advanced on a real
 /// commit (this lane mints Deltas; the CLI put lane's row-12 gap does not
@@ -1079,21 +1040,15 @@ fn commit(
     // program is free. The live-effects seam is a different decision — its
     // `run()` effects have already fired and cannot be re-run — and is carded
     // separately, not bounded here.
-    let cache = match borrow_script_memo(registry, ws) {
-        Ok(cache) => cache,
-        Err(leg) => return leg,
+    let Ok(cache) = registry.domain_cache_within(ws, crate::registry::DOOR_COOKIE_TIMEOUT) else {
+        return CommitLeg::Refused(Refusal::minted(
+            Recovery::Retry,
+            "the workspace's shared domain memo stayed held, or the workspace was still entering \
+             cold, for this door's whole budget, so NO splice was issued — nothing was sent, \
+             nothing landed, no fingerprint advanced. retry: re-run the entry",
+        ));
     };
-    let plane = match prepare_script_plane(
-        registry,
-        &ws_root,
-        &ring,
-        &cache,
-        if_root.as_ref(),
-        &premises,
-    ) {
-        Ok(plane) => plane,
-        Err(leg) => return leg,
-    };
+    let plane = crate::ring::DoorPlane::new(registry, &ws_root, &ring, &cache);
     let observe = || plane.observe();
     let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if let [path] = paths.as_slice() {
@@ -1126,6 +1081,7 @@ fn commit(
                     cache: &cache,
                     observe: &observe,
                     sql_world: Some(&sql_world),
+                    feed: Some(&plane),
                 }),
             )
         } else {
@@ -1151,6 +1107,7 @@ fn commit(
                     cache: &cache,
                     observe: &observe,
                     sql_world: None,
+                    feed: Some(&plane),
                 }),
             )
         }
@@ -2467,15 +2424,17 @@ mod tests {
         // Block `.meridian/cookies` so `door_observation_vouched` misses under the flock.
         let blocker = ws.join(crate::feed::COOKIE_DIR);
         let _ = std::fs::remove_dir_all(&blocker);
-        create_dir_all(blocker.parent().unwrap()).unwrap();
-        write(&blocker, "").unwrap();
+        std::fs::create_dir_all(blocker.parent().unwrap()).unwrap();
+        std::fs::write(&blocker, "").unwrap();
 
         let (announced, resume) = ring.pause_next_door_observation();
         let req = request_of(Some(root.clone()));
         let leg = std::thread::scope(|scope| {
             let h = scope.spawn(|| commit(&registry, &ws, &req, &eval, Entry::of(&world), &root.0));
-            announced.recv_timeout(Duration::from_secs(10)).unwrap();
-            // Outside edit lands after unlocked `prepare_guards` and before `settle`.
+            announced
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+            // Outside edit lands after unlocked `refresh` and before `settle`.
             write(ws.join("mover.md"), "# Mover\n\noutside edit.\n").unwrap();
             assert!(registry.note_dirty(&ws, &[PathBuf::from("mover.md")]));
             resume.send(()).unwrap();
@@ -2489,6 +2448,33 @@ mod tests {
             std::fs::read_to_string(ws.join("doc.md")).unwrap(),
             before_doc
         );
+    }
+
+    /// With no live feed nothing reports a file edited while the script ran:
+    /// the caller's workspace guard is judged on the disk right before the
+    /// write lock.
+    #[test]
+    fn guarded_script_commit_refuses_an_edit_no_event_reported() {
+        let tmp = tempfile::tempdir().unwrap();
+        let registry = registry_in(tmp.path());
+        let ws = seeded_ws(tmp.path());
+        registry.register(&ws);
+        let (world, root) = pinned_world(&registry, &ws);
+        let before = std::fs::read_to_string(ws.join("doc.md")).unwrap();
+        let eval = eval_of(armed_on_doc(&world, &ws, &root), ScriptRecording::default());
+        registry.fail_feed(&ws);
+        let mover = ws.join("mover.md");
+        crate::server::during_preparation(move || write(mover, "# Mover\n").unwrap());
+        let leg = commit(
+            &registry,
+            &ws,
+            &request_of(Some(root.clone())),
+            &eval,
+            Entry::of(&world),
+            &root.0,
+        );
+        assert!(matches!(leg, CommitLeg::Conflict(_)), "{leg:?}");
+        assert_eq!(std::fs::read_to_string(ws.join("doc.md")).unwrap(), before);
     }
 
     /// The reachability answer for two clients on one workspace (dogfood
@@ -2575,6 +2561,7 @@ mod tests {
                 cache: &cache,
                 observe: &observe,
                 sql_world: None,
+                feed: None,
             }),
         )
         .expect("client B's guarded commit lands — the world had not moved for B");

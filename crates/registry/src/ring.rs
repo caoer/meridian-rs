@@ -1374,17 +1374,7 @@ impl WorkspaceRing {
             (base, deferred)
         };
         let (head, behind_raw) = {
-            let mut memo = fs::lock_within(cache, Some(door_budget(deadline)))?;
-            // A wider premise was refreshed before preparation. Include events
-            // delivered during prep. Loss needs a fresh pass outside the flock.
-            if let Some(feed) = feed {
-                if memo.pending_losses() == 0 {
-                    crate::registry::apply_pending(&ws_root.0, &mut memo, feed);
-                }
-                if memo.pending_losses() > 0 {
-                    return Err(std::io::ErrorKind::WouldBlock.into());
-                }
-            }
+            let mut memo = lock_current(ws_root, cache, feed, door_budget(deadline))?;
             // Seeding a memo that holds no observation walks and hashes the
             // tree: [`DoorPlane::seed`] does it before the flock, never here.
             let head = memo
@@ -1446,6 +1436,26 @@ enum Follow {
     Whole(Result<RawObservation, Box<ErrorBody>>),
 }
 
+/// Lock the memo within `budget`, with the events `feed` has delivered
+/// applied. A loss needs a fresh pass outside the flock, so it refuses.
+fn lock_current<'c>(
+    ws_root: &fs::WorkspaceRoot,
+    cache: &'c Mutex<fs::DomainCache>,
+    feed: Option<&crate::feed::WorkspaceFeed>,
+    budget: Duration,
+) -> std::io::Result<MutexGuard<'c, fs::DomainCache>> {
+    let mut memo = fs::lock_within(cache, Some(budget))?;
+    if let Some(feed) = feed {
+        if memo.pending_losses() == 0 {
+            crate::registry::apply_pending(&ws_root.0, &mut memo, feed);
+        }
+        if memo.pending_losses() > 0 {
+            return Err(std::io::ErrorKind::WouldBlock.into());
+        }
+    }
+    Ok(memo)
+}
+
 fn door_budget(deadline: Option<Instant>) -> Duration {
     let cap = crate::registry::DOOR_COOKIE_TIMEOUT;
     deadline.map_or(cap, |end| {
@@ -1466,7 +1476,7 @@ pub(crate) struct DoorPlane<'a> {
     ws_root: &'a fs::WorkspaceRoot,
     ring: &'a WorkspaceRing,
     cache: &'a Arc<Mutex<fs::DomainCache>>,
-    guard_feed: Option<Arc<crate::feed::WorkspaceFeed>>,
+    guard_feed: Mutex<Option<Arc<crate::feed::WorkspaceFeed>>>,
     deadline: Option<Instant>,
 }
 
@@ -1482,52 +1492,42 @@ impl<'a> DoorPlane<'a> {
             ws_root,
             ring,
             cache,
-            guard_feed: None,
+            guard_feed: Mutex::new(None),
             deadline: None,
         }
     }
 
-    /// Observe broad guards outside the flock, where a vouch miss can
-    /// safely walk the tree. File premises read live bytes at commit.
-    pub(crate) fn prepare_guards(
-        mut self,
-        world: Option<&Root>,
-        premises: &[wire_serve::guard::Premise],
-        deadline: Option<Instant>,
-    ) -> std::io::Result<Self> {
+    /// The splice door's one admission deadline, which bounds every wait.
+    pub(crate) fn until(mut self, deadline: Option<Instant>) -> Self {
         self.deadline = deadline;
-        let broad = world.is_some()
-            || premises.iter().any(|p| {
-                let Some(scope) = &p.scope else { return true };
-                if scope.is_absolute()
-                    || scope
-                        .components()
-                        .any(|c| c == std::path::Component::ParentDir)
-                {
-                    return false; // The premise checker reports scope_unresolved.
-                }
-                match std::fs::symlink_metadata(self.ws_root.0.join(scope)) {
-                    Ok(meta) => !meta.is_file(),
-                    Err(e) => {
-                        e.kind() != std::io::ErrorKind::NotFound
-                            || scope.extension().is_none_or(|ext| ext != "md")
-                    }
-                }
-            });
-        if broad {
-            return self.refreshed();
-        }
-        self.seed()?;
-        Ok(self)
+        self
+    }
+
+    /// Take the events the feed delivers into the settle step and into the
+    /// commit's hold. [`DoorFeed::refresh`] turns this on for a wide guard;
+    /// `remove`, which observes under the flock, turns it on itself.
+    pub(crate) fn follow_feed(&self) {
+        let feed = self.registry.live_feed(&self.ws_root.0);
+        *self
+            .guard_feed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = feed;
+    }
+
+    fn followed(&self) -> Option<Arc<crate::feed::WorkspaceFeed>> {
+        self.guard_feed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// The whole tree observed now, outside the flock, by a vouch or the
     /// floor. The step under the flock then settles what the feed has
     /// delivered since, and refuses when it lost events in between.
-    pub(crate) fn refreshed(mut self) -> std::io::Result<Self> {
+    pub(crate) fn refreshed(&self) -> std::io::Result<()> {
         self.observe_unlocked()?;
-        self.guard_feed = self.registry.live_feed(&self.ws_root.0);
-        Ok(self)
+        self.follow_feed();
+        Ok(())
     }
 
     /// Give a memo that holds no observation its first one, outside the
@@ -1562,7 +1562,7 @@ impl<'a> DoorPlane<'a> {
     /// `.meridian/write.lock` when the cookie is unproven or the feed is in
     /// doubt (preventing multi-minute `door.floor.cookie_unproven` write-lock
     /// holds). Passes any `guard_feed` and `deadline` captured by
-    /// [`Self::prepare_guards`] to [`WorkspaceRing::settle`] so broad guards
+    /// [`DoorFeed::refresh`](wire_serve::write::DoorFeed::refresh) to [`WorkspaceRing::settle`] so broad guards
     /// still absorb queued feed events and refuse `WouldBlock` on pending
     /// losses even when the cookie misses or the stream is unordered.
     ///
@@ -1584,7 +1584,7 @@ impl<'a> DoorPlane<'a> {
         self.ring.settle(
             self.ws_root,
             self.cache,
-            self.guard_feed.as_deref(),
+            self.followed().as_deref(),
             self.deadline,
         )
     }
@@ -1610,11 +1610,59 @@ impl<'a> DoorPlane<'a> {
         let head = self.ring.settle(
             self.ws_root,
             self.cache,
-            self.guard_feed.as_deref(),
+            self.followed().as_deref(),
             self.deadline,
         )?;
         phase.stop();
         Ok(head)
+    }
+}
+
+impl wire_serve::write::DoorFeed for DoorPlane<'_> {
+    /// A file on disk is judged on its live bytes and a missing page on its
+    /// absence; every other scope is judged on the memo, so it is observed.
+    /// Without a live feed the observation walks the tree.
+    fn refresh(
+        &self,
+        if_root: Option<&Root>,
+        premises: &[wire_serve::guard::Premise],
+    ) -> std::io::Result<bool> {
+        #[cfg(test)]
+        crate::server::run_during_preparation();
+        let wide = if_root.is_some()
+            || premises.iter().any(|p| {
+                let Some(scope) = &p.scope else { return true };
+                if scope.is_absolute()
+                    || scope
+                        .components()
+                        .any(|c| c == std::path::Component::ParentDir)
+                {
+                    return false; // The premise checker reports scope_unresolved.
+                }
+                match std::fs::symlink_metadata(self.ws_root.0.join(scope)) {
+                    Ok(meta) => !meta.is_file(),
+                    Err(e) => {
+                        e.kind() != std::io::ErrorKind::NotFound
+                            || scope.extension().is_none_or(|ext| ext != "md")
+                    }
+                }
+            });
+        if wide {
+            self.refreshed()?;
+        } else {
+            self.seed()?;
+        }
+        #[cfg(test)]
+        crate::server::run_after_refresh();
+        Ok(wide)
+    }
+
+    fn lock<'c>(
+        &self,
+        cache: &'c wire_serve::write::WriteCache,
+        budget: Duration,
+    ) -> std::io::Result<MutexGuard<'c, fs::DomainCache>> {
+        lock_current(self.ws_root, cache, self.followed().as_deref(), budget)
     }
 }
 
@@ -1815,6 +1863,7 @@ mod tests {
     use super::*;
     use std::path::Path;
     use std::sync::mpsc;
+    use wire_serve::write::DoorFeed as _;
 
     /// An in-process registry rooted under `tmp` (no socket, no threads).
     fn registry_in(tmp: &Path) -> crate::Registry {
@@ -2314,7 +2363,7 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
         assert_eq!(cache.lock().unwrap().sweeps(), 0);
 
-        let plane = plane.prepare_guards(None, &[], None).unwrap();
+        assert!(!plane.refresh(None, &[]).unwrap(), "no wide guard");
         let seeded = cache.lock().unwrap().sweeps();
         assert_eq!(seeded, 1, "a door's preparation seeds the memo");
         assert_eq!(plane.chain_head().unwrap().0, disk_root(&ws).0);
@@ -2536,13 +2585,12 @@ mod tests {
         std::fs::write(&blocker, "").unwrap();
 
         let cache = reg.domain_cache(&ws.0);
-        let plane = DoorPlane::new(&reg, &ws, &ring, &cache)
-            .prepare_guards(Some(&guard), &[], None)
-            .unwrap();
+        let plane = DoorPlane::new(&reg, &ws, &ring, &cache);
+        plane.refresh(Some(&guard), &[]).unwrap();
         let sweeps_before = cache.lock().unwrap().sweeps();
 
-        // Outside edit lands between unlocked `prepare_guards` and under-lock `observe`.
-        write(&ws.0, "b.md", "# B edited after prepare_guards\n");
+        // Outside edit lands between unlocked `refresh` and under-lock `observe`.
+        write(&ws.0, "b.md", "# B edited after refresh\n");
         assert!(reg.note_dirty(&ws.0, &[std::path::PathBuf::from("b.md")]));
 
         let head = plane.observe().unwrap();
@@ -2557,7 +2605,7 @@ mod tests {
         );
 
         // End-to-end BirthDoor::create with stale `if_root` must refuse `RootMismatch`
-        // when the cookie misses and an outside edit lands between `prepare_guards` and flock.
+        // when the cookie misses and an outside edit lands between `refresh` and flock.
         let sink = crate::delta_sink::RingSink::new(&reg, &ws.0);
         let live_ring = reg.ring(&ws.0);
         let (announced, resume) = live_ring.pause_next_door_observation();
@@ -2574,7 +2622,9 @@ mod tests {
         };
         let result = std::thread::scope(|scope| {
             let door = scope.spawn(|| sink.create(&ws, &args));
-            announced.recv_timeout(Duration::from_secs(10)).unwrap();
+            announced
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
             write(&ws.0, "b.md", "# B edited again mid-birth\n");
             assert!(reg.note_dirty(&ws.0, &[std::path::PathBuf::from("b.md")]));
             resume.send(()).unwrap();
@@ -2603,12 +2653,11 @@ mod tests {
         std::fs::write(&blocker, "").unwrap();
 
         let cache = reg.domain_cache(&ws.0);
-        let plane = DoorPlane::new(&reg, &ws, &ring, &cache)
-            .prepare_guards(Some(&guard), &[], None)
-            .unwrap();
+        let plane = DoorPlane::new(&reg, &ws, &ring, &cache);
+        plane.refresh(Some(&guard), &[]).unwrap();
         let sweeps_before = cache.lock().unwrap().sweeps();
 
-        // Feed loss occurs between unlocked `prepare_guards` and under-lock `observe`.
+        // Feed loss occurs between unlocked `refresh` and under-lock `observe`.
         cache.lock().unwrap().feed_gen().note_loss("test-overflow");
 
         let err = plane
@@ -2640,16 +2689,11 @@ mod tests {
             scope: Some(std::path::PathBuf::from("area")),
             value: wire_serve::guard::PremiseValue::Absent,
         };
-        let plane = DoorPlane::new(&reg, &ws, &ring, &cache)
-            .prepare_guards(None, &[premise], None)
-            .unwrap();
+        let plane = DoorPlane::new(&reg, &ws, &ring, &cache);
+        plane.refresh(None, &[premise]).unwrap();
         let sweeps_before = cache.lock().unwrap().sweeps();
 
-        write(
-            &ws.0,
-            "area/b.md",
-            "# B edited after folder prepare_guards\n",
-        );
+        write(&ws.0, "area/b.md", "# B edited after folder refresh\n");
         assert!(reg.note_dirty(&ws.0, &[std::path::PathBuf::from("area/b.md")]));
 
         let head = plane.observe().unwrap();
