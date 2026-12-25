@@ -753,7 +753,7 @@ The batch writes two files via tmp+fsync+rename each; a crash between the rename
 
 - a crash mid-sequence can land a prefix of the set (each file still fully old or fully new, since atomic renames never tear; cold rebuild yields the correct fingerprint of whatever landed);
 - the restore can itself fail; the error then lists which files hold the new bytes, so recovery is a statement, never a guess. That answer is `io_error`, also when a moved file began the rollback;
-- a member another writer saves after its rename and before the rollback is left as saved, and the error names it: that text may hold the set's edit too.
+- a member another writer saves after its rename and before the rollback is left as saved, and the error names it: that text may hold the set's edit too. That answer is also `io_error` (never `write_conflict` / refresh-and-retry), so a caller inspects the named files before re-planning rather than risking a double-apply.
 
 Because the receipt renames last, a resolvable receipt anchor implies the whole set landed, so the §6.6 collision door is the lost-answer probe for the whole set. This is the multi-file atomic commit.
 

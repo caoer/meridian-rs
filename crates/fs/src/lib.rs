@@ -7180,6 +7180,32 @@ pub fn stage_batch(
     expected_content: &[u8],
     candidate: &model::CandidateDocument,
 ) -> io::Result<StagedCommit> {
+    stage_batch_expected(
+        root,
+        content_path,
+        receipt_path,
+        batch,
+        expected_content,
+        None,
+        candidate,
+    )
+}
+
+/// [`stage_batch`] with an explicit byte pre-image for the receipt file
+/// (absent file ⇒ `&[]`): refuses [`write_conflict`] if the live receipt
+/// bytes changed in content even when the byte length stayed equal.
+///
+/// # Errors
+/// As [`stage_batch`].
+pub fn stage_batch_expected(
+    root: &WorkspaceRoot,
+    content_path: &Path,
+    receipt_path: Option<&Path>,
+    batch: &model::ValidatedBatch,
+    expected_content: &[u8],
+    expected_receipt: Option<&[u8]>,
+    candidate: &model::CandidateDocument,
+) -> io::Result<StagedCommit> {
     // Seam contract, enforced BEFORE any disk write (fail-loud).
     match (receipt_path, batch.receipt()) {
         (Some(rp), Some(_)) if rp == content_path => {
@@ -7226,7 +7252,7 @@ pub fn stage_batch(
     let (receipt, receipt_expected) = match (receipt_path, batch.receipt()) {
         (Some(rp), Some(append)) => {
             let receipt_dst = root.0.join(rp);
-            match stage_receipt(&receipt_dst, append) {
+            match stage_receipt(&receipt_dst, append, expected_receipt) {
                 Ok((staged, old)) => (Some(staged), Some(old)),
                 Err(e) => {
                     let _ = fs::remove_file(&content.tmp);
@@ -7247,7 +7273,8 @@ pub fn stage_batch(
 }
 
 /// Stage the receipt file: read its pre-batch bytes (missing ⇒ empty),
-/// reconcile the append span against them, and stage the appended bytes.
+/// reconcile the append span (and, when supplied, exact pre-image bytes)
+/// against them, and stage the appended bytes.
 /// Returns the staged handle plus the pre-image read (the commit's verify
 /// baseline). Factored out so content-temp cleanup on error has one site.
 ///
@@ -7255,13 +7282,14 @@ pub fn stage_batch(
 /// The append span was computed as `len..len` when the receipt line was
 /// rendered — against the receipt file as it stood THEN. A non-empty span is
 /// seam misuse (`InvalidInput`); an empty span whose offset no longer equals
-/// the live length means the receipt file moved between render and commit (an
-/// out-of-band append or truncation) — the typed [`write_conflict`] refusal,
-/// never a blind splice that would misplace the row (or panic on a shrunk
-/// file).
+/// the live length — or whose live bytes differ from `expected` even at the
+/// same length — means the receipt file moved between render and commit — the
+/// typed [`write_conflict`] refusal, never a blind splice that would diverge
+/// disk from the engine's memo and Delta.
 fn stage_receipt(
     receipt_dst: &Path,
     append: &model::ReceiptAppend,
+    expected: Option<&[u8]>,
 ) -> io::Result<(StagedFile, Vec<u8>)> {
     if append.span.start != append.span.end {
         return Err(io::Error::new(
@@ -7270,7 +7298,7 @@ fn stage_receipt(
         ));
     }
     let old = read_or_empty(receipt_dst)?;
-    if append.span.start != old.len() {
+    if append.span.start != old.len() || expected.is_some_and(|exp| old.as_slice() != exp) {
         return Err(write_conflict(receipt_dst));
     }
     let new = apply_spans(&old, std::iter::once((&append.span, append.text.as_str())));
@@ -7447,6 +7475,33 @@ impl StagedCommit {
         receipt_path: &Path,
         append: &model::ReceiptAppend,
     ) -> io::Result<()> {
+        self.attach_receipt_inner(root, receipt_path, append, None)
+    }
+
+    /// [`Self::attach_receipt`] verifying the live receipt file byte-for-byte
+    /// against `expected` (absent file ⇒ `&[]`) so a same-length outside edit
+    /// refuses [`write_conflict`] rather than diverging disk from the caller's
+    /// memo and Delta.
+    ///
+    /// # Errors
+    /// As [`Self::attach_receipt`].
+    pub fn attach_receipt_expected(
+        &mut self,
+        root: &WorkspaceRoot,
+        receipt_path: &Path,
+        append: &model::ReceiptAppend,
+        expected: &[u8],
+    ) -> io::Result<()> {
+        self.attach_receipt_inner(root, receipt_path, append, Some(expected))
+    }
+
+    fn attach_receipt_inner(
+        &mut self,
+        root: &WorkspaceRoot,
+        receipt_path: &Path,
+        append: &model::ReceiptAppend,
+        expected: Option<&[u8]>,
+    ) -> io::Result<()> {
         if self.receipt.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -7460,7 +7515,7 @@ impl StagedCommit {
                 "receipt_path equals content_path: the two-file commit would clobber (§6.5)",
             ));
         }
-        let (staged, old) = stage_receipt(&receipt_dst, append)?;
+        let (staged, old) = stage_receipt(&receipt_dst, append, expected)?;
         self.receipt = Some(staged);
         self.receipt_expected = Some(old);
         Ok(())
@@ -7964,7 +8019,37 @@ pub fn stage_set(
     members: &[SetMember<'_>],
     receipt: Option<(&Path, &model::ReceiptAppend)>,
 ) -> io::Result<StagedSet> {
-    validate_set_contract(members, receipt.map(|(rp, _)| rp))?;
+    stage_set_inner(
+        root,
+        members,
+        receipt.map(|(rp, append)| (rp, append, None)),
+    )
+}
+
+/// [`stage_set`] with an explicit byte pre-image for the receipt file (absent
+/// file ⇒ `&[]`): refuses [`write_conflict`] on any live byte change, even at
+/// the same length.
+///
+/// # Errors
+/// As [`stage_set`].
+pub fn stage_set_expected(
+    root: &WorkspaceRoot,
+    members: &[SetMember<'_>],
+    receipt: Option<(&Path, &model::ReceiptAppend, &[u8])>,
+) -> io::Result<StagedSet> {
+    stage_set_inner(
+        root,
+        members,
+        receipt.map(|(rp, append, expected)| (rp, append, Some(expected))),
+    )
+}
+
+fn stage_set_inner(
+    root: &WorkspaceRoot,
+    members: &[SetMember<'_>],
+    receipt: Option<(&Path, &model::ReceiptAppend, Option<&[u8]>)>,
+) -> io::Result<StagedSet> {
+    validate_set_contract(members, receipt.map(|(rp, _, _)| rp))?;
 
     let mut contents: Vec<StagedMember> = Vec::with_capacity(members.len());
     let discard_staged = |contents: &[StagedMember]| {
@@ -8028,7 +8113,7 @@ pub fn stage_set(
     }
 
     let receipt = match receipt {
-        Some((rp, append)) => match stage_receipt(&root.0.join(rp), append) {
+        Some((rp, append, expected)) => match stage_receipt(&root.0.join(rp), append, expected) {
             Ok((staged, old)) => Some((staged, old)),
             Err(e) => {
                 discard_staged(&contents);
@@ -8210,8 +8295,10 @@ struct RestoreOutcome {
 /// The loud rollback error: names the rename that failed, what was restored,
 /// what was left to another writer, and — when a restore itself failed —
 /// exactly which files remain in their NEW state, so recovery is a statement,
-/// never a guess. A [`write_conflict`] stays one ([`is_write_conflict`]) unless
-/// a restore failed: "re-read and retry" is not the way out of that.
+/// never a guess. A [`write_conflict`] stays one ([`is_write_conflict`]) only
+/// when every already-renamed member was restored cleanly (`failed` and `left`
+/// both empty): "re-read and retry" is not the way out when a restore failed
+/// or another writer's save may already carry this set's edit.
 fn rollback_error(
     cause: &io::Error,
     dst: &Path,
@@ -8228,7 +8315,8 @@ fn rollback_error(
     if !restore.left.is_empty() {
         undone.push(format!(
             "Left as another writer saved them after this set had renamed them, so they may \
-             hold this set's edit too: {}.",
+             hold this set's edit too — inspect them before re-planning rather than blindly \
+             retrying: {}.",
             restore.left.join(", ")
         ));
     }
@@ -8244,16 +8332,23 @@ fn rollback_error(
         undone.push("No member had renamed yet — nothing landed.".to_string());
     }
     let undone = undone.join(" ");
-    if is_write_conflict(cause) && restore.failed.is_empty() {
+    if is_write_conflict(cause) && restore.failed.is_empty() && restore.left.is_empty() {
         return io::Error::other(WriteConflict {
             path: dst.to_path_buf(),
             undone: Some(undone),
         });
     }
+    let cause_summary = match write_conflict_path(cause) {
+        Some(path) => format!(
+            "{} changed on disk between validate and commit",
+            path.display()
+        ),
+        None => cause.to_string(),
+    };
     io::Error::new(
         cause.kind(),
         format!(
-            "commit failed at the {step} for `{}`: {cause}. {undone}",
+            "commit failed at the {step} for `{}`: {cause_summary}. {undone}",
             dst.display()
         ),
     )
@@ -9355,7 +9450,15 @@ mod tests {
                 fs::read_to_string(dir.path().join(receipt_rel())).unwrap(),
                 RECEIPT_OLD
             );
-            assert!(is_write_conflict(&err), "typed write-conflict, got {err:?}");
+            assert!(
+                !is_write_conflict(&err),
+                "left-to-other-writer rollback must not advise refresh/retry, got {err:?}"
+            );
+            assert!(
+                err.to_string()
+                    .contains("Left as another writer saved them"),
+                "error names the left file: {err}"
+            );
         }
     }
 
@@ -9384,8 +9487,7 @@ mod tests {
         );
         let msg = err.to_string();
         assert!(
-            msg.contains("Left as another writer saved them")
-                && !msg.contains("re-read and retry"),
+            msg.contains("Left as another writer saved them") && !msg.contains("re-read and retry"),
             "error must name left file and not instruct blind retry: {msg}"
         );
     }
