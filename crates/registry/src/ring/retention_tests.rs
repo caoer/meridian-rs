@@ -718,3 +718,31 @@ fn slow_detect_cycle_logs_flock_hold_dirty_count_and_phases() {
         );
     }
 }
+
+#[test]
+fn cycle_locked_memo_timeout_stamps_last_detect_and_returns_false() {
+    let (_dir, root, registry) = setup();
+    let ring = WorkspaceRing::new(&root);
+    ring.prime(&root, &registry).unwrap();
+    let cache = registry.domain_cache(&root.0);
+
+    std::fs::write(root.0.join("a.md"), b"# External edit for memo timeout\n").unwrap();
+    ring.state().last_detect = None;
+
+    let (announce, announced) = std::sync::mpsc::channel();
+    let (resume, resumed) = std::sync::mpsc::channel();
+    *ring.pause_after_detect_observation.lock().unwrap() = Some((announce, resumed));
+
+    let res = std::thread::scope(|scope| {
+        let detector = scope.spawn(|| ring.cycle_now(&root, &registry));
+        announced.recv_timeout(Duration::from_secs(5)).unwrap();
+        let _held = cache.lock().unwrap();
+        resume.send(()).unwrap();
+        detector.join().unwrap()
+    });
+    assert!(!res.expect("non-priming memo timeout must return Ok(false), not Err(WorkspaceBusy)"));
+    assert!(
+        ring.state().last_detect.is_some(),
+        "memo timeout must stamp last_detect so push_loop backs off for DETECT_CADENCE"
+    );
+}

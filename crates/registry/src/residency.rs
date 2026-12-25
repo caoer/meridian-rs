@@ -111,13 +111,10 @@ impl Host {
         lock(&self.generations).push((ws_key, Arc::downgrade(generation)));
     }
 
-    /// The published generations still alive (excluding generations whose sole
-    /// strong owners are in `retiring`, i.e., queued for asynchronous teardown
-    /// in `ReleaseQueue`), the dead pruned, and the heap of the tracking buffer
-    /// itself.
+    /// The published generations still alive, the dead pruned, and the heap of
+    /// the tracking buffer itself.
     pub(crate) fn live_generations(
         &self,
-        retiring: &std::collections::HashMap<usize, usize>,
     ) -> (Vec<(u64, Arc<crate::engine::WorkspaceEngine>)>, usize) {
         let mut generations = lock(&self.generations);
         generations.retain(|(_, generation)| generation.strong_count() > 0);
@@ -126,14 +123,7 @@ impl Host {
         }
         let live = generations
             .iter()
-            .filter_map(|(ws_key, generation)| {
-                let ptr = generation.as_ptr() as usize;
-                let retiring_refs = retiring.get(&ptr).copied().unwrap_or(0);
-                if retiring_refs > 0 && generation.strong_count() <= retiring_refs {
-                    return None;
-                }
-                generation.upgrade().map(|arc| (*ws_key, arc))
-            })
+            .filter_map(|(ws_key, generation)| generation.upgrade().map(|arc| (*ws_key, arc)))
             .collect();
         let tracking = generations
             .capacity()

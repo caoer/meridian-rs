@@ -507,13 +507,6 @@ impl WorkspaceRing {
                 .door_observation(&ws_root.0, &cache, rem())
                 .map_err(|e| io_error_body(&e))?;
             let seen = memo_observation_within(&cache, Some(rem()))?;
-            if self.state().watch.root() == Some(&seen.root) {
-                let now = Instant::now();
-                let mut state = self.state();
-                state.last_detect = Some(now);
-                state.last_floor = Some(now);
-                return Ok(false);
-            }
             let emitted = self.reconcile_seen(ws_root, &seen)?;
             if self.state().watch.root() == Some(&seen.root) {
                 let now = Instant::now();
@@ -634,11 +627,13 @@ impl WorkspaceRing {
                 "sync_baseline_silent called on an unprimed ring",
             )));
         }
+        let deadline = Instant::now() + budget;
+        let rem = || deadline.saturating_duration_since(Instant::now());
         let cache = registry.domain_cache(&ws_root.0);
         registry
-            .door_observation(&ws_root.0, &cache, budget)
+            .door_observation(&ws_root.0, &cache, rem())
             .map_err(|e| io_error_body(&e))?;
-        let seen = memo_observation_within(&cache, Some(budget))?;
+        let seen = memo_observation_within(&cache, Some(rem()))?;
         if expected.is_some_and(|exp| *exp != seen.root) {
             return Ok(SyncOutcome::DiskMoved(seen.root));
         }
@@ -951,6 +946,9 @@ impl WorkspaceRing {
             "flock.hold.detect"
         };
         let ledger = timing::op::begin();
+        let prime_deadline = snapshot
+            .is_some()
+            .then(|| Instant::now() + self.prime_budget);
         let acquired = if snapshot.is_some() {
             // Priming waits for the flock: the slow-op ledger's `flock.wait`.
             let wait = timing::op::phase("flock.wait");
@@ -971,7 +969,8 @@ impl WorkspaceRing {
             return Ok(false);
         };
         let hold_started = Instant::now();
-        let outcome = self.cycle_locked_inner(ws_root, registry, cache, full, snapshot);
+        let outcome =
+            self.cycle_locked_inner(ws_root, registry, cache, full, snapshot, prime_deadline);
         drop(write_lock);
         let dirty_count = outcome.as_ref().map_or(0, |&(_, dirty)| dirty);
         log_slow_detect_cycle(
@@ -991,6 +990,7 @@ impl WorkspaceRing {
         cache: &Arc<Mutex<fs::DomainCache>>,
         full: bool,
         snapshot: Option<wire_serve::watch::PrimeSnapshot>,
+        prime_deadline: Option<Instant>,
     ) -> Result<(bool, usize), Box<ErrorBody>> {
         let observing = timing::op::phase("detect.observe");
         if full {
@@ -1012,34 +1012,42 @@ impl WorkspaceRing {
         // under the workspace flock: a reader's observation since this one
         // moved the three together.
         let reading_memo = timing::op::phase("detect.memo");
-        let seen =
-            memo_observation_within(cache, Some(wire_serve::write::DOOR_SETTLE_LOCK_BUDGET))?;
+        let memo_budget = prime_deadline
+            .map_or(wire_serve::write::DOOR_SETTLE_LOCK_BUDGET, |deadline| {
+                deadline.saturating_duration_since(Instant::now())
+            });
+        let seen = match memo_observation_within(cache, Some(memo_budget)) {
+            Ok(seen) => seen,
+            Err(err) if err.code == ErrorCode::WorkspaceBusy && snapshot.is_none() => {
+                reading_memo.stop();
+                self.state().last_detect = Some(Instant::now());
+                return Ok((false, 0));
+            }
+            Err(err) => return Err(err),
+        };
         reading_memo.stop();
         #[cfg(test)]
         park(&self.pause_after_memo_observation);
-        let (emitted, dirty_count) = match snapshot {
-            Some(snapshot) => {
-                let priming = timing::op::phase("detect.prime");
-                let primed = {
-                    let mut state = self.state();
-                    wire_serve::watch::prime(ws_root, &mut state.watch, snapshot, &seen)?
-                };
-                priming.stop();
-                if primed {
-                    (false, seen.leaves.len())
-                } else {
-                    let reconciling = timing::op::phase("detect.reconcile");
-                    let pair = self.reconcile_seen_counted(ws_root, &seen)?;
-                    reconciling.stop();
-                    pair
-                }
-            }
-            None => {
+        let (emitted, dirty_count) = if let Some(snapshot) = snapshot {
+            let priming = timing::op::phase("detect.prime");
+            let primed = {
+                let mut state = self.state();
+                wire_serve::watch::prime(ws_root, &mut state.watch, snapshot, &seen)?
+            };
+            priming.stop();
+            if primed {
+                (false, seen.leaves.len())
+            } else {
                 let reconciling = timing::op::phase("detect.reconcile");
                 let pair = self.reconcile_seen_counted(ws_root, &seen)?;
                 reconciling.stop();
                 pair
             }
+        } else {
+            let reconciling = timing::op::phase("detect.reconcile");
+            let pair = self.reconcile_seen_counted(ws_root, &seen)?;
+            reconciling.stop();
+            pair
         };
         let now = Instant::now();
         let mut state = self.state();
@@ -1142,12 +1150,12 @@ impl WorkspaceRing {
                 Plan::Journal(moved, scope)
             } else {
                 let root = memo.overlay_root().map_err(|e| io_error_body(&e))?;
-                if root.0 != expected.0 {
-                    Plan::Skip
-                } else {
+                if root.0 == expected.0 {
                     #[cfg(test)]
                     park_pair(cache);
                     Plan::Whole(observation_at(&memo, Root(root.0)).map_err(|e| io_error_body(&e))?)
+                } else {
+                    Plan::Skip
                 }
             };
             if advance_mark {
@@ -1522,14 +1530,7 @@ fn observation_at(
 }
 
 fn leaf_view(memo: &fs::DomainCache) -> LeafView {
-    leaf_view_from(memo.iter_leaf_digests())
-}
-
-fn leaf_view_from<'a>(
-    leaves: impl IntoIterator<Item = (&'a std::path::Path, [u8; 32])>,
-) -> LeafView {
-    leaves
-        .into_iter()
+    memo.iter_leaf_digests()
         .filter_map(|(rel, digest)| rel.to_str().map(|s| (s.to_owned(), digest)))
         .collect()
 }

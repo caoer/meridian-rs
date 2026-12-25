@@ -2991,10 +2991,12 @@ pub fn commit_set(
 ) -> Result<DeltaFrame, CommitSetError> {
     let root = flock.root();
     // Door-entry baseline still sitting in the cache — never a second live
-    // observe (merkle-spec §6.1). Bounded pre-rename so a sweep holding the
-    // memo fails fast with `workspace_busy` before any byte lands.
-    let root_before =
-        overlaid_root_within(cache, Some(DOOR_SETTLE_LOCK_BUDGET)).map_err(CommitSetError::Env)?;
+    // observe (merkle-spec §6.1). Bounded pre-rename when no promotion bytes
+    // have landed yet so a sweep holding the memo fails fast with
+    // `workspace_busy`; once a same-workspace promotion already landed on disk,
+    // wait unconditionally so the commit and its Delta complete.
+    let budget = req.promotion.is_none().then_some(DOOR_SETTLE_LOCK_BUDGET);
+    let root_before = overlaid_root_within(cache, budget).map_err(CommitSetError::Env)?;
 
     // Read#2 + re-validate every member before any byte moves.
     let (befores, owned) = validate_set_entries(root, &req.entries, &root_before)?;
@@ -8162,10 +8164,12 @@ pub fn commit_batch(
         None => None,
     };
     // Door-entry baseline still sitting in the cache — never a second live
-    // observe (merkle-spec §6.1). Bounded pre-rename so a sweep holding the
-    // memo fails fast with `workspace_busy` before any byte lands.
-    let root_before =
-        overlaid_root_within(cache, Some(DOOR_SETTLE_LOCK_BUDGET)).map_err(CommitError::Env)?;
+    // observe (merkle-spec §6.1). Bounded pre-rename when no promotion bytes
+    // have landed yet so a sweep holding the memo fails fast with
+    // `workspace_busy`; once a same-workspace promotion already landed on disk,
+    // wait unconditionally so the commit and its Delta complete.
+    let budget = req.promotion.is_none().then_some(DOOR_SETTLE_LOCK_BUDGET);
+    let root_before = overlaid_root_within(cache, budget).map_err(CommitError::Env)?;
     // Read#2 of the content file above is CAS, not a corpus observation.
 
     // Validate (§5.1 order) — mints the sealed batch, the only path to fs.

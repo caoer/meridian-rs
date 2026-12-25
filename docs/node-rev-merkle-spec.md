@@ -1009,16 +1009,19 @@ every member, falling back to `Seen` deduplication whenever two or more live
 generations exist for the same workspace. On a cold first publish of a workspace
 (`replaced.is_none()`), `charge_floor()` runs synchronously so callers observe
 the initial floor immediately; on incremental publishes (`replaced.is_some()`) in
-daemon mode, dropping the replaced generation and running a coalesced
-`charge_floor()` are offloaded to a single-flight `warm-release` background
-worker (tracked by `Registry::cold_builds_idle` and drained by
-`Registry::drain_cold_builds` before shutdown or warm handover). The worker
-drains every queued replaced generation before running its coalesced census, and
-generations held solely by `ReleaseQueue` for teardown are excluded from
-`Host::live_generations()` so concurrent censuses never steal multi-second drops
-onto foreground threads or inflate the floor with already-replaced generations.
-`Registry::reap_to_floor` and `Registry::trim_memory` drain pending
-`ReleaseQueue` drops before checking `floor_overage` or trimming the allocator.
+daemon mode, `release_replaced` calls `Arc::into_inner` so uniquely owned
+generations drop their strong count to zero atomically and offload their
+`Box<WorkspaceEngine>` teardown plus a coalesced `charge_floor()` to a
+single-flight `warm-release` background worker (drained on normal shutdown by
+`Registry::drain_cold_builds`, while excluded from `Registry::cold_builds_idle`
+so warm handover is not stalled). Because `Arc::into_inner` drops the strong
+count to zero before enqueueing, `Host::live_generations()` never upgrades or
+charges queued generations, and generations still held by live readers stay
+honestly accounted for. The worker alternates coalesced drop batches with
+`charge_floor()` under steady rebuild load so neither starves, and
+`Registry::reap_to_floor` / `Registry::trim_memory` wait on a monotonic
+enqueue watermark (`wait_release_drops`) before checking `floor_overage` or
+trimming the allocator.
 Memo and ring growth, and a subscription's
 priming of a ring with its watch state and store records, reach the floor at
 the first census point that finds the owner free, at the latest a reaper

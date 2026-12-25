@@ -218,19 +218,18 @@ pub(crate) enum NamedReadPins {
 
 /// Coalesced background teardown queue for replaced engine generations and
 /// post-publish residency floor charges (`warm.release`).
+///
+/// `release_replaced` calls `Arc::into_inner` before pushing, so only
+/// generations whose strong count has already dropped to zero enter `replaced`
+/// as `Box<WorkspaceEngine>` — `Host::live_generations` never sees them again
+/// without any raw-pointer exclusion table.
 #[derive(Debug, Default)]
 struct ReleaseQueue {
-    replaced: Vec<Arc<WorkspaceEngine>>,
-    /// Raw pointers of generations currently queued in `replaced` or actively
-    /// being dropped by the `warm-release` worker, mapped to the count of
-    /// strong references held by the queue/worker. `Host::live_generations`
-    /// skips upgrading entries whose only strong references are accounted for
-    /// here, preventing concurrent censuses from stealing multi-second drops
-    /// onto foreground threads or inflating the floor with dead generations.
-    retiring: HashMap<usize, usize>,
-    /// `true` while a `warm-release` batch is actively dropping outside the
-    /// queue mutex.
-    dropping: bool,
+    replaced: Vec<Box<WorkspaceEngine>>,
+    /// Monotonic watermark bumped on each enqueued `Box<WorkspaceEngine>`.
+    enqueued_seq: u64,
+    /// Highest `enqueued_seq` whose drop has completed (or unwound).
+    dropped_seq: u64,
     charge_floor: bool,
     running: bool,
 }
@@ -256,40 +255,30 @@ impl Drop for ReleaseRunningGuard<'_> {
             .release_queue
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        queue.dropping = false;
         queue.running = false;
         self.registry.release_queue_done.notify_all();
     }
 }
 
-struct ReleaseRetiringGuard<'a> {
+struct ReleaseDropGuard<'a> {
     registry: &'a Registry,
-    ptrs: Vec<usize>,
+    target_seq: u64,
 }
 
-impl Drop for ReleaseRetiringGuard<'_> {
+impl Drop for ReleaseDropGuard<'_> {
     fn drop(&mut self) {
         let mut queue = self
             .registry
             .release_queue
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        for ptr in &self.ptrs {
-            if let Some(count) = queue.retiring.get_mut(ptr) {
-                if *count <= 1 {
-                    queue.retiring.remove(ptr);
-                } else {
-                    *count -= 1;
-                }
-            }
-        }
-        queue.dropping = false;
+        queue.dropped_seq = queue.dropped_seq.max(self.target_seq);
         self.registry.release_queue_done.notify_all();
     }
 }
 
 enum ReleaseWork {
-    Drop(Vec<Arc<WorkspaceEngine>>, Vec<usize>),
+    Drop(Vec<Box<WorkspaceEngine>>, u64),
     ChargeFloor,
     Done,
 }
@@ -2082,6 +2071,58 @@ impl Registry {
         self.census(false).and_then(|(_, bytes)| bytes)
     }
 
+    /// Measure all live engine generations under `host`'s generation-phase gate.
+    /// Steady single-generation workspaces use O(1) cached `standalone_heap_bytes`;
+    /// workspaces with multiple live generations deduplicate shared slots with `Seen`.
+    fn measure_live_generations(&self, host: &crate::residency::Host) -> usize {
+        use model::allocation::arc_bytes;
+        let (held, tracking) = host.live_generations();
+        let engines: Vec<(u64, Arc<WorkspaceEngine>)> = self
+            .engines
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|(ws, engine)| (ws_key(ws), Arc::clone(engine)))
+            .collect();
+        let mut by_ws: HashMap<u64, Vec<Arc<WorkspaceEngine>>> = HashMap::new();
+        let mut dedup: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        for (key, generation) in engines.into_iter().chain(held) {
+            if dedup.insert(Arc::as_ptr(&generation) as usize) {
+                by_ws.entry(key).or_default().push(generation);
+            }
+        }
+        let mut bytes = tracking;
+        for gens in by_ws.values() {
+            if gens.len() == 1 {
+                bytes = bytes
+                    .saturating_add(arc_bytes::<WorkspaceEngine>())
+                    .saturating_add(gens[0].standalone_heap_bytes());
+            } else {
+                let mut seen = crate::residency::census::Seen::default();
+                for generation in gens {
+                    bytes = bytes
+                        .saturating_add(arc_bytes::<WorkspaceEngine>())
+                        .saturating_add(generation.heap_bytes(&mut seen));
+                }
+            }
+        }
+        // Test-only: park here, the generations still held, when the
+        // gate is armed (see the field docs).
+        #[cfg(test)]
+        {
+            let gate = self
+                .pause_in_census_generations
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some((arrived, release)) = gate {
+                let _ = arrived.send(());
+                let _ = release.recv();
+            }
+        }
+        bytes
+    }
+
     /// One census: the ticket it took and what it measured ([`Self::floor_census`]).
     /// The generations are held under the host's generation-phase gate,
     /// shared, or exclusively when `alone` (the budget sweep's census: no
@@ -2096,56 +2137,7 @@ impl Registry {
             let _shared = (!alone).then(|| host.census_shared());
             let _alone = alone.then(|| host.census_alone());
             let ticket = host.ticket();
-            let retiring = self
-                .release_queue
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .retiring
-                .clone();
-            let (held, tracking) = host.live_generations(&retiring);
-            let engines: Vec<(u64, Arc<WorkspaceEngine>)> = self
-                .engines
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .iter()
-                .map(|(ws, engine)| (ws_key(ws), Arc::clone(engine)))
-                .collect();
-            let mut by_ws: HashMap<u64, Vec<Arc<WorkspaceEngine>>> = HashMap::new();
-            let mut dedup: std::collections::HashSet<usize> = std::collections::HashSet::new();
-            for (key, generation) in engines.into_iter().chain(held) {
-                if dedup.insert(Arc::as_ptr(&generation) as usize) {
-                    by_ws.entry(key).or_default().push(generation);
-                }
-            }
-            let mut bytes = tracking;
-            for gens in by_ws.values() {
-                if gens.len() == 1 {
-                    bytes = bytes
-                        .saturating_add(arc_bytes::<WorkspaceEngine>())
-                        .saturating_add(gens[0].standalone_heap_bytes());
-                } else {
-                    let mut seen = crate::residency::census::Seen::default();
-                    for generation in gens {
-                        bytes = bytes
-                            .saturating_add(arc_bytes::<WorkspaceEngine>())
-                            .saturating_add(generation.heap_bytes(&mut seen));
-                    }
-                }
-            }
-            // Test-only: park here, the generations still held, when the
-            // gate is armed (see the field docs).
-            #[cfg(test)]
-            {
-                let gate = self
-                    .pause_in_census_generations
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .take();
-                if let Some((arrived, release)) = gate {
-                    let _ = arrived.send(());
-                    let _ = release.recv();
-                }
-            }
+            let bytes = self.measure_live_generations(host);
             (ticket, bytes)
         };
         let memos: Vec<(PathBuf, Arc<Mutex<fs::DomainCache>>)> = self
@@ -2214,11 +2206,16 @@ impl Registry {
     /// the host controller (merkle-spec §6.4; steady sibling workspaces are
     /// measured in O(1) via [`WorkspaceEngine::standalone_heap_bytes`]). On
     /// incremental rebuilds (`replaced.is_some()`) in daemon mode
-    /// (`self.myself` bound), offloads dropping the replaced generation and a
-    /// coalesced [`Self::charge_floor`] onto a single-flight `warm-release`
-    /// worker tracked by [`Self::cold_builds_idle`] and
-    /// [`Self::drain_cold_builds`]. On a bare [`Registry::new`] (in-process
-    /// lane and unit tests), runs synchronously.
+    /// (`self.myself` bound), calls `Arc::into_inner(old)` so any uniquely
+    /// owned generation drops its strong count to zero atomically before its
+    /// `Box<WorkspaceEngine>` teardown and coalesced [`Self::charge_floor`]
+    /// are offloaded to the single-flight `warm-release` worker (tracked by
+    /// [`Self::drain_cold_builds`], not [`Self::cold_builds_idle`]). When a
+    /// live reader still holds `old`, `Arc::into_inner` decrements the
+    /// registry's reference in O(1) and leaves the live generation visible to
+    /// `Host::live_generations` while still coalescing `charge_floor`. On a
+    /// bare [`Registry::new`] (in-process lane and unit tests), runs
+    /// synchronously.
     fn release_replaced(&self, replaced: Option<Arc<WorkspaceEngine>>) {
         let Some(old) = replaced else {
             self.charge_floor();
@@ -2230,14 +2227,19 @@ impl Registry {
             return;
         };
         let charge_floor = self.residency.is_some();
+        let owned = Arc::into_inner(old).map(Box::new);
+        if owned.is_none() && !charge_floor {
+            return;
+        }
         {
             let mut queue = self
                 .release_queue
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            let ptr = Arc::as_ptr(&old) as usize;
-            *queue.retiring.entry(ptr).or_insert(0) += 1;
-            queue.replaced.push(old);
+            if let Some(owned) = owned {
+                queue.enqueued_seq = queue.enqueued_seq.saturating_add(1);
+                queue.replaced.push(owned);
+            }
             queue.charge_floor |= charge_floor;
             if queue.running {
                 return;
@@ -2255,27 +2257,36 @@ impl Registry {
         }
     }
 
-    /// Single-flight drain loop for `release_queue`: drains every queued
-    /// replaced generation BEFORE running a coalesced `charge_floor()`, and
-    /// continues draining after any caught panic so queued generations are
-    /// never stranded. Caller must have set `queue.running = true`.
+    /// Single-flight drain loop for `release_queue`: drains a coalesced batch
+    /// of replaced generations BEFORE running `charge_floor()`, alternates
+    /// drop batches with `charge_floor()` under steady rebuild load so neither
+    /// starves, and continues draining after any caught panic so queued
+    /// generations are never stranded. Caller must have set `queue.running = true`.
     fn drain_release_queue_loop(&self) {
         let mut running = ReleaseRunningGuard {
             registry: self,
             active: true,
         };
+        let mut just_dropped = false;
         loop {
             let work = {
                 let mut queue = self
                     .release_queue
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
-                if !queue.replaced.is_empty() {
+                if just_dropped && queue.charge_floor {
+                    if queue.replaced.is_empty() {
+                        queue.charge_floor = false;
+                    }
+                    just_dropped = false;
+                    ReleaseWork::ChargeFloor
+                } else if !queue.replaced.is_empty() {
                     let batch = std::mem::take(&mut queue.replaced);
-                    let ptrs = batch.iter().map(|g| Arc::as_ptr(g) as usize).collect();
-                    queue.dropping = true;
-                    ReleaseWork::Drop(batch, ptrs)
+                    let target_seq = queue.enqueued_seq;
+                    just_dropped = true;
+                    ReleaseWork::Drop(batch, target_seq)
                 } else if std::mem::replace(&mut queue.charge_floor, false) {
+                    just_dropped = false;
                     ReleaseWork::ChargeFloor
                 } else {
                     queue.running = false;
@@ -2284,10 +2295,10 @@ impl Registry {
                 }
             };
             match work {
-                ReleaseWork::Drop(batch, ptrs) => {
-                    let _retiring = ReleaseRetiringGuard {
+                ReleaseWork::Drop(batch, target_seq) => {
+                    let _drop_guard = ReleaseDropGuard {
                         registry: self,
-                        ptrs,
+                        target_seq,
                     };
                     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         #[cfg(test)]
@@ -2327,19 +2338,19 @@ impl Registry {
         }
     }
 
-    /// Block until every replaced generation currently queued or dropping in
-    /// `release_queue` has been dropped (does not wait on `charge_floor`, so
-    /// callers holding no census lock can run before `census_alone`).
+    /// Block until every replaced generation enqueued BEFORE this call has
+    /// been dropped (bounded by a monotonic watermark so steady concurrent
+    /// rebuilds cannot starve callers such as `reap_to_floor` or
+    /// `trim_memory`; does not wait on `charge_floor`).
     fn wait_release_drops(&self) {
         let queue = self
             .release_queue
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        let target = queue.enqueued_seq;
         let _queue = self
             .release_queue_done
-            .wait_while(queue, |q| {
-                q.running && (!q.replaced.is_empty() || q.dropping)
-            })
+            .wait_while(queue, |q| q.dropped_seq < target && q.running)
             .unwrap_or_else(PoisonError::into_inner);
     }
 
@@ -2696,8 +2707,12 @@ impl Registry {
         }
     }
 
-    /// Is no background drawer rebuild, batch refresh, or `warm-release`
-    /// worker in flight?
+    /// Is no background drawer rebuild or batch refresh in flight?
+    ///
+    /// Does **not** include `warm-release` teardown/census: `warm-release`
+    /// never changes `warm_workspaces()` and must not stall warm handover
+    /// (`succession::covers`), while shutdown teardown drains it via
+    /// [`Self::drain_cold_builds`].
     pub(crate) fn cold_builds_idle(&self) -> bool {
         let cold_idle = self
             .cold_builds
@@ -2710,14 +2725,16 @@ impl Registry {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .is_empty();
-        let release_idle = {
-            let queue = self
-                .release_queue
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            !queue.running && queue.replaced.is_empty()
-        };
-        cold_idle && batch_idle && release_idle
+        cold_idle && batch_idle
+    }
+
+    #[cfg(test)]
+    fn release_queue_idle(&self) -> bool {
+        let queue = self
+            .release_queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        !queue.running && queue.replaced.is_empty()
     }
 
     /// Begin a drain scope on every currently open sql cache's bloated-cache
@@ -11750,8 +11767,12 @@ mod engine_tests {
             .recv_timeout(Duration::from_secs(5))
             .expect("background warm-release worker must run charge_floor");
         assert!(
-            !reg.cold_builds_idle(),
-            "cold_builds_idle must be false while warm-release is in flight"
+            reg.cold_builds_idle(),
+            "cold_builds_idle must stay true during warm-release so warm handover is not blocked"
+        );
+        assert!(
+            !reg.release_queue_idle(),
+            "release_queue_idle must be false while warm-release is in flight"
         );
         assert!(
             !reg.drain_cold_builds(Duration::from_millis(50)),
@@ -11763,8 +11784,8 @@ mod engine_tests {
             "drain_cold_builds must succeed once warm-release finishes"
         );
         assert!(
-            reg.cold_builds_idle(),
-            "cold_builds_idle must be true after drain_cold_builds"
+            reg.release_queue_idle(),
+            "release_queue_idle must be true after drain_cold_builds"
         );
     }
 
@@ -11800,7 +11821,7 @@ mod engine_tests {
         let old_weak = Arc::downgrade(&reg.engine_snapshot(&canonical).unwrap());
         let baseline_floor = reg.floor_census().unwrap();
 
-        // Park `warm-release` while holding the replaced generation.
+        // Park `warm-release` while holding the replaced `Box<WorkspaceEngine>`.
         fs::write(ws.join("f0.md"), "# Doc 0 updated\nbody 0\n").unwrap();
         let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
@@ -11810,19 +11831,20 @@ mod engine_tests {
         arrived_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("warm-release parked in drop phase");
+        // `Arc::into_inner` dropped the strong count to 0 atomically before
+        // offloading `Box<WorkspaceEngine>` teardown.
         assert_eq!(
             old_weak.strong_count(),
-            1,
-            "only warm-release holds the retiring generation"
+            0,
+            "Arc::into_inner drops strong count to 0 before background teardown"
         );
 
-        // Concurrent census must NOT upgrade or charge the retiring generation.
-        let retiring_snapshot = reg.release_queue.lock().unwrap().retiring.clone();
-        let (live, _) = host.live_generations(&retiring_snapshot);
+        // Concurrent census cannot upgrade or charge the retiring generation.
+        let (live, _) = host.live_generations();
         assert!(
             live.iter()
                 .all(|(_, g)| Arc::as_ptr(g) as usize != old_weak.as_ptr() as usize),
-            "Host::live_generations must skip teardown-only retiring generations"
+            "Host::live_generations must not see generations already taken via Arc::into_inner"
         );
         let during_park_floor = reg.floor_census().unwrap();
         assert!(
@@ -11846,11 +11868,72 @@ mod engine_tests {
             Vec::<PathBuf>::new(),
             "no warm workspace evicted under ample budget"
         );
-        assert_eq!(
-            old_weak.strong_count(),
-            0,
-            "retiring generation was dropped before reap_to_floor completed"
+        assert!(reg.drain_cold_builds(Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn warm_release_wait_drops_watermark_is_not_starved_by_later_enqueues() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("a.md"), "# A0\n").unwrap();
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        let cache_root = dir.path().join("cache");
+        fs::create_dir_all(&cache_root).unwrap();
+        let host = Arc::new(crate::residency::Host::new(
+            crate::residency::controller::Controller::new(2 << 30),
+            crate::raw_store::RawStore::new(&dir.path().join("backing")).unwrap(),
+        ));
+        let reg = Registry::new_shared(
+            StateStore::new(dir.path().join("state.json")),
+            cache_root,
+            Vec::new(),
+            None,
+            Some(Arc::clone(&host)),
         );
+        reg.register(&canonical);
+        reg.warm_or_build(&canonical).unwrap();
+
+        // Park batch 1 in drop.
+        let (arrived1_tx, arrived1_rx) = std::sync::mpsc::channel();
+        let (release1_tx, release1_rx) = std::sync::mpsc::channel();
+        *reg.pause_in_warm_release_drop.lock().unwrap() = Some((arrived1_tx, release1_rx));
+        fs::write(ws.join("a.md"), "# A1\n").unwrap();
+        reg.warm_or_build(&canonical).unwrap();
+        arrived1_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("batch 1 parked in drop");
+
+        // Start a waiter snapshotting batch 1's watermark.
+        let reg_wait = Arc::clone(&reg);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            reg_wait.wait_release_drops();
+            let _ = done_tx.send(());
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(
+            done_rx.try_recv().is_err(),
+            "waiter must block while batch 1 is still dropping"
+        );
+
+        // Queue batch 2 AND arm a second park for batch 2 before releasing batch 1.
+        let (arrived2_tx, arrived2_rx) = std::sync::mpsc::channel();
+        let (release2_tx, release2_rx) = std::sync::mpsc::channel();
+        *reg.pause_in_warm_release_drop.lock().unwrap() = Some((arrived2_tx, release2_rx));
+        fs::write(ws.join("a.md"), "# A2\n").unwrap();
+        reg.warm_or_build(&canonical).unwrap();
+
+        // Release batch 1: waiter MUST return even while batch 2 stays parked!
+        let _ = release1_tx.send(());
+        done_rx.recv_timeout(Duration::from_secs(5)).expect(
+            "wait_release_drops must return at its watermark even while later batch is parked",
+        );
+        waiter.join().unwrap();
+        arrived2_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("batch 2 parked in drop");
+        let _ = release2_tx.send(());
         assert!(reg.drain_cold_builds(Duration::from_secs(5)));
     }
 
@@ -11876,6 +11959,7 @@ mod engine_tests {
         );
         reg.register(&canonical);
         reg.warm_or_build(&canonical).unwrap();
+        let ticket_before = host.ticket();
         let gen0 = Arc::downgrade(&reg.engine_snapshot(&canonical).unwrap());
 
         // Park batch 1 in drop AND inject a one-shot panic on batch 1.
@@ -11904,14 +11988,23 @@ mod engine_tests {
             reg.drain_cold_builds(Duration::from_secs(5)),
             "warm-release must finish draining after a caught panic"
         );
-        assert!(reg.cold_builds_idle());
+        assert!(reg.release_queue_idle());
         assert_eq!(gen0.strong_count(), 0, "panicked batch gen0 was dropped");
         assert_eq!(gen1.strong_count(), 0, "queued gen1 was not stranded");
         assert_eq!(gen2.strong_count(), 0, "queued gen2 was not stranded");
+        let q = reg.release_queue.lock().unwrap();
         assert_eq!(
-            reg.release_queue.lock().unwrap().retiring.len(),
-            0,
-            "retiring pointer map cleared cleanly"
+            q.dropped_seq, q.enqueued_seq,
+            "all enqueued drops completed"
+        );
+        drop(q);
+        assert!(
+            host.floor() > 0,
+            "coalesced charge_floor updated host floor after recovery"
+        );
+        assert!(
+            host.ticket() > ticket_before.saturating_add(1),
+            "warm-release ran floor census after burst recovery"
         );
     }
 
@@ -11954,7 +12047,7 @@ mod engine_tests {
 
         // Hold `gen1` live while publishing `gen2` with 1 moved doc: the two
         // generations share 15 unchanged slots, so multi-gen census must
-        // deduplicate shared slots (strictly less than 2x single generation).
+        // deduplicate shared slots (strictly less than single_floor + gen2 standalone).
         fs::write(ws.join("d0.md"), "# Doc 0 changed\nnew content\n").unwrap();
         reg.warm_or_build(&canonical).unwrap();
         let gen2 = reg.engine_snapshot(&canonical).unwrap();
@@ -11962,6 +12055,11 @@ mod engine_tests {
         assert!(
             multi_floor > single_floor,
             "holding gen1 alongside gen2 increases floor"
+        );
+        assert!(
+            multi_floor < single_floor.saturating_add(gen2.standalone_heap_bytes()),
+            "floor_census must deduplicate shared slots across gen1 and gen2: multi={multi_floor} single={single_floor} gen2_standalone={}",
+            gen2.standalone_heap_bytes()
         );
         let naive_sum = gen1
             .standalone_heap_bytes()

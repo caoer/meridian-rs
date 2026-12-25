@@ -1878,7 +1878,7 @@ impl RunningServer {
         // returns immediately; a still-parked builder times out at
         // `Config::drain_cold_builds` (production default 2 s — under the
         // tightest client flock-wait of 5 s) and shutdown continues.
-        if !self.registry.drain_cold_builds(self.drain_cold_builds) {
+        if !handed && !self.registry.drain_cold_builds(self.drain_cold_builds) {
             timing::say!("registry: shutdown while a drawer rebuild is still in flight");
         }
         // A successor holds the socket, the lock, the state file and the

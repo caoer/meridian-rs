@@ -2128,7 +2128,7 @@ registry: slow op run duration_us=10310944 started_unix_ms=1792405850330 on /ws 
 | `reconcile.read` | `wire_serve::watch::reconcile_diff` | reading added/changed/removed mover bytes from disk and baseline |
 | `reconcile.prepare` | `wire_serve::watch::reconcile_diff` | preparing the watcher's next baseline snapshot for mover upserts |
 | `reconcile.classify` | `wire_serve::watch::reconcile_diff` | classifying external changes into wire delta rows and effects |
-| `warm.release` | `Registry::warm_generation`, `warm-release` worker | releasing the replaced engine generation and charging the residency host floor after publishing the new generation: synchronous `charge_floor` on cold first publish (O(1) cached size for steady sibling workspaces), and offloaded replaced-generation drop + coalesced `charge_floor` on the single-flight `warm-release` background worker (tracked by `cold_builds_idle` and `drain_cold_builds`) on incremental publishes in daemon mode |
+| `warm.release` | `Registry::warm_generation` | releasing the replaced engine generation and charging the residency host floor after publishing the new generation: synchronous `charge_floor` on cold first publish (O(1) cached size for steady sibling workspaces), and offloaded uniquely-owned generation drop + coalesced `charge_floor` on the single-flight `warm-release` background worker (drained on normal shutdown by `drain_cold_builds`) on incremental publishes in daemon mode |
 | `read.last_vouched` | `server::warm_engine_read_named` | serving an untouched named-document read (`toc`, `cat`, `extract`, `read`) from the last vouched resident engine while a batch apply or corpus rebuild is active |
 | `read.serve` | `server::warm_engine_read`, `server::warm_engine_read_named` | hydrating and projecting the response from the selected engine generation |
 | `run.gate` | `registry::run_op` | a mode-bearing `run`'s § 3.2 cold gate: the workspace path's canonicalization and the engines-map read that finds the resident engine |
@@ -2159,13 +2159,16 @@ lost the time outside the engine's own waits: in the allocator, in a page
 fault, or off the CPU.
 
 **Off the slow path it costs two clock reads per phase.** A ledger exists only
-while a served op is in dispatch (`timing::op::begin` in `serve_wire`,
-`script_op::serve_line` and `run_op::serve_line`); a phase started on a thread
-with no ledger (the prewarm sweep, the CLI with the switch off) reads no clock.
-Phases are coarse (a lock, a pass, a row), never per member, so an op pays a
-handful of `Instant::now` calls and one small vector. The vector is built on
-every op and printed only past the threshold, because whether an op is slow is
-known only when it ends.
+while a served op or flock-held detect cycle is in dispatch (`timing::op::begin`
+in `serve_wire`, `script_op::serve_line`, `run_op::serve_line`, and
+`WorkspaceRing::cycle_locked`); a phase started on a thread with no ledger (the
+prewarm sweep, the `warm-release` worker, the CLI with the switch off) reads no
+clock. A `cycle_locked` hold at or above `SLOW_DETECT_CYCLE_LOG` (1 s) emits
+`registry: slow detect_cycle holder=<holder> <ms>ms dirty=<movers> <workspace> | <phases>`
+via `timing::say!`. Phases are coarse (a lock, a pass, a row), never per member,
+so an op pays a handful of `Instant::now` calls and one small vector. The vector
+is built on every op and printed only past the threshold, because whether an op
+is slow is known only when it ends.
 
 **Only the serving thread is in the ledger.** Work the op hands to another
 thread (a cold workspace's background rebuild) is not in it; a wait for that

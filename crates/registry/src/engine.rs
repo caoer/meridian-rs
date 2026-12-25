@@ -560,7 +560,10 @@ impl WorkspaceEngine {
     /// residency host.
     pub fn take_eager_docs(&mut self) -> Option<model::Docs> {
         match &mut self.bodies {
-            Bodies::Eager(docs, _) => Some(std::mem::take(docs)),
+            Bodies::Eager(docs, _) => {
+                self.cached_heap_bytes.take();
+                Some(std::mem::take(docs))
+            }
             Bodies::Resident(..) => None,
         }
     }
