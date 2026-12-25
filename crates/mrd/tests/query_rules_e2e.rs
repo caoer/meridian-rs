@@ -478,9 +478,9 @@ fn scoped_check_via_daemon_catches_immediate_breach_after_clean_run() {
     let s = Sandbox::new();
     std::fs::remove_file(s.ws.join("notes/a.md")).expect("rm");
     s.query("no-notes", NOTES, "block");
-    // Register and warm `s.ws` in the resident daemon first, matching a desk's
-    // already-held workspace.
-    let warm = s.run(&["sql", "SELECT 1"]);
+    // Spawn the daemon and register `s.ws`, matching a desk's already-held
+    // workspace.
+    let warm = s.run(&["links", "MERIDIAN.md"]);
     assert_eq!(warm.status.code(), Some(0), "warm: {}", text(&warm));
 
     let clean = s.run(&["check", "--", "notes/fresh.md"]);
@@ -510,8 +510,8 @@ fn unregistered_worktree_check_leaves_daemon_workspace_list_unchanged() {
     git(&s.ws, &["add", "-A"]);
     git(&s.ws, &["commit", "-q", "-m", "seed"]);
 
-    // Prime the shared daemon on the main checkout `s.ws`.
-    let warm = s.run(&["sql", "SELECT count(*) FROM doc"]);
+    // Spawn and prime the shared daemon on the main checkout `s.ws`.
+    let warm = s.run(&["links", "MERIDIAN.md"]);
     assert_eq!(warm.status.code(), Some(0), "warm: {}", text(&warm));
 
     // Create a git worktree outside `s.ws`, unregistered in the daemon.
