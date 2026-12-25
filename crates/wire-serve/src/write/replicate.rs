@@ -403,7 +403,7 @@ pub fn replicate_batch(
         no_symlink_in_path(root, path)?;
     }
     refuse_armed_pages(root, &path_refs)?;
-    let root_before = observed_root(root, &door)?;
+    let root_before = settled_root(root, seq, &door, path_refs.iter().copied())?;
     let guards = Guards {
         if_root: None,
         premises: &[],
