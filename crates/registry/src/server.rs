@@ -4039,17 +4039,52 @@ fn resolve_cold(
 /// out-of-domain file is unservable, the opposite of the law (dogfood
 /// 2026-08-09, s10).
 pub(crate) fn file_not_found(path: &wire::Path) -> Box<ErrorBody> {
+    file_not_found_naming(path, "")
+}
+
+/// [`file_not_found`] with what the corpus knows of the missing name set
+/// right after the miss, where a caller reads first.
+fn file_not_found_naming(path: &wire::Path, same_name: &str) -> Box<ErrorBody> {
     let mut e = ErrorBody::new(ErrorCode::FileNotFound);
     e.path = Some(path.clone());
     e.message = Some(format!(
-        "file_not_found: no file at {} under the workspace root. Nothing was read and no rev \
-         was minted. Fix: check the workspace-relative spelling (`results/f.md`, never \
+        "file_not_found: no file at {} under the workspace root.{same_name} Nothing was read and \
+         no rev was minted. Fix: check the workspace-relative spelling (`results/f.md`, never \
          absolute). Being outside the hash domain is NOT this refusal: an ignored path is \
          served by explicit path like any other (wire-contract §12.1); its bytes simply do \
          not move the fingerprint.",
         path.0
     ));
     Box::new(e)
+}
+
+/// How many same-name pages a miss spells out; past this the list is longer
+/// than it is useful (`README.md`) and only the count is told.
+const SAME_NAME_SHOWN: usize = 5;
+
+/// The sentence naming the corpus members that carry the missing path's file
+/// name, compared without case (§12.1). Empty when there is none.
+fn same_name_sentence<'a>(members: impl Iterator<Item = &'a PathBuf>, missing: &str) -> String {
+    let Some(name) = Path::new(missing).file_name().map(|n| n.to_string_lossy()) else {
+        return String::new();
+    };
+    let wanted = name.to_lowercase();
+    let found: Vec<String> = members
+        .filter(|member| {
+            member
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().to_lowercase() == wanted)
+        })
+        .map(|member| member.to_string_lossy().replace('\\', "/"))
+        .collect();
+    match found.as_slice() {
+        [] => String::new(),
+        [one] => format!(" The page of that name is at {one}."),
+        few if few.len() <= SAME_NAME_SHOWN => {
+            format!(" The pages of that name are at {}.", few.join(", "))
+        }
+        many => format!(" {} pages carry the name {name}.", many.len()),
+    }
 }
 
 /// Compute over `path` on this snapshot, or return the refusal the miss means.
@@ -4077,7 +4112,7 @@ fn with_engine_document<R>(
     )
     .map_err(|error| {
         if error.code == ErrorCode::FileNotFound {
-            file_not_found(path)
+            file_not_found_naming(path, &same_name_sentence(engine.leaves.keys(), &path.0))
         } else {
             error
         }
