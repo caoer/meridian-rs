@@ -2318,9 +2318,10 @@ impl Registry {
                                 let _ = arrived.send(());
                                 let _ = release.recv();
                             }
-                            if self.panic_next_warm_release.swap(false, Ordering::AcqRel) {
-                                panic!("injected warm-release drop panic");
-                            }
+                            assert!(
+                                !self.panic_next_warm_release.swap(false, Ordering::AcqRel),
+                                "injected warm-release drop panic"
+                            );
                         }
                         drop(batch);
                     }));
@@ -11877,7 +11878,7 @@ mod engine_tests {
         let (live, _) = host.live_generations();
         assert!(
             live.iter()
-                .all(|(_, g)| Arc::as_ptr(g) as usize != old_weak.as_ptr() as usize),
+                .all(|(_, g)| !std::ptr::eq(Arc::as_ptr(g), old_weak.as_ptr())),
             "Host::live_generations must not see generations already taken via Arc::into_inner"
         );
         let during_park_floor = reg.floor_census().unwrap();

@@ -597,7 +597,7 @@ fn chain_head_refuses_would_block_bounded_when_memo_is_held_by_a_sweep() {
     let err = res.expect_err(
         "chain_head must refuse WouldBlock pre-rename rather than returning a stale root",
     );
-    assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+    assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
     assert!(
         elapsed < Duration::from_secs(2),
         "chain_head settle stalled {elapsed:?} behind held memo"
