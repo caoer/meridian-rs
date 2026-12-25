@@ -4781,6 +4781,22 @@ impl Registry {
         cache: &Arc<Mutex<fs::DomainCache>>,
         timeout: Duration,
     ) -> io::Result<model::MerkleRoot> {
+        self.door_observation_as(workspace, cache, timeout, true)
+    }
+
+    /// [`Self::door_observation`] for a caller short of its own time:
+    /// `doubt_on_timeout` false asks the barrier as a probe, whose timeout
+    /// says nothing about the stream ([`feed::WorkspaceFeed::cookie_probe`]).
+    ///
+    /// # Errors
+    /// As [`Self::door_observation`].
+    pub(crate) fn door_observation_as(
+        &self,
+        workspace: &Path,
+        cache: &Arc<Mutex<fs::DomainCache>>,
+        timeout: Duration,
+        doubt_on_timeout: bool,
+    ) -> io::Result<model::MerkleRoot> {
         // Timed from entry, exactly one stopped, the floor's name refined at
         // the branch that decides — see `currency_refresh`.
         let vouched_span = timing::phase("door.vouched");
@@ -4814,10 +4830,13 @@ impl Registry {
         if let Some(feed) = feed.as_ref().filter(|_| !ordered) {
             feed.retry_helper();
         }
-        let cookie = feed
-            .as_ref()
-            .filter(|_| ordered)
-            .map(|feed| feed.cookie_barrier(workspace, timeout));
+        let cookie = feed.as_ref().filter(|_| ordered).map(|feed| {
+            if doubt_on_timeout {
+                feed.cookie_barrier(workspace, timeout)
+            } else {
+                feed.cookie_probe(workspace, timeout)
+            }
+        });
         // The door's SECOND bounded wait (card
         // `engine-splice-timeout-hits-rotation-seals`). It gets its own full
         // `timeout` rather than the cookie's remainder: a barrier that spent

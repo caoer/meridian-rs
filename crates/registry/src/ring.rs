@@ -1658,8 +1658,11 @@ impl wire_serve::write::DoorFeed for DoorPlane<'_> {
                     crate::registry::DOOR_COOKIE_TIMEOUT
                         .min(end.saturating_duration_since(Instant::now()) / 2)
                 });
+            // A wait cut short by this write's own deadline says nothing about
+            // the stream, so it must not put the whole workspace in doubt.
+            let full = timeout == crate::registry::DOOR_COOKIE_TIMEOUT;
             self.registry
-                .door_observation(&self.ws_root.0, self.cache, timeout)?;
+                .door_observation_as(&self.ws_root.0, self.cache, timeout, full)?;
             self.follow_feed();
         }
         #[cfg(test)]

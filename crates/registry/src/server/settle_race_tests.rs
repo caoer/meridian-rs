@@ -310,6 +310,27 @@ fn splice_entry_wait_counts_against_the_final_rename_deadline() {
     );
 }
 
+/// A guarded splice that ran out of time asks the feed with none left. That
+/// is its own lateness: the stream still vouches for everybody else.
+#[test]
+fn a_splice_out_of_time_does_not_put_the_feed_in_doubt() {
+    let (_dir, root, registry) = setup();
+    registry.stream_ordered.store(true, Ordering::Relaxed);
+    let (start, _) = registry.ring(&root.0).prime(&root, &registry).unwrap();
+    let feed = registry.live_feed(&root.0).expect("a live feed");
+    let vouched = || feed.cookie_barrier(&root.0, Duration::from_secs(10));
+    assert_eq!(vouched(), crate::feed::CookieOutcome::Seen);
+    let mut request = edit("notes.md");
+    request["op"] = json!("splice");
+    request["if_root"] = json!(start.0);
+    during_preparation(|| thread::sleep(Duration::from_millis(8100)));
+    let op = wire_serve::decode::decode(request.as_object().unwrap(), Rev::V3).unwrap();
+    let refusal = dispatch_read(&registry, Some(&root.0), &mut None, Some(1), op, true, None)
+        .expect_err("out of time");
+    assert_eq!(refusal.code, ErrorCode::WorkspaceBusy, "{refusal:?}");
+    assert_eq!(vouched(), crate::feed::CookieOutcome::Seen);
+}
+
 /// With no live feed nothing reports a sibling edited after the guards were
 /// observed. The stale guard is not admitted, and the sibling's writer is
 /// not lost behind it.

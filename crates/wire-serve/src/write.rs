@@ -169,6 +169,7 @@ impl WriteCacheHandle<'_> {
         if let Some(feed) = self.feed
             && !guards.is_empty()
         {
+            self.check_deadline()?;
             self.wide.set(
                 feed.refresh(guards.if_root, guards.premises)
                     .map_err(|e| door_memo_refusal(&e))?,
@@ -195,6 +196,8 @@ impl WriteCacheHandle<'_> {
     /// pending events applied, the live bytes of `targets` compared, and
     /// every guard checked. The caller renames and overlays before it lets
     /// the memo go, so nothing can move the memo between check and rename.
+    /// Guarded files are read before the memo is taken, since a script can
+    /// name any number of them; the hold reads again only those that moved.
     ///
     /// # Errors
     /// `workspace_busy` past the budget; the first guard that does not hold.
@@ -204,6 +207,7 @@ impl WriteCacheHandle<'_> {
         guards: Guards<'_>,
         targets: &[&Path],
     ) -> Result<MutexGuard<'_, fs::DomainCache>, Box<ErrorBody>> {
+        let read = read_guarded_files(root, guards.premises);
         #[cfg(test)]
         run_before_memo_hold();
         let budget = self.deadline.map_or(MEMO_BUDGET, |end| {
@@ -228,7 +232,14 @@ impl WriteCacheHandle<'_> {
                 .0,
         );
         world_guard(guards.if_root, &head)?;
-        premise_guard(root, &mut memo, guards.premises, &head, self.wide.get())?;
+        premise_guard(
+            root,
+            &mut memo,
+            guards.premises,
+            &head,
+            self.wide.get(),
+            &read,
+        )?;
         Ok(memo)
     }
 }
@@ -369,6 +380,8 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     static BEFORE_MEMO_HOLD: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    /// Guarded files read while the memo was held.
+    static GUARDED_READS_IN_HOLD: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Install a one-shot hook that runs under the flock, right before a splice
@@ -6503,6 +6516,41 @@ fn check_scope_token(
     }
 }
 
+/// The guarded files' leaf digests, each with the identity it was read under.
+type GuardedFiles = BTreeMap<PathBuf, (fs::StatKey, [u8; 32])>;
+
+/// Read every member file a premise names, before the memo is taken. What
+/// cannot be read here is left out: the hold reads it and gives the refusal,
+/// in its place behind the wider guards.
+fn read_guarded_files(
+    root: &fs::WorkspaceRoot,
+    premises: &[crate::guard::Premise],
+) -> GuardedFiles {
+    let mut files = GuardedFiles::new();
+    let mut domain = None;
+    for scope in premises.iter().filter_map(|p| p.scope.as_deref()) {
+        if scope.is_absolute()
+            || scope
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            continue;
+        }
+        let abs = root.0.join(scope);
+        let Some(meta) = std::fs::symlink_metadata(&abs).ok().filter(|m| m.is_file()) else {
+            continue;
+        };
+        let Ok(member) = cached_domain(root, &mut domain).map(|dom| dom.contains(scope)) else {
+            return files;
+        };
+        if member && let Ok(bytes) = std::fs::read(&abs) {
+            let seen = (fs::StatKey::of(&meta), model::leaf_digest(&bytes));
+            files.insert(scope.to_path_buf(), seen);
+        }
+    }
+    files
+}
+
 /// Resolve a scoped premise against the resident tree for collisions/folders
 /// and against live bytes on disk for regular files (C1 Option 1: a named
 /// write checks its own file without a whole-tree observation).
@@ -6517,6 +6565,7 @@ fn resolve_live_scope_token(
     scope: &FsPath,
     loaded_domain: &mut Option<fs::domain::Domain>,
     wide: bool,
+    read: &GuardedFiles,
 ) -> Result<fs::ScopeToken, Box<ErrorBody>> {
     let cached_token = match memo.scope_token(scope) {
         Err(fs::ScopeTokenError::Unresolved(refusal)) => {
@@ -6536,9 +6585,17 @@ fn resolve_live_scope_token(
             if !dom.contains(scope) {
                 return Ok(fs::ScopeToken::Absent);
             }
-            let bytes = std::fs::read(&abs).map_err(|e| io_refusal(e.to_string()))?;
+            let digest = match read.get(scope) {
+                Some((key, digest)) if *key == fs::StatKey::of(&meta) => *digest,
+                _ => {
+                    #[cfg(test)]
+                    GUARDED_READS_IN_HOLD.with(|n| n.set(n.get() + 1));
+                    let bytes = std::fs::read(&abs).map_err(|e| io_refusal(e.to_string()))?;
+                    model::leaf_digest(&bytes)
+                }
+            };
             Ok(fs::ScopeToken::Token(
-                model::RootVersion::law2(dom.version()).token(model::leaf_digest(&bytes)),
+                model::RootVersion::law2(dom.version()).token(digest),
             ))
         }
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(fs::ScopeToken::Absent),
@@ -6612,6 +6669,7 @@ fn premise_guard(
     premises: &[crate::guard::Premise],
     head: &Root,
     wide: bool,
+    read: &GuardedFiles,
 ) -> Result<(), Box<ErrorBody>> {
     if premises.is_empty() {
         return Ok(());
@@ -6663,7 +6721,7 @@ fn premise_guard(
                     return Err(scope_unresolved(&scope_str));
                 }
                 let outcome =
-                    resolve_live_scope_token(root, memo, scope, &mut loaded_domain, wide)?;
+                    resolve_live_scope_token(root, memo, scope, &mut loaded_domain, wide, read)?;
                 check_scope_token(&scope_str, outcome, &premise.value)?;
             }
         }
