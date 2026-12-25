@@ -47,12 +47,46 @@ pub fn feed_landed_change(
     );
 
     let law = armed_disk::resolve_at(root, &change.doc.path);
+    evaluate_change(
+        before,
+        after,
+        &change,
+        law.rules().iter(),
+        law.faults().iter(),
+    )
+}
 
-    // Every fault reaches the operator (door is not on this path).
+/// Mint a path-carrying read-only candidate for reaction hook evaluation
+/// (lands no bytes — pinned in `u12_door_enumeration` as `Door::ReadOnly`).
+fn reaction_candidate(path: &str, body: &str) -> model::CandidateDocument {
+    model::candidate_of_body(path, body.to_owned())
+}
+
+/// Evaluate armed in-scope hooks for one landed change from raw bytes using a
+/// shared [`armed_disk::ArmedBatch`]. Resolves the armed law at `path` BEFORE
+/// parsing markdown so paths governed by no `Mode::Armed` hook (e.g., check-only
+/// or `Mode::Off` workspaces) pay zero document parses and zero `derive_change`
+/// work while still emitting any armed-law faults and preserving §52 non-UTF-8
+/// degradation.
+#[must_use]
+pub fn feed_landed_change_with_batch_bytes(
+    batch: &mut armed_disk::ArmedBatch<'_>,
+    path: &str,
+    before: &[u8],
+    after: &[u8],
+    op: policy::ChangeOp,
+    actor: Option<&str>,
+) -> Vec<wire::EffectEnvelope> {
+    if batch.never_armed() {
+        return Vec::new();
+    }
+    let (Ok(before_str), Ok(after_str)) = (std::str::from_utf8(before), std::str::from_utf8(after))
+    else {
+        return Vec::new();
+    };
+    let law = batch.resolve_at(path);
     let mut envelopes: Vec<wire::EffectEnvelope> =
-        law.faults().iter().map(fault_envelope).collect();
-
-    // `mode == armed` is hook vocabulary — no kind test of our own.
+        law.faults().iter().map(|f| fault_envelope(f)).collect();
     let hooks: Vec<(String, &policy::Hook)> = law
         .rules()
         .iter()
@@ -67,8 +101,103 @@ pub fn feed_landed_change(
     if hooks.is_empty() {
         return envelopes;
     }
+    let before_doc = reaction_candidate(path, before_str);
+    let after_doc = reaction_candidate(path, after_str);
+    let change = policy::derive_change(
+        before_doc.document(),
+        after_doc.document(),
+        &[],
+        policy::Invocation {
+            op,
+            actor,
+            force: false,
+        },
+        &[],
+        &|_| None,
+    );
+    let event = policy::derive_event(
+        &change,
+        &before_doc.document().root.node_rev.0,
+        &after_doc.document().root.node_rev.0,
+        0,
+    );
+    match policy::evaluate_loaded_hooks(hooks.iter().map(|(id, hook)| (id.as_str(), *hook)), &event)
+    {
+        Ok(mut outcomes) => {
+            outcomes.retain(|outcome| {
+                !outcome.intents.is_empty()
+                    || !outcome.narrowed.is_empty()
+                    || !outcome.findings.is_empty()
+            });
+            envelopes.extend(outcomes.into_iter().map(project_outcome));
+        }
+        Err(error) => envelopes.push(fault_finding(rule_id_of(&error), &error)),
+    }
+    envelopes
+}
 
-    let event = policy::derive_event(&change, &before.root.node_rev.0, &after.root.node_rev.0, 0);
+/// Evaluate armed in-scope hooks for one landed change using a shared
+/// [`armed_disk::ArmedBatch`], avoiding repeated artifact/page disk reads and
+/// rule parses across a multi-file external batch.
+#[must_use]
+pub fn feed_landed_change_with_batch(
+    batch: &mut armed_disk::ArmedBatch<'_>,
+    before: &Document,
+    after: &Document,
+    edits: &[Edit],
+    op: policy::ChangeOp,
+    actor: Option<&str>,
+) -> Vec<wire::EffectEnvelope> {
+    if batch.never_armed() {
+        return Vec::new();
+    }
+    let change = policy::derive_change(
+        before,
+        after,
+        edits,
+        policy::Invocation {
+            op,
+            actor,
+            force: false,
+        },
+        &[],
+        &|_| None,
+    );
+    let law = batch.resolve_at(&change.doc.path);
+    evaluate_change(
+        before,
+        after,
+        &change,
+        law.rules().iter().copied(),
+        law.faults().iter().copied(),
+    )
+}
+
+fn evaluate_change<'a>(
+    before: &Document,
+    after: &Document,
+    change: &policy::Change,
+    rules: impl Iterator<Item = &'a policy::armed_law::ArmedRule>,
+    faults: impl Iterator<Item = &'a ArmedFault>,
+) -> Vec<wire::EffectEnvelope> {
+    // Every fault reaches the operator (door is not on this path).
+    let mut envelopes: Vec<wire::EffectEnvelope> = faults.map(fault_envelope).collect();
+
+    // `mode == armed` is hook vocabulary — no kind test of our own.
+    let hooks: Vec<(String, &policy::Hook)> = rules
+        .filter(|armed| armed.mode() == Mode::Armed)
+        .filter_map(|armed| {
+            armed
+                .rule()
+                .hook()
+                .map(|hook| (armed.id().as_str().to_string(), hook))
+        })
+        .collect();
+    if hooks.is_empty() {
+        return envelopes;
+    }
+
+    let event = policy::derive_event(change, &before.root.node_rev.0, &after.root.node_rev.0, 0);
     match policy::evaluate_loaded_hooks(hooks.iter().map(|(id, hook)| (id.as_str(), *hook)), &event)
     {
         Ok(mut outcomes) => {
