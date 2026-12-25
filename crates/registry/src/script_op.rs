@@ -2450,6 +2450,33 @@ mod tests {
         );
     }
 
+    /// With no live feed nothing reports a file edited while the script ran:
+    /// the caller's workspace guard is judged on the disk right before the
+    /// write lock.
+    #[test]
+    fn guarded_script_commit_refuses_an_edit_no_event_reported() {
+        let tmp = tempfile::tempdir().unwrap();
+        let registry = registry_in(tmp.path());
+        let ws = seeded_ws(tmp.path());
+        registry.register(&ws);
+        let (world, root) = pinned_world(&registry, &ws);
+        let before = std::fs::read_to_string(ws.join("doc.md")).unwrap();
+        let eval = eval_of(armed_on_doc(&world, &ws, &root), ScriptRecording::default());
+        registry.fail_feed(&ws);
+        let mover = ws.join("mover.md");
+        crate::server::during_preparation(move || write(mover, "# Mover\n").unwrap());
+        let leg = commit(
+            &registry,
+            &ws,
+            &request_of(Some(root.clone())),
+            &eval,
+            Entry::of(&world),
+            &root.0,
+        );
+        assert!(matches!(leg, CommitLeg::Conflict(_)), "{leg:?}");
+        assert_eq!(std::fs::read_to_string(ws.join("doc.md")).unwrap(), before);
+    }
+
     /// The reachability answer for two clients on one workspace (dogfood
     /// be74ba9b D-04/R3 follow-up): the touch-set commit guard IS reachable —
     /// `.meridian/write.lock` serializes only the COMMITS, never the script's

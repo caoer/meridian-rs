@@ -8,7 +8,8 @@ use std::sync::{Arc, Mutex};
 use wire::{Edit, EditShape, ErrorCode, HpathSeg, Path, PutAt, Root, SecRef, SpliceFile};
 
 use super::{
-    ResidentDoor, SpliceArgs, SpliceSetArgs, WriteCache, before_memo_hold, splice,
+    CreateArgs, LockWriteArgs, RemoveArgs, ResidentDoor, SpliceArgs, SpliceSetArgs, WriteCache,
+    before_memo_hold, create_with_cache, lock_write_with_cache, remove_with_guard, splice,
     splice_set_with_cache,
 };
 use crate::guard::{Origin, Premise, PremiseValue};
@@ -204,5 +205,122 @@ fn a_tree_guard_that_holds_admits_the_write() {
         let landed: Root = out.committed.expect("frame").delta.root_after;
         assert_eq!(landed.0, cache.lock().unwrap().overlay_root().unwrap().0);
         assert!(text(&root, "area/target.md").contains("planned on the old read."));
+    }
+}
+
+/// Somebody else keeps the memo: every door gives up within its budget and
+/// has written nothing, so a client never outlives a write it cannot place.
+#[test]
+fn no_door_waits_past_its_budget_for_the_memo() {
+    for door in ["splice", "set", "create", "remove", "lock"] {
+        let (_dir, root, cache) = ws();
+        let mut memo = cache.lock().unwrap();
+        let head = memo.overlay_root().expect("root");
+        let observe = || Ok(head.clone());
+        let resident = Some(ResidentDoor {
+            cache: &cache,
+            observe: &observe,
+            sql_world: None,
+            feed: None,
+        });
+        let path = Path("area/target.md".into());
+        let rev = wire::NodeRev(
+            crate::load_doc(&root, &path)
+                .expect("load")
+                .root
+                .node_rev
+                .0
+                .clone(),
+        );
+        let forced = |rel: &str| SpliceFile {
+            path: Path(rel.into()),
+            edits: edits(),
+            plan_edits: Vec::new(),
+        };
+        let started = std::time::Instant::now();
+        let refusal = match door {
+            "splice" => {
+                let mut args = args(Premise {
+                    scope: None,
+                    value: PremiseValue::Absent,
+                });
+                args.premises.clear();
+                args.force = true;
+                splice(&root, None, &args, &[], resident).err()
+            }
+            "set" => {
+                let set = SpliceSetArgs {
+                    id: None,
+                    files: vec![forced("area/target.md"), forced("area/second.md")],
+                    origin: Origin::Wire,
+                    actor: None,
+                    now: None,
+                    receipt: None,
+                    if_root: None,
+                    premises: Vec::new(),
+                    dry: false,
+                    force: true,
+                };
+                splice_set_with_cache(&root, None, &set, &[], resident).err()
+            }
+            "create" => {
+                let birth = CreateArgs {
+                    id: None,
+                    path: Path("area/born.md".into()),
+                    body: "# Born\n".into(),
+                    actor: None,
+                    now: None,
+                    if_root: None,
+                    dry: false,
+                    fields: BTreeMap::default(),
+                    props: BTreeMap::default(),
+                };
+                create_with_cache(&root, None, &birth, &[], resident).err()
+            }
+            "remove" => {
+                let death = RemoveArgs {
+                    id: None,
+                    path,
+                    if_file_rev: Some(rev),
+                    actor: None,
+                    now: None,
+                    if_root: None,
+                    dry: false,
+                };
+                remove_with_guard(&root, None, &death, &[], resident, None).err()
+            }
+            _ => {
+                let pins = LockWriteArgs {
+                    id: None,
+                    path,
+                    lock: lock::Lock::new(),
+                    actor: None,
+                    now: None,
+                    if_root: None,
+                    if_file_rev: rev,
+                    dry: false,
+                };
+                lock_write_with_cache(&root, None, &pins, resident).err()
+            }
+        };
+        let waited = started.elapsed();
+        assert_eq!(
+            refusal.map(|e| e.code),
+            Some(ErrorCode::WorkspaceBusy),
+            "{door}"
+        );
+        assert!(waited < std::time::Duration::from_secs(8), "{door}: {waited:?}");
+        drop(memo);
+        assert_eq!(text(&root, "area/target.md"), READ, "{door}");
+        assert_eq!(text(&root, "area/second.md"), READ, "{door}");
+        assert!(!root.0.join("area/born.md").exists(), "{door}");
+        let litter = std::fs::read_dir(root.0.join("area"))
+            .expect("list")
+            .filter(|entry| {
+                let name = entry.as_ref().expect("entry").file_name();
+                name.to_string_lossy().ends_with(".tmp")
+            })
+            .count();
+        assert_eq!(litter, 0, "{door}: a refused write leaves no temp");
     }
 }

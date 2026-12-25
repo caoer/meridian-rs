@@ -449,3 +449,38 @@ fn a_world_guard_sees_an_unreported_edit_of_its_target() {
 fn a_world_guard_sees_an_unreported_edit_of_its_target_beside_a_pin() {
     world_guard_against_an_edit_of_the_target(true);
 }
+
+/// A retire takes the same branch as a pin: the page it edits was changed by
+/// another writer, no event says so, and the workspace guard is stale.
+#[test]
+fn a_world_guard_sees_an_unreported_edit_of_its_target_beside_a_retire() {
+    let (_dir, root, registry) = setup();
+    let git = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&root.0)
+        .status();
+    assert!(git.unwrap().success());
+    let pin = json!({"target": "notes.md", "selector": {"hpath": [{"h": "Notes"}]}});
+    let send = |request: Value| {
+        let op = wire_serve::decode::decode(request.as_object().unwrap(), Rev::V3).unwrap();
+        dispatch_read(&registry, Some(&root.0), &mut None, Some(1), op, true, None)
+    };
+    send(json!({"op": "splice", "path": "plan.md", "edits": [], "pin": pin.clone()}))
+        .expect("the pin lands");
+    let (start, _) = registry.ring(&root.0).prime(&root, &registry).unwrap();
+    registry.fail_feed(&root.0);
+    let target = root.0.join("plan.md");
+    let theirs = std::fs::read_to_string(&target)
+        .unwrap()
+        .replace("ship by August", "another writer's line");
+    let (edited, text) = (target.clone(), theirs.clone());
+    after_refresh(move || std::fs::write(&edited, text).unwrap());
+    let mut retire = pin;
+    retire["retire"] = json!(true);
+    let refusal = send(json!({
+        "op": "splice", "path": "plan.md", "if_root": start.0, "edits": [], "pin": retire,
+    }))
+    .expect_err("the guard is stale");
+    assert_eq!(refusal.code, ErrorCode::RootMismatch, "{refusal:?}");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), theirs);
+}

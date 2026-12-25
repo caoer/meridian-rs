@@ -4489,7 +4489,7 @@ thread_local! {
 /// has prepared its write and is about to observe its guards: another writer
 /// during preparation. Production has no hook.
 #[cfg(test)]
-fn during_preparation(hook: impl FnOnce() + 'static) {
+pub(crate) fn during_preparation(hook: impl FnOnce() + 'static) {
     DURING_PREPARATION.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
 }
 
