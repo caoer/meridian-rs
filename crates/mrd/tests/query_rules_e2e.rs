@@ -836,6 +836,278 @@ fn a_worktree_check_corrects_every_stored_exclusion_of_a_target() {
     assert_eq!(verdicts(&served), verdicts(&built));
 }
 
+/// A retry-class refusal (`corpus_warming`) from the held checkout's
+/// `sql_worktree` door must be waited out and retried rather than falling back
+/// immediately to an in-process whole-corpus build.
+#[cfg(unix)]
+#[test]
+fn a_warming_held_checkout_is_asked_again_and_no_corpus_is_built_here() {
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (s, wt) = checkout_and_worktree();
+    let warm = s.run(&["sql", "SELECT 1"]);
+    assert_eq!(warm.status.code(), Some(0), "{}", text(&warm));
+    let socket = common::child_socket_path(&s.home, &s.cache_home);
+    let real = socket.with_extension("real");
+    std::fs::rename(&socket, &real).expect("move daemon socket");
+    let listener = UnixListener::bind(&socket).expect("bind proxy socket");
+    let asked = Arc::new(AtomicUsize::new(0));
+    let (seen, upstream) = (Arc::clone(&asked), real.clone());
+    std::thread::spawn(move || {
+        for client in listener.incoming().flatten() {
+            let (seen, upstream) = (Arc::clone(&seen), upstream.clone());
+            std::thread::spawn(move || {
+                let Ok(mut to) = UnixStream::connect(&upstream) else {
+                    return;
+                };
+                let Ok(from_stream) = to.try_clone() else {
+                    return;
+                };
+                let Ok(mut back) = client.try_clone() else {
+                    return;
+                };
+                let mut from = BufReader::new(from_stream);
+                for line in BufReader::new(client).lines().map_while(Result::ok) {
+                    let Ok(frame) = serde_json::from_str::<Value>(&line) else {
+                        break;
+                    };
+                    if frame["op"] == "sql_worktree" && seen.fetch_add(1, Ordering::SeqCst) == 0 {
+                        let no = serde_json::json!({
+                            "id": frame["id"],
+                            "ok": false,
+                            "error": {
+                                "code": "corpus_warming",
+                                "recovery": "retry",
+                                "message": "warming"
+                            }
+                        });
+                        if writeln!(back, "{no}").is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                    if writeln!(to, "{line}").is_err() {
+                        break;
+                    }
+                    let mut answer = String::new();
+                    if from.read_line(&mut answer).is_err() || answer.is_empty() {
+                        break;
+                    }
+                    if back.write_all(answer.as_bytes()).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let out = worktree_check(&s, &wt, &["notes"], mrd_bin());
+    // Restore the daemon's own socket path before Sandbox::drop reaps it.
+    let _ = std::fs::remove_file(&socket);
+    std::fs::rename(&real, &socket).expect("restore daemon socket");
+    assert!(!text(&out).contains(BUILT_HERE), "{}", text(&out));
+    assert_eq!(asked.load(Ordering::SeqCst), 2);
+}
+
+/// A persistent busy refusal (`workspace_busy`, which happens after the daemon
+/// already read the worktree) retries only a few times (3 attempts total) and
+/// then falls back to the in-process build with one stderr line.
+#[cfg(unix)]
+#[test]
+fn a_busy_held_checkout_retries_a_few_times_then_falls_back() {
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (s, wt) = checkout_and_worktree();
+    let warm = s.run(&["sql", "SELECT 1"]);
+    assert_eq!(warm.status.code(), Some(0), "{}", text(&warm));
+    let socket = common::child_socket_path(&s.home, &s.cache_home);
+    let real = socket.with_extension("real");
+    std::fs::rename(&socket, &real).expect("move daemon socket");
+    let listener = UnixListener::bind(&socket).expect("bind proxy socket");
+    let asked = Arc::new(AtomicUsize::new(0));
+    let (seen, upstream) = (Arc::clone(&asked), real.clone());
+    std::thread::spawn(move || {
+        for client in listener.incoming().flatten() {
+            let (seen, upstream) = (Arc::clone(&seen), upstream.clone());
+            std::thread::spawn(move || {
+                let Ok(mut to) = UnixStream::connect(&upstream) else {
+                    return;
+                };
+                let Ok(from_stream) = to.try_clone() else {
+                    return;
+                };
+                let Ok(mut back) = client.try_clone() else {
+                    return;
+                };
+                let mut from = BufReader::new(from_stream);
+                for line in BufReader::new(client).lines().map_while(Result::ok) {
+                    let Ok(frame) = serde_json::from_str::<Value>(&line) else {
+                        break;
+                    };
+                    if frame["op"] == "sql_worktree" {
+                        seen.fetch_add(1, Ordering::SeqCst);
+                        let no = serde_json::json!({
+                            "id": frame["id"],
+                            "ok": false,
+                            "error": {
+                                "code": "workspace_busy",
+                                "recovery": "retry",
+                                "message": "busy"
+                            }
+                        });
+                        if writeln!(back, "{no}").is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                    if writeln!(to, "{line}").is_err() {
+                        break;
+                    }
+                    let mut answer = String::new();
+                    if from.read_line(&mut answer).is_err() || answer.is_empty() {
+                        break;
+                    }
+                    if back.write_all(answer.as_bytes()).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let out = worktree_check(&s, &wt, &["notes"], mrd_bin());
+    let _ = std::fs::remove_file(&socket);
+    std::fs::rename(&real, &socket).expect("restore daemon socket");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(asked.load(Ordering::SeqCst), 3, "{stderr}");
+    assert_eq!(stderr.matches(BUILT_HERE).count(), 1, "{stderr}");
+}
+
+/// A held-store memory refusal (`Out of Memory`) in a `sql_worktree` answer
+/// falls back to the in-process build rather than reporting a false finding on
+/// the worktree; and a refused `hello` on the held checkout voices why it fell
+/// back instead of staying silent.
+#[cfg(unix)]
+#[test]
+fn a_store_memory_refusal_and_refused_hello_voice_fallback_without_false_findings() {
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (s, wt) = checkout_and_worktree();
+    let warm = s.run(&["sql", "SELECT 1"]);
+    assert_eq!(warm.status.code(), Some(0), "{}", text(&warm));
+    let socket = common::child_socket_path(&s.home, &s.cache_home);
+    let real = socket.with_extension("real");
+    std::fs::rename(&socket, &real).expect("move daemon socket");
+    let listener = UnixListener::bind(&socket).expect("bind proxy socket");
+    let refuse_hello = Arc::new(AtomicBool::new(false));
+    let (flag, upstream) = (Arc::clone(&refuse_hello), real.clone());
+    std::thread::spawn(move || {
+        for client in listener.incoming().flatten() {
+            let (flag, upstream) = (Arc::clone(&flag), upstream.clone());
+            std::thread::spawn(move || {
+                let Ok(mut to) = UnixStream::connect(&upstream) else {
+                    return;
+                };
+                let Ok(from_stream) = to.try_clone() else {
+                    return;
+                };
+                let Ok(mut back) = client.try_clone() else {
+                    return;
+                };
+                let mut from = BufReader::new(from_stream);
+                for line in BufReader::new(client).lines().map_while(Result::ok) {
+                    let Ok(frame) = serde_json::from_str::<Value>(&line) else {
+                        break;
+                    };
+                    if frame["op"] == "hello" && flag.load(Ordering::SeqCst) {
+                        let no = serde_json::json!({
+                            "id": frame["id"],
+                            "ok": false,
+                            "error": {
+                                "code": "bad_request",
+                                "recovery": "fix",
+                                "message": "hello rejected for test"
+                            }
+                        });
+                        if writeln!(back, "{no}").is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                    if frame["op"] == "sql_worktree" {
+                        let count = frame["queries"].as_array().map_or(1, Vec::len);
+                        let answers: Vec<Value> = (0..count)
+                            .map(|_| {
+                                serde_json::json!({
+                                    "columns": [],
+                                    "rows": [],
+                                    "row_count": 0,
+                                    "error": "Out of Memory Error: failed to allocate data of size 4.0 MiB (26.9 MiB/27.0 MiB used)"
+                                })
+                            })
+                            .collect();
+                        let reply = serde_json::json!({
+                            "id": frame["id"],
+                            "ok": true,
+                            "body": {
+                                "worktree_fingerprint": "b3b:test",
+                                "differing": 1,
+                                "answers": answers
+                            }
+                        });
+                        if writeln!(back, "{reply}").is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                    if writeln!(to, "{line}").is_err() {
+                        break;
+                    }
+                    let mut answer = String::new();
+                    if from.read_line(&mut answer).is_err() || answer.is_empty() {
+                        break;
+                    }
+                    if back.write_all(answer.as_bytes()).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let oom = worktree_check(&s, &wt, &["notes"], mrd_bin());
+    refuse_hello.store(true, Ordering::SeqCst);
+    let refused = worktree_check(&s, &wt, &["notes"], mrd_bin());
+
+    let _ = std::fs::remove_file(&socket);
+    std::fs::rename(&real, &socket).expect("restore daemon socket");
+    common::reap_daemon(&s.home, &s.cache_home);
+    let built = worktree_check(&s, &wt, &["notes"], s.tmp.path().join("none"));
+
+    let oom_err = String::from_utf8_lossy(&oom.stderr);
+    assert_eq!(oom_err.matches(BUILT_HERE).count(), 1, "{oom_err}");
+    assert!(oom_err.contains("ran out of memory"), "{oom_err}");
+    let json = |out: &Output| serde_json::from_slice::<Value>(&out.stdout).expect("json");
+    assert_eq!(verdicts(&json(&oom)), verdicts(&json(&built)));
+
+    let refused_err = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused_err.matches(BUILT_HERE).count(), 1, "{refused_err}");
+    assert!(
+        refused_err.contains("daemon refused hello"),
+        "{refused_err}"
+    );
+    assert_eq!(verdicts(&json(&refused)), verdicts(&json(&built)));
+}
+
 /// P1 #2: `chmod 000` on a named page with a red pin must refuse with exit 2
 /// (not silently skip and exit 0), both with and without `--commit-gate`.
 #[cfg(unix)]

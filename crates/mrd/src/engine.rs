@@ -754,18 +754,47 @@ pub(crate) fn call_through_retries(
     workspace: &Path,
     request: &Value,
 ) -> io::Result<Value> {
+    call_through_retries_bounded(writer, reader, socket, workspace, request, None)
+}
+
+/// As [`call_through_retries`], with an optional attempt cap
+/// (`max_non_warming_tries`) on `retry`-class refusals other than
+/// `corpus_warming`. Used by `sql_worktree`, where `corpus_warming` is refused
+/// before the worktree is read (cheap to poll up to `WEDGE_CAP`) while busy
+/// refusals (`lock_timeout`, `workspace_busy`, `corpus_race`) occur after the
+/// worktree read and should retry only a few times before returning the last
+/// refusal.
+pub(crate) fn call_through_retries_bounded(
+    writer: &mut UnixStream,
+    reader: &mut BufReader<UnixStream>,
+    socket: &Path,
+    workspace: &Path,
+    request: &Value,
+    max_non_warming_tries: Option<usize>,
+) -> io::Result<Value> {
     let asked = Instant::now();
     let mut voiced = false;
+    let mut non_warming_tries = 0usize;
     loop {
         let response = call(writer, reader, socket, request)?;
         let waited = asked.elapsed();
-        if retry_refusal(&response).is_none() || waited >= registry::wedge::WEDGE_CAP {
+        let Some(refusal) = retry_refusal(&response) else {
+            return Ok(response);
+        };
+        if refusal.code != wire::ErrorCode::CorpusWarming {
+            non_warming_tries += 1;
+            if max_non_warming_tries.is_some_and(|max| non_warming_tries >= max) {
+                return Ok(response);
+            }
+        }
+        if waited >= registry::wedge::WEDGE_CAP {
             return Ok(response);
         }
         if !voiced && waited >= RETRY_VOICE_AFTER {
             voiced = true;
             eprintln!(
-                "mrd: the resident daemon is still building {} and answers `retry`; waiting                  for it (up to {}s) — the corpus is not built in-process beside it.",
+                "mrd: the resident daemon is still building {} and answers `retry`; waiting \
+                 for it (up to {}s) — the corpus is not built in-process beside it.",
                 workspace.display(),
                 registry::wedge::WEDGE_CAP.as_secs()
             );

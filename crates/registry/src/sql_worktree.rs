@@ -98,11 +98,17 @@ fn serve_reading(
         if overlay.spent() {
             overlay = difference.lay_over(registry, &engine, &held.read, &reading)?;
         }
-        answers.push(answer(
-            overlay
-                .run_until(query, caller_left)
-                .map_err(|e| store_error("cannot query the sql cache", e))?,
-        ));
+        let result = overlay
+            .run_until(query, caller_left)
+            .map_err(|e| store_error("cannot query the sql cache", e))?;
+        if let Err(ref message) = result
+            && view::store::is_memory_limit_message(message)
+        {
+            return Err(io_error(format!(
+                "the held sql store ran out of memory: {message}"
+            )));
+        }
+        answers.push(answer(result));
     }
     querying.stop();
     Ok(ResponseBody::SqlWorktree {
