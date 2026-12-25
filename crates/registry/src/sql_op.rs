@@ -184,20 +184,34 @@ const RETIRED_WAIT_LOG_INTERVAL: Duration = Duration::from_secs(1);
 /// `wait` is a parameter rather than a read of the constant so the contention
 /// path can be gated in milliseconds instead of the production bound's
 /// seconds; the one production caller passes [`SQL_STORE_WAIT`].
+#[cfg(test)]
 fn lock_store_bounded<'s, T>(
     store: &'s Mutex<T>,
     ws: &StdPath,
     wait: Duration,
 ) -> Result<MutexGuard<'s, T>, Box<ErrorBody>> {
+    lock_store_bounded_for_caller(store, ws, wait, &|| false)
+        .map(|guard| guard.expect("an unwatched sql store wait never drops early"))
+}
+
+fn lock_store_bounded_for_caller<'s, T>(
+    store: &'s Mutex<T>,
+    ws: &StdPath,
+    wait: Duration,
+    caller_left: &(dyn Fn() -> bool + Sync),
+) -> Result<Option<MutexGuard<'s, T>>, Box<ErrorBody>> {
     let deadline = Instant::now() + wait;
     loop {
         match store.try_lock() {
-            Ok(guard) => return Ok(guard),
+            Ok(guard) => return Ok(Some(guard)),
             // A poisoned store is the pre-existing contract on this path: a
             // panicked holder never leaves the cache half-appended, because
             // every query runs always-rollback.
-            Err(TryLockError::Poisoned(p)) => return Ok(p.into_inner()),
+            Err(TryLockError::Poisoned(p)) => return Ok(Some(p.into_inner())),
             Err(TryLockError::WouldBlock) => {
+                if caller_left() {
+                    return Ok(None);
+                }
                 if Instant::now() >= deadline {
                     let mut e = ErrorBody::new(ErrorCode::LockTimeout);
                     e.message = Some(format!(
@@ -430,13 +444,13 @@ pub(crate) fn sync_and_open_read_for_middleware(
 
 /// Acquire the workspace's `SqlStore` mutex, sync the catalog, and open a held
 /// read handle (`None` when the caller disconnected before the sync ran).
-struct HeldRead {
+pub(crate) struct HeldRead {
     store: std::sync::Arc<Mutex<view::store::SqlStore>>,
-    read: view::store::SqlRead,
+    pub(crate) read: view::store::SqlRead,
     base_complete: bool,
 }
 
-fn sync_and_open_read(
+pub(crate) fn sync_and_open_read(
     registry: &Registry,
     ws: &Path,
     append: &mut Append<'_>,
@@ -466,8 +480,12 @@ fn sync_and_open_read(
             }
         }
     } else {
-        match lock_store_bounded(&store, ws, SQL_STORE_WAIT) {
-            Ok(guard) => guard,
+        match lock_store_bounded_for_caller(&store, ws, SQL_STORE_WAIT, caller_left) {
+            Ok(Some(guard)) => guard,
+            Ok(None) => {
+                wait_span.stop();
+                return Ok(None);
+            }
             Err(err) => {
                 wait_span.stop_as("sql.store.wait.timeout");
                 return Err(err);
@@ -688,7 +706,7 @@ fn try_with_appender<T>(
     body(&mut append, walk.as_ref().is_some_and(|w| w.complete)).map(Some)
 }
 
-fn store_error(context: &str, error: view::ViewError) -> Box<ErrorBody> {
+pub(crate) fn store_error(context: &str, error: view::ViewError) -> Box<ErrorBody> {
     let reason = match error {
         view::ViewError::Busy(reason) => reason,
         // A member lease the residency admission refused for now (merkle-spec
@@ -786,7 +804,7 @@ fn append_error(
     }
 }
 
-fn io_error(cause: String) -> Box<ErrorBody> {
+pub(crate) fn io_error(cause: String) -> Box<ErrorBody> {
     let mut e = ErrorBody::new(ErrorCode::IoError);
     e.cause = Some(cause);
     Box::new(e)
