@@ -33,8 +33,9 @@
 //! # use std::path::Path;
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let repo = git::Repo::at("/path/to/root");
-//! let oid = repo.blob_oid(Path::new("notes/plan.md"))?;
-//! let reached = repo.reached(&[&oid])?; // ONCE per check, with every blob
+//! let page = Path::new("notes/plan.md");
+//! let oid = repo.blob_oid(page)?;
+//! let reached = repo.reached(&[(&oid, page)])?; // ONCE per check, with every blob
 //! let present = repo.object_exists(&oid)?;
 //! // receipt::anchor::ObjectAnchor::classify(&ObjectAnchorFacts {
 //! //     object_present: present,
@@ -439,8 +440,9 @@ impl Repo {
         Ok(text.to_ascii_lowercase())
     }
 
-    /// For each of `oids`, whether a commit reaches it: any commit of the
-    /// anchoring refs, which are every ref except git-annex's. Input order.
+    /// For each `(oid, path)`, whether a commit reaches the blob `oid`, at that
+    /// path or any other: any commit of the anchoring refs, which are every ref
+    /// except git-annex's. Input order. The path only says where to look first.
     ///
     /// Call this **once per check**, with every blob in question. What the
     /// published branch reaches is cached per repository and moved forward by
@@ -453,8 +455,8 @@ impl Repo {
     /// [`GitFail::Spawn`], [`GitFail::NotARepo`], or [`GitFail::Refused`] per
     /// [`Repo::blob_oid`]; [`GitFail::Unexpected`] when git's output is not the
     /// documented `<oid> [path]` shape.
-    pub fn reached(&self, oids: &[&str]) -> Result<Vec<bool>, GitFail> {
-        self.reached_through_cache(oids)
+    pub fn reached(&self, asks: &[(&str, &Path)]) -> Result<Vec<bool>, GitFail> {
+        self.reached_through_cache(asks)
     }
 
     /// For each `(oid, path)`, whether the file at `HEAD:<path>` is that blob —
@@ -516,89 +518,6 @@ impl Repo {
             .map(|((oid, _), path)| {
                 is_oid(oid) && at_head[path.as_bytes()].eq_ignore_ascii_case(oid.as_bytes())
             })
-            .collect())
-    }
-
-    /// For each `(oid, path)`, whether `oid` appears as a blob at `path` in any
-    /// commit reachable from an anchoring ref (every ref except git-annex's).
-    ///
-    /// Runs ONE path-scoped `git log --raw --no-abbrev -z --format= -- <paths>`
-    /// so a historical pin on a single file is proved reachable without walking
-    /// every object in the repository (`rev-list --objects --all`). A `true`
-    /// settles reachability; a `false` means the blob was not seen at that path
-    /// (it may be uncommitted or committed at another path).
-    ///
-    /// # Errors
-    /// As [`Repo::reached`].
-    pub fn anchored_in_path_history(&self, asks: &[(&str, &Path)]) -> Result<Vec<bool>, GitFail> {
-        const WHAT: &str = "log --raw";
-        if asks.is_empty() {
-            return Ok(Vec::new());
-        }
-        self.require_repo()?;
-        // Avoid invoking `git log --all` when no anchoring ref exists at all
-        // (empty / unborn repository).
-        let mut tip_cmd = self.command();
-        tip_cmd.arg("rev-parse");
-        for pattern in reach::ANNEX_REFS {
-            tip_cmd.arg(format!("--exclude={pattern}"));
-        }
-        tip_cmd.arg("--all");
-        let tip_out = self.run(tip_cmd, "rev-parse --all")?;
-        if tip_out.iter().all(u8::is_ascii_whitespace) {
-            return Ok(vec![false; asks.len()]);
-        }
-
-        let mut unique: Vec<String> = asks
-            .iter()
-            .map(|(_, path)| path.to_string_lossy().into_owned())
-            .collect();
-        unique.sort();
-        unique.dedup();
-        if unique.len() > 64 {
-            return Ok(vec![false; asks.len()]);
-        }
-
-        let mut cmd = self.command();
-        cmd.env("GIT_LITERAL_PATHSPECS", "1");
-        cmd.arg("log");
-        for pattern in reach::ANNEX_REFS {
-            cmd.arg(format!("--exclude={pattern}"));
-        }
-        cmd.args(["--all", "--raw", "--no-abbrev", "-z", "--format=", "--"]);
-        cmd.args(&unique);
-        let stdout = self.run(cmd, WHAT)?;
-
-        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for record in stdout.split(|b| *b == 0) {
-            let trimmed = record
-                .iter()
-                .position(|b| *b != b'\n' && *b != b'\r')
-                .map_or(&b""[..], |start| &record[start..]);
-            let Some(rest) = trimmed.strip_prefix(b":") else {
-                continue;
-            };
-            let Ok(text) = std::str::from_utf8(rest) else {
-                continue;
-            };
-            let mut fields = text.split(' ');
-            let (Some(old_mode), Some(new_mode), Some(old_oid), Some(new_oid)) =
-                (fields.next(), fields.next(), fields.next(), fields.next())
-            else {
-                continue;
-            };
-            let is_blob_mode = |m: &str| m.starts_with("100") || m == "120000";
-            let non_zero = |o: &str| is_oid(o) && !o.bytes().all(|b| b == b'0');
-            if is_blob_mode(old_mode) && non_zero(old_oid) {
-                seen.insert(old_oid.to_ascii_lowercase());
-            }
-            if is_blob_mode(new_mode) && non_zero(new_oid) {
-                seen.insert(new_oid.to_ascii_lowercase());
-            }
-        }
-        Ok(asks
-            .iter()
-            .map(|(oid, _)| is_oid(oid) && seen.contains(&oid.to_ascii_lowercase()))
             .collect())
     }
 
