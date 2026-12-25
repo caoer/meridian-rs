@@ -45,7 +45,7 @@
 //! # }
 //! ```
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
@@ -919,16 +919,56 @@ impl Repo {
         self.staged_divergence_inner(Some(paths))
     }
 
+    /// The names alone of [`Repo::staged_divergence`], sorted: no blob is read.
+    /// [`Repo::index_bytes`] answers what the index holds at the ones a caller
+    /// needs.
+    ///
+    /// # Errors
+    /// As [`Repo::staged_divergence`].
+    pub fn staged_divergence_names(&self) -> Result<Vec<String>, GitFail> {
+        self.require_repo()?;
+        let prefix = self.rev_parse("--show-prefix")?;
+        self.diverged_names(None, &prefix)
+    }
+
+    /// What the index holds at each of `paths` (relative to [`Repo::root`]):
+    /// its bytes, or `None` where it holds no entry. A recorded nested
+    /// repository has no bytes and is left out. One `git ls-files` and one
+    /// `git cat-file --batch`, however many paths are asked.
+    ///
+    /// # Errors
+    /// As [`Repo::staged_divergence`].
+    pub fn index_bytes(&self, paths: &[String]) -> Result<Vec<StagedPath>, GitFail> {
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.require_repo()?;
+        let prefix = self.rev_parse("--show-prefix")?;
+        self.index_bytes_under(paths, &prefix)
+    }
+
     fn staged_divergence_inner(
         &self,
         scope: Option<&[String]>,
     ) -> Result<Vec<StagedPath>, GitFail> {
         self.require_repo()?;
-
-        // git answers repo-relative; this handle may be rooted below the top
-        // level, and the prefix is what maps one onto the other.
         let prefix = self.rev_parse("--show-prefix")?;
+        let names = self.diverged_names(scope, &prefix)?;
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.index_bytes_under(&names, &prefix)
+    }
 
+    /// Every path under this handle's root where the index differs from the
+    /// worktree, or drops what `HEAD` carries. git answers repo-relative; this
+    /// handle may be rooted below the top level, and `prefix` maps one onto the
+    /// other.
+    fn diverged_names(
+        &self,
+        scope: Option<&[String]>,
+        prefix: &str,
+    ) -> Result<Vec<String>, GitFail> {
         let mut candidates: Vec<String> = Vec::new();
         // Worktree-vs-index: every path whose worktree bytes are not the index's,
         // including one deleted from the worktree while the index still carries it.
@@ -958,23 +998,49 @@ impl Repo {
         }
         candidates.sort();
         candidates.dedup();
-        if candidates.is_empty() {
-            return Ok(Vec::new());
-        }
+        // A path outside this handle's root is another workspace's.
+        Ok(candidates
+            .iter()
+            .filter_map(|path| strip_prefix(path, prefix))
+            .collect())
+    }
 
+    fn index_bytes_under(
+        &self,
+        paths: &[String],
+        prefix: &str,
+    ) -> Result<Vec<StagedPath>, GitFail> {
         // git's OWN answer to "is this path in the index, and as which blob" —
         // never inferred from a `cat-file` failure, which would read a refusal for
         // any other reason as "this commit removes the file" and weaken the check.
-        let staged = self.index_blobs(&candidates)?;
+        let full: Vec<String> = paths.iter().map(|rel| format!("{prefix}{rel}")).collect();
+        let staged = self.index_entries(&full)?;
+
+        let oids: Vec<&str> = staged
+            .values()
+            .filter(|entry| !entry.is_repository)
+            .map(|entry| entry.oid.as_str())
+            .collect();
+        let blobs = self.blobs_at(&oids)?;
+        let mut bytes_of: BTreeMap<&str, Vec<u8>> = BTreeMap::new();
+        for (oid, blob) in oids.into_iter().zip(blobs) {
+            let Some(bytes) = blob else {
+                return Err(GitFail::Unexpected {
+                    what: "cat-file --batch".to_owned(),
+                    detail: format!("the index names blob {oid}, and the store has no such blob"),
+                });
+            };
+            bytes_of.insert(oid, bytes);
+        }
 
         let mut out = Vec::new();
-        for path in candidates {
-            let Some(rel) = strip_prefix(&path, &prefix) else {
-                continue; // outside this handle's root — another workspace's path
-            };
-            match staged.iter().find(|(p, _)| *p == path) {
-                Some((_, oid)) => out.push((rel, Some(self.blob_bytes(oid)?))),
-                None => out.push((rel, None)),
+        for (rel, path) in paths.iter().zip(&full) {
+            match staged.get(path) {
+                Some(entry) if entry.is_repository => {}
+                Some(entry) => {
+                    out.push((rel.clone(), bytes_of.get(entry.oid.as_str()).cloned()));
+                }
+                None => out.push((rel.clone(), None)),
             }
         }
         Ok(out)
@@ -992,17 +1058,17 @@ impl Repo {
         Ok(out.status.success())
     }
 
-    /// The stage-0 `(repo-relative path, blob oid)` index entries among `paths`.
+    /// The stage-0 index entries among `paths`, by repo-relative path.
     /// `:(top)` makes each pathspec repo-root-relative, so this answers the same
     /// way from a nested root as from the top level.
-    fn index_blobs(&self, paths: &[String]) -> Result<Vec<(String, String)>, GitFail> {
+    fn index_entries(&self, paths: &[String]) -> Result<BTreeMap<String, IndexEntry>, GitFail> {
         let mut cmd = self.command();
         cmd.args(["ls-files", "-s", "-z", "--"]);
         for path in paths {
             cmd.arg(format!(":(top,literal){path}"));
         }
         let stdout = self.run(cmd, "ls-files -s")?;
-        let mut out = Vec::new();
+        let mut out = BTreeMap::new();
         for record in stdout.split(|b| *b == 0) {
             if record.is_empty() {
                 continue;
@@ -1013,7 +1079,7 @@ impl Repo {
                 continue;
             };
             let mut fields = meta.split(' ');
-            let (Some(_mode), Some(oid), Some(stage)) =
+            let (Some(mode), Some(oid), Some(stage)) =
                 (fields.next(), fields.next(), fields.next())
             else {
                 continue;
@@ -1027,21 +1093,15 @@ impl Repo {
                     detail: format!("index entry oid is not an object id: {oid:?}"),
                 });
             }
-            out.push((path.to_owned(), oid.to_ascii_lowercase()));
+            out.insert(
+                path.to_owned(),
+                IndexEntry {
+                    oid: oid.to_ascii_lowercase(),
+                    is_repository: mode == "160000",
+                },
+            );
         }
         Ok(out)
-    }
-
-    /// One blob's raw bytes, by oid.
-    fn blob_bytes(&self, oid: &str) -> Result<Vec<u8>, GitFail> {
-        if !is_oid(oid) {
-            return Err(GitFail::BadOid {
-                oid: oid.to_owned(),
-            });
-        }
-        let mut cmd = self.command();
-        cmd.args(["cat-file", "blob", oid]);
-        self.run(cmd, "cat-file blob")
     }
 
     /// A NUL-separated `--name-only` answer as repo-relative paths. `-z` is not
@@ -1886,6 +1946,14 @@ fn strip_prefix(repo_relative: &str, prefix: &str) -> Option<String> {
         return Some(repo_relative.to_owned());
     }
     repo_relative.strip_prefix(prefix).map(ToOwned::to_owned)
+}
+
+/// One stage-0 index entry.
+struct IndexEntry {
+    oid: String,
+    /// Mode `160000`: a submodule or nested checkout. The oid is a commit of
+    /// that repository, which this one's object store does not hold.
+    is_repository: bool,
 }
 
 /// State of one path in the git index for the no-op `filter=annex` check.

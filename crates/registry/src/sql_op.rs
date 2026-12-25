@@ -184,20 +184,34 @@ const RETIRED_WAIT_LOG_INTERVAL: Duration = Duration::from_secs(1);
 /// `wait` is a parameter rather than a read of the constant so the contention
 /// path can be gated in milliseconds instead of the production bound's
 /// seconds; the one production caller passes [`SQL_STORE_WAIT`].
+#[cfg(test)]
 fn lock_store_bounded<'s, T>(
     store: &'s Mutex<T>,
     ws: &StdPath,
     wait: Duration,
 ) -> Result<MutexGuard<'s, T>, Box<ErrorBody>> {
+    lock_store_bounded_for_caller(store, ws, wait, &|| false)
+        .map(|guard| guard.expect("an unwatched sql store wait never drops early"))
+}
+
+fn lock_store_bounded_for_caller<'s, T>(
+    store: &'s Mutex<T>,
+    ws: &StdPath,
+    wait: Duration,
+    caller_left: &(dyn Fn() -> bool + Sync),
+) -> Result<Option<MutexGuard<'s, T>>, Box<ErrorBody>> {
     let deadline = Instant::now() + wait;
     loop {
         match store.try_lock() {
-            Ok(guard) => return Ok(guard),
+            Ok(guard) => return Ok(Some(guard)),
             // A poisoned store is the pre-existing contract on this path: a
             // panicked holder never leaves the cache half-appended, because
             // every query runs always-rollback.
-            Err(TryLockError::Poisoned(p)) => return Ok(p.into_inner()),
+            Err(TryLockError::Poisoned(p)) => return Ok(Some(p.into_inner())),
             Err(TryLockError::WouldBlock) => {
+                if caller_left() {
+                    return Ok(None);
+                }
                 if Instant::now() >= deadline {
                     let mut e = ErrorBody::new(ErrorCode::LockTimeout);
                     e.message = Some(format!(
@@ -466,8 +480,12 @@ pub(crate) fn sync_and_open_read(
             }
         }
     } else {
-        match lock_store_bounded(&store, ws, SQL_STORE_WAIT) {
-            Ok(guard) => guard,
+        match lock_store_bounded_for_caller(&store, ws, SQL_STORE_WAIT, caller_left) {
+            Ok(Some(guard)) => guard,
+            Ok(None) => {
+                wait_span.stop();
+                return Ok(None);
+            }
             Err(err) => {
                 wait_span.stop_as("sql.store.wait.timeout");
                 return Err(err);

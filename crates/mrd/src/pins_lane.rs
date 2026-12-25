@@ -7,6 +7,7 @@
 use std::io::BufReader;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use registry::Client;
 use serde_json::{Value, json};
@@ -256,6 +257,58 @@ impl DaemonSession {
             .unwrap_or_default();
         Ok(LockPlane { rows, excluded })
     }
+}
+
+/// How long one [`held_pages`] question may take. The caller's own walk answers
+/// it too, so a daemon that is warming or stuck is not waited out.
+const HELD_PAGES_WAIT: Duration = Duration::from_secs(5);
+
+/// The `path` column of `query`, asked of the § A.11 `sql` door of a running
+/// daemon that already holds `root`. `None` for every other outcome — no
+/// daemon, not held, another build, a refusal, an answer that is not
+/// entry-current, no answer in [`HELD_PAGES_WAIT`] — and the caller reads the
+/// disk instead.
+pub(crate) fn held_pages(root: &Path, query: String) -> Option<Vec<String>> {
+    let asking = timing::phase("check.resolve.daemon_sql");
+    let root = root.to_path_buf();
+    let (answer, answered) = std::sync::mpsc::channel();
+    // Dial, greeting and query share the one deadline; past it the thread is
+    // left to end with this process.
+    std::thread::spawn(move || {
+        let _ = answer.send(ask_held_pages(&root, &query));
+    });
+    let pages = answered.recv_timeout(HELD_PAGES_WAIT).ok().flatten();
+    asking.stop();
+    pages
+}
+
+fn ask_held_pages(root: &Path, query: &str) -> Option<Vec<String>> {
+    let Ok(HeldDaemon::Held(mut session)) = DaemonSession::connect_if_held(root, &["sql"]) else {
+        return None;
+    };
+    // One round trip: a `retry` refusal means the corpus is still being built.
+    let response = call(
+        &mut session.writer,
+        &mut session.reader,
+        &session.socket,
+        &json!({ "op": "sql", "id": session.next_id, "query": query }),
+    )
+    .ok()?;
+    if response.get("ok").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let body = response.get("body")?;
+    if !matches!(
+        body.get("state").and_then(Value::as_str),
+        Some("FRESH_AT_SAMPLE" | "STALE")
+    ) {
+        return None;
+    }
+    body.get("rows")?
+        .as_array()?
+        .iter()
+        .map(|row| Some(row.get(0)?.as_str()?.to_owned()))
+        .collect()
 }
 
 /// The daemon lane: `hello` binds and warms `workspace`, then one `pins`.

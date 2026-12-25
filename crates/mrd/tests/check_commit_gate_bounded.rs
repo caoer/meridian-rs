@@ -693,11 +693,36 @@ fn scoped_and_in_process_lanes_agree_across_edge_cases() {
     // Index-only presence of idx-only.md (staged, removed from worktree)
     std::fs::remove_file(ws.join("idx-only.md")).expect("rm worktree idx-only");
 
-    // Helper: compare scoped lane (`--commit-gate --json -- <holder>`) against
-    // the full in-process lane (`--commit-gate --json -- <holder>` forced into
-    // in-process by passing a second root-empty path? No: compare against
-    // `mrd check --staged --json -- <holder>` with daemon disabled, which uses
-    // `assess_in_process` with the exact same `-- <holder>` filter!).
+    // The whole check names no path: a named one takes the scoped lane too. Its
+    // staged interval diverges, so this process builds and colours the corpus.
+    let whole = common::mrd_command(&home, &cache)
+        .args(["check", "--staged", "--json"])
+        .current_dir(&ws)
+        .env("MERIDIAN_DAEMON_BIN", "/nonexistent/mrd-no-daemon")
+        .env_remove("MERIDIAN_WORKSPACE")
+        .output()
+        .expect("whole");
+    let whole_json: serde_json::Value = serde_json::from_slice(&whole.stdout)
+        .unwrap_or_else(|e| panic!("whole json: {e}\n{}", said(&whole)));
+    let whole_pins = &whole_json["interval"]["staged"]["pins"];
+    assert!(whole_pins.is_object(), "whole staged: {whole_json}");
+
+    // One holder's findings in a pin plane, by plane.
+    let findings = |pins: &serde_json::Value, holder: &str| -> Vec<Vec<serde_json::Value>> {
+        [
+            &pins["red"],
+            &pins["grey"],
+            &pins["unattested"],
+            &pins["anchoring"]["orphaned"],
+        ]
+        .into_iter()
+        .map(|rows| {
+            let rows = rows.as_array().expect("a plane is a list");
+            let of_holder = rows.iter().filter(|row| row["src_path"] == holder);
+            of_holder.cloned().collect()
+        })
+        .collect()
+    };
     let run_pair = |holder: &str| {
         let scoped = common::mrd_command(&home, &cache)
             .args(["check", "--commit-gate", "--json", "--", holder])
@@ -706,34 +731,17 @@ fn scoped_and_in_process_lanes_agree_across_edge_cases() {
             .env_remove("MERIDIAN_WORKSPACE")
             .output()
             .expect("scoped");
-        // `--staged` without `--commit-gate` takes `assess_in_process` (never
-        // `assess_scoped`), producing the exact same `pins` and `interval.staged.pins`
-        // for `holder`!
-        let inproc = common::mrd_command(&home, &cache)
-            .args(["check", "--staged", "--json", "--", holder])
-            .current_dir(&ws)
-            .env("MERIDIAN_DAEMON_BIN", "/nonexistent/mrd-no-daemon")
-            .env_remove("MERIDIAN_WORKSPACE")
-            .output()
-            .expect("inproc");
         let sj: serde_json::Value = serde_json::from_slice(&scoped.stdout)
             .unwrap_or_else(|e| panic!("scoped json for {holder}: {e}\n{}", said(&scoped)));
-        let ij: serde_json::Value = serde_json::from_slice(&inproc.stdout)
-            .unwrap_or_else(|e| panic!("inproc json for {holder}: {e}\n{}", said(&inproc)));
-        // Compare gated interval's pin plane (`staged.pins` if staged assessed, else `pins`).
         let s_gated = if sj["commit_gate"]["gated_interval"] == "staged" {
             &sj["interval"]["staged"]["pins"]
         } else {
             &sj["pins"]
         };
-        let i_gated = if ij["interval"]["staged"].is_object() {
-            &ij["interval"]["staged"]["pins"]
-        } else {
-            &ij["pins"]
-        };
         assert_eq!(
-            s_gated, i_gated,
-            "scoped vs in-process gated pin plane mismatch for {holder}\nscoped: {sj}\ninproc: {ij}"
+            findings(s_gated, holder),
+            findings(whole_pins, holder),
+            "scoped and whole findings differ for {holder}\nscoped: {sj}\nwhole: {whole_json}"
         );
         (scoped, sj)
     };

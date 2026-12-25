@@ -1144,8 +1144,10 @@ builds the corpus in its own process.
 
 **Path-scoped `mrd check [--staged] [--commit-gate] -- PATH…` stays bounded.**
 When `check` names one or more non-root workspace paths (`-- PATH…`), the pin
-plane never reads, parses, or walks the whole corpus or mounted corpora, and
+plane parses no page but the holders and the pages their pins can name, and
 never enters the `.build` gate — whether a daemon is warm, warming, or absent.
+It lists a root's page names only for a target that is not a served page at its
+exact path, and only where no daemon that holds the root answers (below).
 It reads only the holder markdown file(s) under `PATH…` (descending into nested
 directories including nested git checkouts, and refusing exit 2 if any named
 file or directory cannot be read — except outside the hash domain, where an
@@ -1171,14 +1173,21 @@ op's bound), the check falls back to the in-process corpus build so corpus-wide
 rules never answer falsely from a partial tree. A pin target that is not a served page at its
 exact path (in the worktree, or in the index under `--staged`) is resolved by
 the resolver's own rules — path tail, basename, then frontmatter alias — over
-every page name of its root: the hash-domain walk lists the names, tracked or
-not, the index's divergence adds and removes its own, and only the pages that
-can answer the spelling are parsed. When no path answers, the lookup reads each
-page's frontmatter for the alias; no page body is read. So a moved, untracked,
-case-folded or aliased target takes the verdict the whole check gives it, and a
-deleted one refuses `red target-missing`. Only a spelling more than 16 pages
-answer, a mounted root whose hash domain cannot be read, or `PATH…` expanding
-to more than 64 holders falls back to the standard daemon-or-in-process lane —
+every page name of its root, tracked or not, and only the pages that can answer
+the spelling are parsed. The names, and the pages that declare an alias, come
+from the `sql` door of a running daemon that already holds that root and runs
+this client's build; each question has 5 s to answer. Without that answer the
+hash-domain walk lists the names, and an alias no path answers is looked for in
+the frontmatter of every page (phase `check.resolve.walk`); no page body is
+read. Under `--staged` the index adds and removes its own names: git lists the
+diverged paths once, and one `git cat-file --batch` reads the blobs of the
+candidates alone, or of every diverged page when the question is an alias. So a
+moved, untracked, case-folded or aliased target takes the verdict the whole
+check gives it, and a deleted one refuses `red target-missing`. A target
+spelled with an empty, `.` or `..` segment names no page of any corpus, as in
+the whole check. Only a spelling more than 16 pages
+answer, a mounted root whose hash domain or pages cannot be read, or `PATH…`
+expanding to more than 64 holders falls back to the standard daemon-or-in-process lane —
 and under `--commit-gate -- PATH…` that fallback keeps the 60 s scoped
 wall-clock bound armed (never relaxing to unbounded) and names the fallback
 reason on stderr (`MRD_CHECK_TIMEOUT_SECS=0` disables the bound when
@@ -1950,6 +1959,8 @@ read `cmd=` first). A warm daemon-served `links` emits neither on the
 | `corpus.build` | `total` OR `links.read` | `fs::build_corpus`; under a residency host `registry::resident_update` with no resident prior | UTF-8 + `syntax::parse` of every member (under a host, the cold generation: every member the merkle §6.9 snapshot does not carry; restoring that snapshot is outside the phase). Once per mounted root on the in-process lanes: the workspace build in `total`, each mount build in `links.read`. Also `sql` / `check` / `walk` / `repair` / `retire` / daemon under their own `cmd=` — a daemon-served `walk`, `sql` or `links` parses a mounted root once, on the engine's cold warm, never per call |
 | `check.excluded` | `total` | `mrd::check_cmd` | reading and parsing the out-of-domain pin holders the snapshot walk listed |
 | `check.resolve` | `total` | `mrd::check_cmd` | a path-scoped check looking up, over one root's page names and frontmatter aliases, the pages a pin's inexact target can name |
+| `check.resolve.daemon_sql` | `check.resolve` | `mrd::pins_lane` | one question of that lookup put to the running daemon, its 5 s wait included; without an answer `check.resolve.walk` follows |
+| `check.resolve.walk` | `check.resolve` | `mrd::check_cmd` | the hash-domain walk that lists those names where no daemon that holds the root answered |
 | `check.pins` | `total` | `mrd::check_cmd::assess` | colouring every pin in the interval |
 | `check.core` | `total` | `mrd::check_cmd::assess` | the layer-0 core over the coloured pins, the anchoring questions to git included |
 | `links.read` | `total` | `mrd::engine::in_process_links` | everything from the mount narrow to the v3 re-key |

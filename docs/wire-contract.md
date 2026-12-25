@@ -888,8 +888,9 @@ A caller that gives up closes its connection, and that close is the signal: its 
 
 - **Which requests:** `run` and every op that writes nothing in the workspace (`toc`, `cat`, `extract`, `read`, `resolve`, `links`, `root`, `diff`, `walk`, `pins`, `check_write`, `sql`, `sql_worktree`). `splice`, `create`, `remove` and `script` run to their own verdict, whoever still waits for it. So does a `run` with a `fire` target, except at a stop: some fires are notices nobody sends again, and the engine cannot tell them from the others. A sender that fires again after no answer may so run a hook twice.
 - **Where it ends:** waiting for the resident memo, for the workspace's cold entry, for another call's floor sweep or rebuild, for `write.lock`; between two files or folders of a floor sweep; between two targets of a `run`.
-- **Where it never ends:** from the first byte a `run` target moves, or the child it starts, to the end of that target. Its batch, receipt and frame are whole, and the targets after it do not start. A dropped target leaves what a refused one leaves: nothing in the corpus. A generation being rebuilt is finished, and so are a workspace's cold entry (the checkpoint restore and its sweep) and a floor sweep another call waits for: they serve everyone. A departure is never evidence about the corpus: nothing is deleted or re-read because of one.
+- **Where it never ends:** from the first byte a `run` target moves, or the child it starts, to the end of that target. Its batch, receipt and frame are whole, and the targets after it do not start. A dropped target leaves what a refused one leaves: nothing in the corpus. A complete `run` carrying a `fire` target already pipelined behind an earlier request on the same connection is still read and executed when the peer closes (while the daemon stays up), while non-fire pipelined requests behind a closed peer are skipped. A generation being rebuilt is finished, and so are a workspace's cold entry (the checkpoint restore and its sweep) and a floor sweep another call waits for: they serve everyone. A departure is never evidence about the corpus: nothing is deleted or re-read because of one.
 - **A daemon that is stopping** answers nobody, so the same requests end at the same points for every caller, a floor sweep others wait for included. Their connections close without an answer (§8.1). Before it releases its lock the daemon takes each served workspace's `write.lock`, for at most 5 s in all, so a batch in its commit is whole when the process ends.
+- **Partial first sweeps and cut steps:** a dropped first sweep may keep the settled, fence-clean member reads it already completed so the next caller makes forward progress without re-reading from zero (without publishing a baseline). On a daemon stop, a `run` target already past its first effect that outlasts the 5 s stop bound — for example, a bash step whose child is still running after its `p-<invocation>-tN` pre-exec receipt landed — may still be cut by the process exit; after a lost `run` answer, a `p-<invocation>-tN` receipt without a matching `r-<invocation>-tN` means the step started and its outcome is unknown, never "did not run".
 - The engine log carries one line per dropped request (`run-plane.md` § The slow-op line).
 
 ### §8.2 Register-law refusal texts
@@ -3555,9 +3556,10 @@ one borrow; per-row `rev` and `revs_read` carry falsifiability.
   still read its answer. That is measured on Linux; on macOS it rests on the
   socket reporting a hangup only once its write side has ended, and is
   unmeasured. The answer, a `sql` body
-  with the engine's interrupt words in `error`, goes to no one. The append and the
-  store-mutex wait before the statement run to their end either way; the
-  currency pass before those ends as any other read's does (§8.1.1).
+  with the engine's interrupt words in `error`, goes to no one. The append
+  before the statement runs to its end either way; the store-mutex wait and the
+  currency pass before it end when the caller leaves or the daemon stops
+  (§8.1.1).
 - **History compaction** (on by default at multiple `2`;
   `MRD_SQL_COMPACTION` sets a whole number m ≥ 2, or `0` to disable):
   once a reap interval the daemon checks each open cache of a registered
@@ -3897,7 +3899,8 @@ second copy of a corpus the daemon already holds. Workspace-bound, as § A.10
   advertises `sql`. Path-scoped `mrd check [--staged] [--commit-gate] -- PATH…`
   assesses the named paths' pins in bounded scope without requesting the whole
   corpus's pin plane, and rides the § A.11 `sql` door for any firing armed
-  queries when the daemon already holds the workspace. Readings that stay
+  queries, and for the page names and aliases an inexact pin target needs,
+  when the daemon already holds the workspace. Readings that stay
   in-process: an unscoped staged interval whose index bytes diverge from the
   worktree (the daemon holds worktree bytes), any check on a workspace not
   already held by the running daemon save the path-scoped one § A.11.1 serves,
