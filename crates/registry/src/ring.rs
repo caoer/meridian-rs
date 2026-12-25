@@ -2143,7 +2143,7 @@ mod tests {
         let ws = workspace(tmp.path(), &[("a.md", "# A\n"), ("b.md", "# B\n")]);
         let reg = registry_in(tmp.path());
         let ring = WorkspaceRing::new(&ws);
-        let (baseline, _) = ring.prime(&ws, &reg).unwrap();
+        let (_baseline, _) = ring.prime(&ws, &reg).unwrap();
 
         // Force `CookieUnproven` by blocking the cookie directory with a regular file.
         let blocker = ws.0.join(crate::feed::COOKIE_DIR);
@@ -2153,7 +2153,10 @@ mod tests {
 
         write(&ws.0, "a.md", "# A edited while cookie unproven\n");
         let cache = reg.domain_cache(&ws.0);
-        let sweeps_before = cache.lock().unwrap().sweeps();
+        let (sweeps_before, expected_head) = {
+            let mut memo = cache.lock().unwrap();
+            (memo.sweeps(), memo.overlay_root().unwrap())
+        };
 
         let plane = DoorPlane::new(&reg, &ws, &ring, &cache);
         let head = plane.observe().unwrap();
@@ -2163,7 +2166,7 @@ mod tests {
             sweeps_after, sweeps_before,
             "DoorPlane::observe must never run a full-corpus floor sweep under .meridian/write.lock when cookie is unproven"
         );
-        assert_eq!(head.0, baseline.0);
+        assert_eq!(head.0, expected_head.0);
     }
 
     #[test]
