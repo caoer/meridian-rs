@@ -241,23 +241,27 @@ fn resolve_resuming_paths(
 /// Ensure a path segment under `root` is a real (non-symlink) directory,
 /// creating it if absent (and syncing its parent directory on creation).
 /// Refuses symlinks, FIFOs, and regular files.
-fn ensure_real_dir(path: &FsPath) -> Result<(), Box<ErrorBody>> {
+fn ensure_real_dir(path: &FsPath, kind: &str) -> Result<(), Box<ErrorBody>> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_dir() => Ok(()),
         Ok(_) => Err(io_refusal(format!(
-            "move journal directory {} is not a real directory",
+            "{kind} directory {} is not a real directory",
             path.display()
         ))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::create_dir(path).map_err(|e| io_to_wire(&e))?;
+            let created = match std::fs::create_dir(path) {
+                Ok(()) => true,
+                Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => false,
+                Err(ce) => return Err(io_to_wire(&ce)),
+            };
             let meta = std::fs::symlink_metadata(path).map_err(|e| io_to_wire(&e))?;
             if !meta.file_type().is_dir() {
                 return Err(io_refusal(format!(
-                    "move journal directory {} is not a real directory",
+                    "{kind} directory {} is not a real directory",
                     path.display()
                 )));
             }
-            if let Some(parent) = path.parent() {
+            if created && let Some(parent) = path.parent() {
                 fs::honest_sync_path(parent).map_err(|e| io_to_wire(&e))?;
             }
             Ok(())
@@ -277,9 +281,9 @@ fn write_move_journal(
     stranded_tmp: Option<&str>,
 ) -> Result<(), Box<ErrorBody>> {
     let meridian_dir = root.0.join(".meridian");
-    ensure_real_dir(&meridian_dir)?;
+    ensure_real_dir(&meridian_dir, "move journal")?;
     let journal_dir = root.0.join(MOVE_JOURNAL_DIR);
-    ensure_real_dir(&journal_dir)?;
+    ensure_real_dir(&journal_dir, "move journal")?;
 
     let entries_json: serde_json::Map<String, serde_json::Value> = entries
         .iter()
@@ -534,12 +538,14 @@ fn relocate_inner_observed(
             &spec,
         );
         let plan = planner::plan(&world.at.index, &world.at.docs, &canvases, &spec);
-        check_renames_in_domain(root, &plan.renames)?;
+        check_renames_in_domain(root, &ops, &plan.renames)?;
         return ops.unapplied(plan, true);
     }
 
     let staging_dir = root.0.join(STAGING_DIR);
-    if staging_dir.is_dir() {
+    if std::fs::symlink_metadata(root.0.join(".meridian")).is_ok_and(|m| m.file_type().is_dir())
+        && std::fs::symlink_metadata(&staging_dir).is_ok_and(|m| m.file_type().is_dir())
+    {
         fs::sweep_dead_staged_temps(&staging_dir);
     }
 
@@ -562,7 +568,7 @@ fn relocate_inner_observed(
         );
         let planning = timing::phase("move.plan");
         let mut prepared = planner::prepare(&world.at.index, &world.at.docs, &canvases, &spec);
-        check_renames_in_domain(root, &prepared.plan.renames)?;
+        check_renames_in_domain(root, &ops, &prepared.plan.renames)?;
         if !prepared.plan.ambiguous.is_empty() {
             return ops.unapplied(prepared.plan, false);
         }
@@ -579,9 +585,7 @@ fn relocate_inner_observed(
                 planning.stop();
                 // If OLD itself vanished, report OLD's FileNotFound; otherwise
                 // a referring page or directory moved off-lock — replan.
-                if std::fs::symlink_metadata(&ops.old_abs).is_err() {
-                    return Err(metadata_of(&ops.old, &ops.old_abs).unwrap_err());
-                }
+                metadata_of(&ops.old, &ops.old_abs)?;
                 let reason = format!("referrer {path} moved or vanished during staging");
                 timing::say!(
                     "move: replan attempt {}/{} ({reason})",
@@ -1280,10 +1284,12 @@ fn staging_io_error(path: &str, err: &std::io::Error) -> StageError {
     StageError::Wire(wire)
 }
 
-fn ensure_staging_dir(staging_dir: &FsPath) -> Result<(), Box<ErrorBody>> {
-    if !staging_dir.is_dir() {
-        std::fs::create_dir_all(staging_dir).map_err(|e| io_to_wire(&e))?;
-    }
+fn ensure_staging_dir(
+    root: &fs::WorkspaceRoot,
+    staging_dir: &FsPath,
+) -> Result<(), Box<ErrorBody>> {
+    ensure_real_dir(&root.0.join(".meridian"), "move staging")?;
+    ensure_real_dir(staging_dir, "move staging")?;
     Ok(())
 }
 
@@ -1296,7 +1302,7 @@ impl Staged {
         canvases: &planner::Canvases,
     ) -> Result<Self, StageError> {
         if !plan.rewrites.is_empty() || !plan.canvases.is_empty() {
-            ensure_staging_dir(staging_dir).map_err(StageError::Wire)?;
+            ensure_staging_dir(root, staging_dir).map_err(StageError::Wire)?;
         }
         let dest_keys: HashSet<String> = plan
             .renames
@@ -1416,7 +1422,7 @@ fn refresh_staged(
         )));
     };
     if pages.iter().any(|(_, r)| r.is_some()) {
-        ensure_staging_dir(staging_dir)?;
+        ensure_staging_dir(root, staging_dir)?;
     }
     for (path, rewrite) in pages {
         staged.pages.retain(|item| item.path != path);
@@ -1566,7 +1572,7 @@ fn land(
         None => CreatedDirs::default(),
     };
     ops.check_rename_target(root, &old_meta)?;
-    check_renames_in_domain(root, &prepared.plan.renames)?;
+    check_renames_in_domain(root, ops, &prepared.plan.renames)?;
     let total = staged.pages.len() + staged.canvases.len();
     if total > 0 {
         probe_rename_possible(&ops.old_abs, &ops.new_abs).map_err(|e| io_to_wire(&e))?;
@@ -1790,13 +1796,13 @@ impl ReadBack {
             fs::read_member_nofollow(&root.0, FsPath::new(path)).map_err(|e| io_to_wire(&e))
         };
         let domain = fs::domain::Domain::load(root).map_err(|e| io_refusal(e.to_string()))?;
-        let new = ops.landed_at(root).map_err(|e| io_to_wire(&e))?;
-        let members = match &new {
+        let landed_new = ops.landed_at(root).map_err(|e| io_to_wire(&e))?;
+        let members = match &landed_new {
             Some(new) => fs::hash_domain_under(root, &domain, FsPath::new(new))
                 .map_err(|e| io_refusal(e.to_string()))?,
             None => Vec::new(),
         };
-        let new = new.as_deref().unwrap_or(&ops.new);
+        let new = landed_new.as_deref().unwrap_or(&ops.new);
         let mut pages = Vec::with_capacity(members.len() + rewritten.len());
         for member in members {
             let Some(now) = member.to_str() else { continue };
@@ -1821,13 +1827,32 @@ impl ReadBack {
         let old_prefix = format!("{}/", ops.old);
         let mut canvases = planner::Canvases::new();
         for (path, bytes) in locked_canvases {
-            let now_path = if ops.is_dir {
+            let moved_rel = if ops.is_dir {
                 path.strip_prefix(&old_prefix)
-                    .map_or_else(|| path.clone(), |rest| format!("{}/{rest}", ops.new))
             } else if path == &ops.old {
-                ops.new.clone()
+                Some("")
             } else {
-                path.clone()
+                None
+            };
+            let now_path = match moved_rel {
+                Some(rest) => {
+                    let Some(landed) = landed_new.as_deref() else {
+                        continue;
+                    };
+                    let candidate = if rest.is_empty() {
+                        landed.to_owned()
+                    } else {
+                        format!("{landed}/{rest}")
+                    };
+                    let cand_path = FsPath::new(&candidate);
+                    if cand_path.extension().is_none_or(|e| e != "canvas")
+                        || domain.path_exclusion(cand_path).is_some()
+                    {
+                        continue;
+                    }
+                    candidate
+                }
+                None => path.clone(),
             };
             if rewritten_canvases.binary_search(path).is_ok() {
                 if let Some(fresh) = read(&now_path)? {
@@ -1835,6 +1860,21 @@ impl ReadBack {
                 }
             } else {
                 canvases.insert(now_path, bytes.clone());
+            }
+        }
+        // Discover any `.canvas` carriers that entered the carrier domain via
+        // this move (e.g. moved out of an excluded directory or renamed to
+        // `.canvas`), scanning only under `landed_new`.
+        if let Some(landed) = landed_new.as_deref() {
+            let entered = fs::canvas_domain_under(root, &domain, FsPath::new(landed))
+                .map_err(|e| io_refusal(e.to_string()))?;
+            for rel in entered {
+                let Some(now) = rel.to_str() else { continue };
+                if !canvases.contains_key(now)
+                    && let Some(fresh) = read(now)?
+                {
+                    canvases.insert(now.to_owned(), fresh);
+                }
             }
         }
         Ok(ReadBack { pages, canvases })
@@ -2225,18 +2265,78 @@ enum OldSpelling {
     OutsideRoot,
 }
 
+/// Resolve `rel` to its canonical workspace-relative path by canonicalizing its
+/// deepest existing ancestor and re-appending any non-existent trailing segments.
+/// Returns `Ok(None)` when the canonical path escapes `root_canon`.
+fn canonical_relative_dest(
+    root_canon: &FsPath,
+    root: &fs::WorkspaceRoot,
+    rel: &str,
+) -> Result<Option<String>, Box<ErrorBody>> {
+    let abs = root.0.join(rel);
+    let mut existing = abs.as_path();
+    let mut tail: Vec<&std::ffi::OsStr> = Vec::new();
+    loop {
+        match std::fs::symlink_metadata(existing) {
+            Ok(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let Some(name) = existing.file_name() else {
+                    break;
+                };
+                tail.push(name);
+                match existing.parent() {
+                    Some(parent) => existing = parent,
+                    None => break,
+                }
+            }
+            Err(e) => return Err(io_to_wire(&e)),
+        }
+    }
+    let mut resolved = match existing.canonicalize() {
+        Ok(p) => p,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(io_to_wire(&e)),
+    };
+    for seg in tail.into_iter().rev() {
+        resolved.push(seg);
+    }
+    Ok(resolved
+        .strip_prefix(root_canon)
+        .ok()
+        .and_then(|p| p.to_str())
+        .map(str::to_owned))
+}
+
 /// Refuse `bad_path` if any corpus member under OLD maps to a NEW destination
 /// outside the workspace hash domain (`move.md` §2): moving a corpus member
-/// into a dot-prefixed folder, a custom-ignored folder, or a non-`.md` name
-/// would rewrite links to a path the engine cannot resolve.
+/// into a dot-prefixed folder, a custom-ignored folder, or a non-`.md` name —
+/// whether spelled directly or behind a symlinked ancestor — would rewrite
+/// links to a path the engine cannot resolve.
+///
+/// Resolves `ops.new`'s canonical prefix ONCE outside the loop so checking a
+/// large directory move pays O(1) filesystem syscalls (even under `write.lock`)
+/// and substitutes the prefix in memory per renamed file.
 fn check_renames_in_domain(
     root: &fs::WorkspaceRoot,
+    ops: &Operands,
     renames: &[(String, String)],
 ) -> Result<(), Box<ErrorBody>> {
     if renames.is_empty() {
         return Ok(());
     }
     let domain = fs::domain::Domain::load(root).map_err(|e| io_refusal(e.to_string()))?;
+    let root_canon = root.0.canonicalize().map_err(|e| io_to_wire(&e))?;
+    let Some(canon_new) = canonical_relative_dest(&root_canon, root, &ops.new)? else {
+        let (old_path, new_path) = &renames[0];
+        return Err(bad_path(
+            new_path,
+            format!(
+                "moving corpus member {old_path} to {new_path} would place it outside the \
+                 workspace root — links to it could no longer resolve. Nothing was moved."
+            ),
+        ));
+    };
+    let prefix_differs = canon_new != ops.new;
     for (old_path, new_path) in renames {
         if let Some(reason) = domain.exclusion(FsPath::new(new_path)) {
             return Err(bad_path(
@@ -2247,6 +2347,22 @@ fn check_renames_in_domain(
                      filesystem `mv` to remove it from the corpus. Nothing was moved."
                 ),
             ));
+        }
+        if prefix_differs {
+            let canon_rel = new_path
+                .strip_prefix(&ops.new)
+                .map_or_else(|| new_path.clone(), |rest| format!("{canon_new}{rest}"));
+            if let Some(reason) = domain.exclusion(FsPath::new(&canon_rel)) {
+                return Err(bad_path(
+                    new_path,
+                    format!(
+                        "moving corpus member {old_path} to {new_path} (resolves to {canon_rel}) \
+                         would place it outside the hash domain ({reason}) — links to it could no \
+                         longer resolve. Use a plain filesystem `mv` to remove it from the corpus. \
+                         Nothing was moved."
+                    ),
+                ));
+            }
         }
     }
     Ok(())
@@ -5008,5 +5124,142 @@ mod tests {
         })
         .unwrap();
         assert!(out2.applied);
+    }
+
+    /// PR #662 R2 P1 (`relocate.rs:1822-1838`): `ReadBack::take` must key moved
+    /// `.canvas` files by `ops.landed_at(root)` (not lexical `ops.new`) and
+    /// filter by `.canvas` extension and domain membership so a moved rewritten
+    /// canvas behind an in-root symlinked parent is read back cleanly (never
+    /// dropped by `O_NOFOLLOW`) and canvases crossing domain/carrier boundaries
+    /// are omitted or discovered accurately.
+    #[cfg(unix)]
+    #[test]
+    fn read_back_moved_canvas_uses_landed_at_and_domain_filter() {
+        let board = r#"{"nodes":[{"id":"1","type":"file","file":"src/target.md","x":0,"y":0,"width":100,"height":100},{"id":"2","type":"text","text":"[[missing-dangling]]","x":0,"y":0,"width":100,"height":100}],"edges":[]}"#;
+        let (_tmp, root) = corpus(&[
+            ("src/target.md", "# Target\n"),
+            ("src/board.canvas", board),
+            ("real/keep.md", "# Keep\n"),
+        ]);
+        std::os::unix::fs::symlink(root.0.join("real"), root.0.join("link")).unwrap();
+
+        let out = relocate(&root, &args("src", "link/src")).unwrap();
+        assert!(out.applied);
+        assert_eq!(
+            out.read_back.unwrap().dangling,
+            2,
+            "moved rewritten canvas behind in-root symlinked parent must be read at landed_at \
+             (1 dangling rewritten file link behind symlink + 1 [[missing-dangling]])"
+        );
+
+        // Moving a `.canvas` out of carrier scope (non-`.canvas` extension) drops
+        // its links from the read-back census.
+        let (_tmp2, root2) = corpus(&[("board.canvas", board), ("src/target.md", "# Target\n")]);
+        let out2 = relocate(&root2, &args("board.canvas", "board.txt")).unwrap();
+        assert!(out2.applied);
+        assert_eq!(
+            out2.read_back.unwrap().dangling,
+            0,
+            "canvas renamed to non-.canvas leaves carrier scope"
+        );
+
+        // Moving a `.canvas` out of an excluded dot-dir into the domain enters
+        // carrier scope and reports its dangling link in read_back.
+        let (_tmp3, root3) = corpus(&[
+            (".drafts/board.canvas", board),
+            ("src/target.md", "# Target\n"),
+        ]);
+        let out3 = relocate(&root3, &args(".drafts/board.canvas", "board.canvas")).unwrap();
+        assert!(out3.applied);
+        assert_eq!(
+            out3.read_back.unwrap().dangling,
+            1,
+            "canvas moved from dot-dir into domain enters carrier scope"
+        );
+    }
+
+    /// PR #662 R2 P2 (`relocate.rs:540,:1266`): `.meridian/staging` must be a
+    /// real directory (never followed through a symlink for sweeping or staging).
+    #[cfg(unix)]
+    #[test]
+    fn staging_dir_symlink_is_refused_and_never_swept() {
+        let outside = tempfile::tempdir().unwrap();
+        // Matches `staged_temp_pid` (`'.<base>.<dead_pid>.<nanos>.<seq>.tmp'`)
+        // so `sweep_dead_staged_temps` would delete it if the symlink were followed.
+        let sentinel = outside.path().join(".stale.99999999.1.0.tmp");
+        std::fs::write(&sentinel, "keep-me\n").unwrap();
+
+        let (_tmp, root) = corpus(&[("a/old.md", "# Old\n"), ("b/ref.md", "[[a/old]]\n")]);
+        std::fs::create_dir_all(root.0.join(".meridian")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.0.join(STAGING_DIR)).unwrap();
+
+        let err = relocate(&root, &args("a/old.md", "c/old.md")).unwrap_err();
+        assert_eq!(err.code, ErrorCode::IoError);
+        assert!(
+            sentinel.exists(),
+            "symlinked .meridian/staging must never be swept"
+        );
+        assert!(root.0.join("a/old.md").exists(), "nothing was moved");
+
+        // Confirm the same sentinel IS swept when pointed at a real directory.
+        fs::sweep_dead_staged_temps(outside.path());
+        assert!(
+            !sentinel.exists(),
+            "sentinel must be genuinely sweepable on a real directory"
+        );
+    }
+
+    /// PR #668 R1 P1 (`relocate.rs:252`): concurrent `ensure_staging_dir` calls
+    /// off `write.lock` must tolerate `AlreadyExists` without aborting.
+    #[test]
+    fn ensure_staging_dir_tolerates_concurrent_creation() {
+        let (_tmp, root) = corpus(&[("a/old.md", "# Old\n")]);
+        let staging = root.0.join(STAGING_DIR);
+        let root_ref = &root;
+        let staging_ref = &staging;
+        std::thread::scope(|s| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| s.spawn(move || ensure_staging_dir(root_ref, staging_ref)))
+                .collect();
+            for h in handles {
+                h.join().unwrap().unwrap();
+            }
+        });
+        assert!(staging.is_dir());
+    }
+
+    /// PR #662 R2 P2 (`relocate.rs:2235`): `check_renames_in_domain` must check
+    /// the canonical destination as well as lexical `new_path`, refusing moves
+    /// through an in-root symlink into `.archive/` or a custom-ignored dir.
+    #[cfg(unix)]
+    #[test]
+    fn move_through_symlink_into_excluded_dir_is_refused() {
+        let (_tmp, root) = corpus(&[("a/old.md", "# Old\n"), ("b/ref.md", "[[a/old]]\n")]);
+        std::fs::create_dir_all(root.0.join(".archive")).unwrap();
+        std::os::unix::fs::symlink(root.0.join(".archive"), root.0.join("link-dot")).unwrap();
+
+        let err = relocate(&root, &args("a/old.md", "link-dot/old.md")).unwrap_err();
+        assert_eq!(
+            err.code,
+            ErrorCode::BadPath,
+            "move through symlink into .archive/ must be refused as out-of-domain"
+        );
+        assert!(root.0.join("a/old.md").exists());
+
+        write(
+            &root,
+            "meridian/domain.md",
+            "---\nignore:\n  - secret/**\n---\n",
+        );
+        std::fs::create_dir_all(root.0.join("secret")).unwrap();
+        std::os::unix::fs::symlink(root.0.join("secret"), root.0.join("link-ignored")).unwrap();
+
+        let err2 = relocate(&root, &args("a/old.md", "link-ignored/old.md")).unwrap_err();
+        assert_eq!(
+            err2.code,
+            ErrorCode::BadPath,
+            "move through symlink into custom-ignored dir must be refused as out-of-domain"
+        );
+        assert!(root.0.join("a/old.md").exists());
     }
 }

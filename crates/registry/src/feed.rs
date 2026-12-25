@@ -1027,13 +1027,6 @@ pub(crate) struct FeedAgeMark {
     incomplete: bool,
 }
 
-impl FeedAgeMark {
-    #[must_use]
-    pub(crate) fn feed_id(self) -> u64 {
-        self.feed_id
-    }
-}
-
 /// Published feed counters (the card's "counter published" receipt, probe
 /// surface class): what arrived, what collapsed, what applied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1609,6 +1602,10 @@ impl WorkspaceFeed {
         if self.root_unwatched() {
             return VouchProbe::NeedsUnquiescedFloor;
         }
+        #[cfg(unix)]
+        if self.sync.root_lost.load(Ordering::Acquire) {
+            return VouchProbe::NeedsUnquiescedFloor;
+        }
         let s = self
             .sync
             .state
@@ -1618,10 +1615,6 @@ impl WorkspaceFeed {
             .is_some_and(|at| at.elapsed() < s.cookie_holdoff)
         {
             return VouchProbe::TransientHoldoff;
-        }
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        if self.sync.root_lost.load(Ordering::Acquire) {
-            return VouchProbe::NeedsUnquiescedFloor;
         }
         if s.doubt.is_some() {
             return VouchProbe::NeedsUnquiescedFloor;
@@ -8870,5 +8863,36 @@ mod tests {
             Some(a_digest),
             "recreated file with Echo digest must be re-absorbed after direct_removes removed it"
         );
+    }
+
+    #[test]
+    fn cookie_dir_ready_on_deleted_workspace_returns_not_found_without_resurrecting() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("deleted-ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::remove_dir_all(&ws).unwrap();
+        assert!(!ws.exists());
+
+        let err = cookie_dir_ready(&ws.join(COOKIE_DIR)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert!(
+            !ws.exists(),
+            "single-level cookie_dir_ready must not resurrect a deleted workspace root"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vouch_state_reports_needs_unquiesced_floor_on_root_lost_during_holdoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let feed = WorkspaceFeed::start(&ws, fs::stable::FeedGen::default()).unwrap();
+        {
+            let mut s = feed.sync.state.lock().unwrap();
+            s.cookie_timeout_at = Some(Instant::now());
+        }
+        feed.sync.root_lost.store(true, Ordering::Release);
+        assert_eq!(feed.vouch_state(), VouchProbe::NeedsUnquiescedFloor);
     }
 }
