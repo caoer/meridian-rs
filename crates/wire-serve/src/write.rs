@@ -35,7 +35,6 @@ use std::time::{Duration, Instant};
 // The uniform § A.6.3a refusal sentence — one owner beside the `MultiLineValue`
 // it renders, so this door, `set_property` and the preset birth door cannot
 // drift into three dialects of one law.
-use fs::regular_file_without_symlinks;
 use policy::defs::multi_line_value_refusal;
 use wire::{
     Armed, ArmedEdit, Delta, DeltaFile, DeltaFrame, Edit, EditShape, ErrorBody, ErrorCode,
@@ -1843,6 +1842,12 @@ fn splice_commit_only_lock(
                         verdict_to_wire(&v, &effective_edits, &doc, &args.path)
                     }
                 })?;
+                if before_receipt.is_none() {
+                    // Prune stale move journals under write.lock BEFORE
+                    // attach_receipt_expected (which runs create_dir_all) and
+                    // BEFORE door.hold (`move.md` §9).
+                    crate::relocate::prune_stale_move_journals(root);
+                }
                 let expected_receipt = before_receipt
                     .as_ref()
                     .map_or(&[][..], |d| d.raw.as_bytes());
@@ -1857,6 +1862,14 @@ fn splice_commit_only_lock(
             })(),
             _ => Ok(None),
         };
+
+        if !args.dry && !mw.births.is_empty() {
+            // Prune stale move journals under write.lock BEFORE door.hold and
+            // BEFORE fs::stage_create (which runs create_dir_all(parent)) so
+            // recreating an externally deleted OLD dir cannot inherit a stale
+            // recovery journal and daemon readers are not held (`move.md` §9).
+            crate::relocate::prune_stale_move_journals(root);
+        }
 
         // Every guard is judged in the hold the renames run in.
         let mut memo = door.hold(root, guards, &[&args.path])?;
@@ -1981,12 +1994,6 @@ fn splice_commit_only_lock(
                 None => fs::stage_create(root, FsPath::new(&path.0), candidate)
                     .map_err(|e| commit_io_to_wire_in_root(root, &e, path))?,
             });
-        }
-        if !births.is_empty() {
-            // Prune stale move journals before landing middleware births under
-            // write.lock so recreating an externally deleted OLD cannot inherit
-            // an abandoned recovery journal (`move.md` §9).
-            crate::relocate::prune_stale_move_journals(root);
         }
         guard
             .take()
@@ -4010,6 +4017,18 @@ fn commit_set<'s>(
     if req.receipt.is_some() {
         run_before_stage_receipt();
     }
+    if req
+        .entries
+        .iter()
+        .any(|e| matches!(e, CommitSetEntry::Birth { .. }))
+        || (req.receipt.is_some() && before_receipt.is_none())
+    {
+        // Prune stale move journals under write.lock BEFORE stage_set_expected
+        // (which runs create_dir_all(parent)) and BEFORE admission.hold so
+        // recreating an externally deleted OLD dir cannot inherit a stale
+        // recovery journal (`move.md` §9). O(1) stat no-op when absent.
+        crate::relocate::prune_stale_move_journals(root);
+    }
     let expected_receipt = before_receipt
         .as_ref()
         .map_or(&[][..], |d| d.raw.as_bytes());
@@ -4052,16 +4071,6 @@ fn commit_set<'s>(
             }
         };
         staged.prepend_replace(staged_promo);
-    }
-    if req
-        .entries
-        .iter()
-        .any(|e| matches!(e, CommitSetEntry::Birth { .. }))
-    {
-        // Prune stale move journals under write.lock (outside memo hold) before
-        // landing middleware births in `splice` / `splice_pin_commit_only_lock`
-        // (`move.md` §9). O(1) stat no-op when absent.
-        crate::relocate::prune_stale_move_journals(root);
     }
     let mut memo = match admission.hold(root) {
         Ok(memo) => memo,
@@ -4567,6 +4576,13 @@ pub fn create_until(
         let flock = acquire_write_lock(root)?;
         let root_before = observed_root(root, &door)?;
         world_guard(args.if_root.as_ref(), &root_before)?;
+        if !args.dry {
+            // Prune abandoned move journals under write.lock BEFORE door.hold
+            // and BEFORE fs::create_file (which creates parent dirs), so
+            // recreating an externally deleted OLD dir cannot inherit a stale
+            // recovery journal and daemon readers are not held (`move.md` §9).
+            crate::relocate::prune_stale_move_journals(root);
+        }
         let mut memo = door.hold(root, guards, &[&args.path])?;
 
         let mut drift_path: Option<Path> = None;
@@ -4625,11 +4641,6 @@ pub fn create_until(
                 self_set,
             });
         }
-
-        // Prune abandoned move journals whose OLD vanished before this birth
-        // lands, so recreating an externally deleted OLD cannot inherit a stale
-        // recovery journal (`move.md` §9). O(1) stat no-op when absent.
-        crate::relocate::prune_stale_move_journals(root);
 
         // The if_absent CAS lives at the disk edge: an occupied path is
         // `AlreadyExists`, mapped to `cas_mismatch{expected:absent,
@@ -7409,13 +7420,14 @@ fn absorb_live_leaf(
     path: &Path,
 ) -> Result<Option<LiveLeaf>, Box<ErrorBody>> {
     let rel = FsPath::new(&path.0);
-    let live = if regular_file_without_symlinks(&root.0, rel) {
-        read_live_bytes(root, path)?.map(|bytes| {
+    let live = match fs::read_member_nofollow(&root.0, rel) {
+        Ok(Some(bytes)) => {
             let digest = model::leaf_digest(&bytes);
-            LiveLeaf { bytes, digest }
-        })
-    } else {
-        None
+            Some(LiveLeaf { bytes, digest })
+        }
+        Ok(None) => None,
+        Err(e) if e.kind() == ErrorKind::IsADirectory => None,
+        Err(e) => return Err(io_to_wire(&e)),
     };
     let live_digest = live.as_ref().map(|leaf| leaf.digest);
     let recorded = memo.leaf_digest(rel);
@@ -9781,6 +9793,11 @@ fn commit_batch<'s>(
             None => None,
         }
     };
+    if req.receipt.is_some() && before_receipt.is_none() {
+        // Prune stale move journals under write.lock BEFORE staging receipt
+        // creation (create_dir_all) and BEFORE admission.hold (`move.md` §9).
+        crate::relocate::prune_stale_move_journals(root);
+    }
     // Read#2 of the content file above is CAS, not a corpus observation.
 
     // Validate (§5.1 order) — mints the sealed batch, the only path to fs.

@@ -226,6 +226,13 @@ pub fn replicate(
     no_symlink_in_path(root, &args.path)?;
     refuse_armed_page(root, &args.path)?;
     let root_before = observed_root(root, &door)?;
+    if matches!(staged, Staged::Birth(_)) {
+        // Prune stale move journals under write.lock BEFORE door.hold and
+        // BEFORE fs::create_file (which creates parent dirs), so recreating an
+        // externally deleted OLD dir cannot inherit a stale journal and daemon
+        // readers are not held (`move.md` §9).
+        crate::relocate::prune_stale_move_journals(root);
+    }
     let guards = Guards {
         if_root: None,
         premises: &[],
@@ -404,6 +411,13 @@ pub fn replicate_batch(
     }
     refuse_armed_pages(root, &path_refs)?;
     let root_before = observed_root(root, &door)?;
+    if staged_slots.iter().any(|s| matches!(s, Staged::Birth(_))) {
+        // Prune stale move journals under write.lock BEFORE door.hold and
+        // BEFORE fs::stage_create (which runs create_dir_all(parent)), so
+        // recreating an externally deleted OLD dir cannot inherit a stale
+        // journal and daemon readers are not held (`move.md` §9).
+        crate::relocate::prune_stale_move_journals(root);
+    }
     let guards = Guards {
         if_root: None,
         premises: &[],
@@ -412,26 +426,18 @@ pub fn replicate_batch(
     verify_batch_premises_under_lock(root, &prepared)?;
 
     let land_phase = timing::op::phase("replicate.land");
-    let mut has_birth = false;
     let mut entries: Vec<fs::StagedEntry> = Vec::with_capacity(prepared.len());
     for (m, slot) in prepared.iter().zip(staged_slots) {
         match slot {
             Staged::Replace(staged) => entries.push(fs::StagedEntry::Replace(staged)),
-            Staged::Birth(Some(staged)) => {
-                has_birth = true;
-                entries.push(fs::StagedEntry::Create(staged));
-            }
+            Staged::Birth(Some(staged)) => entries.push(fs::StagedEntry::Create(staged)),
             Staged::Birth(None) => {
-                has_birth = true;
                 let staged = fs::stage_create(root, FsPath::new(&m.item.path.0), &m.after_doc)
                     .map_err(|e| with_path(io_to_wire(&e), &m.item.path))?;
                 entries.push(fs::StagedEntry::Create(staged));
             }
             Staged::Unchanged => {}
         }
-    }
-    if has_birth {
-        crate::relocate::prune_stale_move_journals(root);
     }
 
     fs::StagedSet::from_staged(entries).commit().map_err(|e| {
@@ -734,7 +740,6 @@ fn commit_staged(
             .commit()
             .map_err(|e| with_path(commit_io_to_wire_in_root(root, &e, path), path)),
         Staged::Birth(staged) => {
-            crate::relocate::prune_stale_move_journals(root);
             let landed = match staged {
                 Some(staged) => staged.commit(),
                 None => fs::create_file(root, fs_path, after_doc),
