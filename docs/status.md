@@ -1205,12 +1205,19 @@ On the anchoring plane, `HEAD:<path>` (`git ls-tree -r -z HEAD -- <paths>` when
 small) and live blob checks settle committed and live-matching blobs before any
 history is asked: worktree passes and mounted foreign roots hash files on disk
 (`git hash-object` / unchanged index oids), while staged passes (`--staged` /
-`--commit-gate`) check ambient targets of indexed holders against their stage-0
-git index oid (`git ls-files --full-name -s -z`), so an unstaged disk edit
-neither refuses a staged target nor passes an unstaged or untracked one, and
-holders absent from the active `GIT_INDEX_FILE` never gate unrelated commits. A
-blob its live file still hashes to is `pending-anchor`, not `anchored`, also
-where an older commit holds it: neither is a finding, and nothing was asked.
+`--commit-gate`) check ambient holders and targets against their stage-0 git
+index entries (`git ls-files --full-name -s -z`) on both the claim plane and the
+anchoring plane. An unstaged disk edit neither refuses a staged target nor passes
+an unstaged or untracked one: holders absent from the active `GIT_INDEX_FILE`
+(untracked WIP files or newly staged files omitted from a `git commit --
+<pathspec>` temporary index) never gate unrelated commits, never count toward
+`--require-pins`, and never enter staged anchoring totals; an in-domain ambient
+target absent from the active `GIT_INDEX_FILE` colors `red file-not-found` on
+the staged claim plane even when an identical blob oid already exists in git
+history. Mounted foreign roots reuse their worktree anchoring reading across
+both intervals whenever their object set is unchanged. A blob its live file
+still hashes to is `pending-anchor`, not `anchored`, also where an older commit
+holds it: neither is a finding, and nothing was asked.
 
 **One-at-a-time slot and session-lifetime guard.** `mrd check` takes a
 non-blocking exclusive `flock` before doing corpus or git work, so two checks
