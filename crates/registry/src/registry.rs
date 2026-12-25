@@ -3343,6 +3343,7 @@ impl Registry {
     /// intact WAL) and marks the store `checkpoint_failed` so handover closes
     /// it without a checkpoint instead of refusing. Returns `true` when every
     /// open store is ready for handover close (clean or checkpoint-failed).
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn checkpoint_dirty_sql_stores_unquiesced(&self, wait: Duration) -> bool {
         let overall_deadline = Instant::now() + wait;
         let in_flight: Vec<Arc<SqlOpenFlight>> = self
@@ -8653,6 +8654,7 @@ impl Registry {
     /// a workspace be adopted between the filter that judged it idle and the
     /// demotion that acts on it — the sweep would shed the state of a workspace
     /// in use. Exclusive here, shared there: the pair is the invariant.
+    #[allow(clippy::too_many_lines)]
     pub fn reap(&self, now: u64, threshold_secs: u64) -> Vec<PathBuf> {
         let cutoff = now.saturating_sub(threshold_secs);
         // Test-only: park here when the gate is armed (see the field docs).
