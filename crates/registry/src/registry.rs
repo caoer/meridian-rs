@@ -221,12 +221,12 @@ pub(crate) enum NamedReadPins {
 ///
 /// `release_replaced` calls `Arc::into_inner` before pushing, so only
 /// generations whose strong count has already dropped to zero enter `replaced`
-/// as `Box<WorkspaceEngine>` — `Host::live_generations` never sees them again
-/// without any raw-pointer exclusion table.
+/// as owned `WorkspaceEngine` values — `Host::live_generations` never sees them
+/// again without any raw-pointer exclusion table.
 #[derive(Debug, Default)]
 struct ReleaseQueue {
-    replaced: Vec<Box<WorkspaceEngine>>,
-    /// Monotonic watermark bumped on each enqueued `Box<WorkspaceEngine>`.
+    replaced: Vec<WorkspaceEngine>,
+    /// Monotonic watermark bumped on each enqueued `WorkspaceEngine`.
     enqueued_seq: u64,
     /// Highest `enqueued_seq` whose drop has completed (or unwound).
     dropped_seq: u64,
@@ -278,7 +278,7 @@ impl Drop for ReleaseDropGuard<'_> {
 }
 
 enum ReleaseWork {
-    Drop(Vec<Box<WorkspaceEngine>>, u64),
+    Drop(Vec<WorkspaceEngine>, u64),
     ChargeFloor,
     Done,
 }
@@ -2233,7 +2233,7 @@ impl Registry {
             return;
         };
         let charge_floor = self.residency.is_some();
-        let owned = Arc::into_inner(old).map(Box::new);
+        let owned = Arc::into_inner(old);
         if owned.is_none() && !charge_floor {
             return;
         }

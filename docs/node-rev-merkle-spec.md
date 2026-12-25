@@ -1022,7 +1022,7 @@ generations exist for the same workspace. On a cold first publish of a workspace
 the initial floor immediately; on incremental publishes (`replaced.is_some()`) in
 daemon mode, `release_replaced` calls `Arc::into_inner` so uniquely owned
 generations drop their strong count to zero atomically and offload their
-`Box<WorkspaceEngine>` teardown plus a coalesced `charge_floor()` to a
+owned `WorkspaceEngine` teardown plus a coalesced `charge_floor()` to a
 single-flight `warm-release` background worker (drained on normal shutdown by
 `Registry::drain_cold_builds`, while excluded from `Registry::cold_builds_idle`
 so warm handover is not stalled). Because `Arc::into_inner` drops the strong
