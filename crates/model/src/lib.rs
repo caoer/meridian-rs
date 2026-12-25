@@ -4,8 +4,9 @@
 //! # Charter
 //! **Owns:** derived world model from `syntax`'s dialect stream — governed tree
 //! (policy-schema §2), `node_rev` / Merkle roots, `#hpath`/`#^anchor` resolve,
-//! CAS splice validation, node-level diff. Corpus name index (derived,
-//! disposable; `query`/`policy` borrow). Frozen Go-text heading predicate
+//! CAS splice validation, node-level diff. Ordered generation maps, shared
+//! allocation tracking ([`allocation::Seen`]) and the derived corpus name
+//! index borrowed by `query` and `policy`. Frozen Go-text heading predicate
 //! ([`gotext`]) shared by `wire-map` and `policy` so they cannot drift.
 //!
 //! **Never:** file I/O (`fs`), persistence (law 2: cold rebuild), protocol types
