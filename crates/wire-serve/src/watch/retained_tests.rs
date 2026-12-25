@@ -286,27 +286,17 @@ fn retention_cannot_publish_another_versions_identity() {
 }
 
 #[test]
-fn driver_silent_commit_ignores_unneeded_before_backing_faults() {
-    let (_dir, root, backing, mut watch, mut ring) = fixture();
+fn a_silent_sync_ignores_unneeded_before_backing_faults() {
+    let (_dir, root, backing, mut watch, _) = fixture();
     std::fs::write(root.0.join("a.md"), b"# Committed\n").unwrap();
     std::fs::remove_file(root.0.join("b.md")).unwrap();
     std::fs::write(root.0.join("c.md"), b"# Created\n").unwrap();
     let seen = observed(&root);
-    ring.advance(crate::write::assemble_delta(
-        ring.allocate_seq(),
-        watch.root().unwrap().clone(),
-        seen.root.clone(),
-        None,
-        None,
-        Vec::new(),
-    ));
     backing.fail_read.store(true, Ordering::SeqCst);
-    let result = reconcile_delta(&root, &mut ring, &mut watch, &seen);
-    assert!(result.is_ok(), "silent sync read unused before backing");
-    assert!(result.unwrap().is_none());
+    let synced = sync_silent(&root, &mut watch, &seen);
+    assert!(synced.unwrap(), "silent sync read unused before backing");
     assert_eq!(backing.pins.load(Ordering::SeqCst), 0);
     assert_eq!(watch.root(), Some(&seen.root));
-    assert_eq!(ring.seq(), 1);
 }
 
 #[test]
@@ -336,36 +326,22 @@ fn driver_delta_retired_destructor_runs_after_frame_publication() {
 }
 
 #[test]
-fn silent_commit_still_requires_replacement_backing_before_baseline_advance() {
-    let (_dir, root, backing, mut watch, mut ring) = fixture();
+fn a_silent_sync_still_requires_replacement_backing_before_baseline_advance() {
+    let (_dir, root, backing, mut watch, _) = fixture();
     let before = watch.root().cloned();
     std::fs::write(root.0.join("a.md"), b"# Internal\n").unwrap();
     let seen = observed(&root);
-    ring.advance(crate::write::assemble_delta(
-        ring.allocate_seq(),
-        before.clone().unwrap(),
-        seen.root.clone(),
-        None,
-        None,
-        Vec::new(),
-    ));
     backing.fail_read.store(true, Ordering::SeqCst);
     backing
         .fail_retain
         .store(backing.retains.load(Ordering::SeqCst) + 1, Ordering::SeqCst);
-    let error = reconcile_delta(&root, &mut ring, &mut watch, &seen).unwrap_err();
+    let error = sync_silent(&root, &mut watch, &seen).unwrap_err();
     assert!(error.cause.unwrap().contains("late retain fault"));
     assert_eq!(watch.root().cloned(), before);
-    assert_eq!(ring.seq(), 1);
     assert_eq!(backing.pins.load(Ordering::SeqCst), 0);
     backing.fail_retain.store(0, Ordering::SeqCst);
-    assert!(
-        reconcile_delta(&root, &mut ring, &mut watch, &seen)
-            .unwrap()
-            .is_none()
-    );
+    assert!(sync_silent(&root, &mut watch, &seen).unwrap());
     assert_eq!(watch.root(), Some(&seen.root));
-    assert_eq!(ring.seq(), 1);
 }
 
 #[test]

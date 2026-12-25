@@ -54,8 +54,52 @@ pub enum Anchor {
     OutsideHistory,
 }
 
+/// One place of the history, in `seq` order.
+#[derive(Debug)]
+enum Entry {
+    /// A recorded frame.
+    Told(DeltaFrame),
+    /// A numbered change whose frame is not minted yet
+    /// ([`RootRing::reserve`]). It and every later place wait.
+    Open {
+        seq: u64,
+        root_before: Root,
+        root_after: Root,
+    },
+}
+
+impl Entry {
+    fn seq(&self) -> u64 {
+        match self {
+            Entry::Told(frame) => frame.delta.seq,
+            Entry::Open { seq, .. } => *seq,
+        }
+    }
+
+    fn root_before(&self) -> &Root {
+        match self {
+            Entry::Told(frame) => &frame.delta.root_before,
+            Entry::Open { root_before, .. } => root_before,
+        }
+    }
+
+    fn root_after(&self) -> &Root {
+        match self {
+            Entry::Told(frame) => &frame.delta.root_after,
+            Entry::Open { root_after, .. } => root_after,
+        }
+    }
+}
+
 /// One epoch's delta history: contiguous [`DeltaFrame`]s in emission order,
 /// oldest evicted past [`RING_BOUND`].
+///
+/// # Open places
+/// A write door that finds an outside change too large to tell under its flock
+/// numbers it ([`Self::reserve`]) and commits after it; the host mints that
+/// frame later ([`Self::fill`]). Until then no reader is served the open place
+/// or anything behind it, so every subscriber reads the frames in the order
+/// the corpus moved.
 ///
 /// # The seq invariant
 /// A `seq` returned by an allocation can never be re-issued by
@@ -70,7 +114,7 @@ pub enum Anchor {
 /// `allocation_survives_a_detector_advance_before_the_writers`.
 #[derive(Debug)]
 pub struct RootRing {
-    entries: VecDeque<DeltaFrame>,
+    entries: VecDeque<Entry>,
     /// This epoch's tree instance id (B-01): minted at birth, immutable for
     /// the ring's life, never persisted — so a restart or a reap-and-rebirth
     /// can never revive an old cursor's numbering. Opaque to clients; they
@@ -288,9 +332,21 @@ impl RootRing {
         entries.iter().fold(
             entries
                 .capacity()
-                .saturating_mul(size_of::<DeltaFrame>())
+                .saturating_mul(size_of::<Entry>())
                 .saturating_add(instance.capacity()),
-            |bytes, frame| bytes.saturating_add(frame_heap(frame)),
+            |bytes, entry| {
+                bytes.saturating_add(match entry {
+                    Entry::Told(frame) => frame_heap(frame),
+                    Entry::Open {
+                        seq: _,
+                        root_before,
+                        root_after,
+                    } => root_before
+                        .0
+                        .capacity()
+                        .saturating_add(root_after.0.capacity()),
+                })
+            },
         )
     }
 
@@ -311,7 +367,7 @@ impl RootRing {
     /// the epoch, never compared across epochs (§7.1 late law).
     #[must_use]
     pub fn seq(&self) -> u64 {
-        self.entries.back().map_or(0, |f| f.delta.seq)
+        self.entries.back().map_or(0, Entry::seq)
     }
 
     /// Issue the next `seq` — the only place either producer may get one.
@@ -348,73 +404,72 @@ impl RootRing {
     /// path's catchup boundary.
     #[must_use]
     pub fn oldest_seq(&self) -> Option<u64> {
-        self.entries.front().map(|f| f.delta.seq)
+        self.entries.front().map(Entry::seq)
     }
 
-    /// The tip's `root_after` (`None`: no batch this epoch).
-    #[must_use]
-    pub fn tip_root(&self) -> Option<&Root> {
-        self.entries.back().map(|f| &f.delta.root_after)
-    }
-
-    /// Do the retained frames chain, unbroken, from `from` to a tip at
-    /// `to`? The watcher's internal-commit check: a baseline may move to the
-    /// disk root silently only when frames already told every step between
-    /// them. A tip at `to` reached from anywhere else is not enough — a
-    /// change between the baseline and the first of those frames was never
-    /// told.
-    #[must_use]
-    pub fn chains(&self, from: &Root, to: &Root) -> bool {
-        if self.tip_root() != Some(to) {
-            return false;
-        }
-        let mut at = to;
-        for frame in self.entries.iter().rev() {
-            if frame.delta.root_after != *at {
-                return false;
-            }
-            at = &frame.delta.root_before;
-            if at == from {
-                return true;
-            }
-        }
-        false
-    }
-
-    /// Do the retained frames chain, unbroken, from `from` through `mid` to a
-    /// tip at `to`? When `mid == to`, equivalent to [`Self::chains`].
-    #[must_use]
-    pub fn chains_through(&self, from: &Root, mid: &Root, to: &Root) -> bool {
-        if self.tip_root() != Some(to) {
-            return false;
-        }
-        let mut at = to;
-        let mut saw_mid = at == mid;
-        for frame in self.entries.iter().rev() {
-            if frame.delta.root_after != *at {
-                return false;
-            }
-            at = &frame.delta.root_before;
-            if at == mid {
-                saw_mid = true;
-            }
-            if at == from {
-                return saw_mid;
-            }
-        }
-        false
-    }
-
-    /// Frames with `delta.seq > after`, emission order — the push path's
-    /// read (§7.3: the same stored objects `diff` replays; no second
-    /// serialization site).
+    /// Frames with `delta.seq > after` up to the first open place, emission
+    /// order — the push path's read (§7.3: the same stored objects `diff`
+    /// replays; no second serialization site).
     #[must_use]
     pub fn frames_after(&self, after: u64) -> Vec<DeltaFrame> {
         self.entries
             .iter()
-            .filter(|f| f.delta.seq > after)
+            .map_while(|entry| match entry {
+                Entry::Told(frame) => Some(frame),
+                Entry::Open { .. } => None,
+            })
+            .filter(|frame| frame.delta.seq > after)
             .cloned()
             .collect()
+    }
+
+    /// The first open place: its `seq` and the root before it, where a reader
+    /// that consumed every frame it can be served stands.
+    #[must_use]
+    pub fn first_open(&self) -> Option<(u64, &Root)> {
+        self.entries.iter().find_map(|entry| match entry {
+            Entry::Told(_) => None,
+            Entry::Open {
+                seq, root_before, ..
+            } => Some((*seq, root_before)),
+        })
+    }
+
+    /// Is `seq` a retained place whose frame is still to be minted?
+    #[must_use]
+    pub fn is_open(&self, seq: u64) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| matches!(entry, Entry::Open { seq: at, .. } if *at == seq))
+    }
+
+    /// Number the change `root_before -> root_after` now and mint its frame
+    /// later. Returns the `seq` that [`Self::fill`] takes.
+    pub fn reserve(&mut self, root_before: Root, root_after: Root) -> u64 {
+        let seq = self.allocate_seq();
+        self.push(Entry::Open {
+            seq,
+            root_before,
+            root_after,
+        });
+        seq
+    }
+
+    /// Put `frame` in the open place that carries its `seq`. `false`, and
+    /// nothing changed, when that place is past the retained history.
+    pub fn fill(&mut self, frame: DeltaFrame) -> bool {
+        let seq = frame.delta.seq;
+        let place = self
+            .entries
+            .iter_mut()
+            .find(|entry| matches!(entry, Entry::Open { seq: at, .. } if *at == seq));
+        match place {
+            Some(place) => {
+                *place = Entry::Told(frame);
+                true
+            }
+            None => false,
+        }
     }
 
     /// The subscribe anchor law (§7.1 late law + B-01): can a subscription
@@ -457,10 +512,14 @@ impl RootRing {
     /// `frame.delta.root_before` extends the chain, `frame.delta.seq` is this
     /// epoch's next seq.
     pub fn advance(&mut self, frame: DeltaFrame) {
+        self.push(Entry::Told(frame));
+    }
+
+    fn push(&mut self, entry: Entry) {
         if self.entries.len() == RING_BOUND {
             self.entries.pop_front(); // oldest falls outside retained history
         }
-        self.entries.push_back(frame);
+        self.entries.push_back(entry);
     }
 
     /// §7.3 replay: the byte-identical frames emitted between `from` and
@@ -480,8 +539,8 @@ impl RootRing {
         // every root_after in order; a fresh epoch retains only `current`.
         let chain: Vec<&Root> = match self.entries.front() {
             None => vec![current],
-            Some(first) => std::iter::once(&first.delta.root_before)
-                .chain(self.entries.iter().map(|f| &f.delta.root_after))
+            Some(first) => std::iter::once(first.root_before())
+                .chain(self.entries.iter().map(Entry::root_after))
                 .collect(),
         };
         let i = chain.iter().position(|r| *r == from)?;
@@ -489,11 +548,20 @@ impl RootRing {
         if i > j {
             return None; // backwards range: nothing was emitted from→to
         }
-        let slice: Vec<DeltaFrame> = self.entries.iter().skip(i).take(j - i).cloned().collect();
-        // Verify strict contiguity across every returned frame: if an unsettled
-        // external bulk burst left a root gap between two ring frames, refuse
-        // (`None` → `root_unknown` full resync) rather than silently omitting
-        // the unchained external files.
+        // An open place in the range has no frame to replay yet.
+        let slice: Vec<DeltaFrame> = self
+            .entries
+            .iter()
+            .skip(i)
+            .take(j - i)
+            .map(|entry| match entry {
+                Entry::Told(frame) => Some(frame.clone()),
+                Entry::Open { .. } => None,
+            })
+            .collect::<Option<_>>()?;
+        // Verify strict contiguity across every returned frame: across a root
+        // gap (frames recorded while nobody watched) refuse (`None` →
+        // `root_unknown` full resync) rather than omit what moved in it.
         let mut cursor = from;
         for frame in &slice {
             if frame.delta.root_before != *cursor {
