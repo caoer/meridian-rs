@@ -2927,16 +2927,25 @@ mod tests {
             "content writes move no exclusion index"
         );
 
-        // An empty new directory moves neither plane (no full rescan!).
+        // An empty new directory has each plane verify what it holds there,
+        // and no more (no full rescan!).
         s.admit(
             Path::new("empty_dir"),
             &root.join("empty_dir"),
             EventKind::Create(CreateKind::Folder),
         );
-        assert_eq!(s.base.epoch, 0, "empty mkdir moves no base plane");
-        assert_eq!(s.base.rescan_epoch, 0);
-        assert_eq!(s.exclusion.epoch, 0, "empty mkdir moves no exclusion plane");
-        assert_eq!(s.exclusion.rescan_epoch, 0);
+        for (dirty, prefixes, rescan) in [
+            (&s.base.dirty, &s.base.removed_prefixes, s.base.rescan_epoch),
+            (
+                &s.exclusion.dirty,
+                &s.exclusion.removed_prefixes,
+                s.exclusion.rescan_epoch,
+            ),
+        ] {
+            assert!(dirty.is_empty(), "empty mkdir names no file");
+            assert_eq!(prefixes.len(), 1);
+            assert_eq!(rescan, 0);
+        }
 
         // A new directory holding a `.base` file dirties only that child.
         s.admit(
@@ -3448,7 +3457,11 @@ mod tests {
             CookieOutcome::Seen
         );
         match feed.take() {
-            Pending::Paths(paths) => {
+            Pending::Updates {
+                paths,
+                removed_prefixes,
+            } => {
+                assert_eq!(removed_prefixes, [PathBuf::from("visible/newdir")]);
                 assert!(
                     paths.contains(&PathBuf::from("visible/nested/a.md")),
                     "existing non-dot dir event lost: {paths:?}"
@@ -3458,7 +3471,7 @@ mod tests {
                     "new non-dot dir event lost: {paths:?}"
                 );
             }
-            other => panic!("expected Pending::Paths for regular writes, got {other:?}"),
+            other => panic!("expected Pending::Updates for a new directory, got {other:?}"),
         }
         assert!(
             feed.base_epoch() > base_before,
@@ -4386,11 +4399,15 @@ mod tests {
             "a new directory opens no doubt"
         );
         assert_eq!(feed.rescan_record(), Vec::<RescanCause>::new());
-        let stats = feed.stats();
-        assert!(!stats.all_dirty);
+        assert!(!feed.stats().all_dirty);
+        let pending = feed.take();
+        let Pending::Updates { paths, .. } = &pending else {
+            panic!("expected Pending::Updates, got {pending:?}");
+        };
         assert_eq!(
-            stats.pending, 2,
-            "both members are pending hints: {stats:?}"
+            paths,
+            &["agents/abcd1234/abcd1234.md", "agents/abcd1234/memos/m.md"].map(PathBuf::from),
+            "both members are pending hints"
         );
     }
 
