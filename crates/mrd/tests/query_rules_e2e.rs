@@ -682,6 +682,7 @@ fn commit_all(repo: &std::path::Path, message: &str) {
 #[cfg(unix)]
 #[test]
 fn scoped_check_refuses_a_target_behind_a_symlink_like_the_whole_check() {
+    let mut wrong = Vec::new();
     for (target, linked) in [
         ("source.md", "source.md"),
         ("spec/source.md", "spec"),
@@ -732,14 +733,12 @@ fn scoped_check_refuses_a_target_behind_a_symlink_like_the_whole_check() {
             &["check", "--commit-gate", "--", "notes/a.md"],
         ] {
             let out = s.run(args);
-            assert_eq!(
-                out.status.code(),
-                Some(1),
-                "{target} {args:?}: {}",
-                text(&out)
-            );
+            if out.status.code() != Some(1) {
+                wrong.push(format!("{target} {args:?}: exit {:?}", out.status.code()));
+            }
         }
     }
+    assert!(wrong.is_empty(), "PROOF {wrong:#?}");
 }
 
 /// A commit that replaces a directory with a file names the pages it deleted;
@@ -889,6 +888,7 @@ fn scoped_check_resolves_a_target_like_the_whole_check() {
             1,
         ),
     ];
+    let mut wrong = Vec::new();
     for (case, change, paths, plain, gate) in cases {
         let s = Sandbox::new();
         git(&s.ws, &["init", "-q"]);
@@ -905,13 +905,13 @@ fn scoped_check_resolves_a_target_like_the_whole_check() {
         ] {
             let whole = s.run(verb);
             let scoped = s.run(&[verb, &["--"], paths].concat());
-            assert_eq!(
-                (whole.status.code(), scoped.status.code()),
-                (Some(expected), Some(expected)),
-                "{case}, {verb:?}:\nwhole: {}\nscoped: {}",
-                text(&whole),
-                text(&scoped)
-            );
+            let got = (whole.status.code(), scoped.status.code());
+            if got != (Some(expected), Some(expected)) {
+                wrong.push(format!(
+                    "{case}, {verb:?}: want {expected}, whole/scoped {got:?}"
+                ));
+            }
         }
     }
+    assert!(wrong.is_empty(), "PROOF {wrong:#?}");
 }
