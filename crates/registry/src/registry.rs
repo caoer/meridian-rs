@@ -6754,6 +6754,19 @@ mod engine_tests {
     }
 
     #[test]
+    fn middleware_observes_a_base_created_at_the_same_head() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = registry_in(home.path());
+        let ws = write_ws(home.path(), &[("a.md", "# A\n")]);
+        let ws = workspace::canonicalize(&ws).unwrap();
+        let query = "SELECT path FROM base";
+        crate::sql_op::serve_warm(&reg, &ws, query).unwrap();
+        fs::write(ws.join("new.base"), "views: []\n").unwrap();
+        let rows = crate::test_support::resident_query(&reg, &ws, query).unwrap();
+        assert_eq!(rows[0][0].1, policy::SqlValue::Text("new.base".into()));
+    }
+
+    #[test]
     fn snapshot_waits_for_a_rebuild_when_the_store_is_closed() {
         for on_disk in [false, true] {
             let home = tempfile::tempdir().unwrap();

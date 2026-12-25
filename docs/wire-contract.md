@@ -3468,6 +3468,10 @@ one borrow; per-row `rev` and `revs_read` carry falsifiability.
   registry's current one — a call may already have appended a newer one, and
   an older append would move the pin back. Latency only — the per-call pin
   check stays the correctness path.
+- **Middleware currency**. To reuse a pin for `ctx.sql`, the daemon checks
+  the ambient head and the complete base fold after a feed barrier. If the
+  corpus links into other roots, it checks their current destinations through
+  the same catalog sync as an entry read.
 - **Concurrent walks**. A request with `snapshot:true` can use the committed
   generation instead of waiting for another caller's base or exclusion walk.
   That answer carries `base_complete:false`. An entry read waits for the
