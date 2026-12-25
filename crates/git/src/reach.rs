@@ -3,7 +3,7 @@
 //!
 //! The anchoring tips are every ref except git-annex's. What the published
 //! branch (the base) reaches is cached per repository at
-//! `<git common dir>/meridian/reach-v2.bin`; what only the other refs reach is
+//! `<git common dir>/meridian/reach-v3.bin`; what only the other refs reach is
 //! walked when a question needs it and never written, so a branch that comes or
 //! goes leaves the cache whole. The cache moves forward with the base in pieces,
 //! oldest commits first, written as they are done: a process stopped part-way
@@ -21,7 +21,7 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::{GitFail, Repo, is_oid};
 
@@ -36,10 +36,19 @@ pub(crate) const ANNEX_REFS: [&str; 5] = [
 ];
 
 /// The cache file, in `<git common dir>/meridian`.
-const FILE: &str = "reach-v2.bin";
+/// Bumped to v3 so shallow caches written by pre-shallow-check v2 binaries are
+/// never trusted after `git fetch --unshallow`.
+const FILE: &str = "reach-v3.bin";
+
+/// Exclusive builder lock beside [`FILE`].
+const LOCK_FILE: &str = "reach-v3.lock";
 
 /// The cache file's first line; a file that does not start with it is absent.
-const MAGIC: &str = "meridian-reach v2";
+const MAGIC: &str = "meridian-reach v3";
+
+/// Previous cache filename removed on shallow detection and whose orphan `.tmp`
+/// writers are swept under [`LOCK_FILE`].
+const LEGACY_V2_FILE: &str = "reach-v2.bin";
 
 /// How the cache moves forward.
 #[derive(Clone, Copy)]
@@ -54,8 +63,9 @@ struct Pieces {
     /// How long the history of the asked pages alone may be read before a cache
     /// that has to move.
     page_history: Duration,
-    /// How long to wait for another process holding `reach-v2.lock` before
-    /// answering read-only without blocking behind it.
+    /// Base wait for another process holding `reach-v3.lock` before degrading
+    /// read-only when the lock holder makes no checkpoint progress (total stall
+    /// bound is `2 * write_every + lock_wait`).
     lock_wait: Duration,
 }
 
@@ -161,14 +171,20 @@ impl Repo {
                     return Ok(reached);
                 }
             }
-            held = self.move_to(pieces)?;
+            let wanted: Vec<Oid> = open.iter().map(|&(_, oid)| oid).collect();
+            held = self.move_to(pieces, &wanted)?;
             if settle(&mut open, &|oid| held.holds(oid)) {
                 return Ok(reached);
             }
         }
-        if tips.iter().any(|tip| !held.tips.contains(tip)) {
-            held.add(self.walk_all(&tips, &held.tips)?);
-            settle(&mut open, &|oid| held.holds(oid));
+        if !open.is_empty() && tips.iter().any(|tip| !held.tips.contains(tip)) {
+            let mut wanted: HashSet<Oid> = open.iter().map(|&(_, oid)| oid).collect();
+            self.walk(&tips, &held.tips, |oid| {
+                if wanted.remove(&oid) {
+                    settle(&mut open, &|q| q == oid);
+                }
+                !wanted.is_empty()
+            })?;
         }
         Ok(reached)
     }
@@ -262,20 +278,23 @@ impl Repo {
     }
 
     /// Bring the cache to the current base, piece by piece, and return it.
-    fn move_to(&self, pieces: Pieces) -> Result<Cached, GitFail> {
-        let dir = self.cache_dir();
-        // One process does the work; others wait briefly and then answer
-        // read-only from whatever is on disk rather than blocking indefinitely.
-        let lock = dir
-            .as_deref()
-            .and_then(|d| acquire_lock(d, pieces.lock_wait));
-        if dir.is_some() && lock.is_none() {
+    ///
+    /// When another builder holds `reach-v3.lock`, follow its periodic
+    /// checkpoints instead of immediately falling through to a duplicate
+    /// full-history walk: return early as soon as a checkpoint settles every
+    /// OID in `wanted` or reaches `base`, take over if the builder exits, and
+    /// degrade read-only only if the cache shows no progress for
+    /// `2 * write_every + lock_wait` (or the lock directory is unwritable).
+    fn move_to(&self, pieces: Pieces, wanted: &[Oid]) -> Result<Cached, GitFail> {
+        let Some(dir) = self.cache_dir() else {
             let fresh_tips = self.anchoring_tips()?;
             return Ok(self.held(&fresh_tips));
-        }
-        if let Some(dir) = &dir {
-            sweep_stale_tmps(dir);
-        }
+        };
+        let lock = match self.acquire_or_follow(&dir, pieces, wanted)? {
+            WaitOutcome::Locked(lock) => lock,
+            WaitOutcome::Settled(cached) => return Ok(cached),
+        };
+        sweep_stale_tmps(&dir);
         let fresh_tips = self.anchoring_tips()?;
         let Some(base) = self.base(&fresh_tips)? else {
             return Ok(self.held(&fresh_tips));
@@ -298,9 +317,7 @@ impl Repo {
         }
         // A failed write leaves the old file or none; the answer stands.
         let write = |held: &Cached| {
-            if let Some(dir) = &dir {
-                let _ = write_cache(dir, held);
-            }
+            let _ = write_cache(&dir, held);
         };
         let mut stops: Vec<String> = commits
             .into_iter()
@@ -418,10 +435,72 @@ impl Repo {
         Ok(heads)
     }
 
+    /// Acquire `reach-v3.lock` or follow an active builder's checkpoints on
+    /// `reach-v3.bin` until the lock is free, the checkpoint settles `wanted`
+    /// or reaches `base`, or the holder shows no progress for
+    /// `2 * write_every + lock_wait`.
+    fn acquire_or_follow(
+        &self,
+        dir: &Path,
+        pieces: Pieces,
+        wanted: &[Oid],
+    ) -> Result<WaitOutcome, GitFail> {
+        let stale_wait = pieces
+            .write_every
+            .saturating_mul(2)
+            .saturating_add(pieces.lock_wait);
+        let mut last_stamp = cache_stamp(dir);
+        let mut last_progress = Instant::now();
+        loop {
+            match try_acquire_lock(dir) {
+                LockState::Acquired(lock) => return Ok(WaitOutcome::Locked(lock)),
+                LockState::Unwritable => {
+                    let fresh_tips = self.anchoring_tips()?;
+                    return Ok(WaitOutcome::Settled(self.held(&fresh_tips)));
+                }
+                LockState::Contended => {}
+            }
+            let stamp = cache_stamp(dir);
+            if stamp.is_some() && stamp != last_stamp {
+                last_stamp = stamp;
+                last_progress = Instant::now();
+                let fresh_tips = self.anchoring_tips()?;
+                let held = self.held(&fresh_tips);
+                if !wanted.is_empty() && wanted.iter().all(|oid| held.holds(*oid)) {
+                    return Ok(WaitOutcome::Settled(held));
+                }
+                if let Some(base) = self.base(&fresh_tips)?
+                    && (held.tips.contains(&base)
+                        || (!held.tips.is_empty()
+                            && self.commits(&base, &held.tips).is_ok_and(|c| c.is_empty())))
+                {
+                    return Ok(WaitOutcome::Settled(held));
+                }
+            }
+            let Some(left) = stale_wait.checked_sub(last_progress.elapsed()) else {
+                let fresh_tips = self.anchoring_tips()?;
+                return Ok(WaitOutcome::Settled(self.held(&fresh_tips)));
+            };
+            if left.is_zero() {
+                let fresh_tips = self.anchoring_tips()?;
+                return Ok(WaitOutcome::Settled(self.held(&fresh_tips)));
+            }
+            std::thread::sleep(left.min(Duration::from_millis(25)));
+        }
+    }
+
     /// Whether this repository carries a non-empty shallow boundary file.
+    /// When shallow, best-effort removes any pre-existing cache files so a
+    /// later `--unshallow` cannot read a truncated cache.
     fn is_shallow(&self) -> bool {
-        self.common_dir()
-            .is_ok_and(|dir| fs::metadata(dir.join("shallow")).is_ok_and(|m| m.len() > 0))
+        let Ok(common) = self.common_dir() else {
+            return false;
+        };
+        let shallow = fs::metadata(common.join("shallow")).is_ok_and(|m| m.len() > 0);
+        if shallow {
+            purge_shallow_cache(&common);
+        }
+        shallow
     }
 
     /// `<git common dir>/meridian`, created; `None` when the repository is
@@ -429,6 +508,7 @@ impl Repo {
     fn cache_dir(&self) -> Option<PathBuf> {
         let common = self.common_dir().ok()?;
         if fs::metadata(common.join("shallow")).is_ok_and(|m| m.len() > 0) {
+            purge_shallow_cache(&common);
             return None;
         }
         let dir = common.join("meridian");
@@ -688,34 +768,83 @@ fn read_cache(path: &Path) -> io::Result<Option<Cached>> {
     Ok(Some(Cached { tips, oids }))
 }
 
-/// Acquire an exclusive lock on `reach-v2.lock`, waiting at most `wait`.
-fn acquire_lock(dir: &Path, wait: Duration) -> Option<File> {
-    let file = OpenOptions::new()
+/// Result of a single non-blocking attempt to lock [`LOCK_FILE`].
+enum LockState {
+    Acquired(File),
+    Contended,
+    Unwritable,
+}
+
+/// Outcome of waiting for [`LOCK_FILE`] or following an active builder.
+enum WaitOutcome {
+    Locked(File),
+    Settled(Cached),
+}
+
+/// Lightweight metadata fingerprint of [`FILE`] used to detect builder
+/// checkpoints without reading the whole file on every poll tick.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CacheStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+fn cache_stamp(dir: &Path) -> Option<CacheStamp> {
+    let meta = fs::metadata(dir.join(FILE)).ok()?;
+    #[cfg(unix)]
+    let ino = {
+        use std::os::unix::fs::MetadataExt;
+        meta.ino()
+    };
+    Some(CacheStamp {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+        #[cfg(unix)]
+        ino,
+    })
+}
+
+/// Non-blocking attempt to acquire an exclusive lock on [`LOCK_FILE`].
+fn try_acquire_lock(dir: &Path) -> LockState {
+    let Ok(file) = OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(dir.join("reach-v2.lock"))
-        .ok()?;
-    let started = Instant::now();
-    loop {
-        match file.try_lock() {
-            Ok(()) => return Some(file),
-            Err(TryLockError::WouldBlock) => {
-                let left = wait.checked_sub(started.elapsed())?;
-                if left.is_zero() {
-                    return None;
-                }
-                std::thread::sleep(left.min(Duration::from_millis(25)));
-            }
-            Err(TryLockError::Error(_)) => return None,
-        }
+        .open(dir.join(LOCK_FILE))
+    else {
+        return LockState::Unwritable;
+    };
+    match file.try_lock() {
+        Ok(()) => LockState::Acquired(file),
+        Err(TryLockError::WouldBlock) => LockState::Contended,
+        Err(TryLockError::Error(_)) => LockState::Unwritable,
     }
 }
 
-/// Remove any `reach-v2.bin.*.tmp` files left by killed writers; called only
-/// while holding the exclusive `reach-v2.lock`.
+/// Best-effort removal of any pre-existing `reach-v3.bin` / `reach-v2.bin`
+/// when a shallow boundary is present, so a later `--unshallow` can never read
+/// a truncated cache.
+fn purge_shallow_cache(common: &Path) {
+    let dir = common.join("meridian");
+    if !dir.is_dir() {
+        return;
+    }
+    let _lock = match try_acquire_lock(&dir) {
+        LockState::Acquired(f) => Some(f),
+        LockState::Contended => return,
+        LockState::Unwritable => None,
+    };
+    let _ = fs::remove_file(dir.join(FILE));
+    let _ = fs::remove_file(dir.join(LEGACY_V2_FILE));
+}
+
+/// Remove any `reach-v3.bin.*.tmp` (and legacy `reach-v2.bin.*.tmp`) files left
+/// by killed writers; called only while holding the exclusive [`LOCK_FILE`].
 fn sweep_stale_tmps(dir: &Path) {
-    let prefix = format!("{FILE}.");
+    let v3_prefix = format!("{FILE}.");
+    let v2_prefix = format!("{LEGACY_V2_FILE}.");
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -724,7 +853,7 @@ fn sweep_stale_tmps(dir: &Path) {
         let Some(name) = name.to_str() else {
             continue;
         };
-        if name.starts_with(&prefix)
+        if (name.starts_with(&v3_prefix) || name.starts_with(&v2_prefix))
             && Path::new(name)
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("tmp"))
@@ -1053,12 +1182,12 @@ mod tests {
         fs::create_dir_all(&cache_dir).expect("mkdir");
 
         // Hold the lock so a concurrent caller reads the pre-fetch base/tips and
-        // blocks waiting on `reach-v2.lock`.
+        // blocks waiting on `reach-v3.lock`.
         let lock = OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
-            .open(cache_dir.join("reach-v2.lock"))
+            .open(cache_dir.join(LOCK_FILE))
             .expect("open lock");
         lock.lock().expect("lock");
 
@@ -1119,7 +1248,9 @@ mod tests {
         // (e.g. cache tip is a descendant still reachable from another ref).
         git(dir.path(), &["branch", "-q", "ahead", "main"]);
         git(dir.path(), &["reset", "-q", "--hard", "HEAD~1"]);
-        let got = repo.move_to(EACH_COMMIT).expect("move_to behind cache");
+        let got = repo
+            .move_to(EACH_COMMIT, &[])
+            .expect("move_to behind cache");
         assert!(
             got.holds(g_oid),
             "must keep cache that already reaches base"
@@ -1127,7 +1258,8 @@ mod tests {
         assert_eq!(cache(&dir).tips, newer.tips);
     }
 
-    /// Holding `reach-v2.lock` must not block another caller indefinitely.
+    /// Holding `reach-v3.lock` without making progress must not block another
+    /// caller indefinitely.
     #[test]
     fn a_locked_cache_does_not_block_indefinitely() {
         let dir = history();
@@ -1139,12 +1271,12 @@ mod tests {
             .create(true)
             .truncate(false)
             .write(true)
-            .open(cache_dir.join("reach-v2.lock"))
+            .open(cache_dir.join(LOCK_FILE))
             .expect("open lock");
         lock.lock().expect("lock");
         assert!(
-            acquire_lock(&cache_dir, Duration::from_millis(50)).is_none(),
-            "acquire_lock must return None when the lock stays held"
+            matches!(try_acquire_lock(&cache_dir), LockState::Contended),
+            "try_acquire_lock must report Contended when the lock stays held"
         );
 
         let root = dir.path().to_path_buf();
@@ -1167,8 +1299,9 @@ mod tests {
         assert_eq!(answer, [true]);
     }
 
-    /// Orphan `reach-v2.bin.<pid>.tmp` files from killed writers are swept once
-    /// the exclusive lock is held; unrelated files stay.
+    /// Orphan `reach-v3.bin.<pid>.tmp` and legacy `reach-v2.bin.<pid>.tmp`
+    /// files from killed writers are swept once the exclusive lock is held;
+    /// unrelated files stay.
     #[test]
     fn stale_tmp_files_are_removed_under_the_lock() {
         let dir = history();
@@ -1177,8 +1310,10 @@ mod tests {
         let cache_dir = dir.path().join(".git/meridian");
         fs::create_dir_all(&cache_dir).expect("mkdir");
         let stale_tmp = cache_dir.join(format!("{FILE}.999999.tmp"));
+        let legacy_tmp = cache_dir.join(format!("{LEGACY_V2_FILE}.888888.tmp"));
         let keep = cache_dir.join("keep-me");
         fs::write(&stale_tmp, b"partial").expect("write tmp");
+        fs::write(&legacy_tmp, b"legacy-partial").expect("write legacy tmp");
         fs::write(&keep, b"stay").expect("write keep");
 
         assert_eq!(
@@ -1188,7 +1323,11 @@ mod tests {
         );
         assert!(
             !stale_tmp.exists(),
-            "stale tmp file must be swept under lock"
+            "stale v3 tmp file must be swept under lock"
+        );
+        assert!(
+            !legacy_tmp.exists(),
+            "stale legacy v2 tmp file must be swept under lock"
         );
         assert!(keep.exists(), "unrelated file must not be touched");
     }
@@ -1229,6 +1368,179 @@ mod tests {
                 .expect("after unshallow"),
             [true],
             "ancestor blob fetched by --unshallow must be reported reachable"
+        );
+    }
+
+    /// While an active builder holds the cache lock and flushes checkpoints, a
+    /// concurrent caller must follow those checkpoints instead of giving up at
+    /// `lock_wait` and launching a duplicate uncached full-history `walk_all`.
+    #[cfg(unix)]
+    #[test]
+    fn an_active_builder_prevents_duplicate_full_history_walks() {
+        let dir = history();
+        let repo = Repo::at(dir.path());
+        let e = blob(&repo, "e");
+        let tip = repo
+            .commits("main", &[])
+            .expect("commits")
+            .last()
+            .expect("tip")
+            .clone();
+        let mut built = Cached {
+            tips: vec![tip.clone()],
+            oids: Vec::new(),
+        };
+        built.add(
+            repo.walk_all(std::slice::from_ref(&tip), &[])
+                .expect("walk"),
+        );
+
+        let cache_dir = dir.path().join(".git/meridian");
+        fs::create_dir_all(&cache_dir).expect("mkdir");
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(cache_dir.join(LOCK_FILE))
+            .expect("open lock");
+        lock.lock().expect("lock");
+
+        let root = dir.path().to_path_buf();
+        let e_owned = e.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let r = Repo::at_with_program(root, COUNTING_GIT);
+            let pieces = Pieces {
+                commits: 1,
+                abreast: 1,
+                write_every: Duration::from_millis(250),
+                page_history: Duration::ZERO,
+                lock_wait: Duration::from_millis(50),
+            };
+            let res = r.reached_in(pieces, &nowhere(&[e_owned.as_str()]));
+            let _ = tx.send(res);
+        });
+
+        // Simulate an active builder that flushes a checkpoint after lock_wait
+        // (150ms > 50ms) and holds the lock slightly longer (350ms total).
+        std::thread::sleep(Duration::from_millis(150));
+        write_cache(&cache_dir, &built).expect("checkpoint write");
+        std::thread::sleep(Duration::from_millis(200));
+        drop(lock);
+
+        let answer = rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("waiter finished")
+            .expect("answer");
+        let _ = waiter.join();
+        assert_eq!(answer, [true]);
+
+        let walks = fs::read_to_string(dir.path().join("git-walks.log"))
+            .unwrap_or_default()
+            .lines()
+            .count();
+        assert_eq!(
+            walks, 0,
+            "waiter must settle from active builder checkpoint without spawning a full-history walk"
+        );
+    }
+
+    /// A truncated `reach-v2.bin` written while shallow by a pre-PR-602 engine
+    /// must not poison ancestor reachability after `git fetch --unshallow`,
+    /// whether `--unshallow` runs before or after the upgraded engine runs.
+    #[test]
+    fn a_preexisting_shallow_cache_does_not_poison_after_unshallow() {
+        let origin = history();
+        let origin_repo = Repo::at(origin.path());
+        let a = blob(&origin_repo, "a");
+        fs::write(origin.path().join("a"), "a-replaced").expect("overwrite a");
+        git(origin.path(), &["commit", "-qam", "replace a"]);
+        let e = blob(&origin_repo, "e");
+        let tip = origin_repo
+            .commits("main", &[])
+            .expect("commits")
+            .last()
+            .expect("tip")
+            .clone();
+
+        let clone_parent = tempfile::tempdir().expect("clone parent");
+        let origin_url = format!("file://{}", origin.path().display());
+
+        // Helper: clone --depth 1 and plant a pre-PR-602 truncated reach-v2.bin
+        // containing only depth-1 objects (missing ancestor blob `a`).
+        let make_poisoned = |name: &str| {
+            let p = clone_parent.path().join(name);
+            git(
+                clone_parent.path(),
+                &["clone", "-q", "--depth", "1", &origin_url, name],
+            );
+            let r = Repo::at(&p);
+            let mut truncated = Cached {
+                tips: vec![tip.clone()],
+                oids: Vec::new(),
+            };
+            truncated.add(
+                r.walk_all(std::slice::from_ref(&tip), &[])
+                    .expect("shallow walk"),
+            );
+            assert!(
+                !truncated.holds(parse_oid(a.as_bytes()).expect("a oid")),
+                "precondition: shallow walk must omit ancestor blob a"
+            );
+            let mdir = p.join(".git/meridian");
+            fs::create_dir_all(&mdir).expect("mkdir");
+            // Write pre-PR-602 v2 format explicitly to simulate pre-upgrade cache.
+            let mut out = Vec::new();
+            out.extend_from_slice(b"meridian-reach v2\n");
+            out.extend_from_slice(
+                format!("tip {tip}\nobjects {}\n", truncated.oids.len()).as_bytes(),
+            );
+            for oid in &truncated.oids {
+                out.extend_from_slice(oid);
+            }
+            fs::write(mdir.join("reach-v2.bin"), out).expect("write legacy v2");
+            p
+        };
+
+        // Case 1: unshallowed BEFORE the upgraded engine ever runs.
+        let unshallowed_first = make_poisoned("unshallowed-first");
+        git(&unshallowed_first, &["fetch", "-q", "--unshallow"]);
+        assert_eq!(
+            Repo::at(&unshallowed_first)
+                .reached_in(EACH_COMMIT, &nowhere(&[&a, &e]))
+                .expect("after unshallow before upgrade"),
+            [true, true],
+            "pre-existing shallow reach-v2.bin must not poison ancestor blob a after --unshallow"
+        );
+
+        // Case 2: upgraded engine runs WHILE still shallow, then --deepen, then --unshallow.
+        let shallow_then_unshallow = make_poisoned("shallow-then-unshallow");
+        assert_eq!(
+            Repo::at(&shallow_then_unshallow)
+                .reached_in(EACH_COMMIT, &nowhere(&[&e]))
+                .expect("while shallow"),
+            [true]
+        );
+        assert!(
+            !shallow_then_unshallow
+                .join(".git/meridian/reach-v2.bin")
+                .exists(),
+            "stale shallow reach-v2.bin must be removed when a shallow repo is seen"
+        );
+        git(&shallow_then_unshallow, &["fetch", "-q", "--deepen=2"]);
+        assert_eq!(
+            Repo::at(&shallow_then_unshallow)
+                .reached_in(EACH_COMMIT, &nowhere(&[&e]))
+                .expect("after deepen"),
+            [true]
+        );
+        git(&shallow_then_unshallow, &["fetch", "-q", "--unshallow"]);
+        assert_eq!(
+            Repo::at(&shallow_then_unshallow)
+                .reached_in(EACH_COMMIT, &nowhere(&[&a, &e]))
+                .expect("after unshallow"),
+            [true, true],
+            "ancestor blob a must be reachable after --unshallow"
         );
     }
 }
