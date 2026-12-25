@@ -2112,6 +2112,21 @@ fn open_sql_cache(file: &Path) -> duckdb::Result<Connection> {
     Ok(conn)
 }
 
+/// Create the empty cache in one transaction. Each statement of
+/// [`CACHE_SCHEMA_SQL`] on its own commit is a log sync of its own, and on a
+/// slow disk those syncs in a row outlast the first `sql` caller's wait. It
+/// also leaves no half-made schema behind.
+fn create_cache_schema(conn: &Connection) -> duckdb::Result<()> {
+    conn.execute_batch("BEGIN")?;
+    let created = conn
+        .execute_batch(CACHE_SCHEMA_SQL)
+        .and_then(|()| conn.execute_batch("COMMIT"));
+    if created.is_err() {
+        let _ = conn.execute_batch("ROLLBACK");
+    }
+    created
+}
+
 #[cfg(test)]
 thread_local! {
     /// Test-only, one shot: inject a `DuckDB` error message during
@@ -2281,7 +2296,7 @@ impl SqlStore {
         };
         let store = Self::adopt_base(conn, file, memory_limit, max_threads)?;
         if fresh {
-            store.conn.execute_batch(CACHE_SCHEMA_SQL)?;
+            create_cache_schema(&store.conn)?;
             return Self::finalize_open(store, BodyTextRg::default());
         }
         // Existing file: validate the pin ledger and schema version BEFORE
@@ -2337,7 +2352,7 @@ impl SqlStore {
         let _ = std::fs::remove_file(file);
         let _ = std::fs::remove_file(wal_path(file));
         let conn = open_sql_cache(file)?;
-        conn.execute_batch(CACHE_SCHEMA_SQL)?;
+        create_cache_schema(&conn)?;
         let store = Self::adopt_base(conn, file, memory_limit, max_threads)?;
         Self::finalize_open(store, BodyTextRg::default())
     }
@@ -5951,6 +5966,27 @@ pub(crate) mod tests {
         assert_eq!(counts.added, 1);
         assert_eq!(counts.removed, 3);
         assert_surface_matches_fresh(&store, &changed);
+    }
+
+    /// The cache schema lands whole or not at all: a failure at its last
+    /// statement leaves no table of it.
+    #[test]
+    fn a_failed_cache_schema_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = open_sql_cache(&dir.path().join("sql.duckdb")).unwrap();
+        conn.execute_batch("CREATE VIEW main._meridian_view AS SELECT 1 AS taken")
+            .unwrap();
+        create_cache_schema(&conn).expect_err("the last view's name is taken");
+        let made: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM duckdb_tables() WHERE schema_name = 'hist'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(made, 0);
+        conn.execute_batch("DROP VIEW main._meridian_view").unwrap();
+        create_cache_schema(&conn).expect("the connection is usable after the rollback");
     }
 
     #[test]
