@@ -1301,6 +1301,20 @@ pub(crate) const DOOR_COOKIE_TIMEOUT: Duration = Duration::from_secs(2);
 /// discarded solely because the pre-sweep entry wait spent the door's budget.
 const DOOR_SWEEP_COMMIT_MIN_BUDGET: Duration = Duration::from_millis(250);
 
+/// Outcome of [`Registry::door_observation_probe`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum VouchedProbe {
+    /// Cookie sighted, unwatched directories checked within budget, and memo
+    /// vouched at this root.
+    Vouched(model::MerkleRoot),
+    /// Cookie sighted (so watched-directory events ahead of it were folded),
+    /// and only the unwatched-directory look exceeded the caller's budget.
+    LookTimedOut,
+    /// No live ordered feed, cookie not sighted, doubt collapsed, or memo lock
+    /// contended past budget.
+    Unproven,
+}
+
 /// How long a walk of a plane beside the md memo waits for the memo's
 /// directory listings ([`Registry::plane_listings`]). They only spare the walk
 /// its `read_dir`s, and every other `sql` caller of the plane waits behind it,
@@ -4730,13 +4744,24 @@ impl Registry {
 
     /// [`Self::vouched_quiet`] for the detect pre-check: a config can move
     /// the scope and no leaf, so the memo must also stand on the scope the
-    /// watch's baseline was taken under.
+    /// watch's baseline was taken under, and an unwatched subtree whose probe
+    /// is due never skips the cycle.
     pub(crate) fn vouched_quiet_under(
         &self,
         workspace: &Path,
         at: &model::MerkleRoot,
         scope: &fs::domain::Scope,
     ) -> bool {
+        let feed = {
+            let feeds = self.feeds.lock().unwrap_or_else(PoisonError::into_inner);
+            match feeds.get(workspace) {
+                Some(FeedSlot::Live(feed)) => Arc::clone(feed),
+                _ => return false,
+            }
+        };
+        if feed.unwatched_probe_due() {
+            return false;
+        }
         self.vouched_where(workspace, |memo| {
             memo.served_cached() == Some(at) && memo.overlay_scope().is_ok_and(|seen| seen == scope)
         })
@@ -4887,6 +4912,22 @@ impl Registry {
         cache: &Arc<Mutex<fs::DomainCache>>,
         timeout: Duration,
     ) -> io::Result<model::MerkleRoot> {
+        self.door_observation_as(workspace, cache, timeout, true)
+    }
+
+    /// [`Self::door_observation`] for a caller short of its own time:
+    /// `doubt_on_timeout` false asks the barrier as a probe, whose timeout
+    /// says nothing about the stream ([`feed::WorkspaceFeed::cookie_probe`]).
+    ///
+    /// # Errors
+    /// As [`Self::door_observation`].
+    pub(crate) fn door_observation_as(
+        &self,
+        workspace: &Path,
+        cache: &Arc<Mutex<fs::DomainCache>>,
+        timeout: Duration,
+        doubt_on_timeout: bool,
+    ) -> io::Result<model::MerkleRoot> {
         // Timed from entry, exactly one stopped, the floor's name refined at
         // the branch that decides — see `currency_refresh`.
         let vouched_span = timing::phase("door.vouched");
@@ -4913,10 +4954,13 @@ impl Registry {
         if let Some(feed) = feed.as_ref().filter(|_| !ordered) {
             feed.retry_helper();
         }
-        let cookie = feed
-            .as_ref()
-            .filter(|_| ordered)
-            .map(|feed| feed.cookie_barrier(workspace, timeout));
+        let cookie = feed.as_ref().filter(|_| ordered).map(|feed| {
+            if doubt_on_timeout {
+                feed.cookie_barrier(workspace, timeout)
+            } else {
+                feed.cookie_probe(workspace, timeout)
+            }
+        });
         // The door's SECOND bounded wait (card
         // `engine-splice-timeout-hits-rotation-seals`). It gets its own full
         // `timeout` rather than the cookie's remainder: a barrier that spent
@@ -5095,20 +5139,53 @@ impl Registry {
         cache: &Arc<Mutex<fs::DomainCache>>,
         budget: Duration,
     ) -> Option<model::MerkleRoot> {
+        match self.door_observation_probe(workspace, cache, budget) {
+            VouchedProbe::Vouched(root) => Some(root),
+            VouchedProbe::LookTimedOut | VouchedProbe::Unproven => None,
+        }
+    }
+
+    /// Like [`Self::door_observation_vouched`], distinguishing a sighted
+    /// cookie whose unwatched-directory look hit `budget` from an unproven
+    /// stream. When only the look timed out, pending watched-directory events
+    /// ahead of the sighted cookie are still folded if the memo lock is free,
+    /// so detect cycles keep delivering watched edits without waiting for the
+    /// 30 s backstop.
+    pub(crate) fn door_observation_probe(
+        &self,
+        workspace: &Path,
+        cache: &Arc<Mutex<fs::DomainCache>>,
+        budget: Duration,
+    ) -> VouchedProbe {
         let started = Instant::now();
-        let feed = self.feed_of(workspace, cache)?;
+        let Some(feed) = self.feed_of(workspace, cache) else {
+            return VouchedProbe::Unproven;
+        };
         if !self.stream_ordered(Some(&feed)) {
-            return None;
+            return VouchedProbe::Unproven;
         }
-        let cookie = feed.cookie_probe(workspace, budget);
-        if cookie != feed::CookieOutcome::Seen {
-            return None;
+        match feed.cookie_probe_outcome(workspace, budget) {
+            feed::ProbeOutcome::Seen => {
+                let Ok(mut memo) =
+                    fs::lock_within(cache, Some(budget.saturating_sub(started.elapsed())))
+                else {
+                    return VouchedProbe::Unproven;
+                };
+                let applied = apply_pending(workspace, &mut memo, &feed);
+                let collapse = applied.as_ref().is_some_and(feed::Applied::collapses_doubt);
+                match vouch(Some(feed::CookieOutcome::Seen), collapse, &mut memo) {
+                    Ok(root) => VouchedProbe::Vouched(root),
+                    Err(_) => VouchedProbe::Unproven,
+                }
+            }
+            feed::ProbeOutcome::LookTimedOut => {
+                if let Ok(mut memo) = cache.try_lock() {
+                    let _ = apply_pending(workspace, &mut memo, &feed);
+                }
+                VouchedProbe::LookTimedOut
+            }
+            feed::ProbeOutcome::Unproven => VouchedProbe::Unproven,
         }
-        let mut memo =
-            fs::lock_within(cache, Some(budget.saturating_sub(started.elapsed()))).ok()?;
-        let applied = apply_pending(workspace, &mut memo, &feed);
-        let collapse = applied.as_ref().is_some_and(feed::Applied::collapses_doubt);
-        vouch(Some(cookie), collapse, &mut memo).ok()
     }
 
     /// Restore this workspace's §6.5 checkpoint, adjudicating its journal
@@ -11677,6 +11754,7 @@ mod engine_tests {
                 cache: &cache,
                 observe: &observe,
                 sql_world: None,
+                feed: None,
             }),
         )
         .expect("daemon-cache splice");
@@ -11735,6 +11813,7 @@ mod engine_tests {
                 cache: &cache,
                 observe: &observe,
                 sql_world: None,
+                feed: None,
             }),
         )
         .expect("degrade splice");
@@ -11798,6 +11877,7 @@ mod engine_tests {
                 cache: &cache,
                 observe: &observe,
                 sql_world: None,
+                feed: None,
             }),
         )
         .expect("warm splice");
@@ -11858,6 +11938,7 @@ mod engine_tests {
                 cache: &cache,
                 observe: &observe,
                 sql_world: None,
+                feed: None,
             }),
         )
         .expect_err("a stale world guard must refuse once B is folded in");
@@ -11941,6 +12022,7 @@ mod engine_tests {
                 cache: &cache,
                 observe: &observe,
                 sql_world: None,
+                feed: None,
             }),
         )
         .expect_err("the set door's world guard must refuse the stale R0");
