@@ -1125,6 +1125,8 @@ pub struct OverlayMoves {
     /// Every path the overlay wrote since, with the leaf it wrote; `None` is
     /// a path that is no longer a member.
     pub moved: BTreeMap<PathBuf, Option<[u8; 32]>>,
+    /// The domain [`Self::root`] folds under.
+    pub domain: domain::Domain,
 }
 
 /// A spelled §5.4 premise token at one scope: the minted `Root`-family token,
@@ -2618,6 +2620,7 @@ impl DomainCache {
                 .filter(|(_, leaf)| leaf.own)
                 .map(|(rel, leaf)| (rel.clone(), journal.chain_leaf(rel, leaf)))
                 .collect(),
+            domain: journal.domain.clone(),
         })
     }
 
@@ -3003,7 +3006,10 @@ impl DomainCache {
     /// The overlay's domain: the OBSERVED generation, refused when none has
     /// landed (composing an overlay against a fresher config read than the
     /// tree's own generation would mix two worlds).
-    fn overlay_domain(&self) -> io::Result<domain::Domain> {
+    ///
+    /// # Errors
+    /// No observation has landed yet.
+    pub fn overlay_domain(&self) -> io::Result<domain::Domain> {
         self.domain_seen.clone().ok_or_else(|| {
             io::Error::other("overlay before any observation: the resident tree has no baseline")
         })

@@ -4093,10 +4093,7 @@ impl Registry {
                 None
             };
             Self::bind_memo_stamps(&mut memo, ring);
-            let collapse = matches!(
-                applied,
-                Some(feed::Applied::Sweep(_) | feed::Applied::Rebaselined(_))
-            );
+            let collapse = applied.as_ref().is_some_and(feed::Applied::collapses_doubt);
             match vouch(cookie, collapse, &mut memo) {
                 Ok(root) => {
                     vouched_span.stop();
@@ -4453,10 +4450,7 @@ impl Registry {
         let applied = feed
             .as_ref()
             .and_then(|feed| apply_pending(workspace, &mut memo, feed));
-        let collapse = matches!(
-            applied,
-            Some(feed::Applied::Sweep(_) | feed::Applied::Rebaselined(_))
-        );
+        let collapse = applied.as_ref().is_some_and(feed::Applied::collapses_doubt);
         let trigger = if feed.is_some() && !ordered {
             FloorTrigger::StreamUnordered
         } else {
@@ -4574,10 +4568,7 @@ impl Registry {
         let mut memo =
             fs::lock_within(cache, Some(budget.saturating_sub(started.elapsed()))).ok()?;
         let applied = apply_pending(workspace, &mut memo, &feed);
-        let collapse = matches!(
-            applied,
-            Some(feed::Applied::Sweep(_) | feed::Applied::Rebaselined(_))
-        );
+        let collapse = applied.as_ref().is_some_and(feed::Applied::collapses_doubt);
         vouch(Some(cookie), collapse, &mut memo).ok()
     }
 

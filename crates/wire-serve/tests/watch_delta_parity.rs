@@ -62,6 +62,7 @@ impl Twins {
                 &mut twins.delta_ring,
                 &mut twins.delta_watch,
                 &leaves,
+                &fs::domain::Domain::load(ws_root).unwrap(),
                 &disk_root,
             )
             .expect("delta prime (falls to the snapshot arm)")
@@ -81,6 +82,7 @@ impl Twins {
             &mut self.delta_ring,
             &mut self.delta_watch,
             &leaves,
+            &fs::domain::Domain::load(ws_root).unwrap(),
             &disk_root,
         )
         .expect("delta reconcile");
@@ -201,6 +203,7 @@ fn a_mid_cycle_race_emits_nothing_and_the_next_cycle_tells_the_truth_once() {
         &mut twins.delta_ring,
         &mut twins.delta_watch,
         &stale_leaves,
+        &fs::domain::Domain::load(&root).unwrap(),
         &stale_root,
     )
     .expect("the race is not an error");

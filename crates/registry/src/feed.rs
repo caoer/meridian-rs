@@ -920,6 +920,17 @@ pub(crate) enum Applied {
     Rebaselined(RescanCause),
 }
 
+impl Applied {
+    /// The memo lost its vouched baseline: no cookie may vouch for it until
+    /// an observation lands.
+    pub(crate) fn collapses_doubt(&self) -> bool {
+        match self {
+            Self::Members(_) => false,
+            Self::Sweep(_) | Self::Rebaselined(_) => true,
+        }
+    }
+}
+
 /// A [`WorkspaceFeed::cookie_barrier`] verdict.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CookieOutcome {
@@ -4087,6 +4098,7 @@ mod tests {
         assert_eq!(RescanCause::VouchFailure.rung(), Rung::Sweep);
         assert_eq!(RescanCause::CookieTimeout.rung(), Rung::Sweep);
         assert_eq!(RescanCause::DomainConfig.rung(), Rung::Sweep);
+        assert_eq!(RescanCause::UnreadableMember.rung(), Rung::Sweep);
     }
 
     /// Cap breach collapses to all-dirty under the named overflow cause; the

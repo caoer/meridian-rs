@@ -670,9 +670,8 @@ engine-side.
   Self-echo dedupe is a cost saving only: overlay idempotence is the
   correctness.
 - **Idle re-check — suspicious-only, no timer.** Re-checks run only on a named
-  doubt — a missed event (including a path that can hide members and was not
-  enumerated), watcher overflow, an instance change, a failed spot check (vouch
-  failure), a cookie timeout — and may ride a guard-path touch. Zero background
+  doubt — a cause in the ladder above, a failed spot check (vouch failure), a
+  cookie timeout, an outside edit of the domain config (§6.7) — and may ride a guard-path touch. Zero background
   work when healthy (requirement 6, "no waste anywhere"). The periodic idle
   sweep is declined at a price: silent event-stream loss with no named trigger
   waits for a guard.
@@ -1798,9 +1797,11 @@ member's bytes per external batch — measured ~1/s under foreign writes.
 - A transition already chained by the ring is a silent internal-commit sync.
   It reads and retains only the new mover bytes, never the unused before
   bodies. Required replacement backing must still succeed before the baseline
-  advances; a fault in unused old backing cannot refuse the silent sync. The
-  baseline's scope moves only when the synced leaves include the domain config:
-  a config edit made behind the engine keeps the scope it moved from, so the
+  advances; a fault in unused old backing cannot refuse the silent sync. 
+- The baseline's scope moves with its leaves, told or silent: it is the domain
+  the memo holds with the leaves it folds (for a follow step, the journal's),
+  never the config on disk, which names only the config file in effect. An edit
+  of the config still on disk alone is claimed by no earlier frame, and the
   frame that tells it carries its `rescope` (`wire-contract.md` § A.9).
 - A mover whose re-read digest disagrees with the observed leaf is a mid-cycle
   race: the cycle emits nothing and holds its baseline; the racing write's event

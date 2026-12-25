@@ -280,20 +280,18 @@ fn adjudicate(
             // so this is the COLD event.
             timing::say!(
                 "checkpoint: COLD RE-BASELINE for {} — replay could not derive a named member; \
-                 the resident memo is reset and the next pass re-reads the corpus",
+                 the checkpoint is discarded and the workspace starts cold",
                 workspace.display()
             );
-            *cache = fs::DomainCache::with_feed(cache.feed_gen());
             let _ = std::fs::remove_file(file);
             None
         }
-        // The ladder's other rungs answer `Pending::All` or an outside domain
-        // config, and this call site builds `Clean`/`Paths` from journal
-        // frames — so these are defensive, not expected. Both leave the memo
-        // in a valid state (Sweep keeps it for the next full stat sweep;
-        // Rebaselined already swapped in a fresh full derivation), so the safe
-        // report is the truth: the ladder re-established currency and this
-        // replay claims nothing.
+        // A journal frame that names a domain config whose bytes differ from
+        // the checkpoint's leaf answers `Sweep`; `Rebaselined` is defensive.
+        // Both leave the memo in a valid state (Sweep keeps it for the next
+        // full stat sweep; Rebaselined already swapped in a fresh full
+        // derivation), so the safe report is the truth: the ladder
+        // re-established currency and this replay claims nothing.
         feed::Applied::Sweep(cause) | feed::Applied::Rebaselined(cause) => {
             timing::say!(
                 "checkpoint: warm re-baseline for {} — the rescan ladder ({}) took over during \
@@ -509,6 +507,28 @@ mod tests {
             fs::DomainCache::new().root(&root).unwrap(),
             "the replayed tree equals a full re-derivation"
         );
+    }
+
+    /// A journaled path that cannot be read starts the workspace cold: no
+    /// receipt, and the checkpoint is gone.
+    #[test]
+    fn an_unreadable_journaled_path_discards_the_checkpoint() {
+        let home = tempfile::tempdir().unwrap();
+        let (ws, cache_root) = workspace(home.path());
+        let mut memo = observed(&ws);
+        let ring = WorkspaceRing::new(&fs::WorkspaceRoot(ws.clone()));
+        let (instance, seq) = (ring.instance(), ring.seq());
+        assert!(save(&cache_root, &ws, &mut memo, instance, seq));
+        std::fs::create_dir(ws.join("ghost.md")).unwrap();
+        ring.advance(frame(1, "ghost.md"));
+        for attempt in ["the replay", "the discarded file"] {
+            let feed = fs::stable::FeedGen::default();
+            assert!(
+                restore(&cache_root, &ws, Some(&ring), feed).is_none(),
+                "{attempt} restores nothing"
+            );
+            std::fs::remove_dir(ws.join("ghost.md")).ok();
+        }
     }
 
     /// **Gate 11, unjournaled arm** — the stat floor's behavioral acceptance

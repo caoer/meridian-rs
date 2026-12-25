@@ -516,6 +516,62 @@ fn a_config_edit_inside_a_door_is_told_with_its_rescope() {
     }
 }
 
+/// A config edit on disk alone while a door's settle step tells another
+/// change: that frame carries no `rescope`, and the frame that tells the
+/// config does.
+#[test]
+fn a_config_edit_on_disk_alone_rides_its_own_frame() {
+    let mut world = World::new(false);
+    std::fs::create_dir_all(world.root.0.join("meridian")).unwrap();
+    std::fs::write(world.root.0.join("late.md"), "# Born behind the engine\n").unwrap();
+    let cache = world.registry.domain_cache(&world.root.0);
+    observe(&world.registry, &world.root, &cache);
+    let config = fs::domain::DOMAIN_CONFIG_PATH;
+    std::fs::write(world.root.0.join(config), DOMAIN_CONFIG).unwrap();
+    world.put("a.md").unwrap();
+    world.ring.cycle_now(&world.root, &world.registry).unwrap();
+
+    let frames = world.ring.frames_after(0);
+    let told = told_on(&world.ring);
+    assert_eq!(told.len(), 3, "{frames:#?}");
+    assert_eq!(told[0], (None, vec!["late.md".to_owned()]));
+    assert_eq!(told[1], (Some("alice".to_owned()), vec!["a.md".to_owned()]));
+    assert_eq!(told[2].1[0], config);
+    let causes: Vec<_> = frames
+        .iter()
+        .map(|frame| {
+            frame
+                .rescope
+                .as_ref()
+                .map(|rescope| rescope.cause.0.as_str())
+        })
+        .collect();
+    assert_eq!(causes, [None, None, Some(config)]);
+}
+
+/// A config a door commits moves the baseline's scope with it, also when the
+/// config's own rules keep it out of the hash domain: the next outside change
+/// is told by name and carries no `rescope`.
+#[test]
+fn a_committed_config_claims_no_later_frame() {
+    let ignores_itself = "---\nignore:\n  - \"drafts/**\"\n  - \"meridian/**\"\n---\n# Domain\n";
+    for config in [DOMAIN_CONFIG, ignores_itself] {
+        let mut world = World::new(false);
+        let rel = fs::domain::DOMAIN_CONFIG_PATH;
+        world.create(rel, config.to_owned()).unwrap();
+        std::fs::write(world.root.0.join("late.md"), "# Born behind the engine\n").unwrap();
+        world.ring.cycle_now(&world.root, &world.registry).unwrap();
+        let frames = world.ring.frames_after(0);
+        assert_eq!(frames.len(), 2, "{config}: {frames:#?}");
+        assert_eq!(frames[1].rescope, None, "{config}");
+        assert_eq!(
+            told_on(&world.ring)[1],
+            (None, vec!["late.md".to_owned()]),
+            "{config}"
+        );
+    }
+}
+
 /// Commit `a.md` through an opened run bracket.
 fn commit_run(world: &World, sink: &crate::delta_sink::RingSink<'_>, opened: &model::MerkleRoot) {
     use run::executor::{CommitFacts, DeltaSink as _};
