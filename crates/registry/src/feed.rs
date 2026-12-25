@@ -1004,6 +1004,7 @@ pub(crate) struct FeedAgeMark {
     feed_id: u64,
     events: u64,
     losses: u64,
+    unwatched_epochs: u64,
     incomplete: bool,
 }
 
@@ -2626,6 +2627,17 @@ impl FeedState {
         self.change_times.push_back((self.events, Instant::now()));
     }
 
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn unwatched_gap_and_epoch(&self) -> (bool, u64) {
+        (self.unwatched.has_active_gap(), self.unwatched.epochs())
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[allow(clippy::unused_self)]
+    const fn unwatched_gap_and_epoch(&self) -> (bool, u64) {
+        (false, 0)
+    }
+
     /// Build a [`FeedAgeMark`] under the caller's stream-order trust flag
     /// (`STREAM_ORDERED || self.helper`).
     fn age_mark_with_order(
@@ -2634,29 +2646,36 @@ impl FeedState {
         incomplete_outer: bool,
         ordered: bool,
     ) -> FeedAgeMark {
+        let (unwatched_gap, unwatched_epochs) = self.unwatched_gap_and_epoch();
         FeedAgeMark {
             feed_id,
             events: self.events,
             losses: self.losses,
+            unwatched_epochs,
             incomplete: incomplete_outer
                 || !ordered
+                || unwatched_gap
                 || self.doubt.is_some()
                 || self.cookie_timeout_at.is_some(),
         }
     }
 
     /// Return the first admitted change instant after `mark` when the feed
-    /// identity, stream order, cookie holdoff, and loss counters all remain
-    /// intact; `None` otherwise so callers fall back to `sampled_mono`.
+    /// identity, stream order, unwatched coverage, cookie holdoff, and loss
+    /// counters all remain intact; `None` otherwise so callers fall back to
+    /// `sampled_mono`.
     fn first_change_since_with_order(
         &self,
         feed_id: u64,
         mark: FeedAgeMark,
         ordered: bool,
     ) -> Option<Instant> {
+        let (unwatched_gap, unwatched_epochs) = self.unwatched_gap_and_epoch();
         if feed_id != mark.feed_id
             || mark.incomplete
             || !ordered
+            || unwatched_gap
+            || unwatched_epochs != mark.unwatched_epochs
             || self.doubt.is_some()
             || self.cookie_timeout_at.is_some()
             || self.losses != mark.losses
@@ -8065,7 +8084,7 @@ mod tests {
     }
 
     /// PR #640 review P1 (`feed.rs:1301,:1321`): an unordered stream
-    /// (`!(STREAM_ORDERED || s.helper)`, e.g. macOS FSEvents without the
+    /// (`!(STREAM_ORDERED || s.helper)`, e.g. macOS `FSEvents` without the
     /// ordered helper) must mark `age_mark` incomplete and make
     /// `first_change_since` return `None`.
     #[test]
@@ -8094,6 +8113,67 @@ mod tests {
             s.first_change_since_with_order(7, ordered_mark, true)
                 .is_some(),
             "ordered stream with matching feed_id must report first change"
+        );
+    }
+
+    /// PR #640 review R2 P1 (`feed.rs:1310-1340`): a non-root unwatched
+    /// directory that is later re-armed clears `incomplete_watch_count()` to 0
+    /// while `s.unwatched.left` / `s.unwatched.looked` still owe a look and
+    /// `enter_unlisted` later injects `s.insert(path)` with `Instant::now()`.
+    /// Both a mark taken before the gap and a mark taken while a departure look
+    /// is owed must return `None` from `first_change_since`.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn p1_unwatched_dir_rearm_and_late_insert_returns_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = workspace::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(ws.join("sub")).unwrap();
+
+        let feed = WorkspaceFeed::start(&ws, fs::stable::FeedGen::default()).unwrap();
+        let mark_before_gap = feed.age_mark();
+
+        {
+            let mut s = feed.sync.state.lock().unwrap();
+            let _ = s.unwatched.set(&ws, &[ws.join("sub")]);
+            // Re-arm clears `now` (and the watcher's `incomplete_watch_count()`
+            // returns to 0), moving `sub` into `left`.
+            let _ = s.unwatched.set(&ws, &[]);
+        }
+        let mark_while_left_owed = feed.age_mark();
+        {
+            let mut s = feed.sync.state.lock().unwrap();
+            // Late discovery from `enter_unlisted` inserts with `Instant::now()`.
+            s.insert(Path::new("sub/a.md"));
+        }
+
+        assert!(
+            feed.first_change_since(mark_before_gap).is_none(),
+            "mark captured before an unwatched-dir gap and re-arm must return None on late insert"
+        );
+        assert!(
+            feed.first_change_since(mark_while_left_owed).is_none(),
+            "mark captured while unwatched.left still owes a look must return None on late insert"
+        );
+
+        // Even after the departure look completes and no active unwatched gap
+        // remains, `mark_before_gap` must still return `None` because
+        // `unwatched_epochs` advanced, while a fresh mark after recovery works.
+        {
+            let mut s = feed.sync.state.lock().unwrap();
+            s.unwatched.clear_left_for_test();
+        }
+        assert!(
+            feed.first_change_since(mark_before_gap).is_none(),
+            "mark captured before an unwatched gap must stay invalidated after gap clears"
+        );
+        let mark_after_recovery = feed.age_mark();
+        {
+            let mut s = feed.sync.state.lock().unwrap();
+            s.insert(Path::new("sub/b.md"));
+        }
+        assert!(
+            feed.first_change_since(mark_after_recovery).is_some(),
+            "fresh mark after unwatched gap clears must resume reporting first change"
         );
     }
 }

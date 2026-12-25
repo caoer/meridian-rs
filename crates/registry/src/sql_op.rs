@@ -300,8 +300,13 @@ pub(crate) fn serve(
             // The append runs to its end (`docs/wire-contract.md` § A.11);
             // the statement after it asks for its caller itself.
             let _finish = fs::caller::hold();
-            let opened =
-                try_with_appender(registry, ws, &engine, snapshot, |append, base_complete| {
+            let opened = try_with_appender(
+                registry,
+                ws,
+                &engine,
+                snapshot,
+                true,
+                |append, base_complete| {
                     sync_and_open_read_checked(
                         registry,
                         ws,
@@ -313,7 +318,8 @@ pub(crate) fn serve(
                         engine.generation_seq(),
                         retry_if_resident_newer,
                     )
-                })?;
+                },
+            )?;
             match opened {
                 None => break committed_read(registry, ws, peer_pid)?,
                 Some(SyncReadOutcome::Ready(pair)) => break *pair,
@@ -720,7 +726,21 @@ pub(crate) fn with_appender<T>(
     engine: &crate::engine::WorkspaceEngine,
     body: impl FnOnce(&mut Append<'_>, bool) -> Result<T, Box<ErrorBody>>,
 ) -> Result<T, Box<ErrorBody>> {
-    try_with_appender(registry, ws, engine, false, body)
+    try_with_appender(registry, ws, engine, false, true, body)
+        .map(|result| result.expect("entry reads wait for both walks"))
+}
+
+/// Like [`with_appender`], without recording an in-process snapshot sample on
+/// `registry` — used by offline compaction (`sql_compact::build`) so a rebuild
+/// running concurrently with workspace eviction cannot re-insert an evicted
+/// workspace into `snapshot_samples`.
+pub(crate) fn with_appender_for_compact<T>(
+    registry: &Registry,
+    ws: &Path,
+    engine: &crate::engine::WorkspaceEngine,
+    body: impl FnOnce(&mut Append<'_>, bool) -> Result<T, Box<ErrorBody>>,
+) -> Result<T, Box<ErrorBody>> {
+    try_with_appender(registry, ws, engine, false, false, body)
         .map(|result| result.expect("entry reads wait for both walks"))
 }
 
@@ -731,6 +751,7 @@ fn try_with_appender<T>(
     ws: &Path,
     engine: &crate::engine::WorkspaceEngine,
     snapshot: bool,
+    record_sample: bool,
     body: impl FnOnce(&mut Append<'_>, bool) -> Result<T, Box<ErrorBody>>,
 ) -> Result<Option<T>, Box<ErrorBody>> {
     let root = fs::WorkspaceRoot(ws.to_path_buf());
@@ -824,7 +845,9 @@ fn try_with_appender<T>(
             base.as_ref(),
             sample.sampled_utc_ms,
         )?;
-        registry.record_snapshot_sample(ws, &engine.at_fingerprint.0, sample);
+        if record_sample {
+            registry.record_snapshot_sample(ws, &engine.at_fingerprint.0, sample);
+        }
         Ok(res)
     };
     body(&mut append, walk.as_ref().is_some_and(|w| w.complete)).map(Some)
@@ -1252,26 +1275,36 @@ mod tests {
             (60..60_000).contains(&ms),
             "expected realistic ms bound unaffected by timezone/icu, got {ms}"
         );
+    }
 
-        // Same-millisecond UTC diff must never return 0 on STALE (adds 1 ms for
-        // floor-truncation ceiling).
+    /// Same-ms UTC diff on `STALE` adds 1 ms (never 0); negative UTC diff or
+    /// missing `hist.pin_meta` omits `behind_ms` rather than clamping to `0`.
+    #[test]
+    fn snapshot_behind_ms_handles_same_ms_negative_and_missing_utc() {
+        let home = tempfile::tempdir().unwrap();
+        let cache = home.path().join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let ws_dir = tempfile::tempdir().unwrap();
+        let ws = workspace::canonicalize(ws_dir.path()).unwrap();
+        let reg = Registry::new(
+            crate::state::StateStore::new(home.path().join("state.json")),
+            cache,
+            Vec::new(),
+        );
         let now_ms = crate::engine::unix_epoch_ms_now().expect("system clock after UNIX_EPOCH");
         assert!(
-            compute_stale_behind_ms(&reg2, &ws, "b3c:unknown-cold", Some(now_ms))
+            compute_stale_behind_ms(&reg, &ws, "b3c:unknown-cold", Some(now_ms))
                 .is_some_and(|v| v >= 1),
             "same-ms UTC diff on STALE must be >= 1, never 0"
         );
-        // Negative UTC difference (future sampled_utc_ms) must omit `behind_ms`,
-        // never clamp to `0`.
         let future_ms = now_ms + 3_600_000;
         assert_eq!(
-            compute_stale_behind_ms(&reg2, &ws, "b3c:unknown-cold", Some(future_ms)),
+            compute_stale_behind_ms(&reg, &ws, "b3c:unknown-cold", Some(future_ms)),
             None,
             "negative UTC diff must omit behind_ms"
         );
-        // Legacy file with no `hist.pin_meta` row must omit `behind_ms`.
         assert_eq!(
-            compute_stale_behind_ms(&reg2, &ws, "b3c:unknown-cold", None),
+            compute_stale_behind_ms(&reg, &ws, "b3c:unknown-cold", None),
             None,
             "missing sample epoch must omit behind_ms"
         );
@@ -1379,10 +1412,18 @@ mod tests {
             .expect("in-process sample recorded");
         let feed = reg.live_feed(&ws).expect("live feed registered");
         let mark = sample.feed_mark.expect("sample captured feed_mark");
-        assert!(
-            feed.first_change_since(mark).is_some(),
-            "live feed must record first change after sample"
-        );
+        let ordered = crate::feed::STREAM_ORDERED || feed.on_helper();
+        if ordered {
+            assert!(
+                feed.first_change_since(mark).is_some(),
+                "live ordered feed must record first change after sample"
+            );
+        } else {
+            assert!(
+                feed.first_change_since(mark).is_none(),
+                "unordered feed must fall back to sampled_mono"
+            );
+        }
 
         let store = reg.sql_store(&ws).unwrap();
         let hold = store.lock().unwrap();
@@ -1398,10 +1439,14 @@ mod tests {
         };
         assert_eq!(state, "STALE");
         let ms = behind_ms.expect("stale snapshot must report behind_ms");
-        assert!(
-            ms <= since_edit_upper,
-            "behind_ms ({ms}ms) must bound from first change (<= {since_edit_upper}ms since edit), not older sample"
-        );
+        if ordered {
+            assert!(
+                ms <= since_edit_upper,
+                "behind_ms ({ms}ms) must bound from first change (<= {since_edit_upper}ms since edit), not older sample"
+            );
+        } else {
+            assert!(ms >= 1, "stale snapshot behind_ms must be >= 1, got {ms}");
+        }
     }
 
     /// Reverting a workspace to a previously seen fingerprint (`v1 -> v2 -> v1`)
