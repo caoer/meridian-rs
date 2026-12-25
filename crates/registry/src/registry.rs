@@ -6943,6 +6943,28 @@ mod engine_tests {
         assert_eq!(rows[0][0].1, policy::SqlValue::Text("new.base".into()));
     }
 
+    /// The head, the engine and the pin all stand at the fold from before the
+    /// edit until something applies the feed. A rule must not be judged on
+    /// that row.
+    #[test]
+    fn middleware_observes_an_outside_edit_nothing_has_applied() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = registry_in(home.path());
+        let ws = write_ws(home.path(), &[("a.md", "---\nstatus: old\n---\n# A\n")]);
+        let ws = workspace::canonicalize(&ws).unwrap();
+        let query = "SELECT value FROM frontmatter WHERE key = 'status'";
+        crate::sql_op::serve_warm(&reg, &ws, query).unwrap();
+        for status in ["new", "newer"] {
+            fs::write(
+                ws.join("a.md"),
+                format!("---\nstatus: {status}\n---\n# A\n"),
+            )
+            .unwrap();
+            let rows = crate::test_support::resident_query(&reg, &ws, query).unwrap();
+            assert_eq!(rows[0][0].1, policy::SqlValue::Text(status.into()));
+        }
+    }
+
     #[test]
     fn snapshot_waits_for_a_rebuild_when_the_store_is_closed() {
         for on_disk in [false, true] {
