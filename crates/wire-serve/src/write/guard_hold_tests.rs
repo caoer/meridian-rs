@@ -106,6 +106,7 @@ fn a_tree_guard_sees_an_unreported_edit_of_the_splice_target() {
             cache: &cache,
             observe: &observe,
             sql_world: None,
+            feed: None,
         };
         let result = splice(&root, None, &args(premise), &[], Some(door));
         assert_eq!(text(&root, "area/target.md"), THEIRS, "folder: {folder}");
@@ -125,6 +126,7 @@ fn a_tree_guard_sees_an_unreported_edit_of_a_set_member() {
             cache: &cache,
             observe: &observe,
             sql_world: None,
+            feed: None,
         };
         let file = |rel: &str| SpliceFile {
             path: Path(rel.into()),
@@ -176,6 +178,7 @@ fn a_tree_guard_is_judged_on_the_memo_the_rename_holds() {
             cache: &cache,
             observe: &observe,
             sql_world: None,
+            feed: None,
         };
         let result = splice(&root, None, &args(premise), &[], Some(door));
         assert_eq!(text(&root, "area/target.md"), READ, "folder: {folder}");
@@ -195,6 +198,7 @@ fn a_tree_guard_that_holds_admits_the_write() {
             cache: &cache,
             observe: &observe,
             sql_world: None,
+            feed: None,
         };
         let out = splice(&root, None, &args(premise), &[], Some(door)).expect("holds");
         let landed: Root = out.committed.expect("frame").delta.root_after;

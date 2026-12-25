@@ -101,6 +101,9 @@ fn serve_inner(
         let ring = registry.ring(ws);
         let cache = write_door_memo(registry, ws, DOOR_COOKIE_TIMEOUT)?;
         let plane = crate::ring::DoorPlane::new(registry, &ws_root, &ring, &cache);
+        if args.if_root.is_some() {
+            plane.follow_feed();
+        }
         let unvouched = Cell::new(false);
         let final_attempt = attempt + 1 == MAX_REMOVE_ATTEMPTS;
         let observe =
@@ -128,6 +131,7 @@ fn serve_inner(
                 cache: &cache,
                 observe: &observe,
                 sql_world: None,
+                feed: Some(&plane),
             }),
             Some(&guard),
         )? {

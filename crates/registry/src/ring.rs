@@ -1372,17 +1372,7 @@ impl WorkspaceRing {
             (base, deferred)
         };
         let (head, behind_raw) = {
-            let mut memo = fs::lock_within(cache, Some(door_budget(deadline)))?;
-            // A wider premise was refreshed before preparation. Include events
-            // delivered during prep. Loss needs a fresh pass outside the flock.
-            if let Some(feed) = feed {
-                if memo.pending_losses() == 0 {
-                    crate::registry::apply_pending(&ws_root.0, &mut memo, feed);
-                }
-                if memo.pending_losses() > 0 {
-                    return Err(std::io::ErrorKind::WouldBlock.into());
-                }
-            }
+            let mut memo = lock_current(ws_root, cache, feed, door_budget(deadline))?;
             let head = match memo.overlay_root() {
                 Ok(root) => root,
                 Err(_) => memo.root(ws_root)?,
@@ -1443,6 +1433,26 @@ enum Follow {
     Whole(Result<wire_serve::watch::Observation, Box<ErrorBody>>),
 }
 
+/// Lock the memo within `budget`, with the events `feed` has delivered
+/// applied. A loss needs a fresh pass outside the flock, so it refuses.
+fn lock_current<'c>(
+    ws_root: &fs::WorkspaceRoot,
+    cache: &'c Mutex<fs::DomainCache>,
+    feed: Option<&crate::feed::WorkspaceFeed>,
+    budget: Duration,
+) -> std::io::Result<MutexGuard<'c, fs::DomainCache>> {
+    let mut memo = fs::lock_within(cache, Some(budget))?;
+    if let Some(feed) = feed {
+        if memo.pending_losses() == 0 {
+            crate::registry::apply_pending(&ws_root.0, &mut memo, feed);
+        }
+        if memo.pending_losses() > 0 {
+            return Err(std::io::ErrorKind::WouldBlock.into());
+        }
+    }
+    Ok(memo)
+}
+
 fn door_budget(deadline: Option<Instant>) -> Duration {
     let cap = crate::registry::DOOR_COOKIE_TIMEOUT;
     deadline.map_or(cap, |end| {
@@ -1463,7 +1473,7 @@ pub(crate) struct DoorPlane<'a> {
     ws_root: &'a fs::WorkspaceRoot,
     ring: &'a WorkspaceRing,
     cache: &'a Arc<Mutex<fs::DomainCache>>,
-    guard_feed: Option<Arc<crate::feed::WorkspaceFeed>>,
+    guard_feed: std::cell::RefCell<Option<Arc<crate::feed::WorkspaceFeed>>>,
     deadline: Option<Instant>,
 }
 
@@ -1479,43 +1489,22 @@ impl<'a> DoorPlane<'a> {
             ws_root,
             ring,
             cache,
-            guard_feed: None,
+            guard_feed: std::cell::RefCell::new(None),
             deadline: None,
         }
     }
 
-    /// Observe broad guards outside the flock, where a vouch miss can
-    /// safely walk the tree. File premises read live bytes at commit.
-    pub(crate) fn prepare_guards(
-        mut self,
-        world: Option<&Root>,
-        premises: &[wire_serve::guard::Premise],
-        deadline: Option<Instant>,
-    ) -> std::io::Result<Self> {
+    /// The splice door's one admission deadline, which bounds every wait.
+    pub(crate) fn until(mut self, deadline: Option<Instant>) -> Self {
         self.deadline = deadline;
-        let broad = world.is_some()
-            || premises.iter().any(|p| {
-                let Some(scope) = &p.scope else { return true };
-                if scope.is_absolute()
-                    || scope
-                        .components()
-                        .any(|c| c == std::path::Component::ParentDir)
-                {
-                    return false; // The premise checker reports scope_unresolved.
-                }
-                std::fs::symlink_metadata(self.ws_root.0.join(scope)).is_ok_and(|m| m.is_dir())
-            });
-        if broad {
-            // Observation has two waits, the cookie and the memo.
-            let timeout = deadline.map_or(crate::registry::DOOR_COOKIE_TIMEOUT, |end| {
-                crate::registry::DOOR_COOKIE_TIMEOUT
-                    .min(end.saturating_duration_since(Instant::now()) / 2)
-            });
-            self.registry
-                .door_observation(&self.ws_root.0, self.cache, timeout)?;
-            self.guard_feed = self.registry.live_feed(&self.ws_root.0);
-        }
-        Ok(self)
+        self
+    }
+
+    /// Take the events the feed delivers into the settle step and into the
+    /// commit's hold. [`DoorFeed::refresh`] turns this on for a wide guard;
+    /// `remove`, which observes under the flock, turns it on itself.
+    pub(crate) fn follow_feed(&self) {
+        *self.guard_feed.borrow_mut() = self.registry.live_feed(&self.ws_root.0);
     }
 
     /// The run plane's delta-mint bracket opening (`delta_sink`): tries a
@@ -1565,11 +1554,69 @@ impl<'a> DoorPlane<'a> {
         let head = self.ring.settle(
             self.ws_root,
             self.cache,
-            self.guard_feed.as_deref(),
+            self.guard_feed.borrow().as_deref(),
             self.deadline,
         )?;
         phase.stop();
         Ok(head)
+    }
+}
+
+impl wire_serve::write::DoorFeed for DoorPlane<'_> {
+    /// A file on disk is judged on its live bytes and a missing page on its
+    /// absence; every other scope is judged on the memo, so it is observed.
+    /// Without a live feed the observation walks the tree.
+    fn refresh(
+        &self,
+        if_root: Option<&Root>,
+        premises: &[wire_serve::guard::Premise],
+    ) -> std::io::Result<bool> {
+        #[cfg(test)]
+        crate::server::run_during_preparation();
+        let wide = if_root.is_some()
+            || premises.iter().any(|p| {
+                let Some(scope) = &p.scope else { return true };
+                if scope.is_absolute()
+                    || scope
+                        .components()
+                        .any(|c| c == std::path::Component::ParentDir)
+                {
+                    return false; // The premise checker reports scope_unresolved.
+                }
+                match std::fs::symlink_metadata(self.ws_root.0.join(scope)) {
+                    Ok(meta) => !meta.is_file(),
+                    Err(e) => {
+                        e.kind() != std::io::ErrorKind::NotFound
+                            || scope.extension().is_none_or(|ext| ext != "md")
+                    }
+                }
+            });
+        if wide {
+            // Observation has two waits, the cookie and the memo.
+            let timeout = self
+                .deadline
+                .map_or(crate::registry::DOOR_COOKIE_TIMEOUT, |end| {
+                    crate::registry::DOOR_COOKIE_TIMEOUT
+                        .min(end.saturating_duration_since(Instant::now()) / 2)
+                });
+            self.registry
+                .door_observation(&self.ws_root.0, self.cache, timeout)?;
+            self.follow_feed();
+        }
+        Ok(wide)
+    }
+
+    fn lock<'c>(
+        &self,
+        cache: &'c wire_serve::write::WriteCache,
+        budget: Duration,
+    ) -> std::io::Result<MutexGuard<'c, fs::DomainCache>> {
+        lock_current(
+            self.ws_root,
+            cache,
+            self.guard_feed.borrow().as_deref(),
+            budget,
+        )
     }
 }
 

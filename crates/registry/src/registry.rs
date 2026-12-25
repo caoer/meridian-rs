@@ -11374,6 +11374,7 @@ mod engine_tests {
                 cache: &cache,
                 observe: &observe,
                 sql_world: None,
+                feed: None,
             }),
         )
         .expect("daemon-cache splice");
@@ -11432,6 +11433,7 @@ mod engine_tests {
                 cache: &cache,
                 observe: &observe,
                 sql_world: None,
+                feed: None,
             }),
         )
         .expect("degrade splice");
@@ -11495,6 +11497,7 @@ mod engine_tests {
                 cache: &cache,
                 observe: &observe,
                 sql_world: None,
+                feed: None,
             }),
         )
         .expect("warm splice");
@@ -11555,6 +11558,7 @@ mod engine_tests {
                 cache: &cache,
                 observe: &observe,
                 sql_world: None,
+                feed: None,
             }),
         )
         .expect_err("a stale world guard must refuse once B is folded in");
@@ -11638,6 +11642,7 @@ mod engine_tests {
                 cache: &cache,
                 observe: &observe,
                 sql_world: None,
+                feed: None,
             }),
         )
         .expect_err("the set door's world guard must refuse the stale R0");

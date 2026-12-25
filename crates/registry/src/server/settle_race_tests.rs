@@ -343,7 +343,7 @@ fn a_wide_guard_sees_a_sibling_edited_during_preparation_without_a_feed() {
         } else {
             request["if_root"] = json!(start.0);
         }
-        after_prepare_guards(move || {
+        during_preparation(move || {
             std::fs::write(&sibling, "# Changed during preparation\n").unwrap();
         });
         let op = wire_serve::decode::decode(request.as_object().unwrap(), Rev::V3).unwrap();
@@ -386,7 +386,7 @@ fn an_absent_guard_sees_a_folder_born_during_preparation() {
     request["force"] = json!(true);
     request["guards"] = json!([{"scope": "born", "fingerprint": "absent"}]);
     let (at, hinted) = (root.0.clone(), Arc::clone(&registry));
-    after_prepare_guards(move || {
+    during_preparation(move || {
         std::fs::create_dir(at.join("born")).unwrap();
         std::fs::write(at.join("born/page.md"), "# Born\n").unwrap();
         assert!(hinted.note_dirty(&at, &[PathBuf::from("born/page.md")]));

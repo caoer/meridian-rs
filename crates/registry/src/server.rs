@@ -3503,10 +3503,7 @@ fn dispatch_read(
             });
             let cache = write_door_memo(registry, ws, entry_timeout)?;
             let plane = crate::ring::DoorPlane::new(registry, &ws_root, &ring, &cache)
-                .prepare_guards(args.if_root.as_ref(), &args.premises, deadline)
-                .map_err(|e| wire_serve::write::door_memo_refusal(&e))?;
-            #[cfg(test)]
-            run_after_prepare_guards();
+                .until(deadline);
             let observe = || plane.chain_head();
             let sql_world = crate::mw_sql::ResidentSql::new(registry, ws, &cache);
             let out = wire_serve::write::splice_until(
@@ -3518,6 +3515,7 @@ fn dispatch_read(
                     cache: &cache,
                     observe: &observe,
                     sql_world: Some(&sql_world),
+                    feed: Some(&plane),
                 }),
                 deadline,
             )?;
@@ -3554,9 +3552,7 @@ fn dispatch_read(
             // Sink records inside the flock (`SeqSink::committed`) — see `Op::Splice`.
             let ring = registry.ring(ws);
             let cache = write_door_memo(registry, ws, DOOR_COOKIE_TIMEOUT)?;
-            let plane = crate::ring::DoorPlane::new(registry, &ws_root, &ring, &cache)
-                .prepare_guards(args.if_root.as_ref(), &args.premises, None)
-                .map_err(|e| wire_serve::write::door_memo_refusal(&e))?;
+            let plane = crate::ring::DoorPlane::new(registry, &ws_root, &ring, &cache);
             let observe = || plane.chain_head();
             let out = wire_serve::write::splice_set_with_cache(
                 &ws_root,
@@ -3567,6 +3563,7 @@ fn dispatch_read(
                     cache: &cache,
                     observe: &observe,
                     sql_world: None,
+                    feed: Some(&plane),
                 }),
             )?;
             Ok(out.body)
@@ -3600,9 +3597,7 @@ fn dispatch_read(
             // inside the flock (`SeqSink::committed`) — see `Op::Splice`.
             let ring = registry.ring(ws);
             let cache = write_door_memo(registry, ws, DOOR_COOKIE_TIMEOUT)?;
-            let plane = crate::ring::DoorPlane::new(registry, &ws_root, &ring, &cache)
-                .prepare_guards(args.if_root.as_ref(), &[], None)
-                .map_err(|e| wire_serve::write::door_memo_refusal(&e))?;
+            let plane = crate::ring::DoorPlane::new(registry, &ws_root, &ring, &cache);
             let observe = || plane.chain_head();
             let sql_world = crate::mw_sql::ResidentSql::new(registry, ws, &cache);
             let out = wire_serve::write::create_with_cache(
@@ -3614,6 +3609,7 @@ fn dispatch_read(
                     cache: &cache,
                     observe: &observe,
                     sql_world: Some(&sql_world),
+                    feed: Some(&plane),
                 }),
             )?;
             Ok(wire_serve::write::create_response(path, &out))
@@ -4361,21 +4357,21 @@ pub(crate) fn warm_err_to_wire(e: &io::Error) -> Box<ErrorBody> {
 
 #[cfg(test)]
 thread_local! {
-    static AFTER_PREPARE_GUARDS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+    static DURING_PREPARATION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
 }
 
-/// Install a one-shot hook that runs on this thread after the next splice
-/// observed its guards and before it enters the choke-point: another writer
+/// Install a one-shot hook that runs on this thread when the next write door
+/// has prepared its write and is about to observe its guards: another writer
 /// during preparation. Production has no hook.
 #[cfg(test)]
-fn after_prepare_guards(hook: impl FnOnce() + 'static) {
-    AFTER_PREPARE_GUARDS.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+fn during_preparation(hook: impl FnOnce() + 'static) {
+    DURING_PREPARATION.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
 }
 
 #[cfg(test)]
-fn run_after_prepare_guards() {
-    let hook = AFTER_PREPARE_GUARDS.with(|slot| slot.borrow_mut().take());
+pub(crate) fn run_during_preparation() {
+    let hook = DURING_PREPARATION.with(|slot| slot.borrow_mut().take());
     if let Some(hook) = hook {
         hook();
     }
