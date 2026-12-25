@@ -7784,7 +7784,7 @@ mod tests {
             retry_paths,
             vec![PathBuf::from("a.md"), PathBuf::from("b.md")]
         );
-        assert!(retry_prefixes.is_empty());
+        assert_eq!(retry_prefixes, Vec::<PathBuf>::new());
 
         // Retrying the returned batch reads and absorbs `b.md`.
         let prep2 = prepare_paths_apply(&mut cache, retry_paths, retry_prefixes);
@@ -7856,7 +7856,7 @@ mod tests {
                 "expected Retry when floor sweep started mid-apply, got Done {{ applied: {applied:?}, requeue_dirty: {requeue_dirty:?} }}"
             ),
         };
-        assert!(retry_paths.is_empty());
+        assert_eq!(retry_paths, Vec::<PathBuf>::new());
         assert_eq!(retry_prefixes, vec![PathBuf::from("sub")]);
 
         // Retry sees `sweep_in_flight == true`, enumerates `sub/`, and absorbs `sub/new.md`.
