@@ -129,6 +129,9 @@ struct LookGate {
     last_ended: Option<Instant>,
 }
 
+#[cfg(test)]
+type PauseGate = Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>;
+
 /// The feed's previous look, which spares the next one the bytes of every file
 /// that did not change, and the pace of its requests to the watcher.
 #[derive(Debug, Default)]
@@ -140,6 +143,8 @@ pub(super) struct Looks {
     rearm_every: Mutex<Option<Duration>>,
     #[cfg(test)]
     dir_delay: Mutex<Option<Duration>>,
+    #[cfg(test)]
+    pause_after_listing: PauseGate,
 }
 
 impl LookGate {
@@ -258,6 +263,8 @@ impl Looks {
 /// What one unwatched directory held.
 #[derive(Debug, Default)]
 struct Listing {
+    /// Monotonic cross-thread order stamped before [`Listing::of`] lists disk.
+    started_at: fs::ObservationOrder,
     files: BTreeMap<PathBuf, File>,
     /// Directories that refused to be listed or searched.
     shut: BTreeSet<PathBuf>,
@@ -415,6 +422,8 @@ impl WorkspaceFeed {
                 }
             }
         }
+        #[cfg(test)]
+        self.park_after_listing();
         self.finish_look(flight, &prev, seen, &departures, started.elapsed());
         looking.stop();
         self.ask_for_watches();
@@ -463,26 +472,31 @@ impl WorkspaceFeed {
 
     /// Compare the latest looks with `memo` and enter every member that
     /// differs: listed with other bytes, listed and not held, held and not
-    /// listed. Each looked-at directory is noted as a concurrent prefix for a
-    /// sweep still running, so neither an agreed file edited twice nor a file
-    /// deleted before the look comes back through that sweep's commit. On a
-    /// cold memo with an unlocked sweep in flight, noting a fresh event loss
-    /// keeps the first sweep's commit untrusted. The caller holds the memo
-    /// lock and takes next.
-    pub(crate) fn enter_unlisted(&self, memo: &mut fs::DomainCache) {
+    /// listed. Returns the checked `(prefix, started_at)` pairs so the caller
+    /// calls [`fs::DomainCache::note_concurrent_prefix_observed_at`] only after
+    /// the accompanying take is clean or applied whole — never when an open
+    /// doubt, cap overflow, or early apply escalation drops `differ`. On a cold
+    /// memo with an unlocked sweep in flight, noting a fresh event loss keeps
+    /// the first sweep's commit untrusted. The caller holds the memo lock and
+    /// takes next.
+    pub(crate) fn enter_unlisted(
+        &self,
+        memo: &mut fs::DomainCache,
+    ) -> Vec<(PathBuf, fs::ObservationOrder)> {
         let looked = std::mem::take(&mut self.lock_state().unwatched.looked);
         if looked.is_empty() {
-            return;
+            return Vec::new();
         }
         if memo.overlay_scope().is_err() {
             if memo.sweep_in_flight() {
                 memo.feed_gen().note_loss("cold-sweep-unwatched-look");
             }
-            return;
+            return Vec::new();
         }
         let mut differ: Vec<PathBuf> = Vec::new();
+        let mut checked: Vec<(PathBuf, fs::ObservationOrder)> = Vec::with_capacity(looked.len());
         for (rel, listing) in &looked {
-            memo.note_concurrent_prefix(rel);
+            checked.push((rel.clone(), listing.started_at));
             let gone = |member: &PathBuf| {
                 let file = listing.files.get(member);
                 file.is_none_or(|file| file.leaf == Leaf::None)
@@ -515,11 +529,18 @@ impl WorkspaceFeed {
         }
         if !differ.is_empty() {
             let mut s = self.lock_state();
+            if s.doubt.is_some() {
+                return Vec::new();
+            }
             for path in &differ {
                 s.insert(path);
             }
             self.sync.answer_parked(&s);
+            if s.doubt.is_some() {
+                return Vec::new();
+            }
         }
+        checked
     }
 
     /// Whether the workspace root itself is unwatched: the watch on it was
@@ -586,6 +607,35 @@ impl WorkspaceFeed {
             .dir_delay
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = delay;
+    }
+
+    /// Test seam: park `look_at_unwatched` once after listing all owed
+    /// directories and before `finish_look` records the listings on the feed.
+    #[cfg(test)]
+    pub(crate) fn set_pause_after_listing(
+        &self,
+        arrived: std::sync::mpsc::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    ) {
+        *self
+            .unwatched
+            .pause_after_listing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some((arrived, release));
+    }
+
+    #[cfg(test)]
+    fn park_after_listing(&self) {
+        if let Some((arrived, release)) = self
+            .unwatched
+            .pause_after_listing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            let _ = arrived.send(());
+            let _ = release.recv();
+        }
     }
 }
 
@@ -693,7 +743,11 @@ impl Listing {
         deadline: Option<Instant>,
         #[cfg(test)] dir_delay: Option<Duration>,
     ) -> Result<Listing, Listing> {
-        let mut listing = Listing::default();
+        let mut listing = Listing {
+            started_at: fs::ObservationOrder::now(),
+            files: BTreeMap::new(),
+            shut: BTreeSet::new(),
+        };
         let mut stack = vec![rel.to_path_buf()];
         while let Some(dir) = stack.pop() {
             if deadline.is_some_and(|d| Instant::now() >= d) {

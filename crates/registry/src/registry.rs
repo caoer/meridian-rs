@@ -1345,6 +1345,12 @@ pub(crate) enum VouchedProbe {
 /// walked without.
 const LISTINGS_WAIT: Duration = Duration::from_millis(250);
 
+fn note_looked_prefixes(memo: &mut fs::DomainCache, looked: &[(PathBuf, fs::ObservationOrder)]) {
+    for (rel, observed_at) in looked {
+        memo.note_concurrent_prefix_observed_at(rel, *observed_at);
+    }
+}
+
 /// Take-and-apply the feed's pending set into `memo` when the caller already
 /// holds `Mutex<DomainCache>` (used by `ring.rs` settle until it switches to
 /// [`apply_pending_and_lock_memo`]). Never blocks on `feed.apply_gate` (which
@@ -1361,14 +1367,18 @@ pub(crate) fn apply_pending(
         memo.feed_gen().note_loss("concurrent_apply_in_flight");
         return None;
     };
-    feed.enter_unlisted(memo);
+    let looked = feed.enter_unlisted(memo);
     let pending = feed.take();
     if pending == feed::Pending::Clean {
+        note_looked_prefixes(memo, &looked);
         return None;
     }
     let root = fs::WorkspaceRoot(workspace.to_path_buf());
     let was_pending_all = matches!(pending, feed::Pending::All(_));
     let outcome = feed::apply(&root, memo, pending);
+    if matches!(outcome, feed::Applied::Members(_)) {
+        note_looked_prefixes(memo, &looked);
+    }
     record_apply_outcome(workspace, feed, &outcome, was_pending_all);
     Some(outcome)
 }
@@ -1456,16 +1466,18 @@ fn apply_pending_and_lock_inner<'a>(
     // commit so no concurrent voucher sees `Pending::Clean` and vouches an
     // older root before this apply commits.
     let _apply_guard = feed.lock_apply(left())?;
+    let mut looked = Vec::new();
     if feed.has_unwatched_looked() {
         let mut memo = fs::lock_within(cache, left())?;
         if skip_on_pending_loss && memo.pending_losses() > 0 {
             return Ok((memo, None, feed::ApplyCleanup::default()));
         }
-        feed.enter_unlisted(&mut memo);
+        looked = feed.enter_unlisted(&mut memo);
     }
     let pending = feed.take();
     if pending == feed::Pending::Clean {
-        let memo = fs::lock_within(cache, left())?;
+        let mut memo = fs::lock_within(cache, left())?;
+        note_looked_prefixes(&mut memo, &looked);
         return Ok((memo, None, feed::ApplyCleanup::default()));
     }
     let was_pending_all = matches!(pending, feed::Pending::All(_));
@@ -1508,6 +1520,7 @@ fn apply_pending_and_lock_inner<'a>(
             feed,
             paths,
             Vec::new(),
+            &looked,
             was_pending_all,
             skip_on_pending_loss,
             &left,
@@ -1524,6 +1537,7 @@ fn apply_pending_and_lock_inner<'a>(
             feed,
             paths,
             feed::dedup_sorted_prefixes(removed_prefixes),
+            &looked,
             was_pending_all,
             skip_on_pending_loss,
             &left,
@@ -1598,6 +1612,7 @@ fn apply_paths_unlocked_inner<'a>(
     feed: &feed::WorkspaceFeed,
     mut cur_paths: Vec<PathBuf>,
     mut cur_prefixes: Vec<PathBuf>,
+    unwatched_looked: &[(PathBuf, fs::ObservationOrder)],
     was_pending_all: bool,
     skip_on_pending_loss: bool,
     left: &dyn Fn() -> Option<Duration>,
@@ -1634,6 +1649,9 @@ fn apply_paths_unlocked_inner<'a>(
                 applied,
                 requeue_dirty,
             } => {
+                if matches!(applied, feed::Applied::Members(_)) {
+                    note_looked_prefixes(&mut memo, unwatched_looked);
+                }
                 feed.requeue_dirty(requeue_dirty);
                 record_apply_outcome(workspace, feed, &applied, was_pending_all);
                 return Ok((memo, Some(applied), feed::ApplyCleanup::default()));

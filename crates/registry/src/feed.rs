@@ -1861,7 +1861,12 @@ impl WorkspaceFeed {
     /// Off inotify no directory is unwatched.
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     #[allow(clippy::unused_self)]
-    pub(crate) const fn enter_unlisted(&self, _memo: &mut fs::DomainCache) {}
+    pub(crate) const fn enter_unlisted(
+        &self,
+        _memo: &mut fs::DomainCache,
+    ) -> Vec<(PathBuf, fs::ObservationOrder)> {
+        Vec::new()
+    }
 
     /// Whether any unwatched-directory look is queued for [`Self::enter_unlisted`].
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
@@ -3559,6 +3564,7 @@ pub(crate) fn commit_paths_apply(
     out: OffLockPathsResult,
 ) -> CommitPathsOutcome {
     let config_rel = Path::new(fs::domain::DOMAIN_CONFIG_PATH);
+    let snap_order = out.snap.started_order();
     let diff = cache.finish_unlocked_apply(out.snap);
 
     if let Some(early) = verify_commit_config(
@@ -3662,7 +3668,7 @@ pub(crate) fn commit_paths_apply(
     // Only a take applied whole speaks for a directory: on every return above,
     // a sweep that runs now keeps what it read there.
     for prefix in &out.original_prefixes {
-        cache.note_concurrent_prefix(prefix);
+        cache.note_concurrent_prefix_observed_at(prefix, snap_order);
     }
 
     CommitPathsOutcome::Done {

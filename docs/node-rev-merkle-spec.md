@@ -825,10 +825,22 @@ engine-side.
   sweep is in flight, it notes a fresh event loss rather than forcing the cold
   sweep to retry: the first sweep still commits and warms the memo, but guard
   currency stays untrusted so the next pass runs one warm sweep and absorbs
-  every concurrent change. On a warm memo, comparing an unwatched directory
-  look (`enter_unlisted`) notes that directory as a concurrent prefix for any
-  in-flight unlocked sweep, so a file read by that sweep and deleted before
-  the look is never committed back as trusted.
+  every concurrent change. On a warm memo, each unwatched directory look stamps
+  its start (`ObservationOrder`) before listing disk, and `enter_unlisted`
+  defers `note_concurrent_prefix_observed_at` until the accompanying take is
+  clean or applied whole (`Pending::Clean` or `Applied::Members(_)` — never
+  when an open doubt, cap overflow, unreadable member, or domain-config
+  escalation aborts the apply). An in-flight unlocked sweep suppresses a noted
+  prefix only when the sweep was prepared strictly before that look began, so a
+  look started before a newer sweep never vetoes edits or newly created files
+  that sweep read while still preventing an older sweep from restoring a file
+  a later look saw deleted. Prefix notes track their own sequence separate from
+  path overlays, so a scope-changing sweep (`scope_seen != out.scope`) with no
+  concurrent path or membership mutations never retries into `WouldBlock` on
+  quiet or empty unwatched looks: it commits the new scope whole, staying
+  `Trusted` when its diff touches no noted prefix and noting a fresh event loss
+  (`scope-change-sweep-concurrent-prefix`) when its diff touches a noted prefix
+  or prefix tracking evicted so one same-scope warm sweep settles it.
 - **Take-and-apply lock grain.** Taking the feed's pending set and committing
   its result into the resident memo stay atomic to every §6.7 voucher through
   a per-feed apply gate (`WorkspaceFeed::apply_gate`), never by holding
