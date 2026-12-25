@@ -1921,8 +1921,7 @@ member's bytes per external batch — measured ~1/s under foreign writes.
   watch root is then at the door's head, and the next door compares two roots.
   The next cycle, prime or handover flush mints the open places in order with no
   lock held (`WorkspaceRing::drain`; one question below takes a brief flock). A
-  mover whose bytes are gone from disk by
-  then is told without rev or nodes. When the cycle had staged the same change
+  mover whose bytes are gone from disk by then is told without rev or nodes. When the cycle had staged the same change
   before the door numbered it, that frame, its bytes read before the commit,
   goes in. `RootRing::frames_after` serves nothing from an open place on, and
   `RootRing::batches_between` answers `root_unknown` across one. An open place
