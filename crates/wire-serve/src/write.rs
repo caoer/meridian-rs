@@ -426,6 +426,8 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     static AFTER_SET_GUARD_HOLD: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    static BEFORE_STAGE_RECEIPT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
     /// Guarded files read while the memo was held.
     static GUARDED_READS_IN_HOLD: Cell<usize> = const { Cell::new(0) };
 }
@@ -498,6 +500,22 @@ pub fn before_commit_lock(hook: impl FnOnce() + 'static) {
 #[cfg(test)]
 fn run_before_commit_lock() {
     let hook = BEFORE_COMMIT_LOCK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// Install a one-shot hook that runs immediately before receipt staging
+/// (`attach_receipt` / `stage_batch` / `stage_set`) after `before_receipt`
+/// has been loaded. Production has no hook.
+#[cfg(test)]
+fn before_stage_receipt(hook: impl FnOnce() + 'static) {
+    BEFORE_STAGE_RECEIPT.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[cfg(test)]
+fn run_before_stage_receipt() {
+    let hook = BEFORE_STAGE_RECEIPT.with(|slot| slot.borrow_mut().take());
     if let Some(hook) = hook {
         hook();
     }
@@ -1786,6 +1804,8 @@ fn splice_commit_only_lock(
                         verdict_to_wire(&v, &effective_edits, &doc, &args.path)
                     }
                 })?;
+                #[cfg(test)]
+                run_before_stage_receipt();
                 guard
                     .as_mut()
                     .expect("staged commit present")
@@ -3320,6 +3340,10 @@ fn commit_set<'s>(
             },
         )
         .collect();
+    #[cfg(test)]
+    if req.receipt.is_some() {
+        run_before_stage_receipt();
+    }
     let mut staged = fs::stage_set(
         root,
         &members,
@@ -8990,7 +9014,10 @@ fn commit_batch<'s>(
         &Path(req.content_path.clone()),
     )
     .map_err(CommitError::Env)?;
-
+    #[cfg(test)]
+    if req.receipt.is_some() {
+        run_before_stage_receipt();
+    }
     let mut staged = if self_promo {
         let mut commit = fs::stage_replace(
             root,
@@ -12452,5 +12479,202 @@ mod c1_unit6_rule_before_lock_tests {
             .expect("the pipe holds read_live_bytes")
             .expect_err("a pipe must not return live bytes");
         assert_eq!(err.code, ErrorCode::IoError, "{err:?}");
+    }
+
+    /// Round 5 Row 6: a same-length outside edit to the receipt file between
+    /// `load_optional` and `attach_receipt` must refuse `write_conflict`
+    /// naming the receipt path instead of landing `(R2 + append)` on disk
+    /// while overlaying `(R1 + append)` into the resident memo.
+    #[test]
+    fn same_length_receipt_edit_between_load_and_stage_refuses_instead_of_diverging_memo() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+        let plan_before = "---\nstatus: open\n---\n# Plan\n";
+        let receipt_r1 = "# Receipts\n\n- entry-AAAA\n";
+        let receipt_r2 = "# Receipts\n\n- entry-BBBB\n";
+        assert_eq!(receipt_r1.len(), receipt_r2.len());
+        write_page(&root, "notes/plan.md", plan_before);
+        write_page(&root, "notes/receipts.md", receipt_r1);
+
+        let (cache, _) = seed_cache(&root);
+        let receipt_abs = dir.path().join("notes/receipts.md");
+        super::before_stage_receipt(move || {
+            std::fs::write(&receipt_abs, receipt_r2).unwrap();
+        });
+
+        let mut args = status_splice("notes/plan.md", "closed");
+        args.receipt = Some(wire::ReceiptAddr {
+            path: Path("notes/receipts.md".into()),
+            anchor: "r-same-len".into(),
+        });
+        let observe = || cache.lock().unwrap().overlay_root();
+        let err = splice(
+            &root,
+            None,
+            &args,
+            &[],
+            Some(ResidentDoor {
+                cache: &cache,
+                observe: &observe,
+                sql_world: None,
+                feed: None,
+            }),
+        )
+        .expect_err("same-length receipt drift must refuse instead of diverging memo from disk");
+        assert_eq!(err.code, ErrorCode::WriteConflict, "{err:?}");
+        assert_eq!(
+            err.path,
+            Some(Path("notes/receipts.md".into())),
+            "receipt drift must name receipt path: {err:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("notes/plan.md")).unwrap(),
+            plan_before
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("notes/receipts.md")).unwrap(),
+            receipt_r2
+        );
+        assert_no_tmp_litter(dir.path());
+    }
+
+    /// Round 5 Row 6 on `splice_set` / `commit_set`: a same-length outside
+    /// edit to the receipt between `load_optional_set` and `stage_set` must
+    /// refuse `write_conflict` naming the receipt path.
+    #[test]
+    fn same_length_receipt_edit_in_splice_set_refuses_instead_of_diverging_memo() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+        let a_before = "---\nstatus: open\n---\n# A\n";
+        let b_before = "---\nstatus: open\n---\n# B\n";
+        let receipt_r1 = "# Receipts\n\n- entry-AAAA\n";
+        let receipt_r2 = "# Receipts\n\n- entry-BBBB\n";
+        assert_eq!(receipt_r1.len(), receipt_r2.len());
+        write_page(&root, "notes/a.md", a_before);
+        write_page(&root, "notes/b.md", b_before);
+        write_page(&root, "notes/receipts.md", receipt_r1);
+
+        let (cache, _) = seed_cache(&root);
+        let receipt_abs = dir.path().join("notes/receipts.md");
+        super::before_stage_receipt(move || {
+            std::fs::write(&receipt_abs, receipt_r2).unwrap();
+        });
+
+        let args = super::SpliceSetArgs {
+            id: None,
+            origin: crate::guard::Origin::InProcess,
+            files: vec![
+                wire::SpliceFile {
+                    path: Path("notes/a.md".into()),
+                    edits: vec![Edit {
+                        target: SecRef::FmKey {
+                            fm_key: "status".into(),
+                        },
+                        edit: EditShape::Put {
+                            at: PutAt::Upsert,
+                            text: "closed".into(),
+                        },
+                        if_node_rev: None,
+                    }],
+                    plan_edits: Vec::new(),
+                },
+                wire::SpliceFile {
+                    path: Path("notes/b.md".into()),
+                    edits: vec![Edit {
+                        target: SecRef::FmKey {
+                            fm_key: "status".into(),
+                        },
+                        edit: EditShape::Put {
+                            at: PutAt::Upsert,
+                            text: "closed".into(),
+                        },
+                        if_node_rev: None,
+                    }],
+                    plan_edits: Vec::new(),
+                },
+            ],
+            actor: Some("agent:r6".into()),
+            now: None,
+            receipt: Some(wire::ReceiptAddr {
+                path: Path("notes/receipts.md".into()),
+                anchor: "r-set-same-len".into(),
+            }),
+            if_root: None,
+            premises: Vec::new(),
+            dry: false,
+            force: false,
+        };
+        let observe = || cache.lock().unwrap().overlay_root();
+        let err = super::splice_set_with_cache(
+            &root,
+            None,
+            &args,
+            &[],
+            Some(ResidentDoor {
+                cache: &cache,
+                observe: &observe,
+                sql_world: None,
+                feed: None,
+            }),
+        )
+        .expect_err("same-length receipt drift in splice_set must refuse");
+        assert_eq!(err.code, ErrorCode::WriteConflict, "{err:?}");
+        assert_eq!(
+            err.path,
+            Some(Path("notes/receipts.md".into())),
+            "receipt drift must name receipt path: {err:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("notes/a.md")).unwrap(),
+            a_before
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("notes/receipts.md")).unwrap(),
+            receipt_r2
+        );
+        assert_no_tmp_litter(dir.path());
+    }
+
+    /// Round 5 Row 8: an `attach_receipt` conflict in `splice_commit_only_lock`
+    /// must report the drifted receipt path, not the unchanged content path.
+    #[test]
+    fn attach_receipt_conflict_in_commit_only_lock_names_receipt_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+        write_page(&root, "notes/plan.md", "---\nstatus: open\n---\n# Plan\n");
+        write_page(&root, "receipts/2026-07-18.md", "# Receipts\n");
+
+        let (cache, _) = seed_cache(&root);
+        let receipt_abs = dir.path().join("receipts/2026-07-18.md");
+        super::before_stage_receipt(move || {
+            std::fs::write(&receipt_abs, "# Receipts\n- outside append\n").unwrap();
+        });
+
+        let mut args = status_splice("notes/plan.md", "closed");
+        args.receipt = Some(wire::ReceiptAddr {
+            path: Path("receipts/2026-07-18.md".into()),
+            anchor: "r-drift".into(),
+        });
+        let observe = || cache.lock().unwrap().overlay_root();
+        let err = splice(
+            &root,
+            None,
+            &args,
+            &[],
+            Some(ResidentDoor {
+                cache: &cache,
+                observe: &observe,
+                sql_world: None,
+                feed: None,
+            }),
+        )
+        .expect_err("receipt drift must refuse");
+        assert_eq!(err.code, ErrorCode::WriteConflict, "{err:?}");
+        assert_eq!(
+            err.path,
+            Some(Path("receipts/2026-07-18.md".into())),
+            "attach_receipt conflict must name receipt path, not notes/plan.md: {err:?}"
+        );
+        assert_no_tmp_litter(dir.path());
     }
 }

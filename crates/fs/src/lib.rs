@@ -9359,6 +9359,37 @@ mod tests {
         }
     }
 
+    /// Round 5 Row 8: when rollback leaves an already-renamed member as
+    /// another writer saved it (`restore.left` non-empty), returning typed
+    /// `WriteConflict` tells the caller `recovery: refresh` ("re-read and
+    /// retry") on the failing member alone, risking a double-apply on the left
+    /// file whose text may already hold this set's edit.
+    #[test]
+    fn rollback_leaving_saved_member_does_not_emit_refresh_re_read_and_retry() {
+        let (dir, root, rels) = set_workspace();
+        let births = [Path::new("notes/d2/a.md"), Path::new("notes/d3/b.md")];
+        let (plan, replaces, creates) = staged_with_rules(dir.path(), &root, &rels[0], births);
+        let err = plan
+            .into_set(replaces, creates)
+            .commit_stepped(|step| {
+                if step == 3 {
+                    fs::write(dir.path().join(content_rel()), OUTSIDE).unwrap();
+                    fs::write(dir.path().join(births[1]), OUTSIDE).unwrap();
+                }
+            })
+            .expect_err("taken birth refuses");
+        assert!(
+            !is_write_conflict(&err),
+            "partial-persistence rollback (left non-empty) must not map to refresh/re-read-and-retry: {err}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("Left as another writer saved them")
+                && !msg.contains("re-read and retry"),
+            "error must name left file and not instruct blind retry: {msg}"
+        );
+    }
+
     /// Another writer appends to the receipt file after the content rename,
     /// for a plain write and for one with rule files: the line stands, the
     /// write refuses, and every file is back.
