@@ -922,8 +922,7 @@ fn stale_guards_refuse_when_in_domain_receipt_or_mw_member_edited_outside() {
     outside(&world, receipt_rel, "# Receipt\n\n## Log\n\noutside\n");
     let receipt_addr = wire::ReceiptAddr {
         path: wire::Path(receipt_rel.to_owned()),
-        section: wire::ReadSel::parse("Receipt/Log"),
-        anchor: None,
+        anchor: "r-000001".to_owned(),
     };
     let splice_args = SpliceArgs {
         premises: vec![Premise {
