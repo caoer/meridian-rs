@@ -1252,6 +1252,10 @@ impl ColdEntry {
     }
 }
 
+/// A workspace's published `(ring, memo)` pair, resolved together before
+/// `.meridian/write.lock` and verified under it.
+pub(crate) type DoorPair = (Arc<crate::ring::WorkspaceRing>, Arc<Mutex<fs::DomainCache>>);
+
 /// A workspace's published memo and the live feed behind it (`None`: its
 /// watcher start failed, the pre-feed semantics).
 type Resident = (
@@ -1295,6 +1299,11 @@ impl Drop for Leading<'_> {
 /// re-derives instead of trusting. Two seconds bounds the stall a dead
 /// watcher adds to a write while staying far above delivery latency.
 pub(crate) const DOOR_COOKIE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Minimum lock budget reserved for committing a completed `O(corpus)` floor
+/// sweep in [`Registry::door_floor_sweep`], so a finished sweep is never
+/// discarded solely because the pre-sweep entry wait spent the door's budget.
+const DOOR_SWEEP_COMMIT_MIN_BUDGET: Duration = Duration::from_millis(250);
 
 /// Outcome of [`Registry::door_observation_probe`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4295,10 +4304,169 @@ impl Registry {
         feed.filter(|_| Arc::ptr_eq(&published, cache))
     }
 
-    /// Whether another memo was published in place of `cache`.
-    pub(crate) fn replaced(&self, workspace: &Path, cache: &Arc<Mutex<fs::DomainCache>>) -> bool {
-        self.published_memo(workspace)
-            .is_some_and(|(published, _)| !Arc::ptr_eq(&published, cache))
+    /// Whether `ring` and `cache` are currently published together for
+    /// `workspace`. Checked once under `.meridian/write.lock` before a door or
+    /// run lands any byte (lock order: `rings` → `domain_caches`).
+    pub(crate) fn is_published_pair(
+        &self,
+        workspace: &Path,
+        ring: &crate::ring::WorkspaceRing,
+        cache: &Arc<Mutex<fs::DomainCache>>,
+    ) -> bool {
+        let rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
+        let caches = self
+            .domain_caches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        rings
+            .get(workspace)
+            .is_some_and(|r| std::ptr::eq(Arc::as_ptr(r), ring))
+            && caches.get(workspace).is_some_and(|c| Arc::ptr_eq(c, cache))
+    }
+
+    /// Whether `cache` is still the published memo for `workspace` and no
+    /// newer ring has replaced `ring` in the registry map. Used by
+    /// `WorkspaceRing::cycle_locked` under `.meridian/write.lock` so an
+    /// eviction overlapping a subscribe never primes from a dropped memo while
+    /// standalone unit-test rings not registered in `self.rings` still match.
+    pub(crate) fn is_published_prime_pair(
+        &self,
+        workspace: &Path,
+        ring: &crate::ring::WorkspaceRing,
+        cache: &Arc<Mutex<fs::DomainCache>>,
+    ) -> bool {
+        let rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
+        let caches = self
+            .domain_caches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        rings
+            .get(workspace)
+            .is_none_or(|r| std::ptr::eq(Arc::as_ptr(r), ring))
+            && caches.get(workspace).is_some_and(|c| Arc::ptr_eq(c, cache))
+    }
+
+    /// Whether `ring` is still the live ring in `self.rings` (or no ring is
+    /// registered for `workspace`, as in standalone unit-test rings).
+    pub(crate) fn is_live_or_unregistered_ring(
+        &self,
+        workspace: &Path,
+        ring: &crate::ring::WorkspaceRing,
+    ) -> bool {
+        let rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
+        rings
+            .get(workspace)
+            .is_none_or(|r| std::ptr::eq(Arc::as_ptr(r), ring))
+    }
+
+    /// The workspace's currently published `(ring, memo)` pair when both maps
+    /// hold an entry — non-blocking, never leads a cold entry or mints a ring.
+    /// Lock order: `rings` → `domain_caches`.
+    pub(crate) fn published_pair(&self, workspace: &Path) -> Option<DoorPair> {
+        let rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
+        let caches = self
+            .domain_caches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Some((
+            Arc::clone(rings.get(workspace)?),
+            Arc::clone(caches.get(workspace)?),
+        ))
+    }
+
+    /// Resolve `(ring, memo)` as ONE published pair before a write door or run
+    /// takes `.meridian/write.lock`, and fill a cold (unfilled) memo outside
+    /// the flock so nothing under `write.lock` ever leads a cold entry or
+    /// walks the corpus.
+    ///
+    /// # Errors
+    /// [`io::ErrorKind::WouldBlock`] when the memo stayed held, the workspace
+    /// stayed in cold entry past `budget`, or an eviction invalidated the pair
+    /// on both resolution attempts.
+    pub(crate) fn door_pair_within(
+        &self,
+        workspace: &Path,
+        budget: Option<Duration>,
+        apply_pending: bool,
+    ) -> io::Result<DoorPair> {
+        let deadline = budget.map(|b| Instant::now() + b);
+        let rem = || match deadline {
+            Some(end) => {
+                let left = end.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "workspace memo busy past door budget",
+                    ));
+                }
+                Ok(Some(left))
+            }
+            None => Ok(None),
+        };
+        for attempt in 0..2 {
+            let (cache, _) = self.cache_within(workspace, rem()?, apply_pending)?;
+            let paired = {
+                let mut rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
+                let caches = self
+                    .domain_caches
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if caches
+                    .get(workspace)
+                    .is_some_and(|published| Arc::ptr_eq(published, &cache))
+                {
+                    let ring = Arc::clone(
+                        rings
+                            .entry(workspace.to_path_buf())
+                            .or_insert_with(|| self.new_ring(workspace)),
+                    );
+                    Some(ring)
+                } else {
+                    None
+                }
+            };
+            let Some(ring) = paired else {
+                if attempt == 0 {
+                    continue;
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "workspace memo evicted while resolving door pair",
+                ));
+            };
+            // Bind §6.3 stamps to this exact live ring and fill any cold
+            // (empty) memo OUTSIDE `.meridian/write.lock` and without holding
+            // the memo mutex across the filesystem walk.
+            let unfilled = {
+                let mut memo = fs::lock_within(&cache, rem()?)?;
+                Self::bind_memo_stamps(&mut memo, Some(Arc::clone(&ring)));
+                memo.overlay_root().is_err()
+            };
+            if unfilled {
+                let fill_budget = rem()?.unwrap_or(DOOR_COOKIE_TIMEOUT);
+                self.door_observation_as(workspace, &cache, fill_budget, false)?;
+            }
+            return Ok((ring, cache));
+        }
+        unreachable!("loop returns on attempt 1")
+    }
+
+    /// Fill a cold (unfilled) memo OUTSIDE `.meridian/write.lock` without
+    /// holding `Mutex<DomainCache>` across the corpus walk.
+    pub(crate) fn ensure_memo_filled(
+        &self,
+        workspace: &Path,
+        cache: &Arc<Mutex<fs::DomainCache>>,
+        budget: Duration,
+    ) -> io::Result<()> {
+        let unfilled = {
+            let mut memo = fs::lock_within(cache, Some(budget))?;
+            memo.overlay_root().is_err()
+        };
+        if unfilled {
+            self.door_observation_as(workspace, cache, budget, false)?;
+        }
+        Ok(())
     }
 
     /// Lead the workspace's cold entry with no registry-map lock held across
@@ -4507,7 +4675,24 @@ impl Registry {
             };
             #[cfg(test)]
             park_at(&self.pause_in_floor_sweep, &ws_root.0);
-            let mut memo = fs::lock_memo_for_caller(cache)?;
+            let mut memo = match fs::lock_memo_for_caller(cache) {
+                Ok(memo) => memo,
+                Err(err) => {
+                    if fs::is_caller_left(&err) {
+                        let _hold = fs::caller::hold();
+                        if let Ok(mut memo) =
+                            fs::lock_within(cache, Some(Duration::from_millis(50)))
+                            && let Ok((fs::SweepCommit::Committed(_), cleanup)) =
+                                memo.try_commit_root_sweep_deferred(output)
+                        {
+                            self.observations.fetch_add(1, Ordering::SeqCst);
+                            drop(memo);
+                            drop(cleanup);
+                        }
+                    }
+                    return Err(err);
+                }
+            };
             let (commit, cleanup) = memo.try_commit_root_sweep_deferred(output)?;
             if let fs::SweepCommit::Committed(root) = commit {
                 let answer = then(&mut memo);
@@ -5151,6 +5336,7 @@ impl Registry {
         // and mover reads, then re-acquire within the remaining single lock
         // budget to commit.
         Self::door_floor_sweep(
+            self,
             workspace,
             cache,
             memo,
@@ -5160,7 +5346,9 @@ impl Registry {
         )
     }
 
+    #[cfg_attr(not(test), allow(clippy::unused_self))]
     fn door_floor_sweep<'a>(
+        &self,
         workspace: &Path,
         cache: &'a Arc<Mutex<fs::DomainCache>>,
         memo: fs::MemoGuard<'a, fs::DomainCache>,
@@ -5207,8 +5395,11 @@ impl Registry {
                     return Err(e);
                 }
             };
+            #[cfg(test)]
+            park_at(&self.pause_in_floor_sweep, &ws_root.0);
+            let commit_wait = remaining.max(DOOR_SWEEP_COMMIT_MIN_BUDGET);
             let wait_started = Instant::now();
-            let mut memo = match fs::lock_within(cache, Some(remaining)) {
+            let mut memo = match fs::lock_within(cache, Some(commit_wait)) {
                 Ok(memo) => memo,
                 Err(e) => {
                     floor_span.stop_as(refused);
@@ -13040,6 +13231,148 @@ mod engine_tests {
             .unwrap()
             .unwrap();
         assert_eq!(lease.document().unwrap().raw.as_str(), "# X D1\n");
+    }
+
+    /// Round 5 Row 1: a completed O(corpus) `door_floor_sweep` must not be
+    /// discarded with `WouldBlock` merely because the pre-sweep entry wait
+    /// exhausted `commit_budget` and another thread briefly holds the memo at
+    /// commit time.
+    #[test]
+    fn door_floor_sweep_commits_finished_sweep_even_with_zero_leftover_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("a.md"), "# A\n").unwrap();
+        fs::write(ws.join("b.md"), "# B\n").unwrap();
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        let reg = Arc::new(Registry::new(
+            StateStore::new(dir.path().join("state.json")),
+            dir.path().join("cache"),
+            Vec::new(),
+        ));
+        reg.register(&canonical);
+        let cache = reg.domain_cache(&canonical);
+        let expected = ::fs::domain_snapshot(&::fs::WorkspaceRoot(canonical.clone()))
+            .unwrap()
+            .1;
+
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *reg.pause_in_floor_sweep.lock().unwrap() =
+            Some((canonical.clone(), arrived_tx, release_rx));
+
+        std::thread::scope(|scope| {
+            let sweep = scope.spawn(|| {
+                let memo = ::fs::lock_memo(&cache);
+                reg.door_floor_sweep(
+                    &canonical,
+                    &cache,
+                    memo,
+                    Duration::ZERO,
+                    FloorTrigger::NoOverlay,
+                    timing::phase("door.floor"),
+                )
+            });
+            arrived_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("door_floor_sweep reached post-sweep commit park");
+            let held = cache.lock().unwrap();
+            release_tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(25));
+            drop(held);
+            let root = sweep
+                .join()
+                .unwrap()
+                .expect("finished door_floor_sweep must commit even when entry wait spent budget");
+            assert_eq!(root, expected);
+        });
+    }
+
+    /// Round 5 Row 3: a first sweep that finished reading the whole corpus
+    /// before its caller left while the memo was briefly contended at commit
+    /// must still land in the memo so the next caller does not start from zero.
+    #[test]
+    fn completed_first_sweep_commits_when_caller_leaves_under_memo_contention() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        for i in 0..10 {
+            fs::write(ws.join(format!("f{i:02}.md")), format!("# File {i}\n")).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(30));
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        let ws_root = ::fs::WorkspaceRoot(canonical.clone());
+        let expected = ::fs::domain_snapshot(&ws_root).unwrap().1;
+
+        let reg = Arc::new(Registry::new(
+            StateStore::new(dir.path().join("state.json")),
+            dir.path().join("cache"),
+            Vec::new(),
+        ));
+        reg.register(&canonical);
+        let cache = reg.domain_cache(&canonical);
+
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *reg.pause_in_floor_sweep.lock().unwrap() =
+            Some((canonical.clone(), arrived_tx, release_rx));
+        let left = Arc::new(AtomicBool::new(false));
+        let saw_left = Arc::new(AtomicBool::new(false));
+        let left_w = Arc::clone(&left);
+        let saw_left_w = Arc::clone(&saw_left);
+
+        std::thread::scope(|scope| {
+            let reg_bg = Arc::clone(&reg);
+            let canonical_bg = canonical.clone();
+            let first = scope.spawn(move || {
+                let _watch = ::fs::caller::watch(move || {
+                    if left_w.load(Ordering::Acquire) {
+                        saw_left_w.store(true, Ordering::Release);
+                        Some(::fs::caller::Gone::Left)
+                    } else {
+                        None
+                    }
+                });
+                reg_bg.currency_refresh(&canonical_bg, DOOR_COOKIE_TIMEOUT)
+            });
+            arrived_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("first sweep finished reading and parked before commit");
+            let held = cache.lock().unwrap();
+            left.store(true, Ordering::Release);
+            release_tx.send(()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !saw_left.load(Ordering::Acquire) {
+                assert!(Instant::now() < deadline, "caller watch never saw Left");
+                std::thread::yield_now();
+            }
+            drop(held);
+            let err = first
+                .join()
+                .unwrap()
+                .expect_err("caller left so currency_refresh still reports ConnectionAborted");
+            assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+        });
+
+        let mut memo = cache.lock().unwrap();
+        assert_eq!(
+            memo.overlay_root()
+                .expect("completed first sweep must have committed instead of being discarded"),
+            expected
+        );
+        let reads_after_first = memo.leaves_read();
+        assert_eq!(reads_after_first, 10);
+        drop(memo);
+
+        let (root_next, _) = reg
+            .currency_refresh(&canonical, DOOR_COOKIE_TIMEOUT)
+            .unwrap();
+        assert_eq!(root_next, expected);
+        assert_eq!(
+            cache.lock().unwrap().leaves_read(),
+            reads_after_first,
+            "next caller must reuse the committed first sweep with zero extra reads"
+        );
     }
 
     #[test]

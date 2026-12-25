@@ -1102,3 +1102,96 @@ fn a_deleted_unwatched_file_does_not_return_through_a_running_sweep() {
     assert_eq!(b.conn.docs(), json!([["a/one.md"], ["late/x.md"]]));
     b.server.shutdown();
 }
+
+/// A pipe at `meridian/domain.md` must not hang daemon readers (`fingerprint`).
+#[test]
+fn a_pipe_as_the_domain_config_holds_no_reader() {
+    let (_tmp, ws, server, mut conn) = daemon(|_, _| ());
+    std::fs::create_dir_all(ws.join("meridian")).unwrap();
+    let pipe = ws.join("meridian/domain.md");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let (done, answered) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(conn.call(&json!({"op": "fingerprint"})));
+    });
+    let res = answered.recv_timeout(Duration::from_secs(5));
+    if res.is_err() {
+        let _ = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&pipe);
+    }
+    let answer = res.expect("the config pipe holds its reader");
+    assert_eq!(answer["ok"], false, "{answer}");
+    server.shutdown();
+}
+
+/// Removing a pipe must answer promptly and leave `.meridian/write.lock` free.
+#[test]
+fn removing_a_pipe_leaves_the_write_lock_free() {
+    let (_tmp, ws, server, mut conn) = daemon(|_, _| ());
+    let pipe = ws.join("pipe.md");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let (done, answered) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(conn.call(&json!({
+            "op": "remove", "path": "pipe.md", "if_file_rev": "x",
+        })));
+    });
+    let res = answered.recv_timeout(Duration::from_secs(5));
+    let lock = fs::WriteLock::acquire(&fs::WorkspaceRoot(ws.clone()));
+    if res.is_err() {
+        let _ = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&pipe);
+    }
+    let answer = res.expect("the pipe holds remove under the write flock");
+    assert_eq!(answer["ok"], false, "{answer}");
+    drop(lock.expect("the write flock is free"));
+    server.shutdown();
+}
+
+/// Creating over an existing pipe must answer promptly and leave `.meridian/write.lock` free.
+#[test]
+fn a_create_on_a_pipe_answers_and_frees_the_write_lock() {
+    let (_tmp, ws, server, mut conn) = daemon(|_, _| ());
+    let pipe = ws.join("pipe.md");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(conn.call(&json!({
+            "op": "create", "path": "pipe.md", "body": "# P\n",
+        })));
+    });
+    let first = rx.recv_timeout(Duration::from_secs(5));
+    let lock = fs::WriteLock::acquire(&fs::WorkspaceRoot(ws.clone()));
+    if first.is_err() {
+        let _ = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&pipe);
+    }
+    let answer = first.expect("create on a pipe never answered");
+    assert_eq!(answer["ok"], false, "{answer}");
+    drop(lock.expect("the write lock is still held"));
+    server.shutdown();
+}

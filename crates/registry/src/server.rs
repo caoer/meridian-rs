@@ -3836,12 +3836,11 @@ fn dispatch_read(
             // (`SeqSink::committed`), so no detect cycle can re-tell this
             // write as external between commit and record, and it keeps the
             // watcher baseline at the ring tip (`ring::DoorPlane`).
-            let ring = registry.ring(ws);
             let entry_timeout = deadline.map_or(DOOR_COOKIE_TIMEOUT, |end| {
                 SPLICE_ENTRY_TIMEOUT.min(end.saturating_duration_since(Instant::now()))
             });
-            let cache = write_door_memo(registry, ws, entry_timeout)?;
-            let plane = crate::ring::DoorPlane::new(registry, &ws_root, &ring, &cache)
+            let (ring, cache) = write_door_pair(registry, ws, entry_timeout)?;
+            let plane = crate::ring::DoorPlane::published(registry, &ws_root, &ring, &cache)
                 .until(deadline);
             let observe = || plane.chain_head();
             let sql_world = crate::mw_sql::ResidentSql::new(registry, ws, &cache);
@@ -3889,9 +3888,8 @@ fn dispatch_read(
                 force: force.unwrap_or(false),
             };
             // Sink records inside the flock (`SeqSink::committed`) — see `Op::Splice`.
-            let ring = registry.ring(ws);
-            let cache = write_door_memo(registry, ws, DOOR_COOKIE_TIMEOUT)?;
-            let plane = crate::ring::DoorPlane::new(registry, &ws_root, &ring, &cache);
+            let (ring, cache) = write_door_pair(registry, ws, DOOR_COOKIE_TIMEOUT)?;
+            let plane = crate::ring::DoorPlane::published(registry, &ws_root, &ring, &cache);
             let observe = || plane.chain_head();
             let out = wire_serve::write::splice_set_with_cache(
                 &ws_root,
@@ -3934,9 +3932,8 @@ fn dispatch_read(
             };
             // Birth is a root advance — owes the chain a seq. Sink records
             // inside the flock (`SeqSink::committed`) — see `Op::Splice`.
-            let ring = registry.ring(ws);
-            let cache = write_door_memo(registry, ws, DOOR_COOKIE_TIMEOUT)?;
-            let plane = crate::ring::DoorPlane::new(registry, &ws_root, &ring, &cache);
+            let (ring, cache) = write_door_pair(registry, ws, DOOR_COOKIE_TIMEOUT)?;
+            let plane = crate::ring::DoorPlane::published(registry, &ws_root, &ring, &cache);
             let observe = || plane.chain_head();
             let sql_world = crate::mw_sql::ResidentSql::new(registry, ws, &cache);
             let out = wire_serve::write::create_with_cache(
@@ -3997,9 +3994,8 @@ fn dispatch_read(
                 now,
             };
             let ws_root = fs::WorkspaceRoot(ws.to_path_buf());
-            let ring = registry.ring(ws);
-            let cache = write_door_memo(registry, ws, SPLICE_ENTRY_TIMEOUT)?;
-            let plane = crate::ring::DoorPlane::new(registry, &ws_root, &ring, &cache)
+            let (ring, cache) = write_door_pair(registry, ws, SPLICE_ENTRY_TIMEOUT)?;
+            let plane = crate::ring::DoorPlane::published(registry, &ws_root, &ring, &cache)
                 .until(Some(deadline));
             let observe = || plane.chain_head();
             let out = wire_serve::write::replicate(
@@ -4413,8 +4409,22 @@ const SPLICE_ADMISSION: Duration = Duration::from_secs(8);
 /// With a 10 s client deadline this leaves 2 s for settle and 2 s for work.
 const SPLICE_ENTRY_TIMEOUT: Duration = Duration::from_secs(6);
 
+/// Resolve `(ring, memo)` as one published pair and ensure the memo is filled
+/// before taking `.meridian/write.lock`. A timeout or concurrent eviction here
+/// can report a definite refusal because the door has moved no bytes.
+pub(crate) fn write_door_pair(
+    registry: &Registry,
+    ws: &Path,
+    timeout: Duration,
+) -> Result<crate::registry::DoorPair, Box<ErrorBody>> {
+    registry
+        .door_pair_within(ws, Some(timeout), false)
+        .map_err(|e| wire_serve::write::door_memo_refusal(&e))
+}
+
 /// Bind the memo to the workspace ring before the write lock. A timeout here
 /// can report a definite refusal because the door has moved no bytes.
+#[cfg(test)]
 pub(crate) fn write_door_memo(
     registry: &Registry,
     ws: &Path,

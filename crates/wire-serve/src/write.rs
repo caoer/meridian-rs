@@ -2009,7 +2009,7 @@ fn read_live_bytes(
     root: &fs::WorkspaceRoot,
     path: &Path,
 ) -> Result<Option<Vec<u8>>, Box<ErrorBody>> {
-    match std::fs::read(root.0.join(&path.0)) {
+    match fs::read_regular_nonblock(&root.0.join(&path.0)) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(commit_io_to_wire(&e, path)),
@@ -3098,7 +3098,7 @@ fn receipt_set_input(
     };
     let line = receipt::render_set_line(&facts);
     let receipt_abs = root.0.join(&addr.path.0);
-    let receipt_len = match std::fs::read(&receipt_abs) {
+    let receipt_len = match fs::read_regular_nonblock(&receipt_abs) {
         Ok(bytes) => bytes.len(),
         Err(e) if e.kind() == ErrorKind::NotFound => 0,
         Err(e) => return Err(io_err(e)),
@@ -4162,7 +4162,8 @@ pub(crate) fn referential_files(
         let Some(rel_str) = rel.to_str() else {
             continue;
         };
-        let bytes = std::fs::read(root.0.join(&rel)).map_err(|e| io_refusal(e.to_string()))?;
+        let bytes =
+            fs::read_regular_nonblock(&root.0.join(&rel)).map_err(|e| io_refusal(e.to_string()))?;
         files.push((rel_str.to_owned(), bytes));
     }
     Ok(files)
@@ -6692,7 +6693,8 @@ fn resolve_live_scope_token(
                     _ => {
                         #[cfg(test)]
                         GUARDED_READS_IN_HOLD.with(|n| n.set(n.get() + 1));
-                        let bytes = std::fs::read(&abs).map_err(|e| io_refusal(e.to_string()))?;
+                        let bytes = fs::read_regular_nonblock(&abs)
+                            .map_err(|e| io_refusal(e.to_string()))?;
                         model::leaf_digest(&bytes)
                     }
                 }
@@ -8390,7 +8392,7 @@ fn receipt_input(
     };
     let line = receipt::render_line(&facts);
     let receipt_abs = root.0.join(&addr.path.0);
-    let receipt_len = match std::fs::read(&receipt_abs) {
+    let receipt_len = match fs::read_regular_nonblock(&receipt_abs) {
         Ok(bytes) => bytes.len(),
         Err(e) if e.kind() == ErrorKind::NotFound => 0,
         Err(e) => return Err(io_err(e)),
@@ -12170,5 +12172,38 @@ mod c1_unit6_rule_before_lock_tests {
             "target file remained byte-unchanged"
         );
         assert_no_tmp_litter(dir.path());
+    }
+
+    /// `read_live_bytes` (called under `.meridian/write.lock`) never waits on a
+    /// pipe under a member's name.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_holds_no_read_live_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().canonicalize().unwrap();
+        let pipe = ws.join("pipe.md");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&pipe)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let root = fs::WorkspaceRoot(ws);
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(super::read_live_bytes(&root, &Path("pipe.md".to_owned())));
+        });
+        let res = rx.recv_timeout(std::time::Duration::from_secs(3));
+        if res.is_err() {
+            let _ = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&pipe);
+        }
+        let err = res
+            .expect("the pipe holds read_live_bytes")
+            .expect_err("a pipe must not return live bytes");
+        assert_eq!(err.code, ErrorCode::IoError, "{err:?}");
     }
 }

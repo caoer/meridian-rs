@@ -343,7 +343,15 @@ impl Operands {
         };
         if self.is_dir {
             let canon_old = self.old_abs.canonicalize().map_err(|e| io_to_wire(&e))?;
-            if canon_dest.starts_with(&canon_old) {
+            let inside_by_path = canon_dest.starts_with(&canon_old);
+            #[cfg(unix)]
+            let inside_by_inode = !inside_by_path
+                && canon_dest
+                    .ancestors()
+                    .any(|anc| std::fs::metadata(anc).is_ok_and(|m| same_inode(&m, old_meta)));
+            #[cfg(not(unix))]
+            let inside_by_inode = false;
+            if inside_by_path || inside_by_inode {
                 return Err(bad_path(
                     &self.new,
                     format!(
@@ -365,10 +373,22 @@ impl Operands {
         bad_path(
             &self.new,
             if unrestored == 0 {
-                format!(
-                    "{} is occupied — it was taken while the move was landing. Nothing was moved.",
-                    self.new
-                )
+                if self.new_abs.is_dir() {
+                    format!(
+                        "{new} is occupied by a directory — it was taken while the move was \
+                         landing. Nothing was moved. Remove or move {new} away before retrying, \
+                         or running the same move again will take the into-form and place {old} \
+                         inside {new}.",
+                        new = self.new,
+                        old = self.old
+                    )
+                } else {
+                    format!(
+                        "{} is occupied — it was taken while the move was landing. Nothing was \
+                         moved.",
+                        self.new
+                    )
+                }
             } else {
                 format!(
                     "{new} is occupied — it was taken while the move was landing. {old} is not \
@@ -695,6 +715,7 @@ fn land(
             continue;
         };
         if !fs::is_write_conflict(&e) {
+            committed.push((item.path.clone(), item.pre_image, item.post_image));
             let kept = rollback_committed(root, &committed);
             if kept == 0 {
                 return Err(io_to_wire(&e));
@@ -719,24 +740,48 @@ fn land(
 
     // The rename is the last act (`move.md` §9).
     at(Step::Renaming);
-    let rename_res = if case_only {
+    let rename_res: Result<(), CaseRenameErr> = if case_only {
         rename_case_only(&ops.old_abs, &ops.new_abs)
     } else {
-        fs::rename_new(&ops.old_abs, &ops.new_abs)
+        fs::rename_new(&ops.old_abs, &ops.new_abs).map_err(CaseRenameErr::Io)
     };
-    if let Err(e) = rename_res {
+    if let Err(err) = rename_res {
         let kept = rollback_committed(root, &committed);
-        if e.kind() == std::io::ErrorKind::AlreadyExists {
-            return Err(ops.taken_while_landing(kept));
+        match err {
+            CaseRenameErr::Stranded {
+                tmp,
+                step2,
+                restore,
+            } => {
+                let rel_tmp = tmp
+                    .strip_prefix(&root.0)
+                    .map_or_else(|_| tmp.display().to_string(), |p| p.display().to_string());
+                let suffix = if kept == 0 {
+                    "every rewritten file was restored".to_owned()
+                } else {
+                    format!("{kept} of {total} file(s) still name {}", ops.new)
+                };
+                return Err(io_refusal(format!(
+                    "case-only rename {} -> {} failed ({step2}) after moving {} to temporary \
+                     path `{rel_tmp}`, and restoring {} also failed ({restore}): {}'s bytes \
+                     remain at `{rel_tmp}` (move it back with a plain filesystem `mv`); {suffix}",
+                    ops.old, ops.new, ops.old, ops.old, ops.old
+                )));
+            }
+            CaseRenameErr::Io(e) => {
+                if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    return Err(ops.taken_while_landing(kept));
+                }
+                if kept == 0 {
+                    return Err(io_to_wire(&e));
+                }
+                return Err(io_refusal(format!(
+                    "rename {} -> {} failed ({e}): {kept} of {total} file(s) already name {} and \
+                     {} is not renamed",
+                    ops.old, ops.new, ops.new, ops.old
+                )));
+            }
         }
-        if kept == 0 {
-            return Err(io_to_wire(&e));
-        }
-        return Err(io_refusal(format!(
-            "rename {} -> {} failed ({e}): {kept} of {total} file(s) already name {} and {} is \
-             not renamed",
-            ops.old, ops.new, ops.new, ops.old
-        )));
     }
     created_dirs.keep();
     at(Step::Renamed);
@@ -916,13 +961,16 @@ fn metadata_of(old: &str, old_abs: &FsPath) -> Result<std::fs::Metadata, Box<Err
     }
 }
 
-/// Refuse any OLD or NEW that names an engine machinery directory (`.git`,
-/// `.meridian`, `meridian`) as a path segment, ASCII-case-insensitively.
+/// Refuse any OLD or NEW that names an engine machinery directory: `.git` or
+/// `.meridian` at any depth, or `meridian` at the root, ASCII-case-insensitively.
+/// Nested content directories named `meridian` (e.g. `agents/meridian/`) are
+/// ordinary content and stay movable.
 fn check_machinery_floor(which: &str, path: &str) -> Result<(), Box<ErrorBody>> {
-    let Some(segment) = path.split('/').find(|seg| {
-        crate::write::MACHINERY_DIRS
-            .iter()
-            .any(|dir| seg.eq_ignore_ascii_case(dir))
+    let Some(segment) = path.split('/').enumerate().find_map(|(idx, seg)| {
+        let is_machinery = seg.eq_ignore_ascii_case(".git")
+            || seg.eq_ignore_ascii_case(".meridian")
+            || (idx == 0 && seg.eq_ignore_ascii_case("meridian"));
+        is_machinery.then_some(seg)
     }) else {
         return Ok(());
     };
@@ -930,7 +978,8 @@ fn check_machinery_floor(which: &str, path: &str) -> Result<(), Box<ErrorBody>> 
         path,
         format!(
             "{which} {path} touches engine machinery directory `{segment}` — moving into, out of, \
-             or across .git, .meridian, or meridian is refused. Nothing was moved."
+             or across .git or .meridian (at any depth) or root meridian/ is refused. Nothing was \
+             moved."
         ),
     ))
 }
@@ -1076,37 +1125,76 @@ fn probe_rename_possible(old_abs: &FsPath, new_abs: &FsPath) -> std::io::Result<
     res
 }
 
-/// Two-step exclusive rename for a case-only leaf change on a case-insensitive
-/// disk: `rename("Foo", "foo")` is a no-op on Linux `casefold`, and
-/// `RENAME_NOREPLACE`/`RENAME_EXCL` answers `EEXIST`. Stepping through a
-/// dot-prefixed sibling updates the on-disk entry casing on every OS without
-/// ever replacing a stranger's file.
-fn rename_case_only(old_abs: &FsPath, new_abs: &FsPath) -> std::io::Result<()> {
+/// Failure from [`rename_case_only`].
+enum CaseRenameErr {
+    Io(std::io::Error),
+    /// On the two-step Linux `casefold` path, step 2 failed and restoring
+    /// `tmp -> old_abs` also failed, leaving OLD's bytes at `tmp`.
+    Stranded {
+        tmp: PathBuf,
+        step2: std::io::Error,
+        restore: std::io::Error,
+    },
+}
+
+/// Exclusive rename for a case-only leaf change on a case-insensitive disk:
+/// macOS updates directory casing atomically in one `rename(2)` (OLD and NEW
+/// are already proved to be the same entry by `is_case_only_rename`); Linux
+/// `casefold` treats plain `rename("Foo", "foo")` as a no-op and rejects
+/// `RENAME_NOREPLACE` with `EEXIST`, so it steps through a dot-prefixed
+/// sibling and reports the temp path if restore also fails (`move.md` §9).
+fn rename_case_only(old_abs: &FsPath, new_abs: &FsPath) -> Result<(), CaseRenameErr> {
+    #[cfg(target_os = "macos")]
+    {
+        std::fs::rename(old_abs, new_abs).map_err(CaseRenameErr::Io)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        rename_case_only_two_step(old_abs, new_abs, &mut |_| {})
+    }
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn rename_case_only_two_step(
+    old_abs: &FsPath,
+    new_abs: &FsPath,
+    after_step1: &mut dyn FnMut(&FsPath),
+) -> Result<(), CaseRenameErr> {
     let Some(parent) = old_abs.parent() else {
-        return fs::rename_new(old_abs, new_abs);
+        return fs::rename_new(old_abs, new_abs).map_err(CaseRenameErr::Io);
     };
     let pid = std::process::id();
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     let tmp = parent.join(format!(".mrd-move-case.{pid}.{nanos}.tmp"));
-    fs::rename_new(old_abs, &tmp)?;
-    if let Err(e) = fs::rename_new(&tmp, new_abs) {
-        let _ = fs::rename_new(&tmp, old_abs);
-        return Err(e);
+    fs::rename_new(old_abs, &tmp).map_err(CaseRenameErr::Io)?;
+    after_step1(&tmp);
+    if let Err(step2) = fs::rename_new(&tmp, new_abs) {
+        if let Err(restore) = fs::rename_new(&tmp, old_abs) {
+            return Err(CaseRenameErr::Stranded {
+                tmp,
+                step2,
+                restore,
+            });
+        }
+        return Err(CaseRenameErr::Io(step2));
     }
     Ok(())
 }
 
 /// Restore every committed file whose live bytes still match what this move
 /// wrote (compare-and-replace under the write lock), never overwriting a newer
-/// save by an outside writer. Returns how many files could not be restored.
+/// save by an outside writer. Returns how many files do not hold their
+/// pre-image on disk afterwards (verified by reading live bytes back, so an
+/// item that never landed or whose restore rename succeeded before a dir-fsync
+/// failure is not miscounted).
 fn rollback_committed(root: &fs::WorkspaceRoot, committed: &[(String, Vec<u8>, Vec<u8>)]) -> usize {
     let mut remaining = 0;
     for (path, pre_image, post_image) in committed.iter().rev() {
-        let restored = fs::stage_replace_bytes(root, FsPath::new(path), post_image, pre_image)
-            .and_then(fs::StagedReplace::commit)
-            .is_ok();
+        let _ = fs::stage_replace_bytes(root, FsPath::new(path), post_image, pre_image)
+            .and_then(fs::StagedReplace::commit);
+        let restored = std::fs::read(root.0.join(path)).is_ok_and(|live| live == *pre_image);
         if !restored {
             remaining += 1;
         }
@@ -1959,9 +2047,10 @@ mod tests {
     }
 
     /// A directory move whose NEW is taken by a directory at `Step::Renaming`
-    /// rolls back its referrers: retrying without moving the directory away
-    /// cleanly takes the into-form (`c/dir/dir`) with every link matching, and
-    /// moving the intruder away first lands at `c/dir` cleanly too.
+    /// rolls back its referrers, warns about the into-form if retried while
+    /// the directory remains, and converges both ways (retrying directly takes
+    /// into-form `c/dir/dir`, or moving the intruder away first lands at
+    /// `c/dir`).
     #[test]
     fn a_dir_move_taken_at_new_restores_links_and_converges() {
         // Case 1: retry while the intruder directory still stands at c/dir.
@@ -1974,6 +2063,11 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(err.code, ErrorCode::BadPath);
+        let msg = err.message.as_deref().unwrap_or("");
+        assert!(
+            msg.contains("into-form") && msg.contains("directory"),
+            "expected directory/into-form warning in refusal, got: {msg}"
+        );
         assert_eq!(read(&root, "b/ref.md"), "[[a/dir/p]]\n");
 
         let out = relocate(&root, &args("a/dir", "c/dir")).unwrap();
@@ -1982,6 +2076,112 @@ mod tests {
         assert_eq!(read(&root, "b/ref.md"), "[[c/dir/dir/p]]\n");
         assert_eq!(out.read_back, Some(out.plan.after));
         assert_eq!(out.plan.after.dangling, 0);
+
+        // Case 2: move the intruder directory away first, then retry lands at c/dir.
+        let (_tmp2, root2) = corpus(&[("a/dir/p.md", "# P\n"), ("b/ref.md", "[[a/dir/p]]\n")]);
+        let err2 = relocate_inner(&root2, &args("a/dir", "c/dir"), &mut |step| {
+            if step == Step::Renaming {
+                std::fs::create_dir_all(root2.0.join("c/dir")).unwrap();
+                std::fs::write(root2.0.join("c/dir/theirs.md"), "# Theirs\n").unwrap();
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err2.code, ErrorCode::BadPath);
+        assert_eq!(read(&root2, "b/ref.md"), "[[a/dir/p]]\n");
+        std::fs::rename(root2.0.join("c/dir"), root2.0.join("theirs")).unwrap();
+        let out2 = relocate(&root2, &args("a/dir", "c/dir")).unwrap();
+        assert!(out2.applied);
+        assert_eq!(out2.new, "c/dir");
+        assert_eq!(read(&root2, "b/ref.md"), "[[c/dir/p]]\n");
+        assert_eq!(out2.read_back, Some(out2.plan.after));
+        assert_eq!(out2.plan.after.dangling, 0);
+    }
+
+    /// A content directory named `meridian` below the root (such as
+    /// `inbox/filed/agents/meridian/`) is content, not root attestation
+    /// machinery, and moves with its links intact.
+    #[test]
+    fn a_nested_content_folder_named_meridian_can_be_moved() {
+        let (_tmp, root) = corpus(&[
+            ("inbox/filed/agents/meridian/note.md", "# Note\n"),
+            ("agents/meridian/journal.md", "# J\n"),
+            (
+                "b/ref.md",
+                "[[inbox/filed/agents/meridian/note]] [[agents/meridian/journal]]\n",
+            ),
+        ]);
+        let out = relocate(
+            &root,
+            &args("inbox/filed/agents/meridian/note.md", "archive/note.md"),
+        )
+        .unwrap();
+        assert!(out.applied);
+        assert_eq!(out.read_back, Some(out.plan.after));
+        assert_eq!(out.plan.after.dangling, 0);
+
+        let out2 = relocate(&root, &args("agents/meridian", "agents/meridian-old")).unwrap();
+        assert!(out2.applied);
+        assert_eq!(out2.read_back, Some(out2.plan.after));
+        assert_eq!(out2.plan.after.dangling, 0);
+        assert_eq!(
+            read(&root, "b/ref.md"),
+            "[[archive/note]] [[agents/meridian-old/journal]]\n"
+        );
+    }
+
+    /// `rollback_committed` verifies live bytes on disk: an item that never
+    /// landed (live == `pre_image`) is not counted as unrestored, a landed item
+    /// is restored, and an item overwritten by an outside writer is untouched
+    /// and counted as unrestored.
+    #[test]
+    fn rollback_committed_verifies_live_bytes_and_skips_unlanded_item() {
+        let (_tmp, root) = corpus(&[
+            ("unlanded.md", "pre-1\n"),
+            ("landed.md", "post-2\n"),
+            ("outside.md", "outside-3\n"),
+        ]);
+        let committed = vec![
+            (
+                "unlanded.md".to_owned(),
+                b"pre-1\n".to_vec(),
+                b"post-1\n".to_vec(),
+            ),
+            (
+                "landed.md".to_owned(),
+                b"pre-2\n".to_vec(),
+                b"post-2\n".to_vec(),
+            ),
+            (
+                "outside.md".to_owned(),
+                b"pre-3\n".to_vec(),
+                b"post-3\n".to_vec(),
+            ),
+        ];
+        let remaining = rollback_committed(&root, &committed);
+        assert_eq!(remaining, 1);
+        assert_eq!(read(&root, "unlanded.md"), "pre-1\n");
+        assert_eq!(read(&root, "landed.md"), "pre-2\n");
+        assert_eq!(read(&root, "outside.md"), "outside-3\n");
+    }
+
+    /// On a case-insensitive filesystem, moving `a/dir` into `a/DIR/sub` is
+    /// refused before any referrer is rewritten (inode ancestor check).
+    #[test]
+    fn a_new_inside_old_through_different_case_refuses_before_rewriting() {
+        let (_tmp, root) = corpus(&[("a/dir/p.md", "# P\n"), ("b/ref.md", "[[a/dir/p]]\n")]);
+        let case_insensitive = std::fs::symlink_metadata(root.0.join("a/DIR")).is_ok();
+        if !case_insensitive {
+            assert!(
+                std::env::var_os("MRD_REQUIRE_CASEFOLD").is_none(),
+                "MRD_REQUIRE_CASEFOLD is set, but {} is case-sensitive",
+                root.0.display()
+            );
+            return;
+        }
+        let err = relocate(&root, &args("a/dir", "a/DIR/sub")).unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadPath);
+        assert!(root.0.join("a/dir/p.md").exists());
+        assert_eq!(read(&root, "b/ref.md"), "[[a/dir/p]]\n");
     }
 
     /// Moving into, out of, or across engine machinery directories (`.git`,
@@ -2064,5 +2264,31 @@ mod tests {
         assert!(root.0.join("dira/p.md").exists());
         assert_eq!(out.read_back, Some(out.plan.after));
         assert_eq!(out.plan.after.dangling, 0);
+    }
+
+    /// On the two-step case-only rename path, if an outside writer occupies
+    /// both NEW and OLD between step 1 and step 2, `rename_case_only_two_step`
+    /// returns `Stranded` naming the temp file that holds OLD's bytes.
+    #[test]
+    fn rename_case_only_two_step_reports_temp_path_when_restore_fails() {
+        let (_tmp, root) = corpus(&[("a/Foo.md", "# Foo\n")]);
+        let old_abs = root.0.join("a/Foo.md");
+        let new_abs = root.0.join("a/foo.md");
+        let err = rename_case_only_two_step(&old_abs, &new_abs, &mut |_tmp_path| {
+            std::fs::write(&new_abs, "intruder-new\n").unwrap();
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&old_abs)
+                .and_then(|mut f| std::io::Write::write_all(&mut f, b"intruder-old\n"));
+        })
+        .unwrap_err();
+        match err {
+            CaseRenameErr::Stranded { tmp, .. } => {
+                assert!(tmp.exists(), "stranded temp path should hold OLD's bytes");
+                assert_eq!(std::fs::read_to_string(&tmp).unwrap(), "# Foo\n");
+            }
+            CaseRenameErr::Io(e) => panic!("expected CaseRenameErr::Stranded, got Io({e})"),
+        }
     }
 }

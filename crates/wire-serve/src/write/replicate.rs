@@ -113,10 +113,14 @@ pub fn replicate(
         }
         None => None,
     };
-    if before
-        .as_ref()
-        .is_some_and(|doc| doc.raw.as_str() == args.body.as_str())
+    if let Some(doc) = &before
+        && doc.raw.as_str() == args.body.as_str()
     {
+        #[cfg(test)]
+        super::run_before_commit_lock();
+
+        let _flock = acquire_write_lock(root)?;
+        still_at_premise(root, &args.path, doc)?;
         let standing = observed_root(root, &door)?;
         return Ok(ReplicateOutcome {
             file_rev_before: args.if_file_rev.clone(),
@@ -326,5 +330,89 @@ mod tests {
                 .count();
             assert_eq!(left, 0, "no temp file stays behind");
         }
+    }
+
+    /// P1 (PR #603 review round 5): while a concurrent writer holds
+    /// `.meridian/write.lock` with an active `overlay_journal`, a no-op
+    /// `replicate` (bytes already standing) must NOT call `observed_root`
+    /// (`DoorPlane::chain_head` -> `WorkspaceRing::settle` -> `mark_overlay_moves`)
+    /// before taking `.meridian/write.lock`.
+    #[test]
+    fn noop_replicate_does_not_settle_while_writer_holds_lock() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("card.md");
+        std::fs::write(&file, HERE).expect("seed");
+        let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+
+        let cache = Arc::new(Mutex::new(fs::DomainCache::new()));
+        {
+            let mut guard = cache.lock().expect("lock");
+            guard.root(&root).expect("baseline");
+            guard.mark_overlay_moves();
+        }
+        // Concurrent writer holds `.meridian/write.lock` during its commit hold.
+        let _writer_flock = acquire_write_lock(&root).expect("writer acquires write.lock");
+
+        let observe_called = AtomicBool::new(false);
+        let observe = || {
+            observe_called.store(true, Ordering::SeqCst);
+            let mut guard = cache.lock().expect("lock");
+            guard.mark_overlay_moves();
+            guard.overlay_root()
+        };
+        let door = ResidentDoor {
+            cache: &cache,
+            observe: &observe,
+            sql_world: None,
+            feed: None,
+        };
+        let noop_args = ReplicateArgs {
+            path: Path("card.md".into()),
+            body: HERE.to_owned(),
+            rev: rev(HERE),
+            if_file_rev: Some(rev(HERE)),
+            if_absent: false,
+            actor: None,
+            now: None,
+        };
+
+        let refused = replicate(&root, None, &noop_args, Some(door), None)
+            .expect_err("no-op replicate must take write.lock before observed_root/settle");
+        assert_eq!(refused.code, ErrorCode::WorkspaceBusy);
+        assert!(
+            !observe_called.load(Ordering::SeqCst),
+            "observed_root / settle must never run while another writer holds write.lock"
+        );
+    }
+
+    /// A concurrent edit landing before the no-op branch acquires
+    /// `.meridian/write.lock` must refuse `cas_mismatch` rather than falsely
+    /// answering ok no-op.
+    #[test]
+    fn noop_replicate_rechecks_premise_under_lock() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("card.md");
+        std::fs::write(&file, HERE).expect("seed");
+        let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+
+        let edited = file.clone();
+        before_commit_lock(move || std::fs::write(&edited, EDIT).expect("edit"));
+
+        let noop_args = ReplicateArgs {
+            path: Path("card.md".into()),
+            body: HERE.to_owned(),
+            rev: rev(HERE),
+            if_file_rev: Some(rev(HERE)),
+            if_absent: false,
+            actor: None,
+            now: None,
+        };
+        let refused = replicate(&root, None, &noop_args, None, None)
+            .expect_err("file moved before lock: must not return stale no-op ok");
+        assert_eq!(refused.code, ErrorCode::CasMismatch);
+        assert_eq!(refused.actual, Some(rev(EDIT)));
     }
 }
