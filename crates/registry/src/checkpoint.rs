@@ -67,7 +67,7 @@ pub struct CheckpointReceipt {
     /// floor re-verifies every one before anything serves.
     pub anchored: bool,
     /// The label of the WARM re-baseline — replay forfeited, object retained —
-    /// or `None` when the cursor anchored. A COLD re-baseline never reaches a
+    /// or `None` when the replay ran to its end. A COLD re-baseline never reaches a
     /// receipt: the object is gone and the restore answers `None`, which is
     /// what keeps "exactly one loud re-baseline" auditable (the warm event
     /// fires on every process restart BY DESIGN, so it must not share the
@@ -287,43 +287,28 @@ fn adjudicate(
             let _ = std::fs::remove_file(file);
             None
         }
-        // A journal frame that names a domain config whose bytes differ from
-        // the checkpoint's leaf answers `Sweep` with nothing replayed: the
-        // rows are the old config's, the scope is the new one's. They stay
-        // hypotheses, and the pre-serve sweep brings both to the disk.
-        feed::Applied::Sweep(cause) => {
+        // Nothing is replayed when a journal frame names less than moved (a
+        // `rescope`, an `overflow`), or names a domain config whose bytes
+        // differ from the checkpoint's leaf: the rows are the old config's,
+        // the scope is the new one's. They stay hypotheses, and the pre-serve
+        // sweep brings both to the disk.
+        feed::Applied::Sweep(cause) | feed::Applied::Rebaselined(cause) => {
             timing::say!(
                 "checkpoint: warm re-baseline for {} — the rescan ladder ({}) ended the replay; \
                  no replay is claimed and the pre-serve sweep covers every member",
                 workspace.display(),
                 cause.name()
             );
-            Some(ladder_receipt(leaves, false, cause))
+            Some(CheckpointReceipt {
+                leaves,
+                replayed: 0,
+                anchored: false,
+                warm_rebaseline: Some(format!("rescan ladder took over: {}", cause.name())),
+                stats_before_serve: 0,
+                reads_before_serve: 0,
+                watermark_rereads_before_serve: 0,
+            })
         }
-        // Defensive: the ladder already swapped in a fresh full derivation.
-        feed::Applied::Rebaselined(cause) => {
-            timing::say!(
-                "checkpoint: warm re-baseline for {} — the rescan ladder ({}) derived the \
-                 workspace afresh during replay; no replay is claimed",
-                workspace.display(),
-                cause.name()
-            );
-            Some(ladder_receipt(leaves, true, cause))
-        }
-    }
-}
-
-/// The receipt of a replay the rescan ladder took over. `anchored` says
-/// whether the rows may serve without the pre-serve sweep.
-fn ladder_receipt(leaves: usize, anchored: bool, cause: feed::RescanCause) -> CheckpointReceipt {
-    CheckpointReceipt {
-        leaves,
-        replayed: 0,
-        anchored,
-        warm_rebaseline: Some(format!("rescan ladder took over: {}", cause.name())),
-        stats_before_serve: 0,
-        reads_before_serve: 0,
-        watermark_rereads_before_serve: 0,
     }
 }
 
@@ -391,9 +376,15 @@ pub(crate) fn discard(cache_root: &Path, workspace: &Path) {
 /// Every member path the journal names after `seq`, as a feed take. A rename
 /// carries BOTH halves (the origin path leaves the fold, the destination
 /// enters it), so neither side is missed.
+///
+/// A frame with a `rescope` or an `overflow` names less than moved
+/// (wire-contract § A.9): its files are no replay, and the take is a sweep.
 fn replay_paths(ring: &WorkspaceRing, seq: u64) -> feed::Pending {
     let mut paths: Vec<PathBuf> = Vec::new();
     for frame in ring.frames_after(seq) {
+        if frame.rescope.is_some() || frame.overflow.is_some() {
+            return feed::Pending::All(feed::RescanCause::MissedEvent);
+        }
         for file in &frame.delta.files {
             paths.push(PathBuf::from(file.path.0.clone()));
             if let Some(from) = &file.from_path {
@@ -551,6 +542,40 @@ mod tests {
             fs::DomainCache::new().root(&root).unwrap(),
             "a write door's chain head is the disk's root"
         );
+    }
+
+    /// A frame with a `rescope` or an `overflow` names less than moved
+    /// (wire-contract § A.9): its replay is a sweep, and the restored root is
+    /// the disk's.
+    #[test]
+    fn a_frame_that_names_less_than_moved_is_swept_not_replayed() {
+        let mut rescoped = frame(1, "a.md");
+        rescoped.rescope = Some(wire::Rescope {
+            cause: wire::Path(fs::domain::CONFIG_FILE_NAME.to_owned()),
+            unattested: 0,
+            attested: 1,
+        });
+        let mut overflowed = frame(1, "a.md");
+        overflowed.overflow = Some(wire::Overflow { dropped: 1 });
+        for journaled in [rescoped, overflowed] {
+            let home = tempfile::tempdir().unwrap();
+            let (ws, cache_root) = workspace(home.path());
+            let root = fs::WorkspaceRoot(ws.clone());
+            let mut memo = observed(&ws);
+            let ring = WorkspaceRing::new(&root);
+            let (instance, seq) = (ring.instance(), ring.seq());
+            assert!(save(&cache_root, &ws, &mut memo, instance, seq));
+            std::fs::write(ws.join("a.md"), "# A moved\n").unwrap();
+            std::fs::write(ws.join("unnamed.md"), "# Counted, not named\n").unwrap();
+            ring.advance(journaled);
+            let feed = fs::stable::FeedGen::default();
+            let (mut back, receipt) = restore(&cache_root, &ws, Some(&ring), feed).unwrap();
+            assert!(!receipt.anchored, "{receipt:?}");
+            assert_eq!(
+                back.overlay_root().unwrap(),
+                fs::domain_snapshot(&root).unwrap().1
+            );
+        }
     }
 
     /// A journaled path that cannot be read starts the workspace cold: no
