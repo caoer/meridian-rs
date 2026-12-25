@@ -156,6 +156,12 @@ pub(crate) fn dispatch(args: &[String]) -> Result<(), Fail> {
     if let Some(text) = unpredicted {
         return Err(Fail::findings(text));
     }
+    if !parsed.dry && outcome.applied {
+        crate::writing_desk::warn_if_wrong_desk_many(
+            &workspace,
+            &[outcome.old.as_str(), outcome.new.as_str()],
+        );
+    }
     Ok(())
 }
 

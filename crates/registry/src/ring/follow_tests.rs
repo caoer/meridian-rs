@@ -23,6 +23,30 @@ impl Rng {
     }
 }
 
+/// How the memo takes in a change made behind the engine.
+#[derive(Debug, Clone, Copy)]
+enum Absorb {
+    /// A borrow applies the feed's pending set ([`crate::feed::apply`]).
+    Feed,
+    /// A reader makes a full observation.
+    Observation,
+    /// The feed's re-baseline rung swaps in a fresh memo.
+    Rebaseline,
+    /// A borrow applies the change, then a pending path it cannot read; no
+    /// observation lands before the commit.
+    Unreadable,
+}
+
+/// A change behind the engine, made and absorbed into the shared memo while
+/// a write door is between its chain head and its commit.
+#[derive(Debug, Clone, Copy)]
+struct MidDoor {
+    rel: &'static str,
+    /// The bytes it lands; `None` unlinks the file.
+    bytes: Option<&'static str>,
+    absorb: Absorb,
+}
+
 /// One workspace under one registry, and what the test knows of its files:
 /// each managed file's version, which its body spells.
 struct World {
@@ -36,6 +60,8 @@ struct World {
     delivered: u64,
     journal_follows: usize,
     trace: Vec<String>,
+    /// Armed for the next door call that reads a chain head.
+    mid_door: std::cell::Cell<Option<MidDoor>>,
 }
 
 fn body(rel: &str, version: u32) -> String {
@@ -75,6 +101,7 @@ impl World {
             delivered: 0,
             journal_follows: 0,
             trace: Vec::new(),
+            mid_door: std::cell::Cell::new(None),
         };
         world.fresh_ring();
         world.ring.prime(&world.root, &world.registry).unwrap();
@@ -95,14 +122,52 @@ impl World {
         &self,
         call: impl FnOnce(&DoorPlane<'_>, ResidentDoor<'_>) -> Result<T, Box<ErrorBody>>,
     ) -> Result<(), ErrorCode> {
-        let cache = self.registry.domain_cache(&self.root.0);
+        let cache = self.registry.write_door_cache(&self.root.0);
         let plane = DoorPlane::new(&self.registry, &self.root, &self.ring, &cache);
-        let observe = || plane.observe();
+        let observe = || {
+            let head = plane.chain_head()?;
+            if let Some(change) = self.mid_door.take() {
+                self.land_and_absorb(change);
+            }
+            Ok(head)
+        };
         let supplied = ResidentDoor {
             cache: &cache,
             observe: &observe,
+            sql_world: None,
         };
         call(&plane, supplied).map(|_| ()).map_err(|e| e.code)
+    }
+
+    fn land_and_absorb(&self, change: MidDoor) {
+        let path = self.root.0.join(change.rel);
+        match change.bytes {
+            Some(bytes) => std::fs::write(path, bytes).unwrap(),
+            None => std::fs::remove_file(path).unwrap(),
+        }
+        let cache = self.registry.write_door_cache(&self.root.0);
+        match change.absorb {
+            Absorb::Feed => {
+                let pending = crate::feed::Pending::Paths(vec![change.rel.into()]);
+                crate::feed::apply(&self.root, &mut cache.lock().unwrap(), pending);
+            }
+            Absorb::Observation => {
+                cache.lock().unwrap().root(&self.root).unwrap();
+            }
+            Absorb::Rebaseline => {
+                let pending = crate::feed::Pending::All(crate::feed::RescanCause::InstanceChange);
+                let applied = crate::feed::apply(&self.root, &mut cache.lock().unwrap(), pending);
+                assert!(matches!(applied, crate::feed::Applied::Rebaselined(_)));
+            }
+            Absorb::Unreadable => {
+                std::fs::create_dir(self.root.0.join("folder.md")).unwrap();
+                let pending =
+                    crate::feed::Pending::Paths(vec![change.rel.into(), "folder.md".into()]);
+                let applied = crate::feed::apply(&self.root, &mut cache.lock().unwrap(), pending);
+                let cause = crate::feed::RescanCause::UnreadableMember;
+                assert_eq!(applied, crate::feed::Applied::Sweep(cause));
+            }
+        }
     }
 
     fn put(&mut self, rel: &str) -> Result<(), ErrorCode> {
@@ -342,4 +407,384 @@ fn a_follow_step_on_the_journal_tells_what_the_whole_leaf_view_tells() {
         journal_follows >= 40,
         "the histories must exercise the journal's follow step, took it {journal_follows} times"
     );
+}
+
+/// A change behind the engine that the memo absorbs between a door's chain
+/// head and its commit (merkle-spec §6.1, §6.7): the commit's frame spans its
+/// own leaves alone, and the detector tells the other change once, in its own
+/// actor-absent frame chained onto the commit's.
+#[test]
+fn a_change_absorbed_inside_a_door_is_told_after_the_commit() {
+    type Door = fn(&mut World) -> Result<(), ErrorCode>;
+    let doors: [(&str, Door); 3] = [
+        ("a.md", |world| world.put("a.md")),
+        ("born.md", |world| {
+            world.create("born.md", body("born.md", 0))
+        }),
+        ("notes/c.md", |world| world.remove("notes/c.md")),
+    ];
+    let changes = [
+        ("notes/b.md", Some("# Edited behind the engine\n")),
+        ("late/new.md", Some("# Born behind the engine\n")),
+        ("notes/b.md", None),
+    ];
+    for (own, door) in doors {
+        for (rel, bytes) in changes {
+            for absorb in [
+                Absorb::Feed,
+                Absorb::Observation,
+                Absorb::Rebaseline,
+                Absorb::Unreadable,
+            ] {
+                let case = format!("{own} against {rel} {bytes:?} by {absorb:?}");
+                let mut world = World::new(false);
+                std::fs::create_dir_all(world.root.0.join("late")).unwrap();
+                let start = world.ring.state().watch.root().cloned().unwrap();
+                world.mid_door.set(Some(MidDoor { rel, bytes, absorb }));
+                door(&mut world).unwrap();
+                assert!(world.mid_door.take().is_none(), "{case}: the race ran");
+                world.ring.cycle_now(&world.root, &world.registry).unwrap();
+
+                let frames = world.ring.frames_after(0);
+                let told: Vec<(Option<&str>, Vec<&str>)> = frames
+                    .iter()
+                    .map(|frame| {
+                        let files = &frame.delta.files;
+                        (
+                            frame.delta.actor.as_deref(),
+                            files.iter().map(|file| file.path.0.as_str()).collect(),
+                        )
+                    })
+                    .collect();
+                assert_eq!(
+                    told,
+                    [(Some("alice"), vec![own]), (None, vec![rel])],
+                    "{case}"
+                );
+                let disk = Root(fs::domain_snapshot(&world.root).unwrap().1.0);
+                assert_eq!(frames[0].delta.root_before, start, "{case}");
+                assert_eq!(
+                    frames[1].delta.root_before, frames[0].delta.root_after,
+                    "{case}"
+                );
+                assert_eq!(frames[1].delta.root_after, disk, "{case}");
+            }
+        }
+    }
+}
+
+/// The actor and the paths of every frame on `ring`.
+fn told_on(ring: &WorkspaceRing) -> Vec<(Option<String>, Vec<String>)> {
+    ring.frames_after(0)
+        .into_iter()
+        .map(|frame| {
+            let files = frame.delta.files.into_iter().map(|file| file.path.0);
+            (frame.delta.actor, files.collect())
+        })
+        .collect()
+}
+
+/// A domain config edited behind the engine inside a door, absorbed by a
+/// reader or only on disk: the commit's follow step leaves the baseline's
+/// scope where it was, so the detector's frame carries the `rescope`
+/// (wire-contract § A.9).
+#[test]
+fn a_config_edit_inside_a_door_is_told_with_its_rescope() {
+    for absorb in [Absorb::Observation, Absorb::Feed] {
+        let mut world = World::new(false);
+        std::fs::create_dir_all(world.root.0.join("meridian")).unwrap();
+        world.mid_door.set(Some(MidDoor {
+            rel: fs::domain::DOMAIN_CONFIG_PATH,
+            bytes: Some(DOMAIN_CONFIG),
+            absorb,
+        }));
+        world.put("a.md").unwrap();
+        world.ring.cycle_now(&world.root, &world.registry).unwrap();
+
+        let frames = world.ring.frames_after(0);
+        assert_eq!(frames.len(), 2, "{absorb:?}: {frames:#?}");
+        assert_eq!(frames[0].rescope, None, "{absorb:?}");
+        let rescope = frames[1].rescope.as_ref();
+        let rescope = rescope.unwrap_or_else(|| panic!("{absorb:?}: {:#?}", frames[1]));
+        assert_eq!(rescope.cause.0, fs::domain::DOMAIN_CONFIG_PATH);
+        assert_eq!(rescope.unattested, 2, "{absorb:?}: both drafts left");
+        assert_eq!(
+            frames[1].delta.files[0].path.0,
+            fs::domain::DOMAIN_CONFIG_PATH,
+            "{absorb:?}: the cause rides first"
+        );
+    }
+}
+
+/// A config edit on disk alone while a door's settle step tells another
+/// change: that frame carries no `rescope`, and the frame that tells the
+/// config does.
+#[test]
+fn a_config_edit_on_disk_alone_rides_its_own_frame() {
+    let mut world = World::new(false);
+    std::fs::create_dir_all(world.root.0.join("meridian")).unwrap();
+    std::fs::write(world.root.0.join("late.md"), "# Born behind the engine\n").unwrap();
+    let cache = world.registry.domain_cache(&world.root.0);
+    observe(&world.registry, &world.root, &cache);
+    let config = fs::domain::DOMAIN_CONFIG_PATH;
+    std::fs::write(world.root.0.join(config), DOMAIN_CONFIG).unwrap();
+    world.put("a.md").unwrap();
+    world.ring.cycle_now(&world.root, &world.registry).unwrap();
+
+    let frames = world.ring.frames_after(0);
+    let told = told_on(&world.ring);
+    assert_eq!(told.len(), 3, "{frames:#?}");
+    assert_eq!(told[0], (None, vec!["late.md".to_owned()]));
+    assert_eq!(told[1], (Some("alice".to_owned()), vec!["a.md".to_owned()]));
+    assert_eq!(told[2].1[0], config);
+    let causes: Vec<_> = frames
+        .iter()
+        .map(|frame| {
+            frame
+                .rescope
+                .as_ref()
+                .map(|rescope| rescope.cause.0.as_str())
+        })
+        .collect();
+    assert_eq!(causes, [None, None, Some(config)]);
+}
+
+/// A config a door commits moves the baseline's scope with it, also when the
+/// config's own rules keep it out of the hash domain: the next outside change
+/// is told by name and carries no `rescope`.
+#[test]
+fn a_committed_config_claims_no_later_frame() {
+    let ignores_itself = "---\nignore:\n  - \"drafts/**\"\n  - \"meridian/**\"\n---\n# Domain\n";
+    for config in [DOMAIN_CONFIG, ignores_itself] {
+        let mut world = World::new(false);
+        let rel = fs::domain::DOMAIN_CONFIG_PATH;
+        world.create(rel, config.to_owned()).unwrap();
+        std::fs::write(world.root.0.join("late.md"), "# Born behind the engine\n").unwrap();
+        world.ring.cycle_now(&world.root, &world.registry).unwrap();
+        let frames = world.ring.frames_after(0);
+        assert_eq!(frames.len(), 2, "{config}: {frames:#?}");
+        assert_eq!(frames[1].rescope, None, "{config}");
+        assert_eq!(
+            told_on(&world.ring)[1],
+            (None, vec!["late.md".to_owned()]),
+            "{config}"
+        );
+    }
+}
+
+/// A config whose rules move no leaf (it ignores only itself) still moves the
+/// baseline's scope with the commit that lands it and the one that removes it:
+/// the next outside birth is told by name and carries no `rescope`.
+#[test]
+fn a_committed_config_that_moves_no_leaf_claims_no_later_frame() {
+    let ignores_only_itself = "---\nignore:\n  - \"meridian/**\"\n---\n# Domain\n";
+    let config = fs::domain::DOMAIN_CONFIG_PATH;
+    let mut world = World::new(false);
+    let late = |world: &World, rel: &str| {
+        let seen = world.ring.frames_after(0).len();
+        std::fs::write(world.root.0.join(rel), "# Born behind the engine\n").unwrap();
+        world.ring.cycle_now(&world.root, &world.registry).unwrap();
+        let frames = world.ring.frames_after(0);
+        assert_eq!(frames.len(), seen + 1, "{rel}: {frames:#?}");
+        assert_eq!(frames[seen].rescope, None, "{rel}");
+        assert_eq!(told_on(&world.ring)[seen], (None, vec![rel.to_owned()]));
+    };
+    world
+        .create(config, ignores_only_itself.to_owned())
+        .unwrap();
+    late(&world, "late.md");
+    world.remove(config).unwrap();
+    late(&world, "later.md");
+}
+
+/// A legacy config is no member, so an outside birth of one can move the scope
+/// and no leaf. The feed does not name it; once a full observation has it, the
+/// next detect cycle takes the scope, and the next outside birth is told by
+/// name and carries no `rescope`.
+#[test]
+fn a_legacy_config_that_moves_no_leaf_claims_no_later_frame() {
+    let world = World::new(false);
+    let config = world.root.0.join(fs::domain::CONFIG_FILE_NAME);
+    std::fs::write(config, "ignore:\n  - \"nowhere/**\"\n").unwrap();
+    let cache = world.registry.domain_cache(&world.root.0);
+    cache.lock().unwrap().root(&world.root).unwrap();
+    world.ring.cycle_now(&world.root, &world.registry).unwrap();
+    assert_eq!(told_on(&world.ring), []);
+    std::fs::write(world.root.0.join("late.md"), "# Born behind the engine\n").unwrap();
+    world.ring.cycle_now(&world.root, &world.registry).unwrap();
+    assert_eq!(told_on(&world.ring), [(None, vec!["late.md".to_owned()])]);
+    assert_eq!(world.ring.frames_after(0)[0].rescope, None);
+}
+
+/// A legacy config a reader observed and someone deleted before a door's
+/// settle step tells it: the frame names it as the cause, though no config is
+/// on disk, and so does the frame that tells its removal.
+#[test]
+fn a_config_observed_and_then_deleted_is_told_with_its_rescope() {
+    let mut world = World::new(false);
+    let config = world.root.0.join(fs::domain::CONFIG_FILE_NAME);
+    std::fs::write(&config, "ignore:\n  - \"drafts/**\"\n").unwrap();
+    let cache = world.registry.domain_cache(&world.root.0);
+    cache.lock().unwrap().root(&world.root).unwrap();
+    std::fs::remove_file(config).unwrap();
+    world.put("a.md").unwrap();
+    cache.lock().unwrap().root(&world.root).unwrap();
+    world.ring.cycle_now(&world.root, &world.registry).unwrap();
+
+    let frames = world.ring.frames_after(0);
+    let rescopes: Vec<_> = frames
+        .iter()
+        .map(|frame| {
+            frame.rescope.as_ref().map(|rescope| {
+                (
+                    rescope.cause.0.as_str(),
+                    rescope.unattested,
+                    rescope.attested,
+                )
+            })
+        })
+        .collect();
+    let cause = fs::domain::CONFIG_FILE_NAME;
+    assert_eq!(
+        rescopes,
+        [Some((cause, 2, 0)), None, Some((cause, 0, 2))],
+        "{frames:#?}"
+    );
+}
+
+/// A config edit between the memo's observation and the baseline a prime
+/// builds from it: the baseline keeps the observation's scope, so the frame
+/// that tells the edit carries its `rescope`.
+#[test]
+fn a_config_edit_while_priming_is_told_with_its_rescope() {
+    let mut world = World::new(false);
+    world.fresh_ring();
+    std::fs::create_dir_all(world.root.0.join("meridian")).unwrap();
+    let (announce, announced) = std::sync::mpsc::channel();
+    let (resume, resumed) = std::sync::mpsc::channel();
+    *world.ring.pause_after_memo_observation.lock().unwrap() = Some((announce, resumed));
+    let config = fs::domain::DOMAIN_CONFIG_PATH;
+    let (ring, root, registry) = (&world.ring, &world.root, &world.registry);
+    std::thread::scope(|scope| {
+        let prime = scope.spawn(|| ring.prime(root, registry).map(|_| ()));
+        announced.recv_timeout(Duration::from_secs(10)).unwrap();
+        std::fs::write(root.0.join(config), DOMAIN_CONFIG).unwrap();
+        resume.send(()).unwrap();
+        prime.join().unwrap().unwrap();
+    });
+    ring.cycle_now(root, registry).unwrap();
+
+    let frames = ring.frames_after(0);
+    assert_eq!(frames.len(), 1, "{frames:#?}");
+    let rescope = frames[0].rescope.as_ref().expect("the edit's rescope");
+    assert_eq!((rescope.cause.0.as_str(), rescope.unattested), (config, 2));
+}
+
+/// Commit `a.md` through an opened run bracket.
+fn commit_run(world: &World, sink: &crate::delta_sink::RingSink<'_>, opened: &model::MerkleRoot) {
+    use run::executor::{CommitFacts, DeltaSink as _};
+    let before = fs::load(&world.root, Path::new("a.md")).unwrap();
+    std::fs::write(world.root.0.join("a.md"), body("a.md", 1)).unwrap();
+    let after = fs::load(&world.root, Path::new("a.md")).unwrap();
+    sink.committed(
+        &world.root,
+        &CommitFacts {
+            page: "a.md",
+            before: &before,
+            after: &after,
+            receipt_path: None,
+            receipt_before: None,
+            root_before: opened,
+            actor: "run:t1",
+            now: None,
+            fields: &BTreeMap::default(),
+        },
+    );
+}
+
+/// The run plane's bracket ([`crate::delta_sink::RingSink`]) under the same
+/// law: a change absorbed between its opening and its commit is not in the
+/// run frame's `root_after`.
+#[test]
+fn a_change_absorbed_inside_a_run_bracket_is_told_after_the_commit() {
+    use run::executor::DeltaSink as _;
+    let world = World::new(false);
+    let ring = world.registry.ring(&world.root.0);
+    let (start, _) = ring.prime(&world.root, &world.registry).unwrap();
+    let sink = crate::delta_sink::RingSink::new(&world.registry, &world.root.0);
+    let flock = fs::WriteLock::acquire(&world.root).unwrap();
+    let opened = sink.opening(&world.root).unwrap();
+    assert_eq!(opened.0, start.0);
+    world.land_and_absorb(MidDoor {
+        rel: "notes/b.md",
+        bytes: Some("# Edited behind the engine\n"),
+        absorb: Absorb::Feed,
+    });
+    commit_run(&world, &sink, &opened);
+    drop(flock);
+    ring.cycle_now(&world.root, &world.registry).unwrap();
+    assert_eq!(
+        told_on(&ring),
+        [
+            (Some("run:t1".to_owned()), vec!["a.md".to_owned()]),
+            (None, vec!["notes/b.md".to_owned()]),
+        ]
+    );
+}
+
+/// A reader moves the memo between the bracket's observation and its settle
+/// step, and the step cannot tell the change: the file is mid-rewrite. The
+/// run frame starts at the settled head, so it does not chain from the
+/// baseline, and the detector tells the change.
+#[test]
+fn a_change_the_run_bracket_could_not_settle_is_told_by_the_detector() {
+    use run::executor::DeltaSink as _;
+    const LANDED: &str = "# Edited behind the engine\n";
+    let world = World::new(false);
+    let ring = world.registry.ring(&world.root.0);
+    let (start, _) = ring.prime(&world.root, &world.registry).unwrap();
+    let cache = world.registry.domain_cache(&world.root.0);
+    let sink = crate::delta_sink::RingSink::new(&world.registry, &world.root.0);
+    let late = world.root.0.join("notes/b.md");
+    let flock = fs::WriteLock::acquire(&world.root).unwrap();
+    let (announced, resume) = ring.pause_next_door_observation();
+    let (opened, reader_saw) = std::thread::scope(|scope| {
+        let (registry, root, cache, late) = (&world.registry, &world.root, &cache, &late);
+        let reader = scope.spawn(move || {
+            announced.recv_timeout(Duration::from_secs(10)).unwrap();
+            std::fs::write(late, LANDED).unwrap();
+            let saw = observe(registry, root, cache);
+            std::fs::write(late, "# Mid-rewrite\n").unwrap();
+            resume.send(()).unwrap();
+            saw
+        });
+        let opened = sink.opening(&world.root).unwrap();
+        (opened, reader.join().unwrap())
+    });
+    assert_eq!(
+        opened.0, reader_saw.0,
+        "the bracket starts at the settled head"
+    );
+    assert!(told_on(&ring).is_empty(), "the settle step held");
+    std::fs::write(&late, LANDED).unwrap();
+    commit_run(&world, &sink, &opened);
+    drop(flock);
+    ring.cycle_now(&world.root, &world.registry).unwrap();
+
+    let told = told_on(&ring);
+    assert_eq!(
+        told[0],
+        (Some("run:t1".to_owned()), vec!["a.md".to_owned()])
+    );
+    assert!(
+        told[1..]
+            .iter()
+            .any(|(actor, paths)| actor.is_none() && paths.iter().any(|p| p == "notes/b.md")),
+        "the change was lost: {told:?}"
+    );
+    let frames = ring.frames_after(0);
+    let last = frames.last().unwrap();
+    assert_eq!(last.delta.root_before, start);
+    let disk = Root(fs::domain_snapshot(&world.root).unwrap().1.0);
+    assert_eq!(last.delta.root_after, disk);
 }

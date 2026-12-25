@@ -234,6 +234,7 @@ fn a_successor_says_serving_and_the_daemon_it_replaced_exits_zero() {
         assert!(started.elapsed() < BUDGET, "still warming: {answer}");
         thread::sleep(Duration::from_millis(20));
     }
+    let old_store = wait_for_pid_backing(&sb.backing_dir(), old.child.id());
 
     let mut new = sb.daemon(true);
     assert_eq!(new.first_line(), "serving\n", "the successor's one line");
@@ -246,6 +247,10 @@ fn a_successor_says_serving_and_the_daemon_it_replaced_exits_zero() {
     // The replaced daemon exits by itself and says nothing on stdout.
     let status = old.exit();
     assert_eq!(status.code(), Some(0), "the replaced daemon: {status}");
+    assert!(
+        !sb.backing_dir().join(&old_store).exists(),
+        "the replaced daemon removes its own backing store"
+    );
     assert_eq!(old.first_line(), "", "the replaced daemon's stdout");
 
     // Its exit took nothing with it: one ask each, no retry through warming.
@@ -270,6 +275,44 @@ fn a_successor_says_serving_and_the_daemon_it_replaced_exits_zero() {
         "a SIGTERM ends it cleanly: {status}"
     );
     assert_eq!(rest, "", "stdout carries nothing after `serving`");
+}
+
+/// The residency controller report the running daemon answers
+/// (`mrd status --residency --json`): `null` for a daemon with no host.
+fn residency_report(sb: &Sandbox) -> Value {
+    let out = common::mrd_command(&sb.home, &sb.cache_home)
+        .args(["status", "--residency", "--json"])
+        .output()
+        .expect("mrd status runs");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: Value = serde_json::from_slice(&out.stdout).expect("status json");
+    doc["residency"]["report"].clone()
+}
+
+/// `MRD_RESIDENCY_HOST_BYTES` unset installs a residency host whose limit is
+/// the machine's physical memory, so cached bodies are bounded by the default
+/// body cap; `0` keeps the eager engine (merkle-spec §6.4).
+#[test]
+fn an_unset_residency_budget_installs_a_host_of_physical_memory() {
+    let physical = registry::default_residency_host_bytes();
+    assert!(physical > 0, "this machine reports its physical memory");
+    for (budget, host) in [(None, true), (Some(0), false)] {
+        let sb = Sandbox::new();
+        let mut daemon = sb.daemon_with_residency(false, budget);
+        wait_bound(&sb.socket());
+        let report = residency_report(&sb);
+        if host {
+            assert_eq!(report["limit"], json!(physical), "{report}");
+        } else {
+            assert_eq!(report, Value::Null, "`0` installs no host: {report}");
+        }
+        let (status, _) = daemon.stop();
+        assert_eq!(status.code(), Some(0), "{status}");
+    }
 }
 
 #[test]
@@ -529,6 +572,26 @@ fn a_stopped_successor_removes_its_backing_store_and_leaves_the_serving_ones_alo
     assert_eq!(backing_stores(&sb.backing_dir()), vec![old_store]);
 
     let (status, _) = old.stop();
+    assert_eq!(status.code(), Some(0));
+}
+
+/// A successor without a host has no store of its own, and still leaves none
+/// of its predecessor's behind.
+#[test]
+fn a_host_daemon_replaced_by_an_eager_one_leaves_no_backing_store() {
+    let sb = Sandbox::new();
+    let mut old = sb.daemon_with_residency(false, None);
+    wait_bound(&sb.socket());
+    warm_workspace(&sb.socket(), &sb.ws);
+    wait_for_pid_backing(&sb.backing_dir(), old.child.id());
+
+    let mut new = sb.daemon_with_residency(true, Some(0));
+    assert_eq!(new.first_line(), "serving\n");
+    let status = old.exit();
+    assert_eq!(status.code(), Some(0), "the replaced daemon: {status}");
+    assert_eq!(backing_stores(&sb.backing_dir()), Vec::<String>::new());
+
+    let (status, _) = new.stop();
     assert_eq!(status.code(), Some(0));
 }
 

@@ -10,8 +10,8 @@
 //! root.
 //!
 //! The bracket rides the wire door's plane ([`DoorPlane`]) and its two steps:
-//! `root_before` is the door-entry observation through the workspace's
-//! resident memo, with the watcher baseline settled onto it; `root_after` is
+//! `root_before` is the settled head after the door-entry observation
+//! through the workspace's resident memo; `root_after` is
 //! the commit's own overlay of the page and receipt bytes onto that memo,
 //! and the baseline follows the frame. No corpus is read under the flock.
 //!
@@ -83,7 +83,7 @@ fn overlaid_root(
     if let (Some(rp), Some(doc)) = (facts.receipt_path, receipt_after) {
         memo.overlay_leaf(Path::new(rp), model::leaf_digest(doc.raw.as_bytes()))?;
     }
-    Ok(Root(memo.overlay_root()?.0))
+    Ok(Root(memo.chain_root()?.0))
 }
 
 impl DeltaSink for RingSink<'_> {
@@ -132,8 +132,8 @@ impl DeltaSink for RingSink<'_> {
         );
         // Allocate under the executor's flock and record in the same act —
         // no allocation gap exists on this producer. The plane records the
-        // frame and moves the baseline onto its `root_after`, which the memo
-        // already folds to — no second observation.
+        // frame and moves the baseline onto its `root_after` — no second
+        // observation.
         let plane = DoorPlane::new(self.registry, root, &self.ring, cache);
         let seq = plane.allocate(&root_before, &root_after, &files);
         let frame = wire_serve::write::assemble_delta(
@@ -160,6 +160,7 @@ impl run::executor::BirthDoor for RingSink<'_> {
             .map_err(|e| wire_serve::write::door_memo_refusal(&e))?;
         let plane = DoorPlane::new(self.registry, root, &self.ring, &cache);
         let observe = || plane.observe();
+        let sql_world = crate::mw_sql::ResidentSql::new(self.registry, &root.0, &cache);
         wire_serve::write::create_with_cache(
             root,
             Some(&plane),
@@ -168,6 +169,7 @@ impl run::executor::BirthDoor for RingSink<'_> {
             Some(wire_serve::write::ResidentDoor {
                 cache: &cache,
                 observe: &observe,
+                sql_world: Some(&sql_world),
             }),
         )
     }

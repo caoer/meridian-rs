@@ -160,10 +160,9 @@ fn regular_file_without_symlinks(canonical: &Path, rel: &Path) -> bool {
     true
 }
 
-/// True iff `rel` is a member of `engine`, its current regular-file bytes on
-/// disk match `engine.leaves[rel]` byte-for-byte, and the workspace's domain
-/// config has not changed relative to `engine.leaves`.
-fn named_doc_matches_engine(canonical: &Path, rel: &Path, engine: &WorkspaceEngine) -> bool {
+/// True iff `rel` is a member of `engine` and its current regular-file bytes
+/// on disk match `engine.leaves[rel]` byte-for-byte.
+fn file_matches_engine_leaf(canonical: &Path, rel: &Path, engine: &WorkspaceEngine) -> bool {
     let Some(expected_leaf) = engine.leaves.get(rel) else {
         return false;
     };
@@ -173,7 +172,14 @@ fn named_doc_matches_engine(canonical: &Path, rel: &Path, engine: &WorkspaceEngi
     let Ok(bytes) = std::fs::read(canonical.join(rel)) else {
         return false;
     };
-    if model::leaf_digest(&bytes) != *expected_leaf {
+    model::leaf_digest(&bytes) == *expected_leaf
+}
+
+/// True iff `rel` is a member of `engine`, its current regular-file bytes on
+/// disk match `engine.leaves[rel]` byte-for-byte, and the workspace's domain
+/// config has not changed relative to `engine.leaves`.
+fn named_doc_matches_engine(canonical: &Path, rel: &Path, engine: &WorkspaceEngine) -> bool {
+    if !file_matches_engine_leaf(canonical, rel, engine) {
         return false;
     }
     if canonical
@@ -199,6 +205,17 @@ fn named_doc_matches_engine(canonical: &Path, rel: &Path, engine: &WorkspaceEngi
     }
 }
 
+/// Whether a named-document read colours claim-link pins from other records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NamedReadPins {
+    /// `cat`, `extract`, and `toc` colour no pins, so they never inspect pin
+    /// targets on disk.
+    Skip,
+    /// `read` colours lock-block pins against their target documents, so
+    /// every ambient pin target must still match `engine.leaves` on disk.
+    CheckTargets,
+}
+
 /// One workspace's open SQL cache and the tick of its last use.
 #[derive(Debug)]
 struct SqlHandle {
@@ -218,6 +235,15 @@ pub struct Registry {
     /// (insert, remove, the reap sweep) and SHARED for adoption — see [`Slot`].
     inner: RwLock<HashMap<PathBuf, Slot>>,
     engines: RwLock<HashMap<PathBuf, Arc<WorkspaceEngine>>>,
+    /// The order of currency observations: every pass takes the next number
+    /// under its memo's lock, so for one workspace a higher number saw the
+    /// same or a later disk state.
+    observations: AtomicU64,
+    /// Per workspace, the newest observation the resident engine was built
+    /// at or found current by. Taken only under `engines`: a rebuild whose
+    /// pass is older never installs over it, so a corpus that returns to an
+    /// earlier fold (v1 → v2 → v1) keeps the v1 a later pass validated.
+    validated: Mutex<HashMap<PathBuf, u64>>,
     /// U20b delta plane, one ring per workspace — created on first use,
     /// dropped on idle-reap like [`Self::engines`]. S6: key is canonical
     /// path (not a global ring).
@@ -243,6 +269,10 @@ pub struct Registry {
     /// run-observation-unification) without holding the map — and so one
     /// workspace's pass never serializes another's.
     domain_caches: Mutex<HashMap<PathBuf, Arc<Mutex<fs::DomainCache>>>>,
+    /// Per-workspace mirrors of [`fs::DomainCache::served_mirror`], published
+    /// and dropped alongside [`Self::domain_caches`] so a named read can stamp
+    /// the chain's current head without waiting on the memo mutex.
+    served_mirrors: Mutex<HashMap<PathBuf, Arc<RwLock<Option<model::MerkleRoot>>>>>,
     /// The §6.4 event feed per workspace (kernel watcher + registry-held
     /// dirty set). Registration-lifetime (kimi D1), bounded by the resident
     /// budget: created with the workspace's first resident state, kept
@@ -340,6 +370,17 @@ pub struct Registry {
     /// Singleflight flights for out-of-domain link fallback index walks/patches
     /// per workspace.
     exclusion_flights: PlaneFlights<fs::domain::FallbackIndex>,
+    /// Strictly-linearizable wave singleflight for read-plane currency floor
+    /// sweeps (`currency.floor.*`) so N concurrent callers on a vouch miss
+    /// (e.g. `cookie_unproven`) coalesce into at most two unlocked sweeps
+    /// instead of forming a `memo.wait` mutex convoy.
+    floor_flights: WaveFlights<CacheKey, model::MerkleRoot>,
+    /// Strictly-linearizable wave singleflight for `.base` walks when the
+    /// cookie barrier is unproven or absent.
+    base_unproven_flights: WaveFlights<fs::domain::Domain, Arc<fs::base::BaseSnapshot>>,
+    /// Strictly-linearizable wave singleflight for out-of-domain exclusion
+    /// index walks when the cookie barrier is unproven or absent.
+    exclusion_unproven_flights: WaveFlights<fs::domain::Domain, Arc<fs::domain::FallbackIndex>>,
     /// Self-handle for the background rebuild thread the cold gate spawns.
     /// Dead (`Weak::new()`) on a bare [`Registry::new`] — the in-process
     /// lane (`in_process_registry`: the CLI direct lane and fixtures), where
@@ -440,6 +481,11 @@ pub struct Registry {
     /// announces itself and parks before running the walk or patch.
     #[cfg(test)]
     pub(crate) pause_in_exclusion_walk: WorkspaceGate,
+    /// Test-only gate: the named workspace's currency-floor sweep leader
+    /// announces itself and parks after releasing the memo mutex, before
+    /// running the unlocked disk walk.
+    #[cfg(test)]
+    pub(crate) pause_in_floor_sweep: WorkspaceGate,
     /// Test-only: what [`Self::stream_ordered`] answers. It starts at the
     /// platform's [`feed::STREAM_ORDERED`].
     #[cfg(test)]
@@ -504,6 +550,17 @@ struct WarmFlights {
     live: HashMap<(PathBuf, String), u64>,
     /// The id the newest flight took.
     last: u64,
+}
+
+/// One currency pass ([`Registry::currency_pass`]): the root it took, whether
+/// the feed vouched it, the caller's answer folded under the same memo lock,
+/// the memo it refreshed, and its place in the observation order.
+struct CurrencyPass<R> {
+    root: model::MerkleRoot,
+    vouched: bool,
+    answer: R,
+    cache: Arc<Mutex<fs::DomainCache>>,
+    observation: u64,
 }
 
 /// What [`Registry::enter_warm_flight`] tells a caller that missed at
@@ -700,6 +757,284 @@ impl<T> PlaneFlights<T> {
     }
 }
 
+/// Identity key for a workspace's shared [`fs::DomainCache`] mutex slot inside
+/// [`Registry::floor_flights`]. Uses [`Weak`] so completed wave records never
+/// pin an evicted or retired memo in memory while staying ABA-free.
+#[derive(Clone)]
+struct CacheKey(Weak<Mutex<fs::DomainCache>>);
+
+impl std::fmt::Debug for CacheKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("CacheKey").field(&self.0.as_ptr()).finish()
+    }
+}
+
+impl PartialEq for CacheKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0) && self.0.strong_count() > 0
+    }
+}
+
+/// Strictly-linearizable wave single-flight coordinator, keyed per workspace.
+///
+/// Unlike an epoch-checked [`PlaneFlights`] (which requires a `Seen` cookie
+/// barrier to prove no change occurred since the flight began), a wave flight
+/// stays strictly linearizable with NO trusted event stream (e.g. during
+/// `cookie_unproven` or without a live feed):
+///
+/// - Each caller takes a monotonic arrival `ticket` before waiting.
+/// - When no wave is active, the leader starts a wave with
+///   `start_ticket = state.next_ticket` BEFORE beginning disk I/O.
+/// - Any caller with `my_ticket <= slot.start_ticket` and matching `key`
+///   arrived before that wave's disk scan started, so adopting its result
+///   cannot serve a stale read.
+/// - Any caller with `my_ticket > slot.start_ticket` waits for the active wave
+///   to finish, then coalesces into the next wave together with every other
+///   caller that arrived during the first wave.
+#[derive(Debug)]
+struct WaveFlights<K, V> {
+    workspaces: Mutex<HashMap<PathBuf, Arc<WaveCoord<K, V>>>>,
+    #[cfg(test)]
+    waits: AtomicU64,
+}
+
+impl<K, V> Default for WaveFlights<K, V> {
+    fn default() -> Self {
+        Self {
+            workspaces: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            waits: AtomicU64::new(0),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct WaveCoord<K, V> {
+    state: Mutex<WaveState<K, V>>,
+    changed: Condvar,
+}
+
+impl<K, V> Default for WaveCoord<K, V> {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(WaveState {
+                next_ticket: 0,
+                waiters: 0,
+                running: None,
+                last_completed: None,
+            }),
+            changed: Condvar::new(),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct WaveState<K, V> {
+    next_ticket: u64,
+    waiters: usize,
+    running: Option<Arc<WaveSlot<K, V>>>,
+    last_completed: Option<Arc<WaveSlot<K, V>>>,
+}
+
+#[derive(Debug)]
+struct WaveSlot<K, V> {
+    key: K,
+    start_ticket: u64,
+    outcome: std::sync::OnceLock<Option<V>>,
+}
+
+enum WaveEntry<K: PartialEq + Clone, V: Clone> {
+    Lead(WaveGuard<K, V>),
+    Adopted(V),
+    RunDirect,
+}
+
+struct WaveGuard<K: PartialEq + Clone, V: Clone> {
+    coord: Arc<WaveCoord<K, V>>,
+    slot: Arc<WaveSlot<K, V>>,
+    finished: bool,
+}
+
+impl<K: PartialEq + Clone, V: Clone> WaveGuard<K, V> {
+    fn finish(mut self, value: V) {
+        self.finished = true;
+        let displaced = {
+            let mut s = self
+                .coord
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let _ = self.slot.outcome.set(Some(value));
+            if s.running
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, &self.slot))
+            {
+                s.running = None;
+            }
+            let displaced = if s.waiters > 0 {
+                s.last_completed.replace(Arc::clone(&self.slot))
+            } else {
+                s.last_completed.take()
+            };
+            self.coord.changed.notify_all();
+            displaced
+        };
+        drop(displaced);
+    }
+}
+
+impl<K: PartialEq + Clone, V: Clone> Drop for WaveGuard<K, V> {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let displaced = {
+            let mut s = self
+                .coord
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let _ = self.slot.outcome.set(None);
+            if s.running
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, &self.slot))
+            {
+                s.running = None;
+            }
+            let displaced = if s.waiters == 0 && s.running.is_none() {
+                s.last_completed.take()
+            } else {
+                None
+            };
+            self.coord.changed.notify_all();
+            displaced
+        };
+        drop(displaced);
+    }
+}
+
+impl<K: PartialEq + Clone, V: Clone> WaveFlights<K, V> {
+    fn coord_for(&self, workspace: &Path) -> Arc<WaveCoord<K, V>> {
+        let mut map = self
+            .workspaces
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(
+            map.entry(workspace.to_path_buf())
+                .or_insert_with(|| Arc::new(WaveCoord::default())),
+        )
+    }
+
+    fn finish_waiter(
+        mut s: std::sync::MutexGuard<'_, WaveState<K, V>>,
+        entry: WaveEntry<K, V>,
+    ) -> WaveEntry<K, V> {
+        s.waiters -= 1;
+        let displaced = if s.waiters == 0 && s.running.is_none() {
+            s.last_completed.take()
+        } else {
+            None
+        };
+        drop(s);
+        drop(displaced);
+        entry
+    }
+
+    fn enter_or_wait(&self, workspace: &Path, key: K, wait_phase: &'static str) -> WaveEntry<K, V> {
+        let coord = self.coord_for(workspace);
+        let mut s = coord.state.lock().unwrap_or_else(PoisonError::into_inner);
+        s.next_ticket = s.next_ticket.wrapping_add(1);
+        let my_ticket = s.next_ticket;
+        s.waiters += 1;
+        let mut waited_for_mismatch = false;
+        loop {
+            if let Some(done) = s.last_completed.as_ref()
+                && done.start_ticket >= my_ticket
+                && done.key == key
+                && let Some(Some(value)) = done.outcome.get()
+            {
+                let value = value.clone();
+                return Self::finish_waiter(s, WaveEntry::Adopted(value));
+            }
+            if let Some(running) = s.running.clone() {
+                let covers_me = running.start_ticket >= my_ticket && running.key == key;
+                #[cfg(test)]
+                self.waits.fetch_add(1, Ordering::SeqCst);
+                let waiting = timing::op::phase(wait_phase);
+                s = coord
+                    .changed
+                    .wait_while(s, |st| {
+                        st.running
+                            .as_ref()
+                            .is_some_and(|cur| Arc::ptr_eq(cur, &running))
+                    })
+                    .unwrap_or_else(PoisonError::into_inner);
+                waiting.stop();
+                if covers_me {
+                    let entry = match running.outcome.get().and_then(Option::as_ref) {
+                        Some(value) => WaveEntry::Adopted(value.clone()),
+                        None => WaveEntry::RunDirect,
+                    };
+                    return Self::finish_waiter(s, entry);
+                }
+                if running.key != key {
+                    if waited_for_mismatch {
+                        return Self::finish_waiter(s, WaveEntry::RunDirect);
+                    }
+                    waited_for_mismatch = true;
+                }
+                continue;
+            }
+            let slot = Arc::new(WaveSlot {
+                key,
+                start_ticket: s.next_ticket,
+                outcome: std::sync::OnceLock::new(),
+            });
+            s.running = Some(Arc::clone(&slot));
+            return Self::finish_waiter(
+                s,
+                WaveEntry::Lead(WaveGuard {
+                    coord: Arc::clone(&coord),
+                    slot,
+                    finished: false,
+                }),
+            );
+        }
+    }
+
+    fn clear_completed(&self) {
+        let coords: Vec<Arc<WaveCoord<K, V>>> = self
+            .workspaces
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect();
+        let mut dropped = Vec::with_capacity(coords.len());
+        for coord in coords {
+            let prev = coord
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .last_completed
+                .take();
+            if let Some(prev) = prev {
+                dropped.push(prev);
+            }
+        }
+        drop(dropped);
+    }
+
+    fn remove(&self, workspace: &Path) {
+        let removed = self
+            .workspaces
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(workspace);
+        drop(removed);
+    }
+}
+
 /// What the §3.2 cold gate tells a serving door to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ColdGate {
@@ -889,6 +1224,7 @@ fn apply_pending(
         return None;
     }
     let root = fs::WorkspaceRoot(workspace.to_path_buf());
+    let was_pending_all = matches!(pending, feed::Pending::All(_));
     let outcome = feed::apply(&root, memo, pending);
     match &outcome {
         feed::Applied::Members(0) => {}
@@ -899,18 +1235,11 @@ fn apply_pending(
                 workspace.display()
             );
         }
-        feed::Applied::Reset => {
-            timing::say!(
-                "feed: apply-time I/O failure for {} — resident memo reset, next \
-                 pass re-reads the corpus",
-                workspace.display()
-            );
-        }
         feed::Applied::Sweep(cause) => {
-            // Apply-born sweeps (§6.7 domain-config) get their probe-surface
-            // record here — a taken `Pending::All` was already recorded by
-            // its own collapse.
-            if matches!(cause, feed::RescanCause::DomainConfig) {
+            // Apply-born sweeps (§6.7 domain-config, an unreadable member, or
+            // removed-prefix DIRTY_CAP overflow) get their probe-surface record here — a taken
+            // `Pending::All` was already recorded by its own collapse.
+            if !was_pending_all {
                 feed.note_rescan(*cause);
             }
             timing::say!(
@@ -976,7 +1305,7 @@ pub(crate) enum FloorTrigger {
     /// The cookie was refused by construction
     /// ([`feed::CookieOutcome::Refused`]): the rel would enter the hash domain.
     CookieRefused,
-    /// The applied set collapsed doubt (`Reset` / `Sweep` / `Rebaselined`).
+    /// The applied set collapsed doubt (`Sweep` / `Rebaselined`).
     Collapse,
     /// The §6.2 close does not hold the memo trusted.
     Untrusted,
@@ -1478,14 +1807,22 @@ fn resident_update(
         let minted = memo.overlay_root().ok();
         (memo.leaf_delta(previous.leaves), minted)
     };
-    crate::residency::catalog::update(
+    // A generation with no resident prior is the cold build, the host's
+    // `corpus.build` (`docs/status.md` § The timing mode).
+    let building = prior.is_none().then(|| timing::phase("corpus.build"));
+    let generation = crate::residency::catalog::update(
         root,
         &previous,
         &moves,
         fresh_root.as_ref(),
         &host.controller,
         &host.store,
-    )
+    );
+    // A failed build completed no phase.
+    if let (Some(building), Ok(_)) = (building, &generation) {
+        building.stop();
+    }
+    generation
 }
 
 impl Registry {
@@ -1504,6 +1841,8 @@ impl Registry {
             inner: RwLock::new(inner),
             // Cold: no engines; first `warm_or_build` rebuilds from disk.
             engines: RwLock::new(HashMap::new()),
+            observations: AtomicU64::new(0),
+            validated: Mutex::new(HashMap::new()),
             // Cold: no rings; a pre-restart cursor dies on its instance ⇒
             // `root_unknown` (§7.1, B-01).
             rings: Mutex::new(HashMap::new()),
@@ -1512,6 +1851,7 @@ impl Registry {
             prewarm_signatures: Mutex::new(HashMap::new()),
             // Cold: no memo; the first currency pass reads every member once.
             domain_caches: Mutex::new(HashMap::new()),
+            served_mirrors: Mutex::new(HashMap::new()),
             // Cold: feeds start with the first resident state per workspace.
             feeds: Mutex::new(HashMap::new()),
             cold_entries: Mutex::new(HashMap::new()),
@@ -1545,6 +1885,9 @@ impl Registry {
             warm_flights_done: Condvar::new(),
             base_flights: PlaneFlights::default(),
             exclusion_flights: PlaneFlights::default(),
+            floor_flights: WaveFlights::default(),
+            base_unproven_flights: WaveFlights::default(),
+            exclusion_unproven_flights: WaveFlights::default(),
             // Dead on the in-process lane; `new_shared` (the daemon) binds it.
             myself: Weak::new(),
             state,
@@ -1574,6 +1917,8 @@ impl Registry {
             pause_in_base_walk: Mutex::new(None),
             #[cfg(test)]
             pause_in_exclusion_walk: Mutex::new(None),
+            #[cfg(test)]
+            pause_in_floor_sweep: Mutex::new(None),
             #[cfg(test)]
             stream_ordered: AtomicBool::new(feed::STREAM_ORDERED),
         }
@@ -2086,8 +2431,8 @@ impl Registry {
     }
 
     /// Close this daemon's residency store against further writes and remove
-    /// its backing directory immediately (used when a successor aborts before
-    /// taking over).
+    /// its backing directory immediately: a successor that aborts before taking
+    /// over, and a resident that handed over, as it exits.
     pub(crate) fn abort_residency_store(&self) {
         if let Some(host) = &self.residency {
             host.store.abort();
@@ -2195,6 +2540,9 @@ impl Registry {
         for feed in feeds {
             feed.clear_secondary_caches();
         }
+        self.floor_flights.clear_completed();
+        self.base_unproven_flights.clear_completed();
+        self.exclusion_unproven_flights.clear_completed();
         self.charge_floor();
         let trimmed_allocator = crate::trim_allocator();
         crate::protocol::TrimReport {
@@ -2376,15 +2724,18 @@ impl Registry {
     /// moved, and nothing served is stamped with a root its own build did
     /// not fold.
     ///
-    /// Concurrent rebuilds of one workspace are WITNESS-GUARDED: a rebuild
-    /// records what was resident when it judged the rebuild necessary, and
-    /// its insert lands only while the resident engine is still exactly that
-    /// witness. A build that lost the race never replaces the winner blind —
-    /// the pass goes around: it re-derives freshness from disk and either
-    /// adopts the resident (fingerprints equal) or rebuilds again. The
-    /// resident engine therefore never regresses to an older corpus state.
-    /// No clock ordering decides freshness — every comparison is between
-    /// fingerprints, each the fold of a build's own leaf set.
+    /// Concurrent rebuilds of one workspace are WITNESS-GUARDED and
+    /// OBSERVATION-ORDERED: a rebuild records what was resident when it
+    /// judged the rebuild necessary, and its insert lands only while the
+    /// resident engine is still exactly that witness AND no currency pass
+    /// newer than the rebuild's own has built or found current the resident
+    /// engine. A build that lost either race never replaces the resident
+    /// blind — the pass goes around: it re-derives freshness from disk and
+    /// either adopts the resident (fingerprints equal) or rebuilds again.
+    /// The witness alone cannot tell "v1, never moved" from "v1 again after
+    /// v2", so a corpus that returns to an earlier fold (v1 → v2 → v1) is
+    /// told apart by the order of the passes, never by a clock. The resident
+    /// engine therefore never regresses to an older corpus state.
     ///
     /// Callers that miss at ONE fingerprint share one rebuild
     /// (`enter_warm_flight`, merkle-spec §6.8): the first runs the pass, the
@@ -2405,12 +2756,7 @@ impl Registry {
     /// resident one its currency pass found at the fold it took, or the one
     /// it built at that fold. A caller that owes an answer current with this
     /// call (`sql`, wire-contract § A.11 entry currency) answers from THIS
-    /// generation, never from a later look at the engines map. The rebuild
-    /// guard below compares content fingerprints, so when the corpus returns
-    /// to an earlier fold (v1 → v2 → v1) a rebuild parked at v2 lands over a
-    /// resident v1 that a later call has just validated against disk, and the
-    /// map then holds a generation older than that call's fold until the next
-    /// warm.
+    /// generation, never from a later look at the engines map.
     ///
     /// # Errors
     /// As [`Self::warm_or_build`].
@@ -2437,9 +2783,11 @@ impl Registry {
         // Arm first: on a workspace with no published memo this borrow runs
         // the cold entry — the checkpoint restore and the feed — so the
         // currency pass below finds a live feed and can vouch instead of
-        // flooring as `no_feed` over a memo the restore already proved. The
-        // handle is dropped, never read: the rebuild reads the pass's memo.
-        drop(self.domain_cache(&canonical));
+        // flooring as `no_feed` over a memo the restore already proved. When
+        // already published, skip the redundant memo lock.
+        if self.published_memo(&canonical).is_none() {
+            drop(self.domain_cache(&canonical));
+        }
         loop {
             // Cheap half (no parse, and no re-read of anything that did not
             // move): the workspace's current content hash at the §6.7 vouched
@@ -2465,8 +2813,12 @@ impl Registry {
             // and a borrow taken before the pass can be that memo, unswept —
             // its leaves are the old root's, and a delta read from it builds
             // the old corpus under the new root's name.
-            let (fingerprint, _vouched, (), cache) =
-                self.currency_pass(&canonical, DOOR_COOKIE_TIMEOUT, |_| ())?;
+            let CurrencyPass {
+                root: fingerprint,
+                cache,
+                observation,
+                ..
+            } = self.currency_pass(&canonical, DOOR_COOKIE_TIMEOUT, |_| ())?;
 
             // Warm + unchanged → done. Nothing is copied out of the memo on
             // this path: it is the hot one, and a 20k-entry clone per currency
@@ -2480,6 +2832,7 @@ impl Registry {
                 if let Some(engine) = engines.get(&canonical)
                     && engine.at_fingerprint == fingerprint
                 {
+                    self.validate(&canonical, observation);
                     let outcome = match parsed {
                         None => WarmOutcome::Reused,
                         Some(docs) => WarmOutcome::Built { docs },
@@ -2518,6 +2871,7 @@ impl Registry {
                 let engines = self.engines.read().unwrap_or_else(PoisonError::into_inner);
                 match engines.get(&canonical) {
                     Some(engine) if engine.at_fingerprint == fingerprint => {
+                        self.validate(&canonical, observation);
                         let outcome = match parsed {
                             None => WarmOutcome::Reused,
                             Some(docs) => WarmOutcome::Built { docs },
@@ -2550,7 +2904,12 @@ impl Registry {
             let engine = if let Some(host) = &self.residency {
                 let update = self.resident_pass(host, &root, prior.as_deref(), &cache)?;
                 parsed = Some(update.parsed);
-                WorkspaceEngine::resident(update)
+                match prior.as_deref() {
+                    Some(prior) if prior.resident_prior().is_some() => {
+                        WorkspaceEngine::resident_after(prior, update)
+                    }
+                    _ => WorkspaceEngine::resident(update),
+                }
             } else if let Some(previous) = previous {
                 // The movers against the prior's leaf set AND the root
                 // minted for the memo's set under ONE lock hold (merkle-spec
@@ -2610,7 +2969,7 @@ impl Registry {
                     // state — keeping it IS this build, delivered.
                     return Ok((WarmOutcome::Built { docs: docs_parsed }, Arc::clone(same)));
                 }
-                if resident == witness {
+                if resident == witness && self.validate(&canonical, observation) {
                     let engine = Arc::new(engine);
                     let replaced = engines.insert(canonical.clone(), Arc::clone(&engine));
                     drop(engines);
@@ -2636,9 +2995,32 @@ impl Registry {
                     return Ok((WarmOutcome::Built { docs: docs_parsed }, engine));
                 }
             }
-            // The resident engine moved while this pass was off the lock: a
-            // concurrent rebuild landed, and this build may be the older disk
-            // state. Never regress on a guess — go around and re-derive.
+            // The resident engine moved while this pass was off the lock — a
+            // concurrent rebuild landed — or a later pass found it current: in
+            // both cases this build may be the older disk state. Never regress
+            // on a guess — go around and re-derive.
+        }
+    }
+
+    /// Record that the resident engine of `canonical` stands on
+    /// `observation`, when that is newer than what it stood on: true when
+    /// it was. Called under `engines`, so a rebuild's install guard and a
+    /// warm hit's validation are ordered against each other.
+    fn validate(&self, canonical: &Path, observation: u64) -> bool {
+        let mut validated = self
+            .validated
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match validated.get_mut(canonical) {
+            Some(at) if *at >= observation => false,
+            Some(at) => {
+                *at = observation;
+                true
+            }
+            None => {
+                validated.insert(canonical.to_path_buf(), observation);
+                true
+            }
         }
     }
 
@@ -2722,79 +3104,131 @@ impl Registry {
         engines.get(canonical).cloned()
     }
 
-    /// Return the last vouched resident engine for a named-document read
-    /// (`toc`, `cat`, `extract`, `read`) while a batch apply or corpus rebuild
-    /// is active (or a large pending batch is queued on the live feed),
-    /// provided the named document and domain config still match that engine's
-    /// vouched leaf digests byte-for-byte on disk.
+    /// Return the resident engine and the chain's current head root for a
+    /// named-document read (`toc`, `cat`, `extract`, `read`) whenever the
+    /// named document, `meridian/domain.md`, and (for `read`) any ambient pin
+    /// targets match `engine.leaves` byte-for-byte on disk — regardless of
+    /// feed doubt, guard currency, or whether a batch apply is active.
     ///
-    /// Returns `None` whenever the read must see the apply:
+    /// Returns `None` whenever the read must run the full currency pass:
     /// - no resident engine (cold or reaped workspace)
-    /// - the live feed has an unabsorbed doubt collapse, or the memo's guard
-    ///   currency is untrusted when observable (so Law A-3c floor checks run)
-    /// - neither an active memo hold, an active warm flight, nor a large
-    ///   pending dirty-path batch (`>= BATCH_APPLY_THRESHOLD`)
     /// - the named document is absent from `engine.leaves`, is no longer a
     ///   regular file with no symlink ancestors, or its on-disk bytes differ
     ///   from `engine.leaves[rel]`
     /// - `meridian/domain.md` changed/appeared/vanished relative to
     ///   `engine.leaves`, or a legacy `mdfs_config.yaml` is present on disk
+    /// - `pins` is [`NamedReadPins::CheckTargets`] and any ambient pin target
+    ///   of `rel` is unresolved in `engine.index` or differs from
+    ///   `engine.leaves` on disk
     ///
-    /// When a large batch is pending on the feed and no apply or rebuild is
-    /// already running, kicks a single-flight background warm so the apply
-    /// lands off this read's thread. If no background substrate is bound
-    /// (in-process lane), returns `None` so the caller runs the refresh.
-    pub(crate) fn vouched_engine_during_batch(
+    /// The returned [`wire::Root`] is the workspace chain's current head
+    /// (from the memo when free, else its lock-free-to-the-memo mirror,
+    /// falling back to `engine.at_fingerprint`), so a reply served from memory
+    /// after an acknowledged write elsewhere stamps the head the write door
+    /// compares.
+    ///
+    /// When a large batch (`>= BATCH_APPLY_THRESHOLD`) is pending on the live
+    /// feed and no apply or rebuild is running, kicks a single-flight
+    /// background warm off this read's thread.
+    pub(crate) fn vouched_engine_for_named_read(
         &self,
         canonical: &Path,
         rel: &Path,
-    ) -> Option<Arc<WorkspaceEngine>> {
+        pins: NamedReadPins,
+    ) -> Option<(Arc<WorkspaceEngine>, wire::Root)> {
         let engine = self.engine_snapshot(canonical)?;
-        let (memo_busy, batch_pending) = match self.published_memo(canonical) {
+        if !named_doc_matches_engine(canonical, rel, &engine) {
+            return None;
+        }
+        if matches!(pins, NamedReadPins::CheckTargets)
+            && !self.pin_targets_match_engine(canonical, rel, &engine)
+        {
+            return None;
+        }
+        let (memo_busy, batch_pending, head_root) = match self.published_memo(canonical) {
             Some((cache, feed)) => {
-                if feed.as_deref().is_some_and(feed::WorkspaceFeed::in_doubt) {
-                    return None;
-                }
-                let busy = match cache.try_lock() {
-                    Ok(memo) => {
-                        if !matches!(memo.guard_currency(), fs::stable::GuardCurrency::Trusted) {
-                            return None;
-                        }
-                        false
-                    }
+                let (busy, memo_head) = match cache.try_lock() {
+                    Ok(memo) => (false, memo.served_cached().cloned()),
                     Err(std::sync::TryLockError::Poisoned(e)) => {
                         let memo = e.into_inner();
-                        if !matches!(memo.guard_currency(), fs::stable::GuardCurrency::Trusted) {
-                            return None;
-                        }
-                        false
+                        (false, memo.served_cached().cloned())
                     }
-                    Err(std::sync::TryLockError::WouldBlock) => true,
+                    Err(std::sync::TryLockError::WouldBlock) => (true, None),
                 };
                 let pending = feed
                     .as_ref()
                     .is_some_and(|f| f.has_batch_pending(BATCH_APPLY_THRESHOLD));
-                (busy, pending)
+                let head = memo_head.or_else(|| self.mirrored_head(canonical));
+                (busy, pending, head)
             }
-            None => (false, false),
+            None => (false, false, self.mirrored_head(canonical)),
         };
-        let rebuild_in_flight = {
-            let flights = self
-                .warm_flights
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            flights.live.keys().any(|(ws, _)| ws == canonical)
+        if batch_pending && !memo_busy {
+            let rebuild_in_flight = {
+                let flights = self
+                    .warm_flights
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                flights.live.keys().any(|(ws, _)| ws == canonical)
+            };
+            if !rebuild_in_flight {
+                let _ = self.kick_batch_warm(canonical);
+            }
+        }
+        let head = head_root.unwrap_or_else(|| engine.at_fingerprint.clone());
+        Some((engine, wire::Root(head.0)))
+    }
+
+    /// Latest folded root mirrored off the workspace memo, read without
+    /// acquiring the memo mutex.
+    fn mirrored_head(&self, workspace: &Path) -> Option<model::MerkleRoot> {
+        let mirror = self
+            .served_mirrors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(workspace)
+            .cloned()?;
+        mirror
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// True iff every ambient pin target `rel`'s lock block references for
+    /// claim-link colouring resolves in `engine` and matches `engine.leaves`
+    /// byte-for-byte on disk. On an unordered stream, sights any mismatched
+    /// target before returning `false` so the fall-through pass absorbs it.
+    fn pin_targets_match_engine(
+        &self,
+        canonical: &Path,
+        rel: &Path,
+        engine: &WorkspaceEngine,
+    ) -> bool {
+        let Some(rel_str) = rel.to_str() else {
+            return false;
         };
-        if !(memo_busy || rebuild_in_flight || batch_pending) {
-            return None;
+        if model::catalog::DocumentCatalog::revision(engine, rel_str).is_none() {
+            return true;
         }
-        if !named_doc_matches_engine(canonical, rel, &engine) {
-            return None;
+        let Ok(Some(lease)) = model::catalog::DocumentCatalog::pin_read(engine, rel_str) else {
+            return false;
+        };
+        let Ok(doc) = lease.document() else {
+            return false;
+        };
+        let Some(targets) =
+            wire_serve::read::ambient_pin_targets(&engine.index, engine, rel_str, doc)
+        else {
+            return false;
+        };
+        for target in &targets {
+            let target_rel = Path::new(target);
+            if !file_matches_engine_leaf(canonical, target_rel, engine) {
+                self.sight_named(canonical, target_rel);
+                return false;
+            }
         }
-        if batch_pending && !memo_busy && !rebuild_in_flight && !self.kick_batch_warm(canonical) {
-            return None;
-        }
-        Some(engine)
+        true
     }
 
     /// Kick a single-flight background `warm_or_build` for `canonical` so a
@@ -3087,10 +3521,36 @@ impl Registry {
         Ok(self.patched_cache_within(workspace, Some(budget))?.0)
     }
 
+    /// The write door's bounded memo borrow (C1 Option 1, SA R2714): enters
+    /// the workspace if cold, binds/unbinds stamps to the live ring under a
+    /// bounded memo lock, and does **not** drain or apply pending feed events
+    /// (so an untrusted or rebaselining feed never forces a whole-tree walk on
+    /// a named write).
+    ///
+    /// # Errors
+    /// [`io::ErrorKind::WouldBlock`] when the memo stayed held, or the
+    /// workspace's cold entry was still running, for `budget`.
+    pub fn write_door_cache_within(
+        &self,
+        workspace: &Path,
+        budget: Duration,
+    ) -> io::Result<Arc<Mutex<fs::DomainCache>>> {
+        Ok(self.cache_within(workspace, Some(budget), false)?.0)
+    }
+
+    /// Unbounded variant of [`Self::write_door_cache_within`] for in-script
+    /// live writes and tests that do not carry a per-op memo budget.
+    #[must_use]
+    pub fn write_door_cache(&self, workspace: &Path) -> Arc<Mutex<fs::DomainCache>> {
+        self.cache_within(workspace, None, false)
+            .unwrap_or_else(|e| unreachable!("an unbounded memo acquisition cannot expire: {e}"))
+            .0
+    }
+
     /// [`Self::domain_cache`] plus the borrow's feed outcome (`None`:
     /// nothing was pending). The currency fast path
     /// ([`Self::currency_refresh`]) needs the distinction — a doubt collapse
-    /// (`Applied::Reset` / `Sweep` / `Rebaselined`) inside the borrow means
+    /// (`Applied::Sweep` / `Rebaselined`) inside the borrow means
     /// the memo just lost its vouched baseline, so no cookie may vouch for
     /// it this pass.
     ///
@@ -3151,17 +3611,21 @@ impl Registry {
         workspace: &Path,
         budget: Option<Duration>,
     ) -> io::Result<(Arc<Mutex<fs::DomainCache>>, Option<feed::Applied>)> {
-        // ONE deadline for the whole call: two waits that each got the full
-        // budget would let the door wait twice over it.
-        let started = Instant::now();
-        let left = || budget.map(|b| b.saturating_sub(started.elapsed()));
-        let (cache, feed) = if let Some(published) = self.published_memo(workspace) {
+        self.cache_within(workspace, budget, true)
+    }
+
+    fn resolve_memo_and_ring(
+        &self,
+        workspace: &Path,
+        left: &dyn Fn() -> Option<Duration>,
+    ) -> io::Result<(Resident, Option<Arc<crate::ring::WorkspaceRing>>)> {
+        let resident = if let Some(published) = self.published_memo(workspace) {
             published
         } else {
             // The cold entry, led or waited on: the slow-op ledger's
             // `memo.enter`.
             let entering = timing::op::phase("memo.enter");
-            let entered = self.resident_memo(workspace, &left);
+            let entered = self.resident_memo(workspace, left);
             entering.stop();
             entered?
         };
@@ -3171,6 +3635,38 @@ impl Registry {
             rings_wait.stop();
             rings.get(workspace).cloned()
         };
+        Ok((resident, ring))
+    }
+
+    fn bind_memo_stamps(memo: &mut fs::DomainCache, ring: Option<Arc<crate::ring::WorkspaceRing>>) {
+        let stamps = timing::op::phase("memo.stamps");
+        match ring {
+            Some(ring) => {
+                if memo.stamp_instance() != Some(ring.instance_str()) {
+                    let instance = ring.instance();
+                    memo.bind_stamps(&instance, Arc::new(move || ring.seq()));
+                }
+            }
+            // No live ring: a binding left here would name a dead epoch
+            // and keep answering for it (the reap false-pass §6.3
+            // outlaws). Unbind — queries degrade to the content-fold
+            // compare until a live epoch rebinds.
+            None => memo.unbind_stamps(),
+        }
+        stamps.stop();
+    }
+
+    fn cache_within(
+        &self,
+        workspace: &Path,
+        budget: Option<Duration>,
+        apply_feed: bool,
+    ) -> io::Result<(Arc<Mutex<fs::DomainCache>>, Option<feed::Applied>)> {
+        // ONE deadline for the whole call: two waits that each got the full
+        // budget would let the door wait twice over it.
+        let started = Instant::now();
+        let left = || budget.map(|b| b.saturating_sub(started.elapsed()));
+        let ((cache, feed), ring) = self.resolve_memo_and_ring(workspace, &left)?;
         // Take-and-apply is ATOMIC under the memo lock: a take that could
         // sit un-applied while another borrower serves would let a §6.4
         // vouched answer miss events its cookie vouches for. Every map lock
@@ -3180,26 +3676,12 @@ impl Registry {
         let mut applied = None;
         {
             let mut memo = fs::lock_within(&cache, left())?;
-            if let Some(feed) = &feed {
+            if apply_feed && let Some(feed) = &feed {
                 let applying = timing::op::phase("memo.apply");
                 applied = apply_pending(workspace, &mut memo, feed);
                 applying.stop();
             }
-            let stamps = timing::op::phase("memo.stamps");
-            match ring {
-                Some(ring) => {
-                    if memo.stamp_instance() != Some(ring.instance_str()) {
-                        let instance = ring.instance();
-                        memo.bind_stamps(&instance, Arc::new(move || ring.seq()));
-                    }
-                }
-                // No live ring: a binding left here would name a dead epoch
-                // and keep answering for it (the reap false-pass §6.3
-                // outlaws). Unbind — queries degrade to the content-fold
-                // compare until a live epoch rebinds.
-                None => memo.unbind_stamps(),
-            }
-            stamps.stop();
+            Self::bind_memo_stamps(&mut memo, ring);
         }
         if let Some(feed) = feed.filter(|feed| feed.root_lost()) {
             self.retire_lost_feed(workspace, &feed, &cache);
@@ -3275,6 +3757,9 @@ impl Registry {
         // map lock.
         drop(memo);
         drop(slot);
+        self.floor_flights.remove(workspace);
+        self.base_unproven_flights.remove(workspace);
+        self.exclusion_unproven_flights.remove(workspace);
     }
 
     /// The workspace's published memo and its live feed, entering the
@@ -3396,6 +3881,7 @@ impl Registry {
             Some((memo, receipt)) => (memo, Some(receipt)),
             None => (fs::DomainCache::with_feed(cell), None),
         };
+        let mirror = memo.served_mirror();
         let cache = Arc::new(Mutex::new(memo));
         let mut feed = None;
         let mut replaced = None;
@@ -3410,6 +3896,10 @@ impl Registry {
                     .domain_caches
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
+                let mut mirrors = self
+                    .served_mirrors
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
                 if let Some(slot) = slot.take() {
                     if let FeedSlot::Live(live) = &slot {
                         feed = Some(Arc::clone(live));
@@ -3417,6 +3907,8 @@ impl Registry {
                     replaced = feeds.insert(workspace.to_path_buf(), slot);
                 }
                 caches.insert(workspace.to_path_buf(), Arc::clone(&cache));
+                mirrors.insert(workspace.to_path_buf(), mirror);
+                drop(mirrors);
                 drop(caches);
                 drop(feeds);
                 if let Some(receipt) = receipt {
@@ -3501,20 +3993,60 @@ impl Registry {
         then: impl FnOnce(&mut fs::DomainCache) -> R,
     ) -> io::Result<(model::MerkleRoot, bool, R)> {
         self.currency_pass(workspace, timeout, then)
-            .map(|(root, vouched, answer, _)| (root, vouched, answer))
+            .map(|pass| (pass.root, pass.vouched, pass.answer))
     }
 
+    /// Maximum unlocked floor-sweep attempts before yielding a retryable
+    /// `WouldBlock` instead of ever holding `Mutex<DomainCache>` across a
+    /// full-corpus disk walk.
+    const MAX_UNLOCKED_SWEEP_ATTEMPTS: usize = 8;
+
     /// [`Self::currency_refresh_with`], also handing back the memo the pass
-    /// refreshed — the one its root describes. After a §6.4 retire that memo
-    /// is no longer the published one, so a caller that reads memo state to
-    /// go with the root (the warm rebuild's leaf delta) takes it from here,
+    /// refreshed — the one its root describes — and the pass's place in the
+    /// observation order ([`Self::observations`]). After a §6.4 retire that
+    /// memo is no longer the published one, so a caller that reads memo state
+    /// to go with the root (the warm rebuild's leaf delta) takes it from here,
     /// never from a borrow of its own.
+    fn run_unlocked_floor_sweep<R>(
+        &self,
+        ws_root: &fs::WorkspaceRoot,
+        cache: &Arc<Mutex<fs::DomainCache>>,
+        then: impl FnOnce(&mut fs::DomainCache) -> R,
+    ) -> io::Result<(model::MerkleRoot, R, u64)> {
+        // Always run disk walks unlocked and retry on baseline invalidation;
+        // never fall back to holding `Mutex<DomainCache>` across a full-corpus
+        // `memo.root(ws_root)` walk, which stalls concurrent readers, write
+        // doors, and seat lookups behind `memo.wait`.
+        for _ in 0..Self::MAX_UNLOCKED_SWEEP_ATTEMPTS {
+            let prep = {
+                let mut memo = fs::lock_memo(cache);
+                let scope = fs::domain::Scope::load(ws_root)?;
+                memo.prepare_root_sweep(ws_root, scope)
+            };
+            let output = prep.run(ws_root)?;
+            #[cfg(test)]
+            park_at(&self.pause_in_floor_sweep, &ws_root.0);
+            let mut memo = fs::lock_memo(cache);
+            if let fs::SweepCommit::Committed(root) = memo.try_commit_root_sweep(output)? {
+                let answer = then(&mut memo);
+                let observation = self.observations.fetch_add(1, Ordering::SeqCst) + 1;
+                drop(memo);
+                return Ok((root, answer, observation));
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "the workspace's floor sweep baseline kept moving under concurrent mutations; \
+             transient — retry",
+        ))
+    }
+
     fn currency_pass<R>(
         &self,
         workspace: &Path,
         timeout: Duration,
         then: impl FnOnce(&mut fs::DomainCache) -> R,
-    ) -> io::Result<(model::MerkleRoot, bool, R, Arc<Mutex<fs::DomainCache>>)> {
+    ) -> io::Result<CurrencyPass<R>> {
         // Both arms are timed FROM ENTRY, because the floor's cost includes
         // everything the vouched path also pays (barrier, take-and-apply,
         // memo borrow) plus the sweep — two spans that started anywhere else
@@ -3528,14 +4060,7 @@ impl Registry {
         // and whether the pass completed.
         let vouched_span = timing::phase("currency.vouched");
         let floor_span = timing::phase("currency.floor");
-        let feed = {
-            let feeds = self.feeds.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(FeedSlot::Live(feed)) = feeds.get(workspace) {
-                Some(Arc::clone(feed))
-            } else {
-                None
-            }
-        };
+        let feed = self.live_feed(workspace);
         // Barrier FIRST, take-and-apply second: `Seen` proves every event
         // before the sentinel write was delivered, so the apply that
         // follows folds in everything this question must see. The wait
@@ -3544,35 +4069,114 @@ impl Registry {
         // The outcome is kept UNCOLLAPSED. `None` is "no live feed" — a cold
         // start; `Unproven` is a two-second timeout under contention. Folding
         // both into one bool is what left the floor's rate unattributable.
-        let cookie = feed.map(|feed| feed.cookie_barrier(workspace, timeout));
-        let (cache, applied) = self.patched_cache(workspace);
-        let mut memo = fs::lock_memo(&cache);
-        let collapse = matches!(
-            applied,
-            Some(feed::Applied::Reset | feed::Applied::Sweep(_) | feed::Applied::Rebaselined(_))
-        );
-        let trigger = match vouch(cookie, collapse, &mut memo) {
-            Ok(root) => {
-                vouched_span.stop();
-                let answer = then(&mut memo);
-                drop(memo);
-                return Ok((root, true, answer, cache));
-            }
-            Err(trigger) => trigger,
+        let cookie = feed
+            .as_ref()
+            .map(|feed| feed.cookie_barrier(workspace, timeout));
+        let ((cache, cache_feed), ring) = self
+            .resolve_memo_and_ring(workspace, &|| None)
+            .unwrap_or_else(|e| unreachable!("an unbounded memo entry cannot expire: {e}"));
+        // Never vouch a newly-entered feed with a `Seen` from a replaced feed,
+        // while preserving `None` (`FloorTrigger::NoFeed`) on cold starts where
+        // no barrier ran.
+        let cookie = match (&feed, &cache_feed) {
+            (Some(barriered), Some(current)) if Arc::ptr_eq(barriered, current) => cookie,
+            (None, _) | (_, None) => None,
+            _ => Some(feed::CookieOutcome::Unproven),
         };
-        // The FALLBACK. A pass that refused is not a pass that RAN — but it is
-        // a pass that was ENTERED, and under I/O pressure the abandoned arm is
-        // the one that grows. Silence there would drop the floor's count
-        // exactly when the floor is being hit hardest, so the refusal reports
-        // under its own name: the two names partition this trigger's entries,
-        // and a `currency.floor` prefix counts every one of them.
+        let trigger = {
+            let mut memo = fs::lock_memo(&cache);
+            let applied = if let Some(feed) = &cache_feed {
+                let applying = timing::op::phase("memo.apply");
+                let applied = apply_pending(workspace, &mut memo, feed);
+                applying.stop();
+                applied
+            } else {
+                None
+            };
+            Self::bind_memo_stamps(&mut memo, ring);
+            let collapse = applied.as_ref().is_some_and(feed::Applied::collapses_doubt);
+            match vouch(cookie, collapse, &mut memo) {
+                Ok(root) => {
+                    vouched_span.stop();
+                    let answer = then(&mut memo);
+                    let observation = self.observations.fetch_add(1, Ordering::SeqCst) + 1;
+                    drop(memo);
+                    if let Some(feed) = cache_feed.filter(|feed| feed.root_lost()) {
+                        self.retire_lost_feed(workspace, &feed, &cache);
+                    }
+                    return Ok(CurrencyPass {
+                        root,
+                        vouched: true,
+                        answer,
+                        cache,
+                        observation,
+                    });
+                }
+                Err(trigger) => trigger,
+            }
+        };
+        if let Some(feed) = cache_feed.filter(|feed| feed.root_lost()) {
+            self.retire_lost_feed(workspace, &feed, &cache);
+        }
+        // The FALLBACK. Coalesced through strictly-linearizable wave
+        // singleflight and run with `Mutex<DomainCache>` released across the
+        // filesystem walk, stat pass, and mover reads so concurrent readers,
+        // write doors, and watch reconciles do not form a `memo.wait` convoy.
+        self.currency_floor_pass(workspace, cache, trigger, floor_span, then)
+    }
+
+    fn currency_floor_pass<R>(
+        &self,
+        workspace: &Path,
+        cache: Arc<Mutex<fs::DomainCache>>,
+        trigger: FloorTrigger,
+        floor_span: timing::Phase,
+        then: impl FnOnce(&mut fs::DomainCache) -> R,
+    ) -> io::Result<CurrencyPass<R>> {
         let (completed, refused) = trigger.currency();
-        match memo.root(&fs::WorkspaceRoot(workspace.to_path_buf())) {
-            Ok(root) => {
+        let ws_root = fs::WorkspaceRoot(workspace.to_path_buf());
+        let cache_key = CacheKey(Arc::downgrade(&cache));
+        let outcome =
+            match self
+                .floor_flights
+                .enter_or_wait(workspace, cache_key, "currency.floor.wait")
+            {
+                WaveEntry::Adopted(_) => {
+                    let mut memo = fs::lock_memo(&cache);
+                    if let Ok(root) = memo.overlay_root() {
+                        let answer = then(&mut memo);
+                        let observation = self.observations.fetch_add(1, Ordering::SeqCst) + 1;
+                        drop(memo);
+                        Ok((root, answer, observation))
+                    } else {
+                        drop(memo);
+                        self.run_unlocked_floor_sweep(&ws_root, &cache, then)
+                    }
+                }
+                WaveEntry::Lead(guard) => {
+                    match self.run_unlocked_floor_sweep(&ws_root, &cache, then) {
+                        Ok(res) => {
+                            guard.finish(res.0.clone());
+                            Ok(res)
+                        }
+                        Err(e) => {
+                            drop(guard);
+                            Err(e)
+                        }
+                    }
+                }
+                WaveEntry::RunDirect => self.run_unlocked_floor_sweep(&ws_root, &cache, then),
+            };
+        match outcome {
+            Ok((root, answer, observation)) => {
                 floor_span.stop_as(completed);
-                let answer = then(&mut memo);
-                drop(memo);
-                Ok((root, false, answer, cache))
+                Ok(CurrencyPass {
+                    root,
+                    vouched: false,
+                    answer,
+                    cache,
+                    observation,
+                })
             }
             Err(e) => {
                 floor_span.stop_as(refused);
@@ -3813,19 +4417,15 @@ impl Registry {
         // WHAT THIS BOUNDS, EXACTLY: this wait plus the barrier's, plus the
         // arm's own `domain_cache_within` budget, cap the door's QUEUEING at
         // 6s — under the caller's 10s per-op deadline. It does NOT bound the
-        // op. The guard taken here is held across the `memo.root()` floor pass
-        // below, which runs on ANY miss — including a barrier that just spent
-        // its full budget without `Seen`, i.e. the contended case — and that
-        // pass is O(corpus): measured 9.5–14.1s at 42,943 files. So a door can
-        // win all three waits and still blow the client's deadline while
-        // WORKING. The ambiguity this bound removes is contention's, not the
-        // floor's (card review by `7f458d05`: two true premises, false
-        // inference — the earlier wording claimed the engine always ends the
-        // call).
+        // op: the floor sweep below is O(corpus), though `Mutex<DomainCache>`
+        // is released across the filesystem walk, stat, and mover-read phase
+        // and re-acquired under the remaining lock budget so concurrent
+        // readers, reconciles, and write doors are never starved behind it.
         //
         // Unlike the arm's entry wait, this one runs INSIDE the D9 write
         // flock, so an unbounded park here also holds the workspace's one
         // write token against every other writer.
+        let lock_wait_started = Instant::now();
         let mut memo = match fs::lock_within(cache, Some(timeout)) {
             Ok(memo) => memo,
             // Refused BEFORE either arm was chosen: the memo lock stayed held
@@ -3847,13 +4447,11 @@ impl Registry {
                 return Err(e);
             }
         };
+        let lock_wait_elapsed = lock_wait_started.elapsed();
         let applied = feed
             .as_ref()
             .and_then(|feed| apply_pending(workspace, &mut memo, feed));
-        let collapse = matches!(
-            applied,
-            Some(feed::Applied::Reset | feed::Applied::Sweep(_) | feed::Applied::Rebaselined(_))
-        );
+        let collapse = applied.as_ref().is_some_and(feed::Applied::collapses_doubt);
         let trigger = if feed.is_some() && !ordered {
             FloorTrigger::StreamUnordered
         } else {
@@ -3865,20 +4463,78 @@ impl Registry {
                 Err(trigger) => trigger,
             }
         };
-        // The FALLBACK, on the write plane. As on the read plane, a refused
-        // pass is not a pass that ran — but it was entered, so it reports
-        // under its own name rather than vanishing.
+        // The FALLBACK, on the write plane. Prepare under the already-held
+        // memo lock, release the mutex across the filesystem walk, stat pass,
+        // and mover reads, then re-acquire within the remaining single lock
+        // budget to commit.
+        Self::door_floor_sweep(
+            workspace,
+            cache,
+            memo,
+            timeout.saturating_sub(lock_wait_elapsed),
+            trigger,
+            floor_span,
+        )
+    }
+
+    fn door_floor_sweep<'a>(
+        workspace: &Path,
+        cache: &'a Arc<Mutex<fs::DomainCache>>,
+        mut memo: std::sync::MutexGuard<'a, fs::DomainCache>,
+        commit_budget: Duration,
+        trigger: FloorTrigger,
+        floor_span: timing::Phase,
+    ) -> io::Result<model::MerkleRoot> {
         let (completed, refused) = trigger.door();
-        match memo.root(&fs::WorkspaceRoot(workspace.to_path_buf())) {
-            Ok(root) => {
-                floor_span.stop_as(completed);
-                Ok(root)
-            }
-            Err(e) => {
-                floor_span.stop_as(refused);
-                Err(e)
+        let ws_root = fs::WorkspaceRoot(workspace.to_path_buf());
+        let mut remaining = commit_budget;
+        for _ in 0..Self::MAX_UNLOCKED_SWEEP_ATTEMPTS {
+            let scope = match fs::domain::Scope::load(&ws_root) {
+                Ok(scope) => scope,
+                Err(e) => {
+                    drop(memo);
+                    floor_span.stop_as(refused);
+                    return Err(e);
+                }
+            };
+            let prep = memo.prepare_root_sweep(&ws_root, scope);
+            drop(memo);
+            let output = match prep.run(&ws_root) {
+                Ok(output) => output,
+                Err(e) => {
+                    floor_span.stop_as(refused);
+                    return Err(e);
+                }
+            };
+            let wait_started = Instant::now();
+            memo = match fs::lock_within(cache, Some(remaining)) {
+                Ok(memo) => memo,
+                Err(e) => {
+                    floor_span.stop_as(refused);
+                    return Err(e);
+                }
+            };
+            remaining = remaining.saturating_sub(wait_started.elapsed());
+            match memo.try_commit_root_sweep(output) {
+                Ok(fs::SweepCommit::Committed(root)) => {
+                    floor_span.stop_as(completed);
+                    return Ok(root);
+                }
+                Ok(fs::SweepCommit::Retry) if !remaining.is_zero() => {}
+                Ok(fs::SweepCommit::Retry) => break,
+                Err(e) => {
+                    floor_span.stop_as(refused);
+                    return Err(e);
+                }
             }
         }
+        drop(memo);
+        floor_span.stop_as(refused);
+        Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "the workspace's floor sweep baseline kept moving under concurrent mutations; \
+             transient — retry",
+        ))
     }
 
     /// The detect cycle's flock-held observation (merkle-spec §6.7, the watch
@@ -3913,10 +4569,7 @@ impl Registry {
         let mut memo =
             fs::lock_within(cache, Some(budget.saturating_sub(started.elapsed()))).ok()?;
         let applied = apply_pending(workspace, &mut memo, &feed);
-        let collapse = matches!(
-            applied,
-            Some(feed::Applied::Reset | feed::Applied::Sweep(_) | feed::Applied::Rebaselined(_))
-        );
+        let collapse = applied.as_ref().is_some_and(feed::Applied::collapses_doubt);
         vouch(Some(cookie), collapse, &mut memo).ok()
     }
 
@@ -4214,6 +4867,41 @@ impl Registry {
     ///
     /// # Errors
     /// The full walk's own error.
+    fn base_walk_unproven(
+        &self,
+        workspace: &Path,
+        root: &fs::WorkspaceRoot,
+        domain: &fs::domain::Domain,
+        feed: Option<&Arc<feed::WorkspaceFeed>>,
+    ) -> io::Result<Arc<fs::base::BaseSnapshot>> {
+        match self.base_unproven_flights.enter_or_wait(
+            workspace,
+            domain.clone(),
+            "base.flight.wait",
+        ) {
+            WaveEntry::Adopted(walk) => Ok(walk),
+            WaveEntry::Lead(guard) => {
+                #[cfg(test)]
+                park_at(&self.pause_in_base_walk, workspace);
+                let epoch = feed.map(|f| f.base_epoch());
+                let walk = Arc::new(fs::base::base_snapshot_under(root, domain)?);
+                if let (Some(feed), Some(epoch)) = (feed, epoch) {
+                    feed.commit_base_full(epoch, domain.clone(), Arc::clone(&walk));
+                }
+                guard.finish(Arc::clone(&walk));
+                Ok(walk)
+            }
+            WaveEntry::RunDirect => {
+                let epoch = feed.map(|f| f.base_epoch());
+                let walk = Arc::new(fs::base::base_snapshot_under(root, domain)?);
+                if let (Some(feed), Some(epoch)) = (feed, epoch) {
+                    feed.commit_base_full(epoch, domain.clone(), Arc::clone(&walk));
+                }
+                Ok(walk)
+            }
+        }
+    }
+
     pub(crate) fn base_walk_with_barrier(
         &self,
         workspace: &Path,
@@ -4221,15 +4909,11 @@ impl Registry {
         barrier: Option<feed::CookieOutcome>,
     ) -> io::Result<Arc<fs::base::BaseSnapshot>> {
         let root = fs::WorkspaceRoot(workspace.to_path_buf());
-        let Some(feed) = self.live_feed(workspace) else {
-            return fs::base::base_snapshot_under(&root, domain).map(Arc::new);
-        };
-        if barrier != Some(feed::CookieOutcome::Seen) {
-            let epoch = feed.base_epoch();
-            let walk = Arc::new(fs::base::base_snapshot_under(&root, domain)?);
-            feed.commit_base_full(epoch, domain.clone(), Arc::clone(&walk));
-            return Ok(walk);
+        let feed = self.live_feed(workspace);
+        if feed.is_none() || barrier != Some(feed::CookieOutcome::Seen) {
+            return self.base_walk_unproven(workspace, &root, domain, feed.as_ref());
         }
+        let feed = feed.expect("checked Some above");
 
         let min_epoch = feed.base_epoch();
         for _ in 0..2 {
@@ -4318,6 +5002,41 @@ impl Registry {
     /// [`Self::cookie_barrier`] verdict: built and patched outside the
     /// `SqlStore` mutex with singleflight so `append_batched` never holds the
     /// store lock across a tree walk.
+    fn exclusion_index_unproven(
+        &self,
+        workspace: &Path,
+        root: &fs::WorkspaceRoot,
+        domain: &fs::domain::Domain,
+        feed: Option<&Arc<feed::WorkspaceFeed>>,
+    ) -> Arc<fs::domain::FallbackIndex> {
+        match self.exclusion_unproven_flights.enter_or_wait(
+            workspace,
+            domain.clone(),
+            "exclusion.flight.wait",
+        ) {
+            WaveEntry::Adopted(index) => index,
+            WaveEntry::Lead(guard) => {
+                #[cfg(test)]
+                park_at(&self.pause_in_exclusion_walk, workspace);
+                let epoch = feed.map(|f| f.exclusion_epoch());
+                let index = Arc::new(fs::domain::build_fallback_index(root, domain));
+                if let (Some(feed), Some(epoch)) = (feed, epoch) {
+                    feed.commit_exclusion_full(epoch, domain.clone(), Arc::clone(&index));
+                }
+                guard.finish(Arc::clone(&index));
+                index
+            }
+            WaveEntry::RunDirect => {
+                let epoch = feed.map(|f| f.exclusion_epoch());
+                let index = Arc::new(fs::domain::build_fallback_index(root, domain));
+                if let (Some(feed), Some(epoch)) = (feed, epoch) {
+                    feed.commit_exclusion_full(epoch, domain.clone(), Arc::clone(&index));
+                }
+                index
+            }
+        }
+    }
+
     pub(crate) fn exclusion_index_with_barrier(
         &self,
         workspace: &Path,
@@ -4325,15 +5044,11 @@ impl Registry {
         barrier: Option<feed::CookieOutcome>,
     ) -> Arc<fs::domain::FallbackIndex> {
         let root = fs::WorkspaceRoot(workspace.to_path_buf());
-        let Some(feed) = self.live_feed(workspace) else {
-            return Arc::new(fs::domain::build_fallback_index(&root, domain));
-        };
-        if barrier != Some(feed::CookieOutcome::Seen) {
-            let epoch = feed.exclusion_epoch();
-            let index = Arc::new(fs::domain::build_fallback_index(&root, domain));
-            feed.commit_exclusion_full(epoch, domain.clone(), Arc::clone(&index));
-            return index;
+        let feed = self.live_feed(workspace);
+        if feed.is_none() || barrier != Some(feed::CookieOutcome::Seen) {
+            return self.exclusion_index_unproven(workspace, &root, domain, feed.as_ref());
         }
+        let feed = feed.expect("checked Some above");
 
         let min_epoch = feed.exclusion_epoch();
         for _ in 0..2 {
@@ -4423,6 +5138,21 @@ impl Registry {
     #[cfg(test)]
     pub(crate) fn exclusion_flight_waits(&self) -> u64 {
         self.exclusion_flights.waits.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn floor_flight_waits(&self) -> u64 {
+        self.floor_flights.waits.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn base_unproven_flight_waits(&self) -> u64 {
+        self.base_unproven_flights.waits.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn exclusion_unproven_flight_waits(&self) -> u64 {
+        self.exclusion_unproven_flights.waits.load(Ordering::SeqCst)
     }
 
     /// The suspicious-only trigger door (pre-merge ruling 3): mark a named
@@ -4845,6 +5575,9 @@ impl Registry {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&key);
+        self.floor_flights.remove(&key);
+        self.base_unproven_flights.remove(&key);
+        self.exclusion_unproven_flights.remove(&key);
         // Kernel-stream release (the feed's Drop) and corpus drops run outside
         // every map lock.
         drop(feed);
@@ -4966,6 +5699,10 @@ impl Registry {
                     .domain_caches
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
+                let mut mirrors = self
+                    .served_mirrors
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
                 let mut stale = Vec::new();
                 for key in &candidates {
                     if matches!(feeds.get(key), Some(FeedSlot::Live(_))) {
@@ -4973,6 +5710,7 @@ impl Registry {
                         continue;
                     }
                     if let Some(cache) = caches.remove(key) {
+                        mirrors.remove(key);
                         demoted.insert(key.clone());
                         stale.push(cache);
                     }
@@ -5275,6 +6013,13 @@ impl Registry {
             .domain_caches
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        let mut mirrors = self
+            .served_mirrors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for key in workspaces {
+            mirrors.remove(key);
+        }
         (
             workspaces
                 .iter()
@@ -5339,6 +6084,11 @@ impl Registry {
             for key in victims {
                 signatures.remove(key);
             }
+        }
+        for key in victims {
+            self.floor_flights.remove(key);
+            self.base_unproven_flights.remove(key);
+            self.exclusion_unproven_flights.remove(key);
         }
         drop(caches);
         drop(feeds);
@@ -5936,18 +6686,18 @@ mod engine_tests {
         );
     }
 
-    /// § A.11 entry currency under a revert: the corpus moves v1 → v2 → v1
-    /// (a member is born and removed again) while a rebuild at v2 is parked
-    /// before its insert. A `sql` call accepted after the revert validates
-    /// the resident v1; then the parked rebuild lands, because the guard
-    /// compares content fingerprints and the resident equals its witness
-    /// again. The call still answers the v1 rows at the fold it took: it
-    /// serves from the generation its own warm returned.
+    /// The engines map under a revert: the corpus moves v1 → v2 → v1 (a
+    /// member is born and removed again) while a rebuild at v2 is parked
+    /// before its insert. A call accepted after the revert validates the
+    /// resident v1; the parked rebuild, released, must not land v2 over it —
+    /// the resident equals its witness again, and only the order of the
+    /// passes tells the two v1s apart. Readers that do not warm first serve
+    /// the map as it stands.
     ///
-    /// *Mutation:* serve from `engine_snapshot` instead — the call answers
-    /// the removed member's row at v2, `STALE`.
+    /// *Mutation:* drop the observation check from the install guard — the
+    /// map holds v2, a member no longer on disk.
     #[test]
-    fn a_sql_call_answers_at_its_own_fold_when_a_reverted_rebuild_lands_under_it() {
+    fn a_parked_rebuild_never_lands_over_a_reverted_corpus() {
         let home = tempfile::tempdir().unwrap();
         let reg = Arc::new(registry_in(home.path()));
         let ws = write_ws(home.path(), &[("a.md", "# A\n")]);
@@ -5968,50 +6718,20 @@ mod engine_tests {
         };
         arrived.recv().expect("a rebuild parked with its v2 build");
 
-        // The revert is acknowledged; then the call is accepted and warms.
+        // The revert is acknowledged; then a call is accepted and warms.
         fs::remove_file(ws.join("b.md")).unwrap();
-        let (entry, engine) = reg.warm_generation(&ws).unwrap();
         assert_eq!(
-            entry,
+            reg.warm_or_build(&ws).unwrap(),
             WarmOutcome::Reused,
             "the resident v1 is current again"
         );
         release.send(()).unwrap();
         parked.join().unwrap().unwrap();
-        assert_ne!(
+        assert_eq!(
             reg.engine_snapshot(&canonical).unwrap().at_fingerprint,
             v1,
-            "the parked v2 rebuild landed over the validated v1: the case under test"
+            "the parked v2 rebuild did not land over the validated v1"
         );
-
-        let answered = crate::sql_op::serve(
-            &reg,
-            &canonical,
-            &engine,
-            "SELECT path FROM doc ORDER BY path",
-            &|| false,
-            None,
-        )
-        .expect("the call answers");
-        let wire::ResponseBody::Sql {
-            as_of_fingerprint,
-            state,
-            rows,
-            ..
-        } = answered
-        else {
-            panic!("a sql body");
-        };
-        assert_eq!(
-            rows,
-            vec![vec![serde_json::json!("a.md")]],
-            "the rows carry the acknowledged removal of b.md"
-        );
-        assert_eq!(
-            as_of_fingerprint, v1.0,
-            "at the fold the call took after it was accepted"
-        );
-        assert_eq!(state, "FRESH_AT_SAMPLE", "and disk is still at that fold");
     }
 
     /// §3.2: a fast-failing rebuild surfaces its cause TO THE KICKING ASK
@@ -9842,6 +10562,7 @@ mod engine_tests {
             Some(wire_serve::write::ResidentDoor {
                 cache: &cache,
                 observe: &observe,
+                sql_world: None,
             }),
         )
         .expect("daemon-cache splice");
@@ -9899,6 +10620,7 @@ mod engine_tests {
             Some(wire_serve::write::ResidentDoor {
                 cache: &cache,
                 observe: &observe,
+                sql_world: None,
             }),
         )
         .expect("degrade splice");
@@ -9961,6 +10683,7 @@ mod engine_tests {
             Some(wire_serve::write::ResidentDoor {
                 cache: &cache,
                 observe: &observe,
+                sql_world: None,
             }),
         )
         .expect("warm splice");
@@ -10020,6 +10743,7 @@ mod engine_tests {
             Some(wire_serve::write::ResidentDoor {
                 cache: &cache,
                 observe: &observe,
+                sql_world: None,
             }),
         )
         .expect_err("a stale world guard must refuse once B is folded in");
@@ -10102,6 +10826,7 @@ mod engine_tests {
             Some(wire_serve::write::ResidentDoor {
                 cache: &cache,
                 observe: &observe,
+                sql_world: None,
             }),
         )
         .expect_err("the set door's world guard must refuse the stale R0");
@@ -10383,5 +11108,430 @@ mod engine_tests {
             "engine_snapshot_nowait must succeed while the replaced generation drops \
              (self.engines.write() must already be released)"
         );
+    }
+
+    /// Regression for the `cookie_unproven` `memo.wait` mutex convoy:
+    /// N concurrent callers hitting `currency.floor.cookie_unproven` release
+    /// `Mutex<DomainCache>` across the sweep, coalesce into Wave 1 + shared
+    /// Wave 2, and never serve stale Wave-1 roots to Wave-2 callers.
+    #[test]
+    fn cookie_unproven_floor_coalesces_without_memo_convoy_or_stale_reads() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = Arc::new(registry_in(home.path()));
+        let ws = write_ws(home.path(), &[("a.md", "# A v1\n")]);
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        reg.warm_or_build(&canonical).unwrap();
+        let expected_v1 = ::fs::domain_snapshot(&::fs::WorkspaceRoot(canonical.clone()))
+            .unwrap()
+            .1;
+
+        // Park the watcher thread deterministically after one sighting so the
+        // next barrier cannot race inotify delivery and is guaranteed to time
+        // out and engage the 60s cookie holdoff.
+        let feed = reg.live_feed(&canonical).expect("live feed");
+        let (sighted, resume) = feed.park_after_sightings();
+        assert_eq!(
+            feed.cookie_barrier(&canonical, Duration::from_secs(10)),
+            feed::CookieOutcome::Seen,
+            "initial barrier parks watcher on sighting gate"
+        );
+        sighted
+            .recv_timeout(Duration::from_secs(5))
+            .expect("watcher parked on sighting gate");
+        assert_eq!(
+            feed.cookie_barrier(&canonical, Duration::from_millis(20)),
+            feed::CookieOutcome::Unproven,
+            "parked watcher deterministically engages cookie holdoff"
+        );
+        drop(resume);
+        drop(sighted);
+
+        let cache = reg.domain_cache(&canonical);
+        let sweeps_before = cache.lock().unwrap().sweeps();
+
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *reg.pause_in_floor_sweep.lock().unwrap() =
+            Some((canonical.clone(), arrived_tx, release_rx));
+
+        let r1 = Arc::clone(&reg);
+        let c1 = canonical.clone();
+        let leader = std::thread::spawn(move || {
+            let ledger = timing::op::begin();
+            let (root, vouched) = r1.currency_refresh(&c1, DOOR_COOKIE_TIMEOUT).unwrap();
+            (root, vouched, ledger.render())
+        });
+
+        arrived_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("Wave 1 leader reached unlocked floor sweep");
+
+        // Memo mutex MUST be free mid-sweep so write doors and reconciles do
+        // not hit `the mutex stayed held for the whole 2s budget`.
+        assert!(cache.try_lock().is_ok(), "memo mutex held across sweep");
+        reg.write_door_cache_within(&canonical, Duration::from_millis(200))
+            .expect("write door memo borrow must not block during floor sweep");
+
+        // Write v2 AFTER Wave 1 scanned v1 and BEFORE Wave-2 callers arrive.
+        fs::write(canonical.join("a.md"), "# A wave2\n").unwrap();
+        let expected_v2 = ::fs::domain_snapshot(&::fs::WorkspaceRoot(canonical.clone()))
+            .unwrap()
+            .1;
+        assert_ne!(expected_v1, expected_v2);
+
+        let waiters: Vec<_> = (0..5)
+            .map(|_| {
+                let r = Arc::clone(&reg);
+                let c = canonical.clone();
+                std::thread::spawn(move || {
+                    let ledger = timing::op::begin();
+                    let (root, vouched) = r.currency_refresh(&c, DOOR_COOKIE_TIMEOUT).unwrap();
+                    (root, vouched, ledger.render())
+                })
+            })
+            .collect();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while reg.floor_flight_waits() < 5 {
+            assert!(Instant::now() < deadline, "callers did not coalesce");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let _ = release_tx.send(());
+        let (r1_root, r1_vouched, r1_line) = leader.join().unwrap();
+        assert!(!r1_vouched);
+        assert!(
+            r1_root == expected_v1 || r1_root == expected_v2,
+            "Wave 1 must return a linearizable root (v1 or concurrent-overlay v2)"
+        );
+        assert!(
+            r1_line.contains("currency.floor.cookie_unproven="),
+            "{r1_line}"
+        );
+
+        let mut saw_floor_wait = false;
+        for h in waiters {
+            let (root, vouched, line) = h.join().unwrap();
+            assert!(!vouched);
+            assert_eq!(root, expected_v2, "Wave-2 caller must not receive stale v1");
+            assert!(line.contains("currency.floor.cookie_unproven="), "{line}");
+            saw_floor_wait |= line.contains("currency.floor.wait=");
+        }
+        assert!(
+            saw_floor_wait,
+            "coalesced waiters must charge currency.floor.wait"
+        );
+
+        let sweeps_ran = cache.lock().unwrap().sweeps() - sweeps_before;
+        assert_eq!(
+            sweeps_ran, 2,
+            "6 concurrent cookie_unproven callers must coalesce into 2 sweeps, ran {sweeps_ran}"
+        );
+    }
+
+    /// Regression for `base.snapshot` fan-out during `cookie_unproven`.
+    #[test]
+    fn unproven_base_walks_coalesce_strictly_linearizably() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = Arc::new(registry_in(home.path()));
+        let ws = write_ws(
+            home.path(),
+            &[("a.md", "# A\n"), ("bases/x.base", "views: [v1]\n")],
+        );
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        reg.warm_or_build(&canonical).unwrap();
+        let domain = ::fs::domain::Domain::load(&::fs::WorkspaceRoot(canonical.clone())).unwrap();
+        let unproven = Some(feed::CookieOutcome::Unproven);
+
+        let base_walks_before = reg.feed_stats(&canonical).expect("live feed").base_walks;
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *reg.pause_in_base_walk.lock().unwrap() = Some((canonical.clone(), arrived_tx, release_rx));
+
+        let r1 = Arc::clone(&reg);
+        let c1 = canonical.clone();
+        let d1 = domain.clone();
+        let base_leader =
+            std::thread::spawn(move || r1.base_walk_with_barrier(&c1, &d1, unproven).unwrap());
+        arrived_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("base leader paused");
+
+        fs::write(canonical.join("bases/x.base"), "views: [v2]\n").unwrap();
+        let base_waiters: Vec<_> = (0..4)
+            .map(|_| {
+                let r = Arc::clone(&reg);
+                let c = canonical.clone();
+                let d = domain.clone();
+                std::thread::spawn(move || r.base_walk_with_barrier(&c, &d, unproven).unwrap())
+            })
+            .collect();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while reg.base_unproven_flight_waits() < 4 {
+            assert!(
+                Instant::now() < deadline,
+                "unproven base waiters did not coalesce"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = release_tx.send(());
+        let _ = base_leader.join().unwrap();
+        let wave2_snaps: Vec<_> = base_waiters
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .collect();
+        for snap in &wave2_snaps {
+            assert!(
+                Arc::ptr_eq(&wave2_snaps[0], snap),
+                "Wave-2 callers share one BaseSnapshot"
+            );
+            assert_eq!(snap.members[0].bytes.as_deref().unwrap(), b"views: [v2]\n");
+        }
+        let base_walks_ran =
+            reg.feed_stats(&canonical).expect("live feed").base_walks - base_walks_before;
+        assert_eq!(
+            base_walks_ran, 2,
+            "5 concurrent unproven base walks must run 2 walks"
+        );
+    }
+
+    /// Regression for `exclusion.walk` fan-out during `cookie_unproven`.
+    #[test]
+    fn unproven_exclusion_walks_coalesce_strictly_linearizably() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = Arc::new(registry_in(home.path()));
+        let ws = write_ws(
+            home.path(),
+            &[
+                (
+                    "meridian/domain.md",
+                    "---\nignore:\n  - \"archive/**\"\n---\n# Domain\n",
+                ),
+                ("a.md", "# A\n"),
+                ("archive/old.md", "# Old\n"),
+            ],
+        );
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        reg.warm_or_build(&canonical).unwrap();
+        let domain = ::fs::domain::Domain::load(&::fs::WorkspaceRoot(canonical.clone())).unwrap();
+        let unproven = Some(feed::CookieOutcome::Unproven);
+
+        let excl_walks_before = reg
+            .feed_stats(&canonical)
+            .expect("live feed")
+            .exclusion_walks;
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *reg.pause_in_exclusion_walk.lock().unwrap() =
+            Some((canonical.clone(), arrived_tx, release_rx));
+
+        let r1 = Arc::clone(&reg);
+        let c1 = canonical.clone();
+        let d1 = domain.clone();
+        let excl_leader =
+            std::thread::spawn(move || r1.exclusion_index_with_barrier(&c1, &d1, unproven));
+        arrived_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("exclusion leader paused");
+
+        fs::write(canonical.join("archive/new.md"), "# New\n").unwrap();
+        let excl_waiters: Vec<_> = (0..4)
+            .map(|_| {
+                let r = Arc::clone(&reg);
+                let c = canonical.clone();
+                let d = domain.clone();
+                std::thread::spawn(move || r.exclusion_index_with_barrier(&c, &d, unproven))
+            })
+            .collect();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while reg.exclusion_unproven_flight_waits() < 4 {
+            assert!(
+                Instant::now() < deadline,
+                "unproven exclusion waiters did not coalesce"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = release_tx.send(());
+        let _ = excl_leader.join().unwrap();
+        let wave2_idxs: Vec<_> = excl_waiters
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .collect();
+        for idx in &wave2_idxs {
+            assert!(
+                Arc::ptr_eq(&wave2_idxs[0], idx),
+                "Wave-2 callers share one FallbackIndex"
+            );
+            assert_eq!(idx.first_for_name("new.md"), Some("archive/new.md"));
+        }
+        let excl_walks_ran = reg
+            .feed_stats(&canonical)
+            .expect("live feed")
+            .exclusion_walks
+            - excl_walks_before;
+        assert_eq!(
+            excl_walks_ran, 2,
+            "5 concurrent unproven exclusion walks must run 2 walks"
+        );
+    }
+
+    /// Regression for `WaveFlights`: leader drop (error/unwind) wakes waiters
+    /// cleanly without deadlock, and `last_completed` drops immediately once no
+    /// waiters remain (zero steady-state snapshot retention).
+    #[test]
+    fn wave_flights_drop_unwinds_and_clears_last_completed_when_idle() {
+        let flights: Arc<WaveFlights<u32, Arc<String>>> = Arc::new(WaveFlights::default());
+        let ws = PathBuf::from("/ws-wave-test");
+
+        // Single leader finishing with no waiters must not retain `last_completed`.
+        let WaveEntry::Lead(g1) = flights.enter_or_wait(&ws, 1, "wave.wait") else {
+            panic!("expected Lead");
+        };
+        let payload = Arc::new("v1".to_owned());
+        let weak = Arc::downgrade(&payload);
+        g1.finish(payload);
+        assert_eq!(
+            weak.strong_count(),
+            0,
+            "completed wave with no waiters must not retain value"
+        );
+
+        // Wave 1 leader drops (simulating I/O error) while a Wave-2 waiter is
+        // queued behind it; the waiter must wake and lead Wave 2 cleanly.
+        let WaveEntry::Lead(g_fail) = flights.enter_or_wait(&ws, 1, "wave.wait") else {
+            panic!("expected Lead");
+        };
+        let f2 = Arc::clone(&flights);
+        let ws2 = ws.clone();
+        let waiter = std::thread::spawn(move || match f2.enter_or_wait(&ws2, 1, "wave.wait") {
+            WaveEntry::Lead(g) => {
+                g.finish(Arc::new("v2".to_owned()));
+                "led"
+            }
+            WaveEntry::Adopted(_) => "adopted",
+            WaveEntry::RunDirect => "direct",
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while flights.waits.load(Ordering::SeqCst) < 1 {
+            assert!(Instant::now() < deadline, "waiter did not park");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(g_fail);
+        assert_eq!(waiter.join().unwrap(), "led");
+    }
+
+    #[test]
+    fn unlocked_floor_sweep_retries_beyond_two_invalidations_without_locked_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("a.md"), "# A\n").unwrap();
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        let reg = Arc::new(Registry::new(
+            StateStore::new(dir.path().join("state.json")),
+            dir.path().join("cache"),
+            Vec::new(),
+        ));
+        reg.register(&canonical);
+        let ws_root = ::fs::WorkspaceRoot(canonical.clone());
+        let cache = reg.domain_cache(&canonical);
+        cache.lock().unwrap().root(&ws_root).unwrap();
+
+        // Invalidate the unlocked sweep's baseline 3 consecutive times via
+        // `note_concurrent_membership` within `MAX_UNLOCKED_SWEEP_ATTEMPTS`,
+        // then let attempt 4 commit unlocked. While paused in each walk, verify
+        // a concurrent reader can acquire `Mutex<DomainCache>` immediately.
+        let (first_arrived_tx, mut arrived_rx) = std::sync::mpsc::channel();
+        let (mut release_tx, first_release_rx) = std::sync::mpsc::channel();
+        *reg.pause_in_floor_sweep.lock().unwrap() =
+            Some((canonical.clone(), first_arrived_tx, first_release_rx));
+        let reg_bg = Arc::clone(&reg);
+        let ws_bg = canonical.clone();
+        let cache_bg = Arc::clone(&cache);
+        let handle = std::thread::spawn(move || {
+            for round in 0..3 {
+                arrived_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("sweep reached unlocked park");
+                // Memo mutex MUST be free during the disk walk.
+                let mut guard = cache_bg
+                    .try_lock()
+                    .expect("memo mutex must stay unlocked during floor sweep");
+                guard.note_concurrent_membership();
+                drop(guard);
+                if round < 2 {
+                    let (next_arrived_tx, next_arrived_rx) = std::sync::mpsc::channel();
+                    let (next_release_tx, next_release_rx) = std::sync::mpsc::channel();
+                    *reg_bg.pause_in_floor_sweep.lock().unwrap() =
+                        Some((ws_bg.clone(), next_arrived_tx, next_release_rx));
+                    let _ = release_tx.send(());
+                    arrived_rx = next_arrived_rx;
+                    release_tx = next_release_tx;
+                } else {
+                    let _ = release_tx.send(());
+                }
+            }
+        });
+
+        let (root, (), _) = reg
+            .run_unlocked_floor_sweep(&ws_root, &cache, |_| ())
+            .expect("unlocked sweep must commit on attempt 4 without locked fallback");
+        handle.join().unwrap();
+        assert_eq!(root, ::fs::domain_snapshot(&ws_root).unwrap().1);
+    }
+
+    #[test]
+    fn unlocked_floor_sweep_returns_would_block_when_all_attempts_invalidate() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("a.md"), "# A\n").unwrap();
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        let reg = Arc::new(Registry::new(
+            StateStore::new(dir.path().join("state.json")),
+            dir.path().join("cache"),
+            Vec::new(),
+        ));
+        reg.register(&canonical);
+        let ws_root = ::fs::WorkspaceRoot(canonical.clone());
+        let cache = reg.domain_cache(&canonical);
+        cache.lock().unwrap().root(&ws_root).unwrap();
+
+        let (first_arrived_tx, mut arrived_rx) = std::sync::mpsc::channel();
+        let (mut release_tx, first_release_rx) = std::sync::mpsc::channel();
+        *reg.pause_in_floor_sweep.lock().unwrap() =
+            Some((canonical.clone(), first_arrived_tx, first_release_rx));
+        let reg_bg = Arc::clone(&reg);
+        let ws_bg = canonical.clone();
+        let cache_bg = Arc::clone(&cache);
+        let handle = std::thread::spawn(move || {
+            for round in 0..Registry::MAX_UNLOCKED_SWEEP_ATTEMPTS {
+                arrived_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("sweep reached unlocked park");
+                let mut guard = cache_bg
+                    .try_lock()
+                    .expect("memo mutex must stay unlocked on every sweep attempt");
+                guard.note_concurrent_membership();
+                drop(guard);
+                if round + 1 < Registry::MAX_UNLOCKED_SWEEP_ATTEMPTS {
+                    let (next_arrived_tx, next_arrived_rx) = std::sync::mpsc::channel();
+                    let (next_release_tx, next_release_rx) = std::sync::mpsc::channel();
+                    *reg_bg.pause_in_floor_sweep.lock().unwrap() =
+                        Some((ws_bg.clone(), next_arrived_tx, next_release_rx));
+                    let _ = release_tx.send(());
+                    arrived_rx = next_arrived_rx;
+                    release_tx = next_release_tx;
+                } else {
+                    let _ = release_tx.send(());
+                }
+            }
+        });
+
+        let err = reg
+            .run_unlocked_floor_sweep(&ws_root, &cache, |_| ())
+            .expect_err("exhausting unlocked attempts must return WouldBlock");
+        handle.join().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
     }
 }

@@ -375,35 +375,52 @@ cached 32-byte fold, a dirty bit, a `last_seq` stamp (§6.3).
   `DomainCache::overlay_membership`: the new `Domain` from the commit's own
   config bytes replaces membership on the overlay's leaves — departed members
   drop, version and ignore rules update, no disk walk, no new member read.
-  A remove calls `overlay_remove`, then `overlay_root`. No config or remove
+  A remove calls `overlay_remove`, then `chain_root`. No config or remove
   exception re-observes; both exclusion-held `ambient_root` corpus reads leave
   the write path. The splice response keeps its `wire-contract.md` §4.4
   transition fields.
 - **The overlay names what it moved.** From a mark
-  (`DomainCache::mark_overlay_moves`) the memo journals every path its
-  own-write overlay moves: a leaf set, a remove, each member a membership
-  overlay drops. While the journal stands, the memo's leaf set differs from
-  its leaf set at the mark's root on those paths alone
-  (`DomainCache::overlay_moves`). An observation that moves a leaf ends the
-  journal: what moved is then known only by comparing leaf sets. A write
-  door marks after its entry observation and after each frame it records,
-  so a commit's follow step (§6.7) costs what the commit wrote, never the
-  corpus.
+  (`DomainCache::mark_overlay_moves`) the memo journals every path whose leaf
+  differs from the mark's, with its leaf at the mark, and for the paths the own-write overlay
+  wrote — a leaf set, a remove, each member a membership overlay drops — the
+  leaf it wrote (`DomainCache::overlay_moves`). A write door marks at its
+  settled entry root, and after each frame it records the journal restarts at
+  that frame's `root_after` (`DomainCache::advance_overlay_mark`), so a
+  commit's follow step (§6.7) costs what the commit wrote, never the corpus.
+- **A commit's roots fold its own leaves alone.** The memo is shared: between
+  a door's mark and its fold a borrow may apply the feed's pending set or a
+  reader may observe, and either moves leaves the commit did not write.
+  `root_after` is the leaf set at the mark with the commit's own leaves
+  replaced (`DomainCache::chain_root`), under the domain at the mark or the
+  one the commit wrote. The other movers stay in the memo, so the memo's root
+  is then past the chain's, and the detector tells them in their own frame. A
+  fold that included them would put a root on the ring that no frame's files
+  explain, and the detector, finding disk at the ring's tip, would never tell
+  them. The journal survives a memo the feed replaces (§6.4, a re-baseline): what
+  the two memos differ in is what the swap absorbed. The
+  cost is O(foreign movers since the mark), zero when there are none.
 - **Write doors ride the same `DomainCache` the feed patches.** The daemon
-  passes `Registry::domain_cache` into each write door — an argument, not a
-  process-wide hook. The registry makes the door-entry observation inside the
-  door's flock on that memo: §6.4 cookie barrier, then take-and-apply — the
-  pending dirty set taken and applied. The overlay serves as `root_before`
-  only on `Seen` (the cookie came back through the ordered event stream,
-  proving earlier events are folded in) + no doubt collapse + `Trusted` — the
-  vouch `currency_refresh` demands. `Trusted` says the last observation landed
-  whole with no unabsorbed loss, not that the stream delivered everything on
-  disk; without the cookie, a silent-dead watcher or a sticky failed feed
-  looks like a quiet corpus. A drained dirty set is no
-  completeness proof, and any named miss degrades to the full observation that
-  absorbs the loss (§6.2 row 6). In-process callers with no registry fall back
-  to a process-local map, still live-observing every door entry. The watcher
-  notes loss on that cache's `FeedGen` cell, so a mid-read fence can fire.
+  passes the workspace memo (`Registry::write_door_cache_within`) into each wire
+  write door — an argument, not a process-wide hook. Single-record writes
+  (`splice` without pins or armed middleware, `create` without birth middleware,
+  `lock_write`) load, validate, check record-scoped tokens against the target
+  file's live bytes on disk, and stage + fsync their temp file outside the tree
+  flock. The tree flock covers the commit instant only: the door reads the
+  chain's current head (`DoorPlane::chain_head`) from the resident memo without
+  a cookie barrier or whole-tree observation (seeding the baseline once if the
+  memo is cold), settles a primed watcher baseline if a reader already advanced
+  the memo, re-checks `if_root` against the chain head, re-checks scoped
+  premises and the target file's pre-lock loaded bytes (refusing `write_conflict`
+  if the file moved, even with no token), atomically renames the pre-staged temp
+  file, overlays its written leaves onto the memo, folds `root_after` (~21 µs),
+  allocates `seq`, and emits the Delta and receipt. Because `root_before` is the
+  chain's head rather than a fresh disk walk, a world-guarded put compares
+  against the chain head and commits even while the feed is untrusted; unabsorbed
+  outside edits are picked up by the detector. The run plane's delta-mint bracket
+  keeps `Registry::door_observation` so bash steps between targets remain
+  separated from run frames. In-process callers with no registry fall back to a
+  process-local map, still live-observing every door entry. The watcher notes
+  loss on that cache's `FeedGen` cell, so a mid-read fence can fire.
 - **Foreign changes arrive through the feed (§6.4)** and mark touched nodes
   dirty; folds recompute lazily on demand — maintenance cost follows change,
   never corpus size (requirement 1).
@@ -479,9 +496,12 @@ engine-side.
   `git status`, a grep over the root) would overflow it into the full-sweep
   rung below without moving a byte. The upstream inotify backend arms opens
   unconditionally, so the workspace consumes it through `vendor/notify`, which
-  changes three things: it drops `IN_OPEN` from the watch mask; it arms a
-  new directory before it delivers the directory's create (the new-directory
-  row of the rescan ladder below); and it drops a removed directory's watches
+  changes: it drops `IN_OPEN` from the watch mask; it arms a new, moved-in, or
+  permission-restored directory's subtree before delivering the batch that
+  carries that event (the new-directory row of the rescan ladder below); it
+  tracks incomplete directory watches (`incomplete_watches`) and tags re-armed
+  metadata transitions (`INOTIFY_REARMED_INFO`) and `IN_ISDIR` directory
+  renames (`INOTIFY_DIR_INFO`); and it drops a removed directory's watches
   at the cost of that directory's own subtree, where upstream scans every
   watch in the root per removed directory. A git repack that prunes a few
   hundred object directories under a root of 130k watched directories
@@ -642,16 +662,16 @@ engine-side.
 | Cause | Response |
 |---|---|
 | kernel event overflow | mark-all-dirty; the next pass is the full stat sweep (160 ms warm, measured) |
-| a new directory (or other hideable non-member) | a directory create is enumerated (capped): its member candidates enter the dirty set as hints, which also covers a tree that arrived whole (a clone) with no child events, and later children raise their own. The enumeration is complete only if every child lands either before it runs or after the watch covers the directory. FSEvents watches one path-prefix stream with no per-directory arm, so that holds by construction. inotify arms per directory, and upstream notify arms a new directory only after delivering the batch that carries its create, so a child landing between the enumeration and the arm would raise nothing; `vendor/notify` therefore arms the new directory's whole subtree before it delivers that batch, and an arm that fails while the directory still exists is delivered as a watcher error, which is a missed-event. Every other hideable path marks all dirty under missed-event, and the next pass is the full stat sweep. A directory renamed into the tree hides its children on every backend (they carry no events), so a rename still collapses. A metadata change on a directory collapses on inotify, which cannot arm a directory it cannot read; on FSEvents, which reports children whatever the mode, it collapses only when the walk cannot pass through the directory (not listable or not searchable: a `chmod 000` or `r--` still refuses the walk). A create that cannot be listed or exceeds the cap collapses too. A collapse per `mkdir` is a full sweep for the next reader, and a sessions root births directories steadily (every agent home, every first memo) |
+| a new directory (or other hideable non-member) | a directory create is enumerated (capped): its member candidates enter the dirty set as hints, which also covers a tree that arrived whole (a clone) with no child events, and later children raise their own. The enumeration is complete only if every child lands either before it runs or after the watch covers the directory. FSEvents watches one path-prefix stream with no per-directory arm, so that holds by construction. inotify arms per directory, and upstream notify arms a new directory only after delivering the batch that carries its create, so a child landing between the enumeration and the arm would raise nothing; `vendor/notify` therefore arms a created, moved-in (`MOVED_TO\|ISDIR`), or permission-restored (`IN_ATTRIB\|ISDIR` on an unwatched or incomplete directory, tagged `INOTIFY_REARMED_INFO`) directory's whole subtree before it delivers that batch, continuing across healthy sibling subtrees on per-subdirectory errors and delivering any arm failure on a still-existing directory as a watcher error, which is a missed-event. On inotify, `MOVED_TO\|ISDIR` and re-armed `IN_ATTRIB\|ISDIR` enumerate the destination subtree up to the cap; a walkable `IN_ATTRIB\|ISDIR` on an already-watched directory passes without collapsing (an unwalkable `chmod 000` or `r--` still collapses and records the directory incomplete); and a directory removal (`Remove(Folder)`) or rename-away (`MOVED_FROM\|ISDIR`, tagged `INOTIFY_DIR_INFO`) records the departed prefix (`removed_prefixes`) so `feed::apply` drops cached members under `DomainCache::members_under(prefix)` without a full sweep (capped at `DIRTY_CAP`, checking `meridian/domain.md` and reading no symlinks). On FSEvents, a directory renamed into the tree still collapses (children carry no events), and a metadata change collapses only when the walk cannot pass through the directory (not listable or not searchable). Any create, rename-in, or re-arm that cannot be listed/searched, contains a hideable symlink, or exceeds the cap collapses too. Every other hideable path marks all dirty under missed-event, and the next pass is the full stat sweep |
+| a dirty path that cannot be read and is not absent | no digest can be derived; the memo keeps its baseline, so a write door that already took its chain head can still commit, and the next pass is the full stat sweep, which reads the path or refuses naming it |
 | watcher instance change | one labeled re-baseline (1.45 s cold / 160 ms warm, measured) |
 
   The watcher never restarts across a rescan; a rebuilt index commits by swap.
   Self-echo dedupe is a cost saving only: overlay idempotence is the
   correctness.
 - **Idle re-check — suspicious-only, no timer.** Re-checks run only on a named
-  doubt — a missed event (including a path that can hide members and was not
-  enumerated), watcher overflow, an instance change, a failed spot check (vouch
-  failure), a cookie timeout — and may ride a guard-path touch. Zero background
+  doubt — a cause in the ladder above, a failed spot check (vouch failure), a
+  cookie timeout, an outside edit of the domain config (§6.7) — and may ride a guard-path touch. Zero background
   work when healthy (requirement 6, "no waste anywhere"). The periodic idle
   sweep is declined at a price: silent event-stream loss with no named trigger
   waits for a guard.
@@ -670,13 +690,22 @@ cannot change a fingerprint, name resolution, a scan's coverage, or a node rev.
 
 `MRD_RESIDENCY_HOST_BYTES` is the residency host's budget: a process-wide
 budget in allocated bytes of registry-managed corpus and subscription state,
-shared across roots. Unset or `0` installs no host: the daemon keeps the
-eager engine, and `MRD_MAX_RESIDENT_BYTES` keeps its own meaning there, the
-estimated budget of whole-workspace eviction. A positive value installs one
-host, one controller with that limit and one raw store, and every engine
-generation and watcher baseline is built through it; the budget sweep then
-runs on the floor and does not read `MRD_MAX_RESIDENT_BYTES`. A value that is
-not a whole number of bytes refuses at start.
+shared across roots. A positive value installs one host, one controller
+with that limit and one raw store, and every engine generation and watcher
+baseline is built through it; the budget sweep then runs on the floor and
+does not read `MRD_MAX_RESIDENT_BYTES`. Unset installs the same host with B
+set to the machine's physical memory (`sysconf(_SC_PHYS_PAGES)` pages, the
+SQL policy's no-host B below), so a daemon nobody configured still bounds
+its cached bodies by the default body cap: the eager engine keeps every
+parsed tree and body of every member resident, 6.1 GiB live on a
+384,000-page sessions root, where a 32 GiB host's floor read 0.96 GiB.
+With B this large the floor sweep evicts nothing short of the machine's
+memory, and `MRD_MAX_RESIDENT_BYTES` bounds nothing; an operator who wants a
+floor bound sets B. `0`, or an
+unset value where physical memory cannot be read, installs no host: the
+daemon keeps the eager engine, and `MRD_MAX_RESIDENT_BYTES` keeps its own
+meaning there, the estimated budget of whole-workspace eviction. A value
+that is not a whole number of bytes refuses at start.
 
 A residency host also carries a separate cap on reclaimable cached bodies
 (unpinned parsed bodies plus their sole-owned raw buffers), configured by
@@ -873,10 +902,17 @@ History compaction bounds that growth (`wire-contract.md` § A.11, history
 compaction), and is on by default at multiple `2` (`MRD_SQL_COMPACTION=0`
 disables it, or a whole number `m >= 2` sets the multiple). Its
 rebuild is the cold build a deleted cache gets, made in a second instance
-beside the serving one, under the same L and the same escalation, so the
-steady limits' sum above is passed by one L while it runs; it holds no handle
-on the serving cache, which the close, the idle reap and an eviction treat as
-they would any other. Its swap drains the reads of the instance open at that
+beside the serving one, capped so background compaction cannot starve
+foreground hooks and queries on a loaded host: `threads` and `async_threads`
+are capped at `2`, the steady `memory_limit` is `min(L, clamp(L / 2, 256 MiB,
+512 MiB))` (so the steady limits' sum above is passed by at most `min(L, 512
+MiB)` while it runs), and append escalation is capped at `min(B / 2, clamp(2 *
+L, 1 GiB, 2 GiB))` (with an explicit escalated `CHECKPOINT` before closing the
+rebuild file so shutdown checkpoint compression cannot silently fail inside
+`Drop`, and a throttled `malloc_trim(0)` after compaction finishes); it holds
+no handle on the serving cache, which the close, the idle reap and an eviction
+treat as they would any other. The live serving cache keeps its full steady
+`L` and `threads` after the swap. Its swap drains the reads of the instance open at that
 moment and no older one: a query still running on an instance whose handle was
 dropped (above) removes the new file's WAL when it closes, so a crash before
 the new instance's next checkpoint loses the appends since that checkpoint. The
@@ -906,10 +942,11 @@ lists, so RSS after load peaks or workspace edits can stand far above live
 memory — especially when `DuckDB` 2.0's default `async_threads` (`4 * nproc`)
 spawns dozens of idle threads per open cache and drives glibc to allocate
 dozens of 64 MiB arenas. `SqlStore::adopt` bounds `async_threads` alongside
-`threads` (`SET async_threads = sql_threads(L)`), and on glibc Linux the daemon
+`threads` (`SET async_threads = sql_threads(L)`, or the compaction cap `<= 2`
+for background rebuilds), and on glibc Linux the daemon
 caps arenas (`mallopt(M_ARENA_MAX, 4)` when `MALLOC_ARENA_MAX` is unset) and
-calls `malloc_trim(0)` after workspace drops (`reap`, `evict`, `unregister`)
-and on each reaper pass. For immediate reclamation under host memory pressure
+calls `malloc_trim(0)` after workspace drops (`reap`, `evict`, `unregister`),
+after history compaction, and on each reaper pass. For immediate reclamation under host memory pressure
 without a daemon restart, the registry socket also serves `{"op":"trim"}`
 (`Request::Trim` → `Response::Trimmed`): it sheds unpinned cached bodies in the
 residency controller, closes idle `SqlStore` handles (active queries keep
@@ -1440,14 +1477,14 @@ be read and checked. Keep a segment while any serving descriptor, baseline or
 operation references it; reclaim obsolete segments, compacting live records
 in bounded chunks without invalidating live handles. The daemon's host keeps its store under `<cache-root>/registry/backing/` as a
 process-scoped directory (`raw-<pid>-<time>-<serial>`) held under an exclusive
-advisory directory lock (`DrawerLock`); holding the singleton lock at start, it
-removes every store directory an earlier process left there before it creates
-its own. A successor warming beside a serving daemon does not hold the
-singleton lock: at start it sweeps only `raw-<pid>-*` directories whose owning
-process is confirmed dead (`ESRCH`) and unlocked, leaving any live process's
-store (including an older resident without a per-store lock) untouched; if
-interrupted or failed before handover commit it closes its store against
-further writes and removes its own directory immediately. The serving daemon's
+advisory directory lock (`DrawerLock`). A daemon that holds the singleton lock at its start, with a host or
+without, removes every `raw-<pid>-*` directory whose lock is unheld, whoever
+holds that pid number now; a successor still warming holds its store's lock.
+A successor at its start, holding no singleton lock, removes only those whose
+owning process is also confirmed dead (`ESRCH`). A
+successor that is interrupted or fails before handover commit closes its store against
+further writes and removes its own directory immediately. A resident that
+handed over removes its own as it exits. The serving daemon's
 reaper sweeps dead-process, unlocked `raw-<pid>-*` directories on each reap
 pass so `SIGKILL` or crash debris is reclaimed without restarting the resident.
 
@@ -1555,6 +1592,9 @@ outside the hash domain (git-index class): the checkpoint.
   FSEvents fails (2) and (4) by Apple's own guide, btrfs/ZFS fail portability
   and enumeration. An instrument qualifies by meeting these four conditions,
   never by being called a journal.
+- **A replay the rescan ladder ends covers nothing.** A journaled edit of the
+  domain config stops the replay before any path is applied, so the rows are the
+  old config's. They stay untrusted, and the pre-serve pass below runs.
 - **Where no qualifying journal covers the gap** (today, every process death) a
   sound checkpoint restores every row **untrusted**: no row serves, and no
   answer derives from one, until one §6.2-governed pass has covered the full
@@ -1650,43 +1690,53 @@ Two grades, bound to their consumers:
 |---|---|---|---|
 | warm read pass — read family, `sql`, `script` entry (`Registry::warm_or_build`, cheap half) | engine current now? | current-as-of-the-question | cookie barrier → take-and-apply → `Trusted` → overlay fold (`Registry::currency_refresh`); floor on a named miss. The barrier makes the stamp current for the ambient premise tokens a read mints (`wire-contract.md` §5.4 and its §2 mint law); it costs one sentinel write plus delivery, bounded by the door cookie budget |
 | `wire-contract.md` § A.11 post-result `live` | did the corpus move past the rows? | current-as-of-the-question | same call, same vouch |
-| `wire-contract.md` §4.7 scoped mint (`fingerprint {scope}`) | the scope's token now? | current-as-of-the-question | same call, same vouch; the scope folds from the same memo under the same lock (`Registry::currency_refresh_with`). A mint is a premise a write door re-checks at door grade, so it needs no grade above the read family's. Every agent read and premise-less put mints one, so an unvouched floor here is O(corpus) per call, serialized on the workspace memo |
-| write door `root_before` — the wire doors and the run plane's delta-mint bracket | §6.1 door-entry observation | guard | `Registry::door_observation`: barrier, take-and-apply, vouch, floor on a named miss. On a feed whose source does not prove order (the FSEvents stream; §6.4) it asks no barrier and takes the floor (`door.floor.stream_unordered`). The bracket's `root_after` is the commit's own overlay, as at a wire door |
+| `wire-contract.md` §4.7 scoped mint (`fingerprint {scope}`) | the scope's token now? | current-as-of-the-question | **file scope:** computed directly from that record's settled bytes (`model::leaf_digest`) and `Domain::load`'s version (`fs::file_scope_token`), without acquiring the workspace memo lock or running a whole-tree currency pass — byte-identical to `DomainCache::scope_token`. **folder scope** (and bare root mint): same call, same vouch; the scope folds from the memo under its lock (`Registry::currency_refresh_with`). A mint is a premise a write door re-checks at door grade, so it needs no grade above the read family's |
+| wire write door `root_before` (`splice`, `splice_set`, `create`, `remove`) | §6.1 commit-instant chain head | chain head + record bytes | `DoorPlane::chain_head` reads the resident memo's folded head at the commit instant without a cookie barrier or whole-tree walk (seeding once on a cold memo); `if_root` compares against that chain head, file-scoped premises check the file's live bytes on disk, and premise-less writes re-verify their pre-lock loaded bytes under the commit lock (refusing `write_conflict` on drift). `root_after` is the commit's own overlay |
+| `script` commit leg and run plane delta-mint bracket `root_before` | the settled chain head after the §6.1 door-entry observation | guard | `Registry::door_observation`: barrier, take-and-apply, vouch, floor on a named miss. On a feed whose source does not prove order (the FSEvents stream; §6.4) it asks no barrier and takes the floor (`door.floor.stream_unordered`). The bracket's `root_after` is the commit's own overlay |
 | prewarm quiet check | may this sweep be skipped? | latency-only | O(1), no cookie: nothing pending after take-and-apply, memo `Trusted`, cached served fold == the engine's stamp. `domain_stat_signature` walk survives only with no live feed (`FeedSlot::Failed`), under the quiet backoff |
 | `wire-contract.md` §4.7 detect pre-check (`WorkspaceRing::detect`) | root moved since baseline? | latency-only + fallback clock | the same O(1) quiet check through the shared memo; the private fold memo serves `prime` and the miss path only. §6.6's poll survives: even under a quiet vouch the backstop runs once per `DETECT_FLOOR_CADENCE` (30 s) — the push plane's guard against silent capture loss. The backstop is a stat pass that holds no memo lock across its I/O: it snapshots the memo's member keys under the lock (`DomainCache::backstop_snapshot`), walks and stats the domain unlocked, reads bytes only for members the floor would not trust on a key match (`fs::backstop_movers`), and hands every disagreement to the feed as a dirty hint (§6.4 additional-feed door). It re-reads the domain config unlocked first; a config the memo has not observed (including a non-member legacy config, which raises no member event) marks `vouch-failure`, and the observation becomes the full sweep. The cycle's vouched observation then applies the hints at O(dirty). A hint only adds work and never grants trust. Without a live feed there is nothing to hint into, and the backstop is the true floor, as before. A floor held under the shared memo on a 63k-member root parks every reader for the whole sweep |
 
 **The named document.** On a feed whose source does not prove order (§6.4), a
-request that names one document — `toc`, `cat`, `extract`, `read`, and a mint
-scoped to a file — stats that path before its currency pass
+named-document read (`toc`, `cat`, `extract`, `read`) or scoped mint that
+falls through to the whole-tree currency pass stats that path before its pass
 (`Registry::sight_named`). The memo's record stands when it is the same file
 under the §6.2 trust decision: the same `lstat` key on a record outside the
 racy window, or absent on both sides. Otherwise the path goes to the feed as
 a dirty hint (§6.4 additional-feed door), the pass's take-and-apply re-reads
 that one member, the root moves, and the incremental pass serves the document
 as it stands on disk. The cost is one `lstat` and one short memo lock per
-request. A hint only adds work and never grants trust. On an ordered source
-(inotify, or the macOS helper) the check does not run: `Seen` already covers
-the document.
+fall-through request. A hint only adds work and never grants trust. On an
+ordered source (inotify, or the macOS helper) the check does not run: `Seen`
+already covers the document.
 
-**Named reads during an active batch apply.** When a warm workspace already
-holds a vouched resident generation, the feed is healthy (no unabsorbed doubt
-collapse and `Trusted` guard currency when the memo lock is free), and a batch
-apply or corpus rebuild is in flight (the memo mutex is held, a `WarmFlight`
-rebuild is running, or the live feed holds a large pending dirty-path batch),
-a named-document read (`toc`, `cat`, `extract`, `read`) checks the named
-document and `meridian/domain.md` directly against the resident engine's
-vouched `leaves` map on disk (and falls through whenever a legacy
-`mdfs_config.yaml` is present on disk) without waiting on the memo or warm
-flight. When both match byte-for-byte (regular files with no symlink
-ancestors), the read serves immediately from that last vouched generation
-(kicking a single-flight background warm if a large batch was only pending on
-the feed) — returning a mutually consistent D6 snapshot stamped with that
-generation's folded root. Any read whose named document was added, modified,
-deleted, whose `meridian/domain.md` changed, that sees a legacy
-`mdfs_config.yaml` on disk, or that arrives while the feed is in doubt or
-untrusted falls through to the full currency pass so it observes the apply and
-Law A-3c refusals. Corpus-wide reads (`root`, `diff`, `links`, `walk`, `pins`,
-`sql`, `check_write`) always run the full currency pass.
+**Named reads depend on the named record.** A request that names one record
+depends on that record's bytes (and, for `read`, the bytes of the records its
+lock block pins) rather than a whole-tree currency pass (ruling C1). When a
+warm workspace holds a resident generation, a named-document read (`toc`,
+`cat`, `extract`, `read`) checks the named document and `meridian/domain.md`
+directly against `engine.leaves` on disk (falling through whenever a legacy
+`mdfs_config.yaml` is present on disk) without waiting on the memo, a warm
+flight, or the whole-tree currency pass — even when the feed is in doubt or
+guard currency is not `Trusted`. `cat`, `extract`, and `toc` colour no pins
+and never inspect other records; `read` also checks every ambient pin target in
+the record's lock block against `engine.leaves` on disk (falling through if any
+target moved, was renamed or deleted, or is unresolved in `engine.index`). When
+the checks match byte-for-byte (regular files with no symlink ancestors), the
+read serves immediately from the resident generation (kicking a single-flight
+background warm if a large batch is pending on the live feed) and stamps the
+workspace chain's current head root (from the workspace memo or its lock-free
+mirror, falling back to `engine.at_fingerprint`), so a guarded `put` after a
+`read` following an acknowledged write elsewhere commits and re-reading cures a
+conflict. A file-scope `fingerprint {scope}` mint (`fs::file_scope_token`)
+likewise computes its token directly from that file's settled bytes and the
+domain config's version without acquiring the workspace memo lock or running a
+whole-tree pass, producing a token byte-identical to `DomainCache::scope_token`;
+folder-scope and bare root mints stay on the whole-tree pass. A reader or
+file-scope minter of a matching record does not pay for or learn of an
+unrelated moved or unreadable file elsewhere in the tree; whole-tree requests
+(`root`, `diff`, `links`, `walk`, `pins`, `sql`, `check_write`, and folder-scope
+or bare `fingerprint`) run the full currency pass and surface Law A-3c corpus
+refusals.
 
 **The cookie holdoff (posture, both doors).** A `CookieTimeout` collapse is
 sticky doubt until the next take, which converts it to a full sweep and clears
@@ -1713,21 +1763,23 @@ member's bytes per external batch — measured ~1/s under foreign writes.
   flock any later memo motion is another observation, of a state no door is
   mid-landing, so the cycle classifies against the pair it read. A write
   door's settle step does the same before any byte lands: it classifies the
-  memo's own pair, so a change a reader observed after the door's
-  observation is told in the settle frame. A splice and a set take their
-  commit's `root_before` from that memo, so their frame chains onto the
-  settle frame. The other write doors (`create`, `remove`, the lock write, a
-  splice's promotion row, the run plane's delta-mint bracket) start their
-  frame at the door's own observation; when a reader moved the memo before
-  the settle step, their frame breaks the chain and the detector re-names
-  their file (`wire-contract.md` §7.1 degrade). The door's follow step
-  expects the commit's `root_after`; a memo that has moved past it skips the
-  step and leaves the baseline to the detector, as a refused reconcile does:
-  a commit's own files are never told with bytes past its `root_after`.
-  The step classifies the paths the overlay journal names (§6.1) when the
-  journal starts at the frame's `root_before`, the root the baseline is at,
-  and the memo's whole leaf set when it does not. Both name the same movers:
-  a baseline at that root holds the leaf set the journal started from.
+  memo's own pair, so a change a reader observed before the commit instant is
+  told in the settle frame. Every write door takes `root_before` from the
+  settled chain head, so its frame chains onto the settle frame: the wire write
+  doors (`splice`, `splice_set`, `create`, `remove`, `lock_write`) with no
+  observation of their own (`DoorPlane::chain_head`), the run plane's delta-mint
+  bracket and the script doors after theirs (`DoorPlane::observe`). A settle step
+  that refuses leaves the baseline behind that head, and the detector tells the
+  gap. The door's follow step
+  moves the baseline to the commit's `root_after`. It classifies the commit's
+  own leaves, as the overlay journal names them (§6.1), when the journal
+  starts at the frame's `root_before`, the root the baseline is at; leaves
+  other observers moved stay ahead of the baseline, and the detector tells
+  them in a frame that chains onto the commit's. With no such journal it
+  classifies the memo's whole leaf set, and a memo that has moved past
+  `root_after` skips the step. A commit's file whose bytes on disk are past
+  its leaf also leaves the baseline to the detector, as a refused reconcile
+  does: a commit's own files are never told with bytes past its `root_after`.
 - An ordinary cycle observes vouched-only under the flock
   (`Registry::door_observation_vouched`): cookie probe, take-and-apply, vouch,
   all inside one `DETECT_CADENCE`. Any miss releases the flock and skips the
@@ -1748,7 +1800,14 @@ member's bytes per external batch — measured ~1/s under foreign writes.
 - A transition already chained by the ring is a silent internal-commit sync.
   It reads and retains only the new mover bytes, never the unused before
   bodies. Required replacement backing must still succeed before the baseline
-  advances; a fault in unused old backing cannot refuse the silent sync.
+  advances; a fault in unused old backing cannot refuse the silent sync. 
+- The baseline's scope, the config file in effect and its rules, moves with its
+  leaves, primed, told or silent: it is the scope the memo holds with the leaves
+  it folds (for a follow step, the journal's), never read from disk for the
+  step. An observation whose root is the baseline's own still brings its scope:
+  a config that is no member can change the rules and no leaf. An edit of the
+  config still on disk alone is claimed by no earlier frame, and the frame that
+  tells it carries its `rescope` (`wire-contract.md` § A.9).
 - A mover whose re-read digest disagrees with the observed leaf is a mid-cycle
   race: the cycle emits nothing and holds its baseline; the racing write's event
   re-fires detection.
@@ -1978,7 +2037,9 @@ at a time (§6.9, Restore under a host and Saving under a host).
 bytes: its bodies are the controller's, which sheds them to its own limit as
 their pins release, and its metadata is in the host floor, which the sweep
 evicts whole workspaces to meet (§6.4, the reaper under a host). `mrd daemon`
-configures no host.
+installs a host of `MRD_RESIDENCY_HOST_BYTES`, of physical memory when the
+variable is unset, and none under `0` or unset where physical memory cannot
+be read (§6.4).
 
 **Cold access and consumers.** `Document` remains immutable and pure;
 `model` owns membership/access contracts, not I/O or a registry. Replace the
@@ -2284,8 +2345,12 @@ one record, derive its name/alias rows, publish its slot, then release the
 temporary pin. Do not retain a second decoded corpus. Only misses and movers
 read/parse source. Rebuild the corpus name index from verified documents;
 never deserialize an index or persist an epoch cursor as authority.
-The existing witness check controls publication, so an older concurrent
-build cannot replace a newer engine. `WarmOutcome::Built.docs` continues to
+The install guard controls publication: the witness (the resident is still
+the engine the rebuild judged against) and the observation order (no
+currency pass newer than the rebuild's own built or found current the
+resident), so an older concurrent build cannot replace a newer engine, and
+a rebuild parked across a revert (v1 → v2 → v1) cannot replace the v1 a
+later pass validated. `WarmOutcome::Built.docs` continues to
 count actual parses, including zero when a cold engine restores completely.
 
 **Restore under a host.** With a residency host (§6.8, the engine's bodies)

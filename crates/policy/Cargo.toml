@@ -52,6 +52,7 @@ blake3 = "1"
 # `CompiledRuleset` — no wire crate may name it (row-13 wire-invariance, grep gate).
 # Pin lives at the workspace root (=0.14.2, shared with `rules`) — one graph copy.
 starlark = { workspace = true }
+allocative = { workspace = true }
 # starlark's `#[starlark_module]` builtins return `anyhow::Result`; the injected
 # `violation()` fact-API builtin (rulepack-api@1) uses it. Already in the lock via
 # starlark's own tree — zero marginal build cost.

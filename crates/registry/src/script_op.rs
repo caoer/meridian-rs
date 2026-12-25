@@ -682,6 +682,7 @@ impl ScriptHost for LiveHost<'_> {
         let cache = self.registry.domain_cache(&self.ws_path);
         let plane = crate::ring::DoorPlane::new(self.registry, &self.ws, &ring, &cache);
         let observe = || plane.observe();
+        let sql_world = crate::mw_sql::ResidentSql::new(self.registry, &self.ws_path, &cache);
         let outcome = wire_serve::write::splice(
             &self.ws,
             Some(&plane),
@@ -690,6 +691,7 @@ impl ScriptHost for LiveHost<'_> {
             Some(wire_serve::write::ResidentDoor {
                 cache: &cache,
                 observe: &observe,
+                sql_world: Some(&sql_world),
             }),
         )
         .map_err(|e| refuse(format!("put: {}", error_text(&e))))?;
@@ -1057,6 +1059,7 @@ fn commit(
                 pin: None,
                 fields: std::collections::BTreeMap::default(),
             };
+            let sql_world = crate::mw_sql::ResidentSql::new(registry, ws, &cache);
             wire_serve::write::splice(
                 &ws_root,
                 Some(&plane),
@@ -1065,6 +1068,7 @@ fn commit(
                 Some(wire_serve::write::ResidentDoor {
                     cache: &cache,
                     observe: &observe,
+                    sql_world: Some(&sql_world),
                 }),
             )
         } else {
@@ -1089,6 +1093,7 @@ fn commit(
                 Some(wire_serve::write::ResidentDoor {
                     cache: &cache,
                     observe: &observe,
+                    sql_world: None,
                 }),
             )
         }
@@ -2480,6 +2485,7 @@ mod tests {
             Some(wire_serve::write::ResidentDoor {
                 cache: &cache,
                 observe: &observe,
+                sql_world: None,
             }),
         )
         .expect("client B's guarded commit lands — the world had not moved for B");

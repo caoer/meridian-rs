@@ -4,6 +4,7 @@
 //! Shared by `mrd test` (U1.2) and the door `gate()` (U4.2).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use model::{Document, Edit, EditKind, Hpath, NodeKind, PutAt, Ref, YamlMap, resolve};
 
@@ -65,8 +66,9 @@ pub struct NodeFact {
 pub struct DocFacts {
     /// The document path.
     pub path: String,
-    /// World-model nodes in document order.
-    pub nodes: Vec<NodeFact>,
+    /// World-model nodes in document order, shared across lazy Starlark views
+    /// without cloning per-node strings.
+    pub nodes: Arc<[NodeFact]>,
     /// Frontmatter properties `(key, value)` in document order — the "properties"
     /// the ruling names, a pure parse fact of the state.
     pub frontmatter: Vec<(String, String)>,
@@ -274,7 +276,7 @@ fn resolve_one_hop(
 /// pinned surfaces agree on what a node fact is.
 fn doc_facts(doc: &Document, edges: Vec<Edge>) -> DocFacts {
     let fd = crate::pack::facts_from_document(doc);
-    let nodes = fd
+    let nodes: Arc<[NodeFact]> = fd
         .nodes
         .into_iter()
         .map(|n| NodeFact {

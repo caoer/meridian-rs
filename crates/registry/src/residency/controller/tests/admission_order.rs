@@ -13,6 +13,20 @@ fn sections(count: usize, tag: &str) -> Vec<u8> {
     text.into_bytes()
 }
 
+/// A controller whose admission clock stands still until [`advance`] moves
+/// it, so no test here depends on how fast its host runs.
+fn stopped_clock() -> Controller {
+    let budget = Controller::new(0);
+    lock(&budget.0.ledger).clock = Some(Instant::now());
+    budget
+}
+
+fn advance(budget: &Controller, by: Duration) {
+    let mut state = lock(&budget.0.ledger);
+    let now = state.now();
+    state.clock = Some(now + by);
+}
+
 const FITS: usize = 100_000;
 const OVERSIZED: usize = 2_000_000;
 
@@ -23,7 +37,7 @@ const OVERSIZED: usize = 2_000_000;
 fn a_refused_oversized_load_pauses_other_members_new_loads_until_it_is_served() {
     let parent = tempfile::tempdir().unwrap();
     let store = RawStore::new(parent.path()).unwrap();
-    let budget = Controller::new(0);
+    let budget = stopped_clock();
     let live = source(&store, &sections(20, "Live"), false, false);
     let loading = budget.retain(live.clone());
     let big = budget.retain(Arc::new(store.retain(&sections(30, "Big")).unwrap()));
@@ -62,7 +76,7 @@ fn a_refused_oversized_load_pauses_other_members_new_loads_until_it_is_served() 
 fn a_paused_load_takes_its_turn_before_the_next_oversized_load() {
     let parent = tempfile::tempdir().unwrap();
     let store = RawStore::new(parent.path()).unwrap();
-    let budget = Controller::new(0);
+    let budget = stopped_clock();
     let gated = source(&store, &sections(30, "Big"), false, false);
     let big = budget.retain(gated.clone());
     let next = budget.retain(Arc::new(store.retain(&sections(30, "Next")).unwrap()));
@@ -118,7 +132,7 @@ fn a_paused_load_takes_its_turn_before_the_next_oversized_load() {
 fn a_load_the_record_paused_is_owed_a_turn_after_the_waiting_member_is_served() {
     let parent = tempfile::tempdir().unwrap();
     let store = RawStore::new(parent.path()).unwrap();
-    let budget = Controller::new(0);
+    let budget = stopped_clock();
     let big = budget.retain(Arc::new(store.retain(&sections(30, "Big")).unwrap()));
     let next = budget.retain(Arc::new(store.retain(&sections(30, "Next")).unwrap()));
     let other = budget.retain(Arc::new(store.retain(&sections(10, "Other")).unwrap()));
@@ -148,7 +162,7 @@ fn a_load_the_record_paused_is_owed_a_turn_after_the_waiting_member_is_served() 
 fn an_abandoned_paused_load_stops_keeping_oversized_loads_out() {
     let parent = tempfile::tempdir().unwrap();
     let store = RawStore::new(parent.path()).unwrap();
-    let budget = Controller::new(0);
+    let budget = stopped_clock();
     let gated = source(&store, &sections(30, "Big"), false, false);
     let big = budget.retain(gated.clone());
     let next = budget.retain(Arc::new(store.retain(&sections(30, "Next")).unwrap()));
@@ -171,7 +185,7 @@ fn an_abandoned_paused_load_stops_keeping_oversized_loads_out() {
         matches!(kept_out, Err(Error::Admission(AdmissionError::Waiting))),
         "a load the held slot paused is owed a turn: {kept_out:?}"
     );
-    thread::sleep(Duration::from_millis(150));
+    advance(&budget, Duration::from_millis(100));
     drop(
         next.pin_once(Access::Read, OVERSIZED)
             .expect("the paused load's turn expired"),
@@ -185,7 +199,7 @@ fn an_abandoned_paused_load_stops_keeping_oversized_loads_out() {
 fn no_record_forms_while_another_member_holds_the_slot() {
     let parent = tempfile::tempdir().unwrap();
     let store = RawStore::new(parent.path()).unwrap();
-    let budget = Controller::new(0);
+    let budget = stopped_clock();
     let gated = source(&store, &sections(30, "Big"), false, false);
     let big = budget.retain(gated.clone());
     let next = budget.retain(Arc::new(store.retain(&sections(30, "Next")).unwrap()));
@@ -236,7 +250,7 @@ fn no_record_forms_while_another_member_holds_the_slot() {
 fn an_oversized_load_does_not_take_the_slot_past_another_members_record() {
     let parent = tempfile::tempdir().unwrap();
     let store = RawStore::new(parent.path()).unwrap();
-    let budget = Controller::new(0);
+    let budget = stopped_clock();
     let recorded = budget.retain(Arc::new(store.retain(&sections(30, "Big")).unwrap()));
     let other = budget.retain(Arc::new(store.retain(&sections(30, "Other")).unwrap()));
     budget.set_limit(budget.report().floor + 1_000_000);
@@ -266,7 +280,7 @@ fn an_oversized_load_does_not_take_the_slot_past_another_members_record() {
 fn a_paused_load_s_turn_lasts_100_ms_past_its_last_attempt() {
     let parent = tempfile::tempdir().unwrap();
     let store = RawStore::new(parent.path()).unwrap();
-    let budget = Controller::new(0);
+    let budget = stopped_clock();
     let gated = source(&store, &sections(30, "Big"), false, false);
     let big = budget.retain(gated.clone());
     let next = budget.retain(Arc::new(store.retain(&sections(30, "Next")).unwrap()));
@@ -277,7 +291,7 @@ fn a_paused_load_s_turn_lasts_100_ms_past_its_last_attempt() {
     // Attempts at 0, 50, 100 and 150 ms: the first turn would end at 100.
     for attempt in 0..4 {
         if attempt > 0 {
-            thread::sleep(Duration::from_millis(50));
+            advance(&budget, Duration::from_millis(50));
         }
         let paused = other.pin_once(Access::Read, FITS).map(drop);
         assert!(
@@ -285,8 +299,7 @@ fn a_paused_load_s_turn_lasts_100_ms_past_its_last_attempt() {
             "{paused:?}"
         );
     }
-    let last = Instant::now();
-    thread::sleep(Duration::from_millis(10));
+    advance(&budget, Duration::from_millis(10));
     let mut polls = Vec::new();
     for _ in 0..2 {
         polls.push(next.pin_once(Access::Read, OVERSIZED).map(drop));
@@ -296,28 +309,20 @@ fn a_paused_load_s_turn_lasts_100_ms_past_its_last_attempt() {
         .join()
         .unwrap()
         .expect("the oversized load is served");
+    advance(&budget, Duration::from_millis(89));
     for _ in 0..2 {
         polls.push(next.pin_once(Access::Read, OVERSIZED).map(drop));
     }
-    assert!(
-        last.elapsed() < Duration::from_millis(100),
-        "probe invalid: the polls ran past the turn ({:?})",
-        last.elapsed()
-    );
     assert!(
         polls
             .iter()
             .all(|poll| matches!(poll, Err(Error::Admission(AdmissionError::Waiting)))),
         "two polls in the slot, two after it: {polls:?}"
     );
-    drop(
-        other
-            .pin_once(Access::Read, FITS)
-            .expect("the paused load takes its turn"),
-    );
+    advance(&budget, Duration::from_millis(1));
     drop(
         next.pin_once(Access::Read, OVERSIZED)
-            .expect("the next oversized load follows it"),
+            .expect("the turn ended 100 ms past the last attempt"),
     );
 }
 
@@ -329,7 +334,7 @@ fn a_paused_load_s_turn_lasts_100_ms_past_its_last_attempt() {
 fn a_row_under_retirement_is_not_taken_again_by_the_forced_walk() {
     let parent = tempfile::tempdir().unwrap();
     let store = RawStore::new(parent.path()).unwrap();
-    let budget = Controller::new(0);
+    let budget = stopped_clock();
     let forced = budget.retain(Arc::new(store.retain(&sections(20, "Forced")).unwrap()));
     let other = budget.retain(Arc::new(store.retain(&sections(20, "Other")).unwrap()));
     drop(other.pin(Access::Read, FITS).unwrap());
@@ -360,13 +365,13 @@ fn a_row_under_retirement_is_not_taken_again_by_the_forced_walk() {
 fn an_abandoned_waiting_member_stops_pausing_others() {
     let parent = tempfile::tempdir().unwrap();
     let store = RawStore::new(parent.path()).unwrap();
-    let budget = Controller::new(0);
+    let budget = stopped_clock();
     let big = budget.retain(Arc::new(store.retain(&sections(30, "Big")).unwrap()));
     let other = budget.retain(Arc::new(store.retain(&sections(10, "Other")).unwrap()));
     budget.set_limit(budget.report().floor + 1_000_000);
     let live = budget.reserve(FITS).expect("a live load");
     assert!(big.pin_once(Access::Read, OVERSIZED).is_err());
-    thread::sleep(Duration::from_millis(150));
+    advance(&budget, Duration::from_millis(100));
     drop(
         other
             .pin_once(Access::Read, FITS)
@@ -382,7 +387,7 @@ fn an_abandoned_waiting_member_stops_pausing_others() {
 fn an_abandoned_waiting_record_stops_refusing_other_oversized_members() {
     let parent = tempfile::tempdir().unwrap();
     let store = RawStore::new(parent.path()).unwrap();
-    let budget = Controller::new(0);
+    let budget = stopped_clock();
     let big = budget.retain(Arc::new(store.retain(&sections(30, "Big")).unwrap()));
     let other = budget.retain(Arc::new(store.retain(&sections(30, "Other")).unwrap()));
     budget.set_limit(budget.report().floor + 1_000_000);
@@ -392,7 +397,7 @@ fn an_abandoned_waiting_record_stops_refusing_other_oversized_members() {
         "refused beside a live load, its record forms"
     );
     drop(live);
-    thread::sleep(Duration::from_millis(150));
+    advance(&budget, Duration::from_millis(100));
     drop(
         other
             .pin_once(Access::Read, OVERSIZED)
@@ -407,7 +412,7 @@ fn an_abandoned_waiting_record_stops_refusing_other_oversized_members() {
 fn an_oversized_load_kept_out_only_by_a_retirement_answers_retiring() {
     let parent = tempfile::tempdir().unwrap();
     let store = RawStore::new(parent.path()).unwrap();
-    let budget = Controller::new(0);
+    let budget = stopped_clock();
     let cached = budget.retain(Arc::new(store.retain(&sections(20, "Cached")).unwrap()));
     drop(cached.pin(Access::Read, FITS).unwrap());
     let big = budget.retain(Arc::new(store.retain(&sections(30, "Big")).unwrap()));
@@ -439,7 +444,7 @@ fn an_oversized_load_kept_out_only_by_a_retirement_answers_retiring() {
 fn a_retry_settles_while_the_stale_wave_s_reservation_outlives_its_calls() {
     let parent = tempfile::tempdir().unwrap();
     let store = RawStore::new(parent.path()).unwrap();
-    let budget = Controller::new(0);
+    let budget = stopped_clock();
     let gated = source(&store, &sections(400, "Learner"), false, false);
     let member = budget.retain(gated.clone());
     let first = {
@@ -485,7 +490,7 @@ fn a_retry_settles_while_the_stale_wave_s_reservation_outlives_its_calls() {
 fn an_overrun_s_body_is_shed_before_a_colder_cached_body() {
     let parent = tempfile::tempdir().unwrap();
     let store = RawStore::new(parent.path()).unwrap();
-    let budget = Controller::new(0);
+    let budget = stopped_clock();
     let colder = budget.retain(Arc::new(store.retain(&sections(100, "Colder")).unwrap()));
     drop(
         colder
@@ -516,7 +521,7 @@ fn an_overrun_s_body_is_shed_before_a_colder_cached_body() {
 fn an_overrun_s_retry_is_cached_once_its_pin_ends() {
     let parent = tempfile::tempdir().unwrap();
     let store = RawStore::new(parent.path()).unwrap();
-    let budget = Controller::new(0);
+    let budget = stopped_clock();
     let counted = source(&store, &sections(400, "Learner"), false, false);
     counted.gate.release();
     let member = budget.retain(counted.clone());
@@ -538,7 +543,7 @@ fn an_overrun_s_retry_is_cached_once_its_pin_ends() {
 fn an_unpaused_load_is_admitted_beside_a_waiting_member() {
     let parent = tempfile::tempdir().unwrap();
     let store = RawStore::new(parent.path()).unwrap();
-    let budget = Controller::new(0);
+    let budget = stopped_clock();
     let big = budget.retain(Arc::new(store.retain(&sections(30, "Big")).unwrap()));
     let other = budget.retain(Arc::new(store.retain(&sections(10, "Other")).unwrap()));
     budget.set_limit(budget.report().floor + 1_000_000);
@@ -564,7 +569,7 @@ fn an_unpaused_load_is_admitted_beside_a_waiting_member() {
 fn a_new_load_is_paused_while_another_members_oversized_load_runs() {
     let parent = tempfile::tempdir().unwrap();
     let store = RawStore::new(parent.path()).unwrap();
-    let budget = Controller::new(0);
+    let budget = stopped_clock();
     let gated = source(&store, &sections(30, "Big"), false, false);
     let big = budget.retain(gated.clone());
     let other = budget.retain(Arc::new(store.retain(&sections(10, "Other")).unwrap()));
@@ -599,30 +604,26 @@ fn a_new_load_is_paused_while_another_members_oversized_load_runs() {
 fn paused_attempts_do_not_renew_the_waiting_record() {
     let parent = tempfile::tempdir().unwrap();
     let store = RawStore::new(parent.path()).unwrap();
-    let budget = Controller::new(0);
+    let budget = stopped_clock();
     let big = budget.retain(Arc::new(store.retain(&sections(30, "Big")).unwrap()));
     let other = budget.retain(Arc::new(store.retain(&sections(10, "Other")).unwrap()));
     budget.set_limit(budget.report().floor + 1_000_000);
     let live = budget.reserve(FITS).expect("a live load");
-    let asked = Instant::now();
     assert!(big.pin_once(Access::Read, OVERSIZED).is_err());
-    let served = loop {
-        match other.pin_once(Access::Read, FITS) {
-            Ok(pin) => {
-                drop(pin);
-                break asked.elapsed();
-            }
-            Err(Error::Admission(AdmissionError::Paused)) => {}
-            Err(error) => panic!("{error:?}"),
-        }
+    for _ in 0..10 {
+        let paused = other.pin_once(Access::Read, FITS).map(drop);
         assert!(
-            asked.elapsed() < Duration::from_secs(2),
-            "the record outlived 2 s of paused attempts"
+            matches!(paused, Err(Error::Admission(AdmissionError::Paused))),
+            "{paused:?}"
         );
-        thread::sleep(Duration::from_millis(2));
-    };
+        advance(&budget, Duration::from_millis(10));
+    }
+    drop(
+        other
+            .pin_once(Access::Read, FITS)
+            .expect("the record expired under steady paused attempts"),
+    );
     drop(live);
-    assert!(served >= Duration::from_millis(100), "{served:?}");
 }
 
 /// One member waits at a time: a second oversized member's refusal neither
@@ -631,7 +632,7 @@ fn paused_attempts_do_not_renew_the_waiting_record() {
 fn a_second_oversized_refusal_neither_takes_nor_renews_the_record() {
     let parent = tempfile::tempdir().unwrap();
     let store = RawStore::new(parent.path()).unwrap();
-    let budget = Controller::new(0);
+    let budget = stopped_clock();
     let first = budget.retain(Arc::new(store.retain(&sections(30, "Big1")).unwrap()));
     let second = budget.retain(Arc::new(store.retain(&sections(30, "Big2")).unwrap()));
     budget.set_limit(budget.report().floor + 1_000_000);
@@ -643,7 +644,7 @@ fn a_second_oversized_refusal_neither_takes_nor_renews_the_record() {
     ));
     let recorded = record().expect("the first refusal waits");
     assert_eq!(recorded.0, first.key);
-    thread::sleep(Duration::from_millis(5));
+    advance(&budget, Duration::from_millis(5));
     let other = second.pin_once(Access::Read, OVERSIZED).map(drop);
     assert!(
         matches!(other, Err(Error::Admission(AdmissionError::Busy))),

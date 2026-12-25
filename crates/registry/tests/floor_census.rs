@@ -13,7 +13,6 @@
 //! node bounds cancel and the census must cover what the term adds.
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -54,6 +53,21 @@ static ALLOCATOR: Counting = Counting;
 
 /// How far above the measurement a census may sit.
 const SLACK: usize = 3;
+
+/// What a resident memo holds of the disk as it stands.
+fn observation(root: &fs::WorkspaceRoot) -> wire_serve::watch::Observation {
+    let mut memo = fs::DomainCache::new();
+    let folded = memo.root(root).unwrap();
+    wire_serve::watch::Observation {
+        root: wire::Root(folded.0),
+        leaves: memo
+            .leaf_digests()
+            .into_iter()
+            .map(|(path, digest)| (path.to_str().unwrap().to_owned(), digest))
+            .collect(),
+        scope: memo.overlay_scope().unwrap().clone(),
+    }
+}
 
 /// The bytes dropping `owner` frees.
 fn freed<T>(owner: T) -> usize {
@@ -328,12 +342,7 @@ fn retained_watch(root: &Path, rules: bool) -> (usize, usize) {
     };
     files.push(("meridian/domain.md".to_owned(), config.into_bytes()));
     let ws = write_tree(root, &files);
-    let (_, leaves, folded) = fs::domain_snapshot_with_leaves(&ws).unwrap();
-    let leaves: BTreeMap<String, [u8; 32]> = leaves
-        .into_iter()
-        .map(|(path, digest)| (path.to_str().unwrap().to_owned(), digest))
-        .collect();
-    let observed = wire::Root(folded.0);
+    let seen = observation(&ws);
     let backing = tempfile::tempdir().unwrap();
     let controller = registry::residency::controller::Controller::new(1 << 32);
     let store = Arc::new(registry::raw_store::RawStore::new(backing.path()).unwrap());
@@ -343,8 +352,8 @@ fn retained_watch(root: &Path, rules: bool) -> (usize, usize) {
     let mut watch = wire_serve::watch::WatchState::with_retention(&ws, Arc::clone(&retention));
     let snapshot =
         wire_serve::watch::PrimeSnapshot::take_with_retention(&ws, Arc::clone(&retention)).unwrap();
-    assert!(wire_serve::watch::prime(&ws, &mut watch, snapshot, &leaves, &observed).unwrap());
-    drop(leaves);
+    assert!(wire_serve::watch::prime(&ws, &mut watch, snapshot, &seen).unwrap());
+    drop(seen);
     let census = watch.heap_bytes();
     let before = controller.report();
     let store_before = store.heap_bytes().unwrap();
@@ -472,16 +481,11 @@ fn every_floor_census_covers_what_its_owner_frees() {
 
     // A primed eager watch state (in-memory baseline bodies), then a tiny
     // retained one under custom rules.
-    let (_, leaves, folded) = fs::domain_snapshot_with_leaves(&ws).unwrap();
-    let leaves: BTreeMap<String, [u8; 32]> = leaves
-        .into_iter()
-        .map(|(path, digest)| (path.to_str().unwrap().to_owned(), digest))
-        .collect();
-    let observed = wire::Root(folded.0);
+    let seen = observation(&ws);
     let mut watch = wire_serve::watch::WatchState::new(&ws);
     let snapshot = wire_serve::watch::PrimeSnapshot::take(&ws).unwrap();
-    assert!(wire_serve::watch::prime(&ws, &mut watch, snapshot, &leaves, &observed).unwrap());
-    drop(leaves);
+    assert!(wire_serve::watch::prime(&ws, &mut watch, snapshot, &seen).unwrap());
+    drop(seen);
     let census = watch.heap_bytes();
     check("watch-state", census, freed(watch));
     let (census, measured) = retained_watch(&tmp.path().join("watch-rules"), true);

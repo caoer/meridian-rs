@@ -37,6 +37,9 @@ clone:
 steps:
   - name: contracts
     image: debian:trixie-slim
+    environment:
+      FORGEJO_TOKEN:
+        from_secret: forgejo_package_read_token
     commands:
       - apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates curl git jq >/dev/null
       - git clone -q https://git.0xdao.app/caoer115/contracts /tmp/contracts

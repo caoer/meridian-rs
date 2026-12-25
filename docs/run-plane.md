@@ -1947,7 +1947,10 @@ line's ledger names the waits: § The slow-op line); this family
 counts only the time a holder kept every other writer out. A bare `flock.hold`
 is never emitted; it is the family prefix, and no holder's name is a prefix of
 another's. Holders not named above (`ArmSession`, the downgrade fence,
-takeover) are not timed.
+takeover) are not timed. A writer refused `workspace_busy` during a
+named hold is told the holder's name and how long it has held so far
+(`fs::WriteLock::holder`); during an untimed hold, or another process's, it is
+told the holder is unknown to this process.
 
 **`<cause>` is one of seven** (`registry::FloorTrigger`):
 
@@ -2016,8 +2019,8 @@ grep -o 'phase=currency\.floor\.[a-z_]*' "$L" | sort | uniq -c   # by cause
 `snapshot.*` comes from `fs`, not this plane: **every** caller of
 `domain_snapshot*` lights it up, so **a `phase=snapshot` line does not imply a
 run.** Callers that fold and report it under their own `cmd=`: `mrd sql`,
-`mrd check`, `mrd walk`, `mrd repair`, `mrd retire`, `mrd links`, the daemon's
-resident rebuild, its watch loop. On the in-process lanes it also repeats per
+`mrd check`, `mrd walk`, `mrd repair`, `mrd retire`, `mrd links`, the resident
+rebuild of a daemon without a residency host, the daemon's watch loop. On the in-process lanes it also repeats per
 mount corpus (`load_mounts_for` → `mount_corpus::build_in_process`, calling
 `fs::domain_snapshot`): once for the workspace corpus, once per mounted root
 addressed — lock-addressed on `walk`/`check`/`status`, link-addressed on
@@ -2058,8 +2061,9 @@ build splits it.
 
 `corpus.build` is the same class, from `fs::build_corpus`: its callers are
 `mrd sql`, `mrd check`, `mrd walk`, `mrd repair`, `mrd retire`, `mrd links`,
-the daemon's resident rebuild and the write-door referrer scan
-(`wire_serve::write::inbound_referrers`), so **a `phase=corpus.build` line does
+the resident rebuild of a daemon without a residency host and the write-door
+referrer scan (`wire_serve::write::inbound_referrers`). Under a host, the
+default, `registry::resident_update` emits it for the cold generation. So **a `phase=corpus.build` line does
 not imply a links call** — read `cmd=` first. It repeats per mount corpus as
 `snapshot` does; neither name distinguishes workspace from mount, so count the
 lines.
@@ -2111,6 +2115,7 @@ registry: slow op run duration_us=10310944 started_unix_ms=1792405850330 on /ws 
 | `memo.stamps` | `Registry::patched_cache_within` | binding or unbinding the memo's §6.3 stamp plane against the workspace ring epoch |
 | `ring.state.wait` | `WorkspaceRing::state` | waiting for a workspace ring's state mutex (held across watcher reconcile and delta classification) |
 | `cookie.wait` | `feed::WorkspaceFeed` barrier | the §6.4 cookie barrier: the wait for the watcher to deliver the sentinel event, at most `DOOR_COOKIE_TIMEOUT` (2 s) on the read plane |
+| `currency.floor.wait` | `Registry::currency_floor_pass` | waiting for a coalesced currency-floor sweep wave instead of launching a redundant stat sweep |
 | `flock.wait` | `run::executor` (delta-mint bracket), `registry::ring` (priming) | waiting to take `.meridian/write.lock`; the hold after it is `flock.hold.<holder>` |
 | `warm.flight.wait` | `Registry::enter_warm_flight` | waiting for another caller's rebuild of the same `(workspace, fingerprint)` (the prewarm sweep's, after a batch moved the root) instead of running a second one |
 | `warm.build` | `Registry::warm_generation` | rebuilding the resident engine generation for a moved fingerprint (`resident_pass`, `fs::update_corpus`, or cold `fs::build_corpus`) |

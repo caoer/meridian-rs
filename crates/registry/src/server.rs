@@ -57,7 +57,8 @@ use wire_serve::rev::Rev;
 use crate::engine::WorkspaceEngine;
 use crate::protocol::{Request, Response};
 use crate::registry::{
-    ColdGate, DOOR_COOKIE_TIMEOUT, PinOutcome, RegisterOutcome, Registry, ResolveOutcome,
+    ColdGate, DOOR_COOKIE_TIMEOUT, NamedReadPins, PinOutcome, RegisterOutcome, Registry,
+    ResolveOutcome,
 };
 use crate::ring::{SubGuard, SyncOutcome};
 use crate::state::StateStore;
@@ -301,7 +302,8 @@ pub struct Config {
     /// The residency host's budget in allocated bytes (merkle-spec §6.4,
     /// [`RESIDENCY_HOST_BYTES_ENV`]): `0` installs no host; a positive value
     /// has [`RunningServer::start`] install one with that controller limit
-    /// when [`Config::residency`] is `None`.
+    /// when [`Config::residency`] is `None`. [`Config::resolve`] with the
+    /// variable unset sets it to [`default_residency_host_bytes`].
     pub residency_host_bytes: u64,
     /// Optional override for the residency controller's cap on reclaimable
     /// cached bodies in bytes (merkle-spec §6.4,
@@ -386,9 +388,10 @@ impl Config {
         if let Some(raw) = std::env::var_os(MAX_RESIDENT_BYTES_ENV) {
             config.max_resident_bytes = parse_max_resident_bytes(&raw)?;
         }
-        if let Some(raw) = std::env::var_os(RESIDENCY_HOST_BYTES_ENV) {
-            config.residency_host_bytes = parse_residency_host_bytes(&raw)?;
-        }
+        config.residency_host_bytes = match std::env::var_os(RESIDENCY_HOST_BYTES_ENV) {
+            Some(raw) => parse_residency_host_bytes(&raw)?,
+            None => default_residency_host_bytes(),
+        };
         if let Some(raw) = std::env::var_os(RESIDENCY_BODY_CAP_BYTES_ENV) {
             config.residency_body_cap_bytes = Some(parse_residency_body_cap_bytes(&raw)?);
         }
@@ -597,8 +600,21 @@ fn parse_sql_compaction(raw: &std::ffi::OsStr) -> io::Result<Option<u64>> {
 
 /// The environment variable that sets [`Config::residency_host_bytes`]: the
 /// residency host's budget in whole allocated bytes (merkle-spec §6.4).
-/// Unset or `0` installs no host, whatever [`MAX_RESIDENT_BYTES_ENV`] says.
+/// Unset installs a host of [`default_residency_host_bytes`]; `0` installs
+/// no host, whatever [`MAX_RESIDENT_BYTES_ENV`] says.
 pub const RESIDENCY_HOST_BYTES_ENV: &str = "MRD_RESIDENCY_HOST_BYTES";
+
+/// The residency host budget of a daemon whose [`RESIDENCY_HOST_BYTES_ENV`]
+/// is unset (merkle-spec §6.4): the machine's physical memory, the same B the
+/// SQL policy takes without a host, so the default body cap bounds cached
+/// bodies instead of the eager engine keeping every member's parse resident.
+/// `0` (no host) where physical memory cannot be read.
+#[must_use]
+pub fn default_residency_host_bytes() -> u64 {
+    crate::residency::physical_memory()
+        .and_then(|bytes| u64::try_from(bytes).ok())
+        .unwrap_or(0)
+}
 
 /// The environment variable that overrides [`Config::residency_body_cap_bytes`]:
 /// the residency controller's cap on reclaimable cached bodies in whole bytes
@@ -654,7 +670,8 @@ fn parse_residency_host_bytes(raw: &std::ffi::OsStr) -> io::Result<u64> {
                 io::ErrorKind::InvalidInput,
                 format!(
                     "{RESIDENCY_HOST_BYTES_ENV} must be a whole number of allocated bytes \
-                     (0 or unset installs no residency host), got {raw:?}"
+                     (0 installs no residency host; unset sizes it to physical memory), \
+                     got {raw:?}"
                 ),
             )
         })
@@ -680,12 +697,10 @@ fn parse_residency_body_cap_bytes(raw: &std::ffi::OsStr) -> io::Result<u64> {
 }
 
 /// The residency host a daemon serves through: the one a fixture injected,
-/// else the one [`Config::residency_host_bytes`] asks for, or none. `clear`
-/// only holding the singleton lock ([`install_host`]).
+/// else the one [`Config::residency_host_bytes`] asks for, or none.
 fn residency_for(
     config: &Config,
     registry_dir: &Path,
-    clear: bool,
 ) -> io::Result<Option<Arc<crate::residency::Host>>> {
     Ok(match (&config.residency, config.residency_host_bytes) {
         (Some(host), _) => Some(Arc::clone(host)),
@@ -694,12 +709,7 @@ fn residency_for(
             let body_cap = config
                 .residency_body_cap_bytes
                 .unwrap_or_else(|| crate::residency::default_body_cap(bytes));
-            Some(Arc::new(install_host(
-                registry_dir,
-                bytes,
-                body_cap,
-                clear,
-            )?))
+            Some(Arc::new(install_host(registry_dir, bytes, body_cap)?))
         }
     })
 }
@@ -735,8 +745,8 @@ fn take_singleton(dir: &Path) -> io::Result<DrawerLock> {
     })
 }
 
-/// Load the state file into a registry. `owner` is a daemon holding the
-/// singleton lock: it clears the residency stores an earlier process left.
+/// Load the state file into a registry, and sweep the residency stores dead
+/// processes left ([`clear_dead_stores`]). `owner` holds the singleton lock.
 fn load_registry(config: &Config, dir: &Path, owner: bool) -> io::Result<Arc<Registry>> {
     let store = StateStore::new(config.state_path.clone());
     // A registration whose directory is gone is not reloaded — HYGIENE,
@@ -758,6 +768,7 @@ fn load_registry(config: &Config, dir: &Path, owner: bool) -> io::Result<Arc<Reg
             gone.len()
         );
     }
+    clear_dead_stores(dir, None, owner);
     // Born parked when the fixture asked for it: the floor goes up inside
     // the constructor, so no wall time exists between the activity clock
     // starting and the park — the reaper spawned later cannot observe an
@@ -767,38 +778,12 @@ fn load_registry(config: &Config, dir: &Path, owner: bool) -> io::Result<Arc<Reg
         config.cache_root.clone(),
         entries,
         config.activity_park,
-        residency_for(config, dir, owner)?,
+        residency_for(config, dir)?,
     );
     // The middleware door's ctx.sql backend (armed-plane Part A2) —
     // installed before the first frame can reach a write.
     crate::mw_sql::install();
     Ok(registry)
-}
-
-/// Remove the residency stores other processes left under the registry
-/// directory, keeping this daemon's own: what [`install_host`] does at an
-/// ordinary start, done by a successor once the lock is its own.
-fn clear_earlier_stores(registry: &Registry, registry_dir: &Path) {
-    let Some(own) = registry.residency_store_dir() else {
-        return;
-    };
-    let backing = registry_dir.join("backing");
-    let backing = std::fs::canonicalize(&backing).unwrap_or(backing);
-    let Ok(entries) = std::fs::read_dir(&backing) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path != own
-            && entry.file_name().to_string_lossy().starts_with("raw-")
-            && let Err(e) = std::fs::remove_dir_all(&path)
-        {
-            timing::say!(
-                "registry: cannot remove an earlier residency store {} ({e})",
-                path.display()
-            );
-        }
-    }
 }
 
 /// Parse the creator pid from a raw-store directory name (`raw-<pid>-<rest>`).
@@ -822,15 +807,19 @@ fn pid_is_alive(pid: libc::pid_t) -> bool {
     io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
 }
 
-/// Remove residency stores under `<registry_dir>/backing/` whose owning
-/// process is confirmed dead (`ESRCH`) and whose advisory directory lock is
-/// unheld, keeping `own` and every live process's store untouched.
+/// Remove residency stores under `<registry_dir>/backing/` whose advisory
+/// directory lock is unheld and whose owning process is confirmed dead
+/// (`ESRCH`), keeping `own` and every live process's store untouched.
 ///
-/// Safe without holding the singleton lock (a successor starting beside a
+/// `owner` holds the singleton lock at its start: there the unheld lock alone
+/// decides, so a store whose pid another process has since taken is removed
+/// too. A successor still warming holds its store's lock.
+///
+/// Without `owner`, safe without holding the singleton lock (a successor starting beside a
 /// serving daemon, or a resident's reaper sweep): a live resident — even an
 /// older build that does not hold a per-store `DrawerLock` — is skipped by
 /// [`pid_is_alive`] before any lock or removal is attempted.
-fn clear_dead_stores(registry_dir: &Path, own: Option<&Path>) {
+fn clear_dead_stores(registry_dir: &Path, own: Option<&Path>, owner: bool) {
     let backing = registry_dir.join("backing");
     let backing = std::fs::canonicalize(&backing).unwrap_or(backing);
     let Ok(entries) = std::fs::read_dir(&backing) else {
@@ -851,7 +840,7 @@ fn clear_dead_stores(registry_dir: &Path, own: Option<&Path>) {
         let Some(pid) = name.to_str().and_then(parse_raw_store_pid) else {
             continue;
         };
-        if pid_is_alive(pid) {
+        if !owner && pid_is_alive(pid) {
             continue;
         }
         // Hold the directory's advisory lock while removing it so two
@@ -1380,35 +1369,14 @@ fn warm_beside(
 
 /// The residency host a daemon with budget `bytes` serves through
 /// (merkle-spec §6.4): one controller with that limit and one raw store under
-/// `<registry-dir>/backing/`. `clear` holding the singleton lock: every store
-/// directory an earlier process left there is removed first. A successor
-/// warming beside the lock's holder sweeps only dead-process, unlocked stores
-/// here and clears the predecessor's store at its commit
-/// ([`clear_earlier_stores`]).
+/// `<registry-dir>/backing/`.
 fn install_host(
     registry_dir: &Path,
     bytes: u64,
     body_cap_bytes: u64,
-    clear: bool,
 ) -> io::Result<crate::residency::Host> {
     let backing = registry_dir.join("backing");
     std::fs::create_dir_all(&backing)?;
-    if clear {
-        for entry in std::fs::read_dir(&backing)? {
-            let entry = entry?;
-            if entry.file_type()?.is_dir()
-                && entry.file_name().to_string_lossy().starts_with("raw-")
-                && let Err(e) = std::fs::remove_dir_all(entry.path())
-            {
-                timing::say!(
-                    "registry: cannot remove an earlier residency store {} ({e})",
-                    entry.path().display()
-                );
-            }
-        }
-    } else {
-        clear_dead_stores(registry_dir, None);
-    }
     let limit = usize::try_from(bytes).unwrap_or(usize::MAX);
     let body_cap = usize::try_from(body_cap_bytes).unwrap_or(usize::MAX);
     timing::say!(
@@ -1658,7 +1626,7 @@ impl RunningServer {
                     let singleton = take_singleton(&dir)?;
                     let server = Self::bind_and_serve(config, Arc::clone(&registry), singleton)?;
                     abort_store.disarm();
-                    clear_earlier_stores(&registry, &dir);
+                    clear_dead_stores(&dir, registry.residency_store_dir().as_deref(), true);
                     return Ok(server);
                 }
                 Offer::Warm {
@@ -1705,7 +1673,6 @@ impl RunningServer {
                     let server =
                         Self::serve(config, Arc::clone(&registry), listener, singleton, conns)?;
                     abort_store.disarm();
-                    clear_earlier_stores(&registry, &dir);
                     return Ok(server);
                 }
             }
@@ -1814,9 +1781,10 @@ impl RunningServer {
 
     /// G11: has the daemon been idle past its exit horizon?
     ///
-    /// The host process polls this and calls [`shutdown`](Self::shutdown)
-    /// itself. The reaper cannot tear the server down from inside a reaper
-    /// thread — `shutdown` joins that very thread — so the horizon is reported,
+    /// The host process polls this and calls
+    /// [`stop_process`](Self::stop_process) itself. The reaper cannot tear the
+    /// server down from inside a reaper thread — the stop joins that very
+    /// thread — so the horizon is reported,
     /// never acted on, by the thread that observes it.
     #[must_use]
     pub fn idle_exit_requested(&self) -> bool {
@@ -1825,8 +1793,9 @@ impl RunningServer {
 
     /// Has this daemon handed its socket, lock and connections to a
     /// successor ([`RunningServer::succeed`])? It serves nothing from then
-    /// on; the host process exits, and [`shutdown`](Self::shutdown) then
-    /// saves nothing and removes nothing.
+    /// on; the host process ends through [`stop_process`](Self::stop_process),
+    /// which saves nothing and removes only this process's own residency
+    /// store.
     #[must_use]
     pub fn handed_over(&self) -> bool {
         self.succession.handed()
@@ -1839,20 +1808,51 @@ impl RunningServer {
         &self.registry
     }
 
-    /// Stop the daemon: signal the threads, join them, flush the final state,
+    /// Stop the daemon in process and drop its registry; a daemon process ends
+    /// through [`stop_process`](Self::stop_process). Signal the threads, join them, flush the final state,
     /// and remove the socket. Idempotent via [`Drop`].
     pub fn shutdown(mut self) {
         self.stop();
     }
 
+    /// Stop the daemon at the end of its process. `before_exit` runs after the
+    /// stop, for the host's own last work (the cache sweeper's join). Returns
+    /// when no successor took over. After a handover, one that committed while
+    /// the stop began included, it ends the process without dropping the
+    /// registry (`docs/wire-contract.md` §A.3, The commit): the
+    /// successor owns every file, and freeing an eager engine's heap pages
+    /// every swapped-out byte of it back in first.
+    /// The residency backing store is this process's own: it is removed here,
+    /// by path, since its drop never runs. The process ends with `_exit`, so
+    /// no C/C++ exit-time destructor (`DuckDB`'s) runs under the feed
+    /// threads still alive.
+    pub fn stop_process(mut self, before_exit: impl FnOnce()) {
+        // Closing the listener waits out a grant in flight, so `handed_over`
+        // is settled after the stop.
+        self.stop();
+        before_exit();
+        if !self.handed_over() {
+            return;
+        }
+        self.registry.abort_residency_store();
+        let _ = Write::flush(&mut io::stdout());
+        let _ = Write::flush(&mut io::stderr());
+        // SAFETY: `_exit` takes a plain status and never returns; every
+        // descriptor and mapping is the kernel's to reclaim.
+        unsafe { libc::_exit(0) }
+    }
+
     fn stop(&mut self) {
-        if self.shutdown.swap(true, Ordering::SeqCst) {
+        if self.shutdown.load(Ordering::SeqCst) {
             return; // already stopped
         }
         // The listener closes first: the succession's copy here, the accept
         // loop's own when that thread ends. The singleton lock is released
-        // last, after the final save.
+        // last, after the final save. Closing it waits out a grant past its drain,
+        // so a push thread that sees the shutdown flag also sees whether this
+        // daemon handed over, and flushes its last frames if it did.
         self.succession.close_listener();
+        self.shutdown.store(true, Ordering::SeqCst);
         self.stop_serving();
         self.succession.release_singleton();
     }
@@ -2251,7 +2251,11 @@ fn spawn_reaper(
             }
             // Reclaim dead-process backing stores (e.g. a successor killed
             // with SIGKILL or crashed) without touching live stores.
-            clear_dead_stores(&registry_dir, registry.residency_store_dir().as_deref());
+            clear_dead_stores(
+                &registry_dir,
+                registry.residency_store_dir().as_deref(),
+                false,
+            );
             // The host floor's tick: memo and ring growth since the last
             // publish or eviction reaches the floor here (merkle-spec §6.4).
             registry.charge_floor();
@@ -3246,19 +3250,25 @@ fn dispatch_read(
         ));
     };
     match op {
-        Op::Toc { path } => warm_engine_read_named(registry, ws, &path, |engine| {
-            with_engine_document(engine, ws, &path, |doc| {
-                Ok(wire_serve::read::toc(doc, &path, &engine_root(engine)))
+        Op::Toc { path } => {
+            warm_engine_read_named(registry, ws, &path, NamedReadPins::Skip, |engine, root| {
+                with_engine_document(engine, ws, &path, |doc| {
+                    Ok(wire_serve::read::toc(doc, &path, root))
+                })
             })
-        }),
-        Op::Cat { path, sec } => warm_engine_read_named(registry, ws, &path, |engine| {
-            with_engine_document(engine, ws, &path, |doc| wire_serve::read::cat(doc, sec))
-        }),
-        Op::Extract { path, kinds } => warm_engine_read_named(registry, ws, &path, |engine| {
-            with_engine_document(engine, ws, &path, |doc| {
-                Ok(wire_serve::read::extract(doc, &path, kinds, v3))
+        }
+        Op::Cat { path, sec } => {
+            warm_engine_read_named(registry, ws, &path, NamedReadPins::Skip, |engine, _| {
+                with_engine_document(engine, ws, &path, |doc| wire_serve::read::cat(doc, sec))
             })
-        }),
+        }
+        Op::Extract { path, kinds } => {
+            warm_engine_read_named(registry, ws, &path, NamedReadPins::Skip, |engine, _| {
+                with_engine_document(engine, ws, &path, |doc| {
+                    Ok(wire_serve::read::extract(doc, &path, kinds, v3))
+                })
+            })
+        }
         // Composed read — v3-only (§3.2); one warm-engine snapshot (D6).
         Op::Read {
             path,
@@ -3363,13 +3373,15 @@ fn dispatch_read(
             // write as external between commit and record, and it keeps the
             // watcher baseline at the ring tip (`ring::DoorPlane`).
             let ring = registry.ring(ws);
-            // Same memo the feed patches; the door observes it through the
-            // §6.4 vouch at entry (`door_observation`) — a drained dirty set
-            // alone never authorizes the overlay. Bounded: a write door owes
-            // its own verdict before the caller's deadline (`write_door_memo`).
+            // Same memo the feed patches; at the commit instant the door reads
+            // the chain's head (`DoorPlane::chain_head`) without a whole-tree
+            // observation or cookie barrier (C1 Option 1, SA R2714). Bounded:
+            // a write door owes its own verdict before the caller's deadline
+            // (`write_door_memo`).
             let cache = write_door_memo(registry, ws)?;
             let plane = crate::ring::DoorPlane::new(registry, &ws_root, &ring, &cache);
-            let observe = || plane.observe();
+            let observe = || plane.chain_head();
+            let sql_world = crate::mw_sql::ResidentSql::new(registry, ws, &cache);
             let out = wire_serve::write::splice(
                 &ws_root,
                 Some(&plane),
@@ -3378,6 +3390,7 @@ fn dispatch_read(
                 Some(wire_serve::write::ResidentDoor {
                     cache: &cache,
                     observe: &observe,
+                    sql_world: Some(&sql_world),
                 }),
             )?;
             Ok(out.body)
@@ -3414,7 +3427,7 @@ fn dispatch_read(
             let ring = registry.ring(ws);
             let cache = write_door_memo(registry, ws)?;
             let plane = crate::ring::DoorPlane::new(registry, &ws_root, &ring, &cache);
-            let observe = || plane.observe();
+            let observe = || plane.chain_head();
             let out = wire_serve::write::splice_set_with_cache(
                 &ws_root,
                 Some(&plane),
@@ -3423,6 +3436,7 @@ fn dispatch_read(
                 Some(wire_serve::write::ResidentDoor {
                     cache: &cache,
                     observe: &observe,
+                    sql_world: None,
                 }),
             )?;
             Ok(out.body)
@@ -3457,7 +3471,8 @@ fn dispatch_read(
             let ring = registry.ring(ws);
             let cache = write_door_memo(registry, ws)?;
             let plane = crate::ring::DoorPlane::new(registry, &ws_root, &ring, &cache);
-            let observe = || plane.observe();
+            let observe = || plane.chain_head();
+            let sql_world = crate::mw_sql::ResidentSql::new(registry, ws, &cache);
             let out = wire_serve::write::create_with_cache(
                 &ws_root,
                 Some(&plane),
@@ -3466,6 +3481,7 @@ fn dispatch_read(
                 Some(wire_serve::write::ResidentDoor {
                     cache: &cache,
                     observe: &observe,
+                    sql_world: Some(&sql_world),
                 }),
             )?;
             Ok(wire_serve::write::create_response(path, &out))
@@ -3496,7 +3512,7 @@ fn dispatch_read(
             let ring = registry.ring(ws);
             let cache = write_door_memo(registry, ws)?;
             let plane = crate::ring::DoorPlane::new(registry, &ws_root, &ring, &cache);
-            let observe = || plane.observe();
+            let observe = || plane.chain_head();
             let out = wire_serve::write::remove_with_cache(
                 &ws_root,
                 Some(&plane),
@@ -3505,6 +3521,7 @@ fn dispatch_read(
                 Some(wire_serve::write::ResidentDoor {
                     cache: &cache,
                     observe: &observe,
+                    sql_world: None,
                 }),
             )?;
             Ok(wire_serve::write::remove_response(path, &out))
@@ -3671,11 +3688,34 @@ fn mint_fingerprint(
                 scope_bytes: None,
             })
         }),
-        // Scoped: the same §6.4 vouch the read family rides, the scope folded
-        // from the refreshed memo under the same lock (merkle-spec §6.7). An
-        // unvouched live observation here was a full stat sweep per mint,
-        // serialized on the workspace memo — and every agent read mints one.
+        // Scoped: a file scope computes its token directly from the named
+        // record and the workspace's domain config on disk, without acquiring
+        // the workspace memo lock or running a whole-tree currency pass
+        // (ruling C1, Unit 4). Folder scopes (and any path ineligible for the
+        // file-only path) stay on the vouched whole-tree pass
+        // (`currency_refresh_with`).
         Some(path) => {
+            let ws_root = fs::WorkspaceRoot(ws.to_path_buf());
+            let fast = timing::op::phase("mint.file_scope");
+            let file_token = fs::file_scope_token(&ws_root, &path);
+            fast.stop();
+            match file_token {
+                Ok(Some(token)) => {
+                    let root = match token {
+                        fs::ScopeToken::Token(t) => Root(t.0),
+                        fs::ScopeToken::Absent => Root("absent".to_owned()),
+                    };
+                    return Ok(ResponseBody::Root {
+                        root,
+                        seq: 0,
+                        tree_instance: None,
+                        scope,
+                        scope_bytes,
+                    });
+                }
+                Ok(None) => {}
+                Err(e) => return Err(warm_err_to_wire(&e)),
+            }
             registry.sight_named(ws, &path);
             let (_, _, token) = registry
                 .currency_refresh_with(ws, DOOR_COOKIE_TIMEOUT, |memo| {
@@ -3695,42 +3735,36 @@ fn mint_fingerprint(
 }
 
 /// Composed read over the warm engine: one generation supplies doc, `file_rev`,
-/// and ambient root (D6 one-snapshot). Reads mint nothing and take no
-/// identity (§ A.3 proof law).
+/// and claim-link decorations (pin targets verified against disk on the memory
+/// door), while the header stamps the chain's current head root. Reads mint
+/// nothing and take no identity (§ A.3 proof law).
 fn composed_read_warm(
     registry: &Registry,
     ws: &Path,
     path: &wire::Path,
     params: &wire_serve::read::ReadParams,
 ) -> Result<ResponseBody, Box<ErrorBody>> {
-    warm_engine_read_named(registry, ws, path, |engine| {
-        with_engine_document(engine, ws, path, |doc| {
-            // S10: claim-link colors from the same generation (D6).
-            let decorations =
-                wire_serve::read::page_decorations_in(&engine.index, engine, path, doc)?;
-            wire_serve::read::composed_read(doc, path, &engine_root(engine), params, &decorations)
-        })
-    })
+    warm_engine_read_named(
+        registry,
+        ws,
+        path,
+        NamedReadPins::CheckTargets,
+        |engine, root| {
+            with_engine_document(engine, ws, path, |doc| {
+                // S10: claim-link colors from the same generation (D6).
+                let decorations =
+                    wire_serve::read::page_decorations_in(&engine.index, engine, path, doc)?;
+                wire_serve::read::composed_read(doc, path, root, params, &decorations)
+            })
+        },
+    )
 }
 
-/// Warm for `canonical` (idempotent), then pin its generation and serve through
-/// `f` with no engine-map lock held. A missing snapshot after a
-/// successful warm means idle-reap won the race — client retries.
-///
-/// **Every** read op goes through this, and the corpus pass it takes is
-/// whole-corpus on purpose: a read is corpus-scoped, not file-scoped. A poison
-/// member anywhere in the domain refuses a read of a healthy member, naming the
-/// poison (Law A-3c, `registry/tests/corpus_refusal.rs`). Narrowing this to
-/// "verify only the file being asked for" would serve a healthy answer out of a
-/// corpus that cannot be parsed.
-///
-/// What the leaf memo changed is the COST of the pass, never its scope
-/// (`docs/run-plane.md` § What an entry costs).
 /// The write door's bounded entry on this workspace's shared memo (card
 /// `engine-splice-timeout-hits-rotation-seals`).
 ///
 /// Borrowing the memo applies the feed's pending set under its lock, so the
-/// borrow parks behind any other holder — and the READ plane holds this same
+/// borrow parks behind any other holder — and whole-tree reads hold this same
 /// memo from outside the write flock (`Registry::currency_refresh` spans
 /// `DomainCache::root`, the full stat sweep). Unbounded, that park outlives
 /// the caller's per-op deadline, and a caller whose own deadline ended the
@@ -3744,10 +3778,19 @@ fn write_door_memo(
     ws: &Path,
 ) -> Result<Arc<std::sync::Mutex<fs::DomainCache>>, Box<ErrorBody>> {
     registry
-        .domain_cache_within(ws, DOOR_COOKIE_TIMEOUT)
+        .write_door_cache_within(ws, DOOR_COOKIE_TIMEOUT)
         .map_err(|e| wire_serve::write::door_memo_refusal(&e))
 }
 
+/// Warm for `canonical` (idempotent), then pin its generation and serve through
+/// `f` with no engine-map lock held. A missing snapshot after a successful warm
+/// means idle-reap won the race — client retries.
+///
+/// Whole-tree read ops (`root`, `diff`, `check_write`) and named-read misses
+/// enter here so corpus-scoped refusals surface with Law A-3c's shape (scope
+/// named, member named; `registry/tests/corpus_refusal.rs`). What the leaf memo
+/// changed is the COST of the pass, never its scope (`docs/run-plane.md` § What
+/// an entry costs).
 fn warm_engine_read<R>(
     registry: &Registry,
     canonical: &Path,
@@ -3790,32 +3833,37 @@ fn warm_engine_read_after_gate<R>(
     answer
 }
 
-/// Named-document read door (`toc`, `cat`, `extract`, `read`): while a batch
-/// apply or corpus rebuild is active (or a large pending batch is queued on
-/// the live feed), serve from the last vouched resident engine when the named
-/// document and domain config still match that engine's leaf digests on disk.
-/// Otherwise run the named-document sight check and full
+/// Named-document read door (`toc`, `cat`, `extract`, `read`): serve from the
+/// resident engine whenever the named document, `meridian/domain.md`, and (for
+/// `read`) any ambient pin targets still match `engine.leaves` on disk
+/// (merkle-spec, named reads depend on the named record), stamping the chain's
+/// current head root. Otherwise run the named-document sight check and full
 /// [`warm_engine_read_after_gate`].
 fn warm_engine_read_named<R>(
     registry: &Registry,
     canonical: &Path,
     path: &wire::Path,
-    f: impl FnOnce(&WorkspaceEngine) -> Result<R, Box<ErrorBody>>,
+    pins: NamedReadPins,
+    f: impl FnOnce(&WorkspaceEngine, &Root) -> Result<R, Box<ErrorBody>>,
 ) -> Result<R, Box<ErrorBody>> {
     cold_gate_wire(registry, canonical)?;
     let rel = Path::new(&path.0);
     let bypass = timing::op::phase("read.last_vouched");
-    if let Some(engine) = registry.vouched_engine_during_batch(canonical, rel) {
+    if let Some((engine, head_root)) = registry.vouched_engine_for_named_read(canonical, rel, pins)
+    {
         let serving = timing::op::phase("read.serve");
-        let answer = f(&engine);
+        let answer = f(&engine, &head_root);
         serving.stop();
         bypass.stop();
         return answer;
     }
+    bypass.stop();
     // The document a read names is checked against disk before its currency
     // pass (merkle-spec §6.7, the named document).
     registry.sight_named(canonical, rel);
-    warm_engine_read_after_gate(registry, canonical, f)
+    warm_engine_read_after_gate(registry, canonical, |engine| {
+        f(engine, &engine_root(engine))
+    })
 }
 
 /// [`warm_engine_read`]'s explicit-Arc form: the cold gate, the warm, then the
@@ -3975,6 +4023,11 @@ pub(crate) fn cold_gate_wire(registry: &Registry, ws: &Path) -> Result<(), Box<E
 }
 
 fn warm_err_to_wire(e: &io::Error) -> Box<ErrorBody> {
+    if e.kind() == io::ErrorKind::WouldBlock {
+        let mut err = ErrorBody::new(ErrorCode::WorkspaceBusy);
+        err.message = Some(e.to_string());
+        return Box::new(err);
+    }
     if e.kind() == io::ErrorKind::InvalidData {
         let mut err = ErrorBody::new(ErrorCode::InvalidUtf8);
         if let Some(member) = fs::corpus_member_error(e) {
@@ -5409,31 +5462,49 @@ mod scoped_mint_vouch_tests {
         let canonical = workspace::canonicalize(&ws).unwrap();
         reg.register(&canonical);
 
-        // Cold: no baseline and no live feed yet — the floor answers once.
-        let cold = mint(&reg, &canonical, "a.md");
-        let after_cold = sweeps(&reg, &canonical);
-        assert_eq!(after_cold, 1, "the cold mint is the one floor pass");
+        // C1 Unit 4: a file-scope mint computes directly from the record alone
+        // with zero corpus sweeps, reflects foreign edits immediately, and
+        // answers `absent` for a missing markdown path without a sweep.
+        let file_cold = mint(&reg, &canonical, "a.md");
+        assert_eq!(
+            sweeps(&reg, &canonical),
+            0,
+            "file-scope mint must not trigger a corpus sweep"
+        );
+        write(canonical.join("a.md"), "# A moved\n").unwrap();
+        assert_ne!(
+            mint(&reg, &canonical, "a.md"),
+            file_cold,
+            "file-scope mint is current as of the question"
+        );
+        assert_eq!(mint(&reg, &canonical, "no/such.md"), "absent");
+        assert_eq!(
+            sweeps(&reg, &canonical),
+            0,
+            "absent file-scope mint must not trigger a corpus sweep"
+        );
 
-        // Quiet: the feed is live now, so the mints vouch — no sweep. Before
-        // the fix every one of these re-walked the corpus.
+        // Folder scopes stay on the whole-tree vouch: one cold floor pass,
+        // then zero sweeps while quiet, and a foreign edit moves the fold.
+        let folder_cold = mint(&reg, &canonical, "sub");
+        let after_cold = sweeps(&reg, &canonical);
+        assert_eq!(after_cold, 1, "the cold folder mint is the one floor pass");
+
         for _ in 0..5 {
-            assert_eq!(mint(&reg, &canonical, "a.md"), cold);
+            assert_eq!(mint(&reg, &canonical, "sub"), folder_cold);
         }
         assert_eq!(
             sweeps(&reg, &canonical),
             after_cold,
-            "quiet scoped mints ride the vouch: zero sweeps"
+            "quiet folder-scope mints ride the vouch: zero sweeps"
         );
 
-        // A foreign edit reaches the next mint (through the feed or, on a
-        // named miss, the floor) — currency is kept either way.
-        write(canonical.join("a.md"), "# A moved\n").unwrap();
+        write(canonical.join("sub/b.md"), "# B moved\n").unwrap();
         assert_ne!(
-            mint(&reg, &canonical, "a.md"),
-            cold,
-            "the mint is current as of the question"
+            mint(&reg, &canonical, "sub"),
+            folder_cold,
+            "folder-scope mint is current as of the question"
         );
-        assert_eq!(mint(&reg, &canonical, "no/such.md"), "absent");
     }
 }
 
@@ -5467,7 +5538,7 @@ mod residency_activation_tests {
         let mut config = config(&tmp);
         config.residency_host_bytes = 3 << 30;
         let backing = config.registry_dir().join("backing");
-        let stale = backing.join("raw-1-0-0");
+        let stale = backing.join(format!("raw-{}-0-0", dead_pid()));
         std::fs::create_dir_all(&stale).unwrap();
         std::fs::write(stale.join("segment"), b"an earlier process's record").unwrap();
 
@@ -5493,9 +5564,38 @@ mod residency_activation_tests {
         server.shutdown();
     }
 
-    /// The start-up sweep runs only while holding the singleton lock: a
-    /// second daemon the lock refuses leaves the running one's store alone
-    /// (merkle-spec §6.4, rv-367 P3-3).
+    /// A crashed daemon's store goes at the next start, with a host or
+    /// without, whoever holds its pid number now; a store whose owner still
+    /// holds its lock, as a warming successor does, stays.
+    #[test]
+    fn a_start_sweeps_every_unlocked_store_and_keeps_a_held_one() {
+        for budget in [0, 3 << 30] {
+            let tmp = TempDir::new().unwrap();
+            let mut config = config(&tmp);
+            config.residency_host_bytes = budget;
+            let backing = config.registry_dir().join("backing");
+            let dead = backing.join(format!("raw-{}-0-0", dead_pid()));
+            let recycled = backing.join(format!("raw-{}-0-0", std::process::id()));
+            std::fs::create_dir_all(&dead).unwrap();
+            std::fs::create_dir_all(&recycled).unwrap();
+            let warming = crate::raw_store::RawStore::new(&backing).unwrap();
+
+            let server = RunningServer::start(config).unwrap();
+            assert!(!dead.exists(), "budget {budget}: a dead process's store");
+            assert!(
+                !recycled.exists(),
+                "budget {budget}: a recycled pid's store"
+            );
+            assert!(
+                warming.directory().is_dir(),
+                "budget {budget}: a held store"
+            );
+            server.shutdown();
+        }
+    }
+
+    /// A second daemon the singleton lock refuses leaves the running one's
+    /// store alone (merkle-spec §6.4, rv-367 P3-3).
     #[test]
     fn a_second_daemon_refused_by_the_lock_leaves_the_running_ones_store() {
         let tmp = TempDir::new().unwrap();
@@ -5558,7 +5658,7 @@ mod residency_activation_tests {
         let unrelated = backing.join("keep-me");
         std::fs::create_dir_all(&unrelated).unwrap();
 
-        super::clear_dead_stores(&dir, None);
+        super::clear_dead_stores(&dir, None, false);
 
         assert!(!stale.exists(), "dead-pid backing store was swept");
         assert!(
@@ -6037,7 +6137,7 @@ mod residency_activation_tests {
 #[cfg(test)]
 mod read_during_batch_apply_tests {
     use super::{Config, RunningServer, serve_wire, slow_op_test};
-    use crate::registry::BATCH_APPLY_THRESHOLD;
+    use crate::registry::{BATCH_APPLY_THRESHOLD, NamedReadPins};
     use serde_json::{Map, Value, json};
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixStream;
@@ -6188,7 +6288,7 @@ mod read_during_batch_apply_tests {
         assert!(
             server
                 .registry()
-                .vouched_engine_during_batch(&ws, Path::new("hooks.md"))
+                .vouched_engine_for_named_read(&ws, Path::new("hooks.md"), NamedReadPins::Skip)
                 .is_none(),
             "domain config change must fall through to the full currency pass"
         );
@@ -6232,6 +6332,452 @@ mod read_during_batch_apply_tests {
             release_tx.send(()).unwrap();
             builder.join().unwrap().unwrap();
         });
+        server.shutdown();
+    }
+
+    /// Ruling C1, Unit 2: with no batch apply, no rebuild and nothing large
+    /// pending, a named read whose record matches the resident engine on disk
+    /// is answered from memory while the whole-tree pass cannot complete (a
+    /// rebuild for another record's edit is parked), stamped with the chain's
+    /// current head.
+    #[test]
+    fn a_named_read_outside_a_batch_serves_while_the_whole_tree_pass_is_parked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = write_ws(
+            &tmp,
+            &[
+                ("hooks.md", "# Hooks\n\nsteady\n"),
+                ("other.md", "# Other\n\nv1\n"),
+            ],
+        );
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let sock = server.socket_path().to_path_buf();
+        server.registry().warm_or_build(&ws).unwrap();
+        let vouched_root = server
+            .registry()
+            .engine_snapshot(&ws)
+            .unwrap()
+            .at_fingerprint
+            .0
+            .clone();
+
+        std::fs::write(ws.join("other.md"), "# Other\n\nv2\n").unwrap();
+        let (arrived_tx, _arrived_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        *server.registry().pause_before_insert.lock().unwrap() = Some((arrived_tx, release_rx));
+
+        let (answer_tx, answer_rx) = mpsc::channel();
+        let (sock2, ws2) = (sock.clone(), ws.clone());
+        let reader = std::thread::spawn(move || {
+            let read = call(&sock2, &ws2, &json!({"op":"read","path":"hooks.md"}));
+            let _ = answer_tx.send(read);
+        });
+        let answered = answer_rx.recv_timeout(Duration::from_secs(5));
+        drop(release_tx);
+        reader.join().unwrap();
+        let read = answered
+            .expect("a named read of a matching record must not wait on the whole-tree pass");
+        assert_eq!(read["ok"], json!(true), "{read}");
+        assert_eq!(read["body"]["fingerprint"], json!(vouched_root));
+        server.registry().pause_before_insert.lock().unwrap().take();
+        server.shutdown();
+    }
+
+    /// C1 Unit 2 + D6 (R2714 Option 1): after an acknowledged write to another
+    /// record, a memory-served `read` and `toc` of an unchanged record stamp
+    /// the chain's current head (both when the memo is free and when it is
+    /// held), so a guarded `put` with that token commits and re-reading cures
+    /// a `root_mismatch` conflict without a whole-tree pass.
+    #[test]
+    fn c1_gap_a_read_after_a_write_elsewhere_hands_out_a_world_token_the_door_accepts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = write_ws(
+            &tmp,
+            &[("x.md", "# X\n\nx body\n"), ("y.md", "# Y\n\ny body\n")],
+        );
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let sock = server.socket_path().to_path_buf();
+        server.registry().warm_or_build(&ws).unwrap();
+        let root0 = server
+            .registry()
+            .engine_snapshot(&ws)
+            .unwrap()
+            .at_fingerprint
+            .0
+            .clone();
+
+        let edit_other = json!({
+            "op": "splice", "path": "y.md", "force": true,
+            "edits": [{
+                "target": {"hpath": [{"h": "Y"}]},
+                "edit": {"match": {"old": "y body", "new": "y moved"}},
+            }],
+        });
+        let put_y = call(&sock, &ws, &edit_other);
+        assert_eq!(put_y["ok"], json!(true), "{put_y}");
+        let root1 = put_y["body"]["fingerprint_after"].clone();
+        assert_ne!(root1, json!(root0));
+
+        // The resident engine is still at root0; a stale guarded put refuses
+        // `root_mismatch`, and re-reading x.md stamps root1 from the chain head.
+        let stale_put_x = json!({
+            "op": "splice", "path": "x.md", "if_root": root0,
+            "edits": [{
+                "target": {"hpath": [{"h": "X"}]},
+                "edit": {"match": {"old": "x body", "new": "x moved"}},
+            }],
+        });
+        let refused = call(&sock, &ws, &stale_put_x);
+        assert_eq!(refused["ok"], json!(false), "{refused}");
+        assert_eq!(
+            refused["error"]["code"],
+            json!("fingerprint_mismatch"),
+            "{refused}"
+        );
+
+        // Even while the memo mutex is held, reading x.md stamps root1 via the
+        // lock-free mirror rather than the engine's older root0.
+        let cache = server.registry().domain_cache(&ws);
+        let (held_tx, held_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _guard = cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            held_tx.send(()).unwrap();
+            let _ = release_rx.recv_timeout(Duration::from_secs(10));
+        });
+        held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let read_x_held = call(&sock, &ws, &json!({"op": "read", "path": "x.md"}));
+        let toc_x_held = call(&sock, &ws, &json!({"op": "toc", "path": "x.md"}));
+        drop(release_tx);
+        holder.join().unwrap();
+        assert_eq!(read_x_held["ok"], json!(true), "{read_x_held}");
+        assert_eq!(toc_x_held["ok"], json!(true), "{toc_x_held}");
+        assert_eq!(read_x_held["body"]["fingerprint"], root1, "{read_x_held}");
+        assert_eq!(toc_x_held["body"]["fingerprint"], root1, "{toc_x_held}");
+
+        let read_x = call(&sock, &ws, &json!({"op": "read", "path": "x.md"}));
+        assert_eq!(read_x["ok"], json!(true), "{read_x}");
+        let token = read_x["body"]["fingerprint"].clone();
+        assert_eq!(token, root1, "{read_x}");
+        let guarded_edit = json!({
+            "op": "splice", "path": "x.md", "if_root": token,
+            "edits": [{
+                "target": {"hpath": [{"h": "X"}]},
+                "edit": {"match": {"old": "x body", "new": "x moved"}},
+            }],
+        });
+        let put_x = call(&sock, &ws, &guarded_edit);
+        assert_eq!(
+            put_x["ok"],
+            json!(true),
+            "a guarded put with the world token a read just handed out must land: {put_x}"
+        );
+        server.shutdown();
+    }
+
+    /// C1 Unit 2 (R2714 Option 1 + `c1-plan.md`): with a small unabsorbed
+    /// external dirty set (`< BATCH_APPLY_THRESHOLD`), reading the untouched
+    /// record serves from memory at the chain head with no `currency.*` phase,
+    /// reading the edited record never answers stale bytes, and after
+    /// absorption or a write-door commit reading the untouched record stamps
+    /// the new chain head so a guarded put commits.
+    #[test]
+    fn c1_gap_a_read_with_a_small_pending_dirty_set_never_serves_stale_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = write_ws(
+            &tmp,
+            &[("x.md", "# X\n\nx body\n"), ("y.md", "# Y\n\ny body\n")],
+        );
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let reg = server.registry();
+        let sock = server.socket_path().to_path_buf();
+        reg.warm_or_build(&ws).unwrap();
+        let root0 = reg.engine_snapshot(&ws).unwrap().at_fingerprint.0.clone();
+
+        std::fs::write(ws.join("y.md"), "# Y\n\ny moved on disk\n").unwrap();
+        let _ = reg.note_dirty(&ws, &[PathBuf::from("y.md")]);
+
+        // Untouched x.md serves from memory at the chain head (root0) with no
+        // `currency.*` phase in its timing ledger.
+        slow_op_test::THRESHOLD.with(|t| t.set(Some(Duration::ZERO)));
+        slow_op_test::LINES.with(|l| l.borrow_mut().clear());
+        let mut armed = None;
+        let read_x_obj: Map<String, Value> =
+            serde_json::from_value(json!({"id": 1, "op": "read", "path": "x.md"})).unwrap();
+        let (resp_x, _) = serve_wire(reg, Some(&ws), &mut armed, &read_x_obj, Rev::V3, None);
+        slow_op_test::THRESHOLD.with(|t| t.set(None));
+        let lines = slow_op_test::LINES.with(|l| l.borrow().clone());
+        assert!(resp_x.ok, "read x.md succeeded: {resp_x:?}");
+        let resp_x_val = serde_json::to_value(&resp_x).unwrap();
+        assert_eq!(resp_x_val["body"]["root"], json!(root0));
+        let line_x = lines
+            .iter()
+            .find(|l| l.contains("slow op read"))
+            .unwrap_or_else(|| panic!("expected slow op read line: {lines:?}"));
+        assert!(
+            line_x.contains("read.last_vouched=") && !line_x.contains("currency."),
+            "untouched read with small dirty set must serve from memory without currency pass: {line_x}"
+        );
+
+        // Edited y.md must never answer stale bytes.
+        let read_y = call(&sock, &ws, &json!({"op": "cat", "path": "y.md"}));
+        assert_eq!(read_y["ok"], json!(true), "{read_y}");
+        assert!(
+            read_y.to_string().contains("y moved on disk"),
+            "edited record in small dirty set must not serve stale bytes: {read_y}"
+        );
+
+        // Once absorbed, reading x.md stamps the new head equal to `root`.
+        let root_after_absorb = call(&sock, &ws, &json!({"op": "root"}));
+        let read_x_after = call(&sock, &ws, &json!({"op": "read", "path": "x.md"}));
+        assert_eq!(
+            read_x_after["body"]["fingerprint"],
+            root_after_absorb["body"]["fingerprint"]
+        );
+
+        // After a write-door commit to y.md, reading x.md stamps the new chain
+        // head and a guarded put to x.md commits.
+        let door_edit = json!({
+            "op": "splice", "path": "y.md", "force": true,
+            "edits": [{
+                "target": {"hpath": [{"h": "Y"}]},
+                "edit": {"match": {"old": "y moved on disk", "new": "y door edit"}},
+            }],
+        });
+        let put_y = call(&sock, &ws, &door_edit);
+        assert_eq!(put_y["ok"], json!(true), "{put_y}");
+        let read_x_door = call(&sock, &ws, &json!({"op": "read", "path": "x.md"}));
+        assert_eq!(
+            read_x_door["body"]["fingerprint"],
+            put_y["body"]["fingerprint_after"]
+        );
+        let guarded_edit = json!({
+            "op": "splice", "path": "x.md",
+            "if_root": read_x_door["body"]["fingerprint"],
+            "edits": [{
+                "target": {"hpath": [{"h": "X"}]},
+                "edit": {"match": {"old": "x body", "new": "x guarded"}},
+            }],
+        });
+        let put_x = call(&sock, &ws, &guarded_edit);
+        assert_eq!(put_x["ok"], json!(true), "{put_x}");
+        server.shutdown();
+    }
+
+    fn init_git_worktree(ws: &Path) {
+        for args in [
+            vec!["init", "-q"],
+            vec!["add", "."],
+            vec![
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-qm",
+                "s0",
+            ],
+        ] {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(ws)
+                .args(&args)
+                .status()
+                .expect("git runs in the test environment");
+            assert!(status.success(), "git {args:?}");
+        }
+    }
+
+    /// C1 Unit 2: `read` colours lock-block pins against their targets, so a
+    /// record whose pin target moved or vanished falls through for `read` and
+    /// shows the updated colour — while `cat`, `extract`, and `toc` colour no
+    /// pins and still serve from memory.
+    #[test]
+    fn c1_gap_a_record_whose_pin_target_moved_is_not_served_from_memory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = write_ws(
+            &tmp,
+            &[
+                ("x.md", "# X\n\nSee [[y#^y]].\n"),
+                ("y.md", "# Y\n\ny body\n"),
+            ],
+        );
+        // A pin row carries the target's git blob oid: the workspace is a work tree.
+        init_git_worktree(&ws);
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let sock = server.socket_path().to_path_buf();
+        server.registry().warm_or_build(&ws).unwrap();
+
+        let target_read = json!({
+            "op": "read", "path": "y.md",
+            "sections": [wire::ReadSel::parse("Y")],
+        });
+        let read_y = call(&sock, &ws, &target_read);
+        assert_eq!(read_y["ok"], json!(true), "{read_y}");
+        let proof = read_y["body"]["sections"][0]["fingerprint"].clone();
+        let pin_req = json!({
+            "op": "splice", "path": "x.md",
+            "actor": "c1-gap", "now": "2026-12-11T19:00:00Z",
+            "pin": {
+                "target": "y.md",
+                "selector": {"hpath": [{"h": "Y"}]},
+                "fingerprint": proof,
+            },
+        });
+        let pin = call(&sock, &ws, &pin_req);
+        assert_eq!(pin["ok"], json!(true), "{pin}");
+        server.registry().warm_or_build(&ws).unwrap();
+
+        // While y.md matches, read x.md serves from memory and colours green.
+        assert!(
+            server
+                .registry()
+                .vouched_engine_for_named_read(&ws, Path::new("x.md"), NamedReadPins::CheckTargets)
+                .is_some(),
+            "unchanged pin target must allow memory-served read"
+        );
+        let holder_read = json!({
+            "op": "read", "path": "x.md",
+            "sections": [wire::ReadSel::parse("X")],
+        });
+        let before = call(&sock, &ws, &holder_read);
+        assert_eq!(before["ok"], json!(true), "{before}");
+        assert!(
+            before["body"]["rendered_text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("@green."),
+            "matching pin target must colour green: {before}"
+        );
+
+        // Moving y.md invalidates `read` (CheckTargets) while leaving `cat`/
+        // `extract`/`toc` (Skip) memory-served.
+        std::fs::write(ws.join("y.md"), "# Y\n\ny moved under the pin\n").unwrap();
+        assert!(
+            server
+                .registry()
+                .vouched_engine_for_named_read(&ws, Path::new("x.md"), NamedReadPins::CheckTargets)
+                .is_none(),
+            "x.md's pin colour depends on y.md, which moved: read must not serve the stale engine"
+        );
+        assert!(
+            server
+                .registry()
+                .vouched_engine_for_named_read(&ws, Path::new("x.md"), NamedReadPins::Skip)
+                .is_some(),
+            "cat/extract/toc colour no pins and must still serve x.md from memory"
+        );
+        let after_move = call(&sock, &ws, &holder_read);
+        assert_eq!(after_move["ok"], json!(true), "{after_move}");
+        assert!(
+            after_move["body"]["rendered_text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("@red."),
+            "moved pin target must colour red on read: {after_move}"
+        );
+
+        // Deleting y.md also forces `read` to fall through and re-evaluate.
+        std::fs::remove_file(ws.join("y.md")).unwrap();
+        assert!(
+            server
+                .registry()
+                .vouched_engine_for_named_read(&ws, Path::new("x.md"), NamedReadPins::CheckTargets)
+                .is_none(),
+            "deleted pin target must invalidate memory-served read"
+        );
+        let after_delete = call(&sock, &ws, &holder_read);
+        assert_eq!(after_delete["ok"], json!(true), "{after_delete}");
+        assert!(
+            !after_delete["body"]["rendered_text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("@green."),
+            "deleted pin target must not colour green: {after_delete}"
+        );
+        server.shutdown();
+    }
+
+    /// C1 Unit 2: on a warm tree whose feed is untrusted (failed feed or
+    /// in-doubt rescan), every named read (`read`, `toc`, `cat`, `extract`)
+    /// answers from memory with no `currency.*` phase in its timing ledger,
+    /// while a whole-tree `links` without a path on the same tree still runs
+    /// the currency pass.
+    #[test]
+    fn named_read_on_untrusted_feed_skips_currency_while_links_runs_pass() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = write_ws(
+            &tmp,
+            &[
+                ("x.md", "# X\n\nsteady body\n"),
+                ("y.md", "# Y\n\nlinks to [[x]]\n"),
+            ],
+        );
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let reg = server.registry();
+        reg.warm_or_build(&ws).unwrap();
+
+        // Case 1: feed in doubt (unabsorbed rescan collapse).
+        if let Some(feed) = reg.live_feed(&ws) {
+            feed.rescan(crate::feed::RescanCause::VouchFailure);
+            assert!(feed.in_doubt(), "feed must be in doubt before named read");
+        }
+
+        let run_op = |req: Value| -> (bool, String) {
+            slow_op_test::THRESHOLD.with(|t| t.set(Some(Duration::ZERO)));
+            slow_op_test::LINES.with(|l| l.borrow_mut().clear());
+            let mut armed = None;
+            let obj: Map<String, Value> = serde_json::from_value(req).unwrap();
+            let (resp, _) = serve_wire(reg, Some(&ws), &mut armed, &obj, Rev::V3, None);
+            slow_op_test::THRESHOLD.with(|t| t.set(None));
+            let lines = slow_op_test::LINES.with(|l| l.borrow().clone());
+            let line = lines
+                .into_iter()
+                .find(|l| l.contains("slow op "))
+                .unwrap_or_default();
+            (resp.ok, line)
+        };
+
+        for req in [
+            json!({"id": 1, "op": "read", "path": "x.md"}),
+            json!({"id": 2, "op": "toc", "path": "x.md"}),
+            json!({"id": 3, "op": "cat", "path": "x.md"}),
+            json!({"id": 4, "op": "extract", "path": "x.md"}),
+        ] {
+            let (ok, line) = run_op(req.clone());
+            assert!(ok, "named read under in-doubt feed failed: {req}");
+            assert!(
+                line.contains("read.last_vouched=") && !line.contains("currency."),
+                "named read under in-doubt feed must not run currency pass: {line}"
+            );
+        }
+
+        // Case 2: failed feed (untrusted / no live watcher).
+        reg.fail_feed(&ws);
+        for req in [
+            json!({"id": 5, "op": "read", "path": "x.md"}),
+            json!({"id": 6, "op": "toc", "path": "x.md"}),
+            json!({"id": 7, "op": "cat", "path": "x.md"}),
+            json!({"id": 8, "op": "extract", "path": "x.md"}),
+        ] {
+            let (ok, line) = run_op(req.clone());
+            assert!(ok, "named read under failed feed failed: {req}");
+            assert!(
+                line.contains("read.last_vouched=") && !line.contains("currency."),
+                "named read under failed feed must not run currency pass: {line}"
+            );
+        }
+
+        // Whole-tree `links` (no path) on the same untrusted tree still runs
+        // the full currency pass.
+        let (ok, links_line) = run_op(json!({"id": 9, "op": "links"}));
+        assert!(ok, "links succeeded");
+        assert!(
+            links_line.contains("currency."),
+            "whole-tree links without path must still run currency pass: {links_line}"
+        );
         server.shutdown();
     }
 
@@ -6339,6 +6885,532 @@ mod read_during_batch_apply_tests {
         ] {
             assert!(line.contains(phase), "slow op cat missing {phase}: {line}");
         }
+        server.shutdown();
+    }
+
+    /// C1 Option 1 (Unit 5): a `splice` on a healthy page commits while the
+    /// feed is untrusted (in-doubt rescan collapse AND sticky failed feed) with
+    /// NO whole-tree observation (`currency.*`, `door.vouched`, `door.floor.*`)
+    /// in its timing ledger and zero additional corpus sweeps.
+    #[test]
+    fn c1_unit5_splice_commits_on_untrusted_feed_with_no_whole_tree_observation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = write_ws(
+            &tmp,
+            &[
+                ("plan.md", "# Goals\n\nship by August\n"),
+                ("other.md", "# Other\n\nsteady\n"),
+            ],
+        );
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let reg = server.registry();
+        reg.warm_or_build(&ws).unwrap();
+
+        let run_op = |req: Value| -> (wire::Response, String) {
+            slow_op_test::THRESHOLD.with(|t| t.set(Some(Duration::ZERO)));
+            slow_op_test::LINES.with(|l| l.borrow_mut().clear());
+            let mut armed = None;
+            let obj: Map<String, Value> = serde_json::from_value(req).unwrap();
+            let (resp, _) = serve_wire(reg, Some(&ws), &mut armed, &obj, Rev::V3, None);
+            slow_op_test::THRESHOLD.with(|t| t.set(None));
+            let lines = slow_op_test::LINES.with(|l| l.borrow().clone());
+            let line = lines
+                .into_iter()
+                .find(|l| l.contains("slow op "))
+                .unwrap_or_default();
+            (resp, line)
+        };
+
+        // Case 1: feed in doubt (unabsorbed rescan overflow).
+        if let Some(feed) = reg.live_feed(&ws) {
+            feed.rescan(crate::feed::RescanCause::Overflow);
+            assert!(feed.in_doubt(), "feed must be in doubt before splice");
+        }
+        let sweeps_before = reg.write_door_cache(&ws).lock().unwrap().sweeps();
+
+        let (resp1, line1) = run_op(json!({
+            "id": 101,
+            "op": "splice",
+            "path": "plan.md",
+            "force": true,
+            "edits": [{
+                "target": {"hpath": [{"h": "Goals"}]},
+                "edit": {"match": {"old": "ship by August", "new": "ship by September"}},
+            }],
+        }));
+        assert!(
+            resp1.ok,
+            "splice under in-doubt feed must commit: {resp1:?}"
+        );
+        assert!(
+            line1.contains("write.head=")
+                && !line1.contains("currency.")
+                && !line1.contains("door.vouched=")
+                && !line1.contains("door.floor."),
+            "splice under in-doubt feed must take chain head with no whole-tree observation: {line1}"
+        );
+        let sweeps_after_1 = reg.write_door_cache(&ws).lock().unwrap().sweeps();
+        assert_eq!(
+            sweeps_after_1, sweeps_before,
+            "no corpus sweep ran during splice under in-doubt feed"
+        );
+
+        // Case 2: sticky failed feed (untrusted / no live watcher).
+        reg.fail_feed(&ws);
+        let head1 = match &resp1.payload {
+            wire::ResponsePayload::Body {
+                body:
+                    wire::ResponseBody::Splice {
+                        root_after: Some(r),
+                        ..
+                    },
+            } => r.0.clone(),
+            other => panic!("expected splice root_after: {other:?}"),
+        };
+        let (resp2, line2) = run_op(json!({
+            "id": 102,
+            "op": "splice",
+            "path": "plan.md",
+            "force": true,
+            "if_root": head1,
+            "edits": [{
+                "target": {"hpath": [{"h": "Goals"}]},
+                "edit": {"match": {"old": "ship by September", "new": "ship by October"}},
+            }],
+        }));
+        assert!(
+            resp2.ok,
+            "world-guarded splice under failed feed must commit against chain head: {resp2:?}"
+        );
+        assert!(
+            line2.contains("write.head=")
+                && !line2.contains("currency.")
+                && !line2.contains("door.vouched=")
+                && !line2.contains("door.floor."),
+            "splice under failed feed must take chain head with no whole-tree observation: {line2}"
+        );
+        let sweeps_after_2 = reg.write_door_cache(&ws).lock().unwrap().sweeps();
+        assert_eq!(
+            sweeps_after_2, sweeps_before,
+            "no corpus sweep ran during splice under failed feed"
+        );
+        assert!(
+            std::fs::read_to_string(ws.join("plan.md"))
+                .unwrap()
+                .contains("ship by October")
+        );
+        server.shutdown();
+    }
+
+    /// C1 Option 1 (Unit 5): a `splice` presenting a stale record-scoped token
+    /// refuses `root_mismatch` naming that scope (including when the file moved
+    /// on disk while the feed is untrusted), and a world-guarded `splice`
+    /// presenting a stale `if_root` after another commit advanced the chain
+    /// head refuses `root_mismatch` with no scope.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn c1_unit5_stale_scoped_token_and_stale_world_guard_refuse() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = write_ws(
+            &tmp,
+            &[
+                ("plan.md", "# Goals\n\nship by August\n"),
+                ("other.md", "# Other\n\nsteady\n"),
+            ],
+        );
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let reg = server.registry();
+        reg.warm_or_build(&ws).unwrap();
+
+        let call_v3 = |req: Value| -> wire::Response {
+            let mut armed = None;
+            let obj: Map<String, Value> = serde_json::from_value(req).unwrap();
+            serve_wire(reg, Some(&ws), &mut armed, &obj, Rev::V3, None).0
+        };
+
+        // Mint initial world root and file-scoped token for plan.md.
+        let world0 = match call_v3(json!({"id": 1, "op": "root"})).payload {
+            wire::ResponsePayload::Body {
+                body: wire::ResponseBody::Root { root, .. },
+            } => root.0,
+            other => panic!("expected root: {other:?}"),
+        };
+        let file_tok0 = match call_v3(json!({
+            "id": 2,
+            "op": "root",
+            "scope": "plan.md",
+        }))
+        .payload
+        {
+            wire::ResponsePayload::Body {
+                body: wire::ResponseBody::Root { root, .. },
+            } => root.0,
+            other => panic!("expected scoped token: {other:?}"),
+        };
+
+        // Fail the feed so every write below runs without a live watcher.
+        reg.fail_feed(&ws);
+
+        // Commit a fresh file-scoped splice on plan.md (advances plan.md and
+        // chain head world0 -> world1).
+        let ok1 = call_v3(json!({
+            "id": 3,
+            "op": "splice",
+            "path": "plan.md",
+            "if_root": file_tok0,
+            "scope": "plan.md",
+            "edits": [{
+                "target": {"hpath": [{"h": "Goals"}]},
+                "edit": {"match": {"old": "ship by August", "new": "ship by September"}},
+            }],
+        }));
+        assert!(ok1.ok, "fresh file-scoped splice commits: {ok1:?}");
+
+        // 1) Stale file-scoped token on plan.md refuses `root_mismatch` naming
+        //    scope `plan.md`.
+        let stale_scoped = call_v3(json!({
+            "id": 4,
+            "op": "splice",
+            "path": "plan.md",
+            "if_root": file_tok0,
+            "scope": "plan.md",
+            "edits": [{
+                "target": {"hpath": [{"h": "Goals"}]},
+                "edit": {"match": {"old": "ship by September", "new": "ship by October"}},
+            }],
+        }));
+        assert!(!stale_scoped.ok, "stale scoped token must refuse");
+        let wire::ResponsePayload::Error { error: err } = stale_scoped.payload else {
+            panic!("expected error body: {stale_scoped:?}");
+        };
+        assert_eq!(err.code, wire::ErrorCode::RootMismatch, "{err:?}");
+        assert_eq!(err.scope.as_deref(), Some("plan.md"), "{err:?}");
+
+        // 2) Stale world guard (`world0`) on `other.md` refuses `root_mismatch`
+        //    with no scope because the commit on `plan.md` advanced the chain head.
+        let stale_world = call_v3(json!({
+            "id": 5,
+            "op": "splice",
+            "path": "other.md",
+            "if_root": world0,
+            "edits": [{
+                "target": {"hpath": [{"h": "Other"}]},
+                "edit": {"match": {"old": "steady", "new": "moved"}},
+            }],
+        }));
+        assert!(!stale_world.ok, "stale if_root must refuse");
+        let wire::ResponsePayload::Error { error: werr } = stale_world.payload else {
+            panic!("expected error body: {stale_world:?}");
+        };
+        assert_eq!(werr.code, wire::ErrorCode::RootMismatch, "{werr:?}");
+        assert_eq!(werr.scope, None, "world guard carries no scope: {werr:?}");
+
+        // 3) Outside edit to `other.md` while feed is failed: a stale file
+        //    token for `other.md` is STILL refused because a named write
+        //    checks its own file's live bytes on disk.
+        let other_tok = match call_v3(json!({
+            "id": 6,
+            "op": "root",
+            "scope": "other.md",
+        }))
+        .payload
+        {
+            wire::ResponsePayload::Body {
+                body: wire::ResponseBody::Root { root, .. },
+            } => root.0,
+            other => panic!("expected other.md token: {other:?}"),
+        };
+        std::fs::write(ws.join("other.md"), "# Other\n\nsteady\noutside tail\n").unwrap();
+        let stale_after_outside = call_v3(json!({
+            "id": 7,
+            "op": "splice",
+            "path": "other.md",
+            "if_root": other_tok,
+            "scope": "other.md",
+            "edits": [{
+                "target": {"hpath": [{"h": "Other"}]},
+                "edit": {"match": {"old": "steady", "new": "clobbered"}},
+            }],
+        }));
+        assert!(
+            !stale_after_outside.ok,
+            "stale file token after unabsorbed outside edit must refuse"
+        );
+        let wire::ResponsePayload::Error { error: oerr } = stale_after_outside.payload else {
+            panic!("expected error body: {stale_after_outside:?}");
+        };
+        assert_eq!(oerr.code, wire::ErrorCode::RootMismatch, "{oerr:?}");
+        assert_eq!(oerr.scope.as_deref(), Some("other.md"), "{oerr:?}");
+        assert!(
+            std::fs::read_to_string(ws.join("other.md"))
+                .unwrap()
+                .contains("outside tail"),
+            "outside edit was not clobbered"
+        );
+        server.shutdown();
+    }
+
+    fn hold_memo(
+        reg: &crate::Registry,
+        ws: &Path,
+    ) -> (mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+        let cache = reg.domain_cache(ws);
+        let (held_tx, held_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _guard = cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            held_tx.send(()).unwrap();
+            let _ = release_rx.recv_timeout(Duration::from_secs(10));
+        });
+        held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        (release_tx, holder)
+    }
+
+    /// C1 Unit 4: a file-scope `fingerprint {scope}` mint is byte-identical to
+    /// `DomainCache::scope_token(file_scope)` from the full tree across default
+    /// and bumped domain versions, nested paths, and post-edit bytes.
+    #[test]
+    fn c1_unit4_file_scope_mint_is_byte_identical_to_full_tree_scope_token() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = write_ws(
+            &tmp,
+            &[
+                ("a.md", "# A\n\ninitial\n"),
+                ("sub/b.md", "# B\n\nnested\n"),
+                ("meridian/domain.md", "---\nversion: 2\n---\n"),
+            ],
+        );
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let sock = server.socket_path().to_path_buf();
+        let ws_root = fs::WorkspaceRoot(ws.clone());
+
+        let expected = |rel: &str| {
+            let mut cache = fs::DomainCache::new();
+            cache.root(&ws_root).unwrap();
+            match cache.scope_token(Path::new(rel)).unwrap() {
+                fs::ScopeToken::Token(tok) => tok.0,
+                fs::ScopeToken::Absent => "absent".to_owned(),
+            }
+        };
+
+        for rel in ["a.md", "sub/b.md", "no/such.md"] {
+            let resp = call(&sock, &ws, &json!({"op": "fingerprint", "scope": rel}));
+            assert_eq!(resp["ok"], json!(true), "{resp}");
+            assert_eq!(
+                resp["body"]["fingerprint"],
+                json!(expected(rel)),
+                "file-scope mint for {rel} must be byte-identical to full-tree scope_token"
+            );
+        }
+
+        // After an edit on disk, the file-scope mint matches the updated full-tree token.
+        std::fs::write(ws.join("sub/b.md"), "# B\n\nupdated\n").unwrap();
+        let resp = call(
+            &sock,
+            &ws,
+            &json!({"op": "fingerprint", "scope": "sub/b.md"}),
+        );
+        assert_eq!(resp["ok"], json!(true), "{resp}");
+        assert_eq!(resp["body"]["fingerprint"], json!(expected("sub/b.md")));
+        server.shutdown();
+    }
+
+    /// C1 Unit 4: while the workspace memo mutex is held by another thread,
+    /// named reads (`read`, `toc`, `cat`, `extract`) and file-scope
+    /// `fingerprint {scope}` mints succeed without blocking, return the exact
+    /// byte-identical token matching `DomainCache::scope_token`, and record no
+    /// `currency.*` phase in the timing ledger.
+    #[test]
+    fn c1_unit4_named_reads_and_file_scope_mint_succeed_while_memo_is_held() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = write_ws(
+            &tmp,
+            &[
+                ("hooks.md", "# Hooks\n\nsteady\n"),
+                ("other.md", "# Other\n\nv1\n"),
+            ],
+        );
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let reg = server.registry();
+        let sock = server.socket_path().to_path_buf();
+        reg.warm_or_build(&ws).unwrap();
+
+        let expected_hooks = {
+            let cache = reg.domain_cache(&ws);
+            let mut guard = cache.lock().unwrap();
+            match guard.scope_token(Path::new("hooks.md")).unwrap() {
+                fs::ScopeToken::Token(tok) => tok.0,
+                fs::ScopeToken::Absent => panic!("hooks.md must exist in tree"),
+            }
+        };
+
+        let (release_tx, holder) = hold_memo(reg, &ws);
+
+        // All four named reads and the file-scope mint complete while memo is held.
+        let (done_tx, done_rx) = mpsc::channel();
+        let (sock2, ws2) = (sock.clone(), ws.clone());
+        let reader = std::thread::spawn(move || {
+            let read = call(&sock2, &ws2, &json!({"op": "read", "path": "hooks.md"}));
+            let toc = call(&sock2, &ws2, &json!({"op": "toc", "path": "hooks.md"}));
+            let cat = call(&sock2, &ws2, &json!({"op": "cat", "path": "hooks.md"}));
+            let extract = call(&sock2, &ws2, &json!({"op": "extract", "path": "hooks.md"}));
+            let mint = call(
+                &sock2,
+                &ws2,
+                &json!({"op": "fingerprint", "scope": "hooks.md"}),
+            );
+            let _ = done_tx.send((read, toc, cat, extract, mint));
+        });
+        let (read, toc, cat, extract, mint) = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("named reads and file-scope mint must not block on a held memo mutex");
+        reader.join().unwrap();
+
+        for (name, resp) in [
+            ("read", &read),
+            ("toc", &toc),
+            ("cat", &cat),
+            ("extract", &extract),
+            ("mint", &mint),
+        ] {
+            assert_eq!(resp["ok"], json!(true), "{name} failed: {resp}");
+        }
+        assert_eq!(mint["body"]["fingerprint"], json!(expected_hooks));
+
+        // Verify zero `currency.*` phases in the timing ledger while memo is STILL held.
+        slow_op_test::THRESHOLD.with(|t| t.set(Some(Duration::ZERO)));
+        slow_op_test::LINES.with(|l| l.borrow_mut().clear());
+        let mut armed = None;
+        let obj: Map<String, Value> =
+            serde_json::from_value(json!({"id": 1, "op": "root", "scope": "hooks.md"})).unwrap();
+        let (resp, _) = serve_wire(reg, Some(&ws), &mut armed, &obj, Rev::V3, None);
+        slow_op_test::THRESHOLD.with(|t| t.set(None));
+        let lines = slow_op_test::LINES.with(|l| l.borrow().clone());
+        assert!(resp.ok, "direct file-scope mint succeeded: {resp:?}");
+        let line = lines
+            .iter()
+            .find(|l| l.contains("slow op root"))
+            .unwrap_or_else(|| panic!("expected slow op root line: {lines:?}"));
+        assert!(
+            line.contains("mint.file_scope=") && !line.contains("currency."),
+            "file-scope mint must use mint.file_scope with no currency.* phase: {line}"
+        );
+
+        // Even an edited record's file-scope mint succeeds without touching the held memo.
+        std::fs::write(ws.join("other.md"), "# Other\n\nv2\n").unwrap();
+        let edited_mint = call(
+            &sock,
+            &ws,
+            &json!({"op": "fingerprint", "scope": "other.md"}),
+        );
+        assert_eq!(edited_mint["ok"], json!(true), "{edited_mint}");
+
+        drop(release_tx);
+        holder.join().unwrap();
+
+        let expected_other = {
+            let mut fresh = fs::DomainCache::new();
+            fresh.root(&fs::WorkspaceRoot(ws.clone())).unwrap();
+            match fresh.scope_token(Path::new("other.md")).unwrap() {
+                fs::ScopeToken::Token(tok) => tok.0,
+                fs::ScopeToken::Absent => panic!("other.md must exist"),
+            }
+        };
+        assert_eq!(edited_mint["body"]["fingerprint"], json!(expected_other));
+        server.shutdown();
+    }
+
+    /// C1 Unit 4: folder-scope and bare `root` mints stay on the whole-tree
+    /// path — they wait on a held workspace memo mutex and record `currency.`
+    /// phases rather than taking the file-only fast path.
+    #[test]
+    fn c1_unit4_folder_scope_and_root_mint_still_run_whole_tree_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = write_ws(
+            &tmp,
+            &[("a.md", "# A\n\nbody\n"), ("sub/b.md", "# B\n\nnested\n")],
+        );
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let reg = server.registry();
+        let sock = server.socket_path().to_path_buf();
+        reg.warm_or_build(&ws).unwrap();
+
+        let (expected_folder, expected_root) = {
+            let mut fresh = fs::DomainCache::new();
+            let root_tok = fresh.root(&fs::WorkspaceRoot(ws.clone())).unwrap().0;
+            let folder_tok = match fresh.scope_token(Path::new("sub")).unwrap() {
+                fs::ScopeToken::Token(tok) => tok.0,
+                fs::ScopeToken::Absent => panic!("sub folder must exist"),
+            };
+            (folder_tok, root_tok)
+        };
+
+        let (release_tx, holder) = hold_memo(reg, &ws);
+
+        let (folder_tx, folder_rx) = mpsc::channel();
+        let (sock_f, ws_f) = (sock.clone(), ws.clone());
+        let folder_thread = std::thread::spawn(move || {
+            let resp = call(
+                &sock_f,
+                &ws_f,
+                &json!({"op": "fingerprint", "scope": "sub"}),
+            );
+            let _ = folder_tx.send(resp);
+        });
+
+        let (root_tx, root_rx) = mpsc::channel();
+        let (sock_r, ws_r) = (sock.clone(), ws.clone());
+        let root_thread = std::thread::spawn(move || {
+            let resp = call(&sock_r, &ws_r, &json!({"op": "fingerprint"}));
+            let _ = root_tx.send(resp);
+        });
+
+        assert!(
+            folder_rx.recv_timeout(Duration::from_millis(150)).is_err(),
+            "folder-scope mint must wait on the workspace memo mutex (whole-tree path)"
+        );
+        assert!(
+            root_rx.recv_timeout(Duration::from_millis(150)).is_err(),
+            "bare root mint must wait on the workspace memo mutex (whole-tree path)"
+        );
+
+        drop(release_tx);
+        holder.join().unwrap();
+
+        let folder_resp = folder_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("folder-scope mint completes once memo releases");
+        let root_resp = root_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("root mint completes once memo releases");
+        folder_thread.join().unwrap();
+        root_thread.join().unwrap();
+
+        assert_eq!(folder_resp["ok"], json!(true), "{folder_resp}");
+        assert_eq!(folder_resp["body"]["fingerprint"], json!(expected_folder));
+        assert_eq!(root_resp["ok"], json!(true), "{root_resp}");
+        assert_eq!(root_resp["body"]["fingerprint"], json!(expected_root));
+
+        // Folder-scope timing ledger must show the whole-tree `currency.` phase.
+        slow_op_test::THRESHOLD.with(|t| t.set(Some(Duration::ZERO)));
+        slow_op_test::LINES.with(|l| l.borrow_mut().clear());
+        let mut armed = None;
+        let obj: Map<String, Value> =
+            serde_json::from_value(json!({"id": 1, "op": "root", "scope": "sub"})).unwrap();
+        let (resp, _) = serve_wire(reg, Some(&ws), &mut armed, &obj, Rev::V3, None);
+        slow_op_test::THRESHOLD.with(|t| t.set(None));
+        let lines = slow_op_test::LINES.with(|l| l.borrow().clone());
+        assert!(resp.ok, "folder-scope mint succeeded: {resp:?}");
+        let line = lines
+            .iter()
+            .find(|l| l.contains("slow op root"))
+            .unwrap_or_else(|| panic!("expected slow op root line: {lines:?}"));
+        assert!(
+            line.contains("currency."),
+            "folder-scope mint must still run the whole-tree currency pass: {line}"
+        );
         server.shutdown();
     }
 }

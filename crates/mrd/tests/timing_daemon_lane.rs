@@ -30,7 +30,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 mod common;
@@ -50,6 +50,8 @@ struct Sandbox {
     tmp: tempfile::TempDir,
     home: PathBuf,
     cache_home: PathBuf,
+    /// The `MRD_RESIDENCY_HOST_BYTES` its daemon starts with; `None` = unset.
+    residency: Option<&'static str>,
 }
 
 impl Drop for Sandbox {
@@ -61,7 +63,12 @@ impl Drop for Sandbox {
 }
 
 impl Sandbox {
+    /// A sandbox whose daemon runs the default residency host.
     fn new() -> Self {
+        Self::with_residency(None)
+    }
+
+    fn with_residency(residency: Option<&'static str>) -> Self {
         let tmp = tempfile::tempdir().expect("tempdir");
         let home = tmp.path().join("home");
         let cache_home = tmp.path().join("xdg-cache");
@@ -70,7 +77,19 @@ impl Sandbox {
             tmp,
             home,
             cache_home,
+            residency,
         }
+    }
+
+    /// An `mrd` command whose auto-spawned daemon runs this sandbox's
+    /// residency, whatever the test runner's own environment says.
+    fn mrd(&self) -> Command {
+        let mut command = common::mrd_command(&self.home, &self.cache_home);
+        match self.residency {
+            Some(bytes) => command.env(registry::RESIDENCY_HOST_BYTES_ENV, bytes),
+            None => command.env_remove(registry::RESIDENCY_HOST_BYTES_ENV),
+        };
+        command
     }
 
     /// An anchored workspace holding the fixture doc.
@@ -101,7 +120,8 @@ impl Sandbox {
     /// `mrd script --json` against `ws`, with `MRD_TIMING` set to `timing`.
     /// Spawned rather than `output()`ed so two of them can be in flight at once.
     fn script(&self, ws: &Path, timing: &str) -> Child {
-        let mut child = common::mrd_command(&self.home, &self.cache_home)
+        let mut child = self
+            .mrd()
             .args(["script", "--json"])
             .env("MRD_TIMING", timing)
             .env_remove("MERIDIAN_WORKSPACE")
@@ -143,7 +163,7 @@ impl Sandbox {
     /// measurement above predates the change. These gates drive `links`, so
     /// nothing here depends on the answer.
     fn links(&self, ws: &Path, timing: &str) -> Child {
-        common::mrd_command(&self.home, &self.cache_home)
+        self.mrd()
             .args(["links", "--json"])
             .env("MRD_TIMING", timing)
             .env_remove("MERIDIAN_WORKSPACE")
@@ -445,20 +465,24 @@ fn the_mode_off_still_gives_the_daemon_a_lane_but_no_measurements() {
     let sb = Sandbox::new();
     let ws = sb.workspace();
 
-    let out = common::mrd_command(&sb.home, &sb.cache_home)
-        .args(["script", "--json"])
-        .env_remove("MRD_TIMING")
-        .env_remove("MERIDIAN_WORKSPACE")
-        .current_dir(&ws)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .and_then(|mut child| {
-            common::feed_stdin(&mut child, PROGRAM.as_bytes());
-            child.wait_with_output()
-        })
-        .expect("spawn mrd script");
+    // The auto-spawned daemon is fresh, so its cold gate may answer
+    // `corpus_warming` (recovery `retry`) until the drawer rebuild lands.
+    let out = common::retry_while_warming(common::WARMING_BUDGET, || {
+        sb.mrd()
+            .args(["script", "--json"])
+            .env_remove("MRD_TIMING")
+            .env_remove("MERIDIAN_WORKSPACE")
+            .current_dir(&ws)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .and_then(|mut child| {
+                common::feed_stdin(&mut child, PROGRAM.as_bytes());
+                child.wait_with_output()
+            })
+            .expect("spawn mrd script")
+    });
     assert_eq!(
         out.status.code(),
         Some(0),
@@ -522,7 +546,20 @@ fn the_mode_off_still_gives_the_daemon_a_lane_but_no_measurements() {
 /// concurrent work, never successive work on one thread (`crates/timing` § who).
 #[test]
 fn concurrent_ops_on_one_daemon_are_attributable() {
-    let sb = Sandbox::new();
+    // A residency host's cold generation reads the domain inside its build.
+    assert_concurrent_folds_are_attributable(None, &["corpus.build"]);
+}
+
+/// The same claim on the eager engine, whose fold is two phases, so a fold
+/// split across two emitters shows as a group missing one.
+#[test]
+fn concurrent_ops_on_one_eager_daemon_are_attributable() {
+    assert_concurrent_folds_are_attributable(Some("0"), &["snapshot", "corpus.build"]);
+}
+
+/// `whole` is every phase one complete fold must carry under `residency`.
+fn assert_concurrent_folds_are_attributable(residency: Option<&'static str>, whole: &[&str]) {
+    let sb = Sandbox::with_residency(residency);
     let sink_dir = tempfile::tempdir().expect("sink dir");
     let sink = sink_dir.path().join("timing.log");
     let arg = sink.to_str().expect("utf-8 sink").to_owned();
@@ -586,7 +623,7 @@ fn concurrent_ops_on_one_daemon_are_attributable() {
     // than none.
     for (who, seen) in &by_who {
         assert!(
-            seen.contains(&"snapshot") && seen.contains(&"corpus.build"),
+            whole.iter().all(|phase| seen.contains(phase)),
             "{who} carries a partial fold: {seen:?}\n{text}"
         );
     }

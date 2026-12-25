@@ -74,15 +74,23 @@ fn concurrent_splices_refuse_typed_and_never_tear() {
                 ok.insert(i);
             }
             Err(e) => {
-                // Cooperating refusal is only typed `workspace_busy` (U6).
-                assert_eq!(
-                    e.code,
-                    ErrorCode::WorkspaceBusy,
-                    "racer {i}: cooperating-racer refusals are workspace_busy only, got {:?} ({:?})",
-                    e.code,
-                    e.message
-                );
-                assert_eq!(e.recovery, Recovery::Retry, "workspace_busy → retry");
+                // Under the commit-only tree lock (C1 Option 1), cooperating
+                // racers either collide on the commit flock (`workspace_busy`
+                // -> retry) or enter the commit instant after a winner moved
+                // the file (`write_conflict` -> refresh). Neither tears or
+                // silently overwrites.
+                match e.code {
+                    ErrorCode::WorkspaceBusy => {
+                        assert_eq!(e.recovery, Recovery::Retry, "workspace_busy → retry");
+                    }
+                    ErrorCode::WriteConflict => {
+                        assert_eq!(e.recovery, Recovery::Refresh, "write_conflict → refresh");
+                    }
+                    other => panic!(
+                        "racer {i}: cooperating-racer refusals are workspace_busy or write_conflict, got {other:?} ({:?})",
+                        e.message
+                    ),
+                }
                 busy += 1;
             }
         }

@@ -403,11 +403,15 @@ fn section_reads_count_against_the_budget_the_help_advertises() {
 
     // POSITIVE CONTROL, and it differs from the test in exactly ONE variable:
     // the number of read() calls. Same file, same list, same addressing.
-    let under = sb.run_stdin(
-        &ws,
-        &["script", "--files", "f.md"],
-        &script(EXPECTED_BUDGET - 4),
-    );
+    // The first read on this fresh workspace meets the cold gate, whose
+    // `corpus_warming` refusal is a `retry`, not an answer about the budget.
+    let under = common::retry_while_warming(common::WARMING_BUDGET, || {
+        sb.run_stdin(
+            &ws,
+            &["script", "--files", "f.md"],
+            &script(EXPECTED_BUDGET - 4),
+        )
+    });
     assert!(
         under.status.success(),
         "a run UNDER the budget must succeed, or the refusal below proves \

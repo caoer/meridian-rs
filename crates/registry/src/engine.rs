@@ -20,18 +20,170 @@ use crate::residency::catalog::{Catalog, Slots};
 
 /// A generation's bodies (merkle-spec §6.8): an eager document map with its
 /// members' link-addressed roots, or the slots of a generation built under a
-/// residency host.
+/// residency host with the same counted link-addressed roots.
 #[derive(Debug)]
 enum Bodies {
     Eager(model::Docs, RootCounts),
-    Resident(Catalog),
+    Resident(Catalog, RootCounts),
 }
 
-/// How many members of an eager generation address each mount root through a
+/// Maximum number of generation transitions retained on a [`WorkspaceEngine`]
+/// for [`DocumentCatalog::changed_paths_since`].
+const MAX_DELTA_CHAIN_STEPS: usize = 32;
+
+/// Maximum total path entries across a [`WorkspaceEngine`]'s retained delta
+/// chain. Transitions past this bound drop the oldest steps (or reset the
+/// chain for a single bulk update), falling back to a full manifest diff.
+const MAX_DELTA_CHAIN_PATHS: usize = 2048;
+
+/// One incremental generation transition from `from_hash` to the next
+/// generation: a slice into [`DeltaChain::step_paths`]. Every path outside the
+/// slice kept its exact membership and `NodeRev`.
+#[derive(Debug, Clone, Copy)]
+struct DeltaStep {
+    /// Leading 128 bits of the blake3 digest of the prior generation's
+    /// `at_fingerprint`.
+    from_hash: [u8; 16],
+    start: u16,
+    len: u16,
+}
+
+/// Compact, exact-sized chain of recent incremental generation deltas.
+///
+/// Deduplicates path strings across retained steps and stores fixed-width
+/// fingerprint hashes inline so repeated publishes stay well within the host
+/// floor's steady-state tracking budget.
+#[derive(Debug, Default)]
+struct DeltaChain {
+    steps: Box<[DeltaStep]>,
+    paths: Box<[String]>,
+    step_paths: Box<[u16]>,
+}
+
+impl DeltaChain {
+    fn heap_bytes(&self) -> usize {
+        size_of_val(&*self.steps)
+            .saturating_add(model::allocation::strings_bytes(
+                &self.paths,
+                self.paths.len(),
+            ))
+            .saturating_add(size_of_val(&*self.step_paths))
+    }
+
+    fn changed_paths_since(&self, since_fingerprint: &str) -> Option<Vec<&str>> {
+        let target = fingerprint_hash16(since_fingerprint);
+        let mut out = Vec::new();
+        for step in self.steps.iter().rev() {
+            let start = usize::from(step.start);
+            let end = start + usize::from(step.len);
+            for &idx in &self.step_paths[start..end] {
+                out.push(self.paths[usize::from(idx)].as_str());
+            }
+            if step.from_hash == target {
+                return Some(out);
+            }
+        }
+        None
+    }
+}
+
+fn fingerprint_hash16(fingerprint: &str) -> [u8; 16] {
+    let hash = blake3::hash(fingerprint.as_bytes());
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&hash.as_bytes()[..16]);
+    out
+}
+
+fn intern_delta_path<'a>(
+    path_to_idx: &mut BTreeMap<&'a str, u16>,
+    paths: &mut Vec<String>,
+    path: &'a str,
+) -> u16 {
+    if let Some(&idx) = path_to_idx.get(path) {
+        return idx;
+    }
+    let idx = u16::try_from(paths.len()).expect("delta chain path table fits in u16");
+    paths.push(path.to_owned());
+    path_to_idx.insert(path, idx);
+    idx
+}
+
+fn extend_delta_chain(prior: &WorkspaceEngine, touched: &[String]) -> DeltaChain {
+    let mut new_paths: Vec<&str> = Vec::with_capacity(touched.len());
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    for path in touched {
+        if seen.insert(path.as_str()) {
+            new_paths.push(path.as_str());
+        }
+    }
+    if new_paths.len() > MAX_DELTA_CHAIN_PATHS {
+        return DeltaChain::default();
+    }
+
+    let prior_chain = &prior.delta_chain;
+    let mut keep_from = prior_chain
+        .steps
+        .len()
+        .saturating_sub(MAX_DELTA_CHAIN_STEPS - 1);
+    let mut total_entries: usize = prior_chain.steps[keep_from..]
+        .iter()
+        .map(|s| usize::from(s.len))
+        .sum::<usize>()
+        .saturating_add(new_paths.len());
+    while keep_from < prior_chain.steps.len() && total_entries > MAX_DELTA_CHAIN_PATHS {
+        total_entries -= usize::from(prior_chain.steps[keep_from].len);
+        keep_from += 1;
+    }
+
+    let mut path_to_idx: BTreeMap<&str, u16> = BTreeMap::new();
+    let mut paths: Vec<String> = Vec::new();
+    let kept = &prior_chain.steps[keep_from..];
+    let mut steps: Vec<DeltaStep> = Vec::with_capacity(kept.len() + 1);
+    let mut step_paths: Vec<u16> = Vec::with_capacity(total_entries);
+    for step in kept {
+        let start = u16::try_from(step_paths.len()).expect("step_paths offset fits in u16");
+        let old_start = usize::from(step.start);
+        let old_end = old_start + usize::from(step.len);
+        for &old_idx in &prior_chain.step_paths[old_start..old_end] {
+            let p = prior_chain.paths[usize::from(old_idx)].as_str();
+            step_paths.push(intern_delta_path(&mut path_to_idx, &mut paths, p));
+        }
+        steps.push(DeltaStep {
+            from_hash: step.from_hash,
+            start,
+            len: step.len,
+        });
+    }
+    let start = u16::try_from(step_paths.len()).expect("step_paths offset fits in u16");
+    let len = u16::try_from(new_paths.len()).expect("step len fits in u16");
+    for p in new_paths {
+        step_paths.push(intern_delta_path(&mut path_to_idx, &mut paths, p));
+    }
+    steps.push(DeltaStep {
+        from_hash: fingerprint_hash16(&prior.at_fingerprint.0),
+        start,
+        len,
+    });
+
+    DeltaChain {
+        steps: steps.into_boxed_slice(),
+        paths: paths.into_boxed_slice(),
+        step_paths: step_paths.into_boxed_slice(),
+    }
+}
+
+/// How many members of a generation address each mount root through a
 /// wikilink or embed target — [`DocumentCatalog::link_roots`] is its keys
 /// (merkle-spec §6.8). Counted, not just collected, so a pass that replaces or
 /// drops a member can take that member's roots back out.
 type RootCounts = BTreeMap<addr::MountName, usize>;
+
+fn root_counts_bytes(roots: &RootCounts) -> usize {
+    roots.keys().fold(
+        model::allocation::btree_bytes::<addr::MountName, usize>(roots.len()),
+        |bytes, root| bytes.saturating_add(root.as_str().len()),
+    )
+}
 
 /// Count every member of `docs`: the one whole-corpus walk, at a build.
 fn count_roots(docs: &model::Docs) -> RootCounts {
@@ -42,10 +194,76 @@ fn count_roots(docs: &model::Docs) -> RootCounts {
     counts
 }
 
+/// Count every member of `slots`: the one whole-corpus walk, at a cold build.
+fn count_slot_roots(slots: &Slots) -> RootCounts {
+    let mut counts = RootCounts::new();
+    for slot in slots.values() {
+        add_root_slice(&mut counts, slot.link_roots());
+    }
+    counts
+}
+
+/// Update `prior` counts for only the paths `touched` between `prior_docs` and
+/// `docs` — O(|touched|), never walking unmoved members.
+fn carry_roots_touched(
+    prior_docs: &model::Docs,
+    prior: &RootCounts,
+    docs: &model::Docs,
+    touched: &[String],
+) -> RootCounts {
+    let mut counts = prior.clone();
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    for path in touched {
+        if !seen.insert(path.as_str()) {
+            continue;
+        }
+        match (prior_docs.get(path), docs.get(path)) {
+            (Some(old), Some(new)) if Arc::ptr_eq(old, new) => {}
+            (Some(old), Some(new)) => {
+                drop_roots(&mut counts, old);
+                add_roots(&mut counts, new);
+            }
+            (Some(old), None) => drop_roots(&mut counts, old),
+            (None, Some(new)) => add_roots(&mut counts, new),
+            (None, None) => {}
+        }
+    }
+    counts
+}
+
+/// Update `prior` counts for only the paths `touched` between `prior_slots`
+/// and `slots` — O(|touched|), never walking unmoved slots.
+fn carry_slot_roots_touched(
+    prior_slots: &Slots,
+    prior: &RootCounts,
+    slots: &Slots,
+    touched: &[String],
+) -> RootCounts {
+    let mut counts = prior.clone();
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    for path in touched {
+        if !seen.insert(path.as_str()) {
+            continue;
+        }
+        match (prior_slots.get(path), slots.get(path)) {
+            (Some(old), Some(new)) if Arc::ptr_eq(old, new) => {}
+            (Some(old), Some(new)) => {
+                drop_root_slice(&mut counts, old.link_roots());
+                add_root_slice(&mut counts, new.link_roots());
+            }
+            (Some(old), None) => drop_root_slice(&mut counts, old.link_roots()),
+            (None, Some(new)) => add_root_slice(&mut counts, new.link_roots()),
+            (None, None) => {}
+        }
+    }
+    counts
+}
+
 /// `prior`'s counts carried to `docs`, the map an incremental pass built from
 /// `prior_docs`: an unmoved member is the prior's own document (merkle-spec
 /// §6.8), so only a member whose document differs, appeared or went is
 /// walked. One ordered pass over both maps, which share their key order.
+#[cfg(test)]
 fn carry_roots(prior_docs: &model::Docs, prior: &RootCounts, docs: &model::Docs) -> RootCounts {
     use std::cmp::Ordering;
     let mut counts = prior.clone();
@@ -102,6 +320,23 @@ fn drop_roots(counts: &mut RootCounts, doc: &model::Document) {
     }
 }
 
+fn add_root_slice(counts: &mut RootCounts, roots: &[addr::MountName]) {
+    for root in roots {
+        *counts.entry(root.clone()).or_default() += 1;
+    }
+}
+
+fn drop_root_slice(counts: &mut RootCounts, roots: &[addr::MountName]) {
+    for root in roots {
+        if let std::collections::btree_map::Entry::Occupied(mut held) = counts.entry(root.clone()) {
+            *held.get_mut() -= 1;
+            if *held.get() == 0 {
+                held.remove();
+            }
+        }
+    }
+}
+
 /// The warm per-workspace engine state: the parsed corpus that `query` reads
 /// (U2), plus the corpus content hash it was built at (the reuse key).
 ///
@@ -130,6 +365,10 @@ pub struct WorkspaceEngine {
     /// ([`fs::update_corpus`]): the next rebuild re-parses exactly the
     /// members whose leaf moved against this record.
     pub leaves: BTreeMap<PathBuf, [u8; 32]>,
+    /// Bounded chain of recent incremental generation deltas leading to
+    /// `at_fingerprint`, so downstream consumers (such as `SqlStore::sync_catalog`)
+    /// can diff in O(changed) without scanning every member.
+    delta_chain: DeltaChain,
 }
 
 impl WorkspaceEngine {
@@ -150,25 +389,30 @@ impl WorkspaceEngine {
             unserved,
             at_fingerprint,
             leaves,
+            delta_chain: DeltaChain::default(),
         }
     }
 
     /// The generation an incremental pass built from `prior`
     /// ([`fs::update_corpus`]): its roots are `prior`'s, recounted for the
-    /// members whose document the pass replaced, added or dropped. A prior
-    /// that owns no documents counts every member.
+    /// members whose document the pass touched. A prior that owns no
+    /// documents counts every member.
     #[must_use]
     pub fn eager_after(prior: &Self, update: fs::CorpusUpdate) -> Self {
         let roots = match &prior.bodies {
-            Bodies::Eager(prior_docs, counts) => carry_roots(prior_docs, counts, &update.docs),
-            Bodies::Resident(_) => count_roots(&update.docs),
+            Bodies::Eager(prior_docs, counts) => {
+                carry_roots_touched(prior_docs, counts, &update.docs, &update.touched)
+            }
+            Bodies::Resident(..) => count_roots(&update.docs),
         };
+        let delta_chain = extend_delta_chain(prior, &update.touched);
         Self {
             index: update.index,
             bodies: Bodies::Eager(update.docs, roots),
             unserved: update.unserved,
             at_fingerprint: update.root,
             leaves: update.leaves,
+            delta_chain,
         }
     }
 
@@ -176,8 +420,8 @@ impl WorkspaceEngine {
     /// allocation counted once through `seen`: the name index, the bodies'
     /// map (a resident generation's slots and their facts; an eager one's map
     /// alone — its documents are its bodies, not metadata), the unserved
-    /// and leaf records and the fingerprint. The inline struct is its
-    /// owner's.
+    /// and leaf records, the delta chain, and the fingerprint. The inline
+    /// struct is its owner's.
     #[must_use]
     pub fn heap_bytes(&self, seen: &mut crate::residency::census::Seen) -> usize {
         let Self {
@@ -186,6 +430,7 @@ impl WorkspaceEngine {
             unserved,
             at_fingerprint,
             leaves,
+            delta_chain,
         } = self;
         let bodies = match bodies {
             Bodies::Eager(docs, roots) => docs
@@ -194,11 +439,10 @@ impl WorkspaceEngine {
                     model::allocation::btree_bytes::<String, Arc<model::Document>>(docs.len()),
                     |bytes, path| bytes.saturating_add(path.capacity()),
                 )
-                .saturating_add(roots.keys().fold(
-                    model::allocation::btree_bytes::<addr::MountName, usize>(roots.len()),
-                    |bytes, root| bytes.saturating_add(root.as_str().len()),
-                )),
-            Bodies::Resident(catalog) => catalog.heap_bytes(seen),
+                .saturating_add(root_counts_bytes(roots)),
+            Bodies::Resident(catalog, roots) => catalog
+                .heap_bytes(seen)
+                .saturating_add(root_counts_bytes(roots)),
         };
         let unserved = unserved.iter().fold(
             model::allocation::btree_bytes::<String, String>(unserved.len()),
@@ -212,10 +456,12 @@ impl WorkspaceEngine {
             model::allocation::btree_bytes::<PathBuf, [u8; 32]>(leaves.len()),
             |bytes, path| bytes.saturating_add(path.capacity()),
         );
+        let delta_bytes = delta_chain.heap_bytes();
         crate::residency::census::index_bytes(index, seen)
             .saturating_add(bodies)
             .saturating_add(unserved)
             .saturating_add(leaves)
+            .saturating_add(delta_bytes)
             .saturating_add(at_fingerprint.0.capacity())
     }
 
@@ -224,12 +470,38 @@ impl WorkspaceEngine {
     /// load-peak rule ([`crate::residency::load_peak`]).
     #[must_use]
     pub fn resident(update: fs::CorpusUpdate<Slots>) -> Self {
+        let roots = count_slot_roots(&update.docs);
         Self {
-            bodies: Bodies::Resident(Catalog::new(update.docs, Arc::clone(&update.index))),
+            bodies: Bodies::Resident(Catalog::new(update.docs, Arc::clone(&update.index)), roots),
             index: update.index,
             unserved: update.unserved,
             at_fingerprint: update.root,
             leaves: update.leaves,
+            delta_chain: DeltaChain::default(),
+        }
+    }
+
+    /// The generation an incremental residency pass built from `prior`: its
+    /// link-addressed roots and delta chain carry over in O(|touched|).
+    #[must_use]
+    pub fn resident_after(prior: &Self, update: fs::CorpusUpdate<Slots>) -> Self {
+        let roots = match &prior.bodies {
+            Bodies::Resident(prior_catalog, counts) => carry_slot_roots_touched(
+                prior_catalog.slots(),
+                counts,
+                &update.docs,
+                &update.touched,
+            ),
+            Bodies::Eager(..) => count_slot_roots(&update.docs),
+        };
+        let delta_chain = extend_delta_chain(prior, &update.touched);
+        Self {
+            bodies: Bodies::Resident(Catalog::new(update.docs, Arc::clone(&update.index)), roots),
+            index: update.index,
+            unserved: update.unserved,
+            at_fingerprint: update.root,
+            leaves: update.leaves,
+            delta_chain,
         }
     }
 
@@ -247,7 +519,7 @@ impl WorkspaceEngine {
                 }
                 members
             }
-            Bodies::Resident(catalog) => catalog.baseline(),
+            Bodies::Resident(catalog, _) => catalog.baseline(),
         }
     }
 
@@ -257,7 +529,7 @@ impl WorkspaceEngine {
     pub fn eager_docs(&self) -> Option<&model::Docs> {
         match &self.bodies {
             Bodies::Eager(docs, _) => Some(docs),
-            Bodies::Resident(_) => None,
+            Bodies::Resident(..) => None,
         }
     }
 
@@ -268,7 +540,7 @@ impl WorkspaceEngine {
     pub fn take_eager_docs(&mut self) -> Option<model::Docs> {
         match &mut self.bodies {
             Bodies::Eager(docs, _) => Some(std::mem::take(docs)),
-            Bodies::Resident(_) => None,
+            Bodies::Resident(..) => None,
         }
     }
 
@@ -278,7 +550,7 @@ impl WorkspaceEngine {
     pub fn retained_document(&self, path: &str, digest: &[u8; 32]) -> Option<model::Document> {
         match &self.bodies {
             Bodies::Eager(..) => None,
-            Bodies::Resident(catalog) => catalog.retained_document(path, digest),
+            Bodies::Resident(catalog, _) => catalog.retained_document(path, digest),
         }
     }
 
@@ -302,7 +574,7 @@ impl WorkspaceEngine {
     pub fn resident_prior(&self) -> Option<fs::CorpusPrior<'_, Slots>> {
         match &self.bodies {
             Bodies::Eager(..) => None,
-            Bodies::Resident(catalog) => Some(fs::CorpusPrior {
+            Bodies::Resident(catalog, _) => Some(fs::CorpusPrior {
                 docs: catalog.slots(),
                 unserved: &self.unserved,
                 leaves: &self.leaves,
@@ -335,13 +607,13 @@ impl DocumentCatalog for WorkspaceEngine {
                 docs.iter()
                     .map(|(path, doc)| (path.as_str(), &doc.root.node_rev)),
             ),
-            Bodies::Resident(catalog) => catalog.revisions(),
+            Bodies::Resident(catalog, _) => catalog.revisions(),
         }
     }
     fn revision(&self, path: &str) -> Option<&model::NodeRev> {
         match &self.bodies {
             Bodies::Eager(docs, _) => docs.get(path).map(|doc| &doc.root.node_rev),
-            Bodies::Resident(catalog) => catalog.revision(path),
+            Bodies::Resident(catalog, _) => catalog.revision(path),
         }
     }
     fn index(&self) -> &model::CorpusIndex {
@@ -349,8 +621,7 @@ impl DocumentCatalog for WorkspaceEngine {
     }
     fn link_roots(&self) -> BTreeSet<addr::MountName> {
         match &self.bodies {
-            Bodies::Eager(_, roots) => roots.keys().cloned().collect(),
-            Bodies::Resident(catalog) => catalog.link_roots(),
+            Bodies::Eager(_, roots) | Bodies::Resident(_, roots) => roots.keys().cloned().collect(),
         }
     }
     fn pin(&self, path: &str) -> io::Result<Option<Box<dyn DocumentLease + '_>>> {
@@ -358,14 +629,23 @@ impl DocumentCatalog for WorkspaceEngine {
             Bodies::Eager(docs, _) => Ok(docs
                 .get(path)
                 .map(|doc| model::catalog::resident_lease(doc))),
-            Bodies::Resident(catalog) => catalog.pin(path),
+            Bodies::Resident(catalog, _) => catalog.pin(path),
         }
     }
     fn pin_read(&self, path: &str) -> io::Result<Option<Box<dyn DocumentLease + '_>>> {
         match &self.bodies {
             Bodies::Eager(..) => self.pin(path),
-            Bodies::Resident(catalog) => catalog.pin_read(path),
+            Bodies::Resident(catalog, _) => catalog.pin_read(path),
         }
+    }
+    fn fingerprint(&self) -> Option<&str> {
+        Some(&self.at_fingerprint.0)
+    }
+    fn changed_paths_since(&self, since_fingerprint: &str) -> Option<Vec<&str>> {
+        if since_fingerprint == self.at_fingerprint.0 {
+            return Some(Vec::new());
+        }
+        self.delta_chain.changed_paths_since(since_fingerprint)
     }
 }
 
@@ -375,7 +655,7 @@ impl LockFacts for WorkspaceEngine {
     fn lock_roots(&self) -> BTreeSet<addr::MountName> {
         match &self.bodies {
             Bodies::Eager(docs, _) => view::walk::lock_addressed_roots(docs),
-            Bodies::Resident(catalog) => catalog.lock_roots(),
+            Bodies::Resident(catalog, _) => catalog.lock_roots(),
         }
     }
     fn lock_holders(&self) -> Box<dyn Iterator<Item = &str> + '_> {
@@ -385,13 +665,13 @@ impl LockFacts for WorkspaceEngine {
                     .filter(|(_, doc)| view::walk::lock_fact(doc).is_some())
                     .map(|(path, _)| path.as_str()),
             ),
-            Bodies::Resident(catalog) => catalog.lock_holders(),
+            Bodies::Resident(catalog, _) => catalog.lock_holders(),
         }
     }
     fn page_lock_roots(&self, page: &str) -> Option<BTreeSet<addr::MountName>> {
         match &self.bodies {
             Bodies::Eager(docs, _) => docs.get(page).and_then(|doc| view::walk::lock_fact(doc)),
-            Bodies::Resident(catalog) => catalog.page_lock_roots(page),
+            Bodies::Resident(catalog, _) => catalog.page_lock_roots(page),
         }
     }
 }
@@ -490,5 +770,50 @@ mod tests {
             [("a".to_owned(), 2), ("d".to_owned(), 1)],
             "b and c have no member left"
         );
+    }
+
+    #[test]
+    fn changed_paths_since_tracks_multi_step_incremental_deltas() {
+        use model::catalog::DocumentCatalog as _;
+
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+        std::fs::write(dir.path().join("a.md"), "# A\n").expect("write a");
+        std::fs::write(dir.path().join("b.md"), "# B\n").expect("write b");
+
+        let (files, leaves, fp1) = fs::domain_snapshot_with_leaves(&root).expect("snap 1");
+        let (index, docs, unserved) = fs::build_corpus(files);
+        let e1 =
+            super::WorkspaceEngine::eager(Arc::new(index), docs, unserved, fp1.clone(), leaves);
+        assert_eq!(e1.fingerprint(), Some(fp1.0.as_str()));
+        assert_eq!(e1.changed_paths_since(&fp1.0), Some(Vec::new()));
+        assert_eq!(e1.changed_paths_since("b3b:unknown"), None);
+
+        // Step 1 -> 2: edit a.md
+        std::fs::write(dir.path().join("a.md"), "# A2\n").expect("write a2");
+        let (_, leaves2, fp2) = fs::domain_snapshot_with_leaves(&root).expect("snap 2");
+        let moves12 = fs::leaf_delta(&e1.leaves, leaves2.iter().map(|(p, d)| (p, *d)));
+        let u2 =
+            fs::update_corpus(&root, &e1.as_prior().unwrap(), &moves12, Some(&fp2)).expect("u2");
+        let e2 = super::WorkspaceEngine::eager_after(&e1, u2);
+        assert_eq!(e2.changed_paths_since(&fp1.0), Some(vec!["a.md"]));
+
+        // Step 2 -> 3: add c.md and delete b.md
+        std::fs::write(dir.path().join("c.md"), "# C\n").expect("write c");
+        std::fs::remove_file(dir.path().join("b.md")).expect("rm b");
+        let (_, leaves3, fp3) = fs::domain_snapshot_with_leaves(&root).expect("snap 3");
+        let moves23 = fs::leaf_delta(&e2.leaves, leaves3.iter().map(|(p, d)| (p, *d)));
+        let u3 =
+            fs::update_corpus(&root, &e2.as_prior().unwrap(), &moves23, Some(&fp3)).expect("u3");
+        let e3 = super::WorkspaceEngine::eager_after(&e2, u3);
+
+        let mut from_fp2 = e3.changed_paths_since(&fp2.0).expect("from fp2");
+        from_fp2.sort_unstable();
+        assert_eq!(from_fp2, vec!["b.md", "c.md"]);
+
+        let mut from_fp1 = e3.changed_paths_since(&fp1.0).expect("from fp1");
+        from_fp1.sort_unstable();
+        assert_eq!(from_fp1, vec!["a.md", "b.md", "c.md"]);
+        assert_eq!(e3.changed_paths_since("b3b:older"), None);
     }
 }

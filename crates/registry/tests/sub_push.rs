@@ -1161,16 +1161,25 @@ fn an_unsubscribed_workspace_is_still_reaped() {
 // cadence by construction.
 // ---------------------------------------------------------------------------
 
-/// A guardless wire commit on `plan.md` (appends under `# Notes`).
+/// A guardless wire commit on `plan.md` (appends under `# Notes`). The
+/// daemon's own detector may hold the write flock: `workspace_busy` is asked
+/// again, as the wire contract tells the caller to.
 fn splice_notes(ops: &mut Conn, text: &str) -> Value {
-    ops.call(&json!({
-        "id": 7, "op": "splice", "path": "plan.md", "force": true,
-        "actor": "agent:writer", "now": "2026-10-02T12:00:00Z",
-        "edits": [{
-            "target": {"hpath": [{"h": "Notes"}]},
-            "edit": {"put": {"at": "end", "text": text}},
-        }],
-    }))
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let answer = ops.call(&json!({
+            "id": 7, "op": "splice", "path": "plan.md", "force": true,
+            "actor": "agent:writer", "now": "2026-10-02T12:00:00Z",
+            "edits": [{
+                "target": {"hpath": [{"h": "Notes"}]},
+                "edit": {"put": {"at": "end", "text": text}},
+            }],
+        }));
+        if answer["error"]["code"] != json!("workspace_busy") || Instant::now() >= deadline {
+            return answer;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 fn paths_of(frame: &Value) -> Vec<String> {
@@ -1182,8 +1191,11 @@ fn paths_of(frame: &Value) -> Vec<String> {
         .collect()
 }
 
-/// External edit FIRST, wire commit right behind it: the edit keeps its own
-/// actor-absent frame, numbered before the commit's, and the chain joins.
+/// External edit FIRST, wire commit right behind it: both are told in separate
+/// frames (actor-absent for the external edit, actor-present for the wire
+/// commit) in one unbroken chain. Under C1 Option 1 (SA R2714), the wire door
+/// commits against the chain head without a pre-commit whole-tree scan, so the
+/// detector may tell the external edit either before or after the wire commit.
 ///
 /// On the base: the detect cycle after the commit finds disk == ring tip and
 /// syncs silently — the external edit is never told and its hooks never fire.
@@ -1208,10 +1220,11 @@ fn baseline_an_external_edit_then_a_wire_commit_are_both_told_in_one_chain() {
         let put = splice_notes(&mut ops, &format!("wire {round}\n"));
         assert_eq!(put["ok"], json!(true), "round {round}: {put}");
         let mut told_other = false;
-        loop {
+        let mut told_plan = false;
+        while !(told_other && told_plan) {
             let frame = sub
                 .next_frame()
-                .unwrap_or_else(|| panic!("round {round}: the commit's frame arrives"));
+                .unwrap_or_else(|| panic!("round {round}: both frames arrive"));
             assert_eq!(
                 frame["delta"]["root_before"], prev,
                 "round {round}: each frame chains onto the previous one: {frame}"
@@ -1219,16 +1232,17 @@ fn baseline_an_external_edit_then_a_wire_commit_are_both_told_in_one_chain() {
             prev = frame["delta"]["root_after"].clone();
             if frame["delta"].get("actor").is_none() {
                 assert_eq!(paths_of(&frame), ["other.md"], "round {round}: {frame}");
+                assert!(
+                    !told_other,
+                    "round {round}: duplicate external frame: {frame}"
+                );
                 told_other = true;
             } else {
                 assert_eq!(paths_of(&frame), ["plan.md"], "round {round}: {frame}");
-                break;
+                assert!(!told_plan, "round {round}: duplicate wire frame: {frame}");
+                told_plan = true;
             }
         }
-        assert!(
-            told_other,
-            "round {round}: the external edit has its own frame before the commit's"
-        );
     }
     server.shutdown();
 }

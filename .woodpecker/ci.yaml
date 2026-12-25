@@ -1,12 +1,15 @@
 # Correctness lane on the fleet runner. Steps are named so a red pipeline
 # names its own defect instead of saying "test failed".
 #
-# DAG, NOT SERIAL: every VERDICT lane declares `depends_on: []`, so all lanes
-# start together and each always produces its own verdict. The previous revision
-# ordered tests first because a serial pipeline aborts the remaining steps on
-# the first failure — a lint nit converted the test verdict into SKIPPED. The
-# DAG removes that coupling structurally: no verdict can mask another, and a
-# new lane cannot reintroduce the problem by being inserted in the wrong slot.
+# DAG, NOT SERIAL: a serial pipeline aborts the remaining steps on the first
+# failure, so a lint nit converts the test verdict into SKIPPED. Here no
+# verdict can mask another: a lane either declares `depends_on: []`, or waits
+# for the test lane and runs on its failure too (`when: status`).
+#
+# THE TEST LANE RUNS BEFORE THE OTHER COMPILING LANES. The slot has 8 threads
+# and nobody else's work on them; the suite drives live daemons whose answers
+# have deadlines, and two clippy builds and the bench beside it filled the slot
+# (pipeline 3770). `fmt` and `deny` compile nothing and start at once.
 #
 # THE ONE EXCEPTION, and it is not a verdict lane: `publish mrd` (bottom of this
 # file) declares a dependency on ALL SIX verdict lanes, because it produces the
@@ -284,7 +287,10 @@ steps:
       - cargo fmt --all --check
 
   - name: clippy (workspace lint policy, escalated)
-    depends_on: []
+    depends_on:
+      - test (cargo test --workspace --locked)
+    when:
+      - status: [success, failure]
     image: *rust_image
     pull: false
     environment:
@@ -313,7 +319,10 @@ steps:
   # the hand-maintained list in .github/workflows/ci.yml was not (it had
   # already drifted: links_multiroot_cpu and sql_multiroot_cpu were missing).
   - name: clippy the perf-gated targets (compiled here, never run)
-    depends_on: []
+    depends_on:
+      - test (cargo test --workspace --locked)
+    when:
+      - status: [success, failure]
     image: *rust_image
     pull: false
     environment:
@@ -413,7 +422,10 @@ steps:
   # `cargo bench` just compiled (bench inherits release); a dev-profile run
   # would rebuild the same dep tree a second time.
   - name: bench smoke + claim verdicts (perfsuite harness)
-    depends_on: []
+    depends_on:
+      - test (cargo test --workspace --locked)
+    when:
+      - status: [success, failure]
     image: *rust_image
     pull: false
     environment:
@@ -473,7 +485,7 @@ steps:
   # main + manual only: a PR's engine is not a thing anyone should pin.
   #
   # GATED, and the only step in this file that is. The DAG header above is about
-  # VERDICT lanes: they must not mask each other, so none of them waits. This
+  # VERDICT lanes: they must not mask each other, so each runs whatever another said. This
   # step produces no verdict — it produces the artifact downstream repos PIN —
   # and with `depends_on: []` it started alongside the verdict lanes and often
   # finished first, so a red main push published its bytes anyway. Downstream
@@ -638,15 +650,25 @@ steps:
         echo "  upload: $${up%/caoer115/*}"
         echo "$${sha}  mrd-linux-amd64" > /tmp/mrd-linux-amd64.sha256
         put() {
-          code="$(curl -s -o /tmp/put.out -w '%{http_code}' -X PUT \
-            -H "Authorization: token $${FORGEJO_TOKEN}" \
-            --upload-file "$$1" "$${up}/$$2")"
-          case "$${code}" in
-            201) echo "published $$2" ;;
-            # Append-only: this commit is already published and those bytes win.
-            409) echo "$$2 already published for this commit — keeping the FIRST bytes (append-only)" ;;
-            *)   echo "publish $$2 failed: HTTP $${code}"; cat /tmp/put.out; exit 1 ;;
-          esac
+          code=000
+          for delay in 0 15 45; do
+            [ "$delay" = 0 ] || sleep "$delay"
+            if code="$(curl --http1.1 -sS -o /tmp/put.out -w '%{http_code}' -X PUT \
+              -H "Authorization: token $${FORGEJO_TOKEN}" \
+              --upload-file "$$1" "$${up}/$$2")"; then
+              case "$${code}" in
+                201) echo "published $$2"; return 0 ;;
+                # Append-only: this commit is already published and those bytes win.
+                409) echo "$$2 already published for this commit — keeping the FIRST bytes (append-only)"; return 0 ;;
+              esac
+              echo "publish $$2: HTTP $${code} — retrying"
+            else
+              echo "publish $$2: curl transport error (HTTP $${code}) — retrying"
+            fi
+            cat /tmp/put.out || true
+          done
+          echo "publish $$2 failed after 3 attempts: HTTP $${code}"
+          exit 1
         }
         put target/release/mrd mrd-linux-amd64
         put /tmp/mrd-linux-amd64.sha256 mrd-linux-amd64.sha256

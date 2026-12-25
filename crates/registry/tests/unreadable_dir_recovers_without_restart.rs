@@ -122,10 +122,14 @@ impl Conn {
         }))
     }
 
-    /// The incident's own face: a composed corpus read, which is what every
-    /// refusing MCP `read` was.
+    /// A named read of one record.
     fn read(&mut self, rel: &str) -> Value {
         self.call(&json!({"op": "read", "path": rel}))
+    }
+
+    /// A whole-tree read (`links` without a path) that runs the corpus walk.
+    fn links(&mut self) -> Value {
+        self.call(&json!({"op": "links"}))
     }
 }
 
@@ -206,7 +210,17 @@ fn an_unreadable_dir_names_the_path_and_recovery_needs_no_restart() {
     let locked_dir = ws.join("notes/locked");
     let locked = Locked::new(&locked_dir);
 
-    let refusal = conn.read("a.md");
+    // Under C1, a named read of an unrelated healthy record on a warm tree
+    // continues to serve from memory while a whole-tree request refuses.
+    let healthy_named = conn.read("a.md");
+    assert_eq!(
+        healthy_named["ok"],
+        json!(true),
+        "a named read of a healthy record must not fail for an unreadable \
+         sibling dir: {healthy_named}"
+    );
+
+    let refusal = conn.links();
     assert_eq!(
         refusal["ok"],
         json!(false),
@@ -230,7 +244,7 @@ fn an_unreadable_dir_names_the_path_and_recovery_needs_no_restart() {
     // ---- clause (b): recovery needs no restart --------------------------
     locked.unlock();
 
-    let after_unlock = conn.read("a.md");
+    let after_unlock = conn.links();
     assert_eq!(
         after_unlock["ok"],
         json!(true),

@@ -106,6 +106,9 @@ pub(crate) fn dispatch(args: &[String]) -> Result<(), Fail> {
         }
         Format::Human => print_human(&parsed, &body),
     }
+    if !parsed.dry {
+        crate::writing_desk::warn_if_wrong_desk(&workspace, &parsed.path);
+    }
     Ok(())
 }
 

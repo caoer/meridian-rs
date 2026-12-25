@@ -199,6 +199,12 @@ pub struct Slot {
 }
 
 impl Slot {
+    /// The mount names this version's wikilink and embed targets address.
+    #[must_use]
+    pub(crate) fn link_roots(&self) -> &[addr::MountName] {
+        &self.link_roots
+    }
+
     /// Requested heap this slot's facts own: its revision, link and lock
     /// roots and aliases. The member handle is inline; its descriptor and
     /// body are the controller's.

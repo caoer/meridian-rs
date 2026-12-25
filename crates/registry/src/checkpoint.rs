@@ -61,8 +61,9 @@ pub struct CheckpointReceipt {
     pub leaves: usize,
     /// Members re-derived by journal replay (the changed-while-down set).
     pub replayed: u64,
-    /// Whether the stored cursor anchored against the live journal. `false`
-    /// means replay was forfeited: rows adopted as hypotheses, and the §6.2
+    /// Whether the rows stand without the pre-serve sweep: the stored cursor
+    /// anchored against the live journal and the replay ran to its end.
+    /// `false` means replay was forfeited: rows adopted as hypotheses, and the §6.2
     /// floor re-verifies every one before anything serves.
     pub anchored: bool,
     /// The label of the WARM re-baseline — replay forfeited, object retained —
@@ -177,8 +178,8 @@ pub(crate) fn restore(
         }
     };
     let root = fs::WorkspaceRoot(workspace.to_path_buf());
-    let domain = match fs::domain::Domain::load(&root) {
-        Ok(domain) => domain,
+    let scope = match fs::domain::Scope::load(&root) {
+        Ok(scope) => scope,
         Err(e) => {
             timing::say!(
                 "checkpoint: {} — domain config unreadable ({e}); cold start",
@@ -187,7 +188,7 @@ pub(crate) fn restore(
             return None;
         }
     };
-    let restored = match fs::checkpoint::restore(&bytes, workspace, &domain, feed) {
+    let restored = match fs::checkpoint::restore(&bytes, workspace, &scope, feed) {
         Ok(restored) => restored,
         Err(discard) => {
             // COLD re-baseline: the rows are not lawful statements about this
@@ -274,41 +275,55 @@ fn adjudicate(
             reads_before_serve: replayed,
             watermark_rereads_before_serve: 0,
         }),
-        feed::Applied::Reset => {
+        feed::Applied::Sweep(feed::RescanCause::UnreadableMember) => {
             // A member the journal NAMED could not be derived, and absence
             // would be a lie. The rows can no longer be reconciled with disk,
             // so this is the COLD event.
             timing::say!(
                 "checkpoint: COLD RE-BASELINE for {} — replay could not derive a named member; \
-                 the resident memo is reset and the next pass re-reads the corpus",
+                 the checkpoint is discarded and the workspace starts cold",
                 workspace.display()
             );
             let _ = std::fs::remove_file(file);
             None
         }
-        // The rescan ladder's rungs answer `Pending::All` only, and this call
-        // site builds `Clean`/`Paths` from journal frames — so these are
-        // defensive, not expected. Both leave the memo in a valid state (Sweep
-        // keeps it for the next full stat sweep; Rebaselined already swapped in
-        // a fresh full derivation), so the safe report is the truth: the ladder
-        // re-established currency and this replay claims nothing.
-        feed::Applied::Sweep(cause) | feed::Applied::Rebaselined(cause) => {
+        // A journal frame that names a domain config whose bytes differ from
+        // the checkpoint's leaf answers `Sweep` with nothing replayed: the
+        // rows are the old config's, the scope is the new one's. They stay
+        // hypotheses, and the pre-serve sweep brings both to the disk.
+        feed::Applied::Sweep(cause) => {
             timing::say!(
-                "checkpoint: warm re-baseline for {} — the rescan ladder ({}) took over during \
-                 replay; no replay is claimed and currency comes from the ladder's own rung",
+                "checkpoint: warm re-baseline for {} — the rescan ladder ({}) ended the replay; \
+                 no replay is claimed and the pre-serve sweep covers every member",
                 workspace.display(),
                 cause.name()
             );
-            Some(CheckpointReceipt {
-                leaves,
-                replayed: 0,
-                anchored: true,
-                warm_rebaseline: Some(format!("rescan ladder took over: {}", cause.name())),
-                stats_before_serve: 0,
-                reads_before_serve: 0,
-                watermark_rereads_before_serve: 0,
-            })
+            Some(ladder_receipt(leaves, false, cause))
         }
+        // Defensive: the ladder already swapped in a fresh full derivation.
+        feed::Applied::Rebaselined(cause) => {
+            timing::say!(
+                "checkpoint: warm re-baseline for {} — the rescan ladder ({}) derived the \
+                 workspace afresh during replay; no replay is claimed",
+                workspace.display(),
+                cause.name()
+            );
+            Some(ladder_receipt(leaves, true, cause))
+        }
+    }
+}
+
+/// The receipt of a replay the rescan ladder took over. `anchored` says
+/// whether the rows may serve without the pre-serve sweep.
+fn ladder_receipt(leaves: usize, anchored: bool, cause: feed::RescanCause) -> CheckpointReceipt {
+    CheckpointReceipt {
+        leaves,
+        replayed: 0,
+        anchored,
+        warm_rebaseline: Some(format!("rescan ladder took over: {}", cause.name())),
+        stats_before_serve: 0,
+        reads_before_serve: 0,
+        watermark_rereads_before_serve: 0,
     }
 }
 
@@ -507,6 +522,57 @@ mod tests {
             fs::DomainCache::new().root(&root).unwrap(),
             "the replayed tree equals a full re-derivation"
         );
+    }
+
+    /// A journaled config edit ends the replay before any path is applied, so
+    /// the restored rows are the old config's: the pre-serve sweep runs, and
+    /// the memo that leaves the restore holds the disk's own root.
+    #[test]
+    fn a_journaled_config_edit_is_swept_before_the_memo_serves() {
+        let home = tempfile::tempdir().unwrap();
+        let (ws, cache_root) = workspace(home.path());
+        let root = fs::WorkspaceRoot(ws.clone());
+        let mut memo = observed(&ws);
+        let ring = WorkspaceRing::new(&root);
+        let (instance, seq) = (ring.instance(), ring.seq());
+        assert!(save(&cache_root, &ws, &mut memo, instance, seq));
+
+        std::fs::create_dir_all(ws.join("meridian")).unwrap();
+        let config = fs::domain::DOMAIN_CONFIG_PATH;
+        std::fs::write(ws.join(config), "---\nignore:\n  - \"notes/**\"\n---\n").unwrap();
+        ring.advance(frame(1, config));
+
+        let feed = fs::stable::FeedGen::default();
+        let (mut back, receipt) = restore(&cache_root, &ws, Some(&ring), feed).unwrap();
+        assert!(!receipt.anchored, "{receipt:?}");
+        assert_eq!(receipt.stats_before_serve, 2, "one stat per member");
+        assert_eq!(
+            back.overlay_root().unwrap(),
+            fs::DomainCache::new().root(&root).unwrap(),
+            "a write door's chain head is the disk's root"
+        );
+    }
+
+    /// A journaled path that cannot be read starts the workspace cold: no
+    /// receipt, and the checkpoint is gone.
+    #[test]
+    fn an_unreadable_journaled_path_discards_the_checkpoint() {
+        let home = tempfile::tempdir().unwrap();
+        let (ws, cache_root) = workspace(home.path());
+        let mut memo = observed(&ws);
+        let ring = WorkspaceRing::new(&fs::WorkspaceRoot(ws.clone()));
+        let (instance, seq) = (ring.instance(), ring.seq());
+        assert!(save(&cache_root, &ws, &mut memo, instance, seq));
+        std::fs::create_dir(ws.join("ghost.md")).unwrap();
+        ring.advance(frame(1, "ghost.md"));
+        for attempt in ["the replay", "the discarded file"] {
+            let feed = fs::stable::FeedGen::default();
+            assert!(
+                restore(&cache_root, &ws, Some(&ring), feed).is_none(),
+                "{attempt} restores nothing"
+            );
+            std::fs::remove_dir(ws.join("ghost.md")).ok();
+        }
     }
 
     /// **Gate 11, unjournaled arm** — the stat floor's behavioral acceptance

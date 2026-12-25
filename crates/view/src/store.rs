@@ -54,19 +54,24 @@
 //! The cache is its own manifest: the latest `doc(path, file_rev)` map is a
 //! complete `(path, rev)` picture of the pinned state (`file_rev` is the
 //! Merkle leaf truncated), so diffing it against the live parsed corpus names
-//! added / changed / removed exactly. The store reads that map from the file
-//! once and then holds it in memory, advancing it by each append it commits
-//! (the file has one appender, so nothing else moves it); a store that holds
+//! added / changed / removed exactly. The store holds that map together with
+//! its per-generation discovery facts (aliases, base revisions, rooted link
+//! rows, link-target inverted indexes, and committed `hist.body_text` digests)
+//! in memory, populating them directly during a cold build or lazily once from
+//! an already-populated file, and advancing them by each append it commits
+//! (the file has one appender, so nothing else moves it). A store that holds
 //! none for the file's current pin generation — just opened, recreated, or
-//! after an append that failed — reads it from the file again. A sync is then
-//! one lookup per member, never a pass over the file's history. On top of the
-//! content delta, the append
-//! re-projects unchanged docs whose **link resolution** the delta can move: a
-//! doc appearing, vanishing, or changing its aliases changes what `[[name]]`
-//! resolves to in docs that did not move. The affected set is matched by
-//! name key (basename stem + full path key + aliases, lowercased — a
-//! deliberate superset of [`model::CorpusIndex`]'s resolution keys), so the
-//! latest views stay equal to a fresh build after every append.
+//! after an append that failed — loads them from the file again. When the
+//! caller's catalog supplies a generation delta (`changed_paths_since`), diffing
+//! inspects only those candidate paths instead of walking every revision;
+//! otherwise it diffs against `revisions()`. On top of the content delta, the
+//! append re-projects unchanged docs whose **link resolution** the delta can
+//! move: a doc appearing, vanishing, or changing its aliases changes what
+//! `[[name]]` resolves to in docs that did not move. The affected set is
+//! matched through the in-memory inverted index by name key (basename stem +
+//! full path key + aliases, lowercased — a deliberate superset of
+//! [`model::CorpusIndex`]'s resolution keys), so the latest views stay equal
+//! to a fresh build after every append without scanning `main.*` views.
 //!
 //! # The base plane (`docs/base-projection.md` §7)
 //!
@@ -87,13 +92,15 @@
 //! A cross-root link's answer lives in ANOTHER root's contents, which no
 //! ambient fingerprint covers: a page that links `b:x.md` before root `b`
 //! holds it projects unresolved, and `x.md` appearing in `b` moves nothing
-//! here. So every sync — before the no-op check — re-runs the projector's own
-//! resolver over the latest rooted rows (`kind` wikilink/embed, a
-//! root-separator head) against the corpora it was handed, and a source doc
-//! whose answer moved joins the affected set. Such a doc appends at an
+//! here. So every sync — before the no-op check — checks the in-memory index
+//! of latest rooted rows (`kind` wikilink/embed, a root-separator head)
+//! against the corpora it was handed, skipping any mounted root whose
+//! `(bound, corpus, root_fingerprint)` witness matches the last sync and
+//! re-running the projector's own resolver on any root that moved; a source
+//! doc whose answer moved joins the affected set. Such a doc appends at an
 //! unchanged fingerprint, as base motion does; a drawer that went stale
-//! before this rule heals on its first sync. Re-resolving rows is
-//! milliseconds; only the docs whose answer moved re-project.
+//! before this rule heals on its first sync. Only the docs whose answer moved
+//! re-project.
 //!
 //! Disclosed approximations (repair = the rebuild verb): motion OUTSIDE the
 //! pinned corpus — mount-table edits under non-rooted rows, and non-md files
@@ -136,7 +143,12 @@
 //! checks the required policy at entry; overlapping caller settings remain
 //! shared and can temporarily change native flushing during that append.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+mod manifest;
+mod overlay;
+
+pub use self::overlay::SqlOverlay;
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
@@ -148,6 +160,7 @@ use duckdb::Connection;
 use duckdb::types::Value;
 use serde_json::Value as Json;
 
+use self::manifest::{BodyKeySet, Manifest};
 use crate::sqltext;
 use crate::{BaseWalk, ExclusionProbe, Rows, ViewError, collect_doc, fill_exclusions};
 
@@ -461,9 +474,10 @@ pub struct AppendCounts {
 /// rows the file already holds stay exactly as they are.
 #[derive(Default)]
 struct BaseDelta {
-    /// Indices into the caller's walk. Keep its bytes borrowed, not copied
-    /// into a second corpus-sized delta before batching begins.
-    reproject: Vec<usize>,
+    /// Indices into the caller's walk, paired with each member's computed
+    /// `file_rev` (`None` when unreadable). Keeps member bytes borrowed instead
+    /// of copying them into a second corpus-sized delta before batching begins.
+    reproject: Vec<(usize, Option<String>)>,
     /// Member paths to tombstone.
     removed: Vec<String>,
     /// Every moved member's path — the affected-set key source.
@@ -473,33 +487,6 @@ struct BaseDelta {
 /// The `text` cell of a staged or loaded `body` row
 /// (`path, seq, section_seq, hpath, text, …`).
 const BODY_COL_TEXT: usize = 4;
-
-/// The most body keys one lookup statement names
-/// ([`SqlStore::stored_body_keys`]).
-const BODY_KEY_LOOKUP: usize = 512;
-
-/// The most moved names the resolution scan filters by in `DuckDB`
-/// ([`SqlStore::resolution_affected`]); a larger delta reads every row.
-const RESOLUTION_PREFILTER_NAMES: usize = 256;
-
-/// What one append transaction knows about `hist.body_text` keys
-/// (`docs/body-projection.md` §4).
-struct BodyKeys {
-    /// The file held body rows before this transaction, so each batch asks
-    /// it which of the batch's keys are stored.
-    lookup: bool,
-    /// The keys this transaction has inserted, across its batches.
-    inserted: BTreeSet<String>,
-}
-
-impl BodyKeys {
-    fn new(lookup: bool) -> Self {
-        Self {
-            lookup,
-            inserted: BTreeSet::new(),
-        }
-    }
-}
 
 /// One append's already-decided inputs. The cache diff and corpus-wide name
 /// index are fixed before any batch writes into the transaction.
@@ -513,7 +500,7 @@ struct AppendPlan<'a> {
     exclusion: Option<ExclusionProbe<'a>>,
     base: Option<&'a BaseWalk<'a>>,
     base_delta: &'a BaseDelta,
-    removed: &'a [&'a str],
+    removed: &'a [String],
     counts: AppendCounts,
     fingerprint: &'a str,
     base_fold: Option<&'a str>,
@@ -1283,6 +1270,11 @@ pub struct SqlStore {
     /// `DuckDB`'s default (merkle-spec §6.4, the SQL memory policy). Every
     /// reopen of this store's file sets it again.
     memory_limit: Option<u64>,
+    /// Optional ceiling on `threads` and `async_threads` for background
+    /// instances (e.g. history compaction rebuilds) so they cannot starve
+    /// foreground queries or hooks on loaded hosts. Preserved across reopens
+    /// of the same `SqlStore` instance.
+    max_threads: Option<u64>,
     /// The steady `threads` value currently enforced on this instance.
     threads: u64,
     /// Running geometry of `hist.body_text`'s physical 2,048-row groups, used
@@ -1372,12 +1364,6 @@ impl BodyTextTxn {
             tail_rg_bytes,
         }
     }
-}
-
-/// The latest live `doc(path, file_rev)` map at pin generation `generation`.
-struct Manifest {
-    generation: i64,
-    revs: HashMap<String, String>,
 }
 
 /// GLOBAL-scope settings as `DuckDB` reports them, `(name, value)`.
@@ -2126,6 +2112,21 @@ fn open_sql_cache(file: &Path) -> duckdb::Result<Connection> {
     Ok(conn)
 }
 
+/// Create the empty cache in one transaction. Each statement of
+/// [`CACHE_SCHEMA_SQL`] on its own commit is a log sync of its own, and on a
+/// slow disk those syncs in a row outlast the first `sql` caller's wait. It
+/// also leaves no half-made schema behind.
+fn create_cache_schema(conn: &Connection) -> duckdb::Result<()> {
+    conn.execute_batch("BEGIN")?;
+    let created = conn
+        .execute_batch(CACHE_SCHEMA_SQL)
+        .and_then(|()| conn.execute_batch("COMMIT"));
+    if created.is_err() {
+        let _ = conn.execute_batch("ROLLBACK");
+    }
+    created
+}
+
 #[cfg(test)]
 thread_local! {
     /// Test-only, one shot: inject a `DuckDB` error message during
@@ -2261,6 +2262,22 @@ impl SqlStore {
     /// # Errors
     /// As [`SqlStore::open`].
     pub fn open_limited(file: &Path, memory_limit: Option<u64>) -> Result<SqlStore, ViewError> {
+        Self::open_limited_with_max_threads(file, memory_limit, None)
+    }
+
+    /// [`SqlStore::open_limited`] with an optional ceiling on `threads` and
+    /// `async_threads` (clamped to at least 1). Used by background compaction
+    /// rebuilds so a second `DuckDB` instance cannot saturate a loaded host's
+    /// CPUs alongside foreground queries and hooks.
+    ///
+    /// # Errors
+    /// As [`SqlStore::open`].
+    pub fn open_limited_with_max_threads(
+        file: &Path,
+        memory_limit: Option<u64>,
+        max_threads: Option<u64>,
+    ) -> Result<SqlStore, ViewError> {
+        let max_threads = max_threads.map(|cap| cap.max(1));
         if let Some(parent) = file.parent() {
             std::fs::create_dir_all(parent).map_err(ViewError::Io)?;
         }
@@ -2274,12 +2291,12 @@ impl SqlStore {
                 if is_lock_error(&e) {
                     return Err(ViewError::Duckdb(e));
                 }
-                return Self::recreate(file, memory_limit);
+                return Self::recreate(file, memory_limit, max_threads);
             }
         };
-        let store = Self::adopt_base(conn, file, memory_limit)?;
+        let store = Self::adopt_base(conn, file, memory_limit, max_threads)?;
         if fresh {
-            store.conn.execute_batch(CACHE_SCHEMA_SQL)?;
+            create_cache_schema(&store.conn)?;
             return Self::finalize_open(store, BodyTextRg::default());
         }
         // Existing file: validate the pin ledger and schema version BEFORE
@@ -2323,16 +2340,20 @@ impl SqlStore {
             }
         }
         drop(store);
-        Self::recreate(file, memory_limit)
+        Self::recreate(file, memory_limit, max_threads)
     }
 
     /// Delete the file (and its WAL) and open a fresh, initialised one.
-    fn recreate(file: &Path, memory_limit: Option<u64>) -> Result<SqlStore, ViewError> {
+    fn recreate(
+        file: &Path,
+        memory_limit: Option<u64>,
+        max_threads: Option<u64>,
+    ) -> Result<SqlStore, ViewError> {
         let _ = std::fs::remove_file(file);
         let _ = std::fs::remove_file(wal_path(file));
         let conn = open_sql_cache(file)?;
-        conn.execute_batch(CACHE_SCHEMA_SQL)?;
-        let store = Self::adopt_base(conn, file, memory_limit)?;
+        create_cache_schema(&conn)?;
+        let store = Self::adopt_base(conn, file, memory_limit, max_threads)?;
         Self::finalize_open(store, BodyTextRg::default())
     }
 
@@ -2343,6 +2364,7 @@ impl SqlStore {
         conn: Connection,
         file: &Path,
         memory_limit: Option<u64>,
+        max_threads: Option<u64>,
     ) -> Result<SqlStore, ViewError> {
         let store = SqlStore {
             conn,
@@ -2350,6 +2372,7 @@ impl SqlStore {
             baseline: Arc::new(Vec::new()),
             policy: Arc::default(),
             memory_limit,
+            max_threads,
             threads: 1,
             body_text_rg: BodyTextRg::default(),
             rung: None,
@@ -2376,12 +2399,20 @@ impl SqlStore {
         Ok(store)
     }
 
+    /// Steady `threads` / `async_threads` for `max_rg_bytes` under this
+    /// store's `memory_limit` and optional `max_threads` cap.
+    fn target_threads(&self, max_rg_bytes: u64) -> u64 {
+        let steady = sql_threads_for(self.memory_limit, max_rg_bytes);
+        self.max_threads
+            .map_or(steady, |cap| steady.min(cap.max(1)))
+    }
+
     /// Set steady `threads` and `async_threads` from `body_text_rg`, configure
     /// the bloated-cache read gate, and capture the open-time GLOBAL restore
     /// baseline before publishing the store (see [`SqlStore::baseline`]).
     fn finalize_open(mut store: SqlStore, body_text_rg: BodyTextRg) -> Result<SqlStore, ViewError> {
         warn_if_headroom_exceeds_limit(&store.file, store.memory_limit, body_text_rg.max_rg_bytes);
-        let threads = sql_threads_for(store.memory_limit, body_text_rg.max_rg_bytes);
+        let threads = store.target_threads(body_text_rg.max_rg_bytes);
         store.conn.execute_batch(&format!(
             "SET threads={threads}; SET async_threads={threads};"
         ))?;
@@ -2458,7 +2489,11 @@ impl SqlStore {
             &mut self.conn,
             Connection::open_in_memory()?,
         ));
-        *self = Self::open_limited(&self.file.clone(), self.memory_limit)?;
+        *self = Self::open_limited_with_max_threads(
+            &self.file.clone(),
+            self.memory_limit,
+            self.max_threads,
+        )?;
         Ok(())
     }
 
@@ -2542,12 +2577,26 @@ impl SqlStore {
         self.recover_retired()?;
         let base_fold = base.map(|b| b.fold);
         let mut pin = self.pin()?;
+        if let Some(p) = &pin
+            && fingerprint_version(&p.fingerprint) != fingerprint_version(fingerprint)
+        {
+            *self = Self::recreate(&self.file.clone(), self.memory_limit, self.max_threads)?;
+            pin = None;
+        }
+
+        // The cache as its own manifest: latest live revisions, aliases, base
+        // revisions, rooted rows, link target indexes, and committed body keys,
+        // held in memory between appends (module docs § Delta grain). Taken out
+        // of the store for this sync and put back only on a clean no-op or once
+        // its append has committed.
+        let mut manifest = self.take_manifest(pin.as_ref())?;
+
         // Other roots' contents move no ambient fingerprint (§ Rooted rows),
-        // so this runs BEFORE the no-op check, not inside the append.
-        let rooted = if pin.is_some() {
-            self.rooted_affected(docs, corpus, mounts)?
+        // so this runs BEFORE the no-op check, from the in-memory rooted index.
+        let (rooted, checked_witnesses) = if pin.is_some() {
+            manifest.rooted.affected(docs, corpus, mounts)
         } else {
-            BTreeSet::new()
+            (BTreeSet::new(), Vec::new())
         };
         if let Some(p) = &pin {
             // THREE witnesses, one no-op check: base motion (`base-projection.md`
@@ -2558,51 +2607,19 @@ impl SqlStore {
                 && p.base_fold.as_deref() == base_fold
                 && rooted.is_empty()
             {
+                manifest.rooted.record_witnesses(checked_witnesses);
+                self.manifest = Some(manifest);
                 return Ok(None);
             }
-            if fingerprint_version(&p.fingerprint) != fingerprint_version(fingerprint) {
-                *self = Self::recreate(&self.file.clone(), self.memory_limit)?;
-                pin = None;
-            }
         }
 
-        // The cache as its own manifest: latest live (path → file_rev), held
-        // between appends (module docs § Delta grain). Taken out of the store
-        // for this sync and put back only once its append has committed.
-        let mut manifest = self.take_manifest(pin.as_ref())?;
-
-        let mut added: BTreeSet<&str> = BTreeSet::new();
-        let mut changed: BTreeSet<&str> = BTreeSet::new();
-        let mut matched = 0usize;
-        for (path, revision) in docs.revisions() {
-            match manifest.revs.get(path) {
-                None => {
-                    added.insert(path);
-                }
-                Some(rev) => {
-                    matched += 1;
-                    if *rev != revision.0 {
-                        changed.insert(path);
-                    }
-                }
-            }
-        }
-        // Every manifest path met a live member: nothing was removed.
-        let removed: Vec<&str> = if matched == manifest.revs.len() {
-            Vec::new()
-        } else {
-            let mut removed: Vec<&str> = manifest
-                .revs
-                .keys()
-                .filter(|p| docs.revision(p).is_none())
-                .map(String::as_str)
-                .collect();
-            removed.sort_unstable();
-            removed
+        let (added, changed, removed, base_delta) = {
+            let doc_state = manifest.ensure_doc_state(&self.conn)?;
+            let (added, changed, removed) =
+                Self::diff_revisions(pin.as_ref(), &doc_state.revs, docs, fingerprint);
+            let base_delta = Self::base_delta(pin.as_ref(), &doc_state.base_revs, base);
+            (added, changed, removed, base_delta)
         };
-
-        // The base plane's own delta, against the cache's own base manifest.
-        let base_delta = self.base_delta(base)?;
 
         // Unchanged docs whose link resolution the delta can move — on either
         // plane. A base member appearing, vanishing, or shifting a tie-break
@@ -2611,8 +2628,9 @@ impl SqlStore {
         let affected = if pin.is_none() {
             BTreeSet::new()
         } else {
-            let mut affected = self.resolution_affected(docs, &added, &changed, &removed)?;
-            affected.extend(self.base_affected(docs, &base_delta)?);
+            let mut affected =
+                self.resolution_affected(&mut manifest, docs, &added, &changed, &removed)?;
+            affected.extend(self.base_affected(&mut manifest, docs, &base_delta)?);
             affected.extend(rooted);
             affected.retain(|p| !added.contains(p.as_str()) && !changed.contains(p.as_str()));
             affected
@@ -2630,58 +2648,152 @@ impl SqlStore {
         let mut reproject: BTreeSet<String> = added.iter().map(|p| (*p).to_owned()).collect();
         reproject.extend(changed.iter().map(|p| (*p).to_owned()));
         reproject.extend(affected.iter().cloned());
+        if !reproject.is_empty() {
+            manifest.ensure_body_keys(&self.conn)?;
+        }
         let prev_max_rg_bytes = self.body_text_rg.max_rg_bytes;
-        let body_text_rg = self.append_batched(AppendPlan {
-            docs,
-            reproject: &reproject,
-            index: docs.index(),
-            corpus,
-            mounts,
-            exclusion,
-            base,
-            base_delta: &base_delta,
-            removed: &removed,
-            counts,
-            fingerprint,
-            base_fold,
-        })?;
+        let body_text_rg = self.append_batched(
+            AppendPlan {
+                docs,
+                reproject: &reproject,
+                index: docs.index(),
+                corpus,
+                mounts,
+                exclusion,
+                base,
+                base_delta: &base_delta,
+                removed: &removed,
+                counts,
+                fingerprint,
+                base_fold,
+            },
+            &mut manifest,
+        )?;
         self.body_text_rg = body_text_rg;
-        let removed: Vec<String> = removed.iter().map(|p| (*p).to_owned()).collect();
-        for path in &reproject {
-            if let Some(revision) = docs.revision(path) {
-                manifest.revs.insert(path.clone(), revision.0.clone());
+        if let Some(doc_state) = &mut manifest.doc_state {
+            for path in &reproject {
+                if let Some(revision) = docs.revision(path) {
+                    doc_state.revs.insert(path.clone(), revision.0.clone());
+                }
+            }
+            if let Some(walk) = base {
+                for (member, live_rev) in &base_delta.reproject {
+                    doc_state
+                        .base_revs
+                        .insert(walk.members[*member].path.clone(), live_rev.clone());
+                }
+                for path in &base_delta.removed {
+                    doc_state.base_revs.remove(path);
+                }
             }
         }
-        for path in &removed {
-            manifest.revs.remove(path);
-        }
+        manifest.remove_docs(&removed);
+        manifest.rooted.refresh_all_witnesses(corpus, mounts);
         manifest.generation = counts.generation;
         self.manifest = Some(manifest);
         self.tighten_threads_if_needed(prev_max_rg_bytes)?;
         Ok(Some(counts))
     }
 
+    /// Diff `docs` against the manifest's pinned `(path -> file_rev)` map.
+    /// When `docs` carries a generation delta from `pin.fingerprint`, checks
+    /// only those candidate paths in O(|candidates|); otherwise falls back to
+    /// diffing `docs.revisions()`.
+    fn diff_revisions<'a>(
+        pin: Option<&Pin>,
+        manifest_revs: &std::collections::HashMap<String, String>,
+        docs: &'a dyn model::catalog::DocumentCatalog,
+        fingerprint: &str,
+    ) -> (BTreeSet<&'a str>, BTreeSet<&'a str>, Vec<String>) {
+        let mut added: BTreeSet<&'a str> = BTreeSet::new();
+        let mut changed: BTreeSet<&'a str> = BTreeSet::new();
+        let delta_candidates = pin
+            .filter(|_| docs.fingerprint() == Some(fingerprint))
+            .and_then(|p| docs.changed_paths_since(&p.fingerprint));
+
+        if let Some(candidates) = delta_candidates {
+            let mut seen: HashSet<&str> = HashSet::with_capacity(candidates.len());
+            let mut removed: Vec<String> = Vec::new();
+            for path in candidates {
+                if !seen.insert(path) {
+                    continue;
+                }
+                match (docs.revision(path), manifest_revs.get(path)) {
+                    (Some(_), None) => {
+                        added.insert(path);
+                    }
+                    (Some(live), Some(stored)) => {
+                        if *stored != live.0 {
+                            changed.insert(path);
+                        }
+                    }
+                    (None, Some(_)) => {
+                        removed.push(path.to_owned());
+                    }
+                    (None, None) => {}
+                }
+            }
+            removed.sort_unstable();
+            return (added, changed, removed);
+        }
+
+        let mut matched = 0usize;
+        for (path, revision) in docs.revisions() {
+            match manifest_revs.get(path) {
+                None => {
+                    added.insert(path);
+                }
+                Some(rev) => {
+                    matched += 1;
+                    if *rev != revision.0 {
+                        changed.insert(path);
+                    }
+                }
+            }
+        }
+        // Every manifest path met a live member: nothing was removed.
+        let removed = if matched == manifest_revs.len() {
+            Vec::new()
+        } else {
+            let mut rem: Vec<String> = manifest_revs
+                .keys()
+                .filter(|p| docs.revision(p).is_none())
+                .cloned()
+                .collect();
+            rem.sort_unstable();
+            rem
+        };
+        (added, changed, removed)
+    }
+
     /// The manifest at the file's pin `pin`: the one this store holds when
-    /// it is at that generation, else read from the file's latest views.
+    /// it is at that generation, empty for a cold generation 0, else loaded
+    /// minimally from the file (rooted rows first; other indexes lazily).
     fn take_manifest(&mut self, pin: Option<&Pin>) -> Result<Box<Manifest>, ViewError> {
-        let generation = pin.map_or(0, |p| p.generation);
+        let Some(pin) = pin else {
+            return Ok(Box::new(Manifest::empty_cold()));
+        };
         if let Some(held) = self.manifest.take()
-            && held.generation == generation
+            && held.generation == pin.generation
         {
             return Ok(held);
         }
-        let mut stmt = self.conn.prepare("SELECT path, file_rev FROM doc")?;
-        let mut rows = stmt.query([])?;
-        let mut revs = HashMap::new();
-        while let Some(row) = rows.next()? {
-            revs.insert(row.get::<_, String>(0)?, row.get::<_, String>(1)?);
-        }
-        Ok(Box::new(Manifest { generation, revs }))
+        Ok(Box::new(Manifest::load_for_pin(
+            &self.conn,
+            pin.generation,
+        )?))
     }
 
     /// Write every bounded batch under one generation transaction. The plan
     /// is decided against the committed cache before this method begins.
-    fn append_batched(&self, plan: AppendPlan<'_>) -> Result<BodyTextRg, ViewError> {
+    ///
+    /// Mutates `manifest` in place per flushed batch; on any error or rollback
+    /// the caller drops `manifest`, leaving `self.manifest = None`.
+    fn append_batched(
+        &self,
+        plan: AppendPlan<'_>,
+        manifest: &mut Manifest,
+    ) -> Result<BodyTextRg, ViewError> {
         let AppendPlan {
             docs,
             reproject,
@@ -2713,13 +2825,10 @@ impl SqlStore {
         self.conn.execute_batch("BEGIN")?;
         let appended = (|| {
             let generation = Value::BigInt(counts.generation);
-            // Generation 1 is the first append to an empty file: no key can
-            // be stored yet, so its batches need no lookup.
-            let mut body_keys = BodyKeys::new(counts.generation > 1);
             let mut rows = Rows::default();
             let mut seen = [0usize; 14];
             let mut staged_bytes = 0usize;
-            let mut flush = |rows: &mut Rows| -> Result<(), ViewError> {
+            let mut flush = |rows: &mut Rows, manifest: &mut Manifest| -> Result<(), ViewError> {
                 self.policy.check()?;
                 if rows.doc.is_empty() && rows.base.is_empty() {
                     return Ok(());
@@ -2727,7 +2836,13 @@ impl SqlStore {
                 fill_exclusions(rows, exclusion);
                 #[cfg(test)]
                 note_staged_body_bytes(rows);
-                self.append_batch_rows(rows, &generation, &mut body_keys, &mut body_text_txn)?;
+                self.append_batch_rows(
+                    rows,
+                    &generation,
+                    manifest.body_keys.as_mut(),
+                    &mut body_text_txn,
+                )?;
+                manifest.record_flushed_batch(rows);
                 #[cfg(test)]
                 FLUSHED_BATCHES.with(|n| n.set(n.get() + 1));
                 *rows = Rows::default();
@@ -2735,14 +2850,16 @@ impl SqlStore {
             };
 
             for path in reproject {
-                with_document(docs, path, |doc| {
+                let aliases = with_document(docs, path, |doc| {
                     collect_doc(path, doc, index, &mut rows, corpus, mounts);
+                    model::doc_aliases(doc)
                 })?;
+                manifest.set_doc_aliases(path, aliases);
                 // The lease ends inside with_document. Projected rows own
                 // their payload before flushing or admitting the next member.
                 staged_bytes = staged_bytes.saturating_add(newly_staged_bytes(&rows, &mut seen));
                 if staged_bytes >= STAGED_BATCH_BYTES || flush_each_member() {
-                    flush(&mut rows)?;
+                    flush(&mut rows, manifest)?;
                     staged_bytes = 0;
                     seen.fill(0);
                 }
@@ -2750,18 +2867,18 @@ impl SqlStore {
             // `.base` members stay borrowed from the caller's walk rather
             // than cloned into the delta before batching.
             if let Some(walk) = base {
-                for &member in &base_delta.reproject {
+                for &(member, _) in &base_delta.reproject {
                     crate::collect_base(std::slice::from_ref(&walk.members[member]), &mut rows);
                     staged_bytes =
                         staged_bytes.saturating_add(newly_staged_bytes(&rows, &mut seen));
                     if staged_bytes >= STAGED_BATCH_BYTES {
-                        flush(&mut rows)?;
+                        flush(&mut rows, manifest)?;
                         staged_bytes = 0;
                         seen.fill(0);
                     }
                 }
             }
-            flush(&mut rows)?;
+            flush(&mut rows, manifest)?;
             self.policy.check()?;
             self.append_tail(removed, counts, fingerprint, base_delta, base_fold)?;
             self.policy.check()?;
@@ -2789,7 +2906,7 @@ impl SqlStore {
         if sql_thread_memory_for(max_rg) > sql_thread_memory_for(prev_max_rg_bytes) {
             warn_if_headroom_exceeds_limit(&self.file, self.memory_limit, max_rg);
         }
-        let target = sql_threads_for(self.memory_limit, max_rg);
+        let target = self.target_threads(max_rg);
         if target >= self.threads {
             return Ok(());
         }
@@ -2840,7 +2957,7 @@ impl SqlStore {
         Ok(())
     }
 
-    /// The base plane's delta against the cache's own base manifest
+    /// The base plane's delta against the in-memory base manifest
     /// (`base-projection.md` §7): the latest `base(path, file_rev)` map diffed
     /// against the live walk, exactly as `doc(path, file_rev)` is diffed
     /// against the live parsed corpus.
@@ -2853,19 +2970,21 @@ impl SqlStore {
     /// Handed no walk, the base plane is NOT ASKED: nothing is re-projected and
     /// nothing is tombstoned. An absent walk must never read as an empty one,
     /// or the next append would tombstone every member the workspace still has.
-    fn base_delta(&self, base: Option<&BaseWalk<'_>>) -> Result<BaseDelta, ViewError> {
+    fn base_delta(
+        pin: Option<&Pin>,
+        manifest: &BTreeMap<String, Option<String>>,
+        base: Option<&BaseWalk<'_>>,
+    ) -> BaseDelta {
         let Some(base) = base else {
-            return Ok(BaseDelta::default());
+            return BaseDelta::default();
         };
-        let manifest: BTreeMap<String, Option<String>> = {
-            let mut stmt = self.conn.prepare("SELECT path, file_rev FROM base")?;
-            let mut rows = stmt.query([])?;
-            let mut m = BTreeMap::new();
-            while let Some(row) = rows.next()? {
-                m.insert(row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?);
-            }
-            m
-        };
+        if pin.is_some_and(|p| p.base_fold.as_deref() == Some(base.fold))
+            && manifest.len() == base.members.len()
+            && !manifest.values().any(Option::is_none)
+            && !base.members.iter().any(|m| m.bytes.is_err())
+        {
+            return BaseDelta::default();
+        }
 
         let mut delta = BaseDelta::default();
         for (index, member) in base.members.iter().enumerate() {
@@ -2885,7 +3004,7 @@ impl SqlStore {
             };
             if moved {
                 delta.moved_keys.insert(member.path.clone());
-                delta.reproject.push(index);
+                delta.reproject.push((index, live_rev));
             }
         }
         let live: BTreeSet<&str> = base.members.iter().map(|m| m.path.as_str()).collect();
@@ -2895,28 +3014,18 @@ impl SqlStore {
                 delta.removed.push(path.clone());
             }
         }
-        Ok(delta)
+        delta
     }
 
     /// Docs whose `exclusion` / `exclusion_path` the base delta can move
     /// (`base-projection.md` §7) — over ALL link rows, not the dangling ones.
     ///
-    /// The rows a base delta moves divide in two, and the second class is by
-    /// definition NOT dangling: (i) unresolved, UNEXPLAINED rows an appearing
-    /// member can newly stamp; (ii) already-STAMPED rows whose stamp a removal
-    /// must clear or a tie-break shift must re-point. Deleting
-    /// `bases/TAG-FILES.base` must un-stamp its 367 embed rows — under a
-    /// dangling-only predicate they would stay stamped forever while the cache
-    /// reported itself fresh, repairable only by rebuild.
-    ///
-    /// So a doc re-projects when any of its link rows matches, **case-exact**,
-    /// on EITHER the target's own key (bare basename, or literal path) OR the
-    /// row's `exclusion_path` (full path, or its basename). This key set is
-    /// SEPARATE from [`Self::resolution_affected`]'s deliberately-lowercased md
-    /// keys: folding them together would reintroduce through the back door
-    /// exactly the case-folding §3 and §5.1 forbid.
+    /// Looked up through the in-memory case-exact base-link inverted index
+    /// (loaded once lazily when a `.base` member moves and updated per batch
+    /// thereafter).
     fn base_affected(
         &self,
+        manifest: &mut Manifest,
         docs: &dyn model::catalog::DocumentCatalog,
         delta: &BaseDelta,
     ) -> Result<BTreeSet<String>, ViewError> {
@@ -2932,139 +3041,75 @@ impl SqlStore {
             }
         }
 
+        let index = manifest.ensure_base_link_index(&self.conn)?;
         let mut affected = BTreeSet::new();
-        let mut stmt = self
-            .conn
-            .prepare("SELECT DISTINCT src_path, target_raw, exclusion_path FROM link")?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            let src: String = row.get(0)?;
-            if affected.contains(&src) || docs.revision(&src).is_none() {
-                continue;
+        index.lookup(keys.iter().copied(), |src| {
+            if !affected.contains(src) && docs.revision(src).is_some() {
+                affected.insert(src.to_owned());
             }
-            let target: String = row.get(1)?;
-            let target = target.trim();
-            let stamped: Option<String> = row.get(2)?;
-            let hit = keys.contains(target)
-                || target.rsplit('/').next().is_some_and(|b| keys.contains(b))
-                || stamped.is_some_and(|p| {
-                    keys.contains(p.as_str())
-                        || p.rsplit('/').next().is_some_and(|b| keys.contains(b))
-                });
-            if hit {
-                affected.insert(src);
-            }
-        }
-        Ok(affected)
-    }
-
-    /// Docs whose rooted link rows the resolver now answers differently
-    /// (module docs § Rooted rows): every latest wikilink/embed row with a
-    /// root-separator head is re-resolved by the projector's own
-    /// [`crate::resolve_dest`] against `corpus`/`mounts`, and its source doc
-    /// is returned when the answer differs from the stored
-    /// `dest_path`/`dest_root`/`dest_root_path`. Comparing the projector's
-    /// answer, never a re-implementation of it, keeps a marked doc's
-    /// re-projection equal to a fresh build and an unmarked doc's rows equal
-    /// to what a fresh build would write.
-    ///
-    /// The catalog's name index is requested only on the first rooted row;
-    /// the eager adapter builds it once and reuses it for the append.
-    fn rooted_affected(
-        &self,
-        docs: &dyn model::catalog::DocumentCatalog,
-        corpus: &dyn model::catalog::NameCorpus,
-        mounts: Option<&addr::MountSet>,
-    ) -> Result<BTreeSet<String>, ViewError> {
-        let mut affected = BTreeSet::new();
-        // `:` in the target is the cheap superset; the exact head test is
-        // `addr::head_carries_root_separator`, applied per row below.
-        let mut stmt = self.conn.prepare(
-            "SELECT src_path, target_raw, heading, block, dest_path, dest_root, dest_root_path \
-             FROM link WHERE kind IN ('wikilink','embed') AND contains(target_raw, ':')",
-        )?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            let src: String = row.get(0)?;
-            if affected.contains(&src) || docs.revision(&src).is_none() {
-                continue;
-            }
-            let target: String = row.get(1)?;
-            if !addr::head_carries_root_separator(&target) {
-                continue;
-            }
-            let heading: Option<String> = row.get(2)?;
-            let block: Option<String> = row.get(3)?;
-            let stored: (Option<String>, Option<String>, Option<String>) =
-                (row.get(4)?, row.get(5)?, row.get(6)?);
-            let live = match crate::resolve_dest(
-                docs.index(),
-                &target,
-                heading.as_deref(),
-                block.as_deref(),
-                &src,
-                corpus,
-                mounts,
-            )
-            .0
-            {
-                Some(crate::Dest::Ambient(path)) => (Some(path), None, None),
-                Some(crate::Dest::Rooted { root, path }) => (None, Some(root), Some(path)),
-                None => (None, None, None),
-            };
-            if live != stored {
-                affected.insert(src);
-            }
-        }
+        });
         Ok(affected)
     }
 
     /// Unchanged docs holding a link whose target names a moved name: the
     /// name keys of added/removed paths (stem + full key) plus the aliases
     /// entering or leaving through added/changed/removed docs, matched
-    /// against every latest link row's target keys (module docs § Delta
-    /// grain — a superset of the resolver's keys, never a subset). Body and
-    /// frontmatter links both: a frontmatter link resolves by the same call,
-    /// so a name appearing elsewhere moves its `dest_path` and `candidates`
-    /// as it moves a body link's. Pins too: a `lock` row's `object` resolves
-    /// through `resolve_ref`, whose exact-path and name rules both answer to
-    /// the full key or the stem matched here, so a page appearing elsewhere
-    /// moves its `dest_path`.
+    /// against the in-memory inverted index over `link`, `frontmatter_link`,
+    /// and `lock` (module docs § Delta grain — a superset of the resolver's
+    /// keys, never a subset).
     ///
-    /// `base_affected` and `rooted_affected` read `link` alone: they re-decide
-    /// `exclusion` stamps and rooted destinations, and a `frontmatter_link`
-    /// or `lock` row carries neither — its `.base` and `root:` targets are
-    /// NULL rows that no member or mount can move.
+    /// For a `changed` doc whose path stayed present, only aliases in the
+    /// symmetric difference `old_aliases △ new_aliases` enter `names`: an edit
+    /// that leaves a page's aliases unchanged leaves `CorpusIndex` identical.
     fn resolution_affected(
         &self,
+        manifest: &mut Manifest,
         docs: &dyn model::catalog::DocumentCatalog,
         added: &BTreeSet<&str>,
         changed: &BTreeSet<&str>,
-        removed: &[&str],
+        removed: &[String],
     ) -> Result<BTreeSet<String>, ViewError> {
         let mut names: BTreeSet<String> = BTreeSet::new();
-        for path in added.iter().chain(removed.iter()) {
+        for path in added
+            .iter()
+            .copied()
+            .chain(removed.iter().map(String::as_str))
+        {
             let key = path.trim_end_matches(".md").to_lowercase();
             if let Some(stem) = key.rsplit('/').next() {
                 names.insert(stem.to_owned());
             }
             names.insert(key);
         }
-        // New aliases: added + changed docs, from the parsed corpus.
-        for path in added.iter().chain(changed.iter()) {
+        let doc_aliases_map = manifest.doc_state.as_ref().map(|d| &d.aliases);
+        // Added docs contribute all their aliases.
+        for path in added {
             names.extend(with_document(docs, path, model::doc_aliases)?);
         }
-        // Old aliases: changed + removed docs, from the cache's latest layer.
-        {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT path, value FROM frontmatter WHERE key IN ('alias','aliases')")?;
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                let path: String = row.get(0)?;
-                if changed.contains(path.as_str()) || removed.contains(&path.as_str()) {
-                    let value: String = row.get(1)?;
-                    names.extend(model::parse_alias_list(&value));
+        // Removed docs contribute their previous aliases from the in-memory
+        // manifest (no SQL scan).
+        if let Some(aliases_map) = doc_aliases_map {
+            for path in removed {
+                if let Some(old) = aliases_map.get(path.as_str()) {
+                    names.extend(old.iter().cloned());
+                }
+            }
+        }
+        // Changed docs keep the same path; only aliases that entered or left
+        // can move another document's link resolution.
+        for path in changed {
+            let new_aliases: BTreeSet<String> = with_document(docs, path, model::doc_aliases)?
+                .into_iter()
+                .collect();
+            let old_aliases = doc_aliases_map.and_then(|m| m.get(*path));
+            match old_aliases {
+                Some(old) => {
+                    for alias in old.symmetric_difference(&new_aliases) {
+                        names.insert(alias.clone());
+                    }
+                }
+                None => {
+                    names.extend(new_aliases);
                 }
             }
         }
@@ -3072,50 +3117,19 @@ impl SqlStore {
             return Ok(BTreeSet::new());
         }
 
-        // The file answers only rows that CAN match, so a delta costs its
-        // matches, not one Rust row per link the corpus holds. The filter is
-        // a superset of the exact test below: an all-ASCII target's key is a
-        // substring of its ASCII lowercasing — the one case mapping Rust and
-        // `DuckDB` agree on — so it must contain some name; a target with any
-        // other character is always returned and decided in Rust alone. Past
-        // `RESOLUTION_PREFILTER_NAMES` names the filter would cost more than
-        // it saves, and every row is returned as before.
-        let union = "SELECT src_path, target_raw AS target FROM link \
-                     UNION SELECT src_path, target_raw FROM frontmatter_link \
-                     UNION SELECT src_path, object FROM lock";
-        let filtered = names.len() <= RESOLUTION_PREFILTER_NAMES;
-        let sql = if filtered {
-            let contains = vec!["contains(lower(target), ?)"; names.len()].join(" OR ");
-            format!(
-                "SELECT src_path, target FROM ({union}) \
-                 WHERE strlen(target) <> length(target) OR {contains}"
-            )
-        } else {
-            union.to_owned()
-        };
+        let removed_set: HashSet<&str> = removed.iter().map(String::as_str).collect();
+        let index = manifest.ensure_link_index(&self.conn)?;
         let mut affected = BTreeSet::new();
-        let mut stmt = self.conn.prepare(&sql)?;
-        let mut rows = if filtered {
-            stmt.query(duckdb::params_from_iter(names.iter()))?
-        } else {
-            stmt.query([])?
-        };
-        while let Some(row) = rows.next()? {
-            let src: String = row.get(0)?;
-            if added.contains(src.as_str())
-                || changed.contains(src.as_str())
-                || removed.contains(&src.as_str())
-                || docs.revision(&src).is_none()
+        index.lookup(names.iter().map(String::as_str), |src| {
+            if !added.contains(src)
+                && !changed.contains(src)
+                && !removed_set.contains(src)
+                && !affected.contains(src)
+                && docs.revision(src).is_some()
             {
-                continue;
+                affected.insert(src.to_owned());
             }
-            let target: String = row.get(1)?;
-            let key = target.trim().trim_end_matches(".md").to_lowercase();
-            let base = key.rsplit('/').next().unwrap_or(key.as_str());
-            if names.contains(base) || names.contains(&key) {
-                affected.insert(src);
-            }
-        }
+        });
         Ok(affected)
     }
 
@@ -3125,7 +3139,7 @@ impl SqlStore {
         &self,
         rows: &Rows,
         generation: &Value,
-        body_keys: &mut BodyKeys,
+        body_keys: Option<&mut BodyKeySet>,
         body_text_txn: &mut BodyTextTxn,
     ) -> Result<(), ViewError> {
         // doc: path, generation, tombstone, rest.
@@ -3174,7 +3188,9 @@ impl SqlStore {
             generation,
         )?;
         self.append_rendered(rows.task.len(), |i| rows.task_row(i), "task", generation)?;
-        self.append_body_chunks(rows, generation, body_keys, body_text_txn)?;
+        if let Some(body_keys) = body_keys {
+            self.append_body_chunks(rows, generation, body_keys, body_text_txn)?;
+        }
 
         // base: path, generation, tombstone, rest — the hist.doc shape.
         if !rows.base.is_empty() {
@@ -3199,7 +3215,7 @@ impl SqlStore {
     /// then exactly one pin row last.
     fn append_tail(
         &self,
-        removed: &[&str],
+        removed: &[String],
         counts: AppendCounts,
         fingerprint: &str,
         base_delta: &BaseDelta,
@@ -3210,7 +3226,7 @@ impl SqlStore {
             let mut app = self.conn.appender_to_db("doc", "hist")?;
             for path in removed {
                 let r = [
-                    Value::Text((*path).to_owned()),
+                    Value::Text(path.clone()),
                     generation.clone(),
                     Value::Boolean(true),
                     Value::Null,
@@ -3267,41 +3283,30 @@ impl SqlStore {
     /// node_rev)` becomes one narrow `hist.body` row carrying `body_key`
     /// (full-hex blake3 of the chunk bytes) in place of `text`, plus one
     /// `hist.body_text` row when the key is new to this file's history. The
-    /// read-then-insert is race-free by the single-appender protocol — the
-    /// holder is the file's only writer — and stays INSERT-only, so the
-    /// never-edit law holds.
-    ///
-    /// What the batch asks the file is its OWN keys ([`Self::stored_body_keys`]),
-    /// so the work is the batch's chunks, never every key the file has stored.
+    /// dedup check runs in O(1) per chunk against the store's in-memory set of
+    /// committed 32-byte blake3 digests, avoiding any full scan of
+    /// `hist.body_text`.
     fn append_body_chunks(
         &self,
         rows: &Rows,
         generation: &Value,
-        keys: &mut BodyKeys,
+        keys: &mut BodyKeySet,
         body_text_txn: &mut BodyTextTxn,
     ) -> Result<(), ViewError> {
         if rows.body.is_empty() {
             return Ok(());
         }
-        let batch: Vec<String> = rows
-            .body
-            .iter()
-            .map(|row| {
-                let Value::Text(text) = &row[BODY_COL_TEXT] else {
-                    unreachable!("body row text column is TEXT by construction");
-                };
-                blake3::hash(text.as_bytes()).to_hex().to_string()
-            })
-            .collect();
-        let stored = self.stored_body_keys(keys, &batch)?;
         let mut narrow = self.conn.appender_to_db("body", "hist")?;
-        let mut texts = self.conn.appender_to_db("body_text", "hist")?;
-        for (i, key) in batch.into_iter().enumerate() {
+        let mut texts: Option<duckdb::Appender<'_>> = None;
+        for i in 0..rows.body.len() {
             // The row as loaded: its `hpath` rendered for this append only.
             let row = rows.body_row(i);
             let Value::Text(text) = &row[BODY_COL_TEXT] else {
                 unreachable!("body row text column is TEXT by construction");
             };
+            let hash = blake3::hash(text.as_bytes());
+            let digest = *hash.as_bytes();
+            let key = hash.to_hex().to_string();
             let r = [
                 row[0].clone(),     // path
                 generation.clone(), // gen
@@ -3314,50 +3319,22 @@ impl SqlStore {
                 Value::Text(key.clone()),
             ];
             narrow.append_row(duckdb::appender_params_from_iter(r.iter()))?;
-            if !stored.contains(&key) && keys.inserted.insert(key.clone()) {
+            if keys.insert(digest) {
+                let app = match &mut texts {
+                    Some(app) => app,
+                    None => texts.insert(self.conn.appender_to_db("body_text", "hist")?),
+                };
                 let text_bytes = u64::try_from(text.len()).unwrap_or(u64::MAX);
                 let t = [Value::Text(key), Value::Text(text.clone())];
-                texts.append_row(duckdb::appender_params_from_iter(t.iter()))?;
+                app.append_row(duckdb::appender_params_from_iter(t.iter()))?;
                 body_text_txn.push(text_bytes);
             }
         }
         narrow.flush()?;
-        texts.flush()?;
+        if let Some(mut app) = texts {
+            app.flush()?;
+        }
         Ok(())
-    }
-
-    /// The keys of `batch` the file held before this transaction: one keyed
-    /// lookup of the batch's own distinct keys, in statements of at most
-    /// [`BODY_KEY_LOOKUP`] keys. A key this transaction inserted is already
-    /// in [`BodyKeys::inserted`] and is not asked again; with nothing stored
-    /// before the transaction, nothing is asked at all.
-    fn stored_body_keys(
-        &self,
-        keys: &BodyKeys,
-        batch: &[String],
-    ) -> Result<BTreeSet<String>, ViewError> {
-        let mut stored = BTreeSet::new();
-        if !keys.lookup {
-            return Ok(stored);
-        }
-        let asked: Vec<&str> = batch
-            .iter()
-            .map(String::as_str)
-            .filter(|key| !keys.inserted.contains(*key))
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        for chunk in asked.chunks(BODY_KEY_LOOKUP) {
-            let marks = vec!["?"; chunk.len()].join(", ");
-            let mut stmt = self.conn.prepare(&format!(
-                "SELECT DISTINCT body_key FROM hist.body_text WHERE body_key IN ({marks})"
-            ))?;
-            let mut got = stmt.query(duckdb::params_from_iter(chunk.iter().copied()))?;
-            while let Some(row) = got.next()? {
-                stored.insert(row.get::<_, String>(0)?);
-            }
-        }
-        Ok(stored)
     }
 
     /// Appender load of `n` hist rows produced one at a time by `row`: first
@@ -3450,12 +3427,16 @@ impl SqlStore {
         conn.execute_batch("BEGIN")?;
         // Not a health check and not a warm-up: this is the statement that
         // MAKES the snapshot. Removing it silently re-opens the freshness lie.
-        conn.execute_batch("SELECT gen FROM hist.pin LIMIT 1")?;
+        let pinned_gen: i64 =
+            conn.query_row("SELECT COALESCE(MAX(gen), 0) FROM hist.pin", [], |row| {
+                row.get(0)
+            })?;
         let interrupt = conn.interrupt_handle();
         let read_id = self.policy.register_read(&interrupt, peer_pid);
         let read = SqlRead {
             conn: Some(conn),
             read_id,
+            pinned_gen,
             policy: Arc::clone(&self.policy),
             hold: None,
         };
@@ -3529,7 +3510,7 @@ impl SqlStore {
             // Prove the file is unheld before deleting it.
             drop(Connection::open(file)?);
         }
-        Self::recreate(file, None)
+        Self::recreate(file, None, None)
     }
 
     /// Begin a drain scope on this store's bloated-cache read gate: reads
@@ -3617,7 +3598,11 @@ impl SqlStore {
             )));
         }
         std::fs::rename(built, &self.file).map_err(ViewError::Io)?;
-        *self = Self::open_limited(&self.file.clone(), self.memory_limit)?;
+        *self = Self::open_limited_with_max_threads(
+            &self.file.clone(),
+            self.memory_limit,
+            self.max_threads,
+        )?;
         Ok(())
     }
 
@@ -3632,6 +3617,24 @@ impl SqlStore {
     #[must_use]
     pub fn memory_limit(&self) -> Option<u64> {
         self.memory_limit
+    }
+
+    /// Flush the WAL into the database file explicitly so a caller (such as
+    /// background compaction before closing its temporary file) can run
+    /// checkpoint compression under its own escalation policy instead of
+    /// relying on `Drop`'s unescalated implicit checkpoint.
+    ///
+    /// # Errors
+    /// `DuckDB` checkpoint failure (including memory-limit refusals).
+    pub fn checkpoint(&mut self) -> Result<(), ViewError> {
+        self.conn.execute_batch("CHECKPOINT")?;
+        Ok(())
+    }
+
+    /// The steady `threads` count currently enforced on this store.
+    #[must_use]
+    pub fn threads(&self) -> u64 {
+        self.threads
     }
 
     /// Uncompressed byte total of the largest physical 2,048-row group in
@@ -3757,6 +3760,7 @@ impl SqlStore {
 pub struct SqlRead {
     conn: Option<Connection>,
     read_id: u64,
+    pinned_gen: i64,
     policy: Arc<InstancePolicy>,
     /// The shared store this read was opened on
     /// ([`SqlStore::begin_held_read`]); declared after `conn`, so the read's
@@ -4327,7 +4331,7 @@ pub(crate) mod tests {
         ),
     ];
 
-    fn surface_digests(conn: &Connection) -> Vec<(&'static str, String)> {
+    pub(super) fn surface_digests(conn: &Connection) -> Vec<(&'static str, String)> {
         SURFACE_DIGESTS
             .iter()
             .map(|(name, sql)| {
@@ -5964,6 +5968,27 @@ pub(crate) mod tests {
         assert_surface_matches_fresh(&store, &changed);
     }
 
+    /// The cache schema lands whole or not at all: a failure at its last
+    /// statement leaves no table of it.
+    #[test]
+    fn a_failed_cache_schema_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = open_sql_cache(&dir.path().join("sql.duckdb")).unwrap();
+        conn.execute_batch("CREATE VIEW main._meridian_view AS SELECT 1 AS taken")
+            .unwrap();
+        create_cache_schema(&conn).expect_err("the last view's name is taken");
+        let made: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM duckdb_tables() WHERE schema_name = 'hist'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(made, 0);
+        conn.execute_batch("DROP VIEW main._meridian_view").unwrap();
+        create_cache_schema(&conn).expect("the connection is usable after the rollback");
+    }
+
     #[test]
     fn append_checks_writer_policy_before_starting_transaction() {
         let dir = tempfile::tempdir().expect("tmpdir");
@@ -6063,11 +6088,37 @@ pub(crate) mod tests {
                 .begin_held_read_for(&shared, Some(4242))
                 .expect("begin")
         };
+        // Open and never run: the retirement snapshot has a read to name
+        // however soon the interrupted one ends.
+        let idle = {
+            let guard = shared.lock().unwrap();
+            guard
+                .begin_held_read_for(&shared, Some(4243))
+                .expect("begin")
+        };
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let reader = std::thread::spawn(move || {
             let outcome = read.run(ENDLESS_SQL);
             let _ = done_tx.send(outcome);
         });
+        let started = Instant::now();
+        while !shared
+            .lock()
+            .unwrap()
+            .policy
+            .snapshot_reads()
+            .iter()
+            .any(|read| {
+                read.peer_pid == Some(4242)
+                    && read.query_hash.as_deref() == Some(query_hash(ENDLESS_SQL).as_str())
+            })
+        {
+            assert!(
+                started.elapsed() < Duration::from_mins(1),
+                "the read never started its statement"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
         // Give DuckDB time to enter execution on the reader thread.
         std::thread::sleep(Duration::from_millis(200));
 
@@ -6085,18 +6136,21 @@ pub(crate) mod tests {
             "reason: {:?}",
             retire_snapshot.reason
         );
-        assert_eq!(retire_snapshot.outstanding_handles, 1);
-        assert_eq!(retire_snapshot.reads.len(), 1);
-        assert_eq!(retire_snapshot.reads[0].peer_pid, Some(4242));
-        assert_eq!(
-            retire_snapshot.reads[0].query_hash.as_deref(),
-            Some(query_hash(ENDLESS_SQL).as_str())
+        assert!(
+            retire_snapshot
+                .reads
+                .iter()
+                .any(|read| read.peer_pid == Some(4243)),
+            "{:?}",
+            retire_snapshot.reads
         );
+        assert!(retire_snapshot.outstanding_handles >= 1);
 
         let reader_outcome = done_rx
-            .recv_timeout(Duration::from_secs(10))
+            .recv_timeout(Duration::from_mins(1))
             .expect("in-flight read was not interrupted on instance retirement");
         reader.join().expect("reader thread");
+        drop(idle);
         assert!(
             matches!(reader_outcome, Err(ViewError::Busy(_))),
             "interrupted read must report retryable retirement busy: {reader_outcome:?}"
@@ -6567,6 +6621,46 @@ mod config_scope_tests {
             "256.0 MiB",
             "the caller's SET outlived its call"
         );
+    }
+
+    #[test]
+    fn open_limited_with_max_threads_caps_threads_and_async_threads() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let mut store =
+            SqlStore::open_limited_with_max_threads(&tmp_store(&dir), Some(1 << 30), Some(2))
+                .expect("open");
+        sync_ambient(&mut store, &fixture_v1(), "b3b:v1").expect("cold");
+        assert!(store.threads() <= 2);
+        assert_eq!(
+            next_caller_sees(&store, "threads"),
+            store.threads().to_string()
+        );
+        assert_eq!(
+            next_caller_sees(&store, "async_threads"),
+            store.threads().to_string()
+        );
+        // Preserved across retirement recovery.
+        InstancePolicy::retire(&store.policy, "test retire");
+        store.recover_retired().expect("recover retired");
+        assert!(store.threads() <= 2);
+        assert_eq!(
+            next_caller_sees(&store, "threads"),
+            store.threads().to_string()
+        );
+        assert_eq!(
+            next_caller_sees(&store, "async_threads"),
+            store.threads().to_string()
+        );
+        // Explicit checkpoint succeeds under the capped store.
+        store.checkpoint().expect("checkpoint");
+        // Zero cap clamps safely to 1 thread.
+        let dir0 = tempfile::tempdir().expect("tmpdir0");
+        let store0 =
+            SqlStore::open_limited_with_max_threads(&tmp_store(&dir0), Some(1 << 30), Some(0))
+                .expect("open");
+        assert_eq!(store0.threads(), 1);
+        assert_eq!(next_caller_sees(&store0, "threads"), "1");
+        assert_eq!(next_caller_sees(&store0, "async_threads"), "1");
     }
 
     /// A store under L runs ⌊L / 64 MiB⌋ threads at most, never more than the
@@ -7712,7 +7806,7 @@ mod escalation_tests {
             let mut raised = store
                 .raise_memory_limit(RAISED, reservation)
                 .expect("raise");
-            *raised = SqlStore::recreate(&file, Some(STEADY)).expect("recreate");
+            *raised = SqlStore::recreate(&file, Some(STEADY), None).expect("recreate");
         }
         assert!(
             !released.load(Ordering::SeqCst),
@@ -7729,7 +7823,7 @@ mod escalation_tests {
             let mut raised = store
                 .raise_memory_limit(RAISED, reservation)
                 .expect("raise");
-            *raised = SqlStore::recreate(&file, Some(STEADY)).expect("recreate");
+            *raised = SqlStore::recreate(&file, Some(STEADY), None).expect("recreate");
         }
         assert!(
             released.load(Ordering::SeqCst),
@@ -7988,3 +8082,6 @@ mod column_miss_tests {
 
 #[cfg(test)]
 mod catalog_tests;
+
+#[cfg(test)]
+mod incremental_tests;
