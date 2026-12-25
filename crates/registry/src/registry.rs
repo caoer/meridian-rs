@@ -1300,6 +1300,11 @@ impl Drop for Leading<'_> {
 /// watcher adds to a write while staying far above delivery latency.
 pub(crate) const DOOR_COOKIE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Minimum lock budget reserved for committing a completed `O(corpus)` floor
+/// sweep in [`Registry::door_floor_sweep`], so a finished sweep is never
+/// discarded solely because the pre-sweep entry wait spent the door's budget.
+const DOOR_SWEEP_COMMIT_MIN_BUDGET: Duration = Duration::from_millis(250);
+
 /// Outcome of [`Registry::door_observation_probe`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum VouchedProbe {
@@ -4670,7 +4675,24 @@ impl Registry {
             };
             #[cfg(test)]
             park_at(&self.pause_in_floor_sweep, &ws_root.0);
-            let mut memo = fs::lock_memo_for_caller(cache)?;
+            let mut memo = match fs::lock_memo_for_caller(cache) {
+                Ok(memo) => memo,
+                Err(err) => {
+                    if fs::is_caller_left(&err) {
+                        let _hold = fs::caller::hold();
+                        if let Ok(mut memo) =
+                            fs::lock_within(cache, Some(Duration::from_millis(50)))
+                            && let Ok((fs::SweepCommit::Committed(_), cleanup)) =
+                                memo.try_commit_root_sweep_deferred(output)
+                        {
+                            self.observations.fetch_add(1, Ordering::SeqCst);
+                            drop(memo);
+                            drop(cleanup);
+                        }
+                    }
+                    return Err(err);
+                }
+            };
             let (commit, cleanup) = memo.try_commit_root_sweep_deferred(output)?;
             if let fs::SweepCommit::Committed(root) = commit {
                 let answer = then(&mut memo);
@@ -5314,6 +5336,7 @@ impl Registry {
         // and mover reads, then re-acquire within the remaining single lock
         // budget to commit.
         Self::door_floor_sweep(
+            self,
             workspace,
             cache,
             memo,
@@ -5323,7 +5346,9 @@ impl Registry {
         )
     }
 
+    #[cfg_attr(not(test), allow(clippy::unused_self))]
     fn door_floor_sweep<'a>(
+        &self,
         workspace: &Path,
         cache: &'a Arc<Mutex<fs::DomainCache>>,
         memo: fs::MemoGuard<'a, fs::DomainCache>,
@@ -5370,8 +5395,11 @@ impl Registry {
                     return Err(e);
                 }
             };
+            #[cfg(test)]
+            park_at(&self.pause_in_floor_sweep, &ws_root.0);
+            let commit_wait = remaining.max(DOOR_SWEEP_COMMIT_MIN_BUDGET);
             let wait_started = Instant::now();
-            let mut memo = match fs::lock_within(cache, Some(remaining)) {
+            let mut memo = match fs::lock_within(cache, Some(commit_wait)) {
                 Ok(memo) => memo,
                 Err(e) => {
                     floor_span.stop_as(refused);
@@ -13203,6 +13231,148 @@ mod engine_tests {
             .unwrap()
             .unwrap();
         assert_eq!(lease.document().unwrap().raw.as_str(), "# X D1\n");
+    }
+
+    /// Round 5 Row 1: a completed O(corpus) `door_floor_sweep` must not be
+    /// discarded with `WouldBlock` merely because the pre-sweep entry wait
+    /// exhausted `commit_budget` and another thread briefly holds the memo at
+    /// commit time.
+    #[test]
+    fn door_floor_sweep_commits_finished_sweep_even_with_zero_leftover_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("a.md"), "# A\n").unwrap();
+        fs::write(ws.join("b.md"), "# B\n").unwrap();
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        let reg = Arc::new(Registry::new(
+            StateStore::new(dir.path().join("state.json")),
+            dir.path().join("cache"),
+            Vec::new(),
+        ));
+        reg.register(&canonical);
+        let cache = reg.domain_cache(&canonical);
+        let expected = ::fs::domain_snapshot(&::fs::WorkspaceRoot(canonical.clone()))
+            .unwrap()
+            .1;
+
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *reg.pause_in_floor_sweep.lock().unwrap() =
+            Some((canonical.clone(), arrived_tx, release_rx));
+
+        std::thread::scope(|scope| {
+            let sweep = scope.spawn(|| {
+                let memo = ::fs::lock_memo(&cache);
+                reg.door_floor_sweep(
+                    &canonical,
+                    &cache,
+                    memo,
+                    Duration::ZERO,
+                    FloorTrigger::NoOverlay,
+                    timing::phase("door.floor"),
+                )
+            });
+            arrived_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("door_floor_sweep reached post-sweep commit park");
+            let held = cache.lock().unwrap();
+            release_tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(25));
+            drop(held);
+            let root = sweep
+                .join()
+                .unwrap()
+                .expect("finished door_floor_sweep must commit even when entry wait spent budget");
+            assert_eq!(root, expected);
+        });
+    }
+
+    /// Round 5 Row 3: a first sweep that finished reading the whole corpus
+    /// before its caller left while the memo was briefly contended at commit
+    /// must still land in the memo so the next caller does not start from zero.
+    #[test]
+    fn completed_first_sweep_commits_when_caller_leaves_under_memo_contention() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        for i in 0..10 {
+            fs::write(ws.join(format!("f{i:02}.md")), format!("# File {i}\n")).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(30));
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        let ws_root = ::fs::WorkspaceRoot(canonical.clone());
+        let expected = ::fs::domain_snapshot(&ws_root).unwrap().1;
+
+        let reg = Arc::new(Registry::new(
+            StateStore::new(dir.path().join("state.json")),
+            dir.path().join("cache"),
+            Vec::new(),
+        ));
+        reg.register(&canonical);
+        let cache = reg.domain_cache(&canonical);
+
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *reg.pause_in_floor_sweep.lock().unwrap() =
+            Some((canonical.clone(), arrived_tx, release_rx));
+        let left = Arc::new(AtomicBool::new(false));
+        let saw_left = Arc::new(AtomicBool::new(false));
+        let left_w = Arc::clone(&left);
+        let saw_left_w = Arc::clone(&saw_left);
+
+        std::thread::scope(|scope| {
+            let reg_bg = Arc::clone(&reg);
+            let canonical_bg = canonical.clone();
+            let first = scope.spawn(move || {
+                let _watch = ::fs::caller::watch(move || {
+                    if left_w.load(Ordering::Acquire) {
+                        saw_left_w.store(true, Ordering::Release);
+                        Some(::fs::caller::Gone::Left)
+                    } else {
+                        None
+                    }
+                });
+                reg_bg.currency_refresh(&canonical_bg, DOOR_COOKIE_TIMEOUT)
+            });
+            arrived_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("first sweep finished reading and parked before commit");
+            let held = cache.lock().unwrap();
+            left.store(true, Ordering::Release);
+            release_tx.send(()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !saw_left.load(Ordering::Acquire) {
+                assert!(Instant::now() < deadline, "caller watch never saw Left");
+                std::thread::yield_now();
+            }
+            drop(held);
+            let err = first
+                .join()
+                .unwrap()
+                .expect_err("caller left so currency_refresh still reports ConnectionAborted");
+            assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+        });
+
+        let mut memo = cache.lock().unwrap();
+        assert_eq!(
+            memo.overlay_root()
+                .expect("completed first sweep must have committed instead of being discarded"),
+            expected
+        );
+        let reads_after_first = memo.leaves_read();
+        assert_eq!(reads_after_first, 10);
+        drop(memo);
+
+        let (root_next, _) = reg
+            .currency_refresh(&canonical, DOOR_COOKIE_TIMEOUT)
+            .unwrap();
+        assert_eq!(root_next, expected);
+        assert_eq!(
+            cache.lock().unwrap().leaves_read(),
+            reads_after_first,
+            "next caller must reuse the committed first sweep with zero extra reads"
+        );
     }
 
     #[test]

@@ -869,17 +869,38 @@ fn a_run_dropped_while_waiting_for_write_lock_counts_zero_targets() {
     }
 }
 
+fn bounded_wait_bash_step(max_iters: u32) -> String {
+    format!(
+        "touch started\n\
+         i=0\n\
+         while [ ! -e go ] && [ \"$i\" -lt {max_iters} ]; do\n\
+           sleep 0.05\n\
+           i=$((i + 1))\n\
+         done\n\
+         touch finished\n"
+    )
+}
+
 /// Under `docs/wire-contract.md` §8.1.1, a daemon stop may cut a running bash
 /// step that outlasts its stop bound, leaving the pre-exec `p-` receipt on
 /// disk without a matching `r-` completion receipt.
 #[test]
 fn a_stop_may_cut_a_running_bash_step_leaving_pre_receipt_without_completion() {
+    struct ReleaseOnDrop(std::path::PathBuf);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::write(self.0.join("go"), "");
+            let _ = until(Duration::from_secs(5), || self.0.join("finished").exists());
+        }
+    }
+
     let tmp = TempDir::new().unwrap();
     let ws = workspace(&tmp);
+    let _release = ReleaseOnDrop(ws.clone());
+    let script = bounded_wait_bash_step(600);
     std::fs::write(
         ws.join("tasks.md"),
-        "---\ntask.long: \"[[#^long]]\"\n---\n# Tasks\n\n\
-         ```bash\ntouch started\nuntil [ -e go ]; do sleep 0.05; done\n```\n^long\n",
+        format!("---\ntask.long: \"[[#^long]]\"\n---\n# Tasks\n\n```bash\n{script}```\n^long\n"),
     )
     .unwrap();
     let server = RunningServer::start(test_config(&tmp)).unwrap();
@@ -905,7 +926,24 @@ fn a_stop_may_cut_a_running_bash_step_leaving_pre_receipt_without_completion() {
     );
     // Let the orphaned child exit cleanly before `tmp` drops.
     std::fs::write(ws.join("go"), "").unwrap();
-    std::thread::sleep(Duration::from_millis(150));
+    assert!(
+        until(Duration::from_secs(5), || ws.join("finished").exists()),
+        "the bash step did not signal clean exit before TempDir drop"
+    );
+}
+
+#[test]
+fn bounded_wait_bash_step_exits_at_iteration_cap_without_go_file() {
+    let tmp = TempDir::new().unwrap();
+    let status = std::process::Command::new("bash")
+        .arg("-c")
+        .arg(bounded_wait_bash_step(3))
+        .current_dir(tmp.path())
+        .status()
+        .unwrap();
+    assert!(status.success(), "bounded bash loop failed: {status}");
+    assert!(tmp.path().join("started").exists());
+    assert!(tmp.path().join("finished").exists());
 }
 
 /// Once `end_commits` has marked the registry stopping, a late wire `splice`
