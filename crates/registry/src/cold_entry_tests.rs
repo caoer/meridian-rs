@@ -850,7 +850,7 @@ fn door_floor_sweep_commits_finished_walk_when_caller_leaves_at_commit_lock() {
     assert_eq!(cache.lock().unwrap().sweeps(), 0);
 
     let (arrived, mut release) = arm(&reg.pause_in_floor_sweep, &ws);
-    let gone = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let gone = Arc::new(AtomicBool::new(false));
     let gone_bg = Arc::clone(&gone);
     let cache_bg = Arc::clone(&cache);
     let res = std::thread::scope(|s| {
@@ -920,5 +920,95 @@ fn a_published_door_plane_pins_its_workspace_against_eviction_until_drop() {
         reg.floor_victim(&[]),
         Some(ws.clone()),
         "workspace becomes evictable once DoorPlane drops"
+    );
+}
+
+/// P0 regression test: cold-memo write-door fills (`fill_cold_memo_within`)
+/// must never share `floor_flights` with `currency_floor_pass` or finish a
+/// wave with an unrefreshed `memo.overlay_root()`, or a reader arriving after
+/// an outside write (`R0 -> R1`) adopts stale `R0`.
+#[test]
+fn cold_fill_wave_never_hands_stale_root_to_concurrent_currency_reader() {
+    for attempt in 0..24 {
+        let home = tempfile::tempdir().unwrap();
+        let reg = registry_in(home.path());
+        let ws = workspace(&reg, home.path(), "a");
+        let root = fs::WorkspaceRoot(ws.clone());
+        // Force unwatched path so `currency_refresh` always hits `currency_floor_pass`.
+        reg.fail_feed_start
+            .lock()
+            .unwrap()
+            .insert(ws.clone(), "synthetic unwatched workspace".to_owned());
+        let cache = reg.domain_cache(&ws);
+        let _ring = reg.ring(&ws);
+        assert!(cache.lock().unwrap().overlay_root().is_err());
+
+        let (arrived, mut release) = arm(&reg.pause_in_floor_sweep, &ws);
+        let (expected_root, reader_root) = std::thread::scope(|s| {
+            let reg_ref = &reg;
+            let ws_ref = &ws;
+            // Wave 1 leader: cold write door scans disk at R0, parks before commit.
+            let w1 = s.spawn(move || {
+                reg_ref
+                    .door_pair_within(ws_ref, Some(ANSWERS_WITHIN), false)
+                    .unwrap()
+            });
+            arrived.recv_timeout(ANSWERS_WITHIN).unwrap();
+
+            // Second cold write door queues behind W1.
+            let w2 = s.spawn(move || {
+                reg_ref
+                    .door_pair_within(ws_ref, Some(ANSWERS_WITHIN), false)
+                    .unwrap()
+            });
+            std::thread::sleep(Duration::from_millis(25));
+
+            // External write advances disk R0 -> R1 before the reader arrives.
+            std::fs::write(ws.join("a.md"), format!("# A updated {attempt}\n")).unwrap();
+            let expected = fs::domain_snapshot(&root).unwrap().1;
+
+            // Reader enters after R1 is on disk; linearizability requires R1.
+            let reader = s.spawn(move || reg_ref.currency_refresh(ws_ref, DOOR_COOKIE_TIMEOUT).unwrap().0);
+            std::thread::sleep(Duration::from_millis(25));
+
+            release.now();
+            let _ = w1.join().unwrap();
+            let _ = w2.join().unwrap();
+            let observed = reader.join().unwrap();
+            (expected, observed)
+        });
+
+        assert_eq!(
+            reader_root, expected_root,
+            "attempt {attempt}: currency_refresh adopted stale root R0 from cold-fill wave after disk moved to R1"
+        );
+    }
+}
+
+/// If `RingSink::opening` fails in `DoorPlane::observe()` (e.g. unfilled memo
+/// under write.lock), it must release the `DoorPin` it acquired so the
+/// workspace is not pinned against eviction for the rest of the run RPC.
+#[test]
+fn ring_sink_opening_error_releases_eviction_pin() {
+    use run::executor::DeltaSink as _;
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry_in(home.path());
+    let ws = workspace(&reg, home.path(), "a");
+    let root = fs::WorkspaceRoot(ws.clone());
+    // Published (ring, memo) pair with an unfilled memo: `observe()` refuses
+    // `WouldBlock` under write.lock.
+    let cache = reg.domain_cache(&ws);
+    let _ring = reg.ring(&ws);
+    assert!(cache.lock().unwrap().overlay_root().is_err());
+
+    let sink = crate::delta_sink::RingSink::new(&reg, &ws);
+    assert!(
+        sink.opening(&root).is_err(),
+        "opening on unfilled published memo must refuse WouldBlock"
+    );
+    assert_eq!(
+        reg.floor_victim(&[]),
+        Some(ws.clone()),
+        "failed RingSink::opening must release its DoorPin immediately"
     );
 }

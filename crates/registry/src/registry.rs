@@ -6944,9 +6944,7 @@ impl Registry {
         let root = fs::WorkspaceRoot(workspace.to_path_buf());
         Arc::new(crate::ring::WorkspaceRing::new_registered(
             &root,
-            self.residency
-                .as_ref()
-                .map(crate::residency::Host::retention),
+            self.residency.as_ref().map(|host| host.retention()),
         ))
     }
 
