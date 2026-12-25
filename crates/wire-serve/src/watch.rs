@@ -39,7 +39,7 @@
 //! frame starts where the one before it ended. A write door tells a small
 //! outside change ahead of its commit ([`stage`], [`publish`]) and numbers a
 //! large one ([`reserve`]) for the detector to mint off the lock
-//! ([`stage_late`], [`fill`]). The recorded commit then moves the watch root
+//! ([`Late`], [`fill`]). The recorded commit then moves the watch root
 //! onto its `root_after` ([`WatchState::follow`]).
 //!
 //! **Bodies can lag, leaves cannot.** A path whose retained body is not the
@@ -175,6 +175,16 @@ impl Step {
             .saturating_add(self.held.heap_bytes())
             .saturating_add(self.root_before.0.capacity())
             .saturating_add(self.root_after.0.capacity())
+    }
+
+    /// The members it moved whose body in `held` is not the one at its start,
+    /// or is not among the bytes `before`.
+    fn lagging(&self, held: &fs::PreparedBaseline, before: &Bodies) -> BTreeSet<String> {
+        let moved = self.moved.iter().filter(|(path, moved)| {
+            let body = held.identity(path).map(|body| body.digest);
+            moved.before.is_some() && (body != moved.before || !before.contains_key(*path))
+        });
+        moved.map(|(path, _)| path.clone()).collect()
     }
 
     fn prepare(
@@ -412,20 +422,40 @@ impl WatchState {
     }
 
     /// What the corpus did after the numbered `step` to the paths it moved.
-    /// `later`: the numbered steps behind it.
+    /// `later`: the numbered steps behind it, in order. The caller took the
+    /// step's own bytes first ([`Late::read`]), and no commit is between its
+    /// rename and its record: a path whose bytes were gone by then was moved
+    /// by a change that is told, or by an outside one still to be numbered.
     #[must_use]
     pub fn since(&self, step: &Step, later: &[std::sync::Arc<Step>]) -> Since {
         let mut since = Since::default();
         for (path, moved) in &step.moved {
-            let Some(leaf) = self.told_leaf(path) else {
+            let Some(leaf) = moved.after else {
+                // Back in the corpus, so what is on disk is no sign that the
+                // removed file stayed. One the step's rules dropped did stay.
+                if step.scope.domain.contains(std::path::Path::new(path))
+                    && self.told_leaf(path).is_some()
+                {
+                    since.back.insert(path.clone());
+                }
                 continue;
             };
-            if moved.after.is_none() {
-                since.back.insert(path.clone());
-            } else if moved.after != Some(leaf)
-                && !later.iter().any(|step| step.moved.contains_key(path))
-            {
-                since.committed.insert(path.clone(), leaf);
+            // The body the last commit left before an outside hand moved the
+            // path again. A later step that holds an older body than that
+            // compares with it, and takes this change to the hooks itself.
+            let next = later
+                .iter()
+                .find_map(|next| Some((next, next.moved.get(path)?.before)));
+            let own;
+            let (held, told) = if let Some((next, before)) = next {
+                (&next.held, before)
+            } else {
+                own = self.watcher.clone_entries(std::iter::once(path.as_str()));
+                (&own, self.told_leaf(path))
+            };
+            let body = held.identity(path).map(|body| body.digest);
+            if body.is_some() && body == told && told != Some(leaf) {
+                since.committed.share(held, path);
             }
         }
         since
@@ -658,21 +688,19 @@ struct Payload {
 /// ([`WatchState::since`]).
 #[derive(Debug, Default)]
 pub struct Since {
-    /// Removed paths the corpus has again: what is on disk there now is no
-    /// sign that the removed file stayed.
+    /// Removed paths the corpus has again.
     back: BTreeSet<String>,
-    /// Paths a commit rewrote and no later outside step moved, each with its
-    /// leaf now.
-    committed: BTreeMap<String, [u8; 32]>,
+    /// The bodies commits left on paths the step moved.
+    committed: fs::PreparedBaseline,
 }
 
-/// The sides of a step whose exact bytes are gone.
+/// The sides of a step whose exact bytes are gone, and what stands in.
 #[derive(Debug, Default)]
 struct Unseen {
     before: BTreeSet<String>,
     after: BTreeSet<String>,
-    /// [`Since::back`].
-    back: BTreeSet<String>,
+    /// Removed paths that are off the disk, whatever is there now.
+    gone: BTreeSet<String>,
     /// The bytes a commit left where the step's own are gone. The armed hooks
     /// take these: no hook runs on a commit, so the outside change under it
     /// would reach none.
@@ -697,7 +725,11 @@ pub fn stage(ws_root: &fs::WorkspaceRoot, step: &Step) -> Result<Option<Minted>,
             before.insert(path.clone(), body.bytes().to_vec());
         }
     }
-    let payload = mint(ws_root, step, before, &after, Unseen::default());
+    let unseen = Unseen {
+        before: step.lagging(&step.held, &before),
+        ..Unseen::default()
+    };
+    let payload = mint(ws_root, step, before, &after, &unseen);
     let after = step
         .prepare(ws_root, after)
         .map_err(|error| backing_error(&error))?;
@@ -719,38 +751,100 @@ fn read_step(ws_root: &fs::WorkspaceRoot, step: &Step) -> Result<Option<Bodies>,
     Ok(Some(after))
 }
 
-/// [`stage`] for a step whose place is already numbered and whose followers
-/// wait: it always mints. A body that is gone or refused is told without its
-/// rev and nodes.
-#[must_use]
-pub fn stage_late(ws_root: &fs::WorkspaceRoot, step: &Step, since: Since) -> Minted {
-    let mut after = Bodies::new();
-    let mut before = Bodies::new();
-    let mut unseen = Unseen {
-        back: since.back,
-        ..Unseen::default()
-    };
-    for (path, leaf) in since.committed {
-        if let Ok(Some(bytes)) = read_verified(ws_root, &path, Some(leaf)) {
-            unseen.committed.insert(path, bytes);
+/// The bytes there still are for a step whose place is already numbered and
+/// whose followers wait. It always mints ([`Self::mint`]): a file whose body is
+/// gone or refused is told without its rev and nodes.
+#[derive(Debug)]
+pub struct Late {
+    before: Bodies,
+    after: Bodies,
+    unseen: Unseen,
+    /// Is something on disk that the step did not leave there?
+    overtaken: bool,
+}
+
+impl Late {
+    /// Read `step`. `carried` are the bodies its numbered predecessors ended
+    /// at ([`Self::mint`]'s, by [`Minted::carry`]): the right side to compare
+    /// with where the step itself holds an older one.
+    #[must_use]
+    pub fn read(ws_root: &fs::WorkspaceRoot, step: &Step, carried: &fs::PreparedBaseline) -> Self {
+        let mut held = fs::PreparedBaseline::default();
+        let mut late = Late {
+            before: Bodies::new(),
+            after: Bodies::new(),
+            unseen: Unseen::default(),
+            overtaken: false,
+        };
+        for (path, moved) in &step.moved {
+            let ended_at = carried.identity(path).map(|body| body.digest);
+            held.share(&step.held, path);
+            if ended_at.is_some() && ended_at == moved.before {
+                held.share(carried, path);
+            }
+            if let Ok(Some(body)) = held.pin_bytes(path) {
+                late.before.insert(path.clone(), body.bytes().to_vec());
+            }
+            if moved.after.is_none() {
+                if ws_root.0.join(path).symlink_metadata().is_err() {
+                    late.unseen.gone.insert(path.clone());
+                } else {
+                    late.overtaken = true;
+                }
+            } else if let Ok(Some(bytes)) = read_verified(ws_root, path, moved.after) {
+                late.after.insert(path.clone(), bytes);
+            } else {
+                late.unseen.after.insert(path.clone());
+                late.overtaken = true;
+            }
+        }
+        late.unseen.before = step.lagging(&held, &late.before);
+        late
+    }
+
+    /// Did another change reach a path of the step before [`Self::read`]? Its
+    /// [`Since`] then has to wait out a commit in flight.
+    #[must_use]
+    pub fn overtaken(&self) -> bool {
+        self.overtaken
+    }
+
+    /// Classify what was read and run the armed hooks.
+    #[must_use]
+    pub fn mint(self, ws_root: &fs::WorkspaceRoot, step: &Step, since: &Since) -> Minted {
+        let Late {
+            before,
+            after,
+            mut unseen,
+            overtaken: _,
+        } = self;
+        unseen.gone.extend(since.back.iter().cloned());
+        for path in &unseen.after {
+            match since.committed.pin_bytes(path) {
+                Ok(Some(body)) => {
+                    unseen.committed.insert(path.clone(), body.bytes().to_vec());
+                }
+                Ok(None) => {}
+                Err(error) => timing::say!("watch: no hook sees {path} under a commit: {error}"),
+            }
+        }
+        let payload = mint(ws_root, step, before, &after, &unseen);
+        let after = step.prepare(ws_root, after).unwrap_or_else(|error| {
+            timing::say!("watch: the bodies of a late frame stay unread: {error}");
+            fs::PreparedBaseline::default()
+        });
+        Minted { payload, after }
+    }
+}
+
+impl Minted {
+    /// Keep in `carried` the bodies this step ended at that `later` steps
+    /// moved on from.
+    pub fn carry(&self, carried: &mut fs::PreparedBaseline, later: &[std::sync::Arc<Step>]) {
+        for path in later.iter().flat_map(|step| step.moved.keys()) {
+            carried.share(&self.after, path);
         }
     }
-    for (path, moved) in &step.moved {
-        if moved.after.is_some()
-            && let Ok(Some(bytes)) = read_verified(ws_root, path, moved.after)
-        {
-            after.insert(path.clone(), bytes);
-        }
-        if let Ok(Some(body)) = step.held.pin_bytes(path) {
-            before.insert(path.clone(), body.bytes().to_vec());
-        }
-    }
-    let payload = mint(ws_root, step, before, &after, unseen);
-    let after = step.prepare(ws_root, after).unwrap_or_else(|error| {
-        timing::say!("watch: the bodies of a late frame stay unread: {error}");
-        fs::PreparedBaseline::default()
-    });
-    Minted { payload, after }
 }
 
 fn mint(
@@ -758,17 +852,10 @@ fn mint(
     step: &Step,
     mut before: Bodies,
     after: &Bodies,
-    mut unseen: Unseen,
+    unseen: &Unseen,
 ) -> Payload {
     let mut changes = fs::WatchChanges::default();
     for (path, moved) in &step.moved {
-        let held = step.held.identity(path).map(|held| held.digest);
-        if moved.before.is_some() && (held != moved.before || !before.contains_key(path)) {
-            unseen.before.insert(path.clone());
-        }
-        if moved.after.is_some() && !after.contains_key(path) {
-            unseen.after.insert(path.clone());
-        }
         let was = before.remove(path).unwrap_or_default();
         let now = after.get(path).cloned().unwrap_or_default();
         match (moved.before, moved.after) {
@@ -780,12 +867,12 @@ fn mint(
     let classified = classify_to_wire(
         ws_root,
         &changes,
-        &unseen,
+        unseen,
         step.scope_before.as_ref(),
         &step.unread,
         &step.scope,
     );
-    let effects = external_effects(ws_root, &changes, &unseen);
+    let effects = external_effects(ws_root, &changes, unseen);
     Payload {
         classified,
         effects,
@@ -1158,8 +1245,9 @@ struct Classified {
 /// absent side to derive from. A member with a non-UTF-8 side feeds nothing —
 /// a hook matches parsed documents, and an unserved member has none (§52
 /// degradation, module header). One whose new bytes a commit overwrote feeds the
-/// bytes the commit left; one whose bytes are gone otherwise feeds nothing, and
-/// the later outside change that took them does.
+/// bytes the commit left. One whose bytes only an outside hand took feeds
+/// nothing: the baseline still holds its old body, and the step that tells the
+/// taking compares with that.
 fn external_effects(
     ws_root: &fs::WorkspaceRoot,
     changes: &fs::WatchChanges,
@@ -1224,7 +1312,7 @@ fn classify_to_wire(
     // deleted. Probed, never inferred — `symlink_metadata` so a symlink now
     // squatting the path (itself outside the domain) still counts as present.
     let (gone, still): (Rows<'_>, Rows<'_>) = changes.removed.iter().partition(|(path, _)| {
-        unseen.back.contains(path) || ws_root.0.join(path).symlink_metadata().is_err()
+        unseen.gone.contains(path) || ws_root.0.join(path).symlink_metadata().is_err()
     });
 
     // Every added path but the cause file entered the set under a re-scope;

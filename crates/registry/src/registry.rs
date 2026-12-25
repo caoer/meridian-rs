@@ -1318,6 +1318,13 @@ impl Drop for Leading<'_> {
 /// watcher adds to a write while staying far above delivery latency.
 pub(crate) const DOOR_COOKIE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// How long a walk of a plane beside the md memo waits for the memo's
+/// directory listings ([`Registry::plane_listings`]). They only spare the walk
+/// its `read_dir`s, and every other `sql` caller of the plane waits behind it,
+/// so a memo held longer than this, by a run step's bracket or a sweep, is
+/// walked without.
+const LISTINGS_WAIT: Duration = Duration::from_millis(250);
+
 /// Take-and-apply the feed's pending set into `memo` — the atomic §6.4
 /// apply every cache borrow ([`Registry::domain_cache`]) and every
 /// door-entry observation ([`Registry::door_observation`]) shares. The
@@ -5302,7 +5309,9 @@ impl Registry {
 
     /// The directory listings a walk of a plane beside the md memo may reuse
     /// (`base-projection.md` §7): the memo's own, and the feed's for the
-    /// directories the memo does not descend. None without a memo.
+    /// directories the memo does not descend. None without a memo, and none
+    /// when its holder outlasts [`LISTINGS_WAIT`]: the walk then lists for
+    /// itself.
     fn plane_listings(
         &self,
         workspace: &Path,
@@ -5312,7 +5321,12 @@ impl Registry {
         let Some((cache, _)) = self.published_memo(workspace) else {
             return fs::Listings::none();
         };
-        let kept = fs::lock_memo(&cache).kept_listings(root);
+        let Ok(kept) =
+            fs::lock_within(&cache, Some(LISTINGS_WAIT)).map(|memo| memo.kept_listings())
+        else {
+            return fs::Listings::none();
+        };
+        let kept = kept.open(root);
         match feed {
             Some(feed) => kept.with_ignored(feed.ignored_listings()),
             None => kept,
@@ -10072,6 +10086,40 @@ mod engine_tests {
         serve();
         serve();
         assert_eq!(walks(), settled, "quiet calls reuse the kept walk");
+    }
+
+    /// `base-projection.md` §7: the memo's listings only spare a plane walk
+    /// its enumerations, so a walk that finds the memo held, as a run step's
+    /// bracket holds it across an observation, lists for itself and answers.
+    #[test]
+    fn a_plane_walk_does_not_wait_out_a_held_memo() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = registry_in(home.path());
+        let ws = write_ws(
+            home.path(),
+            &[("a.md", "# A\n"), ("bases/x.base", "views: []\n")],
+        );
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        reg.warm_or_build(&canonical).unwrap();
+        let root = ::fs::WorkspaceRoot(canonical.clone());
+        let domain = ::fs::domain::Domain::load(&root).unwrap();
+        let cache = reg.domain_cache(&canonical);
+
+        std::thread::scope(|scope| {
+            let held = cache.lock().unwrap_or_else(PoisonError::into_inner);
+            let (answer, answered) = std::sync::mpsc::channel();
+            let (reg, canonical, root, domain) = (&reg, &canonical, &root, &domain);
+            scope.spawn(move || {
+                let walk = reg.walk_base(canonical, root, domain, None, None);
+                answer.send(walk.map(|walk| walk.complete)).unwrap();
+            });
+            let walked = answered.recv_timeout(Duration::from_secs(20));
+            drop(held);
+            assert!(
+                matches!(walked, Ok(Ok(true))),
+                "the walk answers while the memo is held: {walked:?}"
+            );
+        });
     }
 
     /// Merkle-spec §6.4 ladder, `base-projection.md` §7: a burst of event

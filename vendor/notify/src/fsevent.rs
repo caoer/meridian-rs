@@ -15,6 +15,7 @@
 #![allow(non_upper_case_globals, dead_code)]
 
 use crate::event::*;
+use crate::fsevent_filter::reaches;
 use crate::{
     unbounded, Config, Error, EventHandler, PathsMut, RecursiveMode, Result, Sender, Watcher,
 };
@@ -547,29 +548,13 @@ unsafe fn callback_impl(
             panic!("Unable to decode StreamFlags: {}", flag);
         });
 
-        let mut handle_event = false;
-        for (p, r) in &(*info).recursive_info {
-            if path.starts_with(p) {
-                if *r || &path == p {
-                    handle_event = true;
-                    break;
-                } else if let Some(parent_path) = path.parent() {
-                    if parent_path == p {
-                        handle_event = true;
-                        break;
-                    }
-                }
-            }
-        }
-
-        // A rescan of a directory above a watched root covers the root:
-        // events folded upward, or dropped, are reported on the ancestor.
-        if flag.contains(StreamFlags::MUST_SCAN_SUBDIRS) {
-            handle_event |= (*info)
-                .recursive_info
-                .iter()
-                .any(|(watched, _)| watched.starts_with(&path));
-        }
+        // meridian-rs patch: a rescan of a directory above a watched root
+        // reaches it (`fsevent_filter`).
+        let rescan = flag.contains(StreamFlags::MUST_SCAN_SUBDIRS);
+        let handle_event = (*info)
+            .recursive_info
+            .iter()
+            .any(|(watched, recursive)| reaches(watched, *recursive, &path, rescan));
 
         if !handle_event {
             continue;

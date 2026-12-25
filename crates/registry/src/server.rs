@@ -2896,7 +2896,16 @@ fn push_loop(
             timing::say!("registry: watch reconcile ({}): {e:?}", ws.display());
         }
         let mut wrote = false;
-        for frame in ring.frames_after(delivered) {
+        // A gap ends the subscription: the client redials with its cursor, is
+        // refused `root_unknown`, and resyncs by root (§7.1).
+        let Some(frames) = ring.frames_for(delivered) else {
+            timing::say!(
+                "registry: subscription past the ring's history after seq {delivered} ({}); closed",
+                ws.display()
+            );
+            return Ok(());
+        };
+        for frame in frames {
             wire_serve::ring::write_frame(writer, &frame, rev == Rev::V3)?;
             delivered = frame.delta.seq;
             last_write = Instant::now();
@@ -2922,7 +2931,7 @@ fn push_loop(
         // subscriber reads them strictly before EOF.
         let _ = writer.set_write_timeout(Some(deadlines.write.min(Duration::from_secs(2))));
         let mut wrote = false;
-        for frame in ring.frames_after(delivered) {
+        for frame in ring.frames_for(delivered).unwrap_or_default() {
             wire_serve::ring::write_frame(writer, &frame, rev == Rev::V3)?;
             delivered = frame.delta.seq;
             wrote = true;
