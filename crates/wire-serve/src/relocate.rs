@@ -63,6 +63,35 @@ const MAX_DRIFT_FILES: usize = 64;
 /// How long the landing waits for another writer's hold to end.
 const LOCK_WAIT: Duration = Duration::from_secs(5);
 
+/// Marker written under `.meridian/write.lock` right before the first referrer
+/// commits and removed once OLD is renamed (or rollback restores every file).
+/// Lets a retry distinguish an interrupted move from a fresh move (`move.md` §9).
+const MOVE_JOURNAL: &str = ".meridian/move-in-progress";
+
+fn move_journal_matches(root: &fs::WorkspaceRoot, old: &str, new: &str) -> bool {
+    let Ok(raw) = std::fs::read_to_string(root.0.join(MOVE_JOURNAL)) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    val.get("old").and_then(serde_json::Value::as_str) == Some(old)
+        && val.get("new").and_then(serde_json::Value::as_str) == Some(new)
+}
+
+fn write_move_journal(root: &fs::WorkspaceRoot, old: &str, new: &str) {
+    let path = root.0.join(MOVE_JOURNAL);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let body = serde_json::json!({ "old": old, "new": new }).to_string();
+    let _ = std::fs::write(path, body);
+}
+
+fn clear_move_journal(root: &fs::WorkspaceRoot) {
+    let _ = std::fs::remove_file(root.0.join(MOVE_JOURNAL));
+}
+
 /// Move OLD to NEW and rewrite every reference the plan names.
 ///
 /// # Errors
@@ -110,6 +139,7 @@ fn relocate_inner(
             .map(|p| p.trim_end_matches('/').to_owned())
             .collect(),
         root_names: args.root_names.clone(),
+        resuming: move_journal_matches(root, &ops.old, &ops.new),
     };
     if args.dry {
         let (index, docs, _unserved) = fs::build_corpus(referential_files(root)?);
@@ -707,6 +737,9 @@ fn land(
     at(Step::Landing);
 
     let commit = timing::phase("move.commit");
+    if total > 0 {
+        write_move_journal(root, &ops.old, &ops.new);
+    }
     let rewritten: Vec<String> = staged.pages.iter().map(|item| item.path.clone()).collect();
     let mut committed: Vec<(String, Vec<u8>, Vec<u8>)> = Vec::with_capacity(total);
     for item in staged.pages.into_iter().chain(staged.canvases) {
@@ -718,6 +751,7 @@ fn land(
             committed.push((item.path.clone(), item.pre_image, item.post_image));
             let kept = rollback_committed(root, &committed);
             if kept == 0 {
+                clear_move_journal(root);
                 return Err(io_to_wire(&e));
             }
             return Err(io_refusal(format!(
@@ -728,6 +762,7 @@ fn land(
         }
         let landed = committed.len();
         if landed == 0 {
+            clear_move_journal(root);
             return Ok(None);
         }
         return Err(io_refusal(format!(
@@ -747,6 +782,9 @@ fn land(
     };
     if let Err(err) = rename_res {
         let kept = rollback_committed(root, &committed);
+        if kept == 0 {
+            clear_move_journal(root);
+        }
         match err {
             CaseRenameErr::Stranded {
                 tmp,
@@ -783,6 +821,7 @@ fn land(
             }
         }
     }
+    clear_move_journal(root);
     created_dirs.keep();
     at(Step::Renamed);
     for dir in [ops.old_abs.parent(), ops.new_abs.parent()]
@@ -1799,6 +1838,46 @@ mod tests {
             assert_eq!(read(&root, late), canvas("c/old.md"), "{late}");
             assert_eq!(out.read_back, Some(out.plan.after), "{late}");
         }
+    }
+
+    /// Card Row 2 (`move.md` §9): when an interrupted move already rewrote
+    /// `b/one.md` to `[[c/old]]` before stopping mid-landing, retrying the
+    /// same move sees `.meridian/move-in-progress` and preserves `[[c/old]]`
+    /// instead of retargeting it to `[[x/c/old]]`; a fresh move without that
+    /// marker still rewrites a legitimate `[[c/old]]` pointing to `x/c/old.md`.
+    #[test]
+    fn a_retry_keeps_links_the_first_run_already_moved() {
+        let (_tmp, root) = corpus(&[
+            ("a/old.md", "# Old\n"),
+            ("x/c/old.md", "# Unrelated\n"),
+            ("b/one.md", "[[a/old]]\n"),
+            ("b/two.md", "[[a/old]]\n"),
+        ]);
+        relocate_inner(&root, &args("a/old.md", "c/old.md"), &mut |step| {
+            if step == Step::Landing {
+                std::fs::write(root.0.join("b/two.md"), "[[a/old]] saved\n").unwrap();
+            }
+        })
+        .unwrap_err();
+        assert_eq!(read(&root, "b/one.md"), "[[c/old]]\n");
+        assert!(root.0.join(MOVE_JOURNAL).exists());
+
+        let out = relocate(&root, &args("a/old.md", "c/old.md")).unwrap();
+        assert!(out.applied);
+        assert_eq!(read(&root, "b/one.md"), "[[c/old]]\n");
+        assert_eq!(read(&root, "b/two.md"), "[[c/old]] saved\n");
+        assert!(!root.0.join(MOVE_JOURNAL).exists());
+
+        // Fresh move (no journal): pre-existing `[[c/old]]` names `x/c/old.md`
+        // and is rewritten to `[[x/c/old]]`, never silently flipped.
+        let (_tmp2, root2) = corpus(&[
+            ("a/old.md", "# Old\n"),
+            ("x/c/old.md", "# Unrelated\n"),
+            ("b/one.md", "[[c/old]]\n"),
+        ]);
+        let out2 = relocate(&root2, &args("a/old.md", "c/old.md")).unwrap();
+        assert!(out2.applied);
+        assert_eq!(read(&root2, "b/one.md"), "[[x/c/old]]\n");
     }
 
     /// The corpus walk follows no symlink: behind one the file is found at its

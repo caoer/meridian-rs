@@ -170,7 +170,9 @@ nothing written — when after the move:
   now lands elsewhere, a bare link whose source moved out of the directory that
   decided the pick; or
 - a path-bearing rewrite's minted full path would resolve to a sibling of the
-  referring page (`x/<NEW>`) instead of the moved file (`<NEW>`).
+  referring page (`x/<NEW>`) instead of the moved file (`<NEW>`), or would mint
+  a bare root-level filename (`<NEW>` without `/`) whose candidate set holds
+  more than one file.
 
 Every pair is named — `(source, linkpath, candidates[])` — under
 `ambiguous_ref`, in the `--json` frame beside the error and on the human face.
@@ -310,12 +312,17 @@ OLD is the last act. A crash before the last act leaves rewritten links naming
 a NEW that does not exist yet: visible as dangling, repaired by running the
 same command again, whose plan finds nothing left to rewrite and performs the
 rename. A crash mid-rewrite leaves some pages rewritten; the re-run rewrites
-the rest. On that retry, a path-bearing link whose spelling is already the full
-NEW path of a page this move carries (and resolves to that page after the move)
-is kept untouched — even when another page whose path ends in NEW's (`x/<NEW>`)
-currently matches it by suffix before NEW exists. Multi-file atomicity is
-absent, as `wire §6.5` says of every multi-file write, and a rename-first order
-would have left the origin gone with no command that converges.
+the rest. Before the first referrer commits under `write.lock`, the door
+records `(OLD, NEW)` in `.meridian/move-in-progress` and removes that marker
+once OLD is renamed (or if rollback restores every file). When a retry of the
+same `(OLD, NEW)` sees that marker on disk, a path-bearing link whose spelling
+is already the full NEW path of a page this move carries (and resolves to that
+page after the move) is kept untouched — even when another page whose path ends
+in NEW's (`x/<NEW>`) currently matches it by suffix before NEW exists. A fresh
+move with no matching marker still protects legitimate partial-path links to
+`x/<NEW>` under §4. Multi-file atomicity is absent, as `wire §6.5` says of
+every multi-file write, and a rename-first order would have left the origin
+gone with no command that converges.
 
 Each rewritten page and canvas is compared with the bytes its plan indexed
 immediately before it is replaced. A file some writer outside the lock changed in that
