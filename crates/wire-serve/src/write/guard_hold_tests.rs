@@ -9,8 +9,8 @@ use wire::{Edit, EditShape, ErrorCode, HpathSeg, Path, PutAt, Root, SecRef, Spli
 
 use super::{
     CreateArgs, GUARDED_READS_IN_HOLD, LockWriteArgs, RemoveArgs, ResidentDoor, SpliceArgs,
-    SpliceSetArgs, WriteCache, before_memo_hold, create_with_cache, lock_write_with_cache,
-    remove_with_guard, splice, splice_set_with_cache,
+    SpliceSetArgs, WriteCache, before_guarded_fallback_read, before_memo_hold, create_with_cache,
+    lock_write_with_cache, remove_with_guard, splice, splice_set_with_cache,
 };
 use crate::guard::{Origin, Premise, PremiseValue};
 
@@ -391,6 +391,98 @@ fn a_same_tick_same_size_edit_of_a_guarded_file_is_not_trusted_from_stat_alone()
             return;
         }
     }
+}
+
+/// PR #620 review P2 (`crates/wire-serve/src/write.rs`): on the in-hold
+/// fallback read of a guarded file, a TOCTOU replacement with a symlink
+/// between `symlink_metadata` and the open must not follow the symlink
+/// (it must resolve as `ScopeToken::Absent` and refuse `ScopeDoesNotCover`).
+#[cfg(unix)]
+#[test]
+fn a_toctou_symlink_at_guarded_file_is_not_followed_in_hold() {
+    let (_dir, root, cache) = ws();
+    let decoy_dir = tempfile::tempdir().expect("decoy dir");
+    let decoy = decoy_dir.path().join("decoy.md");
+    let sibling = root.0.join("area/sibling.md");
+    let orig_bytes = std::fs::read(&sibling).expect("read original sibling");
+    std::fs::write(&decoy, &orig_bytes).expect("seed decoy");
+
+    let file = |rel: &str| {
+        let scope = PathBuf::from(rel);
+        let fs::ScopeToken::Token(token) = cache.lock().unwrap().scope_token(&scope).expect("mint")
+        else {
+            panic!("the file is there");
+        };
+        Premise {
+            scope: Some(scope),
+            value: PremiseValue::Token(token.0),
+        }
+    };
+    let mut splice_args = args(file("area/target.md"));
+    splice_args.premises.push(file("area/sibling.md"));
+    splice_args.if_root = None;
+
+    // Force the in-hold fallback path by mutating sibling before the hold so
+    // the pre-hold StatKey no longer matches, then swap sibling to a symlink
+    // pointing to `decoy` (which still carries the guarded bytes) right before
+    // the fallback read.
+    let sib_move = sibling.clone();
+    before_memo_hold(move || {
+        std::fs::write(&sib_move, "# Changed size to force fallback\n").expect("mutate sibling");
+    });
+    let sib_swap = sibling.clone();
+    before_guarded_fallback_read(move || {
+        std::fs::remove_file(&sib_swap).expect("remove sibling");
+        std::os::unix::fs::symlink(&decoy, &sib_swap).expect("symlink sibling to decoy");
+    });
+
+    let observe = || cache.lock().unwrap().overlay_root();
+    let door = ResidentDoor {
+        cache: &cache,
+        observe: &observe,
+        sql_world: None,
+        feed: None,
+    };
+    let err = splice(&root, None, &splice_args, &[], Some(door))
+        .expect_err("TOCTOU symlink at guarded file must not be followed");
+    assert_eq!(err.code, ErrorCode::ScopeDoesNotCover, "{err:?}");
+    assert_eq!(text(&root, "area/target.md"), READ);
+}
+
+/// PR #620 review P3 (`crates/wire-serve/src/write.rs`): a guarded write whose
+/// file premises only name its own targets must not touch
+/// `.meridian/stable-read.probe` before the hold (`hold_inner` always absorbs
+/// targets directly under the hold).
+#[test]
+fn target_only_file_premise_skips_pre_hold_probe_and_double_read() {
+    let (_dir, root, cache) = ws();
+    let probe = root.0.join(".meridian/stable-read.probe");
+    let _ = std::fs::remove_file(&probe);
+    assert!(!probe.exists());
+
+    let scope = PathBuf::from("area/target.md");
+    let fs::ScopeToken::Token(token) = cache.lock().unwrap().scope_token(&scope).expect("mint")
+    else {
+        panic!("target is there");
+    };
+    let mut splice_args = args(Premise {
+        scope: Some(scope),
+        value: PremiseValue::Token(token.0),
+    });
+    splice_args.if_root = None;
+
+    let observe = || cache.lock().unwrap().overlay_root();
+    let door = ResidentDoor {
+        cache: &cache,
+        observe: &observe,
+        sql_world: None,
+        feed: None,
+    };
+    splice(&root, None, &splice_args, &[], Some(door)).expect("target-only splice succeeds");
+    assert!(
+        !probe.exists(),
+        "target-only guarded write should not touch stable-read.probe before hold"
+    );
 }
 
 /// Somebody else keeps the memo: every door gives up within its budget and

@@ -426,6 +426,8 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     static BEFORE_MEMO_HOLD: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    static BEFORE_GUARDED_FALLBACK_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
     static AFTER_SET_GUARD_HOLD: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
     /// Guarded files read while the memo was held.
@@ -459,6 +461,22 @@ fn before_memo_hold(hook: impl FnOnce() + 'static) {
 #[cfg(test)]
 fn run_before_memo_hold() {
     let hook = BEFORE_MEMO_HOLD.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// Install a one-shot hook that runs inside `resolve_live_scope_token` after
+/// `symlink_metadata` sees a regular file and before the in-hold fallback read.
+/// Production has no hook.
+#[cfg(test)]
+fn before_guarded_fallback_read(hook: impl FnOnce() + 'static) {
+    BEFORE_GUARDED_FALLBACK_READ.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[cfg(test)]
+fn run_before_guarded_fallback_read() {
+    let hook = BEFORE_GUARDED_FALLBACK_READ.with(|slot| slot.borrow_mut().take());
     if let Some(hook) = hook {
         hook();
     }
@@ -6692,7 +6710,10 @@ fn resolve_live_scope_token(
                     Some(pre) if memo.trusts_guarded_read(root, pre, &meta) => pre.digest(),
                     _ => {
                         #[cfg(test)]
-                        GUARDED_READS_IN_HOLD.with(|n| n.set(n.get() + 1));
+                        {
+                            GUARDED_READS_IN_HOLD.with(|n| n.set(n.get() + 1));
+                            run_before_guarded_fallback_read();
+                        }
                         let bytes = fs::read_regular_nonblock(&abs)
                             .map_err(|e| io_refusal(e.to_string()))?;
                         model::leaf_digest(&bytes)

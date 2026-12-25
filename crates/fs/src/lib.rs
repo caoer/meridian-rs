@@ -12424,6 +12424,42 @@ mod stable_trust_tests {
         );
     }
 
+    /// PR #620 review P2 (`crates/fs/src/lib.rs`): `trusts_guarded_read` must
+    /// stay O(1) with zero I/O or calibration sleep under `Mutex<DomainCache>`.
+    /// When `calibration` is `None` (e.g. after `checkpoint::restore`), it must
+    /// return `false` without calibrating or touching `.meridian/`.
+    #[test]
+    fn trusts_guarded_read_with_no_calibration_returns_false_without_io() {
+        let (_tmp, root) = workspace(&[("notes/a.md", b"# A\n")]);
+        let abs = root.0.join("notes/a.md");
+        let meta = std::fs::symlink_metadata(&abs).expect("stat");
+        let key = StatKey::of(&meta);
+        let (_, _, _, mtime, ctime) = key.raw_parts();
+        let newest_sec = mtime.0.max(ctime.0);
+
+        let mut cache = DomainCache::new();
+        assert!(cache.calibration.is_none());
+        assert!(!root.0.join(".meridian").exists());
+
+        let aged_read = super::GuardedLeafRead {
+            key,
+            digest: model::leaf_digest(b"# A\n"),
+            seen: Some((newest_sec + 10, 0)),
+        };
+        assert!(
+            !cache.trusts_guarded_read(&root, &aged_read, &meta),
+            "uncalibrated cache must not trust StatKey"
+        );
+        assert!(
+            cache.calibration.is_none(),
+            "trusts_guarded_read must not calibrate under Mutex<DomainCache>"
+        );
+        assert!(
+            !root.0.join(".meridian").exists(),
+            "trusts_guarded_read must not touch .meridian/ under Mutex<DomainCache>"
+        );
+    }
+
     /// Ruling C1, Unit 4: `file_scope_token` computes a file-scope token
     /// directly from the record and domain config on disk, byte-identical to
     /// `DomainCache::scope_token`, while returning `Ok(None)` for folder, root,
