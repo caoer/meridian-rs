@@ -3607,7 +3607,7 @@ pub enum ReferrerCheck {
 /// or a request to retry after releasing `.meridian/write.lock`.
 #[derive(Debug)]
 pub enum RemoveGuardOutcome {
-    Done(RemoveOutcome),
+    Done(Box<RemoveOutcome>),
     DriftRetry,
 }
 
@@ -3703,7 +3703,7 @@ pub fn remove_with_cache(
     supplied: Option<ResidentDoor<'_>>,
 ) -> Result<RemoveOutcome, Box<ErrorBody>> {
     match remove_with_guard(root, seq, args, rulesets, supplied, None)? {
-        RemoveGuardOutcome::Done(outcome) => Ok(outcome),
+        RemoveGuardOutcome::Done(outcome) => Ok(*outcome),
         RemoveGuardOutcome::DriftRetry => unreachable!("no resident guard: never retries"),
     }
 }
@@ -3797,14 +3797,14 @@ pub fn remove_with_guard(
     );
 
     if args.dry {
-        return Ok(RemoveGuardOutcome::Done(RemoveOutcome {
+        return Ok(RemoveGuardOutcome::Done(Box::new(RemoveOutcome {
             root_before,
             root_after: None,
             file_rev_before: current,
             committed: None,
             verdicts,
             dry: true,
-        }));
+        })));
     }
 
     fs::remove_file(root, fs_path).map_err(|e| io_to_wire(&e))?;
@@ -3824,14 +3824,14 @@ pub fn remove_with_guard(
     );
     // Under the flock, after the last fallible step — see `splice`.
     crate::seq::committed(seq, &flock, &committed);
-    Ok(RemoveGuardOutcome::Done(RemoveOutcome {
+    Ok(RemoveGuardOutcome::Done(Box::new(RemoveOutcome {
         root_before,
         root_after: Some(root_after),
         file_rev_before: current,
         committed: Some(committed),
         verdicts,
         dry: false,
-    }))
+    })))
 }
 
 /// Hash-domain file bytes for the referential check — list via
@@ -5648,6 +5648,10 @@ pub(crate) fn acquire_write_lock(
 /// WHICH tree a path is joined onto: a `root:`-bearing spelling at a write door
 /// is an address, never a corpus path, and is refused rather than creating a
 /// document no address can name (§4.2, D11).
+///
+/// # Errors
+/// Returns `bad_path` (`ErrorCode::BadPath`) if `path` violates §1 workspace
+/// confinement (absolute path, `.`/`..`/empty segment, or `root:` prefix).
 pub fn path_confined(root: &fs::WorkspaceRoot, path: &Path) -> Result<(), Box<ErrorBody>> {
     if !addr::confined(&path.0) {
         let mut e = ErrorBody::new(ErrorCode::BadPath);
