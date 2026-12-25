@@ -1272,6 +1272,73 @@ fn assess_scoped(
                     Err(other) => git_status = Some(Interval::CannotAsk(other.to_string())),
                 }
             }
+            // If an untracked path-matching decoy suppressed alias lookup in
+            // `resolution_candidates` and was just evicted above, run alias
+            // lookup now for any unresolved key with no indexed path match.
+            if git_status.is_none() {
+                let mut alias_fallback_keys = BTreeSet::new();
+                for rel in &unresolved {
+                    let key = model::link_key(rel);
+                    let has_indexed_path_match = candidates.iter().any(|cand| {
+                        names_page(&key, cand)
+                            && index_checked.get(cand.as_str()).copied().unwrap_or(false)
+                    });
+                    if !has_indexed_path_match {
+                        alias_fallback_keys.insert(key);
+                    }
+                }
+                if !alias_fallback_keys.is_empty() {
+                    let mut names = PageNames {
+                        root,
+                        domain,
+                        walked: None,
+                    };
+                    let declaring = names.declaring_aliases()?;
+                    let aliased: Vec<String> =
+                        pages_with_alias(&root.0, &declaring, &alias_fallback_keys)
+                            .map_err(|e| Fail::tool(format!("cannot read the corpus: {e}")))?;
+                    let to_check: Vec<String> = aliased
+                        .iter()
+                        .filter(|rel| !index_checked.contains_key(rel.as_str()))
+                        .cloned()
+                        .collect();
+                    if !to_check.is_empty() {
+                        let refs: Vec<&Path> = to_check.iter().map(Path::new).collect();
+                        match repo.index_blob_oids(&refs) {
+                            Ok(oids) => {
+                                for (rel, oid) in to_check.into_iter().zip(oids) {
+                                    index_checked.insert(rel, oid.is_some());
+                                }
+                            }
+                            Err(other) => git_status = Some(Interval::CannotAsk(other.to_string())),
+                        }
+                    }
+                    if git_status.is_none() {
+                        let indexed_aliased: BTreeSet<String> = aliased
+                            .into_iter()
+                            .filter(|rel| index_checked.get(rel).copied().unwrap_or(false))
+                            .collect();
+                        if !indexed_aliased.is_empty() {
+                            let mut alias_worktree = model::Docs::new();
+                            load_targets(
+                                root,
+                                domain,
+                                "",
+                                &indexed_aliased,
+                                &mut alias_worktree,
+                                &mut unserved,
+                            )?;
+                            overlay_targets(
+                                domain,
+                                &indexed_aliased,
+                                &div_map,
+                                &alias_worktree,
+                                &mut staged_docs,
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -2264,20 +2331,46 @@ fn recolor_indexed_holders_ambient(
     absent_in_index: &mut BTreeSet<String>,
     unindexed_targets: &mut BTreeSet<String>,
 ) -> Result<Result<BTreeMap<String, Vec<wire::PinRow>>, String>, Fail> {
+    // Read each indexed holder directly from its staged git blob OID so a
+    // concurrent worktree deletion/edit never drops its pins (and fail closed
+    // on missing blobs or non-UTF-8 holders).
+    let holder_list: Vec<String> = holders.iter().cloned().collect();
+    let mut holder_oids: Vec<&str> = Vec::with_capacity(holder_list.len());
+    for rel in &holder_list {
+        let Some(oid) = index_map.get(rel).and_then(Option::as_deref) else {
+            return Ok(Err(format!(
+                "indexed holder `{rel}` has no stage-0 blob oid while re-colouring staged pins"
+            )));
+        };
+        holder_oids.push(oid);
+    }
+    let blobs = match repo.blobs_at(&holder_oids) {
+        Ok(blobs) => blobs,
+        Err(fail) => {
+            return Ok(Err(format!(
+                "the object store could not read staged holder blobs: {fail}"
+            )));
+        }
+    };
     let mut unserved = BTreeMap::new();
     let mut holder_in_domain = model::Docs::new();
     let mut holder_excluded = model::Docs::new();
-    for rel in holders {
-        let bytes = match std::fs::read(root.0.join(rel)) {
-            Ok(bytes) => bytes,
-            Err(e) if is_absent(&e) => continue,
-            Err(e) => return Err(Fail::tool(format!("cannot read `{rel}`: {e}"))),
+    for (rel, blob) in holder_list.into_iter().zip(blobs) {
+        let Some(bytes) = blob else {
+            return Ok(Err(format!(
+                "staged holder `{rel}` blob is absent from the object store"
+            )));
         };
-        if domain.contains(Path::new(rel)) {
-            parse_scoped_doc(rel, bytes, &mut holder_in_domain, &mut unserved);
-        } else if let Ok(text) = String::from_utf8(bytes) {
-            let doc = model::build(text.clone(), syntax::parse(&text));
-            holder_excluded.insert(rel.clone(), std::sync::Arc::new(doc));
+        let Ok(text) = String::from_utf8(bytes) else {
+            return Ok(Err(format!(
+                "staged holder `{rel}` is not valid UTF-8 in the git index"
+            )));
+        };
+        let doc = std::sync::Arc::new(model::build(text.clone(), syntax::parse(&text)));
+        if domain.contains(Path::new(&rel)) {
+            holder_in_domain.insert(rel, doc);
+        } else {
+            holder_excluded.insert(rel, doc);
         }
     }
 
@@ -2352,12 +2445,65 @@ fn recolor_indexed_holders_ambient(
             }
         }
         let mut indexed_candidates = BTreeSet::new();
-        for rel in candidates {
-            if index_map.get(&rel).and_then(Option::as_deref).is_some() {
-                indexed_candidates.insert(rel);
-            } else if domain.contains(Path::new(&rel)) {
+        for rel in &candidates {
+            if index_map.get(rel).and_then(Option::as_deref).is_some() {
+                indexed_candidates.insert(rel.clone());
+            } else if domain.contains(Path::new(rel)) {
                 absent_in_index.insert(rel.clone());
-                unindexed_targets.insert(rel);
+                unindexed_targets.insert(rel.clone());
+            }
+        }
+        // If an untracked path-matching decoy suppressed alias lookup in
+        // `resolution_candidates` and was just evicted above, run alias lookup
+        // for any key that has no indexed path-matching candidate left.
+        let mut alias_fallback_keys = BTreeSet::new();
+        for rel in &need_resolve {
+            let key = model::link_key(rel);
+            let has_indexed_path_match =
+                indexed_candidates.iter().any(|cand| names_page(&key, cand));
+            if !has_indexed_path_match {
+                alias_fallback_keys.insert(key);
+            }
+        }
+        if !alias_fallback_keys.is_empty() {
+            let mut names = PageNames {
+                root,
+                domain,
+                walked: None,
+            };
+            let declaring = names.declaring_aliases()?;
+            let aliased = match pages_with_alias(&root.0, &declaring, &alias_fallback_keys) {
+                Ok(aliased) => aliased,
+                Err(err) => {
+                    return Ok(Err(format!(
+                        "cannot read alias frontmatter while re-colouring staged targets: {err}"
+                    )));
+                }
+            };
+            let alias_check: Vec<String> = aliased
+                .iter()
+                .filter(|rel| !index_map.contains_key(rel.as_str()))
+                .cloned()
+                .collect();
+            if !alias_check.is_empty() {
+                let refs: Vec<&Path> = alias_check.iter().map(Path::new).collect();
+                let oids = match repo.index_blob_oids(&refs) {
+                    Ok(oids) => oids,
+                    Err(fail) => {
+                        return Ok(Err(format!("the object store could not be asked: {fail}")));
+                    }
+                };
+                for (rel, oid) in alias_check.into_iter().zip(oids) {
+                    index_map.insert(rel, oid);
+                }
+            }
+            for rel in aliased {
+                if index_map.get(&rel).and_then(Option::as_deref).is_some() {
+                    indexed_candidates.insert(rel);
+                } else if domain.contains(Path::new(&rel)) {
+                    absent_in_index.insert(rel.clone());
+                    unindexed_targets.insert(rel);
+                }
             }
         }
         load_targets(

@@ -2360,6 +2360,7 @@ fn commit_gate_refuses_untracked_target_even_when_blob_exists_in_history() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn commit_gate_recolors_against_indexed_corpus_and_purges_removed_excluded_holders() {
     // 1. P1 #2 (false green) & P1 #2/#4 (false red on tracked fallback):
     //    `notes/a.md` pins basename `spec` (`archive/spec.md` is tracked).
@@ -2452,6 +2453,40 @@ fn commit_gate_recolors_against_indexed_corpus_and_purges_removed_excluded_holde
             out.status.code(),
             Some(0),
             "git rm --cached out-of-domain holder must not gate --commit-gate ({verb:?}): {}",
+            text(&out)
+        );
+    }
+
+    // 3. R2 P1 #1: an untracked path-matching decoy (`foo.md`) on disk must
+    //    NOT suppress alias fallback to a clean tracked page (`canonical.md`
+    //    declaring `aliases: [foo]`) in either unscoped or scoped commit-gate.
+    let s3 = Sandbox::new();
+    git(&s3.ws, &["init", "-q"]);
+    s3.write(
+        "canonical.md",
+        "---\naliases: [foo]\n---\n\n# Canonical\n\n## Rule\n\nv1\n",
+    );
+    commit_all(&s3.ws, "seed aliased canonical");
+    let pin_alias = s3.run(&["pin", "notes/a.md", "canonical.md#Canonical/Rule"]);
+    assert_eq!(pin_alias.status.code(), Some(0), "{}", text(&pin_alias));
+    let a3 = std::fs::read_to_string(s3.ws.join("notes/a.md")).expect("read a3");
+    let a3_alias = a3.replace("canonical", "foo");
+    assert_ne!(a3, a3_alias);
+    s3.write("notes/a.md", &a3_alias);
+    commit_all(&s3.ws, "pin by alias foo");
+
+    // Create untracked path-matching decoy `foo.md` on disk.
+    s3.write("foo.md", "# Decoy\n\n## Rule\n\nuntracked decoy\n");
+    common::reap_daemon(&s3.home, &s3.cache_home);
+    for verb in [
+        &["check", "--commit-gate"][..],
+        &["check", "--commit-gate", "--", "notes/a.md"],
+    ] {
+        let out = s3.run(verb);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "untracked path decoy must not suppress tracked alias fallback ({verb:?}): {}",
             text(&out)
         );
     }
