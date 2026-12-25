@@ -1,7 +1,5 @@
 //! DDL-enforced design validation gates (binding design §Validation).
 
-use std::collections::BTreeMap;
-
 use duckdb::Connection;
 use view::create_schema;
 
@@ -368,7 +366,7 @@ fn gate17_block_form_frontmatter_projects_its_items() {
 
     // Fail-closed still governs the shape the parser cannot read: an indented
     // non-item stops the walk, serving what it read and never a guess.
-    let mut nested = BTreeMap::new();
+    let mut nested = model::Docs::new();
     nested.insert(
         "nested.md".to_string(),
         doc("---\ntags:\n  - type/agent\n  nested:\n    - type/task\n---\n# H\n"),

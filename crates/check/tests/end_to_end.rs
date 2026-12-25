@@ -153,7 +153,7 @@ fn a_drifted_pin_still_reddens_after_the_journal_died() {
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let root = WorkspaceRoot(tmp.path().to_path_buf());
-    let docs: model::Docs = model::Docs::new();
+    let docs = model::Docs::new();
     let drifted = check::PinRow {
         src_path: "claim.md".to_string(),
         declared_ref: "source.md#S".to_string(),

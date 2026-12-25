@@ -10,7 +10,7 @@ fn corpus() -> (model::Docs, String) {
     let target = "# Page\n\n## Section\n\nthe pinned body\n";
     let decoy = "# Page\n\n## Section\n\nDIFFERENT bytes entirely\n";
 
-    let mut docs: model::Docs = model::Docs::new();
+    let mut docs = model::Docs::new();
     docs.insert("a/b.md".to_string(), doc(target));
     docs.insert("b.md".to_string(), doc(decoy));
 

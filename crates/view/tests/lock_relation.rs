@@ -3,8 +3,6 @@
 //! path spelled as `section.hpath` (`wire-contract.md` § A.11). A block the
 //! parser refuses projects no rows.
 
-use std::collections::BTreeMap;
-
 use lock::Selector::{Path, Properties};
 
 fn doc(raw: &str) -> std::sync::Arc<model::Document> {
@@ -59,7 +57,7 @@ fn one_pin_block() -> String {
 
 fn view() -> duckdb::Connection {
     let block = one_pin_block();
-    let mut ambient = BTreeMap::new();
+    let mut ambient = model::Docs::new();
     for (path, raw) in [
         ("effect.md", pinning_page()),
         (
@@ -82,7 +80,7 @@ fn view() -> duckdb::Connection {
     }
     // A mount the cross-root object names: the walk would colour through it;
     // the relation consults none.
-    let mut sessions = BTreeMap::new();
+    let mut sessions = model::Docs::new();
     sessions.insert("x.md".to_owned(), doc("# Top\n"));
     let root = addr::MountName::parse("sessions").expect("a name");
     let corpus = model::RootedCorpus::ambient(&ambient).with_root(root.clone(), &sessions);

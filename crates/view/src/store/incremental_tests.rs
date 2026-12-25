@@ -475,7 +475,7 @@ fn incremental_sync_matches_fresh_across_edits_aliases_renames_deletes_rooted_an
 #[allow(clippy::too_many_lines)]
 fn large_corpus_one_doc_append_is_o_changed_with_zero_corpus_scans() {
     const N: usize = 2_000;
-    let mut docs: model::Docs = model::Docs::new();
+    let mut docs = model::Docs::new();
     for i in 0..N {
         let path = format!("agents/a{i:05}/card.md");
         let raw = format!(
@@ -633,7 +633,7 @@ fn scale_bench_20k_docs() {
     use std::time::Instant;
 
     const N: usize = 20_000;
-    let mut docs: model::Docs = model::Docs::new();
+    let mut docs = model::Docs::new();
     for i in 0..N {
         let path = format!("agents/a{i:05}/card.md");
         let raw = format!(

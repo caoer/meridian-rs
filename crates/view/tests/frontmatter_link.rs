@@ -3,8 +3,6 @@
 //! (`wire-contract.md` § A.11). `link` stays body-only; `backlink` carries
 //! both kinds of edge.
 
-use std::collections::BTreeMap;
-
 fn doc(raw: &str) -> std::sync::Arc<model::Document> {
     std::sync::Arc::new(model::build(raw.to_string(), syntax::parse(raw)))
 }
@@ -34,7 +32,7 @@ view: \"[[TAGS.base]]\"
 ";
 
 fn view() -> duckdb::Connection {
-    let mut ambient = BTreeMap::new();
+    let mut ambient = model::Docs::new();
     for (path, raw) in [
         ("a/x.md", "# A x\n"),
         ("b/x.md", "# B x\n"),
@@ -53,7 +51,7 @@ fn view() -> duckdb::Connection {
     }
     // A mount the rooted target names: a body link would resolve through it;
     // a frontmatter link consults none.
-    let mut sessions = BTreeMap::new();
+    let mut sessions = model::Docs::new();
     sessions.insert("x.md".to_owned(), doc("# Sessions x\n"));
     let root = addr::MountName::parse("sessions").expect("a name");
     let corpus = model::RootedCorpus::ambient(&ambient).with_root(root.clone(), &sessions);

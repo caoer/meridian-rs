@@ -802,8 +802,8 @@ fn assess_scoped(
     }
 
     let mut unserved: BTreeMap<String, String> = BTreeMap::new();
-    let mut worktree_in_domain: model::Docs = model::Docs::new();
-    let mut excluded_holders: model::Docs = model::Docs::new();
+    let mut worktree_in_domain = model::Docs::new();
+    let mut excluded_holders = model::Docs::new();
     let mut declined_holders: Vec<String> = Vec::new();
     for rel in &worktree_holder_paths {
         let Ok(bytes) = std::fs::read(root.0.join(rel)) else {
@@ -1103,7 +1103,7 @@ fn assess_scoped(
         let Ok(mount_domain) = fs::domain::Domain::load(&mount_ws) else {
             continue;
         };
-        let mut docs: model::Docs = model::Docs::new();
+        let mut docs = model::Docs::new();
         let mut mount_unserved = BTreeMap::new();
         for rel in targets {
             if !mount_domain.contains(Path::new(rel)) {
