@@ -64,7 +64,13 @@ pub(crate) fn serve(
         let _finish = fs::caller::hold();
         crate::sql_op::with_appender(registry, ws, &engine, |append, complete| {
             crate::sql_op::sync_and_open_read(
-                registry, ws, append, caller_left, peer_pid, false, complete,
+                registry,
+                ws,
+                append,
+                caller_left,
+                peer_pid,
+                false,
+                complete,
             )
         })?
     };
