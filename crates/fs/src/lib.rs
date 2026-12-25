@@ -8136,6 +8136,33 @@ pub enum StagedEntry {
     Create(StagedCreate),
 }
 
+/// How many multi-file [`StagedSet::commit`] rename sequences are currently
+/// between their first rename and completion in this process.
+static ACTIVE_SET_COMMITS: AtomicUsize = AtomicUsize::new(0);
+
+/// Number of multi-file [`StagedSet::commit`] rename loops currently in flight
+/// in this process. Used by daemon shutdown (`end_commits`) so a planned stop
+/// never ends the process between two renames of a set.
+#[must_use]
+pub fn active_set_commits() -> usize {
+    ACTIVE_SET_COMMITS.load(Ordering::Acquire)
+}
+
+struct ActiveSetCommitGuard;
+
+impl ActiveSetCommitGuard {
+    fn enter() -> Self {
+        ACTIVE_SET_COMMITS.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for ActiveSetCommitGuard {
+    fn drop(&mut self) {
+        ACTIVE_SET_COMMITS.fetch_sub(1, Ordering::Release);
+    }
+}
+
 impl StagedSet {
     /// Assemble a [`StagedSet`] from caller-staged [`StagedEntry`] members in
     /// request order, reusing [`Self::commit`]'s per-member pre-rename verify
@@ -8189,6 +8216,7 @@ impl StagedSet {
             self.discard();
             return Err(conflict);
         }
+        let _active_set_commit = ActiveSetCommitGuard::enter();
         for i in 0..self.contents.len() {
             before_step(i);
             let member = &self.contents[i];
