@@ -964,7 +964,7 @@ pub(crate) fn compact(registry: &Registry, ws: &Path) -> Result<Compacted, Stopp
         .map_err(|e| Stopped::Failed(format!("cannot make {}: {e}", dir.display())))?;
     let file = dir.join(view::store::SQL_CACHE_FILENAME);
     let started = Instant::now();
-    let swapped = build(registry, ws, &file).and_then(|()| swap(registry, ws, &file));
+    let swapped = build(registry, ws, &file).and_then(|seq| swap(registry, ws, &file, seq));
     let _ = std::fs::remove_dir_all(&dir);
     crate::trim_allocator_throttled();
     let swap_took = swapped?;
@@ -989,7 +989,8 @@ fn still_served(registry: &Registry, ws: &Path) -> Result<Arc<WorkspaceEngine>, 
 }
 
 /// Cold-build `file` at the newest generation, then catch up, then close it.
-fn build(registry: &Registry, ws: &Path, file: &Path) -> Result<(), Stopped> {
+/// Returns the highest `engine.generation_seq()` appended to `file`.
+fn build(registry: &Registry, ws: &Path, file: &Path) -> Result<u64, Stopped> {
     let steady_limit = registry.sql_cache_limit();
     let build_limit = compact_memory_limit(steady_limit);
     let build_cap = compact_append_cap(steady_limit, build_limit);
@@ -1001,6 +1002,7 @@ fn build(registry: &Registry, ws: &Path, file: &Path) -> Result<(), Stopped> {
         hook(&built);
     }
     let mut at = None;
+    let mut synced_seq = 0u64;
     for _ in 0..=CATCH_UP {
         let engine = still_served(registry, ws)?;
         if at.as_deref() == Some(engine.at_fingerprint.0.as_str()) {
@@ -1010,6 +1012,7 @@ fn build(registry: &Registry, ws: &Path, file: &Path) -> Result<(), Stopped> {
             crate::sql_op::append_escalating_capped(registry, &mut built, build_cap, append)
         })
         .map_err(|e| Stopped::Failed(format!("the rebuild's append failed: {}", describe(&e))))?;
+        synced_seq = synced_seq.max(engine.generation_seq());
         at = Some(engine.at_fingerprint.0.clone());
         #[cfg(test)]
         if let Some(hook) = AFTER_COLD_BUILD.take() {
@@ -1045,7 +1048,7 @@ fn build(registry: &Registry, ws: &Path, file: &Path) -> Result<(), Stopped> {
             "the rebuild file did not close cleanly".to_owned(),
         ));
     }
-    Ok(())
+    Ok(synced_seq)
 }
 
 /// Swap `file` in for the handle open now, opening the cache if a
@@ -1055,7 +1058,7 @@ fn build(registry: &Registry, ws: &Path, file: &Path) -> Result<(), Stopped> {
 /// rename and reopen run under the handle map's lock as well, so the handle
 /// cannot be replaced, nor the file opened a second time, in between. Returns
 /// how long the swap itself took.
-fn swap(registry: &Registry, ws: &Path, file: &Path) -> Result<Duration, Stopped> {
+fn swap(registry: &Registry, ws: &Path, file: &Path, synced_seq: u64) -> Result<Duration, Stopped> {
     let give_up = Instant::now() + SWAP_GIVE_UP;
     loop {
         still_served(registry, ws)?;
@@ -1068,7 +1071,11 @@ fn swap(registry: &Registry, ws: &Path, file: &Path) -> Result<Duration, Stopped
             return match registry.while_open_sql_store(ws, &live, || store.swap_in(file)) {
                 None => Err(Stopped::Gone("the sql cache closed as the swap began")),
                 Some(Err(e)) => Err(Stopped::Failed(format!("the swap failed: {e}"))),
-                Some(Ok(())) => Ok(started.elapsed()),
+                Some(Ok(())) => {
+                    store.record_synced_seq(synced_seq);
+                    registry.record_sql_synced_seq(ws, synced_seq);
+                    Ok(started.elapsed())
+                }
             };
         }
         drop(store);
