@@ -471,4 +471,27 @@ mod tests {
             "earlier watched waiter must not be starved by a later unwatched waiter"
         );
     }
+
+    /// Round 5 Row 1: a write door with a spent (`Duration::ZERO`) budget must
+    /// still acquire a free memo even when another waiter is queued on the
+    /// stripe, and refuse with `WouldBlock` only when the mutex is actually
+    /// held.
+    #[test]
+    fn zero_budget_lock_within_acquires_free_memo_even_with_queued_waiter() {
+        let memo = Mutex::new(());
+        let _queued = crate::enqueue_parked_waiter_for_test(&memo);
+        assert!(
+            crate::lock_within(&memo, Some(Duration::ZERO)).is_ok(),
+            "free memo refused a zero-budget lock_within merely because a waiter was queued"
+        );
+        let _held = memo.lock().unwrap();
+        assert_eq!(
+            crate::lock_within(&memo, Some(Duration::ZERO))
+                .map(drop)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock,
+            "held memo must still refuse a zero-budget lock_within with WouldBlock"
+        );
+    }
 }
