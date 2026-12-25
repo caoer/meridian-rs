@@ -3333,6 +3333,11 @@ impl Registry {
         {
             return NamedReadFastPath::Engine { engine, head_root };
         }
+        // Hint the moved/new/removed path to the live feed without acquiring
+        // the memo lock so the background pass absorbs it promptly.
+        if let Some((_, Some(feed))) = self.published_memo(canonical) {
+            feed.note_dirty([rel]);
+        }
         NamedReadFastPath::Disk { engine, head_root }
     }
 

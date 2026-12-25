@@ -1803,7 +1803,13 @@ falling back to `engine.at_fingerprint`; kicking a single-flight background
 warm when a large batch is pending on the live feed and no rebuild is active)
 **before** reading any file bytes from disk. Sampling the head before the
 bytes forbids serving an older body under a newer root, so a guarded `put`
-carrying that root can never overwrite a concurrent write. The read then takes
+carrying that root cannot overwrite a concurrent door write; at commit under
+the write lock, a world-guarded write (`if_fingerprint` / `if_root` or a
+root-scoped `guards[]` entry) also compares each target's live on-disk leaf
+digest against the resident memo and absorbs an unabsorbed outside edit on
+that target before checking the world guard, refusing `fingerprint_mismatch`
+instead of overwriting it. A `read.named_disk` read also hints the named path
+to the live feed as dirty without acquiring the memo lock. The read then takes
 one of two zero-rebuild paths without waiting on the memo, a warm flight, or
 the whole-tree currency pass — even when the feed is in doubt or guard
 currency is not `Trusted`:

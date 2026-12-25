@@ -8712,4 +8712,144 @@ mod read_during_batch_apply_tests {
         );
         server.shutdown();
     }
+
+    /// Review round 1 P1 (058255b1): a world-guarded splice (`if_root` or
+    /// root-scoped `guards[]`, no `if_node_rev`) MUST NOT overwrite an
+    /// unabsorbed outside edit on its target record — even when the feed is
+    /// dead and another seat read the moved file via `read.named_disk`.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn world_guarded_splice_after_outside_edit_and_named_read_refuses_instead_of_clobbering() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = write_ws(
+            &tmp,
+            &[
+                ("x.md", "# X\n\nB1 initial\n"),
+                ("y.md", "# Y\n\nY1 initial\n"),
+            ],
+        );
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let reg = server.registry();
+        let sock = server.socket_path().to_path_buf();
+        reg.warm_or_build(&ws).unwrap();
+
+        // Fail the feed so outside edits are guaranteed to stay unabsorbed in
+        // the memo until the write door inspects live bytes under the flock.
+        reg.fail_feed(&ws);
+
+        // Seat A reads x.md -> (B1, R1).
+        let read_a = call(
+            &sock,
+            &ws,
+            &json!({"op": "read", "path": "x.md", "sections": [wire::ReadSel::parse("X")]}),
+        );
+        assert_eq!(read_a["ok"], json!(true), "{read_a}");
+        let r1 = read_a["body"]["fingerprint"].clone();
+
+        // Outside tool writes B3 directly to x.md.
+        std::fs::write(ws.join("x.md"), "# X\n\nB3 outside\n").unwrap();
+
+        // Seat B reads x.md via `read.named_disk`: sees B3, stamped R1.
+        let read_b = call(
+            &sock,
+            &ws,
+            &json!({"op": "read", "path": "x.md", "sections": [wire::ReadSel::parse("X")]}),
+        );
+        assert_eq!(read_b["ok"], json!(true), "{read_b}");
+        assert!(read_b.to_string().contains("B3 outside"), "{read_b}");
+        assert_eq!(read_b["body"]["fingerprint"], r1, "{read_b}");
+
+        // Seat A sends a whole-content splice with ONLY `if_root = R1` (no `if_node_rev`).
+        let clobber = call(
+            &sock,
+            &ws,
+            &json!({
+                "op": "splice",
+                "path": "x.md",
+                "if_root": r1,
+                "edits": [{
+                    "target": {"hpath": [{"h": "X"}]},
+                    "edit": {"put": {"at": "content", "text": "\nA clobber\n"}},
+                }],
+            }),
+        );
+        assert_eq!(
+            clobber["ok"],
+            json!(false),
+            "world-guarded splice must not overwrite unabsorbed outside edit: {clobber}"
+        );
+        assert_eq!(
+            clobber["error"]["code"],
+            json!("fingerprint_mismatch"),
+            "{clobber}"
+        );
+        assert!(
+            std::fs::read_to_string(ws.join("x.md"))
+                .unwrap()
+                .contains("B3 outside"),
+            "outside edit B3 must remain intact on disk"
+        );
+
+        // Re-reading x.md now stamps the absorbed head R2, and a splice with R2 commits.
+        let r2 = clobber["error"]["actual"].clone();
+        assert_ne!(r2, r1);
+        let reread = call(&sock, &ws, &json!({"op": "read", "path": "x.md"}));
+        assert_eq!(reread["ok"], json!(true), "{reread}");
+        assert_eq!(reread["body"]["fingerprint"], r2, "{reread}");
+        let fresh_put = call(
+            &sock,
+            &ws,
+            &json!({
+                "op": "splice",
+                "path": "x.md",
+                "if_root": r2,
+                "edits": [{
+                    "target": {"hpath": [{"h": "X"}]},
+                    "edit": {"match": {"old": "B3 outside", "new": "B4 after resync"}},
+                }],
+            }),
+        );
+        assert_eq!(fresh_put["ok"], json!(true), "{fresh_put}");
+        let r3 = fresh_put["body"]["fingerprint_after"].clone();
+
+        // Same protection for root-scoped `guards[]` and `splice_set`.
+        std::fs::write(ws.join("y.md"), "# Y\n\nY2 outside\n").unwrap();
+        let set_clobber = call(
+            &sock,
+            &ws,
+            &json!({
+                "op": "splice",
+                "guards": [{"fingerprint": r3}],
+                "files": [
+                    {
+                        "path": "x.md",
+                        "edits": [{
+                            "target": {"hpath": [{"h": "X"}]},
+                            "edit": {"put": {"at": "content", "text": "\nX clobber\n"}},
+                        }],
+                    },
+                    {
+                        "path": "y.md",
+                        "edits": [{
+                            "target": {"hpath": [{"h": "Y"}]},
+                            "edit": {"put": {"at": "content", "text": "\nY clobber\n"}},
+                        }],
+                    },
+                ],
+            }),
+        );
+        assert_eq!(set_clobber["ok"], json!(false), "{set_clobber}");
+        assert_eq!(
+            set_clobber["error"]["code"],
+            json!("fingerprint_mismatch"),
+            "{set_clobber}"
+        );
+        assert!(
+            std::fs::read_to_string(ws.join("y.md"))
+                .unwrap()
+                .contains("Y2 outside"),
+            "outside edit Y2 must remain intact on disk"
+        );
+        server.shutdown();
+    }
 }
