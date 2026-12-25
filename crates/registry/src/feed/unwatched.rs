@@ -144,6 +144,8 @@ pub(super) struct Looks {
     #[cfg(test)]
     dir_delay: Mutex<Option<Duration>>,
     #[cfg(test)]
+    pause_before_read_dir: PauseGate,
+    #[cfg(test)]
     pause_after_listing: PauseGate,
 }
 
@@ -265,9 +267,31 @@ impl Looks {
 struct Listing {
     /// Monotonic cross-thread order stamped before [`Listing::of`] lists disk.
     started_at: fs::ObservationOrder,
+    /// Monotonic cross-thread order stamped after [`Listing::of`] finishes
+    /// listing disk (`finished_at >= started_at`).
+    finished_at: fs::ObservationOrder,
     files: BTreeMap<PathBuf, File>,
     /// Directories that refused to be listed or searched.
     shut: BTreeSet<PathBuf>,
+}
+
+/// Drained unwatched-directory listings carried across an unlocked take-and-apply
+/// so prefix notes land only on a whole apply, `CommitPathsOutcome::Retry` can
+/// re-compare against a post-sweep memo, and `PendingRollback` can restore
+/// them into `unwatched.looked` on `WouldBlock` or early return.
+#[derive(Debug, Default)]
+pub(crate) struct UnwatchedLooked(BTreeMap<PathBuf, Arc<Listing>>);
+
+impl UnwatchedLooked {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn note_prefixes(&self, memo: &mut fs::DomainCache) {
+        for (rel, listing) in &self.0 {
+            memo.note_concurrent_prefix_window(rel, listing.started_at, listing.finished_at);
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -407,6 +431,7 @@ impl WorkspaceFeed {
                 &warm,
                 Some(deadline),
                 dir_delay,
+                Some(&self.unwatched.pause_before_read_dir),
             );
             #[cfg(not(test))]
             let res = Listing::of(workspace, &rel, now, before, &warm, Some(deadline));
@@ -470,33 +495,17 @@ impl WorkspaceFeed {
         !self.lock_state().unwatched.looked.is_empty()
     }
 
-    /// Compare the latest looks with `memo` and enter every member that
-    /// differs: listed with other bytes, listed and not held, held and not
-    /// listed. Returns the checked `(prefix, started_at)` pairs so the caller
-    /// calls [`fs::DomainCache::note_concurrent_prefix_observed_at`] only after
-    /// the accompanying take is clean or applied whole — never when an open
-    /// doubt, cap overflow, or early apply escalation drops `differ`. On a cold
-    /// memo with an unlocked sweep in flight, noting a fresh event loss keeps
-    /// the first sweep's commit untrusted. The caller holds the memo lock and
-    /// takes next.
-    pub(crate) fn enter_unlisted(
+    /// Compare `looked` with `memo` and collect every member that differs:
+    /// listed with other bytes, listed and not held, held and not listed, plus
+    /// `meridian/domain.md` when under a looked prefix and out of step with
+    /// `memo.overlay_scope()`.
+    fn diff_looked_map(
         &self,
-        memo: &mut fs::DomainCache,
-    ) -> Vec<(PathBuf, fs::ObservationOrder)> {
-        let looked = std::mem::take(&mut self.lock_state().unwatched.looked);
-        if looked.is_empty() {
-            return Vec::new();
-        }
-        if memo.overlay_scope().is_err() {
-            if memo.sweep_in_flight() {
-                memo.feed_gen().note_loss("cold-sweep-unwatched-look");
-            }
-            return Vec::new();
-        }
+        memo: &fs::DomainCache,
+        looked: &BTreeMap<PathBuf, Arc<Listing>>,
+    ) -> Vec<PathBuf> {
         let mut differ: Vec<PathBuf> = Vec::new();
-        let mut checked: Vec<(PathBuf, fs::ObservationOrder)> = Vec::with_capacity(looked.len());
-        for (rel, listing) in &looked {
-            checked.push((rel.clone(), listing.started_at));
+        for (rel, listing) in looked {
             let gone = |member: &PathBuf| {
                 let file = listing.files.get(member);
                 file.is_none_or(|file| file.leaf == Leaf::None)
@@ -527,20 +536,77 @@ impl WorkspaceFeed {
                 }
             }
         }
+        differ
+    }
+
+    /// Re-compare previously drained unwatched listings against a newer `memo`
+    /// (for example after an older unlocked floor sweep committed during
+    /// `apply_paths_unlocked_inner`'s off-lock reads).
+    pub(crate) fn diff_looked_against_memo(
+        &self,
+        memo: &fs::DomainCache,
+        looked: &UnwatchedLooked,
+    ) -> Vec<PathBuf> {
+        self.diff_looked_map(memo, &looked.0)
+    }
+
+    /// Restore drained unwatched listings back into `unwatched.looked` on
+    /// `PendingRollback` (`WouldBlock`, caller departure, or
+    /// `skip_on_pending_loss`) without overwriting any newer look already
+    /// queued for the same prefix.
+    pub(crate) fn restore_unwatched_looked(&self, looked: UnwatchedLooked) {
+        if looked.0.is_empty() {
+            return;
+        }
+        let mut s = self.lock_state();
+        for (rel, listing) in looked.0 {
+            let keep_existing = s
+                .unwatched
+                .looked
+                .get(&rel)
+                .is_some_and(|existing| existing.started_at >= listing.started_at);
+            if !keep_existing {
+                s.unwatched.looked.insert(rel, listing);
+            }
+        }
+    }
+
+    /// Compare the latest looks with `memo` and enter every member that
+    /// differs: listed with other bytes, listed and not held, held and not
+    /// listed. Returns the drained [`UnwatchedLooked`] so the caller calls
+    /// [`UnwatchedLooked::note_prefixes`] only after the accompanying take is
+    /// clean or applied whole — never when an open doubt, cap overflow, or
+    /// early apply escalation drops `differ` — while retaining the listings
+    /// across off-lock reads for `CommitPathsOutcome::Retry` and
+    /// `PendingRollback`. On a cold memo with an unlocked sweep in flight,
+    /// noting a fresh event loss keeps the first sweep's commit untrusted. The
+    /// caller holds the memo lock and takes next in the same hold.
+    pub(crate) fn enter_unlisted(&self, memo: &mut fs::DomainCache) -> UnwatchedLooked {
+        let looked = std::mem::take(&mut self.lock_state().unwatched.looked);
+        if looked.is_empty() {
+            return UnwatchedLooked::default();
+        }
+        if memo.overlay_scope().is_err() {
+            if memo.sweep_in_flight() {
+                memo.feed_gen().note_loss("cold-sweep-unwatched-look");
+            }
+            return UnwatchedLooked::default();
+        }
+        let differ = self.diff_looked_map(memo, &looked);
         if !differ.is_empty() {
             let mut s = self.lock_state();
             if s.doubt.is_some() {
-                return Vec::new();
+                return UnwatchedLooked::default();
             }
             for path in &differ {
                 s.insert(path);
             }
             self.sync.answer_parked(&s);
             if s.doubt.is_some() {
-                return Vec::new();
+                return UnwatchedLooked::default();
             }
         }
-        checked
+        UnwatchedLooked(looked)
     }
 
     /// Whether the workspace root itself is unwatched: the watch on it was
@@ -607,6 +673,22 @@ impl WorkspaceFeed {
             .dir_delay
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = delay;
+    }
+
+    /// Test seam: park `Listing::of` once right after stamping `started_at`
+    /// and before calling `read_dir`, so a test can interleave an unlocked
+    /// floor sweep inside the look's `[started_at, finished_at]` window.
+    #[cfg(test)]
+    pub(crate) fn set_pause_before_read_dir(
+        &self,
+        arrived: std::sync::mpsc::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    ) {
+        *self
+            .unwatched
+            .pause_before_read_dir
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some((arrived, release));
     }
 
     /// Test seam: park `look_at_unwatched` once after listing all owed
@@ -742,12 +824,22 @@ impl Listing {
         warm: &BTreeMap<PathBuf, File>,
         deadline: Option<Instant>,
         #[cfg(test)] dir_delay: Option<Duration>,
+        #[cfg(test)] pause_before_read_dir: Option<&PauseGate>,
     ) -> Result<Listing, Listing> {
+        let started_at = fs::ObservationOrder::now();
         let mut listing = Listing {
-            started_at: fs::ObservationOrder::now(),
+            started_at,
+            finished_at: started_at,
             files: BTreeMap::new(),
             shut: BTreeSet::new(),
         };
+        #[cfg(test)]
+        if let Some((arrived, release)) = pause_before_read_dir
+            .and_then(|gate| gate.lock().unwrap_or_else(PoisonError::into_inner).take())
+        {
+            let _ = arrived.send(());
+            let _ = release.recv();
+        }
         let mut stack = vec![rel.to_path_buf()];
         while let Some(dir) = stack.pop() {
             if deadline.is_some_and(|d| Instant::now() >= d) {
@@ -809,6 +901,7 @@ impl Listing {
                 }
             }
         }
+        listing.finished_at = fs::ObservationOrder::now();
         Ok(listing)
     }
 
@@ -977,6 +1070,7 @@ mod tests {
                     &empty,
                     None,
                     None,
+                    None,
                 )
                 .unwrap()
             };
@@ -1015,7 +1109,9 @@ mod tests {
             let empty = BTreeMap::new();
             let look = |before: Option<&Arc<Listing>>| {
                 let before = before.map(Arc::as_ref);
-                Arc::new(Listing::of(tmp.path(), late, None, before, &empty, None, None).unwrap())
+                Arc::new(
+                    Listing::of(tmp.path(), late, None, before, &empty, None, None, None).unwrap(),
+                )
             };
             let mut s = FeedState::default();
             let index = Arc::new(fs::domain::build_fallback_index(&root, &old));
@@ -1092,6 +1188,7 @@ mod tests {
             &empty,
             Some(deadline),
             None,
+            None,
         )
         .expect_err("first look must time out after two files");
         let saved = partial.files.len();
@@ -1119,6 +1216,7 @@ mod tests {
             Some(i128::MAX),
             None,
             &warm,
+            None,
             None,
             None,
         )
@@ -1157,6 +1255,7 @@ mod tests {
                     before,
                     warm,
                     end,
+                    None,
                     None,
                 )
             };

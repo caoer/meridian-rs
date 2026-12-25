@@ -1527,9 +1527,34 @@ pub struct SweepCleanup {
 #[derive(Debug, Clone, Copy)]
 struct PrefixOverlay {
     prefix_seq: u64,
-    /// When the check began observing disk. Only sweeps prepared strictly
-    /// earlier (`out.started_order < observed_at`) defer this prefix.
-    observed_at: ObservationOrder,
+    /// When the check began observing disk. Sweeps prepared strictly earlier
+    /// (`out.started_order < started_at`) suppress this prefix.
+    started_at: ObservationOrder,
+    /// When the check finished observing disk (`finished_at >= started_at`).
+    /// Sweeps prepared in `[started_at, finished_at)` overlapped the check:
+    /// they keep their reads and mark `Untrusted` via an overlap loss. Sweeps
+    /// prepared at or after `finished_at` ignore this entry.
+    finished_at: ObservationOrder,
+}
+
+/// Concurrent prefix notes relative to a sweep's `started_order`.
+struct RecentPrefixes {
+    /// Prefixes observed strictly after `sweep_started` (`sweep_started < started_at`):
+    /// suppressed on commit.
+    suppress: std::collections::BTreeSet<PathBuf>,
+    /// Prefixes whose observation window overlapped `sweep_started`
+    /// (`started_at <= sweep_started < finished_at`): sweep keeps its reads
+    /// and notes `unwatched-look-overlapped-sweep` so guard currency stays
+    /// `Untrusted`.
+    overlapped: std::collections::BTreeSet<PathBuf>,
+}
+
+/// Event loss a sweep commit must record because of concurrent prefix notes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SweepPrefixLoss {
+    None,
+    ScopeChange,
+    OverlappedLook,
 }
 
 /// What the memo took from the disk itself while sweeps ran, each with the
@@ -2566,7 +2591,7 @@ impl DomainCache {
             self.recent_overlays_since(snap.mut_seq, snap.prefix_seq, snap.started_order);
         self.release_sweep_guard(snap.guard);
         match overlaid {
-            Some(overlaid) if overlaid.prefixes.is_empty() => {
+            Some((overlaid, false)) if overlaid.prefixes.is_empty() => {
                 UnlockedApplyDiff::ConcurrentPaths(overlaid.paths)
             }
             _ => UnlockedApplyDiff::Invalidated {
@@ -2706,7 +2731,7 @@ impl DomainCache {
             return Ok((SweepCommit::Retry, cleanup));
         }
 
-        let Some((skip, scope_prefix_loss)) = self.plan_sweep_skip(&out) else {
+        let Some((skip, prefix_loss)) = self.plan_sweep_skip(&out) else {
             let cleanup = SweepCleanup {
                 _old_dirs: Some(out.fresh_dirs),
             };
@@ -2729,8 +2754,14 @@ impl DomainCache {
         }
         self.scope_seen = Some(out.scope);
         self.acked_losses = self.acked_losses.max(out.losses_at_start);
-        if scope_prefix_loss {
-            self.feed.note_loss("scope-change-sweep-concurrent-prefix");
+        match prefix_loss {
+            SweepPrefixLoss::None => {}
+            SweepPrefixLoss::ScopeChange => {
+                self.feed.note_loss("scope-change-sweep-concurrent-prefix");
+            }
+            SweepPrefixLoss::OverlappedLook => {
+                self.feed.note_loss("unwatched-look-overlapped-sweep");
+            }
         }
         self.restored_unobserved = false;
         self.committed_sweep_start_seq = self.committed_sweep_start_seq.max(out.sweep_start_seq);
@@ -2861,37 +2892,57 @@ impl DomainCache {
 
     /// Record that everything under `prefix` has been checked against the disk
     /// while an unlocked floor sweep is in flight, under the memo lock.
-    /// Equivalent to [`Self::note_concurrent_prefix_observed_at`] stamped now.
+    /// Equivalent to [`Self::note_concurrent_prefix_window`] stamped now.
     pub fn note_concurrent_prefix(&mut self, prefix: &Path) {
-        self.note_concurrent_prefix_observed_at(prefix, ObservationOrder::now());
+        let now = ObservationOrder::now();
+        self.note_concurrent_prefix_window(prefix, now, now);
     }
 
-    /// Record that everything under `prefix` was observed on disk starting at
-    /// `observed_at` while an unlocked floor sweep is in flight: the members
-    /// held there are verified and the files on disk there absorbed, each by
-    /// its own path. Only sweeps prepared strictly earlier
-    /// (`started_order < observed_at`) defer `prefix` to this check; a look
-    /// that began before an active sweep never suppresses fresher reads from
-    /// that sweep. Called only after the accompanying take lands whole. No-op
-    /// when no unlocked sweep is active, on a memo with no observation, or when
-    /// `observed_at` predates every active unlocked sweep.
+    /// Record an instantaneous prefix observation stamped at `observed_at`.
+    /// Equivalent to `note_concurrent_prefix_window(prefix, observed_at, observed_at)`.
     pub fn note_concurrent_prefix_observed_at(
         &mut self,
         prefix: &Path,
         observed_at: ObservationOrder,
     ) {
+        self.note_concurrent_prefix_window(prefix, observed_at, observed_at);
+    }
+
+    /// Record that everything under `prefix` was observed on disk across
+    /// `[started_at, finished_at]` while an unlocked floor sweep is in flight:
+    /// - Sweeps prepared strictly earlier (`started_order < started_at`)
+    ///   suppress `prefix` on commit.
+    /// - Sweeps prepared inside the overlapping window
+    ///   (`started_at <= started_order < finished_at`) keep their reads (never
+    ///   dropping newer writes the check missed) and note
+    ///   `unwatched-look-overlapped-sweep` so guard currency stays `Untrusted`.
+    /// - Sweeps prepared at or after `finished_at` ignore this note and commit
+    ///   `Trusted`.
+    ///
+    /// Called only after the accompanying take lands whole. No-op when no
+    /// unlocked sweep is active, on a memo with no observation, or when
+    /// `finished_at` does not extend past the oldest active unlocked sweep.
+    pub fn note_concurrent_prefix_window(
+        &mut self,
+        prefix: &Path,
+        started_at: ObservationOrder,
+        finished_at: ObservationOrder,
+    ) {
+        let finished_at = finished_at.max(started_at);
         if !self.sweep_in_flight()
             || self.scope_seen.is_none()
-            || observed_at <= self.sweep_window_oldest_order
+            || finished_at <= self.sweep_window_oldest_order
         {
             return;
         }
-        if self
-            .recent_overlays
-            .prefixes
-            .get(prefix)
-            .is_some_and(|existing| existing.observed_at >= observed_at)
-        {
+        if let Some(existing) = self.recent_overlays.prefixes.get_mut(prefix) {
+            if existing.started_at >= started_at && existing.finished_at >= finished_at {
+                return;
+            }
+            self.prefix_seq += 1;
+            existing.prefix_seq = self.prefix_seq;
+            existing.started_at = existing.started_at.max(started_at);
+            existing.finished_at = existing.finished_at.max(finished_at);
             return;
         }
         self.prefix_seq += 1;
@@ -2903,7 +2954,8 @@ impl DomainCache {
             prefix.to_path_buf(),
             PrefixOverlay {
                 prefix_seq: self.prefix_seq,
-                observed_at,
+                started_at,
+                finished_at,
             },
         );
     }
@@ -2956,20 +3008,26 @@ impl DomainCache {
         &self,
         since_prefix: u64,
         sweep_started: ObservationOrder,
-    ) -> Option<std::collections::BTreeSet<PathBuf>> {
+    ) -> Option<RecentPrefixes> {
         if since_prefix < self.evicted_prefix_seq {
             return None;
         }
-        Some(
-            self.recent_overlays
-                .prefixes
-                .iter()
-                .filter(|(_, entry)| {
-                    entry.prefix_seq > since_prefix && entry.observed_at > sweep_started
-                })
-                .map(|(path, _)| path.clone())
-                .collect(),
-        )
+        let mut suppress = std::collections::BTreeSet::new();
+        let mut overlapped = std::collections::BTreeSet::new();
+        for (path, entry) in &self.recent_overlays.prefixes {
+            if entry.prefix_seq <= since_prefix {
+                continue;
+            }
+            if sweep_started < entry.started_at {
+                suppress.insert(path.clone());
+            } else if sweep_started < entry.finished_at {
+                overlapped.insert(path.clone());
+            }
+        }
+        Some(RecentPrefixes {
+            suppress,
+            overlapped,
+        })
     }
 
     fn recent_overlays_since(
@@ -2977,11 +3035,11 @@ impl DomainCache {
         since_mut: u64,
         since_prefix: u64,
         sweep_started: ObservationOrder,
-    ) -> Option<Overlaid> {
+    ) -> Option<(Overlaid, bool)> {
         if since_mut < self.evicted_mut_seq {
             return None;
         }
-        let prefixes = self.recent_prefixes_since(since_prefix, sweep_started)?;
+        let recent = self.recent_prefixes_since(since_prefix, sweep_started)?;
         let paths = self
             .recent_overlays
             .paths
@@ -2989,41 +3047,59 @@ impl DomainCache {
             .filter(|(_, seq)| **seq > since_mut)
             .map(|(path, _)| path.clone())
             .collect();
-        Some(Overlaid { paths, prefixes })
+        let overlapped = !recent.overlapped.is_empty();
+        Some((
+            Overlaid {
+                paths,
+                prefixes: recent.suppress,
+            },
+            overlapped,
+        ))
     }
 
     /// Plan which leaves `out` must skip on commit, or return `None` to ask the
-    /// caller to retry. The second element is `true` when a scope-changing
-    /// sweep commits whole despite a concurrent prefix check touching its diff,
-    /// so guard currency stays untrusted for one follow-up same-scope sweep
-    /// instead of retrying into `WouldBlock` on quiet unwatched looks.
-    fn plan_sweep_skip(&self, out: &RootSweepOutput) -> Option<(Option<Overlaid>, bool)> {
+    /// caller to retry. The second element names any event loss that must keep
+    /// guard currency `Untrusted` for one follow-up same-scope warm sweep:
+    /// - `ScopeChange` when a scope-changing sweep commits whole after meeting
+    ///   any noted prefix (or prefix-map eviction), avoiding `Retry`/`WouldBlock`
+    ///   livelock while preventing silent drops under scope widening;
+    /// - `OverlappedLook` when a same-scope sweep overlapped a concurrent
+    ///   prefix observation window `[started_at, finished_at)`.
+    fn plan_sweep_skip(
+        &self,
+        out: &RootSweepOutput,
+    ) -> Option<(Option<Overlaid>, SweepPrefixLoss)> {
         if self.mut_seq == out.mut_seq && self.prefix_seq == out.prefix_seq {
-            return Some((None, false));
+            return Some((None, SweepPrefixLoss::None));
         }
         if self.scope_seen.as_ref() == Some(&out.scope) {
             return self
                 .recent_overlays_since(out.mut_seq, out.prefix_seq, out.started_order)
-                .map(|overlaid| (Some(overlaid), false));
+                .map(|(overlaid, overlapped)| {
+                    let skip = if overlaid.paths.is_empty() && overlaid.prefixes.is_empty() {
+                        None
+                    } else {
+                        Some(overlaid)
+                    };
+                    let loss = if overlapped {
+                        SweepPrefixLoss::OverlappedLook
+                    } else {
+                        SweepPrefixLoss::None
+                    };
+                    (skip, loss)
+                });
         }
         if self.mut_seq != out.mut_seq {
             return None;
         }
-        let needs_loss = match self.recent_prefixes_since(out.prefix_seq, out.started_order) {
-            None => true,
-            Some(prefixes) => {
-                !prefixes.is_empty()
-                    && (out.vanished.iter().any(|rel| holds_prefix(&prefixes, rel))
-                        || out.moved.iter().any(|(rel, entry)| {
-                            holds_prefix(&prefixes, rel)
-                                && self
-                                    .leaves
-                                    .get(rel)
-                                    .is_none_or(|old| old.digest != entry.digest)
-                        }))
+        let loss = match self.recent_prefixes_since(out.prefix_seq, out.started_order) {
+            None => SweepPrefixLoss::ScopeChange,
+            Some(recent) if !recent.suppress.is_empty() || !recent.overlapped.is_empty() => {
+                SweepPrefixLoss::ScopeChange
             }
+            Some(_) => SweepPrefixLoss::None,
         };
-        Some((None, needs_loss))
+        Some((None, loss))
     }
 
     /// The served fold of the current resident state (merkle-spec §6.8): the
@@ -12907,8 +12983,9 @@ mod stable_trust_tests {
         let disk = crate::domain_snapshot(&root).unwrap().1;
         assert!(matches!(committed, crate::SweepCommit::Committed(r) if r == disk));
 
-        // 3. Scope-changing sweep with quiet prefix note commits Trusted on
-        // attempt 1 without Retry.
+        // 3. Scope-changing sweep that meets any noted prefix commits on
+        // attempt 1 without Retry, and marks Untrusted via a loss so one
+        // follow-up same-scope sweep settles any file newly admitted under it.
         std::fs::create_dir_all(root.0.join("meridian")).unwrap();
         std::fs::write(
             root.0.join("meridian/domain.md"),
@@ -12921,7 +12998,7 @@ mod stable_trust_tests {
         memo.note_concurrent_prefix(Path::new("d"));
         let committed = memo.try_commit_root_sweep(out).unwrap();
         assert!(matches!(committed, crate::SweepCommit::Committed(_)));
-        assert_eq!(memo.pending_losses(), 0);
+        assert_eq!(memo.pending_losses(), 1);
 
         // 4. Scope-changing sweep whose diff touches a leaf under a noted
         // prefix commits whole (no Retry) and marks Untrusted via a loss.
@@ -12937,6 +13014,86 @@ mod stable_trust_tests {
         let committed = memo.try_commit_root_sweep(out).unwrap();
         assert!(matches!(committed, crate::SweepCommit::Committed(_)));
         assert_eq!(memo.pending_losses(), 1);
+
+        // 5. Overlapping prefix window `[started_at, finished_at]` around a
+        // same-scope sweep keeps the sweep's newer reads and marks Untrusted.
+        std::fs::write(root.0.join("meridian/domain.md"), "---\nignore: []\n---\n").unwrap();
+        memo.root(&root).unwrap();
+        let look_started = crate::ObservationOrder::now();
+        std::fs::write(root.0.join("d/overlap.md"), "# Overlap\n").unwrap();
+        let s_overlap = memo
+            .prepare_root_sweep(&root, crate::domain::Scope::load(&root).unwrap())
+            .run(&root)
+            .unwrap();
+        let look_finished = crate::ObservationOrder::now();
+        memo.note_concurrent_prefix_window(Path::new("d"), look_started, look_finished);
+        let committed = memo.try_commit_root_sweep(s_overlap).unwrap();
+        assert!(matches!(committed, crate::SweepCommit::Committed(_)));
+        assert_eq!(memo.pending_losses(), 1);
+        assert!(memo.fold_at(Path::new("d/overlap.md")).is_ok());
+
+        // 6. Updating an already-present prefix at `RECENT_OVERLAY_CAP` updates
+        // in place without clearing the map or bumping `evicted_prefix_seq`.
+        memo.root(&root).unwrap();
+        let hold = memo.prepare_root_sweep(&root, crate::domain::Scope::load(&root).unwrap());
+        let evicted_before = memo.evicted_prefix_seq;
+        for i in 0..crate::RECENT_OVERLAY_CAP {
+            memo.note_concurrent_prefix(Path::new(&format!("p{i}")));
+        }
+        assert_eq!(memo.evicted_prefix_seq, evicted_before);
+        memo.note_concurrent_prefix(Path::new("p0"));
+        assert_eq!(
+            memo.evicted_prefix_seq, evicted_before,
+            "in-place prefix update at cap must not clear the map"
+        );
+        drop(hold);
+    }
+
+    /// A scope-widening floor sweep that walked an empty newly-admitted
+    /// directory before a file arrived there and a concurrent prefix note ran
+    /// (without bumping `mut_seq` because `old_scope` filtered the file out)
+    /// must still commit `new_scope` on attempt 1 (no livelock) AND mark
+    /// `Untrusted` via a loss so one same-scope warm sweep absorbs the new file.
+    #[test]
+    fn scope_widening_sweep_with_concurrent_prefix_note_stays_untrusted() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = WorkspaceRoot(dir.path().canonicalize().unwrap());
+        std::fs::create_dir_all(root.0.join("d")).unwrap();
+        std::fs::create_dir_all(root.0.join("meridian")).unwrap();
+        std::fs::write(root.0.join("a.md"), "# A\n").unwrap();
+        std::fs::write(
+            root.0.join("meridian/domain.md"),
+            "---\nignore:\n  - \"d/**\"\n---\n",
+        )
+        .unwrap();
+
+        let mut memo = DomainCache::default();
+        memo.root(&root).unwrap();
+
+        // Widen scope to admit `d/**` while `d/` is still empty.
+        std::fs::write(root.0.join("meridian/domain.md"), "---\nignore: []\n---\n").unwrap();
+        memo.feed_gen().note_loss("domain_config");
+        let new_scope = crate::domain::Scope::load(&root).unwrap();
+        let out = memo
+            .prepare_root_sweep(&root, new_scope)
+            .run(&root)
+            .unwrap();
+
+        // `d/new.md` arrives after the sweep walked empty `d/`; under old_scope
+        // `set_overlay_leaf` / `enter_unlisted` filters it out (`mut_seq`
+        // unchanged), leaving only the concurrent prefix note on `d`.
+        std::fs::write(root.0.join("d/new.md"), "# New\n").unwrap();
+        memo.note_concurrent_prefix(Path::new("d"));
+
+        let committed = memo.try_commit_root_sweep(out).unwrap();
+        assert!(
+            matches!(committed, crate::SweepCommit::Committed(_)),
+            "scope-widening sweep must still commit whole on attempt 1 without Retry"
+        );
+        assert!(
+            memo.pending_losses() > 0,
+            "scope-widening sweep that met a noted prefix must stay Untrusted so a same-scope warm sweep absorbs d/new.md"
+        );
     }
 
     #[test]
