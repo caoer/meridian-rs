@@ -43,6 +43,10 @@ use wire::{
     ResponseBody, Root, SecRef, Severity, Span, Verdict, WouldCorruptFamily,
 };
 
+mod replicate;
+
+pub use replicate::{ReplicateArgs, ReplicateOutcome, replicate, replicate_response};
+
 use crate::read::{ambiguous, to_model_ref};
 use crate::{bad_request, load_doc};
 
@@ -8852,6 +8856,7 @@ pub fn assemble_delta(
         effects: Vec::new(),
         rescope: None,
         overflow: None,
+        replicated: false,
     }
 }
 
