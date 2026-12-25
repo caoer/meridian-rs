@@ -699,20 +699,36 @@ engine-side.
   - *Cost.* One listing per directory and one `stat` per file under the
     unwatched directories, per barrier, plus the bytes of each file that
     changed since the last look or is younger than 2 s. It
-    grows with the unwatched part of the tree, not with the workspace. A
-    watch refused at the limit opens no doubt of its own, so it sends no
-    answer to the floor. Where the workspace root itself is in the set, a look
-    would be the whole sweep: the barrier answers unproven at once and the
-    floor answers, until the root is armed again, which is a missed-event
-    once. A kernel queue overflow puts the root there: the lost events can
-    hold a directory's create, which nobody then armed, so the tree is walked
-    and armed again before the feed vouches for any of it.
+    grows with the unwatched part of the tree, not with the workspace. The
+    look shares the barrier's deadline — both waiting for an in-flight look
+    and walking the unwatched directories. If the deadline expires before the
+    look finishes, settled digests already read are kept apart from the last
+    finished look so a cold look longer than the barrier timeout warms
+    incrementally across barriers without tainting plane comparisons, and the
+    barrier answers `Unproven` without opening a doubt or cookie holdoff, so a
+    probe under the write flock (`DETECT_CADENCE`) releases the lock in time
+    and an unlocked caller falls through to the parallel floor sweep. A watch
+    refused at the limit opens no doubt of its own, so it sends no answer to
+    the floor. Where the workspace root itself is in the set, a look would be
+    the whole sweep: the barrier answers unproven at once and the floor
+    answers, until the root is armed again, which is a missed-event once. A
+    kernel queue overflow puts the root there: the lost events can hold a
+    directory's create, which nobody then armed, so the tree is walked and
+    armed again before the feed vouches for any of it.
   - *The way back.* A barrier that finds the set non-empty asks the watcher to
     arm it again, at most once per 10 s. Where the limit still refuses, that
     costs one failed watch.
-  - A consumer that asks no barrier (the prewarm quiet check, the detect
-    pre-check) learns of a change there from the next barrier or from the
-    backstop.
+  - The prewarm quiet check asks no barrier and learns of a change there from
+    the next barrier or from the backstop. The detect pre-check
+    (`vouched_quiet_under`) does not skip while unwatched directories are owed
+    — paced by ten times the last look's duration so small unwatched subtrees
+    deliver subscriber frames at `DETECT_CADENCE` while large ones bound their
+    CPU share, and an unwatched root triggers its re-arm request without
+    waiting for the backstop. An ordinary detect cycle gives its unlocked
+    probe `DOOR_COOKIE_TIMEOUT` while keeping `DETECT_CADENCE` under the write
+    flock; when the kernel cookie was sighted and only the unwatched look ran
+    out of time, watched-directory events still fold and staged frames still
+    publish (leaving `watch.unread` uncleared).
 - **The stream that can vouch.** `Seen` is a proof only where the stream
   hands the engine events in the order the kernel raised them. inotify does:
   one queue per watch instance, read in order. FSEvents does not. Its kernel
