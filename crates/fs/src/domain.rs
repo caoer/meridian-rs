@@ -494,7 +494,7 @@ pub fn build_fallback_index_from(
         paths,
         complete: scan.err.is_none(),
     };
-    (index, kept.beyond_memo(&scan.dirs), scan.enumerated)
+    (index, kept.beyond_memo(scan.dirs), scan.enumerated)
 }
 
 fn normalized_non_dot_rel(rel: &Path) -> Option<String> {
