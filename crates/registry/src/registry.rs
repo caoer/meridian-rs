@@ -4280,7 +4280,20 @@ impl Registry {
                 let mut memo = fs::lock_memo_for_caller(cache)?;
                 memo.prepare_root_sweep(ws_root, scope)
             };
-            let output = prep.run(ws_root)?;
+            let output = match prep.run_retaining(ws_root) {
+                Ok(output) => output,
+                Err((err, partial)) => {
+                    if let Some(partial) = partial {
+                        let _hold = fs::caller::hold();
+                        if let Ok(mut memo) =
+                            fs::lock_within(cache, Some(Duration::from_millis(50)))
+                        {
+                            memo.retain_unobserved_reads(partial);
+                        }
+                    }
+                    return Err(err);
+                }
+            };
             #[cfg(test)]
             park_at(&self.pause_in_floor_sweep, &ws_root.0);
             let mut memo = fs::lock_memo_for_caller(cache)?;
@@ -4590,7 +4603,7 @@ impl Registry {
             return Ok(0);
         };
         let (snapshot, audit) = {
-            let mut memo = cache.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut memo = fs::lock_memo(cache);
             let snap = memo.backstop_snapshot(&root);
             let audit = snap.as_ref().and_then(|_| {
                 let audit_root = memo.overlay_root().ok()?;
@@ -4680,8 +4693,12 @@ impl Registry {
                 return false;
             }
         }
-        let (cache, applied) = self.patched_cache(workspace);
-        let memo = fs::lock_memo(&cache);
+        let Ok((cache, applied)) = self.patched_cache_within(workspace, None) else {
+            return false;
+        };
+        let Ok(memo) = fs::lock_memo_for_caller(&cache) else {
+            return false;
+        };
         matches!(applied, None | Some(feed::Applied::Members(0)))
             && matches!(memo.guard_currency(), fs::stable::GuardCurrency::Trusted)
             && stands(&memo)
@@ -4707,8 +4724,12 @@ impl Registry {
         if feed.on_helper() {
             return;
         }
-        let recorded = fs::StatKey::of_path(&workspace.join(rel))
-            .is_ok_and(|on_disk| fs::lock_memo(&cache).records_member(rel, on_disk.as_ref()));
+        let on_disk = fs::StatKey::of_path(&workspace.join(rel));
+        let Ok(memo) = fs::lock_memo_for_caller(&cache) else {
+            return;
+        };
+        let recorded = on_disk.is_ok_and(|key| memo.records_member(rel, key.as_ref()));
+        drop(memo);
         if !recorded {
             feed.note_dirty([rel]);
         }
@@ -4897,7 +4918,7 @@ impl Registry {
     fn door_floor_sweep<'a>(
         workspace: &Path,
         cache: &'a Arc<Mutex<fs::DomainCache>>,
-        memo: std::sync::MutexGuard<'a, fs::DomainCache>,
+        memo: fs::MemoGuard<'a, fs::DomainCache>,
         commit_budget: Duration,
         trigger: FloorTrigger,
         floor_span: timing::Phase,
@@ -4926,9 +4947,17 @@ impl Registry {
             remaining = remaining.saturating_sub(wait_started.elapsed());
             let prep = memo.prepare_root_sweep(&ws_root, scope);
             drop(memo);
-            let output = match prep.run(&ws_root) {
+            let output = match prep.run_retaining(&ws_root) {
                 Ok(output) => output,
-                Err(e) => {
+                Err((e, partial)) => {
+                    if let Some(partial) = partial {
+                        let _hold = fs::caller::hold();
+                        if let Ok(mut memo) =
+                            fs::lock_within(cache, Some(Duration::from_millis(50)))
+                        {
+                            memo.retain_unobserved_reads(partial);
+                        }
+                    }
                     floor_span.stop_as(refused);
                     return Err(e);
                 }
@@ -5779,6 +5808,9 @@ impl Registry {
         };
         let mut rebuilt = Vec::new();
         for (workspace, stamped) in warm {
+            if fs::caller::check().is_err() {
+                break;
+            }
             let live = {
                 let feeds = self.feeds.lock().unwrap_or_else(PoisonError::into_inner);
                 matches!(feeds.get(&workspace), Some(FeedSlot::Live(_)))
