@@ -3,7 +3,7 @@
 //! verified entries; the footer distinguishes a complete save from a prefix.
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use model::Docs;
@@ -16,7 +16,7 @@ const HEADER_LIMIT: usize = 1024;
 pub struct Restored {
     pub docs: Docs,
     pub unserved: BTreeMap<String, String>,
-    pub leaves: BTreeMap<PathBuf, [u8; 32]>,
+    pub leaves: model::Leaves,
     /// The saved engine stamp, never a statement about current disk.
     pub fingerprint: String,
     /// False after any damaged record or missing/invalid footer.
@@ -90,7 +90,7 @@ pub fn write(
     fingerprint: &str,
     docs: &Docs,
     unserved: &BTreeMap<String, String>,
-    leaves: &BTreeMap<PathBuf, [u8; 32]>,
+    leaves: &model::Leaves,
 ) -> io::Result<usize> {
     enum Entry<'a> {
         Doc(&'a model::Document),
@@ -196,7 +196,7 @@ pub fn rewrite(
     workspace: &Path,
     fingerprint: &str,
     unserved: &BTreeMap<String, String>,
-    leaves: &BTreeMap<PathBuf, [u8; 32]>,
+    leaves: &model::Leaves,
     prior: Option<impl Read>,
     mut encode: impl FnMut(&str, &[u8; 32]) -> Option<Vec<u8>>,
 ) -> io::Result<Rewritten> {
@@ -414,11 +414,7 @@ pub fn scan(
 /// # Errors
 /// A missing/incompatible/corrupt header is an error (the caller cold-builds).
 /// Record corruption and interrupted tails return a partial, safe prior.
-pub fn read(
-    input: impl Read,
-    workspace: &Path,
-    fresh: &BTreeMap<PathBuf, [u8; 32]>,
-) -> io::Result<Restored> {
+pub fn read(input: impl Read, workspace: &Path, fresh: &model::Leaves) -> io::Result<Restored> {
     let wanted: BTreeSet<_> = fresh.values().copied().collect();
     let mut objects = BTreeMap::new();
     let mut invalid_utf8 = BTreeMap::new();
@@ -439,7 +435,7 @@ pub fn read(
     let mut restored = Restored {
         docs: Docs::new(),
         unserved: BTreeMap::new(),
-        leaves: BTreeMap::new(),
+        leaves: model::Leaves::new(),
         fingerprint,
         complete,
     };

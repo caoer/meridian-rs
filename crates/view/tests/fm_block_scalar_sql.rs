@@ -14,8 +14,6 @@
 //! publishes and passed while the face served the wrong bytes. A gate one layer
 //! off its door is not a gate.
 
-use std::collections::BTreeMap;
-
 use duckdb::Connection;
 
 fn doc(raw: &str) -> std::sync::Arc<model::Document> {
@@ -45,7 +43,7 @@ fn value(conn: &Connection, path: &str, key: &str) -> String {
 }
 
 fn view_of(raw: &str) -> Connection {
-    let mut docs = BTreeMap::new();
+    let mut docs = model::Docs::new();
     docs.insert("page.md".to_string(), doc(raw));
     build(&docs)
 }

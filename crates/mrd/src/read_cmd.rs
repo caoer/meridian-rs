@@ -343,6 +343,18 @@ fn daemon_read(workspace: &Path, r: &Read) -> Option<DaemonRead> {
         return Some(DaemonRead::Skew(message));
     }
 
+    // The token is asked for before the text. A write between the two exchanges
+    // then leaves a token older than the text, and a put guarded by it is
+    // refused; the other order would guard old text with the new token.
+    let mint = mint_scoped_token(
+        &mut writer,
+        &mut reader,
+        client.socket_path(),
+        workspace,
+        greeted.get("body"),
+        r,
+    );
+
     // A `retry` refusal (`corpus_warming` while the §3.2 cold build runs) is
     // re-asked on this connection, as `walk` and `links` do: the first read of
     // a cold workspace serves once the rebuild lands instead of exiting 1.
@@ -358,13 +370,7 @@ fn daemon_read(workspace: &Path, r: &Read) -> Option<DaemonRead> {
     };
     if response.get("ok").and_then(Value::as_bool) == Some(true) {
         let body = response.get("body")?.clone();
-        let mint = match mint_scoped_token(
-            &mut writer,
-            &mut reader,
-            client.socket_path(),
-            greeted.get("body"),
-            r,
-        ) {
+        let mint = match mint {
             Ok(mint) => mint,
             Err(error) => return Some(DaemonRead::Refused(error)),
         };
@@ -378,22 +384,23 @@ fn daemon_read(workspace: &Path, r: &Read) -> Option<DaemonRead> {
 
 /// The §4.7 scoped-mint capture riding a served `--json` read: when the
 /// connect-time hello advertised `scoped-guards`, one more exchange on the
-/// SAME connection — `fingerprint {scope: <the read path>}` — and the mint
-/// body is relayed verbatim as the house frame's `mint` key.
+/// SAME connection, before the read — `fingerprint {scope: <the read path>}` —
+/// and the mint body is relayed verbatim as the house frame's `mint` key.
 ///
 /// `Ok(None)` is the dormant default: the human face (no capture consumer),
 /// or a hello without the cap — today's builds, so the frame stays
 /// byte-identical until the family flips.
 ///
-/// Failure is LOUD, never a silent omission and never a degrade: the read
-/// already served warm, so a daemon that advertised the family and then
-/// refused its own mint (or dropped the connection between the two calls) is
-/// an anomaly the caller must see — a quietly absent `mint` key would read as
-/// dormancy and hide it.
+/// Failure is LOUD, never a silent omission and never a degrade, once the read
+/// itself has served (a read that refuses answers with its own refusal): a
+/// daemon that advertised the family and then refused its own mint (or dropped
+/// the connection between the two calls) is an anomaly the caller must see — a
+/// quietly absent `mint` key would read as dormancy and hide it.
 fn mint_scoped_token(
     writer: &mut UnixStream,
     reader: &mut BufReader<UnixStream>,
     socket: &Path,
+    workspace: &Path,
     hello_body: Option<&Value>,
     r: &Read,
 ) -> Result<Option<Value>, Box<ErrorBody>> {
@@ -403,15 +410,18 @@ fn mint_scoped_token(
         return Ok(None);
     }
     let request = json!({ "op": "fingerprint", "scope": r.path });
-    let response = engine::call(writer, reader, socket, &request).map_err(|e| {
-        let mut err = ErrorBody::new(wire::ErrorCode::IoError);
-        err.message = Some(format!(
-            "the daemon served the read but dropped the §4.7 scoped-mint exchange \
-             that rides it under `scoped-guards`: {e}"
-        ));
-        err.cause = Some(e.to_string());
-        Box::new(err)
-    })?;
+    // The first corpus call of the connection now: a cold workspace answers it
+    // `corpus_warming` until the build lands.
+    let response = engine::call_through_retries(writer, reader, socket, workspace, &request)
+        .map_err(|e| {
+            let mut err = ErrorBody::new(wire::ErrorCode::IoError);
+            err.message = Some(format!(
+                "the daemon dropped the §4.7 scoped-mint exchange \
+             that rides the read under `scoped-guards`: {e}"
+            ));
+            err.cause = Some(e.to_string());
+            Box::new(err)
+        })?;
     if response.get("ok").and_then(Value::as_bool) == Some(true) {
         return Ok(Some(response.get("body").cloned().unwrap_or(Value::Null)));
     }

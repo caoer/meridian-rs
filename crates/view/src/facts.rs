@@ -147,7 +147,6 @@ fn u64c(x: usize) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
 
     use model::Document;
 
@@ -160,7 +159,7 @@ mod tests {
     /// Fact tables exist; `node` has one row per addressable span.
     #[test]
     fn node_projects_addressable_spans() {
-        let mut docs = BTreeMap::new();
+        let mut docs = model::Docs::new();
         docs.insert(
             "notes/plan.md".to_string(),
             doc("---\ntitle: Plan\n---\n# Goals\n\ntext\n\n## Q3\n\nship\n"),

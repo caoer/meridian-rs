@@ -42,7 +42,7 @@ fn open(cache_root: &Path, workspace: &Path) -> Option<(PathBuf, File)> {
 pub(crate) fn restore(
     cache_root: &Path,
     workspace: &Path,
-    fresh: &BTreeMap<PathBuf, [u8; 32]>,
+    fresh: &model::Leaves,
 ) -> Option<parse_cache::snapshot::Restored> {
     let (dir, file) = open(cache_root, workspace)?;
     match parse_cache::snapshot::read(BufReader::new(file), workspace, fresh) {
@@ -72,7 +72,7 @@ pub(crate) fn restore(
 pub(crate) struct Adopted {
     slots: Slots,
     unserved: BTreeMap<String, String>,
-    leaves: BTreeMap<PathBuf, [u8; 32]>,
+    leaves: model::Leaves,
     index: Arc<model::CorpusIndex>,
     /// The saved engine stamp, never a statement about current disk.
     pub(crate) fingerprint: String,
@@ -100,7 +100,7 @@ impl Adopted {
 pub(crate) fn adopt(
     cache_root: &Path,
     workspace: &Path,
-    fresh: &BTreeMap<PathBuf, [u8; 32]>,
+    fresh: &model::Leaves,
     host: &crate::residency::Host,
 ) -> Option<Adopted> {
     use fs::SlotMap as _;
@@ -109,7 +109,7 @@ pub(crate) fn adopt(
     let (dir, file) = open(cache_root, workspace)?;
     // A non-UTF-8 name is integrity-covered but never parsed or served: its
     // leaf alone is the whole member.
-    let mut leaves = BTreeMap::new();
+    let mut leaves = model::Leaves::new();
     let mut paths: BTreeMap<[u8; 32], Vec<&str>> = BTreeMap::new();
     for (path, digest) in fresh {
         match path.to_str() {

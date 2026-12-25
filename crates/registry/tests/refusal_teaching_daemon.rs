@@ -145,6 +145,48 @@ fn warm_read_of_a_missing_file_teaches_the_miss_and_not_domain_exclusion() {
     server.shutdown();
 }
 
+/// A wrong folder with a right file name: the miss names the page of that name,
+/// or the few, before anything else, and only the count when they are many.
+#[test]
+fn a_miss_names_the_pages_that_carry_the_file_name() {
+    let tmp = TempDir::new().unwrap();
+    let many: Vec<String> = (0..6).map(|n| format!("d{n}/README.md")).collect();
+    let mut files = vec![
+        ("systems/hosts/heavy-locks.md", "# Heavy locks\n"),
+        ("a/twin.md", "# Twin\n"),
+        ("b/Twin.md", "# Twin\n"),
+    ];
+    files.extend(many.iter().map(|p| (p.as_str(), "# Readme\n")));
+    let ws = write_ws(&tmp, &files);
+    let server = RunningServer::start(test_config(&tmp)).unwrap();
+    let mut conn = Conn::open(server.socket_path());
+    let ack = conn.hello(&ws);
+    assert_eq!(ack["ok"], json!(true), "corpus binds: {ack}");
+
+    let one = file_not_found_message(&mut conn, "infra/heavy-locks.md");
+    assert!(
+        one.starts_with(
+            "file_not_found: no file at infra/heavy-locks.md under the workspace root. \
+             The page of that name is at systems/hosts/heavy-locks.md."
+        ),
+        "the address stands first: {one}"
+    );
+    let few = file_not_found_message(&mut conn, "TWIN.md");
+    assert!(
+        few.contains("The pages of that name are at a/twin.md, b/Twin.md."),
+        "both, whatever the case: {few}"
+    );
+    let count = file_not_found_message(&mut conn, "README.md");
+    assert!(
+        count.contains("6 pages carry the name README.md.") && !count.contains("d0/README.md"),
+        "past five, the count alone: {count}"
+    );
+    let none = file_not_found_message(&mut conn, "infra/unheard-of.md");
+    assert!(!none.contains("of that name"), "nothing to name: {none}");
+
+    server.shutdown();
+}
+
 /// §12.1 addressability at the warm read door: a REAL `.md` the default ignore
 /// excludes (dot-prefixed segment) SERVES by explicit path — same spans, same
 /// `file_rev` the guarded write door needs — while the workspace fingerprint

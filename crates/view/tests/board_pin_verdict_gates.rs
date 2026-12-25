@@ -4,8 +4,6 @@
 //! colour plane, not two. Gates: (1) plane agreement over six outcomes,
 //! (2) board renders that verdict, (3) one board row per lock row.
 
-use std::collections::BTreeMap;
-
 use view::read_face::open_board;
 use view::walk::{color_detail, color_reason, color_tone, lock_pin_colors};
 
@@ -47,7 +45,7 @@ fn effect_page(declared_ref: &str, token: &str) -> String {
 fn six_state_corpus() -> model::Docs {
     let body = "# Target\n\nbody v1\n";
     let hex64 = "0".repeat(64);
-    let mut docs = BTreeMap::new();
+    let mut docs = model::Docs::new();
     docs.insert("sources/target.md".to_string(), doc(body));
 
     docs.insert(

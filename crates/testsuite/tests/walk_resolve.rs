@@ -20,7 +20,7 @@ use std::fs;
 fn walkvault() -> (CorpusIndex, model::Docs) {
     let dir = testsuite::gt_pack_dir().join("obsidian-compat/walkvault");
     let mut index = CorpusIndex::new();
-    let mut docs = BTreeMap::new();
+    let mut docs = model::Docs::new();
     for name in ["walk.md", "blocks.md"] {
         let raw = fs::read_to_string(dir.join(name)).unwrap_or_else(|e| panic!("read {name}: {e}"));
         let doc = build(raw.clone(), syntax::parse(&raw));

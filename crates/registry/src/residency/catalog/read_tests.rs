@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::BTreeMap;
 use wire_serve::read;
 
 fn projections(doc: &model::Document, path: &wire::Path) -> Vec<serde_json::Value> {

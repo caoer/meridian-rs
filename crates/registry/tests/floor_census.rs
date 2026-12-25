@@ -311,7 +311,7 @@ fn eager_engine(owner: &str, ws: &fs::WorkspaceRoot, unserved_rows: usize) {
     let (index, docs, unserved) = fs::build_corpus(snapshot);
     assert_eq!(unserved.len(), unserved_rows, "{owner}: unserved rows");
     let engine = registry::WorkspaceEngine::eager(Arc::new(index), docs, unserved, folded, leaves);
-    let bodies = engine.eager_docs().unwrap().clone();
+    let bodies: Vec<_> = engine.eager_docs().unwrap().values().cloned().collect();
     let census = engine.heap_bytes(&mut registry::residency::census::Seen::default());
     check(owner, census, freed(engine));
     drop(bodies);
@@ -368,7 +368,7 @@ fn retained_watch(root: &Path, rules: bool) -> (usize, usize) {
 
 /// A resident generation's metadata: its map and index first, with the slots
 /// kept alive by a second map, then the slots themselves. A generation whose
-/// slots are all counted already charges exactly its map, keys and index.
+/// pages and slots have been counted charges only its independent index.
 fn generation(owner: &str, docs: &model::Docs) {
     let backing = tempfile::tempdir().unwrap();
     let controller = registry::residency::controller::Controller::new(0);
@@ -383,23 +383,17 @@ fn generation(owner: &str, docs: &model::Docs) {
     }
     let index = Arc::new(index);
     let shared = registry::residency::catalog::Catalog::new(slots.clone(), Arc::clone(&index));
-    let map = slots.keys().fold(
-        model::allocation::btree_bytes::<String, Arc<registry::residency::catalog::Slot>>(
-            slots.len(),
-        ),
-        |bytes, path| bytes + path.capacity(),
-    );
     let mut seen = registry::residency::census::Seen::default();
     let _ = slots.heap_bytes(&mut seen);
     assert_eq!(
         shared.heap_bytes(&mut seen),
-        map + model::allocation::arc_bytes::<model::CorpusIndex>() + index.heap_bytes(),
-        "{owner}: a generation of counted slots charges its map, keys and index"
+        model::allocation::arc_bytes::<model::CorpusIndex>() + index.heap_bytes(),
+        "{owner}: a generation of counted pages charges its index"
     );
     assert_eq!(
         shared.heap_bytes(&mut seen),
-        map,
-        "{owner}: a counted index is not charged again"
+        0,
+        "{owner}: the pages and index are shared"
     );
     drop(seen);
     drop(shared);

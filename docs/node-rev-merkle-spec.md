@@ -1754,9 +1754,13 @@ whole-tree pass, producing a token byte-identical to `DomainCache::scope_token`;
 folder-scope and bare root mints stay on the whole-tree pass. A reader or
 file-scope minter of a matching record does not pay for or learn of an
 unrelated moved or unreadable file elsewhere in the tree; whole-tree requests
-(`root`, `diff`, `links`, `walk`, `pins`, `sql`, `check_write`, and folder-scope
-or bare `fingerprint`) run the full currency pass and surface Law A-3c corpus
-refusals.
+(`root`, `diff`, `links`, `walk`, `pins`, `sql`, and folder-scope or bare
+`fingerprint`) run the full currency pass and surface Law A-3c corpus refusals.
+
+**Standalone write pre-flight.** `check_write` mints no fingerprint. It loads
+the named file directly from disk as `splice` does and resolves the candidate's
+definitions from disk. It needs neither a resident generation nor a currency
+pass, even when the named file itself changed (wire § A.3).
 
 **The cookie holdoff (posture, both doors).** A `CookieTimeout` collapse is
 sticky doubt until the next take, which converts it to a full sweep and clears
@@ -1837,6 +1841,14 @@ member's bytes per external batch — measured ~1/s under foreign writes.
   a config that is no member can change the rules and no leaf. An edit of the
   config still on disk alone is claimed by no earlier frame, and the frame that
   tells it carries its `rescope` (`wire-contract.md` § A.9).
+- A commit that moves the scope is told with its `rescope` on its own frame: the
+  overlay journal keeps the scope at the mark and the members the new rules
+  dropped (`DomainCache::overlay_rescope`), and the door's sink stamps the frame
+  before it is recorded. The files the rules admit are unread then. The baseline
+  keeps each scope a step replaced, told or silent, until the detector or a silent
+  baseline sync has taken in a full observation made after that step (a door's
+  settle step does not end it); an added path one of those scopes excludes
+  is counted as `attested`, any other is a birth.
 - A mover whose re-read digest disagrees with the observed leaf is a mid-cycle
   race: the cycle emits nothing and holds its baseline; the racing write's event
   re-fires detection.
@@ -1992,9 +2004,26 @@ second.
 > work are O(movers). The name index is the prior build's own, shared by
 > reference, until a mover adds, removes or re-aliases a document; then that
 > mover's rows move to the positions a from-scratch build over the final docs
-> map gives them. The one O(corpus) term left is the structural copy of the
-> docs and leaf maps — pointer and key copies, no comparison, no parse. A
-> prior with no index (the §6.9 restore) builds it from the final docs.
+> map gives them. A prior with no index (the §6.9 restore) builds it from
+> the final docs.
+
+The eager document map, resident slots, leaf digests and both name tables
+are ordered, copy-on-write trees. A generation shares the root until its
+first edit. Each edit copies only shared pages on the search path and
+neighbours touched by rebalancing. A page holds at most 64 rows or child
+references. A single candidate lives in its row. A multi-path list stays
+shared until that bucket changes. When a document changes aliases, only
+its added and removed alias keys need edits. Readers keep the prior root,
+including its key order and old candidate lists.
+Releasing a superseded generation frees only pages and members with no
+remaining owner. The host census (§6.4) visits each shared page once,
+including the capacity of its row or child vector and the owned keys.
+
+The one-member measurement (`fs/tests/warm_generation.rs`) starts with
+325,609 members and a prepared mover and root. It measures the incremental
+pass and release separately, for a content edit and a change of alias.
+The memo's search for movers and the host's heap census are outside this
+measurement.
 
 **Readers that miss at one fold share one pass.** Each reader takes its own
 currency fold. Of the readers of one workspace that took the same fold and
