@@ -907,3 +907,83 @@ fn a_stop_may_cut_a_running_bash_step_leaving_pre_receipt_without_completion() {
     std::fs::write(ws.join("go"), "").unwrap();
     std::thread::sleep(Duration::from_millis(150));
 }
+
+/// Once `end_commits` has marked the registry stopping, a late wire `splice`
+/// that enters `DoorPlane::chain_head` under `write.lock` must refuse with
+/// `workspace_busy` instead of mutating disk while the process exits.
+#[test]
+fn a_wire_splice_after_stop_commit_drain_refuses_without_mutating_disk() {
+    let tmp = TempDir::new().unwrap();
+    let ws = workspace(&tmp);
+    let before = std::fs::read_to_string(ws.join("a.md")).unwrap();
+    let server = RunningServer::start(test_config(&tmp)).unwrap();
+    let (mut stream, mut reader) = bound(server.socket_path(), &ws);
+
+    server.registry().mark_stopping();
+    send(
+        &mut stream,
+        &json!({
+            "id": 2,
+            "op": "splice",
+            "path": "a.md",
+            "force": true,
+            "actor": "agent:late",
+            "now": "2026-12-25T12:00:00Z",
+            "edits": [{
+                "target": {"hpath": [{"h": "A"}]},
+                "edit": {"put": {"at": "end", "text": "late line\n"}}
+            }]
+        }),
+    );
+    let answer = receive(&mut reader);
+    assert_eq!(answer["ok"], false, "{answer}");
+    assert_eq!(
+        answer["error"]["code"], "workspace_busy",
+        "late splice after mark_stopping must refuse busy: {answer}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(ws.join("a.md")).unwrap(),
+        before,
+        "disk bytes must remain untouched"
+    );
+    server.shutdown();
+}
+
+/// `save_checkpoints_bounded` persists the small observation checkpoint
+/// (`checkpoint.v2`) unconditionally, and skips/aborts `corpus.v1` once the
+/// parsed-snapshot budget has expired instead of rewriting a multi-gigabyte
+/// snapshot from byte 0 while holding the singleton lock.
+#[test]
+fn save_checkpoints_bounded_with_zero_budget_saves_observation_and_skips_parsed() {
+    let tmp = TempDir::new().unwrap();
+    let ws = workspace(&tmp);
+    let canonical = std::fs::canonicalize(&ws).unwrap();
+    let cfg = test_config(&tmp);
+    let cache_root = cfg.cache_root.clone();
+    let server = RunningServer::start(cfg).unwrap();
+    let (mut stream, mut reader) = bound(server.socket_path(), &ws);
+    send(&mut stream, &json!({"id": 2, "op": "toc", "path": "a.md"}));
+    let _ = receive(&mut reader);
+    drop((stream, reader));
+
+    let parsed_path = crate::parsed_cache::path(&cache_root, &canonical);
+    let obs_path = crate::checkpoint::path(&cache_root, &canonical);
+    assert!(
+        until(Duration::from_secs(10), || parsed_path.is_file()),
+        "background saver never wrote initial parsed snapshot"
+    );
+    let _ = std::fs::remove_file(&parsed_path);
+    let _ = std::fs::remove_file(&obs_path);
+
+    server.registry().save_checkpoints_bounded(Duration::ZERO);
+
+    assert!(
+        obs_path.is_file(),
+        "bounded shutdown save must still persist the compact observation checkpoint"
+    );
+    assert!(
+        !parsed_path.is_file(),
+        "expired parsed-snapshot budget must not rewrite corpus.v1 from byte 0"
+    );
+    server.shutdown();
+}
