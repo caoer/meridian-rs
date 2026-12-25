@@ -8,7 +8,7 @@
 //! sweep ([`crate::DomainCache`], merkle-spec §6.2), the `.base` membership
 //! walk and the link fallback index (`base-projection.md` §7). The memo keeps
 //! the listings; the other two take a copy ([`Listings`]) and check each one
-//! as the sweep does.
+//! as the sweep does. The `.canvas` walk runs on it too, with none.
 
 use std::collections::VecDeque;
 use std::io;
@@ -122,15 +122,14 @@ impl Listings {
 
     /// What a finished walk listed that the memo does not hold. With no memo
     /// behind the walk there is nothing to keep it beside.
-    pub(crate) fn beyond_memo(&self, walked: &DirMemo) -> IgnoredListings {
+    pub(crate) fn beyond_memo(&self, walked: Vec<(PathBuf, DirSeen)>) -> IgnoredListings {
         if self.memo.iter().next().is_none() {
             return IgnoredListings::default();
         }
         IgnoredListings(
             walked
-                .iter()
+                .into_iter()
                 .filter(|(rel, _)| self.memo.get(rel.as_path()).is_none())
-                .map(|(rel, seen)| (rel.clone(), seen.clone()))
                 .collect(),
         )
     }
@@ -172,8 +171,10 @@ pub(crate) struct Found {
 pub(crate) struct TreeScan<T> {
     /// What the visitor took from each directory, in directory path order.
     pub(crate) found: Vec<(PathBuf, T)>,
-    /// The listing of every directory scanned.
-    pub(crate) dirs: DirMemo,
+    /// The listing of every directory scanned, in no order. A [`DirMemo`] of
+    /// them costs a large tree half a second: only a caller that keeps them
+    /// builds one.
+    pub(crate) dirs: Vec<(PathBuf, DirSeen)>,
     /// Directories listed from disk (`read_dir`), as against reused.
     pub(crate) enumerated: u64,
     /// The first scan failure. A strict walk stopped there; a lenient one
@@ -327,7 +328,7 @@ pub(crate) fn scan_tree<T: Send>(
     walk.found.sort_by(|a, b| a.0.cmp(&b.0));
     TreeScan {
         found: walk.found,
-        dirs: walk.dirs.into_iter().collect(),
+        dirs: walk.dirs,
         enumerated: walk.enumerated,
         err: walk.err,
     }

@@ -148,7 +148,7 @@ fn relocate_inner(
         let read_back = landed.read.census(
             &world.at,
             &plan,
-            &canvas_carriers(root, &world.cache.kept_listings(root))
+            &canvas_carriers(root, &world.cache.kept_listings().open(root))
                 .map_err(|e| ops.moved_but(&e))?,
         );
         census.stop();

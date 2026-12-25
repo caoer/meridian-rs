@@ -2,7 +2,7 @@
 //! § Part A3), driven through the real binary.
 
 use std::path::PathBuf;
-use std::process::Output;
+use std::process::{Command, Output};
 
 use serde_json::Value;
 
@@ -63,12 +63,17 @@ impl Sandbox {
     }
 
     fn run(&self, args: &[&str]) -> Output {
+        self.run_with(args, &[])
+    }
+
+    fn run_with(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
         let mut child = common::mrd_command(&self.home, &self.cache_home)
             .args(args)
             .current_dir(&self.ws)
             .env_remove("MERIDIAN_CONFIG")
             .env_remove("MERIDIAN_WORKSPACE")
             .env("MERIDIAN_DAEMON_BIN", mrd_bin())
+            .envs(env.iter().copied())
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -292,7 +297,7 @@ fn beside_a_staged_interval_the_armed_plane_names_the_worktree() {
 }
 
 fn git(dir: &std::path::Path, args: &[&str]) {
-    let status = std::process::Command::new("git")
+    let status = Command::new("git")
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -577,6 +582,183 @@ fn unregistered_worktree_check_leaves_daemon_workspace_list_unchanged() {
     );
 }
 
+/// Every face relation whole: a row the overlay gets wrong anywhere differs.
+const EVERY_ROW: &str = "SELECT path, detail FROM (
+    SELECT path, 'doc ' || t::VARCHAR AS detail FROM doc t
+    UNION ALL SELECT path, 'frontmatter ' || t::VARCHAR FROM frontmatter t
+    UNION ALL SELECT path, 'section ' || t::VARCHAR FROM section t
+    UNION ALL SELECT src_path, 'link ' || t::VARCHAR FROM link t
+    UNION ALL SELECT src_path, 'frontmatter_link ' || t::VARCHAR FROM frontmatter_link t
+    UNION ALL SELECT src_path, 'lock ' || t::VARCHAR FROM lock t
+    UNION ALL SELECT path, 'tag_all ' || t::VARCHAR FROM tag_all t
+    UNION ALL SELECT path, 'frontmatter_fault ' || t::VARCHAR FROM frontmatter_fault t
+    UNION ALL SELECT path, 'task ' || t::VARCHAR FROM task t
+    UNION ALL SELECT path, 'body ' || t::VARCHAR FROM main.body t
+    UNION ALL SELECT path, 'base ' || t::VARCHAR FROM base t
+    UNION ALL SELECT path, 'base_view ' || t::VARCHAR FROM base_view t
+    UNION ALL SELECT path, 'base_formula ' || t::VARCHAR FROM base_formula t
+    UNION ALL SELECT path, 'backlink ' || t::VARCHAR FROM backlink t
+    UNION ALL SELECT src_path, 'dangling ' || t::VARCHAR FROM dangling t
+    UNION ALL SELECT path, 'record ' || t::VARCHAR FROM record t
+    UNION ALL SELECT 'notes/stamp', as_of_fingerprint || ' ' || base_fold FROM _meridian_view
+) ORDER BY ALL";
+
+/// A repository with two query rules armed and a worktree of it whose pages,
+/// names, pins and `.base` files differ in every way a branch can.
+fn checkout_and_worktree() -> (Sandbox, PathBuf) {
+    let s = Sandbox::new();
+    git(&s.ws, &["init", "-q"]);
+    git(&s.ws, &["config", "user.email", "test@example.invalid"]);
+    git(&s.ws, &["config", "user.name", "test"]);
+    s.write(".gitignore", "*.csv\n");
+    s.write(
+        "notes/hub.md",
+        "---\nup: \"[[moved]]\"\n---\n\n# Hub\n\n[[b]] [[gone]] [[moved]] [[Old Name]] [[New Name]] \
+         [[born]] [[bases/one.base]] [[bases/two.base]] [[bases/three.base]] [[data.csv]] #hub\n\n\
+         - [ ] a task\n",
+    );
+    s.write("notes/data.csv", "in the main checkout alone\n");
+    s.write(
+        "notes/named.md",
+        "---\naliases: [Old Name]\n---\n\n# named\n",
+    );
+    s.write("notes/gone.md", "# gone\n");
+    s.write("notes/moved.md", "# moved\n\n## Rule\n\nbody\n");
+    s.write("notes/keeper.md", "# keeper\n");
+    s.write(
+        "bases/one.base",
+        "views:\n  - type: table\n    name: first\n",
+    );
+    s.write("bases/two.base", "formulas:\n  x: 1 + 1\n");
+    s.query("every-row", EVERY_ROW, "block");
+    s.query("cannot-run", "SELECT path FROM no_such_relation", "warn");
+    let pin = s.run(&["pin", "notes/keeper.md", "notes/moved.md#moved/Rule"]);
+    assert_eq!(pin.status.code(), Some(0), "pin: {}", text(&pin));
+    git(&s.ws, &["add", "-A"]);
+    git(&s.ws, &["commit", "-q", "-m", "seed"]);
+
+    let wt = s.tmp.path().join("wt");
+    let wt_arg = wt.to_str().expect("utf8");
+    git(
+        &s.ws,
+        &["worktree", "add", "--quiet", "--detach", wt_arg, "HEAD"],
+    );
+    let write = |rel: &str, body: &str| std::fs::write(wt.join(rel), body).expect("write");
+    write("notes/born.md", "# born\n\n[[hub]] [[nowhere]]\n");
+    write(
+        "notes/named.md",
+        "---\naliases: [New Name]\n---\n\n# named\n",
+    );
+    write("other/named.md", "---\nbroken: [\n---\n\n# another named\n");
+    std::fs::copy(wt.join("other/b.md"), wt.join("notes/b.md")).expect("copy");
+    std::fs::remove_file(wt.join("notes/gone.md")).expect("rm");
+    std::fs::rename(wt.join("notes/moved.md"), wt.join("other/moved.md")).expect("mv");
+    write(
+        "bases/one.base",
+        "views:\n  - type: cards\n    name: second\n",
+    );
+    std::fs::remove_file(wt.join("bases/two.base")).expect("rm");
+    write("bases/three.base", "views: 7\n");
+    (s, wt)
+}
+
+/// The `every-row` rule's rows in a `check --json` answer.
+fn every_row(answer: &Value) -> Vec<String> {
+    let rules = answer["rules"].as_array().expect("rules");
+    let rule = rules
+        .iter()
+        .find(|rule| rule["id"] == "every-row")
+        .expect("every-row");
+    rule["rows"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .map(Value::to_string)
+        .collect()
+}
+
+/// The rules of a `check --json` answer.
+/// `DuckDB`'s "Did you mean" hint names whatever tables a lane holds, so an
+/// error is compared by its first line.
+fn verdicts(answer: &Value) -> Value {
+    let mut rules = answer["rules"].clone();
+    for rule in rules.as_array_mut().expect("rules") {
+        let error = rule["error"]
+            .as_str()
+            .and_then(|error| error.lines().next());
+        if let Some(error) = error.map(str::to_owned) {
+            rule["error"] = Value::String(error);
+        }
+    }
+    rules
+}
+
+/// `mrd check -- PATH…` in a git worktree the daemon does not hold is answered
+/// through the daemon's held checkout (`docs/wire-contract.md` § A.11.1) with
+/// exactly the rows of the in-process build, and the daemon holds nothing more
+/// than before.
+#[test]
+fn a_worktree_check_over_the_held_checkout_answers_as_the_in_process_build() {
+    let (s, wt) = checkout_and_worktree();
+    let check = |daemon_bin: PathBuf| -> Output {
+        common::mrd_command(&s.home, &s.cache_home)
+            .args(["check", "--json", "--", "notes", "other", "bases"])
+            .current_dir(&wt)
+            .env_remove("MERIDIAN_CONFIG")
+            .env_remove("MERIDIAN_WORKSPACE")
+            .env("MERIDIAN_DAEMON_BIN", daemon_bin)
+            .env("MRD_TIMING", "1")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("run mrd in the worktree")
+    };
+    let workspaces = || -> Vec<PathBuf> {
+        registry::Client::new(common::child_socket_path(&s.home, &s.cache_home))
+            .list()
+            .expect("list")
+            .into_iter()
+            .map(|entry| entry.workspace)
+            .collect()
+    };
+    let warm = s.run(&["links", "MERIDIAN.md"]);
+    assert_eq!(warm.status.code(), Some(0), "warm: {}", text(&warm));
+    let before = workspaces();
+
+    let served = check(mrd_bin());
+    let lane = "check.armed.daemon_sql_worktree";
+    assert!(text(&served).contains(lane), "{}", text(&served));
+    assert_eq!(workspaces(), before, "the worktree registers nothing");
+    // The main checkout still answers for itself after the overlay.
+    let main = s.run(&["check", "--json", "--", "notes"]);
+    let main = String::from_utf8_lossy(&main.stdout).into_owned();
+    assert!(
+        main.contains("notes/gone.md") && !main.contains("notes/born.md"),
+        "{main}"
+    );
+
+    common::reap_daemon(&s.home, &s.cache_home);
+    let built = check(s.tmp.path().join("no-such-daemon"));
+    assert!(!text(&built).contains(lane), "{}", text(&built));
+    assert_eq!(served.status.code(), Some(1), "{}", text(&served));
+    assert_eq!(built.status.code(), served.status.code());
+    let (served, built): (Value, Value) = (
+        serde_json::from_slice(&served.stdout).expect("json"),
+        serde_json::from_slice(&built.stdout).expect("json"),
+    );
+    let (served_rows, built_rows) = (every_row(&served), every_row(&built));
+    assert!(built_rows.len() > 60, "{built_rows:#?}");
+    let odd: Vec<_> = served_rows
+        .iter()
+        .filter(|row| !built_rows.contains(row))
+        .collect();
+    assert!(
+        odd.is_empty(),
+        "rows only the daemon's answer has: {odd:#?}"
+    );
+    assert_eq!(served_rows, built_rows);
+    assert_eq!(verdicts(&served), verdicts(&built));
+}
+
 /// P1 #2: `chmod 000` on a named page with a red pin must refuse with exit 2
 /// (not silently skip and exit 0), both with and without `--commit-gate`.
 #[cfg(unix)]
@@ -805,7 +987,8 @@ fn scoped_check_skips_unreadable_paths_outside_the_hash_domain() {
 
 /// Where a pin's target moved, changed name or changed bytes, the scoped check
 /// resolves the spelling as the whole check does: over the pages on disk and in
-/// the index, tracked or not, by path and by alias.
+/// the index, tracked or not, by path and by alias. The names come from the
+/// daemon that holds the workspace, then, with no daemon, from the disk.
 #[test]
 #[allow(clippy::too_many_lines)] // one table of cases, each a whole change
 fn scoped_check_resolves_a_target_like_the_whole_check() {
@@ -888,6 +1071,62 @@ fn scoped_check_resolves_a_target_like_the_whole_check() {
             0,
             1,
         ),
+        (
+            "a page outside the hash domain whose spelling is another page's alias",
+            &|s| {
+                respell(s, ".private/zz-target");
+                s.write(".private/zz-target.md", "# Other\n");
+                s.write(
+                    "zz-target.md",
+                    &format!("---\naliases: [.private/zz-target]\n---\n{TARGET}"),
+                );
+                commit_all(&s.ws, "alias");
+            },
+            &["notes/a.md"],
+            0,
+            0,
+        ),
+        (
+            "a target spelled from the current directory",
+            &|s| {
+                respell(s, "./zz-target");
+                commit_all(&s.ws, "respell");
+            },
+            &["notes/a.md"],
+            1,
+            1,
+        ),
+        (
+            "a target spelled with an empty segment",
+            &|s| {
+                rename(s, "docs/zz-target.md");
+                respell(s, "docs//zz-target");
+                commit_all(&s.ws, "respell");
+            },
+            &["notes/a.md"],
+            1,
+            1,
+        ),
+        (
+            "a target spelled through a parent directory",
+            &|s| {
+                respell(s, "notes/../zz-target");
+                commit_all(&s.ws, "respell");
+            },
+            &["notes/a.md"],
+            1,
+            1,
+        ),
+        (
+            "a target spelled out of the workspace",
+            &|s| {
+                respell(s, "../ws/zz-target");
+                commit_all(&s.ws, "respell");
+            },
+            &["notes/a.md"],
+            1,
+            1,
+        ),
     ];
     let mut wrong = Vec::new();
     for (case, change, paths, plain, gate) in cases {
@@ -900,21 +1139,151 @@ fn scoped_check_resolves_a_target_like_the_whole_check() {
         commit_all(&s.ws, "pin");
         change(&s);
 
-        for (verb, expected) in [
-            (&["check"][..], *plain),
-            (&["check", "--commit-gate"], *gate),
-        ] {
-            let whole = s.run(verb);
-            let scoped = s.run(&[verb, &["--"], paths].concat());
-            let got = (whole.status.code(), scoped.status.code());
-            if got != (Some(expected), Some(expected)) {
+        let mut check = |lane: &str, verb: &[&str], expected: i32| {
+            let out = s.run(verb);
+            if out.status.code() != Some(expected) {
                 wrong.push(format!(
-                    "{case}, {verb:?}: want {expected}, got {got:?}\nwhole: {}\nscoped: {}",
-                    text(&whole),
-                    text(&scoped)
+                    "{case}, {lane} {verb:?}: want {expected}, got {:?}\n{}",
+                    out.status.code(),
+                    text(&out)
                 ));
             }
-        }
+        };
+        let scoped = [&["check", "--"][..], paths].concat();
+        let scoped_gate = [&["check", "--commit-gate", "--"][..], paths].concat();
+        check("whole", &["check"], *plain);
+        check("whole", &["check", "--commit-gate"], *gate);
+        check("daemon", &scoped, *plain);
+        check("daemon", &scoped_gate, *gate);
+        common::reap_daemon(&s.home, &s.cache_home);
+        check("disk", &scoped, *plain);
+        check("disk", &scoped_gate, *gate);
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Looking up a moved target costs what the target costs: a daemon that holds
+/// the workspace spares the walk of its names, and git runs as often beside
+/// many changed files as beside none.
+#[cfg(unix)]
+#[test]
+fn scoped_lookup_does_not_grow_with_the_workspace() {
+    const WALK: &str = "phase=check.resolve.walk";
+    const GATE: &[&str] = &["check", "--commit-gate", "--", "notes/a.md"];
+    let s = Sandbox::new();
+    git(&s.ws, &["init", "-q"]);
+    s.write("zz-target.md", "# Target\n\n## Rule\n\nv1\n");
+    for n in 0..12 {
+        s.write(&format!("busy/{n}.md"), "v1\n");
+        s.write(&format!("busy/{n}.txt"), "v1\n");
+    }
+    commit_all(&s.ws, "seed");
+    let pin = s.run(&["pin", "notes/a.md", "zz-target.md#Target/Rule"]);
+    assert_eq!(pin.status.code(), Some(0), "pin: {}", text(&pin));
+    commit_all(&s.ws, "pin");
+    std::fs::create_dir_all(s.ws.join("docs")).expect("mkdir");
+    std::fs::rename(s.ws.join("zz-target.md"), s.ws.join("docs/zz-target.md")).expect("move");
+    git(&s.ws, &["add", "-A"]);
+
+    // The `git` in this directory writes a line for each run of the real one.
+    let counted = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/counted-git");
+    let log = s.tmp.path().join("git.log");
+    let log_env = log.to_str().expect("utf-8 path");
+    let real = Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .expect("find git");
+    let real = String::from_utf8_lossy(&real.stdout).trim().to_owned();
+    let path = format!("{counted}:{}", std::env::var("PATH").unwrap_or_default());
+    let gate = || {
+        let _ = std::fs::remove_file(&log);
+        let out = s.run_with(
+            GATE,
+            &[
+                ("PATH", &path),
+                ("COUNTED_GIT_LOG", log_env),
+                ("COUNTED_GIT_REAL", &real),
+                ("MRD_TIMING", "1"),
+            ],
+        );
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+        let runs = std::fs::read_to_string(&log)
+            .expect("git log")
+            .lines()
+            .count();
+        (text(&out), runs)
+    };
+
+    // On a loaded host one question can outlast its wait, and the disk answers.
+    let warm = s.run(&["sql", "SELECT 1"]);
+    assert_eq!(warm.status.code(), Some(0), "{}", text(&warm));
+    let answers: Vec<String> = (0..3).map(|_| gate().0).collect();
+    assert!(
+        answers.iter().any(|said| !said.contains(WALK)),
+        "the daemon's names spare the walk: {}",
+        answers.join("\n")
+    );
+
+    let (_, quiet) = gate();
+    for n in 0..12 {
+        s.write(&format!("busy/{n}.md"), "v2\n");
+        s.write(&format!("busy/{n}.txt"), "v2\n");
+    }
+    let (_, busy) = gate();
+    assert_eq!(quiet, busy, "git runs beside 0 and beside 24 changed files");
+
+    common::reap_daemon(&s.home, &s.cache_home);
+    let (said, _) = gate();
+    assert!(
+        said.contains(WALK),
+        "with no daemon the disk answers: {said}"
+    );
+}
+
+/// A page of a mounted root this process cannot read is a finding of the pin
+/// that names it, not a failed run: the scoped check answers as the whole one.
+#[cfg(unix)]
+#[test]
+fn scoped_check_reports_an_unreadable_mounted_page_like_the_whole_check() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let s = Sandbox::new();
+    let ext = s.tmp.path().join("ext");
+    std::fs::create_dir_all(&ext).expect("ext");
+    std::fs::write(
+        ext.join("MERIDIAN.md"),
+        "---\ntype: meridian-root\nversion: 1\nname: ext\n---\n\n# Ext\n",
+    )
+    .expect("ext anchor");
+    std::fs::write(ext.join("source.md"), "# Source\n\n## Rule\n\nv1\n").expect("source");
+    std::fs::write(
+        s.home.join("MERIDIAN.md"),
+        format!(
+            "---\ntype: meridian-config\nversion: 1\n---\n# mounts\n\n```meridian-mount\n\
+             name: ext\npath: {}\n```\n",
+            ext.display()
+        ),
+    )
+    .expect("home anchor");
+    git(&s.ws, &["init", "-q"]);
+    git(&ext, &["init", "-q"]);
+    commit_all(&ext, "seed");
+    let pin = s.run(&["pin", "notes/a.md", "ext:source.md#Source/Rule"]);
+    assert_eq!(pin.status.code(), Some(0), "pin: {}", text(&pin));
+    commit_all(&s.ws, "pin");
+    common::reap_daemon(&s.home, &s.cache_home);
+
+    let page = ext.join("source.md");
+    std::fs::set_permissions(&page, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+    let whole = s.run(&["check", "--json"]);
+    let scoped = s.run(&["check", "--json", "--", "notes/a.md"]);
+    std::fs::set_permissions(&page, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+
+    let pins = |out: &Output| {
+        let json: Value = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|e| panic!("no report ({e}): {}", text(out)));
+        json["pins"].clone()
+    };
+    assert_eq!(whole.status.code(), Some(1), "whole: {}", text(&whole));
+    assert_eq!(scoped.status.code(), Some(1), "scoped: {}", text(&scoped));
+    assert_eq!(pins(&whole), pins(&scoped));
 }

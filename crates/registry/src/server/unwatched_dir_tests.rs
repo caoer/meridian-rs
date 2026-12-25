@@ -118,7 +118,12 @@ fn daemon(prepare: impl FnOnce(&RunningServer, &Path)) -> (TempDir, PathBuf, Run
 }
 
 fn bench() -> Bench {
-    let (tmp, ws, server, mut conn) = daemon(|_, _| ());
+    bench_on(|_| ())
+}
+
+/// [`bench`] over what `prepare` puts in the workspace first, watched.
+fn bench_on(prepare: impl FnOnce(&Path)) -> Bench {
+    let (tmp, ws, server, mut conn) = daemon(|_, ws| prepare(ws));
     let feed = server.registry.live_feed(&ws).expect("a live feed");
 
     feed.set_fail_adds_max_watches(true);
@@ -214,6 +219,48 @@ fn an_unwatched_config_that_ignores_itself_is_still_obeyed() {
         b.feed.stats().rescans,
         sweeps,
         "obeyed once, not swept again"
+    );
+    b.server.shutdown();
+}
+
+/// The rules changed, and another caller's barrier finds the unwatched
+/// directory quiet while sql walks under the new ones: that walk is the only
+/// one each plane pays.
+#[test]
+fn a_change_of_rules_costs_each_plane_one_walk() {
+    let config = |ignored: &str| format!("---\nignore:\n  - \"{ignored}/**\"\n---\n# Domain\n");
+    let mut b = bench_on(|ws| {
+        std::fs::create_dir(ws.join("meridian")).unwrap();
+        write(ws, "meridian/domain.md", &config("archive"));
+    });
+    let all = json!([["a/one.md"], ["late/x.md"], ["meridian/domain.md"]]);
+    // The second call finds both planes kept and quiet.
+    assert_eq!(b.conn.docs(), all);
+    assert_eq!(b.conn.docs(), all);
+    let before = b.feed.stats();
+
+    write(&b.ws, "meridian/domain.md", &config("a"));
+    let (arrived, walking) = std::sync::mpsc::channel();
+    let (go_on, release) = std::sync::mpsc::channel();
+    *b.server.registry.pause_in_base_walk.lock().unwrap() = Some((b.ws.clone(), arrived, release));
+    let ruled = json!([["late/x.md"], ["meridian/domain.md"]]);
+    std::thread::scope(|s| {
+        let sql = s.spawn(|| b.conn.docs());
+        walking
+            .recv_timeout(Duration::from_secs(20))
+            .expect("sql walks under the new rules");
+        let seen = b.feed.cookie_barrier(&b.ws, Duration::from_secs(5));
+        go_on.send(()).unwrap();
+        assert_eq!(seen, crate::feed::CookieOutcome::Seen);
+        assert_eq!(sql.join().unwrap(), ruled);
+    });
+    assert_eq!(b.conn.docs(), ruled);
+    let after = b.feed.stats();
+    assert_eq!(after.base_walks - before.base_walks, 1, "the .base plane");
+    assert_eq!(
+        after.exclusion_walks - before.exclusion_walks,
+        1,
+        "the exclusion plane"
     );
     b.server.shutdown();
 }
@@ -727,8 +774,14 @@ fn a_removal_older_than_the_walk_after_an_overflow_drops_no_watch() {
     let second = barrier();
     until("the second sentinel", || b.feed.cookie_written() > serial);
     events(slots + 1);
-    resume.send(()).unwrap();
-    sighted.recv().unwrap();
+    // One sentinel is sighted several times. Stop at the second one: only there
+    // has a part of the queue been read.
+    loop {
+        resume.send(()).unwrap();
+        if sighted.recv().unwrap() != serial {
+            break;
+        }
+    }
     let mode = std::fs::metadata(&b.ws).unwrap().permissions();
     std::fs::set_permissions(&b.ws, mode).unwrap();
     events(40); // the removal comes in a later read than the change above

@@ -382,6 +382,19 @@ impl ResidentTree {
         self.node(&[]).fold
     }
 
+    /// [`Self::fingerprint`], asking `asker` between dirty directories so a
+    /// full-corpus fold for a caller that left stops between subtrees.
+    ///
+    /// # Errors
+    /// The error of [`crate::caller::Asker::check`].
+    pub(crate) fn try_fingerprint(
+        &mut self,
+        asker: &crate::caller::Asker,
+    ) -> std::io::Result<[u8; 32]> {
+        self.try_refold(&[], Some(asker))?;
+        Ok(self.node(&[]).fold)
+    }
+
     /// Resolve one scope (merkle-spec §7 scope rows): the workspace root, a
     /// folder, a file leaf, or `absent` — refolding lazily under the scope.
     ///
@@ -638,6 +651,14 @@ impl ResidentTree {
     /// ancestors OUTSIDE the scope stay dirty — a later, wider refold picks
     /// them up.
     fn refold(&mut self, scope: &[u8]) {
+        let _ = self.try_refold(scope, None);
+    }
+
+    fn try_refold(
+        &mut self,
+        scope: &[u8],
+        asker: Option<&crate::caller::Asker>,
+    ) -> std::io::Result<()> {
         let batch: Vec<Vec<u8>> = if scope.is_empty() {
             self.dirty.iter().cloned().collect()
         } else {
@@ -658,6 +679,9 @@ impl ResidentTree {
         // Byte order puts a parent (proper prefix) before its children;
         // reverse iteration folds children first.
         for key in batch.iter().rev() {
+            if let Some(asker) = asker {
+                asker.check()?;
+            }
             let node = self.nodes.get_mut(key).expect("a dirty key has a node");
             let value = node.map.dir_value();
             let changed = value != node.fold;
@@ -672,6 +696,7 @@ impl ResidentTree {
                 });
             }
         }
+        Ok(())
     }
 
     /// Record a §4.4 collision key. LOUD once per key at composition time

@@ -279,14 +279,15 @@ preset lane still refuses (`addr §4.6`): it selects the workspace the way a
 
 ## §9 Crash honesty
 
-Order: NEW's directory is made, then every referring page is rewritten — one atomic replace each, tmp
-+ fsync + rename — and the rename of OLD is the last act. A crash before the
-last act leaves rewritten links naming a NEW that does not exist yet: visible
-as dangling, repaired by running the same command again, whose plan finds
-nothing left to rewrite and performs the rename. A crash mid-rewrite leaves
-some pages rewritten; the re-run rewrites the rest. Multi-file atomicity is
-absent, as `wire §6.5` says of every multi-file write, and a rename-first order
-would have left the origin gone with no command that converges.
+Order: NEW's directory is made, then every referring page is rewritten — one
+atomic replace each, tmp + fsync + rename — and the rename of OLD is the last
+act. A crash before the last act leaves rewritten links naming a NEW that does
+not exist yet: visible as dangling, repaired by running the same command again,
+whose plan finds nothing left to rewrite and performs the rename. A crash
+mid-rewrite leaves some pages rewritten; the re-run rewrites the rest.
+Multi-file atomicity is absent, as `wire §6.5` says of every multi-file write,
+and a rename-first order would have left the origin gone with no command that
+converges.
 
 Each rewritten page and canvas is compared with the bytes its plan indexed
 immediately before it is replaced. A file some writer outside the lock changed in that
