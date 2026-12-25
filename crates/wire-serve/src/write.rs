@@ -185,6 +185,7 @@ impl WriteCacheHandle<'_> {
 
     /// [`DoorFeed::refresh`], called right before the write flock.
     fn refresh(&self, guards: Guards<'_>) -> Result<(), Box<ErrorBody>> {
+        self.check_deadline()?;
         if let Some(feed) = self.feed
             && !guards.is_empty()
         {
@@ -193,6 +194,7 @@ impl WriteCacheHandle<'_> {
                 feed.refresh(guards.if_root, guards.premises)
                     .map_err(|e| door_memo_refusal(&e))?,
             );
+            self.check_deadline()?;
         }
         Ok(())
     }
@@ -874,6 +876,17 @@ pub fn splice_until(
     if args.pin.is_none() {
         return splice_commit_only_lock(root, seq, args, rulesets, &door, armed_law);
     }
+    if !middleware_rows_of(&armed_law, &args.path.0).is_empty() {
+        return splice_pin_commit_only_lock(
+            root,
+            seq,
+            args,
+            rulesets,
+            &door,
+            armed_law,
+            git_blob.as_ref(),
+        );
+    }
 
     let guards = Guards {
         if_root: args.if_root.as_ref(),
@@ -1502,8 +1515,14 @@ fn splice_commit_only_lock(
 
     // Helper: if pre-lock prep fails on a request carrying `if_root` or
     // `premises`, check those wider guards first so §5.1 / §5.4 refusal
-    // precedence holds identically to the in-lock path.
+    // precedence holds identically to the in-lock path. Never override a
+    // retryable engine refusal (`workspace_busy`, `lock_timeout`,
+    // `corpus_warming`, `corpus_race`) — doing so would take the write lock
+    // after the deadline or contention already refused the attempt.
     let with_guard_precedence = |err: Box<ErrorBody>| -> Box<ErrorBody> {
+        if err.code.recovery() == wire::Recovery::Retry {
+            return err;
+        }
         if let Err(wider) = check_guards_precedence(root, door, guards) {
             return wider;
         }
@@ -2325,13 +2344,23 @@ fn run_door_middleware(
                 &crate::gate::no_edges,
             )
         });
-        let outcome = policy::run_middleware(
+        let outcome = match policy::run_middleware(
             source,
             &policy::MwCtxInput { change, fields },
             &world,
             row.rule().limits(),
-        )
-        .map_err(|e| mw_fault_to_wire(row, e.to_string()))?;
+        ) {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                if let Some(mut wire_err) = world.take_wire_error() {
+                    if wire_err.path.is_none() {
+                        wire_err.path = Some(path.clone());
+                    }
+                    return Err(wire_err);
+                }
+                return Err(mw_fault_to_wire(row, e.to_string()));
+            }
+        };
         if !outcome.refusals.is_empty() {
             return Err(mw_refusal_to_wire(row.id().as_str(), outcome.refusals));
         }
@@ -2563,13 +2592,23 @@ fn run_birth_middleware(
                 &crate::gate::no_edges,
             )
         });
-        let outcome = policy::run_middleware(
+        let outcome = match policy::run_middleware(
             source,
             &policy::MwCtxInput { change, fields },
             &world,
             row.rule().limits(),
-        )
-        .map_err(|e| mw_fault_to_wire(row, e.to_string()))?;
+        ) {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                if let Some(mut wire_err) = world.take_wire_error() {
+                    if wire_err.path.is_none() {
+                        wire_err.path = Some(path.clone());
+                    }
+                    return Err(wire_err);
+                }
+                return Err(mw_fault_to_wire(row, e.to_string()));
+            }
+        };
         if !outcome.refusals.is_empty() {
             return Err(mw_refusal_to_wire(row.id().as_str(), outcome.refusals));
         }
@@ -2633,6 +2672,580 @@ fn run_birth_middleware(
         sql_head: world.sql_head(),
         read_files: world.read_files(),
     })
+}
+
+/// One-file `splice` carrying a pin WITH armed middleware rows: evaluates
+/// pin preparation, guards, middleware (including `ctx.sql`), and
+/// secondary member/birth validation OUTSIDE `.meridian/write.lock`, then
+/// acquires the commit lock only to re-verify live target/pinning bytes,
+/// `ctx.sql` snapshot head, and `ctx.read`/member/birth state before
+/// promoting and committing inside the single bounded memo hold.
+#[allow(clippy::too_many_lines)]
+fn splice_pin_commit_only_lock(
+    root: &fs::WorkspaceRoot,
+    seq: Option<&dyn crate::seq::SeqSink>,
+    args: &SpliceArgs,
+    rulesets: &[policy::CompiledRuleset],
+    door: &WriteCacheHandle<'_>,
+    initial_armed_law: policy::ArmedLaw,
+    git_blob: Option<&PinBlob>,
+) -> Result<SpliceOutcome, Box<ErrorBody>> {
+    preflight_guard_grammar(args.if_root.as_ref(), &args.premises)?;
+    let guards = Guards {
+        if_root: args.if_root.as_ref(),
+        premises: &args.premises,
+    };
+    let with_guard_precedence = |err: Box<ErrorBody>| -> Box<ErrorBody> {
+        if err.code.recovery() == wire::Recovery::Retry {
+            return err;
+        }
+        if let Err(wider) = check_guards_precedence(root, door, guards) {
+            return wider;
+        }
+        err
+    };
+
+    let minting = args.pin.as_ref().filter(|spec| spec.retire != Some(true));
+    let retiring = args.pin.as_ref().filter(|spec| spec.retire == Some(true));
+    let mut initial_law = Some(initial_armed_law);
+
+    for attempt in 0..=MAX_MW_RETRIES {
+        door.check_deadline()?;
+        let armed_law = match initial_law.take() {
+            Some(law) => law,
+            None => crate::armed_disk::resolve_at(root, &args.path.0),
+        };
+        door.refuse_stale_root(guards)?;
+
+        let mut doc = load_doc(root, &args.path).map_err(with_guard_precedence)?;
+        let disk_doc_bytes = doc.raw.as_bytes().to_vec();
+        preflight_receipt_anchor(root, args.receipt.as_ref()).map_err(with_guard_precedence)?;
+
+        if retiring.is_some() {
+            retire_guard(root, args).map_err(with_guard_precedence)?;
+        }
+        let mut pin = match minting {
+            Some(spec) => Some(
+                mint_pin_inner(
+                    root,
+                    spec,
+                    args.actor.as_deref(),
+                    args.force,
+                    BlobAsk::Asked(git_blob),
+                    false,
+                )
+                .map_err(with_guard_precedence)?,
+            ),
+            None => None,
+        };
+        let mut pin_gate = pin
+            .as_mut()
+            .map(|p| std::mem::take(&mut p.gate))
+            .unwrap_or_default();
+        if let Some(p) = pin.as_ref().and_then(|p| p.promotion.as_ref())
+            && same_physical_file(&p.root, &p.target, root, &args.path)
+        {
+            doc = build_doc(&args.path, p.candidate.raw());
+        }
+        let mut pin_retired = None;
+        let (pin_engine, pin_block) = match (&pin, retiring) {
+            (Some(p), _) => {
+                let (edit, block) =
+                    lock_engine_edit(&doc, &args.path, p).map_err(with_guard_precedence)?;
+                (Some(edit), Some(block))
+            }
+            (None, Some(spec)) => {
+                let (edit, block, fact) = retire_engine_edit(root, &doc, &args.path, spec)
+                    .map_err(with_guard_precedence)?;
+                pin_retired = Some(Box::new(fact));
+                (Some(edit), Some(block))
+            }
+            (None, None) => (None, None),
+        };
+
+        let (mut effective_edits, mut born) = if args.plan_edits.is_empty() {
+            let n = args.edits.len();
+            (args.edits.clone(), vec![None; n])
+        } else {
+            let lowered =
+                crate::plan::lower(&doc, &args.plan_edits).map_err(with_guard_precedence)?;
+            (lowered.edits, lowered.born)
+        };
+        let demands = crate::guard::coverage_gate(
+            args.origin,
+            args.force,
+            &doc,
+            &args.path,
+            &args.plan_edits,
+            &effective_edits,
+            &args.premises,
+            args.if_root.is_some(),
+            || in_hash_domain(root, &args.path),
+        )
+        .map_err(with_guard_precedence)?;
+        preflight_target_file_premises(root, &args.premises, &args.path, &disk_doc_bytes)
+            .map_err(with_guard_precedence)?;
+        let bypassed =
+            crate::guard::validity_gate(args.force, &args.path, demands, &mut effective_edits)
+                .map_err(with_guard_precedence)?;
+
+        let (model_edits, mut before_facts) =
+            model_edits_and_before_facts(&doc, &effective_edits, &args.path)
+                .map_err(with_guard_precedence)?;
+        let mut batch = model::SpliceRequest {
+            if_root: None,
+            edits: model_edits,
+            engine: pin_engine,
+        };
+        let mut sealed = match model::validate_batch(&doc, None, &batch, None) {
+            model::SpliceVerdict::Validated(b) => b,
+            refused => {
+                return Err(with_guard_precedence(verdict_to_wire(
+                    &refused,
+                    &effective_edits,
+                    &doc,
+                    &args.path,
+                )));
+            }
+        };
+        let mut after_doc = build_after_doc(&sealed, &args.path);
+        let placeholder_root = Root(String::new());
+
+        let mw = run_door_middleware(
+            root,
+            &armed_law,
+            &args.path,
+            args.actor.as_deref(),
+            args.force,
+            &args.fields,
+            &doc,
+            &placeholder_root,
+            &mut effective_edits,
+            &mut born,
+            &mut batch,
+            &mut sealed,
+            &mut after_doc,
+            &mut before_facts,
+            door,
+        )
+        .map_err(with_guard_precedence)?;
+
+        strip_fp_candidate(
+            &doc,
+            &placeholder_root,
+            &args.path,
+            &before_facts,
+            &mut batch,
+            &mut sealed,
+            &mut after_doc,
+        )
+        .map_err(with_guard_precedence)?;
+        translate_stored_candidate(
+            &doc,
+            &placeholder_root,
+            &args.path,
+            &before_facts,
+            &mut batch,
+            &mut sealed,
+            &mut after_doc,
+        )
+        .map_err(with_guard_precedence)?;
+        lock_artifact_guard(&doc, after_doc.document(), pin_block.as_deref(), &args.path)
+            .map_err(with_guard_precedence)?;
+        let self_set = self_set_rows(&mw.self_keys, after_doc.document());
+        let armed_edits = simulate_armed_edits(
+            after_doc.document(),
+            &effective_edits,
+            &before_facts,
+            &born,
+            &sealed,
+        )
+        .map_err(with_guard_precedence)?;
+
+        if let Some(refusal) = crate::check_write::verdict(
+            &doc,
+            after_doc.document(),
+            &conformance_target(root, &args.path),
+            args.actor.as_deref().unwrap_or_default(),
+            args.now.as_deref().unwrap_or_default(),
+        )
+        .refuse
+        {
+            return Err(with_guard_precedence(conformance_to_wire(
+                &refusal, &args.path,
+            )));
+        }
+
+        let mut verdicts = evaluate_verdicts(rulesets, after_doc.document());
+        let gate_pass = crate::gate::gate_write_with_law(
+            &armed_law,
+            &doc,
+            after_doc.document(),
+            &batch.edits,
+            policy::ChangeOp::Splice,
+            args.actor.as_deref(),
+            args.force,
+            after_doc.document(),
+        )
+        .map_err(with_guard_precedence)?;
+        verdicts.extend(gate_pass.verdicts);
+        verdicts.extend(std::mem::take(&mut pin_gate.verdicts));
+        verdicts.extend(crate::guard::bypass_verdicts(&bypassed, &doc, &args.path));
+
+        let mut mw_entries: Vec<SetEntryState> = Vec::new();
+        if !mw.members.is_empty() {
+            let member_args = SpliceSetArgs {
+                id: args.id,
+                files: mw.members.clone(),
+                origin: crate::guard::Origin::InProcess,
+                actor: args.actor.clone(),
+                now: args.now.clone(),
+                receipt: None,
+                if_root: None,
+                premises: Vec::new(),
+                dry: args.dry,
+                force: false,
+            };
+            for file in &member_args.files {
+                let preloaded = pin
+                    .as_ref()
+                    .and_then(|m| m.promotion.as_ref())
+                    .filter(|p| same_physical_file(&p.root, &p.target, root, &file.path))
+                    .map(|p| p.candidate.raw().as_bytes().to_vec());
+                let entry = validate_set_member(
+                    root,
+                    &member_args,
+                    file,
+                    &placeholder_root,
+                    &[],
+                    &mut verdicts,
+                    preloaded,
+                )
+                .map_err(|e| with_guard_precedence(mw_member_refusal(&file.path, e)))?;
+                mw_entries.push(entry);
+            }
+        }
+        for (path, candidate) in &mw.births {
+            verdicts.extend(
+                crate::gate::gate_write(
+                    root,
+                    &crate::gate::absent_doc(path),
+                    candidate.document(),
+                    &[],
+                    policy::ChangeOp::Create,
+                    args.actor.as_deref(),
+                    false,
+                    candidate.document(),
+                )
+                .map_err(|e| with_guard_precedence(mw_member_refusal(path, e)))?
+                .verdicts,
+            );
+        }
+
+        door.check_deadline()?;
+        door.refresh(guards)?;
+
+        // ── Commit instant (tree flock held only from here to return/retry) ──
+        let flock = acquire_write_lock(root)?;
+        door.check_deadline()?;
+
+        let live_bytes = read_live_bytes(root, &args.path)?;
+        let root_before = observed_root(root, door)?;
+        world_guard(args.if_root.as_ref(), &root_before)?;
+        if !guards.is_empty() {
+            drop(door.hold(root, guards, &[&args.path])?);
+        }
+        if live_bytes.as_deref() != Some(disk_doc_bytes.as_slice()) {
+            return Err(commit_io_to_wire(
+                &fs::write_conflict(FsPath::new(&args.path.0)),
+                &args.path,
+            ));
+        }
+
+        let mut target_drift = false;
+        if let Some(minted) = pin.as_mut() {
+            if let Some(name) = minted.target_mount.as_ref() {
+                minted.target_flock =
+                    Some(acquire_write_lock(&minted.target_root).map_err(|mut e| {
+                        if e.code == ErrorCode::WorkspaceBusy {
+                            e.message = Some(format!(
+                                "another meridian writer holds the target root {name}'s \
+                                     .meridian/write.lock — transient; retry"
+                            ));
+                        }
+                        e
+                    })?);
+            }
+            let live_target = read_live_bytes(&minted.target_root, &minted.target_rel)?;
+            if live_target.as_deref() != Some(minted.target_raw.as_slice()) {
+                target_drift = true;
+            }
+        }
+        if target_drift {
+            drop(pin);
+            drop(flock);
+            if attempt < MAX_MW_RETRIES {
+                continue;
+            }
+            return Err(commit_io_to_wire(
+                &fs::write_conflict(FsPath::new(&args.path.0)),
+                &args.path,
+            ));
+        }
+
+        let mut drift_path: Option<Path> = None;
+        if mw.used_sql && mw.sql_head.as_ref() != Some(&root_before) {
+            drift_path = Some(args.path.clone());
+        }
+        if drift_path.is_none() {
+            for (rel, expected) in &mw.read_files {
+                if rel == &args.path.0 {
+                    continue;
+                }
+                let p = Path(rel.clone());
+                let live = read_live_bytes(root, &p)?;
+                if &live != expected {
+                    drift_path = Some(p);
+                    break;
+                }
+            }
+        }
+        if drift_path.is_none() {
+            for entry in &mw_entries {
+                let live = read_live_bytes(root, &entry.path)?;
+                let expected = pin
+                    .as_ref()
+                    .and_then(|m| m.promotion.as_ref())
+                    .filter(|p| same_physical_file(&p.root, &p.target, root, &entry.path))
+                    .map_or(entry.doc.raw.as_bytes(), |p| p.before.raw.as_bytes());
+                if live.as_deref() != Some(expected) {
+                    drift_path = Some(entry.path.clone());
+                    break;
+                }
+            }
+        }
+        if drift_path.is_none() {
+            for (birth_path, _) in &mw.births {
+                if std::fs::symlink_metadata(root.0.join(&birth_path.0)).is_ok() {
+                    if attempt < MAX_MW_RETRIES {
+                        drift_path = Some(birth_path.clone());
+                        break;
+                    }
+                    let actual = occupant_rev(root, birth_path)?.unwrap_or_else(absent_rev);
+                    return Err(mw_member_refusal(
+                        birth_path,
+                        cas_mismatch(&absent_rev(), &actual),
+                    ));
+                }
+            }
+        }
+        if let Some(conflict_path) = drift_path {
+            drop(pin);
+            drop(flock);
+            if attempt < MAX_MW_RETRIES {
+                continue;
+            }
+            return Err(mw_retry_exhausted_refusal(&conflict_path, mw.used_sql));
+        }
+
+        if args.dry {
+            let candidate = after_doc.document().raw.as_str().to_owned();
+            return Ok(SpliceOutcome {
+                candidate: Some(candidate),
+                body: ResponseBody::Splice {
+                    armed: Armed {
+                        path: args.path.clone(),
+                        file_rev_after: None,
+                        edits: armed_edits,
+                        effects: Vec::new(),
+                        intents: None,
+                        set: None,
+                        self_set,
+                    },
+                    receipt: None,
+                    root_before,
+                    root_after: None,
+                    seq: None,
+                    dry: Some(true),
+                    verdicts,
+                    pin: pin.map(|p| Box::new(p.fact)),
+                    pin_retired,
+                },
+                committed: None,
+            });
+        }
+
+        let pending_promotion = pin.as_mut().and_then(|m| m.promotion.take());
+        let promo_error_root = pending_promotion
+            .as_ref()
+            .map(|p| (p.root.clone(), p.target.clone()));
+        let promo_target_in_root: Option<Path> = pending_promotion
+            .as_ref()
+            .filter(|p| promotion_under(root, p))
+            .and_then(|p| promotion_frame_path(root, p))
+            .map(Path);
+
+        let receipt_input = match &args.receipt {
+            Some(addr) => {
+                let promo_len = pending_promotion
+                    .as_ref()
+                    .filter(|p| same_physical_file(&p.root, &p.target, root, &addr.path))
+                    .map(|p| p.candidate.raw().len());
+                Some(receipt_input_with_len(
+                    root,
+                    args,
+                    &effective_edits,
+                    &root_before,
+                    &armed_edits,
+                    &born,
+                    addr,
+                    promo_len,
+                )?)
+            }
+            None => None,
+        };
+
+        let mut targets: Vec<&Path> = Vec::with_capacity(
+            1 + mw_entries.len()
+                + mw.births.len()
+                + usize::from(args.receipt.is_some())
+                + usize::from(promo_target_in_root.is_some()),
+        );
+        targets.push(&args.path);
+        for entry in &mw_entries {
+            targets.push(&entry.path);
+        }
+        for (birth_path, _) in &mw.births {
+            targets.push(birth_path);
+        }
+        if let Some(addr) = &args.receipt {
+            targets.push(&addr.path);
+        }
+        if let Some(promo_path) = &promo_target_in_root {
+            targets.push(promo_path);
+        }
+
+        let map_commit_io = |err: std::io::Error| -> Box<ErrorBody> {
+            if fs::is_write_conflict(&err)
+                && let Some((promo_root, promo_target)) = &promo_error_root
+                && promo_root.0 != root.0
+                && fs::write_conflict_path(&err)
+                    .is_some_and(|p| p == promo_root.0.join(&promo_target.0))
+            {
+                return commit_io_to_wire_in_root(promo_root, &err, promo_target);
+            }
+            commit_io_to_wire_in_root(root, &err, &args.path)
+        };
+
+        let admission = Admission {
+            door,
+            guards,
+            targets,
+        };
+        let (frame, publish) = if mw_entries.is_empty() && mw.births.is_empty() {
+            commit_batch(
+                seq,
+                &flock,
+                &CommitRequest {
+                    content_path: args.path.0.clone(),
+                    planned_on: Arc::clone(&doc.raw),
+                    batch,
+                    receipt: receipt_input,
+                    actor: args.actor.clone(),
+                    now: args.now.clone(),
+                    promotion: None,
+                },
+                &root_before,
+                admission,
+                pending_promotion.as_ref(),
+            )
+            .map_err(|e| match e {
+                CommitError::Refused(v) => verdict_to_wire(&v, &effective_edits, &doc, &args.path),
+                CommitError::Env(err) => err,
+                CommitError::Io(err) => map_commit_io(err),
+            })?
+        } else {
+            let mut entries: Vec<CommitSetEntry> = Vec::with_capacity(1 + mw_entries.len());
+            entries.push(CommitSetEntry::Edit {
+                content_path: args.path.0.clone(),
+                planned: Box::new(doc.clone()),
+                batch,
+            });
+            entries.extend(mw_entries.iter().map(|e| CommitSetEntry::Edit {
+                content_path: e.path.0.clone(),
+                planned: Box::new(e.doc.clone()),
+                batch: e.batch.clone(),
+            }));
+            entries.extend(mw.births.iter().map(|(p, c)| CommitSetEntry::Birth {
+                content_path: p.0.clone(),
+                body: c.raw().to_string(),
+            }));
+            commit_set(
+                seq,
+                &flock,
+                &CommitSetRequest {
+                    entries,
+                    receipt: receipt_input,
+                    actor: args.actor.clone(),
+                    now: args.now.clone(),
+                    promotion: None,
+                },
+                &root_before,
+                admission,
+                pending_promotion.as_ref(),
+            )
+            .map_err(|e| match e {
+                CommitSetError::Refused { index, verdict } => {
+                    if index == 0 {
+                        verdict_to_wire(&verdict, &effective_edits, &doc, &args.path)
+                    } else if let Some(entry) = mw_entries.get(index - 1) {
+                        mw_member_refusal(
+                            &entry.path,
+                            verdict_to_wire(
+                                &verdict,
+                                &entry.effective_edits,
+                                &entry.doc,
+                                &entry.path,
+                            ),
+                        )
+                    } else {
+                        bad_request(format!("set commit refused at entry {index}: {verdict:?}"))
+                    }
+                }
+                CommitSetError::Env(err) => err,
+                CommitSetError::Io(err) => map_commit_io(err),
+            })?
+        };
+
+        let receipt_fact = resolve_receipt_fact(root, args.receipt.as_ref())?;
+        crate::seq::publish(publish, &flock, &frame);
+
+        return Ok(SpliceOutcome {
+            body: ResponseBody::Splice {
+                armed: Armed {
+                    path: args.path.clone(),
+                    file_rev_after: Some(NodeRev(after_doc.document().root.node_rev.0.clone())),
+                    edits: armed_edits,
+                    effects: Vec::new(),
+                    set: Some(armed_set_members(&mw, &frame.delta)),
+                    intents: Some(mw.intents),
+                    self_set,
+                },
+                receipt: receipt_fact,
+                root_before: frame.delta.root_before.clone(),
+                root_after: Some(frame.delta.root_after.clone()),
+                seq: Some(frame.delta.seq),
+                dry: None,
+                verdicts,
+                pin: pin.map(|p| Box::new(p.fact)),
+                pin_retired,
+            },
+            committed: Some(frame),
+            candidate: None,
+        });
+    }
+
+    unreachable!("bounded retry loop returns on final attempt")
 }
 
 // ---------------------------------------------------------------------------
@@ -2714,6 +3327,24 @@ pub fn splice_set_with_cache(
     rulesets: &[policy::CompiledRuleset],
     supplied: Option<ResidentDoor<'_>>,
 ) -> Result<SpliceOutcome, Box<ErrorBody>> {
+    splice_set_until(root, seq, args, rulesets, supplied, None)
+}
+
+/// [`splice_set_with_cache`] with one absolute admission deadline, checked
+/// before entering the flock and again inside the commit memo hold before the
+/// first rename.
+///
+/// # Errors
+/// As [`splice_set_with_cache`], plus `workspace_busy` when `deadline` elapses.
+#[allow(clippy::too_many_lines)]
+pub fn splice_set_until(
+    root: &fs::WorkspaceRoot,
+    seq: Option<&dyn crate::seq::SeqSink>,
+    args: &SpliceSetArgs,
+    rulesets: &[policy::CompiledRuleset],
+    supplied: Option<ResidentDoor<'_>>,
+    deadline: Option<Instant>,
+) -> Result<SpliceOutcome, Box<ErrorBody>> {
     // The set walls, enforced here as well as at decode — in-process callers
     // reach this door without the decode pass.
     if args.files.len() < 2 {
@@ -2745,7 +3376,9 @@ pub fn splice_set_with_cache(
 
     // One flock spans the whole critical section: guard check + member read,
     // validation, and the commit's hold → verify → renames (§3 one bracket).
-    let door = door_cache(root, supplied);
+    let mut door = door_cache(root, supplied);
+    door.deadline = deadline;
+    door.check_deadline()?;
     let guards = Guards {
         if_root: args.if_root.as_ref(),
         premises: &args.premises,
@@ -3727,13 +4360,30 @@ pub fn create(
 ///
 /// # Errors
 /// As [`create`].
-#[allow(clippy::too_many_lines)]
 pub fn create_with_cache(
     root: &fs::WorkspaceRoot,
     seq: Option<&dyn crate::seq::SeqSink>,
     args: &CreateArgs,
     rulesets: &[policy::CompiledRuleset],
     supplied: Option<ResidentDoor<'_>>,
+) -> Result<CreateOutcome, Box<ErrorBody>> {
+    create_until(root, seq, args, rulesets, supplied, None)
+}
+
+/// [`create_with_cache`] with one absolute admission deadline, checked before
+/// preparation, at each middleware retry, and inside the commit memo hold
+/// before the birth lands.
+///
+/// # Errors
+/// As [`create_with_cache`], plus `workspace_busy` when `deadline` elapses.
+#[allow(clippy::too_many_lines)]
+pub fn create_until(
+    root: &fs::WorkspaceRoot,
+    seq: Option<&dyn crate::seq::SeqSink>,
+    args: &CreateArgs,
+    rulesets: &[policy::CompiledRuleset],
+    supplied: Option<ResidentDoor<'_>>,
+    deadline: Option<Instant>,
 ) -> Result<CreateOutcome, Box<ErrorBody>> {
     let fs_path = FsPath::new(&args.path.0);
     path_confined(root, &args.path)?;
@@ -3743,13 +4393,18 @@ pub fn create_with_cache(
     machinery_contained(&args.path)?;
     preflight_guard_grammar(args.if_root.as_ref(), &[])?;
 
-    let door = door_cache(root, supplied);
+    let mut door = door_cache(root, supplied);
+    door.deadline = deadline;
+    door.check_deadline()?;
     let guards = Guards {
         if_root: args.if_root.as_ref(),
         premises: &[],
     };
 
     let with_world_precedence = |err: Box<ErrorBody>| -> Box<ErrorBody> {
+        if err.code.recovery() == wire::Recovery::Retry {
+            return err;
+        }
         if let Err(wider) = check_guards_precedence(root, &door, guards) {
             return wider;
         }
@@ -3785,6 +4440,7 @@ pub fn create_with_cache(
     // `if_root` and any `ctx.sql` chain head / `ctx.read` files, retrying up
     // to `MAX_MW_RETRIES` outside the lock if they moved.
     for attempt in 0..=MAX_MW_RETRIES {
+        door.check_deadline()?;
         let armed_law = crate::armed_disk::resolve_at(root, &args.path.0);
 
         door.refuse_stale_root(guards)?;
@@ -4135,7 +4791,6 @@ pub fn remove_with_cache(
 ///
 /// # Errors
 /// As [`remove`].
-#[allow(clippy::too_many_lines)]
 pub fn remove_with_guard(
     root: &fs::WorkspaceRoot,
     seq: Option<&dyn crate::seq::SeqSink>,
@@ -4144,14 +4799,36 @@ pub fn remove_with_guard(
     supplied: Option<ResidentDoor<'_>>,
     check_referrers: Option<&ResidentRemoveGuard<'_>>,
 ) -> Result<RemoveGuardOutcome, Box<ErrorBody>> {
+    remove_with_guard_until(root, seq, args, rulesets, supplied, check_referrers, None)
+}
+
+/// [`remove_with_guard`] with one absolute admission deadline, checked before
+/// taking `.meridian/write.lock` and again inside the commit memo hold before
+/// the file is unlinked.
+///
+/// # Errors
+/// As [`remove_with_guard`], plus `workspace_busy` when `deadline` elapses.
+#[allow(clippy::too_many_lines)]
+pub fn remove_with_guard_until(
+    root: &fs::WorkspaceRoot,
+    seq: Option<&dyn crate::seq::SeqSink>,
+    args: &RemoveArgs,
+    rulesets: &[policy::CompiledRuleset],
+    supplied: Option<ResidentDoor<'_>>,
+    check_referrers: Option<&ResidentRemoveGuard<'_>>,
+    deadline: Option<Instant>,
+) -> Result<RemoveGuardOutcome, Box<ErrorBody>> {
     let fs_path = FsPath::new(&args.path.0);
     path_confined(root, &args.path)?;
+
+    let mut door = door_cache(root, supplied);
+    door.deadline = deadline;
+    door.check_deadline()?;
 
     // D9: deaths serialize on the same write flock (read-rev CAS →
     // referential check → unlink is ONE critical section like any other
     // write).
     let flock = acquire_write_lock(root)?;
-    let door = door_cache(root, supplied);
 
     let guards = Guards {
         if_root: args.if_root.as_ref(),
@@ -4653,6 +5330,12 @@ struct PinMint {
     /// so no hold-and-wait cycle can form.
     #[allow(dead_code)] // held for Drop — the lock IS the use
     target_flock: Option<fs::WriteLock>,
+    /// Target coordinates and pre-image bytes observed during pre-lock minting
+    /// so `splice_pin_commit_only_lock` can re-verify them under the flock.
+    target_root: fs::WorkspaceRoot,
+    target_rel: Path,
+    target_mount: Option<addr::MountName>,
+    target_raw: Vec<u8>,
 }
 
 /// An anchor promotion that has been decided and not written: the exact bytes,
@@ -4718,6 +5401,18 @@ fn mint_pin(
     force: bool,
     ask: BlobAsk<'_>,
 ) -> Result<PinMint, Box<ErrorBody>> {
+    mint_pin_inner(root, spec, actor, force, ask, true)
+}
+
+#[allow(clippy::too_many_lines)]
+fn mint_pin_inner(
+    root: &fs::WorkspaceRoot,
+    spec: &wire::PinSpec,
+    actor: Option<&str>,
+    force: bool,
+    ask: BlobAsk<'_>,
+    lock_target: bool,
+) -> Result<PinMint, Box<ErrorBody>> {
     let target = resolve_pin_target(root, &spec.target)?;
     // The spelling every fact, lock row and refusal names: the ruled
     // `name:rel` form for a genuinely foreign target (D-A — carried verbatim
@@ -4739,7 +5434,7 @@ fn mint_pin(
     // The pre-flock rehearsal takes no flock at all: it only reads, and its
     // answer is believed under the flock for byte-identical bytes alone.
     let target_flock = match &target.mount {
-        _ if matches!(ask, BlobAsk::Git(_)) => None,
+        _ if !lock_target || matches!(ask, BlobAsk::Git(_)) => None,
         Some(name) => Some(acquire_write_lock(&target.root).map_err(|mut e| {
             if e.code == ErrorCode::WorkspaceBusy {
                 e.message = Some(format!(
@@ -4944,6 +5639,7 @@ fn mint_pin(
     refuse_unrepresentable_heading(pinned_doc, &span, fact_anchor.as_deref(), &selector_text)?;
     let row = pin_row(&spelled, fact_anchor.as_deref(), &segments, blob.as_deref())?;
 
+    let target_raw = target_doc.raw.as_bytes().to_vec();
     Ok(PinMint {
         fact: wire::PinFact {
             target: spelled,
@@ -4963,6 +5659,10 @@ fn mint_pin(
         }),
         gate,
         target_flock,
+        target_root: target.root,
+        target_rel: target.rel,
+        target_mount: target.mount,
+        target_raw,
     })
 }
 
@@ -12030,6 +12730,9 @@ mod c1_unit5_commit_only_lock_tests {
 mod guard_hold_tests;
 
 #[cfg(test)]
+mod deadline_tests;
+
+#[cfg(test)]
 mod c1_unit6_rule_before_lock_tests {
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -12168,7 +12871,10 @@ mod c1_unit6_rule_before_lock_tests {
     }
 
     impl ResidentSqlWorld for HookSqlWorld {
-        fn open_snapshot(&self) -> Result<Option<Box<dyn ResidentSqlSnapshot>>, String> {
+        fn open_snapshot(
+            &self,
+        ) -> Result<Option<Box<dyn ResidentSqlSnapshot>>, crate::middleware::SqlWorldError>
+        {
             let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
             let head = {
                 let mut memo = self.cache.lock().unwrap();
@@ -12190,7 +12896,7 @@ mod c1_unit6_rule_before_lock_tests {
         fn overlay(
             &self,
             _pending: &BTreeMap<String, Arc<model::Document>>,
-        ) -> Result<Box<dyn SqlProjection>, String> {
+        ) -> Result<Box<dyn SqlProjection>, crate::middleware::SqlWorldError> {
             Ok(Box::new(HookSqlProjection {
                 head: self.head.clone(),
                 attempt: self.attempt,

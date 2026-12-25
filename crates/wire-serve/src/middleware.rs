@@ -29,6 +29,40 @@ pub fn disk_parse_count() -> u64 {
     DISK_PARSE_COUNT.load(Ordering::SeqCst)
 }
 
+/// Failure opening or projecting a resident `ctx.sql` snapshot.
+#[derive(Debug)]
+pub enum SqlWorldError {
+    /// Typed transient engine refusal (`workspace_busy`, `lock_timeout`,
+    /// `corpus_warming`, `corpus_race`): the write door returns this refusal
+    /// directly instead of blaming the armed rule with `convention_fault`.
+    Wire(Box<wire::ErrorBody>),
+    /// Non-transient backend fault — fails closed as an unevaluable rule.
+    Fault(String),
+}
+
+impl std::fmt::Display for SqlWorldError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Wire(err) => {
+                if let Some(msg) = err.message.as_deref() {
+                    f.write_str(msg)
+                } else if let Some(cause) = err.cause.as_deref() {
+                    f.write_str(cause)
+                } else {
+                    write!(f, "engine refusal ({:?})", err.code)
+                }
+            }
+            Self::Fault(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl From<String> for SqlWorldError {
+    fn from(s: String) -> Self {
+        Self::Fault(s)
+    }
+}
+
 /// A resident daemon's `ctx.sql` snapshot provider (C1 Unit 6): hands a
 /// [`DoorWorld`] a pinned snapshot of the workspace's resident query store
 /// (`view::store::SqlStore`) instead of re-parsing the whole domain from disk.
@@ -40,11 +74,11 @@ pub trait ResidentSqlWorld: Sync {
     ///
     /// Returns `Ok(Some(snapshot))` when the resident store serves `ctx.sql`,
     /// `Ok(None)` to fall back to the standalone disk-parse backend, or `Err`
-    /// on a hard failure.
+    /// on a transient engine refusal or hard failure.
     ///
     /// # Errors
     /// Store open, sync, or snapshot-pinning failure.
-    fn open_snapshot(&self) -> Result<Option<Box<dyn ResidentSqlSnapshot>>, String>;
+    fn open_snapshot(&self) -> Result<Option<Box<dyn ResidentSqlSnapshot>>, SqlWorldError>;
 }
 
 /// One pinned snapshot of a resident query store, reusable across all
@@ -62,7 +96,7 @@ pub trait ResidentSqlSnapshot: Send {
     fn overlay(
         &self,
         pending: &BTreeMap<String, Arc<model::Document>>,
-    ) -> Result<Box<dyn SqlProjection>, String>;
+    ) -> Result<Box<dyn SqlProjection>, SqlWorldError>;
 }
 
 /// One built `ctx.sql` projection of one overlay world. It answers any number
@@ -80,6 +114,12 @@ pub trait SqlProjection: Send {
     /// backend could not undo. [`DoorWorld`] then drops it, and the next call
     /// builds a fresh one.
     fn spent(&self) -> bool;
+
+    /// If the last [`Self::query`] failed due to transient engine contention
+    /// rather than the rule's SQL, return that typed wire refusal.
+    fn take_wire_error(&mut self) -> Option<Box<wire::ErrorBody>> {
+        None
+    }
 }
 
 /// Build the projection of one overlay world from its parsed documents.
@@ -135,6 +175,9 @@ pub struct DoorWorld<'a> {
     /// Pre-lock snapshot of every non-pending workspace file read through
     /// `ctx.read`, so commit-lock re-validation can verify none moved.
     read_files: Mutex<BTreeMap<String, Option<Vec<u8>>>>,
+    /// Typed transient engine refusal captured during `ctx.sql` so the write
+    /// door can return it directly instead of blaming the rule.
+    wire_error: Mutex<Option<Box<wire::ErrorBody>>>,
     /// What `ctx.sql` has built over this world so far.
     built: Mutex<Built>,
 }
@@ -165,6 +208,7 @@ impl<'a> DoorWorld<'a> {
             used_sql: AtomicBool::new(false),
             sql_head: Mutex::new(None),
             read_files: Mutex::new(BTreeMap::new()),
+            wire_error: Mutex::new(None),
             built: Mutex::new(Built::default()),
         }
     }
@@ -186,8 +230,18 @@ impl<'a> DoorWorld<'a> {
             used_sql: AtomicBool::new(false),
             sql_head: Mutex::new(None),
             read_files: Mutex::new(BTreeMap::new()),
+            wire_error: Mutex::new(None),
             built: Mutex::new(Built::default()),
         }
+    }
+
+    /// Take any typed transient engine refusal recorded while `ctx.sql` ran.
+    #[must_use]
+    pub fn take_wire_error(&self) -> Option<Box<wire::ErrorBody>> {
+        self.wire_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
     }
 
     /// Whether any rule invoked `ctx.sql` against this world.
@@ -284,6 +338,23 @@ impl policy::MwWorld for DoorWorld<'_> {
 
     fn sql(&self, query: &str) -> Result<Vec<policy::SqlRow>, String> {
         self.used_sql.store(true, Ordering::SeqCst);
+        let record_sql_err = |err: SqlWorldError| -> String {
+            match err {
+                SqlWorldError::Wire(wire_err) => {
+                    let msg = wire_err
+                        .message
+                        .clone()
+                        .or_else(|| wire_err.cause.clone())
+                        .unwrap_or_else(|| format!("engine refusal ({:?})", wire_err.code));
+                    *self
+                        .wire_error
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) = Some(wire_err);
+                    msg
+                }
+                SqlWorldError::Fault(msg) => msg,
+            }
+        };
         let mut built = self.built.lock().unwrap_or_else(PoisonError::into_inner);
         let mut projection = if let Some(kept) = built.projection.take() {
             kept
@@ -292,7 +363,7 @@ impl policy::MwWorld for DoorWorld<'_> {
                 built.resident_checked = true;
                 if let Some(world) = self.resident_sql {
                     let opening = timing::phase("mw.sql.resident");
-                    let snap = world.open_snapshot()?;
+                    let snap = world.open_snapshot().map_err(record_sql_err)?;
                     opening.stop();
                     if let Some(snap) = snap {
                         *self.sql_head.lock().unwrap_or_else(PoisonError::into_inner) =
@@ -303,7 +374,7 @@ impl policy::MwWorld for DoorWorld<'_> {
             }
             if let Some(snap) = built.resident.as_ref() {
                 let pending = self.pending_docs();
-                snap.overlay(&pending)?
+                snap.overlay(&pending).map_err(record_sql_err)?
             } else {
                 let Some(backend) = SQL_BACKEND.get() else {
                     return Err(
@@ -325,6 +396,14 @@ impl policy::MwWorld for DoorWorld<'_> {
             }
         };
         let rows = projection.query(query);
+        if rows.is_err()
+            && let Some(wire_err) = projection.take_wire_error()
+        {
+            *self
+                .wire_error
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(wire_err);
+        }
         // A call that errored or spent the projection may have changed it;
         // the next call builds from the documents again.
         if rows.is_ok() && !projection.spent() {

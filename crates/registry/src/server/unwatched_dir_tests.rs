@@ -1195,3 +1195,151 @@ fn a_create_on_a_pipe_answers_and_frees_the_write_lock() {
     drop(lock.expect("the write lock is still held"));
     server.shutdown();
 }
+
+/// A wire `remove` with a slow unwatched-directory look (> 2 s) must complete
+/// within the single admission deadline instead of spending three 250 ms
+/// `DETECT_CADENCE` probe rounds and either refusing or outlasting the 10 s
+/// client deadline.
+#[test]
+fn remove_with_slow_unwatched_look_finishes_within_client_deadline() {
+    let mut b = bench();
+    for i in 0..12 {
+        std::fs::create_dir(b.ws.join(format!("late/d{i}"))).unwrap();
+        write(&b.ws, &format!("late/d{i}/x.md"), &format!("# T\n\n{i}\n"));
+    }
+    write(&b.ws, "a/two.md", "# T\n\ntwo\n");
+    let read_ans = b.conn.call(&json!({"op": "read", "path": "a/two.md"}));
+    assert_eq!(read_ans["ok"], true, "{read_ans}");
+    let toc_rev = read_ans["body"]["file_rev"].as_str().unwrap().to_owned();
+
+    b.feed.set_look_dir_delay(Some(Duration::from_millis(170)));
+    let asked = Instant::now();
+    let answer = b.conn.call(&json!({
+        "op": "remove",
+        "path": "a/two.md",
+        "if_file_rev": toc_rev,
+    }));
+    let elapsed = asked.elapsed();
+    b.feed.set_look_dir_delay(None);
+    eprintln!("REMOVE_SLOW_LOOK elapsed={elapsed:?} answer={answer}");
+    assert_eq!(answer["ok"], true, "{answer}");
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "remove outlasted 10 s client deadline: {elapsed:?}"
+    );
+    b.server.shutdown();
+}
+
+/// PR #576 R4 P1 #1 (`remove_op.rs:302`): when an unwatched-directory
+/// referrer lands between `warm_generation_until` and `.meridian/write.lock`
+/// while a slow unwatched look causes `VouchedProbe::LookTimedOut`, a vouching
+/// attempt must NOT fall through to `plane.chain_head()` and unlink the
+/// referenced target; it must `DriftRetry`, re-warm off-lock, and refuse.
+#[test]
+fn remove_with_unwatched_referrer_during_slow_look_refuses_remove() {
+    let mut b = bench();
+    for i in 0..6 {
+        std::fs::create_dir(b.ws.join(format!("late/d{i}"))).unwrap();
+        write(&b.ws, &format!("late/d{i}/x.md"), &format!("# T\n\n{i}\n"));
+    }
+    write(&b.ws, "a/two.md", "# T\n\ntwo\n");
+    let read_ans = b.conn.call(&json!({"op": "read", "path": "a/two.md"}));
+    assert_eq!(read_ans["ok"], true, "{read_ans}");
+    let toc_rev = read_ans["body"]["file_rev"].as_str().unwrap().to_owned();
+
+    b.feed.set_look_dir_delay(Some(Duration::from_millis(80)));
+    let args = wire_serve::write::RemoveArgs {
+        id: None,
+        path: wire::Path("a/two.md".to_owned()),
+        actor: None,
+        now: None,
+        if_root: None,
+        if_file_rev: Some(wire::NodeRev(toc_rev)),
+        dry: false,
+    };
+    let ws_clone = b.ws.clone();
+    let res = crate::remove_op::serve_inner_until(
+        &b.server.registry,
+        &b.ws,
+        &args,
+        Some(Instant::now() + Duration::from_secs(8)),
+        |attempt, _| {
+            if attempt == 0 {
+                write(&ws_clone, "late/d0/cite.md", "# Cite\n\nSee [[two]].\n");
+            }
+        },
+    );
+    b.feed.set_look_dir_delay(None);
+    let err = res.expect_err("unwatched-dir referrer added before write.lock must refuse remove");
+    assert_eq!(err.code, ErrorCode::RemoveRefused, "{err:?}");
+    assert!(
+        b.ws.join("a/two.md").exists(),
+        "referenced target must stay on disk"
+    );
+    b.server.shutdown();
+}
+
+/// PR #576 R4 P1 #2 (`remove_op.rs:181`): with `if_root: None` and a watched-
+/// directory referrer plus memo contention during a slow unwatched look
+/// (`LookTimedOut`), skipping `plane.follow_feed()` and swallowing
+/// `apply_pending_and_lock` failure must NOT let `plane.chain_head()` return
+/// a stale root and unlink the referenced target.
+#[test]
+fn remove_without_if_root_sees_watched_referrer_on_look_timeout_and_contention() {
+    let mut b = bench();
+    for i in 0..6 {
+        std::fs::create_dir(b.ws.join(format!("late/d{i}"))).unwrap();
+        write(&b.ws, &format!("late/d{i}/x.md"), &format!("# T\n\n{i}\n"));
+    }
+    write(&b.ws, "a/two.md", "# T\n\ntwo\n");
+    let read_ans = b.conn.call(&json!({"op": "read", "path": "a/two.md"}));
+    assert_eq!(read_ans["ok"], true, "{read_ans}");
+    let toc_rev = read_ans["body"]["file_rev"].as_str().unwrap().to_owned();
+
+    b.feed.set_look_dir_delay(Some(Duration::from_millis(80)));
+    let args = wire_serve::write::RemoveArgs {
+        id: None,
+        path: wire::Path("a/two.md".to_owned()),
+        actor: None,
+        now: None,
+        if_root: None,
+        if_file_rev: Some(wire::NodeRev(toc_rev)),
+        dry: false,
+    };
+    let ws_clone = b.ws.clone();
+    let feed_clone = Arc::clone(&b.feed);
+    let mut holder: Option<std::thread::JoinHandle<()>> = None;
+    let res = crate::remove_op::serve_inner_until(
+        &b.server.registry,
+        &b.ws,
+        &args,
+        Some(Instant::now() + Duration::from_secs(8)),
+        |attempt, _| {
+            if attempt == 0 {
+                write(&ws_clone, "a/cite.md", "# Cite\n\nSee [[two]].\n");
+                let feed = Arc::clone(&feed_clone);
+                let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+                holder = Some(std::thread::spawn(move || {
+                    // Hold `feed.lock_apply` across `door_observation_probe`'s
+                    // 250 ms `LookTimedOut` return so `apply_pending_and_lock(Duration::ZERO)`
+                    // returns `WouldBlock`.
+                    let _apply = feed.lock_apply(None).unwrap();
+                    let _ = locked_tx.send(());
+                    std::thread::sleep(Duration::from_millis(450));
+                }));
+                locked_rx.recv().unwrap();
+            }
+        },
+    );
+    if let Some(h) = holder {
+        let _ = h.join();
+    }
+    b.feed.set_look_dir_delay(None);
+    let err = res.expect_err("watched-dir referrer added before write.lock must refuse remove");
+    assert_eq!(err.code, ErrorCode::RemoveRefused, "{err:?}");
+    assert!(
+        b.ws.join("a/two.md").exists(),
+        "referenced target must stay on disk"
+    );
+    b.server.shutdown();
+}
