@@ -175,7 +175,7 @@ pedantic = { level = "warn", priority = -1 }
 # cells as events (merkle-spec §6.4); fork-only, no upstream PR.
 pulldown-cmark = { git = "https://github.com/caoer/pulldown-cmark", rev = "164b2da10fed73f18e97910bb0f3477c50a92f50" }
 # notify 8.2.2 as published on crates.io (upstream 603674a8), vendored with
-# eight changes to its inotify backend, each marked by a `meridian-rs patch`
+# nine changes to its inotify backend, each marked by a `meridian-rs patch`
 # comment.
 # 1. It no longer arms IN_OPEN (`add_single_watch`). Upstream arms it on every
 #    directory watch and has no mask knob, so every file read and directory
@@ -231,6 +231,10 @@ pulldown-cmark = { git = "https://github.com/caoer/pulldown-cmark", rev = "164b2
 #    `INOTIFY_DIR_INFO` so `WorkspaceFeed` can distinguish directory renames
 #    (prefix invalidation / subtree enumeration) from regular file renames
 #    without collapsing to a full sweep (merkle-spec §6.4).
+# 9. It mirrors `EventLoop::watches.len()` into a lock-free `Arc<AtomicUsize>`
+#    exposed via `INotifyWatcher::watch_count()` so daemon status/probes can
+#    report held kernel watches without blocking on the event loop thread
+#    (merkle-spec §6.4, the report's door).
 # `diff -r` against the crates.io source shows these hunks alone.
 notify = { path = "vendor/notify" }
 # Tag `meridian-v1.20000.1-1`: duckdb-rs v1.20000.1 (upstream db918f65) plus one

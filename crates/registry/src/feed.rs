@@ -1095,6 +1095,22 @@ impl WorkspaceFeed {
         false
     }
 
+    /// Kernel watch descriptors currently held by this feed (`Some(n)` on
+    /// Linux/Android inotify, read lock-free via an atomic counter; `None` on
+    /// OS backends that watch one stream without per-directory descriptors,
+    /// such as macOS `FSEvents`).
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(crate) fn watch_count(&self) -> Option<usize> {
+        Some(self._watcher.watch_count())
+    }
+
+    /// Off inotify there are no per-directory kernel watch descriptors.
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[allow(clippy::unused_self)]
+    pub(crate) const fn watch_count(&self) -> Option<usize> {
+        None
+    }
+
     /// Whether the helper is this feed's source: its sightings then prove
     /// ordered delivery (`docs/fsevents-helper.md` §4).
     pub(crate) fn on_helper(&self) -> bool {
