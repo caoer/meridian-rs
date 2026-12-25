@@ -2032,7 +2032,7 @@ impl<'a> DoorPlane<'a> {
         if self.registry.is_stopping() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::WouldBlock,
-                "registry daemon is stopping",
+                fs::caller::Gone::Stopping,
             ));
         }
         if self.verify_published

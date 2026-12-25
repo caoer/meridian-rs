@@ -74,6 +74,12 @@ impl<'a> RingSink<'a> {
     /// BEFORE `.meridian/write.lock` is taken, so [`DeltaSink::opening`] under
     /// the flock never leads a cold entry or walks the corpus.
     fn prepare_pair(&self, root: &fs::WorkspaceRoot) -> std::io::Result<()> {
+        if self.registry.is_stopping() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                fs::caller::Gone::Stopping,
+            ));
+        }
         let held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(cache) = &held.cache
             && self.registry.is_published_pair(&root.0, &held.ring, cache)
@@ -106,6 +112,12 @@ impl<'a> RingSink<'a> {
         &self,
         root: &fs::WorkspaceRoot,
     ) -> std::io::Result<crate::registry::DoorPair> {
+        if self.registry.is_stopping() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                fs::caller::Gone::Stopping,
+            ));
+        }
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(cache) = &held.cache
             && self.registry.is_published_pair(&root.0, &held.ring, cache)

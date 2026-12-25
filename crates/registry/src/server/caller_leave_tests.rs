@@ -946,6 +946,77 @@ fn bounded_wait_bash_step_exits_at_iteration_cap_without_go_file() {
     assert!(tmp.path().join("finished").exists());
 }
 
+/// Review round 2 row 6 (PR 573): a bash step whose child ends AFTER
+/// `mark_stopping` has its completion receipt refused, and must tell the caller
+/// that the step ran and its outcome is unrecorded — never "another run holds
+/// the lock — retry when it exits", which invites a double-run.
+#[test]
+fn a_bash_step_ending_after_mark_stopping_says_it_ran_and_is_unrecorded() {
+    let tmp = TempDir::new().unwrap();
+    let ws = workspace(&tmp);
+    std::fs::write(
+        ws.join("tasks.md"),
+        "---\ntask.once: \"[[#^once]]\"\n---\n# Tasks\n\n\
+         ```bash\necho ran >> runs.log\ntouch started\nuntil [ -e go ]; do sleep 0.05; done\n```\n^once\n",
+    )
+    .unwrap();
+    let server = RunningServer::start(test_config(&tmp)).unwrap();
+    let (mut stream, mut reader) = bound(server.socket_path(), &ws);
+
+    send(
+        &mut stream,
+        &json!({
+            "id": 2,
+            "op": "run",
+            "invocation": "cut-r6",
+            "targets": [{"page": "tasks.md", "task": "once"}]
+        }),
+    );
+    assert!(
+        until(Duration::from_secs(30), || ws.join("started").exists()),
+        "the bash step never started"
+    );
+
+    server.registry().mark_stopping();
+    std::fs::write(ws.join("go"), "").unwrap();
+
+    let answer = receive(&mut reader);
+    assert_eq!(answer["ok"], true, "{answer}");
+    let row = &answer["body"]["targets"][0];
+    assert_eq!(row["state"], "partial", "{answer}");
+
+    let ledger = std::fs::read_to_string(ws.join(".meridian/receipts/run.md")).unwrap();
+    assert!(
+        ledger.contains("^p-cut-r6-t0"),
+        "pre-exec receipt missing: {ledger}"
+    );
+    assert!(
+        !ledger.contains("^r-cut-r6-t0"),
+        "completion receipt must not land after mark_stopping: {ledger}"
+    );
+
+    let refused = row["refused"]["error"]
+        .as_str()
+        .expect("phase-2 refusal text on partial row");
+    assert!(
+        !refused.to_ascii_lowercase().contains("retry")
+            && !refused.contains("another run holds the lock"),
+        "refusal invites a double-run of a step that already ran: {refused}"
+    );
+    assert!(
+        refused.contains("stopping")
+            && refused.contains("step ran")
+            && refused.contains("unrecorded"),
+        "refusal must state engine stopping, step ran, and outcome unrecorded: {refused}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(ws.join("runs.log")).unwrap(),
+        "ran\n",
+        "the step must have executed once"
+    );
+    server.shutdown();
+}
+
 /// Once `end_commits` has marked the registry stopping, a late wire `splice`
 /// that enters `DoorPlane::chain_head` under `write.lock` must refuse with
 /// `workspace_busy` instead of mutating disk while the process exits.

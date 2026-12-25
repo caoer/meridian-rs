@@ -215,6 +215,25 @@ pub enum Phase2 {
     },
 }
 
+/// The caller-facing refusal wording for a bash phase-2 completion-receipt
+/// refusal ([`Phase2::RefusedExec`]). Because the child already ran before
+/// phase 2 attempted to commit its completion receipt, an
+/// [`ExecError::EngineStopping`] refusal states that the step ran and its
+/// outcome is unrecorded — never a lock-busy retry prompt that would run the
+/// step twice. Shared by [`crate::report`] and the CLI exit leg so both faces
+/// speak one voice.
+#[must_use]
+pub fn phase2_refusal_message(error: &ExecError) -> String {
+    match error {
+        ExecError::EngineStopping => {
+            "the engine is stopping: the step ran, but its outcome is unrecorded \
+             (completion receipt refused) — do not run it again before checking its effects"
+                .to_owned()
+        }
+        other => other.to_string(),
+    }
+}
+
 /// Why the dispatch failed BEFORE there was an exec to report on.
 #[derive(Debug)]
 pub enum BashError {
