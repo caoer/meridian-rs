@@ -1527,11 +1527,29 @@ fn apply_pending_and_lock_inner<'a>(
     let _apply_guard = feed.lock_apply(left())?;
     let (mut held_memo, looked, pending) = if feed.has_unwatched_looked() {
         let mut memo = fs::lock_within(cache, left())?;
-        if skip_on_pending_loss && memo.pending_losses() > 0 {
-            return Ok((memo, None, feed::ApplyCleanup::default()));
+        if memo.pending_losses() > 0 {
+            if refuse_collapse {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "refusing quiesced apply on memo with pending losses",
+                ));
+            }
+            if skip_on_pending_loss {
+                return Ok((memo, None, feed::ApplyCleanup::default()));
+            }
+        }
+        let pending = feed.take();
+        if refuse_collapse && let feed::Pending::All(cause) = pending {
+            feed.requeue_pending(feed::Pending::All(cause));
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!(
+                    "refusing collapsing feed event ({}) under quiesce",
+                    cause.name()
+                ),
+            ));
         }
         let looked = feed.enter_unlisted(&mut memo);
-        let pending = feed.take();
         if pending == feed::Pending::Clean {
             looked.note_prefixes(&mut memo);
             return Ok((memo, None, feed::ApplyCleanup::default()));
@@ -1539,8 +1557,24 @@ fn apply_pending_and_lock_inner<'a>(
         (Some(memo), looked, pending)
     } else {
         let pending = feed.take();
+        if refuse_collapse && let feed::Pending::All(cause) = pending {
+            feed.requeue_pending(feed::Pending::All(cause));
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!(
+                    "refusing collapsing feed event ({}) under quiesce",
+                    cause.name()
+                ),
+            ));
+        }
         if pending == feed::Pending::Clean {
             let memo = fs::lock_within(cache, left())?;
+            if refuse_collapse && memo.pending_losses() > 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "refusing quiesced apply on memo with pending losses",
+                ));
+            }
             return Ok((memo, None, feed::ApplyCleanup::default()));
         }
         (None, feed::UnwatchedLooked::default(), pending)
@@ -1549,16 +1583,6 @@ fn apply_pending_and_lock_inner<'a>(
     let root = fs::WorkspaceRoot(workspace.to_path_buf());
     match pending {
         feed::Pending::Clean => unreachable!("handled above"),
-        feed::Pending::All(cause) if refuse_collapse => {
-            feed.requeue_pending(feed::Pending::All(cause));
-            Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                format!(
-                    "refusing collapsing feed event ({}) under quiesce",
-                    cause.name()
-                ),
-            ))
-        }
         feed::Pending::All(cause) => match cause.rung() {
             feed::Rung::Sweep => {
                 let mut rollback = PendingRollback {
@@ -5009,6 +5033,7 @@ impl Registry {
     /// cache)` is detached, `feed.root_lost()`, a collapsing `Pending::All` is
     /// queued, or lock acquisition exceeds `budget`; or the error of
     /// `fs::caller::check`.
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn existing_patched_cache_within(
         &self,
         workspace: &Path,
@@ -5034,14 +5059,14 @@ impl Registry {
             rings.get(workspace).cloned()
         };
         if let Some(feed) = &feed {
-            if feed.root_lost() {
+            if feed.detect_root_lost() {
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
                     "workspace feed lost root under quiesce",
                 ));
             }
             let applying = timing::op::phase("memo.apply");
-            let (mut memo, _applied, cleanup) = apply_pending_and_lock_inner(
+            let (mut memo, applied, cleanup) = apply_pending_and_lock_inner(
                 workspace,
                 &cache,
                 feed,
@@ -5051,18 +5076,46 @@ impl Registry {
                 Some(&self.pause_in_feed_apply),
             )?;
             applying.stop();
+            let collapsed = applied.as_ref().is_some_and(feed::Applied::collapses_doubt)
+                || memo.pending_losses() > 0;
             Self::bind_memo_stamps(&mut memo, live_ring);
             drop(memo);
             drop(cleanup);
-            if feed.root_lost() {
+            if collapsed {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "workspace memo collapsed or has pending losses under quiesce",
+                ));
+            }
+            if feed.detect_root_lost() {
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
                     "workspace feed lost root during quiesced apply",
                 ));
             }
         } else {
+            if self.published_memo_root_replaced(workspace, &cache) {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "workspace root replaced under quiesce",
+                ));
+            }
             let mut memo = fs::lock_within(&cache, Some(left()))?;
+            let has_losses = memo.pending_losses() > 0;
             Self::bind_memo_stamps(&mut memo, live_ring);
+            drop(memo);
+            if has_losses {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "workspace memo has pending losses under quiesce",
+                ));
+            }
+            if self.published_memo_root_replaced(workspace, &cache) {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "workspace root replaced during quiesced settle",
+                ));
+            }
         }
         if !self.is_published_prime_pair(workspace, ring, &cache) {
             return Err(io::Error::new(

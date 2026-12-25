@@ -1616,6 +1616,9 @@ impl WorkspaceFeed {
         if self.root_unwatched() {
             return Err(VouchProbe::NeedsUnquiescedFloor);
         }
+        if self.detect_root_lost() {
+            return Err(VouchProbe::NeedsUnquiescedFloor);
+        }
         let s = self
             .sync
             .state
@@ -1670,7 +1673,11 @@ impl WorkspaceFeed {
             }
             BarrierAttempt::TimedOut => {
                 self.unproven.fetch_add(1, Ordering::Relaxed);
-                VouchProbe::TransientHoldoff
+                if self.detect_root_lost() {
+                    VouchProbe::NeedsUnquiescedFloor
+                } else {
+                    VouchProbe::TransientHoldoff
+                }
             }
             BarrierAttempt::Unproven => {
                 self.unproven.fetch_add(1, Ordering::Relaxed);

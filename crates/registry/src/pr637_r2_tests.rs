@@ -68,7 +68,10 @@ fn r2_p0_handover_detached_cache_concurrent_door_does_not_rewind_watch() {
         .expect("live feed on warmed workspace");
 
     // Replace workspace root to trigger `root_lost` (Linux inotify DELETE_SELF).
-    std::fs::remove_dir_all(&canonical).unwrap();
+    // Rename rather than delete the old root so the OS cannot recycle its
+    // inode number into the newly created directory.
+    let moved = tmp.path().join("ws_r2_failed_watcher_old");
+    std::fs::rename(&canonical, &moved).unwrap();
     std::fs::create_dir(&canonical).unwrap();
     std::fs::write(canonical.join("a.md"), "# A1\n").unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -279,7 +282,10 @@ fn r2_p1_root_lost_handover_does_not_lose_post_prep_edit_to_empty_cold_memo() {
         .live_feed(&canonical)
         .expect("live feed on warmed workspace");
 
-    std::fs::remove_dir_all(&canonical).unwrap();
+    // Rename rather than delete the old root so the OS cannot recycle its
+    // inode number into the newly created directory.
+    let moved = tmp.path().join("ws_r2_failed_watcher_old");
+    std::fs::rename(&canonical, &moved).unwrap();
     std::fs::create_dir(&canonical).unwrap();
     std::fs::write(canonical.join("a.md"), "# A1\n").unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -466,7 +472,10 @@ fn r2_p2_flush_detect_prewalked_refuses_busy_when_published_memo_absent() {
     let lost = registry
         .live_feed(&canonical)
         .expect("live feed on warmed workspace");
-    std::fs::remove_dir_all(&canonical).unwrap();
+    // Rename rather than delete the old root so the OS cannot recycle its
+    // inode number into the newly created directory.
+    let moved = tmp.path().join("ws_r2_failed_watcher_old");
+    std::fs::rename(&canonical, &moved).unwrap();
     std::fs::create_dir(&canonical).unwrap();
     std::fs::write(canonical.join("a.md"), "# A1\n").unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -519,7 +528,10 @@ fn r2_p2_vouch_state_and_probe_prefer_root_lost_over_cookie_holdoff() {
         crate::feed::VouchProbe::TransientHoldoff
     );
 
-    std::fs::remove_dir_all(&canonical).unwrap();
+    // Rename rather than delete the old root so the OS cannot recycle its
+    // inode number into the newly created directory.
+    let moved = tmp.path().join("ws_r2_failed_watcher_old");
+    std::fs::rename(&canonical, &moved).unwrap();
     std::fs::create_dir(&canonical).unwrap();
     std::fs::write(canonical.join("a.md"), "# A1\n").unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -722,7 +734,10 @@ fn r1_p1_1b_flush_detect_prewalked_refuses_busy_on_root_lost() {
 
     // Replace root so `feed.root_lost()` becomes true while `cache` is still
     // published in `domain_caches` (no `domain_cache()` retire called yet).
-    std::fs::remove_dir_all(&canonical).unwrap();
+    // Rename rather than delete the old root so the OS cannot recycle its
+    // inode number into the newly created directory.
+    let moved = tmp.path().join("ws_r2_failed_watcher_old");
+    std::fs::rename(&canonical, &moved).unwrap();
     std::fs::create_dir(&canonical).unwrap();
     std::fs::write(canonical.join("a.md"), "# A1\n").unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -866,6 +881,7 @@ fn r1_p1_4_mid_flight_detach_after_borrow_refuses_busy_at_reconcile() {
 /// returns `None` (`!vouched`), `flush_detect` must break and refuse
 /// `WorkspaceBusy` rather than reconciling, stamping `last_floor`, and
 /// returning `Ok(told)` from an unvouched memo.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 fn r1_p1_5_flush_detect_refuses_busy_when_locked_probe_is_unvouched() {
     let tmp = tempfile::tempdir().unwrap();
@@ -920,4 +936,205 @@ fn r1_p1_5_flush_detect_refuses_busy_when_locked_probe_is_unvouched() {
         .unwrap()
         .expect_err("unvouched locked pass in flush_detect must refuse WorkspaceBusy");
     assert_eq!(err.code, wire::ErrorCode::WorkspaceBusy, "{err:?}");
+}
+
+/// PR #672 R2 P1 #1a (`crates/registry/src/registry.rs:5044`):
+/// When a non-collapsing `Pending::Paths` event in the unquiesced gap triggers
+/// an apply-born `Applied::Sweep` (e.g. `.meridian/domain.md` edit ->
+/// `DomainConfig`), `existing_patched_cache_within` must NOT discard `applied`
+/// and let `flush_detect_prewalked` commit handover on the stale baseline `R0`.
+#[test]
+fn r2_p1_1a_flush_detect_prewalked_refuses_busy_on_apply_born_sweep() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws_r2_apply_sweep");
+    std::fs::create_dir_all(ws.join("meridian")).unwrap();
+    std::fs::write(ws.join("a.md"), "# A0\n").unwrap();
+    let canonical = workspace::canonicalize(&ws).unwrap();
+    let (_succession, registry) = resident_in(tmp.path());
+
+    let _ = registry.register(&canonical);
+    registry.warm_or_build(&canonical).unwrap();
+    let feed = registry
+        .live_feed(&canonical)
+        .expect("live feed on warmed workspace");
+    let _sub = registry.subscribe(&canonical);
+    let ws_root = fs::WorkspaceRoot(canonical.clone());
+    let ring = registry.ring(&canonical);
+    ring.prime_beside(&ws_root, &registry).unwrap();
+
+    // Edit `meridian/domain.md` so `feed` queues `Pending::Paths` that turns
+    // into `Applied::Sweep(DomainConfig)` during `apply_pending_and_lock_inner`.
+    std::fs::write(canonical.join("meridian/domain.md"), "exclude: []\n").unwrap();
+    feed.note_dirty([Path::new("meridian/domain.md")]);
+
+    let err = ring
+        .flush_detect_prewalked(&ws_root, &registry, Duration::from_secs(2))
+        .expect_err("apply-born Applied::Sweep must refuse WorkspaceBusy under quiesce");
+    assert_eq!(err.code, wire::ErrorCode::WorkspaceBusy, "{err:?}");
+}
+
+/// PR #672 R2 P1 #1b (`crates/registry/src/registry.rs:5044`):
+/// When a `Pending::All` collapse in the unquiesced gap was already drained by
+/// another caller via `ApplyMode::Full` (`Rung::Sweep`), leaving `feed` at
+/// `Pending::Clean` and `memo.pending_losses() > 0` at stale `R0`,
+/// `flush_detect_prewalked` must refuse `WorkspaceBusy` instead of committing
+/// handover on stale `R0`.
+#[test]
+fn r2_p1_1b_flush_detect_prewalked_refuses_busy_on_pre_drained_pending_losses() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws_r2_predrained_loss");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("a.md"), "# A0\n").unwrap();
+    let canonical = workspace::canonicalize(&ws).unwrap();
+    let (_succession, registry) = resident_in(tmp.path());
+
+    let _ = registry.register(&canonical);
+    registry.warm_or_build(&canonical).unwrap();
+    let feed = registry
+        .live_feed(&canonical)
+        .expect("live feed on warmed workspace");
+    let _sub = registry.subscribe(&canonical);
+    let ws_root = fs::WorkspaceRoot(canonical.clone());
+    let ring = registry.ring(&canonical);
+    ring.prime_beside(&ws_root, &registry).unwrap();
+
+    // Inject a Sweep-rung rescan and drain it into `memo.pending_losses()`
+    // via `domain_cache` so `feed` is back to `Pending::Clean` while `memo`
+    // holds stale `R0` with `pending_losses() > 0`.
+    feed.rescan(crate::RescanCause::Overflow);
+    let cache = registry.domain_cache(&canonical);
+    assert!(
+        cache.lock().unwrap().pending_losses() > 0,
+        "precondition: pre-drained sweep must leave memo.pending_losses() > 0"
+    );
+
+    let err = ring
+        .flush_detect_prewalked(&ws_root, &registry, Duration::from_secs(2))
+        .expect_err("memo.pending_losses() > 0 must refuse WorkspaceBusy under quiesce");
+    assert_eq!(err.code, wire::ErrorCode::WorkspaceBusy, "{err:?}");
+}
+
+/// PR #672 R2 P1 #2a (`crates/registry/src/registry.rs:5037`, `:5057`):
+/// Replacing a workspace by renaming its parent directory replaces the inode
+/// at `ws` without firing Linux `DELETE_SELF` on the old inode, so passive
+/// `feed.root_lost()` stays `false`; `existing_patched_cache_within` must call
+/// `feed.detect_root_lost()` and refuse `WorkspaceBusy`.
+#[cfg(unix)]
+#[test]
+fn r2_p1_2a_flush_detect_prewalked_detects_parent_rename_root_replacement_live_feed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let parent = tmp.path().join("parent");
+    let ws = parent.join("ws_r2_live");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("a.md"), "# A0\n").unwrap();
+    let canonical = workspace::canonicalize(&ws).unwrap();
+    let (_succession, registry) = resident_in(tmp.path());
+
+    let _ = registry.register(&canonical);
+    registry.warm_or_build(&canonical).unwrap();
+    let feed = registry
+        .live_feed(&canonical)
+        .expect("live feed on warmed workspace");
+    let _sub = registry.subscribe(&canonical);
+    let ws_root = fs::WorkspaceRoot(canonical.clone());
+    let ring = registry.ring(&canonical);
+    ring.prime_beside(&ws_root, &registry).unwrap();
+
+    // Rename parent so `canonical` gets a brand-new directory inode while
+    // passive `feed.root_lost()` stays `false`.
+    let moved_parent = tmp.path().join("parent_old");
+    std::fs::rename(&parent, &moved_parent).unwrap();
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("a.md"), "# A1\n").unwrap();
+    assert!(
+        !feed.root_lost(),
+        "precondition: parent rename must leave passive feed.root_lost() false"
+    );
+
+    let err = ring
+        .flush_detect_prewalked(&ws_root, &registry, Duration::from_secs(2))
+        .expect_err("replaced root must refuse WorkspaceBusy via detect_root_lost()");
+    assert_eq!(err.code, wire::ErrorCode::WorkspaceBusy, "{err:?}");
+}
+
+/// PR #672 R2 P1 #2b (`crates/registry/src/registry.rs:5064`):
+/// On `FeedSlot::Failed` (`feed == None`), replacing the workspace root after
+/// `prepare_unvouchable_unquiesced` must be detected via
+/// `published_memo_root_replaced` and refuse `WorkspaceBusy`.
+#[cfg(unix)]
+#[test]
+fn r2_p1_2b_flush_detect_prewalked_detects_root_replacement_failed_watcher() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws_r2_failed_watcher");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("a.md"), "# A0\n").unwrap();
+    let canonical = workspace::canonicalize(&ws).unwrap();
+    let (_succession, registry) = resident_in(tmp.path());
+
+    let _ = registry.register(&canonical);
+    registry.fail_next_watcher_start(&canonical, "injected watch limit");
+    registry.warm_or_build(&canonical).unwrap();
+    let _sub = registry.subscribe(&canonical);
+    let ws_root = fs::WorkspaceRoot(canonical.clone());
+    let ring = registry.ring(&canonical);
+    ring.prime_beside(&ws_root, &registry).unwrap();
+
+    // Rename rather than delete the old root so the OS cannot recycle its
+    // inode number into the newly created directory.
+    let moved = tmp.path().join("ws_r2_failed_watcher_old");
+    std::fs::rename(&canonical, &moved).unwrap();
+    std::fs::create_dir(&canonical).unwrap();
+    std::fs::write(canonical.join("a.md"), "# A1\n").unwrap();
+
+    let err = ring
+        .flush_detect_prewalked(&ws_root, &registry, Duration::from_secs(2))
+        .expect_err("replaced root on FeedSlot::Failed must refuse WorkspaceBusy");
+    assert_eq!(err.code, wire::ErrorCode::WorkspaceBusy, "{err:?}");
+}
+
+/// PR #672 R2 P1 #3 (`crates/registry/src/feed.rs:1614`, `:1671`):
+/// `barrier_entry_or_probe` must call `detect_root_lost()` rather than a
+/// passive `sync.root_lost` atomic load so a root replaced without async
+/// `DELETE_SELF` during cookie holdoff returns `NeedsUnquiescedFloor` instead
+/// of `TransientHoldoff`.
+#[cfg(unix)]
+#[test]
+fn r2_p1_3_vouch_state_and_probe_detect_parent_rename_root_replacement_during_holdoff() {
+    let tmp = tempfile::tempdir().unwrap();
+    let parent = tmp.path().join("parent_holdoff");
+    let ws = parent.join("ws_r2_holdoff");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("a.md"), "# A0\n").unwrap();
+    let canonical = workspace::canonicalize(&ws).unwrap();
+    let (_succession, registry) = resident_in(tmp.path());
+
+    registry.warm_or_build(&canonical).unwrap();
+    let feed = registry
+        .live_feed(&canonical)
+        .expect("live feed on warmed workspace");
+    feed.trigger_cookie_holdoff_for_test();
+    assert_eq!(
+        feed.vouch_state(),
+        crate::feed::VouchProbe::TransientHoldoff
+    );
+
+    let moved_parent = tmp.path().join("parent_holdoff_old");
+    std::fs::rename(&parent, &moved_parent).unwrap();
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("a.md"), "# A1\n").unwrap();
+    assert!(
+        !feed.root_lost(),
+        "precondition: parent rename must leave passive feed.root_lost() false"
+    );
+
+    assert_eq!(
+        feed.vouch_state(),
+        crate::feed::VouchProbe::NeedsUnquiescedFloor,
+        "vouch_state must call detect_root_lost() so replaced root overrides cookie holdoff"
+    );
+    assert_eq!(
+        feed.probe_vouch_status(&canonical, Duration::from_millis(200)),
+        crate::feed::VouchProbe::NeedsUnquiescedFloor,
+        "probe_vouch_status must call detect_root_lost() so replaced root overrides cookie holdoff"
+    );
 }
