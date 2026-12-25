@@ -3846,7 +3846,8 @@ second copy of a corpus the daemon already holds. Workspace-bound, as § A.10
   advertises `sql`. Path-scoped `mrd check [--staged] [--commit-gate] -- PATH…`
   assesses the named paths' pins in bounded scope without requesting the whole
   corpus's pin plane, and rides the § A.11 `sql` door for any firing armed
-  queries when the daemon already holds the workspace. Readings that stay
+  queries, and for the page names and aliases an inexact pin target needs,
+  when the daemon already holds the workspace. Readings that stay
   in-process: an unscoped staged interval whose index bytes diverge from the
   worktree (the daemon holds worktree bytes), any check on a workspace not
   already held by the running daemon, and any check when no daemon serves (or
