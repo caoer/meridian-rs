@@ -788,7 +788,9 @@ Widening the coat is a C2 change, reserved by ruling (`laws.md` D-1).
 - `mrd sql` is **operator convenience**: served from the drawer's append-only
   `sql.duckdb` cache when a cache root resolves (`--rebuild` recreates it),
   else an ephemeral `:memory:` projection of the corpus per query, folding
-  post-result for an honest freshness frame. `--fresh`: on the resident
+  post-result for an honest freshness frame. During a concurrent rebuild or
+  sync the resident daemon can answer from the last committed snapshot.
+  Its rows can predate the request. `--fresh` requires entry currency: on the resident
   route the daemon's one answer, `FRESH_AT_ENTRY` when the corpus moved
   during the call (`wire-contract.md` § A.11, entry currency); on the local
   lanes one bounded retry, `RACED` when its window moved too. Not a peer of `mrd read` /

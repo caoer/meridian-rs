@@ -35,9 +35,8 @@
 //! 4. `FRESH_AT_SAMPLE` iff `as_of == live`, else `STALE`.
 //!
 //! # `--fresh`
-//! `F0` is folded inside the call on every lane, so a `STALE` answer is
-//! already the corpus as it stood when the call began; what `--fresh` adds
-//! differs by how long the lane takes to reach its rows.
+//! Ordinary daemon reads permit a committed snapshot under contention.
+//! `--fresh` requires a corpus fold inside this call on every lane.
 //! - **daemon route**: the daemon folds, appends the delta and answers in one
 //!   short call (`wire-contract.md` § A.11, entry currency). `--fresh` takes
 //!   that one answer and reports a `STALE` one as `FRESH_AT_ENTRY`. It does
@@ -473,7 +472,10 @@ fn daemon_route_at(socket: &Path, workspace: &Path, args: &SqlArgs) -> Option<Fr
         return None;
     }
 
-    let ask = json!({"id": 1, "op": "sql", "query": query});
+    let mut ask = json!({"id": 1, "op": "sql", "query": query});
+    if !args.fresh && caps.iter().any(|c| c == "sql.snapshot") {
+        ask["snapshot"] = Value::Bool(true);
+    }
     let mut frame = match daemon_call(&mut writer, &mut reader, socket, &ask) {
         Ok(response) => daemon_sql_frame(&response)?,
         Err(cause) => return Some(daemon_lost(&cause)),

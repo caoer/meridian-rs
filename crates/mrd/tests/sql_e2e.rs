@@ -913,7 +913,7 @@ fn sql_retry_refusal_never_projects_locally() {
 fn fresh_takes_a_resident_stale_answer_as_fresh_at_entry_in_one_call() {
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixListener;
-    for fresh in [true, false] {
+    for (fresh, advertised) in [(true, true), (false, true), (false, false)] {
         let sb = sandbox();
         let ws = write_bare_ws(&sb, "fresh-busy", &[("a.md", "# A\n")]);
         let socket = common::child_socket_path(&sb.home, &sb.cache_home);
@@ -933,8 +933,16 @@ fn fresh_takes_a_resident_stale_answer_as_fresh_at_entry_in_one_call() {
                 }
                 let request: Value = serde_json::from_str(&line).unwrap();
                 let response = if request["op"] == "hello" {
-                    serde_json::json!({"ok":true,"body":{"caps":["sql"]}})
+                    let mut caps = vec!["sql"];
+                    if advertised {
+                        caps.push("sql.snapshot");
+                    }
+                    serde_json::json!({"ok":true,"body":{"caps":caps}})
                 } else {
+                    assert_eq!(
+                        request.get("snapshot"),
+                        (advertised && !fresh).then_some(&Value::Bool(true))
+                    );
                     queries += 1;
                     serde_json::json!({"ok":true,"body":{
                         "as_of_fingerprint":"b3c:entry","live":"b3c:later","state":"STALE",

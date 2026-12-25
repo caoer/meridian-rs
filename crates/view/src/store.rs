@@ -1485,6 +1485,7 @@ fn first_mention(text: &str, (schema, name): &(String, String)) -> Option<usize>
 /// pinned before the lock is released.
 pub struct SqlStore {
     conn: Connection,
+    snapshots: SnapshotReader,
     file: PathBuf,
     /// The engine's own GLOBAL-scope configuration, captured at open, before
     /// any caller could reach this instance — [`SqlRead`]'s restore target.
@@ -2459,7 +2460,101 @@ fn measure_body_text_rg(conn: &Connection) -> Result<BodyTextRg, ViewError> {
     }
 }
 
+/// A second connection to the same instance, used only to clone readers.
+/// The slot stays stable across instance replacement. Its mutex covers
+/// cloning and the swap's last-reader check, never an append or a query.
+#[derive(Clone, Default)]
+pub struct SnapshotReader(Arc<Mutex<Option<ReadSource>>>);
+
+struct ReadSource {
+    conn: Connection,
+    policy: std::sync::Weak<InstancePolicy>,
+}
+
+impl fmt::Debug for SnapshotReader {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SnapshotReader").finish_non_exhaustive()
+    }
+}
+
+impl SnapshotReader {
+    /// Pin the latest committed generation on the store that supplied this
+    /// reader. An empty or closing instance has no snapshot to offer.
+    ///
+    /// # Errors
+    /// Connection, transaction or retirement failure.
+    pub fn begin(
+        &self,
+        shared: &Arc<Mutex<SqlStore>>,
+        peer_pid: Option<u32>,
+    ) -> Result<Option<SqlRead>, ViewError> {
+        let (conn, policy) = {
+            let slot = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(source) = slot.as_ref() else {
+                return Ok(None);
+            };
+            let Some(policy) = source.policy.upgrade() else {
+                return Ok(None);
+            };
+            policy.check()?;
+            (source.conn.try_clone()?, policy)
+        };
+        let mut read = SqlStore::pin_read(conn, &policy, peer_pid)?;
+        if read.pinned_gen == 0 {
+            return Ok(None);
+        }
+        read.hold = Some(Arc::clone(shared));
+        Ok(Some(read))
+    }
+}
+
 impl SqlStore {
+    /// Enable concurrent snapshot reads for this store's owner.
+    ///
+    /// # Errors
+    /// The instance cannot supply a spare connection.
+    pub fn snapshot_reader(&self) -> Result<SnapshotReader, ViewError> {
+        let mut slot = self
+            .snapshots
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.is_none() {
+            *slot = Some(ReadSource {
+                conn: self.conn.try_clone()?,
+                policy: Arc::downgrade(&self.policy),
+            });
+        }
+        Ok(self.snapshots.clone())
+    }
+
+    // A reader upgrades the policy under this lock. Check for outstanding
+    // reads and close admission in the same critical section.
+    fn detach_reader(&self, busy: &str) -> Result<(), ViewError> {
+        let mut slot = self
+            .snapshots
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if Arc::strong_count(&self.policy) != 1 {
+            return Err(policy_error(busy));
+        }
+        slot.take();
+        Ok(())
+    }
+
+    fn replace_instance(&mut self, mut next: Self) -> Result<(), ViewError> {
+        next.snapshots = self.snapshots.clone();
+        *self = next;
+        if Arc::strong_count(&self.snapshots.0) > 1 {
+            self.snapshot_reader()?;
+        }
+        Ok(())
+    }
+
     /// Open the cache file at `file`, creating and initialising it when
     /// absent. A file that cannot be opened, has no readable pin ledger, or
     /// was written under a different [`CACHE_SCHEMA_VERSION`] is deleted and
@@ -2618,6 +2713,7 @@ impl SqlStore {
     ) -> Result<SqlStore, ViewError> {
         let store = SqlStore {
             conn,
+            snapshots: SnapshotReader::default(),
             file: file.to_path_buf(),
             baseline: Arc::new(Vec::new()),
             policy: Arc::default(),
@@ -2727,6 +2823,11 @@ impl SqlStore {
             return Ok(());
         }
         InstancePolicy::retire(&self.policy, "instance retired");
+        self.snapshots
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
         if Arc::strong_count(&self.policy) != 1 {
             // Re-signal every open read in case an earlier interrupt landed
             // across a statement-start flag reset.
@@ -2739,12 +2840,11 @@ impl SqlStore {
             &mut self.conn,
             Connection::open_in_memory()?,
         ));
-        *self = Self::open_limited_with_max_threads(
-            &self.file.clone(),
+        self.replace_instance(Self::open_limited_with_max_threads(
+            &self.file,
             self.memory_limit,
             self.max_threads,
-        )?;
-        Ok(())
+        )?)
     }
 
     /// The file's current committed pin (`gen > 0`), `None` for a fresh
@@ -2844,7 +2944,12 @@ impl SqlStore {
         if let Some(p) = &pin
             && fingerprint_version(&p.fingerprint) != fingerprint_version(fingerprint)
         {
-            *self = Self::recreate(&self.file.clone(), self.memory_limit, self.max_threads)?;
+            self.detach_reader("sql cache domain change awaits outstanding reads")?;
+            self.replace_instance(Self::recreate(
+                &self.file,
+                self.memory_limit,
+                self.max_threads,
+            )?)?;
             pin = None;
         }
 
@@ -3757,29 +3862,38 @@ impl SqlStore {
 
     fn begin_read_for(&self, peer_pid: Option<u32>) -> Result<SqlRead, ViewError> {
         self.policy.check()?;
-        let conn = self.conn.try_clone()?;
+        Self::pin_read(self.conn.try_clone()?, &self.policy, peer_pid)
+    }
+
+    fn pin_read(
+        conn: Connection,
+        policy: &Arc<InstancePolicy>,
+        peer_pid: Option<u32>,
+    ) -> Result<SqlRead, ViewError> {
         // `try_clone` shares the attached database instance but does not
         // inherit this connection's current catalog.
         conn.execute_batch(&format!("USE {SQL_CACHE_CATALOG}"))?;
         conn.execute_batch("BEGIN")?;
         // Not a health check and not a warm-up: this is the statement that
         // MAKES the snapshot. Removing it silently re-opens the freshness lie.
-        let pinned_gen: i64 =
-            conn.query_row("SELECT COALESCE(MAX(gen), 0) FROM hist.pin", [], |row| {
-                row.get(0)
-            })?;
+        let (pinned_gen, fingerprint) = conn.query_row(
+            "SELECT gen, fingerprint FROM hist.pin ORDER BY gen DESC LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
         let interrupt = conn.interrupt_handle();
-        let read_id = self.policy.register_read(&interrupt, peer_pid);
+        let read_id = policy.register_read(&interrupt, peer_pid);
         let read = SqlRead {
             conn: Some(conn),
             read_id,
             pinned_gen,
-            policy: Arc::clone(&self.policy),
+            fingerprint,
+            policy: Arc::clone(policy),
             hold: None,
         };
         // If another thread retired the instance while we cloned/began, drop
         // the read right here rather than handing out a doomed handle.
-        self.policy.check()?;
+        policy.check()?;
         Ok(read)
     }
 
@@ -3907,11 +4021,6 @@ impl SqlStore {
     /// next sync reopens whatever file stands at its path — the old one, with
     /// that WAL, in all but a failed reopen.
     pub fn swap_in(&mut self, built: &Path) -> Result<(), ViewError> {
-        if Arc::strong_count(&self.policy) != 1 {
-            return Err(policy_error(
-                "a read on the sql cache is still open; the swap waits for it to end",
-            ));
-        }
         if wal_path(built).exists() {
             return Err(policy_error(format!(
                 "the rebuilt cache {} has a WAL beside it; its writer has not closed it",
@@ -3920,6 +4029,7 @@ impl SqlStore {
         }
         // Retired before the close, so a failure below leaves a store the
         // next sync reopens ([`SqlStore::recover_retired`]).
+        self.detach_reader("a read on the sql cache is still open; the swap waits for it to end")?;
         InstancePolicy::retire(&self.policy, "history compaction swap");
         drop(std::mem::replace(
             &mut self.conn,
@@ -3935,12 +4045,11 @@ impl SqlStore {
             )));
         }
         std::fs::rename(built, &self.file).map_err(ViewError::Io)?;
-        *self = Self::open_limited_with_max_threads(
-            &self.file.clone(),
+        self.replace_instance(Self::open_limited_with_max_threads(
+            &self.file,
             self.memory_limit,
             self.max_threads,
-        )?;
-        Ok(())
+        )?)
     }
 
     /// The cache file this store holds open.
@@ -4098,6 +4207,7 @@ pub struct SqlRead {
     conn: Option<Connection>,
     read_id: u64,
     pinned_gen: i64,
+    fingerprint: String,
     policy: Arc<InstancePolicy>,
     /// The shared store this read was opened on
     /// ([`SqlStore::begin_held_read`]); declared after `conn`, so the read's
@@ -4122,6 +4232,12 @@ impl fmt::Debug for SqlRead {
 }
 
 impl SqlRead {
+    /// The ambient fingerprint visible inside this transaction.
+    #[must_use]
+    pub fn fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+
     /// Finish the rollback lane: `statement → collect → ROLLBACK → restore
     /// config`. The transaction was opened and PINNED by
     /// [`SqlStore::begin_read`] — see there for why `BEGIN` alone is not
@@ -6048,6 +6164,26 @@ pub(crate) mod tests {
         let counts = sync_ambient(&mut store, &docs, "b3b:v7").expect("append");
         assert_eq!((counts.generation, counts.changed), (2, 1));
         assert_surface_matches_fresh(&store, &docs);
+    }
+
+    #[test]
+    fn snapshot_reader_follows_compaction_and_pins_its_own_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = SqlStore::open(&tmp_store(&dir)).unwrap();
+        let docs = churned(&mut store, 6);
+        let built = rebuilt(&dir, &docs, "b3b:v6");
+        let snapshots = store.snapshot_reader().unwrap();
+        let shared = Arc::new(Mutex::new(store));
+        let mut writer = shared.lock().unwrap();
+        let read = snapshots.begin(&shared, None).unwrap().unwrap();
+        assert_eq!(read.fingerprint(), "b3b:v6");
+        assert_eq!(read.pinned_gen(), 7);
+        assert!(matches!(writer.swap_in(&built), Err(ViewError::Busy(_))));
+        drop(read);
+        writer.swap_in(&built).unwrap();
+        let read = snapshots.begin(&shared, None).unwrap().unwrap();
+        assert_eq!(read.fingerprint(), "b3b:v6");
+        assert_eq!(read.pinned_gen(), 1);
     }
 
     /// § History compaction: a read open on the old instance holds the swap

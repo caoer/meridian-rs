@@ -6,26 +6,11 @@
 //! lock excludes every other process), and this module is the one append
 //! actor per workspace.
 //!
-//! Serve shape per call: the generation the dispatch's warm stands on
-//! (`Registry::warm_generation` — never a second look at the engines map, so
-//! the rows are the corpus as folded after the call was accepted: § A.11,
-//! entry currency) → pre-query pin check + delta
-//! append ([`view::store::SqlStore::sync`] — O(changed files), the watcher
-//! grain rides the same path later) → always-rollback query (one execution
-//! path, the NO-SANDBOX ruling 2026-08-14) → post-result currency pass
-//! through the workspace's leaf memo, so the answer's freshness state
-//! post-dates its rows (§Q3 honest tense).
-//!
-//! **Where the workspace's store mutex opens and closes.** It covers the
-//! append and the opening of this call's read — [`view::store::SqlStore::sync`]
-//! then [`view::store::SqlStore::begin_held_read`] — and it is released before the
-//! caller's statement runs. The read owns a connection of its own on the same
-//! `DuckDB` instance, with its snapshot pinned under the lock, so the answer
-//! is as fresh as the `as_of` it reports while the
-//! expensive part costs concurrent callers nothing but `DuckDB`'s MVCC.
-//! Queries on one workspace therefore overlap, across connections and across
-//! seats. What still serializes is the append, which is the one thing that
-//! genuinely needs a single actor.
+//! Entry reads warm the workspace and sync the store before opening their
+//! transaction. Snapshot callers may instead pin the committed generation
+//! on a separate connection during a rebuild or an append. Both paths take
+//! the fingerprint from the transaction, run the statement outside the
+//! store mutex and sample the live corpus after collecting its rows.
 
 use std::path::Path;
 use std::path::Path as StdPath;
@@ -37,7 +22,7 @@ use wire::{ErrorBody, ErrorCode, ResponseBody, SqlCol};
 
 use crate::Registry;
 
-/// How long a `sql` call waits for the workspace's `SqlStore` before refusing
+/// How long an entry-fresh `sql` call waits for the workspace's `SqlStore` before refusing
 /// `lock_timeout`.
 ///
 /// **What it bounds is the WAIT, never the work.** The holder is not
@@ -168,7 +153,7 @@ const RETIRED_WAIT_LOG_INTERVAL: Duration = Duration::from_secs(1);
 /// **Why a bound belongs here and not at the op-dispatch seam.** The daemon
 /// serves one connection's ops serially, so the first reading of a slow `sql`
 /// is head-of-line blocking on that connection — but the contention was not
-/// the connection's. Every `sql` on a workspace passes through this one mutex,
+/// the connection's. Entry-fresh calls on a workspace pass through one mutex,
 /// and while the hold spanned the caller's query a fresh connection's `sql` on
 /// the same workspace waited that query out (measured: 350.6 s against a
 /// 351.6 s holder, while the same probe on a DIFFERENT workspace served in
@@ -233,51 +218,97 @@ fn lock_store_bounded<'s, T>(
     }
 }
 
-/// Serve one `sql` call from `engine`, the generation the caller's own warm
-/// returned for this call (`Registry::warm_generation`).
-///
-/// # Errors
-/// `io_error` when the cache file cannot be opened/appended or the corpus
-/// cannot be read for the currency pass; `lock_timeout` (retry) when another
-/// `sql` call held this workspace's projection cache past [`SQL_STORE_WAIT`];
-/// the caller's own SQL failing is a SUCCESS body with `error` set and
-/// `state: UNVERIFIED` — their register, not ours. So is a statement
-/// interrupted because `caller_left` answered `true` while it ran
-/// (`docs/wire-contract.md` § A.11): a caller that has gone stops holding
-/// the instance, and the body it would have read goes to no one.
+/// Open a committed read without waiting for the writer. The first sync
+/// publishes generation one atomically, so its sentinel cannot supply rows.
+fn committed_read(
+    registry: &Registry,
+    ws: &Path,
+    peer_pid: Option<u32>,
+) -> Result<HeldRead, Box<ErrorBody>> {
+    let phase = timing::op::phase("sql.snapshot");
+    if let Some((store, snapshots)) = registry.sql_reader(ws)
+        && let Some(read) = snapshots
+            .begin(&store, peer_pid)
+            .map_err(|e| store_error("cannot open a committed sql snapshot", e))?
+    {
+        phase.stop();
+        return Ok(HeldRead {
+            store,
+            read,
+            base_complete: false,
+        });
+    }
+    phase.stop_as("sql.snapshot.empty");
+    let mut error = ErrorBody::new(ErrorCode::WorkspaceBusy);
+    error.message = Some("no committed sql generation available during refresh; retry".to_owned());
+    Err(Box::new(error))
+}
+
+/// Serve a wire SQL call. A busy writer can be noticed before warming,
+/// during flight admission, or after preparing an append.
 pub(crate) fn serve(
     registry: &Registry,
     ws: &Path,
-    engine: &crate::engine::WorkspaceEngine,
     query: &str,
+    snapshot: bool,
     caller_left: &(dyn Fn() -> bool + Sync),
     peer_pid: Option<u32>,
 ) -> Result<ResponseBody, Box<ErrorBody>> {
-    // THE HOLD, AND ITS END. The mutex covers the append and the opening of
-    // this call's own read — nothing else. `begin_read` clones a connection off
-    // the store's DuckDB instance and issues its `BEGIN` here, under the lock,
-    // so the snapshot the caller will answer from is the one its own `sync`
-    // just produced; the read then owns everything it needs and the store goes
-    // back to the next caller. Before this split the guard lived until the
-    // query returned, so every `sql` on this workspace — on ANY connection —
-    // queued behind the slowest one (measured: 350.6 s against a 351.6 s
-    // holder, while the same probe on a DIFFERENT workspace served in 70 ms
-    // through the same daemon).
-    let Some((store, read)) = with_appender(registry, ws, engine, |append| {
-        sync_and_open_read(registry, ws, append, caller_left, peer_pid)
-    })?
-    else {
-        return Ok(ResponseBody::Sql {
-            as_of_fingerprint: engine.at_fingerprint.0.clone(),
-            live: None,
-            state: "UNVERIFIED".to_owned(),
-            columns: Vec::new(),
-            rows: Vec::new(),
-            row_count: 0,
-            error: Some("Interrupt Error: Interrupted!".to_owned()),
-        });
+    let held = if snapshot
+        && registry
+            .open_sql_store(ws)
+            .is_some_and(|store| matches!(store.try_lock(), Err(TryLockError::WouldBlock)))
+    {
+        committed_read(registry, ws, peer_pid)?
+    } else {
+        crate::server::cold_gate_wire(registry, ws)?;
+        if let Some((_, engine)) = registry
+            .warm_for_read(ws, snapshot)
+            .map_err(|e| crate::server::warm_err_to_wire(&e))?
+        {
+            let Some(pair) = with_appender(registry, ws, &engine, |append, base_complete| {
+                sync_and_open_read(
+                    registry,
+                    ws,
+                    append,
+                    caller_left,
+                    peer_pid,
+                    snapshot,
+                    base_complete,
+                )
+            })?
+            else {
+                return Ok(ResponseBody::Sql {
+                    as_of_fingerprint: engine.at_fingerprint.0.clone(),
+                    live: None,
+                    base_complete: false,
+                    state: "UNVERIFIED".to_owned(),
+                    columns: Vec::new(),
+                    rows: Vec::new(),
+                    row_count: 0,
+                    error: Some("Interrupt Error: Interrupted!".to_owned()),
+                });
+            };
+            pair
+        } else {
+            committed_read(registry, ws, peer_pid)?
+        }
     };
+    answer(registry, ws, query, caller_left, held)
+}
 
+fn answer(
+    registry: &Registry,
+    ws: &Path,
+    query: &str,
+    caller_left: &(dyn Fn() -> bool + Sync),
+    HeldRead {
+        store,
+        read,
+        base_complete,
+    }: HeldRead,
+) -> Result<ResponseBody, Box<ErrorBody>> {
+    let as_of = read.fingerprint().to_owned();
     let query_span = timing::op::phase("sql.query");
     let result = match read.run_until(query, caller_left) {
         Ok(result) => {
@@ -301,7 +332,6 @@ pub(crate) fn serve(
         }
     };
     drop(store);
-    let as_of = engine.at_fingerprint.0.clone();
 
     match result {
         // The caller's own SQL failed: no rows to certify, engine words
@@ -309,6 +339,7 @@ pub(crate) fn serve(
         Err(message) => Ok(ResponseBody::Sql {
             as_of_fingerprint: as_of,
             live: None,
+            base_complete: false,
             state: "UNVERIFIED".to_owned(),
             columns: Vec::new(),
             rows: Vec::new(),
@@ -341,6 +372,7 @@ pub(crate) fn serve(
             Ok(ResponseBody::Sql {
                 as_of_fingerprint: as_of,
                 live: Some(live),
+                base_complete,
                 state: state.to_owned(),
                 columns: columns
                     .into_iter()
@@ -369,14 +401,14 @@ pub(crate) fn sync_and_open_read_for_middleware(
     ws: &Path,
     engine: &crate::engine::WorkspaceEngine,
 ) -> Result<view::store::SqlRead, String> {
-    let pair = with_appender(registry, ws, engine, |append| {
-        sync_and_open_read(registry, ws, append, &|| false, None)
+    let pair = with_appender(registry, ws, engine, |append, complete| {
+        sync_and_open_read(registry, ws, append, &|| false, None, false, complete)
     })
     .map_err(|e| {
         e.message
             .unwrap_or_else(|| format!("sql store error ({:?})", e.code))
     })?;
-    let Some((_, read)) = pair else {
+    let Some(HeldRead { read, .. }) = pair else {
         return Err("sql store read interrupted".to_owned());
     };
     Ok(read)
@@ -384,10 +416,11 @@ pub(crate) fn sync_and_open_read_for_middleware(
 
 /// Acquire the workspace's `SqlStore` mutex, sync the catalog, and open a held
 /// read handle (`None` when the caller disconnected before the sync ran).
-type HeldReadPair = (
-    std::sync::Arc<Mutex<view::store::SqlStore>>,
-    view::store::SqlRead,
-);
+struct HeldRead {
+    store: std::sync::Arc<Mutex<view::store::SqlStore>>,
+    read: view::store::SqlRead,
+    base_complete: bool,
+}
 
 fn sync_and_open_read(
     registry: &Registry,
@@ -395,7 +428,9 @@ fn sync_and_open_read(
     append: &mut Append<'_>,
     caller_left: &(dyn Fn() -> bool + Sync),
     peer_pid: Option<u32>,
-) -> Result<Option<HeldReadPair>, Box<ErrorBody>> {
+    snapshot: bool,
+    base_complete: bool,
+) -> Result<Option<HeldRead>, Box<ErrorBody>> {
     if caller_left() {
         return Ok(None);
     }
@@ -407,16 +442,25 @@ fn sync_and_open_read(
         .sql_store(ws)
         .map_err(|e| io_error(format!("cannot open the sql cache: {e}")))?;
     let wait_span = timing::op::phase("sql.store.wait");
-    let mut guard = match lock_store_bounded(&store, ws, SQL_STORE_WAIT) {
-        Ok(guard) => {
-            wait_span.stop();
-            guard
+    let mut guard = if snapshot {
+        match store.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                wait_span.stop();
+                return committed_read(registry, ws, peer_pid).map(Some);
+            }
         }
-        Err(err) => {
-            wait_span.stop_as("sql.store.wait.timeout");
-            return Err(err);
+    } else {
+        match lock_store_bounded(&store, ws, SQL_STORE_WAIT) {
+            Ok(guard) => guard,
+            Err(err) => {
+                wait_span.stop_as("sql.store.wait.timeout");
+                return Err(err);
+            }
         }
     };
+    wait_span.stop();
     if caller_left() {
         return Ok(None);
     }
@@ -432,7 +476,11 @@ fn sync_and_open_read(
         Ok(read) => {
             sync_span.stop();
             drop(guard);
-            Ok(Some((store, read)))
+            Ok(Some(HeldRead {
+                store,
+                read,
+                base_complete,
+            }))
         }
         Err(err) => {
             sync_span.stop_as("sql.sync.err");
@@ -498,10 +546,7 @@ pub(crate) fn serve_warm(
     ws: &Path,
     query: &str,
 ) -> Result<ResponseBody, Box<ErrorBody>> {
-    let (_, engine) = registry
-        .warm_generation(ws)
-        .map_err(|e| io_error(format!("cannot warm the corpus: {e}")))?;
-    serve(registry, ws, &engine, query, &|| false, None)
+    serve(registry, ws, query, false, &|| false, None)
 }
 
 /// One append to a cache of `ws`, from `engine`'s generation.
@@ -521,7 +566,7 @@ pub(crate) fn with_appender<T>(
     registry: &Registry,
     ws: &Path,
     engine: &crate::engine::WorkspaceEngine,
-    body: impl FnOnce(&mut Append<'_>) -> Result<T, Box<ErrorBody>>,
+    body: impl FnOnce(&mut Append<'_>, bool) -> Result<T, Box<ErrorBody>>,
 ) -> Result<T, Box<ErrorBody>> {
     let root = fs::WorkspaceRoot(ws.to_path_buf());
 
@@ -601,7 +646,7 @@ pub(crate) fn with_appender<T>(
             base.as_ref(),
         )
     };
-    body(&mut append)
+    body(&mut append, walk.as_ref().is_some_and(|w| w.complete))
 }
 
 fn store_error(context: &str, error: view::ViewError) -> Box<ErrorBody> {
