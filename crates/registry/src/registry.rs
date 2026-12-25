@@ -4122,6 +4122,11 @@ impl Registry {
         });
         // A restore that discards, or finds no file, yields the empty memo
         // the cold path always started from.
+        //
+        // Finished whoever waits for it: the memo is everyone's, and the
+        // restore takes a sweep that fails for rows that contradict the disk
+        // and deletes the checkpoint, which a caller that left is no sign of.
+        let _finish = fs::caller::hold();
         let (memo, receipt) = match self.restore_checkpoint(workspace, cell.clone()) {
             Some((memo, receipt)) => (memo, Some(receipt)),
             None => (fs::DomainCache::with_feed(cell), None),

@@ -6886,6 +6886,20 @@ impl LeafDiff {
     }
 }
 
+/// The map's nodes, each path, and each body's buffer or handle.
+fn entries_heap(entries: &BTreeMap<String, BaselineEntry>) -> usize {
+    let nodes = model::allocation::btree_bytes::<String, BaselineEntry>(entries.len());
+    entries.iter().fold(nodes, |bytes, (path, entry)| {
+        let BaselineEntry { identity: _, body } = entry;
+        bytes
+            .saturating_add(path.capacity())
+            .saturating_add(match body {
+                BaselineBody::Memory(raw) => raw.heap_bytes(),
+                BaselineBody::Retained(handle) => model::allocation::arc_dyn_bytes(&**handle),
+            })
+    })
+}
+
 fn diff_baseline_entries(
     baseline: &BTreeMap<String, BaselineEntry>,
     leaves: &BTreeMap<String, [u8; 32]>,
@@ -6949,6 +6963,23 @@ impl PreparedBaseline {
             .retain(|path, entry| leaves.get(path) == Some(&entry.identity.digest));
     }
 
+    /// The members whose digest is the one `leaves` names, and the rest: the
+    /// caller releases those once it holds no lock.
+    pub fn split_matching(self, leaves: &BTreeMap<String, [u8; 32]>) -> (Self, Self) {
+        let (matching, rest) = self
+            .0
+            .into_iter()
+            .partition(|(path, entry)| leaves.get(path) == Some(&entry.identity.digest));
+        (Self(matching), Self(rest))
+    }
+
+    /// Requested heap these members own, as [`Watcher::heap_bytes`] counts
+    /// them. A body shared with a watcher is counted in both.
+    #[must_use]
+    pub fn heap_bytes(&self) -> usize {
+        entries_heap(&self.0)
+    }
+
     /// Add already-prepared replacements to an unpublished snapshot.
     pub fn extend(&mut self, replacements: Self) {
         // Insert only movers; BTreeMap::append rebuilds the entire tree when
@@ -6970,6 +7001,12 @@ impl PreparedBaseline {
                 Ok((path, (bytes, entry.identity.digest)))
             })
             .collect()
+    }
+
+    /// The digest and length of one member's body, without reading it.
+    #[must_use]
+    pub fn identity(&self, path: &str) -> Option<model::bytes::ByteIdentity> {
+        self.0.get(path).map(|entry| entry.identity)
     }
 
     /// Lease one retained member's bytes from this prepared/cloned set without
@@ -6997,20 +7034,7 @@ impl Watcher {
         } = self;
         let mut bytes = root.0.capacity();
         if let Some(baseline) = baseline {
-            bytes = bytes.saturating_add(model::allocation::btree_bytes::<String, BaselineEntry>(
-                baseline.len(),
-            ));
-            for (path, entry) in baseline {
-                let BaselineEntry { identity: _, body } = entry;
-                bytes = bytes
-                    .saturating_add(path.capacity())
-                    .saturating_add(match body {
-                        BaselineBody::Memory(raw) => raw.heap_bytes(),
-                        BaselineBody::Retained(handle) => {
-                            model::allocation::arc_dyn_bytes(&**handle)
-                        }
-                    });
-            }
+            bytes = bytes.saturating_add(entries_heap(baseline));
         }
         bytes
     }
@@ -7149,6 +7173,15 @@ impl Watcher {
             }
         }
         PreparedBaseline(cloned)
+    }
+
+    /// The digest of a baseline member's retained body, without reading it.
+    #[must_use]
+    pub fn entry_leaf(&self, path: &str) -> Option<[u8; 32]> {
+        self.baseline
+            .as_ref()
+            .and_then(|baseline| baseline.get(path))
+            .map(|entry| entry.identity.digest)
     }
 
     /// The byte length of a baseline member's retained body, without pinning or

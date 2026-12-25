@@ -997,40 +997,41 @@ fn commit_premises(
     Ok((if_root, premises))
 }
 
-/// When a script commit carries `if_root` or any non-file (root/folder/absent-folder)
-/// premise, refresh whole-tree currency UNLOCKED before acquiring `.meridian/write.lock`
-/// so those premises never false-pass on an unvouched or unordered feed while keeping
-/// full-corpus floor sweeps off `.meridian/write.lock`.
-fn refresh_whole_tree_premises(
+fn borrow_script_memo(
     registry: &Registry,
     ws: &Path,
-    cache: &std::sync::Arc<std::sync::Mutex<fs::DomainCache>>,
+) -> Result<std::sync::Arc<std::sync::Mutex<fs::DomainCache>>, CommitLeg> {
+    registry
+        .domain_cache_within(ws, crate::registry::DOOR_COOKIE_TIMEOUT)
+        .map_err(|_| {
+            CommitLeg::Refused(Refusal::minted(
+                Recovery::Retry,
+                "the workspace's shared domain memo stayed held, or the workspace was still \
+                 entering cold, for this door's whole budget, so NO splice was issued — nothing \
+                 was sent, nothing landed, no fingerprint advanced. retry: re-run the entry",
+            ))
+        })
+}
+
+fn prepare_script_plane<'a>(
+    registry: &'a Registry,
+    ws_root: &'a fs::WorkspaceRoot,
+    ring: &'a crate::ring::WorkspaceRing,
+    cache: &'a std::sync::Arc<std::sync::Mutex<fs::DomainCache>>,
     if_root: Option<&wire::Root>,
     premises: &[wire_serve::guard::Premise],
-) -> Result<(), CommitLeg> {
-    let needs_whole_tree_currency = if_root.is_some()
-        || premises.iter().any(|p| match &p.scope {
-            None => true,
-            Some(rel) => match std::fs::symlink_metadata(ws.join(rel)) {
-                Ok(meta) => !meta.is_file(),
-                Err(e) => {
-                    e.kind() != std::io::ErrorKind::NotFound
-                        || rel.extension().is_none_or(|ext| ext != "md")
-                }
-            },
-        });
-    if needs_whole_tree_currency
-        && let Err(e) = registry.door_observation(ws, cache, crate::registry::DOOR_COOKIE_TIMEOUT)
-    {
-        return Err(CommitLeg::Refused(Refusal::minted(
-            Recovery::Retry,
-            format!(
-                "whole-tree premise currency pass failed before acquiring write.lock ({e}); \
-                 no bytes landed — retry"
-            ),
-        )));
-    }
-    Ok(())
+) -> Result<crate::ring::DoorPlane<'a>, CommitLeg> {
+    crate::ring::DoorPlane::new(registry, ws_root, ring, cache)
+        .prepare_guards(if_root, premises, None)
+        .map_err(|e| {
+            CommitLeg::Refused(Refusal::minted(
+                Recovery::Retry,
+                format!(
+                    "whole-tree premise currency pass failed before acquiring write.lock ({e}); \
+                     no bytes landed — retry"
+                ),
+            ))
+        })
 }
 
 /// The one guarded splice, issued daemon-side through the same choke-point
@@ -1075,19 +1076,21 @@ fn commit(
     // program is free. The live-effects seam is a different decision — its
     // `run()` effects have already fired and cannot be re-run — and is carded
     // separately, not bounded here.
-    let Ok(cache) = registry.domain_cache_within(ws, crate::registry::DOOR_COOKIE_TIMEOUT) else {
-        return CommitLeg::Refused(Refusal::minted(
-            Recovery::Retry,
-            "the workspace's shared domain memo stayed held, or the workspace was still entering \
-             cold, for this door's whole budget, so NO splice was issued — nothing was sent, \
-             nothing landed, no fingerprint advanced. retry: re-run the entry",
-        ));
+    let cache = match borrow_script_memo(registry, ws) {
+        Ok(cache) => cache,
+        Err(leg) => return leg,
     };
-    if let Err(leg) = refresh_whole_tree_premises(registry, ws, &cache, if_root.as_ref(), &premises)
-    {
-        return leg;
-    }
-    let plane = crate::ring::DoorPlane::new(registry, &ws_root, &ring, &cache);
+    let plane = match prepare_script_plane(
+        registry,
+        &ws_root,
+        &ring,
+        &cache,
+        if_root.as_ref(),
+        &premises,
+    ) {
+        Ok(plane) => plane,
+        Err(leg) => return leg,
+    };
     let observe = || plane.observe();
     let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if let [path] = paths.as_slice() {
@@ -2442,6 +2445,46 @@ mod tests {
         assert!(
             matches!(leg, CommitLeg::Conflict(_)),
             "the caller pinned the world; the world moved; strictest wins: {leg:?}"
+        );
+    }
+
+    #[test]
+    fn guarded_script_commit_refuses_outside_edit_when_cookie_misses() {
+        let tmp = tempfile::tempdir().unwrap();
+        let registry = registry_in(tmp.path());
+        let ws = seeded_ws(tmp.path());
+        registry.register(&ws);
+        let ws_root = ws_root_of(&ws);
+        let ring = registry.ring(&ws);
+        let (_primed, _) = ring.prime(&ws_root, &registry).unwrap();
+        let (world, root) = pinned_world(&registry, &ws);
+        let before_doc = std::fs::read_to_string(ws.join("doc.md")).unwrap();
+        let eval = eval_of(armed_on_doc(&world, &ws, &root), ScriptRecording::default());
+
+        // Block `.meridian/cookies` so `door_observation_vouched` misses under the flock.
+        let blocker = ws.join(crate::feed::COOKIE_DIR);
+        let _ = std::fs::remove_dir_all(&blocker);
+        create_dir_all(blocker.parent().unwrap()).unwrap();
+        write(&blocker, "").unwrap();
+
+        let (announced, resume) = ring.pause_next_door_observation();
+        let req = request_of(Some(root.clone()));
+        let leg = std::thread::scope(|scope| {
+            let h = scope.spawn(|| commit(&registry, &ws, &req, &eval, Entry::of(&world), &root.0));
+            announced.recv_timeout(Duration::from_secs(10)).unwrap();
+            // Outside edit lands after unlocked `prepare_guards` and before `settle`.
+            write(ws.join("mover.md"), "# Mover\n\noutside edit.\n").unwrap();
+            assert!(registry.note_dirty(&ws, &[PathBuf::from("mover.md")]));
+            resume.send(()).unwrap();
+            h.join().unwrap()
+        });
+        assert!(
+            matches!(leg, CommitLeg::Conflict(_)),
+            "guarded script commit must refuse outside edit when cookie misses: {leg:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(ws.join("doc.md")).unwrap(),
+            before_doc
         );
     }
 

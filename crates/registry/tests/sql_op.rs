@@ -105,6 +105,10 @@ fn sql_lifecycle_over_the_wire() {
         .collect();
     assert!(caps.contains(&"sql"), "v3 hello advertises sql: {caps:?}");
     assert!(
+        caps.contains(&"sql.snapshot.settled"),
+        "v3 hello advertises sql.snapshot.settled: {caps:?}"
+    );
+    assert!(
         !caps.contains(&"sql.snapshot"),
         "v3 hello omits sql.snapshot: {caps:?}"
     );
