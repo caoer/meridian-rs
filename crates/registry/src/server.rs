@@ -2005,49 +2005,58 @@ impl RunningServer {
         let _ = self.succession.wait_reading_drained(Duration::from_secs(1));
         self.registry.mark_stopping();
         let started_all = Instant::now();
-        let mut pending: Vec<(fs::WorkspaceRoot, Instant)> = self
+        let workspaces: std::collections::BTreeSet<PathBuf> = self
             .registry
             .ring_workspaces()
             .into_iter()
+            .chain(fs::WriteLock::held_workspaces())
+            .collect();
+        let mut pending: Vec<(fs::WorkspaceRoot, Instant, bool)> = workspaces
+            .into_iter()
             .filter(|ws| ws.join(".meridian/write.lock").exists())
-            .map(|ws| (fs::WorkspaceRoot(ws), started_all))
+            .map(|ws| (fs::WorkspaceRoot(ws), started_all, false))
             .collect();
 
         while !pending.is_empty() || fs::active_set_commits() > 0 {
             let tick = Instant::now();
-            pending.retain(|(root, started)| match fs::WriteLock::acquire(root) {
-                Ok(lock) => {
-                    drop(lock);
-                    false
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    let elapsed = tick.saturating_duration_since(*started);
-                    let holder = fs::WriteLock::holder(root).map(|(name, _)| name);
-                    let is_own_commit = matches!(holder, Some("door" | "run"));
-                    let cap = if is_own_commit {
-                        OWN_COMMIT_CAP
-                    } else {
-                        WORKSPACE_BUDGET
-                    };
-                    if elapsed >= cap {
+            pending.retain_mut(
+                |(root, started, saw_own_commit)| match fs::WriteLock::acquire(root) {
+                    Ok(lock) => {
+                        drop(lock);
+                        false
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        let elapsed = tick.saturating_duration_since(*started);
+                        let holder = fs::WriteLock::holder(root).map(|(name, _)| name);
+                        let is_own_commit = matches!(holder, Some("door" | "run"));
+                        if is_own_commit {
+                            *saw_own_commit = true;
+                        }
+                        let cap = if *saw_own_commit {
+                            OWN_COMMIT_CAP
+                        } else {
+                            WORKSPACE_BUDGET
+                        };
+                        if elapsed >= cap {
+                            timing::say!(
+                                "registry: stopping while a write is still in flight on {} (holder={}): {e}",
+                                root.0.display(),
+                                holder.unwrap_or("foreign/untimed")
+                            );
+                            false
+                        } else {
+                            true
+                        }
+                    }
+                    Err(e) => {
                         timing::say!(
-                            "registry: stopping while a write is still in flight on {} (holder={}): {e}",
-                            root.0.display(),
-                            holder.unwrap_or("foreign/untimed")
+                            "registry: stopping while a write is still in flight on {}: {e}",
+                            root.0.display()
                         );
                         false
-                    } else {
-                        true
                     }
-                }
-                Err(e) => {
-                    timing::say!(
-                        "registry: stopping while a write is still in flight on {}: {e}",
-                        root.0.display()
-                    );
-                    false
-                }
-            });
+                },
+            );
 
             if pending.is_empty()
                 && (fs::active_set_commits() == 0
@@ -3824,7 +3833,12 @@ fn dispatch_read(
                     batches: Vec::new(),
                 })
             } else {
-                Err(Box::new(ErrorBody::new(ErrorCode::RootUnknown)))
+                let mut e = ErrorBody::new(ErrorCode::RootUnknown);
+                e.message = Some(
+                    "diff does not replay retained history — re-subscribe without a cursor (`sub`) and re-read what you hold"
+                        .into(),
+                );
+                Err(Box::new(e))
             }
         }),
         Op::Resolve {
@@ -4229,7 +4243,7 @@ fn dispatch_read(
                     wire_serve::ring::Anchor::OutsideHistory => {
                         let mut e = ErrorBody::new(ErrorCode::RootUnknown);
                         e.message = Some(
-                            "from_seq outside this tree instance's retained history — catch up by diff-by-root (§7.1)"
+                            "from_seq outside this tree instance's retained history — re-subscribe without a cursor (`sub`) and re-read what you hold"
                                 .into(),
                         );
                         return Err(Box::new(e));
@@ -9448,6 +9462,55 @@ mod read_during_batch_apply_tests {
             "outside edit Y2 must remain intact on disk"
         );
         server.shutdown();
+    }
+
+    /// R9 row 4: `finish_adopted_rings` marks the ring handover-pending BEFORE
+    /// seeding carried frames, so more than `RING_BOUND` (256) pending frames
+    /// survive on the adopted ring.
+    #[test]
+    fn finish_adopted_rings_retains_more_than_ring_bound_pending_frames() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("plan.md"), "# Plan\n\nseed\n").unwrap();
+        let ws = std::fs::canonicalize(ws).unwrap();
+
+        let mut config = Config::for_cache_root(tmp.path().join("cache"));
+        config.socket_path = tmp.path().join("daemon.sock");
+        config.state_path = tmp.path().join("state.json");
+        let registry = crate::in_process_registry(&config).unwrap();
+
+        let count = wire_serve::ring::RING_BOUND + 10;
+        let pending_frames: Vec<wire::DeltaFrame> = (1..=(count as u64))
+            .map(|n| wire::DeltaFrame {
+                delta: wire::Delta {
+                    seq: n,
+                    root_before: wire::Root(format!("b3:{:064x}", n - 1)),
+                    root_after: wire::Root(format!("b3:{n:064x}")),
+                    actor: None,
+                    now: None,
+                    files: Vec::new(),
+                },
+                effects: Vec::new(),
+                rescope: None,
+                overflow: None,
+                replicated: false,
+            })
+            .collect();
+
+        let entry = crate::succession::SubscribedState {
+            workspace: ws.clone(),
+            root: None,
+            pending_frames,
+        };
+        super::finish_adopted_rings(&registry, &[entry], &[]);
+
+        let retained = registry.ring(&ws).pending_undelivered_frames();
+        assert_eq!(
+            retained.len(),
+            count,
+            "finish_adopted_rings must retain all {count} carried pending frames past RING_BOUND"
+        );
     }
 
     /// Regression for `first-read-stale-after-folder-rewrite`: when a warm

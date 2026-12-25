@@ -196,11 +196,21 @@ pub trait DeltaSink: std::fmt::Debug {
     /// the executor refuses the apply cleanly.
     fn opening(&self, root: &fs::WorkspaceRoot, files: &[&str]) -> io::Result<MerkleRoot>;
 
+    /// Offer loaded pre-commit bytes of files about to be overwritten by
+    /// `fs::apply_batch`, called under the workspace flock after
+    /// [`Self::opening`] and before any rename lands on disk (Row E).
+    fn pre_commit(&self, _root: &fs::WorkspaceRoot, _files: &[(&str, &[u8])]) {}
+
     /// One committed batch's facts. Called after `fs::apply_batch` returned,
     /// with the caller's workspace flock still held. Infallible by contract:
     /// a mint failure is the host's to degrade (its detector will still
     /// reconcile), never a reason to misreport a landed commit.
     fn committed(&self, root: &fs::WorkspaceRoot, facts: &CommitFacts<'_>);
+
+    /// Release any per-commit host state acquired during [`Self::opening`] when
+    /// `fs::apply_batch` refuses before [`Self::committed`] runs. Default is a
+    /// no-op for sinks with no open-commit guard.
+    fn aborted(&self, _root: &fs::WorkspaceRoot) {}
 
     /// Whether the resident engine backing this sink is stopping. Consulted in
     /// `acquire_write_flock`'s `WouldBlock` loop because `fs::caller::check()`
@@ -1462,11 +1472,12 @@ pub fn apply_under(
         None => None,
     };
     let delta_pre = delta_pre_facts(root, req)?;
+    offer_pre_commit(root, req, &doc, delta_pre.as_ref());
 
     // 8. THE commit — the only write, atomic, two files (§6.5 crash window
     // accepted: content-without-receipt recovers by re-derive + lint).
     let land = timing::op::phase("run.land");
-    fs::apply_batch(
+    if let Err(e) = fs::apply_batch(
         root,
         Path::new(req.page),
         receipt
@@ -1480,10 +1491,14 @@ pub fn apply_under(
         // U31: the SAME candidate the strip, the artifact guard and the armed
         // gate above all read — `fs` refuses any other.
         &after_doc,
-    )
-    .map_err(|e| ExecError::Io {
-        reason: e.to_string(),
-    })?;
+    ) {
+        if let Some(sink) = req.delta {
+            sink.aborted(root);
+        }
+        return Err(ExecError::Io {
+            reason: e.to_string(),
+        });
+    }
     land.stop();
 
     // 8b. Offer the committed batch to the host's frame mint — still under
@@ -1647,6 +1662,24 @@ fn delta_pre_facts(
         }
     })?;
     Ok(Some((receipt_before, root_before)))
+}
+
+/// Hand pre-commit bytes to the armed sink before `fs::apply_batch` renames
+/// them on disk (Row E).
+fn offer_pre_commit(
+    root: &fs::WorkspaceRoot,
+    req: &ApplyRequest<'_>,
+    before: &Document,
+    pre: Option<&(Option<Document>, MerkleRoot)>,
+) {
+    let (Some(sink), Some((receipt_before, _))) = (req.delta, pre) else {
+        return;
+    };
+    let mut files = vec![(req.page, before.raw.as_bytes())];
+    if let (Some(addr), Some(receipt)) = (&req.receipt, receipt_before.as_ref()) {
+        files.push((addr.path.as_str(), receipt.raw.as_bytes()));
+    }
+    sink.pre_commit(root, &files);
 }
 
 /// Whether `e` carries the engine's typed stopping sentinel

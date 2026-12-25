@@ -396,3 +396,54 @@ fn rebinding_uses_selected_snapshot_bytes_even_after_a_live_source_change() {
     assert_eq!(frame.delta.files.len(), 1);
     assert_eq!(frame.delta.files[0].change, FileChange::Modified);
 }
+
+/// PR #657 R2 P1 #6 (1/4): a transient `since.committed.pin_bytes` `Err` must
+/// not collapse into `unfed` when `since.committed.identity(path).is_some()`.
+#[test]
+fn r2_p1_6_late_mint_does_not_mark_unfed_when_committed_pin_bytes_errors() {
+    let (_dir, root, backing, mut watch, mut ring) = fixture();
+    let scope = watch.scope().unwrap().clone();
+    let v1 = b"# A\n\nv1\n";
+    let v2 = b"# A\n\nv2\n";
+
+    // Reserve Step 1 (`v0 -> v1`).
+    std::fs::write(root.0.join("a.md"), v1).unwrap();
+    let seen1 = observed(&root);
+    let step1 = watch.step(&seen1).unwrap();
+    let (_, retired) = reserve(&mut ring, &mut watch, &step1);
+    drop(retired);
+
+    // Door commits `v2` into `watch` (retained via `backing`).
+    let prepared_v2 = prepare_bodies(
+        &root,
+        Some(&(backing.clone() as Arc<dyn ByteRetention>)),
+        vec![("a.md".into(), v2.to_vec())],
+    );
+    let retired = watch.follow_written(
+        &root,
+        BTreeMap::from([("a.md".into(), Some(model::leaf_digest(v2)))]),
+        prepared_v2,
+        &scope,
+        &Root("b3:2".into()),
+    );
+    drop(retired);
+
+    // Overwrite disk so `Late::read` marks `a.md` unseen; `since` carries the
+    // committed `v2` handle.
+    std::fs::write(root.0.join("a.md"), b"# A\n\novertaken\n").unwrap();
+    let late = Late::read(&root, &step1, &Bodies::new(), None);
+    let since = watch.since(&step1, &[], None);
+    assert!(
+        since.committed.identity("a.md").is_some(),
+        "precondition: since.committed holds a.md"
+    );
+
+    // Inject transient `pin_bytes` read failure during `Late::mint`.
+    backing.fail_read.store(true, Ordering::SeqCst);
+    let minted = late.mint(&root, &step1, &since);
+    assert!(
+        minted.unfed.is_empty(),
+        "transient pin_bytes Err on committed body must not manufacture unfed debt: {:?}",
+        minted.unfed
+    );
+}

@@ -405,9 +405,10 @@ impl<'a> Admission<'a> {
 fn close_hold<'s>(
     mut memo: fs::MemoGuard<'_, fs::DomainCache>,
     seq: Option<&'s dyn crate::seq::SeqSink>,
+    written: &[(&str, &str)],
 ) -> Result<(Root, Option<crate::seq::Publish<'s>>), Box<ErrorBody>> {
     let root_after = Root(memo.chain_root().map_err(|e| io_refusal(e.to_string()))?.0);
-    let publish = seq.map(|sink| sink.prepare_commit(&mut memo));
+    let publish = seq.map(|sink| sink.prepare_commit_written(&mut memo, written));
     Ok((root_after, publish))
 }
 
@@ -573,6 +574,8 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     static BEFORE_STAGE_RECEIPT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    static BEFORE_VALIDATE_SET_MEMBER: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
     /// Guarded files read while the memo was held.
     static GUARDED_READS_IN_HOLD: Cell<usize> = const { Cell::new(0) };
 }
@@ -645,6 +648,22 @@ pub fn before_commit_lock(hook: impl FnOnce() + 'static) {
 #[cfg(test)]
 fn run_before_commit_lock() {
     let hook = BEFORE_COMMIT_LOCK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// Install a one-shot hook that runs in `splice_commit_only_lock` after
+/// capturing `member_snap` and before calling `validate_set_member`.
+/// Production has no hook.
+#[cfg(test)]
+fn before_validate_set_member(hook: impl FnOnce() + 'static) {
+    BEFORE_VALIDATE_SET_MEMBER.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[cfg(test)]
+fn run_before_validate_set_member() {
+    let hook = BEFORE_VALIDATE_SET_MEMBER.with(|slot| slot.borrow_mut().take());
     if let Some(hook) = hook {
         hook();
     }
@@ -725,24 +744,45 @@ fn prelock_chain_head(root: &fs::WorkspaceRoot, cache: &WriteCache) -> Result<Ro
 /// the commit lock (C1 Unit 6). Total attempts = `1 + MAX_MW_RETRIES`.
 const MAX_MW_RETRIES: usize = 2;
 
-/// Typed `write_conflict` refusal when middleware re-evaluation exhausts
-/// [`MAX_MW_RETRIES`] because the chain head or an auxiliary file kept moving.
-fn mw_retry_exhausted_refusal(path: &Path, used_sql: bool) -> Box<ErrorBody> {
+/// What moved between pre-lock evaluation and the commit lock, so retry
+/// exhaustion reports the true cause (armed law, ctx.sql head, or auxiliary
+/// file).
+enum RetryDrift {
+    ArmedLaw,
+    SqlHead(Path),
+    Auxiliary(Path),
+}
+
+/// Typed `write_conflict` refusal when pre-lock re-evaluation exhausts
+/// [`MAX_MW_RETRIES`] because armed law, the chain head, or an auxiliary file
+/// kept moving.
+fn mw_retry_exhausted_refusal(drift: &RetryDrift) -> Box<ErrorBody> {
     let mut err = ErrorBody::new(ErrorCode::WriteConflict);
-    err.path = Some(path.clone());
-    err.message = Some(if used_sql {
-        format!(
-            "middleware ctx.sql evaluation on `{}` saw the workspace chain head move past the \
-             retry bound ({MAX_MW_RETRIES} retries) — nothing was committed; re-read and retry",
-            path.0
-        )
-    } else {
-        format!(
-            "middleware auxiliary file `{}` moved past the retry bound ({MAX_MW_RETRIES} retries) \
-             — nothing was committed; re-read and retry",
-            path.0
-        )
-    });
+    match drift {
+        RetryDrift::ArmedLaw => {
+            err.path = Some(Path(fs::domain::ARMED_RULES_PATH.to_owned()));
+            err.message = Some(format!(
+                "armed law moved past the retry bound ({MAX_MW_RETRIES} retries) — nothing was \
+                 committed; re-read and retry"
+            ));
+        }
+        RetryDrift::SqlHead(path) => {
+            err.path = Some(path.clone());
+            err.message = Some(format!(
+                "middleware ctx.sql evaluation on `{}` saw the workspace chain head move past the \
+                 retry bound ({MAX_MW_RETRIES} retries) — nothing was committed; re-read and retry",
+                path.0
+            ));
+        }
+        RetryDrift::Auxiliary(path) => {
+            err.path = Some(path.clone());
+            err.message = Some(format!(
+                "middleware auxiliary file `{}` moved past the retry bound ({MAX_MW_RETRIES} \
+                 retries) — nothing was committed; re-read and retry",
+                path.0
+            ));
+        }
+    }
     Box::new(err)
 }
 
@@ -1421,6 +1461,7 @@ pub fn splice_until(
                 &[],
                 &mut verdicts,
                 preloaded,
+                None,
             )
             .map_err(|e| mw_member_refusal(&file.path, e))?;
             mw_entries.push(entry);
@@ -1912,6 +1953,8 @@ fn splice_commit_only_lock(
                 let member_snap =
                     crate::armed_disk::ArmedLawSnapshot::resolve_at(root, &file.path.0);
                 armed_snapshot.absorb_inputs(&member_snap);
+                #[cfg(test)]
+                run_before_validate_set_member();
                 let entry = validate_set_member(
                     root,
                     &member_args,
@@ -1920,6 +1963,7 @@ fn splice_commit_only_lock(
                     &[],
                     &mut verdicts,
                     None,
+                    Some(&member_snap.law),
                 )
                 .map_err(|e| with_guard_precedence(mw_member_refusal(&file.path, e)))?;
                 mw_entries.push(entry);
@@ -2040,6 +2084,12 @@ fn splice_commit_only_lock(
                         verdict_to_wire(&v, &effective_edits, &doc, &args.path)
                     }
                 })?;
+                if before_receipt.is_none() {
+                    // Prune stale move journals under write.lock BEFORE
+                    // attach_receipt_expected (which runs create_dir_all) and
+                    // BEFORE door.hold (`move.md` §9).
+                    crate::relocate::prune_stale_move_journals(root);
+                }
                 let expected_receipt = before_receipt
                     .as_ref()
                     .map_or(&[][..], |d| d.raw.as_bytes());
@@ -2054,6 +2104,14 @@ fn splice_commit_only_lock(
             })(),
             _ => Ok(None),
         };
+
+        if !args.dry && !mw.births.is_empty() {
+            // Prune stale move journals under write.lock BEFORE door.hold and
+            // BEFORE fs::stage_create (which runs create_dir_all(parent)) so
+            // recreating an externally deleted OLD dir cannot inherit a stale
+            // recovery journal and daemon readers are not held (`move.md` §9).
+            crate::relocate::prune_stale_move_journals(root);
+        }
 
         // Declare before `memo` so even on an early error after rename, `memo`
         // drops first (releasing `Mutex<DomainCache>`) and `pending_syncs`
@@ -2084,21 +2142,21 @@ fn splice_commit_only_lock(
         //   match their pre-lock state.
         // On drift, drop the flock and staged temps, then re-evaluate outside
         // the lock up to `MAX_MW_RETRIES` times.
-        let mut drift_path: Option<Path> = None;
+        let mut drift: Option<RetryDrift> = None;
         if !armed_snapshot.matches_disk(root) {
-            drift_path = Some(Path(fs::domain::ARMED_RULES_PATH.to_owned()));
+            drift = Some(RetryDrift::ArmedLaw);
         }
-        if drift_path.is_none() && mw.used_sql {
+        if drift.is_none() && mw.used_sql {
             let live_head = Root(
                 memo.overlay_root()
                     .map_err(|e| io_refusal(e.to_string()))?
                     .0,
             );
             if mw.sql_head.as_ref() != Some(&live_head) {
-                drift_path = Some(args.path.clone());
+                drift = Some(RetryDrift::SqlHead(args.path.clone()));
             }
         }
-        if drift_path.is_none() {
+        if drift.is_none() {
             for (rel, expected) in &mw.read_files {
                 if rel == &args.path.0 {
                     continue;
@@ -2106,25 +2164,25 @@ fn splice_commit_only_lock(
                 let p = Path(rel.clone());
                 let live = read_live_bytes(root, &p)?;
                 if &live != expected {
-                    drift_path = Some(p);
+                    drift = Some(RetryDrift::Auxiliary(p));
                     break;
                 }
             }
         }
-        if drift_path.is_none() {
+        if drift.is_none() {
             for entry in &mw_entries {
                 let live = read_live_bytes(root, &entry.path)?;
                 if live.as_deref() != Some(entry.doc.raw.as_bytes()) {
-                    drift_path = Some(entry.path.clone());
+                    drift = Some(RetryDrift::Auxiliary(entry.path.clone()));
                     break;
                 }
             }
         }
-        if drift_path.is_none() {
+        if drift.is_none() {
             for (birth_path, _) in &mw.births {
                 if std::fs::symlink_metadata(root.0.join(&birth_path.0)).is_ok() {
                     if attempt < MAX_MW_RETRIES {
-                        drift_path = Some(birth_path.clone());
+                        drift = Some(RetryDrift::Auxiliary(birth_path.clone()));
                         break;
                     }
                     let actual = occupant_rev(root, birth_path)?.unwrap_or_else(absent_rev);
@@ -2135,7 +2193,7 @@ fn splice_commit_only_lock(
                 }
             }
         }
-        if let Some(conflict_path) = drift_path {
+        if let Some(conflict) = drift {
             drop(memo);
             drop(flock);
             drop(staged);
@@ -2144,7 +2202,7 @@ fn splice_commit_only_lock(
             if attempt < MAX_MW_RETRIES {
                 continue;
             }
-            return Err(mw_retry_exhausted_refusal(&conflict_path, mw.used_sql));
+            return Err(mw_retry_exhausted_refusal(&conflict));
         }
 
         if args.dry {
@@ -2186,6 +2244,18 @@ fn splice_commit_only_lock(
                     .map_err(|e| commit_io_to_wire_in_root(root, &e, path))?,
             });
         }
+        crate::seq::pre_commit(seq, &flock, || {
+            let mut list = vec![(args.path.0.as_str(), doc.raw.as_bytes())];
+            list.extend(
+                mw_entries
+                    .iter()
+                    .map(|entry| (entry.path.0.as_str(), entry.doc.raw.as_bytes())),
+            );
+            if let Some((rp, _, Some(before))) = &receipt_state {
+                list.push((rp.as_str(), before.raw.as_bytes()));
+            }
+            list
+        });
         pending_syncs = guard
             .take()
             .expect("staged commit present")
@@ -2214,7 +2284,7 @@ fn splice_commit_only_lock(
             written.push((rp, composed));
         }
         overlay_reserved(&mut memo, &written)?;
-        let (root_after, publish) = close_hold(memo, seq)?;
+        let (root_after, publish) = close_hold(memo, seq, &written)?;
         pending_syncs.flush();
 
         let mut files: Vec<DeltaFile> = Vec::new();
@@ -3151,6 +3221,7 @@ fn splice_pin_commit_only_lock(
                     &[],
                     &mut verdicts,
                     preloaded,
+                    Some(&member_snap.law),
                 )
                 .map_err(|e| with_guard_precedence(mw_member_refusal(&file.path, e)))?;
                 mw_entries.push(entry);
@@ -3174,6 +3245,9 @@ fn splice_pin_commit_only_lock(
             );
             armed_snapshot.absorb_inputs(&birth_snap);
         }
+
+        #[cfg(test)]
+        run_before_commit_lock();
 
         door.check_deadline()?;
         door.refresh(root, guards)?;
@@ -3252,14 +3326,19 @@ fn splice_pin_commit_only_lock(
             ));
         }
 
-        let mut drift_path: Option<Path> = None;
-        if !armed_snapshot.matches_disk(root) {
-            drift_path = Some(Path(fs::domain::ARMED_RULES_PATH.to_owned()));
+        let mut drift: Option<RetryDrift> = None;
+        if !armed_snapshot.matches_disk(root)
+            || pin
+                .as_ref()
+                .and_then(|m| m.promotion.as_ref())
+                .is_some_and(|p| !p.armed_snapshot.matches_disk(&p.root))
+        {
+            drift = Some(RetryDrift::ArmedLaw);
         }
-        if drift_path.is_none() && mw.used_sql && mw.sql_head.as_ref() != Some(&root_before) {
-            drift_path = Some(args.path.clone());
+        if drift.is_none() && mw.used_sql && mw.sql_head.as_ref() != Some(&root_before) {
+            drift = Some(RetryDrift::SqlHead(args.path.clone()));
         }
-        if drift_path.is_none() {
+        if drift.is_none() {
             for (rel, expected) in &mw.read_files {
                 if rel == &args.path.0 {
                     continue;
@@ -3267,12 +3346,12 @@ fn splice_pin_commit_only_lock(
                 let p = Path(rel.clone());
                 let live = read_live_bytes(root, &p)?;
                 if &live != expected {
-                    drift_path = Some(p);
+                    drift = Some(RetryDrift::Auxiliary(p));
                     break;
                 }
             }
         }
-        if drift_path.is_none() {
+        if drift.is_none() {
             for entry in &mw_entries {
                 let live = read_live_bytes(root, &entry.path)?;
                 let expected = pin
@@ -3281,16 +3360,16 @@ fn splice_pin_commit_only_lock(
                     .filter(|p| same_physical_file(&p.root, &p.target, root, &entry.path))
                     .map_or(entry.doc.raw.as_bytes(), |p| p.before.raw.as_bytes());
                 if live.as_deref() != Some(expected) {
-                    drift_path = Some(entry.path.clone());
+                    drift = Some(RetryDrift::Auxiliary(entry.path.clone()));
                     break;
                 }
             }
         }
-        if drift_path.is_none() {
+        if drift.is_none() {
             for (birth_path, _) in &mw.births {
                 if std::fs::symlink_metadata(root.0.join(&birth_path.0)).is_ok() {
                     if attempt < MAX_MW_RETRIES {
-                        drift_path = Some(birth_path.clone());
+                        drift = Some(RetryDrift::Auxiliary(birth_path.clone()));
                         break;
                     }
                     let actual = occupant_rev(root, birth_path)?.unwrap_or_else(absent_rev);
@@ -3301,13 +3380,13 @@ fn splice_pin_commit_only_lock(
                 }
             }
         }
-        if let Some(conflict_path) = drift_path {
+        if let Some(conflict) = drift {
             drop(pin);
             drop(flock);
             if attempt < MAX_MW_RETRIES {
                 continue;
             }
-            return Err(mw_retry_exhausted_refusal(&conflict_path, mw.used_sql));
+            return Err(mw_retry_exhausted_refusal(&conflict));
         }
 
         if args.dry {
@@ -3662,6 +3741,7 @@ pub fn splice_set_until(
             rulesets,
             &mut verdicts,
             preloaded,
+            None,
         )
         .map_err(|e| set_member_refusal(i, &file.path, e))?;
         entries.push(entry);
@@ -3799,7 +3879,7 @@ fn doc_from_bytes(path: &Path, bytes: Vec<u8>) -> Result<model::Document, Box<Er
 /// one reparse → `@fp` strip → stored-form translation → lock artifact guard
 /// → I4 def-conformance → advisory verdicts → the armed gate. Pushes this
 /// member's verdicts; returns its carried state.
-#[allow(clippy::too_many_lines)] // the single-form pipeline, per member — splitting adds indirection
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)] // the single-form pipeline, per member — splitting adds indirection
 fn validate_set_member(
     root: &fs::WorkspaceRoot,
     args: &SpliceSetArgs,
@@ -3808,6 +3888,7 @@ fn validate_set_member(
     rulesets: &[policy::CompiledRuleset],
     verdicts: &mut Vec<Verdict>,
     preloaded: Option<Vec<u8>>,
+    armed_law: Option<&policy::ArmedLaw>,
 ) -> Result<SetEntryState, Box<ErrorBody>> {
     let doc = match preloaded {
         Some(bytes) => doc_from_bytes(&file.path, bytes)?,
@@ -3904,16 +3985,28 @@ fn validate_set_member(
         return Err(conformance_to_wire(&refusal, &file.path));
     }
     verdicts.extend(evaluate_verdicts(rulesets, after_doc.document()));
-    let gate_pass = crate::gate::gate_write(
-        root,
-        &doc,
-        after_doc.document(),
-        &batch.edits,
-        policy::ChangeOp::Splice,
-        args.actor.as_deref(),
-        args.force,
-        after_doc.document(),
-    )?;
+    let gate_pass = match armed_law {
+        Some(law) => crate::gate::gate_write_with_law(
+            law,
+            &doc,
+            after_doc.document(),
+            &batch.edits,
+            policy::ChangeOp::Splice,
+            args.actor.as_deref(),
+            args.force,
+            after_doc.document(),
+        )?,
+        None => crate::gate::gate_write(
+            root,
+            &doc,
+            after_doc.document(),
+            &batch.edits,
+            policy::ChangeOp::Splice,
+            args.actor.as_deref(),
+            args.force,
+            after_doc.document(),
+        )?,
+    };
     verdicts.extend(gate_pass.verdicts);
     verdicts.extend(crate::guard::bypass_verdicts(&bypassed, &doc, &file.path));
     Ok(SetEntryState {
@@ -3993,11 +4086,20 @@ fn receipt_set_input(
     };
     let line = receipt::render_set_line(&facts);
     let receipt_abs = root.0.join(&addr.path.0);
+    let mut receipt_absent = false;
     let receipt_len = match fs::read_regular_nonblock(&receipt_abs) {
         Ok(bytes) => bytes.len(),
-        Err(e) if e.kind() == ErrorKind::NotFound => 0,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            receipt_absent = true;
+            0
+        }
         Err(e) => return Err(io_err(e)),
     };
+    if receipt_absent {
+        // Prune stale move journals under write.lock BEFORE create_dir_all
+        // recreates any externally deleted OLD directory (`move.md` §9).
+        crate::relocate::prune_stale_move_journals(root);
+    }
     if let Some(parent) = receipt_abs.parent() {
         std::fs::create_dir_all(parent).map_err(io_err)?;
     }
@@ -4224,6 +4326,18 @@ fn commit_set<'s>(
     if req.receipt.is_some() {
         run_before_stage_receipt();
     }
+    if req
+        .entries
+        .iter()
+        .any(|e| matches!(e, CommitSetEntry::Birth { .. }))
+        || (req.receipt.is_some() && before_receipt.is_none())
+    {
+        // Prune stale move journals under write.lock BEFORE stage_set_expected
+        // (which runs create_dir_all(parent)) and BEFORE admission.hold so
+        // recreating an externally deleted OLD dir cannot inherit a stale
+        // recovery journal (`move.md` §9). O(1) stat no-op when absent.
+        crate::relocate::prune_stale_move_journals(root);
+    }
     let expected_receipt = before_receipt
         .as_ref()
         .map_or(&[][..], |d| d.raw.as_bytes());
@@ -4275,17 +4389,54 @@ fn commit_set<'s>(
             return Err(CommitSetError::Env(refusal));
         }
     };
+    let promo_path_for_pre = if promo_standalone
+        && let Some(p) = &pending_promotion
+        && promotion_under(root, p)
+    {
+        promotion_frame_path(root, p)
+    } else {
+        None
+    };
+    crate::seq::pre_commit(seq, flock, || {
+        let mut list = Vec::new();
+        if let (Some(path), Some(p)) = (promo_path_for_pre.as_deref(), &pending_promotion) {
+            list.push((path, p.before.raw.as_bytes()));
+        }
+        for (idx, (entry, before)) in req.entries.iter().zip(&befores).enumerate() {
+            let effective_before = if entry_promo_idx == Some(idx) {
+                pending_promotion.as_ref().map(|p| &p.before)
+            } else {
+                before.as_ref()
+            };
+            if let Some(before) = effective_before {
+                list.push((entry.content_path(), before.raw.as_bytes()));
+            }
+        }
+        if let Some((rp, _)) = &req.receipt {
+            let effective_before = if receipt_promo {
+                pending_promotion.as_ref().map(|p| &p.before)
+            } else {
+                before_receipt.as_ref()
+            };
+            if let Some(before) = effective_before {
+                list.push((rp.as_str(), before.raw.as_bytes()));
+            }
+        }
+        list
+    });
     pending_syncs = staged.commit_defer_dir_sync().map_err(CommitSetError::Io)?;
 
     // The set's own overlay (§6.1): runs only AFTER the commit succeeded, so a
     // refusal never mutates the shared resident memo.
     let mut promotion_row = req.promotion.clone();
+    let mut promo_written: Option<(String, &str)> = None;
     if promo_standalone
         && let Some(p) = &pending_promotion
         && promotion_under(root, p)
         && let Some(path) = promotion_frame_path(root, p)
     {
         overlay_reserved(&mut memo, &[(&path, p.candidate.raw())]).map_err(CommitSetError::Env)?;
+        promo_written = Some((path.clone(), p.candidate.raw()));
         let advanced = memo
             .chain_root()
             .map_err(|e| CommitSetError::Env(io_refusal(e.to_string())))?;
@@ -4315,7 +4466,10 @@ fn commit_set<'s>(
         written.push((rp, composed));
     }
     overlay_reserved(&mut memo, &written).map_err(CommitSetError::Env)?;
-    let (root_after, publish) = close_hold(memo, seq).map_err(CommitSetError::Env)?;
+    if let Some((path, raw)) = &promo_written {
+        written.push((path.as_str(), raw));
+    }
+    let (root_after, publish) = close_hold(memo, seq, &written).map_err(CommitSetError::Env)?;
     pending_syncs.flush();
     let mut files: Vec<DeltaFile> = Vec::new();
     for (idx, (entry, (before, (_, candidate)))) in req
@@ -4775,25 +4929,32 @@ pub fn create_until(
         let flock = acquire_write_lock(root)?;
         let root_before = settled_root(root, seq, &door, [&args.path])?;
         world_guard(args.if_root.as_ref(), &root_before)?;
+        if !args.dry {
+            // Prune abandoned move journals under write.lock BEFORE door.hold
+            // and BEFORE fs::create_file (which creates parent dirs), so
+            // recreating an externally deleted OLD dir cannot inherit a stale
+            // recovery journal and daemon readers are not held (`move.md` §9).
+            crate::relocate::prune_stale_move_journals(root);
+        }
         let pending_syncs;
         let mut memo = door.hold(root, guards, &[&args.path])?;
 
-        let mut drift_path: Option<Path> = None;
+        let mut drift: Option<RetryDrift> = None;
         if !armed_snapshot.matches_disk(root) {
-            drift_path = Some(Path(fs::domain::ARMED_RULES_PATH.to_owned()));
+            drift = Some(RetryDrift::ArmedLaw);
         }
-        if drift_path.is_none() && birth_mw.used_sql {
+        if drift.is_none() && birth_mw.used_sql {
             let live_head = Root(
                 memo.overlay_root()
                     .map_err(|e| io_refusal(e.to_string()))?
                     .0,
             );
             if birth_mw.sql_head.as_ref() != Some(&live_head) {
-                drift_path = Some(args.path.clone());
+                drift = Some(RetryDrift::SqlHead(args.path.clone()));
             }
         }
-        if drift_path.is_none() && !birth_mw.read_files.is_empty() {
-            let drift = timing::op::phase("write.drift");
+        if drift.is_none() && !birth_mw.read_files.is_empty() {
+            let drift_phase = timing::op::phase("write.drift");
             for (rel, expected) in &birth_mw.read_files {
                 if rel == &args.path.0 {
                     continue;
@@ -4801,23 +4962,20 @@ pub fn create_until(
                 let p = Path(rel.clone());
                 let live = read_live_bytes(root, &p)?;
                 if &live != expected {
-                    drift_path = Some(p);
+                    drift = Some(RetryDrift::Auxiliary(p));
                     break;
                 }
             }
-            drift.stop();
+            drift_phase.stop();
         }
-        if let Some(conflict_path) = drift_path {
+        if let Some(conflict) = drift {
             drop(memo);
             drop(flock);
             drop(staged);
             if attempt < MAX_MW_RETRIES {
                 continue;
             }
-            return Err(mw_retry_exhausted_refusal(
-                &conflict_path,
-                birth_mw.used_sql,
-            ));
+            return Err(mw_retry_exhausted_refusal(&conflict));
         }
 
         if args.dry {
@@ -4837,11 +4995,6 @@ pub fn create_until(
                 self_set,
             });
         }
-
-        // Prune abandoned move journals whose OLD vanished before this birth
-        // lands, so recreating an externally deleted OLD cannot inherit a stale
-        // recovery journal (`move.md` §9). O(1) stat no-op when absent.
-        crate::relocate::prune_stale_move_journals(root);
 
         // The if_absent CAS lives at the disk edge: an occupied path is
         // `AlreadyExists`, mapped to `cas_mismatch{expected:absent,
@@ -4867,8 +5020,9 @@ pub fn create_until(
         // The birth is this commit's own write: overlay the born leaf, and if
         // it is a domain config, impose that membership on current leaves.
         let overlay = timing::op::phase("write.overlay");
-        overlay_reserved(&mut memo, &[(&args.path.0, after_doc.raw())])?;
-        let (root_after, publish) = close_hold(memo, seq)?;
+        let written = [(&args.path.0 as &str, after_doc.raw())];
+        overlay_reserved(&mut memo, &written)?;
+        let (root_after, publish) = close_hold(memo, seq, &written)?;
         overlay.stop();
         pending_syncs.flush();
 
@@ -5235,10 +5389,13 @@ pub fn remove_with_guard_until(
             return Err(Box::new(busy));
         }
     }
+    crate::seq::pre_commit(seq, &flock, || {
+        vec![(args.path.0.as_str(), before_doc.raw.as_bytes())]
+    });
     pending_syncs = fs::remove_file_defer_dir_sync(root, fs_path).map_err(|e| io_to_wire(&e))?;
     // Death lands through the overlay, never a second observe.
     overlay_unlinked(&mut memo, &args.path.0)?;
-    let (root_after, publish) = close_hold(memo, seq)?;
+    let (root_after, publish) = close_hold(memo, seq, &[])?;
     pending_syncs.flush();
     // Prune any move journal whose OLD was this unlinked file (`move.md` §9).
     // Runs after `pending_syncs.flush()` so journal deletion cannot persist
@@ -5543,6 +5700,9 @@ pub fn lock_write_with_cache(
         });
     }
 
+    crate::seq::pre_commit(seq, &flock, || {
+        vec![(args.path.0.as_str(), before_doc.raw.as_bytes())]
+    });
     pending_syncs = if let Some(staged) = staged {
         staged
             .commit_defer_dir_sync()
@@ -5550,8 +5710,9 @@ pub fn lock_write_with_cache(
     } else {
         fs::replace_file_defer_dir_sync(root, fs_path, &after_doc).map_err(|e| io_to_wire(&e))?
     };
-    overlay_reserved(&mut memo, &[(&args.path.0, after_doc.raw())])?;
-    let (root_after, publish) = close_hold(memo, seq)?;
+    let written = [(&args.path.0 as &str, after_doc.raw())];
+    overlay_reserved(&mut memo, &written)?;
+    let (root_after, publish) = close_hold(memo, seq, &written)?;
     pending_syncs.flush();
 
     let files = model::delta::file_delta(Some(&before_doc), Some(after_doc.document()))
@@ -5679,6 +5840,9 @@ struct PendingPromotion {
     /// and also the pinning page's pre-image when the target IS the pinning
     /// page.
     candidate: model::CandidateDocument,
+    /// The armed-law disk snapshot that gated `candidate` in `plan_promotion`,
+    /// re-checked under the commit lock(s) in `splice_pin_commit_only_lock`.
+    armed_snapshot: crate::armed_disk::ArmedLawSnapshot,
 }
 
 /// The pin prologue: resolve the target, gate it against the request's own
@@ -5900,7 +6064,7 @@ fn mint_pin_inner(
         // The promotion is a write to the TARGET's root: its artifact guard,
         // stored-form guard and armed gate all run under THAT root's own law
         // (D-B point 3 — `gate_write` reads the workspace it is handed).
-        let (candidate, pass) = plan_promotion(
+        let (candidate, pass, armed_snapshot) = plan_promotion(
             &target.root,
             &target.rel,
             &target_doc,
@@ -5910,11 +6074,11 @@ fn mint_pin_inner(
             force,
         )?;
         gate = pass;
-        Some(candidate)
+        Some((candidate, armed_snapshot))
     } else {
         None
     };
-    let pinned_doc: &model::Document = promoted.as_ref().map_or(&target_doc, |c| c.document());
+    let pinned_doc: &model::Document = promoted.as_ref().map_or(&target_doc, |(c, _)| c.document());
 
     let (span, segments) = if promote {
         post_promotion_facts(pinned_doc, &spelled, &selector)?
@@ -5970,11 +6134,12 @@ fn mint_pin_inner(
         },
         row,
         span,
-        promotion: promoted.map(|candidate| PendingPromotion {
+        promotion: promoted.map(|(candidate, armed_snapshot)| PendingPromotion {
             root: target.root.clone(),
             target: target.rel.clone(),
             before: target_doc,
             candidate,
+            armed_snapshot,
         }),
         gate,
         target_flock,
@@ -6257,7 +6422,14 @@ fn plan_promotion(
     anchor: &str,
     actor: Option<&str>,
     force: bool,
-) -> Result<(model::CandidateDocument, crate::gate::GatePass), Box<ErrorBody>> {
+) -> Result<
+    (
+        model::CandidateDocument,
+        crate::gate::GatePass,
+        crate::armed_disk::ArmedLawSnapshot,
+    ),
+    Box<ErrorBody>,
+> {
     // The promotion's bytes and the document both rungs judge are one sealed
     // candidate — the same object `fs::replace_file` demands at the write site,
     // so this door cannot land bytes it never gated.
@@ -6269,8 +6441,9 @@ fn plan_promotion(
     // than assumed, because this door lands a second inode and would otherwise
     // be the one candidate no rung of the address plane ever reads.
     stored_form_guard_lazy(Some(target_doc), &promoted, target)?;
-    let gate = crate::gate::gate_write(
-        root,
+    let armed_snapshot = crate::armed_disk::ArmedLawSnapshot::resolve_at(root, &target.0);
+    let gate = crate::gate::gate_write_with_law(
+        &armed_snapshot.law,
         target_doc,
         promoted.document(),
         &[],
@@ -6279,7 +6452,7 @@ fn plan_promotion(
         force,
         promoted.document(),
     )?;
-    Ok((promoted, gate))
+    Ok((promoted, gate, armed_snapshot))
 }
 
 /// The raw heading chain of the section starting at `start` — `model` carries it
@@ -7880,12 +8053,14 @@ struct DomainConfigKeys {
 }
 
 impl DomainConfigKeys {
+    /// Digest one domain-config file as `fs::domain`'s `read_optional` reads
+    /// it: never waiting on a pipe, socket, or device, and with absence the
+    /// only "no config". `ENXIO` (non-regular file) and `ENOTDIR` (`meridian`
+    /// is a regular file) stay errors, so no caller reads them as "unchanged".
     fn digest_opt(path: &FsPath) -> Result<Option<[u8; 32]>, Box<ErrorBody>> {
-        match std::fs::read(path) {
+        match fs::read_regular_nonblock(path) {
             Ok(bytes) => Ok(Some(model::leaf_digest(&bytes))),
-            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-                Ok(None)
-            }
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
             Err(e) => Err(io_refusal(e.to_string())),
         }
     }
@@ -10352,14 +10527,28 @@ fn receipt_input_with_len(
     };
     let line = receipt::render_line(&facts);
     let receipt_abs = root.0.join(&addr.path.0);
+    let mut receipt_absent = false;
     let receipt_len = match receipt_len_override {
-        Some(len) => len,
+        Some(len) => {
+            if len == 0 && !receipt_abs.exists() {
+                receipt_absent = true;
+            }
+            len
+        }
         None => match fs::read_regular_nonblock(&receipt_abs) {
             Ok(bytes) => bytes.len(),
-            Err(e) if e.kind() == ErrorKind::NotFound => 0,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                receipt_absent = true;
+                0
+            }
             Err(e) => return Err(io_err(e)),
         },
     };
+    if receipt_absent {
+        // Prune stale move journals under write.lock BEFORE create_dir_all
+        // recreates any externally deleted OLD directory (`move.md` §9).
+        crate::relocate::prune_stale_move_journals(root);
+    }
     if let Some(parent) = receipt_abs.parent() {
         std::fs::create_dir_all(parent).map_err(io_err)?;
     }
@@ -10786,6 +10975,11 @@ fn commit_batch<'s>(
             None => None,
         }
     };
+    if req.receipt.is_some() && before_receipt.is_none() {
+        // Prune stale move journals under write.lock BEFORE staging receipt
+        // creation (create_dir_all) and BEFORE admission.hold (`move.md` §9).
+        crate::relocate::prune_stale_move_journals(root);
+    }
     // Read#2 of the content file above is CAS, not a corpus observation.
 
     // Validate (§5.1 order) — mints the sealed batch, the only path to fs.
@@ -10902,6 +11096,31 @@ fn commit_batch<'s>(
 
     let pending_syncs;
     let mut memo = admission.hold(root).map_err(CommitError::Env)?;
+    let promo_path_for_pre = if promo_standalone
+        && let Some(p) = &pending_promotion
+        && promotion_under(root, p)
+    {
+        promotion_frame_path(root, p)
+    } else {
+        None
+    };
+    crate::seq::pre_commit(seq, flock, || {
+        let mut list = vec![(req.content_path.as_str(), before_content.raw.as_bytes())];
+        if let (Some(path), Some(p)) = (promo_path_for_pre.as_deref(), &pending_promotion) {
+            list.push((path, p.before.raw.as_bytes()));
+        }
+        if let Some((rp, _)) = &req.receipt {
+            let effective_before = if receipt_promo {
+                pending_promotion.as_ref().map(|p| &p.before)
+            } else {
+                before_receipt.as_ref()
+            };
+            if let Some(before) = effective_before {
+                list.push((rp.as_str(), before.raw.as_bytes()));
+            }
+        }
+        list
+    });
     pending_syncs = staged
         .take()
         .expect("staged commit present")
@@ -10911,12 +11130,14 @@ fn commit_batch<'s>(
     // Overlay from the engine's own bytes — ONLY after the commit succeeded,
     // never on a refusal and never a post-apply reload.
     let mut promotion_row = req.promotion.clone();
+    let mut promo_written: Option<(String, &str)> = None;
     if promo_standalone
         && let Some(p) = &pending_promotion
         && promotion_under(root, p)
         && let Some(path) = promotion_frame_path(root, p)
     {
         overlay_reserved(&mut memo, &[(&path, p.candidate.raw())]).map_err(CommitError::Env)?;
+        promo_written = Some((path.clone(), p.candidate.raw()));
         let advanced = memo
             .chain_root()
             .map_err(|e| CommitError::Env(io_refusal(e.to_string())))?;
@@ -10941,7 +11162,10 @@ fn commit_batch<'s>(
         written.push((rp, composed));
     }
     overlay_reserved(&mut memo, &written).map_err(CommitError::Env)?;
-    let (root_after, publish) = close_hold(memo, seq).map_err(CommitError::Env)?;
+    if let Some((path, raw)) = &promo_written {
+        written.push((path.as_str(), raw));
+    }
+    let (root_after, publish) = close_hold(memo, seq, &written).map_err(CommitError::Env)?;
     pending_syncs.flush();
     let after_receipt = receipt_state.map(|(rp, composed)| build_doc(&Path(rp.clone()), &composed));
 
@@ -15534,5 +15758,110 @@ mod preverified_premise_tests {
             std::fs::read_to_string(dir.path().join("target.md")).unwrap(),
             target_initial
         );
+    }
+
+    /// A pipe at `meridian/domain.md` never holds a multi-premise splice:
+    /// premise pre-verification digests the domain config without waiting in
+    /// `open(2)`, and the splice refuses with the wire error `Domain::load`
+    /// gives for that pipe.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_at_domain_config_holds_no_premise_preverify() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().canonicalize().unwrap();
+        std::fs::write(ws.join("target.md"), "# Target\n\ninitial\n").unwrap();
+        std::fs::write(ws.join("sibling.md"), "# Sibling\n\ninitial\n").unwrap();
+
+        let root = fs::WorkspaceRoot(ws.clone());
+        let mut memo = fs::DomainCache::new();
+        memo.root(&root).unwrap();
+        let fs::ScopeToken::Token(target_tok) =
+            memo.scope_token(std::path::Path::new("target.md")).unwrap()
+        else {
+            panic!("expected target file scope token");
+        };
+        let fs::ScopeToken::Token(sib_tok) = memo
+            .scope_token(std::path::Path::new("sibling.md"))
+            .unwrap()
+        else {
+            panic!("expected sibling file scope token");
+        };
+
+        std::fs::create_dir(ws.join("meridian")).unwrap();
+        let pipe = ws.join(fs::domain::DOMAIN_CONFIG_PATH);
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&pipe)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let want = fs::domain::Domain::load(&root)
+            .map(|_| ())
+            .map_err(|e| super::io_refusal(e.to_string()))
+            .expect_err("Domain::load must refuse a pipe at the domain config");
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let cache = Arc::new(Mutex::new(memo));
+            let observe = || cache.lock().unwrap().overlay_root();
+            let args = simple_splice_args(vec![
+                Premise {
+                    scope: Some(PathBuf::from("target.md")),
+                    value: PremiseValue::Token(target_tok.0),
+                },
+                Premise {
+                    scope: Some(PathBuf::from("sibling.md")),
+                    value: PremiseValue::Token(sib_tok.0),
+                },
+            ]);
+            let res = splice(
+                &root,
+                None,
+                &args,
+                &[],
+                Some(ResidentDoor {
+                    cache: &cache,
+                    observe: &observe,
+                    sql_world: None,
+                    feed: None,
+                }),
+            )
+            .map(|_| ());
+            let _ = tx.send(res);
+        });
+        let res = rx.recv_timeout(std::time::Duration::from_secs(3));
+        if res.is_err() {
+            // Release the blocked open(2) so the thread can end.
+            let _ = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&pipe);
+        }
+        let err = res
+            .expect("a pipe at meridian/domain.md holds the splice")
+            .expect_err("a pipe at the domain config must refuse the splice");
+        assert_eq!(err.code, want.code, "{err:?} vs {want:?}");
+        assert_eq!(err.cause, want.cause, "{err:?} vs {want:?}");
+    }
+
+    /// A regular file named `meridian` makes `meridian/domain.md` `ENOTDIR`,
+    /// which `Domain::load` refuses; the config digest must refuse it too and
+    /// never read it as "no config, unchanged".
+    #[cfg(unix)]
+    #[test]
+    fn domain_config_digest_refuses_enotdir_like_domain_load() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("meridian"), "not a folder\n").unwrap();
+        let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+
+        let want = fs::domain::Domain::load(&root)
+            .map(|_| ())
+            .map_err(|e| super::io_refusal(e.to_string()))
+            .expect_err("Domain::load must refuse ENOTDIR at the domain config");
+        let got = super::DomainConfigKeys::read(&root)
+            .expect_err("ENOTDIR at the domain config must not read as no config");
+        assert_eq!(got.code, want.code, "{got:?} vs {want:?}");
+        assert_eq!(got.code, ErrorCode::IoError, "{got:?}");
     }
 }

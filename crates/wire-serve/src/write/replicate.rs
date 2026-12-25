@@ -226,20 +226,31 @@ pub fn replicate(
     no_symlink_in_path(root, &args.path)?;
     refuse_armed_page(root, &args.path)?;
     let root_before = settled_root(root, seq, &door, [&args.path])?;
+    if matches!(staged, Staged::Birth(_)) {
+        // Prune stale move journals under write.lock BEFORE door.hold and
+        // BEFORE fs::create_file (which creates parent dirs), so recreating an
+        // externally deleted OLD dir cannot inherit a stale journal and daemon
+        // readers are not held (`move.md` §9).
+        crate::relocate::prune_stale_move_journals(root);
+    }
     let guards = Guards {
         if_root: None,
         premises: &[],
     };
+    let pending_syncs;
     let mut memo = door.hold(root, guards, &[&args.path])?;
     if let Some(doc) = &before {
         still_at_premise(root, &args.path, doc)?;
+        let pre = || vec![(args.path.0.as_str(), doc.raw.as_bytes())];
+        crate::seq::pre_commit(seq, &flock, pre);
     }
     let land_phase = timing::op::phase("replicate.land");
-    let pending_syncs = commit_staged(root, fs_path, &args.path, staged, &after_doc)?;
+    pending_syncs = commit_staged(root, fs_path, &args.path, staged, &after_doc)?;
     land_phase.stop();
     let overlay_phase = timing::op::phase("replicate.overlay");
-    overlay_reserved(&mut memo, &[(&args.path.0, after_doc.raw())])?;
-    let (root_after, publish) = close_hold(memo, seq)?;
+    let written = [(&args.path.0 as &str, after_doc.raw())];
+    overlay_reserved(&mut memo, &written)?;
+    let (root_after, publish) = close_hold(memo, seq, &written)?;
     overlay_phase.stop();
     hold_phase.stop();
     pending_syncs.flush();
@@ -405,10 +416,18 @@ pub fn replicate_batch(
     }
     refuse_armed_pages(root, &path_refs)?;
     let root_before = settled_root(root, seq, &door, path_refs.iter().copied())?;
+    if staged_slots.iter().any(|s| matches!(s, Staged::Birth(_))) {
+        // Prune stale move journals under write.lock BEFORE door.hold and
+        // BEFORE fs::stage_create (which runs create_dir_all(parent)), so
+        // recreating an externally deleted OLD dir cannot inherit a stale
+        // journal and daemon readers are not held (`move.md` §9).
+        crate::relocate::prune_stale_move_journals(root);
+    }
     let guards = Guards {
         if_root: None,
         premises: &[],
     };
+    let pending_syncs;
     let mut memo = door.hold(root, guards, &path_refs)?;
     verify_batch_premises_under_lock(root, &prepared)?;
 
@@ -427,7 +446,17 @@ pub fn replicate_batch(
         }
     }
 
-    let pending_syncs = fs::StagedSet::from_staged(entries)
+    crate::seq::pre_commit(seq, &flock, || {
+        prepared
+            .iter()
+            .filter_map(|m| {
+                let doc = m.before.as_ref()?;
+                (doc.raw.as_str() != m.item.body.as_str())
+                    .then_some((m.item.path.0.as_str(), doc.raw.as_bytes()))
+            })
+            .collect()
+    });
+    pending_syncs = fs::StagedSet::from_staged(entries)
         .commit_defer_dir_sync()
         .map_err(|e| {
             let moved = fs::write_conflict_path(&e)
@@ -449,7 +478,7 @@ pub fn replicate_batch(
         .map(|m| (m.item.path.0.as_str(), m.after_doc.raw()))
         .collect();
     overlay_reserved(&mut memo, &written)?;
-    let (root_after, publish) = close_hold(memo, seq)?;
+    let (root_after, publish) = close_hold(memo, seq, &written)?;
     overlay_phase.stop();
     hold_phase.stop();
     pending_syncs.flush();

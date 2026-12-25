@@ -40,6 +40,9 @@ use crate::ring::{DoorPlane, WorkspaceRing};
 pub(crate) struct RingSink<'a> {
     registry: &'a Registry,
     held: Mutex<Held>,
+    /// Eviction-pin guard held from [`DeltaSink::opening`] under
+    /// `.meridian/write.lock` through [`DeltaSink::committed`] (or drop).
+    pin: Mutex<Option<crate::ring::DoorPin>>,
 }
 
 /// The ring and the memo a run's commits go through.
@@ -61,6 +64,7 @@ impl<'a> RingSink<'a> {
                 ring: registry.ring(ws),
                 cache: None,
             }),
+            pin: Mutex::new(None),
         }
     }
 
@@ -69,6 +73,14 @@ impl<'a> RingSink<'a> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    fn unpin(&self) {
+        let _ = self
+            .pin
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
     }
 
     /// Resolve `(ring, memo)` as one published pair and fill a cold memo
@@ -133,16 +145,20 @@ impl<'a> RingSink<'a> {
         }
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(cache) = &held.cache
-            && self.registry.is_published_pair(&root.0, &held.ring, cache)
+            && self.registry.pin_published_pair(&root.0, &held.ring, cache)
         {
+            *self.pin.lock().unwrap_or_else(PoisonError::into_inner) =
+                Some(crate::ring::DoorPin::from_pinned(Arc::clone(&held.ring)));
             return Ok((Arc::clone(&held.ring), Arc::clone(cache)));
         }
-        let Some((ring, cache)) = self.registry.published_pair(&root.0) else {
+        let Some((pin, cache)) = self.registry.published_pair_pinned(&root.0) else {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::WouldBlock,
                 "workspace has no published ring/memo pair under write.lock",
             ));
         };
+        let ring = Arc::clone(pin.ring());
+        *self.pin.lock().unwrap_or_else(PoisonError::into_inner) = Some(pin);
         held.ring = Arc::clone(&ring);
         held.cache = Some(Arc::clone(&cache));
         Ok((ring, cache))
@@ -189,7 +205,7 @@ fn overlay_and_prepare<'a>(
         if *root_before == root_after && !rescoped {
             None
         } else {
-            let publish = plane.prepare_commit(&mut memo);
+            let publish = plane.prepare_commit_written(&mut memo, &written);
             Some((root_after, publish))
         }
     });
@@ -213,30 +229,52 @@ impl DeltaSink for RingSink<'_> {
         files: &[&str],
     ) -> std::io::Result<model::MerkleRoot> {
         let (ring, cache) = self.open_under_flock(root)?;
-        let mut live = BTreeMap::new();
-        for file in files {
-            let bytes = match std::fs::read(root.0.join(file)) {
-                Ok(bytes) => Some(bytes),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                Err(e) => return Err(e),
-            };
-            live.insert((*file).to_owned(), bytes);
+        let res = (|| {
+            let mut live = BTreeMap::new();
+            for file in files {
+                let bytes = match std::fs::read(root.0.join(file)) {
+                    Ok(bytes) => Some(bytes),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(e) => return Err(e),
+                };
+                live.insert((*file).to_owned(), bytes);
+            }
+            {
+                let mut memo = fs::lock_within(&cache, Some(crate::registry::DOOR_COOKIE_TIMEOUT))?;
+                wire_serve::write::take_in_live(root, &mut memo, &live)?;
+            }
+            let plane = DoorPlane::published(self.registry, root, &ring, &cache);
+            let there = live.into_iter();
+            plane.overwriting(
+                there
+                    .filter_map(|(rel, bytes)| Some((rel, bytes?)))
+                    .collect(),
+            );
+            plane.observe()
+        })();
+        if res.is_err() {
+            self.unpin();
         }
-        {
-            let mut memo = fs::lock_within(&cache, Some(crate::registry::DOOR_COOKIE_TIMEOUT))?;
-            wire_serve::write::take_in_live(root, &mut memo, &live)?;
+        res
+    }
+
+    fn aborted(&self, _root: &fs::WorkspaceRoot) {
+        self.unpin();
+    }
+
+    fn pre_commit(&self, root: &fs::WorkspaceRoot, files: &[(&str, &[u8])]) {
+        let Held { ring, .. } = self.held();
+        if ring.has_untold() {
+            ring.hand_pre_commit(root, files);
         }
-        let plane = DoorPlane::published(self.registry, root, &ring, &cache);
-        let there = live.into_iter();
-        plane.overwriting(
-            there
-                .filter_map(|(rel, bytes)| Some((rel, bytes?)))
-                .collect(),
-        );
-        plane.observe()
     }
 
     fn committed(&self, root: &fs::WorkspaceRoot, facts: &CommitFacts<'_>) {
+        let _pin = self
+            .pin
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
         let Held {
             ring,
             cache: Some(cache),
@@ -260,6 +298,13 @@ impl DeltaSink for RingSink<'_> {
         };
         let root_before = Root(facts.root_before.0.clone());
         let plane = DoorPlane::new(self.registry, root, ring, cache);
+        if ring.has_untold_or_debt() {
+            let mut pre = vec![(facts.page, facts.before.raw.as_bytes())];
+            if let (Some(rp), Some(before)) = (facts.receipt_path, facts.receipt_before) {
+                pre.push((rp, before.raw.as_bytes()));
+            }
+            plane.record_pre_commit_for_debt(&pre);
+        }
         let overlay = timing::op::phase("write.overlay");
         let prepared = match overlay_and_prepare(
             self.registry,

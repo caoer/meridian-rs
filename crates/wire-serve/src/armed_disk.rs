@@ -36,6 +36,8 @@ pub fn read_artifact(root: &fs::WorkspaceRoot) -> Option<String> {
     }
 }
 
+type CachedPage = Result<String, (std::io::ErrorKind, String)>;
+
 /// The pinned pages on disk, read once each.
 ///
 /// The cache is for correctness, not speed: verification and loading must see
@@ -43,7 +45,7 @@ pub fn read_artifact(root: &fs::WorkspaceRoot) -> Option<String> {
 /// declaration the rev check never approved.
 pub struct DiskPages<'a> {
     root: &'a fs::WorkspaceRoot,
-    seen: RefCell<BTreeMap<String, Option<String>>>,
+    seen: RefCell<BTreeMap<String, CachedPage>>,
 }
 
 impl<'a> DiskPages<'a> {
@@ -63,22 +65,21 @@ impl PageSource for DiskPages<'_> {
     fn read(&self, page: &str) -> std::io::Result<String> {
         if let Some(held) = self.seen.borrow().get(page) {
             return match held {
-                Some(bytes) => Ok(bytes.clone()),
-                None => Err(std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    "pinned rule page was unreadable during armed-law resolution",
-                )),
+                Ok(bytes) => Ok(bytes.clone()),
+                Err((kind, msg)) => Err(std::io::Error::new(*kind, msg.clone())),
             };
         }
         match fs::read_regular_nonblock_to_string(&self.root.0.join(page)) {
             Ok(bytes) => {
                 self.seen
                     .borrow_mut()
-                    .insert(page.to_string(), Some(bytes.clone()));
+                    .insert(page.to_string(), Ok(bytes.clone()));
                 Ok(bytes)
             }
             Err(e) => {
-                self.seen.borrow_mut().insert(page.to_string(), None);
+                self.seen
+                    .borrow_mut()
+                    .insert(page.to_string(), Err((e.kind(), e.to_string())));
                 Err(e)
             }
         }
@@ -89,12 +90,13 @@ impl PageSource for DiskPages<'_> {
 /// (once-armed marker, attested artifact bytes, and every pinned rule page
 /// read). Under `.meridian/write.lock`, [`Self::matches_disk`] verifies none
 /// of those inputs moved since pre-lock resolution (Round 3 row 6).
+#[derive(Debug)]
 pub struct ArmedLawSnapshot {
     /// Resolved armed law from the captured disk inputs.
     pub law: policy::ArmedLaw,
     ever_armed: bool,
     artifact: Option<String>,
-    pages: BTreeMap<String, Option<String>>,
+    pages: BTreeMap<String, Result<String, std::io::ErrorKind>>,
     moved: bool,
 }
 
@@ -116,7 +118,12 @@ impl ArmedLawSnapshot {
             law,
             ever_armed,
             artifact,
-            pages: pages.seen.into_inner(),
+            pages: pages
+                .seen
+                .into_inner()
+                .into_iter()
+                .map(|(k, v)| (k, v.map_err(|(kind, _)| kind)))
+                .collect(),
             moved: false,
         }
     }
@@ -157,7 +164,8 @@ impl ArmedLawSnapshot {
             return false;
         }
         for (page, expected) in &self.pages {
-            let live = fs::read_regular_nonblock_to_string(&root.0.join(page)).ok();
+            let live =
+                fs::read_regular_nonblock_to_string(&root.0.join(page)).map_err(|e| e.kind());
             if live != *expected {
                 return false;
             }
