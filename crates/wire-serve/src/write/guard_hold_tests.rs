@@ -8,9 +8,9 @@ use std::sync::{Arc, Mutex};
 use wire::{Edit, EditShape, ErrorCode, HpathSeg, Path, PutAt, Root, SecRef, SpliceFile};
 
 use super::{
-    CreateArgs, GUARDED_READS_IN_HOLD, LockWriteArgs, RemoveArgs, ResidentDoor, SpliceArgs,
-    SpliceSetArgs, WriteCache, before_guarded_fallback_read, before_memo_hold, create_with_cache,
-    lock_write_with_cache, remove_with_guard, splice, splice_set_with_cache,
+    CreateArgs, DoorFeed, GUARDED_READS_IN_HOLD, LockWriteArgs, RemoveArgs, ResidentDoor,
+    SpliceArgs, SpliceSetArgs, WriteCache, before_guarded_fallback_read, before_memo_hold,
+    create_with_cache, lock_write_with_cache, remove_with_guard, splice, splice_set_with_cache,
 };
 use crate::guard::{Origin, Premise, PremiseValue};
 
@@ -604,4 +604,129 @@ fn no_door_waits_past_its_budget_for_the_memo() {
             .count();
         assert_eq!(litter, 0, "{door}: a refused write leaves no temp");
     }
+}
+
+struct RefreshFeed {
+    root: fs::WorkspaceRoot,
+    cache: WriteCache,
+}
+
+impl DoorFeed for RefreshFeed {
+    fn refresh(&self, _if_root: Option<&Root>, _premises: &[Premise]) -> std::io::Result<bool> {
+        self.cache.lock().unwrap().root(&self.root)?;
+        Ok(true)
+    }
+    fn lock<'c>(
+        &self,
+        cache: &'c WriteCache,
+        budget: std::time::Duration,
+    ) -> std::io::Result<fs::MemoGuard<'c, fs::DomainCache>> {
+        fs::lock_within(cache, Some(budget))
+    }
+}
+
+/// Owed `lock_write` `if_root` coverage (`tasks/write-door-one-hold`):
+/// `lock_write_with_cache` must judge `if_root` inside the commit hold —
+/// refusing `RootMismatch` (and leaving the target untouched) when either the
+/// target file or a sibling in the memo moved after the caller's read, and
+/// admitting when `if_root` matches the live head even if the memo was behind
+/// disk before `door.hold`.
+#[test]
+fn lock_write_if_root_judges_live_target_and_memo_in_hold() {
+    // 1. Sibling moves in memo while waiting for hold => stale if_root refuses RootMismatch.
+    let (_dir, root, cache) = ws();
+    let head0 = Root(cache.lock().unwrap().overlay_root().expect("head0").0);
+    let path = Path("area/target.md".into());
+    let rev = wire::NodeRev(
+        crate::load_doc(&root, &path)
+            .expect("load")
+            .root
+            .node_rev
+            .0
+            .clone(),
+    );
+    let reader = Arc::clone(&cache);
+    let sibling = root.0.join("area/sibling.md");
+    before_memo_hold(move || {
+        std::fs::write(&sibling, SIBLING).expect("sibling edit");
+        reader
+            .lock()
+            .unwrap()
+            .absorb_leaf(
+                std::path::Path::new("area/sibling.md"),
+                model::leaf_digest(SIBLING.as_bytes()),
+            )
+            .expect("absorb sibling");
+    });
+    let observe = || cache.lock().unwrap().overlay_root();
+    let args_stale = LockWriteArgs {
+        id: None,
+        path: path.clone(),
+        lock: lock::Lock::new(),
+        actor: None,
+        now: None,
+        if_root: Some(head0),
+        if_file_rev: rev,
+        dry: false,
+    };
+    let err = lock_write_with_cache(
+        &root,
+        None,
+        &args_stale,
+        Some(ResidentDoor {
+            cache: &cache,
+            observe: &observe,
+            sql_world: None,
+            feed: None,
+        }),
+    )
+    .expect_err("stale if_root must refuse lock_write");
+    assert_eq!(err.code, ErrorCode::RootMismatch);
+    assert_eq!(text(&root, "area/target.md"), READ);
+
+    // 2. Target edited on disk (unreported to memo); caller supplies fresh
+    //    if_root matching disk => lock_write's refuse_stale_root refreshes via
+    //    feed instead of falsely refusing against the stale memo, and admits.
+    let (_dir2, root2, cache2) = ws();
+    std::fs::write(root2.0.join("area/target.md"), THEIRS).expect("outside edit");
+    let fresh_root = Root(fs::domain_snapshot(&root2).expect("snap").1.0);
+    let rev2 = wire::NodeRev(
+        crate::load_doc(&root2, &path)
+            .expect("load 2")
+            .root
+            .node_rev
+            .0
+            .clone(),
+    );
+    let feed2 = RefreshFeed {
+        root: root2.clone(),
+        cache: Arc::clone(&cache2),
+    };
+    let observe2 = || cache2.lock().unwrap().overlay_root();
+    let args_fresh = LockWriteArgs {
+        id: None,
+        path,
+        lock: lock::Lock::new(),
+        actor: None,
+        now: None,
+        if_root: Some(fresh_root),
+        if_file_rev: rev2,
+        dry: false,
+    };
+    let out = lock_write_with_cache(
+        &root2,
+        None,
+        &args_fresh,
+        Some(ResidentDoor {
+            cache: &cache2,
+            observe: &observe2,
+            sql_world: None,
+            feed: Some(&feed2),
+        }),
+    )
+    .expect("fresh if_root must admit lock_write even when memo lagged disk");
+    assert_eq!(
+        out.root_after.expect("root_after").0,
+        cache2.lock().unwrap().overlay_root().unwrap().0
+    );
 }

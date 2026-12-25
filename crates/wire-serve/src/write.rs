@@ -12719,4 +12719,154 @@ mod c1_unit6_rule_before_lock_tests {
         );
         assert_no_tmp_litter(dir.path());
     }
+
+    /// Round 5 row 10 (`crates/wire-serve/src/write.rs`): when a `ctx.sql`
+    /// middleware rule evaluates on `head0`, and the resident memo advances to
+    /// `head1` AFTER `observed_root` captured `root_before == head0` but BEFORE
+    /// `door.hold` acquires the memo, `splice` must detect drift against the
+    /// hold's live `memo.overlay_root()` and retry middleware instead of
+    /// committing the stale `head0` evaluation.
+    #[test]
+    fn ctx_sql_splice_retries_when_memo_moves_after_observed_root() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+        write_page(&root, "tasks/a.md", "---\nstatus: open\n---\n# A\n");
+        write_page(&root, "tasks/b.md", "---\nstatus: open\n---\n# B\n");
+        arm_mw(
+            &root,
+            "000-r5-row10-splice",
+            "tasks/a.md",
+            "def middleware(ctx):\n    rows = ctx.sql(\"SELECT 1 AS n\")\n    set_field(path = ctx.after.path, key = \"seen\", value = str(rows[0][\"n\"]))\n",
+        );
+
+        let (cache, head0) = seed_cache(&root);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let world = HookSqlWorld {
+            cache: Arc::clone(&cache),
+            attempts: Arc::clone(&attempts),
+            on_query: Arc::new(|attempt, _head| i64::try_from(attempt).unwrap_or(0)),
+        };
+
+        let cache_hook = Arc::clone(&cache);
+        let b_abs = root.0.join("tasks/b.md");
+        super::before_memo_hold(move || {
+            let moved = "---\nstatus: moved-in-hold\n---\n# B\n";
+            std::fs::write(&b_abs, moved).expect("write moved b");
+            cache_hook
+                .lock()
+                .unwrap()
+                .absorb_leaf(
+                    std::path::Path::new("tasks/b.md"),
+                    model::leaf_digest(moved.as_bytes()),
+                )
+                .expect("absorb b");
+        });
+
+        let observe = || cache.lock().unwrap().overlay_root();
+        let out = splice(
+            &root,
+            None,
+            &status_splice("tasks/a.md", "review"),
+            &[],
+            Some(ResidentDoor {
+                cache: &cache,
+                observe: &observe,
+                sql_world: Some(&world),
+                feed: None,
+            }),
+        )
+        .expect("splice retries middleware against moved memo and commits");
+
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            2,
+            "middleware must re-evaluate after memo moved between observed_root and door.hold"
+        );
+        let delta = out.committed.expect("delta").delta;
+        assert_ne!(delta.root_before, head0, "must commit on post-move head");
+        let a_bytes = std::fs::read_to_string(dir.path().join("tasks/a.md")).unwrap();
+        assert!(
+            a_bytes.contains("seen: \"1\"") || a_bytes.contains("seen: 1"),
+            "must land retry attempt's ctx.sql output: {a_bytes}"
+        );
+        assert_no_tmp_litter(dir.path());
+    }
+
+    /// Round 5 row 10 (`crates/wire-serve/src/write.rs`): same hold-head drift
+    /// check for `create_with_cache` when birth middleware runs `ctx.sql`.
+    #[test]
+    fn ctx_sql_create_retries_when_memo_moves_after_observed_root() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+        write_page(&root, "tasks/b.md", "---\nstatus: open\n---\n# B\n");
+        arm_mw(
+            &root,
+            "000-r5-row10-create",
+            "tasks/born.md",
+            "def middleware(ctx):\n    rows = ctx.sql(\"SELECT 1 AS n\")\n    set_field(path = ctx.after.path, key = \"seen\", value = str(rows[0][\"n\"]))\n",
+        );
+
+        let (cache, head0) = seed_cache(&root);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let world = HookSqlWorld {
+            cache: Arc::clone(&cache),
+            attempts: Arc::clone(&attempts),
+            on_query: Arc::new(|attempt, _head| i64::try_from(attempt).unwrap_or(0)),
+        };
+
+        let cache_hook = Arc::clone(&cache);
+        let b_abs = root.0.join("tasks/b.md");
+        super::before_memo_hold(move || {
+            let moved = "---\nstatus: moved-in-hold\n---\n# B\n";
+            std::fs::write(&b_abs, moved).expect("write moved b");
+            cache_hook
+                .lock()
+                .unwrap()
+                .absorb_leaf(
+                    std::path::Path::new("tasks/b.md"),
+                    model::leaf_digest(moved.as_bytes()),
+                )
+                .expect("absorb b");
+        });
+
+        let observe = || cache.lock().unwrap().overlay_root();
+        let birth = super::CreateArgs {
+            id: None,
+            path: Path("tasks/born.md".into()),
+            body: "---\nstatus: open\n---\n# Born\n".into(),
+            actor: Some("agent:test".into()),
+            now: Some("2026-12-25T10:00:00Z".into()),
+            if_root: None,
+            dry: false,
+            fields: BTreeMap::default(),
+            props: BTreeMap::default(),
+        };
+        let out = super::create_with_cache(
+            &root,
+            None,
+            &birth,
+            &[],
+            Some(ResidentDoor {
+                cache: &cache,
+                observe: &observe,
+                sql_world: Some(&world),
+                feed: None,
+            }),
+        )
+        .expect("create retries birth middleware against moved memo and commits");
+
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            2,
+            "birth middleware must re-evaluate after memo moved between observed_root and door.hold"
+        );
+        let delta = out.committed.expect("delta").delta;
+        assert_ne!(delta.root_before, head0, "must commit on post-move head");
+        let born_bytes = std::fs::read_to_string(dir.path().join("tasks/born.md")).unwrap();
+        assert!(
+            born_bytes.contains("seen: \"1\"") || born_bytes.contains("seen: 1"),
+            "must land retry attempt's ctx.sql output: {born_bytes}"
+        );
+        assert_no_tmp_litter(dir.path());
+    }
 }
