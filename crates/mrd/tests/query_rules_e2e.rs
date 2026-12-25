@@ -726,7 +726,19 @@ fn a_worktree_check_over_the_held_checkout_answers_as_the_in_process_build() {
         "rows only the daemon's answer has: {odd:#?}"
     );
     assert_eq!(served_rows, built_rows);
-    assert_eq!(served["rules"], built["rules"]);
+    // DuckDB's "Did you mean" hint names whatever tables a lane holds, so an
+    // error is compared by its first line.
+    let verdicts = |answer: &Value| -> Value {
+        let mut rules = answer["rules"].clone();
+        for rule in rules.as_array_mut().expect("rules") {
+            let error = rule["error"].as_str().and_then(|error| error.lines().next());
+            if let Some(error) = error.map(str::to_owned) {
+                rule["error"] = Value::String(error);
+            }
+        }
+        rules
+    };
+    assert_eq!(verdicts(&served), verdicts(&built));
 }
 
 /// P1 #2: `chmod 000` on a named page with a red pin must refuse with exit 2
