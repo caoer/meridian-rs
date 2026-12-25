@@ -3840,8 +3840,7 @@ fn dispatch_read(
             });
             let (ring, cache) = write_door_pair(registry, ws, entry_timeout)?;
             let plane = crate::ring::DoorPlane::published(registry, &ws_root, &ring, &cache)
-                .prepare_guards(args.if_root.as_ref(), &args.premises, deadline)
-                .map_err(|e| wire_serve::write::door_memo_refusal(&e))?;
+                .until(deadline);
             let observe = || plane.chain_head();
             let sql_world = crate::mw_sql::ResidentSql::new(registry, ws, &cache);
             let out = wire_serve::write::splice_until(
@@ -3853,6 +3852,7 @@ fn dispatch_read(
                     cache: &cache,
                     observe: &observe,
                     sql_world: Some(&sql_world),
+                    feed: Some(&plane),
                 }),
                 deadline,
             )?;
@@ -3888,9 +3888,7 @@ fn dispatch_read(
             };
             // Sink records inside the flock (`SeqSink::committed`) — see `Op::Splice`.
             let (ring, cache) = write_door_pair(registry, ws, DOOR_COOKIE_TIMEOUT)?;
-            let plane = crate::ring::DoorPlane::published(registry, &ws_root, &ring, &cache)
-                .prepare_guards(args.if_root.as_ref(), &args.premises, None)
-                .map_err(|e| wire_serve::write::door_memo_refusal(&e))?;
+            let plane = crate::ring::DoorPlane::published(registry, &ws_root, &ring, &cache);
             let observe = || plane.chain_head();
             let out = wire_serve::write::splice_set_with_cache(
                 &ws_root,
@@ -3901,6 +3899,7 @@ fn dispatch_read(
                     cache: &cache,
                     observe: &observe,
                     sql_world: None,
+                    feed: Some(&plane),
                 }),
             )?;
             Ok(out.body)
@@ -3933,9 +3932,7 @@ fn dispatch_read(
             // Birth is a root advance — owes the chain a seq. Sink records
             // inside the flock (`SeqSink::committed`) — see `Op::Splice`.
             let (ring, cache) = write_door_pair(registry, ws, DOOR_COOKIE_TIMEOUT)?;
-            let plane = crate::ring::DoorPlane::published(registry, &ws_root, &ring, &cache)
-                .prepare_guards(args.if_root.as_ref(), &[], None)
-                .map_err(|e| wire_serve::write::door_memo_refusal(&e))?;
+            let plane = crate::ring::DoorPlane::published(registry, &ws_root, &ring, &cache);
             let observe = || plane.chain_head();
             let sql_world = crate::mw_sql::ResidentSql::new(registry, ws, &cache);
             let out = wire_serve::write::create_with_cache(
@@ -3947,6 +3944,7 @@ fn dispatch_read(
                     cache: &cache,
                     observe: &observe,
                     sql_world: Some(&sql_world),
+                    feed: Some(&plane),
                 }),
             )?;
             Ok(wire_serve::write::create_response(path, &out))
@@ -4722,6 +4720,45 @@ pub(crate) fn warm_err_to_wire(e: &io::Error) -> Box<ErrorBody> {
     let mut err = ErrorBody::new(ErrorCode::IoError);
     err.cause = Some(e.to_string());
     Box::new(err)
+}
+
+#[cfg(test)]
+thread_local! {
+    static DURING_PREPARATION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    static AFTER_REFRESH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Install a one-shot hook that runs on this thread when the next write door
+/// has prepared its write and is about to observe its guards: another writer
+/// during preparation. Production has no hook.
+#[cfg(test)]
+pub(crate) fn during_preparation(hook: impl FnOnce() + 'static) {
+    DURING_PREPARATION.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[cfg(test)]
+pub(crate) fn run_during_preparation() {
+    let hook = DURING_PREPARATION.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// [`during_preparation`]'s twin right after the guards were observed and
+/// before the flock: only an event the feed holds can tell this edit.
+#[cfg(test)]
+fn after_refresh(hook: impl FnOnce() + 'static) {
+    AFTER_REFRESH.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[cfg(test)]
+pub(crate) fn run_after_refresh() {
+    let hook = AFTER_REFRESH.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
 }
 
 #[cfg(test)]
