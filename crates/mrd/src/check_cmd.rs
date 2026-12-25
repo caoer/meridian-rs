@@ -964,7 +964,7 @@ fn assess_scoped(
     let mut staged_in_domain: model::Docs = if staged {
         worktree_in_domain.clone()
     } else {
-        BTreeMap::new()
+        model::Docs::new()
     };
     if staged {
         for (rel, opt_bytes) in &div_map {
