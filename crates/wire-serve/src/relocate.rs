@@ -121,11 +121,7 @@ fn relocate_inner_observed(
         old: ops.old.clone(),
         new: ops.new.clone(),
         is_dir: ops.is_dir,
-        immutable: args
-            .immutable
-            .iter()
-            .map(|p| p.trim_end_matches('/').to_owned())
-            .collect(),
+        immutable: ops.immutable.clone(),
         root_names: args.root_names.clone(),
     };
     if args.dry {
@@ -219,6 +215,7 @@ struct Operands {
     is_dir: bool,
     old_abs: PathBuf,
     new_abs: PathBuf,
+    immutable: Vec<String>,
 }
 
 impl Operands {
@@ -262,15 +259,20 @@ impl Operands {
             ));
         }
         let new_abs = root.0.join(&new);
+        let immutable: Vec<String> = args
+            .immutable
+            .iter()
+            .map(|p| p.trim_end_matches('/').to_owned())
+            .collect();
         let ops = Operands {
             old,
             new,
             is_dir,
             old_abs,
             new_abs,
+            immutable,
         };
-        let _ = ops.check(root)?;
-        for prefix in &args.immutable {
+        for prefix in &ops.immutable {
             for (which, path) in [("OLD", &ops.old), ("NEW", &ops.new)] {
                 if planner::under_prefix(prefix, path) {
                     return Err(bad_path(
@@ -284,6 +286,7 @@ impl Operands {
                 }
             }
         }
+        let _ = ops.check(root)?;
         Ok(ops)
     }
 
@@ -334,17 +337,24 @@ impl Operands {
             }
             Err(e) => return Err(io_to_wire(&e)),
         };
-        self.check_rename_target(&old_meta)?;
+        self.check_rename_target(root, &old_meta)?;
         Ok(case_only)
     }
 
-    /// Refuse a rename that can never succeed before any page is written: NEW
-    /// inside canonical OLD through a symlinked directory (`EINVAL`), a broken
-    /// symlink parent, or NEW's parent on another filesystem (`EXDEV`).
-    fn check_rename_target(&self, old_meta: &std::fs::Metadata) -> Result<(), Box<ErrorBody>> {
+    /// Refuse a rename that can never succeed or would escape confinement
+    /// before any page is written: NEW resolving outside the workspace root,
+    /// into an engine machinery directory or an `--immutable` prefix, inside
+    /// canonical OLD through a symlinked directory (`EINVAL`), below a broken
+    /// symlink parent, or on another filesystem (`EXDEV`).
+    fn check_rename_target(
+        &self,
+        root: &fs::WorkspaceRoot,
+        old_meta: &std::fs::Metadata,
+    ) -> Result<(), Box<ErrorBody>> {
         let Some(mut cur) = self.new_abs.parent().map(FsPath::to_path_buf) else {
             return Ok(());
         };
+        let mut missing_tail = Vec::new();
         let canon_dest = loop {
             match std::fs::symlink_metadata(&cur) {
                 Ok(_) => match cur.canonicalize() {
@@ -362,6 +372,9 @@ impl Operands {
                     Err(e) => return Err(io_to_wire(&e)),
                 },
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if let Some(seg) = cur.file_name() {
+                        missing_tail.push(seg.to_os_string());
+                    }
                     let Some(parent) = cur.parent() else {
                         return Ok(());
                     };
@@ -380,6 +393,7 @@ impl Operands {
                 Err(e) => return Err(io_to_wire(&e)),
             }
         };
+        self.check_canonical_destination(root, &canon_dest, &missing_tail)?;
         if self.is_dir {
             let canon_old = self.old_abs.canonicalize().map_err(|e| io_to_wire(&e))?;
             let inside_by_path = canon_dest.starts_with(&canon_old);
@@ -402,6 +416,65 @@ impl Operands {
             }
         }
         check_same_device(&self.old, &self.new, &self.old_abs, old_meta, &canon_dest)
+    }
+
+    /// Enforce root confinement, the machinery floor, and `--immutable`
+    /// prefixes on the canonical destination of NEW (after symlinked parents
+    /// are resolved and missing trailing segments + leaf are re-attached).
+    fn check_canonical_destination(
+        &self,
+        root: &fs::WorkspaceRoot,
+        canon_dest: &FsPath,
+        missing_tail: &[std::ffi::OsString],
+    ) -> Result<(), Box<ErrorBody>> {
+        let root_canon = root.0.canonicalize().map_err(|e| io_to_wire(&e))?;
+        let Ok(rel_parent) = canon_dest.strip_prefix(&root_canon) else {
+            return Err(bad_path(
+                &self.new,
+                format!(
+                    "{} resolves outside this workspace — a move must stay inside one root. \
+                     Nothing was moved.",
+                    self.new
+                ),
+            ));
+        };
+        let mut segments = Vec::new();
+        let non_utf8 = || {
+            bad_path(
+                &self.new,
+                format!(
+                    "{} resolves to a non-UTF-8 path. Nothing was moved.",
+                    self.new
+                ),
+            )
+        };
+        for comp in rel_parent.components() {
+            if let std::path::Component::Normal(seg) = comp {
+                segments.push(seg.to_str().ok_or_else(non_utf8)?);
+            }
+        }
+        for seg in missing_tail.iter().rev() {
+            segments.push(seg.to_str().ok_or_else(non_utf8)?);
+        }
+        if let Some(leaf) = self.new_abs.file_name() {
+            segments.push(leaf.to_str().ok_or_else(non_utf8)?);
+        }
+        let canon_new = segments.join("/");
+        check_machinery_floor("NEW", &canon_new)?;
+        for prefix in &self.immutable {
+            if planner::under_prefix(prefix, &canon_new) {
+                return Err(bad_path(
+                    &self.new,
+                    format!(
+                        "NEW {} (resolves to {canon_new}) lies under the immutable prefix \
+                         {prefix} — a move into, out of, or across a frozen tree is a write to \
+                         it. Nothing was moved.",
+                        self.new
+                    ),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// NEW was free when the landing began and is not at the rename: a writer
@@ -896,7 +969,7 @@ fn land(
         None => CreatedDirs::default(),
     };
     let old_meta = metadata_of(&ops.old, &ops.old_abs)?;
-    ops.check_rename_target(&old_meta)?;
+    ops.check_rename_target(root, &old_meta)?;
     let total = staged.pages.len() + staged.canvases.len();
     if total > 0 {
         probe_rename_possible(&ops.old_abs, &ops.new_abs).map_err(|e| io_to_wire(&e))?;
@@ -2634,5 +2707,90 @@ mod tests {
         assert!(out.applied);
         assert_eq!(read(&root, "b/ref.md"), "[[d/new]]\n");
         assert_eq!(out.read_back, Some(out.plan.after));
+    }
+
+    /// Review Round 4 P1 (`relocate.rs:305`, `move.md` §1/§2/§6): a symlinked
+    /// NEW parent must never escape the workspace root, land inside an engine
+    /// machinery directory (`.git`, `.meridian`, `meridian`), or enter an
+    /// `--immutable` prefix — neither at admission, via missing nested
+    /// subdirectories, via into-form, nor after a TOCTOU swap before
+    /// `write.lock`.
+    #[cfg(unix)]
+    #[test]
+    fn new_through_symlink_cannot_escape_root_or_enter_machinery_or_immutable() {
+        let (_tmp, root) = corpus(&[
+            ("a/old.md", "# Old\n"),
+            ("b/ref.md", "[[a/old]]\n"),
+            ("frozen/keep.md", "# Frozen\n"),
+        ]);
+        std::fs::create_dir_all(root.0.join(".git")).unwrap();
+        std::fs::create_dir_all(root.0.join(".meridian")).unwrap();
+        std::fs::create_dir_all(root.0.join("meridian")).unwrap();
+
+        let outside = tempfile::tempdir_in(root.0.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.0.join("escape")).unwrap();
+        std::os::unix::fs::symlink(root.0.join(".git"), root.0.join("to_git")).unwrap();
+        std::os::unix::fs::symlink(root.0.join(".meridian"), root.0.join("to_dot_meridian"))
+            .unwrap();
+        std::os::unix::fs::symlink(root.0.join("meridian"), root.0.join("to_meridian")).unwrap();
+        std::os::unix::fs::symlink(root.0.join("frozen"), root.0.join("to_frozen")).unwrap();
+        std::os::unix::fs::symlink(&root.0, root.0.join("to_root")).unwrap();
+
+        // 1. Escape workspace root (direct and with missing subdir).
+        for dst in ["escape/old.md", "escape/sub/old.md", "escape"] {
+            let err = relocate(&root, &args("a/old.md", dst)).unwrap_err();
+            assert_eq!(err.code, ErrorCode::BadPath, "dst={dst}: {err:?}");
+            assert!(root.0.join("a/old.md").exists());
+            assert!(!outside.path().join("old.md").exists());
+            assert!(!outside.path().join("sub").exists());
+            assert_eq!(read(&root, "b/ref.md"), "[[a/old]]\n");
+        }
+
+        // 2. Enter machinery directories via symlink (direct, into-form, and
+        //    through a symlink to workspace root).
+        for dst in [
+            "to_git/old.md",
+            "to_git",
+            "to_dot_meridian/old.md",
+            "to_meridian/old.md",
+            "to_root/meridian/old.md",
+            "to_root/.git/sub/old.md",
+        ] {
+            let err = relocate(&root, &args("a/old.md", dst)).unwrap_err();
+            assert_eq!(err.code, ErrorCode::BadPath, "dst={dst}: {err:?}");
+            assert!(root.0.join("a/old.md").exists());
+            assert!(!root.0.join(".git/old.md").exists());
+            assert!(!root.0.join(".meridian/old.md").exists());
+            assert!(!root.0.join("meridian/old.md").exists());
+            assert_eq!(read(&root, "b/ref.md"), "[[a/old]]\n");
+        }
+
+        // 3. Bypass --immutable via symlink (direct, into-form, and via root
+        //    symlink).
+        for dst in ["to_frozen/old.md", "to_frozen", "to_root/frozen/sub/old.md"] {
+            let mut a = args("a/old.md", dst);
+            a.immutable = vec!["frozen".to_owned()];
+            let err = relocate(&root, &a).unwrap_err();
+            assert_eq!(err.code, ErrorCode::BadPath, "dst={dst}: {err:?}");
+            assert!(root.0.join("a/old.md").exists());
+            assert!(!root.0.join("frozen/old.md").exists());
+            assert!(!root.0.join("frozen/sub").exists());
+            assert_eq!(read(&root, "b/ref.md"), "[[a/old]]\n");
+        }
+
+        // 4. TOCTOU: legitimate parent swapped for an escape symlink between
+        //    planning and write.lock is refused before any referrer lands.
+        std::fs::create_dir_all(root.0.join("swap")).unwrap();
+        let err = relocate_inner(&root, &args("a/old.md", "swap/old.md"), &mut |step| {
+            if step == Step::Planned {
+                std::fs::remove_dir(root.0.join("swap")).unwrap();
+                std::os::unix::fs::symlink(outside.path(), root.0.join("swap")).unwrap();
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadPath, "TOCTOU escape: {err:?}");
+        assert!(root.0.join("a/old.md").exists());
+        assert!(!outside.path().join("old.md").exists());
+        assert_eq!(read(&root, "b/ref.md"), "[[a/old]]\n");
     }
 }
