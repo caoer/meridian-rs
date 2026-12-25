@@ -406,6 +406,16 @@ cached 32-byte fold, a dirty bit, a `last_seq` stamp (§6.3).
   them. The journal survives a memo the feed replaces (§6.4, a re-baseline): what
   the two memos differ in is what the swap absorbed. The
   cost is O(foreign movers since the mark), zero when there are none.
+- **An overlay never outlives a newer write of the same file.** The run plane
+  renames its bytes in its executor and overlays them afterwards
+  (`delta_sink`). Between the two, another process can write the file and a
+  borrow can absorb that leaf, which consumes its event; the overlay then puts
+  the commit's older leaf over it with nothing left pending. So the hold that
+  overlays folds `root_after` and then reads each member it wrote again
+  (`feed::apply`): the chain and the journal keep the commit's leaf, the memo
+  ends on the file's, and the detector tells the newer write in its own frame.
+  A newer domain config is not folded as a leaf: it notes a loss (§6.7).
+  The cost is one read of the page.
 - **Write doors ride the same `DomainCache` the feed patches.** The daemon
   passes the workspace memo (`Registry::write_door_cache_within`) into each wire
   write door — an argument, not a process-wide hook. Single-record writes

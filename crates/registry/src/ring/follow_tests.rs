@@ -992,6 +992,145 @@ fn a_change_the_run_bracket_could_not_settle_is_told_by_the_detector() {
     assert_eq!(frames[1].delta.root_after, disk);
 }
 
+/// The run plane's sink with a step between the executor's rename and the
+/// commit's overlay.
+struct BeforeOverlay<'a> {
+    sink: &'a crate::delta_sink::RingSink<'a>,
+    step: &'a dyn Fn(),
+}
+
+impl std::fmt::Debug for BeforeOverlay<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.sink.fmt(f)
+    }
+}
+
+impl run::executor::DeltaSink for BeforeOverlay<'_> {
+    fn opening(&self, root: &fs::WorkspaceRoot) -> std::io::Result<model::MerkleRoot> {
+        self.sink.opening(root)
+    }
+
+    fn committed(&self, root: &fs::WorkspaceRoot, facts: &run::executor::CommitFacts<'_>) {
+        (self.step)();
+        self.sink.committed(root, facts);
+    }
+}
+
+/// One run commit to `page` through the executor, with `step` between its
+/// rename and its overlay.
+fn run_commit(world: &World, page: &str, step: &dyn Fn()) {
+    use effects::{ArgValue, Effect, EffectKind, Provenance};
+    let sink = crate::delta_sink::RingSink::new(&world.registry, &world.root.0);
+    let observed = fs::domain_snapshot(&world.root).unwrap().1;
+    let effect = Effect {
+        kind: EffectKind::SetField,
+        rule_id: "t".to_owned(),
+        seq: 0,
+        depth: 0,
+        provenance: Provenance::Run {
+            invocation_id: "inv-1".to_owned(),
+            root_at_eval: observed.0.clone(),
+        },
+        args: [("field", "status"), ("value", "done")]
+            .map(|(key, value)| (key.to_owned(), ArgValue::Str(value.to_owned())))
+            .into(),
+    };
+    run::executor::apply(
+        &world.root,
+        &run::executor::ApplyRequest {
+            page,
+            task: "t1",
+            task_rev: "b3:proc",
+            invocation_id: "inv-1",
+            now: None,
+            effects: &[effect],
+            authority: &run::caps::Authority::granted(run::caps::CapSet::parse("md.edit").unwrap()),
+            observed_root: &observed,
+            receipt: None,
+            exec: None,
+            actor: None,
+            depth: 0,
+            delta: Some(&BeforeOverlay { sink: &sink, step }),
+            fields: &BTreeMap::default(),
+            birth_door: None,
+            ambient: None,
+        },
+    )
+    .unwrap();
+}
+
+/// Another process writes the file a run committed, and a reader absorbs that
+/// write, before the commit overlays its own leaf (merkle-spec §6.1): the memo
+/// ends on the disk's leaf, the run's frame still tells the run's own, and the
+/// newer write is told in the next one.
+#[test]
+fn a_run_commit_leaves_no_older_leaf_over_a_newer_write() {
+    let before = body("a.md", 0);
+    let cases = [
+        ("rewritten", Some("# Written after the run\n")),
+        ("put back as it was", Some(before.as_str())),
+        ("unlinked", None),
+    ];
+    for absorb in [Absorb::Feed, Absorb::Observation] {
+        for (name, bytes) in cases {
+            let world = World::new(false);
+            let ring = world.registry.ring(&world.root.0);
+            ring.prime(&world.root, &world.registry).unwrap();
+            let cache = world.registry.domain_cache(&world.root.0);
+            run_commit(&world, "a.md", &|| {
+                let path = world.root.0.join("a.md");
+                assert!(std::fs::read_to_string(&path).unwrap().contains("done"));
+                match bytes {
+                    Some(bytes) => std::fs::write(path, bytes).unwrap(),
+                    None => std::fs::remove_file(path).unwrap(),
+                }
+                let mut memo = cache.lock().unwrap();
+                if matches!(absorb, Absorb::Observation) {
+                    memo.root(&world.root).unwrap();
+                } else {
+                    let pending = crate::feed::Pending::Paths(vec!["a.md".into()]);
+                    crate::feed::apply(&world.root, &mut memo, pending);
+                }
+            });
+            let disk = fs::domain_snapshot(&world.root).unwrap().1;
+            let memo = cache.lock().unwrap().overlay_root().unwrap();
+            assert_eq!(memo.0, disk.0, "{name}, {absorb:?}: the memo's root");
+            ring.cycle_now(&world.root, &world.registry).unwrap();
+            assert_eq!(
+                told_on(&ring),
+                [
+                    (Some("run:t1".to_owned()), vec!["a.md".to_owned()]),
+                    (None, vec!["a.md".to_owned()]),
+                ],
+                "{name}, {absorb:?}"
+            );
+        }
+    }
+}
+
+/// The same for the domain config: its newer rules are not folded as a leaf,
+/// so nothing is vouched until a full observation has read them.
+#[test]
+fn a_run_commit_of_the_config_vouches_nothing_over_newer_rules() {
+    let config = fs::domain::DOMAIN_CONFIG_PATH;
+    let mut world = World::new(false);
+    world.create(config, "# Domain\n".to_owned()).unwrap();
+    let ring = world.registry.ring(&world.root.0);
+    ring.prime(&world.root, &world.registry).unwrap();
+    let cache = world.registry.domain_cache(&world.root.0);
+    run_commit(&world, config, &|| {
+        std::fs::write(world.root.0.join(config), DOMAIN_CONFIG).unwrap();
+        cache.lock().unwrap().root(&world.root).unwrap();
+    });
+    let mut memo = cache.lock().unwrap();
+    assert!(matches!(
+        memo.guard_currency(),
+        fs::stable::GuardCurrency::Untrusted { .. }
+    ));
+    let disk = fs::domain_snapshot(&world.root).unwrap().1;
+    assert_eq!(memo.root(&world.root).unwrap().0, disk.0);
+}
+
 /// Each frame's `rescope` on `ring`: cause, `unattested`, `attested`.
 fn rescopes_on(ring: &WorkspaceRing) -> Vec<Option<(String, u64, u64)>> {
     ring.frames_after(0)
