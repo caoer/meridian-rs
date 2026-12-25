@@ -1225,14 +1225,6 @@ struct DirEntryKind {
 /// it, before it answers `WouldBlock`.
 const SCOPE_ATTEMPTS: usize = 8;
 
-/// What [`DomainCache::observe_in_place`] found beside the leaves.
-struct ObservedPass {
-    /// The symlinks the walk recorded, sorted.
-    offenders: Vec<String>,
-    /// The scope on disk after the reads is the one the pass ran under.
-    scope_held: bool,
-}
-
 /// Is `scope` still the one on disk? An unreadable config is no.
 fn scope_on_disk(root: &WorkspaceRoot, scope: &domain::Scope) -> bool {
     domain::Scope::load(root).is_ok_and(|on_disk| on_disk == *scope)
@@ -1624,17 +1616,13 @@ impl DomainCache {
     fn observe_current(&mut self, root: &WorkspaceRoot) -> io::Result<domain::Scope> {
         for _ in 0..SCOPE_ATTEMPTS {
             let scope = domain::Scope::load(root)?;
-            let pass = self
-                .observe_in_place(root, &scope, ObserveLaw::Plain, PARALLEL_READ_FLOOR)
-                .map_err(plain_refusal)?;
-            if pass.scope_held {
-                return Ok(scope);
+            match self.observe_in_place(root, &scope, ObserveLaw::Plain, PARALLEL_READ_FLOOR) {
+                Ok(_) => return Ok(scope),
+                Err(ObserveRefusal::ScopeMoved) => {}
+                Err(refusal) => return Err(plain_refusal(refusal)),
             }
         }
-        Err(io::Error::new(
-            io::ErrorKind::WouldBlock,
-            "the domain config kept moving under the observation; transient — retry",
-        ))
+        Err(plain_refusal(ObserveRefusal::ScopeMoved))
     }
 
     /// Snapshot this memo under its mutex so the filesystem walk, member
@@ -1716,7 +1704,10 @@ impl DomainCache {
         // sweep started has already committed (guaranteeing strictly fresher
         // disk truth and `acked_losses >= out.losses_at_start`), or a fresh
         // re-baselined instance replaced this memo after we released the lock.
+        // Not when a commit's config moved the membership since: the memo can
+        // then lack files its rules admit.
         if (self.instance_id == out.instance_id
+            && self.membership_seq == out.membership_seq
             && self.committed_sweep_start_seq > out.sweep_start_seq
             || self.instance_id != out.instance_id && !self.restored_unobserved)
             && self.scope_seen.is_some()
@@ -1787,6 +1778,9 @@ impl DomainCache {
         }
         self.dirs = out.fresh_dirs;
         let version = out.scope.domain.version();
+        if self.scope_seen.as_ref() != Some(&out.scope) {
+            self.served = None;
+        }
         self.scope_seen = Some(out.scope);
         self.acked_losses = self.acked_losses.max(out.losses_at_start);
         self.restored_unobserved = false;
@@ -1970,22 +1964,24 @@ impl DomainCache {
         law: ObserveLaw,
         read_floor: usize,
     ) -> Result<ObservedDomain, ObserveRefusal> {
-        let pass = self.observe_in_place(root, scope, law, read_floor)?;
-        Ok((self.rows(), pass.offenders))
+        let offenders = self.observe_in_place(root, scope, law, read_floor)?;
+        Ok((self.rows(), offenders))
     }
 
     /// The observation itself: bring the leaf memo and the resident tree to
-    /// the generation on disk. The cost follows what moved: a pass that finds
-    /// every member's record still trusted pays the walk, the stat sweep and
-    /// one ordered compare, and changes nothing. A pass whose `scope` the disk
-    /// has left by its end notes a loss, so nothing is vouched on it.
+    /// the generation on disk, and return the symlink offenders the walk
+    /// recorded. The cost follows what moved: a pass that finds every
+    /// member's record still trusted pays the walk, the stat sweep and one
+    /// ordered compare, and changes nothing. A pass whose `scope` the disk has
+    /// left by the end of its reads refuses, and the leaves and the tree stay
+    /// as they were.
     fn observe_in_place(
         &mut self,
         root: &WorkspaceRoot,
         scope: &domain::Scope,
         law: ObserveLaw,
         read_floor: usize,
-    ) -> Result<ObservedPass, ObserveRefusal> {
+    ) -> Result<Vec<String>, ObserveRefusal> {
         // Losses counted before the pass are re-derived by the pass (a
         // completed observation IS the full sweep the rescan ladder floors
         // at); losses landing mid-pass stay unabsorbed. Counted at entry so
@@ -2047,6 +2043,11 @@ impl DomainCache {
         // Movers are read in parallel across members (on a cold memo every
         // member is one). A refusal leaves the leaf memo as it was.
         let moved = self.read_moved(root, movers, law, trust, read_floor)?;
+        // The memo takes nothing of a pass whose rules the disk has left: the
+        // members were chosen by the old ones and the config read by the new.
+        if !scope_on_disk(root, scope) {
+            return Err(ObserveRefusal::ScopeMoved);
+        }
         // The resident tree follows the observed generation (merkle-spec
         // §6.1): removals first — a same-name kind swap across generations
         // must never compose a transient §4.4 collision — then the movers.
@@ -2077,6 +2078,9 @@ impl DomainCache {
         if advanced {
             self.served = None;
         }
+        if self.scope_seen.as_ref() != Some(scope) {
+            self.served = None;
+        }
         self.scope_seen = Some(scope.clone());
         self.acked_losses = self.acked_losses.max(losses_at_start);
         // This pass re-verified every member's identity against disk, so
@@ -2086,15 +2090,7 @@ impl DomainCache {
         self.committed_sweep_start_seq = self.committed_sweep_start_seq.max(sweep_start_seq);
         self.observe_seq += 1;
         self.mut_seq += 1;
-        let scope_held = scope_on_disk(root, scope);
-        if !scope_held {
-            self.feed
-                .note_loss("domain config moved under an observation");
-        }
-        Ok(ObservedPass {
-            offenders,
-            scope_held,
-        })
+        Ok(offenders)
     }
 
     /// The memo's leaves as name-keyed rows (merkle-spec §4/§9 raw name
@@ -3226,6 +3222,8 @@ pub(crate) enum ObserveRefusal {
         /// Workspace-relative forward-slash path of the first offender.
         first: String,
     },
+    /// The domain config moved while the pass read the members.
+    ScopeMoved,
 }
 
 impl From<io::Error> for ObserveRefusal {
@@ -3286,6 +3284,10 @@ fn plain_refusal(refusal: ObserveRefusal) -> io::Error {
         ObserveRefusal::Symlink { first, .. } => io::Error::other(format!(
             "symlink refusal on a plain observation (defect — the plain walk skips links): {first}"
         )),
+        ObserveRefusal::ScopeMoved => io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "the domain config kept moving under the observation; transient — retry",
+        ),
     }
 }
 
@@ -10251,31 +10253,39 @@ mod stable_trust_tests {
         );
     }
 
-    /// The locked observation under a scope the disk has left: its caller's
-    /// verdict stands, and the memo asks for another observation.
+    /// The locked observation under a scope the disk has left refuses, and the
+    /// memo keeps the state it held.
     #[test]
-    fn an_observation_under_a_superseded_scope_leaves_the_memo_untrusted() {
+    fn an_observation_under_a_superseded_scope_leaves_the_memo_as_it_was() {
         let (_tmp, root) = workspace(&[
             ("a.md", b"# A\n".as_slice()),
             ("meridian/domain.md", b"# No rules\n".as_slice()),
         ]);
         let mut cache = DomainCache::new();
+        let held = cache.root(&root).unwrap();
         let scope = crate::domain::Scope::load(&root).unwrap();
         let ignores_a = "---\nignore:\n  - \"a.md\"\n---\n";
         std::fs::write(root.0.join("meridian/domain.md"), ignores_a).unwrap();
-        cache
-            .observe(&root, &scope, super::ObserveLaw::Plain)
-            .map_err(super::plain_refusal)
-            .unwrap();
-        assert!(matches!(
-            cache.guard_currency(),
-            stable::GuardCurrency::Untrusted { .. }
-        ));
+        let refused = cache.observe(&root, &scope, super::ObserveLaw::Plain);
+        assert!(matches!(refused, Err(super::ObserveRefusal::ScopeMoved)));
+        assert_eq!(cache.overlay_root().unwrap(), held);
+        assert_eq!(
+            cache.root(&root).unwrap(),
+            super::domain_snapshot(&root).unwrap().1
+        );
+    }
+
+    /// A config can move the domain version and no leaf: no root under the old
+    /// version stays cached.
+    #[test]
+    fn a_version_that_moved_alone_leaves_no_cached_root() {
+        let (_tmp, root) = workspace(&[("a.md", b"# A\n".as_slice())]);
+        let mut cache = DomainCache::new();
         cache.root(&root).unwrap();
-        assert!(matches!(
-            cache.guard_currency(),
-            stable::GuardCurrency::Trusted
-        ));
+        std::fs::write(root.0.join("mdfs_config.yaml"), "version: 1\n").unwrap();
+        let leaves = cache.domain_leaves(&root).unwrap();
+        assert_eq!(cache.served_cached(), None);
+        assert_eq!(cache.overlay_root().unwrap(), leaves.root());
     }
 
     #[test]

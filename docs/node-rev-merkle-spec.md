@@ -1767,8 +1767,8 @@ members, so an edit of the config between the two would leave the new config's
 leaf under the old rules. After its reads a pass compares the scope on disk
 with the one it ran under. When they differ, an unlocked sweep does not commit
 and a locked pass runs again; after a fixed number of passes either refuses
-`WouldBlock`, transient. A guard bracket, whose scope is its own, keeps its
-verdict and notes a loss.
+`WouldBlock`, transient. A guard bracket refuses it as the config change it is.
+The memo takes nothing of a pass that did not stand on one scope.
 
 **The watch plane classifies off the resident memo** — the §6.6 direction,
 frame-parity gated. The alternative — one full corpus snapshot of every
