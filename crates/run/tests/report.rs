@@ -240,6 +240,41 @@ fn a_refused_commit_is_never_rendered_as_applied() {
     );
 }
 
+/// Review PR #656 P1 (2): any lock-busy refusal in bash phase 2
+/// (`WorkspaceBusy` or `CommitBusy`) happens AFTER the bash child already ran,
+/// so it must state that the step ran and its outcome is unrecorded — never
+/// emit a retry prompt that invites running the step twice.
+#[test]
+fn a_busy_phase2_refusal_says_the_step_ran_and_never_invites_retry() {
+    for error in [
+        run::executor::ExecError::WorkspaceBusy,
+        run::executor::ExecError::CommitBusy {
+            reason: "write flock for the delta mint: WouldBlock".to_owned(),
+        },
+    ] {
+        let r = report::render(&bash(
+            Phase2::RefusedExec { error },
+            ExecStatus::Exited { code: 0 },
+            Some("- run {} ^p-000001"),
+        ));
+        assert_eq!(r.state, ReportState::Partial);
+        let text = r.to_text();
+        assert!(
+            text.contains("step ran") && text.contains("unrecorded"),
+            "{text}"
+        );
+        assert!(!text.to_ascii_lowercase().contains("retry"), "{text}");
+
+        let value: serde_json::Value = serde_json::from_str(&r.to_json().unwrap()).unwrap();
+        let err_str = value["refused"]["error"].as_str().unwrap();
+        assert!(
+            err_str.contains("step ran") && err_str.contains("unrecorded"),
+            "{value}"
+        );
+        assert!(!err_str.to_ascii_lowercase().contains("retry"), "{value}");
+    }
+}
+
 /// Review round 2 row 6 (PR 573): when the completion receipt is refused
 /// because the engine is stopping, both text and json reports state that the
 /// step ran and its outcome is unrecorded — never a lock-busy retry prompt.

@@ -199,6 +199,14 @@ pub trait DeltaSink: std::fmt::Debug {
     /// a mint failure is the host's to degrade (its detector will still
     /// reconcile), never a reason to misreport a landed commit.
     fn committed(&self, root: &fs::WorkspaceRoot, facts: &CommitFacts<'_>);
+
+    /// Whether the resident engine backing this sink is stopping. Consulted in
+    /// `acquire_write_flock`'s `WouldBlock` loop because `fs::caller::check()`
+    /// stays `Ok(())` once `fs::caller::landed()` has fired (bash phase 1 or
+    /// an earlier `md.create` birth).
+    fn is_stopping(&self) -> bool {
+        false
+    }
 }
 
 /// The host seam for run-plane `md.create` births: the daemon supplies one
@@ -217,6 +225,13 @@ pub trait BirthDoor: std::fmt::Debug {
         root: &fs::WorkspaceRoot,
         args: &wire_serve::write::CreateArgs,
     ) -> Result<wire_serve::write::CreateOutcome, Box<wire::ErrorBody>>;
+
+    /// Whether the resident engine backing this birth door is stopping.
+    /// Consulted by `create_waiting_out_busy` so a post-landed birth does not
+    /// spin the busy-wait budget after `mark_stopping`.
+    fn is_stopping(&self) -> bool {
+        false
+    }
 }
 
 /// What one committed batch changed — the before tense held in memory by the
@@ -1222,7 +1237,8 @@ fn create_waiting_out_busy(
             Err(e)
                 if e.code == wire::ErrorCode::WorkspaceBusy
                     && Instant::now() < deadline
-                    && fs::caller::check().is_ok() =>
+                    && fs::caller::check().is_ok()
+                    && !birth_door.is_some_and(BirthDoor::is_stopping) =>
             {
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -1440,7 +1456,7 @@ pub fn apply_under(
     // kill. The pre-commit facts are taken under the same flock; nothing has
     // landed yet, so a failure here refuses cleanly.
     let _delta_bracket = match req.delta {
-        Some(_) => Some(acquire_write_flock(root)?),
+        Some(sink) => Some(acquire_write_flock(root, sink)?),
         None => None,
     };
     let delta_pre = delta_pre_facts(root, req)?;
@@ -1530,7 +1546,10 @@ fn busy_wait_budget() -> Duration {
 /// cycle, so the retry converts the NB acquire into a bounded wait; past the
 /// deadline the apply refuses the plane's own typed busy word. Lock order is
 /// run.lock → write.lock on this path and no path takes them the other way.
-fn acquire_write_flock(root: &fs::WorkspaceRoot) -> Result<fs::WriteLock, ExecError> {
+fn acquire_write_flock(
+    root: &fs::WorkspaceRoot,
+    delta: &dyn DeltaSink,
+) -> Result<fs::WriteLock, ExecError> {
     // The slow-op ledger's `flock.wait` (run-plane § The slow-op line); the
     // hold that follows is `flock.hold.run`.
     let wait = timing::op::phase("flock.wait");
@@ -1542,6 +1561,10 @@ fn acquire_write_flock(root: &fs::WorkspaceRoot) -> Result<fs::WriteLock, ExecEr
                 return Ok(lock.timed("flock.hold.run"));
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if delta.is_stopping() {
+                    wait.stop();
+                    return Err(ExecError::EngineStopping);
+                }
                 if let Err(gone) = fs::caller::check() {
                     wait.stop();
                     return Err(if is_engine_stopping(&gone) {

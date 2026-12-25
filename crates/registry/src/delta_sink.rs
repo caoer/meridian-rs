@@ -86,19 +86,31 @@ impl<'a> RingSink<'a> {
         {
             let cache = Arc::clone(cache);
             drop(held);
-            self.registry.ensure_memo_filled(
-                &root.0,
-                &cache,
-                crate::registry::DOOR_COOKIE_TIMEOUT,
-            )?;
+            self.registry
+                .ensure_memo_filled(&root.0, &cache, crate::registry::DOOR_COOKIE_TIMEOUT)
+                .map_err(|e| {
+                    if self.registry.is_stopping() {
+                        std::io::Error::new(
+                            std::io::ErrorKind::WouldBlock,
+                            fs::caller::Gone::Stopping,
+                        )
+                    } else {
+                        e
+                    }
+                })?;
             return Ok(());
         }
         drop(held);
-        let (ring, cache) = self.registry.door_pair_within(
-            &root.0,
-            Some(crate::registry::DOOR_COOKIE_TIMEOUT),
-            false,
-        )?;
+        let (ring, cache) = self
+            .registry
+            .door_pair_within(&root.0, Some(crate::registry::DOOR_COOKIE_TIMEOUT), false)
+            .map_err(|e| {
+                if self.registry.is_stopping() {
+                    std::io::Error::new(std::io::ErrorKind::WouldBlock, fs::caller::Gone::Stopping)
+                } else {
+                    e
+                }
+            })?;
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
         held.ring = ring;
         held.cache = Some(cache);
@@ -274,14 +286,27 @@ impl DeltaSink for RingSink<'_> {
         publish(&frame);
         commit.stop();
     }
+
+    fn is_stopping(&self) -> bool {
+        self.registry.is_stopping()
+    }
 }
 
 impl run::executor::BirthDoor for RingSink<'_> {
+    fn is_stopping(&self) -> bool {
+        self.registry.is_stopping()
+    }
+
     fn create(
         &self,
         root: &fs::WorkspaceRoot,
         args: &wire_serve::write::CreateArgs,
     ) -> Result<wire_serve::write::CreateOutcome, Box<wire::ErrorBody>> {
+        if self.registry.is_stopping() {
+            let mut err = wire::ErrorBody::new(wire::ErrorCode::WorkspaceBusy);
+            err.message = Some("the engine is stopping — birth was not committed".to_owned());
+            return Err(Box::new(err));
+        }
         let (ring, cache) = self
             .registry
             .door_pair_within(&root.0, Some(crate::registry::DOOR_COOKIE_TIMEOUT), true)

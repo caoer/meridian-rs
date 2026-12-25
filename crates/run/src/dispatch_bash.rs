@@ -230,6 +230,14 @@ pub fn phase2_refusal_message(error: &ExecError) -> String {
              (completion receipt refused) — do not run it again before checking its effects"
                 .to_owned()
         }
+        ExecError::WorkspaceBusy => "workspace busy: the step ran, but its outcome is unrecorded \
+             (completion receipt refused while another run held the lock) — \
+             do not run it again before checking its effects"
+            .to_owned(),
+        ExecError::CommitBusy { reason } => format!(
+            "workspace busy at commit ({reason}): the step ran, but its outcome is unrecorded \
+             (completion receipt refused) — do not run it again before checking its effects"
+        ),
         other => other.to_string(),
     }
 }

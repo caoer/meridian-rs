@@ -1264,48 +1264,55 @@ mod tests {
 
     #[test]
     fn phase2_stopping_exit_leg_says_step_ran_and_is_unrecorded() {
-        let report = runner::RunReport {
-            task: "once".to_owned(),
-            task_rev: "b3:proc-1".to_owned(),
-            guarantee: GuaranteeClass::Unsandboxed,
-            authority: Authority::Unsandboxed,
-            outcome: TaskOutcome::Bash(Box::new(run::dispatch_bash::BashOutcome {
-                pre_receipt_line: Some("- run {} ^p-cut-t0".to_owned()),
-                status: ExecStatus::Exited { code: 0 },
-                stdout: Ok(run::record::StdoutRecord {
-                    invocation: "cut-t0".to_owned(),
-                    log: ".meridian/logs/cut-t0.log".to_owned(),
-                    sha256: "abc".to_owned(),
-                    bytes: 0,
-                }),
-                stderr: Vec::new(),
-                detection: run::snapshot::Detection::Clean {
-                    root: model::MerkleRoot("b3:clean".to_owned()),
-                },
-                pre_exec: None,
-                phase2: Phase2::RefusedExec {
-                    error: ExecError::EngineStopping,
-                },
-            })),
-            cascade: Vec::new(),
-            cap_reached: false,
-        };
-        for passthrough in [false, true] {
-            let err = exit_leg(&report, passthrough).expect_err("must fail on exit 1 leg");
-            assert_eq!(err.code, EXIT_RUN);
-            assert!(
-                err.message.contains("stopping")
-                    && err.message.contains("step ran")
-                    && err.message.contains("unrecorded"),
-                "passthrough={passthrough}: {}",
-                err.message
-            );
-            assert!(
-                !err.message.to_ascii_lowercase().contains("retry")
-                    && !err.message.contains("another run holds the lock"),
-                "passthrough={passthrough}: {}",
-                err.message
-            );
+        for error in [
+            ExecError::EngineStopping,
+            ExecError::WorkspaceBusy,
+            ExecError::CommitBusy {
+                reason: "write flock for the delta mint: WouldBlock".to_owned(),
+            },
+        ] {
+            let expect_stopping = matches!(error, ExecError::EngineStopping);
+            let report = runner::RunReport {
+                task: "once".to_owned(),
+                task_rev: "b3:proc-1".to_owned(),
+                guarantee: GuaranteeClass::Unsandboxed,
+                authority: Authority::Unsandboxed,
+                outcome: TaskOutcome::Bash(Box::new(run::dispatch_bash::BashOutcome {
+                    pre_receipt_line: Some("- run {} ^p-cut-t0".to_owned()),
+                    status: ExecStatus::Exited { code: 0 },
+                    stdout: Ok(run::record::StdoutRecord {
+                        invocation: "cut-t0".to_owned(),
+                        log: ".meridian/logs/cut-t0.log".to_owned(),
+                        sha256: "abc".to_owned(),
+                        bytes: 0,
+                    }),
+                    stderr: Vec::new(),
+                    detection: run::snapshot::Detection::Clean {
+                        root: model::MerkleRoot("b3:clean".to_owned()),
+                    },
+                    pre_exec: None,
+                    phase2: Phase2::RefusedExec { error },
+                })),
+                cascade: Vec::new(),
+                cap_reached: false,
+            };
+            for passthrough in [false, true] {
+                let err = exit_leg(&report, passthrough).expect_err("must fail on exit 1 leg");
+                assert_eq!(err.code, EXIT_RUN);
+                assert!(
+                    (!expect_stopping || err.message.contains("stopping"))
+                        && err.message.contains("step ran")
+                        && err.message.contains("unrecorded"),
+                    "passthrough={passthrough}: {}",
+                    err.message
+                );
+                assert!(
+                    !err.message.to_ascii_lowercase().contains("retry")
+                        && !err.message.contains("another run holds the lock"),
+                    "passthrough={passthrough}: {}",
+                    err.message
+                );
+            }
         }
     }
 }
