@@ -764,15 +764,19 @@ impl<T> Drop for PlaneFlightGuard<'_, T> {
 }
 
 impl<T> PlaneFlights<T> {
-    fn enter_or_wait(
+    fn enter(
         &self,
         workspace: &Path,
         domain: &fs::domain::Domain,
         wait_phase: &'static str,
-    ) -> PlaneFlightEntry<'_, T> {
+        snapshot: bool,
+    ) -> Option<PlaneFlightEntry<'_, T>> {
         let existing = {
             let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(existing) = live.get(workspace).cloned() {
+                if snapshot {
+                    return None;
+                }
                 Some(existing)
             } else {
                 let slot = Arc::new(PlaneInFlight {
@@ -781,12 +785,12 @@ impl<T> PlaneFlights<T> {
                     done: Condvar::new(),
                 });
                 live.insert(workspace.to_path_buf(), Arc::clone(&slot));
-                return PlaneFlightEntry::Lead(PlaneFlightGuard {
+                return Some(PlaneFlightEntry::Lead(PlaneFlightGuard {
                     flights: self,
                     workspace: workspace.to_path_buf(),
                     slot,
                     finished: false,
-                });
+                }));
             }
         };
         let existing = existing.expect("checked Some above");
@@ -808,10 +812,10 @@ impl<T> PlaneFlights<T> {
             }
         };
         waiting.stop();
-        PlaneFlightEntry::Waited {
+        Some(PlaneFlightEntry::Waited {
             domain: existing.domain.clone(),
             result,
-        }
+        })
     }
 }
 
@@ -999,8 +1003,24 @@ impl<K: PartialEq + Clone, V: Clone> WaveFlights<K, V> {
     }
 
     fn enter_or_wait(&self, workspace: &Path, key: K, wait_phase: &'static str) -> WaveEntry<K, V> {
+        self.enter(workspace, key, wait_phase, false)
+            .expect("a waiting caller always enters")
+    }
+
+    fn enter(
+        &self,
+        workspace: &Path,
+        key: K,
+        wait_phase: &'static str,
+        snapshot: bool,
+    ) -> Option<WaveEntry<K, V>> {
         let coord = self.coord_for(workspace);
         let mut s = coord.state.lock().unwrap_or_else(PoisonError::into_inner);
+        // Decide under the ticket lock. A caller declining a wait never
+        // joins a wave or contributes to its waiter count.
+        if snapshot && s.running.is_some() {
+            return None;
+        }
         s.next_ticket = s.next_ticket.wrapping_add(1);
         let my_ticket = s.next_ticket;
         s.waiters += 1;
@@ -1012,7 +1032,7 @@ impl<K: PartialEq + Clone, V: Clone> WaveFlights<K, V> {
                 && let Some(Some(value)) = done.outcome.get()
             {
                 let value = value.clone();
-                return Self::finish_waiter(s, WaveEntry::Adopted(value));
+                return Some(Self::finish_waiter(s, WaveEntry::Adopted(value)));
             }
             if let Some(running) = s.running.clone() {
                 let covers_me = running.start_ticket >= my_ticket && running.key == key;
@@ -1033,11 +1053,11 @@ impl<K: PartialEq + Clone, V: Clone> WaveFlights<K, V> {
                         Some(value) => WaveEntry::Adopted(value.clone()),
                         None => WaveEntry::RunDirect,
                     };
-                    return Self::finish_waiter(s, entry);
+                    return Some(Self::finish_waiter(s, entry));
                 }
                 if running.key != key {
                     if waited_for_mismatch {
-                        return Self::finish_waiter(s, WaveEntry::RunDirect);
+                        return Some(Self::finish_waiter(s, WaveEntry::RunDirect));
                     }
                     waited_for_mismatch = true;
                 }
@@ -1049,14 +1069,14 @@ impl<K: PartialEq + Clone, V: Clone> WaveFlights<K, V> {
                 outcome: std::sync::OnceLock::new(),
             });
             s.running = Some(Arc::clone(&slot));
-            return Self::finish_waiter(
+            return Some(Self::finish_waiter(
                 s,
                 WaveEntry::Lead(WaveGuard {
                     coord: Arc::clone(&coord),
                     slot,
                     finished: false,
                 }),
-            );
+            ));
         }
     }
 
@@ -5196,7 +5216,8 @@ impl Registry {
         timeout: Duration,
     ) -> io::Result<Arc<fs::base::BaseSnapshot>> {
         let barrier = self.cookie_barrier(workspace, timeout);
-        self.base_walk_with_barrier(workspace, domain, barrier)
+        self.base_walk_with_barrier(workspace, domain, barrier, false)
+            .map(|walk| walk.expect("waiting base walk"))
     }
 
     /// [`Self::base_walk`] against a pre-taken [`Self::cookie_barrier`]
@@ -5210,13 +5231,18 @@ impl Registry {
         root: &fs::WorkspaceRoot,
         domain: &fs::domain::Domain,
         feed: Option<&Arc<feed::WorkspaceFeed>>,
-    ) -> io::Result<Arc<fs::base::BaseSnapshot>> {
-        match self.base_unproven_flights.enter_or_wait(
+        snapshot: bool,
+    ) -> io::Result<Option<Arc<fs::base::BaseSnapshot>>> {
+        let Some(entry) = self.base_unproven_flights.enter(
             workspace,
             domain.clone(),
             "base.flight.wait",
-        ) {
-            WaveEntry::Adopted(walk) => Ok(walk),
+            snapshot,
+        ) else {
+            return Ok(None);
+        };
+        match entry {
+            WaveEntry::Adopted(walk) => Ok(Some(walk)),
             WaveEntry::Lead(guard) => {
                 #[cfg(test)]
                 park_at(&self.pause_in_base_walk, workspace);
@@ -5226,7 +5252,7 @@ impl Registry {
                     feed.commit_base_full(epoch, domain.clone(), Arc::clone(&walk));
                 }
                 guard.finish(Arc::clone(&walk));
-                Ok(walk)
+                Ok(Some(walk))
             }
             WaveEntry::RunDirect => {
                 let epoch = feed.map(|f| f.base_epoch());
@@ -5234,7 +5260,7 @@ impl Registry {
                 if let (Some(feed), Some(epoch)) = (feed, epoch) {
                     feed.commit_base_full(epoch, domain.clone(), Arc::clone(&walk));
                 }
-                Ok(walk)
+                Ok(Some(walk))
             }
         }
     }
@@ -5244,28 +5270,32 @@ impl Registry {
         workspace: &Path,
         domain: &fs::domain::Domain,
         barrier: Option<feed::CookieOutcome>,
-    ) -> io::Result<Arc<fs::base::BaseSnapshot>> {
+        snapshot: bool,
+    ) -> io::Result<Option<Arc<fs::base::BaseSnapshot>>> {
         let root = fs::WorkspaceRoot(workspace.to_path_buf());
         let feed = self.live_feed(workspace);
         if feed.is_none() || barrier != Some(feed::CookieOutcome::Seen) {
-            return self.base_walk_unproven(workspace, &root, domain, feed.as_ref());
+            return self.base_walk_unproven(workspace, &root, domain, feed.as_ref(), snapshot);
         }
         let feed = feed.expect("checked Some above");
 
         let min_epoch = feed.base_epoch();
         for _ in 0..2 {
             if let feed::PlanePlan::Reuse { value: walk, .. } = feed.plan_base_walk(domain) {
-                return Ok(walk);
+                return Ok(Some(walk));
             }
-            match self
-                .base_flights
-                .enter_or_wait(workspace, domain, "base.flight.wait")
-            {
+            let Some(entry) =
+                self.base_flights
+                    .enter(workspace, domain, "base.flight.wait", snapshot)
+            else {
+                return Ok(None);
+            };
+            match entry {
                 PlaneFlightEntry::Lead(guard) => {
                     return match feed.plan_base_walk(domain) {
                         feed::PlanePlan::Reuse { epoch, value: walk } => {
                             guard.finish(epoch, Arc::clone(&walk));
-                            Ok(walk)
+                            Ok(Some(walk))
                         }
                         feed::PlanePlan::Patch {
                             epoch,
@@ -5288,7 +5318,7 @@ impl Registry {
                             let result = patched.clone().unwrap_or(base);
                             feed.commit_base_patch(epoch, domain.clone(), patched);
                             guard.finish(epoch, Arc::clone(&result));
-                            Ok(result)
+                            Ok(Some(result))
                         }
                         feed::PlanePlan::FullWalk { epoch } => {
                             #[cfg(test)]
@@ -5296,7 +5326,7 @@ impl Registry {
                             let walk = Arc::new(fs::base::base_snapshot_under(&root, domain)?);
                             feed.commit_base_full(epoch, domain.clone(), Arc::clone(&walk));
                             guard.finish(epoch, Arc::clone(&walk));
-                            Ok(walk)
+                            Ok(Some(walk))
                         }
                     };
                 }
@@ -5304,13 +5334,13 @@ impl Registry {
                     domain: f_domain,
                     result: Some((f_epoch, walk)),
                 } if f_domain == *domain && f_epoch >= min_epoch => {
-                    return Ok(walk);
+                    return Ok(Some(walk));
                 }
                 PlaneFlightEntry::Waited { .. } => {}
             }
         }
         match feed.plan_base_walk(domain) {
-            feed::PlanePlan::Reuse { value: walk, .. } => Ok(walk),
+            feed::PlanePlan::Reuse { value: walk, .. } => Ok(Some(walk)),
             feed::PlanePlan::Patch {
                 epoch,
                 base,
@@ -5324,12 +5354,12 @@ impl Registry {
                 patch.stop();
                 let result = patched.clone().unwrap_or(base);
                 feed.commit_base_patch(epoch, domain.clone(), patched);
-                Ok(result)
+                Ok(Some(result))
             }
             feed::PlanePlan::FullWalk { epoch } => {
                 let walk = Arc::new(fs::base::base_snapshot_under(&root, domain)?);
                 feed.commit_base_full(epoch, domain.clone(), Arc::clone(&walk));
-                Ok(walk)
+                Ok(Some(walk))
             }
         }
     }
@@ -5345,33 +5375,37 @@ impl Registry {
         root: &fs::WorkspaceRoot,
         domain: &fs::domain::Domain,
         feed: Option<&Arc<feed::WorkspaceFeed>>,
-    ) -> Arc<fs::domain::FallbackIndex> {
-        match self.exclusion_unproven_flights.enter_or_wait(
-            workspace,
-            domain.clone(),
-            "exclusion.flight.wait",
-        ) {
-            WaveEntry::Adopted(index) => index,
-            WaveEntry::Lead(guard) => {
-                #[cfg(test)]
-                park_at(&self.pause_in_exclusion_walk, workspace);
-                let epoch = feed.map(|f| f.exclusion_epoch());
-                let index = Arc::new(fs::domain::build_fallback_index(root, domain));
-                if let (Some(feed), Some(epoch)) = (feed, epoch) {
-                    feed.commit_exclusion_full(epoch, domain.clone(), Arc::clone(&index));
+        snapshot: bool,
+    ) -> Option<Arc<fs::domain::FallbackIndex>> {
+        Some(
+            match self.exclusion_unproven_flights.enter(
+                workspace,
+                domain.clone(),
+                "exclusion.flight.wait",
+                snapshot,
+            )? {
+                WaveEntry::Adopted(index) => index,
+                WaveEntry::Lead(guard) => {
+                    #[cfg(test)]
+                    park_at(&self.pause_in_exclusion_walk, workspace);
+                    let epoch = feed.map(|f| f.exclusion_epoch());
+                    let index = Arc::new(fs::domain::build_fallback_index(root, domain));
+                    if let (Some(feed), Some(epoch)) = (feed, epoch) {
+                        feed.commit_exclusion_full(epoch, domain.clone(), Arc::clone(&index));
+                    }
+                    guard.finish(Arc::clone(&index));
+                    index
                 }
-                guard.finish(Arc::clone(&index));
-                index
-            }
-            WaveEntry::RunDirect => {
-                let epoch = feed.map(|f| f.exclusion_epoch());
-                let index = Arc::new(fs::domain::build_fallback_index(root, domain));
-                if let (Some(feed), Some(epoch)) = (feed, epoch) {
-                    feed.commit_exclusion_full(epoch, domain.clone(), Arc::clone(&index));
+                WaveEntry::RunDirect => {
+                    let epoch = feed.map(|f| f.exclusion_epoch());
+                    let index = Arc::new(fs::domain::build_fallback_index(root, domain));
+                    if let (Some(feed), Some(epoch)) = (feed, epoch) {
+                        feed.commit_exclusion_full(epoch, domain.clone(), Arc::clone(&index));
+                    }
+                    index
                 }
-                index
-            }
-        }
+            },
+        )
     }
 
     pub(crate) fn exclusion_index_with_barrier(
@@ -5379,25 +5413,34 @@ impl Registry {
         workspace: &Path,
         domain: &fs::domain::Domain,
         barrier: Option<feed::CookieOutcome>,
-    ) -> Arc<fs::domain::FallbackIndex> {
+        snapshot: bool,
+    ) -> Option<Arc<fs::domain::FallbackIndex>> {
         let root = fs::WorkspaceRoot(workspace.to_path_buf());
         let feed = self.live_feed(workspace);
         if feed.is_none() || barrier != Some(feed::CookieOutcome::Seen) {
-            return self.exclusion_index_unproven(workspace, &root, domain, feed.as_ref());
+            return self.exclusion_index_unproven(
+                workspace,
+                &root,
+                domain,
+                feed.as_ref(),
+                snapshot,
+            );
         }
         let feed = feed.expect("checked Some above");
 
         let min_epoch = feed.exclusion_epoch();
         for _ in 0..2 {
             if let feed::PlanePlan::Reuse { value: index, .. } = feed.plan_exclusion_index(domain) {
-                return index;
+                return Some(index);
             }
-            match self
-                .exclusion_flights
-                .enter_or_wait(workspace, domain, "exclusion.flight.wait")
-            {
+            match self.exclusion_flights.enter(
+                workspace,
+                domain,
+                "exclusion.flight.wait",
+                snapshot,
+            )? {
                 PlaneFlightEntry::Lead(guard) => {
-                    return match feed.plan_exclusion_index(domain) {
+                    return Some(match feed.plan_exclusion_index(domain) {
                         feed::PlanePlan::Reuse {
                             epoch,
                             value: index,
@@ -5431,18 +5474,18 @@ impl Registry {
                             guard.finish(epoch, Arc::clone(&index));
                             index
                         }
-                    };
+                    });
                 }
                 PlaneFlightEntry::Waited {
                     domain: f_domain,
                     result: Some((f_epoch, index)),
                 } if f_domain == *domain && f_epoch >= min_epoch => {
-                    return index;
+                    return Some(index);
                 }
                 PlaneFlightEntry::Waited { .. } => {}
             }
         }
-        match feed.plan_exclusion_index(domain) {
+        Some(match feed.plan_exclusion_index(domain) {
             feed::PlanePlan::Reuse { value: index, .. } => index,
             feed::PlanePlan::Patch {
                 epoch,
@@ -5464,7 +5507,7 @@ impl Registry {
                 feed.commit_exclusion_full(epoch, domain.clone(), Arc::clone(&index));
                 index
             }
-        }
+        })
     }
 
     #[cfg(test)]
@@ -6880,6 +6923,115 @@ mod engine_tests {
         let err = crate::sql_op::serve(&reg, &ws, "SELECT * FROM doc", true, &|| false, None)
             .unwrap_err();
         assert_eq!(err.code, wire::ErrorCode::WorkspaceBusy);
+    }
+
+    #[test]
+    fn middleware_observes_a_base_created_at_the_same_head() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = registry_in(home.path());
+        let ws = write_ws(home.path(), &[("a.md", "# A\n")]);
+        let ws = workspace::canonicalize(&ws).unwrap();
+        let query = "SELECT path FROM base";
+        crate::sql_op::serve_warm(&reg, &ws, query).unwrap();
+        fs::write(ws.join("new.base"), "views: []\n").unwrap();
+        let rows = crate::test_support::resident_query(&reg, &ws, query).unwrap();
+        assert_eq!(rows[0][0].1, policy::SqlValue::Text("new.base".into()));
+    }
+
+    #[test]
+    fn snapshot_waits_for_a_rebuild_when_the_store_is_closed() {
+        for on_disk in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let reg = Arc::new(registry_in(home.path()));
+            let ws = write_ws(home.path(), &[("a.md", "# A\n")]);
+            let ws = workspace::canonicalize(&ws).unwrap();
+            let query = "SELECT path FROM doc ORDER BY path";
+            if on_disk {
+                crate::sql_op::serve_warm(&reg, &ws, query).unwrap();
+                assert!(reg.close_sql_stores());
+            } else {
+                reg.warm_or_build(&ws).unwrap();
+            }
+            fs::write(ws.join("b.md"), "# B\n").unwrap();
+            let (release, leader) = a_rebuild_parked_before_its_insert(&reg, &ws);
+            let reader = Arc::clone(&reg);
+            let waiter = std::thread::spawn(move || {
+                crate::sql_op::serve(&reader, &ws, query, true, &|| false, None)
+            });
+            until_flight_waits(&reg, 1);
+            release.send(()).unwrap();
+            leader.recv_timeout(ANSWERS).unwrap().unwrap();
+            let wire::ResponseBody::Sql { rows, .. } = waiter.join().unwrap().unwrap() else {
+                panic!()
+            };
+            assert_eq!(
+                rows,
+                vec![
+                    vec![serde_json::json!("a.md")],
+                    vec![serde_json::json!("b.md")]
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn snapshot_serves_the_committed_pin_during_either_sql_walk() {
+        for base in [true, false] {
+            let home = tempfile::tempdir().unwrap();
+            let reg = registry_in(home.path());
+            let ws = write_ws(home.path(), &[("a.md", "# A\n")]);
+            let ws = workspace::canonicalize(&ws).unwrap();
+            let query = "SELECT path FROM base";
+            crate::sql_op::serve_warm(&reg, &ws, query).unwrap();
+            // Creating a .base file dirties both planes without moving the md head.
+            fs::write(ws.join("new.base"), "views: []\n").unwrap();
+            let (arrived, parked) = std::sync::mpsc::channel();
+            let (release, resume) = std::sync::mpsc::channel();
+            let gate = if base {
+                &reg.pause_in_base_walk
+            } else {
+                &reg.pause_in_exclusion_walk
+            };
+            *gate.lock().unwrap() = Some((ws.clone(), arrived, resume));
+
+            let (send, recv) = std::sync::mpsc::channel();
+            std::thread::scope(|scope| {
+                let leader = scope.spawn(|| crate::sql_op::serve_warm(&reg, &ws, query));
+                parked.recv_timeout(ANSWERS).expect("walk parked");
+                scope.spawn(|| {
+                    let _ = send.send(crate::sql_op::serve(
+                        &reg,
+                        &ws,
+                        query,
+                        true,
+                        &|| false,
+                        None,
+                    ));
+                });
+                let result = recv.recv_timeout(ANSWERS);
+                release.send(()).unwrap();
+                let wire::ResponseBody::Sql {
+                    rows,
+                    base_complete,
+                    ..
+                } = result.unwrap().unwrap()
+                else {
+                    panic!()
+                };
+                assert_eq!(rows, [] as [Vec<serde_json::Value>; 0]);
+                assert!(!base_complete);
+                let wire::ResponseBody::Sql {
+                    rows,
+                    base_complete,
+                    ..
+                } = leader.join().unwrap().unwrap()
+                else {
+                    panic!()
+                };
+                assert!(base_complete);
+                assert_eq!(rows, vec![vec![serde_json::json!("new.base")]]);
+            });
+        }
     }
 
     #[test]
@@ -11728,11 +11880,19 @@ mod engine_tests {
         let r1 = Arc::clone(&reg);
         let c1 = canonical.clone();
         let d1 = domain.clone();
-        let base_leader =
-            std::thread::spawn(move || r1.base_walk_with_barrier(&c1, &d1, unproven).unwrap());
+        let base_leader = std::thread::spawn(move || {
+            r1.base_walk_with_barrier(&c1, &d1, unproven, false)
+                .unwrap()
+                .unwrap()
+        });
         arrived_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("base leader paused");
+        assert!(
+            reg.base_walk_with_barrier(&canonical, &domain, unproven, true)
+                .unwrap()
+                .is_none()
+        );
 
         fs::write(canonical.join("bases/x.base"), "views: [v2]\n").unwrap();
         let base_waiters: Vec<_> = (0..4)
@@ -11740,7 +11900,11 @@ mod engine_tests {
                 let r = Arc::clone(&reg);
                 let c = canonical.clone();
                 let d = domain.clone();
-                std::thread::spawn(move || r.base_walk_with_barrier(&c, &d, unproven).unwrap())
+                std::thread::spawn(move || {
+                    r.base_walk_with_barrier(&c, &d, unproven, false)
+                        .unwrap()
+                        .unwrap()
+                })
             })
             .collect();
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -11805,11 +11969,17 @@ mod engine_tests {
         let r1 = Arc::clone(&reg);
         let c1 = canonical.clone();
         let d1 = domain.clone();
-        let excl_leader =
-            std::thread::spawn(move || r1.exclusion_index_with_barrier(&c1, &d1, unproven));
+        let excl_leader = std::thread::spawn(move || {
+            r1.exclusion_index_with_barrier(&c1, &d1, unproven, false)
+                .unwrap()
+        });
         arrived_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("exclusion leader paused");
+        assert!(
+            reg.exclusion_index_with_barrier(&canonical, &domain, unproven, true)
+                .is_none()
+        );
 
         fs::write(canonical.join("archive/new.md"), "# New\n").unwrap();
         let excl_waiters: Vec<_> = (0..4)
@@ -11817,7 +11987,10 @@ mod engine_tests {
                 let r = Arc::clone(&reg);
                 let c = canonical.clone();
                 let d = domain.clone();
-                std::thread::spawn(move || r.exclusion_index_with_barrier(&c, &d, unproven))
+                std::thread::spawn(move || {
+                    r.exclusion_index_with_barrier(&c, &d, unproven, false)
+                        .unwrap()
+                })
             })
             .collect();
         let deadline = Instant::now() + Duration::from_secs(5);

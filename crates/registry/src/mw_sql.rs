@@ -49,9 +49,9 @@ impl<'a> ResidentSql<'a> {
         }
     }
 
-    /// Zero-parse fast path: when the daemon's memo mirror, warm engine, and
-    /// open `SqlStore` are already pinned at the exact same chain head, open a
-    /// held read immediately without running a currency pass or `sync_catalog`.
+    /// Reuse a pin only when all of `sync_catalog`'s witnesses are known.
+    /// Linked destinations need the catalog's rooted index even when the
+    /// ambient head holds. A quiet feed can vouch for the base fold.
     fn try_fast_snapshot(&self) -> Option<Box<dyn ResidentSqlSnapshot>> {
         let head = {
             let mirror = self.cache.try_lock().ok()?.served_mirror();
@@ -61,16 +61,29 @@ impl<'a> ResidentSql<'a> {
                 .clone()?
         };
         let engine = self.registry.engine_snapshot_nowait(self.ws)?;
-        if engine.at_fingerprint.0 != head.0 {
+        if engine.at_fingerprint.0 != head.0 || !engine.link_roots().is_empty() {
             return None;
         }
+        let domain = fs::domain::Domain::load(&fs::WorkspaceRoot(self.ws.to_path_buf())).ok()?;
+        let feed = self.registry.live_feed(self.ws)?;
+        if feed.cookie_barrier(self.ws, crate::registry::DOOR_COOKIE_TIMEOUT)
+            != crate::feed::CookieOutcome::Seen
+        {
+            return None;
+        }
+        let crate::feed::PlanePlan::Reuse { value: base, .. } = feed.plan_base_walk(&domain) else {
+            return None;
+        };
         let store = self.registry.open_sql_store(self.ws)?;
         let guard = store.try_lock().ok()?;
         if guard.is_retired() {
             return None;
         }
         let pin = guard.pin().ok()??;
-        if pin.fingerprint != head.0 {
+        if pin.fingerprint != head.0
+            || !base.complete
+            || pin.base_fold.as_deref() != Some(base.fold.as_str())
+        {
             return None;
         }
         let read = guard.begin_held_read(&store).ok()?;

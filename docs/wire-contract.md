@@ -3476,7 +3476,8 @@ one borrow; per-row `rev` and `revs_read` carry falsifiability.
   inside the transaction that supplies the rows. It still samples the ambient
   corpus after the query. That comparison covers only the ambient fingerprint,
   so changes to mounts and the base plane can lag even when fingerprints agree.
-  A first caller builds an empty projection inline. A competing snapshot caller
+  With no open store the caller waits for entry currency, opening or
+  building the projection inline. A caller meeting a busy open store
   with no committed generation gets retryable `workspace_busy`.
   Requests omitting the field or sending false and all middleware reads
   require entry currency. Middleware overlays its own pending changes.
@@ -3498,6 +3499,14 @@ one borrow; per-row `rev` and `revs_read` carry falsifiability.
   registry's current one — a call may already have appended a newer one, and
   an older append would move the pin back. Latency only — the per-call pin
   check stays the correctness path.
+- **Middleware currency**. To reuse a pin for `ctx.sql`, the daemon checks
+  the ambient head and the complete base fold after a feed barrier. If the
+  corpus links into other roots, it checks their current destinations through
+  the same catalog sync as an entry read.
+- **Concurrent walks**. A request with `snapshot:true` can use the committed
+  generation instead of waiting for another caller's base or exclusion walk.
+  That answer carries `base_complete:false`. An entry read waits for the
+  witnesses it needs.
 - **Projection concurrency**: caller read snapshots can overlap an append.
   The writer checks its required configuration before BEGIN and refuses a
   retired instance; temporary caller setting changes during overlap are the
