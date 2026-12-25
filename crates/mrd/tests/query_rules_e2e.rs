@@ -2358,3 +2358,101 @@ fn commit_gate_refuses_untracked_target_even_when_blob_exists_in_history() {
         );
     }
 }
+
+#[test]
+fn commit_gate_recolors_against_indexed_corpus_and_purges_removed_excluded_holders() {
+    // 1. P1 #2 (false green) & P1 #2/#4 (false red on tracked fallback):
+    //    `notes/a.md` pins basename `spec` (`archive/spec.md` is tracked).
+    //    - When `archive/spec.md` is drifted (RED) and an untracked closer
+    //      `notes/spec.md` matches the pin (GREEN on disk), `--commit-gate`
+    //      MUST refuse (exit 1) rather than admit the drifted tracked target.
+    //    - When `archive/spec.md` is clean (GREEN) and an untracked `spec.md`
+    //      at root shadows it, `--commit-gate` MUST pass (exit 0) against the
+    //      clean tracked fallback in both unscoped and scoped lanes.
+    let s = Sandbox::new();
+    git(&s.ws, &["init", "-q"]);
+    s.write("archive/spec.md", "# Spec\n\n## Law\n\nv1\n");
+    commit_all(&s.ws, "seed");
+    let pin = s.run(&["pin", "notes/a.md", "archive/spec.md#Spec/Law"]);
+    assert_eq!(pin.status.code(), Some(0), "{}", text(&pin));
+    // Respell object to bare basename `spec`.
+    let a_body = std::fs::read_to_string(s.ws.join("notes/a.md")).expect("read a");
+    let basename_body = a_body.replace("archive/spec", "spec");
+    assert_ne!(a_body, basename_body);
+    s.write("notes/a.md", &basename_body);
+    commit_all(&s.ws, "pin by basename");
+    let clean_spec = std::fs::read_to_string(s.ws.join("archive/spec.md")).expect("read spec");
+
+    // Case A (false red): tracked `archive/spec.md` is clean, untracked root
+    // `spec.md` shadows it on disk. Both unscoped and scoped gates must PASS.
+    s.write("spec.md", "# Spec\n\n## Law\n\nuntracked decoy\n");
+    common::reap_daemon(&s.home, &s.cache_home);
+    for verb in [
+        &["check", "--commit-gate"][..],
+        &["check", "--commit-gate", "--", "notes/a.md"],
+    ] {
+        let out = s.run(verb);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "untracked decoy must not shadow clean tracked fallback ({verb:?}): {}",
+            text(&out)
+        );
+    }
+    std::fs::remove_file(s.ws.join("spec.md")).expect("rm root decoy");
+
+    // Case B (false green): tracked `archive/spec.md` is drifted, untracked
+    // closer `notes/spec.md` holds the old clean bytes (green on disk). Both
+    // unscoped and scoped gates must REFUSE (exit 1).
+    s.write("archive/spec.md", "# Spec\n\n## Law\n\ndrifted v2\n");
+    commit_all(&s.ws, "drift tracked spec");
+    s.write("notes/spec.md", &clean_spec);
+    common::reap_daemon(&s.home, &s.cache_home);
+    let plain = s.run(&["check"]);
+    assert_eq!(
+        plain.status.code(),
+        Some(0),
+        "worktree resolves closer untracked notes/spec.md: {}",
+        text(&plain)
+    );
+    for verb in [
+        &["check", "--commit-gate"][..],
+        &["check", "--commit-gate", "--", "notes/a.md"],
+    ] {
+        let out = s.run(verb);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "untracked closer decoy must not mask drifted tracked target ({verb:?}): {}",
+            text(&out)
+        );
+    }
+
+    // 2. P1 #3: `git rm --cached` of an out-of-domain holder with a grey
+    //    `lock-refused` block must not gate `--commit-gate` in `assess_scoped`.
+    let s2 = Sandbox::new();
+    s2.write(
+        "meridian/domain.md",
+        "---\ntype: meridian-domain\nversion: 1\n---\n\n```meridian-ignore\nignored/\n```\n",
+    );
+    s2.write(
+        "ignored/ood-holder.md",
+        "# ood\n\n```meridian-lock\nnot valid lock syntax ::::\n```\n",
+    );
+    git(&s2.ws, &["init", "-q"]);
+    commit_all(&s2.ws, "seed ood holder");
+    git(&s2.ws, &["rm", "--cached", "-q", "ignored/ood-holder.md"]);
+    common::reap_daemon(&s2.home, &s2.cache_home);
+    for verb in [
+        &["check", "--commit-gate"][..],
+        &["check", "--commit-gate", "--", "ignored/ood-holder.md"],
+    ] {
+        let out = s2.run(verb);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "git rm --cached out-of-domain holder must not gate --commit-gate ({verb:?}): {}",
+            text(&out)
+        );
+    }
+}

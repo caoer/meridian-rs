@@ -621,6 +621,7 @@ enum LiveReading {
 /// [`git::Repo::blob_oids`] for [`LiveSource::Worktree`] (the index for an
 /// unchanged file, one batched `git hash-object` for the rest) or through
 /// [`git::Repo::index_blob_oids`] for [`LiveSource::Index`].
+#[allow(clippy::too_many_lines)] // batched HEAD + live + history + classification pass
 fn ask_store(
     store_root: &Path,
     objects: &[ObjectRef],
@@ -649,9 +650,9 @@ fn ask_store(
     let unsettled: Vec<usize> = (0..objects.len()).filter(|&i| !anchored[i]).collect();
     let live_files: Vec<&Path> = unsettled.iter().map(|&i| paths[i].as_path()).collect();
     let mut live_hashes: Vec<Option<LiveReading>> = (0..objects.len()).map(|_| None).collect();
-    if !live_files.is_empty() {
-        match live_source {
-            LiveSource::Worktree => {
+    match live_source {
+        LiveSource::Worktree => {
+            if !live_files.is_empty() {
                 for (&i, live) in unsettled.iter().zip(repo.blob_oids(&live_files)) {
                     live_hashes[i] = Some(match live {
                         Ok(oid) => LiveReading::Oid(oid),
@@ -659,20 +660,38 @@ fn ask_store(
                     });
                 }
             }
-            LiveSource::Index => {
-                // Keep holder and target membership symmetric in the active
-                // GIT_INDEX_FILE in ONE batched `index_blob_oids` call: an
-                // untracked WIP holder (or a newly staged holder omitted from a
-                // `git commit -- <pathspec>` temporary index) is not part of
-                // this commit and must not gate unrelated commits.
-                let mut query_paths: Vec<&Path> = Vec::with_capacity(unsettled.len() * 2);
-                query_paths.extend(&live_files);
-                query_paths.extend(unsettled.iter().map(|&i| Path::new(&objects[i].src_path)));
+        }
+        LiveSource::Index => {
+            // Check EVERY object's holder (including HEAD-anchored ones) plus
+            // every unsettled target against the active GIT_INDEX_FILE in ONE
+            // batched `index_blob_oids` call so absent holders never enter
+            // staged `anchored`/`pending`/`never` totals or orphan checks.
+            let mut unique_holders: Vec<&str> =
+                objects.iter().map(|o| o.src_path.as_str()).collect();
+            unique_holders.sort_unstable();
+            unique_holders.dedup();
+            let mut query_paths: Vec<&Path> =
+                Vec::with_capacity(live_files.len() + unique_holders.len());
+            query_paths.extend(&live_files);
+            query_paths.extend(unique_holders.iter().map(Path::new));
+            if !query_paths.is_empty() {
                 let indexed = repo.index_blob_oids(&query_paths).map_err(asked)?;
-                let (target_oids, holder_oids) = indexed.split_at(unsettled.len());
-                for ((&i, target), holder) in unsettled.iter().zip(target_oids).zip(holder_oids) {
-                    if holder.is_none() {
+                let (target_oids, holder_oids) = indexed.split_at(live_files.len());
+                let holder_present: BTreeMap<&str, bool> = unique_holders
+                    .into_iter()
+                    .zip(holder_oids.iter().map(Option::is_some))
+                    .collect();
+                for (i, object) in objects.iter().enumerate() {
+                    if !holder_present
+                        .get(object.src_path.as_str())
+                        .copied()
+                        .unwrap_or(false)
+                    {
                         live_hashes[i] = Some(LiveReading::HolderAbsentFromIndex);
+                    }
+                }
+                for (&i, target) in unsettled.iter().zip(target_oids) {
+                    if matches!(live_hashes[i], Some(LiveReading::HolderAbsentFromIndex)) {
                         continue;
                     }
                     live_hashes[i] = Some(match target {
@@ -1223,20 +1242,33 @@ mod tests {
         run_git(&["config", "user.email", "test@example.com"]);
         run_git(&["config", "user.name", "Test"]);
         std::fs::write(dir.path().join("source.md"), "# S\n\nv1\n").expect("write source v1");
-        run_git(&["add", "source.md"]);
+        std::fs::write(dir.path().join("head-anchored.md"), "# H\n\nstable\n")
+            .expect("write head-anchored");
+        run_git(&["add", "source.md", "head-anchored.md"]);
         run_git(&["commit", "-qm", "seed"]);
 
-        // Edit source.md on disk (uncommitted, unstaged) and record its blob oid
-        // in an untracked WIP holder `notes/wip.md`.
+        // Edit source.md on disk (uncommitted, unstaged) and record both its
+        // unsettled blob oid and the HEAD-anchored blob oid in an untracked WIP
+        // holder `notes/wip.md`.
+        let head_oid = git::Repo::at(dir.path())
+            .blob_oid(Path::new("head-anchored.md"))
+            .expect("head blob_oid");
         std::fs::write(dir.path().join("source.md"), "# S\n\nv2\n").expect("write source v2");
         let oid = git::Repo::at(dir.path())
             .blob_oid(Path::new("source.md"))
             .expect("blob_oid");
-        let objects = vec![LockObject {
-            src_path: "notes/wip.md".to_owned(),
-            key: "source".to_owned(),
-            hash: oid,
-        }];
+        let objects = vec![
+            LockObject {
+                src_path: "notes/wip.md".to_owned(),
+                key: "source".to_owned(),
+                hash: oid,
+            },
+            LockObject {
+                src_path: "notes/wip.md".to_owned(),
+                key: "head-anchored".to_owned(),
+                hash: head_oid,
+            },
+        ];
         let root = WorkspaceRoot(dir.path().to_path_buf());
         let plane = pin_plane_with(&root, &objects, &[], &BTreeMap::new(), LiveSource::Index);
         assert!(
