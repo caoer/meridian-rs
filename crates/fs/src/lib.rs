@@ -6901,6 +6901,18 @@ pub fn stage_replace_bytes(
 }
 
 impl StagedReplace {
+    /// Metadata of the staged temp file, which becomes the destination's
+    /// identity when [`Self::commit`] atomically renames it into place.
+    ///
+    /// # Errors
+    /// Any I/O failure stating the temp file.
+    pub fn staged_metadata(&self) -> io::Result<Option<fs::Metadata>> {
+        self.file
+            .as_ref()
+            .map(|staged| fs::symlink_metadata(&staged.tmp))
+            .transpose()
+    }
+
     /// Verify the live destination still holds the pre-image loaded before the
     /// commit lock, then atomically rename and best-effort fsync the parent
     /// directory.
