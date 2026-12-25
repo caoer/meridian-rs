@@ -127,7 +127,7 @@ fn r2_p0_handover_detached_cache_concurrent_door_does_not_rewind_watch() {
 
     // Simulate a concurrent in-daemon write door: handover is parked on
     // `write_lock` outside quiesce, so `succession.enter()` MUST succeed.
-    let _door_guard = succession
+    let door_guard = succession
         .enter()
         .expect("handover parked on write_lock outside quiesce must allow concurrent door");
     std::fs::write(canonical.join("b.md"), "# B\n").unwrap();
@@ -137,7 +137,7 @@ fn r2_p0_handover_detached_cache_concurrent_door_does_not_rewind_watch() {
         .unwrap();
     let plane = DoorPlane::new(&registry, &ws_root, &ring, &fresh_cache);
     let r2 = plane.chain_head().unwrap();
-    drop(_door_guard);
+    drop(door_guard);
 
     drop(write_lock);
     let _granted = handle.join().unwrap().unwrap();
