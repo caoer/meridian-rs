@@ -458,13 +458,26 @@ impl WorkspaceFeed {
 
     /// Compare the latest looks with `memo` and enter every member that
     /// differs: listed with other bytes, listed and not held, held and not
-    /// listed. One that agrees is noted for a sweep still running, which may
-    /// have read it between two edits. The caller holds the memo lock and takes
-    /// next.
+    /// listed. Each looked-at directory is noted as a concurrent prefix for a
+    /// sweep still running, so neither an agreed file edited twice nor a file
+    /// deleted before the look comes back through that sweep's commit. On a
+    /// cold memo with an unlocked sweep in flight, noting a fresh event loss
+    /// keeps the first sweep's commit untrusted. The caller holds the memo
+    /// lock and takes next.
     pub(crate) fn enter_unlisted(&self, memo: &mut fs::DomainCache) {
         let looked = std::mem::take(&mut self.lock_state().unwatched.looked);
+        if looked.is_empty() {
+            return;
+        }
+        if memo.overlay_scope().is_err() {
+            if memo.sweep_in_flight() {
+                memo.feed_gen().note_loss("cold-sweep-unwatched-look");
+            }
+            return;
+        }
         let mut differ: Vec<PathBuf> = Vec::new();
         for (rel, listing) in &looked {
+            memo.note_concurrent_prefix(rel);
             let gone = |member: &PathBuf| {
                 let file = listing.files.get(member);
                 file.is_none_or(|file| file.leaf == Leaf::None)
@@ -481,9 +494,7 @@ impl WorkspaceFeed {
                     }
                     Leaf::Unread => false,
                 };
-                if held {
-                    memo.note_concurrent_path(path);
-                } else if memo.overlay_scope().is_ok_and(|s| s.domain.contains(path)) {
+                if !held && memo.overlay_scope().is_ok_and(|s| s.domain.contains(path)) {
                     differ.push(path.clone());
                 }
             }
