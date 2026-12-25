@@ -1039,6 +1039,18 @@ pub(crate) enum CookieOutcome {
     Refused,
 }
 
+/// Result of one [`WorkspaceFeed::barrier_attempt`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BarrierAttempt {
+    Seen,
+    /// Waiting for the sighting (or Linux cookie re-arm IPC) exhausted this
+    /// attempt's deadline without standing doubt, root loss, or another loss.
+    TimedOut,
+    /// Definite non-timeout stop: standing doubt, root loss, concurrent loss,
+    /// holdoff, I/O error, unwatched root, or helper refusal.
+    Unproven,
+}
+
 impl WorkspaceFeed {
     /// Start the kernel watcher for `workspace` (a canonical root), reporting
     /// into the shared feed-generation cell `feed` — the same cell the
@@ -1355,9 +1367,50 @@ impl WorkspaceFeed {
         self.barrier(workspace, dir, timeout, true)
     }
 
+    /// Pre-attempt gate shared by attempt 1 and the single retry: returns
+    /// `Some(losses)` when no doubt, root loss, unwatched root, or holdoff
+    /// already blocks vouching.
+    fn barrier_entry_losses(&self) -> Option<u64> {
+        // Ahead of the wait: arming a whole root holds the watcher's thread,
+        // and no sighting would vouch for that root anyway.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if self.root_unwatched() {
+            return None;
+        }
+        // Read before the sentinel is written: a loss from here on may have
+        // swallowed it.
+        let s = self
+            .sync
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if s.doubt.is_some() {
+            return None;
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if self.sync.root_lost.load(Ordering::Acquire) {
+            return None;
+        }
+        // §6.7 holdoff: a recent timeout already taught the stream is
+        // stalled — answer immediately so the caller floors without
+        // re-paying the timeout; one probe per window re-tests.
+        if s.cookie_timeout_at
+            .is_some_and(|at| at.elapsed() < s.cookie_holdoff)
+        {
+            return None;
+        }
+        Some(s.losses)
+    }
+
     /// One barrier; `doubt_on_timeout` decides whether running out of
     /// `timeout` is the named `CookieTimeout` doubt plus the holdoff
     /// ([`Self::cookie_barrier_at`]) or only `Unproven` ([`Self::cookie_probe`]).
+    ///
+    /// When `doubt_on_timeout` is set and `timeout` is non-zero, a timed-out
+    /// first attempt gets one retry inside the same `timeout` budget before
+    /// collapsing to [`RescanCause::CookieTimeout`] and starting the holdoff,
+    /// unless doubt, root loss, holdoff, or a concurrent feed loss landed in
+    /// the meantime.
     fn barrier(
         &self,
         workspace: &Path,
@@ -1368,48 +1421,76 @@ impl WorkspaceFeed {
         if member_candidate(dir) || hideable_prefix(dir) {
             return CookieOutcome::Refused;
         }
-        // Ahead of the wait: arming a whole root holds the watcher's thread,
-        // and no sighting would vouch for that root anyway.
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        if self.root_unwatched() {
+        let Some(losses) = self.barrier_entry_losses() else {
             return CookieOutcome::Unproven;
-        }
-        // Read before the sentinel is written: a loss from here on may have
-        // swallowed it.
-        let losses = {
-            let s = self
-                .sync
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if s.doubt.is_some() {
-                return CookieOutcome::Unproven;
-            }
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            if self.sync.root_lost.load(Ordering::Acquire) {
-                return CookieOutcome::Unproven;
-            }
-            // §6.7 holdoff: a recent timeout already taught the stream is
-            // stalled — answer immediately so the caller floors without
-            // re-paying the timeout; one probe per window re-tests.
-            if s.cookie_timeout_at
-                .is_some_and(|at| at.elapsed() < s.cookie_holdoff)
-            {
-                return CookieOutcome::Unproven;
-            }
-            s.losses
         };
-        let deadline = Instant::now() + timeout;
+        let start = Instant::now();
+        let deadline = start + timeout;
+        let retry_allowed = doubt_on_timeout && !timeout.is_zero();
+        let first_deadline = if retry_allowed {
+            start + timeout / 2
+        } else {
+            deadline
+        };
+        let outcome = match self.barrier_attempt(workspace, dir, losses, first_deadline) {
+            BarrierAttempt::TimedOut if retry_allowed => {
+                if self
+                    .barrier_entry_losses()
+                    .is_none_or(|now_losses| now_losses != losses)
+                {
+                    BarrierAttempt::Unproven
+                } else if Instant::now() >= deadline {
+                    BarrierAttempt::TimedOut
+                } else {
+                    self.barrier_attempt(workspace, dir, losses, deadline)
+                }
+            }
+            other => other,
+        };
+        match outcome {
+            BarrierAttempt::Seen => CookieOutcome::Seen,
+            BarrierAttempt::Unproven => CookieOutcome::Unproven,
+            BarrierAttempt::TimedOut => {
+                if doubt_on_timeout {
+                    let mut s = self
+                        .sync
+                        .state
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    #[cfg(any(target_os = "linux", target_os = "android"))]
+                    let root_lost = self.sync.root_lost.load(Ordering::Acquire);
+                    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                    let root_lost = false;
+                    if s.doubt.is_none() && !root_lost && s.losses == losses {
+                        s.collapse(RescanCause::CookieTimeout);
+                        s.cookie_timeout_at = Some(Instant::now());
+                    }
+                }
+                CookieOutcome::Unproven
+            }
+        }
+    }
+
+    /// Execute one barrier attempt bounded by `deadline`, without collapsing
+    /// `CookieTimeout` on timeout (the caller decides whether to retry or
+    /// collapse).
+    fn barrier_attempt(
+        &self,
+        workspace: &Path,
+        dir: &Path,
+        losses: u64,
+        deadline: Instant,
+    ) -> BarrierAttempt {
         let serial = self.cookie_serial.fetch_add(1, Ordering::Relaxed) + 1;
         // On the helper source the barrier is the helper's fence, and no
         // sentinel is written (`docs/fsevents-helper.md` §4). A source that
         // changes under the wait is a collapse, which answers `Unproven`.
         if let Some(link) = self.helper.get().filter(|_| self.on_helper()) {
             if !link.ask(serial) {
-                return CookieOutcome::Unproven;
+                return BarrierAttempt::Unproven;
             }
             let waiting = timing::op::phase("cookie.wait");
-            let outcome = self.await_sighting(serial, losses, deadline, doubt_on_timeout);
+            let outcome = self.await_sighting(serial, losses, deadline);
             waiting.stop();
             return outcome;
         }
@@ -1421,27 +1502,23 @@ impl WorkspaceFeed {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .arm_gen;
-        let write = cookie_dir_ready(&dir).and_then(|created| {
+        let written: Result<(), BarrierAttempt> = (|| {
+            let created = cookie_dir_ready(&dir).map_err(|_| BarrierAttempt::Unproven)?;
             #[cfg(any(target_os = "linux", target_os = "android"))]
             if let Err(err) = self.ensure_cookie_watch(&dir, created, gen_before, deadline) {
-                if doubt_on_timeout && is_timeout_err(&err) {
-                    let mut s = self
-                        .sync
-                        .state
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    s.collapse(RescanCause::CookieTimeout);
-                    s.cookie_timeout_at = Some(Instant::now());
-                }
-                return Err(std::io::Error::other(err));
+                return Err(if is_timeout_err(&err) {
+                    BarrierAttempt::TimedOut
+                } else {
+                    BarrierAttempt::Unproven
+                });
             }
             #[cfg(not(any(target_os = "linux", target_os = "android")))]
             let _ = created;
-            std::fs::write(&sentinel, serial.to_string())
-        });
-        if write.is_err() {
+            std::fs::write(&sentinel, serial.to_string()).map_err(|_| BarrierAttempt::Unproven)
+        })();
+        if let Err(stop) = written {
             let _ = std::fs::remove_file(&sentinel);
-            return CookieOutcome::Unproven;
+            return stop;
         }
         #[cfg(test)]
         self.cookie_written.fetch_max(serial, Ordering::Relaxed);
@@ -1449,11 +1526,14 @@ impl WorkspaceFeed {
         // the wait for the watcher to deliver the sentinel, the bounded one
         // a stalled stream spends in full.
         let waiting = timing::op::phase("cookie.wait");
-        let outcome = self.await_sighting(serial, losses, deadline, doubt_on_timeout);
+        let outcome = self.await_sighting(serial, losses, deadline);
         waiting.stop();
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let outcome = match outcome {
-            CookieOutcome::Seen => self.look_at_unwatched(workspace, &sentinel),
+            BarrierAttempt::Seen => match self.look_at_unwatched(workspace, &sentinel) {
+                CookieOutcome::Seen => BarrierAttempt::Seen,
+                CookieOutcome::Unproven | CookieOutcome::Refused => BarrierAttempt::Unproven,
+            },
             other => other,
         };
         // The sighting reads the path, never the bytes, so removing the
@@ -1550,13 +1630,7 @@ impl WorkspaceFeed {
 
     /// Wait (bounded) until a sighting vouches `serial` ([`Self::barrier`]),
     /// or a loss since the barrier read `losses` says none may come.
-    fn await_sighting(
-        &self,
-        serial: u64,
-        losses: u64,
-        deadline: Instant,
-        doubt_on_timeout: bool,
-    ) -> CookieOutcome {
+    fn await_sighting(&self, serial: u64, losses: u64, deadline: Instant) -> BarrierAttempt {
         let mut s = self
             .sync
             .state
@@ -1564,27 +1638,23 @@ impl WorkspaceFeed {
             .unwrap_or_else(PoisonError::into_inner);
         loop {
             if s.doubt.is_some() {
-                return CookieOutcome::Unproven;
+                return BarrierAttempt::Unproven;
             }
             #[cfg(any(target_os = "linux", target_os = "android"))]
             if self.sync.root_lost.load(Ordering::Acquire) {
-                return CookieOutcome::Unproven;
+                return BarrierAttempt::Unproven;
             }
             if s.cookie_seen >= serial {
                 // The stream is live — a standing holdoff was transient.
                 s.cookie_timeout_at = None;
-                return CookieOutcome::Seen;
+                return BarrierAttempt::Seen;
             }
             // Another caller took the doubt before this barrier got the lock.
             if s.losses != losses {
-                return CookieOutcome::Unproven;
+                return BarrierAttempt::Unproven;
             }
             let Some(left) = deadline.checked_duration_since(Instant::now()) else {
-                if doubt_on_timeout {
-                    s.collapse(RescanCause::CookieTimeout);
-                    s.cookie_timeout_at = Some(Instant::now());
-                }
-                return CookieOutcome::Unproven;
+                return BarrierAttempt::TimedOut;
             };
             s = self
                 .sync
@@ -4814,6 +4884,118 @@ mod tests {
             "past the holdoff one probe re-tests the stream, and a live \
              watcher clears the mark"
         );
+    }
+
+    /// §6.7 cookie 1-retry: a transient stall that exhausts attempt 1's half
+    /// of the budget recovers on the single retry without collapsing to
+    /// `CookieTimeout` or starting the 60 s holdoff.
+    #[test]
+    fn a_transient_cookie_timeout_recovers_on_retry_without_holdoff() {
+        let watched = tempfile::tempdir().unwrap();
+        let root = watched.path().canonicalize().unwrap();
+        let feed = WorkspaceFeed::start(&root, fs::stable::FeedGen::default()).expect("watcher");
+
+        let (sighted, resume) = feed.park_after_sightings();
+        // Warm up serial 1 so the watcher parks right after sighting it.
+        assert_eq!(
+            feed.cookie_barrier(&root, Duration::from_secs(5)),
+            CookieOutcome::Seen
+        );
+        assert_eq!(sighted.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
+
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| feed.cookie_barrier(&root, Duration::from_millis(800)));
+            // Wait until attempt 1 (serial 2) times out at ~400 ms and the
+            // single retry writes sentinel 3 while the watcher is still parked.
+            let wait_limit = Instant::now() + Duration::from_secs(5);
+            while feed.cookie_written() < 3 && !waiting.is_finished() {
+                assert!(
+                    Instant::now() < wait_limit,
+                    "retry sentinel 3 was never written"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(
+                feed.cookie_written(),
+                3,
+                "attempt 1 (2) must time out and write retry sentinel (3)"
+            );
+            // Release the parked watcher: retry sentinel 3 is sighted.
+            drop(resume);
+            drop(sighted);
+            assert_eq!(
+                waiting.join().unwrap(),
+                CookieOutcome::Seen,
+                "single retry must recover without collapsing"
+            );
+        });
+        assert!(
+            feed.rescan_record().is_empty(),
+            "recovered retry must not record CookieTimeout"
+        );
+        assert!(
+            feed.sync.state.lock().unwrap().cookie_timeout_at.is_none(),
+            "recovered retry must not start holdoff"
+        );
+    }
+
+    /// §6.7 cookie 1-retry: a persistent timeout tries exactly once more
+    /// within the same `timeout` budget, then collapses `CookieTimeout` and
+    /// starts the holdoff.
+    #[test]
+    fn a_persistent_cookie_timeout_retries_once_within_budget_then_collapses() {
+        let watched = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let root = watched.path().canonicalize().unwrap();
+        let feed = WorkspaceFeed::start(&root, fs::stable::FeedGen::default()).expect("watcher");
+
+        assert_eq!(
+            feed.cookie_barrier(
+                &elsewhere.path().canonicalize().unwrap(),
+                Duration::from_millis(120)
+            ),
+            CookieOutcome::Unproven
+        );
+        assert_eq!(
+            feed.cookie_written(),
+            2,
+            "persistent timeout must attempt once and retry exactly once"
+        );
+        assert_eq!(feed.rescan_record(), vec![RescanCause::CookieTimeout]);
+        assert!(feed.sync.state.lock().unwrap().cookie_timeout_at.is_some());
+    }
+
+    /// §6.7 cookie 1-retry: a concurrent feed loss during attempt 1 stops
+    /// immediately with no retry and no `CookieTimeout`.
+    #[test]
+    fn a_loss_during_first_attempt_skips_retry_and_cookie_timeout() {
+        let watched = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let root = watched.path().canonicalize().unwrap();
+        let elsewhere_root = elsewhere.path().canonicalize().unwrap();
+        let feed = WorkspaceFeed::start(&root, fs::stable::FeedGen::default()).expect("watcher");
+
+        std::thread::scope(|scope| {
+            let waiting =
+                scope.spawn(|| feed.cookie_barrier(&elsewhere_root, Duration::from_secs(10)));
+            let wait_limit = Instant::now() + Duration::from_secs(5);
+            while feed.cookie_written() < 1 && !waiting.is_finished() {
+                assert!(Instant::now() < wait_limit, "sentinel 1 never written");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            {
+                let mut s = feed.sync.state.lock().unwrap();
+                feed.sync.overflowed(&mut s, "test");
+            }
+            assert_eq!(waiting.join().unwrap(), CookieOutcome::Unproven);
+        });
+        assert_eq!(
+            feed.cookie_written(),
+            1,
+            "a feed loss during attempt 1 must not trigger a retry"
+        );
+        assert_eq!(feed.rescan_record(), vec![RescanCause::Overflow]);
+        assert!(feed.sync.state.lock().unwrap().cookie_timeout_at.is_none());
     }
 
     /// Apply, sweep rung: the memo is KEPT — the next observation re-verifies
