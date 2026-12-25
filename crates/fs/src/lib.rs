@@ -2424,8 +2424,7 @@ impl DomainCache {
         }
         // Movers are read in parallel across members (on a cold memo every
         // member is one). A refusal leaves the leaf memo as it was.
-        let (moved, gone) = self.read_moved(root, movers, law, trust, read_floor)?;
-        vanished.extend(gone);
+        let moved = self.read_moved(root, movers, law, trust, read_floor, &mut vanished)?;
         // The memo takes nothing of a pass whose rules the disk has left: the
         // members were chosen by the old ones and the config read by the new.
         if !scope_on_disk(root, scope) {
@@ -2495,8 +2494,8 @@ impl DomainCache {
     /// Read and hash every mover ([`read_movers`]) and keep the pass's
     /// counters exactly as the serial loop kept them: every mover up to and
     /// including the first refusal in sorted order counts as attempted. The
-    /// movers that were gone at their read ([`ObserveLaw::Moving`]) come
-    /// second.
+    /// movers that were gone at their read ([`ObserveLaw::Moving`]) join
+    /// `vanished`.
     fn read_moved(
         &mut self,
         root: &WorkspaceRoot,
@@ -2504,7 +2503,8 @@ impl DomainCache {
         law: ObserveLaw,
         trust: stable::TrustCtx,
         read_floor: usize,
-    ) -> Result<(Vec<(PathBuf, LeafSeen)>, Vec<PathBuf>), ObserveRefusal> {
+        vanished: &mut Vec<PathBuf>,
+    ) -> Result<Vec<(PathBuf, LeafSeen)>, ObserveRefusal> {
         let (reads, refusal) = read_movers(root, &movers, law, &self.feed, read_floor);
         let attempted = reads.len() + usize::from(refusal.is_some());
         for mover in &movers[..attempted] {
@@ -2515,10 +2515,9 @@ impl DomainCache {
             }
         }
         let mut moved = Vec::with_capacity(reads.len());
-        let mut gone = Vec::new();
         for (mover, read) in movers.into_iter().zip(reads) {
             let Some(read) = read else {
-                gone.push(mover.rel);
+                vanished.push(mover.rel);
                 continue;
             };
             if !read.settled {
@@ -2547,7 +2546,7 @@ impl DomainCache {
         }
         match refusal {
             Some(refusal) => Err(refusal),
-            None => Ok((moved, gone)),
+            None => Ok(moved),
         }
     }
 
