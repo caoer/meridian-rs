@@ -433,3 +433,32 @@ fn a_stop_ends_parked_requests_and_waits_out_a_commit() {
         stopped.join().unwrap();
     });
 }
+
+/// A hook that ran a child lands what it asked for after it, though its caller
+/// left while the child ran and another writer holds the lock.
+#[test]
+fn a_fire_whose_child_ran_lands_its_effects_though_its_caller_left() {
+    let tmp = TempDir::new().unwrap();
+    let ws = workspace(&tmp);
+    std::fs::write(ws.join("HOOKS.md"), "---\ncaps: [md.create]\n---\n\n# Hooks\n\n```starlark\ndeclare(on = \"Join\")\n\ndef run(event):\n    bash(cmd = \"touch started; until [ -e go ]; do sleep 0.05; done\")\n    create(path = \"born.md\", body = \"# Born\\n\")\n```\n^late\n").unwrap();
+    let server = RunningServer::start(test_config(&tmp)).unwrap();
+    let (mut c, c_in) = bound(server.socket_path(), &ws);
+    let root = fs::WorkspaceRoot(std::fs::canonicalize(&ws).unwrap());
+    send(
+        &mut c,
+        &json!({"id": 2, "op": "run", "invocation": "late", "targets": [{"page": "HOOKS.md", "block": "late", "mode": "fire", "input": {}}]}),
+    );
+    assert!(until(Duration::from_secs(30), || ws
+        .join("started")
+        .exists()));
+    drop((c, c_in)); // the caller leaves while the child runs
+    let busy = fs::WriteLock::acquire(&root).unwrap(); // another writer is in its commit
+    std::fs::write(ws.join("go"), "").unwrap();
+    std::thread::sleep(Duration::from_millis(1000));
+    drop(busy); // well inside the 10 s busy wait
+    assert!(
+        until(Duration::from_secs(15), || ws.join("born.md").exists()),
+        "child ran, its md effect was dropped: {:?}",
+        dropped(&ws)
+    );
+}
