@@ -1029,6 +1029,14 @@ fn refresh_before_ask(
         sleep_until_stopped(succession::WARM_RETRY, stop)?;
         return Ok(None);
     }
+    // Both daemons hold their watches until the handover, so the kernel's
+    // watch limit can stop this one's. The serving daemon has its own.
+    if let Some(workspace) = registry.unwatched() {
+        return Err(io::Error::other(format!(
+            "no file watcher could be started for {} (cause in the log above)",
+            workspace.display()
+        )));
+    }
     let warm = registry.warm_workspaces();
     let claimed = with_vanished(warm.clone(), &targets.vanished);
     let primed = with_vanished(
@@ -1564,7 +1572,7 @@ impl RunningServer {
     /// # Errors
     ///
     /// As [`RunningServer::start`]; a workspace the serving daemon holds warm
-    /// could not be warmed here; the serving daemon answered `busy`
+    /// could not be warmed here, or its file watcher did not start here; the serving daemon answered `busy`
     /// [`crate::succession::BUSY_TRIES`] times; or it does not speak
     /// `handover`. In each of those the serving daemon keeps serving. An
     /// error after the takeover committed leaves no daemon serving.
@@ -4439,6 +4447,55 @@ mod backoff_tests {
 /// Deterministic via the `pause_before_borrow` seam (the PR #9
 /// `pause_before_insert` precedent, disclosed): a real reap cannot be
 /// scheduled into the warm→borrow gap from outside the process.
+/// A successor whose watcher for a workspace did not start asks for nothing
+/// (`docs/wire-contract.md` §A.3, Watchers first).
+#[cfg(test)]
+mod successor_watcher_tests {
+    use super::{SucceedTargets, refresh_before_ask};
+    use crate::registry::Registry;
+    use crate::state::StateStore;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn a_successor_without_a_watcher_does_not_ask_for_the_handover() {
+        let home = tempfile::tempdir().unwrap();
+        let cache_root = home.path().join("cache");
+        let ws = home.path().join("ws");
+        std::fs::create_dir_all(&cache_root).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.md"), "# A\n").unwrap();
+        let ws = workspace::canonicalize(&ws).unwrap();
+        let registry = Arc::new(Registry::new(
+            StateStore::new(home.path().join("state.json")),
+            cache_root,
+            Vec::new(),
+        ));
+        let stop = AtomicBool::new(false);
+        let mut targets = SucceedTargets::default();
+        assert!(
+            refresh_before_ask(&registry, &mut targets, &stop)
+                .unwrap()
+                .is_some(),
+            "with nothing failed it asks"
+        );
+
+        registry.fail_feed(&ws);
+        let refused = refresh_before_ask(&registry, &mut targets, &stop)
+            .err()
+            .expect("a workspace without a watcher stops the ask");
+        assert!(refused.to_string().contains(&ws.display().to_string()));
+
+        std::fs::remove_dir_all(&ws).unwrap();
+        assert!(
+            refresh_before_ask(&registry, &mut targets, &stop)
+                .unwrap()
+                .is_some(),
+            "a workspace that is gone needs no watcher"
+        );
+    }
+}
+
 #[cfg(test)]
 mod recovery_class_truth_tests {
     use super::warm_engine_read;

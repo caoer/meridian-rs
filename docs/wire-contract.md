@@ -1504,6 +1504,11 @@ it is `mrd daemon`.
     blocking the whole succession. Any change landing after the commit and
     before subscriber redial therefore emits a frame (with intents) chaining
     directly from the pre-handover fingerprint.
+- **Watchers first.** Before every ask the successor holds a running file
+  watcher for each workspace it warmed whose directory exists. When one did not
+  start (both daemons hold their watches until the commit, so the kernel's
+  watch limit can refuse the second), it exits naming the workspace and the
+  resident keeps serving.
 - **Currency.** The successor's own event feed observes every write the
   resident answered, and its first currency pass per workspace proves it by
   cookie (merkle-spec §6.4). At every instant exactly one daemon reads

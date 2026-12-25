@@ -4193,6 +4193,17 @@ impl Registry {
         }
     }
 
+    /// A workspace on disk whose kernel watcher did not start here. Every read
+    /// of it walks the tree, and its memo is not kept across idle reaps.
+    pub(crate) fn unwatched(&self) -> Option<PathBuf> {
+        self.feeds
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .find(|(workspace, slot)| matches!(slot, FeedSlot::Failed) && workspace.is_dir())
+            .map(|(workspace, _)| workspace.clone())
+    }
+
     /// Test-only: this workspace's feed slot goes sticky `Failed`, as a
     /// watcher that never started leaves it.
     #[cfg(test)]
