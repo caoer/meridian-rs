@@ -1394,7 +1394,6 @@ impl WorkspaceFeed {
     /// standing doubt or holdoff still answers `Unproven` at once. Collapsing
     /// here would send every write door to the floor for the holdoff's width
     /// whenever a probe's short budget lost a race with delivery.
-    #[cfg(test)]
     pub(crate) fn cookie_probe(&self, workspace: &Path, timeout: Duration) -> CookieOutcome {
         self.counted(
             self.barrier(workspace, Path::new(COOKIE_DIR), timeout, false)

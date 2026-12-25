@@ -2314,6 +2314,7 @@ mod tests {
             effects: vec![],
             rescope: None,
             overflow: None,
+            replicated: false,
         }
     }
 

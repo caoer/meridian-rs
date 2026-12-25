@@ -65,6 +65,7 @@ fn computed_delta(
         effects: vec![],
         rescope: None,
         overflow: None,
+        replicated: false,
     }
 }
 
