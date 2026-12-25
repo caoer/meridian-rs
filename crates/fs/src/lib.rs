@@ -614,6 +614,9 @@ pub fn hash_domain_under(
     };
     let mut out = Vec::new();
     if kind.is_dir() {
+        if dir_excluded(domain, rel) {
+            return Ok(out);
+        }
         walk_domain_dir(&abs, rel, domain, &mut out, None)?;
         // The walk prunes from `rel` down; a rule on an ancestor is the
         // member's own answer.
@@ -623,6 +626,20 @@ pub fn hash_domain_under(
         out.push(rel.to_path_buf());
     }
     Ok(out)
+}
+
+fn dir_excluded(domain: &domain::Domain, rel: &Path) -> bool {
+    let mut prefix = PathBuf::new();
+    for comp in rel.components() {
+        let std::path::Component::Normal(seg) = comp else {
+            continue;
+        };
+        prefix.push(seg);
+        if domain::dot_segment(&seg.to_string_lossy()) || domain.prunes_dir(&prefix) {
+            return true;
+        }
+    }
+    false
 }
 
 /// [`hash_domain_under`]'s `.canvas` carrier analogue: every `.canvas` file at
@@ -645,6 +662,9 @@ pub fn canvas_domain_under(
     };
     let mut out = Vec::new();
     if kind.is_dir() {
+        if dir_excluded(domain, rel) {
+            return Ok(out);
+        }
         walk_extension_dir(&abs, rel, domain, "canvas", &mut out)?;
         out.retain(|member| domain.path_exclusion(member).is_none());
         out.sort();
