@@ -13,8 +13,6 @@
 //! quoting-only edit moves `node_rev` (the stored form changed) while the
 //! value plane holds still.
 
-use std::collections::BTreeMap;
-
 use duckdb::Connection;
 
 fn doc(raw: &str) -> std::sync::Arc<model::Document> {
@@ -46,7 +44,7 @@ fn scalar_i64(conn: &Connection, sql: &str) -> i64 {
 /// which measured every one of these arriving WITH its quote bytes.
 #[test]
 fn fleet_canonical_spellings_serve_decoded_values() {
-    let mut docs = BTreeMap::new();
+    let mut docs = model::Docs::new();
     docs.insert(
         "card.md".to_string(),
         doc("---\nowner: \"3f9a1c07\"\nparent: \"[[1ed98864]]\"\nstatus: doing\nnote: \"\"\nbare:\nnul: ~\nnulword: null\nsingle: 'it''s'\nmalformed: 'a' and 'b'\n---\n# H\n"),
@@ -79,7 +77,7 @@ fn fleet_canonical_spellings_serve_decoded_values() {
 /// matches fleet-canonical quoted data.
 #[test]
 fn record_pivot_predicate_matches_quoted_corpus() {
-    let mut docs = BTreeMap::new();
+    let mut docs = model::Docs::new();
     docs.insert(
         "t.md".to_string(),
         doc("---\ntype: \"task\"\nstatus: \"doing\"\nowner: \"3f9a1c07\"\n---\n# T\n"),
@@ -106,7 +104,7 @@ fn record_pivot_predicate_matches_quoted_corpus() {
 #[test]
 fn quoting_only_edit_moves_node_rev_not_value() {
     let quoted = {
-        let mut docs = BTreeMap::new();
+        let mut docs = model::Docs::new();
         docs.insert(
             "d.md".to_string(),
             doc("---\nowner: \"3f9a1c07\"\n---\n# H\n"),
@@ -120,7 +118,7 @@ fn quoting_only_edit_moves_node_rev_not_value() {
         .expect("quoted row")
     };
     let plain = {
-        let mut docs = BTreeMap::new();
+        let mut docs = model::Docs::new();
         docs.insert("d.md".to_string(), doc("---\nowner: 3f9a1c07\n---\n# H\n"));
         let conn = build(&docs);
         conn.query_row(
@@ -141,7 +139,7 @@ fn quoting_only_edit_moves_node_rev_not_value() {
 /// yields clean items, not quote-mangled fragments.
 #[test]
 fn quoted_flow_list_yields_clean_tag_rows() {
-    let mut docs = BTreeMap::new();
+    let mut docs = model::Docs::new();
     docs.insert(
         "q.md".to_string(),
         doc("---\ntags: \"[type/task, domain/x]\"\n---\n# H\n"),

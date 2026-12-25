@@ -3301,7 +3301,7 @@ fn serve_wire(
         Ok(op) => {
             // U7: dispatch call alone (after decode, before render).
             let sql_hash = match &op {
-                Op::Sql { query } => Some(view::store::query_hash(query)),
+                Op::Sql { query, .. } => Some(view::store::query_hash(query)),
                 _ => None,
             };
             let client_pid = peer.and_then(peer_pid);
@@ -3653,24 +3653,9 @@ fn dispatch_read(
         }
         // § A.11 corpus SQL — v3-only; the resident engine owns the cache
         // file and this daemon is its one append actor.
-        Op::Sql { query } if v3 => {
-            cold_gate_wire(registry, ws)?;
-            // The generation this call's own warm stands on, handed to the
-            // serve: its rows are the corpus as folded after this call was
-            // accepted (§ A.11, entry currency).
-            let (_, engine) = registry
-                .warm_generation(ws)
-                .map_err(|e| warm_err_to_wire(&e))?;
-            let client_pid = peer.and_then(peer_pid);
-            crate::sql_op::serve(
-                registry,
-                ws,
-                &engine,
-                &query,
-                &|| peer.is_some_and(caller_left),
-                client_pid,
-            )
-        }
+        Op::Sql { query, snapshot } if v3 => crate::sql_op::serve(
+            registry, ws, &query, snapshot, &|| peer.is_some_and(caller_left), peer.and_then(peer_pid),
+        ),
         // U20b §4.7 push channel. Arm here; convert after ack (`serve_conn`).
         // S2: stands behind the same bind + deny ceiling as composed reads.
         // No actor: delta stream is not actor-scoped (identities/revs/spans only).
@@ -4025,7 +4010,7 @@ fn resolve_cold(
         Box::new(err)
     })?;
     let mut index = model::CorpusIndex::new();
-    let mut docs = BTreeMap::new();
+    let mut docs = model::Docs::new();
     for rel in rels {
         let rel_str = rel.to_string_lossy().replace('\\', "/");
         if let Ok(doc) = fs::load(&root, &rel) {

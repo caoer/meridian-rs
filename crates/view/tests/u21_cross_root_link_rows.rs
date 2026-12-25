@@ -2,14 +2,12 @@
 //! NULL` — second clause stops resolved cross-root (`NULL` `dest_path` by FK) from
 //! reading as broken.
 
-use std::collections::BTreeMap;
-
 fn doc(raw: &str) -> std::sync::Arc<model::Document> {
     std::sync::Arc::new(model::build(raw.to_string(), syntax::parse(raw)))
 }
 
 fn fixture() -> (model::Docs, model::Docs) {
-    let mut ambient = BTreeMap::new();
+    let mut ambient = model::Docs::new();
     ambient.insert(
         "claim.md".to_owned(),
         doc("# Claim\n\n[[sessions:notes.md]]\n[[local.md]]\n[[nowhere.md]]\n"),
@@ -21,7 +19,7 @@ fn fixture() -> (model::Docs, model::Docs) {
         doc("# Ambient notes — the wrong one\n"),
     );
 
-    let mut sessions = BTreeMap::new();
+    let mut sessions = model::Docs::new();
     sessions.insert("notes.md".to_owned(), doc("# Notes — the sessions root\n"));
     (ambient, sessions)
 }
@@ -119,7 +117,7 @@ fn the_ambient_projection_is_unchanged_by_the_cross_root_columns() {
 /// the schema rather than in the projector's discipline.
 #[test]
 fn the_schema_refuses_an_inconsistent_destination() {
-    let docs = BTreeMap::new();
+    let docs = model::Docs::new();
     let conn = view::build_memory(&docs, &fold(&docs)).expect("view");
     conn.execute_batch("INSERT INTO doc VALUES ('claim.md','r',1,10);")
         .expect("doc row");

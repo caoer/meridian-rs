@@ -666,7 +666,7 @@ pub fn lock_pin_colors_rooted(
     corpus: &model::RootedCorpus<'_>,
     mounts: &addr::MountSet,
 ) -> Vec<PinColor> {
-    lock_pin_colors_rooted_with_sources(corpus, mounts, &BTreeMap::new())
+    lock_pin_colors_rooted_with_sources(corpus, mounts, &model::Docs::new())
 }
 
 /// [`lock_pin_colors_rooted`] over ADDITIONAL pin SOURCES — pages that hold
@@ -1175,7 +1175,7 @@ mod tests {
         let a_raw = format!("# A\n\ndraws from b\n\n{}\n", chain_block("b", &b_token));
         let a_token = live_token(&a_raw);
 
-        let mut docs = BTreeMap::new();
+        let mut docs = model::Docs::new();
         docs.insert("a.md".to_string(), doc(&a_raw));
         docs.insert("b.md".to_string(), doc(&b_raw));
         docs.insert("c.md".to_string(), doc(&c_raw));
@@ -1296,7 +1296,7 @@ mod tests {
             "# Y\n\ndraws from x\n\n{}\n",
             chain_block("x", &format!("fp1.span2.b3.{hex}"))
         ));
-        let mut docs = BTreeMap::new();
+        let mut docs = model::Docs::new();
         docs.insert("x.md".to_string(), x);
         docs.insert("y.md".to_string(), y);
 
@@ -1324,7 +1324,7 @@ mod tests {
             "# A\n\ndraws from a transcript\n\n{}\n",
             lock::render(&block)
         ));
-        let mut docs = BTreeMap::new();
+        let mut docs = model::Docs::new();
         docs.insert("a.md".to_string(), a);
 
         let report = walk(&docs, "a.md", Direction::Up, None).expect("walk");
@@ -1393,7 +1393,7 @@ mod tests {
             lock::render(&lock_block)
         );
 
-        let mut docs = BTreeMap::new();
+        let mut docs = model::Docs::new();
         docs.insert("effect.md".to_string(), doc(&effect));
         docs.insert(
             "sources/target-page.md".to_string(),
@@ -1440,7 +1440,7 @@ mod tests {
             "# Effect\n\ndraws from it\n\n{}\n",
             lock::render(&lock_block)
         );
-        let mut docs = BTreeMap::new();
+        let mut docs = model::Docs::new();
         docs.insert("effect.md".to_string(), doc(&effect));
         docs.insert("sources/target.md".to_string(), doc(target_raw));
         docs
@@ -1617,7 +1617,7 @@ mod tests {
 
         let mut lock_block = lock::Lock::new();
         lock_block.upsert_pin(pin_from_spelling("sources/vanished.md#^goal", &token));
-        let mut docs = BTreeMap::new();
+        let mut docs = model::Docs::new();
         docs.insert(
             "effect.md".to_string(),
             doc(&format!("# E\n\n{}\n", lock::render(&lock_block))),
@@ -1630,7 +1630,7 @@ mod tests {
     #[test]
     fn a_malformed_lock_renders_grey_not_absent() {
         let malformed = "# Effect\n\n```meridian-lock\nversion: 2\ngarbage here\n```\n";
-        let mut docs = BTreeMap::new();
+        let mut docs = model::Docs::new();
         docs.insert("effect.md".to_string(), doc(malformed));
 
         let entry = only_entry(&docs);
@@ -1660,7 +1660,7 @@ mod tests {
             ));
             l
         });
-        let mut docs = BTreeMap::new();
+        let mut docs = model::Docs::new();
         docs.insert(
             "effect.md".to_string(),
             doc(&format!("# Effect\n\n{block}\n\n{block}\n")),
@@ -1679,7 +1679,7 @@ mod tests {
     #[test]
     fn a_refusal_row_is_a_leaf_never_an_edge() {
         let malformed = "# Effect\n\n```meridian-lock\nversion: 2\ngarbage here\n```\n";
-        let mut docs = BTreeMap::new();
+        let mut docs = model::Docs::new();
         docs.insert("effect.md".to_string(), doc(malformed));
         docs.insert("sources/target.md".to_string(), doc("# T\n\nbody\n"));
 
@@ -1706,7 +1706,7 @@ mod tests {
         let token = live_token(target_raw);
 
         // Four pinning pages, one per arm, all pinning at the SAME live token.
-        let mut docs = BTreeMap::new();
+        let mut docs = model::Docs::new();
         docs.insert(
             "excluded-src.md".to_string(),
             doc(&format!(
@@ -1778,7 +1778,7 @@ mod tests {
     #[test]
     fn a_corpus_with_no_domain_colours_exactly_as_before() {
         let token = live_token("# Target\n\nbody v1\n");
-        let mut docs = BTreeMap::new();
+        let mut docs = model::Docs::new();
         docs.insert(
             "src.md".to_string(),
             doc(&format!(
@@ -1838,7 +1838,7 @@ mod tests {
     fn absence_family_corpus() -> model::Docs {
         let live_raw = "# Task\n\nbody v1\n";
         let token = live_token(live_raw);
-        let mut docs = BTreeMap::new();
+        let mut docs = model::Docs::new();
         let mut src = |name: &str, object: &str, segments: &[&str]| {
             docs.insert(
                 format!("{name}.md"),
@@ -1990,7 +1990,7 @@ mod tests {
     #[test]
     fn a_corpus_with_no_disk_never_mints_an_absence_it_did_not_measure() {
         let token = live_token("# Task\n\nbody v1\n");
-        let mut docs = BTreeMap::new();
+        let mut docs = model::Docs::new();
         docs.insert(
             "src.md".to_string(),
             doc(&format!("# S\n\n{}\n", chain_block("in-gone", &token))),

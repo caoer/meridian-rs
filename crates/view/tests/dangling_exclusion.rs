@@ -10,8 +10,6 @@
 //! `main.dangling` — because the DDL lives twice (schema.rs / store.rs) and a
 //! one-lane edit would fork the contract.
 
-use std::collections::BTreeMap;
-
 fn doc(raw: &str) -> std::sync::Arc<model::Document> {
     std::sync::Arc::new(model::build(raw.to_string(), syntax::parse(raw)))
 }
@@ -20,7 +18,7 @@ fn doc(raw: &str) -> std::sync::Arc<model::Document> {
 /// the injected probe stamps it `non-md`) and `nowhere` (a genuine typo — the
 /// probe answers `None`, the row keeps NULL).
 fn fixture() -> model::Docs {
-    let mut docs = BTreeMap::new();
+    let mut docs = model::Docs::new();
     docs.insert(
         "notes.md".to_owned(),
         doc("# Notes\n\n[[TAG-FILES.base]]\n[[nowhere]]\n"),

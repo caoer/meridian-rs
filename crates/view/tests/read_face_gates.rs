@@ -1,8 +1,6 @@
 //! C1 projection gates:
 //! - `gate_stale_projection` — `doc_rev` staleness triggers rebuild
 
-use std::collections::BTreeMap;
-
 use view::{open_board, stale_paths};
 
 fn doc(raw: &str) -> std::sync::Arc<model::Document> {
@@ -15,7 +13,7 @@ fn gate_stale_projection() {
     let subject_v1 = "# Subject\n\nThe reviewed claim body. ^claim\n";
     let subject_v2 = "# Subject\n\nThe body drifted. ^claim\n";
 
-    let mut docs_v1 = BTreeMap::new();
+    let mut docs_v1 = model::Docs::new();
     docs_v1.insert("subject.md".to_string(), doc(subject_v1));
     let conn = open_board(&docs_v1).expect("open board v1");
 
@@ -26,7 +24,7 @@ fn gate_stale_projection() {
         "a projection is not stale against the docs it was built from"
     );
 
-    let mut docs_v2 = BTreeMap::new();
+    let mut docs_v2 = model::Docs::new();
     docs_v2.insert("subject.md".to_string(), doc(subject_v2));
     let stale = stale_paths(&conn, &docs_v2).expect("stale check");
     assert_eq!(
@@ -58,7 +56,7 @@ fn gate_stale_projection() {
     );
 
     // An absent path is stale too (the projection cannot answer for it).
-    let mut docs_new = BTreeMap::new();
+    let mut docs_new = model::Docs::new();
     docs_new.insert("brand-new.md".to_string(), doc("# New\n"));
     assert_eq!(
         stale_paths(&conn2, &docs_new).expect("stale check"),

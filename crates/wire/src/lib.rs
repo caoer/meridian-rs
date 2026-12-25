@@ -886,6 +886,9 @@ pub enum Op {
         /// input silently drops all result sets but the last, so faces
         /// refuse it before the wire.
         query: String,
+        /// Allow committed rows to predate entry during contention.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        snapshot: bool,
     },
     /// v2 §4.7 integrity read: the current workspace root cursor + `seq`.
     /// Bare (both scope fields absent) is the world mint, byte-identical to
@@ -1769,6 +1772,9 @@ pub enum ResponseBody {
     /// the engine's message rides verbatim for the face's `SQL:` register).
     Sql {
         as_of_fingerprint: String,
+        /// A complete base walk supplied this query's entry sync.
+        #[serde(default)]
+        base_complete: bool,
         /// The post-result currency fingerprint; absent on UNVERIFIED.
         #[serde(skip_serializing_if = "Option::is_none")]
         live: Option<String>,

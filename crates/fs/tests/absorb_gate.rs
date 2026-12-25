@@ -40,7 +40,7 @@ fn workspace() -> (tempfile::TempDir, WorkspaceRoot) {
 fn prior<'a>(
     docs: &'a model::Docs,
     unserved: &'a BTreeMap<String, String>,
-    leaves: &'a BTreeMap<PathBuf, [u8; 32]>,
+    leaves: &'a model::Leaves,
 ) -> fs::CorpusPrior<'a> {
     fs::CorpusPrior {
         docs,
@@ -51,10 +51,7 @@ fn prior<'a>(
 }
 
 /// The movers from `prior` to `fresh`, as the memo hands them to a pass.
-fn delta(
-    prior: &BTreeMap<PathBuf, [u8; 32]>,
-    fresh: &BTreeMap<PathBuf, [u8; 32]>,
-) -> Vec<fs::LeafMove> {
+fn delta(prior: &model::Leaves, fresh: &model::Leaves) -> Vec<fs::LeafMove> {
     fs::leaf_delta(prior, fresh.iter().map(|(rel, digest)| (rel, *digest)))
 }
 
@@ -249,7 +246,7 @@ fn rebuild_carries_unmoved_documents_by_pointer() {
 /// too, where `a/b.md` sorts before `a-c.md` though `/` is the higher byte.
 #[test]
 fn leaf_delta_names_exactly_the_movers() {
-    let set = |rows: &[(&str, u8)]| -> BTreeMap<PathBuf, [u8; 32]> {
+    let set = |rows: &[(&str, u8)]| -> model::Leaves {
         rows.iter()
             .map(|(rel, n)| (PathBuf::from(rel), [*n; 32]))
             .collect()
@@ -269,7 +266,7 @@ fn leaf_delta_names_exactly_the_movers() {
         "an unmoved set has no movers"
     );
     assert_eq!(
-        delta(&BTreeMap::new(), &fresh).len(),
+        delta(&model::Leaves::new(), &fresh).len(),
         fresh.len(),
         "everything is added against an empty prior"
     );
@@ -281,22 +278,39 @@ fn leaf_delta_names_exactly_the_movers() {
 #[test]
 fn the_name_index_is_patched_for_movers_only() {
     let (_dir, root) = workspace();
-    for i in 0..32 {
+    for i in 0..256 {
         write(
             &root.0,
             &format!("n{i:02}.md"),
             format!("# N{i}\n").as_bytes(),
         );
     }
-    write(&root.0, "x/dup.md", b"---\naliases: [one]\n---\n# Dup\n");
+    write(
+        &root.0,
+        "x/dup.md",
+        b"---\naliases: [one, kept, kept]\n---\n# Dup\n",
+    );
     let (files, mut leaves, _) = fs::domain_snapshot_with_leaves(&root).expect("cold");
     let (index, mut docs, mut unserved) = fs::build_corpus(files);
     let mut index = Arc::new(index);
-    let steps: [(&str, Option<&[u8]>, usize); 4] = [
+    let steps: [(&str, Option<&[u8]>, usize); 5] = [
         ("n00.md", Some(b"# N0 edited\n"), 0),
-        ("y/dup.md", Some(b"# Dup two\n"), 1),
-        ("x/dup.md", Some(b"---\naliases: [two]\n---\n# Dup\n"), 1),
+        (
+            "y/dup.md",
+            Some(b"---\naliases: [kept]\n---\n# Dup two\n"),
+            1,
+        ),
+        (
+            "x/dup.md",
+            Some(b"---\naliases: [kept, two]\n---\n# Dup\n"),
+            1,
+        ),
         ("n01.md", None, 0),
+        (
+            "n01.md",
+            Some(b"---\naliases: [reborn]\n---\n# Restored\n"),
+            1,
+        ),
     ];
     for (rel, bytes, indexed) in steps {
         match bytes {
@@ -328,8 +342,29 @@ fn the_name_index_is_patched_for_movers_only() {
                 "{rel}: a content edit shares the prior index"
             );
         }
-        let (files, _, _) = fs::domain_snapshot_with_leaves(&root).expect("scratch");
-        let (scratch, _, _) = fs::build_corpus(files);
+        let (files, _, root_hash) = fs::domain_snapshot_with_leaves(&root).expect("scratch");
+        let (scratch, rebuilt, conditions) = fs::build_corpus(files);
+        assert_eq!(update.root, root_hash);
+        assert_eq!(update.unserved, conditions);
+        assert!(
+            update
+                .docs
+                .iter()
+                .map(|(p, d)| (p, &d.root.node_rev))
+                .eq(rebuilt.iter().map(|(p, d)| (p, &d.root.node_rev)))
+        );
+        assert_eq!(
+            docs["n00.md"].raw.as_str(),
+            if rel == "n00.md" {
+                "# N0\n"
+            } else {
+                "# N0 edited\n"
+            }
+        );
+        if rel == "x/dup.md" {
+            assert_eq!(index.linkpath_candidates("one"), ["x/dup.md"]);
+            assert_eq!(index.linkpath_candidates("two"), [] as [String; 0]);
+        }
         assert_eq!(
             *update.index, scratch,
             "{rel}: patched index equals from-scratch"

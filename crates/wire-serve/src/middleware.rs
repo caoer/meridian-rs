@@ -341,7 +341,7 @@ fn disk_docs(root: &fs::WorkspaceRoot) -> Result<model::Docs, String> {
     DISK_PARSE_COUNT.fetch_add(1, Ordering::SeqCst);
     let domain = fs::domain::Domain::load(root).map_err(|e| format!("domain load: {e}"))?;
     let rels = fs::hash_domain(root, &domain).map_err(|e| format!("domain walk: {e}"))?;
-    let mut docs = BTreeMap::new();
+    let mut docs = model::Docs::new();
     for rel in rels {
         let Some(rel_str) = rel.to_str() else {
             continue;

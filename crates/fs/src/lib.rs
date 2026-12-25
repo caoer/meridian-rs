@@ -2382,7 +2382,7 @@ impl DomainCache {
     /// on. A clone, so callers take it only on the rebuild path — never per
     /// currency pass (the hot path stays allocation-free).
     #[must_use]
-    pub fn leaf_digests(&self) -> BTreeMap<PathBuf, [u8; 32]> {
+    pub fn leaf_digests(&self) -> model::Leaves {
         self.leaves
             .iter()
             .map(|(rel, entry)| (rel.clone(), entry.digest))
@@ -2405,7 +2405,7 @@ impl DomainCache {
     /// with [`Self::overlay_root`] under one lock hold so the movers and the
     /// minted root describe the same set.
     #[must_use]
-    pub fn leaf_delta(&self, prior: &BTreeMap<PathBuf, [u8; 32]>) -> Vec<LeafMove> {
+    pub fn leaf_delta(&self, prior: &model::Leaves) -> Vec<LeafMove> {
         leaf_delta(
             prior,
             self.leaves.iter().map(|(rel, entry)| (rel, entry.digest)),
@@ -3974,7 +3974,7 @@ pub fn file_scope_token(root: &WorkspaceRoot, scope: &Path) -> io::Result<Option
 /// I/O failure loading the domain config, traversing the root, or reading a file.
 pub fn domain_snapshot_with_leaves(
     root: &WorkspaceRoot,
-) -> io::Result<(DomainFiles, BTreeMap<PathBuf, [u8; 32]>, model::MerkleRoot)> {
+) -> io::Result<(DomainFiles, model::Leaves, model::MerkleRoot)> {
     let listed = snapshot_listing(root, None)?;
     Ok((listed.files, listed.leaves, listed.root))
 }
@@ -4037,7 +4037,7 @@ pub fn excluded_markdown(root: &WorkspaceRoot) -> io::Result<Vec<ExcludedMarkdow
 /// fold to, and the scope that made them the members.
 struct ListedSnapshot {
     files: DomainFiles,
-    leaves: BTreeMap<PathBuf, [u8; 32]>,
+    leaves: model::Leaves,
     root: model::MerkleRoot,
     scope: domain::Scope,
 }
@@ -4062,7 +4062,7 @@ fn snapshot_listing(
     read.stop();
     let fold = timing::phase("snapshot.fold");
     let mut files = Vec::with_capacity(rels.len());
-    let mut leaves: BTreeMap<PathBuf, [u8; 32]> = BTreeMap::new();
+    let mut leaves = model::Leaves::new();
     for (rel, (bytes, digest)) in rels.iter().zip(members) {
         leaves.insert(rel.clone(), digest);
         if let Some(rel_str) = rel.to_str() {
@@ -4708,7 +4708,7 @@ pub struct CorpusUpdate<S = model::Docs> {
     /// The updated unserved map (non-UTF-8 CONTENT members).
     pub unserved: BTreeMap<String, String>,
     /// The leaf set the fold describes — the next pass's delta baseline.
-    pub leaves: BTreeMap<PathBuf, [u8; 32]>,
+    pub leaves: model::Leaves,
     /// The fold of `leaves` — what the engine is stamped with.
     pub root: model::MerkleRoot,
     /// Documents parsed by THIS pass (movers only) — the [`build_corpus`]
@@ -4733,9 +4733,9 @@ pub type LeafMove = (PathBuf, Option<[u8; 32]>);
 /// that `fresh` added, or that `fresh` lacks — by ONE ordered merge of the
 /// two sets (merkle-spec §6.8). Both sides iterate in `PathBuf` order, so
 /// equal members meet in lockstep: no per-member search, and only movers
-/// allocate. `fresh` must iterate in `PathBuf` order (a `BTreeMap` walk).
+/// allocate. `fresh` must iterate in `PathBuf` order.
 pub fn leaf_delta<'a>(
-    prior: &BTreeMap<PathBuf, [u8; 32]>,
+    prior: &model::Leaves,
     fresh: impl IntoIterator<Item = (&'a PathBuf, [u8; 32])>,
 ) -> Vec<LeafMove> {
     let mut moves = Vec::new();
@@ -4775,8 +4775,8 @@ pub fn leaf_delta<'a>(
 
 /// The documents an incremental pass ([`update_corpus_with`]) starts from
 /// and produces: one slot per served member, keyed by workspace-relative
-/// path. Cloning is the pass's one structural copy, so it must share each
-/// slot, never copy a document (merkle-spec §6.8). [`model::Docs`] is the
+/// path. A clone shares the ordered tree and the slots it carries
+/// across generations (merkle-spec §6.8). [`model::Docs`] is the
 /// eager map; a residency generation keeps sheddable slots instead.
 pub trait SlotMap: Clone {
     /// One member's slot.
@@ -4839,7 +4839,7 @@ pub struct CorpusPrior<'a, S = model::Docs> {
     /// The prior unserved map.
     pub unserved: &'a BTreeMap<String, String>,
     /// The leaf set the prior was built at.
-    pub leaves: &'a BTreeMap<PathBuf, [u8; 32]>,
+    pub leaves: &'a model::Leaves,
     /// The prior name index — a resident engine's. `None` (the §6.9 restored
     /// prior) builds the index from the final docs.
     pub index: Option<&'a Arc<model::CorpusIndex>>,
@@ -5002,10 +5002,11 @@ fn update_corpus_at<S: SlotMap>(
         if let Some(rel) = rel_str {
             unserved.remove(rel);
         }
-        leaves.remove(rel);
         diverged |= mover.diverged;
         if let Some(digest) = mover.digest {
             leaves.insert(rel.clone(), digest);
+        } else {
+            leaves.remove(rel);
         }
         // Non-UTF-8 NAME: integrity-covered, never servable — the leaf
         // alone is the whole member.
@@ -5214,24 +5215,24 @@ fn patch_index(
     was: Option<&[String]>,
     now: Option<&model::Document>,
 ) -> usize {
-    if let (Some(was), Some(now)) = (was, now)
-        && was == model::doc_aliases(now).as_slice()
-    {
-        return 0;
-    }
-    if was.is_none() && now.is_none() {
-        return 0;
-    }
-    let index = Arc::make_mut(index);
-    if let Some(was) = was {
-        index.remove_aliases(rel, was);
-    }
-    match now {
-        Some(now) => {
-            index.insert_ordered(rel, now);
+    match (was, now) {
+        (Some(was), Some(now)) => {
+            let aliases = model::doc_aliases(now);
+            if was == aliases {
+                return 0;
+            }
+            Arc::make_mut(index).replace_aliases(rel, was, aliases);
             1
         }
-        None => 0,
+        (None, Some(now)) => {
+            Arc::make_mut(index).insert_ordered(rel, now);
+            1
+        }
+        (Some(was), None) => {
+            Arc::make_mut(index).remove_aliases(rel, was);
+            0
+        }
+        (None, None) => 0,
     }
 }
 
@@ -9588,7 +9589,7 @@ mod update_corpus_parallel_tests {
         let moves: Vec<LeafMove> = (0..40)
             .map(|i| (PathBuf::from(member(i)), Some([0; 32])))
             .collect();
-        let (docs, unserved, leaves) = (model::Docs::new(), BTreeMap::new(), BTreeMap::new());
+        let (docs, unserved, leaves) = (model::Docs::new(), BTreeMap::new(), model::Leaves::new());
         let prior = CorpusPrior {
             docs: &docs,
             unserved: &unserved,

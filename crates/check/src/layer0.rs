@@ -654,7 +654,7 @@ mod tests {
     /// A corpus of one page, built the way `fs::build_corpus` builds one.
     fn corpus(path: &str, text: &str) -> model::Docs {
         let doc = model::build(text.to_string(), syntax::parse(text));
-        BTreeMap::from([(path.to_string(), std::sync::Arc::new(doc))])
+        model::Docs::from([(path.to_string(), std::sync::Arc::new(doc))])
     }
 
     /// A `meridian-lock` block carrying one R4 pin, in the canonical bytes the
@@ -692,7 +692,7 @@ mod tests {
     #[test]
     fn the_domain_grey_is_reported_while_a_blindness_grey_still_gates() {
         let root = WorkspaceRoot(PathBuf::from("/nonexistent"));
-        let docs = BTreeMap::new();
+        let docs = model::Docs::new();
 
         let unattested = pin_plane(
             &root,
@@ -739,7 +739,7 @@ mod tests {
     #[test]
     fn a_red_pin_is_a_finding_and_a_grey_pin_is_an_absence_of_evidence() {
         let root = WorkspaceRoot(PathBuf::from("/nonexistent"));
-        let docs = BTreeMap::new();
+        let docs = model::Docs::new();
 
         let red = pin_plane(
             &root,

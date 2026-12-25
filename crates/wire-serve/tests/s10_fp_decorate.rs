@@ -69,7 +69,7 @@ fn mint_pin(root: &fs::WorkspaceRoot) {
 
 /// Corpus the decoration builder reads (registry shape: every page + linkpath index).
 fn corpus(root: &fs::WorkspaceRoot) -> (model::CorpusIndex, model::Docs) {
-    let mut docs = BTreeMap::new();
+    let mut docs = model::Docs::new();
     let mut index = model::CorpusIndex::new();
     for rel in ["plan.md", "guide.md", "notes.md"] {
         let Ok(doc) = fs::load(root, std::path::Path::new(rel)) else {
