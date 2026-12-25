@@ -1450,7 +1450,6 @@ fn resolution_candidates(
     let mut candidates = BTreeSet::new();
     let mut alias_keys = BTreeSet::new();
     for key in keys {
-        let of_disk = on_disk.iter().filter(|path| names_page(&key, path));
         let of_index: Vec<String> = index
             .names
             .iter()
@@ -1458,7 +1457,11 @@ fn resolution_candidates(
             .cloned()
             .collect();
         index.load(&of_index);
-        let mut matching: BTreeSet<String> = of_disk.cloned().collect();
+        let mut matching: BTreeSet<String> = on_disk
+            .iter()
+            .filter(|path| names_page(&key, path))
+            .cloned()
+            .collect();
         // An alias answers only where no path does, and the two intervals may
         // differ on that.
         if matching.is_empty()
