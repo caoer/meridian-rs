@@ -494,6 +494,7 @@ fn observe_refusal(refusal: crate::ObserveRefusal) -> GuardError {
     match refusal {
         crate::ObserveRefusal::Io(e) => GuardError::Io(e),
         crate::ObserveRefusal::Symlink { count, first } => GuardError::Symlink { count, first },
+        crate::ObserveRefusal::ScopeMoved => GuardError::ConfigChanged,
     }
 }
 
