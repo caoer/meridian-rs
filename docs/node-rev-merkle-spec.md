@@ -805,7 +805,15 @@ engine-side.
   notes a fresh event loss under the memo lock so no sweep that started before
   the take can absorb it; the first full sweep started after the take observes
   every edit that arrived while the doubt was open and absorbs both losses in
-  one pass.
+  one pass. Likewise, when a cold memo (no observation baseline yet) takes
+  dirty paths, removed prefixes, or an unwatched look while its first unlocked
+  sweep is in flight, it notes a fresh event loss rather than forcing the cold
+  sweep to retry: the first sweep still commits and warms the memo, but guard
+  currency stays untrusted so the next pass runs one warm sweep and absorbs
+  every concurrent change. On a warm memo, comparing an unwatched directory
+  look (`enter_unlisted`) notes that directory as a concurrent prefix for any
+  in-flight unlocked sweep, so a file read by that sweep and deleted before
+  the look is never committed back as trusted.
 - **Idle re-check — suspicious-only, no timer.** Re-checks run only on a named
   doubt — a cause in the ladder above, a failed spot check (vouch failure), a
   cookie timeout, an outside edit of the domain config (§6.7) — and may ride a guard-path touch. Zero background
@@ -1944,11 +1952,15 @@ the named file directly from disk as `splice` does and resolves the candidate's
 definitions from disk. It needs neither a resident generation nor a currency
 pass, even when the named file itself changed (wire § A.3).
 
-**The cookie holdoff (posture, both doors).** A `CookieTimeout` collapse is
-sticky doubt until the next take, which converts it to a full sweep and clears
-it. Ruled posture: the barrier answers `Unproven` at once for `COOKIE_HOLDOFF`
-(60 s) and one probe per window re-tests the stream, so a dead watcher costs at
-most one timeout per window per workspace.
+**The cookie holdoff (posture, both doors).** Before declaring a
+`CookieTimeout`, a barrier (`doubt_on_timeout = true`) makes one retry within
+its `timeout` budget when the first attempt times out with no standing doubt,
+root loss, concurrent feed loss, or holdoff; the retry accepts sighting either
+the first or second sentinel once `losses` is unchanged. A `CookieTimeout`
+collapse is sticky doubt until the next take, which converts it to a full sweep
+and clears it. Ruled posture: the barrier answers `Unproven` at once for
+`COOKIE_HOLDOFF` (60 s) and one probe per window re-tests the stream, so a dead
+watcher costs at most one timeout per window per workspace.
 
 **Foreign domain-config edits collapse the vouch.** `meridian/domain.md`
 governs membership and version, and the overlay fold serves both from the last

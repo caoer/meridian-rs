@@ -1052,6 +1052,57 @@ fn a_subscriber_hears_a_watched_edit_when_unwatched_look_exceeds_detect_cadence(
     b.server.shutdown();
 }
 
+/// A file created in an unwatched directory, read by an unlocked floor sweep,
+/// and deleted before the sweep commits must not be vouched back after a
+/// barrier's look has already seen it gone.
+#[test]
+fn a_deleted_unwatched_file_does_not_return_through_a_running_sweep() {
+    let mut b = bench();
+    write(&b.ws, "late/ghost.md", "# T\n\nghost\n");
+    b.feed.rescan(crate::feed::RescanCause::MissedEvent);
+
+    let (arrived_tx, arrived) = std::sync::mpsc::channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    *b.server.registry.pause_in_floor_sweep.lock().unwrap() =
+        Some((b.ws.clone(), arrived_tx, release_rx));
+    let reg = Arc::clone(&b.server.registry);
+    let ws = b.ws.clone();
+    let sweep = std::thread::spawn(move || {
+        reg.currency_refresh(&ws, crate::registry::DOOR_COOKIE_TIMEOUT)
+            .unwrap()
+    });
+    arrived.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    std::fs::remove_file(b.ws.join("late/ghost.md")).unwrap();
+    assert_eq!(
+        b.feed
+            .cookie_barrier(&b.ws, crate::registry::DOOR_COOKIE_TIMEOUT),
+        crate::feed::CookieOutcome::Seen
+    );
+    drop(b.server.registry.domain_cache(&b.ws));
+
+    release.send(()).unwrap();
+    let (root, _) = sweep.join().unwrap();
+
+    let disk = fs::domain_snapshot(&fs::WorkspaceRoot(b.ws.clone()))
+        .unwrap()
+        .1;
+    assert_eq!(
+        root, disk,
+        "the sweep commit must not restore an unwatched file a look already saw deleted"
+    );
+    assert_eq!(
+        b.server
+            .registry
+            .currency_refresh(&b.ws, crate::registry::DOOR_COOKIE_TIMEOUT)
+            .unwrap()
+            .0,
+        disk
+    );
+    assert_eq!(b.conn.docs(), json!([["a/one.md"], ["late/x.md"]]));
+    b.server.shutdown();
+}
+
 /// A pipe at `meridian/domain.md` must not hang daemon readers (`fingerprint`).
 #[test]
 fn a_pipe_as_the_domain_config_holds_no_reader() {
