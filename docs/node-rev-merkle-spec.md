@@ -414,6 +414,8 @@ cached 32-byte fold, a dirty bit, a `last_seq` stamp (§6.3).
   overlays folds `root_after` and then reads each member it wrote again
   (`feed::apply`): the chain and the journal keep the commit's leaf, the memo
   ends on the file's, and the detector tells the newer write in its own frame.
+  Bytes put back as they stood before the commit are the exception: the
+  detector's baseline is still at that root, so no frame tells them.
   A newer domain config is not folded as a leaf: it notes a loss (§6.7).
   The cost is one read of the page.
 - **Write doors ride the same `DomainCache` the feed patches.** The daemon

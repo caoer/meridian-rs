@@ -133,19 +133,14 @@ impl DeltaSink for RingSink<'_> {
             },
             None => None,
         };
-        let (root_after, rescoped) = match overlaid_root(
-            self.registry,
-            root,
-            cache,
-            facts,
-            receipt_after.as_ref(),
-        ) {
-            Ok(r) => r,
-            Err(e) => {
-                timing::say!("registry: run delta mint (commit overlay): {e}");
-                return;
-            }
-        };
+        let (root_after, rescoped) =
+            match overlaid_root(self.registry, root, cache, facts, receipt_after.as_ref()) {
+                Ok(r) => r,
+                Err(e) => {
+                    timing::say!("registry: run delta mint (commit overlay): {e}");
+                    return;
+                }
+            };
         let root_before = Root(facts.root_before.0.clone());
         // No root advance, no Delta (§7.1), unless the rules moved and no leaf
         // with them: the frame tells that (§ A.9).
