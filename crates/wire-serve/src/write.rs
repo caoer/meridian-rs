@@ -6792,7 +6792,7 @@ fn absorb_live_leaf(
         }),
         LivePath::AbsentOrExcluded | LivePath::Unprobed => None,
     };
-    if path.0 != fs::domain::DOMAIN_CONFIG_PATH && memo.overlay_scope().is_ok() {
+    if memo.overlay_scope().is_ok() {
         match (
             kind,
             live.as_ref().map(|leaf| leaf.digest),
