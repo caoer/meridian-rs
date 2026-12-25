@@ -630,6 +630,132 @@ fn a_directory_whose_create_overflowed_the_queue_serves_the_disk() {
     b.server.shutdown();
 }
 
+fn every_directory_watched(b: &mut Bench) {
+    b.feed.set_fail_adds_max_watches(false);
+    b.feed.set_rearm_every(Duration::ZERO);
+    until("every directory to be watched", || {
+        b.conn.world();
+        b.feed.incomplete_watch_count() == 0
+    });
+}
+
+fn exchange(ws: &Path, a: &str, b: &str) {
+    let [a, b] = [a, b].map(|rel| {
+        std::ffi::CString::new(ws.join(rel).into_os_string().into_encoded_bytes()).unwrap()
+    });
+    // SAFETY: both are NUL-terminated path strings that outlive the call.
+    let rc = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            a.as_ptr(),
+            libc::AT_FDCWD,
+            b.as_ptr(),
+            libc::RENAME_EXCHANGE,
+        )
+    };
+    assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+}
+
+/// An exchange names `b` as arrived and then as departed. Where one read of the
+/// queue ends between the two, the departure is read after `b` was armed.
+#[test]
+fn exchanged_directories_keep_their_watches() {
+    const PAIRS: usize = 40;
+    let mut b = bench();
+    for n in 0..PAIRS {
+        for dir in ["a", "b"] {
+            std::fs::create_dir(b.ws.join(format!("{dir}{n}"))).unwrap();
+            write(&b.ws, &format!("{dir}{n}/x.md"), &format!("# T\n\n{dir}\n"));
+        }
+    }
+    every_directory_watched(&mut b);
+    while_the_watcher_waits(&b, |ws| {
+        for n in 0..PAIRS {
+            exchange(ws, &format!("a{n}"), &format!("b{n}"));
+            // 5 events of 32 bytes a round against 32 in a read: the reads end
+            // at every place in a round.
+            std::fs::create_dir(ws.join(format!(".f{n}"))).unwrap();
+        }
+    });
+    b.conn.world();
+    let mut unseen = Vec::new();
+    for n in 0..PAIRS {
+        for dir in ["a", "b"] {
+            let rel = format!("{dir}{n}/x.md");
+            let before = b.conn.world();
+            write(&b.ws, &rel, "# T\n\nedited after the exchange\n");
+            if b.conn.world() == before {
+                unseen.push(rel);
+            }
+        }
+    }
+    assert_eq!(unseen, Vec::<String>::new(), "edits no answer saw");
+    b.server.shutdown();
+}
+
+/// Behind an overflow wait a change of the root's metadata, which arms the
+/// whole tree at once, and an older removal of `p`. The `p` made after it, its
+/// create lost, is armed by then and must stay so.
+#[test]
+fn a_removal_older_than_the_walk_after_an_overflow_drops_no_watch() {
+    let mut b = bench();
+    std::fs::create_dir(b.ws.join("p")).unwrap();
+    every_directory_watched(&mut b);
+    let slots: usize = std::fs::read_to_string("/proc/sys/fs/inotify/max_queued_events")
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // Two files in turn, so the kernel merges no two events.
+    let mut files =
+        ["a/f.txt", "a/g.txt"].map(|rel| std::fs::File::create(b.ws.join(rel)).unwrap());
+    let mut events = |count: usize| {
+        for n in 0..count {
+            files[n % 2].write_all(b"x").unwrap();
+        }
+    };
+    let barrier = || {
+        let (feed, ws) = (Arc::clone(&b.feed), b.ws.clone());
+        std::thread::spawn(move || feed.cookie_barrier(&ws, Duration::from_secs(60)))
+    };
+
+    let (sighted, resume) = b.feed.park_after_sightings();
+    let first = barrier();
+    let serial = sighted.recv().unwrap();
+    // Read before the second stop, which leaves these slots free there.
+    events(200);
+    let second = barrier();
+    until("the second sentinel", || b.feed.cookie_written() > serial);
+    events(slots + 1);
+    resume.send(()).unwrap();
+    sighted.recv().unwrap();
+    let mode = std::fs::metadata(&b.ws).unwrap().permissions();
+    std::fs::set_permissions(&b.ws, mode).unwrap();
+    events(40); // the removal comes in a later read than the change above
+    std::fs::remove_dir(b.ws.join("p")).unwrap();
+    events(400);
+    std::fs::create_dir(b.ws.join("p")).unwrap();
+    write(&b.ws, "p/x.md", "# T\n\nversion one\n");
+    drop(resume);
+    drop(sighted);
+    first.join().unwrap();
+    second.join().unwrap();
+
+    until("the feed to vouch again", || {
+        let pass = b
+            .server
+            .registry
+            .currency_refresh(&b.ws, Duration::from_secs(5));
+        pass.unwrap().1
+    });
+    for body in ["version two", "version three"] {
+        let before = b.conn.world();
+        write(&b.ws, "p/x.md", &format!("# T\n\n{body}\n"));
+        assert_ne!(b.conn.world(), before, "{body} moves the world");
+    }
+    b.server.shutdown();
+}
+
 /// The watch comes back on its own once the kernel admits one, and what
 /// changed up to that moment is not lost.
 #[test]
