@@ -123,11 +123,12 @@ fn member_refusal(fault: &MemberFault) -> CommitLeg {
 /// variant — the trace embeds the §4.4 splice response verbatim, and one
 /// commit-fact shape means the wire types stay untouched. Error frames stay
 /// typed and leave through the ordinary v2/v3 renderer.
-pub(crate) fn serve_line(
+pub(crate) fn serve_line_with_peer(
     registry: &Registry,
     attached: Option<&Path>,
     obj: &Map<String, Value>,
     rev: Rev,
+    peer_pid: Option<u32>,
 ) -> String {
     let id = obj.get("id").and_then(Value::as_u64);
     // The slow-op ledger (`docs/run-plane.md` § The slow-op line), opened
@@ -190,7 +191,17 @@ pub(crate) fn serve_line(
     };
     let result = serve(registry, ws, &request);
     let elapsed = started.elapsed();
-    crate::server::log_slow_op("script", elapsed, Some(ws), &ledger);
+    crate::server::log_slow_op_with_meta(
+        "script",
+        elapsed,
+        Some(ws),
+        &ledger,
+        crate::server::SlowOpMeta {
+            peer_pid,
+            query_hash: None,
+            actor: request.actor.as_deref().filter(|s| !s.is_empty()),
+        },
+    );
     match result {
         Ok(trace) => {
             let body = serde_json::to_value(&trace).expect("a ScriptTrace serializes");

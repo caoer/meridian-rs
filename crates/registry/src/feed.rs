@@ -1804,6 +1804,10 @@ impl FeedState {
                         self.exclusion.mark_dirty(child);
                     }
                     for child in &entries.other_files {
+                        if child == Path::new(fs::domain::CONFIG_FILE_NAME) {
+                            self.collapse(RescanCause::DomainConfig);
+                            return;
+                        }
                         if is_base_candidate(child) {
                             self.base.mark_dirty(child);
                         }
@@ -1823,6 +1827,10 @@ impl FeedState {
         }
 
         self.admit_non_dir_planes(rel, kind, disk);
+        if rel == Path::new(fs::domain::CONFIG_FILE_NAME) {
+            self.collapse(RescanCause::DomainConfig);
+            return;
+        }
         if member_candidate(rel) {
             self.insert(rel);
         } else if matches!(disk, DiskState::Unreadable) && !matches!(kind, EventKind::Remove(_)) {

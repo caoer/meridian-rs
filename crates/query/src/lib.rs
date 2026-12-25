@@ -891,4 +891,61 @@ mod tests {
             "the ^block-id link is never a rename edit: {backlink_news:?}"
         );
     }
+
+    #[test]
+    fn ambient_referrer_bloom_indexes_wikilinks_frontmatter_and_ambient_lock_pins() {
+        let mut l = lock::Lock::new();
+        l.upsert_pin(lock::PinEntry::new(
+            "area/target-note",
+            "rev1",
+            lock::Selector::Path(Vec::new()),
+            "b3:0000",
+        ));
+        l.upsert_pin(lock::PinEntry::new(
+            "sessions:remote-only",
+            "rev2",
+            lock::Selector::Path(Vec::new()),
+            "b3:0000",
+        ));
+        let raw = format!(
+            "---\nowner: \"[[FmTarget]]\"\n---\n# Page\nSee [[BodyLink]] and ![[Sub/EmbedNote]].\n\n{}\n",
+            lock::render(&l)
+        );
+        let doc = model::build(raw.clone(), syntax::parse(&raw));
+        let bloom = ambient_referrer_bloom(&doc);
+        for key in [
+            "fmtarget",
+            "bodylink",
+            "sub/embednote",
+            "embednote",
+            "area/target-note",
+            "target-note",
+        ] {
+            let masks = model::catalog::LinkBloom::masks_for_keys([key]);
+            assert!(
+                bloom.might_contain_any(&masks),
+                "ambient_referrer_bloom must match key {key}"
+            );
+        }
+        // Rooted `sessions:remote-only` pin is cross-root and skipped.
+        let rooted_only = format!(
+            "# Rooted\n\n{}\n",
+            lock::render(&{
+                let mut rl = lock::Lock::new();
+                rl.upsert_pin(lock::PinEntry::new(
+                    "sessions:remote-only",
+                    "rev2",
+                    lock::Selector::Path(Vec::new()),
+                    "b3:0000",
+                ));
+                rl
+            })
+        );
+        let rooted_doc = model::build(rooted_only.clone(), syntax::parse(&rooted_only));
+        assert_eq!(
+            ambient_referrer_bloom(&rooted_doc),
+            model::catalog::LinkBloom::default(),
+            "cross-root pins must not enter ambient bloom"
+        );
+    }
 }

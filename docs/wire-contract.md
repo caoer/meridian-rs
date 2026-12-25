@@ -855,7 +855,7 @@ Every error frame carries `code` + `recovery` from the closed six-class enum. Ea
 | `fix` | your request is wrong; change it | `bad_request`, `unknown_op`, `bad_path`, `no_match`, `not_unique`, `would_corrupt{family,lost?,cause?,target?}`, `ambiguous_ref{candidates}`, `remove_refused{referrers}` (§ A.3 — unlink the named referrers, then resend), `scope_does_not_cover{uncovered}` (§5.5 — the extra names the uncovered target set; §5.7's arm mints it with `scope` alone), `scope_unresolved` (§5.6) |
 | `env` | the world outside the workspace is wrong | `file_not_found`, `io_error{cause}`, `invalid_utf8{path,message}`, `daemon_only`, `mount_table_invalid{path,message}` |
 | `refresh` | your picture of a node is stale; re-read one thing | `cas_mismatch{expected,actual}`, `ref_not_found{stage,dest?}` |
-| `retry` | transient; same request may succeed | `lock_timeout`, `workspace_busy`, `stale_view{required,as_of_fingerprint,live_fingerprint}`, `corpus_warming` (§3.2 — the drawer is rebuilding after a cold start) |
+| `retry` | transient; same request may succeed | `lock_timeout`, `workspace_busy`, `stale_view{required,as_of_fingerprint,live_fingerprint}`, `corpus_warming` (§3.2 — the drawer is rebuilding after a cold start), `corpus_race` (corpus moved during warm) |
 | `resync` | your picture of the world is stale; re-plan | `fingerprint_mismatch{expected,actual,scope?}`, `fingerprint_unknown`, `fingerprint_version_retired` (§5.7, §12.3 — re-mint at the same scope), `fingerprint_version_unsupported` (§5.7 — the family is newer than the serving law) |
 | `respawn` | the channel itself is broken | `bad_frame`, `unsupported_proto`, `internal` |
 
@@ -1924,7 +1924,8 @@ guarded put):**
   `file_not_found` (env) · `bad_path` (fix — escapes the workspace) ·
   `corpus_warming` (retry — §3.2 cold gate) · `workspace_busy` (retry —
   contention or bounded resident drift retries exhausted) · `corpus_race`
-  (retry — corpus moved during warm) · `io_error{cause}` (env — retained-member
+  (retry — corpus moved during warm) · `invalid_utf8{path,message}` (env —
+  non-UTF-8 target or domain config) · `io_error{cause}` (env — retained-member
   or filesystem I/O fault). The
   armed-plane gate runs over the death's before-state (`ChangeOp::Remove`) as
   at every door; the index-integrity floor (the armed index and once-armed

@@ -583,16 +583,6 @@ impl WorkspaceEngine {
         }
     }
 
-    /// In-memory document map for eager generations; `None` when bodies are
-    /// residency-managed on disk.
-    #[must_use]
-    pub(crate) fn eager_docs(&self) -> Option<&model::Docs> {
-        match &self.bodies {
-            Bodies::Eager(docs, _) => Some(docs),
-            Bodies::Resident(..) => None,
-        }
-    }
-
     /// Candidate source paths whose ambient wikilinks, embeds, frontmatter
     /// wikilinks, or `meridian-lock` pins may resolve to a target described by
     /// `masks` (using the residency slot's inline [`model::catalog::LinkBloom`]

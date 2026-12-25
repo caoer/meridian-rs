@@ -2555,12 +2555,23 @@ impl DomainCache {
             }
             journal.scope = scope.clone();
         }
+        let domain_changed = self
+            .scope_seen
+            .as_ref()
+            .is_none_or(|old| old.domain != scope.domain);
         let changed = self.scope_seen.as_ref() != Some(&scope) || !departed.is_empty();
         self.scope_seen = Some(scope);
         if changed {
             self.served = None;
             self.membership_seq += 1;
             self.mut_seq += 1;
+            if domain_changed {
+                // `overlay_membership` drops departed leaves without walking
+                // disk for newly admitted files; note loss so `guard_currency()`
+                // drops to Untrusted and the next observation runs one floor
+                // sweep to discover newly admitted members.
+                self.feed_gen().note_loss("domain_config");
+            }
         } else {
             self.note_concurrent_membership();
         }

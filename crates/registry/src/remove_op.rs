@@ -42,6 +42,10 @@ const MAX_REMOVE_ATTEMPTS: usize = 4;
 /// before releasing the flock and re-warming outside the lock.
 const MAX_DRIFT_FILES: usize = 64;
 
+/// Maximum cumulative bytes read from drifted files under `.meridian/write.lock`
+/// before releasing the flock and re-warming outside the lock.
+const MAX_DRIFT_BYTES: usize = 4 << 20;
+
 /// Pre-computed unlocked inbound-referrer scan for one target path against one
 /// immutable [`WorkspaceEngine`] generation.
 struct CheckedReferrers {
@@ -98,7 +102,9 @@ fn serve_inner(
         let cache = write_door_memo(registry, ws)?;
         let plane = crate::ring::DoorPlane::new(registry, &ws_root, &ring, &cache);
         let unvouched = Cell::new(false);
-        let observe = || observe_for_remove(registry, ws, &cache, &plane, &unvouched);
+        let final_attempt = attempt + 1 == MAX_REMOVE_ATTEMPTS;
+        let observe =
+            || observe_for_remove(registry, ws, &cache, &plane, &unvouched, final_attempt);
         let observed_unvouched = || unvouched.get();
         let verify = |root: &fs::WorkspaceRoot,
                       door_cache: &WriteCache,
@@ -141,31 +147,35 @@ fn serve_inner(
 }
 
 /// Flock-held currency observation for `Op::Remove`:
-/// - On an ordered live feed (`inotify` / FSEvents helper), vouch via
-///   [`Registry::door_observation_vouched`] (cookie barrier + `apply_pending`,
-///   no full-corpus floor walk under `.meridian/write.lock`). If the feed is in
-///   doubt or timed out, mark `unvouched = true` so `remove_with_guard`
-///   releases `.meridian/write.lock` immediately (`DriftRetry`) and the outer
-///   loop re-warms outside the lock.
-/// - Without an ordered live feed, run [`DoorPlane::observe`] so disk state is
-///   still observed rather than spinning forever.
+/// - On an ordered live feed (`inotify` / FSEvents helper) on non-final
+///   attempts, vouch via [`Registry::door_observation_vouched`] capped at
+///   [`crate::ring::DETECT_CADENCE`] (cookie barrier + `apply_pending`, no
+///   full-corpus floor walk under `.meridian/write.lock`). If the feed is in
+///   doubt or timed out, mark `unvouched = true` and return immediately
+///   WITHOUT calling `plane.chain_head()` so `remove_with_guard` drops
+///   `.meridian/write.lock` at once (`DriftRetry`) and re-warms outside it.
+/// - Without an ordered live feed — or on `final_attempt` so standing
+///   unvouchable states (`COOKIE_HOLDOFF`, `Calibration::Unavailable`, blocked
+///   `.meridian/cookies`) never brick `Op::Remove` — run [`DoorPlane::observe`].
 fn observe_for_remove(
     registry: &Registry,
     ws: &Path,
     cache: &std::sync::Arc<std::sync::Mutex<fs::DomainCache>>,
     plane: &crate::ring::DoorPlane<'_>,
     unvouched: &Cell<bool>,
+    final_attempt: bool,
 ) -> std::io::Result<model::MerkleRoot> {
-    if registry.has_ordered_live_feed(ws) {
+    let use_vouched = !final_attempt && registry.has_ordered_live_feed(ws);
+    if use_vouched {
         if registry
-            .door_observation_vouched(ws, cache, DOOR_COOKIE_TIMEOUT)
+            .door_observation_vouched(ws, cache, crate::ring::DETECT_CADENCE)
             .is_some()
         {
             unvouched.set(false);
             plane.chain_head()
         } else {
             unvouched.set(true);
-            plane.chain_head()
+            Ok(model::MerkleRoot(String::new()))
         }
     } else {
         unvouched.set(false);
@@ -251,6 +261,44 @@ fn path_collides_with_keys(rel_str: &str, target_keys: &BTreeSet<String>) -> boo
         .any(|k| model::catalog::path_matches_qualified_key(rel_str, k))
 }
 
+enum DriftSnapshot {
+    Clean,
+    Retry,
+    Moves(Vec<(PathBuf, Option<[u8; 32]>)>),
+}
+
+/// Under one bounded memo hold, check live domain rules (covering both
+/// `meridian/domain.md` and non-markdown `mdfs_config.yaml`) against
+/// `memo.overlay_scope()` and collect `leaf_delta` when `root_before` moved
+/// past `engine.at_fingerprint`.
+fn snapshot_drift_under_lock(
+    root: &fs::WorkspaceRoot,
+    door_cache: &WriteCache,
+    engine: &WorkspaceEngine,
+    root_before: &Root,
+) -> Result<DriftSnapshot, Box<ErrorBody>> {
+    let live_scope = fs::domain::Scope::load(root).map_err(|e| warm_err_to_wire(&e))?;
+    let mut memo =
+        fs::lock_within(door_cache, Some(DOOR_COOKIE_TIMEOUT)).map_err(|e| warm_err_to_wire(&e))?;
+    if memo
+        .overlay_scope()
+        .is_ok_and(|seen| seen.domain != live_scope.domain)
+    {
+        memo.feed_gen().note_loss("domain_config");
+        return Ok(DriftSnapshot::Retry);
+    }
+    if root_before.0 == engine.at_fingerprint.0 {
+        return Ok(DriftSnapshot::Clean);
+    }
+    let Ok(memo_root) = memo.overlay_root() else {
+        return Ok(DriftSnapshot::Retry);
+    };
+    if memo_root.0 != root_before.0 {
+        return Ok(DriftSnapshot::Retry);
+    }
+    Ok(DriftSnapshot::Moves(memo.leaf_delta(&engine.leaves)))
+}
+
 /// Flock-held verification against a vouched `root_before`.
 fn verify_under_lock(
     root: &fs::WorkspaceRoot,
@@ -269,25 +317,15 @@ fn verify_under_lock(
     // `if_file_rev` CAS).
     let target_keys = collect_target_keys(target, &model::doc_aliases(before_doc));
 
-    if root_before.0 == engine.at_fingerprint.0 {
-        if checked.target_in_engine && target_keys != checked.target_keys {
-            return Ok(ReferrerCheck::DriftRetry);
+    let moves = match snapshot_drift_under_lock(root, door_cache, engine, root_before)? {
+        DriftSnapshot::Retry => return Ok(ReferrerCheck::DriftRetry),
+        DriftSnapshot::Clean => {
+            if checked.target_in_engine && target_keys != checked.target_keys {
+                return Ok(ReferrerCheck::DriftRetry);
+            }
+            return Ok(ReferrerCheck::Ready(into_referrers(checked.counts.clone())));
         }
-        return Ok(ReferrerCheck::Ready(into_referrers(checked.counts.clone())));
-    }
-
-    // Collect the exact movers between `engine.leaves` and `door_cache` at
-    // `root_before` under one bounded memo hold.
-    let moves = {
-        let mut memo = fs::lock_within(door_cache, Some(DOOR_COOKIE_TIMEOUT))
-            .map_err(|e| warm_err_to_wire(&e))?;
-        let Ok(memo_root) = memo.overlay_root() else {
-            return Ok(ReferrerCheck::DriftRetry);
-        };
-        if memo_root.0 != root_before.0 {
-            return Ok(ReferrerCheck::DriftRetry);
-        }
-        memo.leaf_delta(&engine.leaves)
+        DriftSnapshot::Moves(moves) => moves,
     };
 
     // Domain-config or scope-only drift can admit new hash-domain members
@@ -346,7 +384,8 @@ fn apply_drifted_moves(
     moves: Vec<(PathBuf, Option<[u8; 32]>)>,
 ) -> Result<ReferrerCheck, Box<ErrorBody>> {
     let mut moved_paths: BTreeSet<String> = BTreeSet::new();
-    let mut updated_docs: Vec<(String, model::Document)> = Vec::new();
+    let mut new_counts: ReferrerCounts = ReferrerCounts::new();
+    let mut total_bytes: usize = 0;
     for (rel, digest_opt) in moves {
         let Some(rel_str) = rel.to_str() else {
             continue;
@@ -359,6 +398,9 @@ fn apply_drifted_moves(
         let bytes = match fs::read_member_nofollow(&root.0, &rel) {
             Ok(Some(bytes)) => bytes,
             Ok(None) => return Ok(ReferrerCheck::DriftRetry),
+            Err(err) if err.kind() == std::io::ErrorKind::IsADirectory => {
+                return Ok(ReferrerCheck::DriftRetry);
+            }
             Err(err) => {
                 let mut body = ErrorBody::new(ErrorCode::IoError);
                 body.path = Some(wire::Path(rel_str.to_owned()));
@@ -366,6 +408,10 @@ fn apply_drifted_moves(
                 return Err(Box::new(body));
             }
         };
+        total_bytes = total_bytes.saturating_add(bytes.len());
+        if total_bytes > MAX_DRIFT_BYTES {
+            return Ok(ReferrerCheck::DriftRetry);
+        }
         if model::leaf_digest(&bytes) != expected_digest {
             return Ok(ReferrerCheck::DriftRetry);
         }
@@ -380,7 +426,7 @@ fn apply_drifted_moves(
         {
             return Ok(ReferrerCheck::DriftRetry);
         }
-        updated_docs.push((rel_str.to_owned(), doc));
+        add_doc_referrers(&engine.index, rel_str, &doc, target, &mut new_counts);
     }
 
     let mut merged: ReferrerCounts = checked
@@ -389,8 +435,8 @@ fn apply_drifted_moves(
         .filter(|((src, _, _), _)| !moved_paths.contains(src))
         .map(|(k, &v)| (k.clone(), v))
         .collect();
-    for (src, doc) in &updated_docs {
-        add_doc_referrers(&engine.index, src, doc, target, &mut merged);
+    for (k, v) in new_counts {
+        *merged.entry(k).or_insert(0) += v;
     }
     Ok(ReferrerCheck::Ready(into_referrers(merged)))
 }
@@ -798,5 +844,166 @@ mod tests {
             matches!(check, ReferrerCheck::DriftRetry),
             "basename-colliding drift must trigger DriftRetry"
         );
+    }
+
+    #[test]
+    fn serve_catches_governed_domain_widening_and_legacy_mdfs_config_widening() {
+        // Path A: governed write-door edit (`overlay_leaf` + `overlay_membership`)
+        // widening `meridian/domain.md` must invalidate `guard_currency()` so
+        // `Op::Remove` floors, discovers `drafts/ref.md`, and refuses.
+        let dir = tempfile::tempdir().unwrap();
+        let ws_raw = dir.path().join("ws");
+        std::fs::create_dir_all(&ws_raw).unwrap();
+        let ws = workspace::canonicalize(&ws_raw).unwrap();
+
+        write_file(
+            &ws,
+            fs::domain::DOMAIN_CONFIG_PATH,
+            "---\nignore:\n  - drafts/**\n---\n# Domain\n",
+        );
+        write_file(&ws, "target.md", "# Target\n");
+        write_file(&ws, "drafts/ref.md", "# Draft\nLinks [[target]].\n");
+
+        let registry = resident_registry(&dir.path().join("home_a"));
+        registry.warm_generation(&ws).unwrap();
+        let cache = write_door_memo(&registry, &ws).unwrap();
+        let widened_cfg = "# Domain\n";
+        write_file(&ws, fs::domain::DOMAIN_CONFIG_PATH, widened_cfg);
+        {
+            let mut memo = cache.lock().unwrap();
+            memo.overlay_leaf(
+                Path::new(fs::domain::DOMAIN_CONFIG_PATH),
+                model::leaf_digest(widened_cfg.as_bytes()),
+            )
+            .unwrap();
+            memo.overlay_membership(fs::domain::Scope::markdown(widened_cfg))
+                .unwrap();
+        }
+        let args = remove_args("target.md", rev_of(&ws, "target.md"));
+        let err = serve(&registry, &ws, &args)
+            .expect_err("governed meridian/domain.md widening must not unlink referenced target");
+        assert_eq!(err.code, ErrorCode::RemoveRefused);
+        assert!(ws.join("target.md").exists());
+
+        // Path B: legacy `mdfs_config.yaml` widening (no version bump, non-md).
+        let dir_b = tempfile::tempdir().unwrap();
+        let ws_b_raw = dir_b.path().join("ws");
+        std::fs::create_dir_all(&ws_b_raw).unwrap();
+        let ws_b = workspace::canonicalize(&ws_b_raw).unwrap();
+
+        write_file(
+            &ws_b,
+            fs::domain::CONFIG_FILE_NAME,
+            "ignore:\n  - \"drafts/**\"\n",
+        );
+        write_file(&ws_b, "target.md", "# Target\n");
+        write_file(&ws_b, "drafts/ref.md", "# Draft\nLinks [[target]].\n");
+
+        let registry_b = resident_registry(&dir_b.path().join("home_b"));
+        let args_b = remove_args("target.md", rev_of(&ws_b, "target.md"));
+        let widened_b = Cell::new(false);
+        let err_b = serve_inner(&registry_b, &ws_b, &args_b, |_, _| {
+            if !widened_b.replace(true) {
+                write_file(&ws_b, fs::domain::CONFIG_FILE_NAME, "ignore: []\n");
+            }
+        })
+        .expect_err("legacy mdfs_config.yaml widening must be caught and refuse removal");
+        assert_eq!(err_b.code, ErrorCode::RemoveRefused);
+        assert!(ws_b.join("target.md").exists());
+    }
+
+    #[test]
+    fn serve_handles_unvouched_ordered_feed_and_both_feed_modes_and_eager_engine() {
+        // 1. Eager engine (residency: None) parity.
+        let dir_e = tempfile::tempdir().unwrap();
+        let ws_e_raw = dir_e.path().join("ws");
+        std::fs::create_dir_all(&ws_e_raw).unwrap();
+        let ws_e = workspace::canonicalize(&ws_e_raw).unwrap();
+        write_file(&ws_e, "target.md", "# Target\n");
+        write_file(&ws_e, "ref.md", "# Ref\n[[target]]\n");
+        let cache_root_e = dir_e.path().join("cache");
+        std::fs::create_dir_all(&cache_root_e).unwrap();
+        let eager_reg = Registry::new(
+            StateStore::new(dir_e.path().join("state.json")),
+            cache_root_e,
+            Vec::new(),
+        );
+        let err = serve(
+            &eager_reg,
+            &ws_e,
+            &remove_args("target.md", rev_of(&ws_e, "target.md")),
+        )
+        .expect_err("eager engine must refuse referenced target");
+        assert_eq!(err.code, ErrorCode::RemoveRefused);
+        write_file(&ws_e, "ref.md", "# Ref\ncleared\n");
+        let ok = serve(
+            &eager_reg,
+            &ws_e,
+            &remove_args("target.md", rev_of(&ws_e, "target.md")),
+        )
+        .expect("eager engine unreferenced remove succeeds");
+        assert!(matches!(ok, ResponseBody::Remove { .. }));
+
+        // 2. Unordered fallback (`stream_ordered = false`) catches external write.
+        let dir_u = tempfile::tempdir().unwrap();
+        let ws_u_raw = dir_u.path().join("ws");
+        std::fs::create_dir_all(&ws_u_raw).unwrap();
+        let ws_u = workspace::canonicalize(&ws_u_raw).unwrap();
+        write_file(&ws_u, "target.md", "# Target\n");
+        write_file(&ws_u, "other.md", "# Other\n");
+        let reg_u = resident_registry(&dir_u.path().join("home"));
+        reg_u
+            .stream_ordered
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(!reg_u.has_ordered_live_feed(&ws_u));
+        let injected = Cell::new(false);
+        let err_u = serve_inner(
+            &reg_u,
+            &ws_u,
+            &remove_args("target.md", rev_of(&ws_u, "target.md")),
+            |_, _| {
+                if !injected.replace(true) {
+                    write_file(&ws_u, "other.md", "# Other\n[[target]]\n");
+                }
+            },
+        )
+        .expect_err("unordered fallback must catch external write");
+        assert_eq!(err_u.code, ErrorCode::RemoveRefused);
+
+        // 3. Ordered live feed whose cookie/vouch keeps collapsing falls back
+        //    to `plane.observe()` on the final attempt instead of returning
+        //    permanent `WorkspaceBusy` on an idle workspace.
+        let dir_o = tempfile::tempdir().unwrap();
+        let ws_o_raw = dir_o.path().join("ws");
+        std::fs::create_dir_all(&ws_o_raw).unwrap();
+        let ws_o = workspace::canonicalize(&ws_o_raw).unwrap();
+        write_file(&ws_o, "target.md", "# Target\n");
+        let reg_o = resident_registry(&dir_o.path().join("home"));
+        reg_o
+            .stream_ordered
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        reg_o.warm_generation(&ws_o).unwrap();
+        let attempts_seen = Cell::new(0usize);
+        let ok_o = serve_inner(
+            &reg_o,
+            &ws_o,
+            &remove_args("target.md", rev_of(&ws_o, "target.md")),
+            |attempt, _| {
+                attempts_seen.set(attempt + 1);
+                if let Some(feed) = reg_o.live_feed(&ws_o) {
+                    feed.rescan(crate::feed::RescanCause::Overflow);
+                }
+            },
+        )
+        .expect("final-attempt fallback must succeed when feed stays unvouched");
+        assert!(matches!(ok_o, ResponseBody::Remove { .. }));
+        assert!(!ws_o.join("target.md").exists());
+        if reg_o.has_ordered_live_feed(&ws_o) {
+            assert_eq!(
+                attempts_seen.get(),
+                MAX_REMOVE_ATTEMPTS,
+                "non-final unvouched attempts retry before final-attempt fallback"
+            );
+        }
     }
 }

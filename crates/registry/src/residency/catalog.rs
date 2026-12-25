@@ -196,8 +196,9 @@ pub struct Slot {
     /// The aliases this version was entered into the name index under, so a
     /// later generation removes its rows without loading it.
     aliases: Box<[String]>,
-    /// Inline 128-bit Bloom filter over this version's ambient body and
-    /// frontmatter wikilink keys (`model::catalog::LinkBloom`, 0 heap bytes).
+    /// Inline 128-bit Bloom filter over this version's ambient referrer keys
+    /// (body wikilinks/embeds, keyed frontmatter wikilinks, and ambient
+    /// `meridian-lock` pins via `query::ambient_referrer_bloom`, 0 heap bytes).
     link_bloom: model::catalog::LinkBloom,
 }
 

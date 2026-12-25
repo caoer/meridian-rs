@@ -207,11 +207,12 @@ pub fn link_roots(doc: &Document) -> BTreeSet<MountName> {
     roots
 }
 
-/// Inline 128-bit Bloom filter over a document's ambient link keys (body
-/// wikilinks/embeds and keyed frontmatter wikilinks). Zero heap allocations;
-/// 0% false negatives against [`crate::CorpusIndex::resolve_linkpath`], used
-/// by the `remove` door to prune non-referring slots without hydrating cold
-/// bodies.
+/// Inline 128-bit Bloom filter over a document's ambient referrer keys (body
+/// wikilinks/embeds, keyed frontmatter wikilinks, and — when populated through
+/// `query::ambient_referrer_bloom` — ambient `meridian-lock` pin targets). Zero
+/// heap allocations; 0% false negatives against
+/// [`crate::CorpusIndex::resolve_linkpath`], used by the `remove` door to prune
+/// non-referring slots without hydrating cold bodies.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LinkBloom(u128);
 
@@ -298,9 +299,10 @@ pub fn path_matches_qualified_key(rel_path: &str, key: &str) -> bool {
     crate::matches_qualified_path(rel_path, &qualified)
 }
 
-/// Build the inline [`LinkBloom`] for one parsed document, inserting both the
-/// normalized full key (`link_key`) and basename (`base`) of every ambient
-/// body wikilink/embed and keyed frontmatter wikilink.
+/// Build the inline [`LinkBloom`] for one parsed document's link and
+/// frontmatter planes (body wikilinks/embeds and keyed frontmatter wikilinks).
+/// Callers needing full referrer coverage including `meridian-lock` pins use
+/// `query::ambient_referrer_bloom`.
 #[must_use]
 pub fn ambient_link_bloom(doc: &Document) -> LinkBloom {
     fn collect(node: &Node, bloom: &mut LinkBloom) {
@@ -319,17 +321,6 @@ pub fn ambient_link_bloom(doc: &Document) -> LinkBloom {
         }
     }
     bloom
-}
-
-/// Probe masks for every stage-1 key that could resolve to `target_path`
-/// (its lowercased basename and every lowercased frontmatter alias).
-#[must_use]
-pub fn target_bloom_masks(target_path: &str, target_doc: &Document) -> Vec<u128> {
-    let stem = crate::basename_lc(target_path);
-    let aliases = crate::doc_aliases(target_doc);
-    LinkBloom::masks_for_keys(
-        std::iter::once(stem.as_str()).chain(aliases.iter().map(String::as_str)),
-    )
 }
 
 /// An eager corpus, borrowed or owned, with a lazily built name index. Merely

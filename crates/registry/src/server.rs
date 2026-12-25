@@ -123,15 +123,6 @@ pub(crate) struct SlowOpMeta<'a> {
     pub(crate) actor: Option<&'a str>,
 }
 
-pub(crate) fn log_slow_op(
-    op: &str,
-    elapsed: Duration,
-    attached: Option<&Path>,
-    ledger: &timing::op::Ledger,
-) {
-    log_slow_op_with_meta(op, elapsed, attached, ledger, SlowOpMeta::default());
-}
-
 pub(crate) fn log_slow_op_with_meta(
     op: &str,
     elapsed: Duration,
@@ -3009,7 +3000,13 @@ fn handle_line(
             if *rev == Rev::V3 {
                 wire_serve::rev::rename_request(&mut obj);
             }
-            crate::script_op::serve_line(registry, attached.as_deref(), &obj, *rev)
+            crate::script_op::serve_line_with_peer(
+                registry,
+                attached.as_deref(),
+                &obj,
+                *rev,
+                peer.and_then(peer_pid),
+            )
         }
         // § A.8 page-task execution: routed here for the same reason as
         // `script` — its SUCCESS body embeds the run plane's own report
@@ -3018,7 +3015,13 @@ fn handle_line(
             if *rev == Rev::V3 {
                 wire_serve::rev::rename_request(&mut obj);
             }
-            crate::run_op::serve_line(registry, attached.as_deref(), &obj, *rev)
+            crate::run_op::serve_line_with_peer(
+                registry,
+                attached.as_deref(),
+                &obj,
+                *rev,
+                peer.and_then(peer_pid),
+            )
         }
         _ => {
             // v3: re-key to v2 form for the strict decoder. v2 spelling / v2
