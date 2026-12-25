@@ -1252,6 +1252,10 @@ impl ColdEntry {
     }
 }
 
+/// A workspace's published `(ring, memo)` pair, resolved together before
+/// `.meridian/write.lock` and verified under it.
+pub(crate) type DoorPair = (Arc<crate::ring::WorkspaceRing>, Arc<Mutex<fs::DomainCache>>);
+
 /// A workspace's published memo and the live feed behind it (`None`: its
 /// watcher start failed, the pre-feed semantics).
 type Resident = (
@@ -4295,10 +4299,169 @@ impl Registry {
         feed.filter(|_| Arc::ptr_eq(&published, cache))
     }
 
-    /// Whether another memo was published in place of `cache`.
-    pub(crate) fn replaced(&self, workspace: &Path, cache: &Arc<Mutex<fs::DomainCache>>) -> bool {
-        self.published_memo(workspace)
-            .is_some_and(|(published, _)| !Arc::ptr_eq(&published, cache))
+    /// Whether `ring` and `cache` are currently published together for
+    /// `workspace`. Checked once under `.meridian/write.lock` before a door or
+    /// run lands any byte (lock order: `rings` → `domain_caches`).
+    pub(crate) fn is_published_pair(
+        &self,
+        workspace: &Path,
+        ring: &crate::ring::WorkspaceRing,
+        cache: &Arc<Mutex<fs::DomainCache>>,
+    ) -> bool {
+        let rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
+        let caches = self
+            .domain_caches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        rings
+            .get(workspace)
+            .is_some_and(|r| std::ptr::eq(Arc::as_ptr(r), ring))
+            && caches.get(workspace).is_some_and(|c| Arc::ptr_eq(c, cache))
+    }
+
+    /// Whether `cache` is still the published memo for `workspace` and no
+    /// newer ring has replaced `ring` in the registry map. Used by
+    /// `WorkspaceRing::cycle_locked` under `.meridian/write.lock` so an
+    /// eviction overlapping a subscribe never primes from a dropped memo while
+    /// standalone unit-test rings not registered in `self.rings` still match.
+    pub(crate) fn is_published_prime_pair(
+        &self,
+        workspace: &Path,
+        ring: &crate::ring::WorkspaceRing,
+        cache: &Arc<Mutex<fs::DomainCache>>,
+    ) -> bool {
+        let rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
+        let caches = self
+            .domain_caches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        rings
+            .get(workspace)
+            .is_none_or(|r| std::ptr::eq(Arc::as_ptr(r), ring))
+            && caches.get(workspace).is_some_and(|c| Arc::ptr_eq(c, cache))
+    }
+
+    /// Whether `ring` is still the live ring in `self.rings` (or no ring is
+    /// registered for `workspace`, as in standalone unit-test rings).
+    pub(crate) fn is_live_or_unregistered_ring(
+        &self,
+        workspace: &Path,
+        ring: &crate::ring::WorkspaceRing,
+    ) -> bool {
+        let rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
+        rings
+            .get(workspace)
+            .is_none_or(|r| std::ptr::eq(Arc::as_ptr(r), ring))
+    }
+
+    /// The workspace's currently published `(ring, memo)` pair when both maps
+    /// hold an entry — non-blocking, never leads a cold entry or mints a ring.
+    /// Lock order: `rings` → `domain_caches`.
+    pub(crate) fn published_pair(&self, workspace: &Path) -> Option<DoorPair> {
+        let rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
+        let caches = self
+            .domain_caches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Some((
+            Arc::clone(rings.get(workspace)?),
+            Arc::clone(caches.get(workspace)?),
+        ))
+    }
+
+    /// Resolve `(ring, memo)` as ONE published pair before a write door or run
+    /// takes `.meridian/write.lock`, and fill a cold (unfilled) memo outside
+    /// the flock so nothing under `write.lock` ever leads a cold entry or
+    /// walks the corpus.
+    ///
+    /// # Errors
+    /// [`io::ErrorKind::WouldBlock`] when the memo stayed held, the workspace
+    /// stayed in cold entry past `budget`, or an eviction invalidated the pair
+    /// on both resolution attempts.
+    pub(crate) fn door_pair_within(
+        &self,
+        workspace: &Path,
+        budget: Option<Duration>,
+        apply_pending: bool,
+    ) -> io::Result<DoorPair> {
+        let deadline = budget.map(|b| Instant::now() + b);
+        let rem = || match deadline {
+            Some(end) => {
+                let left = end.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "workspace memo busy past door budget",
+                    ));
+                }
+                Ok(Some(left))
+            }
+            None => Ok(None),
+        };
+        for attempt in 0..2 {
+            let (cache, _) = self.cache_within(workspace, rem()?, apply_pending)?;
+            let paired = {
+                let mut rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
+                let caches = self
+                    .domain_caches
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if caches
+                    .get(workspace)
+                    .is_some_and(|published| Arc::ptr_eq(published, &cache))
+                {
+                    let ring = Arc::clone(
+                        rings
+                            .entry(workspace.to_path_buf())
+                            .or_insert_with(|| self.new_ring(workspace)),
+                    );
+                    Some(ring)
+                } else {
+                    None
+                }
+            };
+            let Some(ring) = paired else {
+                if attempt == 0 {
+                    continue;
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "workspace memo evicted while resolving door pair",
+                ));
+            };
+            // Bind §6.3 stamps to this exact live ring and fill any cold
+            // (empty) memo OUTSIDE `.meridian/write.lock` and without holding
+            // the memo mutex across the filesystem walk.
+            let unfilled = {
+                let mut memo = fs::lock_within(&cache, rem()?)?;
+                Self::bind_memo_stamps(&mut memo, Some(Arc::clone(&ring)));
+                memo.overlay_root().is_err()
+            };
+            if unfilled {
+                let fill_budget = rem()?.unwrap_or(DOOR_COOKIE_TIMEOUT);
+                self.door_observation_as(workspace, &cache, fill_budget, false)?;
+            }
+            return Ok((ring, cache));
+        }
+        unreachable!("loop returns on attempt 1")
+    }
+
+    /// Fill a cold (unfilled) memo OUTSIDE `.meridian/write.lock` without
+    /// holding `Mutex<DomainCache>` across the corpus walk.
+    pub(crate) fn ensure_memo_filled(
+        &self,
+        workspace: &Path,
+        cache: &Arc<Mutex<fs::DomainCache>>,
+        budget: Duration,
+    ) -> io::Result<()> {
+        let unfilled = {
+            let mut memo = fs::lock_within(cache, Some(budget))?;
+            memo.overlay_root().is_err()
+        };
+        if unfilled {
+            self.door_observation_as(workspace, cache, budget, false)?;
+        }
+        Ok(())
     }
 
     /// Lead the workspace's cold entry with no registry-map lock held across
