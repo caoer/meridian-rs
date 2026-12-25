@@ -696,6 +696,36 @@ fn a_staged_deletion_is_reported_as_a_removal_with_the_file_still_on_disk() {
     );
 }
 
+/// A nested repository recorded in the index has a commit there, not a blob:
+/// when its checkout moves, it is named and has no bytes, and the pages beside
+/// it still answer.
+#[test]
+fn a_moved_nested_repository_does_not_refuse_the_divergence() {
+    let dir = empty_repo();
+    let nested = dir.path().join("nested");
+    std::fs::create_dir(&nested).expect("mkdir");
+    git_in(&nested, &["init", "-q"]);
+    git_in(&nested, &["config", "user.name", "s5 fixture"]);
+    git_in(&nested, &["config", "user.email", "s5@fixture.invalid"]);
+    write(&nested, "inner.md", "one\n");
+    commit(&nested, "one");
+    write(dir.path(), "page.md", "staged\n");
+    commit(dir.path(), "seed");
+    write(&nested, "inner.md", "two\n");
+    commit(&nested, "two");
+    write(dir.path(), "page.md", "edited\n");
+
+    let repo = Repo::at(dir.path());
+    assert_eq!(
+        repo.staged_divergence_names().expect("names"),
+        ["nested", "page.md"]
+    );
+    assert_eq!(
+        repo.staged_divergence().expect("ask git"),
+        vec![("page.md".to_owned(), Some(b"staged\n".to_vec()))]
+    );
+}
+
 /// **Gate — an unborn HEAD does not fault.** A fresh repository has no HEAD to diff
 /// against, and a caller must get an answer rather than an error: the fence runs on
 /// the very first commit too.
