@@ -11471,6 +11471,34 @@ mod resident_write_path {
     }
 
     #[test]
+    fn a_set_refuses_domain_config_that_moved_after_its_premise_was_checked() {
+        let (dir, root) = ws();
+        let cfg = fs::domain::DOMAIN_CONFIG_PATH;
+        std::fs::create_dir_all(dir.path().join("meridian")).unwrap();
+        page(&dir, cfg, "w1");
+        page(&dir, "b.md", "w1");
+        let world = super::scope_token(&root, None, None).unwrap().unwrap();
+        let whole = |path: &str| {
+            let mut m = set_member(path, "w1", "w2");
+            m.edits[0].edit = EditShape::Put {
+                at: wire::PutAt::Content,
+                text: "\nplanned\n".into(),
+            };
+            m
+        };
+        let mut args = set_args(vec![whole(cfg), whole("b.md")]);
+        args.origin = crate::guard::Origin::Wire;
+        args.if_root = Some(Root(world));
+        let theirs = "# Alpha\n\n## Beta\n\nanother writer's line\n";
+        let target = dir.path().join(cfg);
+        let hooked = target.clone();
+        super::after_door_observe(move || std::fs::write(&hooked, theirs).unwrap());
+        let err = splice_set(&root, None, &args, &[]).unwrap_err();
+        assert_eq!(err.code, ErrorCode::RootMismatch);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), theirs);
+    }
+
+    #[test]
     fn a_dry_set_refuses_a_member_that_moved_after_its_premise_was_checked() {
         let (dir, root) = ws();
         page(&dir, "a.md", "w1");
