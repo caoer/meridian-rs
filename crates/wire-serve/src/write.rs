@@ -14057,4 +14057,106 @@ mod c1_unit6_rule_before_lock_tests {
         );
         assert_no_tmp_litter(dir.path());
     }
+
+    /// Round 5 row 3 / PR 558 review row 9: a guarded `splice` whose middleware
+    /// rule edits a secondary member absorbs that member's live bytes in the
+    /// memo hold before judging `if_root`, so an unreported outside edit to the
+    /// rule member refuses `RootMismatch` instead of landing over a stale guard.
+    #[test]
+    fn splice_with_middleware_member_absorbs_member_in_hold() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+        let initial_a = "---\nstatus: open\n---\n# A\n";
+        write_page(&root, "tasks/a.md", initial_a);
+        write_page(&root, "other/c.md", "---\nlinked: old\n---\n# C\n");
+        arm_mw(
+            &root,
+            "000-r5-row3-member",
+            "tasks/a.md",
+            "def middleware(ctx):\n    set_field(path = \"other/c.md\", key = \"linked\", value = \"new\")\n",
+        );
+
+        let (cache, head0) = seed_cache(&root);
+        let outside_c = "---\nlinked: old\n---\n# C\n\noutside writer edit\n";
+        write_page(&root, "other/c.md", outside_c);
+
+        let mut args = status_splice("tasks/a.md", "review");
+        args.if_root = Some(head0);
+        let observe = || cache.lock().unwrap().overlay_root();
+        let err = splice(
+            &root,
+            None,
+            &args,
+            &[],
+            Some(ResidentDoor {
+                cache: &cache,
+                observe: &observe,
+                sql_world: None,
+                feed: None,
+            }),
+        )
+        .expect_err("outside edit to middleware member must refute stale if_root");
+        assert_eq!(err.code, ErrorCode::RootMismatch, "{err:?}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("tasks/a.md")).unwrap(),
+            initial_a
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("other/c.md")).unwrap(),
+            outside_c
+        );
+        assert_no_tmp_litter(dir.path());
+    }
+
+    /// Round 5 row 3 / PR 558 review row 9: a guarded `splice` whose middleware
+    /// rule births a new file absorbs that birth path in the memo hold before
+    /// judging `if_root`, so an unreported outside file born at that path
+    /// refuses `RootMismatch` (§5.1 precedence).
+    #[test]
+    fn splice_with_middleware_birth_absorbs_birth_in_hold() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+        let initial_a = "---\nstatus: open\n---\n# A\n";
+        write_page(&root, "tasks/a.md", initial_a);
+        arm_mw(
+            &root,
+            "000-r5-row3-birth",
+            "tasks/a.md",
+            "def middleware(ctx):\n    create(path = \"other/d.md\", body = \"---\\nkind: born\\n---\\n# D\\n\")\n",
+        );
+
+        let (cache, head0) = seed_cache(&root);
+        let outside_d = "---\nkind: outsider\n---\n# D\n";
+        let hook_root = root.clone();
+        super::before_memo_hold(move || {
+            write_page(&hook_root, "other/d.md", outside_d);
+        });
+
+        let mut args = status_splice("tasks/a.md", "review");
+        args.if_root = Some(head0);
+        let observe = || cache.lock().unwrap().overlay_root();
+        let err = splice(
+            &root,
+            None,
+            &args,
+            &[],
+            Some(ResidentDoor {
+                cache: &cache,
+                observe: &observe,
+                sql_world: None,
+                feed: None,
+            }),
+        )
+        .expect_err("outside birth at middleware birth path must refute stale if_root");
+        assert_eq!(err.code, ErrorCode::RootMismatch, "{err:?}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("tasks/a.md")).unwrap(),
+            initial_a
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("other/d.md")).unwrap(),
+            outside_d
+        );
+        assert_no_tmp_litter(dir.path());
+    }
 }

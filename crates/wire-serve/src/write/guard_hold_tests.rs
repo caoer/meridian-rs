@@ -5,7 +5,9 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use wire::{Edit, EditShape, ErrorCode, HpathSeg, Path, PutAt, Root, SecRef, SpliceFile};
+use wire::{
+    Edit, EditShape, ErrorCode, HpathSeg, Path, PutAt, ReceiptAddr, Root, SecRef, SpliceFile,
+};
 
 use super::{
     CreateArgs, DoorFeed, GUARDED_READS_IN_HOLD, LockWriteArgs, RemoveArgs, ResidentDoor,
@@ -1048,4 +1050,106 @@ fn absorb_live_leaf_eacces_refuses_io_without_dropping_file_from_memo() {
         head0.0,
         "shared DomainCache root must stay unchanged on EACCES"
     );
+}
+
+/// Round 5 row 3 / PR 558 review row 9: a guarded `splice` (`splice_commit_only_lock`)
+/// carrying an in-domain receipt absorbs the receipt file's live bytes inside the
+/// memo hold before judging `if_root` / folder guards, so an unreported outside edit
+/// to the receipt refuses `RootMismatch` instead of landing over a stale guard.
+#[test]
+fn splice_with_in_domain_receipt_absorbs_receipt_in_hold() {
+    let (_dir, root, cache) = ws();
+    let receipt_path = root.0.join("area/receipt.md");
+    std::fs::write(&receipt_path, "# Log\n\n## Entries\n\ninitial\n").expect("seed receipt");
+    let head = {
+        let mut memo = cache.lock().unwrap();
+        Root(memo.root(&root).expect("observe with receipt").0)
+    };
+
+    // Outside writer edits the receipt file without notifying the memo (dead/behind feed).
+    let outside = "# Log\n\n## Entries\n\noutside writer edit\n";
+    std::fs::write(&receipt_path, outside).expect("outside edit receipt");
+
+    let mut splice_args = args(Premise {
+        scope: None,
+        value: PremiseValue::Token(head.0.clone()),
+    });
+    splice_args.premises.clear();
+    splice_args.if_root = Some(head);
+    splice_args.force = true;
+    splice_args.receipt = Some(ReceiptAddr {
+        path: Path("area/receipt.md".into()),
+        anchor: "r-000001".into(),
+    });
+
+    let observe = || cache.lock().unwrap().overlay_root();
+    let door = ResidentDoor {
+        cache: &cache,
+        observe: &observe,
+        sql_world: None,
+        feed: None,
+    };
+    let err = splice(&root, None, &splice_args, &[], Some(door))
+        .expect_err("outside edit to in-domain receipt must refute stale if_root");
+    assert_eq!(err.code, ErrorCode::RootMismatch, "{err:?}");
+    assert_eq!(text(&root, "area/target.md"), READ);
+    assert_eq!(text(&root, "area/receipt.md"), outside);
+}
+
+/// Round 5 row 3 / PR 558 review row 9: a guarded `splice_set` carrying an
+/// in-domain receipt absorbs the receipt file's live bytes inside the memo hold
+/// before judging `if_root` / folder guards.
+#[test]
+fn splice_set_with_in_domain_receipt_absorbs_receipt_in_hold() {
+    let (_dir, root, cache) = ws();
+    let receipt_path = root.0.join("area/receipt.md");
+    std::fs::write(&receipt_path, "# Log\n\n## Entries\n\ninitial\n").expect("seed receipt");
+    let head = {
+        let mut memo = cache.lock().unwrap();
+        Root(memo.root(&root).expect("observe with receipt").0)
+    };
+
+    let outside = "# Log\n\n## Entries\n\noutside writer edit\n";
+    std::fs::write(&receipt_path, outside).expect("outside edit receipt");
+
+    let set = SpliceSetArgs {
+        id: None,
+        files: vec![
+            SpliceFile {
+                path: Path("area/target.md".into()),
+                edits: edits(),
+                plan_edits: Vec::new(),
+            },
+            SpliceFile {
+                path: Path("area/second.md".into()),
+                edits: edits(),
+                plan_edits: Vec::new(),
+            },
+        ],
+        origin: Origin::Wire,
+        actor: Some("agent:test".into()),
+        now: Some("2026-12-25T10:00:00Z".into()),
+        receipt: Some(ReceiptAddr {
+            path: Path("area/receipt.md".into()),
+            anchor: "r-000001".into(),
+        }),
+        if_root: Some(head),
+        premises: Vec::new(),
+        dry: false,
+        force: true,
+    };
+
+    let observe = || cache.lock().unwrap().overlay_root();
+    let door = ResidentDoor {
+        cache: &cache,
+        observe: &observe,
+        sql_world: None,
+        feed: None,
+    };
+    let err = splice_set_with_cache(&root, None, &set, &[], Some(door))
+        .expect_err("outside edit to in-domain receipt must refute stale if_root on set");
+    assert_eq!(err.code, ErrorCode::RootMismatch, "{err:?}");
+    assert_eq!(text(&root, "area/target.md"), READ);
+    assert_eq!(text(&root, "area/second.md"), READ);
+    assert_eq!(text(&root, "area/receipt.md"), outside);
 }
