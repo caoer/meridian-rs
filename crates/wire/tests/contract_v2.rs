@@ -791,6 +791,7 @@ fn e3_delta() -> wire::DeltaFrame {
         effects: vec![],
         rescope: None,
         overflow: None,
+        replicated: false,
         delta: wire::Delta {
             seq: 1,
             root_before: wire::Root(
@@ -863,6 +864,7 @@ fn e4_delta() -> wire::DeltaFrame {
         effects: vec![],
         rescope: None,
         overflow: None,
+        replicated: false,
         delta: wire::Delta {
             seq: 2,
             root_before: wire::Root(
@@ -1046,6 +1048,7 @@ fn external_delta_absent_actor_now_and_no_keys_slot() {
         effects: vec![],
         rescope: None,
         overflow: None,
+        replicated: false,
     };
     let v = serde_json::to_value(&frame).unwrap();
     let delta = v["delta"].as_object().unwrap();

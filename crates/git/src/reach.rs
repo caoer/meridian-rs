@@ -17,7 +17,7 @@
 //! in it would leave the next one nothing.
 
 use std::collections::{BTreeSet, HashSet};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -54,6 +54,9 @@ struct Pieces {
     /// How long the history of the asked pages alone may be read before a cache
     /// that has to move.
     page_history: Duration,
+    /// How long to wait for another process holding `reach-v2.lock` before
+    /// answering read-only without blocking behind it.
+    lock_wait: Duration,
 }
 
 /// On a sessions root (200,000 commits, wide directories) 250 commits take git
@@ -63,6 +66,7 @@ const PIECES: Pieces = Pieces {
     abreast: 4,
     write_every: Duration::from_secs(10),
     page_history: Duration::from_secs(5),
+    lock_wait: Duration::from_secs(2),
 };
 
 /// One object id as raw bytes: SHA-1 left-aligned and zero-padded, so SHA-1 and
@@ -143,7 +147,8 @@ impl Repo {
         if settle(&mut open, &|oid| held.holds(oid)) {
             return Ok(reached);
         }
-        if let Some(base) = self.base(&tips)?
+        if !self.is_shallow()
+            && let Some(base) = self.base(&tips)?
             && !held.tips.contains(&base)
             && let ahead = self.commits(&base, &held.tips)?.len()
             && (held.tips.is_empty() || ahead >= pieces.commits)
@@ -156,7 +161,7 @@ impl Repo {
                     return Ok(reached);
                 }
             }
-            held = self.move_to(&base, &tips, pieces)?;
+            held = self.move_to(pieces)?;
             if settle(&mut open, &|oid| held.holds(oid)) {
                 return Ok(reached);
             }
@@ -256,29 +261,40 @@ impl Repo {
             .unwrap_or_default()
     }
 
-    /// Bring the cache to `base`, piece by piece, and return it.
-    fn move_to(&self, base: &str, tips: &[String], pieces: Pieces) -> Result<Cached, GitFail> {
+    /// Bring the cache to the current base, piece by piece, and return it.
+    fn move_to(&self, pieces: Pieces) -> Result<Cached, GitFail> {
         let dir = self.cache_dir();
-        // One process does the work; the others wait here, then read its result.
-        let _lock = dir
-            .as_ref()
-            .and_then(|dir| {
-                OpenOptions::new()
-                    .create(true)
-                    .truncate(false)
-                    .write(true)
-                    .open(dir.join("reach-v2.lock"))
-                    .ok()
-            })
-            .filter(|f| f.lock().is_ok());
-        let mut held = self.held(tips);
-        if held.tips.iter().any(|tip| tip == base) {
+        // One process does the work; others wait briefly and then answer
+        // read-only from whatever is on disk rather than blocking indefinitely.
+        let lock = dir
+            .as_deref()
+            .and_then(|d| acquire_lock(d, pieces.lock_wait));
+        if dir.is_some() && lock.is_none() {
+            let fresh_tips = self.anchoring_tips()?;
+            return Ok(self.held(&fresh_tips));
+        }
+        if let Some(dir) = &dir {
+            sweep_stale_tmps(dir);
+        }
+        let fresh_tips = self.anchoring_tips()?;
+        let Some(base) = self.base(&fresh_tips)? else {
+            return Ok(self.held(&fresh_tips));
+        };
+        let mut held = self.held(&fresh_tips);
+        if held.tips.iter().any(|tip| tip == &base) {
+            return Ok(held);
+        }
+        let mut commits = self.commits(&base, &held.tips)?;
+        // Never drop or overwrite a cache whose tips already reach the base in
+        // hand (e.g. a peer moved the cache ahead while this caller waited).
+        if !held.tips.is_empty() && commits.is_empty() {
             return Ok(held);
         }
         // The cache is what the base reaches. One that followed another branch, or
         // this one before it was rewritten, holds more than that.
-        if !held.tips.is_empty() && !self.covers(&[base.to_owned()], &held.tips) {
+        if !held.tips.is_empty() && !self.covers(std::slice::from_ref(&base), &held.tips) {
             held = Cached::default();
+            commits = self.commits(&base, &[])?;
         }
         // A failed write leaves the old file or none; the answer stands.
         let write = |held: &Cached| {
@@ -286,13 +302,12 @@ impl Repo {
                 let _ = write_cache(dir, held);
             }
         };
-        let mut stops: Vec<String> = self
-            .commits(base, &held.tips)?
+        let mut stops: Vec<String> = commits
             .into_iter()
             .skip(pieces.commits - 1)
             .step_by(pieces.commits)
             .collect();
-        stops.push(base.to_owned());
+        stops.push(base.clone());
         stops.dedup();
         let mut written = Instant::now();
         for abreast in stops.chunks(pieces.abreast) {
@@ -328,8 +343,9 @@ impl Repo {
             }
         }
         // The base reaches every earlier stop.
-        held.tips = vec![base.to_owned()];
+        held.tips = vec![base];
         write(&held);
+        drop(lock);
         Ok(held)
     }
 
@@ -355,8 +371,8 @@ impl Repo {
             .collect()
     }
 
-    /// The anchoring tips: `git rev-parse --all` minus [`ANNEX_REFS`], sorted
-    /// and deduplicated, lowercase hex.
+    /// The anchoring tips: `git rev-parse --all` minus [`ANNEX_REFS`], plus the
+    /// `HEAD` commit of each worktree, sorted and deduplicated, lowercase hex.
     fn anchoring_tips(&self) -> Result<Vec<String>, GitFail> {
         let mut cmd = self.command();
         cmd.arg("rev-parse");
@@ -376,14 +392,46 @@ impl Repo {
             }
             tips.push(tip.to_ascii_lowercase());
         }
+        tips.extend(self.worktree_heads()?);
         tips.sort();
         tips.dedup();
         Ok(tips)
     }
 
-    /// `<git common dir>/meridian`, created; `None` when it cannot be.
+    /// The `HEAD` commit of every worktree (detached `HEAD`s included), skipping
+    /// unborn all-zero heads.
+    fn worktree_heads(&self) -> Result<Vec<String>, GitFail> {
+        let mut cmd = self.command();
+        cmd.args(["worktree", "list", "--porcelain", "-z"]);
+        let stdout = self.run(cmd, "worktree list")?;
+        let mut heads = Vec::new();
+        for record in stdout.split(|b| *b == 0) {
+            let Some(rest) = record.strip_prefix(b"HEAD ") else {
+                continue;
+            };
+            let head = String::from_utf8_lossy(rest);
+            let head = head.trim();
+            if is_oid(head) && !head.bytes().all(|b| b == b'0') {
+                heads.push(head.to_ascii_lowercase());
+            }
+        }
+        Ok(heads)
+    }
+
+    /// Whether this repository carries a non-empty shallow boundary file.
+    fn is_shallow(&self) -> bool {
+        self.common_dir()
+            .is_ok_and(|dir| fs::metadata(dir.join("shallow")).is_ok_and(|m| m.len() > 0))
+    }
+
+    /// `<git common dir>/meridian`, created; `None` when the repository is
+    /// shallow or the directory cannot be created.
     fn cache_dir(&self) -> Option<PathBuf> {
-        let dir = self.common_dir().ok()?.join("meridian");
+        let common = self.common_dir().ok()?;
+        if fs::metadata(common.join("shallow")).is_ok_and(|m| m.len() > 0) {
+            return None;
+        }
+        let dir = common.join("meridian");
         fs::create_dir_all(&dir).ok()?;
         Some(dir)
     }
@@ -640,6 +688,52 @@ fn read_cache(path: &Path) -> io::Result<Option<Cached>> {
     Ok(Some(Cached { tips, oids }))
 }
 
+/// Acquire an exclusive lock on `reach-v2.lock`, waiting at most `wait`.
+fn acquire_lock(dir: &Path, wait: Duration) -> Option<File> {
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("reach-v2.lock"))
+        .ok()?;
+    let started = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Some(file),
+            Err(TryLockError::WouldBlock) => {
+                let left = wait.checked_sub(started.elapsed())?;
+                if left.is_zero() {
+                    return None;
+                }
+                std::thread::sleep(left.min(Duration::from_millis(25)));
+            }
+            Err(TryLockError::Error(_)) => return None,
+        }
+    }
+}
+
+/// Remove any `reach-v2.bin.*.tmp` files left by killed writers; called only
+/// while holding the exclusive `reach-v2.lock`.
+fn sweep_stale_tmps(dir: &Path) {
+    let prefix = format!("{FILE}.");
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name.starts_with(&prefix)
+            && Path::new(name)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("tmp"))
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// Write the cache through a temporary file and a rename, so a reader sees
 /// the old file or the new one, never half of either.
 fn write_cache(dir: &Path, cached: &Cached) -> io::Result<()> {
@@ -676,6 +770,7 @@ mod tests {
         abreast: 1,
         write_every: Duration::ZERO,
         page_history: Duration::from_secs(60),
+        lock_wait: Duration::from_millis(200),
     };
     const NEVER_BEHIND: Pieces = Pieces {
         commits: usize::MAX,
@@ -905,5 +1000,235 @@ mod tests {
             "the three written pieces are not walked again"
         );
         assert_eq!(cache(&dir).tips.len(), 1);
+    }
+
+    /// A pin on an earlier commit of a detached worktree's HEAD stays anchored
+    /// even when the cache is warm at main (so page history is skipped).
+    #[test]
+    fn a_detached_worktree_head_anchors_its_history() {
+        let dir = history();
+        let repo = Repo::at(dir.path());
+        // Warm the cache at main so page history is skipped (0 commits behind).
+        repo.reached_in(EACH_COMMIT, &nowhere(&[&"0".repeat(40)]))
+            .expect("warm");
+
+        let wt_parent = tempfile::tempdir().expect("wt parent");
+        let wt = wt_parent.path().join("detached");
+        let wt_str = wt.to_str().expect("utf8 path");
+        git(
+            dir.path(),
+            &["worktree", "add", "-q", "--detach", wt_str, "main"],
+        );
+
+        // Two commits on the detached HEAD: `v1` is only in the earlier commit.
+        fs::write(wt.join("doc.md"), "detached-v1").expect("write v1");
+        git(&wt, &["add", "doc.md"]);
+        git(&wt, &["commit", "-q", "-m", "v1"]);
+        let v1 = blob(&repo, "detached-v1");
+        fs::write(wt.join("doc.md"), "detached-v2").expect("write v2");
+        git(&wt, &["add", "doc.md"]);
+        git(&wt, &["commit", "-q", "-m", "v2"]);
+
+        let asks = [(v1.as_str(), Path::new("doc.md"))];
+        assert_eq!(
+            repo.reached_in(PIECES, &asks).expect("main repo"),
+            [true],
+            "main repo must see earlier commit of detached linked worktree HEAD"
+        );
+        let wt_repo = Repo::at(&wt);
+        assert_eq!(
+            wt_repo.reached_in(PIECES, &asks).expect("detached wt"),
+            [true],
+            "detached worktree must see its own earlier HEAD commit"
+        );
+    }
+
+    /// A process whose tips and base were read before a fetch and another
+    /// writer's cache update must not drop or overwrite that newer cache.
+    #[test]
+    fn a_stale_mover_does_not_overwrite_a_newer_cache() {
+        let dir = history();
+        let repo = Repo::at(dir.path());
+        let cache_dir = dir.path().join(".git/meridian");
+        fs::create_dir_all(&cache_dir).expect("mkdir");
+
+        // Hold the lock so a concurrent caller reads the pre-fetch base/tips and
+        // blocks waiting on `reach-v2.lock`.
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(cache_dir.join("reach-v2.lock"))
+            .expect("open lock");
+        lock.lock().expect("lock");
+
+        let root = dir.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let r = Repo::at(root);
+            let pieces = Pieces {
+                lock_wait: Duration::from_secs(30),
+                ..EACH_COMMIT
+            };
+            let res = r.reached_in(pieces, &nowhere(&[&"0".repeat(40)]));
+            let _ = tx.send(res);
+        });
+
+        // Give the waiter time to read pre-fetch tips/base and park on the lock.
+        std::thread::sleep(Duration::from_millis(200));
+
+        // Another commit arrives (e.g. via fetch) and another writer publishes the
+        // complete cache at that newer commit while holding the lock.
+        commit(dir.path(), "g");
+        let g = blob(&repo, "g");
+        let g_oid = parse_oid(g.as_bytes()).expect("oid");
+        let new_tip = repo
+            .commits("main", &[])
+            .expect("commits")
+            .last()
+            .expect("tip")
+            .clone();
+        let mut newer = Cached {
+            tips: vec![new_tip.clone()],
+            oids: Vec::new(),
+        };
+        newer.add(
+            repo.walk_all(std::slice::from_ref(&new_tip), &[])
+                .expect("walk"),
+        );
+        assert!(newer.holds(g_oid));
+        write_cache(&cache_dir, &newer).expect("write newer cache");
+
+        // Release the lock: the stale waiter must re-read under the lock and keep
+        // the newer cache intact.
+        drop(lock);
+        let answer = rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("waiter finished")
+            .expect("answer");
+        let _ = waiter.join();
+        assert_eq!(answer, [false]);
+        let after = cache(&dir);
+        assert_eq!(
+            after.tips, newer.tips,
+            "on-disk cache tips must not regress to the stale base"
+        );
+        assert!(after.holds(g_oid), "on-disk cache must still hold g");
+
+        // Also check the case where the on-disk cache is strictly ahead of base
+        // (e.g. cache tip is a descendant still reachable from another ref).
+        git(dir.path(), &["branch", "-q", "ahead", "main"]);
+        git(dir.path(), &["reset", "-q", "--hard", "HEAD~1"]);
+        let got = repo.move_to(EACH_COMMIT).expect("move_to behind cache");
+        assert!(
+            got.holds(g_oid),
+            "must keep cache that already reaches base"
+        );
+        assert_eq!(cache(&dir).tips, newer.tips);
+    }
+
+    /// Holding `reach-v2.lock` must not block another caller indefinitely.
+    #[test]
+    fn a_locked_cache_does_not_block_indefinitely() {
+        let dir = history();
+        let repo = Repo::at(dir.path());
+        let e = blob(&repo, "e");
+        let cache_dir = dir.path().join(".git/meridian");
+        fs::create_dir_all(&cache_dir).expect("mkdir");
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(cache_dir.join("reach-v2.lock"))
+            .expect("open lock");
+        lock.lock().expect("lock");
+        assert!(
+            acquire_lock(&cache_dir, Duration::from_millis(50)).is_none(),
+            "acquire_lock must return None when the lock stays held"
+        );
+
+        let root = dir.path().to_path_buf();
+        let e_owned = e.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let r = Repo::at(root);
+            let res = r.reached_in(EACH_COMMIT, &nowhere(&[e_owned.as_str()]));
+            let _ = tx.send(res);
+        });
+
+        // Wait while `lock` is STILL held: a blocking `lock()` never returns
+        // before `drop(lock)`, whereas bounded `try_lock` answers read-only.
+        let received = rx.recv_timeout(Duration::from_secs(30));
+        drop(lock);
+        let _ = worker.join();
+        let answer = received
+            .expect("caller must not block past bounded lock wait")
+            .expect("answer");
+        assert_eq!(answer, [true]);
+    }
+
+    /// Orphan `reach-v2.bin.<pid>.tmp` files from killed writers are swept once
+    /// the exclusive lock is held; unrelated files stay.
+    #[test]
+    fn stale_tmp_files_are_removed_under_the_lock() {
+        let dir = history();
+        let repo = Repo::at(dir.path());
+        let e = blob(&repo, "e");
+        let cache_dir = dir.path().join(".git/meridian");
+        fs::create_dir_all(&cache_dir).expect("mkdir");
+        let stale_tmp = cache_dir.join(format!("{FILE}.999999.tmp"));
+        let keep = cache_dir.join("keep-me");
+        fs::write(&stale_tmp, b"partial").expect("write tmp");
+        fs::write(&keep, b"stay").expect("write keep");
+
+        assert_eq!(
+            repo.reached_in(EACH_COMMIT, &nowhere(&[&e]))
+                .expect("answer"),
+            [true]
+        );
+        assert!(
+            !stale_tmp.exists(),
+            "stale tmp file must be swept under lock"
+        );
+        assert!(keep.exists(), "unrelated file must not be touched");
+    }
+
+    /// A cache built while shallow must not poison reachability after
+    /// `git fetch --unshallow`.
+    #[test]
+    fn a_shallow_clone_is_not_poisoned_after_unshallow() {
+        let origin = history();
+        let origin_repo = Repo::at(origin.path());
+        let a = blob(&origin_repo, "a");
+        // Replace `a` in a new tip commit so `a`'s old blob only exists behind
+        // the shallow boundary of a `--depth 1` clone.
+        fs::write(origin.path().join("a"), "a-replaced").expect("overwrite a");
+        git(origin.path(), &["commit", "-qam", "replace a"]);
+        let e = blob(&origin_repo, "e");
+
+        let clone_parent = tempfile::tempdir().expect("clone parent");
+        let shallow = clone_parent.path().join("shallow");
+        let origin_url = format!("file://{}", origin.path().display());
+        git(
+            clone_parent.path(),
+            &["clone", "-q", "--depth", "1", &origin_url, "shallow"],
+        );
+
+        let shallow_repo = Repo::at(&shallow);
+        assert_eq!(
+            shallow_repo
+                .reached_in(EACH_COMMIT, &nowhere(&[&e]))
+                .expect("while shallow"),
+            [true]
+        );
+
+        git(&shallow, &["fetch", "-q", "--unshallow"]);
+        assert_eq!(
+            shallow_repo
+                .reached_in(EACH_COMMIT, &nowhere(&[&a]))
+                .expect("after unshallow"),
+            [true],
+            "ancestor blob fetched by --unshallow must be reported reachable"
+        );
     }
 }

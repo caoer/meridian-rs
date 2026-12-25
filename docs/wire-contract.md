@@ -215,7 +215,7 @@ A connection opens with `hello`: the client names the proto it speaks and itself
   "fingerprint":"b3:74162a12ff0b323b52be37359cf5144fcc254ecf8801958402514a763829b5e9"}}
 ```
 
-`caps` is the complete set; no version sniffing. **v2** and **v3** name two served cap sets, never two constitutions: a frozen v2 session keeps its caps byte-identical, and a negotiated v3 session is pushed the additions this document marks v3-only. Shown: the sixteen-cap core; the daemon's base set (`crates/registry/src/server.rs` `CAPS`) adds `splice.fields`, `run.fields`, `run.ambient` — nineteen (v2 spelling identical minus the fingerprint renames). A negotiated v3 session is pushed twenty-seven more: `read`, `check_write`, `splice.plan_edits`, `splice.pin`, `pin-cross-root`, `splice.pin.proof`, `splice.pin.retire`, `splice.set`, `splice.fields`, `splice.create_rev`, `create`, `remove`, `mounts`, `mounts.primary`, `mounts.alias`, `hello.identity`, `script`, `run`, `run.mode`, `run.input`, `walk`, `sql`, `sql.snapshot.settled`, `sql_worktree`, `pins`, `splice.remove`, `scoped-guards` (§A.3/§A.5/§A.6.6/§A.7/§A.8/§A.10/§A.11/§A.13/§5.4). `wire-serve/src/rev.rs` is the authority; a count here that disagrees is this sentence's defect.
+`caps` is the complete set; no version sniffing. **v2** and **v3** name two served cap sets, never two constitutions: a frozen v2 session keeps its caps byte-identical, and a negotiated v3 session is pushed the additions this document marks v3-only. Shown: the sixteen-cap core; the daemon's base set (`crates/registry/src/server.rs` `CAPS`) adds `splice.fields`, `run.fields`, `run.ambient` — nineteen (v2 spelling identical minus the fingerprint renames). A negotiated v3 session is pushed twenty-eight more: `read`, `check_write`, `splice.plan_edits`, `splice.pin`, `pin-cross-root`, `splice.pin.proof`, `splice.pin.retire`, `splice.set`, `splice.fields`, `splice.create_rev`, `create`, `remove`, `replicate`, `mounts`, `mounts.primary`, `mounts.alias`, `hello.identity`, `script`, `run`, `run.mode`, `run.input`, `walk`, `sql`, `sql.snapshot.settled`, `sql_worktree`, `pins`, `splice.remove`, `scoped-guards` (§A.3/§A.5/§A.6.6/§A.7/§A.8/§A.10/§A.11/§A.13/§A.14/§5.4). `wire-serve/src/rev.rs` is the authority; a count here that disagrees is this sentence's defect.
 
 Field-only amendments are dotted `op.field` strings: `mounts.primary`/`mounts.alias` (the mounts row's primary designation and root alias, §A.5), `splice.fields` (the §A.2.1 middleware passthrough). `pin-cross-root` is a behavior cap on the existing `splice.pin` field (§A.3). `scoped-guards` (a behavior cap, same pattern) covers the whole scoped-premise family: `guards[]` entries' `scope`/`scope_bytes` pairs, the singular `scope` on `splice` (single and set form) and `script`, and the `fingerprint` op's mint arm with its own pair (§4.7, §5.4–§5.7). It is never pushed to a frozen v2 session, and un-negotiated use of any guard-family field refuses `bad_request` at the strict wall. Hello-body `fingerprint` is optional; when present it is the first ambient fingerprint.
 
@@ -245,7 +245,7 @@ The daemon's unix socket, speaking the §3.1 line dialogue, is the **only** wire
 
 ## §4 The op surface
 
-Eleven ops. The § A.3 additions (`read`, `create`, `remove`) and § A.7 `script` land on top, not re-tabled; the five-verb interface maps 1:1 onto the original ten (§4.8). A read op belongs on the wire only when it feeds an action; orientation reads are dashboard-only. `Rung` names the position on §14's rung ladder.
+Eleven ops. The § A.3 additions (`read`, `create`, `remove`), § A.7 `script` and § A.14 `replicate` land on top, not re-tabled; the five-verb interface maps 1:1 onto the original ten (§4.8). A read op belongs on the wire only when it feeds an action; orientation reads are dashboard-only. `Rung` names the position on §14's rung ladder.
 
 | Op | Rung | Class |
 |---|---|---|
@@ -747,7 +747,7 @@ The md rendering is a shipped default template any consumer replaces freely; the
 
 ### §6.5 Crash honesty
 
-The batch writes two files via tmp+fsync+rename each; a crash between the renames can land content without its receipt. Recovery is re-derive (cold rebuild → correct fingerprint, never wrong data), and the lint finds the missing receipt (§13.6).
+The batch writes two files via tmp+fsync+rename each; a crash between the renames can land content without its receipt. The receipt file is compared with its staged pre-image again right before its own rename; when another writer has added to it meanwhile, the content file goes back to its pre-image and the write refuses `write_conflict`. A batch whose rules edit or create other files (§ A.2.1) commits all of them as the set below. Recovery is re-derive (cold rebuild → correct fingerprint, never wrong data), and the lint finds the missing receipt (§13.6).
 
 **A set commit (§4.4 set form) widens the sequence and keeps the posture — in-memory rollback, no journal.** It stages every file, verifies every pre-image, then renames in member order with the receipt **last**, comparing each file with its pre-image once more right before its own rename. A rename failure mid-sequence (process alive), or a file another writer saved after the first verify, restores every already-renamed member from its held pre-image bytes, and the error names what failed and what was restored. A moved file refuses `write_conflict`, and the other writer's save stands. Three limits:
 
@@ -3963,6 +3963,72 @@ domain → `io_error`, never the default domain. `corpus_warming` and
 **The staleness triple does not apply**, as § A.10: the rows are served at one
 borrow of the warmed engine, and each row's `hash` and `color` are what a
 caller re-checks.
+
+### A.14 `replicate` — a peer desk's committed bytes
+
+One workspace lives on several desks, each with its own daemon. A record one
+desk committed reaches the others as whole-file bytes that already carry the
+pins that desk's engine minted. `replicate` lands those bytes verbatim. Every
+other door keeps the law that `meridian-lock` bytes change only as the pin the
+call itself minted (§ A.3).
+
+- **Request** `{"id":…,"op":"replicate","path":…,"body":…,
+  "if_file_rev":… | "if_absent":true,"rev":…,"actor":…?,"now":…?}`:
+  strict-decoded, v3-only at dispatch, cap `replicate` at op grain; v2 →
+  `unknown_op`, frozen v2 caps byte-identical. `body` is the whole file. `now`
+  is RFC 3339, validated never generated (§9). No `dry`: no rule runs, so
+  nothing can change the bytes. No `force`. A death or a rename on a peer is
+  not this op's.
+- **Who sends it:** the process that receives peers' records, for bytes a peer's
+  engine committed. The op and its capability are the whole admission: no
+  agent-facing door (`put`, `mrd put`, `mrd pin`, `script`, `run`) sends it, and
+  every one of them meets the lock artifact guard.
+- **The premise is mandatory, and it is the source's:** exactly one of
+  `if_file_rev`, the file rev the writing desk's commit replaced (its
+  `file_rev_before`), or `if_absent: true` when that commit was the birth.
+  Neither → `guard_required`; both → `bad_request`. A caller never sends a rev
+  it just read from the local file without knowing that the writing desk's
+  bytes descend from it: such a premise always holds and overwrites an edit
+  made here. The door judges it under the write flock against the live bytes.
+- **`rev` is mandatory: the file rev the writing desk's engine answered.** A
+  `body` that does not hash to it was cut or changed on the way: `bad_request`.
+- **Bytes that already stand here** under a premise that holds answer ok with
+  equal fingerprints, no `seq` and no Delta (§7.1). Under a premise that moved
+  they answer `cas_mismatch` with `actual` equal to `rev`: the caller counts
+  that as landed.
+- **One hold.** Staging and its fsync run before the write flock. Under it, one
+  hold of the shared memo covers the premise, the rename and the overlay, as at
+  every door (merkle-spec §6.1), inside the request's one deadline.
+- **What still judges the write:** path confinement and the machinery floor, as
+  for `create`, and the binding law: a rule page armed on this desk is
+  `binding_break`, because its attestation is this desk's own.
+- **What does not run:** the lock artifact guard, the `@fp` strip, the
+  stored-form translation, middleware (§ A.2.1), def conformance and the armed
+  conventions. They judged the write on the desk that took it, and a rule that
+  changed bytes here would fork the record.
+- **The Delta is an ordinary one** (§7.1): one file, `created` or `modified`,
+  `actor` and `now` as sent, on the same ring and `seq` as every other write;
+  `sql`, `pins` and `walk` see the bytes like a splice's. Its frame carries
+  `"replicated": true` beside `delta`, v3-additive and absent on every other
+  frame, so a subscriber can tell a write made here from one that was made and
+  told on another desk: it does not push such a write on, and an effect that
+  must happen once for the fleet does not run on it.
+- **Response** `{"path","file_rev_before"?,"file_rev_after",
+  "fingerprint_before","fingerprint_after","seq"?}`; `file_rev_before` is
+  absent on a birth. A caller that lost the answer reads the file: at `rev`, it
+  landed.
+- **`recovery` tells a refusal that never passes here from one to retry:**
+  `retry` and `refresh` can pass later; `bad_path` and `binding_break` are this
+  desk's own state, and the page reaches it through git.
+- **Refusal codes, complete:** `bad_request` (fix — `rev`, both premises, field
+  wall) · `guard_required` (fix) · `bad_path` (fix) · `binding_break`
+  (fix) · `cas_mismatch{expected,actual}` (refresh — the local file moved, or
+  the path of an `if_absent` is occupied) · `file_not_found` (env — nothing
+  stands at the path of an `if_file_rev`) · `write_conflict` (refresh — a
+  writer outside the flock landed between the check and the rename) ·
+  `workspace_busy` · `corpus_warming` (retry) · `invalid_utf8{path,message}`
+  (env — the local file) · `io_error{cause}` (env). In every one of them
+  nothing was written.
 
 ## § B. Process
 

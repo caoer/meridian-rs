@@ -228,6 +228,7 @@ pub fn decode(obj: &Map<String, Value>, rev: Rev) -> Result<Op, Box<ErrorBody>> 
         "splice" => decode_splice(obj, rev),
         "create" => decode_create(obj),
         "remove" => decode_remove(obj),
+        "replicate" => decode_replicate(obj),
         "script" => decode_script(obj),
         "run" => decode_run(obj, rev),
         // §3.2: only genuinely unknown names land here.
@@ -1225,6 +1226,42 @@ fn decode_remove(obj: &Map<String, Value>) -> Result<Op, Box<ErrorBody>> {
         now,
         if_root: opt_str(obj, op, "if_root")?.map(wire::Root),
         dry: opt_bool(obj, op, "dry")?,
+    })
+}
+
+/// Strict-decode `replicate` (§ A.14). Rev-agnostic; v3 gate at dispatch.
+/// Both premises decode as optional: the demand for exactly one is the door's.
+fn decode_replicate(obj: &Map<String, Value>) -> Result<Op, Box<ErrorBody>> {
+    let op = "replicate";
+    check_fields(
+        obj,
+        op,
+        &[
+            "path",
+            "body",
+            "rev",
+            "if_file_rev",
+            "if_absent",
+            "actor",
+            "now",
+        ],
+    )?;
+    let now = opt_str(obj, op, "now")?;
+    if let Some(n) = &now
+        && !wire::now_is_rfc3339(n)
+    {
+        return Err(bad_request(format!(
+            "`now` must be RFC 3339 (§9, validated never generated): `{n}`"
+        )));
+    }
+    Ok(Op::Replicate {
+        path: req_path(obj, op, "path")?,
+        body: req_str(obj, op, "body")?,
+        rev: wire::NodeRev(req_str(obj, op, "rev")?),
+        if_file_rev: opt_str(obj, op, "if_file_rev")?.map(wire::NodeRev),
+        if_absent: opt_bool(obj, op, "if_absent")?,
+        actor: opt_str(obj, op, "actor")?,
+        now,
     })
 }
 

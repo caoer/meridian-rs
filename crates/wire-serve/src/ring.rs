@@ -178,6 +178,7 @@ fn frame_heap(frame: &DeltaFrame) -> usize {
         effects,
         rescope,
         overflow: _,
+        replicated: _,
     } = frame;
     let wire::Delta {
         seq: _,
@@ -646,6 +647,7 @@ pub fn write_frame(output: &mut impl Write, frame: &DeltaFrame, v3: bool) -> io:
             effects: Vec::new(),
             rescope: None,
             overflow: None,
+            replicated: false,
         };
         for file in &mut demoted.delta.files {
             // § A.9 vocabulary demotion, not a field strip: v2's `change` set
@@ -679,6 +681,7 @@ fn v2_demotable(frame: &DeltaFrame) -> bool {
             && frame.rescope.is_some())
         || (crate::rev::is_reserved("overflow", Position::NotificationRoot)
             && frame.overflow.is_some())
+        || (crate::rev::is_reserved("replicated", Position::NotificationRoot) && frame.replicated)
         || frame.delta.files.iter().any(|f| {
             f.change == wire::FileChange::Unattested
                 || f.nodes
@@ -709,6 +712,7 @@ mod tests {
             effects: vec![],
             rescope: None,
             overflow: None,
+            replicated: false,
         }
     }
 
@@ -830,6 +834,7 @@ mod tests {
             effects: vec![],
             rescope: None,
             overflow: None,
+            replicated: false,
         });
 
         // The writer's flock drops and its frame lands last.
@@ -845,6 +850,7 @@ mod tests {
             effects: vec![],
             rescope: None,
             overflow: None,
+            replicated: false,
         });
 
         assert_ne!(
