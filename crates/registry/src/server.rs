@@ -3635,18 +3635,21 @@ fn dispatch_read(
             )?;
             Ok(wire_serve::write::remove_response(path, &out))
         }
-        // I4 def-conformance — v3-only, warm-engine doc, read-only.
+        // I4 pre-flight mints no root. Use the same live pre-image loader
+        // as splice. The verdict discovers definition layers from target.
         Op::CheckWrite {
             path,
             target,
             actor,
             now,
             edits,
-        } if v3 => warm_engine_read(registry, ws, |engine| {
-            with_engine_document(engine, ws, &path, |doc| {
-                Ok(wire_serve::check_write::check_write(doc, &target, &actor, &now, &edits))
-            })
-        }),
+        } if v3 => {
+            let serving = timing::op::phase("read.serve");
+            let answer = wire_serve::load_doc(&fs::WorkspaceRoot(ws.to_path_buf()), &path)
+                .map(|doc| wire_serve::check_write::check_write(&doc, &target, &actor, &now, &edits));
+            serving.stop();
+            answer
+        }
         // § A.11 corpus SQL — v3-only; the resident engine owns the cache
         // file and this daemon is its one append actor.
         Op::Sql { query } if v3 => {
@@ -3895,8 +3898,8 @@ fn write_door_memo(
 /// `f` with no engine-map lock held. A missing snapshot after a successful warm
 /// means idle-reap won the race — client retries.
 ///
-/// Whole-tree read ops (`root`, `diff`, `check_write`) and named-read misses
-/// enter here so corpus-scoped refusals surface with Law A-3c's shape (scope
+/// Whole-tree reads (bare `fingerprint`, `diff`) and named misses share the
+/// same warm after the cold gate. Failures surface with Law A-3c's shape (scope
 /// named, member named; `registry/tests/corpus_refusal.rs`). What the leaf memo
 /// changed is the COST of the pass, never its scope (`docs/run-plane.md` § What
 /// an entry costs).
@@ -6985,6 +6988,63 @@ mod read_during_batch_apply_tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(server.registry().drain_cold_builds(Duration::from_secs(10)));
+        server.shutdown();
+    }
+
+    #[test]
+    fn check_write_uses_live_record_and_defs_without_warming_the_corpus() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = write_ws(
+            &tmp,
+            &[
+                ("card.md", "---\ntype: preflightprobe\n---\n# Answer\n"),
+                ("other.md", "# Other\n"),
+            ],
+        );
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let reg = server.registry();
+        reg.warm_or_build(&ws).unwrap();
+        reg.fail_feed(&ws);
+
+        let req = json!({
+            "id": 1, "op": "check_write", "path": "card.md",
+            "target": ws.join("card.md"), "actor": "agent:t", "now": "2026-10-07T00:00:00Z",
+            "edits": [{"op": "append", "at": [{"h": "Answer"}], "body": "done"}],
+        });
+        let check = || {
+            let ledger = timing::op::begin();
+            let (resp, us) = serve_wire(
+                reg,
+                Some(&ws),
+                &mut None,
+                req.as_object().unwrap(),
+                Rev::V3,
+                None,
+            );
+            let phases = ledger.render();
+            eprintln!("check_write {} us {phases}", us.unwrap());
+            assert!(
+                !phases.contains("warm.") && !phases.contains("currency."),
+                "pre-flight entered the corpus pass: {phases}"
+            );
+            assert!(resp.ok, "{resp:?}");
+            serde_json::to_value(resp).unwrap()["body"]["refuse"].clone()
+        };
+
+        std::fs::write(ws.join("other.md"), "# Moved\n").unwrap();
+        assert!(check().is_null());
+        // The resident heading would still accept the append.
+        std::fs::write(ws.join("card.md"), "# Renamed\n").unwrap();
+        assert_eq!(check()["class"], "rebuild");
+
+        std::fs::write(
+            ws.join("card.md"),
+            "---\ntype: preflightprobe\n---\n# Answer\n",
+        )
+        .unwrap();
+        std::fs::create_dir(ws.join("defs")).unwrap();
+        std::fs::write(ws.join("defs/preflightprobe.md"), "malformed definition").unwrap();
+        assert_eq!(check()["class"], "verdict");
         server.shutdown();
     }
 
