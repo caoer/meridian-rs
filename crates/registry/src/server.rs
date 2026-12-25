@@ -6137,24 +6137,22 @@ mod residency_activation_tests {
         server.shutdown();
     }
 
-    /// A genuine OS-level `WorkspaceFeed::start` failure (missing workspace
-    /// root) lands in `FeedSlot::Failed(cause)` and surfaces through the
-    /// `residency` admin door without any test seam.
+    /// A genuine OS-level `WorkspaceFeed::start` failure (a path whose parent
+    /// is a regular file, so neither `cookie_dir_ready` nor `notify::Watcher`
+    /// can create or watch it) lands in `FeedSlot::Failed(cause)` and surfaces
+    /// through the `residency` admin door without any test seam.
     #[test]
     fn real_watcher_start_failure_surfaces_cause_on_residency_door() {
         use crate::protocol::WatcherState;
 
         let tmp = TempDir::new().unwrap();
-        let vanished = tmp.path().join("vanished");
-        std::fs::create_dir_all(&vanished).unwrap();
-        let vanished = workspace::canonicalize(&vanished).unwrap();
-        // Remove the directory before cold entry so `WorkspaceFeed::start`
-        // genuinely fails inside `notify::Watcher::watch`.
-        std::fs::remove_dir(&vanished).unwrap();
+        let blocker = tmp.path().join("not-a-dir");
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        let unwatchable = blocker.join("ws");
 
         let server = RunningServer::start(config(&tmp)).unwrap();
         let client = crate::Client::new(server.socket_path().to_path_buf());
-        let _ = server.registry.domain_cache(&vanished);
+        let _ = server.registry.domain_cache(&unwatchable);
 
         let watchers = client
             .residency()
@@ -6162,7 +6160,7 @@ mod residency_activation_tests {
             .watchers
             .expect("daemon reports watcher table");
         assert_eq!(watchers.len(), 1, "{watchers:?}");
-        assert_eq!(watchers[0].workspace, vanished);
+        assert_eq!(watchers[0].workspace, unwatchable);
         assert_eq!(watchers[0].state, WatcherState::Degraded);
         assert_eq!(watchers[0].watches, None);
         assert!(
