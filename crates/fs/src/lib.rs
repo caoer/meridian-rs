@@ -4031,6 +4031,16 @@ pub(crate) fn open_nofollow(root: &Path, rel: &Path) -> io::Result<File> {
 /// # Errors
 /// Propagates non-absence I/O errors (such as `EISDIR`, `EACCES`, or `EIO`).
 pub fn read_member_nofollow(root: &Path, rel: &Path) -> io::Result<Option<Vec<u8>>> {
+    Ok(read_member_keyed(root, rel)?.map(|(_, bytes)| bytes))
+}
+
+/// [`read_member_nofollow`], with the identity of the file the bytes came
+/// from as it stood before the read: the path can name another by the time it
+/// is opened.
+///
+/// # Errors
+/// As [`read_member_nofollow`].
+pub fn read_member_keyed(root: &Path, rel: &Path) -> io::Result<Option<(StatKey, Vec<u8>)>> {
     let mut file = match open_nofollow(root, rel) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -4040,9 +4050,10 @@ pub fn read_member_nofollow(root: &Path, rel: &Path) -> io::Result<Option<Vec<u8
         }
         Err(e) => return Err(e),
     };
+    let key = StatKey::of(&file.metadata()?);
     let mut bytes = Vec::new();
     io::Read::read_to_end(&mut file, &mut bytes)?;
-    Ok(Some(bytes))
+    Ok(Some((key, bytes)))
 }
 
 /// Members below this count take the serial stat loop — thread spawn only
