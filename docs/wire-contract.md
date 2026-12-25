@@ -215,7 +215,7 @@ A connection opens with `hello`: the client names the proto it speaks and itself
   "fingerprint":"b3:74162a12ff0b323b52be37359cf5144fcc254ecf8801958402514a763829b5e9"}}
 ```
 
-`caps` is the complete set; no version sniffing. **v2** and **v3** name two served cap sets, never two constitutions: a frozen v2 session keeps its caps byte-identical, and a negotiated v3 session is pushed the additions this document marks v3-only. Shown: the sixteen-cap core; the daemon's base set (`crates/registry/src/server.rs` `CAPS`) adds `splice.fields`, `run.fields`, `run.ambient` — nineteen (v2 spelling identical minus the fingerprint renames). A negotiated v3 session is pushed twenty-six more: `read`, `check_write`, `splice.plan_edits`, `splice.pin`, `pin-cross-root`, `splice.pin.proof`, `splice.pin.retire`, `splice.set`, `splice.fields`, `splice.create_rev`, `create`, `remove`, `mounts`, `mounts.primary`, `mounts.alias`, `hello.identity`, `script`, `run`, `run.mode`, `run.input`, `walk`, `sql`, `sql.snapshot`, `pins`, `splice.remove`, `scoped-guards` (§A.3/§A.5/§A.6.6/§A.7/§A.8/§A.10/§A.11/§A.13/§5.4). `wire-serve/src/rev.rs` is the authority; a count here that disagrees is this sentence's defect.
+`caps` is the complete set; no version sniffing. **v2** and **v3** name two served cap sets, never two constitutions: a frozen v2 session keeps its caps byte-identical, and a negotiated v3 session is pushed the additions this document marks v3-only. Shown: the sixteen-cap core; the daemon's base set (`crates/registry/src/server.rs` `CAPS`) adds `splice.fields`, `run.fields`, `run.ambient` — nineteen (v2 spelling identical minus the fingerprint renames). A negotiated v3 session is pushed twenty-six more: `read`, `check_write`, `splice.plan_edits`, `splice.pin`, `pin-cross-root`, `splice.pin.proof`, `splice.pin.retire`, `splice.set`, `splice.fields`, `splice.create_rev`, `create`, `remove`, `mounts`, `mounts.primary`, `mounts.alias`, `hello.identity`, `script`, `run`, `run.mode`, `run.input`, `walk`, `sql`, `sql.snapshot.settled`, `pins`, `splice.remove`, `scoped-guards` (§A.3/§A.5/§A.6.6/§A.7/§A.8/§A.10/§A.11/§A.13/§5.4). `wire-serve/src/rev.rs` is the authority; a count here that disagrees is this sentence's defect.
 
 Field-only amendments are dotted `op.field` strings: `mounts.primary`/`mounts.alias` (the mounts row's primary designation and root alias, §A.5), `splice.fields` (the §A.2.1 middleware passthrough). `pin-cross-root` is a behavior cap on the existing `splice.pin` field (§A.3). `scoped-guards` (a behavior cap, same pattern) covers the whole scoped-premise family: `guards[]` entries' `scope`/`scope_bytes` pairs, the singular `scope` on `splice` (single and set form) and `script`, and the `fingerprint` op's mint arm with its own pair (§4.7, §5.4–§5.7). It is never pushed to a frozen v2 session, and un-negotiated use of any guard-family field refuses `bad_request` at the strict wall. Hello-body `fingerprint` is optional; when present it is the first ambient fingerprint.
 
@@ -888,7 +888,7 @@ A caller that gives up closes its connection, and that close is the signal: its 
 
 - **Which requests:** `run` and every op that writes nothing in the workspace (`toc`, `cat`, `extract`, `read`, `resolve`, `links`, `root`, `diff`, `walk`, `pins`, `check_write`, `sql`). `splice`, `create`, `remove` and `script` run to their own verdict, whoever still waits for it.
 - **Where it ends:** waiting for the resident memo, for the workspace's cold entry, for another call's floor sweep or rebuild, for `write.lock`; between two files or folders of a floor sweep; between two targets of a `run`.
-- **Where it never ends:** from the first byte a `run` target moves, or the child it starts, to the end of that target. Its batch, receipt and frame are whole, and the targets after it do not start. A dropped target leaves what a refused one leaves: nothing in the corpus. A generation being rebuilt is finished, and so is a floor sweep another call waits for: both serve everyone.
+- **Where it never ends:** from the first byte a `run` target moves, or the child it starts, to the end of that target. Its batch, receipt and frame are whole, and the targets after it do not start. A dropped target leaves what a refused one leaves: nothing in the corpus. A generation being rebuilt is finished, and so are a workspace's cold entry (the checkpoint restore and its sweep) and a floor sweep another call waits for: they serve everyone. A departure is never evidence about the corpus: nothing is deleted or re-read because of one.
 - **A daemon that is stopping** answers nobody, so the same requests end at the same points for every caller, a floor sweep others wait for included. Their connections close without an answer (§8.1). Before it releases its lock the daemon takes each served workspace's `write.lock`, for at most 5 s in all, so a batch in its commit is whole when the process ends.
 - The engine log carries one line per dropped request (`run-plane.md` § The slow-op line).
 
@@ -3483,7 +3483,7 @@ one borrow; per-row `rev` and `revs_read` carry falsifiability.
   over the view organ.
 - **§10.4 holds**: the daemon alone owns and appends to the cache file; the
   wire carries **results, never a file path**.
-- **Request** `{query, snapshot?: bool}` (strict field wall, v3 cap `sql.snapshot` for the optional field): cwd and row bounds are host
+- **Request** `{query, snapshot?: bool}` (strict field wall, v3 cap `sql.snapshot.settled` for the optional field): cwd and row bounds are host
   concerns; faces bound results (the MCP face's `max_rows` + output-file law).
 - **Execution**: one path, no profile split — as the CLI lane runs it,
   spill-bounded, nothing locked or disabled.
@@ -3491,7 +3491,7 @@ one borrow; per-row `rev` and `revs_read` carry falsifiability.
   `unknown_op`, frozen caps byte-identical.
 - **Committed snapshot**. Plain `mrd sql` and `mrd sql --fresh` omit the
   snapshot field and require entry currency. Only `mrd sql --snapshot` sends
-  `snapshot:true`, and only when the daemon advertises `sql.snapshot`.
+  `snapshot:true`, and only when the daemon advertises `sql.snapshot.settled`.
   Without that cap the CLI uses the entry path. The CLI rejects combining
   `--fresh` and `--snapshot`.
   This permits the daemon to skip warming and appending when another caller

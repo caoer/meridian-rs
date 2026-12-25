@@ -2538,9 +2538,7 @@ mod tests {
         };
         let result = std::thread::scope(|scope| {
             let door = scope.spawn(|| sink.create(&ws, &args));
-            announced
-                .recv_timeout(std::time::Duration::from_secs(10))
-                .unwrap();
+            announced.recv_timeout(Duration::from_secs(10)).unwrap();
             write(&ws.0, "b.md", "# B edited again mid-birth\n");
             assert!(reg.note_dirty(&ws.0, &[std::path::PathBuf::from("b.md")]));
             resume.send(()).unwrap();
