@@ -7775,7 +7775,7 @@ fn resolve_live_scope_token(
             ))
         }
         Ok(meta) if meta.is_dir() => {
-            if wide {
+            if wide && memo.leaf_digest(scope).is_none() {
                 Ok(cached_token)
             } else {
                 let mut busy = ErrorBody::new(ErrorCode::WorkspaceBusy);
