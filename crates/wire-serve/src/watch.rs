@@ -889,6 +889,9 @@ impl Late {
                 }
             } else if let Some(bytes) = kept.get(path) {
                 late.after.insert(path.clone(), bytes.clone());
+                if !matches!(read_verified(ws_root, path, moved.after), Ok(Some(_))) {
+                    late.overtaken = true;
+                }
             } else if let Ok(Some(bytes)) = read_verified(ws_root, path, moved.after) {
                 late.after.insert(path.clone(), bytes);
             } else {
