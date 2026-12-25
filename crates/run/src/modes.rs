@@ -1056,6 +1056,7 @@ fn realize(
 }
 
 /// Whose refusal a failed realization is.
+#[derive(Debug)]
 enum Refusal {
     /// A door judged one descriptor. Its row carries the verdict; the fire
     /// row stays `ok` and keeps its `value`.
@@ -1086,11 +1087,12 @@ fn result_word(kind: effects::EffectKind) -> &'static str {
 
 /// Whether this refusal happened BEFORE the birth lane ran.
 ///
-/// Only the workspace lock does: it is taken in `executor::apply` before any
-/// descriptor is looked at. Everything else — birth-target resolution, the
-/// birth lane, the page load, the splice — runs after, so a refusal from any
-/// of them leaves the birth lane's own progress on disk (and, when it is the
-/// birth lane, carries the index that says how much).
+/// Only the run-plane workspace lock does: it is taken in `executor::apply`
+/// before any descriptor is looked at. Everything else — birth-target
+/// resolution, the birth lane, the page load, `CommitBusy` (post-birth sink
+/// prepare, write flock, or sink opening), and the splice — runs after, so a
+/// refusal from any of them leaves the birth lane's own progress on disk (and,
+/// when it is the birth lane, carries the index that says how much).
 fn pre_birth(e: &ExecError) -> bool {
     matches!(e, ExecError::WorkspaceBusy)
 }
@@ -1969,6 +1971,171 @@ mod tests {
         assert!(
             rows.iter().all(|r| r["result"] == "not_applied"),
             "{rows:#?}"
+        );
+    }
+
+    #[derive(Debug)]
+    struct BusySink {
+        fail_prepare: bool,
+        fail_opening: bool,
+    }
+
+    impl DeltaSink for BusySink {
+        fn prepare(&self, _root: &fs::WorkspaceRoot) -> std::io::Result<()> {
+            if self.fail_prepare {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "workspace memo evicted before commit",
+                ))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn opening(&self, _root: &fs::WorkspaceRoot) -> std::io::Result<MerkleRoot> {
+            if self.fail_opening {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "workspace memo unfilled under write.lock",
+                ))
+            } else {
+                Ok(MerkleRoot("b3:test".to_owned()))
+            }
+        }
+
+        fn committed(&self, _root: &fs::WorkspaceRoot, _facts: &executor::CommitFacts<'_>) {}
+    }
+
+    fn run_post_birth_busy_case(
+        sink: &BusySink,
+    ) -> (tempfile::TempDir, Vec<Value>, Option<Refusal>) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+        std::fs::write(
+            dir.path().join("page.md"),
+            "---\ncaps: [\"md.create:born/*.md\", \"md.edit:page.md\"]\nstatus: open\n---\n# Page\n",
+        )
+        .unwrap();
+        let doc = fs::load(&root, Path::new("page.md")).unwrap();
+        let page = Page::of(&doc);
+        let observed = MerkleRoot("b3:test".to_owned());
+        let world = ModeWorld {
+            page: &page,
+            root: &root,
+            declaring_root: None,
+            observed_root: &observed,
+            prelude: None,
+            doors: Doors {
+                delta: Some(sink),
+                ..Doors::default()
+            },
+            cache: None,
+        };
+        let target = wire::RunTarget {
+            page: "page.md".to_owned(),
+            mode: Some(wire::RunMode::Fire),
+            ..wire::RunTarget::task_target(
+                "page.md".to_owned(),
+                None,
+                Vec::new(),
+                BTreeMap::new(),
+                None,
+            )
+        };
+        let block = probe_block();
+        let mut create_args = BTreeMap::new();
+        create_args.insert(
+            "path".to_owned(),
+            effects::ArgValue::Str("born/one.md".to_owned()),
+        );
+        create_args.insert(
+            "body".to_owned(),
+            effects::ArgValue::Str("# Born\n".to_owned()),
+        );
+        let mut edit_args = BTreeMap::new();
+        edit_args.insert(
+            "field".to_owned(),
+            effects::ArgValue::Str("status".to_owned()),
+        );
+        edit_args.insert(
+            "value".to_owned(),
+            effects::ArgValue::Str("done".to_owned()),
+        );
+        let effects = vec![
+            Effect {
+                kind: effects::EffectKind::Create,
+                rule_id: "probe".to_owned(),
+                seq: 0,
+                depth: 0,
+                provenance: effects::Provenance::Run {
+                    invocation_id: "inv".to_owned(),
+                    root_at_eval: String::new(),
+                },
+                args: create_args,
+            },
+            Effect {
+                kind: effects::EffectKind::SetField,
+                rule_id: "probe".to_owned(),
+                seq: 1,
+                depth: 0,
+                provenance: effects::Provenance::Run {
+                    invocation_id: "inv".to_owned(),
+                    root_at_eval: String::new(),
+                },
+                args: edit_args,
+            },
+        ];
+        let (rows, refusal) = realize(&world, &target, "inv", &block, &effects, None, None);
+        (dir, rows, refusal)
+    }
+
+    #[test]
+    fn a_post_birth_sink_prepare_busy_reports_landed_creates_as_born() {
+        let sink = BusySink {
+            fail_prepare: true,
+            fail_opening: false,
+        };
+        let (dir, rows, refusal) = run_post_birth_busy_case(&sink);
+        assert!(
+            dir.path().join("born/one.md").exists(),
+            "birth lane committed born/one.md before sink.prepare refused"
+        );
+        assert_eq!(rows[0]["result"], "born", "{rows:#?}");
+        assert_eq!(rows[1]["result"], "not_applied", "{rows:#?}");
+        assert!(
+            matches!(
+                refusal,
+                Some(Refusal::Row {
+                    class: "runtime",
+                    ref reason,
+                }) if reason.contains("workspace memo evicted before commit")
+            ),
+            "{refusal:?}"
+        );
+    }
+
+    #[test]
+    fn a_post_birth_sink_opening_busy_reports_landed_creates_as_born() {
+        let sink = BusySink {
+            fail_prepare: false,
+            fail_opening: true,
+        };
+        let (dir, rows, refusal) = run_post_birth_busy_case(&sink);
+        assert!(
+            dir.path().join("born/one.md").exists(),
+            "birth lane committed born/one.md before sink.opening refused"
+        );
+        assert_eq!(rows[0]["result"], "born", "{rows:#?}");
+        assert_eq!(rows[1]["result"], "not_applied", "{rows:#?}");
+        assert!(
+            matches!(
+                refusal,
+                Some(Refusal::Row {
+                    class: "runtime",
+                    ref reason,
+                }) if reason.contains("workspace memo unfilled under write.lock")
+            ),
+            "{refusal:?}"
         );
     }
 

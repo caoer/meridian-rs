@@ -237,6 +237,58 @@ pub fn is_member_path(domain: &Domain, rel: &Path) -> bool {
     rel.extension().is_some_and(|e| e == "base") && crate::in_extension_domain(domain, rel)
 }
 
+/// Every `.base` member at or under `rel` under `domain` (dot-segments and
+/// `domain.prunes_dir` skipped, matching [`base_snapshot_under`]). Used to
+/// expand a changed directory when patching a [`BaseSnapshot`] for another
+/// checkout.
+#[must_use]
+pub fn base_files_under(root: &WorkspaceRoot, domain: &Domain, rel: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Some(rel_str) = normalized_rel(rel) else {
+        return out;
+    };
+    let rel_clean = PathBuf::from(rel_str);
+    let abs = root.0.join(&rel_clean);
+    let Ok(meta) = std::fs::symlink_metadata(&abs) else {
+        return out;
+    };
+    if meta.file_type().is_file() {
+        if is_member_path(domain, &rel_clean) {
+            out.push(rel_clean);
+        }
+        return out;
+    }
+    if !meta.file_type().is_dir() || domain.prunes_dir(&rel_clean) {
+        return out;
+    }
+    let mut stack = vec![(abs, rel_clean)];
+    while let Some((dir_abs, dir_rel)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir_abs) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if domain::dot_segment(&name) {
+                continue;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            let child_rel = dir_rel.join(&name);
+            if ft.is_dir() {
+                if !domain.prunes_dir(&child_rel) {
+                    stack.push((entry.path(), child_rel));
+                }
+            } else if ft.is_file() && is_member_path(domain, &child_rel) {
+                out.push(child_rel);
+            }
+        }
+    }
+    out
+}
+
 fn probe_base_member(
     root: &WorkspaceRoot,
     domain: &Domain,

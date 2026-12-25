@@ -177,7 +177,7 @@ pub fn dot_segment(name: &str) -> bool {
 /// construction. Built once per workspace domain and patched incrementally from
 /// the daemon's event feed so `sql` appends never walk the tree under the
 /// `SqlStore` mutex.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FallbackIndex {
     /// Exact basename → tie-break-sorted rel paths (shared via `Arc<str>` with
     /// `paths` so incremental patches clone references rather than path bytes).
@@ -452,6 +452,56 @@ impl<'a> LinkTargetProbe<'a> {
 #[must_use]
 pub fn build_fallback_index(root: &WorkspaceRoot, domain: &Domain) -> FallbackIndex {
     build_fallback_index_from(root, domain, &Listings::none()).0
+}
+
+/// Every non-dot-segment regular file at or under `rel` that `domain` excludes
+/// (matching [`build_fallback_index`]'s walk rules). Used to expand a changed
+/// directory when incrementally patching a [`FallbackIndex`] for another
+/// checkout.
+#[must_use]
+pub fn excluded_files_under(root: &WorkspaceRoot, domain: &Domain, rel: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Some(rel_str) = normalized_non_dot_rel(rel) else {
+        return out;
+    };
+    let rel_clean = PathBuf::from(rel_str);
+    let abs = root.0.join(&rel_clean);
+    let Ok(meta) = std::fs::symlink_metadata(&abs) else {
+        return out;
+    };
+    if meta.file_type().is_file() {
+        if domain.exclusion(&rel_clean).is_some() {
+            out.push(rel_clean);
+        }
+        return out;
+    }
+    if !meta.file_type().is_dir() {
+        return out;
+    }
+    let mut stack = vec![(abs, rel_clean)];
+    while let Some((dir_abs, dir_rel)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir_abs) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if dot_segment(&name) {
+                continue;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            let child_rel = dir_rel.join(&name);
+            if ft.is_dir() {
+                stack.push((entry.path(), child_rel));
+            } else if ft.is_file() && domain.exclusion(&child_rel).is_some() {
+                out.push(child_rel);
+            }
+        }
+    }
+    out
 }
 
 /// [`build_fallback_index`], listing only the directories that moved since

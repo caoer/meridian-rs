@@ -1531,6 +1531,10 @@ pub struct SqlStore {
     /// [`SqlStore::is_clean_for_close`] so quiesced handover never triggers an
     /// unbounded implicit `DuckDB` checkpoint on drop.
     uncheckpointed: bool,
+    /// Highest monotonic engine generation sequence synced into this store
+    /// (in-process, preserved across reopens/swaps). Prevents a late caller
+    /// carrying an older generation from reverting the shared store.
+    synced_seq: u64,
 }
 
 /// Running geometry of `hist.body_text`'s 2,048-row physical groups.
@@ -2612,6 +2616,7 @@ impl SqlStore {
 
     fn replace_instance(&mut self, mut next: Self) -> Result<(), ViewError> {
         next.snapshots = self.snapshots.clone();
+        next.synced_seq = self.synced_seq;
         *self = next;
         if Arc::strong_count(&self.snapshots.0) > 1 {
             self.snapshot_reader()?;
@@ -2792,6 +2797,7 @@ impl SqlStore {
             rung: None,
             manifest: None,
             uncheckpointed: dirty || wal_nonempty(file),
+            synced_seq: 0,
         };
         apply_spill_containment(&store.conn, &store.spill_dir())?;
         // One completed 2,048-row group is eligible for optimistic disk
@@ -4135,6 +4141,18 @@ impl SqlStore {
         self.memory_limit
     }
 
+    /// Highest monotonic engine generation sequence recorded as synced into
+    /// this store (`0` when no sequence has been recorded).
+    #[must_use]
+    pub fn synced_seq(&self) -> u64 {
+        self.synced_seq
+    }
+
+    /// Record that the store has been synced to at least generation sequence `seq`.
+    pub fn record_synced_seq(&mut self, seq: u64) {
+        self.synced_seq = self.synced_seq.max(seq);
+    }
+
     /// Flush the WAL into the database file explicitly so a caller (such as
     /// background compaction before closing its temporary file, or pre-quiesce
     /// handover preparation) can run checkpoint compression under its own
@@ -4578,18 +4596,24 @@ pub(crate) fn is_lock_error(e: &duckdb::Error) -> bool {
     e.to_string().contains("Conflicting lock")
 }
 
-/// Is this `DuckDB` error its buffer manager refusing memory past the
+/// Is this `DuckDB` error message its buffer manager refusing memory past the
 /// instance's `memory_limit`? Two of its refusals name the block it could
 /// not get ("failed to pin block of size", "could not allocate block of
 /// size"; `standard_buffer_manager.cpp`, v1.5.4), the third the data it
 /// could not allocate ("failed to allocate data of size", a manifest read on
 /// an 82k-page store at 27 MiB and 30 threads; merkle-spec §6.4).
-pub(crate) fn is_memory_limit_error(e: &duckdb::Error) -> bool {
-    let text = e.to_string();
+#[must_use]
+pub fn is_memory_limit_message(text: &str) -> bool {
     text.contains("Out of Memory")
         || text.contains("failed to pin block of size")
         || text.contains("could not allocate block of size")
         || text.contains("failed to allocate data of size")
+}
+
+/// Is this `DuckDB` error its buffer manager refusing memory past the
+/// instance's `memory_limit`?
+pub(crate) fn is_memory_limit_error(e: &duckdb::Error) -> bool {
+    is_memory_limit_message(&e.to_string())
 }
 
 /// Whether a `DuckDB` error indicates missing/incompatible schema objects or

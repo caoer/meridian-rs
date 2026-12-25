@@ -1167,12 +1167,18 @@ are judged truthfully without building a corpus in the CLI process. In a git
 worktree the daemon does not hold, they run through the daemon's held checkout
 of the same repository (`sql_worktree`, `wire-contract.md` § A.11.1), which
 reads the worktree, answers from its own projection with the differing pages
-laid over it, and registers nothing. When neither serves (no held checkout, no
-daemon, a daemon without the cap, a worktree that differs by more than the op's
-bound, or any refusal or lost answer of `sql_worktree`, named in one stderr
-line), the check falls back to the in-process corpus build so corpus-wide rules
-never answer falsely from a partial tree and the held checkout's own fault never
-fails a worktree's check. A pin target that is not a served page at its
+laid over it, and registers nothing. Retry-class refusals of `sql_worktree` (`corpus_warming`, `lock_timeout`,
+`workspace_busy`, `corpus_race`) are waited out within their bound
+(`corpus_warming` polls cheaply up to the wedge cap; busy refusals after the
+worktree read take few retries) rather than starting a whole-corpus build
+beside a warming or busy daemon. When neither serves — silently when there is no held checkout, no daemon, or
+the worktree differs by more than the op's bound, and otherwise named in one
+stderr line (a refused, build-skewed, or lost greeting, a missing
+`sql_worktree` cap, or a non-retry refusal, spent retry bound, held-store
+memory refusal, or lost answer of `sql_worktree`) — the check falls back to the
+in-process corpus build
+so corpus-wide rules never answer falsely from a partial tree and the held
+checkout's own fault never fails a worktree's check. A pin target that is not a served page at its
 exact path (in the worktree, or in the index under `--staged`) is resolved by
 the resolver's own rules — path tail, basename, then frontmatter alias — over
 every page name of its root, tracked or not, and only the pages that can answer
@@ -1381,17 +1387,19 @@ Debt never enters the findings verdict and never refuses a write; zero renders
   skips absent blobs too, since only a present blob can be `pending-anchor`).
 - **The base is asked first, and cached per repository.** The base is the
   branch `refs/remotes/origin/HEAD` names, else the one checked out.
-  `<git common dir>/meridian/reach-v2.bin` holds one or more of its commits and
+  `<git common dir>/meridian/reach-v3.bin` holds one or more of its commits and
   the sorted ids of every object they reach. It is good while the anchoring refs
   still reach those commits, whichever other branches come and go; otherwise, and
   where the base no longer reaches them (a rewritten base, another branch checked
   out), it is built anew. A blob it holds is answered from it, and no
-  history is walked. Shallow clones bypass the persistent cache so a later
-  `--unshallow` or `--deepen` is never poisoned by a truncated tip.
+  history is walked. Shallow clones bypass the persistent cache and remove any
+  pre-existing `reach-v3.bin` / `reach-v2.bin` so a later `--unshallow` or
+  `--deepen` is never poisoned by a truncated tip; the `v3` format also versions
+  out any shallow `reach-v2.bin` written before shallow detection existed.
 - **The other refs are walked only for a blob the cache does not hold**, once
-  for all such blobs of a check: `git rev-list --objects <refs> ^<cached
-  commits>`, which also covers the base's newest commits. This part is never
-  written.
+  for all such blobs of a check: a streaming `git rev-list --objects <refs>
+  ^<cached commits>` that exits early as soon as every asked blob is found,
+  which also covers the base's newest commits. This part is never written.
 - **Before a cache that has to be built, or to move by more than 1,000 commits,
   the asked pages' own history**: one
   `git log --all --raw -- <pages>` over the anchoring refs, stopped after 5 s.
@@ -1400,15 +1408,21 @@ Debt never enters the findings verdict and never refuses a write; zero renders
 - **The cache moves forward in pieces.** Such a question finds the base 250
   commits or more past the cache, or no cache: the base's history from there is
   walked first, oldest commits first, 250 commits a piece, four pieces beside
-  each other. What is done is written at most every 10 s and at the end, so a
-  process stopped part-way — a gate at its wall-clock bound — leaves its work
-  and the next one goes on from it. One process does this at a time under an
-  exclusive lock on `reach-v2.lock` beside the cache: under the lock it sweeps
-  any leftover `reach-v2.bin.*.tmp` from a killed writer, re-reads the anchoring
-  tips and base, and leaves a cache whose tips already reach the base untouched.
-  Other callers wait briefly for the lock (2 s) and otherwise answer read-only
-  from the on-disk cache plus the tail walk, never blocking behind a long build.
-  An unwritable cache costs speed, never the answer.
+  each other. What is done is written after the first round, then at most every
+  10 s, and at the end, so a process stopped part-way — a gate at its
+  wall-clock bound — leaves its work and the next one goes on from it. One
+  process does this at a time under an
+  exclusive lock on `reach-v3.lock` beside the cache: under the lock it sweeps
+  any leftover `reach-v3.bin.*.tmp` (and legacy `reach-v2.bin.*.tmp`) from a
+  killed writer, re-reads the anchoring tips and base, and leaves a cache whose
+  tips already reach the base untouched. Other callers follow an active
+  builder's checkpoints on `reach-v3.bin` (settling early as soon as a
+  checkpoint covers the asked blobs, or taking over if the builder exits) and
+  only degrade to a read-only streaming walk if the lock holder makes no cache
+  progress for `2 * write_every + lock_wait` (22 s) or the cache directory is
+  unwritable — preventing duplicate full-history walk stampedes without blocking
+  indefinitely behind a stuck holder. An unwritable cache costs speed, never the
+  answer.
 - **Every walk passes `--use-bitmap-index`.** A repository that carries a
   reachability bitmap answers from it; one without (a partial clone cannot
   build one) walks as before.

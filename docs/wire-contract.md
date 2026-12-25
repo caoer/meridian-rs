@@ -3806,13 +3806,25 @@ projection, with only the pages that differ projected again. It exists for
 - **It holds nothing.** The worktree becomes no workspace: no registration, no
   watch, no engine, no cache. The overlay lives in connection-private temp
   tables and goes with the call; `sql.duckdb` is not written for the worktree.
-- **What it reads**: the worktree is walked under its own
-  `meridian/domain.md` and every member is read and hashed. No stat is trusted.
-  Only then does the bound workspace's entry path (§ A.11) supply the
-  generation the leaves are compared with, and the store is synced to it and the
-  read opened at once, as `sql` does. So a generation another caller publishes
-  while the worktree is read is never put back, and no read of the store is open
-  for as long as a tree takes to read.
+- **What it reads**: when `worktree` is a linked git worktree of the bound
+  workspace's repository (same `--git-common-dir`, matching top-level prefix,
+  identical `meridian/domain.md` scope, no sparse-checkout, worktree-specific
+  config, or `.gitmodules`), the op asks git for the paths that differ between
+  the two checkouts (`diff` between their `HEAD` commits plus dirty, untracked,
+  and ignored paths in each, plus any path the bound workspace's resident
+  engine moved while git ran) and reads and hashes only those candidate paths;
+  unchanged tracked members inherit their leaf digests from the bound
+  workspace's resident generation, and the worktree's `.base` snapshot and
+  out-of-domain link fallback index are patched from the bound workspace's
+  cached planes. Otherwise (not a linked worktree, or the domain config
+  changed) the worktree is walked under its own `meridian/domain.md` and every
+  member is read and hashed. Either way, every walk of the worktree — including
+  the `.base` plane and the out-of-domain link fallback index — finishes before
+  the store read is opened, so no read of the store is open across any walk of
+  the worktree. Only then does the bound workspace's entry path (§ A.11) supply
+  the generation the leaves are compared with, sync the store without moving it
+  back to an older generation (re-taking a newer resident or already-synced
+  generation, bounded, before syncing), and open the read.
 - **What it projects again**: every member whose bytes differ or that the
   generation lacks; and every unchanged page with a link, frontmatter link or
   pin that spells a name or alias the difference added or took away. A page the
@@ -3843,10 +3855,17 @@ projection, with only the pages that differ projected again. It exists for
 | `answers[]` | one per query, in request order: `{columns[], rows[], row_count, error?}` with § A.11's cell and error laws. A failing statement fails its own answer alone |
 
 A `worktree` that is not an absolute directory path → `bad_path`; an unreadable
-domain or member → `io_error`; the entry path's refusals are § A.11's. A caller
-that leaves ends its statement, as in § A.11. None of these is a verdict on the
-worktree: the bound workspace's own fault refuses here too, so a caller that can
-build the worktree itself does that on any refusal and sends the op once.
+domain or member → `io_error`; a query that runs out of the held store's shared
+memory refuses `io_error` rather than answering in `answers[].error`; the entry
+path's refusals are § A.11's. A caller that leaves ends its statement, as in
+§ A.11. None of these is a verdict on the worktree: the bound workspace's own
+fault refuses here too. A retry-class refusal (`recovery: "retry"`:
+`corpus_warming`, `lock_timeout`, `workspace_busy`, `corpus_race`) is waited
+out within its bound rather than building a corpus beside the daemon —
+`corpus_warming` is refused before the worktree is read, so polling up to
+`WEDGE_CAP` is cheap, while busy refusals after the tree read take few retries.
+Only a non-retry refusal, a spent retry bound, a lost exchange, or
+`over_limit: true` falls back to building the worktree in-process.
 
 ### A.12 Rooted refs at every page-taking door
 
@@ -3919,13 +3938,16 @@ second copy of a corpus the daemon already holds. Workspace-bound, as § A.10
   — every reading but the ones below, `--commit-gate` and armed query checks
   included — dial the resident daemon and follow the § A.10 ladder: the
   in-process build serves a workspace no daemon serves and is voiced on stderr;
-  a daemon that accepted the connection is waited on or refuses, and no corpus
-  is built beside it. Before attaching a workspace, `mrd check` queries the
-  daemon's registered workspace list (`list`) and rides the daemon only when
-  the daemon already holds that workspace; a one-shot check never registers a
-  second corpus, watcher, or SQL store in the shared daemon. A path-scoped
-  check in an unregistered git worktree asks the daemon's held checkout of the
-  same repository for its armed queries through § A.11.1. When
+  for a held workspace, a daemon that accepted the connection is waited on or
+  refuses, and no corpus is built beside it. Before attaching a workspace,
+  `mrd check` queries the daemon's registered workspace list (`list`) and rides
+  the daemon only when the daemon already holds that workspace; a one-shot
+  check never registers a second corpus, watcher, or SQL store in the shared
+  daemon. A path-scoped check in an unregistered git worktree asks the daemon's
+  held checkout of the same repository for its armed queries through § A.11.1,
+  waiting out retry-class refusals within their bound before falling back to
+  the in-process build only on `over_limit`, a non-retry refusal, a spent retry
+  bound, or a lost exchange. When
   armed queries fire on a held workspace, `mrd check` runs them through the
   resident daemon's § A.11 `sql` door on its default entry-current lane
   (refusing any non-entry-current state word, a missing `_meridian_view.base_fold`

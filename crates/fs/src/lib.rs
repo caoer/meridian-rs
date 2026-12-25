@@ -73,10 +73,19 @@ pub fn read_regular_nonblock(path: &Path) -> io::Result<Vec<u8>> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
 
-    let mut file = fs::OpenOptions::new()
+    let mut file = match fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(path)?;
+        .open(path)
+    {
+        Ok(file) => file,
+        // macOS/BSD return EOPNOTSUPP on open(2) of a Unix domain socket where
+        // Linux returns ENXIO; normalize so both platforms report ENXIO.
+        Err(e) if e.raw_os_error() == Some(libc::EOPNOTSUPP) => {
+            return Err(io::Error::from_raw_os_error(libc::ENXIO));
+        }
+        Err(e) => return Err(e),
+    };
     let meta = file.metadata()?;
     let kind = meta.file_type();
     if kind.is_dir() {
@@ -85,7 +94,7 @@ pub fn read_regular_nonblock(path: &Path) -> io::Result<Vec<u8>> {
     if !kind.is_file() {
         return Err(io::Error::from_raw_os_error(libc::ENXIO));
     }
-    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len().saturating_add(1)).unwrap_or(0));
     file.read_to_end(&mut bytes)?;
     Ok(bytes)
 }
@@ -99,14 +108,24 @@ pub fn read_regular_nonblock(path: &Path) -> io::Result<Vec<u8>> {
     fs::read(path)
 }
 
-/// Whether `err` is the non-regular-file refusal (`ENXIO`) returned by
-/// [`read_regular_nonblock`] or [`open_nofollow`] for a pipe, socket, or
-/// device.
+/// Read a UTF-8 regular file without ever waiting on a FIFO, socket, or device.
+///
+/// # Errors
+/// As [`read_regular_nonblock`], plus `ErrorKind::InvalidData` when the file is
+/// not valid UTF-8.
+pub fn read_regular_nonblock_to_string(path: &Path) -> io::Result<String> {
+    let bytes = read_regular_nonblock(path)?;
+    String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+/// Whether `err` is the non-regular-file refusal (`ENXIO`, or `EOPNOTSUPP` on
+/// BSD/macOS sockets) returned by [`read_regular_nonblock`] or
+/// [`open_nofollow`] for a pipe, socket, or device.
 #[must_use]
 pub fn is_non_regular_error(err: &io::Error) -> bool {
     #[cfg(unix)]
     {
-        err.raw_os_error() == Some(libc::ENXIO)
+        matches!(err.raw_os_error(), Some(libc::ENXIO | libc::EOPNOTSUPP))
     }
     #[cfg(not(unix))]
     {
@@ -414,7 +433,7 @@ pub fn user_rule_pages(anchor: &Path) -> io::Result<DomainFiles> {
         // Named for the same reason the non-UTF-8 arm above names its page:
         // the rung reads a whole tree, so an unnamed errno here indicts every
         // rule page at once.
-        let bytes = fs::read(user_scope.join(&rel))
+        let bytes = read_regular_nonblock(&user_scope.join(&rel))
             .map_err(|e| corpus_listing_refusal(&e, &rel, "cannot be read"))?;
         pages.push((rel_str.to_owned(), bytes));
     }
@@ -660,7 +679,7 @@ pub fn backstop_movers(
         if seen.key == key && !reread {
             continue;
         }
-        match fs::read(root.0.join(rel)) {
+        match read_regular_nonblock(&root.0.join(rel)) {
             Ok(bytes) if model::leaf_digest(&bytes) == seen.digest => {}
             _ => movers.push(rel.clone()),
         }
@@ -1370,6 +1389,62 @@ impl LeafSnapshot {
     pub fn leaf_delta(&self, prior: &model::Leaves) -> Vec<LeafMove> {
         leaf_delta(prior, self.iter_digests())
     }
+
+    /// Look up one cached member's leaf digest in the snapshot without holding
+    /// `Mutex<DomainCache>`.
+    #[must_use]
+    pub fn digest_of(&self, rel: &Path) -> Option<[u8; 32]> {
+        self.leaves.get(rel).map(|entry| entry.digest)
+    }
+
+    /// Bounded prefix lookup over the snapshot's leaves: returns `None` as soon
+    /// as more than `limit` cached members match `prefix`.
+    #[must_use]
+    pub fn members_under_capped(&self, prefix: &Path, limit: usize) -> Option<Vec<PathBuf>> {
+        let mut out = Vec::new();
+        for (rel, _) in self
+            .leaves
+            .range_from(prefix)
+            .take_while(|(rel, _)| rel.starts_with(prefix))
+        {
+            if out.len() >= limit {
+                return None;
+            }
+            out.push(rel.clone());
+        }
+        Some(out)
+    }
+}
+
+/// Snapshot captured under `Mutex<DomainCache>` before dropping the mutex for
+/// an unlocked `feed::apply` disk-read phase. Reuses `active_sweeps` and
+/// `recent_overlay_paths` so concurrent write-door overlays are detected at
+/// commit and never regressed by older off-lock reads.
+#[derive(Debug)]
+pub struct UnlockedApplySnap {
+    instance_id: u64,
+    observe_seq: u64,
+    membership_seq: u64,
+    mut_seq: u64,
+    guard: SweepGuard,
+}
+
+/// What changed on [`DomainCache`] between [`DomainCache::begin_unlocked_apply`]
+/// and [`DomainCache::finish_unlocked_apply`].
+#[derive(Debug)]
+pub enum UnlockedApplyDiff {
+    /// No concurrent mutation touched the memo while unlocked.
+    Clean,
+    /// Only leaf overlays/removals landed while unlocked (no floor sweep,
+    /// membership change, or memo swap). Any path in this set must not be
+    /// overwritten with an older off-lock read.
+    ConcurrentPaths(std::collections::BTreeSet<PathBuf>),
+    /// A floor sweep (`observe_seq`), membership change (`membership_seq`),
+    /// memo swap (`instance_id`), or overlay-tracker overflow occurred.
+    Invalidated {
+        /// `true` when `membership_seq` advanced (e.g. concurrent `overlay_config`).
+        membership_changed: bool,
+    },
 }
 
 /// Result of [`DomainCache::root_moves_plan`]: either the exact `O(moved)`
@@ -1454,6 +1529,16 @@ impl Overlaid {
     }
 }
 
+/// Entry in [`DomainCache::root_to_leaf_seq`]: the monotonic `leaf_seq` at
+/// which a root folded, plus any paths already ahead in `self.leaves` when an
+/// overlapped [`DomainCache::chain_root`] folded without them.
+#[derive(Debug)]
+struct RootLeafPoint {
+    seq: u64,
+    ahead: Vec<PathBuf>,
+    ahead_bytes: usize,
+}
+
 #[derive(Debug)]
 pub struct DomainCache {
     instance_id: u64,
@@ -1485,8 +1570,9 @@ pub struct DomainCache {
     /// Incrementally tracked sum of `path.capacity()` across `leaf_log` for
     /// `O(1)` [`Self::heap_bytes`].
     leaf_log_path_bytes: usize,
-    /// Exact served `MerkleRoot` string → `leaf_seq` at the moment that root folded.
-    root_to_leaf_seq: std::collections::HashMap<String, u64>,
+    /// Exact folded `MerkleRoot` string (served or overlapped [`Self::chain_root`])
+    /// → `leaf_seq` and any paths already ahead in `self.leaves` when that root folded.
+    root_to_leaf_seq: std::collections::HashMap<String, RootLeafPoint>,
     /// FIFO eviction queue for `root_to_leaf_seq`.
     root_history_order: VecDeque<String>,
     /// The resident tree (merkle-spec §6.1): the interior folds, kept.
@@ -2118,11 +2204,28 @@ impl DomainCache {
                 )
                 .saturating_add(*leaf_log_path_bytes);
         }
+        bytes = bytes
+            .saturating_add(Self::root_history_heap_bytes(
+                root_to_leaf_seq,
+                root_history_order,
+            ))
+            .saturating_add(model::allocation::arc_bytes::<AtomicUsize>())
+            .saturating_add(recent_overlays.heap_bytes());
+        bytes.saturating_add(feed.heap_bytes())
+    }
+
+    fn root_history_heap_bytes(
+        root_to_leaf_seq: &std::collections::HashMap<String, RootLeafPoint>,
+        root_history_order: &VecDeque<String>,
+    ) -> usize {
+        let mut bytes = 0usize;
         if root_to_leaf_seq.capacity() > 0 {
-            let entry_size = size_of::<(String, u64)>();
+            let entry_size = size_of::<(String, RootLeafPoint)>();
             bytes = bytes.saturating_add(root_to_leaf_seq.capacity().saturating_mul(entry_size));
-            for root in root_to_leaf_seq.keys() {
-                bytes = bytes.saturating_add(root.capacity());
+            for (root, point) in root_to_leaf_seq {
+                bytes = bytes
+                    .saturating_add(root.capacity())
+                    .saturating_add(point.ahead_bytes);
             }
         }
         if root_history_order.capacity() > 0 {
@@ -2135,10 +2238,7 @@ impl DomainCache {
                 bytes = bytes.saturating_add(root.capacity());
             }
         }
-        bytes = bytes
-            .saturating_add(model::allocation::arc_bytes::<AtomicUsize>())
-            .saturating_add(recent_overlays.heap_bytes());
-        bytes.saturating_add(feed.heap_bytes())
+        bytes
     }
 
     /// An empty memo — the first [`root`](Self::root) reads every member.
@@ -2274,21 +2374,41 @@ impl DomainCache {
         self.leaf_log.shrink_to_fit();
         self.leaf_log_path_bytes = 0;
         self.leaf_log_floor = self.leaf_seq;
+        self.root_to_leaf_seq.clear();
+        self.root_history_order.clear();
     }
 
     fn record_served_root(&mut self, root: &model::MerkleRoot) {
-        let seq = self.leaf_seq;
-        if let Some(existing) = self.root_to_leaf_seq.get_mut(&root.0) {
-            *existing = seq;
+        self.record_root_point(root, Vec::new());
+    }
+
+    fn record_root_point(&mut self, root: &model::MerkleRoot, ahead: Vec<PathBuf>) {
+        if ahead.len() > LEAF_LOG_CAP {
+            self.root_to_leaf_seq.remove(&root.0);
             return;
         }
-        if self.root_to_leaf_seq.len() >= ROOT_HISTORY_CAP
-            && let Some(oldest) = self.root_history_order.pop_front()
-        {
+        let seq = self.leaf_seq;
+        let ahead_bytes = ahead
+            .capacity()
+            .saturating_mul(size_of::<PathBuf>())
+            .saturating_add(ahead.iter().map(PathBuf::capacity).sum());
+        let point = RootLeafPoint {
+            seq,
+            ahead,
+            ahead_bytes,
+        };
+        if let Some(existing) = self.root_to_leaf_seq.get_mut(&root.0) {
+            *existing = point;
+            return;
+        }
+        while self.root_to_leaf_seq.len() >= ROOT_HISTORY_CAP {
+            let Some(oldest) = self.root_history_order.pop_front() else {
+                break;
+            };
             self.root_to_leaf_seq.remove(&oldest);
         }
         self.root_history_order.push_back(root.0.clone());
-        self.root_to_leaf_seq.insert(root.0.clone(), seq);
+        self.root_to_leaf_seq.insert(root.0.clone(), point);
     }
 
     /// Snapshot this memo under its mutex in `O(1)` (zero disk I/O, zero
@@ -2335,6 +2455,76 @@ impl DomainCache {
         drop(guard);
         if self.active_sweeps.load(Ordering::Acquire) == 0 {
             self.clear_idle_overlay_tracking();
+        }
+    }
+
+    /// Arm concurrent-overlay tracking before dropping `Mutex<DomainCache>` for
+    /// an unlocked `feed::apply` disk-read phase. `O(1)`, zero disk I/O.
+    pub fn begin_unlocked_apply(&mut self) -> UnlockedApplySnap {
+        if self.active_sweeps.load(Ordering::Acquire) == 0 {
+            self.clear_idle_overlay_tracking();
+        }
+        self.active_sweeps.fetch_add(1, Ordering::AcqRel);
+        UnlockedApplySnap {
+            instance_id: self.instance_id,
+            observe_seq: self.observe_seq,
+            membership_seq: self.membership_seq,
+            mut_seq: self.mut_seq,
+            guard: SweepGuard(Arc::clone(&self.active_sweeps)),
+        }
+    }
+
+    /// Inspect what mutated on this memo since `snap` was captured and release
+    /// the unlocked-apply guard under `Mutex<DomainCache>`.
+    pub fn finish_unlocked_apply(&mut self, snap: UnlockedApplySnap) -> UnlockedApplyDiff {
+        if self.instance_id != snap.instance_id
+            || self.observe_seq != snap.observe_seq
+            || self.membership_seq != snap.membership_seq
+        {
+            let membership_changed = self.membership_seq != snap.membership_seq;
+            self.release_sweep_guard(snap.guard);
+            return UnlockedApplyDiff::Invalidated { membership_changed };
+        }
+        if self.mut_seq == snap.mut_seq {
+            self.release_sweep_guard(snap.guard);
+            return UnlockedApplyDiff::Clean;
+        }
+        let overlaid = self.recent_overlays_since(snap.mut_seq);
+        self.release_sweep_guard(snap.guard);
+        match overlaid {
+            Some(overlaid) if overlaid.prefixes.is_empty() => {
+                UnlockedApplyDiff::ConcurrentPaths(overlaid.paths)
+            }
+            _ => UnlockedApplyDiff::Invalidated {
+                membership_changed: false,
+            },
+        }
+    }
+
+    /// Whether any unlocked floor sweep or unlocked feed apply is still active
+    /// on this memo.
+    #[must_use]
+    pub fn has_active_unlocked_ops(&self) -> bool {
+        self.active_sweeps.load(Ordering::Acquire) > 0
+    }
+
+    /// Whether this memo's resident tree holds any §4.4 collision keys.
+    #[must_use]
+    pub fn has_collisions(&self) -> bool {
+        self.tree.has_collisions()
+    }
+
+    /// Preserve a leaf state overlaid concurrently by a write door onto a
+    /// freshly rebuilt `DomainCache` before swapping it in (and before
+    /// [`Self::adopt_overlay_journal`]), without mutating the overlay journal.
+    pub fn preserve_concurrent_leaf(&mut self, rel: &Path, digest: Option<[u8; 32]>) {
+        match digest {
+            Some(digest) => {
+                let _ = self.set_overlay_leaf(rel, digest);
+            }
+            None => {
+                let _ = self.remove_overlay_leaf(rel);
+            }
         }
     }
 
@@ -3115,13 +3305,12 @@ impl DomainCache {
         prior: &model::Leaves,
     ) -> LeafDeltaPlan {
         if let Some(root) = since_root
-            && let Some(&since_seq) = self.root_to_leaf_seq.get(&root.0)
-            && since_seq >= self.leaf_log_floor
+            && let Some(point) = self.root_to_leaf_seq.get(&root.0)
+            && point.seq >= self.leaf_log_floor
         {
-            let mut candidates: std::collections::BTreeSet<&PathBuf> =
-                std::collections::BTreeSet::new();
+            let mut candidates: std::collections::BTreeSet<&PathBuf> = point.ahead.iter().collect();
             for (seq, rel) in self.leaf_log.iter().rev() {
-                if *seq <= since_seq {
+                if *seq <= point.seq {
                     break;
                 }
                 candidates.insert(rel);
@@ -3158,13 +3347,12 @@ impl DomainCache {
     /// caller filters no-op moves against its own baseline.
     #[must_use]
     pub fn root_moves_plan(&self, since_root: &model::MerkleRoot) -> RootMovesPlan {
-        if let Some(&since_seq) = self.root_to_leaf_seq.get(&since_root.0)
-            && since_seq >= self.leaf_log_floor
+        if let Some(point) = self.root_to_leaf_seq.get(&since_root.0)
+            && point.seq >= self.leaf_log_floor
         {
-            let mut candidates: std::collections::BTreeSet<&PathBuf> =
-                std::collections::BTreeSet::new();
+            let mut candidates: std::collections::BTreeSet<&PathBuf> = point.ahead.iter().collect();
             for (seq, rel) in self.leaf_log.iter().rev() {
-                if *seq <= since_seq {
+                if *seq <= point.seq {
                     break;
                 }
                 candidates.insert(rel);
@@ -3595,7 +3783,9 @@ impl DomainCache {
             })
             .collect();
         if ahead.is_empty() {
-            return Ok(model::RootVersion::law2(version).token(self.tree.fingerprint()));
+            let folded = model::RootVersion::law2(version).token(self.tree.fingerprint());
+            self.record_root_point(&folded, Vec::new());
+            return Ok(folded);
         }
         self.replace_tree_leaves(ahead.iter().map(|(rel, chain, _)| (rel, *chain)));
         let folded = model::RootVersion::law2(version).token(self.tree.fingerprint());
@@ -3605,6 +3795,8 @@ impl DomainCache {
         for (rel, _, _) in &ahead {
             self.stamp_advance(rel);
         }
+        let ahead_paths = ahead.into_iter().map(|(rel, _, _)| rel).collect();
+        self.record_root_point(&folded, ahead_paths);
         Ok(folded)
     }
 
@@ -3747,6 +3939,23 @@ impl DomainCache {
         Ok(self.served_fold(version))
     }
 
+    /// Compute the served root with `delta` overlaid on this memo's resident
+    /// tree iff the memo's current root matches `expected_root`, leaving the
+    /// memo unchanged. Returns `None` when the memo has no baseline or has
+    /// moved past `expected_root`.
+    pub fn overlay_root_with_delta(
+        &mut self,
+        expected_root: &model::MerkleRoot,
+        delta: &BTreeMap<PathBuf, Option<[u8; 32]>>,
+    ) -> Option<model::MerkleRoot> {
+        let version = self.overlay_scope().ok()?.domain.version();
+        if self.served_fold(version) != *expected_root {
+            return None;
+        }
+        let raw = self.tree.fingerprint_with_delta(delta);
+        Some(model::RootVersion::law2(version).token(raw))
+    }
+
     /// The cached served root, if the last fold is still current — a pure
     /// peek: no walk, no stat, no fold. `None` whenever any overlay or
     /// observation advanced the tree since the last fold (the advance clears
@@ -3774,6 +3983,35 @@ impl DomainCache {
     /// [`resident::ScopeRefusal`] naming the refusing path.
     pub fn fold_at(&mut self, scope: &Path) -> Result<resident::ScopeFold, resident::ScopeRefusal> {
         self.tree.fold_at(scope)
+    }
+
+    /// May a pre-hold [`GuardedLeafRead`] be reused when the live path still
+    /// has `live_meta`? Enforces the §6.2 watermark trust close: requires raw
+    /// `StatKey` equality, a settled pre-hold read with a captured watermark,
+    /// a calibrated granule (`Calibration::Measured`), and
+    /// `!stable::racy(&read.key, seen, granule_ns)`. Under
+    /// `Calibration::Unavailable`, an unsettled read, or a racy stamp, returns
+    /// `false` so the caller re-reads live bytes (never silent trust).
+    pub fn trusts_guarded_read(
+        &mut self,
+        root: &WorkspaceRoot,
+        read: &GuardedLeafRead,
+        live_meta: &fs::Metadata,
+    ) -> bool {
+        if read.key != StatKey::of(live_meta) {
+            return false;
+        }
+        let Some(seen) = read.seen else {
+            return false;
+        };
+        let dir = stable::meridian_dir(root);
+        let cal = self
+            .calibration
+            .get_or_insert_with(|| stable::calibrate(&dir));
+        let stable::Calibration::Measured { granule_ns } = *cal else {
+            return false;
+        };
+        !stable::racy(&read.key, seen, granule_ns)
     }
 
     /// The SPELLED §5.4 premise token at `scope` — [`Self::fold_at`]'s raw
@@ -4357,12 +4595,15 @@ pub(crate) fn open_nofollow(root: &Path, rel: &Path) -> io::Result<File> {
                 ));
             }
         };
-        let flags = if rest.peek().is_none() {
-            LEAF
-        } else {
-            INTERMEDIATE
+        let is_leaf = rest.peek().is_none();
+        let flags = if is_leaf { LEAF } else { INTERMEDIATE };
+        current = match openat_name(current.as_raw_fd(), name, flags) {
+            Ok(fd) => fd,
+            Err(e) if is_leaf && e.raw_os_error() == Some(libc::EOPNOTSUPP) => {
+                return Err(io::Error::from_raw_os_error(libc::ENXIO));
+            }
+            Err(e) => return Err(e),
         };
-        current = openat_name(current.as_raw_fd(), name, flags)?;
     }
     let file = File::from(current);
     let kind = file.metadata()?.file_type();
@@ -4710,6 +4951,61 @@ pub fn regular_file_without_symlinks(canonical: &Path, rel: &Path) -> bool {
 #[must_use]
 pub fn tree_holds_file(root: &WorkspaceRoot, domain: &domain::Domain, rel: &Path) -> bool {
     domain.contains(rel) && regular_file_without_symlinks(&root.0, rel)
+}
+
+/// Observation watermark captured before pre-reading guarded files
+/// (merkle-spec §6.2). `None` when the workspace probe could not be touched,
+/// which spoils every pre-read under it so the commit hold re-reads live bytes
+/// (never silent trust).
+#[derive(Debug, Clone, Copy)]
+pub struct GuardedWatermark(Option<stable::FsStamp>);
+
+/// One guarded file read taken before the commit hold, carrying its fd-true
+/// identity, leaf digest, and observation watermark so
+/// [`DomainCache::trusts_guarded_read`] can enforce the §6.2 racy-timestamp
+/// close under the hold.
+#[derive(Debug, Clone)]
+pub struct GuardedLeafRead {
+    key: StatKey,
+    digest: [u8; 32],
+    seen: Option<stable::FsStamp>,
+}
+
+impl GuardedLeafRead {
+    /// The leaf digest computed from the settled bytes.
+    #[must_use]
+    pub fn digest(&self) -> [u8; 32] {
+        self.digest
+    }
+}
+
+/// Capture one §6.2 observation watermark for a pre-hold pass over guarded
+/// files. Failure yields a spoiled watermark (never silent trust).
+#[must_use]
+pub fn guarded_watermark(root: &WorkspaceRoot) -> GuardedWatermark {
+    GuardedWatermark(stable::watermark(&stable::meridian_dir(root)).ok())
+}
+
+/// Read one guarded member file before the commit hold under the §6.2
+/// stable-read protocol (`O_NOFOLLOW`, `fstat` before and after bytes, retry
+/// while identity moves mid-read). An unsettled read is spoiled (`seen: None`)
+/// so the hold always re-reads live bytes.
+///
+/// # Errors
+/// Any open, read, or fstat failure from [`stable::read_settled`].
+pub fn read_guarded_leaf(
+    root: &WorkspaceRoot,
+    rel: &Path,
+    watermark: GuardedWatermark,
+) -> io::Result<GuardedLeafRead> {
+    let settled = stable::read_settled(&root.0, rel)?;
+    let digest = model::leaf_digest(&settled.bytes);
+    let seen = settled.settled.then_some(watermark.0).flatten();
+    Ok(GuardedLeafRead {
+        key: settled.key,
+        digest,
+        seen,
+    })
 }
 
 /// Outcome of probing a normalized relative file scope on disk without
@@ -5226,7 +5522,7 @@ pub fn domain_fold(root: &WorkspaceRoot) -> io::Result<model::MerkleRoot> {
 /// loop always was: a member that cannot be read refuses the whole snapshot,
 /// naming the member (`CorpusMemberError`) — the raw OS error carries no path.
 fn read_and_digest_member(root: &WorkspaceRoot, rel: &Path) -> io::Result<(Vec<u8>, [u8; 32])> {
-    let bytes = fs::read(root.0.join(rel)).map_err(|e| {
+    let bytes = read_regular_nonblock(&root.0.join(rel)).map_err(|e| {
         corpus_member_refusal(
             e.kind(),
             &display_name(hash_name(rel)),
@@ -6047,7 +6343,7 @@ fn load_mover(root: &WorkspaceRoot, (rel, want): &LeafMove) -> io::Result<Loaded
             body: MoverBody::Absent,
         });
     };
-    let bytes = match fs::read(root.0.join(rel)) {
+    let bytes = match read_regular_nonblock(&root.0.join(rel)) {
         Ok(bytes) => bytes,
         // Vanished since the leaf pass: not part of what this pass
         // builds, exactly as a fresh walk would report it.
@@ -6640,6 +6936,27 @@ impl StagedReplace {
         }
         Ok(())
     }
+
+    /// Convert this staged replacement into a single-file [`StagedCommit`] so
+    /// it can attach a receipt and commit atomically with other staged members.
+    ///
+    /// # Errors
+    /// [`io::ErrorKind::InvalidInput`] if this replace was already consumed.
+    pub fn into_commit(mut self) -> io::Result<StagedCommit> {
+        let Some(content) = self.file.take() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "staged replace already consumed",
+            ));
+        };
+        Ok(StagedCommit {
+            content,
+            content_new: std::mem::take(&mut self.new_bytes),
+            content_expected: std::mem::take(&mut self.expected),
+            receipt: None,
+            receipt_expected: None,
+        })
+    }
 }
 
 impl Drop for StagedReplace {
@@ -7015,12 +7332,46 @@ impl StagedCommit {
         self.into_set(replaces, creates).commit()
     }
 
+    /// [`Self::commit_with`] with `leading` replacements placed BEFORE the
+    /// primary content file in rename order (e.g. a pin anchor promotion that
+    /// must land before the pinning page's `meridian-lock` block references
+    /// the promoted anchor, keeping the G3 crash window harmless).
+    ///
+    /// # Errors
+    /// As [`StagedSet::commit`].
+    pub fn commit_with_leading(
+        self,
+        leading: Vec<StagedReplace>,
+        replaces: Vec<StagedReplace>,
+        creates: Vec<StagedCreate>,
+    ) -> io::Result<()> {
+        self.into_set_with_leading(leading, replaces, creates)
+            .commit()
+    }
+
     fn into_set(self, replaces: Vec<StagedReplace>, creates: Vec<StagedCreate>) -> StagedSet {
-        let mut contents = vec![StagedMember {
+        self.into_set_with_leading(Vec::new(), replaces, creates)
+    }
+
+    fn into_set_with_leading(
+        self,
+        leading: Vec<StagedReplace>,
+        replaces: Vec<StagedReplace>,
+        creates: Vec<StagedCreate>,
+    ) -> StagedSet {
+        let mut contents = Vec::with_capacity(1 + leading.len() + replaces.len() + creates.len());
+        contents.extend(leading.into_iter().filter_map(|mut replace| {
+            Some(StagedMember {
+                file: replace.file.take()?,
+                pre_image: StagedPreImage::Bytes(std::mem::take(&mut replace.expected)),
+                new_bytes: std::mem::take(&mut replace.new_bytes),
+            })
+        }));
+        contents.push(StagedMember {
             file: self.content,
             pre_image: StagedPreImage::Bytes(self.content_expected),
             new_bytes: self.content_new,
-        }];
+        });
         contents.extend(replaces.into_iter().filter_map(|mut replace| {
             Some(StagedMember {
                 file: replace.file.take()?,
@@ -7072,6 +7423,39 @@ impl StagedCommit {
         let (staged, old) = stage_receipt(&receipt_dst, append)?;
         self.receipt = Some(staged);
         self.receipt_expected = Some(old);
+        Ok(())
+    }
+
+    /// Stage and attach a receipt file whose full new bytes and expected
+    /// pre-image are already composed (e.g. when a pin promotion and a receipt
+    /// append target the same file and must land as one atomic rename).
+    ///
+    /// # Errors
+    /// [`io::ErrorKind::InvalidInput`] on a same-file receipt or duplicate
+    /// attach; or any I/O failure staging the receipt temp.
+    pub fn attach_receipt_replace(
+        &mut self,
+        root: &WorkspaceRoot,
+        receipt_path: &Path,
+        expected: &[u8],
+        new_bytes: &[u8],
+    ) -> io::Result<()> {
+        if self.receipt.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "receipt already staged on this commit",
+            ));
+        }
+        let receipt_dst = root.0.join(receipt_path);
+        if receipt_dst == self.content.dst {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "receipt_path equals content_path: the two-file commit would clobber (§6.5)",
+            ));
+        }
+        let staged = stage_file(&receipt_dst, new_bytes)?;
+        self.receipt = Some(staged);
+        self.receipt_expected = Some(expected.to_vec());
         Ok(())
     }
 
@@ -7321,6 +7705,16 @@ pub enum SetPayload<'a> {
         /// The sealed candidate — must BE this member's splice result.
         candidate: &'a model::CandidateDocument,
     },
+    /// Replace an existing file with pre-sealed candidate bytes against an
+    /// explicit pre-image (used when a member carries a folded pin promotion,
+    /// so disk holds pre-promotion bytes while the candidate holds promotion +
+    /// batch).
+    Replace {
+        /// The exact pre-image bytes currently on disk.
+        expected_content: &'a [u8],
+        /// The sealed candidate bytes to land.
+        candidate: &'a model::CandidateDocument,
+    },
     /// Birth a new file: the destination must be ABSENT at verify (occupied ⇒
     /// the whole set refuses `write_conflict`), and rollback of a renamed
     /// birth is removal (its pre-image is absence).
@@ -7476,19 +7870,7 @@ enum StagedPreImage {
     Absent,
 }
 
-/// Stage a whole set: seam contract first, then apply each member's sealed
-/// spans to its pre-image and stage the result, then stage the receipt
-/// append. A failure anywhere discards every temp already staged — staging is
-/// entirely off to the side, so no destination is touched.
-///
-/// # Errors
-/// A seam violation (`InvalidInput`), the typed [`write_conflict`] refusal of
-/// a moved receipt file, or an I/O failure staging a temp.
-pub fn stage_set(
-    root: &WorkspaceRoot,
-    members: &[SetMember<'_>],
-    receipt: Option<(&Path, &model::ReceiptAppend)>,
-) -> io::Result<StagedSet> {
+fn validate_set_contract(members: &[SetMember<'_>], receipt_path: Option<&Path>) -> io::Result<()> {
     if members.len() < 2 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -7517,7 +7899,7 @@ pub fn stage_set(
                 ),
             ));
         }
-        if let Some((rp, _)) = receipt
+        if let Some(rp) = receipt_path
             && rp == m.content_path
         {
             return Err(io::Error::new(
@@ -7526,6 +7908,23 @@ pub fn stage_set(
             ));
         }
     }
+    Ok(())
+}
+
+/// Stage a whole set: seam contract first, then apply each member's sealed
+/// spans to its pre-image and stage the result, then stage the receipt
+/// append. A failure anywhere discards every temp already staged — staging is
+/// entirely off to the side, so no destination is touched.
+///
+/// # Errors
+/// A seam violation (`InvalidInput`), the typed [`write_conflict`] refusal of
+/// a moved receipt file, or an I/O failure staging a temp.
+pub fn stage_set(
+    root: &WorkspaceRoot,
+    members: &[SetMember<'_>],
+    receipt: Option<(&Path, &model::ReceiptAppend)>,
+) -> io::Result<StagedSet> {
+    validate_set_contract(members, receipt.map(|(rp, _)| rp))?;
 
     let mut contents: Vec<StagedMember> = Vec::with_capacity(members.len());
     let discard_staged = |contents: &[StagedMember]| {
@@ -7557,6 +7956,13 @@ pub fn stage_set(
                 }
                 (new_bytes, StagedPreImage::Bytes(expected_content.to_vec()))
             }
+            SetPayload::Replace {
+                expected_content,
+                candidate,
+            } => (
+                candidate.raw().as_bytes().to_vec(),
+                StagedPreImage::Bytes(expected_content.to_vec()),
+            ),
             SetPayload::Birth { candidate } => {
                 // A birth stages into a possibly fresh subtree.
                 if let Some(parent) = root.0.join(m.content_path).parent()
@@ -7689,6 +8095,55 @@ impl StagedSet {
             }
         }
         outcome
+    }
+
+    /// Prepend an already-staged [`StagedReplace`] (possibly from another
+    /// workspace root, such as a cross-root pin promotion) ahead of the set's
+    /// content members so pre-image verification and rollback cover it
+    /// atomically and its rename lands before any member referencing it.
+    pub fn prepend_replace(&mut self, mut replace: StagedReplace) {
+        if let Some(file) = replace.file.take() {
+            self.contents.insert(
+                0,
+                StagedMember {
+                    file,
+                    pre_image: StagedPreImage::Bytes(std::mem::take(&mut replace.expected)),
+                    new_bytes: std::mem::take(&mut replace.new_bytes),
+                },
+            );
+        }
+    }
+
+    /// Stage and attach a receipt file whose full new bytes and expected
+    /// pre-image are already composed (e.g. when a pin promotion and a receipt
+    /// append target the same file and must land as one atomic rename).
+    ///
+    /// # Errors
+    /// [`io::ErrorKind::InvalidInput`] on a duplicate receipt or a receipt
+    /// colliding with a content member; or any I/O failure staging the temp.
+    pub fn attach_receipt_replace(
+        &mut self,
+        root: &WorkspaceRoot,
+        receipt_path: &Path,
+        expected: &[u8],
+        new_bytes: &[u8],
+    ) -> io::Result<()> {
+        if self.receipt.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "receipt already staged on this set",
+            ));
+        }
+        let receipt_dst = root.0.join(receipt_path);
+        if self.contents.iter().any(|m| m.file.dst == receipt_dst) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "receipt_path equals a set content path: the receipt rename would clobber (§6.5)",
+            ));
+        }
+        let staged = stage_file(&receipt_dst, new_bytes)?;
+        self.receipt = Some((staged, expected.to_vec()));
+        Ok(())
     }
 
     /// Remove every staged temp still on disk (hygiene — no litter). Renamed
@@ -12087,6 +12542,64 @@ mod stable_trust_tests {
         );
     }
 
+    /// Round 5 row 5 (merkle-spec §6.2): `DomainCache::trusts_guarded_read`
+    /// refuses raw `StatKey` reuse whenever the pre-hold read is unsettled
+    /// (`seen: None`), inside the calibrated racy window, or under
+    /// `Calibration::Unavailable`, and trusts it once aged clear of the
+    /// calibrated granule.
+    #[test]
+    fn trusts_guarded_read_enforces_racy_window_and_calibration() {
+        let (_tmp, root) = workspace(&[("notes/a.md", b"# A\n")]);
+        let abs = root.0.join("notes/a.md");
+        let meta = std::fs::symlink_metadata(&abs).expect("stat");
+        let key = StatKey::of(&meta);
+        let (_, _, _, mtime, ctime) = key.raw_parts();
+        let newest_sec = mtime.0.max(ctime.0);
+
+        let mut cache = DomainCache::new();
+        cache.calibration = Some(stable::Calibration::Measured {
+            granule_ns: 1_000_000_000,
+        });
+
+        let racy_read = super::GuardedLeafRead {
+            key,
+            digest: model::leaf_digest(b"# A\n"),
+            seen: Some((newest_sec, mtime.1.max(ctime.1))),
+        };
+        assert!(
+            !cache.trusts_guarded_read(&root, &racy_read, &meta),
+            "same-tick guarded read must not be trusted from StatKey alone"
+        );
+
+        let unsettled = super::GuardedLeafRead {
+            key,
+            digest: model::leaf_digest(b"# A\n"),
+            seen: None,
+        };
+        assert!(
+            !cache.trusts_guarded_read(&root, &unsettled, &meta),
+            "unsettled/spoiled guarded read must not be trusted"
+        );
+
+        let aged_read = super::GuardedLeafRead {
+            key,
+            digest: model::leaf_digest(b"# A\n"),
+            seen: Some((newest_sec + 10, 0)),
+        };
+        assert!(
+            cache.trusts_guarded_read(&root, &aged_read, &meta),
+            "guarded read aged clear of granule must be trusted when StatKey matches"
+        );
+
+        cache.calibration = Some(stable::Calibration::Unavailable {
+            reason: "injected unavailable".into(),
+        });
+        assert!(
+            !cache.trusts_guarded_read(&root, &aged_read, &meta),
+            "Calibration::Unavailable must never trust StatKey"
+        );
+    }
+
     /// Ruling C1, Unit 4: `file_scope_token` computes a file-scope token
     /// directly from the record and domain config on disk, byte-identical to
     /// `DomainCache::scope_token`, while returning `Ok(None)` for folder, root,
@@ -12545,6 +13058,18 @@ mod stable_trust_tests {
             None
         );
         assert!(super::read_member_nofollow(&ws, Path::new("dir_as_md.md")).is_err());
+
+        // A Unix domain socket is not a member: `open_nofollow` refuses with
+        // `ENXIO` and `read_member_nofollow` returns `Ok(None)`.
+        let sock_path = ws.join("sock.md");
+        let _listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+        let err = super::open_nofollow(&ws, Path::new("sock.md"))
+            .expect_err("open_nofollow must refuse a Unix domain socket");
+        assert_eq!(err.raw_os_error(), Some(libc::ENXIO), "{err}");
+        assert_eq!(
+            super::read_member_nofollow(&ws, Path::new("sock.md")).unwrap(),
+            None
+        );
     }
 
     /// A pipe under a member's name is no member, and nobody waits for its
@@ -12639,6 +13164,21 @@ mod stable_trust_tests {
             Some(libc::ENXIO),
             "unexpected error: {link_err}"
         );
+
+        // A Unix domain socket is refused with ENXIO without waiting, and
+        // `is_non_regular_error` recognizes both ENXIO and BSD/macOS EOPNOTSUPP.
+        let sock_path = ws.join("sock.md");
+        let _listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+        let sock_err = super::read_regular_nonblock(&sock_path)
+            .expect_err("a Unix domain socket must not read as a regular file");
+        assert_eq!(
+            sock_err.raw_os_error(),
+            Some(libc::ENXIO),
+            "unexpected socket error: {sock_err}"
+        );
+        assert!(super::is_non_regular_error(&sock_err));
+        let eop = std::io::Error::from_raw_os_error(libc::EOPNOTSUPP);
+        assert!(super::is_non_regular_error(&eop));
     }
 
     #[test]
@@ -13233,6 +13773,74 @@ mod stable_trust_tests {
             "second sweep re-read retained files: second={second_reads}, kept={kept}"
         );
         assert_eq!(root_after, crate::domain_snapshot(&root).unwrap().1);
+    }
+
+    #[test]
+    fn chain_root_records_ahead_paths_for_root_moves_plan_and_leaf_delta_plan() {
+        use super::{LeafDeltaPlan, RootMovesPlan};
+        let (_tmp, root) = workspace(&[
+            ("a.md", b"# A v0\n"),
+            ("b.md", b"# B v0\n"),
+            ("c.md", b"# C v0\n"),
+            ("d.md", b"# D v0\n"),
+        ]);
+        let mut cache = DomainCache::new();
+        let _ = cache.root(&root).unwrap();
+        let leaves_at_mark = cache.leaf_digests();
+        cache.mark_overlay_moves();
+
+        // Outside edit (b.md), add (born.md), and remove (c.md) land while
+        // the overlay journal is open, then own write overlays a.md.
+        let b1 = model::leaf_digest(b"# B v1\n");
+        let born1 = model::leaf_digest(b"# Born\n");
+        let a1 = model::leaf_digest(b"# A v1\n");
+        cache.absorb_leaf(Path::new("b.md"), b1).unwrap();
+        cache.absorb_leaf(Path::new("born.md"), born1).unwrap();
+        cache.absorb_remove(Path::new("c.md")).unwrap();
+        cache.overlay_leaf(Path::new("a.md"), a1).unwrap();
+
+        let served = cache.overlay_root().unwrap();
+        let chain = cache.chain_root().unwrap();
+        assert_ne!(chain, served);
+
+        // Leaves that actually fold to `chain`: leaves_at_mark with only a.md = a1.
+        let mut leaves_at_chain = leaves_at_mark;
+        leaves_at_chain.insert(PathBuf::from("a.md"), a1);
+
+        // One more outside edit lands after chain_root() folded.
+        let d1 = model::leaf_digest(b"# D v1\n");
+        cache.absorb_leaf(Path::new("d.md"), d1).unwrap();
+
+        // Both root_moves_plan and leaf_delta_plan must stay Ready (not Fallback)
+        // and include all 3 ahead paths + the 1 later path.
+        match cache.root_moves_plan(&chain) {
+            RootMovesPlan::Ready(moves) => {
+                let moves: std::collections::BTreeMap<_, _> = moves.into_iter().collect();
+                assert_eq!(moves.get(Path::new("b.md")), Some(&Some(b1)));
+                assert_eq!(moves.get(Path::new("born.md")), Some(&Some(born1)));
+                assert_eq!(moves.get(Path::new("c.md")), Some(&None));
+                assert_eq!(moves.get(Path::new("d.md")), Some(&Some(d1)));
+                assert_eq!(moves.len(), 4);
+            }
+            RootMovesPlan::Fallback(_) => {
+                panic!("expected Ready after chain_root(), got Fallback");
+            }
+        }
+        match cache.leaf_delta_plan(Some(&chain), &leaves_at_chain) {
+            LeafDeltaPlan::Ready(moves) => {
+                assert_eq!(moves, cache.leaf_delta(&leaves_at_chain));
+            }
+            LeafDeltaPlan::Fallback(_) => {
+                panic!("expected Ready leaf_delta_plan after chain_root(), got Fallback");
+            }
+        }
+
+        // After a bulk reset, the recorded chain root must safely fall back.
+        cache.reset_leaf_log();
+        assert!(matches!(
+            cache.root_moves_plan(&chain),
+            RootMovesPlan::Fallback(_)
+        ));
     }
 
     /// Round 5 Row 2: a touch or equal rewrite of a retained leaf during the

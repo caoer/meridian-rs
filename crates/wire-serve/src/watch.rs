@@ -1249,7 +1249,7 @@ fn read_verified(
     path: &str,
     observed: Option<[u8; 32]>,
 ) -> Result<Option<Vec<u8>>, Box<ErrorBody>> {
-    let bytes = match std::fs::read(ws_root.0.join(path)) {
+    let bytes = match fs::read_regular_nonblock(&ws_root.0.join(path)) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => {

@@ -291,12 +291,11 @@ impl WriteCacheHandle<'_> {
 }
 
 /// How a commit gets its hold: taken by the seam right before the renames,
-/// or handed in by a caller whose own first write already runs in it.
+/// after every file (including any pin promotion) has been staged off-hold.
 struct Admission<'a> {
     door: &'a WriteCacheHandle<'a>,
     guards: Guards<'a>,
     targets: Vec<&'a Path>,
-    held: Option<fs::MemoGuard<'a, fs::DomainCache>>,
 }
 
 impl<'a> Admission<'a> {
@@ -304,10 +303,7 @@ impl<'a> Admission<'a> {
         self,
         root: &fs::WorkspaceRoot,
     ) -> Result<fs::MemoGuard<'a, fs::DomainCache>, Box<ErrorBody>> {
-        match self.held {
-            Some(memo) => Ok(memo),
-            None => self.door.hold(root, self.guards, &self.targets),
-        }
+        self.door.hold(root, self.guards, &self.targets)
     }
 }
 
@@ -907,7 +903,6 @@ pub fn splice_until(
     // pinning page: those promoted bytes are the pre-image this batch must be
     // composed against, because they are what disk carries when `commit_batch`
     // reads it back.
-    let loaded = Arc::clone(&doc.raw);
     if let Some(p) = pin.as_ref().and_then(|p| p.promotion.as_ref())
         && same_physical_file(&p.root, &p.target, root, &args.path)
     {
@@ -1154,6 +1149,15 @@ pub fn splice_until(
             force: false,
         };
         for file in &member_args.files {
+            // When a rule edits the page an anchor promotion also lands in,
+            // plan the rule's batch on top of the post-promotion bytes now
+            // (before dry short-circuit and before any byte touches disk), so
+            // any refusal lands nothing and disk commits both in one rename.
+            let preloaded = pin
+                .as_ref()
+                .and_then(|m| m.promotion.as_ref())
+                .filter(|p| same_physical_file(&p.root, &p.target, root, &file.path))
+                .map(|p| p.candidate.raw().as_bytes().to_vec());
             let entry = validate_set_member(
                 root,
                 &member_args,
@@ -1161,7 +1165,7 @@ pub fn splice_until(
                 &root_before,
                 &[],
                 &mut verdicts,
-                None,
+                preloaded,
             )
             .map_err(|e| mw_member_refusal(&file.path, e))?;
             mw_entries.push(entry);
@@ -1218,104 +1222,90 @@ pub fn splice_until(
         });
     }
 
-    // The promotion lands here, last: everything above can still refuse, below
-    // there is only the commit's own I/O. "A refused pin leaves the target
-    // byte-unchanged" holds by ordering, not by cleanup. The residual (G3) is a
-    // crash between this rename and the commit's: a fingerprint-neutral marker
-    // the next pin reuses.
+    // The promotion rides the same commit seam as the pinning page, middleware
+    // members/births, and receipt: every file is staged off the memo hold,
+    // verified together before any rename, rolled back together on failure,
+    // and overlaid into the memo only after the commit succeeds. A refused pin
+    // leaves disk and memo unchanged with no orphan `.tmp` files.
     //
     // The write is rev-neutral — norm-v2 removes the marker line whole, so the
     // target's fingerprint cannot move and no other page pinning that target
     // reddens. That is what permits promoting into a possibly-unowned target at
     // all (D14), and it is asserted in `s2fix_promotion`.
-    let mut held = None;
-    let mut promotion_row: Option<CommitPromotion> = None;
-    let mut mw_planned: Vec<model::Document> = mw_entries.iter().map(|e| e.doc.clone()).collect();
-    if let Some(minted) = pin.as_mut()
-        && let Some(p) = minted.promotion.take()
-    {
-        let staged = fs::stage_replace(
-            &p.root,
-            FsPath::new(&p.target.0),
-            p.before.raw.as_bytes(),
-            &p.candidate,
-        )
-        .map_err(|e| io_to_wire(&e))?;
-        // The promotion is this call's first write, so the hold starts here
-        // and the batch below lands in the same one.
-        let mut memo = door.hold(root, guards, &[&args.path])?;
-        // A page that moved refuses before the marker lands; the commit below
-        // compares the marker's own target.
-        still_as_loaded(root, &args.path, &loaded)?;
-        for (entry, planned) in mw_entries.iter().zip(&mut mw_planned) {
-            still_as_loaded(root, &entry.path, &planned.raw)?;
-            if same_physical_file(&p.root, &p.target, root, &entry.path) {
-                // A rule edits the page the marker lands in.
-                *planned = p.candidate.document().clone();
-            }
-        }
-        staged
-            .commit()
-            .map_err(|e| commit_io_to_wire(&e, &p.target))?;
-        // No receipt refresh is owed here (the old D16 debt): the promotion
-        // moves the section's `sec_rev` but not its fingerprint (the marker
-        // line is anchor-removed from the token), and the § A.3 proof compare
-        // is on the fingerprint — so the caller's next pin passes on the same
-        // token its read served, with no server-side state to keep current.
-        //
-        // `root_before` keeps the call's pre-state: the response, the receipt
-        // and the frame name that one value (§6.4 — same facts, one set), and
-        // the frame tells the promotion as its own row instead of folding it
-        // silently under a moved baseline (r8 D4: five physical mints, zero
-        // sub rows).
-        //
-        // Only when the marker landed under the PINNING workspace: a
-        // cross-root mint is the target root's story, told on that root's own
-        // plane (cross-root design D-B point 6). The predicate is physical
-        // containment, so a target root nested inside the pinning workspace
-        // still tells its row. A target with no spelling under this root
-        // (degenerate canonicalization) leaves the row untold.
-        if promotion_under(root, &p)
-            && let Some(path) = promotion_frame_path(root, &p)
-        {
-            // This splice's own write: overlay exactly the leaf it replaced
-            // (merkle-spec §6.1 — never a corpus re-read).
-            overlay_reserved(&mut memo, &[(&path, p.candidate.raw())])?;
-            let advanced = memo.chain_root().map_err(|e| io_refusal(e.to_string()))?;
-            if advanced.0 != root_before.0 {
-                promotion_row = Some(CommitPromotion {
-                    path,
-                    after: p.candidate.into_document(),
-                    before: p.before,
-                });
-            }
-        }
-        held = Some(memo);
-    }
+    let pending_promotion = pin.as_mut().and_then(|m| m.promotion.take());
+    let promo_error_root = pending_promotion
+        .as_ref()
+        .map(|p| (p.root.clone(), p.target.clone()));
+    let promo_target_in_root: Option<Path> = pending_promotion
+        .as_ref()
+        .filter(|p| promotion_under(root, p))
+        .and_then(|p| promotion_frame_path(root, p))
+        .map(Path);
 
     // Real commit: render the receipt line (§6.1), fold the append, honor the
-    // parent-dir obligation, then drive the commit seam.
+    // parent-dir obligation, then drive the commit seam. When the promotion
+    // itself targets the receipt file, measure the post-promotion length in
+    // memory so nothing lands on disk before the commit seam.
     let receipt_input = match &args.receipt {
-        Some(addr) => Some(receipt_input(
-            root,
-            args,
-            &effective_edits,
-            &root_before,
-            &armed_edits,
-            &born,
-            addr,
-        )?),
+        Some(addr) => {
+            let promo_len = pending_promotion
+                .as_ref()
+                .filter(|p| same_physical_file(&p.root, &p.target, root, &addr.path))
+                .map(|p| p.candidate.raw().len());
+            Some(receipt_input_with_len(
+                root,
+                args,
+                &effective_edits,
+                &root_before,
+                &armed_edits,
+                &born,
+                addr,
+                promo_len,
+            )?)
+        }
         None => None,
     };
+
+    let mut targets: Vec<&Path> = Vec::with_capacity(
+        1 + mw_entries.len()
+            + mw.births.len()
+            + usize::from(args.receipt.is_some())
+            + usize::from(promo_target_in_root.is_some()),
+    );
+    targets.push(&args.path);
+    for entry in &mw_entries {
+        targets.push(&entry.path);
+    }
+    for (birth_path, _) in &mw.births {
+        targets.push(birth_path);
+    }
+    if let Some(addr) = &args.receipt {
+        targets.push(&addr.path);
+    }
+    if let Some(promo_path) = &promo_target_in_root {
+        targets.push(promo_path);
+    }
+
+    let map_commit_io = |err: std::io::Error| -> Box<ErrorBody> {
+        if fs::is_write_conflict(&err)
+            && let Some((promo_root, promo_target)) = &promo_error_root
+            && promo_root.0 != root.0
+            && fs::write_conflict_path(&err)
+                .is_some_and(|p| p == promo_root.0.join(&promo_target.0))
+        {
+            return commit_io_to_wire_in_root(promo_root, &err, promo_target);
+        }
+        commit_io_to_wire_in_root(root, &err, &args.path)
+    };
+
     // The commit: the plain single-file batch when middleware compiled no
     // members, or ONE sealed set carrying the caller's batch, every
-    // middleware member, and every birth (§ A.2.1 — one root advance, one
-    // Delta of every file, receipt last).
+    // middleware member, every birth, any promotion, and the receipt
+    // (§ A.2.1 — one root advance, one Delta of every file, receipt last).
     let admission = Admission {
         door: &door,
         guards,
-        targets: vec![&args.path],
-        held,
+        targets,
     };
     let (frame, publish) = if mw_entries.is_empty() && mw.births.is_empty() {
         commit_batch(
@@ -1329,15 +1319,16 @@ pub fn splice_until(
                 receipt: receipt_input,
                 actor: args.actor.clone(),
                 now: args.now.clone(),
-                promotion: promotion_row,
+                promotion: None,
             },
             &root_before,
             admission,
+            pending_promotion.as_ref(),
         )
         .map_err(|e| match e {
             CommitError::Refused(v) => verdict_to_wire(&v, &effective_edits, &doc, &args.path),
             CommitError::Env(err) => err,
-            CommitError::Io(err) => commit_io_to_wire_in_root(root, &err, &args.path),
+            CommitError::Io(err) => map_commit_io(err),
         })?
     } else {
         let mut entries: Vec<CommitSetEntry> = Vec::with_capacity(1 + mw_entries.len());
@@ -1346,12 +1337,10 @@ pub fn splice_until(
             planned: Box::new(doc.clone()),
             batch,
         });
-        entries.extend(mw_entries.iter().zip(mw_planned).map(|(e, planned)| {
-            CommitSetEntry::Edit {
-                content_path: e.path.0.clone(),
-                planned: Box::new(planned),
-                batch: e.batch.clone(),
-            }
+        entries.extend(mw_entries.iter().map(|e| CommitSetEntry::Edit {
+            content_path: e.path.0.clone(),
+            planned: Box::new(e.doc.clone()),
+            batch: e.batch.clone(),
         }));
         entries.extend(mw.births.iter().map(|(p, c)| CommitSetEntry::Birth {
             content_path: p.0.clone(),
@@ -1365,10 +1354,11 @@ pub fn splice_until(
                 receipt: receipt_input,
                 actor: args.actor.clone(),
                 now: args.now.clone(),
-                promotion: promotion_row,
+                promotion: None,
             },
             &root_before,
             admission,
+            pending_promotion.as_ref(),
         )
         .map_err(|e| match e {
             CommitSetError::Refused { index, verdict } => {
@@ -1387,7 +1377,7 @@ pub fn splice_until(
                 }
             }
             CommitSetError::Env(err) => err,
-            CommitSetError::Io(err) => commit_io_to_wire_in_root(root, &err, &args.path),
+            CommitSetError::Io(err) => map_commit_io(err),
         })?
     };
 
@@ -2014,19 +2004,6 @@ fn read_live_bytes(
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(commit_io_to_wire(&e, path)),
     }
-}
-
-/// Refuse `write_conflict` when the page at `path` is no longer `loaded`.
-fn still_as_loaded(
-    root: &fs::WorkspaceRoot,
-    path: &Path,
-    loaded: &str,
-) -> Result<(), Box<ErrorBody>> {
-    if read_live_bytes(root, path)?.as_deref() == Some(loaded.as_bytes()) {
-        return Ok(());
-    }
-    let conflict = fs::write_conflict(FsPath::new(&path.0));
-    Err(commit_io_to_wire(&conflict, path))
 }
 
 // ---------------------------------------------------------------------------
@@ -2832,8 +2809,8 @@ pub fn splice_set_with_cache(
             door: &door,
             guards,
             targets,
-            held: None,
         },
+        None,
     )
     .map_err(|e| match e {
         CommitSetError::Refused { index, verdict } => {
@@ -3249,50 +3226,122 @@ fn validate_set_entries(
 /// [`CommitSetError`] — in every error case nothing was emitted and, short
 /// of the stated crash window, nothing stays landed (fs rolls a partial
 /// rename sequence back from held pre-images).
+#[allow(clippy::too_many_lines)]
 fn commit_set<'s>(
     seq: Option<&'s dyn crate::seq::SeqSink>,
     flock: &fs::WriteLock,
     req: &CommitSetRequest,
     root_before: &Root,
     admission: Admission<'_>,
+    pending_promotion: Option<&PendingPromotion>,
 ) -> Result<(DeltaFrame, Option<crate::seq::Publish<'s>>), CommitSetError> {
     let root = flock.root();
 
     // Seal every member against its planned pre-image before any byte moves.
     let (befores, owned) = validate_set_entries(&req.entries, root_before)?;
-    let before_receipt = match &req.receipt {
-        Some((rp, _)) => load_optional_set(root, rp)?,
-        None => None,
+
+    let entry_promo_idx = pending_promotion.as_ref().and_then(|p| {
+        req.entries.iter().position(|e| {
+            matches!(e, CommitSetEntry::Edit { .. })
+                && same_physical_file(
+                    &p.root,
+                    &p.target,
+                    root,
+                    &Path(e.content_path().to_string()),
+                )
+        })
+    });
+    let receipt_promo = entry_promo_idx.is_none()
+        && req.receipt.as_ref().is_some_and(|(rp, _)| {
+            pending_promotion
+                .as_ref()
+                .is_some_and(|p| same_physical_file(&p.root, &p.target, root, &Path(rp.clone())))
+        });
+    let before_receipt = if receipt_promo {
+        pending_promotion.as_ref().map(|p| p.before.clone())
+    } else {
+        match &req.receipt {
+            Some((rp, _)) => load_optional_set(root, rp)?,
+            None => None,
+        }
     };
 
-    // The one sealed apply: stage every temp, then in the hold verify all and
-    // rename, receipt last, in-memory rollback on a mid-sequence failure (no
-    // journal — ruling 2026-08-14).
+    // The one sealed apply: stage every temp (including any pin promotion)
+    // outside the memo hold, then in the hold verify all and rename, receipt
+    // last, in-memory rollback on a mid-sequence failure (no journal — ruling
+    // 2026-08-14).
     let members: Vec<fs::SetMember<'_>> = req
         .entries
         .iter()
         .zip(&befores)
         .zip(&owned)
-        .map(|((entry, before), (sealed, candidate))| fs::SetMember {
-            content_path: FsPath::new(entry.content_path()),
-            payload: match (sealed, before) {
-                (Some(batch), Some(before)) => fs::SetPayload::Edit {
-                    batch,
-                    expected_content: before.raw.as_bytes(),
-                    candidate,
+        .enumerate()
+        .map(
+            |(idx, ((entry, before), (sealed, candidate)))| fs::SetMember {
+                content_path: FsPath::new(entry.content_path()),
+                payload: if entry_promo_idx == Some(idx) {
+                    fs::SetPayload::Replace {
+                        expected_content: pending_promotion
+                            .as_ref()
+                            .expect("entry_promo_idx implies pending_promotion")
+                            .before
+                            .raw
+                            .as_bytes(),
+                        candidate,
+                    }
+                } else {
+                    match (sealed, before) {
+                        (Some(batch), Some(before)) => fs::SetPayload::Edit {
+                            batch,
+                            expected_content: before.raw.as_bytes(),
+                            candidate,
+                        },
+                        _ => fs::SetPayload::Birth { candidate },
+                    }
                 },
-                _ => fs::SetPayload::Birth { candidate },
             },
-        })
+        )
         .collect();
-    let staged = fs::stage_set(
+    let mut staged = fs::stage_set(
         root,
         &members,
-        req.receipt
-            .as_ref()
-            .map(|(rp, append)| (FsPath::new(rp.as_str()), append)),
+        if receipt_promo {
+            None
+        } else {
+            req.receipt
+                .as_ref()
+                .map(|(rp, append)| (FsPath::new(rp.as_str()), append))
+        },
     )
     .map_err(CommitSetError::Io)?;
+    if receipt_promo && let (Some(p), Some((rp, append))) = (&pending_promotion, &req.receipt) {
+        let composed = compose_receipt(Some(p.candidate.document()), append);
+        if let Err(e) = staged.attach_receipt_replace(
+            root,
+            FsPath::new(rp.as_str()),
+            p.before.raw.as_bytes(),
+            composed.as_bytes(),
+        ) {
+            staged.discard();
+            return Err(CommitSetError::Io(e));
+        }
+    }
+    let promo_standalone = entry_promo_idx.is_none() && !receipt_promo;
+    if promo_standalone && let Some(p) = &pending_promotion {
+        let staged_promo = match fs::stage_replace(
+            &p.root,
+            FsPath::new(&p.target.0),
+            p.before.raw.as_bytes(),
+            &p.candidate,
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                staged.discard();
+                return Err(CommitSetError::Io(e));
+            }
+        };
+        staged.prepend_replace(staged_promo);
+    }
     let mut memo = match admission.hold(root) {
         Ok(memo) => memo,
         Err(refusal) => {
@@ -3302,14 +3351,34 @@ fn commit_set<'s>(
     };
     staged.commit().map_err(CommitSetError::Io)?;
 
-    // The set's own overlay (§6.1): every member's landed leaf is its
-    // candidate's own bytes; the receipt leaf is the engine-composed
-    // append, never a reload. Membership overlay when a member is a
-    // domain-config surface. One advanced root serves the whole set.
-    let receipt_state = req
-        .receipt
-        .as_ref()
-        .map(|(rp, append)| (rp, compose_receipt(before_receipt.as_ref(), append)));
+    // The set's own overlay (§6.1): runs only AFTER the commit succeeded, so a
+    // refusal never mutates the shared resident memo.
+    let mut promotion_row = req.promotion.clone();
+    if promo_standalone
+        && let Some(p) = &pending_promotion
+        && promotion_under(root, p)
+        && let Some(path) = promotion_frame_path(root, p)
+    {
+        overlay_reserved(&mut memo, &[(&path, p.candidate.raw())]).map_err(CommitSetError::Env)?;
+        let advanced = memo
+            .chain_root()
+            .map_err(|e| CommitSetError::Env(io_refusal(e.to_string())))?;
+        if advanced.0 != root_before.0 {
+            promotion_row = Some(CommitPromotion {
+                path,
+                after: p.candidate.document().clone(),
+                before: p.before.clone(),
+            });
+        }
+    }
+    let receipt_state = req.receipt.as_ref().map(|(rp, append)| {
+        let base = if receipt_promo {
+            pending_promotion.as_ref().map(|p| p.candidate.document())
+        } else {
+            before_receipt.as_ref()
+        };
+        (rp, compose_receipt(base, append))
+    });
     let mut written: Vec<(&str, &str)> = req
         .entries
         .iter()
@@ -3322,8 +3391,18 @@ fn commit_set<'s>(
     overlay_reserved(&mut memo, &written).map_err(CommitSetError::Env)?;
     let (root_after, publish) = close_hold(memo, seq).map_err(CommitSetError::Env)?;
     let mut files: Vec<DeltaFile> = Vec::new();
-    for (entry, (before, (_, candidate))) in req.entries.iter().zip(befores.iter().zip(&owned)) {
-        if let Some(fd) = model::delta::file_delta(before.as_ref(), Some(candidate.document())) {
+    for (idx, (entry, (before, (_, candidate)))) in req
+        .entries
+        .iter()
+        .zip(befores.iter().zip(&owned))
+        .enumerate()
+    {
+        let effective_before = if entry_promo_idx == Some(idx) {
+            pending_promotion.as_ref().map(|p| &p.before)
+        } else {
+            before.as_ref()
+        };
+        if let Some(fd) = model::delta::file_delta(effective_before, Some(candidate.document())) {
             files.push(wire_map::project_file_delta(entry.content_path(), &fd));
         }
     }
@@ -3336,7 +3415,7 @@ fn commit_set<'s>(
     // A promotion into a file not already told above rides as its own row,
     // and the frame spans from before the FIRST of this call's writes —
     // [`commit_batch`]'s exact law, on the set seam.
-    if let Some(p) = &req.promotion
+    if let Some(p) = &promotion_row
         && !req.entries.iter().any(|e| e.content_path() == p.path)
         && req.receipt.as_ref().is_none_or(|(rp, _)| *rp != p.path)
         && let Some(fd) = model::delta::file_delta(Some(&p.before), Some(&p.after))
@@ -5038,19 +5117,19 @@ fn decide_anchor(
     {
         return Ok((id, false));
     }
+    if let Some(id) = detached_anchor(target_doc, slot) {
+        return Err(bad_request(format!(
+            "\"{selector}\" in {file} has its ^{id} line after a blank line, so the id \
+             marks no heading and the pin cannot use it. Nothing was written. Fix: delete \
+             the blank line between the heading and ^{id}, then pin again.",
+            file = target.0
+        )));
+    }
     let slug = occurrence_slug(title, leaf_n)?;
     if !matches!(
         model::resolve(target_doc, &model::Ref::Anchor(slug.clone())),
         Err(model::ResolveError::NotFound)
     ) {
-        if detached_anchor(target_doc, slot).as_deref() == Some(slug.as_str()) {
-            return Err(bad_request(format!(
-                "\"{selector}\" in {file} has its ^{slug} line after a blank line, so the id \
-                 marks no heading and the pin cannot use it. Nothing was written. Fix: delete \
-                 the blank line between the heading and ^{slug}, then pin again.",
-                file = target.0
-            )));
-        }
         return Err(bad_request(format!(
             "the slug id ^{slug} this pin would mint for \"{selector}\" is already \
              taken by another node in {file}, so the mint cannot give this section \
@@ -6607,18 +6686,21 @@ fn check_scope_token(
     }
 }
 
-/// The guarded files' leaf digests, each with the identity it was read under.
-type GuardedFiles = BTreeMap<PathBuf, (fs::StatKey, [u8; 32])>;
+/// The guarded files' settled pre-hold reads, each carrying its fd-true
+/// identity, leaf digest, and observation watermark (merkle-spec §6.2).
+type GuardedFiles = BTreeMap<PathBuf, fs::GuardedLeafRead>;
 
-/// Read every member file a premise names, before the memo is taken. What
-/// cannot be read here is left out: the hold reads it and gives the refusal,
-/// in its place behind the wider guards.
+/// Read every member file a premise names, before the memo is taken, under the
+/// §6.2 stable-read protocol (`O_NOFOLLOW`, before/after `fstat`, shared
+/// observation watermark). What cannot be read here is left out: the hold
+/// reads it and gives the refusal, in its place behind the wider guards.
 fn read_guarded_files(
     root: &fs::WorkspaceRoot,
     premises: &[crate::guard::Premise],
 ) -> GuardedFiles {
     let mut files = GuardedFiles::new();
     let mut domain = None;
+    let mut watermark = None;
     for scope in premises.iter().filter_map(|p| p.scope.as_deref()) {
         if scope.is_absolute()
             || scope
@@ -6628,20 +6710,19 @@ fn read_guarded_files(
             continue;
         }
         let abs = root.0.join(scope);
-        let Some(meta) = std::fs::symlink_metadata(&abs)
-            .ok()
-            .filter(std::fs::Metadata::is_file)
-        else {
+        if !std::fs::symlink_metadata(&abs).is_ok_and(|meta| meta.is_file()) {
             continue;
-        };
+        }
         let Ok(member) =
             cached_domain(root, &mut domain).map(|dom| fs::tree_holds_file(root, dom, scope))
         else {
             return files;
         };
-        if member && let Ok(bytes) = fs::read_regular_nonblock(&abs) {
-            let seen = (fs::StatKey::of(&meta), model::leaf_digest(&bytes));
-            files.insert(scope.to_path_buf(), seen);
+        if member {
+            let wm = *watermark.get_or_insert_with(|| fs::guarded_watermark(root));
+            if let Ok(read) = fs::read_guarded_leaf(root, scope, wm) {
+                files.insert(scope.to_path_buf(), read);
+            }
         }
     }
     files
@@ -6687,7 +6768,7 @@ fn resolve_live_scope_token(
                 *digest
             } else {
                 match read.get(scope) {
-                    Some((key, digest)) if *key == fs::StatKey::of(&meta) => *digest,
+                    Some(pre) if memo.trusts_guarded_read(root, pre, &meta) => pre.digest(),
                     _ => {
                         #[cfg(test)]
                         GUARDED_READS_IN_HOLD.with(|n| n.set(n.get() + 1));
@@ -8355,6 +8436,33 @@ fn receipt_input(
     born: &[Option<crate::plan::Born>],
     addr: &ReceiptAddr,
 ) -> Result<(String, model::ReceiptAppend), Box<ErrorBody>> {
+    receipt_input_with_len(
+        root,
+        args,
+        edits,
+        root_before,
+        armed_edits,
+        born,
+        addr,
+        None,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shares receipt rendering with receipt_input while allowing a promoted receipt's \
+              post-promotion length to be passed in memory"
+)]
+fn receipt_input_with_len(
+    root: &fs::WorkspaceRoot,
+    args: &SpliceArgs,
+    edits: &[Edit],
+    root_before: &Root,
+    armed_edits: &[ArmedEdit],
+    born: &[Option<crate::plan::Born>],
+    addr: &ReceiptAddr,
+    receipt_len_override: Option<usize>,
+) -> Result<(String, model::ReceiptAppend), Box<ErrorBody>> {
     let io_err = |e: std::io::Error| {
         let mut err = ErrorBody::new(ErrorCode::IoError);
         err.cause = Some(e.to_string());
@@ -8390,10 +8498,13 @@ fn receipt_input(
     };
     let line = receipt::render_line(&facts);
     let receipt_abs = root.0.join(&addr.path.0);
-    let receipt_len = match fs::read_regular_nonblock(&receipt_abs) {
-        Ok(bytes) => bytes.len(),
-        Err(e) if e.kind() == ErrorKind::NotFound => 0,
-        Err(e) => return Err(io_err(e)),
+    let receipt_len = match receipt_len_override {
+        Some(len) => len,
+        None => match fs::read_regular_nonblock(&receipt_abs) {
+            Ok(bytes) => bytes.len(),
+            Err(e) if e.kind() == ErrorKind::NotFound => 0,
+            Err(e) => return Err(io_err(e)),
+        },
     };
     if let Some(parent) = receipt_abs.parent() {
         std::fs::create_dir_all(parent).map_err(io_err)?;
@@ -8778,78 +8889,186 @@ fn load_planned(
 /// [`CommitError`] — validation refusal, environment failure, or I/O; in
 /// every error case nothing was emitted (a Delta exists only for a batch that
 /// actually committed).
+#[allow(clippy::too_many_lines)]
 fn commit_batch<'s>(
     seq: Option<&'s dyn crate::seq::SeqSink>,
     flock: &fs::WriteLock,
     req: &CommitRequest,
     root_before: &Root,
     admission: Admission<'_>,
+    pending_promotion: Option<&PendingPromotion>,
 ) -> Result<(DeltaFrame, Option<crate::seq::Publish<'s>>), CommitError> {
     // The workspace comes from the lock, and that is the guard: the daemon holds
     // many workspace roots at once, so a separately-passed root could name a
     // different workspace than the lock. Deriving it here leaves no second value
     // to disagree with.
     let root = flock.root();
-    // Pre-state: the documents the batch validates against.
-    let before_content =
-        load_planned(root, &req.content_path, &req.planned_on).map_err(CommitError::Io)?;
-    let before_receipt = match &req.receipt {
-        Some((rp, _)) => load_optional(root, rp)?,
-        None => None,
+    let self_promo = pending_promotion.is_some_and(|p| {
+        same_physical_file(&p.root, &p.target, root, &Path(req.content_path.clone()))
+    });
+    let receipt_promo = !self_promo
+        && req.receipt.as_ref().is_some_and(|(rp, _)| {
+            pending_promotion
+                .is_some_and(|p| same_physical_file(&p.root, &p.target, root, &Path(rp.clone())))
+        });
+
+    // Pre-state: the documents the batch validates against. When a self-pin
+    // promotion folds into `req.content_path`, disk still holds `p.before.raw`
+    // while `req.batch` validates against `p.candidate.document()`.
+    let (before_content, validate_on) = if let Some(p) = pending_promotion.filter(|_| self_promo) {
+        let disk = load_planned(root, &req.content_path, &p.before.raw).map_err(CommitError::Io)?;
+        (disk, p.candidate.document().clone())
+    } else {
+        let disk =
+            load_planned(root, &req.content_path, &req.planned_on).map_err(CommitError::Io)?;
+        let validate_on = disk.clone();
+        (disk, validate_on)
+    };
+    let before_receipt = if receipt_promo {
+        pending_promotion.as_ref().map(|p| p.before.clone())
+    } else {
+        match &req.receipt {
+            Some((rp, _)) => load_optional(root, rp)?,
+            None => None,
+        }
     };
     // Read#2 of the content file above is CAS, not a corpus observation.
 
     // Validate (§5.1 order) — mints the sealed batch, the only path to fs.
     let sealed = match model::validate_batch(
-        &before_content,
+        &validate_on,
         Some(&model::MerkleRoot(root_before.0.clone())),
         &req.batch,
-        req.receipt.as_ref().map(|(_, append)| append.clone()),
+        if receipt_promo {
+            None
+        } else {
+            req.receipt.as_ref().map(|(_, append)| append.clone())
+        },
     ) {
         model::SpliceVerdict::Validated(batch) => batch,
         refused => return Err(CommitError::Refused(refused)),
     };
 
-    // Commit: the two-file atomic write (§6.5). fs enforces the pairing contract
-    // fail-loud; a refusal here means no byte landed. The splice source is
-    // read#2's validated bytes (`before_content.raw` — the bytes the sealed
-    // spans index), and fs verifies the live file still carries them before any
-    // rename (D8): drift refuses the typed write-conflict instead of
-    // blind-splicing stale spans into moved bytes. The seam mints the candidate
-    // for the bytes it is about to land, and `fs` refuses a candidate that is
-    // not this batch's splice result.
+    // Commit: atomic staging outside the memo hold, then verify-all + rename
+    // (receipt last) inside the hold.
     let candidate = model::candidate_of_batch(&req.content_path, &sealed);
     // The artifact guard at the commit seam: this is the public door, and a
     // caller reaching it directly has passed no translation at all.
     stored_form_guard_lazy(
-        Some(&before_content),
+        Some(&validate_on),
         &candidate,
         &Path(req.content_path.clone()),
     )
     .map_err(CommitError::Env)?;
-    let mut staged = StagedCommitGuard::new(
-        fs::stage_batch(
+
+    let mut staged = if self_promo {
+        let mut commit = fs::stage_replace(
             root,
             FsPath::new(&req.content_path),
-            req.receipt.as_ref().map(|(rp, _)| FsPath::new(rp.as_str())),
+            before_content.raw.as_bytes(),
+            &candidate,
+        )
+        .map_err(CommitError::Io)?
+        .into_commit()
+        .map_err(CommitError::Io)?;
+        if let Some((rp, append)) = &req.receipt
+            && let Err(e) = commit.attach_receipt(root, FsPath::new(rp.as_str()), append)
+        {
+            commit.discard();
+            return Err(CommitError::Io(e));
+        }
+        StagedCommitGuard::new(commit)
+    } else if receipt_promo {
+        let mut commit = fs::stage_batch(
+            root,
+            FsPath::new(&req.content_path),
+            None,
             &sealed,
             before_content.raw.as_bytes(),
             &candidate,
         )
-        .map_err(CommitError::Io)?,
-    );
+        .map_err(CommitError::Io)?;
+        let p = pending_promotion
+            .as_ref()
+            .expect("receipt_promo implies pending_promotion");
+        let (rp, append) = req
+            .receipt
+            .as_ref()
+            .expect("receipt_promo implies req.receipt");
+        let composed = compose_receipt(Some(p.candidate.document()), append);
+        if let Err(e) = commit.attach_receipt_replace(
+            root,
+            FsPath::new(rp.as_str()),
+            p.before.raw.as_bytes(),
+            composed.as_bytes(),
+        ) {
+            commit.discard();
+            return Err(CommitError::Io(e));
+        }
+        StagedCommitGuard::new(commit)
+    } else {
+        StagedCommitGuard::new(
+            fs::stage_batch(
+                root,
+                FsPath::new(&req.content_path),
+                req.receipt.as_ref().map(|(rp, _)| FsPath::new(rp.as_str())),
+                &sealed,
+                before_content.raw.as_bytes(),
+                &candidate,
+            )
+            .map_err(CommitError::Io)?,
+        )
+    };
+    let promo_standalone = !self_promo && !receipt_promo;
+    let replaces = if promo_standalone && let Some(p) = &pending_promotion {
+        vec![
+            fs::stage_replace(
+                &p.root,
+                FsPath::new(&p.target.0),
+                p.before.raw.as_bytes(),
+                &p.candidate,
+            )
+            .map_err(CommitError::Io)?,
+        ]
+    } else {
+        Vec::new()
+    };
+
     let mut memo = admission.hold(root).map_err(CommitError::Env)?;
     staged
         .take()
         .expect("staged commit present")
-        .commit()
+        .commit_with_leading(replaces, Vec::new(), Vec::new())
         .map_err(CommitError::Io)?;
 
-    // Overlay from the engine's own bytes — never a post-apply reload.
-    let receipt_state = req
-        .receipt
-        .as_ref()
-        .map(|(rp, append)| (rp, compose_receipt(before_receipt.as_ref(), append)));
+    // Overlay from the engine's own bytes — ONLY after the commit succeeded,
+    // never on a refusal and never a post-apply reload.
+    let mut promotion_row = req.promotion.clone();
+    if promo_standalone
+        && let Some(p) = &pending_promotion
+        && promotion_under(root, p)
+        && let Some(path) = promotion_frame_path(root, p)
+    {
+        overlay_reserved(&mut memo, &[(&path, p.candidate.raw())]).map_err(CommitError::Env)?;
+        let advanced = memo
+            .chain_root()
+            .map_err(|e| CommitError::Env(io_refusal(e.to_string())))?;
+        if advanced.0 != root_before.0 {
+            promotion_row = Some(CommitPromotion {
+                path,
+                after: p.candidate.document().clone(),
+                before: p.before.clone(),
+            });
+        }
+    }
+    let receipt_state = req.receipt.as_ref().map(|(rp, append)| {
+        let base = if receipt_promo {
+            pending_promotion.as_ref().map(|p| p.candidate.document())
+        } else {
+            before_receipt.as_ref()
+        };
+        (rp, compose_receipt(base, append))
+    });
     let mut written = vec![(req.content_path.as_str(), candidate.raw())];
     if let Some((rp, composed)) = &receipt_state {
         written.push((rp, composed));
@@ -8868,7 +9087,7 @@ fn commit_batch<'s>(
         req.receipt
             .as_ref()
             .map(|(rp, _)| (rp.as_str(), before_receipt.as_ref(), after_receipt_doc)),
-        req.promotion.as_ref(),
+        promotion_row.as_ref(),
     );
 
     // The chain tense: a promoting splice moved the world twice (marker, then
