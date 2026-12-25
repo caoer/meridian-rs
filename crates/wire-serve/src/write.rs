@@ -1641,7 +1641,7 @@ fn splice_commit_only_lock(
         // the hold: its fsync keeps no reader waiting. A refusal of its own
         // waits below until the guards have answered.
         let receipt_state = match (&args.receipt, staged.as_mut()) {
-            (Some(addr), Some(guard)) => (|| {
+            (Some(addr), Some(guard)) => (|| -> Result<_, Box<ErrorBody>> {
                 preflight_receipt_anchor(root, Some(addr))?;
                 let (rp, append) = receipt_input(
                     root,
