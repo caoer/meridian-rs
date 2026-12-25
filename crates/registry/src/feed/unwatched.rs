@@ -315,7 +315,7 @@ impl FeedState {
     /// Enter one look at the unwatched `rel` into the two planes beside the
     /// memo. A plane that stands at its latest count and holds there exactly
     /// what the look found is left alone, so a quiet directory costs its reader
-    /// no patch. Any other verifies what it holds and takes in what is listed,
+    /// no patch, and its count moves with it. Any other verifies what it holds and takes in what is listed,
     /// which also moves its count past a walk still running: that walk may
     /// have read the directory before this look. The memo is compared by
     /// [`WorkspaceFeed::enter_unlisted`].
@@ -324,7 +324,7 @@ impl FeedState {
         if !(quiet
             && self
                 .base
-                .stands_at(|domain, held| now.is_held_by_base(rel, domain, held)))
+                .confirm(|domain, held| now.is_held_by_base(rel, domain, held)))
         {
             self.base.mark_removed_prefix(rel);
             for file in now
@@ -338,7 +338,7 @@ impl FeedState {
         if !(quiet
             && self
                 .exclusion
-                .stands_at(|domain, held| now.is_held_by_index(rel, domain, held)))
+                .confirm(|domain, held| now.is_held_by_index(rel, domain, held)))
         {
             self.exclusion.mark_removed_prefix(rel);
             for file in now.files.keys() {
@@ -449,12 +449,15 @@ impl Listing {
         domain: &fs::domain::Domain,
         held: &fs::base::BaseSnapshot,
     ) -> bool {
+        let Some(prefix) = rel.to_str().map(|rel| format!("{rel}/")) else {
+            return false;
+        };
+        // The members are sorted by path.
+        let first = held.members.partition_point(|m| m.path < prefix);
+        let under = held.members[first..].iter();
         let mut count = 0;
-        for member in &held.members {
+        for member in under.take_while(|m| m.path.starts_with(&prefix)) {
             let path = Path::new(&member.path);
-            if !path.starts_with(rel) {
-                continue;
-            }
             count += 1;
             let bytes = member.bytes.as_ref().ok();
             let digest = bytes.map(|bytes| Leaf::Digest(model::leaf_digest(bytes)));

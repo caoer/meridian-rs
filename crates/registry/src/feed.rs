@@ -734,13 +734,22 @@ impl<T> PlaneCache<T> {
     }
 
     /// Whether a snapshot is kept at the latest count and `same` holds for it.
+    /// The count then moves forward with the snapshot: a walk begun before
+    /// this answer may have read an older state, and can neither replace the
+    /// snapshot nor be joined.
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    fn stands_at(&self, same: impl FnOnce(&fs::domain::Domain, &T) -> bool) -> bool {
-        self.kept.as_ref().is_some_and(|kept| {
-            kept.epoch == self.epoch
-                && self.rescan_epoch <= kept.epoch
-                && same(&kept.domain, &kept.value)
-        })
+    fn confirm(&mut self, same: impl FnOnce(&fs::domain::Domain, &T) -> bool) -> bool {
+        let Some(kept) = &mut self.kept else {
+            return false;
+        };
+        let stands = kept.epoch == self.epoch
+            && self.rescan_epoch <= kept.epoch
+            && same(&kept.domain, &kept.value);
+        if stands {
+            self.epoch += 1;
+            kept.epoch = self.epoch;
+        }
+        stands
     }
 
     #[cfg(test)]

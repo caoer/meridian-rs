@@ -266,8 +266,22 @@ fn a_kept_plane_drops_a_file_no_look_ever_listed() {
     write(&b.ws, "late/w.base", "views: []\n");
     write(&b.ws, "late/m.txt", "m\n");
     look();
+    let older_walk = (
+        b.feed.base_epoch(),
+        fs::base::base_snapshot_under(&root, &domain).unwrap(),
+    );
     keep();
     look();
+    // A walk begun before that look no longer replaces what it confirmed.
+    let kept = |b: &Bench| match b.feed.plan_base_walk(&domain) {
+        PlanePlan::Reuse { value, .. } => value,
+        _ => panic!("the quiet plane is reused"),
+    };
+    let confirmed = kept(&b);
+    let (began, snapshot) = older_walk;
+    b.feed
+        .commit_base_full(began, domain.clone(), Arc::new(snapshot), 0);
+    assert!(Arc::ptr_eq(&kept(&b), &confirmed));
     assert!(
         matches!(b.feed.plan_base_walk(&domain), PlanePlan::Reuse { .. })
             && matches!(
