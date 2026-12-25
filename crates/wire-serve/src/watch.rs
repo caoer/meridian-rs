@@ -75,6 +75,12 @@ pub struct WatchState {
     unread: Vec<fs::domain::Scope>,
     /// Re-scopes so far ([`WatchState::rescopes`]).
     rescopes: u64,
+    /// Validated silent-catchup credit `(from, to)` recorded when an
+    /// out-of-order staged prefix committed behind chained internal writes
+    /// (`from -> ... -> to` already emitted onto the ring before the staged
+    /// external frame was appended). Extended in place by subsequent chained
+    /// internal commits and cleared on any baseline advance or unchained commit.
+    silent_credit: Option<(Root, Root)>,
 }
 
 impl WatchState {
@@ -89,6 +95,7 @@ impl WatchState {
             scope,
             unread,
             rescopes: _,
+            silent_credit,
         } = self;
         let spine = unread
             .capacity()
@@ -103,6 +110,9 @@ impl WatchState {
                 let fs::domain::Scope { config: _, domain } = scope;
                 domain.heap_bytes()
             }))
+            .saturating_add(silent_credit.as_ref().map_or(0, |(from, to)| {
+                from.0.capacity().saturating_add(to.0.capacity())
+            }))
     }
 
     /// An unprimed watcher for `root`: the first reconcile adopts the world as
@@ -115,6 +125,7 @@ impl WatchState {
             scope: None,
             unread: Vec::new(),
             rescopes: 0,
+            silent_credit: None,
         }
     }
 
@@ -130,6 +141,46 @@ impl WatchState {
             scope: None,
             unread: Vec::new(),
             rescopes: 0,
+            silent_credit: None,
+        }
+    }
+
+    /// Is the transition `from -> to` already told by internal frames — either
+    /// directly chained to the current ring tip, or covered by a validated
+    /// silent-catchup credit?
+    #[must_use]
+    fn is_silent(&self, ring: &RootRing, from: &Root, to: &Root) -> bool {
+        ring.chains(from, to)
+            || self
+                .silent_credit
+                .as_ref()
+                .is_some_and(|(c_from, c_to)| c_from == from && c_to == to)
+    }
+
+    /// Is `from -> mid` silent given the ring currently stands at `memo_root`
+    /// (either `mid == memo_root`, or internal writes chained
+    /// `mid -> ... -> memo_root` while staging ran unlocked)?
+    #[must_use]
+    fn is_silent_prefix(&self, ring: &RootRing, from: &Root, mid: &Root, memo_root: &Root) -> bool {
+        if mid == memo_root {
+            return self.is_silent(ring, from, mid);
+        }
+        ring.chains_through(from, mid, memo_root)
+            || self.silent_credit.as_ref().is_some_and(|(c_from, c_to)| {
+                c_from == from
+                    && (c_to == mid || (c_to == memo_root && ring.chains(mid, memo_root)))
+            })
+    }
+
+    /// Advance or clear the silent-catchup credit when an internal write door
+    /// commits a frame (`root_before -> root_after`) onto the ring.
+    pub fn note_internal_commit(&mut self, root_before: &Root, root_after: &Root) {
+        if let Some((_, tip)) = &mut self.silent_credit {
+            if tip == root_before {
+                *tip = root_after.clone();
+            } else {
+                self.silent_credit = None;
+            }
         }
     }
 
@@ -263,7 +314,7 @@ pub fn reconcile(
         // silent. The scope refreshes with the baseline: a face write that
         // re-scoped the domain must not be re-claimed as a cause by the NEXT
         // external batch.
-        Some(r) if ring.chains(r, &disk_root) => {
+        Some(r) if watch.is_silent(ring, r, &disk_root) => {
             let prepared = watch
                 .watcher
                 .prepare_snapshot(files)
@@ -272,6 +323,7 @@ pub fn reconcile(
             watch.root = Some(disk_root);
             watch.scope = Some(scope);
             watch.unread = Vec::new();
+            watch.silent_credit = None;
             drop(retired);
             Ok(None)
         }
@@ -305,6 +357,7 @@ pub fn reconcile(
             watch.root = Some(disk_root);
             watch.scope = Some(scope);
             watch.unread = Vec::new();
+            watch.silent_credit = None;
             ring.advance(frame.clone());
             drop(retired);
             Ok(Some(frame))
@@ -569,7 +622,7 @@ pub fn plan_reconcile_stage(
         return None;
     }
     let diff = watch.watcher.diff_leaves(&seen.leaves)?;
-    let silent = ring.chains(&watch_root, &seen.root);
+    let silent = watch.is_silent(ring, &watch_root, &seen.root);
     let baseline_handles = if silent {
         fs::PreparedBaseline::default()
     } else {
@@ -706,12 +759,16 @@ pub fn commit_staged_reconcile(
     ring: &mut RootRing,
     watch: &mut WatchState,
     staged: StagedReconcile,
+    memo_root: &Root,
 ) -> CommitStaged {
+    let chained_tail = staged.disk_root != *memo_root && ring.chains(&staged.disk_root, memo_root);
     if watch.root.as_ref() != Some(&staged.watch_root)
         || watch.scope != staged.watch_scope
         || watch.unread != staged.watch_unread
         || watch.rescopes != staged.watch_rescopes
-        || ring.chains(&staged.watch_root, &staged.disk_root) != staged.silent
+        || (staged.disk_root != *memo_root && !chained_tail)
+        || watch.is_silent_prefix(ring, &staged.watch_root, &staged.disk_root, memo_root)
+            != staged.silent
     {
         return CommitStaged::Raced(Box::new(staged));
     }
@@ -730,8 +787,10 @@ pub fn commit_staged_reconcile(
         frame
     });
     let retired = watch.watcher.advance(staged.prepared, &staged.removed);
+    let next_credit = chained_tail.then(|| (staged.disk_root.clone(), memo_root.clone()));
     watch.root = Some(staged.disk_root);
     watch.take_scope(&staged.scope);
+    watch.silent_credit = next_credit;
     if let Some(frame) = &frame {
         ring.advance(frame.clone());
     }
@@ -777,7 +836,7 @@ fn reconcile_diff_inner(
 ) -> Result<BoundedReconcile, Box<ErrorBody>> {
     // An already-recorded commit needs only replacement bytes. Its before
     // bodies cannot affect the silent transition and need no admission or I/O.
-    let silent = ring.chains(&watch_root, disk_root);
+    let silent = watch.is_silent(ring, &watch_root, disk_root);
     let mut changes = fs::WatchChanges::default();
     let mut upserts: Vec<(String, Vec<u8>)> = Vec::new();
     let mut bytes_read: usize = 0;
@@ -874,6 +933,7 @@ fn reconcile_diff_inner(
         let retired = watch.watcher.advance(prepared, &diff.removed);
         watch.root = Some(disk_root.clone());
         watch.take_scope(scope);
+        watch.silent_credit = None;
         drop(retired);
         return Ok(BoundedReconcile::Applied(None));
     }
@@ -892,6 +952,7 @@ fn reconcile_diff_inner(
     let retired = watch.watcher.advance(prepared, &diff.removed);
     watch.root = Some(disk_root.clone());
     watch.take_scope(scope);
+    watch.silent_credit = None;
     ring.advance(frame.clone());
     drop(retired);
     Ok(BoundedReconcile::Applied(Some(Box::new(frame))))
@@ -1077,6 +1138,7 @@ pub fn prime(
     let retired = watch.watcher.replace(members);
     watch.root = Some(seen.root.clone());
     watch.scope = Some(seen.scope.clone());
+    watch.silent_credit = None;
     drop(retired);
     Ok(true)
 }
@@ -1121,6 +1183,7 @@ pub fn sync_silent(
     let retired = watch.watcher.advance(prepared, &diff.removed);
     watch.root = Some(seen.root.clone());
     watch.take_scope(&seen.scope);
+    watch.silent_credit = None;
     drop(retired);
     Ok(true)
 }

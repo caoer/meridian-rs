@@ -381,6 +381,30 @@ impl RootRing {
         false
     }
 
+    /// Do the retained frames chain, unbroken, from `from` through `mid` to a
+    /// tip at `to`? When `mid == to`, equivalent to [`Self::chains`].
+    #[must_use]
+    pub fn chains_through(&self, from: &Root, mid: &Root, to: &Root) -> bool {
+        if self.tip_root() != Some(to) {
+            return false;
+        }
+        let mut at = to;
+        let mut saw_mid = at == mid;
+        for frame in self.entries.iter().rev() {
+            if frame.delta.root_after != *at {
+                return false;
+            }
+            at = &frame.delta.root_before;
+            if at == mid {
+                saw_mid = true;
+            }
+            if at == from {
+                return saw_mid;
+            }
+        }
+        false
+    }
+
     /// Frames with `delta.seq > after`, emission order — the push path's
     /// read (§7.3: the same stored objects `diff` replays; no second
     /// serialization site).

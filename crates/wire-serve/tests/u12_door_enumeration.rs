@@ -234,7 +234,7 @@ const DOORS: &[DoorPin] = &[
     DoorPin {
         file: "crates/wire-serve/src/reaction.rs",
         door_fn: "feed_landed_change_with_batch_bytes",
-        mint_fn: "feed_landed_change_with_batch_bytes",
+        mint_fn: "reaction_candidate",
         guard_fn: None,
         label: "the reaction feeder's path-carrying read (lands no bytes)",
         class: Door::ReadOnly,

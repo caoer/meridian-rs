@@ -676,7 +676,11 @@ impl WorkspaceRing {
     /// floor for any producer that unwinds between allocation and this call:
     /// its number stays burned, never re-issued.
     pub fn advance(&self, frame: DeltaFrame) {
-        self.state().ring.advance(frame);
+        let mut state = self.state();
+        state
+            .watch
+            .note_internal_commit(&frame.delta.root_before, &frame.delta.root_after);
+        state.ring.advance(frame);
     }
 
     /// One detection cycle unless another subscriber ran within [`DETECT_CADENCE`].
@@ -1015,9 +1019,10 @@ impl WorkspaceRing {
     /// - When a write door committed onto `staged.disk_root()` while staging
     ///   ran unlocked (`ring.chains(staged.disk_root(), &memo_root)`), the
     ///   staged external prefix still commits cleanly (advancing `watch.root`
-    ///   to `staged.disk_root()` without livelock or double-emitting the write
-    ///   door's frame) and the next cycle silently syncs across the chained
-    ///   internal commits.
+    ///   to `staged.disk_root()` and recording a validated silent-catchup
+    ///   credit `(staged.disk_root(), memo_root)` so the next cycle syncs
+    ///   across the chained internal commits without livelock, double-emitting
+    ///   the write door's frame, or firing external reaction hooks).
     #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     fn cycle_locked(
         &self,
@@ -1046,6 +1051,11 @@ impl WorkspaceRing {
         } else {
             fs::WriteLock::acquire(ws_root)
         };
+        // Never drop a `StagedReconcile` (which holds `RawStore` handles whose
+        // Drop may unlink segments) while holding `.meridian/write.lock` or `ring.state`.
+        // Declared BEFORE `write_lock` so Rust's reverse-order local drop
+        // releases `.meridian/write.lock` first even on `?` error unwinds.
+        let mut drop_after_lock: Option<Box<wire_serve::watch::StagedReconcile>> = None;
         let Ok(write_lock) = acquired.map(|lock| lock.timed(holder)) else {
             // A write is in flight; its change keeps. A full cycle that lost
             // the flock leaves the fallback clock unanchored and retries one
@@ -1057,9 +1067,6 @@ impl WorkspaceRing {
             drop(staged);
             return Ok(CycleLockedOutcome::Done(false));
         };
-        // Never drop a `StagedReconcile` (which holds `RawStore` handles whose
-        // Drop may unlink segments) while holding `.meridian/write.lock` or `ring.state`.
-        let mut drop_after_lock: Option<Box<wire_serve::watch::StagedReconcile>> = None;
 
         // Under `.meridian/write.lock`, NEVER run a full-corpus `door_floor_sweep`.
         // Priming and backstop cycles already ran unlocked `door_observation`
@@ -1100,7 +1107,9 @@ impl WorkspaceRing {
                 let commit_result = {
                     let mut state = self.state();
                     let RingState { ring, watch, .. } = &mut *state;
-                    match wire_serve::watch::commit_staged_reconcile(ring, watch, staged) {
+                    match wire_serve::watch::commit_staged_reconcile(
+                        ring, watch, staged, &memo_root,
+                    ) {
                         wire_serve::watch::CommitStaged::Committed { frame, retired } => {
                             let now = Instant::now();
                             state.last_detect = Some(now);
@@ -1436,9 +1445,16 @@ impl<'a> DoorPlane<'a> {
     /// # Errors
     /// [`WorkspaceRing::settle`]'s refusal.
     pub(crate) fn observe(&self) -> std::io::Result<model::MerkleRoot> {
-        let _ = self
+        let probe = timing::op::phase("door.vouched");
+        if self
             .registry
-            .door_observation_vouched(&self.ws_root.0, self.cache, DETECT_CADENCE);
+            .door_observation_vouched(&self.ws_root.0, self.cache, DETECT_CADENCE)
+            .is_some()
+        {
+            probe.stop();
+        } else {
+            probe.stop_as("door.unvouched");
+        }
         #[cfg(test)]
         park(&self.ring.pause_after_door_observation);
         self.ring.settle(self.ws_root, self.cache)
@@ -2123,8 +2139,9 @@ mod tests {
 
         // Force `CookieUnproven` by blocking the cookie directory with a regular file.
         let blocker = ws.0.join(crate::feed::COOKIE_DIR);
+        let _ = std::fs::remove_dir_all(&blocker);
         std::fs::create_dir_all(blocker.parent().unwrap()).unwrap();
-        std::fs::write(blocker, "").unwrap();
+        std::fs::write(&blocker, "").unwrap();
 
         write(&ws.0, "a.md", "# A edited while cookie unproven\n");
         let cache = reg.domain_cache(&ws.0);
@@ -2139,6 +2156,115 @@ mod tests {
             "DoorPlane::observe must never run a full-corpus floor sweep under .meridian/write.lock when cookie is unproven"
         );
         assert_eq!(head.0, baseline.0);
+    }
+
+    #[test]
+    fn staged_chained_prefix_commits_without_double_emit_or_silent_livelock() {
+        // Reproduces Issues #1 & #2:
+        // (a) External burst `R0 -> R_ext` is staged unlocked (`silent == false`),
+        //     then an internal write commits `R_ext -> R1` before `commit_staged_reconcile`.
+        //     Committing `R0 -> R_ext` must NOT cause the next cycle to re-emit
+        //     `R_ext -> R1` as an external frame.
+        // (b) Silent catchup `R1 -> R2` (`silent == true`) is staged unlocked,
+        //     then a further internal write commits `R2 -> R3` before commit;
+        //     `commit_staged_reconcile` must accept the unbroken chain `R1 -> R2 -> R3`
+        //     instead of returning `Raced` and livelocking.
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = workspace(tmp.path(), &[("a.md", "# A\n"), ("b.md", "# B\n")]);
+        let reg = registry_in(tmp.path());
+        let ring = WorkspaceRing::new(&ws);
+        let (_initial_root, _) = ring.prime(&ws, &reg).unwrap();
+        let cache = reg.domain_cache(&ws.0);
+
+        // External edit R0 -> ext_root.
+        write(&ws.0, "a.md", "# A external\n");
+        let ext_root = observe(&reg, &ws, &cache);
+        let seen_ext = memo_observation(&cache).unwrap();
+
+        // Stage R0 -> ext_root unlocked (`silent == false`).
+        let plan_ext = {
+            let state = ring.state();
+            wire_serve::watch::plan_reconcile_stage(&state.ring, &state.watch, &seen_ext).unwrap()
+        };
+        let staged_ext =
+            wire_serve::watch::stage_reconcile_unlocked(&ws, plan_ext, &seen_ext.leaves)
+                .unwrap()
+                .unwrap();
+
+        // While staging ran unlocked, an internal write commits ext_root -> first_int.
+        write(&ws.0, "b.md", "# B internal 1\n");
+        let first_int = observe(&reg, &ws, &cache);
+        let frame_first = batch_frame(&ring, &ext_root, &first_int, &["b.md"]);
+        ring.advance(frame_first);
+        let seq_after_first = ring.seq();
+
+        // Commit staged R0 -> ext_root while memo is at first_int.
+        {
+            let mut state = ring.state();
+            let RingState { ring: r, watch, .. } = &mut *state;
+            let res = wire_serve::watch::commit_staged_reconcile(r, watch, staged_ext, &first_int);
+            assert!(
+                matches!(
+                    res,
+                    wire_serve::watch::CommitStaged::Committed { frame: Some(_), .. }
+                ),
+                "chained_prefix external stage must commit"
+            );
+            assert_eq!(watch.root(), Some(&ext_root));
+        }
+        assert_eq!(ring.seq(), seq_after_first + 1);
+
+        // Another internal write chains onto first_int -> second_int before catchup runs.
+        write(&ws.0, "b.md", "# B internal 2\n");
+        let second_int = observe(&reg, &ws, &cache);
+        let frame_second = batch_frame(&ring, &first_int, &second_int, &["b.md"]);
+        ring.advance(frame_second);
+
+        // Stage silent catchup ext_root -> second_int (`silent == true` via extended silent_credit),
+        // then land yet another internal write second_int -> third_int before committing.
+        let seen_second = memo_observation(&cache).unwrap();
+        let plan_silent = {
+            let state = ring.state();
+            wire_serve::watch::plan_reconcile_stage(&state.ring, &state.watch, &seen_second)
+                .unwrap()
+        };
+        let staged_silent =
+            wire_serve::watch::stage_reconcile_unlocked(&ws, plan_silent, &seen_second.leaves)
+                .unwrap()
+                .unwrap();
+
+        write(&ws.0, "b.md", "# B internal 3\n");
+        let third_int = observe(&reg, &ws, &cache);
+        let frame_third = batch_frame(&ring, &second_int, &third_int, &["b.md"]);
+        ring.advance(frame_third);
+        let seq_after_third = ring.seq();
+
+        // Commit staged silent prefix ext_root -> second_int while memo is at third_int:
+        // must commit silently without Raced livelock.
+        {
+            let mut state = ring.state();
+            let RingState { ring: r, watch, .. } = &mut *state;
+            let res =
+                wire_serve::watch::commit_staged_reconcile(r, watch, staged_silent, &third_int);
+            assert!(
+                matches!(
+                    res,
+                    wire_serve::watch::CommitStaged::Committed { frame: None, .. }
+                ),
+                "silent chained_prefix must commit silently without Raced livelock"
+            );
+            assert_eq!(watch.root(), Some(&second_int));
+        }
+        assert_eq!(ring.seq(), seq_after_third, "silent commit emits no frame");
+
+        // Final cycle catches watch.root from second_int -> third_int silently with 0 duplicate frames.
+        assert!(!ring.cycle(&ws, &reg, true).unwrap());
+        assert_eq!(ring.state().watch.root(), Some(&third_int));
+        assert_eq!(
+            ring.seq(),
+            seq_after_third,
+            "catchup across chained internal writes must emit zero duplicate frames"
+        );
     }
 }
 

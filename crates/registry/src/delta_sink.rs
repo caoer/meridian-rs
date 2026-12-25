@@ -157,6 +157,14 @@ impl run::executor::BirthDoor for RingSink<'_> {
             .registry
             .domain_cache_within(&root.0, crate::registry::DOOR_COOKIE_TIMEOUT)
             .map_err(|e| wire_serve::write::door_memo_refusal(&e))?;
+        if args.if_root.is_some() {
+            // Refresh whole-tree currency UNLOCKED before taking `.meridian/write.lock`
+            // so `if_root` never false-passes on an unvouched or unordered feed while
+            // keeping full-corpus floor sweeps strictly off the write lock.
+            self.registry
+                .door_observation(&root.0, &cache, crate::registry::DOOR_COOKIE_TIMEOUT)
+                .map_err(|e| wire_serve::write::door_memo_refusal(&e))?;
+        }
         let plane = DoorPlane::new(self.registry, root, &self.ring, &cache);
         let observe = || plane.observe();
         let sql_world = crate::mw_sql::ResidentSql::new(self.registry, &root.0, &cache);

@@ -56,6 +56,12 @@ pub fn feed_landed_change(
     )
 }
 
+/// Mint a path-carrying read-only candidate for reaction hook evaluation
+/// (lands no bytes — pinned in `u12_door_enumeration` as `Door::ReadOnly`).
+fn reaction_candidate(path: &str, body: &str) -> model::CandidateDocument {
+    model::candidate_of_body(path, body.to_owned())
+}
+
 /// Evaluate armed in-scope hooks for one landed change from raw bytes using a
 /// shared [`armed_disk::ArmedBatch`]. Resolves the armed law at `path` BEFORE
 /// parsing markdown so paths governed by no `Mode::Armed` hook (e.g., check-only
@@ -95,8 +101,8 @@ pub fn feed_landed_change_with_batch_bytes(
     if hooks.is_empty() {
         return envelopes;
     }
-    let before_doc = model::candidate_of_body(path, before_str.to_owned());
-    let after_doc = model::candidate_of_body(path, after_str.to_owned());
+    let before_doc = reaction_candidate(path, before_str);
+    let after_doc = reaction_candidate(path, after_str);
     let change = policy::derive_change(
         before_doc.document(),
         after_doc.document(),

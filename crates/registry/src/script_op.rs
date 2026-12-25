@@ -1036,6 +1036,25 @@ fn commit(
              nothing landed, no fingerprint advanced. retry: re-run the entry",
         ));
     };
+    let needs_whole_tree_currency = if_root.is_some()
+        || premises.iter().any(|p| match &p.scope {
+            None => true,
+            Some(rel) => match std::fs::symlink_metadata(ws.join(rel)) {
+                Ok(meta) => !meta.is_file(),
+                Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+            },
+        });
+    if needs_whole_tree_currency
+        && let Err(e) = registry.door_observation(ws, &cache, crate::registry::DOOR_COOKIE_TIMEOUT)
+    {
+        return CommitLeg::Refused(Refusal::minted(
+            Recovery::Retry,
+            format!(
+                "whole-tree premise currency pass failed before acquiring write.lock ({e}); \
+                 no bytes landed — retry"
+            ),
+        ));
+    }
     let plane = crate::ring::DoorPlane::new(registry, &ws_root, &ring, &cache);
     let observe = || plane.observe();
     let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
