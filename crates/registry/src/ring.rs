@@ -1054,6 +1054,7 @@ impl WorkspaceRing {
         // an unlocked stat pass whose findings reach the memo as dirty hints,
         // so the observation below folds them — the memo is never held
         // across the corpus walk (merkle-spec §6.7, detect row).
+        let mut unlocked_vouched = true;
         if was_unprimed || force_floor {
             if force_floor {
                 registry
@@ -1063,12 +1064,21 @@ impl WorkspaceRing {
             registry
                 .door_observation(&ws_root.0, &cache, crate::registry::DOOR_COOKIE_TIMEOUT)
                 .map_err(|e| io_error_body(&e))?;
-        } else if registry
-            .door_observation_vouched(&ws_root.0, &cache, DETECT_CADENCE)
-            .is_none()
-        {
-            self.state().last_detect = Some(Instant::now());
-            return Ok(told);
+        } else {
+            match registry.door_observation_probe(
+                &ws_root.0,
+                &cache,
+                crate::registry::DOOR_COOKIE_TIMEOUT,
+            ) {
+                crate::registry::VouchedProbe::Vouched(_) => {}
+                crate::registry::VouchedProbe::LookTimedOut => {
+                    unlocked_vouched = false;
+                }
+                crate::registry::VouchedProbe::Unproven => {
+                    self.state().last_detect = Some(Instant::now());
+                    return Ok(told);
+                }
+            }
         }
         // Quiet is the memo's root and its scope at the baseline's. A scope
         // that moved alone goes on to the flock: a door can hold a newer one.
@@ -1076,7 +1086,9 @@ impl WorkspaceRing {
             let mut state = self.state();
             let now = Instant::now();
             state.last_detect = Some(now);
-            state.watch.all_read(rescopes);
+            if unlocked_vouched {
+                state.watch.all_read(rescopes);
+            }
             if force_floor {
                 // A true floor pass found nothing — anchor the §6.6
                 // fallback clock.
@@ -1115,10 +1127,14 @@ impl WorkspaceRing {
                     registry
                         .door_observation(&ws_root.0, &cache, crate::registry::DOOR_COOKIE_TIMEOUT)
                         .map_err(|e| io_error_body(&e))?;
-                } else if registry
-                    .door_observation_vouched(&ws_root.0, &cache, DETECT_CADENCE)
-                    .is_none()
-                {
+                } else if matches!(
+                    registry.door_observation_probe(
+                        &ws_root.0,
+                        &cache,
+                        crate::registry::DOOR_COOKIE_TIMEOUT,
+                    ),
+                    crate::registry::VouchedProbe::Unproven
+                ) {
                     break;
                 }
                 if self.baseline_at_memo(&cache)? {
@@ -1320,11 +1336,14 @@ impl WorkspaceRing {
         // Under `.meridian/write.lock`, NEVER run a full-corpus `door_floor_sweep`.
         // Priming and backstop cycles already ran unlocked `door_observation`
         // before taking the flock; run the bounded vouched probe here and track
-        // whether disk currency was vouched under the flock.
-        let vouched = registry
-            .door_observation_vouched(&ws_root.0, cache, DETECT_CADENCE)
-            .is_some();
-        if !full && !vouched {
+        // whether disk currency was vouched under the flock. When only the
+        // unwatched-directory look exceeded `DETECT_CADENCE`, keep the 250 ms
+        // flock bound and still publish what the unlocked pass already staged
+        // (leaving `watch.unread` uncleared because `vouched` is false).
+        let probe = registry.door_observation_probe(&ws_root.0, cache, DETECT_CADENCE);
+        let vouched = matches!(probe, crate::registry::VouchedProbe::Vouched(_));
+        let publishable = vouched || matches!(probe, crate::registry::VouchedProbe::LookTimedOut);
+        if !full && !publishable {
             self.state().last_detect = Some(Instant::now());
             drop(write_lock);
             return Ok(unpublished(work));

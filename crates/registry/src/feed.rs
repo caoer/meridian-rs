@@ -1067,6 +1067,21 @@ pub(crate) enum CookieOutcome {
     Refused,
 }
 
+/// Verdict of [`WorkspaceFeed::cookie_probe`]: distinguishes a sighted cookie
+/// whose unwatched-directory look exceeded the caller's budget from an
+/// unproven stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProbeOutcome {
+    /// Cookie sighted and every unwatched directory looked at within budget.
+    Seen,
+    /// Cookie sighted (so watched-directory events ahead of it are delivered),
+    /// but the unwatched-directory look ran out of budget.
+    LookTimedOut,
+    /// Cookie was not sighted, doubt is open, or the workspace root is
+    /// unwatched.
+    Unproven,
+}
+
 impl WorkspaceFeed {
     /// Start the kernel watcher for `workspace` (a canonical root), reporting
     /// into the shared feed-generation cell `feed` — the same cell the
@@ -1365,8 +1380,22 @@ impl WorkspaceFeed {
     /// standing doubt or holdoff still answers `Unproven` at once. Collapsing
     /// here would send every write door to the floor for the holdoff's width
     /// whenever a probe's short budget lost a race with delivery.
+    #[cfg(test)]
     pub(crate) fn cookie_probe(&self, workspace: &Path, timeout: Duration) -> CookieOutcome {
-        self.counted(self.barrier(workspace, Path::new(COOKIE_DIR), timeout, false))
+        self.counted(
+            self.barrier(workspace, Path::new(COOKIE_DIR), timeout, false)
+                .0,
+        )
+    }
+
+    /// Like [`Self::cookie_barrier`] without doubt on timeout, preserving
+    /// [`ProbeOutcome::LookTimedOut`] when the kernel cookie returned and only
+    /// the unwatched-directory look ran out of budget.
+    pub(crate) fn cookie_probe_outcome(&self, workspace: &Path, timeout: Duration) -> ProbeOutcome {
+        self.counted_probe(
+            self.barrier(workspace, Path::new(COOKIE_DIR), timeout, false)
+                .1,
+        )
     }
 
     /// The barrier with its sentinels under an explicit directory — the
@@ -1381,12 +1410,20 @@ impl WorkspaceFeed {
         dir: &Path,
         timeout: Duration,
     ) -> CookieOutcome {
-        self.counted(self.barrier(workspace, dir, timeout, true))
+        self.counted(self.barrier(workspace, dir, timeout, true).0)
     }
 
     /// Count an `Unproven` answer ([`FeedStats::unproven`]).
     fn counted(&self, outcome: CookieOutcome) -> CookieOutcome {
         if outcome == CookieOutcome::Unproven {
+            self.unproven.fetch_add(1, Ordering::Relaxed);
+        }
+        outcome
+    }
+
+    /// Count an unproven or timed-out probe answer ([`FeedStats::unproven`]).
+    fn counted_probe(&self, outcome: ProbeOutcome) -> ProbeOutcome {
+        if matches!(outcome, ProbeOutcome::Unproven | ProbeOutcome::LookTimedOut) {
             self.unproven.fetch_add(1, Ordering::Relaxed);
         }
         outcome
@@ -1401,15 +1438,15 @@ impl WorkspaceFeed {
         dir: &Path,
         timeout: Duration,
         doubt_on_timeout: bool,
-    ) -> CookieOutcome {
+    ) -> (CookieOutcome, ProbeOutcome) {
         if member_candidate(dir) || hideable_prefix(dir) {
-            return CookieOutcome::Refused;
+            return (CookieOutcome::Refused, ProbeOutcome::Unproven);
         }
         // Ahead of the wait: arming a whole root holds the watcher's thread,
         // and no sighting would vouch for that root anyway.
         #[cfg(any(target_os = "linux", target_os = "android"))]
         if self.root_unwatched() {
-            return CookieOutcome::Unproven;
+            return (CookieOutcome::Unproven, ProbeOutcome::Unproven);
         }
         // Read before the sentinel is written: a loss from here on may have
         // swallowed it.
@@ -1420,11 +1457,11 @@ impl WorkspaceFeed {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             if s.doubt.is_some() {
-                return CookieOutcome::Unproven;
+                return (CookieOutcome::Unproven, ProbeOutcome::Unproven);
             }
             #[cfg(any(target_os = "linux", target_os = "android"))]
             if self.sync.root_lost.load(Ordering::Acquire) {
-                return CookieOutcome::Unproven;
+                return (CookieOutcome::Unproven, ProbeOutcome::Unproven);
             }
             // §6.7 holdoff: a recent timeout already taught the stream is
             // stalled — answer immediately so the caller floors without
@@ -1432,7 +1469,7 @@ impl WorkspaceFeed {
             if s.cookie_timeout_at
                 .is_some_and(|at| at.elapsed() < s.cookie_holdoff)
             {
-                return CookieOutcome::Unproven;
+                return (CookieOutcome::Unproven, ProbeOutcome::Unproven);
             }
             s.losses
         };
@@ -1443,12 +1480,17 @@ impl WorkspaceFeed {
         // changes under the wait is a collapse, which answers `Unproven`.
         if let Some(link) = self.helper.get().filter(|_| self.on_helper()) {
             if !link.ask(serial) {
-                return CookieOutcome::Unproven;
+                return (CookieOutcome::Unproven, ProbeOutcome::Unproven);
             }
             let waiting = timing::op::phase("cookie.wait");
             let outcome = self.await_sighting(serial, losses, deadline, doubt_on_timeout);
             waiting.stop();
-            return outcome;
+            let probe = if outcome == CookieOutcome::Seen {
+                ProbeOutcome::Seen
+            } else {
+                ProbeOutcome::Unproven
+            };
+            return (outcome, probe);
         }
         let dir = workspace.join(dir);
         let sentinel = dir.join(format!("{}-{serial}", self.cookie_token));
@@ -1479,7 +1521,7 @@ impl WorkspaceFeed {
         });
         if write.is_err() {
             let _ = std::fs::remove_file(&sentinel);
-            return CookieOutcome::Unproven;
+            return (CookieOutcome::Unproven, ProbeOutcome::Unproven);
         }
         #[cfg(test)]
         self.cookie_written.fetch_max(serial, Ordering::Relaxed);
@@ -1490,15 +1532,25 @@ impl WorkspaceFeed {
         let outcome = self.await_sighting(serial, losses, deadline, doubt_on_timeout);
         waiting.stop();
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        let outcome = match outcome {
-            CookieOutcome::Seen => self.look_at_unwatched(workspace, &sentinel),
-            other => other,
+        let (outcome, probe) = match outcome {
+            CookieOutcome::Seen => match self.look_at_unwatched(workspace, &sentinel, deadline) {
+                ProbeOutcome::Seen => (CookieOutcome::Seen, ProbeOutcome::Seen),
+                ProbeOutcome::LookTimedOut => (CookieOutcome::Unproven, ProbeOutcome::LookTimedOut),
+                ProbeOutcome::Unproven => (CookieOutcome::Unproven, ProbeOutcome::Unproven),
+            },
+            other => (other, ProbeOutcome::Unproven),
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let probe = if outcome == CookieOutcome::Seen {
+            ProbeOutcome::Seen
+        } else {
+            ProbeOutcome::Unproven
         };
         // The sighting reads the path, never the bytes, so removing the
         // sentinel cannot spoil an event still queued for it; a failed
         // removal leaves one file no feed reads again.
         let _ = std::fs::remove_file(&sentinel);
-        outcome
+        (outcome, probe)
     }
 
     /// Ensure [`COOKIE_DIR`]'s direct non-recursive inotify watch is armed on
@@ -1667,6 +1719,19 @@ impl WorkspaceFeed {
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     #[allow(clippy::unused_self)]
     pub(crate) const fn enter_unlisted(&self, _memo: &mut fs::DomainCache) {}
+
+    /// Whether a background detect cycle should probe unwatched directories
+    /// instead of treating the workspace as quiet on `vouched_quiet_under`.
+    pub(crate) fn unwatched_probe_due(&self) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            self.unwatched_probe_due_inotify()
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            false
+        }
+    }
 
     /// Take whatever is pending, leaving the set clean.
     ///
