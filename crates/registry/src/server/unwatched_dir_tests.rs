@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use super::{Config, RunningServer};
-use crate::feed::WorkspaceFeed;
+use crate::feed::{PlanePlan, WorkspaceFeed};
 
 #[allow(clippy::duration_suboptimal_units)]
 fn test_config(tmp: &TempDir) -> Config {
@@ -180,6 +180,60 @@ fn sql_lists_what_an_unwatched_directory_holds_now() {
     b.server.shutdown();
 }
 
+/// A file a write door made after one look and a tool removed before the next
+/// is in neither look; the memo alone knows it.
+#[test]
+fn a_file_no_look_ever_listed_leaves_with_the_disk() {
+    let mut b = bench();
+    let before = b.conn.world();
+    let made = b.conn.call(&json!({
+        "op": "create", "path": "late/y.md", "body": "# T\n\ny\n",
+    }));
+    assert_eq!(made["ok"], true, "{made}");
+    std::fs::remove_file(b.ws.join("late/y.md")).unwrap();
+    assert_eq!(b.conn.docs(), json!([["a/one.md"], ["late/x.md"]]));
+    assert_eq!(b.conn.world(), before, "the world is the disk's again");
+    b.server.shutdown();
+}
+
+/// The same for the two planes the feed keeps beside the memo: a walk that ran
+/// between two looks holds a file neither listed.
+#[test]
+fn a_kept_plane_drops_a_file_no_look_ever_listed() {
+    let b = bench();
+    let root = fs::WorkspaceRoot(b.ws.clone());
+    let domain = fs::domain::Domain::new();
+    let look = || {
+        let seen = b.feed.cookie_barrier(&b.ws, Duration::from_secs(5));
+        assert_eq!(seen, crate::feed::CookieOutcome::Seen);
+    };
+    look();
+    write(&b.ws, "late/v.base", "views: []\n");
+    write(&b.ws, "late/n.txt", "n\n");
+    let bases = fs::base::base_snapshot_under(&root, &domain).unwrap();
+    let excluded = fs::domain::build_fallback_index(&root, &domain);
+    assert!(bases.members.iter().any(|m| m.path == "late/v.base"));
+    assert!(excluded.contains_path(Path::new("late/n.txt")));
+    b.feed
+        .commit_base_full(b.feed.base_epoch(), domain.clone(), Arc::new(bases));
+    b.feed
+        .commit_exclusion_full(b.feed.exclusion_epoch(), domain.clone(), Arc::new(excluded));
+    std::fs::remove_file(b.ws.join("late/v.base")).unwrap();
+    std::fs::remove_file(b.ws.join("late/n.txt")).unwrap();
+    look();
+    assert!(
+        matches!(b.feed.plan_base_walk(&domain), PlanePlan::Patch { dirty, .. }
+            if dirty.contains(Path::new("late/v.base"))),
+        "the .base plane"
+    );
+    assert!(
+        matches!(b.feed.plan_exclusion_index(&domain), PlanePlan::Patch { dirty, .. }
+            if dirty.contains(Path::new("late/n.txt"))),
+        "the exclusion plane"
+    );
+    b.server.shutdown();
+}
+
 /// The lost write: a world token taken before an edit nobody saw, spent on
 /// the edited file after a read in between.
 #[test]
@@ -275,6 +329,136 @@ fn an_unwatched_directory_does_not_send_answers_to_the_floor() {
     b.server.shutdown();
 }
 
+/// Run `lost` while the kernel queue is full, so nothing it does is told, and
+/// return once the feed has met the overflow.
+fn in_a_queue_overflow(b: &Bench, lost: impl FnOnce(&Path)) {
+    let slots: usize = std::fs::read_to_string("/proc/sys/fs/inotify/max_queued_events")
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    while_the_watcher_waits(b, |ws| {
+        // Two files in turn, so the kernel merges no two events.
+        let mut files =
+            ["a/f.txt", "a/g.txt"].map(|rel| std::fs::File::create(ws.join(rel)).unwrap());
+        for n in 0..=slots {
+            files[n % 2].write_all(b"x").unwrap();
+        }
+        lost(ws);
+    });
+    until("the overflow", || {
+        let marked = b.feed.rescan_record();
+        marked.contains(&crate::feed::RescanCause::Overflow)
+    });
+}
+
+/// Hold the watcher on one sighting while `unread` runs, so its events wait
+/// in the kernel's queue together.
+fn while_the_watcher_waits(b: &Bench, unread: impl FnOnce(&Path)) {
+    let (sighted, resume) = b.feed.park_after_sightings();
+    let feed = Arc::clone(&b.feed);
+    let ws = b.ws.clone();
+    let parked = std::thread::spawn(move || feed.cookie_barrier(&ws, Duration::from_secs(60)));
+    sighted.recv().unwrap();
+    unread(&b.ws);
+    drop(resume);
+    drop(sighted);
+    parked.join().unwrap();
+}
+
+/// A directory replaced by a link to a watched one before its create is read:
+/// the link must not take that directory's watch.
+#[test]
+fn a_link_in_place_of_a_new_directory_takes_no_watch() {
+    let mut b = bench();
+    b.feed.set_fail_adds_max_watches(false);
+    b.feed.set_rearm_every(Duration::ZERO);
+    std::fs::create_dir_all(b.ws.join("real/sub")).unwrap();
+    write(&b.ws, "real/sub/x.md", "# T\n\nversion one\n");
+    until("every directory to be watched", || {
+        b.conn.world();
+        b.feed.incomplete_watch_count() == 0
+    });
+    while_the_watcher_waits(&b, |ws| {
+        std::fs::create_dir(ws.join("d")).unwrap();
+        std::fs::remove_dir(ws.join("d")).unwrap();
+        std::os::unix::fs::symlink("real", ws.join("d")).unwrap();
+    });
+    b.conn.world();
+    for body in ["version two", "version three"] {
+        let before = b.conn.world();
+        write(&b.ws, "real/sub/x.md", &format!("# T\n\n{body}\n"));
+        assert_ne!(b.conn.world(), before, "{body} moves the world");
+    }
+    b.server.shutdown();
+}
+
+/// The queue overflows and loses `lost`, and the walk that follows meets the
+/// watch limit before it reaches `z`. Every edit in `dirs` moves the world.
+fn edits_are_seen_after(lost: impl FnOnce(&Path), dirs: &[&str]) {
+    let mut b = bench();
+    b.feed.set_fail_adds_max_watches(false);
+    b.feed.set_rearm_every(Duration::ZERO);
+    std::fs::create_dir(b.ws.join("z")).unwrap();
+    write(&b.ws, "z/x.md", "# T\n\nold z\n");
+    until("every directory to be watched", || {
+        b.conn.world();
+        b.feed.incomplete_watch_count() == 0
+    });
+
+    b.feed.set_fail_adds_max_watches(true);
+    in_a_queue_overflow(&b, |ws| {
+        lost(ws);
+        // The walk lists the root in no known order: many places to meet the
+        // limit ahead of `z`.
+        for n in 0..64 {
+            std::fs::create_dir(ws.join(format!("new-{n}"))).unwrap();
+        }
+    });
+    until("the feed to vouch again", || {
+        let pass = b
+            .server
+            .registry
+            .currency_refresh(&b.ws, Duration::from_secs(5));
+        pass.unwrap().1
+    });
+    for body in ["version two", "version three"] {
+        for dir in dirs {
+            let before = b.conn.world();
+            write(&b.ws, &format!("{dir}/x.md"), &format!("# T\n\n{body}\n"));
+            assert_ne!(b.conn.world(), before, "{body} in {dir} moves the world");
+        }
+    }
+    b.server.shutdown();
+}
+
+/// The watch still on the books for `z` is the removed directory's.
+#[test]
+fn a_directory_replaced_in_an_overflow_at_the_limit_serves_the_disk() {
+    edits_are_seen_after(
+        |ws| {
+            std::fs::remove_dir_all(ws.join("z")).unwrap();
+            std::fs::create_dir(ws.join("z")).unwrap();
+            write(ws, "z/x.md", "# T\n\nversion one\n");
+        },
+        &["z"],
+    );
+}
+
+/// The watch on the books for `z` lives on, and is `a`'s now: dropping it with
+/// `z` would blind `a`.
+#[test]
+fn a_directory_renamed_away_in_an_overflow_keeps_its_watch() {
+    edits_are_seen_after(
+        |ws| {
+            std::fs::rename(ws.join("z"), ws.join("a-was-z")).unwrap();
+            std::fs::create_dir(ws.join("z")).unwrap();
+            write(ws, "z/x.md", "# T\n\nversion one\n");
+        },
+        &["a-was-z", "z"],
+    );
+}
+
 /// A create lost to a full kernel queue: the directory was never armed and no
 /// error says so.
 #[test]
@@ -282,35 +466,14 @@ fn a_directory_whose_create_overflowed_the_queue_serves_the_disk() {
     let mut b = bench();
     b.feed.set_fail_adds_max_watches(false);
     b.feed.set_rearm_every(Duration::ZERO);
-    let slots: usize = std::fs::read_to_string("/proc/sys/fs/inotify/max_queued_events")
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    let overflows = |b: &Bench| {
-        let marked = b.feed.rescan_record();
-        marked.contains(&crate::feed::RescanCause::Overflow)
-    };
-    // Hold the watcher on one sighting while the queue fills behind it.
-    let (sighted, resume) = b.feed.park_after_sightings();
-    let feed = Arc::clone(&b.feed);
-    let ws = b.ws.clone();
-    let parked = std::thread::spawn(move || feed.cookie_barrier(&ws, Duration::from_secs(60)));
-    sighted.recv().unwrap();
-    // Two files in turn, so the kernel merges no two events.
-    let mut files =
-        ["a/f.txt", "a/g.txt"].map(|rel| std::fs::File::create(b.ws.join(rel)).unwrap());
-    for n in 0..=slots {
-        files[n % 2].write_all(b"x").unwrap();
-    }
-    std::fs::create_dir(b.ws.join("lost")).unwrap();
-    write(&b.ws, "lost/x.md", "# T\n\nversion one\n");
-    drop(resume);
-    drop(sighted);
-    parked.join().unwrap();
-    until("the overflow", || overflows(&b));
-    for body in ["version one", "version two", "version three"] {
+    in_a_queue_overflow(&b, |ws| {
+        std::fs::create_dir(ws.join("lost")).unwrap();
+        write(ws, "lost/x.md", "# T\n\nversion one\n");
+    });
+    for body in ["version two", "version three"] {
+        let before = b.conn.world();
         write(&b.ws, "lost/x.md", &format!("# T\n\n{body}\n"));
+        assert_ne!(b.conn.world(), before, "{body} moves the world");
         assert!(b.conn.read("lost/x.md").contains(body), "{body}");
     }
     until("the tree to be armed again", || {

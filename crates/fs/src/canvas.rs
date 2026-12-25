@@ -10,7 +10,6 @@
 //! parses them beside its only consumer.
 
 use std::io;
-use std::path::{Path, PathBuf};
 
 use crate::domain::Domain;
 use crate::{DomainFiles, WorkspaceRoot};
@@ -35,9 +34,7 @@ pub fn canvas_files(root: &WorkspaceRoot) -> io::Result<DomainFiles> {
 /// # Errors
 /// As [`canvas_files`].
 pub fn canvas_files_under(root: &WorkspaceRoot, domain: &Domain) -> io::Result<DomainFiles> {
-    let mut rels: Vec<PathBuf> = Vec::new();
-    crate::walk_extension_dir(&root.0, Path::new(""), domain, "canvas", &mut rels);
-    rels.sort();
+    let rels = crate::walk_extension(root, domain, "canvas", &crate::Listings::none()).rels;
 
     let mut out = DomainFiles::with_capacity(rels.len());
     for rel in rels {

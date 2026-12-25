@@ -50,6 +50,18 @@ the empty files of §3, and depends on `libc` alone. It is one thread around one
   flushed when its queue passes three quarters, and its next read begins with
   a dropped report, so a stalled helper holds at most 768 pooled events and
   costs the machine nothing else.
+- **First to run.** The kernel does not wait for a watcher: past 768 waiting
+  events it discards them all, and every engine on the machine then pays a
+  floor pass. So the helper has to be scheduled before the work that raises
+  the events. As root it sets its own priority to the highest a process may
+  ask for (`setpriority`, -20), and it keeps that as `nobody`; the property
+  list declares it `Interactive`, which exempts it from the CPU and I/O limits
+  launchd puts on a daemon. It uses under one percent of a core.
+- **It says why it lost.** On a loss the helper writes one line to its log, at
+  most one every 10 s: how many losses came from the kernel, how many from a
+  subscriber's own backlog, and the longest it went between two reads of the
+  device before a kernel loss, with the part of that spent creating the
+  barrier's file (§3).
 - **A read that returns.** The kernel's read skips the events it withholds
   (§4) and then sleeps for the next one, even after it has copied others,
   and that sleep can miss its wakeup: an event already copied then waits for
@@ -99,9 +111,16 @@ device, and fences (below):
 
 A rename and an exchange send one record for each of their two paths that
 lies under the root; a clone sends its destination. `0xFE` is a fence. A loss record is sent
-when the kernel reports dropped events, and to a subscriber whose own output
-passed 1 MiB unread: the helper never waits on a subscriber, it discards that
-subscriber's backlog and says so.
+to every subscriber when the kernel reports dropped events, and to a
+subscriber whose own output passed 1 MiB unread: the helper never waits on a
+subscriber, it discards that subscriber's backlog and says so.
+
+The kernel also flags a single event whose path it could not build. It then
+gives the path of a directory above the object, or the path cut short, so
+what changed lies somewhere under the parent of the path it gives. A loss
+record goes to the subscribers whose root is under that parent or holds it,
+and to nobody else: a path too long for the kernel in one build tree is no
+loss for a workspace beside it. With no path at all it goes to everyone.
 
 The helper ends a subscription when the root directory is deleted, or when it
 or a directory above it is renamed: the path the subscription matches no
@@ -189,7 +208,8 @@ members cannot repeat the previous event. The name carries no token and no
 serial, so it is no sighting.
 
 **Loss.** A loss record is the overflow cause of the rescan ladder: one floor
-pass, and the helper remains the source.
+pass, and the helper remains the source. Every loss record that arrives before
+that pass begins is covered by it.
 
 ## 5. Without the helper
 
