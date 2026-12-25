@@ -3145,24 +3145,59 @@ impl Registry {
         closed
     }
 
-    /// Pre-quiesce observation warm for subscribed workspaces: run unlocked
-    /// `door_observation` outside `quiesce` (never taking `.meridian/write.lock`)
-    /// so an unordered or untrusted feed pays any slow floor sweep while
-    /// callers keep serving, letting the subsequent quiesced `flush_detect`
-    /// complete within `DRAIN_BOUND`.
-    pub(crate) fn warm_subscribed_observations(&self) {
-        let live: Vec<PathBuf> = {
+    /// Pre-quiesce handover preparation for subscribed / un-redialed workspaces
+    /// (`docs/wire-contract.md` §A.3): probes each live subscribed workspace
+    /// with `cookie_probe` (`doubt_on_timeout: false`, never starting a new
+    /// §6.7 holdoff).
+    ///
+    /// - A live ordered feed in transient §6.7 cookie holdoff (or whose
+    ///   pre-quiesce probe timed out transiently) refuses the try BEFORE
+    ///   `quiesce` (`Err`), holding zero callers.
+    /// - A workspace whose feed cannot vouch without a floor walk (absent or
+    ///   failed watcher, unordered stream, unwatched or lost root, non-holdoff
+    ///   standing doubt, or unwritable `.meridian/cookies`) runs its floor
+    ///   walk and ring reconcile OUTSIDE `quiesce`, and is returned in the
+    ///   `prewalked` set so `flush_subscribed_rings` settles it under `quiesce`
+    ///   from that pre-quiesce memo and ring with no floor walk under `quiesce`.
+    /// - A vouched workspace needs no pre-walk and runs strictly bounded
+    ///   `flush_detect` under `quiesce`.
+    pub(crate) fn prepare_subscribed_rings_unquiesced(
+        &self,
+    ) -> Result<std::collections::HashSet<PathBuf>, String> {
+        let live: Vec<(PathBuf, Arc<crate::ring::WorkspaceRing>)> = {
             let rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
             rings
                 .iter()
                 .filter(|(ws, ring)| ring.needs_handover() && ws.is_dir())
-                .map(|(ws, _)| ws.clone())
+                .map(|(ws, ring)| (ws.clone(), Arc::clone(ring)))
                 .collect()
         };
-        for ws in live {
-            let cache = self.domain_cache(&ws);
-            let _ = self.door_observation(&ws, &cache, DOOR_COOKIE_TIMEOUT);
+        let mut prewalked = std::collections::HashSet::new();
+        for (ws, ring) in live {
+            match self.probe_subscribed_vouch(&ws, DOOR_COOKIE_TIMEOUT) {
+                feed::VouchProbe::Vouched => {}
+                feed::VouchProbe::TransientHoldoff => {
+                    return Err(format!(
+                        "subscribed workspace {} feed is in transient cookie holdoff or probe \
+                         timeout; refusing before quiesce",
+                        ws.display()
+                    ));
+                }
+                feed::VouchProbe::NeedsUnquiescedFloor => {
+                    if let Err(e) =
+                        ring.prepare_unvouchable_unquiesced(&fs::WorkspaceRoot(ws.clone()), self)
+                    {
+                        timing::say!(
+                            "registry: pre-quiesce unvouchable walk failed for {} ({e:?}); \
+                             continuing so quiesced settle runs",
+                            ws.display()
+                        );
+                    }
+                    prewalked.insert(ws);
+                }
+            }
         }
+        Ok(prewalked)
     }
 
     /// Close every open sql cache that no query or compaction currently holds,
@@ -5620,9 +5655,9 @@ impl Registry {
         feed.is_some() && self.stream_ordered(feed.as_deref())
     }
 
-    /// Whether `workspace` currently has a live ordered feed that is not in
-    /// §6.7 cookie holdoff, so `door_observation` can vouch without a full
-    /// floor sweep.
+    /// Whether `workspace` currently has a live ordered feed with no unwatched
+    /// or lost root, no §6.7 cookie holdoff, and no standing doubt collapse, so
+    /// a cookie barrier can vouch without falling to a floor sweep.
     pub(crate) fn feed_can_vouch_now(&self, workspace: &Path) -> bool {
         let feed = {
             let feeds = self.feeds.lock().unwrap_or_else(PoisonError::into_inner);
@@ -5634,7 +5669,58 @@ impl Registry {
         let Some(feed) = feed else {
             return false;
         };
-        self.stream_ordered(Some(&feed)) && !feed.in_cookie_holdoff()
+        self.stream_ordered(Some(&feed))
+            && !feed.is_root_unwatched()
+            && !feed.root_lost()
+            && !feed.in_cookie_holdoff()
+            && !feed.in_doubt()
+    }
+
+    /// Whether `workspace` currently has a live ordered feed in transient §6.7
+    /// cookie holdoff.
+    pub(crate) fn feed_in_cookie_holdoff(&self, workspace: &Path) -> bool {
+        let feed = {
+            let feeds = self.feeds.lock().unwrap_or_else(PoisonError::into_inner);
+            match feeds.get(workspace) {
+                Some(FeedSlot::Live(feed)) => Some(Arc::clone(feed)),
+                _ => None,
+            }
+        };
+        feed.is_some_and(|feed| self.stream_ordered(Some(&feed)) && feed.in_cookie_holdoff())
+    }
+
+    /// Pre-quiesce non-collapsing vouch probe for `workspace`.
+    ///
+    /// Inspects the published `(memo, feed)` pair WITHOUT calling
+    /// `domain_cache` (which would drain `s.doubt` into `memo` as a side
+    /// effect). Checks transient §6.7 cookie holdoff first, then
+    /// `feed_can_vouch_now` (`root_unwatched`, `root_lost`, standing doubt),
+    /// then whether the resident memo is already `Untrusted`, before running
+    /// the non-collapsing cookie probe.
+    pub(crate) fn probe_subscribed_vouch(
+        &self,
+        workspace: &Path,
+        timeout: Duration,
+    ) -> feed::VouchProbe {
+        let Some((cache, Some(feed))) = self.published_memo(workspace) else {
+            return feed::VouchProbe::NeedsUnquiescedFloor;
+        };
+        if !self.stream_ordered(Some(&feed)) {
+            return feed::VouchProbe::NeedsUnquiescedFloor;
+        }
+        if feed.in_cookie_holdoff() {
+            return feed::VouchProbe::TransientHoldoff;
+        }
+        if !self.feed_can_vouch_now(workspace) {
+            return feed::VouchProbe::NeedsUnquiescedFloor;
+        }
+        let memo_trusted = cache
+            .try_lock()
+            .is_ok_and(|memo| matches!(memo.guard_currency(), fs::stable::GuardCurrency::Trusted));
+        if !memo_trusted {
+            return feed::VouchProbe::NeedsUnquiescedFloor;
+        }
+        feed.probe_vouch_status(workspace, timeout)
     }
 
     /// The write door's §6.1 door-entry observation. Its floor walks the
@@ -6942,29 +7028,36 @@ impl Registry {
     /// Force a synchronous pre-handover detect pass on every live subscribed
     /// or un-redialed handover workspace so dirty external edits are classified
     /// and recorded (with `effects` / hook intents) before the handover commits.
-    pub(crate) fn flush_subscribed_rings(&self, deadline: Instant) -> Result<(), String> {
-        let mut live: Vec<(bool, PathBuf, Arc<crate::ring::WorkspaceRing>)> = {
+    ///
+    /// Strictly bounded by `deadline`: workspaces in `prewalked` already ran
+    /// their unvouchable floor walk and reconcile outside `quiesce` and settle
+    /// from their memo + ring without walking disk again; all other workspaces
+    /// run strictly bounded `flush_detect` with `doubt_on_timeout: false`.
+    pub(crate) fn flush_subscribed_rings(
+        &self,
+        deadline: Instant,
+        prewalked: &std::collections::HashSet<PathBuf>,
+    ) -> Result<(), String> {
+        let live: Vec<(PathBuf, Arc<crate::ring::WorkspaceRing>)> = {
             let rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
             rings
                 .iter()
                 .filter(|(ws, ring)| ring.needs_handover() && ws.is_dir())
-                .map(|(ws, ring)| (self.feed_can_vouch_now(ws), ws.clone(), Arc::clone(ring)))
+                .map(|(ws, ring)| (ws.clone(), Arc::clone(ring)))
                 .collect()
         };
-        // Flush healthy/vouchable workspaces FIRST so an unvouchable
-        // workspace's unavoidable floor walk (> DRAIN_BOUND) cannot starve a
-        // healthy workspace's remaining deadline.
-        live.sort_by_key(|(strict, _, _)| !*strict);
-        for (strict_deadline, ws, ring) in live {
+        for (ws, ring) in live {
             let rem = deadline.saturating_duration_since(Instant::now());
-            if strict_deadline && rem.is_zero() {
+            if rem.is_zero() {
                 return Err("flushing subscribed workspace changes".to_owned());
             }
-            if let Err(e) = ring.flush_detect(
-                &fs::WorkspaceRoot(ws.clone()),
-                self,
-                rem.max(Duration::from_millis(1)),
-            ) {
+            let ws_root = fs::WorkspaceRoot(ws.clone());
+            let res = if prewalked.contains(&ws) {
+                ring.flush_detect_prewalked(&ws_root, self, rem)
+            } else {
+                ring.flush_detect(&ws_root, self, rem)
+            };
+            if let Err(e) = res {
                 if e.code == wire::ErrorCode::WorkspaceBusy {
                     return Err(format!(
                         "flushing subscribed workspace {}: {e:?}",
@@ -6976,7 +7069,7 @@ impl Registry {
                     ws.display()
                 );
             }
-            if strict_deadline && Instant::now() >= deadline {
+            if Instant::now() >= deadline {
                 return Err(format!(
                     "flushing subscribed workspace {} exceeded drain deadline",
                     ws.display()

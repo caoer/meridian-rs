@@ -1089,6 +1089,23 @@ pub(crate) enum ProbeOutcome {
     Unproven,
 }
 
+/// Pre-quiesce handover classification for one subscribed workspace's live
+/// ordered feed (`docs/wire-contract.md` §A.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VouchProbe {
+    /// Cookie barrier sighted (and unwatched-directory look completed) within
+    /// budget without a floor walk.
+    Vouched,
+    /// Feed is in §6.7 cookie holdoff or the non-collapsing probe timed out
+    /// transiently: refuse the handover try BEFORE `quiesce` (zero callers
+    /// held) rather than walking the floor under `quiesce`.
+    TransientHoldoff,
+    /// Feed cannot vouch without a floor walk (`root_unwatched`, `root_lost`,
+    /// non-holdoff standing doubt, unwritable `.meridian/cookies`, or helper
+    /// refusal): run the floor walk and ring reconcile OUTSIDE `quiesce`.
+    NeedsUnquiescedFloor,
+}
+
 /// Result of one [`WorkspaceFeed::barrier_attempt`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BarrierAttempt {
@@ -1448,6 +1465,65 @@ impl WorkspaceFeed {
             self.unproven.fetch_add(1, Ordering::Relaxed);
         }
         outcome
+    }
+
+    /// Pre-quiesce non-collapsing probe (`doubt_on_timeout = false`): classifies
+    /// whether this live ordered feed vouches cleanly now, is in transient §6.7
+    /// holdoff / probe timeout (refuse before `quiesce` with zero callers held),
+    /// or needs an unquiesced floor walk (`root_unwatched`, `root_lost`,
+    /// non-holdoff standing doubt, unwritable `.meridian/cookies`, or helper
+    /// refusal). Never starts a §6.7 cookie holdoff.
+    pub(crate) fn probe_vouch_status(&self, workspace: &Path, timeout: Duration) -> VouchProbe {
+        // Check transient §6.7 holdoff FIRST: a `CookieTimeout` collapse sets
+        // both `s.doubt` and `s.cookie_timeout_at`, so holdoff must win over
+        // standing doubt.
+        if self.in_cookie_holdoff() {
+            return VouchProbe::TransientHoldoff;
+        }
+        let Some(losses) = self.barrier_entry_losses() else {
+            return VouchProbe::NeedsUnquiescedFloor;
+        };
+        let deadline = Instant::now() + timeout;
+        let mut vouch_serial = None;
+        match self.barrier_attempt(
+            workspace,
+            Path::new(COOKIE_DIR),
+            losses,
+            (deadline, deadline),
+            &mut vouch_serial,
+            false,
+        ) {
+            BarrierAttempt::Seen => VouchProbe::Vouched,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            BarrierAttempt::LookTimedOut => {
+                self.unproven.fetch_add(1, Ordering::Relaxed);
+                VouchProbe::TransientHoldoff
+            }
+            BarrierAttempt::TimedOut => {
+                self.unproven.fetch_add(1, Ordering::Relaxed);
+                VouchProbe::TransientHoldoff
+            }
+            BarrierAttempt::Unproven => {
+                self.unproven.fetch_add(1, Ordering::Relaxed);
+                if self.in_cookie_holdoff() {
+                    VouchProbe::TransientHoldoff
+                } else {
+                    VouchProbe::NeedsUnquiescedFloor
+                }
+            }
+        }
+    }
+
+    /// Whether the workspace root itself is currently unwatched (inotify only).
+    pub(crate) fn is_root_unwatched(&self) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            self.root_unwatched()
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            false
+        }
     }
 
     /// Pre-attempt gate shared by attempt 1 and the single retry: returns
@@ -2022,6 +2098,20 @@ impl WorkspaceFeed {
             .is_some_and(|at| at.elapsed() < s.cookie_holdoff)
     }
 
+    /// Test seam: put this feed directly into §6.7 cookie holdoff (matching a
+    /// live `CookieTimeout` collapse + holdoff timestamp).
+    #[cfg(test)]
+    pub(crate) fn trigger_cookie_holdoff_for_test(&self) {
+        let mut s = self
+            .sync
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        s.collapse(RescanCause::CookieTimeout);
+        s.cookie_timeout_at = Some(Instant::now());
+        self.sync.answer_parked(&s);
+    }
+
     /// Test seam: rewrite the §6.7 cookie holdoff width.
     #[cfg(test)]
     fn set_cookie_holdoff(&self, width: Duration) {
@@ -2069,7 +2159,6 @@ impl WorkspaceFeed {
     }
 
     /// Whether the feed has an unabsorbed doubt collapse pending.
-    #[cfg(test)]
     pub(crate) fn in_doubt(&self) -> bool {
         self.sync
             .state

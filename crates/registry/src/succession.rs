@@ -684,8 +684,9 @@ fn acquire_background(
 
 /// Prepare for handover OUTSIDE `quiesce` (while callers keep being served and
 /// the listener keeps accepting): take the background lock, wait out any
-/// `sql_compaction` look, refresh subscribed observations unlocked (without
-/// taking `.meridian/write.lock`), checkpoint any retired or dirty open sql
+/// `sql_compaction` look, prepare subscribed workspaces (refusing transient
+/// §6.7 cookie holdoff before `quiesce`, and running unvouchable floor walks +
+/// ring reconciles outside `quiesce`), checkpoint any retired or dirty open sql
 /// caches outside `sql_stores` (so `DuckDB` checkpointing never holds callers
 /// or other workspaces' SQL queries), and close currently idle clean sql
 /// caches.
@@ -694,7 +695,13 @@ fn prepare_unquiesced<'a>(
     registry: &Registry,
     claimed: &[PathBuf],
     primed: Option<&[PathBuf]>,
-) -> Result<std::sync::RwLockWriteGuard<'a, ()>, Undrained> {
+) -> Result<
+    (
+        std::sync::RwLockWriteGuard<'a, ()>,
+        std::collections::HashSet<PathBuf>,
+    ),
+    Undrained,
+> {
     let deadline = Instant::now() + DRAIN_BOUND;
     let background = acquire_background(succession, deadline)?;
     while registry.sql_compaction().is_running() {
@@ -703,7 +710,13 @@ fn prepare_unquiesced<'a>(
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    registry.warm_subscribed_observations();
+    let prewalked = match registry.prepare_subscribed_rings_unquiesced() {
+        Ok(prewalked) => prewalked,
+        Err(why) => {
+            timing::say!("registry: pre-handover subscribe prep refused before quiesce ({why})");
+            return Err(Undrained::SubscribeFlush);
+        }
+    };
     // Checkpoint dirty open sql caches LAST before `quiesce` (and outside
     // `sql_stores`), then close clean idle caches so no sql call served during
     // the observation warm leaves an uncheckpointed WAL ahead of the drain.
@@ -714,7 +727,7 @@ fn prepare_unquiesced<'a>(
     if !covers(registry, claimed, primed) {
         return Err(Undrained::Warm);
     }
-    Ok(background)
+    Ok((background, prewalked))
 }
 
 /// The drain: every connection thread parks or ends, background work ends
@@ -730,7 +743,8 @@ fn drain<'a>(
 ) -> Result<std::sync::RwLockWriteGuard<'a, ()>, Undrained> {
     let deadline = Instant::now() + DRAIN_BOUND;
     let background = acquire_background(succession, deadline)?;
-    drain_quiesced(succession, registry, claimed, primed, background)
+    let empty = std::collections::HashSet::new();
+    drain_quiesced(succession, registry, claimed, primed, background, &empty)
 }
 
 /// The bounded quiesced drain, entered with `background` already held and
@@ -741,6 +755,7 @@ fn drain_quiesced<'a>(
     claimed: &[PathBuf],
     primed: Option<&[PathBuf]>,
     background: std::sync::RwLockWriteGuard<'a, ()>,
+    prewalked: &std::collections::HashSet<PathBuf>,
 ) -> Result<std::sync::RwLockWriteGuard<'a, ()>, Undrained> {
     let deadline = Instant::now() + DRAIN_BOUND;
     // Wake any reads queued behind a bloated cache's execution gate so drain
@@ -768,7 +783,7 @@ fn drain_quiesced<'a>(
     // Flush dirty external changes on every subscribed / un-redialed workspace
     // BEFORE closing push streams so their frames and hook intents land in this
     // ring and the successor receives each ring's final settled watch root.
-    if let Err(why) = registry.flush_subscribed_rings(deadline) {
+    if let Err(why) = registry.flush_subscribed_rings(deadline, prewalked) {
         timing::say!("registry: pre-handover subscribe flush did not settle ({why})");
         return Err(Undrained::SubscribeFlush);
     }
@@ -853,13 +868,13 @@ pub(crate) fn grant(
     // Prepare outside `quiesce`: take the background lock, wait out sql
     // compaction, close idle sql caches (`DuckDB` checkpointing), and warm
     // subscribed observations unlocked while callers continue being served.
-    let background = match prepare_unquiesced(
+    let (background, prewalked) = match prepare_unquiesced(
         succession,
         registry,
         &claimed.warm,
         claimed.primed.as_deref(),
     ) {
-        Ok(background) => background,
+        Ok(prepared) => prepared,
         Err(why) => {
             timing::say!("registry: handover refused ({why})");
             return refuse(stream, registry, why);
@@ -875,6 +890,7 @@ pub(crate) fn grant(
         &claimed.warm,
         claimed.primed.as_deref(),
         background,
+        &prewalked,
     ) {
         Ok(background) => background,
         Err(why) => {
@@ -1605,47 +1621,57 @@ mod tests {
     }
 
     #[test]
-    fn flush_detect_completes_when_feed_cannot_vouch_even_with_tiny_budget() {
+    fn transient_cookie_holdoff_refuses_before_quiesce_with_zero_callers_held() {
         let tmp = tempfile::tempdir().unwrap();
         let ws = tmp.path().join("ws");
         std::fs::create_dir_all(&ws).unwrap();
         std::fs::write(ws.join("a.md"), "# A\n").unwrap();
         let canonical = workspace::canonicalize(&ws).unwrap();
-        let (_succession, registry) = resident_in(tmp.path());
+        let (succession, registry) = resident_in(tmp.path());
 
-        // Inject a watcher start failure so the workspace's feed cannot vouch
-        // (same unvouchable floor-walk shape as a failed watcher on Linux, a
-        // held-off feed, or an unordered macOS stream).
-        registry.fail_next_watcher_start(&canonical, "injected watch limit");
         registry.warm_or_build(&canonical).unwrap();
+        let _sub = registry.subscribe(&canonical);
+        registry
+            .ring(&canonical)
+            .prime_beside(&fs::WorkspaceRoot(canonical.clone()), &registry)
+            .unwrap();
+
+        let cache = registry.domain_cache(&canonical);
+        let feed = registry
+            .feed_of(&canonical, &cache)
+            .expect("live feed on warmed workspace");
+        feed.trigger_cookie_holdoff_for_test();
+        assert!(!registry.feed_can_vouch_now(&canonical));
+        assert!(registry.feed_in_cookie_holdoff(&canonical));
+
+        let (resident, successor) = UnixStream::pair().unwrap();
+        let req = serde_json::json!({
+            "op": "handover",
+            "warm": [canonical.display().to_string()],
+            "primed": [canonical.display().to_string()],
+        })
+        .to_string();
+        let granted = grant(&succession, &registry, &resident, &req, &|_| {}).unwrap();
+        assert!(matches!(granted, Granted::Kept));
         assert!(
-            !registry.feed_can_vouch_now(&canonical),
-            "failed watcher must report feed_can_vouch_now == false"
+            !succession.quiescing(),
+            "holdoff refusal must happen before quiesce is raised"
         );
-
-        let ring = registry.ring(&canonical);
-        let ws_root = fs::WorkspaceRoot(canonical.clone());
-        ring.prime_beside(&ws_root, &registry).unwrap();
-
-        // A 1 ns budget expires before the floor walk can finish; because this
-        // feed cannot vouch, `flush_detect` lets the single unavoidable walk
-        // complete instead of refusing all 12 handover retries.
-        let res = ring.flush_detect(&ws_root, &registry, Duration::from_nanos(1));
+        let mut answer = String::new();
+        BufReader::new(&successor).read_line(&mut answer).unwrap();
         assert!(
-            res.is_ok(),
-            "unvouchable feed must complete its floor walk instead of refusing: {res:?}"
+            answer.contains("flushing subscribed workspace changes"),
+            "expected SubscribeFlush busy reason, got: {answer}"
         );
     }
 
     #[test]
-    fn flush_subscribed_rings_flushes_healthy_workspace_before_unvouchable_walk() {
+    fn unvouchable_feed_walks_outside_quiesce_and_settles_within_tiny_quiesce_budget() {
         let tmp = tempfile::tempdir().unwrap();
         let ws_unvouchable = tmp.path().join("aaa_unvouchable");
         let ws_healthy = tmp.path().join("zzz_healthy");
         std::fs::create_dir_all(&ws_unvouchable).unwrap();
         std::fs::create_dir_all(&ws_healthy).unwrap();
-        // Give the unvouchable workspace enough files that its floor walk takes
-        // longer than the healthy workspace's budget if run first.
         for i in 0..120 {
             std::fs::write(
                 ws_unvouchable.join(format!("f{i:03}.md")),
@@ -1656,7 +1682,7 @@ mod tests {
         std::fs::write(ws_healthy.join("a.md"), "# Healthy\n").unwrap();
         let can_unv = workspace::canonicalize(&ws_unvouchable).unwrap();
         let can_ok = workspace::canonicalize(&ws_healthy).unwrap();
-        let (_succession, registry) = resident_in(tmp.path());
+        let (succession, registry) = resident_in(tmp.path());
 
         registry.fail_next_watcher_start(&can_unv, "injected watch limit");
         registry.warm_or_build(&can_unv).unwrap();
@@ -1675,13 +1701,305 @@ mod tests {
             .prime_beside(&fs::WorkspaceRoot(can_ok.clone()), &registry)
             .unwrap();
 
-        // With healthy workspaces sorted ahead of unvouchable ones, `can_ok`
-        // vouches within a tight 200 ms budget before `can_unv`'s floor walk
-        // runs, so the combined flush succeeds.
-        let res = registry.flush_subscribed_rings(Instant::now() + Duration::from_millis(200));
+        // Write an external edit on the unvouchable workspace before prep.
+        std::fs::write(ws_unvouchable.join("f000.md"), "# 0 edited\n").unwrap();
+
+        // Pre-quiesce prep runs the unvouchable floor walk + reconcile outside
+        // `quiesce`, never raising `quiesce`.
+        let prewalked = registry
+            .prepare_subscribed_rings_unquiesced()
+            .expect("unvouchable feed prepares outside quiesce");
+        assert!(!succession.quiescing());
+        assert!(prewalked.contains(&can_unv));
+        assert!(!prewalked.contains(&can_ok));
+
+        // Quiesced flush then settles both workspaces inside a tight budget
+        // without re-walking `can_unv`.
+        let res = registry
+            .flush_subscribed_rings(Instant::now() + Duration::from_millis(200), &prewalked);
         assert!(
             res.is_ok(),
-            "healthy workspace must flush before unvouchable walk spends the deadline: {res:?}"
+            "pre-walked unvouchable and healthy workspaces must settle inside tight budget: {res:?}"
         );
+    }
+
+    #[test]
+    fn feed_can_vouch_now_is_false_for_standing_doubt_and_unwritable_cookie_dir_prewalks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.md"), "# A\n").unwrap();
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        let (_succession, registry) = resident_in(tmp.path());
+
+        registry.warm_or_build(&canonical).unwrap();
+        let _sub = registry.subscribe(&canonical);
+        registry
+            .ring(&canonical)
+            .prime_beside(&fs::WorkspaceRoot(canonical.clone()), &registry)
+            .unwrap();
+
+        let cache = registry.domain_cache(&canonical);
+        let feed = registry
+            .feed_of(&canonical, &cache)
+            .expect("live feed on warmed workspace");
+        assert!(registry.feed_can_vouch_now(&canonical));
+
+        // Standing doubt without cookie holdoff: feed_can_vouch_now must be
+        // false (Round 2 row 3), and pre-quiesce prep must classify it as
+        // NeedsUnquiescedFloor (not TransientHoldoff) and walk/absorb it
+        // outside quiesce.
+        feed.rescan(crate::feed::RescanCause::Overflow);
+        assert!(
+            !registry.feed_can_vouch_now(&canonical),
+            "standing doubt must report feed_can_vouch_now == false"
+        );
+        assert!(!registry.feed_in_cookie_holdoff(&canonical));
+        let prewalked = registry
+            .prepare_subscribed_rings_unquiesced()
+            .expect("standing doubt without holdoff walks outside quiesce instead of refusing");
+        assert!(prewalked.contains(&canonical));
+
+        // Unwritable `.meridian/cookies` (file where directory is expected):
+        // probe must classify NeedsUnquiescedFloor instead of TransientHoldoff.
+        let cookies_path = canonical.join(".meridian").join("cookies");
+        let _ = std::fs::remove_dir_all(&cookies_path);
+        std::fs::create_dir_all(canonical.join(".meridian")).unwrap();
+        std::fs::write(&cookies_path, b"not-a-dir").unwrap();
+        assert_eq!(
+            registry.probe_subscribed_vouch(&canonical, Duration::from_millis(200)),
+            crate::feed::VouchProbe::NeedsUnquiescedFloor
+        );
+        let prewalked2 = registry
+            .prepare_subscribed_rings_unquiesced()
+            .expect("unwritable cookie dir walks outside quiesce");
+        assert!(prewalked2.contains(&canonical));
+    }
+
+    #[test]
+    fn flush_detect_short_budget_never_starts_cookie_holdoff() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.md"), "# A\n").unwrap();
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        let (_succession, registry) = resident_in(tmp.path());
+
+        registry.warm_or_build(&canonical).unwrap();
+        let ring = registry.ring(&canonical);
+        let ws_root = fs::WorkspaceRoot(canonical.clone());
+        ring.prime_beside(&ws_root, &registry).unwrap();
+
+        // Even with a 1 ns budget that forces `flush_detect` to time out,
+        // `door_observation_as(..., doubt_on_timeout: false)` must never put
+        // the live feed into 60 s §6.7 cookie holdoff.
+        let _ = ring.flush_detect(&ws_root, &registry, Duration::from_nanos(1));
+        assert!(
+            !registry.feed_in_cookie_holdoff(&canonical),
+            "short flush_detect budget must never start a 60 s cookie holdoff"
+        );
+    }
+
+    #[test]
+    #[ignore = "set MRD_BENCH_CORPUS to a 391k corpus copy on a metal"]
+    #[allow(clippy::print_stderr, clippy::too_many_lines)]
+    fn bench_handover_holdoff_silence_on_corpus() {
+        let corpus_raw = std::env::var_os("MRD_BENCH_CORPUS")
+            .expect("MRD_BENCH_CORPUS must point to the 391k corpus");
+        let corpus = workspace::canonicalize(Path::new(&corpus_raw)).unwrap();
+
+        let run_case = |label: &str, mode: &str| {
+            let tmp = tempfile::tempdir().unwrap();
+            let sibling = tmp.path().join("sibling");
+            std::fs::create_dir_all(&sibling).unwrap();
+            std::fs::write(sibling.join("a.md"), "# A\n\ninitial\n").unwrap();
+            let sibling = workspace::canonicalize(&sibling).unwrap();
+
+            let forever = Duration::from_secs(365 * 24 * 60 * 60);
+            let dir = tmp.path().join("registry");
+            let cache_root = std::env::var_os("MRD_BENCH_CACHE")
+                .map_or_else(|| tmp.path().join("cache"), PathBuf::from);
+            let mut config = crate::Config::for_cache_root(cache_root);
+            config.socket_path = dir.join("daemon.sock");
+            config.state_path = dir.join("state.json");
+            config.idle_threshold = forever;
+            config.reap_interval = forever;
+            config.prewarm_interval = forever;
+            config.prewarm_quiet_max = forever;
+            config.idle_exit = None;
+            config.drain_cold_builds = Duration::from_secs(600);
+            config.build_sha = Some("bench-resident".to_owned());
+
+            let server = crate::RunningServer::start(config.clone()).unwrap();
+            let registry = server.registry();
+            if mode == "failed_watcher" {
+                registry.fail_next_watcher_start(&corpus, "bench unvouchable watcher");
+            }
+            let warm_start = Instant::now();
+            registry.warm_or_build(&corpus).unwrap();
+            registry.warm_or_build(&sibling).unwrap();
+            registry.save_checkpoints();
+            eprintln!(
+                "[{label}] warmed 391k + sibling in {:.2}s",
+                warm_start.elapsed().as_secs_f64()
+            );
+
+            // Attach a real v3 `sub` connection on the 391k corpus.
+            let mut sub_conn = UnixStream::connect(&config.socket_path).unwrap();
+            sub_conn
+                .set_read_timeout(Some(Duration::from_secs(60)))
+                .unwrap();
+            let mut sub_reader = BufReader::new(sub_conn.try_clone().unwrap());
+            let hello = serde_json::json!({
+                "op": "hello",
+                "proto": 1,
+                "contract": "v3",
+                "workspace": corpus.display().to_string(),
+            })
+            .to_string();
+            sub_conn.write_all(format!("{hello}\n").as_bytes()).unwrap();
+            let mut line = String::new();
+            sub_reader.read_line(&mut line).unwrap();
+            line.clear();
+            sub_conn.write_all(b"{\"op\":\"sub\"}\n").unwrap();
+            sub_reader.read_line(&mut line).unwrap();
+            assert!(line.contains("\"ok\":true"), "sub failed: {line}");
+
+            if mode == "holdoff" {
+                let cache = registry.domain_cache(&corpus);
+                let feed = registry
+                    .feed_of(&corpus, &cache)
+                    .expect("live feed on 391k corpus");
+                feed.trigger_cookie_holdoff_for_test();
+                assert!(registry.feed_in_cookie_holdoff(&corpus));
+            }
+
+            // Spawn 3 concurrent callers on the sibling workspace to measure
+            // exact caller silence gaps across the handover attempt.
+            let stop = Arc::new(AtomicBool::new(false));
+            let sock = config.socket_path.clone();
+
+            let spawn_caller = |name: &'static str, kind: &'static str| {
+                let stop = Arc::clone(&stop);
+                let sock = sock.clone();
+                let sib = sibling.clone();
+                std::thread::spawn(move || {
+                    let mut gaps_ms: Vec<f64> = Vec::new();
+                    let mut errs: usize = 0;
+                    let mut conn: Option<(UnixStream, BufReader<UnixStream>)> = None;
+                    let mut seq = 0_u64;
+                    while !stop.load(Ordering::Relaxed) {
+                        let t0 = Instant::now();
+                        let ok = (|| -> io::Result<bool> {
+                            if kind == "fresh_hello_read" || conn.is_none() {
+                                let s = UnixStream::connect(&sock)?;
+                                s.set_read_timeout(Some(Duration::from_secs(60)))?;
+                                let mut r = BufReader::new(s.try_clone()?);
+                                let mut s_w = s;
+                                let h = serde_json::json!({
+                                    "op": "hello",
+                                    "proto": 1,
+                                    "contract": "v3",
+                                    "workspace": sib.display().to_string(),
+                                })
+                                .to_string();
+                                s_w.write_all(format!("{h}\n").as_bytes())?;
+                                let mut resp = String::new();
+                                r.read_line(&mut resp)?;
+                                if !resp.contains("\"ok\":true") {
+                                    return Ok(false);
+                                }
+                                conn = Some((s_w, r));
+                            }
+                            let (s_w, r) = conn.as_mut().unwrap();
+                            seq += 1;
+                            let req = if kind == "persistent_put" {
+                                serde_json::json!({
+                                    "id": seq,
+                                    "op": "splice",
+                                    "path": "a.md",
+                                    "force": true,
+                                    "actor": "agent:bench",
+                                    "now": "2026-12-25T17:00:00Z",
+                                    "edits": [{
+                                        "target": {"hpath": [{"h": "A"}]},
+                                        "edit": {"put": {"at": "end", "text": format!("rev {seq}\n")}}
+                                    }],
+                                })
+                                .to_string()
+                            } else {
+                                serde_json::json!({"op": "toc", "path": "a.md"}).to_string()
+                            };
+                            s_w.write_all(format!("{req}\n").as_bytes())?;
+                            let mut resp = String::new();
+                            r.read_line(&mut resp)?;
+                            if kind == "fresh_hello_read" {
+                                conn = None;
+                            }
+                            Ok(resp.contains("\"ok\":true"))
+                        })();
+                        let dt = t0.elapsed().as_secs_f64() * 1000.0;
+                        gaps_ms.push(dt);
+                        if !matches!(ok, Ok(true)) {
+                            errs += 1;
+                            conn = None;
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    gaps_ms.sort_by(|a, b| a.total_cmp(b));
+                    let n = gaps_ms.len();
+                    let p50 = gaps_ms.get(n / 2).copied().unwrap_or(0.0);
+                    let p99 = gaps_ms.get((n * 99) / 100).copied().unwrap_or(0.0);
+                    let max = gaps_ms.last().copied().unwrap_or(0.0);
+                    (name, n, errs, p50, p99, max)
+                })
+            };
+
+            let c_read = spawn_caller("persistent_read", "persistent_read");
+            let c_fresh = spawn_caller("fresh_hello_read", "fresh_hello_read");
+            let c_put = spawn_caller("persistent_put", "persistent_put");
+            std::thread::sleep(Duration::from_millis(500));
+
+            // Issue one real handover ask over the daemon socket.
+            let ask_start = Instant::now();
+            let offer = ask(
+                &config.socket_path,
+                &[corpus.clone(), sibling.clone()],
+                std::slice::from_ref(&corpus),
+                &AtomicBool::new(false),
+                |_| AdoptDecision::Adopt,
+            );
+            let ask_ms = ask_start.elapsed().as_secs_f64() * 1000.0;
+            let was_granted = matches!(offer, Ok(Offer::Granted { .. }));
+            if !was_granted {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            stop.store(true, Ordering::Relaxed);
+            let outcome = match &offer {
+                Ok(Offer::Granted { .. }) => "Granted".to_owned(),
+                Ok(Offer::Busy(why)) => format!("Busy({why:?})"),
+                Ok(Offer::Warm { warm, .. }) => format!("Warm({})", warm.len()),
+                Ok(Offer::Absent) => "Absent".to_owned(),
+                Ok(_) => "Other".to_owned(),
+                Err(e) => format!("Err({e})"),
+            };
+            drop(offer);
+            drop(sub_reader);
+            drop(sub_conn);
+            drop(server);
+
+            let r1 = c_read.join().unwrap();
+            let r2 = c_fresh.join().unwrap();
+            let r3 = c_put.join().unwrap();
+            eprintln!("[{label}] handover outcome={outcome} wall={ask_ms:.1}ms");
+            for (name, n, errs, p50, p99, max) in [r1, r2, r3] {
+                eprintln!(
+                    "[{label}] caller={name} n={n} errs={errs} p50={p50:.1}ms p99={p99:.1}ms max_silence={max:.1}ms"
+                );
+            }
+        };
+
+        run_case("holdoff-391k", "holdoff");
+        run_case("failed-watcher-391k", "failed_watcher");
     }
 }

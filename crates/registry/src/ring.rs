@@ -547,16 +547,143 @@ impl WorkspaceRing {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Pre-quiesce floor walk and reconcile for an unvouchable subscribed
+    /// workspace (`docs/wire-contract.md` §A.3): runs OUTSIDE `quiesce` so
+    /// callers keep serving across the full floor sweep, then reconciles the
+    /// ring from that same observation so the subsequent quiesced
+    /// [`Self::flush_detect_prewalked`] settles in memory without walking disk
+    /// again.
+    ///
+    /// # Errors
+    /// Observation, flock wait, or classification failure.
+    pub(crate) fn prepare_unvouchable_unquiesced(
+        &self,
+        ws_root: &fs::WorkspaceRoot,
+        registry: &crate::Registry,
+    ) -> Result<bool, Box<ErrorBody>> {
+        let _flight = self
+            .cycle_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.state().watch.root().is_none() {
+            return Ok(false);
+        }
+        let mut told = self.drain(ws_root, None, false);
+        let cache = registry.domain_cache(&ws_root.0);
+        registry
+            .door_observation_as(
+                &ws_root.0,
+                &cache,
+                crate::registry::DOOR_COOKIE_TIMEOUT,
+                false,
+            )
+            .map_err(|e| io_error_body(&e))?;
+        if !self.has_untold() && self.baseline_at_memo(&cache)? {
+            let now = Instant::now();
+            let mut state = self.state();
+            state.last_detect = Some(now);
+            state.last_floor = Some(now);
+            return Ok(told);
+        }
+        let _write_lock = fs::WriteLock::acquire_within(
+            ws_root,
+            crate::registry::DOOR_COOKIE_TIMEOUT,
+        )
+        .map(|lock| lock.timed("flock.hold.handover_prep"))
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::WouldBlock {
+                let mut busy = ErrorBody::new(ErrorCode::WorkspaceBusy);
+                busy.message = Some(format!(
+                    "writer held .meridian/write.lock during pre-quiesce subscribe prep: {e}"
+                ));
+                Box::new(busy)
+            } else {
+                io_error_body(&e)
+            }
+        })?;
+        told |= self.drain(ws_root, None, true);
+        let seen = memo_observation(&cache)?;
+        told |= self.reconcile_seen(ws_root, &seen)?;
+        let now = Instant::now();
+        let mut state = self.state();
+        state.last_detect = Some(now);
+        state.last_floor = Some(now);
+        Ok(told)
+    }
+
+    /// Quiesced settle for a subscribed workspace that already ran
+    /// [`Self::prepare_unvouchable_unquiesced`] outside `quiesce`: drains any
+    /// door frames committed in the gap and reconciles from the already-updated
+    /// memo without running a floor walk under `quiesce`.
+    ///
+    /// # Errors
+    /// `WorkspaceBusy` if `cycle_gate` or `write.lock` exceeds `budget`, or an
+    /// observation/reconcile I/O error.
+    pub(crate) fn flush_detect_prewalked(
+        &self,
+        ws_root: &fs::WorkspaceRoot,
+        registry: &crate::Registry,
+        budget: Duration,
+    ) -> Result<bool, Box<ErrorBody>> {
+        let deadline = Instant::now() + budget;
+        let _flight = loop {
+            match self.cycle_gate.try_lock() {
+                Ok(guard) => break guard,
+                Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if Instant::now() >= deadline {
+                        let mut busy = ErrorBody::new(ErrorCode::WorkspaceBusy);
+                        busy.message = Some(
+                            "watch detect cycle stayed in flight past pre-handover flush deadline"
+                                .to_owned(),
+                        );
+                        return Err(Box::new(busy));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        };
+        if self.state().watch.root().is_none() {
+            return Ok(false);
+        }
+        let mut told = self.drain(ws_root, None, false);
+        let cache = registry.domain_cache(&ws_root.0);
+        let seen = memo_observation(&cache)?;
+        if !self.has_untold() && self.state().watch.root() == Some(&seen.root) {
+            self.state().last_detect = Some(Instant::now());
+            return Ok(told);
+        }
+        let rem = deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(1));
+        let _write_lock = fs::WriteLock::acquire_within(ws_root, rem)
+            .map(|lock| lock.timed("flock.hold.handover"))
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::WouldBlock {
+                    let mut busy = ErrorBody::new(ErrorCode::WorkspaceBusy);
+                    busy.message = Some(format!(
+                        "writer held .meridian/write.lock during pre-handover flush: {e}"
+                    ));
+                    Box::new(busy)
+                } else {
+                    io_error_body(&e)
+                }
+            })?;
+        told |= self.drain(ws_root, None, true);
+        let seen = memo_observation(&cache)?;
+        told |= self.reconcile_seen(ws_root, &seen)?;
+        self.state().last_detect = Some(Instant::now());
+        Ok(told)
+    }
+
     /// Force a synchronous detection pass before handover commit
     /// (`docs/wire-contract.md` §A.3).
     ///
-    /// Unlike ordinary [`Self::detect`], this never skips on `DETECT_CADENCE`
-    /// and never short-circuits on an uncorked `vouched_quiet` check: it runs a
-    /// door-grade observation (`cookie_barrier` + take-and-apply on a live feed,
-    /// ~0.5 ms when quiet; floor when unvouched) and only takes the write flock
-    /// when disk moved past the baseline. Every external edit already on disk
-    /// before handover is classified against this daemon's `WatchState` and
-    /// recorded (with its `effects` / hook intents) before the successor adopts.
+    /// Strictly bounded by `budget`: never runs an unbounded floor walk under
+    /// `quiesce`, immediately refuses `WorkspaceBusy` if the feed entered §6.7
+    /// cookie holdoff, and observes via `door_observation_as` with
+    /// `doubt_on_timeout: false` so a short remaining budget never triggers a
+    /// 60 s cookie holdoff on a resident that continues serving.
     ///
     /// # Errors
     /// Observation, flock wait, or classification failure past `budget`.
@@ -587,23 +714,20 @@ impl WorkspaceRing {
         if self.state().watch.root().is_none() {
             return Ok(false);
         }
+        if registry.feed_in_cookie_holdoff(&ws_root.0) {
+            let mut busy = ErrorBody::new(ErrorCode::WorkspaceBusy);
+            busy.message = Some(
+                "subscribed workspace feed is in §6.7 cookie holdoff during pre-handover flush"
+                    .to_owned(),
+            );
+            return Err(Box::new(busy));
+        }
         let mut told = self.drain(ws_root, None, false);
-        // When a live ordered feed can vouch (the normal case), bound any
-        // unexpected floor sweep inside `door_observation` to `deadline` so a
-        // handover flush cannot outrun `DRAIN_BOUND` while callers are held.
-        // When the feed cannot vouch (failed watcher, unordered stream, or
-        // cookie holdoff), a floor walk is unavoidable: cutting it at 5 s
-        // would make every retry fail, so let that single walk finish.
-        let strict_deadline = registry.feed_can_vouch_now(&ws_root.0);
-        let _watch = strict_deadline.then(|| {
-            fs::caller::watch(move || {
-                (Instant::now() >= deadline).then_some(fs::caller::Gone::Stopping)
-            })
+        let _watch = fs::caller::watch(move || {
+            (Instant::now() >= deadline).then_some(fs::caller::Gone::Stopping)
         });
         let map_obs_err = |e: std::io::Error| {
-            if strict_deadline
-                && (e.kind() == std::io::ErrorKind::ConnectionAborted || Instant::now() >= deadline)
-            {
+            if e.kind() == std::io::ErrorKind::ConnectionAborted || Instant::now() >= deadline {
                 let mut busy = ErrorBody::new(ErrorCode::WorkspaceBusy);
                 busy.message = Some(format!(
                     "pre-handover flush observation exceeded deadline: {e}"
@@ -620,9 +744,9 @@ impl WorkspaceRing {
                 .max(Duration::from_millis(1))
         };
         registry
-            .door_observation(&ws_root.0, &cache, rem())
+            .door_observation_as(&ws_root.0, &cache, rem(), false)
             .map_err(map_obs_err)?;
-        if strict_deadline && Instant::now() >= deadline {
+        if Instant::now() >= deadline {
             let mut busy = ErrorBody::new(ErrorCode::WorkspaceBusy);
             busy.message = Some("pre-handover flush exceeded deadline".to_owned());
             return Err(Box::new(busy));
@@ -650,7 +774,7 @@ impl WorkspaceRing {
         // healthy feed delivered since is added. An unvouched probe leaves the
         // memo at that pass and at the doors' own commits after it.
         for _ in 0..3 {
-            if strict_deadline && Instant::now() >= deadline {
+            if Instant::now() >= deadline {
                 break;
             }
             let vouched = registry
@@ -663,7 +787,7 @@ impl WorkspaceRing {
                 let mut state = self.state();
                 state.last_detect = Some(now);
                 state.last_floor = Some(now);
-                if strict_deadline && now >= deadline {
+                if now >= deadline {
                     break;
                 }
                 return Ok(told);
