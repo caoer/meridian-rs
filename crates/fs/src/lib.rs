@@ -1454,6 +1454,16 @@ impl Overlaid {
     }
 }
 
+/// Entry in [`DomainCache::root_to_leaf_seq`]: the monotonic `leaf_seq` at
+/// which a root folded, plus any paths already ahead in `self.leaves` when an
+/// overlapped [`DomainCache::chain_root`] folded without them.
+#[derive(Debug)]
+struct RootLeafPoint {
+    seq: u64,
+    ahead: Vec<PathBuf>,
+    ahead_bytes: usize,
+}
+
 #[derive(Debug)]
 pub struct DomainCache {
     instance_id: u64,
@@ -1485,8 +1495,9 @@ pub struct DomainCache {
     /// Incrementally tracked sum of `path.capacity()` across `leaf_log` for
     /// `O(1)` [`Self::heap_bytes`].
     leaf_log_path_bytes: usize,
-    /// Exact served `MerkleRoot` string → `leaf_seq` at the moment that root folded.
-    root_to_leaf_seq: std::collections::HashMap<String, u64>,
+    /// Exact folded `MerkleRoot` string (served or overlapped [`Self::chain_root`])
+    /// → `leaf_seq` and any paths already ahead in `self.leaves` when that root folded.
+    root_to_leaf_seq: std::collections::HashMap<String, RootLeafPoint>,
     /// FIFO eviction queue for `root_to_leaf_seq`.
     root_history_order: VecDeque<String>,
     /// The resident tree (merkle-spec §6.1): the interior folds, kept.
@@ -2118,11 +2129,28 @@ impl DomainCache {
                 )
                 .saturating_add(*leaf_log_path_bytes);
         }
+        bytes = bytes
+            .saturating_add(Self::root_history_heap_bytes(
+                root_to_leaf_seq,
+                root_history_order,
+            ))
+            .saturating_add(model::allocation::arc_bytes::<AtomicUsize>())
+            .saturating_add(recent_overlays.heap_bytes());
+        bytes.saturating_add(feed.heap_bytes())
+    }
+
+    fn root_history_heap_bytes(
+        root_to_leaf_seq: &std::collections::HashMap<String, RootLeafPoint>,
+        root_history_order: &VecDeque<String>,
+    ) -> usize {
+        let mut bytes = 0usize;
         if root_to_leaf_seq.capacity() > 0 {
-            let entry_size = size_of::<(String, u64)>();
+            let entry_size = size_of::<(String, RootLeafPoint)>();
             bytes = bytes.saturating_add(root_to_leaf_seq.capacity().saturating_mul(entry_size));
-            for root in root_to_leaf_seq.keys() {
-                bytes = bytes.saturating_add(root.capacity());
+            for (root, point) in root_to_leaf_seq {
+                bytes = bytes
+                    .saturating_add(root.capacity())
+                    .saturating_add(point.ahead_bytes);
             }
         }
         if root_history_order.capacity() > 0 {
@@ -2135,10 +2163,7 @@ impl DomainCache {
                 bytes = bytes.saturating_add(root.capacity());
             }
         }
-        bytes = bytes
-            .saturating_add(model::allocation::arc_bytes::<AtomicUsize>())
-            .saturating_add(recent_overlays.heap_bytes());
-        bytes.saturating_add(feed.heap_bytes())
+        bytes
     }
 
     /// An empty memo — the first [`root`](Self::root) reads every member.
@@ -2274,21 +2299,41 @@ impl DomainCache {
         self.leaf_log.shrink_to_fit();
         self.leaf_log_path_bytes = 0;
         self.leaf_log_floor = self.leaf_seq;
+        self.root_to_leaf_seq.clear();
+        self.root_history_order.clear();
     }
 
     fn record_served_root(&mut self, root: &model::MerkleRoot) {
-        let seq = self.leaf_seq;
-        if let Some(existing) = self.root_to_leaf_seq.get_mut(&root.0) {
-            *existing = seq;
+        self.record_root_point(root, Vec::new());
+    }
+
+    fn record_root_point(&mut self, root: &model::MerkleRoot, ahead: Vec<PathBuf>) {
+        if ahead.len() > LEAF_LOG_CAP {
+            self.root_to_leaf_seq.remove(&root.0);
             return;
         }
-        if self.root_to_leaf_seq.len() >= ROOT_HISTORY_CAP
-            && let Some(oldest) = self.root_history_order.pop_front()
-        {
+        let seq = self.leaf_seq;
+        let ahead_bytes = ahead
+            .capacity()
+            .saturating_mul(size_of::<PathBuf>())
+            .saturating_add(ahead.iter().map(PathBuf::capacity).sum());
+        let point = RootLeafPoint {
+            seq,
+            ahead,
+            ahead_bytes,
+        };
+        if let Some(existing) = self.root_to_leaf_seq.get_mut(&root.0) {
+            *existing = point;
+            return;
+        }
+        while self.root_to_leaf_seq.len() >= ROOT_HISTORY_CAP {
+            let Some(oldest) = self.root_history_order.pop_front() else {
+                break;
+            };
             self.root_to_leaf_seq.remove(&oldest);
         }
         self.root_history_order.push_back(root.0.clone());
-        self.root_to_leaf_seq.insert(root.0.clone(), seq);
+        self.root_to_leaf_seq.insert(root.0.clone(), point);
     }
 
     /// Snapshot this memo under its mutex in `O(1)` (zero disk I/O, zero
@@ -3115,13 +3160,12 @@ impl DomainCache {
         prior: &model::Leaves,
     ) -> LeafDeltaPlan {
         if let Some(root) = since_root
-            && let Some(&since_seq) = self.root_to_leaf_seq.get(&root.0)
-            && since_seq >= self.leaf_log_floor
+            && let Some(point) = self.root_to_leaf_seq.get(&root.0)
+            && point.seq >= self.leaf_log_floor
         {
-            let mut candidates: std::collections::BTreeSet<&PathBuf> =
-                std::collections::BTreeSet::new();
+            let mut candidates: std::collections::BTreeSet<&PathBuf> = point.ahead.iter().collect();
             for (seq, rel) in self.leaf_log.iter().rev() {
-                if *seq <= since_seq {
+                if *seq <= point.seq {
                     break;
                 }
                 candidates.insert(rel);
@@ -3158,13 +3202,12 @@ impl DomainCache {
     /// caller filters no-op moves against its own baseline.
     #[must_use]
     pub fn root_moves_plan(&self, since_root: &model::MerkleRoot) -> RootMovesPlan {
-        if let Some(&since_seq) = self.root_to_leaf_seq.get(&since_root.0)
-            && since_seq >= self.leaf_log_floor
+        if let Some(point) = self.root_to_leaf_seq.get(&since_root.0)
+            && point.seq >= self.leaf_log_floor
         {
-            let mut candidates: std::collections::BTreeSet<&PathBuf> =
-                std::collections::BTreeSet::new();
+            let mut candidates: std::collections::BTreeSet<&PathBuf> = point.ahead.iter().collect();
             for (seq, rel) in self.leaf_log.iter().rev() {
-                if *seq <= since_seq {
+                if *seq <= point.seq {
                     break;
                 }
                 candidates.insert(rel);
@@ -3595,7 +3638,9 @@ impl DomainCache {
             })
             .collect();
         if ahead.is_empty() {
-            return Ok(model::RootVersion::law2(version).token(self.tree.fingerprint()));
+            let folded = model::RootVersion::law2(version).token(self.tree.fingerprint());
+            self.record_root_point(&folded, Vec::new());
+            return Ok(folded);
         }
         self.replace_tree_leaves(ahead.iter().map(|(rel, chain, _)| (rel, *chain)));
         let folded = model::RootVersion::law2(version).token(self.tree.fingerprint());
@@ -3605,6 +3650,8 @@ impl DomainCache {
         for (rel, _, _) in &ahead {
             self.stamp_advance(rel);
         }
+        let ahead_paths = ahead.into_iter().map(|(rel, _, _)| rel).collect();
+        self.record_root_point(&folded, ahead_paths);
         Ok(folded)
     }
 
@@ -13233,6 +13280,74 @@ mod stable_trust_tests {
             "second sweep re-read retained files: second={second_reads}, kept={kept}"
         );
         assert_eq!(root_after, crate::domain_snapshot(&root).unwrap().1);
+    }
+
+    #[test]
+    fn chain_root_records_ahead_paths_for_root_moves_plan_and_leaf_delta_plan() {
+        use super::{LeafDeltaPlan, RootMovesPlan};
+        let (_tmp, root) = workspace(&[
+            ("a.md", b"# A v0\n"),
+            ("b.md", b"# B v0\n"),
+            ("c.md", b"# C v0\n"),
+            ("d.md", b"# D v0\n"),
+        ]);
+        let mut cache = DomainCache::new();
+        let _ = cache.root(&root).unwrap();
+        let leaves_at_mark = cache.leaf_digests();
+        cache.mark_overlay_moves();
+
+        // Outside edit (b.md), add (born.md), and remove (c.md) land while
+        // the overlay journal is open, then own write overlays a.md.
+        let b1 = model::leaf_digest(b"# B v1\n");
+        let born1 = model::leaf_digest(b"# Born\n");
+        let a1 = model::leaf_digest(b"# A v1\n");
+        cache.absorb_leaf(Path::new("b.md"), b1).unwrap();
+        cache.absorb_leaf(Path::new("born.md"), born1).unwrap();
+        cache.absorb_remove(Path::new("c.md")).unwrap();
+        cache.overlay_leaf(Path::new("a.md"), a1).unwrap();
+
+        let served = cache.overlay_root().unwrap();
+        let chain = cache.chain_root().unwrap();
+        assert_ne!(chain, served);
+
+        // Leaves that actually fold to `chain`: leaves_at_mark with only a.md = a1.
+        let mut leaves_at_chain = leaves_at_mark;
+        leaves_at_chain.insert(PathBuf::from("a.md"), a1);
+
+        // One more outside edit lands after chain_root() folded.
+        let d1 = model::leaf_digest(b"# D v1\n");
+        cache.absorb_leaf(Path::new("d.md"), d1).unwrap();
+
+        // Both root_moves_plan and leaf_delta_plan must stay Ready (not Fallback)
+        // and include all 3 ahead paths + the 1 later path.
+        match cache.root_moves_plan(&chain) {
+            RootMovesPlan::Ready(moves) => {
+                let moves: std::collections::BTreeMap<_, _> = moves.into_iter().collect();
+                assert_eq!(moves.get(Path::new("b.md")), Some(&Some(b1)));
+                assert_eq!(moves.get(Path::new("born.md")), Some(&Some(born1)));
+                assert_eq!(moves.get(Path::new("c.md")), Some(&None));
+                assert_eq!(moves.get(Path::new("d.md")), Some(&Some(d1)));
+                assert_eq!(moves.len(), 4);
+            }
+            RootMovesPlan::Fallback(_) => {
+                panic!("expected Ready after chain_root(), got Fallback");
+            }
+        }
+        match cache.leaf_delta_plan(Some(&chain), &leaves_at_chain) {
+            LeafDeltaPlan::Ready(moves) => {
+                assert_eq!(moves, cache.leaf_delta(&leaves_at_chain));
+            }
+            LeafDeltaPlan::Fallback(_) => {
+                panic!("expected Ready leaf_delta_plan after chain_root(), got Fallback");
+            }
+        }
+
+        // After a bulk reset, the recorded chain root must safely fall back.
+        cache.reset_leaf_log();
+        assert!(matches!(
+            cache.root_moves_plan(&chain),
+            RootMovesPlan::Fallback(_)
+        ));
     }
 
     /// Round 5 Row 2: a touch or equal rewrite of a retained leaf during the
