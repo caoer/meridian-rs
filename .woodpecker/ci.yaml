@@ -6,6 +6,19 @@
 # verdict can mask another: a lane either declares `depends_on: []`, or waits
 # for the test lane and runs on its failure too (`when: status`).
 #
+# THE MERGED-TREE COMPILE GATE RUNS FIRST ON MAIN PUSHES. A pull_request
+# pipeline tests the PR's head, not its merge with main, so two green PRs can
+# leave main uncompilable (e.g. a cfg(test) item called by another PR). On
+# `event: push` to `main`, `check (main merged-tree compile gate)` runs
+# `cargo check --workspace --all-targets --locked` first (sharing `./target`
+# and `/ci-cache/sccache/clippy` so `tools/ci-cc` hits the warm DuckDB C++
+# cache) and stops the workflow on red within minutes: `test`, `fmt`, `deny`,
+# and `publish mrd` are skipped via `depends_on`, and the `when: status:
+# [success, failure]` lanes (`clippy`, `clippy-perf`, `bench`) exit at once
+# unless `target/.main-check-ok` was written by `check`. On every other
+# event/branch (`pull_request`, `tag`, `manual`) `check` writes the marker and
+# exits 0 immediately so PR runs stay unchanged.
+#
 # THE TEST LANE RUNS BEFORE THE OTHER COMPILING LANES. The slot has 8 threads
 # and nobody else's work on them; the suite drives live daemons whose answers
 # have deadlines, and two clippy builds and the bench beside it filled the slot
@@ -163,6 +176,51 @@ variables:
   - &sccache_size "30G"
 
 steps:
+  # Fast merged-tree compile gate for `main` pushes only: catches cross-PR
+  # compile breaks (non-test lib targets included, via `--all-targets`) in
+  # minutes before the ~18-minute test suite runs. Safe Woodpecker 3.19 form:
+  # always enters the DAG and exits 0 immediately unless event=push on main.
+  # Uses default `./target` and `/ci-cache/sccache/clippy` (strictly serialized
+  # before `test` and `clippy`, so never concurrent): `tools/ci-cc` rewrites
+  # `libduckdb-sys` OUT_DIR using `<target>/<profile>`, so sharing `./target`
+  # with `clippy` gets 100% C++ cache hits on warm runners and lets `clippy`
+  # reuse build scripts and proc-macros.
+  - name: check (main merged-tree compile gate)
+    depends_on: []
+    image: *rust_image
+    pull: false
+    environment:
+      CARGO_HOME: *cargo_home
+      CARGO_BUILD_JOBS: *build_jobs
+      CARGO_INCREMENTAL: "0"
+      RUSTC_WRAPPER: sccache
+      SCCACHE_DIR: /ci-cache/sccache/clippy
+      SCCACHE_CACHE_SIZE: *sccache_size
+      CC: "ci-cc cc"
+      CXX: "ci-cc c++"
+      CC_KNOWN_WRAPPER_CUSTOM: ci-cc
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+      CARGO_TERM_COLOR: always
+    commands:
+      - |
+        set -eu
+        mkdir -p target
+        rm -f target/.main-check-ok
+        if [ "$${CI_PIPELINE_EVENT:-}" != "push" ] || [ "$${CI_COMMIT_BRANCH:-}" != "main" ]; then
+          echo "skipping merged-tree compile gate (event=$${CI_PIPELINE_EVENT:-} branch=$${CI_COMMIT_BRANCH:-})"
+          touch target/.main-check-ok
+          exit 0
+        fi
+        install -m 0755 tools/ci-cc /usr/local/bin/ci-cc
+        mkdir -p "$CARGO_HOME" "$SCCACHE_DIR"
+        rc=0
+        cargo check -q --workspace --all-targets --locked || rc=$$?
+        sccache --show-stats || echo "WARNING sccache stats unavailable — caching may be inoperative"
+        if [ "$${rc}" -ne 0 ]; then
+          exit "$${rc}"
+        fi
+        touch target/.main-check-ok
+
   # The suite.
   #
   # The frontmatter tests cross-validate the engine's YAML against PyYAML
@@ -177,7 +235,8 @@ steps:
   # dir (it SIGBUS'd rust-lld on the GH runners). Env var, NOT a Cargo.toml
   # [profile] edit — local dev builds keep full debug.
   - name: test (cargo test --workspace --locked)
-    depends_on: []
+    depends_on:
+      - check (main merged-tree compile gate)
     image: *rust_image
     pull: false
     environment:
@@ -281,7 +340,8 @@ steps:
       - setpriv --reuid=ci --regid=ci --init-groups env HOME=/home/ci sccache --show-stats || echo "WARNING sccache stats unavailable — caching may be inoperative"
 
   - name: fmt (cargo fmt --all --check)
-    depends_on: []
+    depends_on:
+      - check (main merged-tree compile gate)
     image: *rust_image
     pull: false
     commands:
@@ -289,6 +349,7 @@ steps:
 
   - name: clippy (workspace lint policy, escalated)
     depends_on:
+      - check (main merged-tree compile gate)
       - test (cargo test --workspace --locked)
     when:
       - status: [success, failure]
@@ -307,6 +368,11 @@ steps:
       RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
       CARGO_TERM_COLOR: always
     commands:
+      - |
+        if [ ! -f target/.main-check-ok ]; then
+          echo "skipping: check (main merged-tree compile gate) did not pass"
+          exit 0
+        fi
       - install -m 0755 tools/ci-cc /usr/local/bin/ci-cc
       # -q: a green lane prints NOTHING, so an empty fold is the verdict and
       # costs no scan. A red lane still prints every diagnostic.
@@ -321,6 +387,7 @@ steps:
   # already drifted: links_multiroot_cpu and sql_multiroot_cpu were missing).
   - name: clippy the perf-gated targets (compiled here, never run)
     depends_on:
+      - check (main merged-tree compile gate)
       - test (cargo test --workspace --locked)
     when:
       - status: [success, failure]
@@ -339,6 +406,11 @@ steps:
       RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
       CARGO_TERM_COLOR: always
     commands:
+      - |
+        if [ ! -f target/.main-check-ok ]; then
+          echo "skipping: check (main merged-tree compile gate) did not pass"
+          exit 0
+        fi
       - install -m 0755 tools/ci-cc /usr/local/bin/ci-cc
       - |
         set -eu
@@ -374,7 +446,8 @@ steps:
   # with the GH lane's cargo-deny-action. cargo-deny is baked into the image
   # (Dockerfile.ci), so the lane is one command.
   - name: "deny (cargo-deny: bans, licenses, sources, advisories)"
-    depends_on: []
+    depends_on:
+      - check (main merged-tree compile gate)
     image: *rust_image
     pull: false
     environment:
@@ -424,6 +497,7 @@ steps:
   # would rebuild the same dep tree a second time.
   - name: bench smoke + claim verdicts (perfsuite harness)
     depends_on:
+      - check (main merged-tree compile gate)
       - test (cargo test --workspace --locked)
     when:
       - status: [success, failure]
@@ -442,6 +516,11 @@ steps:
       RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
       CARGO_TERM_COLOR: always
     commands:
+      - |
+        if [ ! -f target/.main-check-ok ]; then
+          echo "skipping: check (main merged-tree compile gate) did not pass"
+          exit 0
+        fi
       - install -m 0755 tools/ci-cc /usr/local/bin/ci-cc
       # -q on both invocations: the claims table is the output of this lane,
       # and a compile scroll ahead of it is what buries it.
@@ -499,6 +578,7 @@ steps:
   # check we run, and a lane added tomorrow has to be added here too.
   - name: publish mrd (forgejo generic package, keyed by commit)
     depends_on:
+      - check (main merged-tree compile gate)
       - test (cargo test --workspace --locked)
       - fmt (cargo fmt --all --check)
       - clippy (workspace lint policy, escalated)
