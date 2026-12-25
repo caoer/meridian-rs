@@ -7,9 +7,14 @@
 //! - **`hist.*`** — append-only base tables: every projection table plus a
 //!   `gen BIGINT` (which append wrote the row) and, on `hist.doc` only, a
 //!   `tombstone` (the path was removed at that generation). The pin ledger
-//!   `hist.pin` is itself append-only; **the highest-generation pin row IS the
-//!   file's fingerprint pin**, written in the same transaction as the rows it
-//!   covers, so the file is always at exactly one fingerprint. One table is
+//!   `hist.pin` is append-only across committed generations (`gen > 0`), and
+//!   **the highest committed pin row IS the file's fingerprint pin**, written
+//!   in the same transaction as the rows it covers, so the file is always at
+//!   exactly one fingerprint. Fresh v18 files carry a `gen = 0` schema
+//!   sentinel row in `hist.pin` (excluded by `WHERE gen > 0` in
+//!   `main._meridian_view` and [`SqlStore::pin`] and deleted atomically when
+//!   gen 1 commits) so pre-v18 binaries safely recreate even an empty v18 file
+//!   on downgrade. One table is
 //!   NOT generation-keyed: `hist.body_text (body_key, text)` is the
 //!   content-addressed chunk store (`docs/body-projection.md` §4) —
 //!   insert-if-absent, so unchanged body text is stored once across
@@ -33,12 +38,13 @@
 //! sql-information-schema-doubling).
 //!
 //! During steady incremental syncs, only `INSERT` runs — no UPDATE, no
-//! DELETE (`DuckDB` punishes in-place row edits). One-time cold-build
-//! clustering of `hist.frontmatter` (on gen 1, best-effort) and explicit
-//! one-way schema upgrades (v17 → v18) run bounded table/view DDL; otherwise
-//! the only compaction is rebuild-and-swap (§ History compaction): the cache
-//! is a pure function of the corpus, so deleting the file is always a correct
-//! repair.
+//! DELETE (`DuckDB` punishes in-place row edits). Bounded exceptions are the
+//! gen-1 removal of the `gen = 0` schema sentinel in `hist.pin`, one-time
+//! cold-build clustering of `hist.frontmatter` (on gen 1 when spanning >1 row
+//! group, best-effort), and explicit one-way schema upgrades (v17 → v18);
+//! otherwise the only compaction is rebuild-and-swap (§ History compaction):
+//! the cache is a pure function of the corpus, so deleting the file is always
+//! a correct repair.
 //!
 //! # History compaction
 //!
@@ -255,6 +261,10 @@ use crate::{BaseWalk, ExclusionProbe, Rows, ViewError, collect_doc, fill_exclusi
 pub const CACHE_SCHEMA_VERSION: i64 = 18;
 
 const MIGRATABLE_V17_SCHEMA_VERSION: i64 = 17;
+const _: () = assert!(
+    CACHE_SCHEMA_VERSION == 18,
+    "update or remove migrate_v17_to_v18 and the shared s17 sentinel when bumping CACHE_SCHEMA_VERSION"
+);
 
 /// The cache file's basename inside the workspace cache drawer (ruling OQ4).
 pub const SQL_CACHE_FILENAME: &str = "sql.duckdb";
@@ -594,14 +604,17 @@ fn migrate_v17_to_v18(conn: &Connection, pin: &Pin) -> Result<(), ViewError> {
 
 /// Best-effort clustering of `hist.frontmatter` by `(key, path, ord)` in its
 /// own transaction so `DuckDB` row-group zonemaps prune key-filtered queries.
-/// Flushes uncheckpointed pages before sorting and after commit so sort buffers
-/// do not contend with gen-1 dirty pages or prevent `Raised::drop` from
-/// lowering `memory_limit`. Failures roll back cleanly and never abort a
-/// committed cold build or compaction.
+/// Skips tables that fit in a single physical row group (`<= SQL_ROW_GROUP_SIZE`
+/// rows, where zonemaps cannot prune keys). Flushes uncheckpointed pages before
+/// sorting (bailing out if pre-sort `CHECKPOINT` fails so sort buffers never
+/// contend with gen-1 dirty pages) and checkpoints again after commit so
+/// `Raised::drop` can lower `memory_limit` cleanly. Failures roll back cleanly
+/// and never abort a committed cold build or compaction.
 fn try_cluster_frontmatter_best_effort(conn: &Connection, file: &Path) {
-    let has_rows = match conn.query_row("SELECT EXISTS(SELECT 1 FROM hist.frontmatter)", [], |r| {
-        r.get::<_, bool>(0)
-    }) {
+    let multi_rg_sql = format!(
+        "SELECT EXISTS(SELECT 1 FROM hist.frontmatter LIMIT 1 OFFSET {SQL_ROW_GROUP_SIZE})"
+    );
+    let spans_multiple_rgs = match conn.query_row(&multi_rg_sql, [], |r| r.get::<_, bool>(0)) {
         Ok(b) => b,
         Err(err) => {
             timing::say!(
@@ -611,10 +624,16 @@ fn try_cluster_frontmatter_best_effort(conn: &Connection, file: &Path) {
             return;
         }
     };
-    if !has_rows {
+    if !spans_multiple_rgs {
         return;
     }
-    let _ = conn.execute_batch("CHECKPOINT");
+    if let Err(err) = conn.execute_batch("CHECKPOINT") {
+        timing::say!(
+            "sql-cache: {} frontmatter clustering skipped (pre-sort CHECKPOINT: {err})",
+            file.display(),
+        );
+        return;
+    }
     if let Err(err) = conn.execute_batch("BEGIN") {
         timing::say!(
             "sql-cache: {} frontmatter clustering skipped (BEGIN: {err})",
@@ -638,7 +657,12 @@ fn try_cluster_frontmatter_best_effort(conn: &Connection, file: &Path) {
                 );
                 return;
             }
-            let _ = conn.execute_batch("CHECKPOINT");
+            if let Err(err) = conn.execute_batch("CHECKPOINT") {
+                timing::say!(
+                    "sql-cache: {} post-cluster CHECKPOINT failed ({err})",
+                    file.display(),
+                );
+            }
         }
         Err(err) => {
             let _ = conn.execute_batch("ROLLBACK");
@@ -650,7 +674,7 @@ fn try_cluster_frontmatter_best_effort(conn: &Connection, file: &Path) {
     }
 }
 
-/// The file's current pin — the highest-generation `hist.pin` row.
+/// The file's current committed pin — the highest-generation (`gen > 0`) `hist.pin` row.
 #[derive(Debug, Clone)]
 pub struct Pin {
     /// The append counter the pin row rode in on.

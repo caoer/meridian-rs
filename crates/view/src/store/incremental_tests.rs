@@ -1442,10 +1442,14 @@ fn v17_migration_corrupt_schema_falls_back_to_recreate_and_cluster_failure_rolls
     let file = tests::tmp_store(&dir);
     let doc = |raw: &str| std::sync::Arc::new(model::build(raw.to_owned(), syntax::parse(raw)));
     let mut docs = model::Docs::new();
-    docs.insert(
-        "a.md".to_owned(),
-        doc("---\ntype: note\nstatus: Live\n---\n# A\n"),
-    );
+    // >2,048 frontmatter rows so try_cluster_frontmatter_best_effort passes the
+    // multi-row-group gate and exercises its blocker-table rollback path.
+    for i in 0..600 {
+        docs.insert(
+            format!("doc-{i:04}.md"),
+            doc("---\ntype: note\nstatus: Live\nowner: zt\nsession: s1\n---\n# A\n"),
+        );
+    }
     {
         let mut store = SqlStore::open(&file).expect("open");
         let corpus = model::RootedCorpus::ambient(&docs);
@@ -1464,7 +1468,7 @@ fn v17_migration_corrupt_schema_falls_back_to_recreate_and_cluster_failure_rolls
             .connection()
             .query_row("SELECT count(*) FROM main.frontmatter", [], |r| r.get(0))
             .expect("frontmatter intact after rollback");
-        assert_eq!(fm_rows, 2);
+        assert_eq!(fm_rows, 2400);
     }
 
     // Downgrade pin to v17 and drop hist.base so migrate_v17_to_v18 hits a
