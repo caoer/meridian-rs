@@ -736,7 +736,11 @@ engine-side.
 
   The watcher never restarts across a rescan; a rebuilt index commits by swap.
   Self-echo dedupe is a cost saving only: overlay idempotence is the
-  correctness.
+  correctness. Closing a taken sweep-rung doubt (or a failed re-baseline)
+  notes a fresh event loss under the memo lock so no sweep that started before
+  the take can absorb it; the first full sweep started after the take observes
+  every edit that arrived while the doubt was open and absorbs both losses in
+  one pass.
 - **Idle re-check — suspicious-only, no timer.** Re-checks run only on a named
   doubt — a cause in the ladder above, a failed spot check (vouch failure), a
   cookie timeout, an outside edit of the domain config (§6.7) — and may ride a guard-path touch. Zero background
