@@ -2743,6 +2743,7 @@ impl DomainCache {
     /// ordered compare, and changes nothing. A pass whose `scope` the disk has
     /// left by the end of its reads refuses, and the leaves and the tree stay
     /// as they were.
+    #[allow(clippy::too_many_lines)]
     fn observe_in_place(
         &mut self,
         root: &WorkspaceRoot,
