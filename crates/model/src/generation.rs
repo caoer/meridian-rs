@@ -243,15 +243,75 @@ impl<K: PartialEq, V: PartialEq> PartialEq for GenerationMap<K, V> {
 }
 impl<K: Eq, V: Eq> Eq for GenerationMap<K, V> {}
 
-impl<K: Ord + Clone, V: Clone> FromIterator<(K, V)> for GenerationMap<K, V> {
-    fn from_iter<T: IntoIterator<Item = (K, V)>>(iter: T) -> Self {
-        let mut map = Self::new();
-        for (k, v) in iter {
-            map.insert(k, v);
+/// Pack a level in order. A short tail borrows from its full neighbour
+/// so every page below the root starts at least half full.
+fn pack<T>(mut items: impl Iterator<Item = T>) -> Vec<Vec<T>> {
+    let mut pages: Vec<Vec<T>> = Vec::new();
+    loop {
+        let mut rows: Vec<_> = items.by_ref().take(WIDTH).collect();
+        if rows.is_empty() {
+            return pages;
         }
-        map
+        if rows.len() < WIDTH / 2
+            && let Some(left) = pages.last_mut()
+        {
+            let mut right = left.split_off(usize::midpoint(WIDTH, rows.len()));
+            right.append(&mut rows);
+            rows = right;
+        }
+        pages.push(rows);
     }
 }
+
+impl<K: Ord + Clone, V: Clone> FromIterator<(K, V)> for GenerationMap<K, V> {
+    fn from_iter<T: IntoIterator<Item = (K, V)>>(iter: T) -> Self {
+        use std::cmp::Ordering;
+
+        // Merge adjacent equal keys before paging, including runs spanning
+        // a page boundary. An inversion falls back to insertion in input order.
+        let mut input = iter.into_iter().fuse().peekable();
+        let mut ordered = true;
+        let mut len = 0;
+        let leaves = pack(std::iter::from_fn(|| {
+            let (key, mut value) = input.next()?;
+            while let Some((next, _)) = input.peek() {
+                match key.cmp(next) {
+                    Ordering::Less => break,
+                    Ordering::Equal => value = input.next()?.1,
+                    Ordering::Greater => {
+                        ordered = false;
+                        break;
+                    }
+                }
+            }
+            len += 1;
+            Some((key, value))
+        }));
+        if !ordered {
+            let mut map = Self::new();
+            for (key, value) in leaves.into_iter().flatten() {
+                map.insert(key, value);
+            }
+            return map;
+        }
+
+        let mut level: Vec<_> = leaves
+            .into_iter()
+            .map(|rows| Arc::new(Page::Leaf(rows)))
+            .collect();
+        while level.len() > 1 {
+            let children = level.into_iter().map(|page| (page.first().clone(), page));
+            level = pack(children)
+                .into_iter()
+                .map(|rows| Arc::new(Page::Branch(rows)))
+                .collect();
+        }
+        level
+            .pop()
+            .map_or_else(Self::new, |root| Self { root, len })
+    }
+}
+
 impl<K: Ord + Clone, V: Clone, const N: usize> From<[(K, V); N]> for GenerationMap<K, V> {
     fn from(rows: [(K, V); N]) -> Self {
         rows.into_iter().collect()
@@ -373,6 +433,58 @@ mod tests {
         assert!(map.is_empty());
         assert!(snapshot.iter().eq(baseline.iter()));
         assert!(snapshot.into_iter().eq(baseline));
+    }
+
+    #[test]
+    fn bulk_build_matches_insert_across_page_boundaries_and_later_edits() {
+        for n in [0, 1, WIDTH, WIDTH + 1, WIDTH * 2 - 1, WIDTH * WIDTH + 1] {
+            let rows = (0..n).flat_map(|i| [(i, i), (i, i + 1)]);
+            let mut inserted = GenerationMap::new();
+            for (key, value) in rows.clone() {
+                inserted.insert(key, value);
+            }
+            let mut bulk: GenerationMap<_, _> = rows.collect();
+            assert_eq!(bulk, inserted);
+            let snapshot = bulk.clone();
+            for key in (0..n).rev() {
+                assert_eq!(bulk.remove(&key), inserted.remove(&key));
+            }
+            assert!(bulk.is_empty());
+            assert_eq!(snapshot.len(), n);
+            assert!(snapshot.iter().all(|(k, v)| *v == *k + 1));
+        }
+        let rows = [(2, 0), (1, 1), (2, 2), (2, 3), (0, 4)];
+        let actual: GenerationMap<_, _> = rows.into_iter().collect();
+        assert!(actual.into_iter().eq(BTreeMap::from(rows)));
+    }
+
+    #[test]
+    #[ignore = "394k-path measurement, run in release mode with --nocapture"]
+    fn measure_sorted_leaf_collection() {
+        use std::path::PathBuf;
+        use std::time::Instant;
+
+        let paths: Vec<_> = (0..394_296)
+            .map(|i| PathBuf::from(format!("agents/{i:08}/memos/member-{i:08}.md")))
+            .collect();
+        let rows = || paths.iter().cloned().map(|path| (path, [42; 32]));
+        for _ in 0..3 {
+            let start = Instant::now();
+            let mut inserted = crate::Leaves::new();
+            for (path, digest) in rows() {
+                inserted.insert(path, digest);
+            }
+            let insert = start.elapsed();
+            let start = Instant::now();
+            let bulk: crate::Leaves = rows().collect();
+            let collect = start.elapsed();
+            let start = Instant::now();
+            let tree: BTreeMap<_, _> = rows().collect();
+            let btree = start.elapsed();
+            eprintln!("insert {insert:?}, collect {collect:?}, BTreeMap {btree:?}");
+            assert_eq!(inserted, bulk);
+            assert!(bulk.iter().eq(tree.iter()));
+        }
     }
 
     #[test]
