@@ -49,13 +49,16 @@ root refuses `cross_root` with nothing moved. The §1 path law of `addr`
 Refusals, each exit 1 with nothing written: OLD absent (`file_not_found`); OLD
 reached through a symlinked directory, or spelled in another letter case than
 the disk holds (`bad_path`, naming the on-disk spelling when it lies inside the
-root); OLD or NEW touching an engine machinery directory (`.git` or `.meridian`
-at any depth, or `meridian` at the root, case-insensitively, `bad_path`); NEW
+root); NEW resolving outside this workspace through a symlinked directory
+(`bad_path`); OLD or NEW touching an engine machinery directory (`.git` or
+`.meridian` at any depth, or `meridian` at the root, case-insensitively,
+lexically or through a symlinked directory, `bad_path`); NEW
 occupied — a file already there, or the into-form landing on an existing path
 (`bad_path`); NEW below a file or broken symlink (`bad_path`); NEW inside OLD
 (lexically, through a symlinked directory, or in another letter case), on
 another filesystem, or equal to OLD (`bad_path`); OLD or NEW under an immutable
-prefix (§6, `bad_path`); the ambiguity class (§5); the workspace write lock
+prefix (lexically or through a symlinked directory, §6, `bad_path`); the
+ambiguity class (§5); the workspace write lock
 still held by another writer at the end of the door's wait for it, or a corpus
 that kept moving under the plan (`workspace_busy`, §8).
 
@@ -291,9 +294,11 @@ its links. Any such OLD refuses `bad_path` before anything is written, naming
 the real path when it lies inside the root (§2). A symlink at OLD's leaf
 itself (with real ancestor directories) still moves as a symlink.
 
-NEW may lie in a directory reached through a symlink. The corpus walk follows
-none: it finds the file at its real path, so a link that names NEW dangles, the
-census read back counts it so, and the exit is 1.
+NEW may lie in a directory reached through a symlink, provided the canonical
+destination stays inside this workspace root and outside engine machinery
+directories and `--immutable` prefixes (§2). The corpus walk follows no
+symlinks: it finds the file at its real path, so a link that names NEW dangles,
+the census read back counts it so, and the exit is 1.
 
 The in-process consequences are stated, not hidden: there is no seq sink, so
 no Delta is minted and `changes_seq` does not move (the fingerprint does —
