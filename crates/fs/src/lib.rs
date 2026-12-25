@@ -734,26 +734,31 @@ pub(crate) fn walk_extension(
     ext: &str,
     kept: &Listings,
 ) -> listing::Found {
-    let scan = listing::scan_tree(&kept.prior(), &root.0, listing::Posture::Lenient, |rel_dir, entries| {
-        let mut members = Vec::new();
-        let mut subdirs = Vec::new();
-        for entry in entries {
-            // A non-UTF-8 name matches no extension we serve, and could not be
-            // served as a wire path even if it did.
-            let Some(name) = entry.name.to_str() else {
-                continue;
-            };
-            let rel = rel_dir.join(name);
-            if entry.is_dir {
-                if !domain::dot_segment(name) && !domain.prunes_dir(&rel) {
-                    subdirs.push(rel);
+    let scan = listing::scan_tree(
+        &kept.prior(),
+        &root.0,
+        listing::Posture::Lenient,
+        |rel_dir, entries| {
+            let mut members = Vec::new();
+            let mut subdirs = Vec::new();
+            for entry in entries {
+                // A non-UTF-8 name matches no extension we serve, and could not be
+                // served as a wire path even if it did.
+                let Some(name) = entry.name.to_str() else {
+                    continue;
+                };
+                let rel = rel_dir.join(name);
+                if entry.is_dir {
+                    if !domain::dot_segment(name) && !domain.prunes_dir(&rel) {
+                        subdirs.push(rel);
+                    }
+                } else if extension_member(entry, &rel, domain, ext) {
+                    members.push(rel);
                 }
-            } else if extension_member(entry, &rel, domain, ext) {
-                members.push(rel);
             }
-        }
-        (members, subdirs)
-    });
+            (members, subdirs)
+        },
+    );
     let mut rels: Vec<PathBuf> = scan.found.into_iter().flat_map(|(_, m)| m).collect();
     rels.sort();
     listing::Found {
@@ -765,9 +770,7 @@ pub(crate) fn walk_extension(
 
 /// Whether [`walk_extension`] takes this entry of a directory it walks.
 fn extension_member(entry: &DirEntryKind, rel: &Path, domain: &domain::Domain, ext: &str) -> bool {
-    entry.is_file
-        && rel.extension().is_some_and(|e| e == ext)
-        && in_extension_domain(domain, rel)
+    entry.is_file && rel.extension().is_some_and(|e| e == ext) && in_extension_domain(domain, rel)
 }
 
 /// The membership predicate for a FILE whose name already carries the walked
