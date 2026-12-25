@@ -6805,7 +6805,7 @@ impl BaselineEntry {
 /// Fully prepared baseline entries, or retired entries to release after the
 /// host publishes its complete ring/root/scope transition. Owns no live-path
 /// lookup and cannot acquire new backing during commit.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 #[must_use]
 pub struct PreparedBaseline(BTreeMap<String, BaselineEntry>);
 

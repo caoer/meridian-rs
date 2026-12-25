@@ -29,7 +29,7 @@
 //! torn mid-batch state. Pre-check (unlocked fold vs baseline) keeps quiet
 //! cycles off the flock so writers are not spuriously `workspace_busy`.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -91,6 +91,10 @@ pub struct WorkspaceRing {
     retention: Option<Arc<dyn model::bytes::ByteRetention>>,
     /// Live subscriptions — drives detection and reaper exemption.
     subscribers: AtomicUsize,
+    /// Per live subscription, the `seq` its stream was served through: 0 until
+    /// its push loop starts. What the slowest was not served stays on the ring.
+    served: Mutex<BTreeMap<u64, u64>>,
+    next_sub: AtomicU64,
     /// Highest frame `seq` flushed to a live subscriber (or covered by an
     /// initial unprimed subscribe baseline) on this ring epoch.
     max_delivered_seq: AtomicU64,
@@ -242,6 +246,7 @@ pub(crate) enum SyncOutcome {
 #[derive(Debug)]
 pub struct SubGuard {
     ring: Arc<WorkspaceRing>,
+    id: u64,
 }
 
 impl SubGuard {
@@ -250,10 +255,24 @@ impl SubGuard {
     pub fn ring(&self) -> &Arc<WorkspaceRing> {
         &self.ring
     }
+
+    /// This subscription consumed every frame up to `seq`.
+    pub(crate) fn served(&self, seq: u64) {
+        let served = self.ring.served.lock();
+        let mut served = served.unwrap_or_else(PoisonError::into_inner);
+        served.insert(self.id, seq);
+    }
 }
 
 impl Drop for SubGuard {
     fn drop(&mut self) {
+        let mut served = self
+            .ring
+            .served
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        served.remove(&self.id);
+        drop(served);
         if self.ring.subscribers.fetch_sub(1, Ordering::SeqCst) == 1 {
             self.ring
                 .handover
@@ -306,6 +325,8 @@ impl WorkspaceRing {
             cycle_gate: Mutex::new(()),
             retention,
             subscribers: AtomicUsize::new(0),
+            served: Mutex::new(BTreeMap::new()),
+            next_sub: AtomicU64::new(0),
             max_delivered_seq: AtomicU64::new(0),
             prime_budget: PRIME_FLOCK_BUDGET,
             #[cfg(test)]
@@ -409,9 +430,12 @@ impl WorkspaceRing {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .handover_pending_since = None;
-        SubGuard {
+        let guard = SubGuard {
             ring: Arc::clone(self),
-        }
+            id: self.next_sub.fetch_add(1, Ordering::Relaxed),
+        };
+        guard.served(0);
+        guard
     }
 
     /// Anyone watching? Reaper and detector both ask this.
@@ -444,6 +468,17 @@ impl WorkspaceRing {
     #[must_use]
     pub(crate) fn needs_handover(&self) -> bool {
         self.has_subscribers() || self.awaited() && self.state().watch.root().is_some()
+    }
+
+    /// The `seq` up to which every reader of this ring was served, a reader
+    /// about to come back included. `None`: nobody reads.
+    fn read_through(&self) -> Option<u64> {
+        if self.has_subscribers() {
+            let served = self.served.lock().unwrap_or_else(PoisonError::into_inner);
+            return Some(served.values().copied().min().unwrap_or(0));
+        }
+        let back = || self.max_delivered_seq.load(Ordering::SeqCst);
+        self.awaited().then(back)
     }
 
     /// Does anyone read this ring's frames, or is about to come back for them?
@@ -725,10 +760,10 @@ impl WorkspaceRing {
     /// The caller names no leaves, so the watch root follows the frame with
     /// its files unread ([`WatchState::follow_blind`]).
     pub fn advance(&self, frame: DeltaFrame) {
-        let awaited = self.awaited();
+        let read = self.read_through();
         let retired = {
             let mut state = self.state();
-            state.ring.keep_open(awaited);
+            state.ring.keep_after(read);
             let at_before = state.watch.root() == Some(&frame.delta.root_before);
             let retired = at_before.then(|| {
                 state
@@ -1066,7 +1101,6 @@ impl WorkspaceRing {
     /// one: its bytes were read before the door's commit.
     fn drain(&self, ws_root: &fs::WorkspaceRoot, mut ready: Option<Staged>, flocked: bool) -> bool {
         let mut told = false;
-        let mut carried = fs::PreparedBaseline::default();
         loop {
             let (seq, step) = {
                 let mut state = self.state();
@@ -1089,7 +1123,7 @@ impl WorkspaceRing {
             let minted = match ready.take() {
                 Some(staged) if staged.0.is(&step) => staged.1,
                 _ => {
-                    let late = Late::read(ws_root, &step, &carried);
+                    let late = Late::read(ws_root, &step);
                     let still = if late.overtaken() && !flocked {
                         let Ok(lock) = fs::WriteLock::acquire_within(ws_root, DETECT_CADENCE)
                         else {
@@ -1109,10 +1143,12 @@ impl WorkspaceRing {
             };
             let released = {
                 let mut state = self.state();
-                minted.carry(&mut carried, &state.steps_after(seq));
                 let RingState {
                     ring, watch, holes, ..
                 } = &mut *state;
+                for hole in holes.iter_mut().filter(|hole| hole.seq > seq) {
+                    Arc::make_mut(&mut hole.step).rebase(&step, &minted);
+                }
                 let (filled, retired) = wire_serve::watch::fill(ring, watch, seq, &step, minted);
                 told |= filled;
                 let ours = holes.front().is_some_and(|hole| hole.seq == seq);
@@ -1121,7 +1157,13 @@ impl WorkspaceRing {
             };
             drop(released);
         }
-        let behind = self.state().watch.behind();
+        // While a place is open its file's old body stays the lagging one: the
+        // step that moves the file next takes the open change to the hooks.
+        let behind = {
+            let state = self.state();
+            let settled = state.holes.is_empty();
+            settled.then(|| state.watch.behind()).flatten()
+        };
         if let Some(behind) = behind {
             let bodies = behind.read(ws_root);
             let retired = self.state().watch.absorb(bodies);
@@ -1387,10 +1429,10 @@ impl WorkspaceRing {
             }
             Follow::Journal(_) | Follow::Whole(_) => None,
         };
-        let awaited = self.awaited();
+        let read = self.read_through();
         let retired = {
             let mut state = self.state();
-            state.ring.keep_open(awaited);
+            state.ring.keep_after(read);
             let at_before = state.watch.root() == Some(since);
             state.ring.advance(frame.clone());
             at_before.then(|| match evidence {
@@ -1451,9 +1493,9 @@ impl WorkspaceRing {
         } else {
             None
         };
-        let awaited = self.awaited();
+        let read = self.read_through();
         let mut state = self.state();
-        state.ring.keep_open(awaited);
+        state.ring.keep_after(read);
         let RingState {
             ring, watch, holes, ..
         } = &mut *state;
@@ -1720,13 +1762,13 @@ impl wire_serve::seq::SeqSink for DoorPlane<'_> {
 }
 
 /// A memo's leaves by String-spelled workspace-relative path.
-type LeafView = std::collections::BTreeMap<String, [u8; 32]>;
+type LeafView = BTreeMap<String, [u8; 32]>;
 
 /// The overlay journal's movers by String-spelled path, the spelling a
 /// [`LeafView`] keeps: a non-UTF-8 name stays baseline-invisible.
 fn string_spelled(
-    moved: std::collections::BTreeMap<std::path::PathBuf, Option<[u8; 32]>>,
-) -> std::collections::BTreeMap<String, Option<[u8; 32]>> {
+    moved: BTreeMap<std::path::PathBuf, Option<[u8; 32]>>,
+) -> BTreeMap<String, Option<[u8; 32]>> {
     moved
         .into_iter()
         .filter_map(|(rel, leaf)| rel.to_str().map(|s| (s.to_owned(), leaf)))
@@ -2423,8 +2465,8 @@ mod tests {
             now: None,
             if_root: Some(Root(head.0)),
             dry: false,
-            fields: std::collections::BTreeMap::new(),
-            props: std::collections::BTreeMap::new(),
+            fields: BTreeMap::new(),
+            props: BTreeMap::new(),
         };
         let result = std::thread::scope(|scope| {
             let door = scope.spawn(|| sink.create(&ws, &args));

@@ -604,3 +604,96 @@ fn a_ring_full_of_commits_does_not_push_out_an_untold_burst() {
         }
     }
 }
+
+/// Past the ring's bound with a burst untold, one more commit lands between
+/// the burst's frame and the subscriber's next read.
+#[test]
+fn a_told_burst_stays_until_its_subscriber_was_served() {
+    let mut world = World::new(false);
+    let (root, seq) = world.ring.prime(&world.root, &world.registry).unwrap();
+    world.ring.subscribers.fetch_add(1, Ordering::SeqCst);
+    land_burst(&mut world);
+    for _ in 0..=wire_serve::ring::RING_BOUND {
+        world.put("notes/b.md").unwrap();
+    }
+    world.ring.cycle_now(&world.root, &world.registry).unwrap();
+    world.put("notes/b.md").unwrap();
+    assert!(world.ring.frames_for(seq).is_some(), "a gap");
+    receive(&world, "one commit before the read", &root, seq);
+}
+
+/// The burst's frame cannot be minted while a writer holds the flock, and its
+/// card is edited outside once more before the next cycle. Only another file
+/// of the burst was overtaken when the first cycle gave up.
+#[test]
+fn a_hook_sees_the_change_after_a_cycle_that_gave_up() {
+    let mut world = World::new(false);
+    let (root, seq) = numbered_review(&mut world);
+    world.put_at("a.md", world.files["a.md"]).unwrap();
+    let flock = fs::WriteLock::acquire(&world.root).unwrap();
+    world.ring.cycle_now(&world.root, &world.registry).unwrap();
+    assert!(world.ring.frames_after(seq).is_empty(), "minted");
+    drop(flock);
+    append_outside(&world, "Edited again.");
+    world.ring.cycle_now(&world.root, &world.registry).unwrap();
+    let frames = receive(&world, "a cycle that gave up", &root, seq);
+    assert_eq!(intents(&frames), 1);
+}
+
+/// Doors write over the burst's card and put its bytes back, and an outside
+/// hand edits it before the burst's frame is minted.
+#[test]
+fn a_hook_sees_the_change_whose_bytes_a_door_put_back() {
+    let mut world = World::new(false);
+    let (root, seq) = numbered_review(&mut world);
+    let numbered = std::fs::read_to_string(world.root.0.join(THEIRS)).unwrap();
+    set_key(&world, THEIRS, "reviewer", "alice");
+    set_key(&world, THEIRS, "reviewer", "e4201e72");
+    let back = std::fs::read_to_string(world.root.0.join(THEIRS)).unwrap();
+    assert_eq!(back, numbered);
+    append_outside(&world, "Edited again.");
+    world.ring.cycle_now(&world.root, &world.registry).unwrap();
+    let frames = receive(&world, "bytes put back", &root, seq);
+    assert_eq!(intents(&frames), 1);
+}
+
+/// Three outside changes to one card, the third numbered while the detector
+/// works through the first two: the move to `review` reaches the hook once.
+#[test]
+fn a_hook_sees_one_of_three_numbered_changes_once() {
+    let mut world = World::new(false);
+    arm_hook(&world);
+    world.fresh_ring();
+    let (root, seq) = world.ring.prime(&world.root, &world.registry).unwrap();
+    std::fs::write(world.root.0.join(THEIRS), card("review")).unwrap();
+    land_burst(&mut world);
+    let (announce, announced) = std::sync::mpsc::channel();
+    let (resume, resumed) = std::sync::mpsc::channel();
+    cycle_with(&world, || {
+        world.put_at("notes/b.md", 0).unwrap();
+        append_outside(&world, "Second.");
+        world.put_at("notes/c.md", 0).unwrap();
+        // A writer on the flock ends the drain after the first change.
+        let flock = fs::WriteLock::acquire(&world.root).unwrap();
+        std::fs::write(
+            world.root.0.join(THEIRS),
+            format!("{}\nSecond.\n\nThird.\n", card("review")),
+        )
+        .unwrap();
+        std::thread::spawn(move || {
+            let _ = announce.send(());
+            let _: Result<(), _> = resumed.recv();
+            drop(flock);
+        });
+    });
+    announced.recv_timeout(Duration::from_secs(10)).unwrap();
+    resume.send(()).unwrap();
+    let flock = fs::WriteLock::acquire_within(&world.root, Duration::from_secs(10));
+    drop(flock.unwrap());
+    read(&world);
+    world.put_at("notes/b.md", 1).unwrap();
+    world.ring.cycle_now(&world.root, &world.registry).unwrap();
+    let frames = receive(&world, "three outside changes", &root, seq);
+    assert_eq!(rows(&frames, THEIRS).len(), 3);
+    assert_eq!(intents(&frames), 1);
+}
