@@ -1119,7 +1119,12 @@ CURRENT tree. `check` answers at-rest truth, writing nothing and minting no
 receipt. `status = freshness, check = validity`: this verb answers "what
 lies?".
 
-**Where the pin and armed planes are read.** An unscoped `check` whose staged
+**Where the pin and armed planes are read.** Before attaching a workspace,
+`mrd check` checks the running daemon's workspace list (`list`) and rides the
+daemon only when the daemon already holds that workspace — so a one-shot check
+in an unregistered workspace (such as a throwaway git worktree) stays
+in-process and never registers a second corpus, file watcher, or SQL store in
+the shared daemon. On a held workspace, an unscoped `check` whose staged
 interval does not diverge from the worktree — `--commit-gate` and armed query
 checks included — takes its pin rows from the resident daemon's `pins` door
 (`wire-contract.md` § A.13) and runs any firing armed queries through the
@@ -1133,27 +1138,31 @@ re-read by bytes (`wire-contract.md` § A.13, Freshness). On the `sql` door,
 absent or if the daemon reports `base_complete: false`) and refuses any
 non-entry-current state word, so a failed base walk or lagging snapshot cannot
 produce a false pass. The anchoring questions are still asked of git by the
-CLI. An unscoped `check` whose staged interval diverges from the worktree, or
-any `check` on a workspace no daemon serves (or whose daemon lacks `sql` when
-armed queries fire), builds the corpus in its own process.
+CLI. An unscoped `check` whose staged interval diverges from the worktree, any
+`check` on a workspace not already held by the running daemon, or any `check`
+when no daemon serves (or whose daemon lacks `sql` when armed queries fire),
+builds the corpus in its own process.
 
 **Path-scoped `mrd check [--staged] [--commit-gate] -- PATH…` stays bounded.**
 When `check` names one or more non-root workspace paths (`-- PATH…`), the pin
 plane never reads, parses, or walks the whole corpus or mounted corpora, and
 never enters the `.build` gate — whether a daemon is warm, warming, or absent.
-It reads only the holder markdown file(s) under `PATH…`, checks staged
-divergence only when `--staged` (or `--commit-gate`) is asked and only for
-those holders and their direct pin targets, parses only those holders and the
-direct target pages they pin (ambient and bound mounted roots), voices the
-enumerator-clause note for any declined out-of-domain holders under `PATH…`,
-and scopes both the pin findings and the git blob-anchoring questions to
-holders under `PATH…` (matching how `-- PATH…` scopes pin rows across every
-lane). Without `--commit-gate`, any firing armed queries run through the
-resident daemon's `sql` door (§ A.11, entry-current) so whole-corpus rules and
-controls are judged truthfully without building a corpus in the CLI process;
-when no daemon serves the workspace (or it lacks `sql`), the check falls back
-to the in-process corpus build so corpus-wide rules never answer falsely from a
-partial tree. When a holder's pin target is not at its exact workspace or mount
+It reads only the holder markdown file(s) under `PATH…` (descending into
+nested directories including nested git checkouts, and refusing exit 2 if any
+named file or directory cannot be read), checks staged divergence only when
+`--staged` (or `--commit-gate`) is asked and only for those holders and their
+direct pin targets, parses only those holders and the direct target pages they
+pin (ambient and bound mounted roots), voices the enumerator-clause note for
+any declined out-of-domain holders under `PATH…`, and scopes both the pin
+findings and the git blob-anchoring questions to holders under `PATH…`
+(matching how `-- PATH…` scopes pin rows across every lane). Without
+`--commit-gate`, any firing armed queries run through the resident daemon's
+`sql` door (§ A.11, entry-current) when the daemon already holds the workspace
+so whole-corpus rules and controls are judged truthfully without building a
+corpus in the CLI process; when the workspace is not held by the daemon, no
+daemon serves, or the daemon lacks `sql`, the check falls back to the
+in-process corpus build so corpus-wide rules never answer falsely from a
+partial tree and unregistered worktrees never register in the shared daemon. When a holder's pin target is not at its exact workspace or mount
 path, `assess_scoped` checks `<rel>.md` and queries the git index
 (`git ls-files -z` case-insensitive exact / whole-segment suffix) before
 falling back: subdir-qualified tails and case-folded targets load directly in
