@@ -44,6 +44,7 @@ fn edit(path: &str) -> Value {
 fn race(op: &Value, pending: bool) -> Vec<Told> {
     let (_dir, root, registry) = setup();
     let ring = registry.ring(&root.0);
+    let _sub = ring.subscribe();
     let (start, _) = ring.prime(&root, &registry).unwrap();
     let cache = registry.domain_cache(&root.0);
     let mut pre = start.clone();
