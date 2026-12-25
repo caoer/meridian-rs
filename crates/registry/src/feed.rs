@@ -682,6 +682,8 @@ struct KeptPlane<T> {
     epoch: u64,
     domain: fs::domain::Domain,
     value: Arc<T>,
+    /// A caller has asked under other rules since.
+    outruled: bool,
 }
 
 /// What a caller should do for one secondary plane after a `Seen` cookie
@@ -736,13 +738,16 @@ impl<T> PlaneCache<T> {
     /// Whether a snapshot is kept at the latest count and `same` holds for it.
     /// The count then moves forward with the snapshot: a walk begun before
     /// this answer may have read an older state, and can neither replace the
-    /// snapshot nor be joined.
+    /// snapshot nor be joined. A snapshot whose rules a caller has left behind
+    /// stands for nothing: moving its count would refuse the walk under the
+    /// rules that replaced them.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     fn confirm(&mut self, same: impl FnOnce(&fs::domain::Domain, &T) -> bool) -> bool {
         let Some(kept) = &mut self.kept else {
             return false;
         };
-        let stands = kept.epoch == self.epoch
+        let stands = !kept.outruled
+            && kept.epoch == self.epoch
             && self.rescan_epoch <= kept.epoch
             && same(&kept.domain, &kept.value);
         if stands {
@@ -764,11 +769,12 @@ impl<T> PlaneCache<T> {
             .map(|kept| Arc::clone(&kept.value))
     }
 
-    fn plan(&self, domain: &fs::domain::Domain) -> PlanePlan<T> {
-        let Some(kept) = &self.kept else {
+    fn plan(&mut self, domain: &fs::domain::Domain) -> PlanePlan<T> {
+        let Some(kept) = &mut self.kept else {
             return PlanePlan::FullWalk { epoch: self.epoch };
         };
-        if kept.domain != *domain || self.rescan_epoch > kept.epoch {
+        kept.outruled = kept.domain != *domain;
+        if kept.outruled || self.rescan_epoch > kept.epoch {
             return PlanePlan::FullWalk { epoch: self.epoch };
         }
         if kept.epoch == self.epoch {
@@ -822,6 +828,7 @@ impl<T> PlaneCache<T> {
                 epoch,
                 domain,
                 value,
+                outruled: false,
             })
         } else {
             None
@@ -869,6 +876,7 @@ impl<T> PlaneCache<T> {
                         epoch,
                         domain,
                         value,
+                        outruled: false,
                     })
                 } else {
                     None
@@ -3043,6 +3051,37 @@ mod tests {
         assert!(
             Arc::ptr_eq(&kept, &newer),
             "an older walk never displaces a newer one"
+        );
+    }
+
+    /// The rules changed and a walk under the new ones runs while barriers find
+    /// an unwatched directory quiet: that walk is kept, and the next reader pays
+    /// a patch at most.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn a_walk_under_new_rules_is_kept_while_a_quiet_look_goes_on() {
+        let snapshot = || {
+            Arc::new(fs::base::BaseSnapshot {
+                members: Vec::new(),
+                fold: "bf:0".to_owned(),
+                complete: true,
+            })
+        };
+        let old = fs::domain::Domain::default();
+        let new = fs::domain::Domain::from_config("ignore:\n  - \"archive/**\"\n");
+        let mut s = FeedState::default();
+        s.base.commit_full(0, old, snapshot(), true, 0);
+        let PlanePlan::FullWalk { epoch } = s.base.plan(&new) else {
+            panic!("other rules walk again");
+        };
+        // One look while the walk runs, as `enter_look` enters it.
+        if !s.base.confirm(|_, _| true) {
+            s.base.mark_removed_prefix(Path::new("late"));
+        }
+        s.base.commit_full(epoch, new.clone(), snapshot(), true, 0);
+        assert!(
+            !matches!(s.base.plan(&new), PlanePlan::FullWalk { .. }),
+            "the walk under the new rules was refused"
         );
     }
 
