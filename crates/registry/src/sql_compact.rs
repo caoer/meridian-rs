@@ -1006,7 +1006,7 @@ fn build(registry: &Registry, ws: &Path, file: &Path) -> Result<(), Stopped> {
         if at.as_deref() == Some(engine.at_fingerprint.0.as_str()) {
             break;
         }
-        crate::sql_op::with_appender(registry, ws, &engine, |append, _| {
+        crate::sql_op::with_appender_for_compact(registry, ws, &engine, |append, _| {
             crate::sql_op::append_escalating_capped(registry, &mut built, build_cap, append)
         })
         .map_err(|e| Stopped::Failed(format!("the rebuild's append failed: {}", describe(&e))))?;
