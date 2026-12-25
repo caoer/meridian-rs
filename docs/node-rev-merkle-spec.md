@@ -845,13 +845,17 @@ engine-side.
   newly-differing paths into the retry batch (escalating to `Overflow` past
   `DIRTY_CAP` counting both paths and `kept_prefixes`), while open doubt, cap
   overflow, unreadable member, or domain-config escalations still never note
-  the prefix. An incomplete unwatched listing whose `shut` set is non-empty
-  (e.g. `EACCES`/`EMFILE` while walking a directory) never suppresses an
-  in-flight sweep via `note_concurrent_prefix_window`; instead it always notes
-  a fresh event loss (`unwatched-look-shut`) so an in-flight sweep keeps its
-  complete reads under the prefix while guard currency stays `Untrusted` (and a
-  quiet memo with no sweep in flight never vouches an incomplete listing as
-  `Trusted`). Against an in-flight unlocked sweep prepared at
+  the prefix. An incomplete unwatched listing whose `shut` set contains any
+  directory not pruned by `memo.overlay_scope().domain.prunes_dir(d)` (e.g. an
+  in-domain `EACCES`/`EMFILE` directory, or an un-scoped memo) never suppresses
+  an in-flight sweep via `note_concurrent_prefix_window`; instead it always
+  notes a fresh event loss (`unwatched-look-shut`) so an in-flight sweep keeps
+  its complete reads under the prefix while guard currency stays `Untrusted`
+  (and a quiet memo with no sweep in flight never vouches an incomplete
+  in-domain listing as `Trusted`). When every directory in `shut` is pruned by
+  the active domain scope, no loss is noted and the prefix window is recorded
+  normally so custom-ignored unreadable directories never defeat O(1) vouching.
+  Against an in-flight unlocked sweep prepared at
   `S.started_order`: `S < L.started_at` suppresses the prefix so the older
   sweep cannot resurrect deleted files or revert edits; `S >= L.finished_at`
   ignores the prefix so the newer sweep keeps every fresher read as `Trusted`;
@@ -2054,8 +2058,8 @@ omitted from `always_check`. Under `.meridian/write.lock`, inside
 
 - When `DoorFeed::vouch_for_premises` completes a fresh hold-instant ordered,
   non-degraded cookie probe right before locking the memo, and `instance_id`,
-  `pending_losses`, `overlay_scope`, and the domain-config `StatKey`s are
-  unchanged, `GuardCurrency::Trusted`, `collisions` is empty, and
+  `pending_losses`, `overlay_scope`, and the domain-config blake3 leaf
+  digests are unchanged, `GuardCurrency::Trusted`, `collisions` is empty, and
   `DomainCache::changed_paths_since(pre_leaf_seq)` returns the exact changed
   paths, the door re-verifies only those changed paths (plus `always_check`
   and `absorbed` targets) — keeping `flock.hold.door` independent of the glob
@@ -2069,6 +2073,13 @@ omitted from `always_check`. Under `.meridian/write.lock`, inside
   parent-directory symlink swaps are still refused under a failed watcher with
   zero corpus byte reads under `Mutex<DomainCache>` for settled unchanged
   files.
+
+The domain-config digests (`meridian/domain.md`, `mdfs_config.yaml`) are read
+as `Domain::load` reads them: without waiting on a pipe, socket, or device, and
+with absence (`ENOENT`) the only "no config". Any other read failure — `ENXIO`
+for a non-regular file, `ENOTDIR` when `meridian` is a regular file — is an
+error: pre-verification is skipped, an under-lock re-read counts as "config
+changed", and the locked door refuses with the `io_error` `Domain::load` gives.
 
 **Standalone write pre-flight.** `check_write` mints no fingerprint. It loads
 the named file directly from disk as `splice` does and resolves the candidate's
@@ -2125,9 +2136,13 @@ member's bytes per external batch — measured ~1/s under foreign writes.
   runs a bounded vouched probe (`door_observation_vouched`), verifies that the
   memo is still at the minted root and the watch at its start, and publishes in
   O(movers); retired baseline handles drop after the locks are released. When
-  either moved, the cycle goes round once more, and the second time it numbers
-  what the memo holds, as a write door does: outside edits that keep coming
-  delay a frame by a round, never for good.
+  either moved, or a mover was mid-write, the cycle goes round once more; on the
+  second round it goes on to the flock and numbers what the memo holds, as a
+  write door does (even with nothing staged if a mover is still mid-write), so
+  outside edits that keep coming delay a frame by one round, never for good.
+  During a floor pass, `WorkspaceRing::cycle` also drains open places between
+  the unlocked `backstop` and `door_observation` passes and after
+  `door_observation`, counting at most one off-disk wait per cycle per hole.
 - A write door's settle step (`WorkspaceRing::settle`) brings the watch root onto
   the memo before the commit's bytes land. It classifies movers in `O(moved)`
   via `DomainCache::root_moves_plan` (`WatchState::step_moved`) without cloning
@@ -2136,35 +2151,50 @@ member's bytes per external batch — measured ~1/s under foreign writes.
   records the folded root alongside its ahead paths in the root-history table —
   falling back to an `O(1)`
   `LeafSnapshot` materialized off the memo lock only when the watch root is
-  outside the leaf-change log or carries blind entries. An outside change of at
-  most 16 movers
+  outside the leaf-change log or carries blind entries. With no reader
+  (`read_through` is `None`), a settle step moves the watch root and marks the
+  place evicted (`RootRing::skip_unread`), keeping no open place or old bodies.
+  Otherwise, an outside change of at most 16 movers
   and 512 KiB, by file metadata and held bodies, is told inline. Any other takes
   its place on the ring without its frame (`RootRing::reserve`): its `seq`, its
   two roots, its movers with both leaves, and the handles of the bodies before
-  it. So does one behind a place still open, and one with a file mid-write. The
+  it. So does one behind a place still open (built and reserved in one ring-state
+  hold), and one with a file mid-write (refreshing held bodies under the
+  ring-state hold before reserving). The
   watch root is then at the door's head, and the next door compares two roots.
   The next cycle, prime or handover flush mints the open places in order with no
   lock held (`WorkspaceRing::drain`; one question below takes a brief flock). A
   mover whose bytes are gone from disk by then is told without rev or nodes. When the cycle had staged the same change
   before the door numbered it, that frame, its bytes read before the commit,
   goes in. `RootRing::frames_after` serves nothing from an open place on, and
-  `RootRing::batches_between` answers `root_unknown` across one. A place a live
+  `RootRing::batches_between` answers `root_unknown` across one. Stored frames
+  are reference-counted (`Arc<DeltaFrame>`). A place a live
   subscription was not served yet, open or told, stays past the ring's 256, up to
-  `UNREAD_BOUND`; with nobody reading it goes at 256. A live subscription behind
+  `UNREAD_BOUND` places and `UNREAD_BYTES_BOUND` bytes (`frame_heap`); with
+  nobody reading it goes at 256. A live subscription behind
   an evicted place is closed (`WorkspaceRing::frames_for`), and the client
   resyncs.
 - The armed hooks take each outside change once, also when its frame is minted
-  late. The step's own bytes come first. Where a commit took them, the hooks take
-  the body that commit left, which the watch holds or the next numbered step
-  does, never the disk. Where only an outside hand took them, the step that tells
-  the taking still holds the older body and compares with that. So while a place is
-  open no lagging body is read ahead, and once one is told, the later steps and
-  the watch that lagged on its old body lag on its new one. A file off the disk that nobody
-  told a change of, one saved in place, keeps the place open for up to four
-  cycles: its bytes may come back, and no step would follow then. Which of the two
-  it was is asked after the read and under the workspace flock, so no commit is
-  between its rename and its record; that is the one thing the late mint asks
-  for under it, and only when a file was overtaken.
+  late. Before a write door renames or unlinks its files, when an open place or
+  hook debt exists, it hands its loaded pre-commit bytes to the ring so matching
+  open places mint from the burst's own bytes (no hook on the door's edit, no
+  flock wait for commits). The step's own bytes come first. Where a commit took
+  them without pre-commit bytes, the hooks take the body that commit left, which
+  the watch holds or the next numbered step does, never the disk. Rebase and
+  commit provenance are decided by per-path body version rather than digest
+  equality, so a commit that restores an earlier body never misattributes it to
+  an older step. Where only an outside hand took the bytes, the step that tells
+  the taking still holds the older body and compares with that; any path told
+  without reaching a hook keeps its oldest unfed `before` body as hook debt on
+  `WatchState`, settled at the next step, commit, or lagging read of that path.
+  So while a place is open no lagging body is read ahead, and once one is told,
+  the later steps and the watch that lagged on its old body lag on its new one.
+  A file off the disk that nobody told a change of, one saved in place, keeps
+  the place open for up to four cycles: its bytes may come back, and no step
+  would follow then. Which of the two it was is asked after the read and under
+  the workspace flock, so no commit is between its rename and its record; that
+  is the one thing the late mint asks for under it, and only when a file was
+  overtaken.
 - Every write door takes `root_before` from the settled chain head: the wire
   write doors (`splice`, `splice_set`, `create`, `remove`, `lock_write`) with no
   observation of their own (`DoorPlane::chain_head`), and the run plane's
@@ -2172,12 +2202,13 @@ member's bytes per external batch — measured ~1/s under foreign writes.
   runs a full-corpus floor sweep under `.meridian/write.lock`
   (`DoorPlane::observe`). Recording the commit's frame moves the watch root to
   its `root_after` (`WorkspaceRing::record`): the commit's own leaves, as the
-  overlay journal names them (§6.1). Leaves other observers moved stay ahead of
-  the watch root, and the detector tells them in a frame that chains onto the
-  commit's. With no journal the memo's whole leaf set names them. The commit's
-  files are re-read then; one whose bytes on disk are past its leaf lags, and the
-  next frame tells the rewrite: a commit's own files are never told with bytes
-  past its `root_after`.
+  overlay journal names them (§6.1), absorbing the door's written bytes directly
+  so a racing outside overwrite on disk never drops the commit's body (falling
+  back to verified disk reads for any path without supplied bytes). Leaves other
+  observers moved stay ahead of the watch root, and the detector tells them in a
+  frame that chains onto the commit's. With no journal the memo's whole leaf set
+  names them. A commit's own files are never told with bytes past its
+  `root_after`.
 - An ordinary cycle observes vouched-only under the flock
   (`Registry::door_observation_vouched`): cookie probe, take-and-apply, vouch,
   all inside one `DETECT_CADENCE`. Any miss releases the flock and skips the

@@ -266,6 +266,7 @@ fn an_outside_key_is_told_before_a_run_writes_the_page() {
     use run::executor::{CommitFacts, DeltaSink as _};
     let world = world();
     let ring = world.registry.ring(&world.root.0);
+    let _sub = ring.subscribe();
     ring.prime(&world.root, &world.registry).unwrap();
     let sink = crate::delta_sink::RingSink::new(&world.registry, &world.root.0);
     let flock = fs::WriteLock::acquire(&world.root).unwrap();
@@ -313,6 +314,7 @@ fn an_outside_key_on_a_run_receipt_is_told_before_the_run_writes_it() {
     use run::executor::{CommitFacts, DeltaSink as _};
     let world = world();
     let ring = world.registry.ring(&world.root.0);
+    let _sub = ring.subscribe();
     ring.prime(&world.root, &world.registry).unwrap();
     let sink = crate::delta_sink::RingSink::new(&world.registry, &world.root.0);
     let flock = fs::WriteLock::acquire(&world.root).unwrap();

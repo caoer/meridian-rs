@@ -4239,16 +4239,21 @@ impl Registry {
     /// bound age without taking the `SqlStore` mutex.
     ///
     /// Hot no-op syncs where `fingerprint` is already the newest recorded
-    /// entry return under the read lock without canonicalizing or taking the
-    /// write lock; a revert to an earlier fingerprint (`v1 -> v2 -> v1`)
-    /// replaces the stale older entry and promotes it to the back of the ring.
+    /// entry with a `sampled_mono` at least as new return under the read lock
+    /// without canonicalizing or taking the write lock; a newer sample of the
+    /// same fingerprint refreshes the stamp, and a revert to an earlier
+    /// fingerprint (`v1 -> v2 -> v1`) replaces the stale older entry and
+    /// promotes it to the back of the ring.
+    ///
+    /// Residency-gated under `sql_stores` (and `feeds` when `sample.feed_mark`
+    /// is present) so concurrent `evict`, `unregister`, or `retire_lost_feed`
+    /// cannot be raced by a late foreground/prewarm write.
     pub(crate) fn record_snapshot_sample(
         &self,
         workspace: &Path,
         fingerprint: &str,
         sample: crate::engine::SampleStamp,
     ) {
-        const SNAPSHOT_SAMPLE_CAP: usize = 16;
         {
             let map = self
                 .snapshot_samples
@@ -4257,7 +4262,9 @@ impl Registry {
             if map
                 .get(workspace)
                 .and_then(|ring| ring.back())
-                .is_some_and(|(fp, _)| fp == fingerprint)
+                .is_some_and(|(fp, prev)| {
+                    fp == fingerprint && prev.sampled_mono >= sample.sampled_mono
+                })
             {
                 return;
             }
@@ -4272,17 +4279,64 @@ impl Registry {
             if map
                 .get(&canonical)
                 .and_then(|ring| ring.back())
-                .is_some_and(|(fp, _)| fp == fingerprint)
+                .is_some_and(|(fp, prev)| {
+                    fp == fingerprint && prev.sampled_mono >= sample.sampled_mono
+                })
             {
                 return;
             }
         }
+        let stores = self
+            .sql_stores
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !stores.contains_key(&canonical) {
+            return;
+        }
+        self.record_snapshot_sample_under_sql_stores_lock(&canonical, fingerprint, sample);
+    }
+
+    /// Insert or refresh a snapshot sample while the caller already holds
+    /// `self.sql_stores` (and verified residency for `canonical`), enforcing
+    /// feed liveness when `sample.feed_mark` is present. Lock order:
+    /// `sql_stores -> feeds -> snapshot_samples`.
+    pub(crate) fn record_snapshot_sample_under_sql_stores_lock(
+        &self,
+        canonical: &Path,
+        fingerprint: &str,
+        sample: crate::engine::SampleStamp,
+    ) {
+        const SNAPSHOT_SAMPLE_CAP: usize = 16;
+        let _feeds_guard = if let Some(mark) = sample.feed_mark {
+            let feeds = self.feeds.lock().unwrap_or_else(PoisonError::into_inner);
+            let live_matches = matches!(
+                feeds.get(canonical),
+                Some(FeedSlot::Live(feed)) if feed.id() == mark.feed_id()
+            );
+            if !live_matches {
+                return;
+            }
+            Some(feeds)
+        } else {
+            None
+        };
         let mut map = self
             .snapshot_samples
             .write()
             .unwrap_or_else(PoisonError::into_inner);
-        let ring = map.entry(canonical).or_default();
-        if ring.back().is_some_and(|(fp, _)| fp == fingerprint) {
+        let ring = map.entry(canonical.to_path_buf()).or_default();
+        if let Some((fp, prev)) = ring.back_mut()
+            && fp == fingerprint
+        {
+            if sample.sampled_mono > prev.sampled_mono {
+                *prev = sample;
+            }
+            return;
+        }
+        if ring
+            .iter()
+            .any(|(fp, prev)| fp == fingerprint && prev.sampled_mono >= sample.sampled_mono)
+        {
             return;
         }
         ring.retain(|(fp, _)| fp != fingerprint);
@@ -5512,7 +5566,12 @@ impl Registry {
             } else {
                 None
             };
-            (feeds.remove(workspace), memo)
+            let removed_feed = feeds.remove(workspace);
+            self.snapshot_samples
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(workspace);
+            (removed_feed, memo)
         };
         drop(save);
         timing::say!(
@@ -5636,10 +5695,6 @@ impl Registry {
         self.cold_fill_flights.remove(workspace);
         self.base_unproven_flights.remove(workspace);
         self.exclusion_unproven_flights.remove(workspace);
-        self.snapshot_samples
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(workspace);
     }
 
     /// The workspace's published memo and its live feed, entering the
@@ -8801,17 +8856,20 @@ impl Registry {
         // The sql handle leaves too: `mrd unregister` removes the drawer, and a
         // handle kept here would serve the removed file's rows to every later
         // `sql` call instead of the cold build the removal asked for.
-        let sql_store = self
-            .sql_stores
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&key);
+        let sql_store = {
+            let mut stores = self
+                .sql_stores
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let removed = stores.remove(&key);
+            self.snapshot_samples
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&key);
+            removed
+        };
         self.sql_synced_seqs
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&key);
-        self.snapshot_samples
-            .write()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&key);
         let modules = self
@@ -9399,9 +9457,23 @@ impl Registry {
                 .sql_stores
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            for key in victims {
-                stores.remove(key);
-            }
+            let removed_stores: Vec<_> = {
+                let mut samples = self
+                    .snapshot_samples
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner);
+                victims
+                    .iter()
+                    .filter_map(|key| {
+                        samples.remove(key);
+                        stores.remove(key)
+                    })
+                    .collect()
+            };
+            // Release `snapshot_samples` before DuckDB shutdown, while keeping
+            // `self.sql_stores` held so no concurrent `sql_store()` can open a
+            // second in-process DuckDB instance against the same file mid-close.
+            drop(removed_stores);
         }
         let removed_modules: Vec<_> = {
             let mut modules = self.modules.lock().unwrap_or_else(PoisonError::into_inner);
@@ -9418,15 +9490,6 @@ impl Registry {
                 .unwrap_or_else(PoisonError::into_inner);
             for key in victims {
                 signatures.remove(key);
-            }
-        }
-        {
-            let mut samples = self
-                .snapshot_samples
-                .write()
-                .unwrap_or_else(PoisonError::into_inner);
-            for key in victims {
-                samples.remove(key);
             }
         }
         for key in victims {
@@ -16709,6 +16772,7 @@ mod engine_tests {
             cache,
             Vec::new(),
         );
+        let _ = reg.sql_store(&ws).unwrap();
         reg.record_snapshot_sample(&ws, "b3c:v1", crate::engine::SampleStamp::now(None));
         assert!(reg.snapshot_sample(&ws, "b3c:v1").is_some());
 
@@ -16716,6 +16780,12 @@ mod engine_tests {
         assert!(
             reg.snapshot_sample(&ws, "b3c:v1").is_none(),
             "evict must clear snapshot_samples for evicted workspaces"
+        );
+        // Late record after eviction/unregister must not re-insert an evicted workspace.
+        reg.record_snapshot_sample(&ws, "b3c:v1", crate::engine::SampleStamp::now(None));
+        assert!(
+            reg.snapshot_sample(&ws, "b3c:v1").is_none(),
+            "record_snapshot_sample must not re-insert a non-resident workspace after evict"
         );
     }
 

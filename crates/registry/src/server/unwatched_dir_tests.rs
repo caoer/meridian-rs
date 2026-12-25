@@ -2116,3 +2116,76 @@ fn r2_p1_shut_unwatched_look_marks_untrusted_without_in_flight_sweep() {
     drop(restore);
     b.server.shutdown();
 }
+
+/// PR #675 R2 P1 (`unwatched.rs:321-324`): a custom-ignored unreadable
+/// directory under an unwatched subtree (`meridian/domain.md` `ignore` rule
+/// prunes it via `domain.prunes_dir`) must NOT cause `UnwatchedLooked::note_prefixes`
+/// to mark `unwatched-look-shut` on every subsequent look and defeat O(1) vouching.
+#[cfg(unix)]
+#[test]
+fn r2_p1_ignored_shut_unwatched_dir_keeps_vouching_without_sweep() {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct RestoreMode(PathBuf);
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    let b = bench();
+    let ignored_dir = b.ws.join("late/ignored");
+    std::fs::create_dir_all(&ignored_dir).unwrap();
+    std::fs::create_dir_all(b.ws.join("meridian")).unwrap();
+    write(
+        &b.ws,
+        "meridian/domain.md",
+        "---\nignore:\n  - \"late/ignored/**\"\n---\n",
+    );
+    write(&b.ws, "late/ignored/hidden.md", "# Hidden\n");
+
+    let restore = RestoreMode(ignored_dir.clone());
+    std::fs::set_permissions(&ignored_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read_dir(&ignored_dir).is_ok() {
+        drop(restore);
+        b.server.shutdown();
+        return;
+    }
+
+    // Look 1 primes `before.shut = {"late/ignored"}` and triggers one sweep;
+    // `walk_tree` prunes `late/ignored`, so the sweep succeeds cleanly while
+    // `late/ignored` remains `0o000`.
+    let _ = b
+        .feed
+        .cookie_barrier(&b.ws, crate::registry::DOOR_COOKIE_TIMEOUT);
+    let (vouched_root, _) = b
+        .server
+        .registry
+        .currency_refresh(&b.ws, crate::registry::DOOR_COOKIE_TIMEOUT)
+        .unwrap();
+    assert!(
+        b.server.registry.vouched_quiet(&b.ws, &vouched_root),
+        "baseline after sweep over ignored shut dir must vouch Trusted"
+    );
+
+    // Look 2 hits `before.shut` (`CookieOutcome::Seen`) and runs `note_prefixes`.
+    // Because `late/ignored` is pruned by `domain.prunes_dir`, `vouched_quiet`
+    // must still vouch `Trusted` without forcing another floor sweep.
+    assert_eq!(
+        b.feed
+            .cookie_barrier(&b.ws, crate::registry::DOOR_COOKIE_TIMEOUT),
+        crate::feed::CookieOutcome::Seen
+    );
+    assert!(
+        b.server.registry.vouched_quiet(&b.ws, &vouched_root),
+        "second look over custom-ignored unreadable dir must keep vouching without a sweep"
+    );
+    {
+        let cache = b.server.registry.domain_cache(&b.ws);
+        let memo = cache.lock().unwrap();
+        assert_eq!(memo.pending_losses(), 0);
+    }
+
+    drop(restore);
+    b.server.shutdown();
+}
