@@ -5317,6 +5317,60 @@ mod tests {
         );
     }
 
+    /// §6.7 cookie 1-retry (steady lag between half and full budget): when the
+    /// first sentinel (`n`) arrives during attempt 2 while the second sentinel
+    /// (`n + 1`) is never delivered inside the budget, the barrier must still
+    /// answer `Seen` without collapsing to `CookieTimeout` or holdoff.
+    #[test]
+    fn a_lagging_first_sentinel_delivered_during_retry_answers_seen() {
+        let watched = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let root = watched.path().canonicalize().unwrap();
+        let elsewhere_root = elsewhere.path().canonicalize().unwrap();
+        let feed = WorkspaceFeed::start(&root, fs::stable::FeedGen::default()).expect("watcher");
+
+        // Writing under `elsewhere` guarantees the OS watcher delivers neither
+        // sentinel 1 nor sentinel 2 on its own.
+        std::thread::scope(|scope| {
+            let waiting =
+                scope.spawn(|| feed.cookie_barrier(&elsewhere_root, Duration::from_millis(800)));
+            // Wait until attempt 1 (serial 1) times out at ~400 ms and attempt
+            // 2 writes sentinel 2.
+            let wait_limit = Instant::now() + Duration::from_secs(5);
+            while feed.cookie_written() < 2 && !waiting.is_finished() {
+                assert!(
+                    Instant::now() < wait_limit,
+                    "retry sentinel 2 was never written"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(
+                feed.cookie_written(),
+                2,
+                "attempt 1 (1) must time out and write retry sentinel (2)"
+            );
+            // Deliver ONLY sentinel 1; sentinel 2 is never delivered.
+            let prefix = format!("{}-", feed.cookie_token);
+            let sentinel_1 = root.join(COOKIE_DIR).join(format!("{prefix}1"));
+            let event = notify::Event::new(EventKind::Create(CreateKind::File))
+                .add_path(sentinel_1);
+            feed.sync.handle_notify_event(&root, &prefix, Ok(event));
+            assert_eq!(
+                waiting.join().unwrap(),
+                CookieOutcome::Seen,
+                "sighting the first sentinel during attempt 2 must vouch the barrier"
+            );
+        });
+        assert!(
+            feed.rescan_record().is_empty(),
+            "lagging first sentinel must not record CookieTimeout"
+        );
+        assert!(
+            feed.sync.state.lock().unwrap().cookie_timeout_at.is_none(),
+            "lagging first sentinel must not start holdoff"
+        );
+    }
+
     /// §6.7 cookie 1-retry: a persistent timeout tries exactly once more
     /// within the same `timeout` budget, then collapses `CookieTimeout` and
     /// starts the holdoff.
