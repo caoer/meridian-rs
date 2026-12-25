@@ -6979,6 +6979,14 @@ impl PreparedBaseline {
         self.0.get(path).map(|entry| entry.identity)
     }
 
+    /// Hold `path` as `other` does: its handle, no bytes. Without effect when
+    /// `other` lacks it.
+    pub fn share(&mut self, other: &Self, path: &str) {
+        if let Some(entry) = other.0.get(path) {
+            self.0.insert(path.to_owned(), entry.clone());
+        }
+    }
+
     /// Lease one retained member's bytes from this prepared/cloned set without
     /// touching a live [`Watcher`]. Absence means absent membership only.
     ///
