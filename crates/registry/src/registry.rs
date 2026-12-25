@@ -4461,6 +4461,20 @@ impl Registry {
         platform || feed.is_some_and(feed::WorkspaceFeed::on_helper)
     }
 
+    /// Whether `workspace` currently has a live event feed whose delivery
+    /// stream is ordered (`inotify` or `FSEvents` helper), so
+    /// [`Self::door_observation_vouched`] can vouch without a disk sweep.
+    pub(crate) fn has_ordered_live_feed(&self, workspace: &Path) -> bool {
+        let feed = {
+            let feeds = self.feeds.lock().unwrap_or_else(PoisonError::into_inner);
+            match feeds.get(workspace) {
+                Some(FeedSlot::Live(feed)) => Some(Arc::clone(feed)),
+                _ => None,
+            }
+        };
+        feed.is_some() && self.stream_ordered(feed.as_deref())
+    }
+
     /// The write door's §6.1 door-entry observation, made inside the door's
     /// flock on the DOOR'S OWN memo handle (card
     /// bug-trusted-overlay-unvouched): §6.4 cookie barrier first,

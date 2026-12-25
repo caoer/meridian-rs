@@ -2954,7 +2954,7 @@ impl CorpusIndex {
         if addr::head_carries_root_separator(linkpath) {
             return Cow::Borrowed(NONE);
         }
-        let key = linkpath.trim().trim_end_matches(".md").to_lowercase();
+        let key = link_key(linkpath);
         let base = key.rsplit('/').next().unwrap_or(key.as_str());
         // A bare linkpath names every file with that basename, else an alias.
         //
@@ -3372,8 +3372,18 @@ fn matches_qualified_path(path: &str, qualified_lc: &str) -> bool {
     }
 }
 
+/// Normalize a linkpath to its stage-1 lookup key: trimmed, trailing `.md`
+/// stripped, lowercased. Shared by [`CorpusIndex::candidates`] and
+/// [`catalog::ambient_link_bloom`] so bloom filtering cannot diverge from
+/// link resolution.
+#[must_use]
+pub fn link_key(linkpath: &str) -> String {
+    linkpath.trim().trim_end_matches(".md").to_lowercase()
+}
+
 /// Lowercased file basename without its `.md` suffix — the stage-1 index key.
-fn basename_lc(path: &str) -> String {
+#[must_use]
+pub fn basename_lc(path: &str) -> String {
     path.rsplit('/')
         .next()
         .unwrap_or(path)
