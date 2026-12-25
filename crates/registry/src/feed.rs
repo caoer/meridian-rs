@@ -2038,7 +2038,10 @@ impl FeedState {
     /// departed prefix's are, and its entries enumerated as a new
     /// directory's. `false`: that does not cover it, and the caller collapses.
     fn rescan_directory(&mut self, rel: &Path, abs: &Path) -> bool {
-        if rel.as_os_str().is_empty() {
+        // The root, or a directory that holds the sentinels: the event a
+        // barrier waits for may be among the folded, and only a collapse
+        // answers that barrier before its deadline.
+        if Path::new(COOKIE_DIR).starts_with(rel) {
             return false;
         }
         if !hideable_prefix(rel) {
@@ -3974,6 +3977,43 @@ mod tests {
             feed.rescan_record(),
             vec![RescanCause::Overflow, RescanCause::MissedEvent]
         );
+    }
+
+    /// Merkle-spec §6.4 ladder: a rescan folded onto the cookie directory, or
+    /// onto `.meridian`, may have swallowed a waiting barrier's sentinel: the
+    /// barrier is answered by that rescan, never by its own deadline.
+    #[test]
+    fn a_rescan_folded_onto_the_cookie_directory_answers_a_waiting_barrier() {
+        for folded in [COOKIE_DIR, ".meridian"] {
+            let watched = tempfile::tempdir().unwrap();
+            let root = watched.path().canonicalize().unwrap();
+            // The sentinel lands outside the watched root, so its event never comes.
+            let elsewhere = tempfile::tempdir().unwrap();
+            let elsewhere = elsewhere.path().canonicalize().unwrap();
+            let feed = WorkspaceFeed::start(&root, fs::stable::FeedGen::default()).unwrap();
+            std::thread::scope(|scope| {
+                let waiting = scope.spawn(|| {
+                    let asked = Instant::now();
+                    let outcome = feed.cookie_barrier(&elsewhere, Duration::from_secs(10));
+                    (outcome, asked.elapsed())
+                });
+                while feed.cookie_written() == 0 && !waiting.is_finished() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let rescan = notify::Event::new(EventKind::Other)
+                    .set_flag(notify::event::Flag::Rescan)
+                    .add_path(root.join(folded));
+                feed.sync.handle_notify_event(&root, "none-", Ok(rescan));
+                let (outcome, waited) = waiting.join().unwrap();
+                eprintln!("rescan on {folded}: barrier waited {waited:?}");
+                assert_eq!(outcome, CookieOutcome::Unproven);
+            });
+            assert_eq!(
+                feed.rescan_record(),
+                vec![RescanCause::Overflow],
+                "{folded}: the rescan answers the barrier, not a CookieTimeout"
+            );
+        }
     }
 
     /// Merkle-spec §6.4 ladder: a rescan that names a directory re-verifies
