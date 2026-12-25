@@ -2017,6 +2017,38 @@ whole-tree requests (`root`, `diff`, `links`, `walk`, `pins`, `sql`, and
 folder-scope or bare `fingerprint`) run the full currency pass and surface Law
 A-3c corpus refusals.
 
+**File-scoped premise verification off the write flock.** A write door carrying
+multiple premises (notably `script` touch-set commits, which mint one premise
+per glob-matched member) pre-verifies file premises UNLOCKED during
+`WriteCacheHandle::refresh` before acquiring `.meridian/write.lock`: it sorts
+premises widest-first, validates premise grammar, captures a filesystem
+watermark plus an `O(1)` `DomainCache::backstop_snapshot` (`instance_id`,
+`leaf_seq`, `pending_losses`, `overlay_scope`, and calibration), and verifies
+each file against live disk (`BackstopSnapshot::trusted_guarded_read` when its
+`StatKey` matches outside the §6.2 racy window, otherwise
+`fs::read_guarded_leaf` + `fs::tree_holds_file`). Only files whose live digest
+equals `BackstopSnapshot::leaf_digest` (settled) and match their premise are
+omitted from `always_check`. Under `.meridian/write.lock`, inside
+`WriteCacheHandle::hold`:
+
+- When `DoorFeed::vouch_for_premises` completes a fresh hold-instant ordered,
+  non-degraded cookie probe right before locking the memo, and `instance_id`,
+  `pending_losses`, `overlay_scope`, and the domain-config `StatKey`s are
+  unchanged, `GuardCurrency::Trusted`, `collisions` is empty, and
+  `DomainCache::changed_paths_since(pre_leaf_seq)` returns the exact changed
+  paths, the door re-verifies only those changed paths (plus `always_check`
+  and `absorbed` targets) — keeping `flock.hold.door` independent of the glob
+  match count with no shared cross-thread vouch state.
+- Otherwise (failed watcher, unwatched directory, unordered FSEvents stream,
+  cookie miss, bare in-process door, or evicted change log), the door
+  re-reads any moved, racy, or uncalibrated files into `GuardedFiles` BEFORE
+  acquiring `Mutex<DomainCache>`, then inside the memo hold verifies
+  `fs::tree_holds_file`, collisions, and `DomainCache::trusts_guarded_read`
+  (re-reading live bytes only on a concurrent race). Unreported edits and
+  parent-directory symlink swaps are still refused under a failed watcher with
+  zero corpus byte reads under `Mutex<DomainCache>` for settled unchanged
+  files.
+
 **Standalone write pre-flight.** `check_write` mints no fingerprint. It loads
 the named file directly from disk as `splice` does and resolves the candidate's
 definitions from disk. It needs neither a resident generation nor a currency

@@ -663,6 +663,18 @@ impl ResidentTree {
             .collect()
     }
 
+    /// Whether `dir` (empty path for the workspace root) is currently a
+    /// directory node in the resident tree. When `has_collisions()` is false
+    /// and a file's parent directory is present here, every ancestor of that
+    /// file is a directory node, so neither `Collision` nor `KindConflict`
+    /// can fire for that file.
+    #[must_use]
+    pub fn has_dir_node(&self, dir: &Path) -> bool {
+        let key = crate::hash_name(dir);
+        let key: Vec<u8> = split_segments(key).join(&b'/');
+        self.nodes.contains_key(&key)
+    }
+
     /// Instrument totals (probe surface): structure counts plus every child
     /// map's monotonic hash-work counters, summed.
     #[must_use]
