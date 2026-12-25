@@ -364,8 +364,18 @@ fn an_outside_key_on_a_run_receipt_is_told_before_the_run_writes_it() {
         rows,
         [
             row(None, OTHER, FileChange::Modified, &["exit"]),
-            row(Some("run:t1".to_owned()), CARD, FileChange::Modified, &["note"]),
-            row(Some("run:t1".to_owned()), OTHER, FileChange::Modified, &["note"]),
+            row(
+                Some("run:t1".to_owned()),
+                CARD,
+                FileChange::Modified,
+                &["note"],
+            ),
+            row(
+                Some("run:t1".to_owned()),
+                OTHER,
+                FileChange::Modified,
+                &["note"],
+            ),
         ]
     );
 }
@@ -422,7 +432,9 @@ fn a_folder_guard_refuses_when_target_edited_outside_with_silent_feed() {
     use wire_serve::guard::{Premise, PremiseValue};
     let world = world();
     let folder = std::path::PathBuf::from("agents/a1");
-    let token = wire_serve::write::scope_token(&world.root, &folder).unwrap();
+    let token = wire_serve::write::scope_token(&world.root, None, Some(&folder))
+        .unwrap()
+        .expect("folder token");
     let guard = vec![Premise {
         scope: Some(folder),
         value: PremiseValue::Token(token),
@@ -450,7 +462,7 @@ fn a_folder_guard_refuses_when_target_edited_outside_with_silent_feed() {
             wire_serve::write::splice(&world.root, Some(plane), &splice_args, &[], Some(supplied))
         })
         .unwrap_err();
-    assert_eq!(err.code, wire::ErrorCode::FingerprintMismatch);
+    assert_eq!(err, ErrorCode::RootMismatch);
 
     let set_args = SpliceSetArgs {
         id: None,
@@ -479,7 +491,7 @@ fn a_folder_guard_refuses_when_target_edited_outside_with_silent_feed() {
             )
         })
         .unwrap_err();
-    assert_eq!(err.code, wire::ErrorCode::FingerprintMismatch);
+    assert_eq!(err, ErrorCode::RootMismatch);
     let disk = std::fs::read_to_string(world.root.0.join(CARD)).unwrap();
     assert!(disk.contains("exit: done") && disk.contains("note: one"));
 }
@@ -522,7 +534,7 @@ fn an_if_root_pin_refuses_when_target_edited_outside_with_silent_feed() {
             wire_serve::write::splice(&world.root, Some(plane), &pin_args, &[], Some(supplied))
         })
         .unwrap_err();
-    assert_eq!(err.code, wire::ErrorCode::RootMismatch);
+    assert_eq!(err, ErrorCode::RootMismatch);
     let target_disk = std::fs::read_to_string(world.root.0.join(OTHER)).unwrap();
     assert_eq!(target_disk, edited_target, "no anchor promoted on refusal");
 }
@@ -565,7 +577,7 @@ fn settled_root_bounds_memo_wait_under_flock() {
             )
         })
         .unwrap_err();
-    assert_eq!(err.code, wire::ErrorCode::WorkspaceBusy);
+    assert_eq!(err, ErrorCode::WorkspaceBusy);
     assert!(
         start.elapsed() < Duration::from_secs(1),
         "bounded by tight deadline, took {:?}",
@@ -601,7 +613,7 @@ fn settled_root_bounds_memo_wait_under_flock() {
             )
         })
         .unwrap_err();
-    assert_eq!(err.code, wire::ErrorCode::WorkspaceBusy);
+    assert_eq!(err, ErrorCode::WorkspaceBusy);
     assert!(
         start.elapsed() >= Duration::from_millis(1800) && start.elapsed() < Duration::from_secs(5),
         "bounded by FLOCKED_MEMO_WAIT, took {:?}",
@@ -730,7 +742,7 @@ fn a_pins_rule_edited_page_tells_outside_edit_first_and_refuses_stale_if_root() 
             wire_serve::write::splice(&world.root, Some(plane), &guarded, &[], Some(supplied))
         })
         .unwrap_err();
-    assert_eq!(err.code, wire::ErrorCode::RootMismatch);
+    assert_eq!(err, ErrorCode::RootMismatch);
     let target_disk = std::fs::read_to_string(world.root.0.join("pins/target.md")).unwrap();
     assert!(
         !target_disk.contains('^'),
@@ -800,7 +812,7 @@ fn take_in_live_removes_a_page_replaced_by_a_symlink_so_if_root_refuses() {
             wire_serve::write::splice(&world.root, Some(plane), &args, &[], Some(supplied))
         })
         .unwrap_err();
-    assert_eq!(err.code, wire::ErrorCode::RootMismatch);
+    assert_eq!(err, ErrorCode::RootMismatch);
 }
 
 /// P3: `EACCES` on `symlink_metadata` must not be mistaken for a deletion by
