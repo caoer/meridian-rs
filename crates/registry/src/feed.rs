@@ -420,8 +420,8 @@ impl FeedSync {
                         });
                     if !folded {
                         self.overflowed(&mut s, event.info().unwrap_or("the watcher's stream"));
-                    } else if s.doubt.is_some() {
-                        self.cookie.notify_all();
+                    } else {
+                        self.answer_parked(&s);
                     }
                     return;
                 }
@@ -460,9 +460,7 @@ impl FeedSync {
                         hints,
                     );
                 }
-                if s.doubt.is_some() {
-                    self.cookie.notify_all();
-                }
+                self.answer_parked(&s);
             }
             Err(err) => {
                 // A watcher error is event loss until proven otherwise.
@@ -579,6 +577,14 @@ impl FeedSync {
         self.cookie_watch_lost.store(true, Ordering::Release);
         s.collapse_from(RescanCause::Overflow, source);
         self.cookie.notify_all();
+    }
+
+    /// Wake the parked barriers when the feed is in doubt: each then answers
+    /// `Unproven` instead of waiting for its own deadline.
+    fn answer_parked(&self, s: &FeedState) {
+        if s.doubt.is_some() {
+            self.cookie.notify_all();
+        }
     }
 
     /// The root watch is gone ([`Self::root_lost`]): collapse once as a
@@ -1432,6 +1438,7 @@ impl WorkspaceFeed {
                         .unwrap_or_else(PoisonError::into_inner);
                     s.collapse(RescanCause::CookieTimeout);
                     s.cookie_timeout_at = Some(Instant::now());
+                    self.sync.answer_parked(&s);
                 }
                 return Err(std::io::Error::other(err));
             }
@@ -1583,6 +1590,7 @@ impl WorkspaceFeed {
                 if doubt_on_timeout {
                     s.collapse(RescanCause::CookieTimeout);
                     s.cookie_timeout_at = Some(Instant::now());
+                    self.sync.answer_parked(&s);
                 }
                 return CookieOutcome::Unproven;
             };
@@ -1608,6 +1616,7 @@ impl WorkspaceFeed {
         for path in paths {
             s.insert(path);
         }
+        self.sync.answer_parked(&s);
     }
 
     /// The suspicious-only trigger door (pre-merge ruling 3): mark a rescan
@@ -1620,6 +1629,7 @@ impl WorkspaceFeed {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         s.collapse(cause);
+        self.sync.answer_parked(&s);
     }
 
     /// Off inotify no directory is unwatched.
@@ -4048,6 +4058,43 @@ mod tests {
                 vec![RescanCause::Overflow],
                 "{folded}: the rescan answers the barrier, not a CookieTimeout"
             );
+        }
+    }
+
+    /// Merkle-spec §6.4: a collapse no event brought, here the backstop's and
+    /// another barrier's own timeout, answers a parked barrier at once.
+    #[test]
+    fn a_collapse_no_event_brought_answers_a_waiting_barrier() {
+        let watched = tempfile::tempdir().unwrap();
+        let root = watched.path().canonicalize().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let elsewhere = elsewhere.path().canonicalize().unwrap();
+        let collapses: [fn(&WorkspaceFeed, &Path); 2] = [
+            |feed, _| feed.rescan(RescanCause::VouchFailure),
+            |feed, elsewhere| {
+                let outcome = feed.cookie_barrier(elsewhere, Duration::from_millis(50));
+                assert_eq!(outcome, CookieOutcome::Unproven);
+            },
+        ];
+        for collapse in collapses {
+            let feed = WorkspaceFeed::start(&root, fs::stable::FeedGen::default()).unwrap();
+            std::thread::scope(|scope| {
+                // The sentinel lands outside the watched root: its event never comes.
+                let waiting = scope.spawn(|| {
+                    let asked = Instant::now();
+                    let outcome = feed.cookie_barrier(&elsewhere, Duration::from_secs(20));
+                    (outcome, asked.elapsed())
+                });
+                while feed.cookie_written() == 0 && !waiting.is_finished() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                // Parked by now, or not yet and then answered without a wake.
+                std::thread::sleep(Duration::from_millis(100));
+                collapse(&feed, &elsewhere);
+                let (outcome, waited) = waiting.join().unwrap();
+                assert_eq!(outcome, CookieOutcome::Unproven);
+                assert!(waited < Duration::from_secs(10), "waited {waited:?}");
+            });
         }
     }
 

@@ -191,6 +191,7 @@ impl WorkspaceFeed {
             s.unwatched
                 .left
                 .retain(|rel, serial| departures.get(rel) != Some(serial));
+            self.sync.answer_parked(&s);
             let state = &s.unwatched;
             *last = seen;
             last.retain(|rel, _| state.now.contains(rel) || state.left.contains_key(rel));
@@ -252,6 +253,7 @@ impl WorkspaceFeed {
             for path in &differ {
                 s.insert(path);
             }
+            self.sync.answer_parked(&s);
         }
     }
 
