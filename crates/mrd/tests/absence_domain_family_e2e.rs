@@ -499,6 +499,9 @@ fn face_status_rolls_the_absence_up_under_its_own_word() {
 #[test]
 fn face_commit_gate_refuses_over_the_measured_absence() {
     let (sb, ws) = absent_cell();
+    // Stage the deletion so the commit itself drops `target.md` (an unstaged
+    // worktree removal leaves `target.md` intact in the git index).
+    git(&ws, &["add", "-u"]);
     let out = sb.run(&ws, &["check", "--commit-gate"]);
     assert_ne!(
         out.status.code(),

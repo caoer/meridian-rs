@@ -777,16 +777,16 @@ fn scoped_and_in_process_lanes_agree_across_edge_cases() {
     assert_eq!(j["commit_gate"]["permits"], false);
     assert_eq!(j["commit_gate"]["gated_interval"], "staged");
 
-    // (f) target present only in the index: `s_gated == i_gated` proves exact
-    //     parity with `assess_in_process` (both check `on_ambient_disk`, so
-    //     both produce the identical staged verdict).
+    // (f) target present only in the index (deleted unstaged on disk): GREEN
+    //     (exit 0, permits: true) in both scoped and whole staged lanes.
     let (out, j) = run_pair("h-idx-only.md");
     assert_eq!(
         out.status.code(),
-        Some(1),
-        "h-idx-only must match in-process lane: {}",
+        Some(0),
+        "h-idx-only must pass when staged target exists in index: {}",
         said(&out)
     );
+    assert_eq!(j["commit_gate"]["permits"], true);
     assert_eq!(j["commit_gate"]["gated_interval"], "staged");
 
     // (g) P2-2 short/alias object spelling: GREEN (exit 0) in both (not false red!)
