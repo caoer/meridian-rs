@@ -4578,18 +4578,24 @@ pub(crate) fn is_lock_error(e: &duckdb::Error) -> bool {
     e.to_string().contains("Conflicting lock")
 }
 
-/// Is this `DuckDB` error its buffer manager refusing memory past the
+/// Is this `DuckDB` error message its buffer manager refusing memory past the
 /// instance's `memory_limit`? Two of its refusals name the block it could
 /// not get ("failed to pin block of size", "could not allocate block of
 /// size"; `standard_buffer_manager.cpp`, v1.5.4), the third the data it
 /// could not allocate ("failed to allocate data of size", a manifest read on
 /// an 82k-page store at 27 MiB and 30 threads; merkle-spec §6.4).
-pub(crate) fn is_memory_limit_error(e: &duckdb::Error) -> bool {
-    let text = e.to_string();
+#[must_use]
+pub fn is_memory_limit_message(text: &str) -> bool {
     text.contains("Out of Memory")
         || text.contains("failed to pin block of size")
         || text.contains("could not allocate block of size")
         || text.contains("failed to allocate data of size")
+}
+
+/// Is this `DuckDB` error its buffer manager refusing memory past the
+/// instance's `memory_limit`?
+pub(crate) fn is_memory_limit_error(e: &duckdb::Error) -> bool {
+    is_memory_limit_message(&e.to_string())
 }
 
 /// Whether a `DuckDB` error indicates missing/incompatible schema objects or
