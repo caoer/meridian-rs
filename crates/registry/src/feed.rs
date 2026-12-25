@@ -89,6 +89,8 @@ use notify::event::{AccessKind, AccessMode, CreateKind, ModifyKind, RemoveKind, 
 use notify::{EventKind, RecursiveMode, Watcher as _};
 
 mod helper;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod unwatched;
 #[cfg(test)]
 pub(crate) use helper::fake;
 
@@ -266,6 +268,10 @@ pub(crate) struct WorkspaceFeed {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     root: PathBuf,
     sync: Arc<FeedSync>,
+    /// What this feed last saw in the directories nobody watches
+    /// ([`unwatched`]).
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    unwatched: unwatched::Looks,
     /// Serials this feed's cookie writes have minted ([`Self::cookie_barrier`]).
     /// The next write carries `fetch_add + 1`; sightings max into
     /// [`FeedState::cookie_seen`].
@@ -381,6 +387,17 @@ impl FeedSync {
         event: notify::Result<notify::Event>,
     ) {
         let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        // Coverage, not a change: kept whichever source feeds.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if let Ok(event) = &event
+            && event.info() == Some(notify::inotify::INOTIFY_UNWATCHED_INFO)
+        {
+            if s.unwatched.set(root, &event.paths) {
+                s.collapse(RescanCause::MissedEvent);
+                self.cookie.notify_all();
+            }
+            return;
+        }
         // One source at a time: while the helper feeds, this stream tells
         // nothing, its errors and rescans included.
         if s.helper {
@@ -439,6 +456,15 @@ impl FeedSync {
                     root.display()
                 );
                 s.last_watcher_error = Some(message);
+                // A directory the watch limit refused is in the unwatched set
+                // already, told ahead of this error: every barrier looks into
+                // it, so nothing outside it is in doubt.
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                if matches!(err.kind, notify::ErrorKind::MaxFilesWatch)
+                    && s.unwatched.covers(root, &err.paths)
+                {
+                    return;
+                }
                 s.collapse(RescanCause::MissedEvent);
                 self.cookie.notify_all();
             }
@@ -868,6 +894,9 @@ struct FeedState {
     /// `MaxFilesWatch` when arming a new directory); surfaced as part of
     /// [`WorkspaceFeed::degraded_cause`] while `incomplete_watch_count() > 0`.
     last_watcher_error: Option<String>,
+    /// The directories no watch covers, as the watcher last told them.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    unwatched: unwatched::Set,
 }
 
 /// Published feed counters (the card's "counter published" receipt, probe
@@ -1047,6 +1076,8 @@ impl WorkspaceFeed {
             }),
             #[cfg(any(target_os = "linux", target_os = "android"))]
             root: workspace.to_path_buf(),
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            unwatched: unwatched::Looks::default(),
             sync,
             cookie_serial: AtomicU64::new(0),
             cookie_token: token,
@@ -1222,8 +1253,10 @@ impl WorkspaceFeed {
     /// ordered event stream; the sentinel is removed when the barrier
     /// returns.
     /// `Seen` proves every captured event before the write is already in
-    /// the dirty set, and that no capture-gap doubt is open — the O(1)
-    /// currency proof. The caller takes and applies the set AFTER a
+    /// the dirty set, that no capture-gap doubt is open, and that what
+    /// changed in a directory no watch covers is in the set too
+    /// (`look_at_unwatched`) — the currency proof, O(1) while every
+    /// directory is watched. The caller takes and applies the set AFTER a
     /// `Seen`, never before, so the applied memo is complete as of the
     /// question.
     ///
@@ -1355,6 +1388,11 @@ impl WorkspaceFeed {
         let waiting = timing::op::phase("cookie.wait");
         let outcome = self.await_sighting(serial, deadline, doubt_on_timeout);
         waiting.stop();
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let outcome = match outcome {
+            CookieOutcome::Seen => self.look_at_unwatched(workspace, &sentinel),
+            other => other,
+        };
         // The sighting reads the path, never the bytes, so removing the
         // sentinel cannot spoil an event still queued for it; a failed
         // removal leaves one file no feed reads again.
@@ -1865,6 +1903,12 @@ impl FeedState {
         if dir_event {
             match new_directory_entries(rel, abs, kind, hints.rearmed) {
                 Ok(entries) => {
+                    // What left while nothing watched raised nothing.
+                    if hints.rearmed {
+                        self.insert_removed_prefix(rel);
+                        self.base.mark_removed_prefix(rel);
+                        self.exclusion.mark_removed_prefix(rel);
+                    }
                     if is_base_candidate(rel) {
                         self.base.mark_dirty(rel);
                     }
