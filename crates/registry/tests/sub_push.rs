@@ -57,7 +57,7 @@ const PUSH_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
 /// Short enough that the R2b gates finish in seconds. The production horizon is
 /// `DEFAULT_SUB_IDLE_WRITE_TIMEOUT` (45 min), which is coupled to D3's
 /// 30-minute client-side drain TTL — see that constant before re-tuning either.
-const SUB_IDLE_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+const SUB_IDLE_WRITE_TIMEOUT: Duration = Duration::from_millis(300);
 
 fn write_ws(root: &Path, files: &[(&str, &str)]) -> PathBuf {
     for (rel, content) in files {
