@@ -480,3 +480,85 @@ fn a_memo_from_before_an_eviction_takes_no_event_and_guards_no_tree() {
     let (head, _) = reg.currency_refresh(&ws, DOOR_COOKIE_TIMEOUT).unwrap();
     assert_eq!(head.0, disk.0, "the published memo's root");
 }
+
+fn run_commit_a(
+    root: &fs::WorkspaceRoot,
+    ws: &Path,
+    sink: &crate::delta_sink::RingSink<'_>,
+    body: &str,
+) {
+    use run::executor::{CommitFacts, DeltaSink as _};
+    let _flock = fs::WriteLock::acquire(root).unwrap();
+    let opened = sink.opening(root).unwrap();
+    let before = fs::load(root, Path::new("a.md")).unwrap();
+    std::fs::write(ws.join("a.md"), body).unwrap();
+    let after = fs::load(root, Path::new("a.md")).unwrap();
+    let fields = std::collections::BTreeMap::new();
+    sink.committed(
+        root,
+        &CommitFacts {
+            page: "a.md",
+            before: &before,
+            after: &after,
+            receipt_path: None,
+            receipt_before: None,
+            root_before: &opened,
+            actor: "run:t1",
+            now: None,
+            fields: &fields,
+        },
+    );
+}
+
+/// A run whose workspace is evicted before its first commit takes the newly
+/// published memo AND the live ring when it first opens, so a subscriber on
+/// the live ring receives the commit once with its run actor rather than as an
+/// actor-less outside change.
+#[test]
+fn a_run_evicted_before_its_first_commit_tells_it_on_the_live_ring() {
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry_in(home.path());
+    let ws = workspace(&reg, home.path(), "a");
+    let root = fs::WorkspaceRoot(ws.clone());
+    let sink = crate::delta_sink::RingSink::new(&reg, &ws);
+    let _ = reg.domain_cache(&ws);
+    reg.rings.lock().unwrap().remove(&ws);
+    reg.evict(std::slice::from_ref(&ws), true);
+    let sub = reg.subscribe(&ws);
+    let (_, seq) = sub.ring().prime(&root, &reg).unwrap();
+    run_commit_a(&root, &ws, &sink, "# A, by the run\n");
+    sub.ring().cycle_now(&root, &reg).unwrap();
+    let frames = sub.ring().frames_after(seq);
+    let actors: Vec<_> = frames.into_iter().map(|f| f.delta.actor).collect();
+    assert_eq!(actors, [Some("run:t1".to_owned())]);
+}
+
+/// An idle reap under a live feed drops the workspace ring while keeping the
+/// published memo. A run that already committed once refreshes its held ring
+/// on the next opening so the commit lands on the new subscriber's live ring.
+#[test]
+fn a_run_whose_ring_was_reaped_after_a_first_commit_tells_the_next_on_the_live_ring() {
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry_in(home.path());
+    let ws = workspace(&reg, home.path(), "a");
+    let root = fs::WorkspaceRoot(ws.clone());
+    let sink = crate::delta_sink::RingSink::new(&reg, &ws);
+    run_commit_a(&root, &ws, &sink, "# A, first\n");
+    assert!(reg.live_feed(&ws).is_some(), "feed stays live across reap");
+    reg.reap(u64::MAX, 0);
+    assert!(
+        !reg.rings.lock().unwrap().contains_key(&ws),
+        "idle reap drops the ring"
+    );
+    assert!(
+        reg.domain_caches.lock().unwrap().contains_key(&ws),
+        "idle reap keeps the memo under a live feed"
+    );
+    let sub = reg.subscribe(&ws);
+    let (_, seq) = sub.ring().prime(&root, &reg).unwrap();
+    run_commit_a(&root, &ws, &sink, "# A, second\n");
+    sub.ring().cycle_now(&root, &reg).unwrap();
+    let frames = sub.ring().frames_after(seq);
+    let actors: Vec<_> = frames.into_iter().map(|f| f.delta.actor).collect();
+    assert_eq!(actors, [Some("run:t1".to_owned())]);
+}
