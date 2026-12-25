@@ -25,6 +25,12 @@ pub trait SeqSink: std::fmt::Debug {
     /// The `seq` this Delta carries. Monotone within one epoch.
     fn allocate(&self, root_before: &Root, root_after: &Root, files: &[DeltaFile]) -> u64;
 
+    /// The files the caller is about to write, with their bytes on disk, before
+    /// the head is settled and before any rename. An implementor that numbers an
+    /// outside change of one of them and mints its frame later takes that
+    /// file's bytes from here: by then the commit has replaced them.
+    fn overwriting(&self, _files: std::collections::BTreeMap<String, Vec<u8>>) {}
+
     /// The committed frame, offered while the caller's write flock is still
     /// held — after every fallible post-commit step, so an offer means the
     /// write path answers this frame to its caller.
