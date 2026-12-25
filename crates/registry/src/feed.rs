@@ -1467,6 +1467,34 @@ impl WorkspaceFeed {
         outcome
     }
 
+    /// Snapshot this feed's vouchability under a single `sync.state` lock so
+    /// callers never observe a TOCTOU split between `in_cookie_holdoff()` and
+    /// `in_doubt()` / `root_lost()`.
+    pub(crate) fn vouch_state(&self) -> VouchProbe {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if self.root_unwatched() {
+            return VouchProbe::NeedsUnquiescedFloor;
+        }
+        let s = self
+            .sync
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if s.cookie_timeout_at
+            .is_some_and(|at| at.elapsed() < s.cookie_holdoff)
+        {
+            return VouchProbe::TransientHoldoff;
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if self.sync.root_lost.load(Ordering::Acquire) {
+            return VouchProbe::NeedsUnquiescedFloor;
+        }
+        if s.doubt.is_some() {
+            return VouchProbe::NeedsUnquiescedFloor;
+        }
+        VouchProbe::Vouched
+    }
+
     /// Pre-quiesce non-collapsing probe (`doubt_on_timeout = false`): classifies
     /// whether this live ordered feed vouches cleanly now, is in transient §6.7
     /// holdoff / probe timeout (refuse before `quiesce` with zero callers held),
@@ -1511,18 +1539,6 @@ impl WorkspaceFeed {
                     VouchProbe::NeedsUnquiescedFloor
                 }
             }
-        }
-    }
-
-    /// Whether the workspace root itself is currently unwatched (inotify only).
-    pub(crate) fn is_root_unwatched(&self) -> bool {
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        {
-            self.root_unwatched()
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        {
-            false
         }
     }
 
@@ -2159,6 +2175,7 @@ impl WorkspaceFeed {
     }
 
     /// Whether the feed has an unabsorbed doubt collapse pending.
+    #[cfg(test)]
     pub(crate) fn in_doubt(&self) -> bool {
         self.sync
             .state

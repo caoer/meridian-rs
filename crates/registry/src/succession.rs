@@ -698,7 +698,7 @@ fn prepare_unquiesced<'a>(
 ) -> Result<
     (
         std::sync::RwLockWriteGuard<'a, ()>,
-        std::collections::HashSet<PathBuf>,
+        crate::registry::PreparedRings,
     ),
     Undrained,
 > {
@@ -743,7 +743,7 @@ fn drain<'a>(
 ) -> Result<std::sync::RwLockWriteGuard<'a, ()>, Undrained> {
     let deadline = Instant::now() + DRAIN_BOUND;
     let background = acquire_background(succession, deadline)?;
-    let empty = std::collections::HashSet::new();
+    let empty = crate::registry::PreparedRings::default();
     drain_quiesced(succession, registry, claimed, primed, background, &empty)
 }
 
@@ -755,7 +755,7 @@ fn drain_quiesced<'a>(
     claimed: &[PathBuf],
     primed: Option<&[PathBuf]>,
     background: std::sync::RwLockWriteGuard<'a, ()>,
-    prewalked: &std::collections::HashSet<PathBuf>,
+    prepared: &crate::registry::PreparedRings,
 ) -> Result<std::sync::RwLockWriteGuard<'a, ()>, Undrained> {
     let deadline = Instant::now() + DRAIN_BOUND;
     // Wake any reads queued behind a bloated cache's execution gate so drain
@@ -783,7 +783,7 @@ fn drain_quiesced<'a>(
     // Flush dirty external changes on every subscribed / un-redialed workspace
     // BEFORE closing push streams so their frames and hook intents land in this
     // ring and the successor receives each ring's final settled watch root.
-    if let Err(why) = registry.flush_subscribed_rings(deadline, prewalked) {
+    if let Err(why) = registry.flush_subscribed_rings(deadline, prepared) {
         timing::say!("registry: pre-handover subscribe flush did not settle ({why})");
         return Err(Undrained::SubscribeFlush);
     }
@@ -1651,11 +1651,19 @@ mod tests {
             "primed": [canonical.display().to_string()],
         })
         .to_string();
+        // Hold an active in-flight request across `grant()`: if quiesce were
+        // raised before refusing the cookie holdoff, `drain` would block for
+        // `DRAIN_BOUND` (5 s) and fail with `Requests(1)` instead of refusing
+        // immediately with `SubscribeFlush`.
+        let _in_flight = succession.enter().expect("enter in-flight request");
+        let started = Instant::now();
         let granted = grant(&succession, &registry, &resident, &req, &|_| {}).unwrap();
+        let elapsed = started.elapsed();
+        drop(_in_flight);
         assert!(matches!(granted, Granted::Kept));
         assert!(
-            !succession.quiescing(),
-            "holdoff refusal must happen before quiesce is raised"
+            elapsed < Duration::from_secs(1),
+            "holdoff refusal must return before quiesce/drain (took {elapsed:?})"
         );
         let mut answer = String::new();
         BufReader::new(&successor).read_line(&mut answer).unwrap();
@@ -1701,22 +1709,36 @@ mod tests {
             .prime_beside(&fs::WorkspaceRoot(can_ok.clone()), &registry)
             .unwrap();
 
+        let ring_unv = registry.ring(&can_unv);
+        let root_before = ring_unv.watch_root();
+        let seq_before = ring_unv.seq();
+
         // Write an external edit on the unvouchable workspace before prep.
         std::fs::write(ws_unvouchable.join("f000.md"), "# 0 edited\n").unwrap();
 
         // Pre-quiesce prep runs the unvouchable floor walk + reconcile outside
-        // `quiesce`, never raising `quiesce`.
-        let prewalked = registry
+        // `quiesce`, never raising `quiesce`, advances the watch baseline, and
+        // records a frame for the edited file.
+        let prepared = registry
             .prepare_subscribed_rings_unquiesced()
             .expect("unvouchable feed prepares outside quiesce");
         assert!(!succession.quiescing());
-        assert!(prewalked.contains(&can_unv));
-        assert!(!prewalked.contains(&can_ok));
+        assert!(prepared.prewalked.contains(&can_unv));
+        assert!(!prepared.prewalked.contains(&can_ok));
+        assert_ne!(
+            ring_unv.watch_root(),
+            root_before,
+            "pre-quiesce prep must advance watch baseline for external edit"
+        );
+        assert!(
+            ring_unv.seq() > seq_before,
+            "pre-quiesce prep must emit a ring frame for f000.md"
+        );
 
         // Quiesced flush then settles both workspaces inside a tight budget
         // without re-walking `can_unv`.
-        let res = registry
-            .flush_subscribed_rings(Instant::now() + Duration::from_millis(200), &prewalked);
+        let res =
+            registry.flush_subscribed_rings(Instant::now() + Duration::from_millis(200), &prepared);
         assert!(
             res.is_ok(),
             "pre-walked unvouchable and healthy workspaces must settle inside tight budget: {res:?}"
@@ -1748,17 +1770,26 @@ mod tests {
         // Standing doubt without cookie holdoff: feed_can_vouch_now must be
         // false (Round 2 row 3), and pre-quiesce prep must classify it as
         // NeedsUnquiescedFloor (not TransientHoldoff) and walk/absorb it
-        // outside quiesce.
+        // outside quiesce. Once absorbed on a healthy watcher, vouchability
+        // is restored so quiesced flush uses the fast vouched path instead of
+        // skipping the cookie barrier.
         feed.rescan(crate::feed::RescanCause::Overflow);
         assert!(
             !registry.feed_can_vouch_now(&canonical),
             "standing doubt must report feed_can_vouch_now == false"
         );
         assert!(!registry.feed_in_cookie_holdoff(&canonical));
-        let prewalked = registry
+        let prepared = registry
             .prepare_subscribed_rings_unquiesced()
             .expect("standing doubt without holdoff walks outside quiesce instead of refusing");
-        assert!(prewalked.contains(&canonical));
+        assert!(
+            registry.feed_can_vouch_now(&canonical),
+            "healthy watcher must regain vouchability once standing doubt is absorbed"
+        );
+        assert!(
+            !prepared.prewalked.contains(&canonical),
+            "restored vouchable workspace should take vouched flush_detect under quiesce"
+        );
 
         // Unwritable `.meridian/cookies` (file where directory is expected):
         // probe must classify NeedsUnquiescedFloor instead of TransientHoldoff.
@@ -1770,10 +1801,10 @@ mod tests {
             registry.probe_subscribed_vouch(&canonical, Duration::from_millis(200)),
             crate::feed::VouchProbe::NeedsUnquiescedFloor
         );
-        let prewalked2 = registry
+        let prepared2 = registry
             .prepare_subscribed_rings_unquiesced()
             .expect("unwritable cookie dir walks outside quiesce");
-        assert!(prewalked2.contains(&canonical));
+        assert!(prepared2.prewalked.contains(&canonical));
     }
 
     #[test]
@@ -1790,14 +1821,135 @@ mod tests {
         let ws_root = fs::WorkspaceRoot(canonical.clone());
         ring.prime_beside(&ws_root, &registry).unwrap();
 
-        // Even with a 1 ns budget that forces `flush_detect` to time out,
-        // `door_observation_as(..., doubt_on_timeout: false)` must never put
-        // the live feed into 60 s §6.7 cookie holdoff.
-        let _ = ring.flush_detect(&ws_root, &registry, Duration::from_nanos(1));
+        // Park the watcher thread after one sighting so the next cookie barrier
+        // in `flush_detect` deterministically times out instead of completing
+        // on fast Linux tmpfs. `door_observation_as(..., doubt_on_timeout: false)`
+        // must fail cleanly without putting the feed into 60 s cookie holdoff.
+        let cache = registry.domain_cache(&canonical);
+        let feed = registry
+            .feed_of(&canonical, &cache)
+            .expect("live feed on warmed workspace");
+        let (announced, resume) = feed.park_after_sightings();
+        assert_eq!(
+            feed.cookie_probe(&canonical, Duration::from_secs(2)),
+            crate::feed::CookieOutcome::Seen
+        );
+        let _ = announced.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let err = ring
+            .flush_detect(&ws_root, &registry, Duration::from_millis(40))
+            .expect_err("parked watcher must force a deterministic cookie timeout");
+        assert_eq!(err.code, wire::ErrorCode::WorkspaceBusy, "{err:?}");
         assert!(
             !registry.feed_in_cookie_holdoff(&canonical),
             "short flush_detect budget must never start a 60 s cookie holdoff"
         );
+        drop(resume);
+        drop(announced);
+    }
+
+    #[test]
+    fn p1_1_prepare_subscribed_rings_returns_err_when_unvouchable_prep_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws_unv");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.md"), "# A\n").unwrap();
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        let (_succession, registry) = resident_in(tmp.path());
+
+        registry.fail_next_watcher_start(&canonical, "injected watch limit");
+        registry.warm_or_build(&canonical).unwrap();
+        let _sub = registry.subscribe(&canonical);
+        let ws_root = fs::WorkspaceRoot(canonical.clone());
+        registry
+            .ring(&canonical)
+            .prime_beside(&ws_root, &registry)
+            .unwrap();
+
+        // Dirty file so prepare_unvouchable_unquiesced must take write.lock.
+        std::fs::write(ws.join("a.md"), "# A edited\n").unwrap();
+        let _held_lock = fs::WriteLock::acquire(&ws_root).expect("hold write.lock");
+
+        let res = registry.prepare_subscribed_rings_unquiesced();
+        assert!(
+            res.is_err(),
+            "failed prepare_unvouchable_unquiesced must refuse before quiesce, got: {res:?}"
+        );
+    }
+
+    #[test]
+    fn p1_2_flush_detect_prewalked_refuses_when_reconcile_cannot_converge() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws_move");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.md"), "# A0\n").unwrap();
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        let (_succession, registry) = resident_in(tmp.path());
+
+        registry.fail_next_watcher_start(&canonical, "injected watch limit");
+        registry.warm_or_build(&canonical).unwrap();
+        let _sub = registry.subscribe(&canonical);
+        let ws_root = fs::WorkspaceRoot(canonical.clone());
+        let ring = registry.ring(&canonical);
+        ring.prime_beside(&ws_root, &registry).unwrap();
+
+        // Advance memo to A1 while watch baseline stays at A0, then move disk
+        // to A2 so reconcile_seen's stage() hits digest mismatch and returns Ok(None).
+        std::fs::write(ws.join("a.md"), "# A1\n").unwrap();
+        let cache = registry.domain_cache(&canonical);
+        registry
+            .door_observation(&canonical, &cache, Duration::from_secs(2))
+            .unwrap();
+        std::fs::write(ws.join("a.md"), "# A2\n").unwrap();
+
+        let err = ring
+            .flush_detect_prewalked(&ws_root, &registry, Duration::from_secs(2))
+            .expect_err("unconverged reconcile_seen must refuse WorkspaceBusy, not return Ok");
+        assert_eq!(err.code, wire::ErrorCode::WorkspaceBusy, "{err:?}");
+    }
+
+    #[test]
+    fn p1_3_flush_detect_and_prewalked_bound_domain_cache_when_memo_held() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws_held");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.md"), "# A\n").unwrap();
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        let (_succession, registry) = resident_in(tmp.path());
+
+        registry.warm_or_build(&canonical).unwrap();
+        let _sub = registry.subscribe(&canonical);
+        let ws_root = fs::WorkspaceRoot(canonical.clone());
+        let ring = registry.ring(&canonical);
+        ring.prime_beside(&ws_root, &registry).unwrap();
+
+        let cache = registry.domain_cache(&canonical);
+        for prewalked in [true, false] {
+            let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+            let cache_bg = Arc::clone(&cache);
+            let holder = std::thread::spawn(move || {
+                let _guard = cache_bg.lock().unwrap();
+                let _ = locked_tx.send(());
+                std::thread::sleep(Duration::from_millis(450));
+            });
+            locked_rx.recv().unwrap();
+
+            let started = Instant::now();
+            let res = if prewalked {
+                ring.flush_detect_prewalked(&ws_root, &registry, Duration::from_millis(80))
+            } else {
+                ring.flush_detect(&ws_root, &registry, Duration::from_millis(80))
+            };
+            let elapsed = started.elapsed();
+            holder.join().unwrap();
+
+            let err = res.expect_err("held memo lock past budget must fail WorkspaceBusy");
+            assert_eq!(err.code, wire::ErrorCode::WorkspaceBusy, "{err:?}");
+            assert!(
+                elapsed < Duration::from_millis(350),
+                "prewalked={prewalked} must abort near 80 ms budget, took {elapsed:?}"
+            );
+        }
     }
 
     #[test]

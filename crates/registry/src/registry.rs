@@ -2285,6 +2285,19 @@ fn resident_update(
     generation
 }
 
+/// Pre-quiesce subscribe preparation sets returned by
+/// [`Registry::prepare_subscribed_rings_unquiesced`].
+#[derive(Debug, Default)]
+pub(crate) struct PreparedRings {
+    /// Unvouchable workspaces whose pre-quiesce walk and reconcile converged;
+    /// settled under `quiesce` via `flush_detect_prewalked` without re-walking.
+    pub(crate) prewalked: std::collections::HashSet<PathBuf>,
+    /// Workspaces that hit a persistent environmental I/O error outside
+    /// `quiesce` (e.g. an unreadable file); skipped under `quiesce` so one
+    /// unprimable workspace does not block succession or re-walk under quiesce.
+    pub(crate) skipped_io: std::collections::HashSet<PathBuf>,
+}
+
 /// Why [`Registry::close_clean_sql_stores`] declined to close open SQL caches
 /// under `quiesce`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3161,9 +3174,8 @@ impl Registry {
     ///   from that pre-quiesce memo and ring with no floor walk under `quiesce`.
     /// - A vouched workspace needs no pre-walk and runs strictly bounded
     ///   `flush_detect` under `quiesce`.
-    pub(crate) fn prepare_subscribed_rings_unquiesced(
-        &self,
-    ) -> Result<std::collections::HashSet<PathBuf>, String> {
+    /// Outcome of [`Self::prepare_subscribed_rings_unquiesced`].
+    pub(crate) fn prepare_subscribed_rings_unquiesced(&self) -> Result<PreparedRings, String> {
         let live: Vec<(PathBuf, Arc<crate::ring::WorkspaceRing>)> = {
             let rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
             rings
@@ -3172,7 +3184,7 @@ impl Registry {
                 .map(|(ws, ring)| (ws.clone(), Arc::clone(ring)))
                 .collect()
         };
-        let mut prewalked = std::collections::HashSet::new();
+        let mut prepared = PreparedRings::default();
         for (ws, ring) in live {
             match self.probe_subscribed_vouch(&ws, DOOR_COOKIE_TIMEOUT) {
                 feed::VouchProbe::Vouched => {}
@@ -3184,20 +3196,44 @@ impl Registry {
                     ));
                 }
                 feed::VouchProbe::NeedsUnquiescedFloor => {
-                    if let Err(e) =
-                        ring.prepare_unvouchable_unquiesced(&fs::WorkspaceRoot(ws.clone()), self)
+                    match ring.prepare_unvouchable_unquiesced(&fs::WorkspaceRoot(ws.clone()), self)
                     {
-                        timing::say!(
-                            "registry: pre-quiesce unvouchable walk failed for {} ({e:?}); \
-                             continuing so quiesced settle runs",
-                            ws.display()
-                        );
+                        Ok(_) => {
+                            // If the pre-walk restored a healthy vouchable feed and a
+                            // trusted memo (e.g. absorbed a standing doubt collapse on
+                            // an otherwise healthy watcher whose cookie dir is writable),
+                            // let quiesced settle take the fast vouched `flush_detect`
+                            // path instead of skipping the cookie barrier.
+                            if self.probe_subscribed_vouch(&ws, DOOR_COOKIE_TIMEOUT)
+                                != feed::VouchProbe::Vouched
+                            {
+                                prepared.prewalked.insert(ws);
+                            }
+                        }
+                        Err(e) if e.code == wire::ErrorCode::WorkspaceBusy => {
+                            return Err(format!(
+                                "subscribed workspace {} pre-quiesce unvouchable walk busy ({}); \
+                                 refusing before quiesce",
+                                ws.display(),
+                                e.message.as_deref().unwrap_or("busy")
+                            ));
+                        }
+                        Err(e) => {
+                            // Persistent environmental I/O error (e.g. an unreadable
+                            // member on one workspace) must not block succession of
+                            // healthy workspaces, nor re-walk under quiesce.
+                            timing::say!(
+                                "registry: pre-quiesce unvouchable walk hit persistent error for \
+                                 {} ({e:?}); skipping quiesced flush (may LOSS)",
+                                ws.display()
+                            );
+                            prepared.skipped_io.insert(ws);
+                        }
                     }
-                    prewalked.insert(ws);
                 }
             }
         }
-        Ok(prewalked)
+        Ok(prepared)
     }
 
     /// Close every open sql cache that no query or compaction currently holds,
@@ -5658,6 +5694,7 @@ impl Registry {
     /// Whether `workspace` currently has a live ordered feed with no unwatched
     /// or lost root, no §6.7 cookie holdoff, and no standing doubt collapse, so
     /// a cookie barrier can vouch without falling to a floor sweep.
+    #[cfg(test)]
     pub(crate) fn feed_can_vouch_now(&self, workspace: &Path) -> bool {
         let feed = {
             let feeds = self.feeds.lock().unwrap_or_else(PoisonError::into_inner);
@@ -5669,11 +5706,7 @@ impl Registry {
         let Some(feed) = feed else {
             return false;
         };
-        self.stream_ordered(Some(&feed))
-            && !feed.is_root_unwatched()
-            && !feed.root_lost()
-            && !feed.in_cookie_holdoff()
-            && !feed.in_doubt()
+        self.stream_ordered(Some(&feed)) && feed.vouch_state() == feed::VouchProbe::Vouched
     }
 
     /// Whether `workspace` currently has a live ordered feed in transient §6.7
@@ -5702,25 +5735,35 @@ impl Registry {
         workspace: &Path,
         timeout: Duration,
     ) -> feed::VouchProbe {
+        let deadline = Instant::now() + timeout;
+        let rem = || deadline.saturating_duration_since(Instant::now());
         let Some((cache, Some(feed))) = self.published_memo(workspace) else {
             return feed::VouchProbe::NeedsUnquiescedFloor;
         };
         if !self.stream_ordered(Some(&feed)) {
             return feed::VouchProbe::NeedsUnquiescedFloor;
         }
-        if feed.in_cookie_holdoff() {
+        // Coordinate with unlocked `feed::apply` in strict lock order
+        // (`apply_gate -> Mutex<DomainCache> -> sync.state`) so a mid-rebaseline
+        // or mid-collapse apply that already called `feed.take()` cannot make
+        // the feed look clean while `memo.guard_currency()` is still `Trusted`.
+        let Ok(apply_guard) = feed.lock_apply(Some(rem())) else {
             return feed::VouchProbe::TransientHoldoff;
+        };
+        let Ok(memo) = fs::lock_within(&cache, Some(rem())) else {
+            return feed::VouchProbe::TransientHoldoff;
+        };
+        let state = feed.vouch_state();
+        if state != feed::VouchProbe::Vouched {
+            return state;
         }
-        if !self.feed_can_vouch_now(workspace) {
-            return feed::VouchProbe::NeedsUnquiescedFloor;
-        }
-        let memo_trusted = cache
-            .try_lock()
-            .is_ok_and(|memo| matches!(memo.guard_currency(), fs::stable::GuardCurrency::Trusted));
+        let memo_trusted = matches!(memo.guard_currency(), fs::stable::GuardCurrency::Trusted);
+        drop(memo);
+        drop(apply_guard);
         if !memo_trusted {
             return feed::VouchProbe::NeedsUnquiescedFloor;
         }
-        feed.probe_vouch_status(workspace, timeout)
+        feed.probe_vouch_status(workspace, rem().max(Duration::from_millis(1)))
     }
 
     /// The write door's §6.1 door-entry observation. Its floor walks the
@@ -7036,7 +7079,7 @@ impl Registry {
     pub(crate) fn flush_subscribed_rings(
         &self,
         deadline: Instant,
-        prewalked: &std::collections::HashSet<PathBuf>,
+        prepared: &PreparedRings,
     ) -> Result<(), String> {
         let live: Vec<(PathBuf, Arc<crate::ring::WorkspaceRing>)> = {
             let rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
@@ -7047,12 +7090,15 @@ impl Registry {
                 .collect()
         };
         for (ws, ring) in live {
+            if prepared.skipped_io.contains(&ws) {
+                continue;
+            }
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
                 return Err("flushing subscribed workspace changes".to_owned());
             }
             let ws_root = fs::WorkspaceRoot(ws.clone());
-            let res = if prewalked.contains(&ws) {
+            let res = if prepared.prewalked.contains(&ws) {
                 ring.flush_detect_prewalked(&ws_root, self, rem)
             } else {
                 ring.flush_detect(&ws_root, self, rem)
