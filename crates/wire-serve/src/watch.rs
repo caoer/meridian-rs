@@ -47,12 +47,14 @@ use wire::{DeltaFile, DeltaFrame, ErrorBody, FileChange, NodeRev, Overflow, Path
 
 use crate::ring::RootRing;
 
-/// § A.9: the file-enumeration bound one frame may carry. Sized against the
-/// measured r3-f9 storm: ≈158 chars per rendered row, a ≈25k-token consumer
-/// cap ≈ 630 rows per drain — 128 rows per frame keeps several frames
-/// deliverable in one drain. Rows past the bound (deterministic order: cause
+/// § A.9: the file-enumeration bound one frame may carry. Sized so that a
+/// sweep merge into a corpus root is named whole: on devstation-nyc-1 the
+/// merges of a day changed 132 files at the median and 637 at most, and a
+/// listed row is about 270 bytes of JSON, so a full frame is about 280 kB. An
+/// overflow costs every consumer a full pass. What one consumer shows of a
+/// frame is its own bound. Rows past the bound (deterministic order: cause
 /// first, then path-sorted) drop into `overflow.dropped`.
-pub const MAX_DELTA_FILES: usize = 128;
+pub const MAX_DELTA_FILES: usize = 1024;
 
 /// The world at the ring tip: the watcher's baseline + its folded root +
 /// the effective scope the baseline was taken under (§ A.9 re-scope
