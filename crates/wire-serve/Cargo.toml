@@ -78,6 +78,8 @@ libc = "0.2"
 notify = { workspace = true }
 
 [dev-dependencies]
+# opt-in fs dir-fsync observer for memo-hold regression tests
+fs = { workspace = true, features = ["test-hooks"] }
 # canonical reaction receipt assertion
 effects = { workspace = true }
 # fixture addresses for the lock gate tests

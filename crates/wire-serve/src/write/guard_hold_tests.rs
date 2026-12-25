@@ -605,3 +605,187 @@ fn no_door_waits_past_its_budget_for_the_memo() {
         assert_eq!(litter, 0, "{door}: a refused write leaves no temp");
     }
 }
+
+/// Assert that `run` performs exactly `expected_dirs` parent-dir fsyncs, all
+/// AFTER `Mutex<DomainCache>` is released and WHILE `.meridian/write.lock` is
+/// still held.
+fn assert_dir_fsyncs_off_memo_under_flock(
+    door: &str,
+    root: &fs::WorkspaceRoot,
+    cache: &WriteCache,
+    expected_dirs: usize,
+    run: impl FnOnce(),
+) {
+    let synced = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
+    let memo_held = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flock_missing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    let synced_h = Arc::clone(&synced);
+    let memo_held_h = Arc::clone(&memo_held);
+    let flock_missing_h = Arc::clone(&flock_missing);
+    let cache_h = Arc::clone(cache);
+    let root_h = root.clone();
+
+    fs::with_on_fsync_dir(
+        move |dir| {
+            synced_h.lock().unwrap().push(dir.to_path_buf());
+            if cache_h.try_lock().is_err() {
+                memo_held_h.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            if !matches!(
+                fs::WriteLock::acquire(&root_h),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+            ) {
+                flock_missing_h.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        },
+        run,
+    );
+
+    let dirs = synced.lock().unwrap();
+    assert!(
+        !memo_held.load(std::sync::atomic::Ordering::SeqCst),
+        "{door}: fsync_dir ran while Mutex<DomainCache> was held (synced {dirs:?})"
+    );
+    assert!(
+        !flock_missing.load(std::sync::atomic::Ordering::SeqCst),
+        "{door}: fsync_dir ran without .meridian/write.lock held (synced {dirs:?})"
+    );
+    assert_eq!(
+        dirs.len(),
+        expected_dirs,
+        "{door}: expected {expected_dirs} deduplicated dir fsync(s), got {dirs:?}"
+    );
+}
+
+/// PR 558 review row 7: no write door may fsync parent directories while
+/// holding `Mutex<DomainCache>` (the shared resident memo). Deduplicated
+/// parent-dir fsyncs must still run after `close_hold` releases the memo,
+/// while `.meridian/write.lock` is still held, before the door returns.
+#[test]
+fn write_doors_do_not_fsync_dirs_while_holding_memo() {
+    let (_dir, root, cache) = ws();
+    std::fs::create_dir_all(root.0.join("area2")).expect("mkdir area2");
+    std::fs::write(root.0.join("area/third.md"), READ).expect("seed third");
+    std::fs::write(root.0.join("area2/a.md"), READ).expect("seed a");
+    std::fs::write(root.0.join("area2/b.md"), READ).expect("seed b");
+    std::fs::write(root.0.join("area/receipt.md"), "# Receipts\n").expect("seed receipt");
+    let head = {
+        let mut memo = cache.lock().unwrap();
+        memo.root(&root).expect("seed");
+        memo.overlay_root().expect("root")
+    };
+    let observe = || Ok(head.clone());
+    let resident = || {
+        Some(ResidentDoor {
+            cache: &cache,
+            observe: &observe,
+            sql_world: None,
+            feed: None,
+        })
+    };
+
+    // 1. splice_set: 4 members across 2 dirs + receipt in dir 1 => 2 unique dir fsyncs.
+    let forced = |rel: &str| SpliceFile {
+        path: Path(rel.into()),
+        edits: edits(),
+        plan_edits: Vec::new(),
+    };
+    let set = SpliceSetArgs {
+        id: None,
+        files: vec![
+            forced("area/target.md"),
+            forced("area/second.md"),
+            forced("area2/a.md"),
+            forced("area2/b.md"),
+        ],
+        origin: Origin::Wire,
+        actor: None,
+        now: None,
+        receipt: Some(wire::ReceiptAddr {
+            path: Path("area/receipt.md".into()),
+            anchor: "r-000001".into(),
+        }),
+        if_root: None,
+        premises: Vec::new(),
+        dry: false,
+        force: true,
+    };
+    assert_dir_fsyncs_off_memo_under_flock("splice_set", &root, &cache, 2, || {
+        splice_set_with_cache(&root, None, &set, &[], resident()).expect("splice_set");
+    });
+
+    // 2. splice (commit-only lock): 1 content file => 1 dir fsync.
+    let mut sp = args(Premise {
+        scope: None,
+        value: PremiseValue::Absent,
+    });
+    sp.premises.clear();
+    sp.force = true;
+    sp.path = Path("area/third.md".into());
+    assert_dir_fsyncs_off_memo_under_flock("splice", &root, &cache, 1, || {
+        splice(&root, None, &sp, &[], resident()).expect("splice");
+    });
+
+    // 3. create: 1 newborn file => 1 dir fsync.
+    let birth = CreateArgs {
+        id: None,
+        path: Path("area/born.md".into()),
+        body: "# Born\n".into(),
+        actor: None,
+        now: None,
+        if_root: None,
+        dry: false,
+        fields: BTreeMap::default(),
+        props: BTreeMap::default(),
+    };
+    assert_dir_fsyncs_off_memo_under_flock("create", &root, &cache, 1, || {
+        create_with_cache(&root, None, &birth, &[], resident()).expect("create");
+    });
+
+    // 4. lock_write: 1 file => 1 dir fsync.
+    let born_path = Path("area/born.md".into());
+    let rev = wire::NodeRev(
+        crate::load_doc(&root, &born_path)
+            .expect("load born")
+            .root
+            .node_rev
+            .0
+            .clone(),
+    );
+    let pins = LockWriteArgs {
+        id: None,
+        path: born_path.clone(),
+        lock: lock::Lock::new(),
+        actor: None,
+        now: None,
+        if_root: None,
+        if_file_rev: rev,
+        dry: false,
+    };
+    assert_dir_fsyncs_off_memo_under_flock("lock_write", &root, &cache, 1, || {
+        lock_write_with_cache(&root, None, &pins, resident()).expect("lock_write");
+    });
+
+    // 5. remove: 1 file => 1 dir fsync.
+    let rev_after = wire::NodeRev(
+        crate::load_doc(&root, &born_path)
+            .expect("load born after lock")
+            .root
+            .node_rev
+            .0
+            .clone(),
+    );
+    let death = RemoveArgs {
+        id: None,
+        path: born_path,
+        if_file_rev: Some(rev_after),
+        actor: None,
+        now: None,
+        if_root: None,
+        dry: false,
+    };
+    assert_dir_fsyncs_off_memo_under_flock("remove", &root, &cache, 1, || {
+        remove_with_guard(&root, None, &death, &[], resident(), None).expect("remove");
+    });
+}

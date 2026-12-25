@@ -7631,6 +7631,8 @@ fn fsync_dir(dir: &Path) {
     if dir.as_os_str().is_empty() {
         return;
     }
+    #[cfg(any(test, feature = "test-hooks"))]
+    run_on_fsync_dir(dir);
     if let Err(e) = honest_sync_path(dir) {
         timing::say!("fs: dir sync failed after commit on {}: {e}", dir.display());
     }
@@ -7672,6 +7674,40 @@ pub fn honest_sync_path(path: &Path) -> io::Result<()> {
         return Err(err);
     }
     honest_sync(&File::open(path)?)
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+type DirFsyncHook = Box<dyn FnMut(&Path)>;
+
+#[cfg(any(test, feature = "test-hooks"))]
+thread_local! {
+    static ON_FSYNC_DIR: std::cell::RefCell<Option<DirFsyncHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+fn run_on_fsync_dir(dir: &Path) {
+    ON_FSYNC_DIR.with(|cell| {
+        if let Some(hook) = cell.borrow_mut().as_mut() {
+            hook(dir);
+        }
+    });
+}
+
+/// Run `body` with `hook` invoked on each parent-directory `fsync_dir` call on
+/// this thread, clearing the slot even on panic. Available only under `test`
+/// or the opt-in `test-hooks` dev-dependency feature.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn with_on_fsync_dir<T>(hook: impl FnMut(&Path) + 'static, body: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            ON_FSYNC_DIR.with(|cell| *cell.borrow_mut() = None);
+        }
+    }
+    let _reset = Reset;
+    ON_FSYNC_DIR.with(|cell| *cell.borrow_mut() = Some(Box::new(hook)));
+    body()
 }
 
 #[cfg(test)]
@@ -9587,6 +9623,61 @@ mod tests {
             "parent dir fsync after visible unlink must not fail remove_file: {res:?}"
         );
         assert!(!dir.path().join(content_rel()).exists());
+    }
+
+    /// PR 558 review row 7: `StagedSet::commit` must deduplicate parent
+    /// directory fsyncs across all renamed members and the receipt instead of
+    /// issuing one `fsync_dir` per member.
+    #[test]
+    fn staged_set_commit_deduplicates_parent_dir_fsyncs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = WorkspaceRoot(dir.path().to_path_buf());
+        fs::create_dir_all(dir.path().join("notes")).unwrap();
+        fs::create_dir_all(dir.path().join("other")).unwrap();
+
+        let mut rels = Vec::new();
+        for i in 0..4 {
+            let rel = PathBuf::from(format!("notes/m{i}.md"));
+            fs::write(dir.path().join(&rel), PLAN_S0).unwrap();
+            rels.push(rel);
+        }
+        for i in 0..2 {
+            let rel = PathBuf::from(format!("other/m{i}.md"));
+            fs::write(dir.path().join(&rel), PLAN_S0).unwrap();
+            rels.push(rel);
+        }
+        let receipt_rel = PathBuf::from("notes/receipt.md");
+        fs::write(dir.path().join(&receipt_rel), "# Log\n").unwrap();
+
+        let owned: Vec<(model::ValidatedBatch, model::CandidateDocument)> = rels
+            .iter()
+            .map(|_| {
+                let vb = validated(None);
+                let cand = candidate(&vb);
+                (vb, cand)
+            })
+            .collect();
+        let members = set_members(&rels, &owned);
+        let append = model::ReceiptAppend {
+            span: model::ByteSpan { start: 6, end: 6 },
+            text: "- ok\n".into(),
+        };
+        let staged = stage_set(&root, &members, Some((&receipt_rel, &append))).unwrap();
+
+        let synced = std::sync::Arc::new(std::sync::Mutex::new(Vec::<PathBuf>::new()));
+        let synced_hook = std::sync::Arc::clone(&synced);
+        super::with_on_fsync_dir(
+            move |p| synced_hook.lock().unwrap().push(p.to_path_buf()),
+            || staged.commit(),
+        )
+        .unwrap();
+
+        let dirs = synced.lock().unwrap();
+        assert_eq!(
+            dirs.len(),
+            2,
+            "6 members + 1 receipt across 2 dirs must fsync each unique parent dir once, got {dirs:?}"
+        );
     }
 
     /// Run `body` with `hook` invoked right before each OS rename on this

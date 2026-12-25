@@ -11,6 +11,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Opt-in test hooks (dev-dependency only; zero production code when off).
+test-hooks = []
+
 [dependencies]
 model = { workspace = true }
 syntax = { workspace = true }
