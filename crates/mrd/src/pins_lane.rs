@@ -134,27 +134,18 @@ impl DaemonSession {
         required_caps: &[&str],
     ) -> Option<(Self, PathBuf)> {
         let repo = git::Repo::at(workspace);
-        let (Ok(top), Ok(worktrees)) = (repo.top_level(), repo.worktrees()) else {
-            return None;
-        };
+        let top = repo.top_level().ok()?;
+        let worktrees = repo.worktrees().ok()?;
         let canonical = |path: &Path| workspace::canonicalize(path).ok();
         // The workspace may sit below the top level of its checkout; its
         // counterpart sits at the same place in the other one.
-        let Some(below) =
-            canonical(&top).and_then(|top| workspace.strip_prefix(top).ok().map(Path::to_path_buf))
-        else {
-            return None;
-        };
-        let Some(checkout) = worktrees
+        let top = canonical(&top)?;
+        let below = workspace.strip_prefix(top).ok()?;
+        let checkout = worktrees
             .iter()
-            .filter_map(|worktree| canonical(&worktree.join(&below)))
-            .find(|path| path != workspace && held.contains(path))
-        else {
-            return None;
-        };
-        let Ok(client) = Client::from_default() else {
-            return None;
-        };
+            .filter_map(|worktree| canonical(&worktree.join(below)))
+            .find(|path| path != workspace && held.contains(path))?;
+        let client = Client::from_default().ok()?;
         let socket = client.socket_path();
         Self::connect_additional(socket, &checkout, required_caps)
             .map(|session| (session, checkout))
