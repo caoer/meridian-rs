@@ -1677,8 +1677,8 @@ impl WorkspaceRing {
             let overlay = timing::op::phase("write.head.root");
             let overlay_root = memo.overlay_root();
             overlay.stop();
-            let head = overlay_root
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::WouldBlock, e))?;
+            let head =
+                overlay_root.map_err(|e| std::io::Error::new(std::io::ErrorKind::WouldBlock, e))?;
             memo.mark_overlay_moves();
             let behind = settle_behind(&memo, &head, baseline, force_whole)?;
             (head, behind)
