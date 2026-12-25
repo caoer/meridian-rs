@@ -300,6 +300,7 @@ fn both(owning: &mut Conn, leased: &mut Conn, request: &Value) -> (Value, Value)
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn a_subscribed_workspace_sheds_to_the_host_limit_and_every_door_serves_the_eager_answer() {
     let tmp = TempDir::new().unwrap();
     let files = files();
@@ -384,6 +385,7 @@ fn a_subscribed_workspace_sheds_to_the_host_limit_and_every_door_serves_the_eage
         WarmOutcome::Built { docs: 1 },
         "a one-member edit re-publishes that member over the resident generation's slots"
     );
+    owning.registry().warm_or_build(&canonical).unwrap();
     let moved = json!({"id": 10, "op": "read", "path": "m003.md"});
     let (want, got) = both(&mut plain, &mut shed, &moved);
     assert_eq!(want["ok"], json!(true), "{want}");

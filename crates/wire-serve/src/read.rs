@@ -647,6 +647,219 @@ pub fn page_decorations_in(
     )
 }
 
+/// Outcome of decorating a named `read` from a live on-disk document without
+/// rebuilding the resident corpus generation.
+#[derive(Debug)]
+pub enum DiskDecorations {
+    /// Claim-link decorations computed from `doc` and live target bytes on disk
+    /// (or empty when `doc` carries no decoratable links or lies outside the
+    /// hash domain).
+    Ready(Decorations),
+    /// An ambient pin or matching link is unresolved in `index`, or a target
+    /// could not be safely served from disk (deleted, non-UTF-8, symlinked, or
+    /// frontmatter aliases changed); caller must fall through to the full pass.
+    Fallback,
+}
+
+/// Resolve every `[[target#^handle]]` link in `links` that addresses
+/// `target_path`, returning `None` when an ambient link is unresolved in
+/// `index` (so a newly created or renamed file could now resolve it).
+fn disk_claimed_links<'a>(
+    index: &model::CorpusIndex,
+    names: &dyn model::catalog::NameCorpus,
+    mounts: &addr::MountSet,
+    path: &str,
+    target_path: &str,
+    handle: &str,
+    links: &'a [(&'a String, &'a String)],
+) -> Option<Vec<&'a (&'a String, &'a String)>> {
+    let mut claimed = Vec::new();
+    for link @ (target, block) in links {
+        if **block != handle {
+            continue;
+        }
+        if target.is_empty() {
+            if target_path == path {
+                claimed.push(link);
+            }
+            continue;
+        }
+        match index.resolve_ref(target, path, names, mounts) {
+            model::RefResolution::Ambient(resolved) if resolved == target_path => {
+                claimed.push(link);
+            }
+            model::RefResolution::NotFound { root: None, .. } => return None,
+            _ => {}
+        }
+    }
+    Some(claimed)
+}
+
+/// [`page_decorations_in`] for a named `read` served directly from disk
+/// without waiting for a corpus rebuild (`node-rev-merkle-spec.md` §6.7).
+///
+/// - When `doc` carries no valid `meridian-lock` block or no `[[target#^block]]`
+///   links, returns [`DiskDecorations::Ready`] with empty decorations without
+///   consulting `in_hash_domain` or any target.
+/// - `in_hash_domain` determines whether `path` is a hash-domain member (so a
+///   newly created in-domain page colours its pins while an out-of-domain page
+///   stays undecorated).
+/// - Self-pins (`target_path == path.0`) are always classified against `doc`
+///   (the live on-disk document).
+/// - Ambient targets in other files are supplied by `with_target`: returning
+///   `Ok(true)` means the target was lent to `classify`, `Ok(false)` requests
+///   [`DiskDecorations::Fallback`], and `Err(err)` surfaces a wire fault.
+///
+/// # Errors
+/// Propagates `in_hash_domain` or `with_target` wire faults.
+pub fn page_decorations_on_disk(
+    index: &model::CorpusIndex,
+    catalog: &dyn model::catalog::DocumentCatalog,
+    path: &Path,
+    doc: &model::Document,
+    in_hash_domain: impl FnOnce() -> Result<bool, Box<ErrorBody>>,
+    mut with_target: impl FnMut(
+        &str,
+        &mut dyn FnMut(Option<&model::Document>),
+    ) -> Result<bool, Box<ErrorBody>>,
+) -> Result<DiskDecorations, Box<ErrorBody>> {
+    let Ok(Some(found)) = lock::find(doc) else {
+        return Ok(DiskDecorations::Ready(Decorations::new()));
+    };
+    let mut links: Vec<(&String, &String)> = Vec::new();
+    collect_links(&doc.root, &mut links);
+    if links.is_empty() || !in_hash_domain()? {
+        return Ok(DiskDecorations::Ready(Decorations::new()));
+    }
+
+    let names = model::catalog::RootedCatalog::ambient(catalog);
+    let mounts = addr::MountSet::default();
+    let mut out = Decorations::new();
+    for pin in &found.lock.pins {
+        let Some((selector, handle, digest)) = pin_decoration_parts(pin) else {
+            continue;
+        };
+        if !links.iter().any(|(_, block)| **block == handle) {
+            continue;
+        }
+        let target_path = if pin.object.is_empty() {
+            path.0.clone()
+        } else {
+            match index.resolve_ref(&pin.object, &path.0, &names, &mounts) {
+                model::RefResolution::Ambient(resolved) => resolved,
+                model::RefResolution::NotFound { root: None, .. } => {
+                    return Ok(DiskDecorations::Fallback);
+                }
+                model::RefResolution::Rooted { .. }
+                | model::RefResolution::Unmounted(_)
+                | model::RefResolution::PathUnseeable { .. }
+                | model::RefResolution::NotFound { root: Some(_), .. }
+                | model::RefResolution::Malformed(_) => continue,
+            }
+        };
+        let Some(claimed) = disk_claimed_links(
+            index,
+            &names,
+            &mounts,
+            &path.0,
+            &target_path,
+            &handle,
+            &links,
+        ) else {
+            return Ok(DiskDecorations::Fallback);
+        };
+        if claimed.is_empty() {
+            continue;
+        }
+        let mut color = None;
+        if target_path == path.0 {
+            color = Some(model::selector::classify_pin(
+                &selector,
+                &pin.fingerprint,
+                Some(doc),
+            ));
+        } else {
+            let handled = with_target(&target_path, &mut |target: Option<&model::Document>| {
+                color = Some(model::selector::classify_pin(
+                    &selector,
+                    &pin.fingerprint,
+                    target,
+                ));
+            })?;
+            if !handled {
+                return Ok(DiskDecorations::Fallback);
+            }
+        }
+        let Some(token) =
+            color.and_then(|color| syntax::fp_token(model::selector::color_tone(&color), &digest))
+        else {
+            continue;
+        };
+        for (target, block) in claimed {
+            out.insert(
+                ClaimLink {
+                    target: (*target).clone(),
+                    block: (*block).clone(),
+                },
+                token.clone(),
+            );
+        }
+    }
+    Ok(DiskDecorations::Ready(out))
+}
+
+/// Extract `(selector, promoted_handle, digest)` for a lock pin that can
+/// decorate a `[[page#^block]]` claim link; `None` for property pins,
+/// whole-body pins, unsluggable handles, or malformed fingerprints.
+fn pin_decoration_parts(
+    pin: &lock::PinEntry,
+) -> Option<(model::selector::Selector, String, String)> {
+    let lock::Selector::Path(segments) = &pin.selector else {
+        // The `properties` arm claims frontmatter keys: `Selector` has no
+        // member for that, and frontmatter carries no `[[page#^block]]`
+        // link to decorate — nothing to colour.
+        return None;
+    };
+    if segments.is_empty() {
+        return None; // `path: []` is the whole body — no block handle to decorate
+    }
+    // The anchor form: a path array whose sole element is a `^id`, decoded
+    // exactly as `write::pin_row` encodes it. A mixed array is refused at
+    // the write door, so a `^`-leading element inside a longer chain never
+    // reaches this face. Heading segments are read through the R4
+    // occurrence spelling (`"Dup#2"` → `n: Some(2)`), the same door the
+    // walk plane uses.
+    let selector = match segments.as_slice() {
+        [only] if only.starts_with('^') => model::selector::Selector::Block(only[1..].to_string()),
+        _ => model::selector::Selector::Heading(
+            segments
+                .iter()
+                .map(|seg| {
+                    let (h, n) = lock::parse_occurrence(seg);
+                    model::HpathSeg {
+                        h: h.to_string(),
+                        n,
+                    }
+                })
+                .collect(),
+        ),
+    };
+    // The handle a pin's target carries: for a section pin, the id the
+    // promotion mints from the heading title and occurrence — computed by
+    // the same owner ([`crate::write::occurrence_slug`]), so a decoration
+    // keys on what id promotion actually wrote. An anchor pin is its own
+    // handle.
+    let handle = match &selector {
+        model::selector::Selector::Block(id) => Some(id.clone()),
+        model::selector::Selector::Heading(segs) => segs
+            .last()
+            .and_then(|s| crate::write::occurrence_slug(&s.h, s.n).ok()),
+        _ => None,
+    }?;
+    let digest = model::fingerprint::parse_fingerprint(&pin.fingerprint)?.digest;
+    Some((selector, handle, digest))
+}
+
 /// Ambient pin targets a composed `read` of `doc` depends on for claim-link
 /// colouring: `Some(targets)` lists every distinct workspace-relative target
 /// path (excluding `path` itself) whose document [`page_decorations_in`] can
@@ -720,60 +933,11 @@ fn decorate<E>(
     let mut links: Vec<(&String, &String)> = Vec::new();
     collect_links(&doc.root, &mut links);
     for pin in &found.lock.pins {
-        let lock::Selector::Path(segments) = &pin.selector else {
-            // The `properties` arm claims frontmatter keys: `Selector` has no
-            // member for that, and frontmatter carries no `[[page#^block]]`
-            // link to decorate — nothing to colour.
+        let Some((selector, handle, digest)) = pin_decoration_parts(pin) else {
             continue;
         };
-        if segments.is_empty() {
-            continue; // `path: []` is the whole body — no block handle to decorate
-        }
         let Some(target_path) = resolve_page(index, names, &pin.object, path) else {
             continue;
-        };
-        // The anchor form: a path array whose sole element is a `^id`, decoded
-        // exactly as `write::pin_row` encodes it. A mixed array is refused at
-        // the write door, so a `^`-leading element inside a longer chain never
-        // reaches this face. Heading segments are read through the R4
-        // occurrence spelling (`"Dup#2"` → `n: Some(2)`), the same door the
-        // walk plane uses.
-        let selector = match segments.as_slice() {
-            [only] if only.starts_with('^') => {
-                model::selector::Selector::Block(only[1..].to_string())
-            }
-            _ => model::selector::Selector::Heading(
-                segments
-                    .iter()
-                    .map(|seg| {
-                        let (h, n) = lock::parse_occurrence(seg);
-                        model::HpathSeg {
-                            h: h.to_string(),
-                            n,
-                        }
-                    })
-                    .collect(),
-            ),
-        };
-        // The handle a pin's target carries: for a section pin, the id the
-        // promotion mints from the heading title and occurrence — computed by
-        // the same owner ([`crate::write::occurrence_slug`]), so a decoration
-        // keys on what id promotion actually wrote. An anchor pin is its own
-        // handle.
-        let handle = match &selector {
-            model::selector::Selector::Block(id) => Some(id.clone()),
-            model::selector::Selector::Heading(segs) => segs
-                .last()
-                .and_then(|s| crate::write::occurrence_slug(&s.h, s.n).ok()),
-            _ => None,
-        };
-        let Some(handle) = handle else {
-            continue;
-        };
-        let Some(digest) =
-            model::fingerprint::parse_fingerprint(&pin.fingerprint).map(|p| p.digest)
-        else {
-            continue; // Malformed: no digest exists to show
         };
         // The links this pin can colour. A pin no link addresses borrows no
         // target: its colour would decorate nothing.

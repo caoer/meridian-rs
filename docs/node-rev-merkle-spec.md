@@ -1753,30 +1753,56 @@ already covers the document.
 **Named reads depend on the named record.** A request that names one record
 depends on that record's bytes (and, for `read`, the bytes of the records its
 lock block pins) rather than a whole-tree currency pass (ruling C1). When a
-warm workspace holds a resident generation, a named-document read (`toc`,
-`cat`, `extract`, `read`) checks the named document and `meridian/domain.md`
-directly against `engine.leaves` on disk (falling through whenever a legacy
-`mdfs_config.yaml` is present on disk) without waiting on the memo, a warm
-flight, or the whole-tree currency pass — even when the feed is in doubt or
-guard currency is not `Trusted`. `cat`, `extract`, and `toc` colour no pins
-and never inspect other records; `read` also checks every ambient pin target in
-the record's lock block against `engine.leaves` on disk (falling through if any
-target moved, was renamed or deleted, or is unresolved in `engine.index`). When
-the checks match byte-for-byte (regular files with no symlink ancestors), the
-read serves immediately from the resident generation (kicking a single-flight
-background warm if a large batch is pending on the live feed) and stamps the
-workspace chain's current head root (from the workspace memo or its lock-free
-mirror, falling back to `engine.at_fingerprint`), so a guarded `put` after a
-`read` following an acknowledged write elsewhere commits and re-reading cures a
-conflict. A file-scope `fingerprint {scope}` mint (`fs::file_scope_token`)
-likewise computes its token directly from that file's settled bytes and the
-domain config's version without acquiring the workspace memo lock or running a
-whole-tree pass, producing a token byte-identical to `DomainCache::scope_token`;
-folder-scope and bare root mints stay on the whole-tree pass. A reader or
-file-scope minter of a matching record does not pay for or learn of an
-unrelated moved or unreadable file elsewhere in the tree; whole-tree requests
-(`root`, `diff`, `links`, `walk`, `pins`, `sql`, and folder-scope or bare
-`fingerprint`) run the full currency pass and surface Law A-3c corpus refusals.
+warm workspace holds a resident generation, the workspace directory still
+exists on disk, and `meridian/domain.md` still matches `engine.leaves` (with
+no legacy `mdfs_config.yaml` present on disk), a named-document read (`toc`,
+`cat`, `extract`, `read`) **first** samples the workspace chain's current head
+root (from the workspace memo via `try_lock`, else its lock-free mirror,
+falling back to `engine.at_fingerprint`; kicking a single-flight background
+warm when a large batch is pending on the live feed and no rebuild is active)
+**before** reading any file bytes from disk. Sampling the head before the
+bytes forbids serving an older body under a newer root, so a guarded `put`
+carrying that root can never overwrite a concurrent write. The read then takes
+one of two zero-rebuild paths without waiting on the memo, a warm flight, or
+the whole-tree currency pass — even when the feed is in doubt or guard
+currency is not `Trusted`:
+
+- **Resident hit (`read.last_vouched`):** when the named document is a regular
+  file with no symlink ancestors matching `engine.leaves[rel]` byte-for-byte
+  and — for `read` (`NamedReadPins::CheckTargets`) — every ambient pin target
+  in its lock block also matches `engine.leaves` on disk, the read serves
+  immediately from the resident generation with zero disk parse.
+- **Single-file disk serve (`read.named_disk`):** when the named document
+  moved, appeared (new in-domain or out-of-domain file), or was removed on
+  disk relative to `engine.leaves` — or when a resolved ambient pin target for
+  `read` moved on disk — the read loads and parses that one file directly from
+  disk (returning the exact per-file `file_not_found`, `invalid_utf8`, or
+  folder `io_error` frame on miss/fault), computing `file_rev`, `node_rev`,
+  `sec_rev`, `prop_rev`, and section `fp1.…` tokens from the live bytes and
+  stamping the pre-sampled chain head root (`wire-contract.md` § A.3). For
+  `read`, if the parsed document carries both a `meridian-lock` block and
+  `[[target#^block]]` links, it checks hash-domain membership for paths absent
+  from `engine.leaves` (so newly created in-domain pages colour their pins and
+  out-of-domain pages stay undecorated), classifies self-pins against the live
+  parsed document, and classifies resolved ambient pin targets against the
+  resident generation when unchanged or against that target's live on-disk
+  document when modified (provided its frontmatter aliases did not change); an
+  unresolved, deleted, non-UTF-8, symlinked, or alias-changed ambient pin
+  target falls through to the full pass.
+
+A moved, added, or removed `meridian/domain.md`, a legacy `mdfs_config.yaml`,
+a cold or vanished workspace, or an unresolved/deleted/alias-changed ambient
+pin target on `read` falls through to `sight_named` and the full
+`warm_or_build` pass. A file-scope `fingerprint {scope}` mint
+(`fs::file_scope_token`) likewise computes its token directly from that file's
+settled bytes and the domain config's version without acquiring the workspace
+memo lock or running a whole-tree pass, producing a token byte-identical to
+`DomainCache::scope_token`; folder-scope and bare root mints stay on the
+whole-tree pass. A reader or file-scope minter of a named record does not pay
+for or learn of an unrelated moved or unreadable file elsewhere in the tree;
+whole-tree requests (`root`, `diff`, `links`, `walk`, `pins`, `sql`, and
+folder-scope or bare `fingerprint`) run the full currency pass and surface Law
+A-3c corpus refusals.
 
 **Standalone write pre-flight.** `check_write` mints no fingerprint. It loads
 the named file directly from disk as `splice` does and resolves the candidate's
