@@ -236,7 +236,7 @@ fn a_remove_keeps_an_edit_saved_while_it_waits_for_the_memo() {
     };
     let result = remove_with_guard(&root, None, &death, &[], Some(door), None);
     assert_eq!(text(&root, "area/target.md"), THEIRS);
-    let err = result.err().expect("the page moved since the read");
+    let err = result.expect_err("the page moved since the read");
     assert_eq!(err.code, ErrorCode::CasMismatch);
 }
 
