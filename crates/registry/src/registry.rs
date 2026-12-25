@@ -4265,12 +4265,23 @@ impl Registry {
             feeds
                 .iter()
                 .map(|(workspace, slot)| match slot {
-                    FeedSlot::Live(feed) => crate::protocol::WatcherStatus {
-                        workspace: workspace.clone(),
-                        state: crate::protocol::WatcherState::Running,
-                        watches: feed.watch_count(),
-                        cause: None,
-                    },
+                    FeedSlot::Live(feed) => {
+                        if let Some(cause) = feed.degraded_cause() {
+                            crate::protocol::WatcherStatus {
+                                workspace: workspace.clone(),
+                                state: crate::protocol::WatcherState::Degraded,
+                                watches: feed.watch_count(),
+                                cause: Some(cause),
+                            }
+                        } else {
+                            crate::protocol::WatcherStatus {
+                                workspace: workspace.clone(),
+                                state: crate::protocol::WatcherState::Running,
+                                watches: feed.watch_count(),
+                                cause: None,
+                            }
+                        }
+                    }
                     FeedSlot::Failed(cause) => crate::protocol::WatcherStatus {
                         workspace: workspace.clone(),
                         state: crate::protocol::WatcherState::Degraded,

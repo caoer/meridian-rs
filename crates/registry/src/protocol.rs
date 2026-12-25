@@ -71,10 +71,10 @@ pub enum Request {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WatcherState {
-    /// Kernel file watcher is running and delivering events for this workspace.
+    /// Kernel file watcher is running and covering the workspace completely.
     Running,
-    /// Kernel file watcher failed to start; the workspace serves on the
-    /// degraded no-feed floor (full scans, memo dropped on idle reap).
+    /// Kernel file watcher failed to start, has unwatched/incomplete
+    /// directories (e.g. post-start watch limit reached), or lost its root.
     Degraded,
 }
 
@@ -87,11 +87,11 @@ pub struct WatcherStatus {
     /// Whether the watcher is running or degraded.
     pub state: WatcherState,
     /// Kernel watch descriptors currently held for this workspace (`Some(n)`
-    /// on Linux/Android inotify when [`WatcherState::Running`]; `None` off
-    /// inotify or when [`WatcherState::Degraded`]).
+    /// on Linux/Android inotify when a watcher instance is live; `None` off
+    /// inotify or when watcher start failed).
     #[serde(default)]
     pub watches: Option<usize>,
-    /// Why the watcher failed to start (`Some(cause)` when
+    /// Why the watcher is degraded (`Some(cause)` when
     /// [`WatcherState::Degraded`]; `None` when [`WatcherState::Running`]).
     #[serde(default)]
     pub cause: Option<String>,

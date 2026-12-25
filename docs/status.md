@@ -1428,7 +1428,7 @@ when an older daemon leaves `watchers` off the response):
 
 - Healthy with live watchers: `  watcher: running (<N> workspaces, <M> watches)` (singular `1 workspace`, `1 watch`; `, <M> watches` omitted on backends without per-directory watch counts, such as macOS FSEvents).
 - No workspaces warmed yet: `  watcher: idle (0 workspaces)`.
-- Any workspace whose watcher start failed: `  watcher: DEGRADED (<D> degraded[, <R> running[, <M> watches]]) · <workspace>: <cause>` (multiple degraded workspaces joined with `; `).
+- Any workspace whose watcher start failed, whose live inotify watcher has unwatched/incomplete directories (e.g. post-start watch limit reached), or whose workspace root was replaced under its watch: `  watcher: DEGRADED (<D> degraded[, <R> running][, <M> watches]) · <workspace>: <cause>` (multiple degraded workspaces joined with `; `).
 
 It asks with one `residency` admin request under the liveness probe's cap —
 about two seconds once the daemon accepts the connection, up to four when it

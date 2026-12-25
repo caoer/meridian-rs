@@ -6127,6 +6127,138 @@ mod residency_activation_tests {
         server.shutdown();
     }
 
+    /// Post-start inotify limit hit: a live feed that once started hits
+    /// `MaxFilesWatch` when arming a newly created subdirectory. `rewatch`
+    /// records the directory in `incomplete_watches` and delivers the error;
+    /// the `residency` door must surface `Degraded` (with the unwatched count
+    /// and cause) rather than `Running`, and return to `Running` once the
+    /// unwatched directory is removed.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn post_start_max_files_watch_surfaces_degraded_on_residency_door() {
+        use crate::protocol::WatcherState;
+        use std::time::{Duration, Instant};
+
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("live-limit");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.md"), "# A\n\nhi\n").unwrap();
+        let ws = workspace::canonicalize(&ws).unwrap();
+
+        let server = RunningServer::start(config(&tmp)).unwrap();
+        let client = crate::Client::new(server.socket_path().to_path_buf());
+        client.register(&ws).unwrap();
+        server.registry.warm_or_build(&ws).unwrap();
+
+        let initial = client.residency().unwrap().watchers.unwrap();
+        assert_eq!(initial.len(), 1);
+        assert_eq!(initial[0].state, WatcherState::Running);
+        assert_eq!(initial[0].cause, None);
+        assert!(initial[0].watches.is_some_and(|n| n >= 2));
+
+        // Flip dynamic adds to fail with MaxFilesWatch and create a new dir.
+        let feed = server.registry.live_feed(&ws).expect("live feed");
+        feed.set_fail_adds_max_watches(true);
+        let unwatched = ws.join("new-sub");
+        std::fs::create_dir(&unwatched).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let degraded = loop {
+            let rows = client.residency().unwrap().watchers.unwrap();
+            if rows[0].state == WatcherState::Degraded
+                && rows[0]
+                    .cause
+                    .as_deref()
+                    .is_some_and(|c| c.contains("OS file watch limit reached"))
+            {
+                break rows.into_iter().next().unwrap();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "post-start MaxFilesWatch must turn the residency row degraded: {rows:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(degraded.state, WatcherState::Degraded);
+        assert!(
+            degraded.watches.is_some_and(|n| n >= 2),
+            "existing watches remain reported: {degraded:?}"
+        );
+        let cause = degraded.cause.as_deref().unwrap_or("");
+        assert!(
+            cause.contains("1 unwatched directory")
+                && cause.contains("OS file watch limit reached"),
+            "degraded cause names unwatched count and error: {cause:?}"
+        );
+
+        // Removing the unwatched directory clears incomplete_watches -> Running.
+        feed.set_fail_adds_max_watches(false);
+        std::fs::remove_dir(&unwatched).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let rows = client.residency().unwrap().watchers.unwrap();
+            if rows[0].state == WatcherState::Running && rows[0].cause.is_none() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "removing the unwatched directory must restore Running: {rows:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        server.shutdown();
+    }
+
+    /// A workspace root replaced under its live inotify watch (`root_lost`)
+    /// must surface `Degraded` on the `residency` door immediately, before the
+    /// next borrow retires the feed.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn replaced_root_surfaces_degraded_before_next_borrow_on_residency_door() {
+        use crate::protocol::WatcherState;
+        use std::time::{Duration, Instant};
+
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("replaced-root");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.md"), "# A\n\nhi\n").unwrap();
+        let ws = workspace::canonicalize(&ws).unwrap();
+
+        let server = RunningServer::start(config(&tmp)).unwrap();
+        let client = crate::Client::new(server.socket_path().to_path_buf());
+        client.register(&ws).unwrap();
+        server.registry.warm_or_build(&ws).unwrap();
+
+        assert_eq!(
+            client.residency().unwrap().watchers.unwrap()[0].state,
+            WatcherState::Running
+        );
+
+        let moved = tmp.path().join("moved-aside");
+        std::fs::rename(&ws, &moved).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let degraded = loop {
+            let rows = client.residency().unwrap().watchers.unwrap();
+            if rows[0].state == WatcherState::Degraded {
+                break rows.into_iter().next().unwrap();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "replaced root must turn the residency row degraded before next borrow: {rows:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(
+            degraded.cause.as_deref(),
+            Some("workspace root was replaced under its watch")
+        );
+
+        server.shutdown();
+    }
+
     /// `Request::Trim` sheds unpinned residency bodies even when under the
     /// controller limit and closes idle SQL cache handles without dropping
     /// registrations (merkle-spec §6.4).
