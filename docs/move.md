@@ -49,10 +49,14 @@ root refuses `cross_root` with nothing moved. The §1 path law of `addr`
 Refusals, each exit 1 with nothing written: OLD absent (`file_not_found`); OLD
 reached through a symlinked directory, or spelled in another letter case than
 the disk holds (`bad_path`, naming the on-disk spelling when it lies inside the
-root); NEW resolving outside this workspace through a symlinked directory
-(`bad_path`); OLD or NEW touching an engine machinery directory (`.git` or
-`.meridian` at any depth, or `meridian` at the root, case-insensitively,
-lexically or through a symlinked directory, `bad_path`); NEW
+root); an existing ancestor directory of NEW spelled in another letter case
+than the disk holds (`bad_path`, naming the on-disk spelling); NEW resolving
+outside this workspace through a symlinked directory (`bad_path`); any corpus
+member under OLD whose destination lies outside the hash domain (dot-segment,
+non-markdown, or custom ignore in `meridian/domain.md`, `bad_path`); OLD or NEW
+touching an engine machinery directory (`.git` or `.meridian` at any depth, or
+`meridian` at the root, case-insensitively, lexically or through a symlinked
+directory, `bad_path`); NEW
 occupied — a file already there, or the into-form landing on an existing path
 (`bad_path`); NEW below a file or broken symlink (`bad_path`); NEW inside OLD
 (lexically, through a symlinked directory, or in another letter case), on
@@ -262,38 +266,49 @@ origin has left the disk.
    an in-process kernel watcher (`notify`, symlinks and dot-directories
    skipped) is armed on the root; the corpus is read and parsed, caught up with
    what other writers landed meanwhile, the move is planned, and every
-   rewritten page is staged to a temp file beside its destination. A page
-   another writer removes or moves while the corpus is being read is one that
-   left, and the read goes on.
+   rewritten page and canvas is staged to a temp file under `.meridian/staging/`
+   (falling back beside its destination if the destination lies on another
+   filesystem; any leftover temps from a dead PID are swept on entry). A page
+   or referring directory another writer removes or moves while the corpus is
+   being read or staged is one that left: the read goes on, and staging replans.
 2. *Under the lock*: the operands are checked again, and the door proves which
    members changed since the plan. When the watcher is vouched by a cookie
    barrier (`.meridian/cookies/`, sharing one bounded timeout across its root
    probe, cookie re-arm, and sighting wait) and the domain scope on disk still
    matches, only the paths the watcher reported are read and checked — zero
    tree stats on a quiet tree, and an immediate lock release when more than 64
-   paths or a canvas changed. On unordered backends (such as macOS FSEvents) or
+   paths or a canvas changed (on the final attempt, actual digests and canvases
+   are verified so repeated metadata-only touches do not fail `workspace_busy`).
+   On unordered backends (such as macOS FSEvents) or
    when the watcher could not arm, saw a directory change, overflowed, or timed
    out on its barrier, the door falls back to a stat sweep of the hash domain:
    bounded before reading any mover's bytes if more than 64 members moved on
    earlier attempts, and checking actual digests on the final attempt so
    unchanged touched or racy files do not spuriously fail `workspace_busy`.
    Changed pages alone are read, planned and staged again, so a link another
-   writer landed during the move is rewritten like any other. Then the pages
-   land, OLD is renamed (§9), and what the move touched is read back: each
-   rewritten page, and the member set under NEW.
-3. *After the lock*: the canvases are read back and the census is computed.
+   writer landed during the move is rewritten like any other. Then every
+   rewritten page and canvas is renamed into place, each distinct parent
+   directory is fsynced once, OLD is renamed (§9), and what the move touched —
+   each rewritten page and canvas, plus the member set under NEW — is read back
+   under the lock.
+3. *After the lock*: the link census is computed from the corpus and canvases
+   the lock saw.
 
 A change since the plan that could alter the answer for a page that did not
 itself change releases the lock, and the door catches up and plans again off
 it: a page added, removed or re-aliased under a name a reference to a moved
 page, or a link held by one, can resolve through; a member added to or removed
 from OLD; a canvas written, added or removed; more than 64 changed members.
-After four plans the door refuses `workspace_busy` with nothing moved. A lock
-another writer holds is waited on for at most 5 s, then `workspace_busy`.
+After four plans the door refuses `workspace_busy` with nothing moved, naming
+the last discard reason. A lock another writer holds is waited on for at most
+5 s, then `workspace_busy`.
 
-A `.canvas` is no cooperating writer's file, so the lock orders nothing about
-one: a canvas written after the lock's comparison is not seen. A rewritten one
-is compared again, like a page, as it is replaced (§9).
+A `.canvas` is no cooperating writer's file, and an outside editor saving a
+markdown page directly without `.meridian/write.lock` does not serialize with
+the landing either: a canvas or markdown link written outside the lock after
+the lock's verification and before the rename is not seen by this run's
+census. A rewritten page or canvas is compared again with its pre-image as it
+is replaced (§9).
 
 OLD never crosses a symlinked directory or differs in letter case from the
 disk: the corpus walk follows no symlinks and indexes the on-disk spelling, so
