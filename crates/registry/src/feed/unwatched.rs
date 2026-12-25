@@ -715,10 +715,11 @@ impl Listing {
                     Ok(meta) => {
                         let settled = now.is_some_and(|now| newest(&meta) < now - SETTLED_AFTER_NS);
                         let key = fs::StatKey::of(&meta);
+                        let fits = |old: &&File| old.settled && old.key == key;
                         let known = before
                             .and_then(|before| before.files.get(&child))
-                            .or_else(|| warm.get(&child))
-                            .filter(|old| old.settled && old.key == key);
+                            .filter(fits)
+                            .or_else(|| warm.get(&child).filter(fits));
                         let (leaf, of_key) = match known {
                             Some(old) => (old.leaf, true),
                             None => Leaf::of(workspace, &child, &meta, key),
@@ -1058,6 +1059,67 @@ mod tests {
             reads.load(Ordering::Relaxed),
             4,
             "already-read settled files must come from warm_files without re-reading"
+        );
+    }
+
+    /// A timed-out look over files that changed since the last finished look
+    /// must still reuse settled digests saved in `warm` instead of hiding them
+    /// behind the stale `before` entry.
+    #[test]
+    fn a_timed_out_look_over_changed_files_keeps_what_it_read() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let names = ["a", "b", "c", "d"];
+        let put = |body: &str| {
+            for n in names {
+                std::fs::create_dir_all(ws.join("late").join(n)).unwrap();
+                std::fs::write(ws.join("late").join(n).join("x.md"), body).unwrap();
+            }
+        };
+        let look =
+            |before: Option<&Listing>, warm: &BTreeMap<PathBuf, File>, end: Option<Instant>| {
+                Listing::of(
+                    &ws,
+                    Path::new("late"),
+                    Some(i128::MAX),
+                    before,
+                    warm,
+                    end,
+                    None,
+                )
+            };
+
+        put("old");
+        let last = look(None, &BTreeMap::new(), None).unwrap();
+        put("new and longer");
+
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&reads);
+        let end = Instant::now() + Duration::from_secs(1);
+        HOOK.set(Some(Box::new(move |_: &Path| {
+            if counted.fetch_add(1, Ordering::Relaxed) + 1 == 2 {
+                std::thread::sleep(
+                    end.saturating_duration_since(Instant::now()) + Duration::from_millis(5),
+                );
+            }
+        })));
+
+        let partial = look(Some(&last), &BTreeMap::new(), Some(end)).unwrap_err();
+        let warm: BTreeMap<_, _> = partial
+            .files
+            .into_iter()
+            .filter(|(_, f)| f.settled)
+            .collect();
+        assert_eq!(warm.len(), 2);
+
+        look(Some(&last), &warm, None).unwrap();
+        HOOK.set(None);
+        assert_eq!(
+            reads.load(Ordering::Relaxed),
+            4,
+            "changed files already read in the timed-out look must come from warm without re-reading"
         );
     }
 }
