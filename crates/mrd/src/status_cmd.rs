@@ -848,8 +848,8 @@ fn vibe_debt(workspace: &Path, rows: &[PinRow]) -> VibeDebt {
         };
         let unsettled: Vec<usize> = (0..pins.len()).filter(|&i| !anchored[i]).collect();
         if !unsettled.is_empty() {
-            let blobs: Vec<&str> = unsettled.iter().map(|&i| asks[i].0).collect();
-            match repo.reached(&blobs) {
+            let open: Vec<(&str, &Path)> = unsettled.iter().map(|&i| asks[i]).collect();
+            match repo.reached(&open) {
                 Ok(reached) => {
                     for (i, reached) in unsettled.into_iter().zip(reached) {
                         anchored[i] = reached;
