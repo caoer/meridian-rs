@@ -516,7 +516,7 @@ fn check_guards_precedence(
     let _flock = acquire_write_lock(root)?;
     let root_before = observed_root(root, door)?;
     world_guard(guards.if_root, &root_before)?;
-    door.hold(root, guards, &[])?;
+    drop(door.hold(root, guards, &[])?);
     Ok(())
 }
 
