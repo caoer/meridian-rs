@@ -1182,7 +1182,9 @@ fn fill_cold_memo_within_propagates_lock_error_and_refuses_expired_deadline() {
         let cache = reg.domain_cache(&ws);
         assert_eq!(cache.lock().unwrap().sweeps(), 0);
 
-        let expired = Instant::now().checked_sub(Duration::from_millis(1)).unwrap();
+        let expired = Instant::now()
+            .checked_sub(Duration::from_millis(1))
+            .unwrap();
         let err = reg
             .fill_cold_memo_within(&ws, &cache, Some(expired))
             .expect_err("expired deadline must refuse instead of starting a new sweep");
