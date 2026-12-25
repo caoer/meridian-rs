@@ -1920,6 +1920,37 @@ fn resident_update(
     generation
 }
 
+/// Why [`Registry::close_clean_sql_stores`] declined to close open SQL caches
+/// under `quiesce`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SqlCloseRefused {
+    /// At least one open cache is still held by an active query or compaction.
+    InUse,
+    /// At least one open cache is retired or has uncheckpointed writes / a
+    /// non-empty WAL and must be checkpointed outside `quiesce`.
+    Dirty,
+}
+
+/// Lock `store` before `deadline`, polling with short sleeps so pre-handover
+/// SQL preparation stays bounded when a long append holds the store mutex.
+fn lock_sql_store_until(
+    store: &Mutex<view::store::SqlStore>,
+    deadline: Instant,
+) -> Option<std::sync::MutexGuard<'_, view::store::SqlStore>> {
+    loop {
+        match store.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(std::sync::TryLockError::Poisoned(p)) => return Some(p.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+}
+
 impl Registry {
     /// Build a registry seeded with `entries` (loaded from the state file),
     /// persisting to `state` and writing drawer sentinels under `cache_root`.
@@ -2582,6 +2613,7 @@ impl Registry {
 
     /// Close every open sql cache, so another process can open the files.
     /// `false`, closing nothing, while a query or a compaction holds one.
+    #[cfg(test)]
     pub(crate) fn close_sql_stores(&self) -> bool {
         let mut stores = self
             .sql_stores
@@ -2597,28 +2629,148 @@ impl Registry {
         true
     }
 
-    /// Pre-quiesce SQL close for succession (`docs/wire-contract.md` §A.3):
-    /// close every currently idle sql cache while holding `self.sql_stores`
-    /// (so concurrent `sql` calls cannot open a duplicate `DuckDB` instance
-    /// against a file still closing, while `quiesce` is still false so non-SQL
-    /// traffic serves uninterrupted). Active stores (`strong_count > 1`) are
-    /// left for the quiesced drain so overlapping short `sql` queries never
-    /// starve handover. Returns how many idle stores were closed.
-    pub(crate) fn close_idle_sql_stores_locked(&self) -> usize {
+    /// Quiesced SQL close for succession (`docs/wire-contract.md` §A.3):
+    /// close open sql caches ONLY when every open cache is idle
+    /// (`strong_count == 1`) AND known clean (`is_clean_for_close`), so
+    /// closing under `quiesce` never triggers a blocking `DuckDB` checkpoint.
+    /// Closes nothing on `Err`.
+    pub(crate) fn close_clean_sql_stores(&self) -> Result<(), SqlCloseRefused> {
         let mut stores = self
             .sql_stores
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let idle: Vec<PathBuf> = stores
+        for handle in stores.values() {
+            if Arc::strong_count(&handle.store) > 1 {
+                return Err(SqlCloseRefused::InUse);
+            }
+            let Ok(guard) = handle.store.try_lock() else {
+                return Err(SqlCloseRefused::InUse);
+            };
+            if !guard.is_clean_for_close() {
+                return Err(SqlCloseRefused::Dirty);
+            }
+        }
+        stores.clear();
+        Ok(())
+    }
+
+    /// Pre-quiesce SQL checkpoint for succession (`docs/wire-contract.md` §A.3):
+    /// checkpoint every open sql cache that is retired or has uncheckpointed
+    /// writes / a non-empty WAL, outside `quiesce` and outside `self.sql_stores`,
+    /// so `DuckDB` checkpointing never holds non-SQL callers or other
+    /// workspaces' SQL queries. For each dirty store, locks that store alone
+    /// (up to `wait`), pauses its `SnapshotReader` while draining active reads
+    /// up to `wait` so overlapping SQL queries cannot livelock handover, and
+    /// runs `CHECKPOINT` under the SQL memory escalation policy. Returns `true`
+    /// when every open store reached a clean state.
+    pub(crate) fn checkpoint_dirty_sql_stores_unquiesced(&self, wait: Duration) -> bool {
+        let open: Vec<(PathBuf, Arc<Mutex<view::store::SqlStore>>)> = self
+            .sql_stores
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
             .iter()
-            .filter(|(_, handle)| Arc::strong_count(&handle.store) == 1)
+            .map(|(ws, handle)| (ws.clone(), Arc::clone(&handle.store)))
+            .collect();
+        let mut all_clean = true;
+        for (ws, store) in open {
+            let deadline = Instant::now() + wait;
+            let Some(mut guard) = lock_sql_store_until(&store, deadline) else {
+                timing::say!(
+                    "registry: pre-handover sql checkpoint timed out waiting for store lock on {}",
+                    ws.display()
+                );
+                all_clean = false;
+                continue;
+            };
+            if guard.is_clean_for_close() {
+                continue;
+            }
+            if guard.is_retired() {
+                guard.interrupt_reads();
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if !guard.wait_for_reads(rem) {
+                    timing::say!(
+                        "registry: pre-handover sql checkpoint timed out draining retired reads on {}",
+                        ws.display()
+                    );
+                    all_clean = false;
+                    continue;
+                }
+                if let Err(err) = guard.recover_retired() {
+                    timing::say!(
+                        "registry: pre-handover sql retired reopen failed on {}: {err}",
+                        ws.display()
+                    );
+                    all_clean = false;
+                    continue;
+                }
+            }
+            if guard.is_clean_for_close() {
+                continue;
+            }
+            let _pause = guard.pause_snapshot_reader();
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if !guard.wait_for_reads(rem) {
+                timing::say!(
+                    "registry: pre-handover sql checkpoint timed out draining reads on {}",
+                    ws.display()
+                );
+                all_clean = false;
+                continue;
+            }
+            match crate::sql_op::append_escalating(
+                self,
+                &mut guard,
+                view::store::SqlStore::checkpoint,
+            ) {
+                Ok(()) => {
+                    if !guard.is_clean_for_close() {
+                        timing::say!(
+                            "registry: pre-handover sql checkpoint left non-empty WAL on {}",
+                            ws.display()
+                        );
+                        all_clean = false;
+                    }
+                }
+                Err(err) => {
+                    timing::say!(
+                        "registry: pre-handover sql checkpoint failed on {}: {}",
+                        ws.display(),
+                        err.message.as_deref().unwrap_or("unknown error")
+                    );
+                    all_clean = false;
+                }
+            }
+        }
+        all_clean
+    }
+
+    /// Pre-quiesce SQL close for succession (`docs/wire-contract.md` §A.3):
+    /// close every currently idle AND clean sql cache while holding
+    /// `self.sql_stores` (so concurrent `sql` calls cannot open a duplicate
+    /// `DuckDB` instance against a file still closing, while only clean stores
+    /// drop under `self.sql_stores` so no checkpoint runs under the map lock).
+    /// Active stores (`strong_count > 1`) stay open for the quiesced drain so
+    /// overlapping read-only `sql` queries never starve handover. Returns how
+    /// many idle clean stores were closed.
+    pub(crate) fn close_idle_clean_sql_stores_locked(&self) -> usize {
+        let mut stores = self
+            .sql_stores
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let idle_clean: Vec<PathBuf> = stores
+            .iter()
+            .filter(|(_, handle)| {
+                Arc::strong_count(&handle.store) == 1
+                    && handle
+                        .store
+                        .try_lock()
+                        .is_ok_and(|guard| guard.is_clean_for_close())
+            })
             .map(|(key, _)| key.clone())
             .collect();
-        let closed = idle.len();
-        for key in idle {
-            // Drop under `self.sql_stores` (same invariant as LRU eviction in
-            // `sql_store`): `DuckDB`'s implicit checkpoint and buffer-pool
-            // free finish before any new `sql` call can reopen the file.
+        let closed = idle_clean.len();
+        for key in idle_clean {
             drop(stores.remove(&key));
         }
         closed
