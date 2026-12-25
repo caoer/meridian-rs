@@ -1450,4 +1450,159 @@ def run(event):
             "the birth overlaid its leaf directly into the resident memo"
         );
     }
+
+    /// A `mode: fire` birth (`HOOKS.md#born-card`) after an external bulk
+    /// burst exceeding `SETTLE_MAX_MOVERS` splits every step inside
+    /// `flock.hold.door` onto the slow-op ledger: watcher probe, settle
+    /// snapshot + deferred reconcile, disk land, memo overlay, and ring
+    /// commit/follow.
+    #[test]
+    fn a_fire_birth_slow_op_splits_locked_phases_across_settle_deferral() {
+        use crate::server::slow_op_test::{LINES, THRESHOLD};
+
+        let home = tempfile::tempdir().unwrap();
+        let reg = registry_in(home.path());
+        let mut files: Vec<(String, String)> = vec![("HOOKS.md".into(), HOOKS_BORN_CARD.into())];
+        for i in 0..20 {
+            files.push((format!("doc_{i:02}.md"), format!("# Doc {i}\n\nv1\n")));
+        }
+        let refs: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(p, b)| (p.as_str(), b.as_str()))
+            .collect();
+        let ws = write_ws(home.path(), &refs);
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        reg.register(&canonical);
+        reg.warm_or_build(&canonical)
+            .expect("the entry pass warms the drawer");
+
+        let ws_root = fs::WorkspaceRoot(canonical.clone());
+        let ring = reg.ring(&canonical);
+        let (_baseline, _seq0) = ring.prime(&ws_root, &reg).expect("prime ring");
+
+        // External bulk burst (> SETTLE_MAX_MOVERS = 16) folded into the memo,
+        // leaving the watcher baseline behind — the exact Window 3 shape.
+        for i in 0..20 {
+            write(
+                ws.join(format!("doc_{i:02}.md")),
+                format!("# Doc {i}\n\nv2\n"),
+            )
+            .unwrap();
+        }
+        reg.warm_or_build(&canonical)
+            .expect("refresh resident memo past watcher baseline");
+
+        LINES.with(|l| l.borrow_mut().clear());
+        THRESHOLD.with(|t| t.set(Some(Duration::ZERO)));
+
+        let fire = frame(
+            1,
+            &json!([{
+                "page": "HOOKS.md",
+                "block": "born-card",
+                "mode": "fire",
+                "input": {"short": "def67890"},
+            }]),
+        );
+        let out = rows(&serve_line(&reg, Some(&canonical), &fire, Rev::V3));
+        THRESHOLD.with(|t| t.set(None));
+
+        assert_eq!(out[0]["result"], "ok", "{out:?}");
+        assert_eq!(out[0]["applied"][0]["result"], "born", "{out:?}");
+
+        let lines = LINES.with(|l| l.borrow().clone());
+        assert_eq!(lines.len(), 1, "one op, one ledger line: {lines:#?}");
+        let line = &lines[0];
+        for phase in [
+            "door.vouched=",
+            "write.head.root=",
+            "write.head.moves=",
+            "write.head.reconcile.deferred=",
+            "write.head=",
+            "write.land=",
+            "write.overlay=",
+            "write.commit=",
+            "flock.hold.door=",
+            "run.row=",
+        ] {
+            assert!(
+                line.contains(phase),
+                "expected `{phase}` in birth fire slow-op ledger: {line}"
+            );
+        }
+    }
+
+    const HOOKS_EDIT_PAGE: &str = "\
+---
+caps: [md.edit]
+---
+
+# Hooks
+
+## Notes
+
+initial
+
+```starlark
+declare(on = \"Note\")
+
+def run(event):
+    append_section(section = \"Notes\", content = \"added\")
+```
+^add-note
+";
+
+    /// A `mode: fire` edit (`md.edit` under `flock.hold.run`) splits every
+    /// step inside the locked delta-mint bracket onto the slow-op ledger:
+    /// watcher probe, `write.head`, `run.land`, `write.overlay`, and
+    /// `write.commit`.
+    #[test]
+    fn a_fire_edit_slow_op_splits_locked_phases_under_run_flock() {
+        use crate::server::slow_op_test::{LINES, THRESHOLD};
+
+        let home = tempfile::tempdir().unwrap();
+        let reg = registry_in(home.path());
+        let ws = write_ws(home.path(), &[("HOOKS.md", HOOKS_EDIT_PAGE)]);
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        reg.register(&canonical);
+        reg.warm_or_build(&canonical)
+            .expect("the entry pass warms the drawer");
+
+        LINES.with(|l| l.borrow_mut().clear());
+        THRESHOLD.with(|t| t.set(Some(Duration::ZERO)));
+
+        let fire = frame(
+            1,
+            &json!([{
+                "page": "HOOKS.md",
+                "block": "add-note",
+                "mode": "fire",
+                "input": {},
+            }]),
+        );
+        let out = rows(&serve_line(&reg, Some(&canonical), &fire, Rev::V3));
+        THRESHOLD.with(|t| t.set(None));
+
+        assert_eq!(out[0]["result"], "ok", "{out:?}");
+        assert_eq!(out[0]["applied"][0]["result"], "edited", "{out:?}");
+
+        let lines = LINES.with(|l| l.borrow().clone());
+        assert_eq!(lines.len(), 1, "one op, one ledger line: {lines:#?}");
+        let line = &lines[0];
+        for phase in [
+            "door.vouched=",
+            "write.head.root=",
+            "write.head=",
+            "run.land=",
+            "write.overlay=",
+            "write.commit=",
+            "flock.hold.run=",
+            "run.row=",
+        ] {
+            assert!(
+                line.contains(phase),
+                "expected `{phase}` in edit fire slow-op ledger: {line}"
+            );
+        }
+    }
 }
