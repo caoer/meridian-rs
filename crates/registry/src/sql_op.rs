@@ -700,6 +700,58 @@ fn sync_and_open_read_checked(
     )
 }
 
+enum OpenStoreOutcome {
+    Store(std::sync::Arc<Mutex<view::store::SqlStore>>),
+    CallerLeft,
+}
+
+fn open_sql_store_for_caller(
+    registry: &Registry,
+    ws: &Path,
+    caller_left: &(dyn Fn() -> bool + Sync),
+    deadline: Option<Instant>,
+) -> Result<OpenStoreOutcome, Box<ErrorBody>> {
+    let (wait, by_door_deadline) = match deadline {
+        Some(end) => {
+            let rem = end.saturating_duration_since(Instant::now());
+            if rem < SQL_STORE_WAIT {
+                (rem, true)
+            } else {
+                (SQL_STORE_WAIT, false)
+            }
+        }
+        None => (SQL_STORE_WAIT, false),
+    };
+    let open_deadline = Instant::now() + wait;
+    match registry.sql_store_until(ws, caller_left, Some(open_deadline)) {
+        Ok(store) => Ok(OpenStoreOutcome::Store(store)),
+        Err(crate::registry::SqlStoreError::CallerLeft) => Ok(OpenStoreOutcome::CallerLeft),
+        Err(crate::registry::SqlStoreError::TimedOut) => {
+            if by_door_deadline {
+                let mut e = ErrorBody::new(ErrorCode::WorkspaceBusy);
+                e.message = Some(
+                    "splice deadline elapsed before commit — nothing was committed; retry"
+                        .to_owned(),
+                );
+                return Err(Box::new(e));
+            }
+            let mut e = ErrorBody::new(ErrorCode::LockTimeout);
+            e.message = Some(format!(
+                "another sql call has been opening this workspace's projection cache for \
+                 longer than the {:.1}s service bound, so this call gave up its turn \
+                 rather than hold the connection past the host's request deadline. \
+                 Transient — the same request may succeed. Workspace: {}",
+                wait.as_secs_f32(),
+                ws.display()
+            ));
+            Err(Box::new(e))
+        }
+        Err(crate::registry::SqlStoreError::View(e)) => {
+            Err(io_error(format!("cannot open the sql cache: {e}")))
+        }
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "internal sync gate carrying the caller's check, admission deadline, generation seq, and retry policy"
@@ -719,50 +771,13 @@ fn sync_and_open_read_checked_with_wait(
     if caller_left() {
         return Ok(SyncReadOutcome::CallerLeft);
     }
-    let (wait, by_door_deadline) = match deadline {
-        Some(end) => {
-            let rem = end.saturating_duration_since(Instant::now());
-            if rem < SQL_STORE_WAIT {
-                (rem, true)
-            } else {
-                (SQL_STORE_WAIT, false)
-            }
-        }
-        None => (SQL_STORE_WAIT, false),
-    };
-    let open_deadline = Instant::now() + wait;
     // The registry's least-recently-used close counts a query as holding
     // the cache through this `Arc`. The read below takes its own clone of
     // it (`begin_held_read_for`), so the cache stays held until the read
     // ends (merkle-spec §6.4).
-    let store = match registry.sql_store_until(ws, caller_left, Some(open_deadline)) {
-        Ok(store) => store,
-        Err(crate::registry::SqlStoreError::CallerLeft) => {
-            return Ok(SyncReadOutcome::CallerLeft);
-        }
-        Err(crate::registry::SqlStoreError::TimedOut) => {
-            if by_door_deadline {
-                let mut e = ErrorBody::new(ErrorCode::WorkspaceBusy);
-                e.message = Some(
-                    "splice deadline elapsed before commit — nothing was committed; retry"
-                        .to_owned(),
-                );
-                return Err(Box::new(e));
-            }
-            let mut e = ErrorBody::new(ErrorCode::LockTimeout);
-            e.message = Some(format!(
-                "another sql call has been opening this workspace's projection cache for \
-                 longer than the {:.1}s service bound, so this call gave up its turn \
-                 rather than hold the connection past the host's request deadline. \
-                 Transient — the same request may succeed. Workspace: {}",
-                wait.as_secs_f32(),
-                ws.display()
-            ));
-            return Err(Box::new(e));
-        }
-        Err(crate::registry::SqlStoreError::View(e)) => {
-            return Err(io_error(format!("cannot open the sql cache: {e}")));
-        }
+    let store = match open_sql_store_for_caller(registry, ws, caller_left, deadline)? {
+        OpenStoreOutcome::Store(store) => store,
+        OpenStoreOutcome::CallerLeft => return Ok(SyncReadOutcome::CallerLeft),
     };
     let wait_span = timing::op::phase("sql.store.wait");
     let mut guard = if snapshot {
@@ -1784,7 +1799,7 @@ mod tests {
         std::fs::write(ws_dir.path().join("a.md"), "# A\n").unwrap();
         let ws = workspace::canonicalize(ws_dir.path()).unwrap();
 
-        let reg = std::sync::Arc::new(Registry::new(
+        let reg = Arc::new(Registry::new(
             crate::state::StateStore::new(home.path().join("state.json")),
             cache,
             Vec::new(),
@@ -1796,7 +1811,7 @@ mod tests {
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         *reg.pause_in_sql_open.lock().unwrap() = Some((ws.clone(), arrived_tx, release_rx));
 
-        let reg_leader = std::sync::Arc::clone(&reg);
+        let reg_leader = Arc::clone(&reg);
         let ws_leader = ws.clone();
         let leader = std::thread::spawn(move || reg_leader.sql_store(&ws_leader));
         arrived_rx
