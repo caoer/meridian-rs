@@ -6846,7 +6846,7 @@ mod engine_tests {
                 else {
                     panic!()
                 };
-                assert!(rows.is_empty());
+                assert_eq!(rows, [] as [Vec<serde_json::Value>; 0]);
                 assert!(!base_complete);
                 let wire::ResponseBody::Sql {
                     rows,
