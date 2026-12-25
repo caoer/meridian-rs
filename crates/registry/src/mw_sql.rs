@@ -113,14 +113,18 @@ impl ResidentSqlWorld for ResidentSql<'_> {
         if let Some(fast) = self.try_fast_snapshot() {
             return Ok(Some(fast));
         }
-        let (_, engine) = self
-            .registry
-            .warm_generation(self.ws)
-            .map_err(|e| format!("cannot warm the corpus for ctx.sql: {e}"))?;
-        let read =
-            crate::sql_op::sync_and_open_read_for_middleware(self.registry, self.ws, &engine)?;
+        let Some((engine, held)) =
+            crate::sql_op::warm_and_open_read(self.registry, self.ws, &|| false, None).map_err(
+                |e| {
+                    e.message
+                        .unwrap_or_else(|| format!("sql store error ({:?})", e.code))
+                },
+            )?
+        else {
+            return Ok(None);
+        };
         Ok(Some(Box::new(ResidentSnapshot {
-            read,
+            read: held.read,
             head: wire::Root(engine.at_fingerprint.0.clone()),
             engine,
         })))
@@ -692,5 +696,70 @@ def middleware(ctx):
             born.contains("bg_count: \"11\"") || born.contains("bg_count: 11"),
             "{born}"
         );
+    }
+
+    /// P2 #1 (`sql_op.rs:520`): when another caller advances the workspace and
+    /// syncs the `SqlStore` while `ResidentSql::open_snapshot` is waiting on
+    /// the store mutex, `open_snapshot` retries and opens the newer generation
+    /// instead of returning a `Superseded` error.
+    #[test]
+    fn p2_middleware_open_snapshot_retries_when_superseded() {
+        use wire_serve::middleware::ResidentSqlWorld;
+
+        let home = tempfile::tempdir().expect("home");
+        let cache = home.path().join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let registry = Arc::new(crate::Registry::new(
+            crate::state::StateStore::new(home.path().join("state.json")),
+            cache,
+            Vec::new(),
+        ));
+        let ws_dir = tempfile::tempdir().expect("workspace");
+        let ws = workspace::canonicalize(ws_dir.path()).expect("canonicalize");
+        std::fs::write(ws.join("a.md"), "# v1\n").unwrap();
+        crate::sql_op::serve_warm(&registry, &ws, "SELECT 1").unwrap();
+
+        let store = registry.sql_store(&ws).unwrap();
+        let mut guard = store.lock().unwrap();
+        // Mutate `a.md` so `try_fast_snapshot` cannot match (it would fail
+        // `try_lock` anyway) and the worker enters `warm_and_open_read`.
+        std::fs::write(ws.join("a.md"), "# v1b\n").unwrap();
+
+        let reg_t = Arc::clone(&registry);
+        let ws_t = ws.clone();
+        let handle = std::thread::spawn(move || {
+            let cache_t = reg_t.domain_cache(&ws_t);
+            let world = super::ResidentSql::new(&reg_t, &ws_t, &cache_t);
+            let snap = world
+                .open_snapshot()
+                .expect("open_snapshot must retry on Superseded")
+                .expect("snapshot present");
+            snap.head().0.clone()
+        });
+
+        // Wait until `open_snapshot` warms `v1b` and blocks on the store mutex.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+
+        // Advance workspace to `v2` and sync the store to `v2`.
+        std::fs::write(ws.join("a.md"), "# v2 newer\n").unwrap();
+        let (_, live) = registry.warm_generation(&ws).unwrap();
+        let generation: &dyn model::catalog::DocumentCatalog = live.as_ref();
+        let corpus = model::catalog::RootedCatalog::ambient(generation);
+        guard
+            .sync_catalog(
+                generation,
+                &corpus,
+                None,
+                None,
+                &live.at_fingerprint.0,
+                None,
+            )
+            .unwrap();
+        guard.record_synced_seq(live.generation_seq());
+        registry.record_sql_synced_seq(&ws, live.generation_seq());
+        drop(guard);
+
+        let snap_head = handle.join().unwrap();
+        assert_eq!(snap_head, live.at_fingerprint.0);
     }
 }
