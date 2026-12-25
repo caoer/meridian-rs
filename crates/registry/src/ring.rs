@@ -676,10 +676,10 @@ impl WorkspaceRing {
     ///    (the deploy-7 incident: 23 connections × one continuous full-tree
     ///    re-digest each, multi-core pegged, face ops starved).
     /// 3. **Pre-check** — leaf-memo currency pass vs baseline; unchanged root
-    ///    updates cadence and returns without the write flock (quiet cycles
+    ///    and scope update cadence and return without the write flock (quiet cycles
     ///    dominate; flock is `LOCK_EX|LOCK_NB`, so holding it would refuse
     ///    concurrent splices).
-    /// 4. **Reconcile under flock** — only when root moved. `WouldBlock` ⇒ write
+    /// 4. **Reconcile under flock** — only when root or scope moved. `WouldBlock` ⇒ write
     ///    in flight; skip (never block a subscriber thread on an unrelated writer).
     ///    An ordinary cycle observes vouched-only under the flock and skips on
     ///    any miss; the [`DETECT_FLOOR_CADENCE`] backstop cycle floors there,

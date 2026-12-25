@@ -287,43 +287,28 @@ fn adjudicate(
             let _ = std::fs::remove_file(file);
             None
         }
-        // A journal frame that names a domain config whose bytes differ from
-        // the checkpoint's leaf answers `Sweep` with nothing replayed: the
-        // rows are the old config's, the scope is the new one's. They stay
-        // hypotheses, and the pre-serve sweep brings both to the disk.
-        feed::Applied::Sweep(cause) => {
+        // Nothing is replayed when a journal frame names less than moved (a
+        // `rescope`, an `overflow`), or names a domain config whose bytes
+        // differ from the checkpoint's leaf: the rows are the old config's,
+        // the scope is the new one's. They stay hypotheses, and the pre-serve
+        // sweep brings both to the disk.
+        feed::Applied::Sweep(cause) | feed::Applied::Rebaselined(cause) => {
             timing::say!(
                 "checkpoint: warm re-baseline for {} — the rescan ladder ({}) ended the replay; \
                  no replay is claimed and the pre-serve sweep covers every member",
                 workspace.display(),
                 cause.name()
             );
-            Some(ladder_receipt(leaves, cause))
+            Some(CheckpointReceipt {
+                leaves,
+                replayed: 0,
+                anchored: false,
+                warm_rebaseline: Some(format!("rescan ladder took over: {}", cause.name())),
+                stats_before_serve: 0,
+                reads_before_serve: 0,
+                watermark_rereads_before_serve: 0,
+            })
         }
-        // Defensive: the ladder already swapped in a fresh full derivation.
-        feed::Applied::Rebaselined(cause) => {
-            timing::say!(
-                "checkpoint: warm re-baseline for {} — the rescan ladder ({}) derived the \
-                 workspace afresh during replay; no replay is claimed",
-                workspace.display(),
-                cause.name()
-            );
-            Some(ladder_receipt(leaves, cause))
-        }
-    }
-}
-
-/// The receipt of a replay the rescan ladder took over: the pre-serve sweep
-/// covers every row.
-fn ladder_receipt(leaves: usize, cause: feed::RescanCause) -> CheckpointReceipt {
-    CheckpointReceipt {
-        leaves,
-        replayed: 0,
-        anchored: false,
-        warm_rebaseline: Some(format!("rescan ladder took over: {}", cause.name())),
-        stats_before_serve: 0,
-        reads_before_serve: 0,
-        watermark_rereads_before_serve: 0,
     }
 }
 

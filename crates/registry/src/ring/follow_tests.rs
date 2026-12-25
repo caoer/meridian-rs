@@ -597,9 +597,23 @@ fn a_committed_config_that_moves_no_leaf_claims_no_later_frame() {
     late(&world, "later.md");
 }
 
-/// Rename the frontmatter key `from` of the domain config to `to` through a
-/// write door: `ignore` renamed drops every rule, renamed back it states them.
-fn rename_config_key(world: &World, from: &str, to: &str) {
+/// Drops every rule of the domain config: a value on the `ignore:` line opens
+/// no list.
+fn drop_the_rules_edit() -> wire::Edit {
+    wire::Edit {
+        target: wire::SecRef::FmKey {
+            fm_key: "ignore".to_owned(),
+        },
+        edit: wire::EditShape::Put {
+            at: wire::PutAt::Upsert,
+            text: "none".to_owned(),
+        },
+        if_node_rev: None,
+    }
+}
+
+/// [`drop_the_rules_edit`] through a write door.
+fn drop_the_rules(world: &World) {
     let args = SpliceArgs {
         premises: Vec::new(),
         id: None,
@@ -611,16 +625,7 @@ fn rename_config_key(world: &World, from: &str, to: &str) {
         if_root: None,
         dry: false,
         force: true,
-        edits: vec![wire::Edit {
-            target: wire::SecRef::FmKey {
-                fm_key: from.to_owned(),
-            },
-            edit: wire::EditShape::Match {
-                old: format!("{from}:"),
-                new: format!("{to}:"),
-            },
-            if_node_rev: None,
-        }],
+        edits: vec![drop_the_rules_edit()],
         plan_edits: Vec::new(),
         pin: None,
         fields: BTreeMap::default(),
@@ -630,6 +635,8 @@ fn rename_config_key(world: &World, from: &str, to: &str) {
             wire_serve::write::splice(&world.root, Some(plane), &args, &[], Some(supplied))
         })
         .unwrap();
+    let scope = fs::domain::Scope::load(&world.root).unwrap();
+    assert_eq!(scope.domain, fs::domain::Scope::builtin().domain);
 }
 
 /// A door that drops an ignore rule admits files its commit did not read. No
@@ -641,30 +648,97 @@ fn a_door_that_widens_the_domain_leaves_no_vouched_root_without_the_admitted() {
     let cache = world.registry.domain_cache(&world.root.0);
     world.create(config, DOMAIN_CONFIG.to_owned()).unwrap();
     observe(&world.registry, &world.root, &cache);
-    rename_config_key(&world, "ignore", "ignored");
+    drop_the_rules(&world);
     let served = observe(&world.registry, &world.root, &cache);
     assert_eq!(served.0, fs::domain_snapshot(&world.root).unwrap().1.0);
 }
 
-/// A config a door lands is folded under its own rules: one that stops
-/// ignoring itself is a member of its commit's `root_after`, and one that
-/// starts to is not.
+/// A config a door lands is folded under its own rules: one born ignoring
+/// itself is no member of its commit's `root_after`, and one that stops
+/// ignoring itself is.
 #[test]
 fn a_config_a_door_lands_is_folded_under_its_own_rules() {
     let ignores_only_itself = "---\nignore:\n  - \"meridian/**\"\n---\n# Domain\n";
     let mut world = World::new(false);
+    let root_after_is_the_disk = |world: &World, case: &str| {
+        let frames = world.ring.frames_after(0);
+        let after = &frames.last().unwrap().delta.root_after;
+        let disk = fs::domain_snapshot(&world.root).unwrap().1;
+        assert_eq!(after.0, disk.0, "{case}");
+    };
     world
         .create(
             fs::domain::DOMAIN_CONFIG_PATH,
             ignores_only_itself.to_owned(),
         )
         .unwrap();
-    for (from, to) in [("ignore", "ignored"), ("ignored", "ignore")] {
-        rename_config_key(&world, from, to);
+    root_after_is_the_disk(&world, "born ignoring itself");
+    drop_the_rules(&world);
+    root_after_is_the_disk(&world, "ignoring itself no more");
+}
+
+/// A set commit that writes a config and a page only its rules admit: the page
+/// is in `root_after` whichever comes first, and no later frame tells it.
+#[test]
+fn a_set_commit_folds_every_file_under_the_config_it_wrote() {
+    let config = fs::domain::DOMAIN_CONFIG_PATH;
+    let page = "drafts/x.md";
+    for order in [[page, config], [config, page]] {
+        let mut world = World::new(false);
+        // One draft, so no other admitted file is told later.
+        std::fs::remove_file(world.root.0.join("drafts/y.md")).unwrap();
+        world.ring.cycle_now(&world.root, &world.registry).unwrap();
+        world.create(config, DOMAIN_CONFIG.to_owned()).unwrap();
+        let file = |rel: &str| wire::SpliceFile {
+            path: wire::Path(rel.to_owned()),
+            edits: vec![if rel == config {
+                drop_the_rules_edit()
+            } else {
+                wire::Edit {
+                    target: wire::SecRef::Anchor {
+                        anchor: "t1".to_owned(),
+                    },
+                    edit: wire::EditShape::Match {
+                        old: "v0".to_owned(),
+                        new: "v1".to_owned(),
+                    },
+                    if_node_rev: None,
+                }
+            }],
+            plan_edits: Vec::new(),
+        };
+        let args = wire_serve::write::SpliceSetArgs {
+            id: None,
+            files: order.iter().map(|rel| file(rel)).collect(),
+            origin: wire_serve::guard::Origin::Wire,
+            actor: Some("alice".to_owned()),
+            now: None,
+            receipt: None,
+            if_root: None,
+            premises: Vec::new(),
+            dry: false,
+            force: true,
+        };
+        world
+            .door(|plane, supplied| {
+                wire_serve::write::splice_set_with_cache(
+                    &world.root,
+                    Some(plane),
+                    &args,
+                    &[],
+                    Some(supplied),
+                )
+            })
+            .unwrap();
         let frames = world.ring.frames_after(0);
-        let after = &frames.last().unwrap().delta.root_after;
         let disk = fs::domain_snapshot(&world.root).unwrap().1;
-        assert_eq!(after.0, disk.0, "{from} to {to}");
+        assert_eq!(
+            frames.last().unwrap().delta.root_after.0,
+            disk.0,
+            "{order:?}"
+        );
+        world.ring.cycle_now(&world.root, &world.registry).unwrap();
+        assert_eq!(world.ring.frames_after(0).len(), frames.len(), "{order:?}");
     }
 }
 

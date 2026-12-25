@@ -4265,8 +4265,8 @@ impl Registry {
     /// live and reports nothing pending after take-and-apply, the memo's
     /// guard currency is trusted, and the memo's cached served fold equals
     /// `at` — all O(1): no cookie, no walk, no stat, no fold. `true` licenses
-    /// SKIPPING work that is pure latency (the G11 prewarm sweep, the §4.7
-    /// detect pre-check); it is never what a served answer is stamped with.
+    /// SKIPPING work that is pure latency (the G11 prewarm sweep; the §4.7
+    /// detect pre-check asks [`Self::vouched_quiet_under`]); it is never what a served answer is stamped with.
     /// `false` is not a fact about the corpus — it only means "do the real
     /// pass".
     pub(crate) fn vouched_quiet(&self, workspace: &Path, at: &model::MerkleRoot) -> bool {

@@ -93,8 +93,8 @@ mod helper;
 pub(crate) use helper::fake;
 
 /// The dirty set's size floor for the all-dirty collapse. Sized well above
-/// any plausible cold-gap edit burst (the delta plane bounds one frame at
-/// 1,024 rows) and well below corpus scale, so a runaway producer degrades to
+/// any plausible cold-gap edit burst (above the delta plane's bound for one
+/// frame, `wire_serve::watch::MAX_DELTA_FILES`) and well below corpus scale, so a runaway producer degrades to
 /// the correct full re-read instead of holding an unbounded set.
 const DIRTY_CAP: usize = 4096;
 

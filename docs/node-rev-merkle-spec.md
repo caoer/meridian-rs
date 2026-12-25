@@ -378,8 +378,11 @@ cached 32-byte fold, a dirty bit, a `last_seq` stamp (§6.3).
   and then the config's own leaf lands under those rules, in the same memo
   hold: the rules say whether the config is a member. New rules can admit
   files the commit did not read, so they note a loss (§6.2), and the next
-  borrower's full observation reads them before anything is vouched.
-  A remove calls `overlay_remove`, then `chain_root`. No config or remove
+  borrower's full observation reads them before anything is vouched. Of a
+  commit that writes several files the config is applied first, whatever its
+  place among them, so the others are members or not by the rules it wrote.
+  Removing the config is the same act with the built-in scope and no leaf.
+  Any other remove calls `overlay_remove`. Both end in `chain_root`. No config or remove
   exception re-observes; both exclusion-held `ambient_root` corpus reads leave
   the write path. The splice response keeps its `wire-contract.md` §4.4
   transition fields.
@@ -1700,7 +1703,7 @@ Two grades, bound to their consumers:
 | wire write door `root_before` (`splice`, `splice_set`, `create`, `remove`) | §6.1 commit-instant chain head | chain head + record bytes | `DoorPlane::chain_head` reads the resident memo's folded head at the commit instant without a cookie barrier or whole-tree walk (seeding once on a cold memo); `if_root` compares against that chain head, file-scoped premises check the file's live bytes on disk, and premise-less writes re-verify their pre-lock loaded bytes under the commit lock (refusing `write_conflict` on drift). `root_after` is the commit's own overlay |
 | `script` commit leg and run plane delta-mint bracket `root_before` | the settled chain head after the §6.1 door-entry observation | guard | `Registry::door_observation`: barrier, take-and-apply, vouch, floor on a named miss. On a feed whose source does not prove order (the FSEvents stream; §6.4) it asks no barrier and takes the floor (`door.floor.stream_unordered`). The bracket's `root_after` is the commit's own overlay |
 | prewarm quiet check | may this sweep be skipped? | latency-only | O(1), no cookie: nothing pending after take-and-apply, memo `Trusted`, cached served fold == the engine's stamp. `domain_stat_signature` walk survives only with no live feed (`FeedSlot::Failed`), under the quiet backoff |
-| `wire-contract.md` §4.7 detect pre-check (`WorkspaceRing::detect`) | root moved since baseline? | latency-only + fallback clock | the same O(1) quiet check through the shared memo, against the baseline's root and its scope: a config can move the scope and no leaf. §6.6's poll survives: even under a quiet vouch the backstop runs once per `DETECT_FLOOR_CADENCE` (30 s) — the push plane's guard against silent capture loss. The backstop is a stat pass that holds no memo lock across its I/O: it snapshots the memo's member keys under the lock (`DomainCache::backstop_snapshot`), walks and stats the domain unlocked, reads bytes only for members the floor would not trust on a key match (`fs::backstop_movers`), and hands every disagreement to the feed as a dirty hint (§6.4 additional-feed door). It re-reads the domain config unlocked first; a config the memo has not observed (including a non-member legacy config, which raises no member event) marks `vouch-failure`, and the observation becomes the full sweep. The cycle's vouched observation then applies the hints at O(dirty). A hint only adds work and never grants trust. Without a live feed there is nothing to hint into, and the backstop is the true floor, as before. A floor held under the shared memo on a 63k-member root parks every reader for the whole sweep |
+| `wire-contract.md` §4.7 detect pre-check (`WorkspaceRing::detect`) | root or scope moved since baseline? | latency-only + fallback clock | the same O(1) quiet check through the shared memo, against the baseline's root and its scope: a config can move the scope and no leaf. §6.6's poll survives: even under a quiet vouch the backstop runs once per `DETECT_FLOOR_CADENCE` (30 s) — the push plane's guard against silent capture loss. The backstop is a stat pass that holds no memo lock across its I/O: it snapshots the memo's member keys under the lock (`DomainCache::backstop_snapshot`), walks and stats the domain unlocked, reads bytes only for members the floor would not trust on a key match (`fs::backstop_movers`), and hands every disagreement to the feed as a dirty hint (§6.4 additional-feed door). It re-reads the domain config unlocked first; a config the memo has not observed (including a non-member legacy config, which raises no member event) marks `vouch-failure`, and the observation becomes the full sweep. The cycle's vouched observation then applies the hints at O(dirty). A hint only adds work and never grants trust. Without a live feed there is nothing to hint into, and the backstop is the true floor, as before. A floor held under the shared memo on a 63k-member root parks every reader for the whole sweep |
 
 **The named document.** On a feed whose source does not prove order (§6.4), a
 named-document read (`toc`, `cat`, `extract`, `read`) or scoped mint that
@@ -1763,14 +1766,15 @@ rules it states: the echo of a governed write, which imposed them in one act
 members, so an edit of the config between the two would leave the new config's
 leaf under the old rules. After its reads a pass compares the scope on disk
 with the one it ran under. When they differ, an unlocked sweep does not commit
-and a locked pass runs again; a guard bracket, whose scope is its own, keeps
-its verdict and notes a loss.
+and a locked pass runs again; after a fixed number of passes either refuses
+`WouldBlock`, transient. A guard bracket, whose scope is its own, keeps its
+verdict and notes a loss.
 
 **The watch plane classifies off the resident memo** — the §6.6 direction,
 frame-parity gated. The alternative — one full corpus snapshot of every
 member's bytes per external batch — measured ~1/s under foreign writes.
 
-- On a moved root the cycle takes the workspace flock, observes through the
+- On a moved root or a moved scope the cycle takes the workspace flock, observes through the
   shared memo again, and hands the classifier that leaf set and root, read
   from the memo under one lock hold: a reader's observation landing between
   two separate reads would pair a root with leaves it does not fold. Under the
