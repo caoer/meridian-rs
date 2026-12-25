@@ -636,7 +636,8 @@ engine-side.
   it holds there. Either way its count moves past a walk still running, whose
   older answer is then refused. The previous
   look spares bytes only: a file is not read again when its stat is equal and
-  its newest stamp was more than 2 s older than the sentinel's then. A directory that
+  its newest stamp was more than 2 s older than the sentinel's then, and the
+  bytes were read from the file that stat names. A directory that
   leaves the set gets one more look, for what changed before its watch armed.
   A directory inside an unwatched one that newly refuses to be listed is a
   missed-event.
@@ -647,7 +648,10 @@ engine-side.
     disk decides. A watch that is still the kernel's watch on the directory at
     the path stays, with the records under it. Any other goes, and a directory
     there now is armed and enumerated as a re-armed one, ahead of the events of
-    the same step.
+    the same step. An unmount is a departure too: the kernel drops every watch
+    on the filesystem that left, and the directory it covered is armed. A mount
+    placed over a watched directory raises nothing, so what it brings is served
+    from the next sweep on, and its edits are not heard.
   - *Cost.* One listing per directory and one `stat` per file under the
     unwatched directories, per barrier, plus the bytes of each file that
     changed since the last look or is younger than 2 s. It

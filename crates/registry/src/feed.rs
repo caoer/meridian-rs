@@ -828,17 +828,22 @@ impl<T> PlaneCache<T> {
         }
     }
 
-    /// Commit an incremental patch; returns any displaced snapshot so the
-    /// caller drops it outside the feed state mutex.
+    /// Commit an incremental patch of `base`, the snapshot its plan handed
+    /// out; returns any displaced snapshot so the caller drops it outside the
+    /// feed state mutex. `None` says `base` alone is current: a walk that
+    /// landed in its place since keeps its own epoch, and the paths moved past
+    /// that stay dirty.
     fn commit_patch(
         &mut self,
         epoch: u64,
         domain: fs::domain::Domain,
+        base: &Arc<T>,
         updated: Option<(Arc<T>, bool)>,
     ) -> Option<KeptPlane<T>> {
         match updated {
             None => {
                 if let Some(kept) = &mut self.kept
+                    && Arc::ptr_eq(&kept.value, base)
                     && kept.domain == domain
                     && kept.epoch <= epoch
                     && self.rescan_epoch <= kept.epoch
@@ -1785,6 +1790,7 @@ impl WorkspaceFeed {
         &self,
         epoch: u64,
         domain: fs::domain::Domain,
+        base: &Arc<fs::base::BaseSnapshot>,
         updated: Option<Arc<fs::base::BaseSnapshot>>,
     ) {
         let updated = updated.map(|w| {
@@ -1797,7 +1803,7 @@ impl WorkspaceFeed {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .base
-            .commit_patch(epoch, domain, updated);
+            .commit_patch(epoch, domain, base, updated);
         drop(displaced);
     }
 
@@ -1872,6 +1878,7 @@ impl WorkspaceFeed {
         &self,
         epoch: u64,
         domain: fs::domain::Domain,
+        base: &Arc<fs::domain::FallbackIndex>,
         updated: Option<Arc<fs::domain::FallbackIndex>>,
     ) {
         let updated = updated.map(|idx| {
@@ -1884,7 +1891,7 @@ impl WorkspaceFeed {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .exclusion
-            .commit_patch(epoch, domain, updated);
+            .commit_patch(epoch, domain, base, updated);
         drop(displaced);
     }
 
@@ -3037,6 +3044,46 @@ mod tests {
             Arc::ptr_eq(&kept, &newer),
             "an older walk never displaces a newer one"
         );
+    }
+
+    /// A patch that found its base current says nothing about a walk that took
+    /// the base's place meanwhile and read an older text.
+    #[test]
+    fn a_clean_patch_vouches_for_its_own_base_alone() {
+        let snapshot = || {
+            Arc::new(fs::base::BaseSnapshot {
+                members: Vec::new(),
+                fold: "bf:0".to_owned(),
+                complete: true,
+            })
+        };
+        let domain = fs::domain::Domain::default();
+        for overtaken in [false, true] {
+            let mut s = FeedState::default();
+            let walked = s.base.epoch;
+            s.base
+                .commit_full(walked, domain.clone(), snapshot(), true, 0);
+            s.base.mark_dirty(Path::new("a/v.base"));
+            let PlanePlan::Patch { epoch, base, .. } = s.base.plan(&domain) else {
+                panic!("a moved path is patched");
+            };
+            if overtaken {
+                s.base
+                    .commit_full(walked, domain.clone(), snapshot(), true, 0);
+            }
+            s.base.commit_patch(epoch, domain.clone(), &base, None);
+            match s.base.plan(&domain) {
+                PlanePlan::Reuse { value, .. } => {
+                    assert!(!overtaken, "the walk that landed was never compared");
+                    assert!(Arc::ptr_eq(&value, &base));
+                }
+                PlanePlan::Patch { dirty, .. } => {
+                    assert!(overtaken, "the compared base is current");
+                    assert!(dirty.contains(Path::new("a/v.base")));
+                }
+                PlanePlan::FullWalk { .. } => panic!("nothing asked for a walk"),
+            }
+        }
     }
 
     /// A hideable directory is named doubt, not a silent drop. A non-md

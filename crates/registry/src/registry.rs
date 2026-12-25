@@ -5448,8 +5448,8 @@ impl Registry {
                             )
                             .map(Arc::new);
                             patch.stop();
-                            let result = patched.clone().unwrap_or(base);
-                            feed.commit_base_patch(epoch, domain.clone(), patched);
+                            feed.commit_base_patch(epoch, domain.clone(), &base, patched.clone());
+                            let result = patched.unwrap_or(base);
                             guard.finish(epoch, Arc::clone(&result));
                             Ok(Some(result))
                         }
@@ -5485,8 +5485,8 @@ impl Registry {
                     fs::base::patch_base_snapshot(&root, domain, &base, &dirty, &removed_prefixes)
                         .map(Arc::new);
                 patch.stop();
-                let result = patched.clone().unwrap_or(base);
-                feed.commit_base_patch(epoch, domain.clone(), patched);
+                feed.commit_base_patch(epoch, domain.clone(), &base, patched.clone());
+                let result = patched.unwrap_or(base);
                 Ok(Some(result))
             }
             feed::PlanePlan::FullWalk { epoch } => self
@@ -5585,8 +5585,13 @@ impl Registry {
                                 .patch(&root, domain, &dirty, &removed_prefixes)
                                 .map(Arc::new);
                             patch.stop();
-                            let result = patched.clone().unwrap_or(base);
-                            feed.commit_exclusion_patch(epoch, domain.clone(), patched);
+                            feed.commit_exclusion_patch(
+                                epoch,
+                                domain.clone(),
+                                &base,
+                                patched.clone(),
+                            );
+                            let result = patched.unwrap_or(base);
                             guard.finish(epoch, Arc::clone(&result));
                             result
                         }
@@ -5627,8 +5632,8 @@ impl Registry {
                     .patch(&root, domain, &dirty, &removed_prefixes)
                     .map(Arc::new);
                 patch.stop();
-                let result = patched.clone().unwrap_or(base);
-                feed.commit_exclusion_patch(epoch, domain.clone(), patched);
+                feed.commit_exclusion_patch(epoch, domain.clone(), &base, patched.clone());
+                let result = patched.unwrap_or(base);
                 result
             }
             feed::PlanePlan::FullWalk { epoch } => {

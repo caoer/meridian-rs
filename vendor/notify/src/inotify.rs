@@ -619,6 +619,12 @@ impl EventLoop {
                             );
                             depart_by_event(&path, &event, &self.watches, &mut departed);
                         }
+                        // meridian-rs patch: the filesystem mounted here is
+                        // gone with every watch on it, and nothing else tells:
+                        // the directory it covered is armed (`rewatch`).
+                        if event.mask.contains(EventMask::UNMOUNT) {
+                            depart_by_event(&path, &event, &self.watches, &mut departed);
+                        }
                         if event.mask.contains(EventMask::DELETE_SELF) {
                             let remove_kind = match self.watches.get(&path) {
                                 Some(&(_, _, _, true)) => RemoveKind::Folder,
