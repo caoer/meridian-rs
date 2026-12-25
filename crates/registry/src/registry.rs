@@ -1295,7 +1295,7 @@ pub(crate) const DOOR_COOKIE_TIMEOUT: Duration = Duration::from_secs(2);
 /// door-entry observation ([`Registry::door_observation`]) shares. The
 /// caller holds the memo lock; inside it only the feed's state mutex (the
 /// take) is entered. `None`: nothing was pending.
-pub(crate) fn apply_pending(
+fn apply_pending(
     workspace: &Path,
     memo: &mut fs::DomainCache,
     feed: &feed::WorkspaceFeed,

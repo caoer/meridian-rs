@@ -90,8 +90,11 @@ const DOORS: &[DoorPin] = &[
     // ---- wire-serve/write.rs — U12's own file, all five guarded ----
     DoorPin {
         file: WRITE_RS,
-        // Both ordinary and deadline-bearing calls enter this body.
-        door_fn: "splice_until",
+        // The byte-landing body. `splice` is the one write choke-point again
+        // — the `splice_with_mints` split died with the read-mint ledger
+        // (§ A.3 proof law: pin proof rides the request, so no ledger
+        // surface needs its own signature).
+        door_fn: "splice",
         mint_fn: "build_after_doc",
         guard_fn: Some("translate_stored_candidate"),
         label: "splice (via build_after_doc)",
@@ -727,7 +730,6 @@ fn every_pinned_name_is_declared_exactly_once_in_its_file() {
 /// which would leave this arm iterating nothing (S3-R37).
 #[test]
 fn a_door_reaches_its_own_mint_and_its_own_guard() {
-    assert!(body_calls(WRITE_RS, "splice", "splice_until"));
     let mut indirect = 0;
     for door in DOORS.iter().filter(|d| d.file == WRITE_RS) {
         if door.mint_fn != door.door_fn {

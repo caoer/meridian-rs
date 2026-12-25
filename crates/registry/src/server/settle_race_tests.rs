@@ -186,49 +186,13 @@ fn a_create_chains_onto_the_settle_frame_of_a_moved_memo() {
     );
 }
 
-/// A root or folder token covers more than the document the splice writes.
-/// Queue the sibling change explicitly so this test never races OS delivery.
+/// Under C1 Option 1 (SA R2714), a world-guarded splice compares `if_root`
+/// against the chain head (`DoorPlane::chain_head`) without writing a cookie
+/// sentinel or running `door_observation`: an unabsorbed outside edit is left
+/// to the detector, while a door commit advancing the chain head causes a
+/// stale `if_root` to refuse `root_mismatch`.
 #[test]
-fn a_wide_guard_absorbs_a_pending_outside_edit_before_splice() {
-    for scope in [None, Some("area")] {
-        let (_dir, root, registry) = setup();
-        std::fs::create_dir(root.0.join("area")).unwrap();
-        let target = root.0.join("area/notes.md");
-        let before = "# Notes\n\nship by August\n";
-        std::fs::write(&target, before).unwrap();
-        let other = PathBuf::from("area/other.md");
-        std::fs::write(root.0.join(&other), "# Other\n").unwrap();
-        let (start, _) = registry.ring(&root.0).prime(&root, &registry).unwrap();
-        let mut request = edit("area/notes.md");
-        request["op"] = json!("splice");
-        request["force"] = json!(true);
-        if let Some(folder) = scope {
-            let cache = registry.domain_cache(&root.0);
-            let fs::ScopeToken::Token(token) = cache
-                .lock()
-                .unwrap()
-                .scope_token(Path::new(folder))
-                .unwrap()
-            else {
-                panic!("expected a folder token");
-            };
-            request["guards"] = json!([{"scope": folder, "fingerprint": token.0}]);
-        } else {
-            request["if_root"] = json!(start.0);
-        }
-        std::fs::write(root.0.join(&other), "# Changed outside the daemon\n").unwrap();
-        assert!(registry.note_dirty(&root.0, &[other]));
-        let op = wire_serve::decode::decode(request.as_object().unwrap(), Rev::V3).unwrap();
-        let refusal = dispatch_read(&registry, Some(&root.0), &mut None, Some(1), op, true, None)
-            .expect_err("the wider guard must refuse the change to its sibling");
-        assert_eq!(refusal.code, ErrorCode::RootMismatch);
-        assert_eq!(refusal.scope.as_deref(), scope);
-        assert_eq!(std::fs::read_to_string(&target).unwrap(), before);
-    }
-}
-
-#[test]
-fn a_world_guarded_splice_refreshes_before_comparing_the_chain_head() {
+fn a_world_guarded_splice_compares_chain_head_without_cookie_barrier() {
     let (_dir, root, registry) = setup();
     registry.stream_ordered.store(true, Ordering::Relaxed);
     let ring = registry.ring(&root.0);
@@ -236,7 +200,8 @@ fn a_world_guarded_splice_refreshes_before_comparing_the_chain_head() {
     let feed = registry.live_feed(&root.0).expect("a live feed");
     let cookies_before = feed.cookie_written();
 
-    // A fresh world guard lands after the feed barrier.
+    // First splice through the door advances the chain head without writing
+    // any cookie sentinel.
     let mut first = edit("notes.md");
     first["op"] = json!("splice");
     first["force"] = json!(true);
@@ -252,7 +217,11 @@ fn a_world_guarded_splice_refreshes_before_comparing_the_chain_head() {
         None,
     );
     assert!(landed.is_ok(), "fresh world guard commits: {landed:?}");
-    assert!(feed.cookie_written() > cookies_before);
+    assert_eq!(
+        feed.cookie_written(),
+        cookies_before,
+        "wire write door must not write a cookie sentinel under Option 1"
+    );
 
     // Second splice presenting the stale `start` root is refused `root_mismatch`.
     let mut stale = edit("plan.md");
@@ -271,41 +240,4 @@ fn a_world_guarded_splice_refreshes_before_comparing_the_chain_head() {
     )
     .expect_err("stale if_root must refuse against advanced chain head");
     assert_eq!(refused.code, ErrorCode::RootMismatch, "{refused:?}");
-}
-
-/// Entry and in-lock work share one deadline. Each delay separately fits
-/// inside it, but together they leave no time to admit a rename.
-#[test]
-fn splice_entry_wait_counts_against_the_final_rename_deadline() {
-    let (_dir, root, registry) = setup();
-    let ring = registry.ring(&root.0);
-    let (_, seq) = ring.prime(&root, &registry).unwrap();
-    let cache = registry.domain_cache(&root.0);
-    let (observing, resume) = ring.pause_next_door_observation();
-    let op = wire_serve::decode::decode(splice().as_object().unwrap(), Rev::V3).unwrap();
-    let refusal = thread::scope(|scope| {
-        let held = cache.lock().unwrap();
-        let (started, start) = std::sync::mpsc::channel();
-        let (registry, root) = (&registry, &root);
-        let door = scope.spawn(move || {
-            started.send(()).unwrap();
-            dispatch_read(registry, Some(&root.0), &mut None, Some(1), op, true, None)
-        });
-        start.recv_timeout(Duration::from_secs(10)).unwrap();
-        thread::sleep(Duration::from_secs(4));
-        drop(held);
-        observing.recv_timeout(Duration::from_secs(10)).unwrap();
-        thread::sleep(Duration::from_millis(4500));
-        resume.send(()).unwrap();
-        door.join()
-            .unwrap()
-            .expect_err("the deadline expired during preparation")
-    });
-    assert_eq!(refusal.code, ErrorCode::WorkspaceBusy);
-    assert!(refusal.message.unwrap().contains("nothing was committed"));
-    assert_eq!(ring.seq(), seq);
-    assert_eq!(
-        std::fs::read_to_string(root.0.join("plan.md")).unwrap(),
-        PLAN
-    );
 }

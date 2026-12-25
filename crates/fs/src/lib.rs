@@ -3454,12 +3454,6 @@ impl DomainCache {
         self.feed.clone()
     }
 
-    /// Feed losses a new full observation still needs to absorb.
-    #[must_use]
-    pub fn pending_losses(&self) -> u64 {
-        self.feed.losses().saturating_sub(self.acked_losses)
-    }
-
     /// Guard currency as this cache can vouch for it (merkle-spec §6.2
     /// row 6): LOUD untrusted on no baseline, unknown capability
     /// (calibration unavailable), or unabsorbed event loss — never silent
@@ -3486,11 +3480,12 @@ impl DomainCache {
                 reason: reason.clone(),
             };
         }
-        let losses = self.pending_losses();
-        if losses > 0 {
+        let losses = self.feed.losses();
+        if losses > self.acked_losses {
             return stable::GuardCurrency::Untrusted {
                 reason: format!(
-                    "event loss reported ({losses} unabsorbed) — a full observation must re-baseline"
+                    "event loss reported ({} unabsorbed) — a full observation must re-baseline",
+                    losses - self.acked_losses
                 ),
             };
         }

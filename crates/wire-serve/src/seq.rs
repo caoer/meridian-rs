@@ -12,9 +12,6 @@
 
 use wire::{DeltaFile, DeltaFrame, Root};
 
-/// Publish a prepared frame under the write lock after releasing the memo.
-pub type Publish<'a> = Box<dyn FnOnce(&DeltaFrame) + 'a>;
-
 /// Allocates the `seq` for one Delta, called under the workspace write flock.
 ///
 /// An implementor that holds a ring records the committed frame under the same
@@ -37,12 +34,6 @@ pub trait SeqSink: std::fmt::Debug {
     /// flock drops re-opens the detector double-emission window: a cycle in
     /// the gap re-tells the same change as an actor-absent external frame.
     fn committed(&self, frame: &DeltaFrame);
-
-    /// Capture any overlay evidence needed for publication while the splice
-    /// owns the memo. The returned publisher runs after the guard drops.
-    fn prepare_commit(&self, _memo: &mut fs::DomainCache) -> Publish<'_> {
-        Box::new(|frame| self.committed(frame))
-    }
 }
 
 /// The allocation call, with the in-process default folded in (`None` ⇒ `0`).
