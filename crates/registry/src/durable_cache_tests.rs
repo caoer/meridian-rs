@@ -385,10 +385,9 @@ fn running_server_shutdown_completes_with_a_busy_parsed_drawer() {
             .at_fingerprint
             .clone();
         disk::write(ws.join("a.md"), "# Changed before shutdown\n").unwrap();
-        assert_eq!(
-            server.registry().warm_or_build(&ws).unwrap(),
-            WarmOutcome::Built { docs: 1 }
-        );
+        // The server's own pre-warm may have built it first; the fingerprint
+        // below tells a built generation from a stale one.
+        server.registry().warm_or_build(&ws).unwrap();
         assert_ne!(
             server
                 .registry()

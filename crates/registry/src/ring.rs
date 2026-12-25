@@ -101,6 +101,9 @@ pub struct WorkspaceRing {
     /// How long priming waits for the flock: [`PRIME_FLOCK_BUDGET`]; tests
     /// shorten it.
     prime_budget: Duration,
+    /// How long a cycle that holds the flock may take to prove it has read the
+    /// disk: [`DETECT_CADENCE`]; tests lengthen it.
+    probe_budget: Duration,
     /// Test-only pause gate for priming's unlocked window: when armed, the
     /// next priming cycle announces itself on the first channel after its
     /// unlocked byte snapshot, then parks on the second — before it takes
@@ -129,6 +132,8 @@ pub struct WorkspaceRing {
     /// before it reads the step's files. One-shot.
     #[cfg(test)]
     pause_before_late_read: Mutex<Option<PauseGate>>,
+    #[cfg(test)]
+    pause_before_read_again: Mutex<Option<PauseGate>>,
     /// Test-only pause gate for a write door: the next
     /// [`DoorPlane::observe`] announces itself after its observation and
     /// parks before the settle step. One-shot.
@@ -186,6 +191,8 @@ struct Hole {
     step: Arc<Step>,
     /// The bytes of its files that the door numbering it was about to replace.
     kept: Arc<Bodies>,
+    /// How many drains left it open for a file that was off the disk.
+    waits: u8,
 }
 
 impl RingState {
@@ -340,6 +347,7 @@ impl WorkspaceRing {
             next_sub: AtomicU64::new(0),
             max_delivered_seq: AtomicU64::new(0),
             prime_budget: PRIME_FLOCK_BUDGET,
+            probe_budget: DETECT_CADENCE,
             #[cfg(test)]
             pause_after_prime_snapshot: Mutex::new(None),
             #[cfg(test)]
@@ -350,6 +358,8 @@ impl WorkspaceRing {
             pause_after_stage: Mutex::new(None),
             #[cfg(test)]
             pause_before_late_read: Mutex::new(None),
+            #[cfg(test)]
+            pause_before_read_again: Mutex::new(None),
             #[cfg(test)]
             pause_after_door_observation: Mutex::new(None),
             #[cfg(test)]
@@ -1053,7 +1063,8 @@ impl WorkspaceRing {
             (state.watch.root().is_none(), state.watch.rescopes())
         };
         // First what the write doors numbered: it needs no observation.
-        let mut told = !was_unprimed && self.drain(ws_root, None, false);
+        let mut waited = None;
+        let mut told = !was_unprimed && self.drain_counted(ws_root, None, false, Some(&mut waited));
         let cache = registry.domain_cache(&ws_root.0);
         // Unlocked pre-observation — quiet cycles stay OFF the flock so
         // writers are never spuriously `workspace_busy` (the module's
@@ -1204,10 +1215,12 @@ impl WorkspaceRing {
             match self.cycle_locked(ws_root, registry, &cache, force_floor, floor_started, work)? {
                 Locked::Done { told: now, left } => {
                     told |= now;
-                    told |= self.drain(ws_root, left, false);
+                    told |= self.drain_counted(ws_root, left, false, Some(&mut waited));
                     return Ok(told);
                 }
-                Locked::Raced(left) => told |= self.drain(ws_root, Some(left), false),
+                Locked::Raced(left) => {
+                    told |= self.drain_counted(ws_root, Some(left), false, Some(&mut waited));
+                }
                 Locked::StalePair => return Ok(told),
             }
         }
@@ -1225,11 +1238,22 @@ impl WorkspaceRing {
     /// file and not recorded its frame would answer wrong, so that question
     /// alone is asked under the write flock (`flocked`: the caller holds it).
     /// With a writer on it for a whole cadence the place stays open for the
-    /// next cycle.
+    /// next cycle. So does, [`LATE_WAITS`] times, one with a file off the disk
+    /// that nobody told a change of.
     ///
     /// `ready` is a change this cycle staged before a door numbered the same
     /// one: its bytes were read before the door's commit.
-    fn drain(&self, ws_root: &fs::WorkspaceRoot, mut ready: Option<Staged>, flocked: bool) -> bool {
+    fn drain(&self, ws_root: &fs::WorkspaceRoot, ready: Option<Staged>, flocked: bool) -> bool {
+        self.drain_counted(ws_root, ready, flocked, None)
+    }
+
+    fn drain_counted(
+        &self,
+        ws_root: &fs::WorkspaceRoot,
+        mut ready: Option<Staged>,
+        flocked: bool,
+        mut waited: Option<&mut Option<u64>>,
+    ) -> bool {
         let mut told = false;
         loop {
             let (seq, step, kept) = {
@@ -1272,6 +1296,33 @@ impl WorkspaceRing {
                         state.watch.since(&step, &state.steps_after(seq))
                     };
                     drop(still);
+                    if !flocked && late.premature(&since) {
+                        #[cfg(test)]
+                        park(&self.pause_before_read_again);
+                        late.read_again(ws_root, &step, &since);
+                    }
+                    let wait = !flocked
+                        && late.premature(&since)
+                        && if waited.as_deref().copied().flatten() == Some(seq) {
+                            true
+                        } else {
+                            let mut state = self.state();
+                            let keep = state
+                                .holes
+                                .front_mut()
+                                .filter(|hole| hole.seq == seq)
+                                .is_some_and(|hole| {
+                                    hole.waits += 1;
+                                    hole.waits <= LATE_WAITS
+                                });
+                            if keep && let Some(slot) = waited.as_deref_mut() {
+                                *slot = Some(seq);
+                            }
+                            keep
+                        };
+                    if wait {
+                        break;
+                    }
                     late.mint(ws_root, &step, &since)
                 }
             };
@@ -1389,7 +1440,7 @@ impl WorkspaceRing {
         // unwatched-directory look exceeded `DETECT_CADENCE`, keep the 250 ms
         // flock bound and still publish what the unlocked pass already staged
         // (leaving `watch.unread` uncleared because `vouched` is false).
-        let probe = registry.door_observation_probe(&ws_root.0, cache, DETECT_CADENCE);
+        let probe = registry.door_observation_probe(&ws_root.0, cache, self.probe_budget);
         let vouched = matches!(probe, crate::registry::VouchedProbe::Vouched(_));
         let publishable = vouched || matches!(probe, crate::registry::VouchedProbe::LookTimedOut);
         if !full && !publishable {
@@ -1705,6 +1756,7 @@ impl WorkspaceRing {
             seq,
             kept: Arc::new(step.own_bytes(replaced)),
             step: Arc::new(step),
+            waits: 0,
         });
         (false, Some(retired))
     }
@@ -2344,6 +2396,11 @@ fn park(gate: &Mutex<Option<PauseGate>>) {
 /// detector mints its frame off the lock.
 const SETTLE_MAX_MOVERS: usize = 16;
 const SETTLE_MAX_BYTES: u64 = 512 * 1024;
+
+/// How many cycles a numbered change waits for a file that is off the disk
+/// with nothing told of it. The memo sees a rewrite well within these, and the
+/// step that tells it takes the change over.
+const LATE_WAITS: u8 = 4;
 
 /// A change and its frame, minted before the flock.
 type Staged = Box<(Step, Minted)>;

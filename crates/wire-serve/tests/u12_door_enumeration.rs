@@ -191,9 +191,9 @@ const DOORS: &[DoorPin] = &[
     DoorPin {
         file: "crates/wire-serve/src/write/replicate.rs",
         door_fn: "replicate",
-        mint_fn: "replicate",
+        mint_fn: "verbatim_candidate",
         guard_fn: None,
-        label: "replicate (a peer desk's committed bytes)",
+        label: "replicate (a peer desk's committed bytes, single and batch)",
         class: Door::Verbatim,
     },
     // ---- outside U12's named files ----

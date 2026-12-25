@@ -104,6 +104,40 @@ const NOT_A_REPO: &str = "not a git repository";
 /// fact that question reports.
 const NO_LAZY_FETCH: &str = "GIT_NO_LAZY_FETCH";
 
+/// Repository-location variables that override `-C <root>` or alter how git
+/// computes `--show-prefix` and the worktree top-level. Always cleared so
+/// `-C <root>` discovers [`Repo::root`]'s own worktree, git directory, and
+/// prefix (a linked worktree hook exports `GIT_DIR` without `GIT_WORK_TREE`,
+/// which both hijacks mounted roots and turns a nested root into a top-level
+/// worktree with an empty prefix).
+const GIT_LOCATION_ENV_VARS: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_PREFIX",
+    "GIT_SUPER_PREFIX",
+];
+
+/// Repository-local variables that belong to the committing repository alone
+/// (`git rev-parse --local-env-vars` minus [`GIT_LOCATION_ENV_VARS`], plus
+/// `GIT_NAMESPACE`). Dropped for any [`Repo`] whose discovered git directory is
+/// not the caller's committing repository; preserved for the committing
+/// repository itself so a partial commit's `GIT_INDEX_FILE` still governs it.
+const GIT_FOREIGN_LOCAL_ENV_VARS: &[&str] = &[
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_GRAFT_FILE",
+    "GIT_SHALLOW_FILE",
+    "GIT_NAMESPACE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+];
+
 /// One path in an interval that is not the worktree's, as
 /// [`Repo::staged_divergence`] reports it: the path, and the content a commit will
 /// record for it — `Some(bytes)`, or `None` when the commit REMOVES the path.
@@ -978,11 +1012,16 @@ impl Repo {
     }
 
     /// The stage-0 index entries among `paths`, by repo-relative path.
-    /// `:(top)` makes each pathspec repo-root-relative, so this answers the same
-    /// way from a nested root as from the top level.
+    /// `:(top,literal)` makes each pathspec repo-root-relative and literal,
+    /// `--full-name` prints repo-relative paths even from a nested root, and
+    /// clearing `GIT_LITERAL_PATHSPECS` keeps the `:(top,literal)` magic active
+    /// when a hook inherits `GIT_LITERAL_PATHSPECS=1` from
+    /// `git --literal-pathspecs commit`.
     fn index_entries(&self, paths: &[String]) -> Result<BTreeMap<String, IndexEntry>, GitFail> {
         let mut cmd = self.command();
-        cmd.args(["ls-files", "-s", "-z", "--"]);
+        cmd.env_remove("GIT_LITERAL_PATHSPECS")
+            .env_remove("GIT_ICASE_PATHSPECS");
+        cmd.args(["ls-files", "--full-name", "-s", "-z", "--"]);
         for path in paths {
             cmd.arg(format!(":(top,literal){path}"));
         }
@@ -1159,7 +1198,11 @@ impl Repo {
     }
 
     /// `git -C <root>` with a C locale, so a fatal's wording is the one
-    /// [`NOT_A_REPO`] matches on any operator's machine. On Linux, when
+    /// [`NOT_A_REPO`] matches on any operator's machine, and with inherited
+    /// repository-local `GIT_*` variables sanitized so hooks (especially from a
+    /// linked worktree) cannot point a mounted root at the committing
+    /// repository or corrupt a nested root's prefix while still preserving
+    /// `GIT_INDEX_FILE` for the committing repository itself. On Linux, when
     /// [`set_child_pdeathsig`] is enabled (by `mrd check`), sets
     /// `PR_SET_PDEATHSIG` to `SIGTERM` in `pre_exec` so child `git` processes
     /// never outlive a `SIGKILL`ed / OOM-killed check. Off by default so the
@@ -1167,6 +1210,7 @@ impl Repo {
     fn command(&self) -> Command {
         let mut cmd = Command::new(&self.program);
         cmd.arg("-C").arg(&self.root).env("LC_ALL", "C");
+        self.sanitize_git_env(&mut cmd);
         #[cfg(target_os = "linux")]
         if CHILD_PDEATHSIG.load(Ordering::Relaxed) {
             use std::os::unix::process::CommandExt as _;
@@ -1186,6 +1230,38 @@ impl Repo {
             }
         }
         cmd
+    }
+
+    fn sanitize_git_env(&self, cmd: &mut Command) {
+        if !any_local_git_env_set() {
+            return;
+        }
+        for var in GIT_LOCATION_ENV_VARS {
+            cmd.env_remove(var);
+        }
+        let cwd = std::env::current_dir().ok();
+        let inherited_git_dir = non_empty_env("GIT_DIR");
+        let inherited_index_file = non_empty_env("GIT_INDEX_FILE");
+        match plan_inherited_git_env(
+            &self.root,
+            cwd.as_deref(),
+            inherited_git_dir.as_deref(),
+            inherited_index_file.as_deref(),
+        ) {
+            InheritedEnvPlan::IsolateForeign => {
+                for var in GIT_FOREIGN_LOCAL_ENV_VARS {
+                    cmd.env_remove(var);
+                }
+            }
+            InheritedEnvPlan::KeepCommitting { index_file } => match index_file {
+                Some(idx) => {
+                    cmd.env("GIT_INDEX_FILE", idx);
+                }
+                None => {
+                    cmd.env_remove("GIT_INDEX_FILE");
+                }
+            },
+        }
     }
 
     fn hash_object(&self, path: &Path, write: bool) -> Result<String, GitFail> {
@@ -2001,6 +2077,97 @@ pub fn default_program() -> &'static OsStr {
     OsStr::new(GIT)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum InheritedEnvPlan {
+    IsolateForeign,
+    KeepCommitting { index_file: Option<PathBuf> },
+}
+
+fn any_local_git_env_set() -> bool {
+    GIT_LOCATION_ENV_VARS
+        .iter()
+        .chain(GIT_FOREIGN_LOCAL_ENV_VARS)
+        .any(|var| std::env::var_os(var).is_some())
+}
+
+fn non_empty_env(name: &str) -> Option<OsString> {
+    std::env::var_os(name).filter(|v| !v.is_empty())
+}
+
+fn canonical_or_self(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn absolutize_against(path: &Path, base: Option<&Path>) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Some(cwd) = base {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// Walk up from `start` to find the repository's `.git` directory or linked
+/// `gitdir:` target, matching `git -C <start>` without spawning a child.
+fn discover_git_dir(start: &Path) -> Option<PathBuf> {
+    let start = canonical_or_self(start);
+    let mut dir = Some(start.as_path());
+    while let Some(cur) = dir {
+        let dot_git = cur.join(".git");
+        if dot_git.is_dir() {
+            return Some(canonical_or_self(&dot_git));
+        }
+        if dot_git.is_file() {
+            let text = fs::read_to_string(&dot_git).ok()?;
+            let first = text.lines().next()?;
+            let raw = first.strip_prefix("gitdir:")?.trim();
+            if raw.is_empty() {
+                return None;
+            }
+            let target = Path::new(raw);
+            let resolved = if target.is_absolute() {
+                target.to_path_buf()
+            } else {
+                cur.join(target)
+            };
+            return Some(canonical_or_self(&resolved));
+        }
+        dir = cur.parent();
+    }
+    None
+}
+
+fn plan_inherited_git_env(
+    repo_root: &Path,
+    cwd: Option<&Path>,
+    inherited_git_dir: Option<&OsStr>,
+    inherited_index_file: Option<&OsStr>,
+) -> InheritedEnvPlan {
+    let Some(repo_git_dir) = discover_git_dir(repo_root) else {
+        return InheritedEnvPlan::IsolateForeign;
+    };
+    let abs_index = inherited_index_file.map(|raw| absolutize_against(Path::new(raw), cwd));
+    let caller_git_dir = match inherited_git_dir {
+        Some(raw) => Some(canonical_or_self(&absolutize_against(Path::new(raw), cwd))),
+        None => cwd.and_then(discover_git_dir),
+    };
+    let same_repo = caller_git_dir.as_deref() == Some(repo_git_dir.as_path());
+    let index_under_repo = inherited_git_dir.is_none()
+        && abs_index.as_deref().is_some_and(|idx| {
+            idx.parent()
+                .map(canonical_or_self)
+                .is_some_and(|parent| parent == repo_git_dir)
+        });
+    if same_repo || index_under_repo {
+        InheritedEnvPlan::KeepCommitting {
+            index_file: abs_index,
+        }
+    } else {
+        InheritedEnvPlan::IsolateForeign
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2144,9 +2311,22 @@ mod tests {
             let prog = sleeper.clone();
             let mut child = std::thread::spawn(move || {
                 let repo = Repo::at_with_program(&dir, &prog);
-                let mut cmd = repo.command();
-                cmd.stdout(Stdio::null()).stderr(Stdio::null());
-                cmd.spawn().expect("spawn sleeper")
+                let give_up = Instant::now() + Duration::from_secs(30);
+                loop {
+                    let mut cmd = repo.command();
+                    cmd.stdout(Stdio::null()).stderr(Stdio::null());
+                    match cmd.spawn() {
+                        // A child another test forked while the script was
+                        // open for writing holds it until that child execs.
+                        Err(error)
+                            if error.kind() == io::ErrorKind::ExecutableFileBusy
+                                && Instant::now() < give_up =>
+                        {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        spawned => break spawned.expect("spawn sleeper"),
+                    }
+                }
             })
             .join()
             .expect("join spawner");
@@ -2181,5 +2361,98 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn plan_inherited_git_env_distinguishes_committing_worktree_nested_and_foreign() {
+        let base =
+            std::env::temp_dir().join(format!("mrd-git-env-plan-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let main_repo = base.join("main");
+        let main_git = main_repo.join(".git");
+        let wt_git = main_git.join("worktrees/wt");
+        let nested_ws = main_repo.join("ws");
+        let wt = base.join("wt");
+        let wt_nested = wt.join("ws");
+        let ext = base.join("ext");
+        let ext_git = ext.join(".git");
+        let non_repo = base.join("plain");
+        for dir in [&wt_git, &nested_ws, &wt_nested, &ext_git, &non_repo] {
+            fs::create_dir_all(dir).expect("mkdir");
+        }
+        fs::write(wt.join(".git"), format!("gitdir: {}\n", wt_git.display()))
+            .expect("write wt .git");
+
+        let wt_idx = wt_git.join("next-index.lock");
+        // Linked worktree hook: GIT_DIR points at wt_git.
+        assert_eq!(
+            plan_inherited_git_env(
+                &wt,
+                Some(&wt),
+                Some(wt_git.as_os_str()),
+                Some(wt_idx.as_os_str()),
+            ),
+            InheritedEnvPlan::KeepCommitting {
+                index_file: Some(wt_idx.clone()),
+            }
+        );
+        assert_eq!(
+            plan_inherited_git_env(
+                &wt_nested,
+                Some(&wt),
+                Some(wt_git.as_os_str()),
+                Some(wt_idx.as_os_str()),
+            ),
+            InheritedEnvPlan::KeepCommitting {
+                index_file: Some(wt_idx.clone()),
+            }
+        );
+        // Mounted foreign root and main checkout beside the linked worktree are isolated.
+        assert_eq!(
+            plan_inherited_git_env(
+                &ext,
+                Some(&wt),
+                Some(wt_git.as_os_str()),
+                Some(wt_idx.as_os_str()),
+            ),
+            InheritedEnvPlan::IsolateForeign
+        );
+        assert_eq!(
+            plan_inherited_git_env(
+                &main_repo,
+                Some(&wt),
+                Some(wt_git.as_os_str()),
+                Some(wt_idx.as_os_str()),
+            ),
+            InheritedEnvPlan::IsolateForeign
+        );
+        assert_eq!(
+            plan_inherited_git_env(
+                &non_repo,
+                Some(&wt),
+                Some(wt_git.as_os_str()),
+                Some(wt_idx.as_os_str()),
+            ),
+            InheritedEnvPlan::IsolateForeign
+        );
+
+        // Main-checkout hook: GIT_DIR unset, relative GIT_INDEX_FILE=.git/index.
+        assert_eq!(
+            plan_inherited_git_env(
+                &nested_ws,
+                Some(&main_repo),
+                None,
+                Some(OsStr::new(".git/index")),
+            ),
+            InheritedEnvPlan::KeepCommitting {
+                index_file: Some(main_repo.join(".git/index")),
+            }
+        );
+        assert_eq!(
+            plan_inherited_git_env(&ext, Some(&main_repo), None, Some(OsStr::new(".git/index"))),
+            InheritedEnvPlan::IsolateForeign
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

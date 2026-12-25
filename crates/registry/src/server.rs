@@ -3644,6 +3644,7 @@ fn serve_wire(
                     | Op::Create { .. }
                     | Op::Remove { .. }
                     | Op::Replicate { .. }
+                    | Op::ReplicateBatch { .. }
                     | Op::Sub { .. }
             )
             .then(fs::caller::hold);
@@ -4012,6 +4013,42 @@ fn dispatch_read(
             )?;
             Ok(wire_serve::write::replicate_response(path, &out))
         }
+        // § A.14 bounded batch of peer-committed bytes, v3-only (cap `replicate.batch`).
+        Op::ReplicateBatch { files, actor, now } if v3 => {
+            let deadline = Instant::now() + SPLICE_ADMISSION;
+            let args = wire_serve::write::ReplicateBatchArgs {
+                files: files
+                    .into_iter()
+                    .map(|f| wire_serve::write::ReplicateFileArgs {
+                        path: f.path,
+                        body: f.body,
+                        rev: f.rev,
+                        if_file_rev: f.if_file_rev,
+                        if_absent: f.if_absent.unwrap_or(false),
+                    })
+                    .collect(),
+                actor,
+                now,
+            };
+            let ws_root = fs::WorkspaceRoot(ws.to_path_buf());
+            let (ring, cache) = write_door_pair(registry, ws, SPLICE_ENTRY_TIMEOUT)?;
+            let plane = crate::ring::DoorPlane::published(registry, &ws_root, &ring, &cache)
+                .until(Some(deadline));
+            let observe = || plane.chain_head();
+            let out = wire_serve::write::replicate_batch(
+                &ws_root,
+                Some(&plane),
+                &args,
+                Some(wire_serve::write::ResidentDoor {
+                    cache: &cache,
+                    observe: &observe,
+                    sql_world: None,
+                    feed: Some(&plane),
+                }),
+                Some(deadline),
+            )?;
+            Ok(wire_serve::write::replicate_batch_response(&out))
+        }
         // I4 pre-flight mints no root. Use the same live pre-image loader
         // as splice. The verdict discovers definition layers from target.
         Op::CheckWrite {
@@ -4155,6 +4192,7 @@ fn dispatch_read(
         | Op::Create { .. }
         | Op::Remove { .. }
         | Op::Replicate { .. }
+        | Op::ReplicateBatch { .. }
         | Op::SpliceSet { .. }
         | Op::Walk { .. }
         | Op::Pins

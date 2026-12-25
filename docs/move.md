@@ -49,13 +49,16 @@ root refuses `cross_root` with nothing moved. The §1 path law of `addr`
 Refusals, each exit 1 with nothing written: OLD absent (`file_not_found`); OLD
 reached through a symlinked directory, or spelled in another letter case than
 the disk holds (`bad_path`, naming the on-disk spelling when it lies inside the
-root); OLD or NEW touching an engine machinery directory (`.git` or `.meridian`
-at any depth, or `meridian` at the root, case-insensitively, `bad_path`); NEW
+root); NEW resolving outside this workspace through a symlinked directory
+(`bad_path`); OLD or NEW touching an engine machinery directory (`.git` or
+`.meridian` at any depth, or `meridian` at the root, case-insensitively,
+lexically or through a symlinked directory, `bad_path`); NEW
 occupied — a file already there, or the into-form landing on an existing path
 (`bad_path`); NEW below a file or broken symlink (`bad_path`); NEW inside OLD
 (lexically, through a symlinked directory, or in another letter case), on
 another filesystem, or equal to OLD (`bad_path`); OLD or NEW under an immutable
-prefix (§6, `bad_path`); the ambiguity class (§5); the workspace write lock
+prefix (lexically or through a symlinked directory, §6, `bad_path`); the
+ambiguity class (§5); the workspace write lock
 still held by another writer at the end of the door's wait for it, or a corpus
 that kept moving under the plan (`workspace_busy`, §8).
 
@@ -247,19 +250,29 @@ origin has left the disk.
 **What the write flock covers.** No whole-corpus read or parse runs under
 `.meridian/write.lock`; other writers land while the door plans.
 
-1. *Before the lock*: the corpus is read and parsed, caught up with what other
-   writers landed meanwhile, the move is planned, and every rewritten page is
-   staged to a temp file beside its destination. A page another writer removes
-   or moves while the corpus is being read is one that left, and the read goes
-   on.
-2. *Under the lock*: the operands are checked again, and one sweep of the hash
-   domain — a `stat` per directory and member, bytes only for a member that
-   moved — names the pages that changed since the plan. Those pages alone are
-   read, planned and staged again, so a link another writer landed during the
-   move is rewritten like any other. The canvases that sweep listed are read
-   and compared with the ones the plan read. Then the pages land, OLD is
-   renamed (§9), and what the move touched is read back: each rewritten page,
-   and the member set under NEW.
+1. *Before the lock*: on ordered kernel watch streams (Linux/Android inotify),
+   an in-process kernel watcher (`notify`, symlinks and dot-directories
+   skipped) is armed on the root; the corpus is read and parsed, caught up with
+   what other writers landed meanwhile, the move is planned, and every
+   rewritten page is staged to a temp file beside its destination. A page
+   another writer removes or moves while the corpus is being read is one that
+   left, and the read goes on.
+2. *Under the lock*: the operands are checked again, and the door proves which
+   members changed since the plan. When the watcher is vouched by a cookie
+   barrier (`.meridian/cookies/`, sharing one bounded timeout across its root
+   probe, cookie re-arm, and sighting wait) and the domain scope on disk still
+   matches, only the paths the watcher reported are read and checked — zero
+   tree stats on a quiet tree, and an immediate lock release when more than 64
+   paths or a canvas changed. On unordered backends (such as macOS FSEvents) or
+   when the watcher could not arm, saw a directory change, overflowed, or timed
+   out on its barrier, the door falls back to a stat sweep of the hash domain:
+   bounded before reading any mover's bytes if more than 64 members moved on
+   earlier attempts, and checking actual digests on the final attempt so
+   unchanged touched or racy files do not spuriously fail `workspace_busy`.
+   Changed pages alone are read, planned and staged again, so a link another
+   writer landed during the move is rewritten like any other. Then the pages
+   land, OLD is renamed (§9), and what the move touched is read back: each
+   rewritten page, and the member set under NEW.
 3. *After the lock*: the canvases are read back and the census is computed.
 
 A change since the plan that could alter the answer for a page that did not
@@ -281,9 +294,11 @@ its links. Any such OLD refuses `bad_path` before anything is written, naming
 the real path when it lies inside the root (§2). A symlink at OLD's leaf
 itself (with real ancestor directories) still moves as a symlink.
 
-NEW may lie in a directory reached through a symlink. The corpus walk follows
-none: it finds the file at its real path, so a link that names NEW dangles, the
-census read back counts it so, and the exit is 1.
+NEW may lie in a directory reached through a symlink, provided the canonical
+destination stays inside this workspace root and outside engine machinery
+directories and `--immutable` prefixes (§2). The corpus walk follows no
+symlinks: it finds the file at its real path, so a link that names NEW dangles,
+the census read back counts it so, and the exit is 1.
 
 The in-process consequences are stated, not hidden: there is no seq sink, so
 no Delta is minted and `changes_seq` does not move (the fingerprint does —
@@ -370,10 +385,14 @@ says OLD was moved: the move stands and is not to be run again.
   ```text
   grep -rln 'domains/knowledge/meridian' --include='*.base' .
   ```
-- **Performance.** One corpus parse, before the write lock. The hold is one
-  stat sweep of the hash domain plus the pages the move writes and, for a
-  directory, a walk of its subtree; it does not grow with the bytes of the
-  corpus. `MRD_TIMING` reports the parts (`run-plane.md` § Timing phases).
+- **Performance.** One corpus parse, before the write lock. Under the lock,
+  when the in-process watcher is vouched by its cookie barrier, verification is
+  O(changed paths) — zero tree stats on a quiet tree — plus the pages the move
+  writes and, for a directory, a walk of its subtree; it does not grow with
+  the size of the corpus. When the watcher is unavailable or unvouched, the
+  fallback is one bounded stat sweep that exits before reading mover bytes once
+  more than 64 members moved. `MRD_TIMING` reports the parts (`run-plane.md` §
+  Timing phases).
 
 ## §11 Exit triad
 

@@ -44,7 +44,11 @@ use wire::{
 
 mod replicate;
 
-pub use replicate::{ReplicateArgs, ReplicateOutcome, replicate, replicate_response};
+pub use replicate::{
+    MAX_REPLICATE_BATCH_BYTES, MAX_REPLICATE_BATCH_FILES, ReplicateArgs, ReplicateBatchArgs,
+    ReplicateBatchOutcome, ReplicateFileArgs, ReplicateOutcome, replicate, replicate_batch,
+    replicate_batch_response, replicate_response,
+};
 
 use crate::read::{ambiguous, to_model_ref};
 use crate::{bad_request, load_doc};
@@ -245,7 +249,7 @@ impl WriteCacheHandle<'_> {
         targets: &[&Path],
         mut captured: Option<&mut HashMap<String, Vec<u8>>>,
     ) -> Result<fs::MemoGuard<'_, fs::DomainCache>, Box<ErrorBody>> {
-        let read = read_guarded_files(root, guards.premises);
+        let read = read_guarded_files(root, guards.premises, targets);
         #[cfg(test)]
         run_before_memo_hold();
         let budget = self.deadline.map_or(MEMO_BUDGET, |end| {
@@ -471,6 +475,8 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     static BEFORE_MEMO_HOLD: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    static BEFORE_GUARDED_FALLBACK_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
     static AFTER_SET_GUARD_HOLD: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
     /// Guarded files read while the memo was held.
@@ -504,6 +510,22 @@ fn before_memo_hold(hook: impl FnOnce() + 'static) {
 #[cfg(test)]
 fn run_before_memo_hold() {
     let hook = BEFORE_MEMO_HOLD.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// Install a one-shot hook that runs inside `resolve_live_scope_token` after
+/// `symlink_metadata` sees a regular file and before the in-hold fallback read.
+/// Production has no hook.
+#[cfg(test)]
+fn before_guarded_fallback_read(hook: impl FnOnce() + 'static) {
+    BEFORE_GUARDED_FALLBACK_READ.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[cfg(test)]
+fn run_before_guarded_fallback_read() {
+    let hook = BEFORE_GUARDED_FALLBACK_READ.with(|slot| slot.borrow_mut().take());
     if let Some(hook) = hook {
         hook();
     }
@@ -6305,7 +6327,14 @@ fn machinery_contained(path: &Path) -> Result<(), Box<ErrorBody>> {
 fn is_domain_config(path: &str) -> bool {
     match path.strip_suffix(fs::domain::DOMAIN_CONFIG_PATH) {
         Some("") => true,
-        Some(prefix) => prefix.ends_with('/'),
+        Some(prefix) => {
+            prefix.ends_with('/')
+                && !prefix.split('/').any(|seg| {
+                    MACHINERY_DIRS
+                        .iter()
+                        .any(|dir| seg.eq_ignore_ascii_case(dir))
+                })
+        }
         None => false,
     }
 }
@@ -6881,18 +6910,24 @@ fn check_scope_token(
 /// identity, leaf digest, and observation watermark (merkle-spec §6.2).
 type GuardedFiles = BTreeMap<PathBuf, fs::GuardedLeafRead>;
 
-/// Read every member file a premise names, before the memo is taken, under the
-/// §6.2 stable-read protocol (`O_NOFOLLOW`, before/after `fstat`, shared
-/// observation watermark). What cannot be read here is left out: the hold
-/// reads it and gives the refusal, in its place behind the wider guards.
+/// Read every non-target member file a premise names, before the memo is
+/// taken, under the §6.2 stable-read protocol (`O_NOFOLLOW`, before/after
+/// `fstat`, shared observation watermark). Target files are skipped because
+/// `hold_inner` always absorbs them via `absorb_live_leaf` under the hold.
+/// What cannot be read here is left out: the hold reads it and gives the
+/// refusal, in its place behind the wider guards.
 fn read_guarded_files(
     root: &fs::WorkspaceRoot,
     premises: &[crate::guard::Premise],
+    targets: &[&Path],
 ) -> GuardedFiles {
     let mut files = GuardedFiles::new();
     let mut domain = None;
     let mut watermark = None;
     for scope in premises.iter().filter_map(|p| p.scope.as_deref()) {
+        if targets.iter().any(|t| std::path::Path::new(&t.0) == scope) {
+            continue;
+        }
         if scope.is_absolute()
             || scope
                 .components()
@@ -6959,12 +6994,18 @@ fn resolve_live_scope_token(
                 *digest
             } else {
                 match read.get(scope) {
-                    Some(pre) if memo.trusts_guarded_read(root, pre, &meta) => pre.digest(),
+                    Some(pre) if memo.trusts_guarded_read(pre, &meta) => pre.digest(),
                     _ => {
                         #[cfg(test)]
-                        GUARDED_READS_IN_HOLD.with(|n| n.set(n.get() + 1));
-                        let bytes = fs::read_regular_nonblock(&abs)
-                            .map_err(|e| io_refusal(e.to_string()))?;
+                        {
+                            GUARDED_READS_IN_HOLD.with(|n| n.set(n.get() + 1));
+                            run_before_guarded_fallback_read();
+                        }
+                        let Some(bytes) = fs::read_member_nofollow(&root.0, scope)
+                            .map_err(|e| io_refusal(e.to_string()))?
+                        else {
+                            return Ok(fs::ScopeToken::Absent);
+                        };
                         model::leaf_digest(&bytes)
                     }
                 }

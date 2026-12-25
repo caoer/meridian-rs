@@ -2304,6 +2304,36 @@ impl DomainCache {
         Ok(self.served_fold(scope.domain.version()))
     }
 
+    /// [`moving_root`](Self::moving_root) bounded to at most `max_movers`
+    /// changed or vanished members. Checked right after the stat merge and
+    /// BEFORE reading or hashing any mover's bytes: returns `Ok(None)` without
+    /// modifying the leaf memo when more than `max_movers` members moved.
+    ///
+    /// # Errors
+    /// As [`moving_root`](Self::moving_root).
+    pub fn moving_root_bounded(
+        &mut self,
+        root: &WorkspaceRoot,
+        max_movers: usize,
+    ) -> io::Result<Option<model::MerkleRoot>> {
+        for _ in 0..SCOPE_ATTEMPTS {
+            let scope = domain::Scope::load(root)?;
+            match self.observe_in_place(
+                root,
+                &scope,
+                ObserveLaw::Moving,
+                PARALLEL_READ_FLOOR,
+                Some(max_movers),
+            ) {
+                Ok(_) => return Ok(Some(self.served_fold(scope.domain.version()))),
+                Err(ObserveRefusal::ScopeMoved) => {}
+                Err(ObserveRefusal::TooManyMovers) => return Ok(None),
+                Err(refusal) => return Err(plain_refusal(refusal)),
+            }
+        }
+        Err(plain_refusal(ObserveRefusal::ScopeMoved))
+    }
+
     /// One plain observation under the scope on disk, which it returns. The
     /// scope is loaded before the members are read, so a config edit between
     /// the two would leave the new config's leaf under the old rules: the pass
@@ -2315,7 +2345,7 @@ impl DomainCache {
     ) -> io::Result<domain::Scope> {
         for _ in 0..SCOPE_ATTEMPTS {
             let scope = domain::Scope::load(root)?;
-            match self.observe_in_place(root, &scope, law, PARALLEL_READ_FLOOR) {
+            match self.observe_in_place(root, &scope, law, PARALLEL_READ_FLOOR, None) {
                 Ok(_) => return Ok(scope),
                 Err(ObserveRefusal::ScopeMoved) => {}
                 Err(refusal) => return Err(plain_refusal(refusal)),
@@ -2953,7 +2983,7 @@ impl DomainCache {
         law: ObserveLaw,
         read_floor: usize,
     ) -> Result<ObservedDomain, ObserveRefusal> {
-        let offenders = self.observe_in_place(root, scope, law, read_floor)?;
+        let offenders = self.observe_in_place(root, scope, law, read_floor, None)?;
         Ok((self.rows(), offenders))
     }
 
@@ -2964,12 +2994,14 @@ impl DomainCache {
     /// ordered compare, and changes nothing. A pass whose `scope` the disk has
     /// left by the end of its reads refuses, and the leaves and the tree stay
     /// as they were.
+    #[allow(clippy::too_many_lines)]
     fn observe_in_place(
         &mut self,
         root: &WorkspaceRoot,
         scope: &domain::Scope,
         law: ObserveLaw,
         read_floor: usize,
+        max_movers: Option<usize>,
     ) -> Result<Vec<String>, ObserveRefusal> {
         // Losses counted before the pass are re-derived by the pass (a
         // completed observation IS the full sweep the rescan ladder floors
@@ -3036,6 +3068,14 @@ impl DomainCache {
                 }
             }
             vanished.extend(remembered.map(|(prior, _)| prior.clone()));
+        }
+        // Check the caller's mover bound BEFORE reading or hashing any mover's
+        // bytes so a burst of changes under a lock exits immediately without
+        // paying I/O for files the caller would discard.
+        if let Some(limit) = max_movers
+            && movers.len().saturating_add(vanished.len()) > limit
+        {
+            return Err(ObserveRefusal::TooManyMovers);
         }
         // Movers are read in parallel across members (on a cold memo every
         // member is one). A refusal leaves the leaf memo as it was.
@@ -3990,28 +4030,21 @@ impl DomainCache {
     /// `StatKey` equality, a settled pre-hold read with a captured watermark,
     /// a calibrated granule (`Calibration::Measured`), and
     /// `!stable::racy(&read.key, seen, granule_ns)`. Under
+    /// `calibration: None` (e.g. after `checkpoint::restore`),
     /// `Calibration::Unavailable`, an unsettled read, or a racy stamp, returns
-    /// `false` so the caller re-reads live bytes (never silent trust).
-    pub fn trusts_guarded_read(
-        &mut self,
-        root: &WorkspaceRoot,
-        read: &GuardedLeafRead,
-        live_meta: &fs::Metadata,
-    ) -> bool {
+    /// `false` so the caller re-reads live bytes. O(1): no I/O, no probe, no
+    /// sleeping under `Mutex<DomainCache>` (matching [`Self::records_member`]).
+    #[must_use]
+    pub fn trusts_guarded_read(&self, read: &GuardedLeafRead, live_meta: &fs::Metadata) -> bool {
         if read.key != StatKey::of(live_meta) {
             return false;
         }
-        let Some(seen) = read.seen else {
-            return false;
-        };
-        let dir = stable::meridian_dir(root);
-        let cal = self
-            .calibration
-            .get_or_insert_with(|| stable::calibrate(&dir));
-        let stable::Calibration::Measured { granule_ns } = *cal else {
-            return false;
-        };
-        !stable::racy(&read.key, seen, granule_ns)
+        match (&self.calibration, read.seen) {
+            (Some(stable::Calibration::Measured { granule_ns }), Some(seen)) => {
+                !stable::racy(&read.key, seen, *granule_ns)
+            }
+            _ => false,
+        }
     }
 
     /// The SPELLED §5.4 premise token at `scope` — [`Self::fold_at`]'s raw
@@ -4301,6 +4334,9 @@ pub(crate) enum ObserveRefusal {
     },
     /// The domain config moved while the pass read the members.
     ScopeMoved,
+    /// More than the caller's `max_movers` bound moved or vanished; refused
+    /// before reading any mover's bytes.
+    TooManyMovers,
 }
 
 impl From<io::Error> for ObserveRefusal {
@@ -4364,6 +4400,10 @@ fn plain_refusal(refusal: ObserveRefusal) -> io::Error {
         ObserveRefusal::ScopeMoved => io::Error::new(
             io::ErrorKind::WouldBlock,
             "the domain config kept moving under the observation; transient — retry",
+        ),
+        ObserveRefusal::TooManyMovers => io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "more than the caller's mover bound changed during the observation",
         ),
     }
 }
@@ -8001,7 +8041,44 @@ pub fn stage_set(
     Ok(StagedSet { contents, receipt })
 }
 
+/// One pre-staged member for [`StagedSet::from_staged`], preserving the
+/// caller's request order across mixed edits and births.
+pub enum StagedEntry {
+    /// Replace an existing file (staged via [`stage_replace`]).
+    Replace(StagedReplace),
+    /// Birth a new file (staged via [`stage_create`] or
+    /// [`stage_create_if_parent_exists`]).
+    Create(StagedCreate),
+}
+
 impl StagedSet {
+    /// Assemble a [`StagedSet`] from caller-staged [`StagedEntry`] members in
+    /// request order, reusing [`Self::commit`]'s per-member pre-rename verify
+    /// and safe in-memory rollback. Unlike [`stage_set`], this admits any
+    /// non-empty batch (one or more members) and carries no receipt.
+    #[must_use]
+    pub fn from_staged(entries: Vec<StagedEntry>) -> Self {
+        let contents = entries
+            .into_iter()
+            .filter_map(|entry| match entry {
+                StagedEntry::Replace(mut replace) => Some(StagedMember {
+                    file: replace.file.take()?,
+                    pre_image: StagedPreImage::Bytes(std::mem::take(&mut replace.expected)),
+                    new_bytes: std::mem::take(&mut replace.new_bytes),
+                }),
+                StagedEntry::Create(mut create) => Some(StagedMember {
+                    file: create.file.take()?,
+                    pre_image: StagedPreImage::Absent,
+                    new_bytes: std::mem::take(&mut create.new_bytes),
+                }),
+            })
+            .collect();
+        Self {
+            contents,
+            receipt: None,
+        }
+    }
+
     /// Commit the set: verify every live destination still equals its
     /// pre-image (refuse [`write_conflict`] with nothing landed), then rename
     /// member order, receipt last, each compared once more right before its
@@ -8022,7 +8099,7 @@ impl StagedSet {
     /// [`Self::commit`] with `before_step` called ahead of each step: step `i`
     /// renames member `i`, the step after the last member renames the receipt.
     /// The tests put another writer's save between two renames through it.
-    fn commit_stepped(self, mut before_step: impl FnMut(usize)) -> io::Result<()> {
+    fn commit_stepped(mut self, mut before_step: impl FnMut(usize)) -> io::Result<()> {
         if let Err(conflict) = self.verify_pre_images() {
             self.discard();
             return Err(conflict);
@@ -8052,6 +8129,8 @@ impl StagedSet {
             self.discard();
             return Err(rollback_error(&e, &staged.dst, "receipt rename", &restore));
         }
+        self.contents.clear();
+        self.receipt = None;
         Ok(())
     }
 
@@ -8155,6 +8234,12 @@ impl StagedSet {
         if let Some((staged, _)) = &self.receipt {
             let _ = fs::remove_file(&staged.tmp);
         }
+    }
+}
+
+impl Drop for StagedSet {
+    fn drop(&mut self) {
+        self.discard();
     }
 }
 
@@ -9362,6 +9447,58 @@ mod tests {
                 assert!(!dir.path().join(rel).exists(), "{} is gone", rel.display());
             }
         }
+    }
+
+    #[test]
+    fn from_staged_rolls_back_on_mid_rename_outside_edit() {
+        use crate::{StagedEntry, StagedSet, write_conflict_path};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = WorkspaceRoot(tmp.path().to_path_buf());
+        fs::write(root.0.join("a.md"), b"# A\n\nbefore\n").unwrap();
+        fs::write(root.0.join("b.md"), b"# B\n\nbefore\n").unwrap();
+
+        let a_after = model::candidate_of_body("a.md", "# A\n\nafter\n".to_string());
+        let b_after = model::candidate_of_body("b.md", "# B\n\nafter\n".to_string());
+        let c_after = model::candidate_of_body("c.md", "# C\n\nborn\n".to_string());
+        let staged_a =
+            stage_replace(&root, Path::new("a.md"), b"# A\n\nbefore\n", &a_after).expect("stage a");
+        let staged_c = stage_create(&root, Path::new("c.md"), &c_after).expect("stage c");
+        let staged_b =
+            stage_replace(&root, Path::new("b.md"), b"# B\n\nbefore\n", &b_after).expect("stage b");
+
+        let set = StagedSet::from_staged(vec![
+            StagedEntry::Replace(staged_a),
+            StagedEntry::Create(staged_c),
+            StagedEntry::Replace(staged_b),
+        ]);
+        let b_path = root.0.join("b.md");
+        let err = set
+            .commit_stepped(|step| {
+                // After member 0 (a.md) and member 1 (c.md) have renamed, an
+                // outside writer saves b.md right before member 2 renames.
+                if step == 2 {
+                    fs::write(&b_path, "# B\n\noutside save\n").expect("outside");
+                }
+            })
+            .expect_err("mid-rename outside save must refuse write_conflict");
+
+        assert!(is_write_conflict(&err), "{err}");
+        assert_eq!(write_conflict_path(&err), Some(b_path.as_path()));
+        assert_eq!(
+            fs::read_to_string(root.0.join("a.md")).unwrap(),
+            "# A\n\nbefore\n",
+            "member 0 rolled back to its pre-image"
+        );
+        assert!(
+            !root.0.join("c.md").exists(),
+            "member 1 birth removed on rollback"
+        );
+        assert_eq!(
+            fs::read_to_string(&b_path).unwrap(),
+            "# B\n\noutside save\n",
+            "outside save on member 2 preserved"
+        );
     }
 
     /// Run `body` with `honest_sync_path` failing `fail` calls after letting
@@ -12567,7 +12704,7 @@ mod stable_trust_tests {
             seen: Some((newest_sec, mtime.1.max(ctime.1))),
         };
         assert!(
-            !cache.trusts_guarded_read(&root, &racy_read, &meta),
+            !cache.trusts_guarded_read(&racy_read, &meta),
             "same-tick guarded read must not be trusted from StatKey alone"
         );
 
@@ -12577,7 +12714,7 @@ mod stable_trust_tests {
             seen: None,
         };
         assert!(
-            !cache.trusts_guarded_read(&root, &unsettled, &meta),
+            !cache.trusts_guarded_read(&unsettled, &meta),
             "unsettled/spoiled guarded read must not be trusted"
         );
 
@@ -12587,7 +12724,7 @@ mod stable_trust_tests {
             seen: Some((newest_sec + 10, 0)),
         };
         assert!(
-            cache.trusts_guarded_read(&root, &aged_read, &meta),
+            cache.trusts_guarded_read(&aged_read, &meta),
             "guarded read aged clear of granule must be trusted when StatKey matches"
         );
 
@@ -12595,8 +12732,44 @@ mod stable_trust_tests {
             reason: "injected unavailable".into(),
         });
         assert!(
-            !cache.trusts_guarded_read(&root, &aged_read, &meta),
+            !cache.trusts_guarded_read(&aged_read, &meta),
             "Calibration::Unavailable must never trust StatKey"
+        );
+    }
+
+    /// PR #620 review P2 (`crates/fs/src/lib.rs`): `trusts_guarded_read` must
+    /// stay O(1) with zero I/O or calibration sleep under `Mutex<DomainCache>`.
+    /// When `calibration` is `None` (e.g. after `checkpoint::restore`), it must
+    /// return `false` without calibrating or touching `.meridian/`.
+    #[test]
+    fn trusts_guarded_read_with_no_calibration_returns_false_without_io() {
+        let (_tmp, root) = workspace(&[("notes/a.md", b"# A\n")]);
+        let abs = root.0.join("notes/a.md");
+        let meta = std::fs::symlink_metadata(&abs).expect("stat");
+        let key = StatKey::of(&meta);
+        let (_, _, _, mtime, ctime) = key.raw_parts();
+        let newest_sec = mtime.0.max(ctime.0);
+
+        let cache = DomainCache::new();
+        assert!(cache.calibration.is_none());
+        assert!(!root.0.join(".meridian").exists());
+
+        let aged_read = super::GuardedLeafRead {
+            key,
+            digest: model::leaf_digest(b"# A\n"),
+            seen: Some((newest_sec + 10, 0)),
+        };
+        assert!(
+            !cache.trusts_guarded_read(&aged_read, &meta),
+            "uncalibrated cache must not trust StatKey"
+        );
+        assert!(
+            cache.calibration.is_none(),
+            "trusts_guarded_read must not calibrate under Mutex<DomainCache>"
+        );
+        assert!(
+            !root.0.join(".meridian").exists(),
+            "trusts_guarded_read must not touch .meridian/ under Mutex<DomainCache>"
         );
     }
 
@@ -13888,5 +14061,42 @@ mod stable_trust_tests {
                 )
             }
         }
+    }
+
+    #[test]
+    fn moving_root_bounded_bails_before_reading_movers() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = WorkspaceRoot(dir.path().to_path_buf());
+        for i in 0..8 {
+            std::fs::write(root.0.join(format!("p{i}.md")), format!("# Page {i}\n")).unwrap();
+        }
+        let mut cache = DomainCache::new();
+        let first = cache.moving_root(&root).unwrap();
+        assert_eq!(cache.leaves_read(), 8);
+
+        // Mutate 5 files with a bound of 3: moving_root_bounded must bail
+        // BEFORE reading a single mover's bytes and leave the memo intact.
+        for i in 0..5 {
+            std::fs::write(
+                root.0.join(format!("p{i}.md")),
+                format!("# Page {i} updated with extra bytes\n"),
+            )
+            .unwrap();
+        }
+        let reads_before = cache.leaves_read();
+        let bounded = cache.moving_root_bounded(&root, 3).unwrap();
+        assert!(bounded.is_none(), "expected None when 5 > 3 movers changed");
+        assert_eq!(
+            cache.leaves_read(),
+            reads_before,
+            "moving_root_bounded must bail before reading any mover's bytes"
+        );
+        assert_eq!(cache.overlay_root().unwrap(), first);
+
+        // With a bound of 5, all 5 movers are read and the root advances.
+        let within = cache.moving_root_bounded(&root, 5).unwrap();
+        assert!(within.is_some());
+        assert_ne!(within.unwrap(), first);
+        assert_eq!(cache.leaves_read(), reads_before + 5);
     }
 }

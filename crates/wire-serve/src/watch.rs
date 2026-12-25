@@ -559,6 +559,8 @@ impl WatchState {
             let body = held.identity(path).map(|body| body.digest);
             if body.is_some() && body == told {
                 since.committed.share(held, path);
+            } else if next.is_none() && told == moved.after {
+                since.standing.insert(path.clone());
             }
         }
         since
@@ -795,6 +797,9 @@ pub struct Since {
     back: BTreeSet<String>,
     /// The bodies commits left on paths the step moved.
     committed: fs::PreparedBaseline,
+    /// Paths still at the step's own leaf as far as anyone told: whoever took
+    /// the bytes off the disk is not told yet, or is about to put them back.
+    standing: BTreeSet<String>,
 }
 
 /// The sides of a step whose exact bytes are gone, and what stands in.
@@ -915,6 +920,26 @@ impl Late {
         }
     }
 
+    /// Read once more what was not there at [`Self::read`] and nobody told a
+    /// change of: a file saved again in place is empty for a moment.
+    pub fn read_again(&mut self, ws_root: &fs::WorkspaceRoot, step: &Step, since: &Since) {
+        for path in std::mem::take(&mut self.unseen.after) {
+            if since.standing.contains(&path)
+                && let Ok(Some(bytes)) = read_verified(ws_root, &path, step.moved[&path].after)
+            {
+                self.after.insert(path, bytes);
+            } else {
+                self.unseen.after.insert(path);
+            }
+        }
+    }
+
+    /// Is a file off the disk that nobody told a change of? Minted now, its
+    /// change would reach no hook: when its bytes come back no step follows.
+    #[must_use]
+    pub fn premature(&self, since: &Since) -> bool {
+        !self.unseen.after.is_disjoint(&since.standing)
+    }
     /// Did another change reach a path of the step before [`Self::read`]? Its
     /// [`Since`] then has to wait out a commit in flight.
     #[must_use]
@@ -947,6 +972,11 @@ impl Late {
                     after.insert(path, bytes);
                     continue;
                 }
+                // Where the step ends at the old body it is compared with, the
+                // outside changes cancel out, and the rest is the commit's own.
+                Some(_)
+                    if step.held.identity(&path).map(|body| body.digest)
+                        == step.moved[&path].after => {}
                 Some(bytes) => {
                     unseen.committed.insert(path.clone(), bytes);
                 }

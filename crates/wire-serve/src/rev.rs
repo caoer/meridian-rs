@@ -134,6 +134,8 @@ pub fn project_response(frame: &mut Value) {
                 caps.push(Value::String("remove".to_string()));
                 // A peer desk's committed bytes at op grain (§ A.14).
                 caps.push(Value::String("replicate".to_string()));
+                // Bounded multi-file batch form on `replicate` (§ A.14).
+                caps.push(Value::String("replicate.batch".to_string()));
                 // Mount-table discovery at op grain (§ A.5, the create
                 // precedent); the frozen v2 caps stay byte-identical.
                 caps.push(Value::String("mounts".to_string()));
@@ -250,6 +252,7 @@ pub fn demote_v2(response: &wire::Response) -> Option<wire::Response> {
         ("new_fingerprint", error.new_fingerprint.is_some()),
         ("scope", error.scope.is_some()),
         ("uncovered", error.uncovered.is_some()),
+        ("files", error.files.is_some()),
     ]
     .iter()
     .any(|(key, present)| *present && is_reserved(key, Position::ErrorPayload));
@@ -275,6 +278,9 @@ pub fn demote_v2(response: &wire::Response) -> Option<wire::Response> {
         }
         if is_reserved("uncovered", Position::ErrorPayload) {
             error.uncovered = None;
+        }
+        if is_reserved("files", Position::ErrorPayload) {
+            error.files = None;
         }
         if ladder_authored {
             error.message = None;
@@ -463,6 +469,7 @@ mod tests {
                 "create",
                 "remove",
                 "replicate",
+                "replicate.batch",
                 "mounts",
                 "mounts.primary",
                 "mounts.alias",
@@ -738,6 +745,12 @@ pub const V2_RESERVED_FIELDS: &[ReservedField] = &[
         position: Position::ErrorPayload,
         author: "U11 mismatch-recovery ladder",
         why: "the fingerprint to retry against; v3-additive recovery vocabulary",
+    },
+    ReservedField {
+        key: "files",
+        position: Position::ErrorPayload,
+        author: "§ A.14 batch replication door",
+        why: "per-member live state on batch replicate cas_mismatch; no frozen v2 door replicated",
     },
 ];
 
