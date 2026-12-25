@@ -275,22 +275,14 @@ fn an_unwatched_directory_does_not_send_answers_to_the_floor() {
     b.server.shutdown();
 }
 
-/// A create lost to a full kernel queue: the directory was never armed and no
-/// error says so.
-#[test]
-fn a_directory_whose_create_overflowed_the_queue_serves_the_disk() {
-    let mut b = bench();
-    b.feed.set_fail_adds_max_watches(false);
-    b.feed.set_rearm_every(Duration::ZERO);
+/// Run `lost` while the kernel queue is full, so nothing it does is told, and
+/// return once the feed has met the overflow.
+fn in_a_queue_overflow(b: &Bench, lost: impl FnOnce(&Path)) {
     let slots: usize = std::fs::read_to_string("/proc/sys/fs/inotify/max_queued_events")
         .unwrap()
         .trim()
         .parse()
         .unwrap();
-    let overflows = |b: &Bench| {
-        let marked = b.feed.rescan_record();
-        marked.contains(&crate::feed::RescanCause::Overflow)
-    };
     // Hold the watcher on one sighting while the queue fills behind it.
     let (sighted, resume) = b.feed.park_after_sightings();
     let feed = Arc::clone(&b.feed);
@@ -303,14 +295,97 @@ fn a_directory_whose_create_overflowed_the_queue_serves_the_disk() {
     for n in 0..=slots {
         files[n % 2].write_all(b"x").unwrap();
     }
-    std::fs::create_dir(b.ws.join("lost")).unwrap();
-    write(&b.ws, "lost/x.md", "# T\n\nversion one\n");
+    lost(&b.ws);
     drop(resume);
     drop(sighted);
     parked.join().unwrap();
-    until("the overflow", || overflows(&b));
-    for body in ["version one", "version two", "version three"] {
+    until("the overflow", || {
+        let marked = b.feed.rescan_record();
+        marked.contains(&crate::feed::RescanCause::Overflow)
+    });
+}
+
+/// The queue overflows and loses `lost`, and the walk that follows meets the
+/// watch limit before it reaches `z`. Every edit in `dirs` moves the world.
+fn edits_are_seen_after(lost: impl FnOnce(&Path), dirs: &[&str]) {
+    let mut b = bench();
+    b.feed.set_fail_adds_max_watches(false);
+    b.feed.set_rearm_every(Duration::ZERO);
+    std::fs::create_dir(b.ws.join("z")).unwrap();
+    write(&b.ws, "z/x.md", "# T\n\nold z\n");
+    until("every directory to be watched", || {
+        b.conn.world();
+        b.feed.incomplete_watch_count() == 0
+    });
+
+    b.feed.set_fail_adds_max_watches(true);
+    in_a_queue_overflow(&b, |ws| {
+        lost(ws);
+        // The walk lists the root in no known order: many places to meet the
+        // limit ahead of `z`.
+        for n in 0..64 {
+            std::fs::create_dir(ws.join(format!("new-{n}"))).unwrap();
+        }
+    });
+    until("the feed to vouch again", || {
+        let pass = b
+            .server
+            .registry
+            .currency_refresh(&b.ws, Duration::from_secs(5));
+        pass.unwrap().1
+    });
+    for body in ["version two", "version three"] {
+        for dir in dirs {
+            let before = b.conn.world();
+            write(&b.ws, &format!("{dir}/x.md"), &format!("# T\n\n{body}\n"));
+            assert_ne!(b.conn.world(), before, "{body} in {dir} moves the world");
+        }
+    }
+    b.server.shutdown();
+}
+
+/// The watch still on the books for `z` is the removed directory's.
+#[test]
+fn a_directory_replaced_in_an_overflow_at_the_limit_serves_the_disk() {
+    edits_are_seen_after(
+        |ws| {
+            std::fs::remove_dir_all(ws.join("z")).unwrap();
+            std::fs::create_dir(ws.join("z")).unwrap();
+            write(ws, "z/x.md", "# T\n\nversion one\n");
+        },
+        &["z"],
+    );
+}
+
+/// The watch on the books for `z` lives on, and is `a`'s now: dropping it with
+/// `z` would blind `a`.
+#[test]
+fn a_directory_renamed_away_in_an_overflow_keeps_its_watch() {
+    edits_are_seen_after(
+        |ws| {
+            std::fs::rename(ws.join("z"), ws.join("a-was-z")).unwrap();
+            std::fs::create_dir(ws.join("z")).unwrap();
+            write(ws, "z/x.md", "# T\n\nversion one\n");
+        },
+        &["a-was-z", "z"],
+    );
+}
+
+/// A create lost to a full kernel queue: the directory was never armed and no
+/// error says so.
+#[test]
+fn a_directory_whose_create_overflowed_the_queue_serves_the_disk() {
+    let mut b = bench();
+    b.feed.set_fail_adds_max_watches(false);
+    b.feed.set_rearm_every(Duration::ZERO);
+    in_a_queue_overflow(&b, |ws| {
+        std::fs::create_dir(ws.join("lost")).unwrap();
+        write(ws, "lost/x.md", "# T\n\nversion one\n");
+    });
+    for body in ["version two", "version three"] {
+        let before = b.conn.world();
         write(&b.ws, "lost/x.md", &format!("# T\n\n{body}\n"));
+        assert_ne!(b.conn.world(), before, "{body} moves the world");
         assert!(b.conn.read("lost/x.md").contains(body), "{body}");
     }
     until("the tree to be armed again", || {

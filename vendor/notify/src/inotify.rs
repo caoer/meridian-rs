@@ -1141,7 +1141,10 @@ impl EventLoop {
         is_dir: bool,
     ) -> Result<()> {
         #[cfg(feature = "test-hooks")]
-        if self.fail_adds_with_max_watches.load(Ordering::Relaxed) {
+        if self.fail_adds_with_max_watches.load(Ordering::Relaxed)
+            // As the kernel at its limit: a live inode is taken again.
+            && !self.still_watched(&path).unwrap_or(false)
+        {
             return Err(Error::new(ErrorKind::MaxFilesWatch).add_path(path));
         }
 
