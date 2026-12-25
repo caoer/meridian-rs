@@ -175,8 +175,18 @@ impl Reading {
         })
         .map_err(|e| io_error(format!("cannot read the worktree: {e}")))?;
         let domain = snapshot.scope.domain;
-        let base = fs::base::base_snapshot_under(&root, &domain)
-            .map_err(|e| io_error(format!("cannot walk the base plane: {e}")))?;
+        let over_limit = held.into_inner() > DIFFERENCE_LIMIT;
+        // Past the limit nothing is projected, so nothing asks for the plane.
+        let base = if over_limit {
+            fs::base::BaseSnapshot {
+                members: Vec::new(),
+                fold: String::new(),
+                complete: false,
+            }
+        } else {
+            fs::base::base_snapshot_under(&root, &domain)
+                .map_err(|e| io_error(format!("cannot walk the base plane: {e}")))?
+        };
         reading.stop();
         let gone = gone(&engine, &snapshot.leaves).len();
         Ok(Self {
@@ -187,7 +197,7 @@ impl Reading {
             kept: snapshot.kept.into_iter().collect(),
             base,
             differing: u64::try_from(moved.into_inner() + gone).unwrap_or(u64::MAX),
-            over_limit: held.into_inner() > DIFFERENCE_LIMIT,
+            over_limit,
         })
     }
 
