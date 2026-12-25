@@ -1062,18 +1062,17 @@ fn run_commit(world: &World, page: &str, step: &dyn Fn()) {
 /// Another process writes the file a run committed, and a reader absorbs that
 /// write, before the commit overlays its own leaf (merkle-spec §6.1): the memo
 /// ends on the disk's leaf, the run's frame still tells the run's own, and the
-/// newer write is told in the next one. Bytes put back as they were before the
-/// run leave the detector's baseline at the disk's root, so no frame tells them.
+/// newer write is told in the next one.
 #[test]
 fn a_run_commit_leaves_no_older_leaf_over_a_newer_write() {
     let before = body("a.md", 0);
     let cases = [
-        ("rewritten", Some("# Written after the run\n"), true),
-        ("put back as it was", Some(before.as_str()), false),
-        ("unlinked", None, true),
+        ("rewritten", Some("# Written after the run\n")),
+        ("put back as it was", Some(before.as_str())),
+        ("unlinked", None),
     ];
     for absorb in [Absorb::Feed, Absorb::Observation] {
-        for (name, bytes, told_next) in cases {
+        for (name, bytes) in cases {
             let world = World::new(false);
             let ring = world.registry.ring(&world.root.0);
             ring.prime(&world.root, &world.registry).unwrap();
@@ -1098,13 +1097,14 @@ fn a_run_commit_leaves_no_older_leaf_over_a_newer_write() {
             let memo = cache.lock().unwrap().overlay_root().unwrap();
             assert_eq!(memo.0, disk.0, "{name}, {absorb:?}: the memo's root");
             ring.cycle_now(&world.root, &world.registry).unwrap();
-            let told = told_on(&ring);
-            let own = (Some("run:t1".to_owned()), vec!["a.md".to_owned()]);
-            assert_eq!(told[0], own, "{name}, {absorb:?}");
-            if told_next {
-                let newer = (None, vec!["a.md".to_owned()]);
-                assert_eq!(told[1..], [newer], "{name}, {absorb:?}");
-            }
+            assert_eq!(
+                told_on(&ring),
+                [
+                    (Some("run:t1".to_owned()), vec!["a.md".to_owned()]),
+                    (None, vec!["a.md".to_owned()]),
+                ],
+                "{name}, {absorb:?}"
+            );
         }
     }
 }
