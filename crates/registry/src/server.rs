@@ -1983,29 +1983,86 @@ impl RunningServer {
         self.succession.release_singleton();
     }
 
-    /// Wait for in-flight commits on each served workspace, at most 5 s in
-    /// all, BEFORE removing the socket and releasing the singleton lock
-    /// (`docs/wire-contract.md` §8.1.1). First waits briefly (at most 1 s) for
-    /// exiting connections, then marks the registry stopping (so no detached
-    /// write door can start a new commit after its flock probe) and gives the
-    /// `write.lock` probes their own full 5 s budget, dropping each lock
-    /// immediately so no workspace stays write-locked past singleton release.
+    /// Wait for in-flight commits across all served workspaces BEFORE removing
+    /// the socket and releasing the singleton lock (`docs/wire-contract.md`
+    /// §8.1.1).
+    ///
+    /// First waits briefly (at most 1 s) for exiting connections, then marks
+    /// the registry stopping (so no detached write door can start a new commit
+    /// or enter its rename sequence after `mark_stopping`). Then polls every
+    /// ring workspace round-robin with an independent per-workspace budget so
+    /// no foreign or slow holder on one workspace can starve another:
+    /// - Foreign / non-commit holds (`detect`, `prime`, `backstop`, `handover`,
+    ///   or external processes) each get their own 5 s per-workspace budget.
+    /// - Our own commit holds (`door`, `run`) and any active multi-file
+    ///   [`fs::StagedSet::commit`] rename sequence are waited on up to 60 s so
+    ///   a planned stop never exits between two renames of a set.
     fn end_commits(&self) {
+        const WORKSPACE_BUDGET: Duration = Duration::from_secs(5);
+        const OWN_COMMIT_CAP: Duration = Duration::from_secs(60);
+        const POLL: Duration = Duration::from_millis(10);
+
         let _ = self.succession.wait_reading_drained(Duration::from_secs(1));
         self.registry.mark_stopping();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        for workspace in self.registry.ring_workspaces() {
-            if !workspace.join(".meridian/write.lock").exists() {
-                continue;
+        let started_all = Instant::now();
+        let mut pending: Vec<(fs::WorkspaceRoot, Instant)> = self
+            .registry
+            .ring_workspaces()
+            .into_iter()
+            .filter(|ws| ws.join(".meridian/write.lock").exists())
+            .map(|ws| (fs::WorkspaceRoot(ws), started_all))
+            .collect();
+
+        while !pending.is_empty() || fs::active_set_commits() > 0 {
+            let tick = Instant::now();
+            pending.retain(|(root, started)| match fs::WriteLock::acquire(root) {
+                Ok(lock) => {
+                    drop(lock);
+                    false
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    let elapsed = tick.saturating_duration_since(*started);
+                    let holder = fs::WriteLock::holder(root).map(|(name, _)| name);
+                    let is_own_commit = matches!(holder, Some("door" | "run"));
+                    let cap = if is_own_commit {
+                        OWN_COMMIT_CAP
+                    } else {
+                        WORKSPACE_BUDGET
+                    };
+                    if elapsed >= cap {
+                        timing::say!(
+                            "registry: stopping while a write is still in flight on {} (holder={}): {e}",
+                            root.0.display(),
+                            holder.unwrap_or("foreign/untimed")
+                        );
+                        false
+                    } else {
+                        true
+                    }
+                }
+                Err(e) => {
+                    timing::say!(
+                        "registry: stopping while a write is still in flight on {}: {e}",
+                        root.0.display()
+                    );
+                    false
+                }
+            });
+
+            if pending.is_empty()
+                && (fs::active_set_commits() == 0
+                    || tick.saturating_duration_since(started_all) >= OWN_COMMIT_CAP)
+            {
+                if fs::active_set_commits() > 0 {
+                    timing::say!(
+                        "registry: stopping while {} staged set commit(s) remain active after {} ms",
+                        fs::active_set_commits(),
+                        tick.saturating_duration_since(started_all).as_millis()
+                    );
+                }
+                break;
             }
-            let left = deadline.saturating_duration_since(Instant::now());
-            match fs::WriteLock::acquire_within(&fs::WorkspaceRoot(workspace.clone()), left) {
-                Ok(lock) => drop(lock),
-                Err(e) => timing::say!(
-                    "registry: stopping while a write is still in flight on {}: {e}",
-                    workspace.display()
-                ),
-            }
+            thread::sleep(POLL);
         }
     }
 
