@@ -514,6 +514,37 @@ pub fn hash_domain(root: &WorkspaceRoot, domain: &domain::Domain) -> io::Result<
     Ok(out)
 }
 
+/// [`hash_domain`]'s answer for the one file or directory at `rel`: the
+/// members at or under it, sorted. Empty when nothing is there or the domain
+/// excludes it. `rel` names no symlinked directory above it: the domain walk
+/// follows none, so a member has no such name.
+///
+/// # Errors
+/// I/O failure probing `rel` or traversing it.
+pub fn hash_domain_under(
+    root: &WorkspaceRoot,
+    domain: &domain::Domain,
+    rel: &Path,
+) -> io::Result<Vec<PathBuf>> {
+    let abs = root.0.join(rel);
+    let kind = match fs::symlink_metadata(&abs) {
+        Ok(meta) => meta.file_type(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut out = Vec::new();
+    if kind.is_dir() {
+        walk_domain_dir(&abs, rel, domain, &mut out, None)?;
+        // The walk prunes from `rel` down; a rule on an ancestor is the
+        // member's own answer.
+        out.retain(|member| domain.contains(member));
+        out.sort();
+    } else if kind.is_file() && domain.contains(rel) {
+        out.push(rel.to_path_buf());
+    }
+    Ok(out)
+}
+
 /// [`DomainCache::backstop_snapshot`]'s answer: the observed scope, an `O(1)`
 /// persistent snapshot of every recorded leaf, and the calibration used by
 /// [`backstop_movers`] to evaluate trust unlocked.
@@ -622,9 +653,10 @@ fn walk_excluded_dir(
     rel_dir: &Path,
     domain: &domain::Domain,
     out: &mut Vec<ExcludedMarkdown>,
-) {
+) -> io::Result<()> {
+    caller::check()?;
     let Ok(entries) = fs::read_dir(abs_dir) else {
-        return;
+        return Ok(());
     };
     for entry in entries.flatten() {
         let rel = rel_dir.join(entry.file_name());
@@ -632,13 +664,14 @@ fn walk_excluded_dir(
             continue;
         };
         if file_type.is_dir() {
-            walk_excluded_dir(&entry.path(), &rel, domain, out);
+            walk_excluded_dir(&entry.path(), &rel, domain, out)?;
         } else if file_type.is_file()
             && let Some(why) = domain.exclusion(&rel)
         {
             note_excluded(&rel, why, out);
         }
     }
+    Ok(())
 }
 
 fn walk_domain_dir(
@@ -648,6 +681,7 @@ fn walk_domain_dir(
     out: &mut Vec<PathBuf>,
     mut excluded: Option<&mut Vec<ExcludedMarkdown>>,
 ) -> io::Result<()> {
+    caller::check()?;
     for entry in list_dir(abs_dir, rel_dir)? {
         let entry = entry.map_err(|e| corpus_listing_refusal(&e, rel_dir, "cannot be listed"))?;
         let name = entry.file_name();
@@ -659,13 +693,13 @@ fn walk_domain_dir(
             // Dot-segment: structurally outside the hash domain at any depth.
             if domain::dot_segment(&name.to_string_lossy()) || domain.prunes_dir(&rel) {
                 if let Some(excluded) = excluded.as_deref_mut() {
-                    walk_excluded_dir(&entry.path(), &rel, domain, excluded);
+                    walk_excluded_dir(&entry.path(), &rel, domain, excluded)?;
                 }
                 continue;
             }
             walk_domain_dir(&entry.path(), &rel, domain, out, excluded.as_deref_mut())?;
         } else if file_type.is_file() {
-            match domain.exclusion(&rel) {
+            match domain.exclusion_in_walked_dir(&rel) {
                 None => out.push(rel),
                 Some(why) => {
                     if let Some(excluded) = excluded.as_deref_mut() {
@@ -703,29 +737,31 @@ pub(crate) fn walk_extension(
     ext: &str,
     kept: &Listings,
 ) -> listing::Found {
-    let scan = listing::scan_tree(&kept.prior(), &root.0, true, |rel_dir, entries| {
-        let mut members = Vec::new();
-        let mut subdirs = Vec::new();
-        for entry in entries {
-            // A non-UTF-8 name matches no extension we serve, and could not be
-            // served as a wire path even if it did.
-            let Some(name) = entry.name.to_str() else {
-                continue;
-            };
-            let rel = rel_dir.join(name);
-            if entry.is_dir {
-                if !domain::dot_segment(name) && !domain.prunes_dir(&rel) {
-                    subdirs.push(rel);
+    let scan = listing::scan_tree(
+        &kept.prior(),
+        &root.0,
+        listing::Posture::Lenient,
+        |rel_dir, entries| {
+            let mut members = Vec::new();
+            let mut subdirs = Vec::new();
+            for entry in entries {
+                // A non-UTF-8 name matches no extension we serve, and could not be
+                // served as a wire path even if it did.
+                let Some(name) = entry.name.to_str() else {
+                    continue;
+                };
+                let rel = rel_dir.join(name);
+                if entry.is_dir {
+                    if !domain::dot_segment(name) && !domain.prunes_dir(&rel) {
+                        subdirs.push(rel);
+                    }
+                } else if extension_member(entry, &rel, domain, ext) {
+                    members.push(rel);
                 }
-            } else if entry.is_file
-                && Path::new(name).extension().is_some_and(|e| e == ext)
-                && in_extension_domain(domain, &rel)
-            {
-                members.push(rel);
             }
-        }
-        (members, subdirs)
-    });
+            (members, subdirs)
+        },
+    );
     let mut rels: Vec<PathBuf> = scan.found.into_iter().flat_map(|(_, m)| m).collect();
     rels.sort();
     listing::Found {
@@ -733,6 +769,11 @@ pub(crate) fn walk_extension(
         complete: scan.err.is_none(),
         enumerated: scan.enumerated,
     }
+}
+
+/// Whether [`walk_extension`] takes this entry of a directory it walks.
+fn extension_member(entry: &DirEntryKind, rel: &Path, domain: &domain::Domain, ext: &str) -> bool {
+    entry.is_file && rel.extension().is_some_and(|e| e == ext) && in_extension_domain(domain, rel)
 }
 
 /// The membership predicate for a FILE whose name already carries the walked
@@ -775,8 +816,12 @@ pub fn domain_stat_signature(root: &WorkspaceRoot) -> io::Result<u64> {
             fold = fold.wrapping_mul(FNV_PRIME);
         }
     };
+    let asker = caller::asker();
     eat(&(rels.len() as u64).to_le_bytes());
-    for rel in &rels {
+    for (i, rel) in rels.iter().enumerate() {
+        if i.is_multiple_of(64) {
+            asker.check()?;
+        }
         let meta = fs::symlink_metadata(root.0.join(rel))?;
         let mtime = meta
             .modified()
@@ -919,6 +964,175 @@ impl StatKey {
 /// few hundred polls per door.
 const LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(5);
 
+/// Guard returned by [`lock_memo`], [`lock_memo_for_caller`], and
+/// [`lock_within`]. Releases the wrapped mutex on drop and wakes the next
+/// queued waiter on its [`std::sync::Condvar`] stripe immediately instead of
+/// letting watched callers sleep out a polling interval.
+pub struct MemoGuard<'a, T> {
+    guard: Option<std::sync::MutexGuard<'a, T>>,
+    stripe: &'static WaitStripe,
+}
+
+impl<T> std::ops::Deref for MemoGuard<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        self.guard.as_ref().expect("memo guard held until drop")
+    }
+}
+
+impl<T> std::ops::DerefMut for MemoGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.guard.as_mut().expect("memo guard held until drop")
+    }
+}
+
+impl<T> Drop for MemoGuard<'_, T> {
+    fn drop(&mut self) {
+        self.guard.take();
+        self.stripe.notify_release();
+    }
+}
+
+struct WaitState {
+    next_ticket: u64,
+    queues: std::collections::HashMap<usize, VecDeque<u64>>,
+}
+
+struct WaitStripe {
+    waiters: AtomicUsize,
+    state: std::sync::Mutex<WaitState>,
+    released: std::sync::Condvar,
+}
+
+impl WaitStripe {
+    fn notify_release(&self) {
+        if self.waiters.load(Ordering::SeqCst) > 0 {
+            let _guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            self.released.notify_all();
+        }
+    }
+}
+
+fn wait_stripe(addr: usize) -> &'static WaitStripe {
+    static STRIPES: std::sync::OnceLock<[WaitStripe; 64]> = std::sync::OnceLock::new();
+    let stripes = STRIPES.get_or_init(|| {
+        std::array::from_fn(|_| WaitStripe {
+            waiters: AtomicUsize::new(0),
+            state: std::sync::Mutex::new(WaitState {
+                next_ticket: 0,
+                queues: std::collections::HashMap::new(),
+            }),
+            released: std::sync::Condvar::new(),
+        })
+    });
+    let idx = ((addr >> 4) ^ (addr >> 12)) & 63;
+    &stripes[idx]
+}
+
+fn try_lock_adopted<T>(mutex: &std::sync::Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {
+    match mutex.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
+fn dequeue_ticket(state: &mut WaitState, stripe: &WaitStripe, addr: usize, ticket: u64) {
+    let mut was_front = false;
+    let mut empty = false;
+    if let Some(queue) = state.queues.get_mut(&addr) {
+        was_front = queue.front() == Some(&ticket);
+        if let Some(pos) = queue.iter().position(|entry| *entry == ticket) {
+            queue.remove(pos);
+        }
+        empty = queue.is_empty();
+    }
+    if empty {
+        state.queues.remove(&addr);
+    }
+    stripe.waiters.fetch_sub(1, Ordering::SeqCst);
+    if was_front && !empty {
+        stripe.released.notify_all();
+    }
+}
+
+fn lock_memo_queued<T>(
+    mutex: &std::sync::Mutex<T>,
+    budget: Option<std::time::Duration>,
+    check_caller: bool,
+) -> io::Result<MemoGuard<'_, T>> {
+    let wait = timing::op::phase("memo.wait");
+    let addr = std::ptr::from_ref(mutex).addr();
+    let stripe = wait_stripe(addr);
+    if stripe.waiters.load(Ordering::Acquire) == 0
+        && let Some(guard) = try_lock_adopted(mutex)
+    {
+        wait.stop();
+        return Ok(MemoGuard {
+            guard: Some(guard),
+            stripe,
+        });
+    }
+    let deadline = budget.map(|b| std::time::Instant::now() + b);
+    let mut state = stripe.state.lock().unwrap_or_else(PoisonError::into_inner);
+    if !state.queues.contains_key(&addr)
+        && let Some(guard) = try_lock_adopted(mutex)
+    {
+        drop(state);
+        wait.stop();
+        return Ok(MemoGuard {
+            guard: Some(guard),
+            stripe,
+        });
+    }
+    let ticket = state.next_ticket;
+    state.next_ticket = state.next_ticket.wrapping_add(1);
+    state.queues.entry(addr).or_default().push_back(ticket);
+    stripe.waiters.fetch_add(1, Ordering::SeqCst);
+    let taken = loop {
+        let is_front = state
+            .queues
+            .get(&addr)
+            .and_then(VecDeque::front)
+            .is_some_and(|front| *front == ticket);
+        if is_front && let Some(guard) = try_lock_adopted(mutex) {
+            break Ok(MemoGuard {
+                guard: Some(guard),
+                stripe,
+            });
+        }
+        if let (Some(budget), Some(deadline)) = (budget, deadline)
+            && deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .is_zero()
+        {
+            break Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!("the mutex stayed held for the whole {budget:?} budget"),
+            ));
+        }
+        if check_caller && let Err(gone) = caller::check() {
+            break Err(gone);
+        }
+        let step = match deadline {
+            Some(deadline) => {
+                LOCK_POLL.min(deadline.saturating_duration_since(std::time::Instant::now()))
+            }
+            None => LOCK_POLL,
+        };
+        state = stripe
+            .released
+            .wait_timeout(state, step)
+            .unwrap_or_else(PoisonError::into_inner)
+            .0;
+    };
+    dequeue_ticket(&mut state, stripe, addr, ticket);
+    drop(state);
+    wait.stop();
+    taken
+}
+
 /// Acquire `mutex`, waiting at most `budget` — `None` waits as long as someone
 /// waits for this thread's work ([`lock_memo_for_caller`], the read plane).
 ///
@@ -948,82 +1162,31 @@ const LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(5);
 pub fn lock_within<T>(
     mutex: &std::sync::Mutex<T>,
     budget: Option<std::time::Duration>,
-) -> io::Result<std::sync::MutexGuard<'_, T>> {
-    let Some(budget) = budget else {
-        return lock_memo_for_caller(mutex);
-    };
-    let wait = timing::op::phase("memo.wait");
-    let deadline = std::time::Instant::now() + budget;
-    loop {
-        match mutex.try_lock() {
-            Ok(guard) => {
-                wait.stop();
-                return Ok(guard);
-            }
-            Err(std::sync::TryLockError::Poisoned(e)) => {
-                wait.stop();
-                return Ok(e.into_inner());
-            }
-            Err(std::sync::TryLockError::WouldBlock) => {
-                let left = deadline.saturating_duration_since(std::time::Instant::now());
-                if left.is_zero() {
-                    wait.stop();
-                    return Err(io::Error::new(
-                        io::ErrorKind::WouldBlock,
-                        format!("the mutex stayed held for the whole {budget:?} budget"),
-                    ));
-                }
-                if let Err(gone) = caller::check() {
-                    wait.stop();
-                    return Err(gone);
-                }
-                std::thread::sleep(LOCK_POLL.min(left));
-            }
-        }
+) -> io::Result<MemoGuard<'_, T>> {
+    match budget {
+        None => lock_memo_for_caller(mutex),
+        Some(budget) => lock_memo_queued(mutex, Some(budget), true),
     }
 }
 
 /// Acquire a domain memo for as long as someone waits for this thread's work.
-/// An unwatched thread ([`caller`]) parks on the mutex as [`lock_memo`] does; a
-/// watched one tries again after short naps, so it can leave a queue that
-/// would outlive its caller.
+/// Watched and unwatched callers share one FIFO [`std::sync::Condvar`] queue
+/// per mutex so an unlock wakes the next waiter directly and parked threads
+/// cannot starve watched readers.
 ///
 /// # Errors
 /// The error of [`caller::check`].
-pub fn lock_memo_for_caller<T>(
-    mutex: &std::sync::Mutex<T>,
-) -> io::Result<std::sync::MutexGuard<'_, T>> {
-    if !caller::watched() {
-        return Ok(lock_memo(mutex));
-    }
-    let wait = timing::op::phase("memo.wait");
-    let mut nap = std::time::Duration::from_micros(50);
-    let taken = loop {
-        match mutex.try_lock() {
-            Ok(guard) => break Ok(guard),
-            Err(std::sync::TryLockError::Poisoned(e)) => break Ok(e.into_inner()),
-            Err(std::sync::TryLockError::WouldBlock) => {
-                if let Err(gone) = caller::check() {
-                    break Err(gone);
-                }
-                std::thread::sleep(nap);
-                nap = (nap * 2).min(LOCK_POLL);
-            }
-        }
-    };
-    wait.stop();
-    taken
+pub fn lock_memo_for_caller<T>(mutex: &std::sync::Mutex<T>) -> io::Result<MemoGuard<'_, T>> {
+    lock_memo_queued(mutex, None, caller::watched())
 }
 
 /// Acquire a domain memo with no bound and no way out: for work that is
 /// finished whoever waits for it. A poisoned memo is adopted, as at every
 /// other acquisition.
 /// The wait is the slow-op ledger's `memo.wait` phase.
-pub fn lock_memo<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    let wait = timing::op::phase("memo.wait");
-    let guard = mutex.lock().unwrap_or_else(PoisonError::into_inner);
-    wait.stop();
-    guard
+pub fn lock_memo<T>(mutex: &std::sync::Mutex<T>) -> MemoGuard<'_, T> {
+    lock_memo_queued(mutex, None, false)
+        .unwrap_or_else(|e| unreachable!("an unbounded unwatched memo lock cannot fail: {e}"))
 }
 
 /// Maximum distinct overlay path mutations tracked for lock-free sweep merges.
@@ -1087,11 +1250,34 @@ impl LeafSnapshot {
             .collect()
     }
 
+    /// Materialize the UTF-8 `String`-keyed leaf map outside the memo lock.
+    #[must_use]
+    pub fn to_string_leaves(&self) -> BTreeMap<String, [u8; 32]> {
+        self.leaves
+            .iter()
+            .filter_map(|(rel, entry)| rel.to_str().map(|s| (s.to_owned(), entry.digest)))
+            .collect()
+    }
+
     /// Full ordered merge against `prior`, run completely off the memo lock.
     #[must_use]
     pub fn leaf_delta(&self, prior: &model::Leaves) -> Vec<LeafMove> {
         leaf_delta(prior, self.iter_digests())
     }
+}
+
+/// Result of [`DomainCache::root_moves_plan`]: either the exact `O(moved)`
+/// paths whose leaf moved in the memo since `since_root` (each with its
+/// current digest, or `None` if removed), or an `O(1)` [`LeafSnapshot`]
+/// fallback for off-lock full diffing when `since_root` is outside the
+/// retained leaf-change log.
+#[derive(Debug)]
+pub enum RootMovesPlan {
+    /// Computed in `O(moved log corpus)` directly from the leaf-change log.
+    Ready(Vec<LeafMove>),
+    /// Prior root absent from the journal or log evicted past it: release the
+    /// mutex and resolve from the persistent snapshot off-lock.
+    Fallback(LeafSnapshot),
 }
 
 /// Result of [`DomainCache::leaf_delta_plan`]: either the exact `O(moved)`
@@ -1127,6 +1313,41 @@ pub struct SweepCleanup {
     _old_dirs: Option<DirMemo>,
 }
 
+/// What the memo took from the disk itself while sweeps ran, each with the
+/// `mut_seq` it was taken at.
+#[derive(Debug, Default)]
+struct RecentOverlays {
+    paths: std::collections::HashMap<PathBuf, u64>,
+    /// Directories whose whole content was checked against the disk
+    /// ([`DomainCache::note_concurrent_prefix`]).
+    prefixes: std::collections::HashMap<PathBuf, u64>,
+}
+
+impl RecentOverlays {
+    fn heap_bytes(&self) -> usize {
+        [&self.paths, &self.prefixes]
+            .into_iter()
+            .fold(0, |bytes, seen| {
+                bytes
+                    .saturating_add(seen.capacity().saturating_mul(size_of::<(PathBuf, u64)>()))
+                    .saturating_add(seen.keys().map(PathBuf::capacity).sum())
+            })
+    }
+}
+
+/// What a sweep's commit leaves alone: [`RecentOverlays`] since it started.
+struct Overlaid {
+    paths: std::collections::BTreeSet<PathBuf>,
+    prefixes: std::collections::BTreeSet<PathBuf>,
+}
+
+impl Overlaid {
+    fn holds(&self, rel: &Path) -> bool {
+        self.paths.contains(rel)
+            || !self.prefixes.is_empty() && rel.ancestors().any(|dir| self.prefixes.contains(dir))
+    }
+}
+
 #[derive(Debug)]
 pub struct DomainCache {
     instance_id: u64,
@@ -1140,7 +1361,7 @@ pub struct DomainCache {
     mut_seq: u64,
     evicted_mut_seq: u64,
     active_sweeps: Arc<AtomicUsize>,
-    recent_overlay_paths: std::collections::HashMap<PathBuf, u64>,
+    recent_overlays: RecentOverlays,
     leaves: cow_map::CowMap<PathBuf, LeafSeen>,
     dirs: DirMemo,
     /// Number of leaf paths containing `\n` (`O(1)` gate for `checkpoint::prepare`).
@@ -1411,6 +1632,28 @@ fn trust_context_with(
     }
 }
 
+/// A memo's directory listings as [`DomainCache::kept_listings`] took them,
+/// not yet opened for a walk.
+#[derive(Debug)]
+pub struct KeptListings {
+    dirs: DirMemo,
+    calibration: Option<stable::Calibration>,
+}
+
+impl KeptListings {
+    /// Capture the watermark the walk about to start trusts these listings
+    /// under. It writes the probe file, and may calibrate, so it is called
+    /// with no lock held; a memo that has listed nothing writes nothing.
+    #[must_use]
+    pub fn open(mut self, root: &WorkspaceRoot) -> Listings {
+        if self.dirs.iter().next().is_none() {
+            return Listings::none();
+        }
+        let trust = trust_context_with(root, &mut self.calibration);
+        Listings::new(self.dirs, trust)
+    }
+}
+
 /// Snapshot taken under `Mutex<DomainCache>` in `O(1)` before an unlocked
 /// floor sweep (zero disk I/O, zero map cloning under the mutex).
 #[derive(Debug)]
@@ -1453,6 +1696,26 @@ pub struct RootSweepOutput {
     /// The scope on disk after the reads is the one the sweep ran under.
     scope_held: bool,
     guard: SweepGuard,
+}
+
+/// Settled, fence-clean member reads completed by a dropped first sweep before
+/// its caller left, carried back to [`DomainCache::retain_unobserved_reads`] so
+/// the next caller starts where this one stopped instead of re-reading from
+/// zero.
+#[derive(Debug)]
+pub struct PartialSweep {
+    moved: Vec<(PathBuf, LeafSeen)>,
+    calibration: Option<stable::Calibration>,
+    reads: u64,
+    guard: SweepGuard,
+}
+
+fn is_caller_left(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::ConnectionAborted
+        && err
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<caller::Gone>())
+            == Some(&caller::Gone::Left)
 }
 
 impl RootSweepPrep {
@@ -1498,7 +1761,21 @@ impl RootSweepPrep {
     /// # Errors
     /// I/O failure traversing `root`, statting a member, or reading a moved
     /// member.
-    pub fn run(mut self, root: &WorkspaceRoot) -> io::Result<RootSweepOutput> {
+    pub fn run(self, root: &WorkspaceRoot) -> io::Result<RootSweepOutput> {
+        self.run_retaining(root).map_err(|(err, _)| err)
+    }
+
+    /// [`Self::run`], also returning any settled, fence-clean reads completed
+    /// before a caller left (`Gone::Left`) so a caller with no committed
+    /// baseline can keep them via [`DomainCache::retain_unobserved_reads`].
+    ///
+    /// # Errors
+    /// The same error as [`Self::run`], paired with any partial reads worth
+    /// retaining when the caller closed its connection mid-sweep.
+    pub fn run_retaining(
+        mut self,
+        root: &WorkspaceRoot,
+    ) -> Result<RootSweepOutput, (io::Error, Option<PartialSweep>)> {
         let trust = trust_context_with(root, &mut self.calibration);
         let (mut rels, _offenders, fresh_dirs, listings) = DomainCache::walk_tree(
             &self.dirs,
@@ -1506,9 +1783,11 @@ impl RootSweepPrep {
             &self.scope.domain,
             ObserveLaw::Plain,
             trust,
-        )?;
+        )
+        .map_err(|err| (err, None))?;
         rels.sort();
-        let identities = member_identities(&root.0, &rels, PARALLEL_STAT_FLOOR)?;
+        let identities =
+            member_identities(&root.0, &rels, PARALLEL_STAT_FLOOR).map_err(|err| (err, None))?;
         let member_stats = identities.len() as u64;
         let (movers, vanished) = Self::diff_identities(&self.leaves, identities, trust);
 
@@ -1519,19 +1798,16 @@ impl RootSweepPrep {
             &self.feed,
             PARALLEL_READ_FLOOR,
         );
-        let attempted = reads_done.len() + usize::from(refusal.is_some());
-        let mut reads = 0u64;
+        let reads = (reads_done.len() + usize::from(refusal.is_some())) as u64;
         let mut watermark_rereads = 0u64;
-        for mover in &movers[..attempted] {
-            reads += 1;
-            if mover.key_matched {
-                watermark_rereads += 1;
-            }
-        }
         let mut suspect_reads = 0u64;
         let mut fenced_reads = 0u64;
         let mut moved = Vec::with_capacity(reads_done.len());
-        for (mover, read) in movers.into_iter().zip(reads_done) {
+        for (idx, read) in reads_done {
+            let candidate = &movers[idx];
+            if candidate.key_matched {
+                watermark_rereads += 1;
+            }
             if !read.settled {
                 suspect_reads += 1;
             }
@@ -1544,7 +1820,7 @@ impl RootSweepPrep {
                 None
             };
             moved.push((
-                mover.rel,
+                candidate.rel.clone(),
                 LeafSeen {
                     key: read.key,
                     digest: read.digest,
@@ -1553,7 +1829,15 @@ impl RootSweepPrep {
             ));
         }
         if let Some(refusal) = refusal {
-            return Err(plain_refusal(refusal));
+            let err = plain_refusal(refusal);
+            let partial = (is_caller_left(&err) && moved.iter().any(|(_, e)| e.seen.is_some()))
+                .then_some(PartialSweep {
+                    moved,
+                    calibration: self.calibration,
+                    reads,
+                    guard: self.guard,
+                });
+            return Err((err, partial));
         }
         let scope_held = scope_on_disk(root, &self.scope);
         Ok(RootSweepOutput {
@@ -1592,7 +1876,7 @@ impl Default for DomainCache {
             mut_seq: 0,
             evicted_mut_seq: 0,
             active_sweeps: Arc::new(AtomicUsize::new(0)),
-            recent_overlay_paths: std::collections::HashMap::new(),
+            recent_overlays: RecentOverlays::default(),
             leaves: cow_map::CowMap::new(),
             dirs: DirMemo::new(),
             newline_paths: 0,
@@ -1657,7 +1941,7 @@ impl DomainCache {
             mut_seq: _,
             evicted_mut_seq: _,
             active_sweeps: _,
-            recent_overlay_paths,
+            recent_overlays,
             leaves,
             dirs,
             newline_paths: _,
@@ -1745,19 +2029,8 @@ impl DomainCache {
         }
         bytes = bytes
             .saturating_add(model::allocation::arc_bytes::<AtomicUsize>())
-            .saturating_add(Self::recent_overlay_heap_bytes(recent_overlay_paths));
+            .saturating_add(recent_overlays.heap_bytes());
         bytes.saturating_add(feed.heap_bytes())
-    }
-
-    fn recent_overlay_heap_bytes(paths: &std::collections::HashMap<PathBuf, u64>) -> usize {
-        if paths.capacity() == 0 {
-            return 0;
-        }
-        let mut bytes = paths.capacity().saturating_mul(size_of::<(PathBuf, u64)>());
-        for path in paths.keys() {
-            bytes = bytes.saturating_add(path.capacity());
-        }
-        bytes
     }
 
     /// An empty memo — the first [`root`](Self::root) reads every member.
@@ -1807,7 +2080,19 @@ impl DomainCache {
     pub fn root(&mut self, root: &WorkspaceRoot) -> io::Result<model::MerkleRoot> {
         // The root is the tree's fold; the observation's name-keyed rows are
         // not built for it.
-        let scope = self.observe_current(root)?;
+        let scope = self.observe_current(root, ObserveLaw::Plain)?;
+        Ok(self.served_fold(scope.domain.version()))
+    }
+
+    /// [`root`](Self::root) over a tree other writers keep landing in: a
+    /// member that vanishes between the walk and its read is a member that
+    /// left, and the pass keeps everything else it read. For a caller that
+    /// looks again before it acts on the answer.
+    ///
+    /// # Errors
+    /// As [`root`](Self::root), but for a directory or member that is gone.
+    pub fn moving_root(&mut self, root: &WorkspaceRoot) -> io::Result<model::MerkleRoot> {
+        let scope = self.observe_current(root, ObserveLaw::Moving)?;
         Ok(self.served_fold(scope.domain.version()))
     }
 
@@ -1815,10 +2100,14 @@ impl DomainCache {
     /// scope is loaded before the members are read, so a config edit between
     /// the two would leave the new config's leaf under the old rules: the pass
     /// runs again until the scope on disk is the one it ran under.
-    fn observe_current(&mut self, root: &WorkspaceRoot) -> io::Result<domain::Scope> {
+    fn observe_current(
+        &mut self,
+        root: &WorkspaceRoot,
+        law: ObserveLaw,
+    ) -> io::Result<domain::Scope> {
         for _ in 0..SCOPE_ATTEMPTS {
             let scope = domain::Scope::load(root)?;
-            match self.observe_in_place(root, &scope, ObserveLaw::Plain, PARALLEL_READ_FLOOR) {
+            match self.observe_in_place(root, &scope, law, PARALLEL_READ_FLOOR) {
                 Ok(_) => return Ok(scope),
                 Err(ObserveRefusal::ScopeMoved) => {}
                 Err(refusal) => return Err(plain_refusal(refusal)),
@@ -1909,11 +2198,8 @@ impl DomainCache {
         self.sweeps += 1;
         self.next_sweep_start_seq += 1;
         let sweep_start_seq = self.next_sweep_start_seq;
-        if self.active_sweeps.load(Ordering::Acquire) == 0
-            && (!self.recent_overlay_paths.is_empty() || self.recent_overlay_paths.capacity() > 0)
-        {
-            self.recent_overlay_paths = std::collections::HashMap::new();
-            self.evicted_mut_seq = self.mut_seq;
+        if self.active_sweeps.load(Ordering::Acquire) == 0 {
+            self.clear_idle_overlay_tracking();
         }
         self.active_sweeps.fetch_add(1, Ordering::AcqRel);
         let guard = SweepGuard(Arc::clone(&self.active_sweeps));
@@ -1939,11 +2225,42 @@ impl DomainCache {
 
     fn release_sweep_guard(&mut self, guard: SweepGuard) {
         drop(guard);
-        if self.active_sweeps.load(Ordering::Acquire) == 0
-            && (!self.recent_overlay_paths.is_empty() || self.recent_overlay_paths.capacity() > 0)
+        if self.active_sweeps.load(Ordering::Acquire) == 0 {
+            self.clear_idle_overlay_tracking();
+        }
+    }
+
+    /// Keep the settled, fence-clean member reads from a dropped first sweep
+    /// so the next caller starts where this one stopped instead of re-reading
+    /// the corpus from zero. Never publishes a baseline (`scope_seen` stays
+    /// `None`) and does nothing if a baseline has already landed or another
+    /// unlocked sweep is concurrently in flight (so an abandoned reader never
+    /// forces a live sibling's sweep to retry).
+    pub fn retain_unobserved_reads(&mut self, mut partial: PartialSweep) {
+        self.reads += partial.reads;
+        if self.calibration.is_none()
+            && let Some(cal) = partial.calibration.take()
         {
-            self.recent_overlay_paths = std::collections::HashMap::new();
-            self.evicted_mut_seq = self.mut_seq;
+            self.calibration = Some(cal);
+        }
+        if self.scope_seen.is_none() && self.active_sweeps.load(Ordering::Acquire) == 1 {
+            self.retain_partial_leaves(partial.moved);
+        }
+        self.release_sweep_guard(partial.guard);
+    }
+
+    fn retain_partial_leaves(&mut self, moved: Vec<(PathBuf, LeafSeen)>) {
+        let mut kept = false;
+        for (rel, entry) in moved {
+            if entry.seen.is_none() {
+                continue;
+            }
+            self.tree.set_leaf(&rel, entry.digest);
+            self.insert_leaf_entry(rel, entry, false);
+            kept = true;
+        }
+        if kept {
+            self.served = None;
         }
     }
 
@@ -2008,11 +2325,11 @@ impl DomainCache {
             return Ok((SweepCommit::Retry, cleanup));
         }
 
-        let skip: Option<std::collections::BTreeSet<PathBuf>> = if self.mut_seq == out.mut_seq {
+        let skip: Option<Overlaid> = if self.mut_seq == out.mut_seq {
             None
         } else if self.scope_seen.as_ref() == Some(&out.scope) {
-            if let Some(paths) = self.recent_overlays_since(out.mut_seq) {
-                Some(paths)
+            if let Some(overlaid) = self.recent_overlays_since(out.mut_seq) {
+                Some(overlaid)
             } else {
                 let cleanup = SweepCleanup {
                     _old_dirs: Some(out.fresh_dirs),
@@ -2062,14 +2379,14 @@ impl DomainCache {
         &mut self,
         vanished: &[PathBuf],
         moved: Vec<(PathBuf, LeafSeen)>,
-        skip: Option<&std::collections::BTreeSet<PathBuf>>,
+        skip: Option<&Overlaid>,
     ) -> bool {
         let bulk = vanished.len().saturating_add(moved.len()) > LEAF_LOG_CAP;
         let record_log = !bulk;
         let mut advanced = false;
         let stamp_seq = self.stamps.as_ref().map(|s| (s.clock)() + 1);
         for rel in vanished {
-            if skip.is_some_and(|s| s.contains(rel)) {
+            if skip.is_some_and(|s| s.holds(rel)) {
                 continue;
             }
             self.journal_foreign_move(rel, None);
@@ -2081,7 +2398,7 @@ impl DomainCache {
             self.remove_leaf_entry(rel, record_log);
         }
         for (rel, entry) in moved {
-            if skip.is_some_and(|s| s.contains(&rel)) {
+            if skip.is_some_and(|s| s.holds(&rel)) {
                 continue;
             }
             self.journal_foreign_move(&rel, Some(entry.digest));
@@ -2125,8 +2442,19 @@ impl DomainCache {
         }
     }
 
-    fn strip_overlay_dir_ancestors(dirs: &mut DirMemo, skip: &std::collections::BTreeSet<PathBuf>) {
-        for rel in skip {
+    fn strip_overlay_dir_ancestors(dirs: &mut DirMemo, skip: &Overlaid) {
+        for prefix in &skip.prefixes {
+            let under: Vec<PathBuf> = dirs
+                .range_from(prefix.as_path())
+                .map(|(dir, _)| dir)
+                .take_while(|dir| dir.starts_with(prefix))
+                .cloned()
+                .collect();
+            for dir in under {
+                dirs.remove(dir.as_path());
+            }
+        }
+        for rel in skip.paths.iter().chain(&skip.prefixes) {
             let mut parent = rel.parent();
             while let Some(dir) = parent {
                 dirs.remove(dir);
@@ -2149,6 +2477,34 @@ impl DomainCache {
         }
     }
 
+    /// Whether an unlocked floor sweep is running against this memo.
+    #[must_use]
+    pub fn sweep_in_flight(&self) -> bool {
+        self.active_sweeps.load(Ordering::Acquire) > 0
+    }
+
+    /// Record that everything under `prefix` has been checked against the disk
+    /// while an unlocked floor sweep is in flight: the members held there are
+    /// verified and the files on disk there absorbed, each by its own path. A
+    /// file that sweep read there and the disk no longer has is named by
+    /// neither, so the sweep's commit leaves the whole directory to this
+    /// check. Called in the same hold as that check, once all of it is
+    /// applied. No-op when no unlocked sweep is active, and on a memo with no
+    /// observation, which absorbs nothing.
+    pub fn note_concurrent_prefix(&mut self, prefix: &Path) {
+        if !self.sweep_in_flight() || self.scope_seen.is_none() {
+            return;
+        }
+        self.mut_seq += 1;
+        if self.recent_overlays.prefixes.len() >= RECENT_OVERLAY_CAP {
+            self.recent_overlays.prefixes.clear();
+            self.evicted_mut_seq = self.mut_seq;
+        }
+        self.recent_overlays
+            .prefixes
+            .insert(prefix.to_path_buf(), self.mut_seq);
+    }
+
     /// Record that the domain config was touched while an unlocked floor sweep
     /// is in flight (even if the config echoed back to the current digest), so
     /// any in-flight sweep that loaded an intermediate domain retries cleanly.
@@ -2160,8 +2516,8 @@ impl DomainCache {
     }
 
     fn clear_idle_overlay_tracking(&mut self) {
-        if self.recent_overlay_paths.capacity() > 0 {
-            self.recent_overlay_paths = std::collections::HashMap::new();
+        if self.recent_overlays.heap_bytes() > 0 {
+            self.recent_overlays = RecentOverlays::default();
             self.evicted_mut_seq = self.mut_seq;
         }
     }
@@ -2169,20 +2525,21 @@ impl DomainCache {
     fn record_overlay_path(&mut self, rel: &Path) {
         self.mut_seq += 1;
         if self.active_sweeps.load(Ordering::Acquire) > 0 {
-            if let Some(seq) = self.recent_overlay_paths.get_mut(rel) {
+            if let Some(seq) = self.recent_overlays.paths.get_mut(rel) {
                 *seq = self.mut_seq;
             } else {
-                if self.recent_overlay_paths.len() >= RECENT_OVERLAY_CAP {
+                if self.recent_overlays.paths.len() >= RECENT_OVERLAY_CAP {
                     // Evict the oldest half by sequence number so freshly started
                     // overlapping sweeps keep their full skip set and never suffer
                     // a synchronized cliff invalidation.
-                    let mut seqs: Vec<u64> = self.recent_overlay_paths.values().copied().collect();
+                    let mut seqs: Vec<u64> = self.recent_overlays.paths.values().copied().collect();
                     let mid = seqs.len() / 2;
                     let (_, &mut cutoff, _) = seqs.select_nth_unstable(mid);
-                    self.recent_overlay_paths.retain(|_, seq| *seq > cutoff);
+                    self.recent_overlays.paths.retain(|_, seq| *seq > cutoff);
                     self.evicted_mut_seq = self.evicted_mut_seq.max(cutoff);
                 }
-                self.recent_overlay_paths
+                self.recent_overlays
+                    .paths
                     .insert(rel.to_path_buf(), self.mut_seq);
             }
         } else {
@@ -2191,17 +2548,20 @@ impl DomainCache {
         }
     }
 
-    fn recent_overlays_since(&self, since: u64) -> Option<std::collections::BTreeSet<PathBuf>> {
+    fn recent_overlays_since(&self, since: u64) -> Option<Overlaid> {
         if since < self.evicted_mut_seq {
             return None;
         }
-        Some(
-            self.recent_overlay_paths
-                .iter()
+        let after = |seen: &std::collections::HashMap<PathBuf, u64>| {
+            seen.iter()
                 .filter(|(_, seq)| **seq > since)
                 .map(|(path, _)| path.clone())
-                .collect(),
-        )
+                .collect()
+        };
+        Some(Overlaid {
+            paths: after(&self.recent_overlays.paths),
+            prefixes: after(&self.recent_overlays.prefixes),
+        })
     }
 
     /// The served fold of the current resident state (merkle-spec §6.8): the
@@ -2236,7 +2596,7 @@ impl DomainCache {
     /// I/O failure loading the domain config, traversing the root, `stat`ing
     /// a member, or reading a member whose identity moved.
     pub fn domain_leaves(&mut self, root: &WorkspaceRoot) -> io::Result<DomainLeaves> {
-        let scope = self.observe_current(root)?;
+        let scope = self.observe_current(root, ObserveLaw::Plain)?;
         Ok(DomainLeaves {
             leaves: self.rows(),
             domain: scope.domain,
@@ -2321,7 +2681,15 @@ impl DomainCache {
         // appeared — this cache only observes.
         offenders.sort();
         rels.sort();
-        let identities = member_identities(&root.0, &rels, PARALLEL_STAT_FLOOR)?;
+        #[cfg(test)]
+        pass_moment::reached(pass_moment::Moment::Walked);
+        let identities = if law == ObserveLaw::Moving {
+            present_identities(&root.0, &rels, PARALLEL_STAT_FLOOR)?
+        } else {
+            member_identities(&root.0, &rels, PARALLEL_STAT_FLOOR)?
+        };
+        #[cfg(test)]
+        pass_moment::reached(pass_moment::Moment::Identified);
         self.member_stats += identities.len() as u64;
         // One ordered merge of the observed members against the leaf memo.
         // A member whose record the trust decision clears is left exactly as
@@ -2360,7 +2728,7 @@ impl DomainCache {
         }
         // Movers are read in parallel across members (on a cold memo every
         // member is one). A refusal leaves the leaf memo as it was.
-        let moved = self.read_moved(root, movers, law, trust, read_floor)?;
+        let moved = self.read_moved(root, &movers, law, trust, read_floor, &mut vanished)?;
         // The memo takes nothing of a pass whose rules the disk has left: the
         // members were chosen by the old ones and the config read by the new.
         if !scope_on_disk(root, scope) {
@@ -2429,26 +2797,36 @@ impl DomainCache {
 
     /// Read and hash every mover ([`read_movers`]) and keep the pass's
     /// counters exactly as the serial loop kept them: every mover up to and
-    /// including the first refusal in sorted order counts as attempted.
+    /// including the first refusal in sorted order counts as attempted. The
+    /// movers that were gone at their read ([`ObserveLaw::Moving`]) join
+    /// `vanished`.
     fn read_moved(
         &mut self,
         root: &WorkspaceRoot,
-        movers: Vec<Mover>,
+        movers: &[Mover],
         law: ObserveLaw,
         trust: stable::TrustCtx,
         read_floor: usize,
+        vanished: &mut Vec<PathBuf>,
     ) -> Result<Vec<(PathBuf, LeafSeen)>, ObserveRefusal> {
-        let (reads, refusal) = read_movers(root, &movers, law, &self.feed, read_floor);
-        let attempted = reads.len() + usize::from(refusal.is_some());
-        for mover in &movers[..attempted] {
-            self.reads += 1;
-            if mover.key_matched {
-                // The watermark's own re-read — the trust close's instrument.
-                self.watermark_rereads += 1;
+        let (reads, refusal) = read_movers(root, movers, law, &self.feed, read_floor);
+        self.reads += (reads.len() + usize::from(refusal.is_some())) as u64;
+        if refusal.is_none() {
+            // The reads are in mover order: a mover without one was gone.
+            let mut read = reads.iter().map(|(idx, _)| *idx).peekable();
+            for (idx, mover) in movers.iter().enumerate() {
+                if read.next_if_eq(&idx).is_none() {
+                    vanished.push(mover.rel.clone());
+                }
             }
         }
         let mut moved = Vec::with_capacity(reads.len());
-        for (mover, read) in movers.into_iter().zip(reads) {
+        for (idx, read) in reads {
+            let candidate = &movers[idx];
+            if candidate.key_matched {
+                // The watermark's own re-read — the trust close's instrument.
+                self.watermark_rereads += 1;
+            }
             if !read.settled {
                 // A still-open in-place writer (§6.2 row 5): the leaf is
                 // SUSPECT — served this pass, never trusted.
@@ -2465,7 +2843,7 @@ impl DomainCache {
             // The fd-true identity of the bytes actually hashed — never the
             // walk's path stat, which the minting write can race.
             moved.push((
-                mover.rel,
+                candidate.rel.clone(),
                 LeafSeen {
                     key: read.key,
                     digest: read.digest,
@@ -2474,7 +2852,15 @@ impl DomainCache {
             ));
         }
         match refusal {
-            Some(refusal) => Err(refusal),
+            Some(refusal) => {
+                if self.scope_seen.is_none()
+                    && self.active_sweeps.load(Ordering::Acquire) == 0
+                    && matches!(&refusal, ObserveRefusal::Io(err) if is_caller_left(err))
+                {
+                    self.retain_partial_leaves(moved);
+                }
+                Err(refusal)
+            }
             None => Ok(moved),
         }
     }
@@ -2520,7 +2906,12 @@ impl DomainCache {
         trust: stable::TrustCtx,
     ) -> io::Result<(Vec<PathBuf>, Vec<String>, DirMemo, u64)> {
         let prior = listing::Prior::of(prior, trust);
-        let scan = listing::scan_tree(&prior, root, false, |rel, entries| {
+        let posture = if law == ObserveLaw::Moving {
+            listing::Posture::Moving
+        } else {
+            listing::Posture::Strict
+        };
+        let scan = listing::scan_tree(&prior, root, posture, |rel, entries| {
             let (files, subdirs, offenders) = classify(entries, rel, domain, law);
             ((files, offenders), subdirs)
         });
@@ -2533,7 +2924,8 @@ impl DomainCache {
             files.append(&mut dir_files);
             offenders.append(&mut dir_offenders);
         }
-        Ok((files, offenders, scan.dirs, scan.enumerated))
+        let dirs = scan.dirs.into_iter().collect();
+        Ok((files, offenders, dirs, scan.enumerated))
     }
 
     /// How many directories this memo has ENUMERATED (`read_dir`) over its
@@ -2630,12 +3022,71 @@ impl DomainCache {
         LeafDeltaPlan::Fallback(self.leaves_snapshot())
     }
 
+    /// Derive every member path whose leaf moved in this memo after
+    /// `since_root` (each paired with its current digest, or `None` if
+    /// removed) in `O(moved log corpus)`, or return an `O(1)`
+    /// [`LeafSnapshot`] fallback when `since_root` is outside the retained
+    /// leaf-change log (merkle-spec §6.8).
+    ///
+    /// A path that moved and reverted back to its digest at `since_root` may
+    /// still appear in [`RootMovesPlan::Ready`] with its current digest; the
+    /// caller filters no-op moves against its own baseline.
+    #[must_use]
+    pub fn root_moves_plan(&self, since_root: &model::MerkleRoot) -> RootMovesPlan {
+        if let Some(&since_seq) = self.root_to_leaf_seq.get(&since_root.0)
+            && since_seq >= self.leaf_log_floor
+        {
+            let mut candidates: std::collections::BTreeSet<&PathBuf> =
+                std::collections::BTreeSet::new();
+            for (seq, rel) in self.leaf_log.iter().rev() {
+                if *seq <= since_seq {
+                    break;
+                }
+                candidates.insert(rel);
+            }
+            let moves = candidates
+                .into_iter()
+                .map(|rel| (rel.clone(), self.leaves.get(rel).map(|s| s.digest)))
+                .collect();
+            return RootMovesPlan::Ready(moves);
+        }
+        RootMovesPlan::Fallback(self.leaves_snapshot())
+    }
+
     /// The directory listings this memo keeps, for a walk of a plane beside it
     /// (`base-projection.md` §7). They are evidence, checked per directory by
     /// the walk that uses them, so they may be taken at any time and are never
-    /// stale to it. One watermark write, no walk.
-    pub fn kept_listings(&mut self, root: &WorkspaceRoot) -> Listings {
-        Listings::new(self.dirs.clone(), self.trust_context(root))
+    /// stale to it. `O(1)`, zero disk I/O: [`KeptListings::open`] captures the
+    /// watermark once the memo is released.
+    #[must_use]
+    pub fn kept_listings(&self) -> KeptListings {
+        KeptListings {
+            dirs: self.dirs.clone(),
+            calibration: self.calibration.clone(),
+        }
+    }
+
+    /// [`walk_extension`]'s answer for the tree as the last observation saw
+    /// it, sorted, out of the listings that observation kept: no walk, no
+    /// stat. Empty before any observation.
+    pub(crate) fn listed_extension(&self, ext: &str) -> Vec<PathBuf> {
+        let Some(scope) = &self.scope_seen else {
+            return Vec::new();
+        };
+        let mut rels: Vec<PathBuf> = self
+            .dirs
+            .iter()
+            .flat_map(|(dir, seen)| {
+                seen.entries
+                    .iter()
+                    .filter(|entry| entry.name.to_str().is_some())
+                    .map(move |entry| (dir.join(&entry.name), entry))
+            })
+            .filter(|(rel, entry)| extension_member(entry, rel, &scope.domain, ext))
+            .map(|(rel, _)| rel)
+            .collect();
+        rels.sort();
+        rels
     }
 
     /// What the push plane's backstop (merkle-spec §6.7, detect row) compares
@@ -3441,15 +3892,19 @@ impl DomainCache {
 
 /// Which walk law a cached observation runs under ([`DomainCache::observe`]).
 ///
-/// The two laws share the listing memo and the leaf memo; they differ only in
-/// what a symlink means and how a moved member's bytes are read — exactly the
+/// The laws share the listing memo and the leaf memo; they differ only in what
+/// a symlink means, how a moved member's bytes are read — exactly the
 /// difference between [`hash_domain`]'s plain walk and the guarded walk of
-/// [`guard::StepGuard`].
+/// [`guard::StepGuard`] — and what a member that vanishes mid-pass means.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ObserveLaw {
     /// The plain domain walk: symlinks are silently outside the domain, byte
     /// reads follow the ordinary read path ([`hash_domain`] semantics).
     Plain,
+    /// [`Plain`](Self::Plain) over a tree other writers keep landing in: a
+    /// directory or member that is gone when the pass comes to it is not part
+    /// of the observation, exactly as a walk begun a moment later would find.
+    Moving,
     /// The guarded walk: symlinks on non-dot, non-ignored paths are
     /// COLLECTED and handed back sorted for [`guard::StepGuard`] to judge —
     /// open records them as the world's shape, close refuses what appeared
@@ -3527,7 +3982,7 @@ fn classify(
                 continue;
             }
             offenders.push(display_name(hash_name(&rel)));
-        } else if entry.is_file && domain.contains(&rel) {
+        } else if entry.is_file && domain.contains_in_walked_dir(&rel) {
             files.push(rel);
         }
     }
@@ -3567,11 +4022,13 @@ fn read_member(
     match stable::read_settled(&root.0, rel) {
         Ok(read) => Ok(read),
         Err(e) => match law {
-            ObserveLaw::Plain => Err(ObserveRefusal::Io(corpus_member_refusal(
-                e.kind(),
-                &display_name(hash_name(rel)),
-                format!("cannot be read ({e})"),
-            ))),
+            ObserveLaw::Plain | ObserveLaw::Moving => {
+                Err(ObserveRefusal::Io(corpus_member_refusal(
+                    e.kind(),
+                    &display_name(hash_name(rel)),
+                    format!("cannot be read ({e})"),
+                )))
+            }
             ObserveLaw::Guarded => {
                 if fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_symlink()) {
                     // The walk→read race mints for the ONE path it caught.
@@ -3638,37 +4095,44 @@ fn read_mover(
 /// the merge stops at the earliest chunk's, so both match the serial loop
 /// exactly. The stable-read law is per member and unchanged — every worker
 /// brackets each read with the shared feed generation, as the serial loop
-/// did. A worker panic resumes on the caller.
+/// did. A worker panic resumes on the caller. Under [`ObserveLaw::Moving`] a
+/// mover that is gone has no read and refuses nothing.
 fn read_movers(
     root: &WorkspaceRoot,
     movers: &[Mover],
     law: ObserveLaw,
     feed: &stable::FeedGen,
     floor: usize,
-) -> (Vec<MoverRead>, Option<ObserveRefusal>) {
+) -> (Vec<(usize, MoverRead)>, Option<ObserveRefusal>) {
     let asker = &caller::asker();
-    let read_chunk = |chunk: &[Mover]| {
+    let read_chunk = |base: usize, chunk: &[Mover]| {
         let mut reads = Vec::with_capacity(chunk.len());
-        for mover in chunk {
+        for (offset, mover) in chunk.iter().enumerate() {
             if let Err(gone) = asker.check() {
                 return (reads, Some(ObserveRefusal::Io(gone)));
             }
             match read_mover(root, &mover.rel, law, feed) {
-                Ok(read) => reads.push(read),
+                Ok(read) => reads.push((base + offset, read)),
+                Err(ObserveRefusal::Io(e))
+                    if law == ObserveLaw::Moving && e.kind() == io::ErrorKind::NotFound => {}
                 Err(refusal) => return (reads, Some(refusal)),
             }
         }
         (reads, None)
     };
     if movers.is_empty() || movers.len() < floor {
-        return read_chunk(movers);
+        return read_chunk(0, movers);
     }
     let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
-    let chunk = movers.len().div_ceil(workers);
+    let chunk_size = movers.len().div_ceil(workers);
     std::thread::scope(|scope| {
         let handles: Vec<_> = movers
-            .chunks(chunk)
-            .map(|chunk| scope.spawn(move || read_chunk(chunk)))
+            .chunks(chunk_size)
+            .enumerate()
+            .map(|(chunk_idx, chunk)| {
+                let base = chunk_idx * chunk_size;
+                scope.spawn(move || read_chunk(base, chunk))
+            })
             .collect();
         let mut out = Vec::with_capacity(movers.len());
         let mut first = None;
@@ -3678,6 +4142,9 @@ fn read_movers(
                     if first.is_none() {
                         out.extend(reads);
                         first = refusal;
+                    } else if matches!(&first, Some(ObserveRefusal::Io(err)) if is_caller_left(err))
+                    {
+                        out.extend(reads);
                     }
                 }
                 Err(panic) => std::panic::resume_unwind(panic),
@@ -3704,11 +4171,15 @@ fn read_movers(
 ///
 /// `rel` must be relative; an absolute or prefixed `rel` is `InvalidInput`.
 ///
+/// The open waits for nobody: a FIFO with no writer would hold the caller, and
+/// the lock it reads under, for good. A pipe, a socket or a device is refused
+/// with the `ENXIO` a socket's open answers.
+///
 /// # Errors
 /// Returns an `io::Error` if any path component contains NUL, `rel` is not
-/// relative, a component does not exist, or a symlink is encountered along
+/// relative, a component does not exist, a symlink is encountered along
 /// `rel` (`ENOTDIR` for an intermediate symlink on Linux, `ELOOP` for a leaf
-/// symlink or on Darwin).
+/// symlink or on Darwin), or `rel` is neither a file nor a directory (`ENXIO`).
 #[cfg(unix)]
 pub(crate) fn open_nofollow(root: &Path, rel: &Path) -> io::Result<File> {
     use std::ffi::CString;
@@ -3718,7 +4189,8 @@ pub(crate) fn open_nofollow(root: &Path, rel: &Path) -> io::Result<File> {
 
     const INTERMEDIATE: libc::c_int =
         libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-    const LEAF: libc::c_int = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    const LEAF: libc::c_int =
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
 
     fn openat_name(dirfd: libc::c_int, name: &[u8], flags: libc::c_int) -> io::Result<OwnedFd> {
         let cname = CString::new(name).map_err(|_| {
@@ -3767,7 +4239,12 @@ pub(crate) fn open_nofollow(root: &Path, rel: &Path) -> io::Result<File> {
         };
         current = openat_name(current.as_raw_fd(), name, flags)?;
     }
-    Ok(File::from(current))
+    let file = File::from(current);
+    let kind = file.metadata()?.file_type();
+    if !kind.is_file() && !kind.is_dir() {
+        return Err(io::Error::from_raw_os_error(libc::ENXIO));
+    }
+    Ok(file)
 }
 
 /// Off unix there is no `O_NOFOLLOW`; the guarded walk has already refused
@@ -3782,26 +4259,43 @@ pub(crate) fn open_nofollow(root: &Path, rel: &Path) -> io::Result<File> {
 
 /// Read a workspace member without following any symlink below `root`.
 ///
-/// Returns `Ok(None)` when the path is absent or hits a symlink along `rel`
-/// (`ELOOP` or `ENOTDIR` on Unix). Directories and unreadable files propagate
+/// Returns `Ok(None)` when the path is absent, hits a symlink along `rel`
+/// (`ELOOP` or `ENOTDIR` on Unix), or names a pipe, a socket or a device
+/// (`ENXIO`), which no walk lists as a member. Directories and unreadable files propagate
 /// their `io::Error` (e.g. `EISDIR`, `EACCES`) so callers distinguish I/O
 /// failures from absence.
 ///
 /// # Errors
 /// Propagates non-absence I/O errors (such as `EISDIR`, `EACCES`, or `EIO`).
 pub fn read_member_nofollow(root: &Path, rel: &Path) -> io::Result<Option<Vec<u8>>> {
+    Ok(read_member_keyed(root, rel)?.map(|(_, bytes)| bytes))
+}
+
+/// [`read_member_nofollow`], with the identity of the file the bytes came
+/// from as it stood before the read: the path can name another by the time it
+/// is opened.
+///
+/// # Errors
+/// As [`read_member_nofollow`].
+pub fn read_member_keyed(root: &Path, rel: &Path) -> io::Result<Option<(StatKey, Vec<u8>)>> {
     let mut file = match open_nofollow(root, rel) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         #[cfg(unix)]
-        Err(e) if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => {
+        Err(e)
+            if matches!(
+                e.raw_os_error(),
+                Some(libc::ELOOP | libc::ENOTDIR | libc::ENXIO)
+            ) =>
+        {
             return Ok(None);
         }
         Err(e) => return Err(e),
     };
+    let key = StatKey::of(&file.metadata()?);
     let mut bytes = Vec::new();
     io::Read::read_to_end(&mut file, &mut bytes)?;
-    Ok(Some(bytes))
+    Ok(Some((key, bytes)))
 }
 
 /// Members below this count take the serial stat loop — thread spawn only
@@ -3905,29 +4399,49 @@ fn member_identities(
     rels: &[PathBuf],
     floor: usize,
 ) -> io::Result<Vec<(PathBuf, StatKey)>> {
+    identities(root, rels, floor, false)
+}
+
+/// [`member_identities`] of the members still there: a vanished one is left
+/// out ([`ObserveLaw::Moving`]).
+fn present_identities(
+    root: &Path,
+    rels: &[PathBuf],
+    floor: usize,
+) -> io::Result<Vec<(PathBuf, StatKey)>> {
+    identities(root, rels, floor, true)
+}
+
+fn identities(
+    root: &Path,
+    rels: &[PathBuf],
+    floor: usize,
+    skip_gone: bool,
+) -> io::Result<Vec<(PathBuf, StatKey)>> {
     let asker = caller::asker();
     let identities_of = |chunk: &[PathBuf]| -> io::Result<Vec<(PathBuf, StatKey)>> {
         let mut source = IdentitySource::new(root);
         chunk
             .iter()
-            .map(|rel| {
-                asker.check()?;
-                let key = source
-                    .key(rel)
+            .filter_map(|rel| {
+                if let Err(gone) = asker.check() {
+                    return Some(Err(gone));
+                }
+                match source.key(rel) {
+                    Ok(Some(key)) => Some(Ok((rel.clone(), key))),
+                    Ok(None) if skip_gone => None,
+                    // Walked a moment ago and gone now: a corpus-scoped refusal
+                    // names its member, like every other one here.
+                    Ok(None) => Some(Err(corpus_member_refusal(
+                        io::ErrorKind::NotFound,
+                        &display_name(hash_name(rel)),
+                        "vanished between the domain walk and its stat".to_owned(),
+                    ))),
                     // A stat that FAILS names its member for the same reason the
-                    // vanished arm below does: the sweep runs over the whole domain,
+                    // vanished arm above does: the sweep runs over the whole domain,
                     // so an unnamed errno here indicts every file at once.
-                    .map_err(|e| corpus_listing_refusal(&e, rel, "cannot be identified"))?
-                    .ok_or_else(|| {
-                        // Walked a moment ago and gone now: a corpus-scoped refusal
-                        // names its member, like every other one here.
-                        corpus_member_refusal(
-                            io::ErrorKind::NotFound,
-                            &display_name(hash_name(rel)),
-                            "vanished between the domain walk and its stat".to_owned(),
-                        )
-                    })?;
-                Ok((rel.clone(), key))
+                    Err(e) => Some(Err(corpus_listing_refusal(&e, rel, "cannot be identified"))),
+                }
             })
             .collect()
     };
@@ -4019,6 +4533,60 @@ pub fn served_root(leaves: &[(&[u8], [u8; 32])], domain: u32) -> model::MerkleRo
     model::RootVersion::law2(domain).token(tree.fingerprint())
 }
 
+fn try_served_root(leaves: &[(&[u8], [u8; 32])], domain: u32) -> io::Result<model::MerkleRoot> {
+    let asker = caller::asker();
+    asker.check()?;
+    let mut tree = resident::ResidentTree::new();
+    for (i, (name, digest)) in leaves.iter().enumerate() {
+        if i.is_multiple_of(64) {
+            asker.check()?;
+        }
+        tree.set_leaf(Path::new(std::ffi::OsStr::from_bytes(name)), *digest);
+    }
+    let fp = tree.try_fingerprint(&asker)?;
+    Ok(model::RootVersion::law2(domain).token(fp))
+}
+
+/// True iff `rel` walks strictly through regular directories under `canonical`
+/// to a regular file (no `..`, no leading root, no symlink component).
+#[must_use]
+pub fn regular_file_without_symlinks(canonical: &Path, rel: &Path) -> bool {
+    let mut cursor = canonical.to_path_buf();
+    let mut components = rel.components().peekable();
+    if components.peek().is_none() {
+        return false;
+    }
+    while let Some(comp) = components.next() {
+        let std::path::Component::Normal(seg) = comp else {
+            return false;
+        };
+        cursor.push(seg);
+        let Ok(meta) = fs::symlink_metadata(&cursor) else {
+            return false;
+        };
+        let is_last = components.peek().is_none();
+        if is_last {
+            if !meta.file_type().is_file() {
+                return false;
+            }
+        } else if !meta.file_type().is_dir() {
+            return false;
+        }
+    }
+    true
+}
+
+/// True iff the hash-domain tree holds a leaf at `rel` under `root`: `rel` is
+/// admitted by `domain` (md-only, no dot-segment, no pruned ancestor
+/// directory, not ignored) and walks strictly through real directories to a
+/// regular file (no symlink component).
+///
+/// The one owner for every door asking whether a path enters the merkle tree.
+#[must_use]
+pub fn tree_holds_file(root: &WorkspaceRoot, domain: &domain::Domain, rel: &Path) -> bool {
+    domain.contains(rel) && regular_file_without_symlinks(&root.0, rel)
+}
+
 /// Outcome of probing a normalized relative file scope on disk without
 /// following symlinks.
 enum DiskFileProbe {
@@ -4100,20 +4668,11 @@ pub fn file_scope_token(root: &WorkspaceRoot, scope: &Path) -> io::Result<Option
     };
 
     let domain = domain::Domain::load(root)?;
-    let interior = &segments[..segments.len() - 1];
-    let mut rel_dir = PathBuf::new();
-    let mut ancestor_excluded = false;
-    for seg in interior {
-        rel_dir.push(seg);
-        if domain::dot_segment(&seg.to_string_lossy()) || domain.prunes_dir(&rel_dir) {
-            ancestor_excluded = true;
-            break;
-        }
-    }
+    let in_domain = domain.contains(scope);
 
     match probe {
         DiskFileProbe::Missing => {
-            return Ok((!ancestor_excluded && domain.contains(scope)).then_some(ScopeToken::Absent));
+            return Ok(in_domain.then_some(ScopeToken::Absent));
         }
         DiskFileProbe::Regular => {
             #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -4131,7 +4690,7 @@ pub fn file_scope_token(root: &WorkspaceRoot, scope: &Path) -> io::Result<Option
         }
     }
 
-    if ancestor_excluded || !domain.contains(scope) {
+    if !in_domain {
         return Ok(Some(ScopeToken::Absent));
     }
 
@@ -4142,7 +4701,7 @@ pub fn file_scope_token(root: &WorkspaceRoot, scope: &Path) -> io::Result<Option
         Err(e)
             if matches!(
                 e.raw_os_error(),
-                Some(libc::ELOOP | libc::ENOTDIR | libc::EISDIR)
+                Some(libc::ELOOP | libc::ENOTDIR | libc::EISDIR | libc::ENXIO)
             ) =>
         {
             return Ok(None);
@@ -4256,6 +4815,7 @@ fn snapshot_listing(
     let read = timing::phase("snapshot.read");
     let members = read_and_digest_members(root, &rels, PARALLEL_READ_FLOOR)?;
     read.stop();
+    caller::check()?;
     let fold = timing::phase("snapshot.fold");
     let digests = members.iter().map(|(_, digest)| *digest);
     let leaves: model::Leaves = rels.iter().cloned().zip(digests).collect();
@@ -4266,7 +4826,7 @@ fn snapshot_listing(
         .collect();
     let leaf_refs: Vec<(&[u8], [u8; 32])> =
         leaves.iter().map(|(rel, d)| (hash_name(rel), *d)).collect();
-    let folded = served_root(&leaf_refs, scope.domain.version());
+    let folded = try_served_root(&leaf_refs, scope.domain.version())?;
     fold.stop();
     whole.stop();
     Ok(ListedSnapshot {
@@ -4298,20 +4858,82 @@ pub fn domain_snapshot_streamed(
     let rels = hash_domain(root, &scope.domain)?;
     walk.stop();
     let read = timing::phase("snapshot.read");
+    let asker = caller::asker();
     let mut leaves: BTreeMap<PathBuf, [u8; 32]> = BTreeMap::new();
     for rel in rels {
+        asker.check()?;
         let (bytes, digest) = read_and_digest_member(root, &rel)?;
         each(&rel, bytes, digest)?;
         leaves.insert(rel, digest);
     }
     read.stop();
+    asker.check()?;
     let fold = timing::phase("snapshot.fold");
+    let leaf_refs: Vec<(&[u8], [u8; 32])> =
+        leaves.iter().map(|(rel, d)| (hash_name(rel), *d)).collect();
+    let folded = try_served_root(&leaf_refs, scope.domain.version())?;
+    fold.stop();
+    whole.stop();
+    Ok((folded, scope))
+}
+
+/// What [`domain_snapshot_kept`] read.
+#[derive(Debug)]
+pub struct KeptSnapshot {
+    /// Every member's leaf digest.
+    pub leaves: BTreeMap<PathBuf, [u8; 32]>,
+    /// The bytes of the members the caller kept, in path order.
+    pub kept: Vec<(PathBuf, Vec<u8>)>,
+    /// The fold, as [`domain_snapshot`] returns it.
+    pub root: model::MerkleRoot,
+    /// The scope the member set and the fold were taken under.
+    pub scope: domain::Scope,
+}
+
+/// [`domain_snapshot`] that holds the bytes of the members `keep` answers
+/// `true` for (workspace-relative path, leaf digest, byte length) and drops
+/// every other member's as soon as its digest exists. A caller comparing a
+/// tree with leaves it already has reads the whole tree and keeps the
+/// difference. `keep` is asked from the sweep's worker threads.
+///
+/// # Errors
+/// As [`domain_snapshot`].
+pub fn domain_snapshot_kept(
+    root: &WorkspaceRoot,
+    keep: impl Fn(&Path, &[u8; 32], usize) -> bool + Sync,
+) -> io::Result<KeptSnapshot> {
+    FOLD_COUNT.fetch_add(1, Ordering::Relaxed);
+    let whole = timing::phase("snapshot");
+    let walk = timing::phase("snapshot.walk");
+    let scope = domain::Scope::load(root)?;
+    let rels = hash_domain(root, &scope.domain)?;
+    walk.stop();
+    let read = timing::phase("snapshot.read");
+    let members = sweep_members(&rels, PARALLEL_READ_FLOOR, |rel| {
+        let (bytes, digest) = read_and_digest_member(root, rel)?;
+        Ok((digest, keep(rel, &digest, bytes.len()).then_some(bytes)))
+    })?;
+    read.stop();
+    let fold = timing::phase("snapshot.fold");
+    let mut leaves = BTreeMap::new();
+    let mut kept = Vec::new();
+    for (rel, (digest, bytes)) in rels.into_iter().zip(members) {
+        if let Some(bytes) = bytes {
+            kept.push((rel.clone(), bytes));
+        }
+        leaves.insert(rel, digest);
+    }
     let leaf_refs: Vec<(&[u8], [u8; 32])> =
         leaves.iter().map(|(rel, d)| (hash_name(rel), *d)).collect();
     let folded = served_root(&leaf_refs, scope.domain.version());
     fold.stop();
     whole.stop();
-    Ok((folded, scope))
+    Ok(KeptSnapshot {
+        leaves,
+        kept,
+        root: folded,
+        scope,
+    })
 }
 
 /// One domain observation's leaves — `raw name bytes → §12.2 leaf digest` —
@@ -4415,32 +5037,7 @@ fn digest_members(
     rels: &[PathBuf],
     floor: usize,
 ) -> io::Result<Vec<[u8; 32]>> {
-    if rels.is_empty() || rels.len() < floor {
-        return rels.iter().map(|rel| digest_member(root, rel)).collect();
-    }
-    let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
-    let chunk = rels.len().div_ceil(workers);
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = rels
-            .chunks(chunk)
-            .map(|chunk| {
-                scope.spawn(move || {
-                    chunk
-                        .iter()
-                        .map(|rel| digest_member(root, rel))
-                        .collect::<io::Result<Vec<_>>>()
-                })
-            })
-            .collect();
-        let mut rows = Vec::with_capacity(rels.len());
-        for handle in handles {
-            match handle.join() {
-                Ok(chunk_rows) => rows.extend(chunk_rows?),
-                Err(panic) => std::panic::resume_unwind(panic),
-            }
-        }
-        Ok(rows)
-    })
+    sweep_members(rels, floor, |rel| digest_member(root, rel))
 }
 
 /// The §12 hash-domain fold ALONE: the same walk, the same per-member leaf
@@ -4477,6 +5074,8 @@ pub fn domain_fold(root: &WorkspaceRoot) -> io::Result<model::MerkleRoot> {
     let read = timing::phase("snapshot.read");
     let digests = digest_members(root, &rels, PARALLEL_READ_FLOOR)?;
     read.stop();
+    let asker = caller::asker();
+    asker.check()?;
     let fold = timing::phase("snapshot.fold");
     // Keyed and ordered exactly as `domain_snapshot_with_leaves` keys and
     // orders its own leaves — a `BTreeMap` over the raw name bytes is the
@@ -4484,12 +5083,15 @@ pub fn domain_fold(root: &WorkspaceRoot) -> io::Result<model::MerkleRoot> {
     // produces there, because `hash_name` is order-preserving on the paths
     // `hash_domain` returns.
     let mut leaves: BTreeMap<PathBuf, [u8; 32]> = BTreeMap::new();
-    for (rel, digest) in rels.iter().zip(digests) {
+    for (i, (rel, digest)) in rels.iter().zip(digests).enumerate() {
+        if i.is_multiple_of(64) {
+            asker.check()?;
+        }
         leaves.insert(rel.clone(), digest);
     }
     let leaf_refs: Vec<(&[u8], [u8; 32])> =
         leaves.iter().map(|(rel, d)| (hash_name(rel), *d)).collect();
-    let folded = served_root(&leaf_refs, domain.version());
+    let folded = try_served_root(&leaf_refs, domain.version())?;
     fold.stop();
     whole.stop();
     Ok(folded)
@@ -4525,11 +5127,23 @@ fn read_and_digest_members(
     rels: &[PathBuf],
     floor: usize,
 ) -> io::Result<Vec<(Vec<u8>, [u8; 32])>> {
+    sweep_members(rels, floor, |rel| read_and_digest_member(root, rel))
+}
+
+/// The one member sweep behind [`read_and_digest_members`], [`digest_members`]
+/// and [`domain_snapshot_kept`]: `each` over `rels`, in order.
+fn sweep_members<T: Send>(
+    rels: &[PathBuf],
+    floor: usize,
+    each: impl Fn(&Path) -> io::Result<T> + Sync,
+) -> io::Result<Vec<T>> {
+    let asker = &caller::asker();
+    let each = |rel: &PathBuf| {
+        asker.check()?;
+        each(rel)
+    };
     if rels.is_empty() || rels.len() < floor {
-        return rels
-            .iter()
-            .map(|rel| read_and_digest_member(root, rel))
-            .collect();
+        return rels.iter().map(each).collect();
     }
     // Clamped LOWER than the stat sweep's (2, 8): reads move bytes through
     // the kernel's per-file open/read path, which CONTENDS under wide
@@ -4539,16 +5153,12 @@ fn read_and_digest_members(
     // with reads without tipping into that contention.
     let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
     let chunk = rels.len().div_ceil(workers);
+    let each = &each;
     std::thread::scope(|scope| {
         let handles: Vec<_> = rels
             .chunks(chunk)
             .map(|chunk| {
-                scope.spawn(move || {
-                    chunk
-                        .iter()
-                        .map(|rel| read_and_digest_member(root, rel))
-                        .collect::<io::Result<Vec<_>>>()
-                })
+                scope.spawn(move || chunk.iter().map(each).collect::<io::Result<Vec<_>>>())
             })
             .collect();
         let mut rows = Vec::with_capacity(rels.len());
@@ -5451,6 +6061,9 @@ static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 pub struct WriteConflict {
     /// The workspace-relative (or staged destination) path that drifted.
     pub path: PathBuf,
+    /// What a set commit undid before it refused ([`StagedSet::commit`]);
+    /// `None` when nothing had landed.
+    undone: Option<String>,
 }
 
 impl std::fmt::Display for WriteConflict {
@@ -5460,18 +6073,24 @@ impl std::fmt::Display for WriteConflict {
             "write conflict: {} changed on disk between validate and commit — \
              refusing to splice validated spans into drifted bytes; re-read and retry",
             self.path.display()
-        )
+        )?;
+        match &self.undone {
+            Some(undone) => write!(f, ". {undone}"),
+            None => Ok(()),
+        }
     }
 }
 
 impl std::error::Error for WriteConflict {}
 
-/// Mint the write-conflict [`io::Error`] for `path` — the ONE constructor, so
+/// Mint the write-conflict [`io::Error`] for `path` — the constructor every
+/// door uses (a set that had begun adds what it undid, [`rollback_error`]), so
 /// the [`is_write_conflict`] split cannot drift from the mint.
 #[must_use]
 pub fn write_conflict(path: &Path) -> io::Error {
     io::Error::other(WriteConflict {
         path: path.to_path_buf(),
+        undone: None,
     })
 }
 
@@ -5818,8 +6437,25 @@ pub fn stage_replace(
     expected: &[u8],
     candidate: &model::CandidateDocument,
 ) -> io::Result<StagedReplace> {
-    let dst = root.0.join(rel_path);
-    let staged = stage_file(&dst, candidate.raw().as_bytes())?;
+    stage_replace_bytes(root, rel_path, expected, candidate.raw().as_bytes())
+}
+
+/// [`stage_replace`] for a reference carrier that is not a corpus member (a
+/// `.canvas`): there is no [`model::CandidateDocument`] to seal and no
+/// stored-form guard to run — the caller owns what the bytes mean. It is
+/// deliberately not a general "write any bytes" door: a markdown page written
+/// through here would bypass the guards every markdown write path exists to
+/// run.
+///
+/// # Errors
+/// Any I/O failure at tmp-write or fsync.
+pub fn stage_replace_bytes(
+    root: &WorkspaceRoot,
+    rel_path: &Path,
+    expected: &[u8],
+    bytes: &[u8],
+) -> io::Result<StagedReplace> {
+    let staged = stage_file(&root.0.join(rel_path), bytes)?;
     Ok(StagedReplace {
         file: Some(staged),
         expected: expected.to_vec(),
@@ -5938,16 +6574,12 @@ impl Drop for StagedCreate {
     }
 }
 
-/// Overwrite one existing NON-DOCUMENT file's whole bytes, atomically — the
-/// same tmp+fsync+rename discipline [`replace_file`] takes, for a file that has
-/// no document to gate.
-///
-/// The `.canvas` carrier is the one taker (`move.md` §4 class 5): it is not a
-/// corpus member, so there is no [`model::CandidateDocument`] to seal and no
-/// stored-form guard to run — the caller owns what the bytes mean, and this
-/// only lands them. It is deliberately not a general "write any bytes" door: a
-/// markdown page written through here would bypass the guards every markdown
-/// write path exists to run.
+/// Overwrite one existing file's whole bytes, atomically — the same
+/// tmp+fsync+rename discipline [`replace_file`] takes, for bytes with no
+/// document to gate and no pre-image to compare: a write door putting back,
+/// under its own lock, what it had replaced. It is deliberately not a general
+/// "write any bytes" door: a markdown page written through here would bypass
+/// the guards every markdown write path exists to run.
 ///
 /// # Errors
 /// Any I/O failure at tmp-write, fsync, or rename.
@@ -6352,6 +6984,59 @@ impl StagedCommit {
     }
 }
 
+/// Rename `from` to `to`, refusing with [`io::ErrorKind::AlreadyExists`] when
+/// anything is at `to`: the kernel answers both in one step, so a file put
+/// there a moment before is never replaced. On a filesystem without that
+/// rename the check is a `stat` immediately before a plain one.
+///
+/// # Errors
+/// [`io::ErrorKind::AlreadyExists`] as above; any other failure of the rename.
+pub fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    match rename_exclusive(from, to) {
+        Err(e)
+            if matches!(
+                e.raw_os_error(),
+                Some(libc::EINVAL | libc::ENOSYS | libc::ENOTSUP)
+            ) => {}
+        answered => return answered,
+    }
+    match fs::symlink_metadata(to) {
+        Ok(_) => Err(io::Error::from(io::ErrorKind::AlreadyExists)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => fs::rename(from, to),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn rename_exclusive(from: &Path, to: &Path) -> io::Result<()> {
+    let from = std::ffi::CString::new(from.as_os_str().as_bytes())?;
+    let to = std::ffi::CString::new(to.as_os_str().as_bytes())?;
+    // SAFETY: both paths are NUL-terminated and outlive the call.
+    #[cfg(target_os = "linux")]
+    let answer = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    // SAFETY: as above.
+    #[cfg(target_os = "macos")]
+    let answer = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
+    if answer == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn rename_exclusive(_from: &Path, _to: &Path) -> io::Result<()> {
+    Err(io::Error::from_raw_os_error(libc::ENOSYS))
+}
+
 /// Rename a staged temp onto its destination (a POSIX-atomic replace) and fsync
 /// the parent directory so the rename survives a crash.
 fn commit_rename(staged: &StagedFile) -> io::Result<()> {
@@ -6446,9 +7131,11 @@ pub enum SetPayload<'a> {
 /// refusal lands NOTHING (the §4.4 set law: validate-all-then-apply).
 ///
 /// # Rollback — in-memory pre-images, no journal (ruling 2026-08-14)
-/// A rename FAILURE mid-sequence (process alive) restores every member already
-/// renamed from its held pre-image bytes — the same tmp+fsync+rename
-/// discipline, run backwards — and the error names the member that failed.
+/// A rename FAILURE mid-sequence (process alive), or a member another writer
+/// saved after the whole-set verify, restores every member already renamed
+/// from its held pre-image bytes — the same tmp+fsync+rename discipline, run
+/// backwards — and the error names the member that failed. A renamed member
+/// another writer has saved since is left as that writer saved it.
 /// There is NO journal file: "effect-less script should be only in memory
 /// state, simple is better" (the ruling superseding the §6.5 set-journal
 /// draft). A CRASH mid-rename-sequence is therefore an accepted rare window —
@@ -6465,8 +7152,9 @@ pub enum SetPayload<'a> {
 ///
 /// # Errors
 /// Seam violations (`InvalidInput`), the typed [`write_conflict`] refusal
-/// (any live destination ≠ its pre-image — nothing landed), or I/O failure at
-/// a stage, fsync, or rename step (with the restore outcome named).
+/// (any live destination ≠ its pre-image — nothing of the set stays landed,
+/// save under another writer's later save), or I/O failure at a stage, fsync,
+/// or rename step (with the restore outcome named).
 pub fn apply_set(
     root: &WorkspaceRoot,
     members: &[SetMember<'_>],
@@ -6480,10 +7168,74 @@ pub fn apply_set(
 /// the renames so the rollback/crash tests can drive failure between staging
 /// and each rename deterministically (the [`StagedCommit`] precedent).
 pub struct StagedSet {
-    /// `(staged file, validated pre-image)` per member, in member order.
-    contents: Vec<(StagedFile, StagedPreImage)>,
+    /// The staged members, in member order.
+    contents: Vec<StagedMember>,
     /// The receipt temp and its stage-time pre-image (absent file ⇒ empty).
     receipt: Option<(StagedFile, Vec<u8>)>,
+}
+
+/// One staged member of a set.
+struct StagedMember {
+    file: StagedFile,
+    pre_image: StagedPreImage,
+    /// The bytes `file` lands: a rollback undoes the member only while its
+    /// destination still holds them.
+    new_bytes: Vec<u8>,
+}
+
+impl StagedMember {
+    /// Refuse [`write_conflict`] unless the destination still is the
+    /// pre-image: the same bytes for an edit (gone ⇒ conflict — read#2 saw a
+    /// real file), nothing at all for a birth (file, dir or symlink ⇒
+    /// conflict).
+    fn verify_pre_image(&self) -> io::Result<()> {
+        let dst = &self.file.dst;
+        let unmoved = match &self.pre_image {
+            StagedPreImage::Bytes(expected) => holds(dst, expected)?,
+            StagedPreImage::Absent => fs::symlink_metadata(dst).is_err(),
+        };
+        if unmoved {
+            Ok(())
+        } else {
+            Err(write_conflict(dst))
+        }
+    }
+
+    /// Put the pre-image back. `Ok(false)` leaves the destination alone: it no
+    /// longer holds this set's bytes, another writer has saved it since.
+    fn restore(&self) -> io::Result<bool> {
+        let dst = &self.file.dst;
+        match &self.pre_image {
+            StagedPreImage::Bytes(bytes) => {
+                // Staged first: the compare sits right before the rename.
+                let back = stage_file(dst, bytes)?;
+                let outcome = match holds(dst, &self.new_bytes) {
+                    Ok(true) => commit_rename(&back).map(|()| true),
+                    other => other,
+                };
+                if !matches!(outcome, Ok(true)) {
+                    let _ = fs::remove_file(&back.tmp);
+                }
+                outcome
+            }
+            // A birth's pre-image is absence — restore is removal.
+            StagedPreImage::Absent => {
+                if !holds(dst, &self.new_bytes)? {
+                    return Ok(false);
+                }
+                fs::remove_file(dst).map(|()| true)
+            }
+        }
+    }
+}
+
+/// Does the file at `path` hold exactly `bytes`? A missing file does not.
+fn holds(path: &Path, bytes: &[u8]) -> io::Result<bool> {
+    match fs::read(path) {
+        Ok(live) => Ok(live == bytes),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// One staged member's validated pre-image: the exact bytes an edit splices
@@ -6545,10 +7297,10 @@ pub fn stage_set(
         }
     }
 
-    let mut contents: Vec<(StagedFile, StagedPreImage)> = Vec::with_capacity(members.len());
-    let discard_staged = |contents: &[(StagedFile, StagedPreImage)]| {
-        for (staged, _) in contents {
-            let _ = fs::remove_file(&staged.tmp);
+    let mut contents: Vec<StagedMember> = Vec::with_capacity(members.len());
+    let discard_staged = |contents: &[StagedMember]| {
+        for member in contents {
+            let _ = fs::remove_file(&member.file.tmp);
         }
     };
     for m in members {
@@ -6587,7 +7339,11 @@ pub fn stage_set(
             }
         };
         match stage_file(&root.0.join(m.content_path), &new_bytes) {
-            Ok(staged) => contents.push((staged, pre_image)),
+            Ok(file) => contents.push(StagedMember {
+                file,
+                pre_image,
+                new_bytes,
+            }),
             Err(e) => {
                 discard_staged(&contents);
                 return Err(e);
@@ -6612,26 +7368,41 @@ pub fn stage_set(
 impl StagedSet {
     /// Commit the set: verify every live destination still equals its
     /// pre-image (refuse [`write_conflict`] with nothing landed), then rename
-    /// member order, receipt last. A rename failure restores every member
-    /// already renamed from its held pre-image (in-memory rollback — no
-    /// journal, ruling 2026-08-14); a crash mid-sequence is the stated set
+    /// member order, receipt last, each compared once more right before its
+    /// own rename — the renames before it fsync a directory each, time enough
+    /// for another writer's save. A conflict or a rename failure there
+    /// restores every member already renamed from its held pre-image
+    /// (in-memory rollback — no journal, ruling 2026-08-14), except one that
+    /// another writer has saved since; a crash mid-sequence is the stated set
     /// window (see [`apply_set`]).
     ///
     /// # Errors
     /// [`write_conflict`] when a destination drifted, or the rename failure
     /// with its restore outcome named.
     pub fn commit(self) -> io::Result<()> {
+        self.commit_stepped(|_| {})
+    }
+
+    /// [`Self::commit`] with `before_step` called ahead of each step: step `i`
+    /// renames member `i`, the step after the last member renames the receipt.
+    /// The tests put another writer's save between two renames through it.
+    fn commit_stepped(self, mut before_step: impl FnMut(usize)) -> io::Result<()> {
         if let Err(conflict) = self.verify_pre_images() {
             self.discard();
             return Err(conflict);
         }
         for i in 0..self.contents.len() {
-            if let Err(e) = commit_rename(&self.contents[i].0) {
+            before_step(i);
+            let member = &self.contents[i];
+            if let Err(e) = member
+                .verify_pre_image()
+                .and_then(|()| commit_rename(&member.file))
+            {
                 let restore = self.restore_renamed(i);
                 self.discard();
                 return Err(rollback_error(
                     &e,
-                    &self.contents[i].0.dst,
+                    &member.file.dst,
                     "content rename",
                     &restore,
                 ));
@@ -6640,8 +7411,9 @@ impl StagedSet {
         // ┄┄ stated set window: a crash between here and the receipt rename
         // lands content-without-receipt for the whole set — §6.6 stays honest
         // (no resolvable anchor ⇒ the caller cannot mistake it for landed) ┄┄
+        before_step(self.contents.len());
         if let Some((staged, _)) = &self.receipt
-            && let Err(e) = commit_rename(staged)
+            && let Err(e) = self.verify_receipt().and_then(|()| commit_rename(staged))
         {
             let restore = self.restore_renamed(self.contents.len());
             self.discard();
@@ -6651,33 +7423,19 @@ impl StagedSet {
     }
 
     /// The pre-rename verify, whole set: every content destination must still
-    /// hold its validated pre-image (gone ⇒ conflict — read#2 saw a real
-    /// file), and the receipt destination its stage-time bytes. All checks run
-    /// BEFORE the first rename, so a refusal commits nothing.
+    /// hold its validated pre-image, and the receipt destination its
+    /// stage-time bytes. It runs BEFORE the first rename, so a refusal here
+    /// commits nothing.
     fn verify_pre_images(&self) -> io::Result<()> {
-        for (staged, expected) in &self.contents {
-            match expected {
-                StagedPreImage::Bytes(expected) => {
-                    let live = match fs::read(&staged.dst) {
-                        Ok(bytes) => bytes,
-                        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                            return Err(write_conflict(&staged.dst));
-                        }
-                        Err(e) => return Err(e),
-                    };
-                    if live != *expected {
-                        return Err(write_conflict(&staged.dst));
-                    }
-                }
-                // A birth's pre-image is absence: anything at the destination
-                // (file, dir, symlink) is a conflict — never a clobber.
-                StagedPreImage::Absent => {
-                    if fs::symlink_metadata(&staged.dst).is_ok() {
-                        return Err(write_conflict(&staged.dst));
-                    }
-                }
-            }
+        for member in &self.contents {
+            member.verify_pre_image()?;
         }
+        self.verify_receipt()
+    }
+
+    /// The receipt destination, when the set has one, still holds its
+    /// stage-time bytes (absent ⇒ empty).
+    fn verify_receipt(&self) -> io::Result<()> {
         if let Some((staged, expected)) = &self.receipt
             && read_or_empty(&staged.dst)? != *expected
         {
@@ -6688,32 +7446,26 @@ impl StagedSet {
 
     /// Restore the first `renamed` members to their held pre-images — stage
     /// the pre-image bytes and rename them back, the same atomic discipline.
-    /// Best-effort: a member whose restore itself fails is reported, never
-    /// silently left ambiguous.
+    /// Best-effort: a member whose restore itself fails, and one left to the
+    /// writer who saved it since, are reported, never silently ambiguous.
     fn restore_renamed(&self, renamed: usize) -> RestoreOutcome {
-        let mut restored = Vec::new();
-        let mut failed = Vec::new();
-        for (staged, pre_image) in self.contents.iter().take(renamed).rev() {
-            let outcome = match pre_image {
-                StagedPreImage::Bytes(bytes) => {
-                    stage_file(&staged.dst, bytes).and_then(|s| commit_rename(&s))
-                }
-                // A birth's pre-image is absence — restore is removal.
-                StagedPreImage::Absent => fs::remove_file(&staged.dst),
-            };
-            match outcome {
-                Ok(()) => restored.push(staged.dst.display().to_string()),
-                Err(e) => failed.push(format!("{} ({e})", staged.dst.display())),
+        let mut outcome = RestoreOutcome::default();
+        for member in self.contents[..renamed].iter().rev() {
+            let dst = member.file.dst.display().to_string();
+            match member.restore() {
+                Ok(true) => outcome.restored.push(dst),
+                Ok(false) => outcome.left.push(dst),
+                Err(e) => outcome.failed.push(format!("{dst} ({e})")),
             }
         }
-        RestoreOutcome { restored, failed }
+        outcome
     }
 
     /// Remove every staged temp still on disk (hygiene — no litter). Renamed
     /// temps are already gone; `remove_file` on them is a no-op error, ignored.
     pub fn discard(&self) {
-        for (staged, _) in &self.contents {
-            let _ = fs::remove_file(&staged.tmp);
+        for member in &self.contents {
+            let _ = fs::remove_file(&member.file.tmp);
         }
         if let Some((staged, _)) = &self.receipt {
             let _ = fs::remove_file(&staged.tmp);
@@ -6722,46 +7474,64 @@ impl StagedSet {
 }
 
 /// What an in-memory rollback managed to undo, for the loud error.
+#[derive(Default)]
 struct RestoreOutcome {
     restored: Vec<String>,
+    /// Saved by another writer after this set renamed them, and left so.
+    left: Vec<String>,
     failed: Vec<String>,
 }
 
 /// The loud rollback error: names the rename that failed, what was restored,
-/// and — when a restore itself failed — exactly which files remain in their
-/// NEW state, so recovery is a statement, never a guess.
+/// what was left to another writer, and — when a restore itself failed —
+/// exactly which files remain in their NEW state, so recovery is a statement,
+/// never a guess. A [`write_conflict`] stays one ([`is_write_conflict`]) unless
+/// a restore failed: "re-read and retry" is not the way out of that.
 fn rollback_error(
     cause: &io::Error,
     dst: &Path,
     step: &str,
     restore: &RestoreOutcome,
 ) -> io::Error {
-    use std::fmt::Write as _;
-    let mut msg = format!(
-        "set commit failed at the {step} for `{}`: {cause}. ",
-        dst.display()
-    );
-    if restore.restored.is_empty() && restore.failed.is_empty() {
-        msg.push_str("No member had renamed yet — nothing landed.");
-    } else {
-        if !restore.restored.is_empty() {
-            let _ = write!(
-                msg,
-                "Rolled back to pre-images: {}. ",
-                restore.restored.join(", ")
-            );
-        }
-        if !restore.failed.is_empty() {
-            let _ = write!(
-                msg,
-                "ROLLBACK INCOMPLETE — these files hold the NEW bytes and their restore \
-                 failed: {}. Restore them from the receipt-less new state or re-run the \
-                 set once the cause clears.",
-                restore.failed.join(", ")
-            );
-        }
+    let mut undone = Vec::new();
+    if !restore.restored.is_empty() {
+        undone.push(format!(
+            "Rolled back to pre-images: {}.",
+            restore.restored.join(", ")
+        ));
     }
-    io::Error::new(cause.kind(), msg)
+    if !restore.left.is_empty() {
+        undone.push(format!(
+            "Left as another writer saved them after this set had renamed them, so they may \
+             hold this set's edit too: {}.",
+            restore.left.join(", ")
+        ));
+    }
+    if !restore.failed.is_empty() {
+        undone.push(format!(
+            "ROLLBACK INCOMPLETE — these files hold the NEW bytes and their restore \
+             failed: {}. Restore them from the receipt-less new state or re-run the \
+             set once the cause clears.",
+            restore.failed.join(", ")
+        ));
+    }
+    if undone.is_empty() {
+        undone.push("No member had renamed yet — nothing landed.".to_string());
+    }
+    let undone = undone.join(" ");
+    if is_write_conflict(cause) && restore.failed.is_empty() {
+        return io::Error::other(WriteConflict {
+            path: dst.to_path_buf(),
+            undone: Some(undone),
+        });
+    }
+    io::Error::new(
+        cause.kind(),
+        format!(
+            "set commit failed at the {step} for `{}`: {cause}. {undone}",
+            dst.display()
+        ),
+    )
 }
 
 /// Filesystem watcher: the DETECTION primitive — a §12
@@ -6813,7 +7583,7 @@ impl BaselineEntry {
 /// Fully prepared baseline entries, or retired entries to release after the
 /// host publishes its complete ring/root/scope transition. Owns no live-path
 /// lookup and cannot acquire new backing during commit.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 #[must_use]
 pub struct PreparedBaseline(BTreeMap<String, BaselineEntry>);
 
@@ -6987,6 +7757,14 @@ impl PreparedBaseline {
         self.0.get(path).map(|entry| entry.identity)
     }
 
+    /// Hold `path` as `other` does: its handle, no bytes. Without effect when
+    /// `other` lacks it.
+    pub fn share(&mut self, other: &Self, path: &str) {
+        if let Some(entry) = other.0.get(path) {
+            self.0.insert(path.to_owned(), entry.clone());
+        }
+    }
+
     /// Lease one retained member's bytes from this prepared/cloned set without
     /// touching a live [`Watcher`]. Absence means absent membership only.
     ///
@@ -7151,6 +7929,12 @@ impl Watcher {
             }
         }
         PreparedBaseline(cloned)
+    }
+
+    /// Whether a baseline has been primed into this watcher.
+    #[must_use]
+    pub fn is_primed(&self) -> bool {
+        self.baseline.is_some()
     }
 
     /// The digest of a baseline member's retained body, without reading it.
@@ -7602,6 +8386,181 @@ mod tests {
             fs::read(dir.path().join(receipt_rel())).unwrap(),
             RECEIPT_OLD.as_bytes(),
             "receipt file untouched"
+        );
+    }
+
+    const OUTSIDE: &str = "# Goals\n\nsaved by another writer\n";
+
+    /// Another writer saves a member after the set's first rename and before
+    /// that member's own: the save stands, the set refuses, and the member
+    /// already renamed is back at its pre-image.
+    #[test]
+    fn set_commit_keeps_a_save_made_between_its_renames() {
+        let (dir, root, rels) = set_workspace();
+        let owned = set_batches(&rels);
+        let members = set_members(&rels, &owned);
+        let second = dir.path().join(&rels[1]);
+
+        let result = stage_set(&root, &members, None)
+            .unwrap()
+            .commit_stepped(|step| {
+                if step == 1 {
+                    fs::write(&second, OUTSIDE).unwrap();
+                }
+            });
+
+        assert_eq!(
+            fs::read_to_string(&second).unwrap(),
+            OUTSIDE,
+            "the other writer's save stands"
+        );
+        let err = result.expect_err("a member that moved refuses the set");
+        assert!(is_write_conflict(&err), "typed write-conflict, got {err:?}");
+        for rel in [&rels[0], &rels[2]] {
+            assert_eq!(
+                fs::read_to_string(dir.path().join(rel)).unwrap(),
+                SET_S0,
+                "{} holds its pre-image",
+                rel.display()
+            );
+        }
+        for rel in &rels {
+            assert!(
+                !any_tmp_in(&dir.path().join(rel.parent().unwrap())),
+                "refusal leaves no staged litter"
+            );
+        }
+    }
+
+    /// Another writer creates a birth's path after the set's first rename: the
+    /// new file stands and the set refuses.
+    #[test]
+    fn set_commit_keeps_a_file_created_at_a_birth_between_its_renames() {
+        let (dir, root, rels) = set_workspace();
+        let owned = set_batches(&rels);
+        let mut members = set_members(&rels[..2], &owned[..2]);
+        let born = PathBuf::from("notes/d3/born.md");
+        members[1] = SetMember {
+            content_path: &born,
+            payload: SetPayload::Birth {
+                candidate: &owned[1].1,
+            },
+        };
+        let born_abs = dir.path().join(&born);
+
+        let result = stage_set(&root, &members, None)
+            .unwrap()
+            .commit_stepped(|step| {
+                if step == 1 {
+                    fs::write(&born_abs, OUTSIDE).unwrap();
+                }
+            });
+
+        assert_eq!(
+            fs::read_to_string(&born_abs).unwrap(),
+            OUTSIDE,
+            "the other writer's file stands"
+        );
+        let err = result.expect_err("an occupied birth refuses the set");
+        assert!(is_write_conflict(&err), "typed write-conflict, got {err:?}");
+        assert_eq!(
+            fs::read_to_string(dir.path().join(&rels[0])).unwrap(),
+            SET_S0,
+            "the edited member holds its pre-image"
+        );
+    }
+
+    /// Another writer appends to the receipt file while the members rename:
+    /// its line stands, the set refuses, every member is back.
+    #[test]
+    fn set_commit_keeps_a_receipt_line_appended_between_its_renames() {
+        let (dir, root, rels) = set_workspace();
+        let owned = set_batches(&rels);
+        let members = set_members(&rels, &owned);
+        let append = receipt_append();
+        let receipt = dir.path().join(receipt_rel());
+        let appended = format!("{RECEIPT_OLD}another writer's line\n");
+
+        let result = stage_set(&root, &members, Some((&receipt_rel(), &append)))
+            .unwrap()
+            .commit_stepped(|step| {
+                if step == rels.len() {
+                    fs::write(&receipt, &appended).unwrap();
+                }
+            });
+
+        assert_eq!(
+            fs::read_to_string(&receipt).unwrap(),
+            appended,
+            "the other writer's line stands"
+        );
+        let err = result.expect_err("a receipt file that moved refuses the set");
+        assert!(is_write_conflict(&err), "typed write-conflict, got {err:?}");
+        for rel in &rels {
+            assert_eq!(
+                fs::read_to_string(dir.path().join(rel)).unwrap(),
+                SET_S0,
+                "{} holds its pre-image",
+                rel.display()
+            );
+        }
+    }
+
+    /// Another writer saves two members the set has already renamed, an edit
+    /// and a birth, and a later rename then fails: the rollback writes over
+    /// neither save, restores the rest, and the error names both.
+    #[test]
+    fn set_rollback_keeps_a_save_made_on_a_renamed_member() {
+        let (dir, root, rels) = set_workspace();
+        let owned = set_batches(&rels);
+        let mut members = set_members(&rels, &owned);
+        let born = PathBuf::from("notes/d1/born.md");
+        members.insert(
+            0,
+            SetMember {
+                content_path: &born,
+                payload: SetPayload::Birth {
+                    candidate: &owned[0].1,
+                },
+            },
+        );
+        let staged = stage_set(&root, &members, None).unwrap();
+        let last_tmp = staged.contents[3].file.tmp.clone();
+        let saved = [dir.path().join(&born), dir.path().join(&rels[0])];
+
+        let err = staged
+            .commit_stepped(|step| {
+                if step == 3 {
+                    for path in &saved {
+                        fs::write(path, OUTSIDE).unwrap();
+                    }
+                    fs::remove_file(&last_tmp).unwrap();
+                }
+            })
+            .expect_err("the last rename has no temp to rename");
+
+        for path in &saved {
+            assert_eq!(
+                fs::read_to_string(path).ok().as_deref(),
+                Some(OUTSIDE),
+                "the save on {} stands",
+                path.display()
+            );
+        }
+        for rel in &rels[1..] {
+            assert_eq!(
+                fs::read_to_string(dir.path().join(rel)).unwrap(),
+                SET_S0,
+                "{} holds its pre-image",
+                rel.display()
+            );
+        }
+        let msg = err.to_string();
+        assert!(
+            msg.contains("Left as another writer saved them")
+                && msg.contains("born.md")
+                && msg.contains("f1.md"),
+            "the error names the files it left: {msg}"
         );
     }
 
@@ -9492,6 +10451,134 @@ mod domain_cache_parallel_tests {
     }
 }
 
+/// The moments inside one observation another writer can land in, which the
+/// tests stand at.
+#[cfg(test)]
+mod pass_moment {
+    use std::cell::RefCell;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Moment {
+        /// The walk named the members; none is statted yet.
+        Walked,
+        /// Every member is statted; no mover is read yet.
+        Identified,
+    }
+
+    type Hook = Box<dyn FnMut(Moment)>;
+    thread_local! {
+        static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn reached(moment: Moment) {
+        HOOK.with_borrow_mut(|hook| {
+            if let Some(hook) = hook {
+                hook(moment);
+            }
+        });
+    }
+
+    /// Run `body` with `hook` standing at every moment on this thread.
+    pub(super) fn with<T>(hook: impl FnMut(Moment) + 'static, body: impl FnOnce() -> T) -> T {
+        HOOK.set(Some(Box::new(hook)));
+        let out = body();
+        HOOK.set(None);
+        out
+    }
+}
+
+#[cfg(test)]
+mod observe_moving_tests {
+    //! [`super::ObserveLaw::Moving`]: a page another writer removes or moves
+    //! while a pass is reading the corpus is a page that left.
+
+    use super::pass_moment::{self, Moment};
+    use super::{DirMemo, DomainCache, WorkspaceRoot, listing, stable};
+    use std::path::{Path, PathBuf};
+
+    fn corpus() -> (tempfile::TempDir, WorkspaceRoot) {
+        let tmp = tempfile::tempdir().unwrap();
+        for rel in ["a.md", "b/gone.md", "b/kept.md", "c/moves.md"] {
+            let abs = tmp.path().join(rel);
+            std::fs::create_dir_all(abs.parent().unwrap()).unwrap();
+            std::fs::write(abs, format!("# {rel}\n")).unwrap();
+        }
+        let root = WorkspaceRoot(std::fs::canonicalize(tmp.path()).unwrap());
+        (tmp, root)
+    }
+
+    /// Remove `b/gone.md` and rename `c` away at `when`, once.
+    fn leave_at(root: &WorkspaceRoot, when: Moment) -> impl FnMut(Moment) + 'static {
+        let root = root.0.clone();
+        let mut done = false;
+        move |moment| {
+            if moment == when && !std::mem::replace(&mut done, true) {
+                std::fs::remove_file(root.join("b/gone.md")).unwrap();
+                std::fs::rename(root.join("c"), root.join("d")).unwrap();
+            }
+        }
+    }
+
+    fn members(cache: &DomainCache) -> Vec<PathBuf> {
+        cache.leaf_digests().keys().cloned().collect()
+    }
+
+    #[test]
+    fn a_member_that_leaves_during_the_pass_is_one_that_left() {
+        for warm in [false, true] {
+            for when in [Moment::Walked, Moment::Identified] {
+                let (_tmp, root) = corpus();
+                let mut cache = DomainCache::new();
+                if warm {
+                    cache.root(&root).unwrap();
+                    std::fs::write(root.0.join("b/gone.md"), "# edited\n").unwrap();
+                    std::fs::write(root.0.join("c/moves.md"), "# edited\n").unwrap();
+                }
+                pass_moment::with(leave_at(&root, when), || cache.moving_root(&root)).unwrap();
+                let kept = [PathBuf::from("a.md"), PathBuf::from("b/kept.md")];
+                assert_eq!(members(&cache), kept, "warm {warm}, {when:?}");
+
+                // The next pass finds what moved, and folds what a cold one does.
+                let next = cache.moving_root(&root).unwrap();
+                assert_eq!(next, DomainCache::new().root(&root).unwrap());
+            }
+        }
+    }
+
+    /// The other passes keep their refusal, naming the member.
+    #[test]
+    fn a_plain_pass_still_refuses_a_vanished_member() {
+        for when in [Moment::Walked, Moment::Identified] {
+            let (_tmp, root) = corpus();
+            let err = pass_moment::with(leave_at(&root, when), || DomainCache::new().root(&root))
+                .unwrap_err();
+            assert!(err.to_string().contains("b/gone.md"), "{err}");
+        }
+    }
+
+    /// A directory gone between its parent's listing and its own scan.
+    #[test]
+    fn a_directory_that_leaves_during_the_walk_is_one_that_left() {
+        for posture in [listing::Posture::Strict, listing::Posture::Moving] {
+            let (_tmp, root) = corpus();
+            let none = DirMemo::new();
+            let prior = listing::Prior::of(&none, stable::TrustCtx::untrusted());
+            let scan = listing::scan_tree(&prior, &root.0, posture, |rel, entries| {
+                if rel == Path::new("") {
+                    std::fs::remove_dir_all(root.0.join("b")).unwrap();
+                }
+                let dirs = entries.iter().filter(|e| e.is_dir);
+                ((), dirs.map(|e| rel.join(&e.name)).collect())
+            });
+            let strict = posture == listing::Posture::Strict;
+            assert_eq!(scan.err.is_some(), strict);
+            let listed = |dir| scan.dirs.iter().any(|(rel, _)| rel == Path::new(dir));
+            assert!(!listed("b"));
+            assert!(strict || listed("c"));
+        }
+    }
+}
+
 #[cfg(test)]
 mod observe_parallel_read_tests {
     //! The mover reads inside `DomainCache::observe` fan out across members;
@@ -10528,6 +11615,26 @@ mod stable_trust_tests {
         );
     }
 
+    /// The listings a sweep commits keep nothing at or under a directory that
+    /// was checked beside it: they may name a file that is gone.
+    #[test]
+    fn a_sweep_keeps_no_listing_of_a_directory_checked_beside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = WorkspaceRoot(dir.path().canonicalize().unwrap());
+        for rel in ["d/sub", "da", "e"] {
+            std::fs::create_dir_all(root.0.join(rel)).unwrap();
+        }
+        let mut memo = DomainCache::default();
+        memo.root(&root).unwrap();
+        let scope = crate::domain::Scope::load(&root).unwrap();
+        let sweep = memo.prepare_root_sweep(&root, scope).run(&root).unwrap();
+        memo.note_concurrent_prefix(Path::new("d"));
+        memo.try_commit_root_sweep(sweep).unwrap();
+        for (rel, kept) in [("d", false), ("d/sub", false), ("da", true), ("e", true)] {
+            assert_eq!(memo.dirs.get(Path::new(rel)).is_some(), kept, "{rel}");
+        }
+    }
+
     #[test]
     fn unlocked_root_sweep_preserves_concurrent_overlay_and_newer_observation() {
         let dir = tempfile::tempdir().unwrap();
@@ -10875,6 +11982,28 @@ mod stable_trust_tests {
             None
         );
         assert!(super::read_member_nofollow(&ws, Path::new("dir_as_md.md")).is_err());
+    }
+
+    /// A pipe under a member's name is no member, and nobody waits for its
+    /// other end.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_under_a_member_name_holds_no_reader() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().canonicalize().unwrap();
+        let pipe = std::ffi::CString::new(ws.join("pipe.md").as_os_str().as_bytes()).unwrap();
+        // SAFETY: `pipe` is a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o644) }, 0);
+        let (done, read) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(super::read_member_nofollow(&ws, Path::new("pipe.md")));
+        });
+        let read = read
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the pipe holds its reader");
+        assert_eq!(read.unwrap(), None);
     }
 
     #[test]
@@ -11284,5 +12413,184 @@ mod stable_trust_tests {
             plan_post.into_moves(&after_leaves),
             cache.leaf_delta(&after_leaves)
         );
+    }
+
+    #[test]
+    fn domain_fold_and_snapshots_end_when_caller_leaves() {
+        use std::io;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = WorkspaceRoot(tmp.path().to_path_buf());
+        for i in 0..80 {
+            let dir = root.0.join(format!("d{}", i / 20));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(format!("f{i}.md")), format!("# F{i}\n")).unwrap();
+        }
+        std::fs::create_dir_all(root.0.join(".hidden")).unwrap();
+        std::fs::write(root.0.join(".hidden/x.md"), "# Hidden\n").unwrap();
+        let domain = crate::domain::Domain::load(&root).unwrap();
+        let rels = crate::hash_domain(&root, &domain).unwrap();
+        assert_eq!(rels.len(), 80);
+
+        let _watch = crate::caller::watch(|| Some(crate::caller::Gone::Left));
+        assert_eq!(
+            crate::domain_fold(&root).unwrap_err().kind(),
+            io::ErrorKind::ConnectionAborted,
+            "domain_fold must stop when its caller left"
+        );
+        assert_eq!(
+            crate::hash_domain(&root, &domain).unwrap_err().kind(),
+            io::ErrorKind::ConnectionAborted,
+            "hash_domain / walk_domain_dir must stop when its caller left"
+        );
+        assert_eq!(
+            crate::domain_snapshot(&root).unwrap_err().kind(),
+            io::ErrorKind::ConnectionAborted,
+            "domain_snapshot must stop when its caller left"
+        );
+        assert_eq!(
+            crate::digest_members(&root, &rels, 0).unwrap_err().kind(),
+            io::ErrorKind::ConnectionAborted,
+            "parallel digest_members must stop when its caller left"
+        );
+        assert_eq!(
+            crate::read_and_digest_members(&root, &rels, 0)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::ConnectionAborted,
+            "parallel read_and_digest_members must stop when its caller left"
+        );
+        assert_eq!(
+            crate::excluded_markdown(&root).unwrap_err().kind(),
+            io::ErrorKind::ConnectionAborted,
+            "excluded_markdown must stop when its caller left"
+        );
+        let leaf_refs: Vec<(&[u8], [u8; 32])> = rels
+            .iter()
+            .map(|rel| (crate::hash_name(rel), [0u8; 32]))
+            .collect();
+        assert_eq!(
+            crate::try_served_root(&leaf_refs, domain.version())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::ConnectionAborted,
+            "try_served_root must stop when its caller left"
+        );
+    }
+
+    /// Review row 5: a dropped first sweep retains its settled, fence-clean
+    /// reads without publishing a baseline, so the next caller reads only the
+    /// remaining members (and still picks up edits/deletes among retained ones).
+    #[test]
+    fn retained_unobserved_reads_avoid_rereading_and_stay_exact() {
+        let files: Vec<(String, Vec<u8>)> = (0..10)
+            .map(|i| (format!("f{i:02}.md"), format!("# File {i}\n").into_bytes()))
+            .collect();
+        let borrowed: Vec<(&str, &[u8])> = files
+            .iter()
+            .map(|(p, b)| (p.as_str(), b.as_slice()))
+            .collect();
+        let (_tmp, root) = workspace(&borrowed);
+
+        let mut cache = DomainCache::new();
+        let trust = cache.trust_context(&root);
+        let seen = trust.record_seen();
+        assert!(seen.is_some(), "workspace fixture calibrates a watermark");
+
+        // Simulate a dropped first sweep that finished reading the first 6
+        // members before its caller closed the connection.
+        let mut partial_moved = Vec::new();
+        for (rel_str, bytes) in &files[..6] {
+            let rel = PathBuf::from(rel_str);
+            let key = StatKey::of_path(&root.0.join(&rel)).unwrap().unwrap();
+            partial_moved.push((
+                rel,
+                LeafSeen {
+                    key,
+                    digest: model::leaf_digest(bytes),
+                    seen,
+                },
+            ));
+        }
+        cache.retain_partial_leaves(partial_moved);
+        assert!(
+            cache.overlay_root().is_err(),
+            "retained partial reads must never publish a baseline"
+        );
+        assert!(
+            matches!(
+                cache.guard_currency(),
+                stable::GuardCurrency::Untrusted { .. }
+            ),
+            "memo stays untrusted until a full sweep lands"
+        );
+
+        // Edit one retained file (size changes so StatKey moves immediately)
+        // and remove another before the next sweep.
+        std::fs::write(root.0.join("f01.md"), b"# File 1 edited\n").unwrap();
+        std::fs::remove_file(root.0.join("f02.md")).unwrap();
+
+        let root_after = cache.root(&root).unwrap();
+        // 4 unread files (f06..f09) + 1 edited retained file (f01) = 5 reads,
+        // NOT all 9 remaining files.
+        assert_eq!(
+            cache.leaves_read(),
+            5,
+            "second sweep should skip the 4 unchanged retained files"
+        );
+        assert_eq!(
+            root_after,
+            crate::domain_snapshot(&root).unwrap().1,
+            "final root must match a fresh disk snapshot"
+        );
+    }
+
+    /// Review row 5 (end-to-end through `caller::watch`): a first unlocked
+    /// sweep aborted mid-read by `Gone::Left` returns `PartialSweep` across
+    /// workers; retaining it keeps those reads for the next caller.
+    #[test]
+    fn dropped_first_sweep_via_caller_watch_retains_reads_for_next_caller() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let files: Vec<(String, Vec<u8>)> = (0..80)
+            .map(|i| (format!("f{i:03}.md"), format!("# File {i}\n").into_bytes()))
+            .collect();
+        let borrowed: Vec<(&str, &[u8])> = files
+            .iter()
+            .map(|(p, b)| (p.as_str(), b.as_slice()))
+            .collect();
+        let (_tmp, root) = workspace(&borrowed);
+
+        let mut cache = DomainCache::new();
+        let scope = crate::domain::Scope::load(&root).unwrap();
+        let prep = cache.prepare_root_sweep(&root, scope);
+        // `walk_tree` (1 dir) + `member_identities` (80 stats) ask ~81 times
+        // before `read_movers` starts; flipping to `Gone::Left` at check 110
+        // lets ~29 member reads finish across workers before aborting.
+        let looks = AtomicUsize::new(0);
+        let outcome = {
+            let _watch = crate::caller::watch_every(std::time::Duration::ZERO, move || {
+                (looks.fetch_add(1, Ordering::Relaxed) >= 110).then_some(crate::caller::Gone::Left)
+            });
+            prep.run_retaining(&root)
+        };
+        let (err, partial) = outcome.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::ConnectionAborted);
+        let partial = partial.expect("first sweep read members before caller left");
+        let kept = partial
+            .moved
+            .iter()
+            .filter(|(_, e)| e.seen.is_some())
+            .count();
+        assert!(kept > 0 && kept < 80, "expected partial reads, got {kept}");
+        cache.retain_unobserved_reads(partial);
+        assert!(cache.overlay_root().is_err(), "still no baseline");
+
+        let reads_before = cache.leaves_read();
+        let root_after = cache.root(&root).unwrap();
+        let second_reads = cache.leaves_read() - reads_before;
+        assert!(
+            second_reads <= (80 - kept) as u64,
+            "second sweep re-read retained files: second={second_reads}, kept={kept}"
+        );
+        assert_eq!(root_after, crate::domain_snapshot(&root).unwrap().1);
     }
 }

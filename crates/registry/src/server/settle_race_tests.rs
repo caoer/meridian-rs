@@ -310,6 +310,27 @@ fn splice_entry_wait_counts_against_the_final_rename_deadline() {
     );
 }
 
+/// A guarded splice that ran out of time asks the feed with none left. That
+/// is its own lateness: the stream still vouches for everybody else.
+#[test]
+fn a_splice_out_of_time_does_not_put_the_feed_in_doubt() {
+    let (_dir, root, registry) = setup();
+    registry.stream_ordered.store(true, Ordering::Relaxed);
+    let (start, _) = registry.ring(&root.0).prime(&root, &registry).unwrap();
+    let feed = registry.live_feed(&root.0).expect("a live feed");
+    let vouched = || feed.cookie_barrier(&root.0, Duration::from_secs(10));
+    assert_eq!(vouched(), crate::feed::CookieOutcome::Seen);
+    let mut request = edit("notes.md");
+    request["op"] = json!("splice");
+    request["if_root"] = json!(start.0);
+    during_preparation(|| thread::sleep(Duration::from_millis(8100)));
+    let op = wire_serve::decode::decode(request.as_object().unwrap(), Rev::V3).unwrap();
+    let refusal = dispatch_read(&registry, Some(&root.0), &mut None, Some(1), op, true, None)
+        .expect_err("out of time");
+    assert_eq!(refusal.code, ErrorCode::WorkspaceBusy, "{refusal:?}");
+    assert_eq!(vouched(), crate::feed::CookieOutcome::Seen);
+}
+
 /// With no live feed nothing reports a sibling edited after the guards were
 /// observed. The stale guard is not admitted, and the sibling's writer is
 /// not lost behind it.
@@ -504,4 +525,57 @@ fn a_world_guard_sees_an_unreported_edit_of_its_target_beside_a_retire() {
     .expect_err("the guard is stale");
     assert_eq!(refusal.code, ErrorCode::RootMismatch, "{refusal:?}");
     assert_eq!(std::fs::read_to_string(&target).unwrap(), theirs);
+}
+
+/// Another writer saves the page after a pin or a retire has loaded it. The
+/// lock block's place was taken from the older text, so the write refuses,
+/// and a pin leaves no anchor in its target.
+#[test]
+fn a_pin_keeps_an_edit_saved_after_it_loaded_the_page() {
+    for case in ["first pin", "second pin", "retire"] {
+        let (_dir, root, registry) = setup();
+        let git = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&root.0)
+            .status();
+        assert!(git.unwrap().success());
+        let request = |retire: bool| {
+            let mut pin = json!({"target": "notes.md", "selector": {"hpath": [{"h": "Notes"}]}});
+            if retire {
+                pin["retire"] = json!(true);
+            }
+            let request = json!({"op": "splice", "path": "plan.md", "pin": pin, "force": retire});
+            wire_serve::decode::decode(request.as_object().unwrap(), Rev::V3).unwrap()
+        };
+        let send = |op| dispatch_read(&registry, Some(&root.0), &mut None, Some(1), op, true, None);
+        if case != "first pin" {
+            send(request(false)).expect("the pin lands");
+        }
+        let page = root.0.join("plan.md");
+        let notes = std::fs::read_to_string(root.0.join("notes.md")).unwrap();
+        let theirs = format!("their line\n{}", std::fs::read_to_string(&page).unwrap());
+        // The door parks where it reads the chain's head, its page loaded.
+        let ring = registry.ring(&root.0);
+        let (announced, resume) = ring.pause_next_door_observation();
+        let op = request(case == "retire");
+        let result = thread::scope(|scope| {
+            let door = scope.spawn(|| send(op));
+            announced.recv_timeout(Duration::from_secs(10)).unwrap();
+            std::fs::write(&page, &theirs).unwrap();
+            resume.send(()).unwrap();
+            door.join().unwrap()
+        });
+        assert_eq!(
+            std::fs::read_to_string(&page).unwrap(),
+            theirs,
+            "{case}: {result:?}"
+        );
+        let refusal = result.expect_err(case);
+        assert_eq!(refusal.code, ErrorCode::WriteConflict, "{case}");
+        assert_eq!(
+            std::fs::read_to_string(root.0.join("notes.md")).unwrap(),
+            notes,
+            "{case}"
+        );
+    }
 }

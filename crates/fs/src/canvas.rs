@@ -10,9 +10,10 @@
 //! parses them beside its only consumer.
 
 use std::io;
+use std::path::PathBuf;
 
 use crate::domain::Domain;
-use crate::{DomainFiles, WorkspaceRoot};
+use crate::{DomainCache, DomainFiles, Listings, WorkspaceRoot};
 
 /// Every `.canvas` file of the workspace as `(workspace-relative path, raw
 /// bytes)`, path byte order — the shape the move door's planner consumes.
@@ -34,13 +35,44 @@ pub fn canvas_files(root: &WorkspaceRoot) -> io::Result<DomainFiles> {
 /// # Errors
 /// As [`canvas_files`].
 pub fn canvas_files_under(root: &WorkspaceRoot, domain: &Domain) -> io::Result<DomainFiles> {
-    let rels = crate::walk_extension(root, domain, "canvas", &crate::Listings::none()).rels;
+    canvas_files_from(root, domain, &Listings::none())
+}
 
+/// [`canvas_files_under`], listing only the directories that moved since
+/// `kept`. Every canvas is read either way.
+///
+/// # Errors
+/// As [`canvas_files`].
+pub fn canvas_files_from(
+    root: &WorkspaceRoot,
+    domain: &Domain,
+    kept: &Listings,
+) -> io::Result<DomainFiles> {
+    read_all(
+        root,
+        crate::walk_extension(root, domain, "canvas", kept).rels,
+    )
+}
+
+/// The canvases of the tree as `cache` last observed it, each read now: no
+/// walk and no `stat` beyond that observation's own.
+///
+/// # Errors
+/// I/O failure reading a canvas the observation listed.
+pub fn canvas_files_at(root: &WorkspaceRoot, cache: &DomainCache) -> io::Result<DomainFiles> {
+    read_all(root, cache.listed_extension("canvas"))
+}
+
+/// A canvas gone since it was listed is one that left: it carries nothing.
+fn read_all(root: &WorkspaceRoot, rels: Vec<PathBuf>) -> io::Result<DomainFiles> {
     let mut out = DomainFiles::with_capacity(rels.len());
     for rel in rels {
         let Some(path) = rel.to_str() else { continue };
-        let bytes = std::fs::read(root.0.join(&rel))?;
-        out.push((path.to_owned(), bytes));
+        match std::fs::read(root.0.join(&rel)) {
+            Ok(bytes) => out.push((path.to_owned(), bytes)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
     }
     Ok(out)
 }

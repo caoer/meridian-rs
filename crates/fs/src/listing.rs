@@ -8,7 +8,7 @@
 //! sweep ([`crate::DomainCache`], merkle-spec §6.2), the `.base` membership
 //! walk and the link fallback index (`base-projection.md` §7). The memo keeps
 //! the listings; the other two take a copy ([`Listings`]) and check each one
-//! as the sweep does.
+//! as the sweep does. The `.canvas` walk runs on it too, with none.
 
 use std::collections::VecDeque;
 use std::io;
@@ -122,15 +122,14 @@ impl Listings {
 
     /// What a finished walk listed that the memo does not hold. With no memo
     /// behind the walk there is nothing to keep it beside.
-    pub(crate) fn beyond_memo(&self, walked: &DirMemo) -> IgnoredListings {
+    pub(crate) fn beyond_memo(&self, walked: Vec<(PathBuf, DirSeen)>) -> IgnoredListings {
         if self.memo.iter().next().is_none() {
             return IgnoredListings::default();
         }
         IgnoredListings(
             walked
-                .iter()
+                .into_iter()
                 .filter(|(rel, _)| self.memo.get(rel.as_path()).is_none())
-                .map(|(rel, seen)| (rel.clone(), seen.clone()))
                 .collect(),
         )
     }
@@ -172,13 +171,29 @@ pub(crate) struct Found {
 pub(crate) struct TreeScan<T> {
     /// What the visitor took from each directory, in directory path order.
     pub(crate) found: Vec<(PathBuf, T)>,
-    /// The listing of every directory scanned.
-    pub(crate) dirs: DirMemo,
+    /// The listing of every directory scanned, in no order. A [`DirMemo`] of
+    /// them costs a large tree half a second: only a caller that keeps them
+    /// builds one.
+    pub(crate) dirs: Vec<(PathBuf, DirSeen)>,
     /// Directories listed from disk (`read_dir`), as against reused.
     pub(crate) enumerated: u64,
     /// The first scan failure. A strict walk stopped there; a lenient one
     /// went on with what could be identified.
     pub(crate) err: Option<io::Error>,
+}
+
+/// What a walk makes of a directory or an entry it cannot take.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Posture {
+    /// Stop at the first failure.
+    Strict,
+    /// [`Strict`](Self::Strict), but a directory or entry that is gone is one
+    /// that left: other writers are landing in the tree.
+    Moving,
+    /// The walk is not hashed: a directory that will not list reads as
+    /// absence, an entry that will not identify is left out, and the scan's
+    /// `err` says the walk is partial.
+    Lenient,
 }
 
 /// Walk the tree at `root`, each directory's listing taken from `prior` when
@@ -194,14 +209,11 @@ pub(crate) struct TreeScan<T> {
 /// fail at once is the one nondeterminism, disclosed in the fuse ledger.
 /// Trees with no subdirectories never see a thread.
 ///
-/// `lenient` is the posture of a walk that is not hashed: a directory that
-/// will not list reads as absence, an entry that will not identify is left
-/// out, and `err` says the walk is partial. A strict walk stops at the first
-/// failure.
+/// `posture` says what a failure does to the walk.
 pub(crate) fn scan_tree<T: Send>(
     prior: &Prior<'_>,
     root: &Path,
-    lenient: bool,
+    posture: Posture,
     visit: impl Fn(&Path, &[DirEntryKind]) -> (T, Vec<PathBuf>) + Sync,
 ) -> TreeScan<T> {
     struct Shared<T> {
@@ -217,11 +229,24 @@ pub(crate) fn scan_tree<T: Send>(
     }
 
     impl<T> Shared<T> {
-        fn take(&mut self, rel: PathBuf, scan: DirScan, took: T, subdirs: Vec<PathBuf>) {
+        fn take(
+            &mut self,
+            rel: PathBuf,
+            scan: DirScan,
+            took: T,
+            subdirs: Vec<PathBuf>,
+            posture: Posture,
+        ) {
             self.enumerated += u64::from(scan.enumerated);
             self.todo.extend(subdirs);
             if let Some(err) = scan.err {
-                self.err.get_or_insert(err);
+                // The root itself gone is a failure whatever the posture.
+                let left = posture == Posture::Moving
+                    && err.kind() == io::ErrorKind::NotFound
+                    && !rel.as_os_str().is_empty();
+                if !left {
+                    self.err.get_or_insert(err);
+                }
             } else if let Some(key) = scan.key {
                 let (seen, entries) = (scan.seen, scan.entries);
                 self.dirs
@@ -231,6 +256,7 @@ pub(crate) fn scan_tree<T: Send>(
         }
     }
 
+    let lenient = posture == Posture::Lenient;
     let scan_one = |rel: &Path| {
         let scan = scan_dir(prior, root, rel);
         let (took, subdirs) = visit(rel, &scan.entries);
@@ -247,7 +273,7 @@ pub(crate) fn scan_tree<T: Send>(
     };
     // The root's own scan runs serially — flat trees never see a thread.
     let (scan, took, subdirs) = scan_one(Path::new(""));
-    walk.take(PathBuf::new(), scan, took, subdirs);
+    walk.take(PathBuf::new(), scan, took, subdirs, posture);
 
     if !walk.todo.is_empty() && (lenient || walk.err.is_none()) {
         let shared = Mutex::new(walk);
@@ -286,7 +312,7 @@ pub(crate) fn scan_tree<T: Send>(
                         let (scan, took, subdirs) = scan_one(&rel);
                         let mut s = shared.lock().unwrap_or_else(PoisonError::into_inner);
                         s.active -= 1;
-                        s.take(rel, scan, took, subdirs);
+                        s.take(rel, scan, took, subdirs, posture);
                         // Every push can wake every sleeper: workers
                         // outnumber the queue's contents at the fringe.
                         idle.notify_all();
@@ -302,7 +328,7 @@ pub(crate) fn scan_tree<T: Send>(
     walk.found.sort_by(|a, b| a.0.cmp(&b.0));
     TreeScan {
         found: walk.found,
-        dirs: walk.dirs.into_iter().collect(),
+        dirs: walk.dirs,
         enumerated: walk.enumerated,
         err: walk.err,
     }

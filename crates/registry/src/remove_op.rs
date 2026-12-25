@@ -105,7 +105,9 @@ fn serve_inner(
         let plane = crate::ring::DoorPlane::new(registry, &ws_root, &ring, &cache);
         if vouching {
             if args.if_root.is_some() {
-                plane.follow_feed();
+                plane
+                    .follow_feed()
+                    .map_err(|e| wire_serve::write::door_memo_refusal(&e))?;
             }
             plane.seed()
         } else {
@@ -304,7 +306,9 @@ fn snapshot_drift_under_lock(
     if memo_root.0 != root_before.0 {
         return Ok(DriftSnapshot::Retry);
     }
-    Ok(DriftSnapshot::Moves(memo.leaf_delta(&engine.leaves)))
+    let plan = memo.leaf_delta_plan(Some(&engine.at_fingerprint), &engine.leaves);
+    drop(memo);
+    Ok(DriftSnapshot::Moves(plan.into_moves(&engine.leaves)))
 }
 
 /// Flock-held verification against a vouched `root_before`.
@@ -891,6 +895,68 @@ mod tests {
             matches!(check, ReferrerCheck::DriftRetry),
             "basename-colliding drift must trigger DriftRetry"
         );
+    }
+
+    #[test]
+    fn snapshot_drift_under_lock_matches_full_leaf_delta() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        write_file(&ws, "keep.md", "# Keep\n");
+        write_file(&ws, "edit.md", "# Edit v1\n");
+        write_file(&ws, "drop.md", "# Drop\n");
+        write_file(&ws, "echo.md", "# Echo\n");
+
+        let registry = resident_registry(dir.path());
+        let (_, engine) = registry.warm_generation(&ws).unwrap();
+        let ws_root = fs::WorkspaceRoot(ws.clone());
+        let cache = write_door_memo(&registry, &ws, DOOR_COOKIE_TIMEOUT).unwrap();
+
+        // 1. Ready journal path: add, edit, remove, and an echo-back revert.
+        write_file(&ws, "added.md", "# Added\n");
+        write_file(&ws, "edit.md", "# Edit v2\n");
+        std::fs::remove_file(ws.join("drop.md")).unwrap();
+        write_file(&ws, "echo.md", "# Echo temp\n");
+        {
+            let mut memo = cache.lock().unwrap();
+            memo.overlay_leaf(Path::new("echo.md"), model::leaf_digest(b"# Echo temp\n"))
+                .unwrap();
+            memo.overlay_leaf(Path::new("echo.md"), model::leaf_digest(b"# Echo\n"))
+                .unwrap();
+        }
+        write_file(&ws, "echo.md", "# Echo\n");
+
+        let root_ready = Root(
+            registry
+                .door_observation(&ws, &cache, DOOR_COOKIE_TIMEOUT)
+                .unwrap()
+                .0,
+        );
+        let expected_ready = cache.lock().unwrap().leaf_delta(&engine.leaves);
+        match snapshot_drift_under_lock(&ws_root, &cache, &engine, &root_ready).unwrap() {
+            DriftSnapshot::Moves(got) => assert_eq!(
+                got, expected_ready,
+                "journal-backed leaf_delta_plan must equal full leaf_delta"
+            ),
+            DriftSnapshot::Clean => panic!("expected Moves on journal hit, got Clean"),
+            DriftSnapshot::Retry => panic!("expected Moves on journal hit, got Retry"),
+        }
+
+        // 2. Fallback path: fresh memo without engine.at_fingerprint in root_to_leaf_seq.
+        let mut fresh = fs::DomainCache::new();
+        let root_fallback = Root(fresh.root(&ws_root).unwrap().0);
+        let expected_fallback = fresh.leaf_delta(&engine.leaves);
+        let fallback_cache = Arc::new(std::sync::Mutex::new(fresh));
+        match snapshot_drift_under_lock(&ws_root, &fallback_cache, &engine, &root_fallback).unwrap()
+        {
+            DriftSnapshot::Moves(got) => assert_eq!(
+                got, expected_fallback,
+                "fallback leaf_delta_plan must equal full leaf_delta"
+            ),
+            DriftSnapshot::Clean => panic!("expected Moves on fallback, got Clean"),
+            DriftSnapshot::Retry => panic!("expected Moves on fallback, got Retry"),
+        }
     }
 
     #[test]

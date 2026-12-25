@@ -1121,10 +1121,9 @@ lies?".
 
 **Where the pin and armed planes are read.** Before attaching a workspace,
 `mrd check` checks the running daemon's workspace list (`list`) and rides the
-daemon only when the daemon already holds that workspace — so a one-shot check
-in an unregistered workspace (such as a throwaway git worktree) stays
-in-process and never registers a second corpus, file watcher, or SQL store in
-the shared daemon. On a held workspace, an unscoped `check` whose staged
+daemon only when the daemon already holds that workspace, so a one-shot check
+never registers a second corpus, file watcher, or SQL store in the shared
+daemon. On a held workspace, an unscoped `check` whose staged
 interval does not diverge from the worktree — `--commit-gate` and armed query
 checks included — takes its pin rows from the resident daemon's `pins` door
 (`wire-contract.md` § A.13) and runs any firing armed queries through the
@@ -1145,8 +1144,10 @@ builds the corpus in its own process.
 
 **Path-scoped `mrd check [--staged] [--commit-gate] -- PATH…` stays bounded.**
 When `check` names one or more non-root workspace paths (`-- PATH…`), the pin
-plane never reads, parses, or walks the whole corpus or mounted corpora, and
+plane parses no page but the holders and the pages their pins can name, and
 never enters the `.build` gate — whether a daemon is warm, warming, or absent.
+It lists a root's page names only for a target that is not a served page at its
+exact path, and only where no daemon that holds the root answers (below).
 It reads only the holder markdown file(s) under `PATH…` (descending into nested
 directories including nested git checkouts, and refusing exit 2 if any named
 file or directory cannot be read — except outside the hash domain, where an
@@ -1162,32 +1163,43 @@ blob-anchoring questions to holders under `PATH…` (matching how `-- PATH…`
 scopes pin rows across every lane). Without `--commit-gate`, any firing armed
 queries run through the resident daemon's `sql` door (§ A.11, entry-current)
 when the daemon already holds the workspace so whole-corpus rules and controls
-are judged truthfully without building a corpus in the CLI process; when the
-workspace is not held by the daemon, no daemon serves, or the daemon lacks
-`sql`, the check falls back to the in-process corpus build so corpus-wide rules
-never answer falsely from a partial tree and unregistered worktrees never
-register in the shared daemon. A pin target that is not a served page at its
+are judged truthfully without building a corpus in the CLI process. In a git
+worktree the daemon does not hold, they run through the daemon's held checkout
+of the same repository (`sql_worktree`, `wire-contract.md` § A.11.1), which
+reads the worktree, answers from its own projection with the differing pages
+laid over it, and registers nothing. When neither serves (no held checkout, no
+daemon, a daemon without the cap, a worktree that differs by more than the op's
+bound, or any refusal or lost answer of `sql_worktree`, named in one stderr
+line), the check falls back to the in-process corpus build so corpus-wide rules
+never answer falsely from a partial tree and the held checkout's own fault never
+fails a worktree's check. A pin target that is not a served page at its
 exact path (in the worktree, or in the index under `--staged`) is resolved by
 the resolver's own rules — path tail, basename, then frontmatter alias — over
-every page name of its root: the hash-domain walk lists the names, tracked or
-not, the index's divergence adds and removes its own, and only the pages that
-can answer the spelling are parsed. When no path answers, the lookup reads each
-page's frontmatter for the alias; no page body is read. So a moved, untracked,
-case-folded or aliased target takes the verdict the whole check gives it, and a
-deleted one refuses `red target-missing`. Only a spelling more than 16 pages
-answer, a mounted root whose hash domain cannot be read, or `PATH…` expanding
-to more than 64 holders falls back to the standard daemon-or-in-process lane —
+every page name of its root, tracked or not, and only the pages that can answer
+the spelling are parsed. The names, and the pages that declare an alias, come
+from the `sql` door of a running daemon that already holds that root and runs
+this client's build; each question has 5 s to answer. Without that answer the
+hash-domain walk lists the names, and an alias no path answers is looked for in
+the frontmatter of every page (phase `check.resolve.walk`); no page body is
+read. Under `--staged` the index adds and removes its own names: git lists the
+diverged paths once, and one `git cat-file --batch` reads the blobs of the
+candidates alone, or of every diverged page when the question is an alias. So a
+moved, untracked, case-folded or aliased target takes the verdict the whole
+check gives it, and a deleted one refuses `red target-missing`. A target
+spelled with an empty, `.` or `..` segment names no page of any corpus, as in
+the whole check. Only a spelling more than 16 pages
+answer, a mounted root whose hash domain or pages cannot be read, or `PATH…`
+expanding to more than 64 holders falls back to the standard daemon-or-in-process lane —
 and under `--commit-gate -- PATH…` that fallback keeps the 60 s scoped
 wall-clock bound armed (never relaxing to unbounded) and names the fallback
 reason on stderr (`MRD_CHECK_TIMEOUT_SECS=0` disables the bound when
 requested). The unscoped commit fence (`mrd check --commit-gate` with no `--
 PATH…`) stays whole-commit and is not bounded by this fast path.
 On the anchoring plane, `HEAD:<path>` (`git ls-tree -r -z HEAD -- <paths>` when
-small), the path's own history across anchoring refs (`git log --all` minus
-annex refs, `--raw --no-abbrev -z -- <paths>`), and live-file blob hashing
-(`git hash-object` / unchanged index oids) settle committed and
-staged-at-live-file blobs before a whole-repository `rev-list --objects` is
-ever asked.
+small) and live-file blob hashing (`git hash-object` / unchanged index oids)
+settle committed and staged-at-live-file blobs before any history is asked. A
+blob its live file still hashes to is `pending-anchor`, not `anchored`, also
+where an older commit holds it: neither is a finding, and nothing was asked.
 
 **One-at-a-time slot and session-lifetime guard.** `mrd check` takes a
 non-blocking exclusive `flock` before doing corpus or git work, so two checks
@@ -1364,15 +1376,31 @@ Debt never enters the findings verdict and never refuses a write; zero renders
   paths, answers every pin — a whole-tree listing costs less than a tree descent
   per pin.
   Only the pins it does not settle reach the reachable set.
-- **The reachable set is cached per repository** at
-  `<git common dir>/meridian/reach-v1.bin`: the anchoring tips it was built
-  from and the sorted object ids they reach. Same tips → read as is. Every old
-  tip still reached by the current tips → extend it with
-  `git rev-list --objects <new tips> ^<old tips>`. Otherwise (a rewritten or
-  deleted unmerged branch) → rebuild with `git rev-list --objects <tips>`. One
-  process updates at a time (an exclusive lock on `reach-v1.lock` beside it);
-  the others wait, then read its result. An unwritable cache costs speed, never
-  the answer: the set is then built in memory for the one call.
+- **The base is asked first, and cached per repository.** The base is the
+  branch `refs/remotes/origin/HEAD` names, else the one checked out.
+  `<git common dir>/meridian/reach-v2.bin` holds one or more of its commits and
+  the sorted ids of every object they reach. It is good while the anchoring refs
+  still reach those commits, whichever other branches come and go; otherwise, and
+  where the base no longer reaches them (a rewritten base, another branch checked
+  out), it is built anew. A blob it holds is answered from it, and no
+  history is walked.
+- **The other refs are walked only for a blob the cache does not hold**, once
+  for all such blobs of a check: `git rev-list --objects <refs> ^<cached
+  commits>`, which also covers the base's newest commits. This part is never
+  written.
+- **Before a cache that has to be built, or to move by more than 1,000 commits,
+  the asked pages' own history**: one
+  `git log --all --raw -- <pages>` over the anchoring refs, stopped after 5 s.
+  A blob it names is reached; what it names before the stop counts. Above 64
+  pages it is not asked.
+- **The cache moves forward in pieces.** Such a question finds the base 250
+  commits or more past the cache, or no cache: the base's history from there is
+  walked first, oldest commits first, 250 commits a piece, four pieces beside
+  each other. What is done is written at most every 10 s and at the end, so a
+  process stopped part-way — a gate at its wall-clock bound — leaves its work
+  and the next one goes on from it. One process does this at a time (an
+  exclusive lock on `reach-v2.lock` beside the cache); the others wait, then
+  read its result. An unwritable cache costs speed, never the answer.
 - **Every walk passes `--use-bitmap-index`.** A repository that carries a
   reachability bitmap answers from it; one without (a partial clone cannot
   build one) walks as before.
@@ -1948,6 +1976,8 @@ read `cmd=` first). A warm daemon-served `links` emits neither on the
 | `corpus.build` | `total` OR `links.read` | `fs::build_corpus`; under a residency host `registry::resident_update` with no resident prior | UTF-8 + `syntax::parse` of every member (under a host, the cold generation: every member the merkle §6.9 snapshot does not carry; restoring that snapshot is outside the phase). Once per mounted root on the in-process lanes: the workspace build in `total`, each mount build in `links.read`. Also `sql` / `check` / `walk` / `repair` / `retire` / daemon under their own `cmd=` — a daemon-served `walk`, `sql` or `links` parses a mounted root once, on the engine's cold warm, never per call |
 | `check.excluded` | `total` | `mrd::check_cmd` | reading and parsing the out-of-domain pin holders the snapshot walk listed |
 | `check.resolve` | `total` | `mrd::check_cmd` | a path-scoped check looking up, over one root's page names and frontmatter aliases, the pages a pin's inexact target can name |
+| `check.resolve.daemon_sql` | `check.resolve` | `mrd::pins_lane` | one question of that lookup put to the running daemon, its 5 s wait included; without an answer `check.resolve.walk` follows |
+| `check.resolve.walk` | `check.resolve` | `mrd::check_cmd` | the hash-domain walk that lists those names where no daemon that holds the root answered |
 | `check.pins` | `total` | `mrd::check_cmd::assess` | colouring every pin in the interval |
 | `check.core` | `total` | `mrd::check_cmd::assess` | the layer-0 core over the coloured pins, the anchoring questions to git included |
 | `links.read` | `total` | `mrd::engine::in_process_links` | everything from the mount narrow to the v3 re-key |

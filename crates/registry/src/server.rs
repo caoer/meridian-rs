@@ -983,8 +983,10 @@ fn finish_adopted_rings(
             continue;
         }
         let ring = registry.ring(&entry.workspace);
-        ring.seed_pending_frames(&entry.pending_frames);
+        // Marked first: the frames then have a reader about to come for them,
+        // and stay past the ring's bound.
         ring.mark_handover_pending();
+        ring.seed_pending_frames(&entry.pending_frames);
     }
 }
 
@@ -1548,9 +1550,6 @@ pub struct RunningServer {
     /// parsed caches or checkpoints any more.
     drawer: Arc<ServedDrawer>,
     drain_cold_builds: Duration,
-    /// The served workspaces' write locks, taken by the stop
-    /// ([`Self::end_commits`]): no batch is in its commit from then on.
-    commits_ended: Vec<fs::WriteLock>,
     /// The singleton flock and a copy of the listening socket, held until
     /// this daemon stops or hands both to a successor
     /// ([`crate::succession`]), with the quiesce state its threads share.
@@ -1629,8 +1628,8 @@ impl RunningServer {
             return Err(succession_interrupted());
         }
         let dir = prepare_dirs(&config)?;
-        if UnixStream::connect(&config.socket_path).is_err() {
-            return Self::start(config);
+        if let Some(server) = Self::try_start_when_absent(&config)? {
+            return Ok(server);
         }
         // Beside a serving daemon: live residency stores stay, dead-process
         // unlocked leftovers are swept, and nothing here writes the state file
@@ -1665,14 +1664,18 @@ impl RunningServer {
             };
             match succession::ask(&config.socket_path, &claimed, &primed, stop, adopt_check)? {
                 Offer::Absent => {
-                    if stop.load(Ordering::SeqCst) {
-                        return Err(succession_interrupted());
+                    if let Some(server) = Self::claim_absent(
+                        &config,
+                        &dir,
+                        &registry,
+                        &mut busy,
+                        &mut retry,
+                        &mut adopt_resyncs,
+                        stop,
+                    )? {
+                        abort_store.disarm();
+                        return Ok(server);
                     }
-                    let singleton = take_singleton(&dir)?;
-                    let server = Self::bind_and_serve(config, Arc::clone(&registry), singleton)?;
-                    abort_store.disarm();
-                    clear_dead_stores(&dir, registry.residency_store_dir().as_deref(), true);
-                    return Ok(server);
                 }
                 Offer::Warm {
                     warm: theirs,
@@ -1722,6 +1725,66 @@ impl RunningServer {
                 }
             }
         }
+    }
+
+    /// Fast path when no socket answers on entry: start directly unless a
+    /// stopping resident still holds the singleton lock (`AlreadyExists`), in
+    /// which case `Ok(None)` falls through into the succession retry loop.
+    fn try_start_when_absent(config: &Config) -> io::Result<Option<Self>> {
+        if UnixStream::connect(&config.socket_path).is_ok() {
+            return Ok(None);
+        }
+        match Self::start(config.clone()) {
+            Ok(server) => Ok(Some(server)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Claim the singleton and start serving after `Offer::Absent`. If a
+    /// stopping resident still holds the singleton lock, poll briefly (every
+    /// 100 ms up to `DRAIN_BOUND`) so an already-warmed successor binds as
+    /// soon as the lock clears rather than sleeping up to 60 s on the busy
+    /// schedule while no daemon serves; if another daemon binds the socket
+    /// meanwhile, return `Ok(None)` so the loop hands over cleanly.
+    fn claim_absent(
+        config: &Config,
+        dir: &Path,
+        registry: &Arc<Registry>,
+        busy: &mut u32,
+        retry: &mut Duration,
+        adopt_resyncs: &mut u32,
+        stop: &AtomicBool,
+    ) -> io::Result<Option<Self>> {
+        let deadline = Instant::now() + succession::DRAIN_BOUND;
+        let singleton = loop {
+            if stop.load(Ordering::SeqCst) {
+                return Err(succession_interrupted());
+            }
+            match take_singleton(dir) {
+                Ok(lock) => break lock,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    if UnixStream::connect(&config.socket_path).is_ok() {
+                        return Ok(None);
+                    }
+                    if Instant::now() >= deadline {
+                        *adopt_resyncs = 0;
+                        wait_on_busy(
+                            busy,
+                            retry,
+                            Some("the previous daemon is still releasing its singleton lock"),
+                            stop,
+                        )?;
+                        return Ok(None);
+                    }
+                    sleep_until_stopped(succession::PARK_TICK, stop)?;
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        let server = Self::bind_and_serve(config.clone(), Arc::clone(registry), singleton)?;
+        clear_dead_stores(dir, registry.residency_store_dir().as_deref(), true);
+        Ok(Some(server))
     }
 
     /// Serve `registry` on `listener` under `singleton`: publish the pidfile
@@ -1822,7 +1885,6 @@ impl RunningServer {
             socket_file,
             drawer,
             drain_cold_builds: config.drain_cold_builds,
-            commits_ended: Vec::new(),
             succession,
         })
     }
@@ -1894,8 +1956,6 @@ impl RunningServer {
         self.stop();
         before_exit();
         if !self.handed_over() {
-            // Held until the kernel closes them with the process.
-            std::mem::forget(std::mem::take(&mut self.commits_ended));
             return;
         }
         self.registry.abort_residency_store();
@@ -1912,23 +1972,27 @@ impl RunningServer {
         }
         // The listener closes first: the succession's copy here, the accept
         // loop's own when that thread ends. The singleton lock is released
-        // last, after the final save. Closing it waits out a grant past its drain,
-        // so a push thread that sees the shutdown flag also sees whether this
-        // daemon handed over, and flushes its last frames if it did.
+        // last, immediately after removing the socket/pidfile/pointer, and
+        // after draining in-flight commits (with write locks already dropped).
+        // Closing the listener waits out a grant past its drain, so a push
+        // thread that sees the shutdown flag also sees whether this daemon
+        // handed over, and flushes its last frames if it did.
         self.succession.close_listener();
         self.shutdown.store(true, Ordering::SeqCst);
         self.stop_serving();
-        if !self.succession.handed() {
-            self.end_commits();
-        }
         self.succession.release_singleton();
     }
 
-    /// Take each served workspace's `write.lock`, at most 5 s in all: a batch
-    /// another thread is committing is whole before the process ends, and none
-    /// begins after (`docs/wire-contract.md` §8.1.1). A lock that stays held
-    /// past the bound is some other process's, or a batch the exit may cut.
-    fn end_commits(&mut self) {
+    /// Wait for in-flight commits on each served workspace, at most 5 s in
+    /// all, BEFORE removing the socket and releasing the singleton lock
+    /// (`docs/wire-contract.md` §8.1.1). First waits briefly (at most 1 s) for
+    /// exiting connections, then marks the registry stopping (so no detached
+    /// write door can start a new commit after its flock probe) and gives the
+    /// `write.lock` probes their own full 5 s budget, dropping each lock
+    /// immediately so no workspace stays write-locked past singleton release.
+    fn end_commits(&self) {
+        let _ = self.succession.wait_reading_drained(Duration::from_secs(1));
+        self.registry.mark_stopping();
         let deadline = Instant::now() + Duration::from_secs(5);
         for workspace in self.registry.ring_workspaces() {
             if !workspace.join(".meridian/write.lock").exists() {
@@ -1936,7 +2000,7 @@ impl RunningServer {
             }
             let left = deadline.saturating_duration_since(Instant::now());
             match fs::WriteLock::acquire_within(&fs::WorkspaceRoot(workspace.clone()), left) {
-                Ok(lock) => self.commits_ended.push(lock),
+                Ok(lock) => drop(lock),
                 Err(e) => timing::say!(
                     "registry: stopping while a write is still in flight on {}: {e}",
                     workspace.display()
@@ -1977,6 +2041,11 @@ impl RunningServer {
             self.succession.drain_pushing(Duration::from_secs(2));
             return;
         }
+        // Drain any in-flight commit BEFORE saving checkpoints, removing the
+        // socket, and releasing the singleton lock, dropping each write lock
+        // immediately so a replacement daemon never sees `workspace_busy` from
+        // a stopping predecessor.
+        self.end_commits();
         let lost = self.drawer.lost();
         if lost {
             // The drawer is no longer this daemon's: the state file and the
@@ -1992,11 +2061,12 @@ impl RunningServer {
         } else {
             // Capture in-memory last_use bumps that resolve made without persisting.
             self.registry.flush();
-            // Persist every resident memo as a §6.5 checkpoint: this is the moment
-            // the process — and the in-memory tree with it — dies, so it is the
-            // one hook that makes the next start O(changes while down) instead of
-            // a cold rebuild (merkle-spec §6.5).
-            self.registry.save_checkpoints();
+            // Persist compact §6.5 observation checkpoints unconditionally,
+            // then bound any §6.9 `corpus.v1` parsed-snapshot save to 2 s so
+            // small corpora flush cleanly while a multi-gigabyte rewrite
+            // aborts instead of holding the singleton lock past SIGTERM grace.
+            self.registry
+                .save_checkpoints_bounded(Duration::from_secs(2));
         }
         // The three files are removed only while they are still this
         // daemon's. The flock is on the registry directory's inode, so a
@@ -2539,6 +2609,15 @@ fn spawn_saver(
                 registry.retire();
                 break;
             }
+            // The stop joins this thread, so a multi-gigabyte snapshot save
+            // must abort promptly on shutdown rather than holding the
+            // singleton lock while the socket is closed.
+            let stopping = Arc::clone(&shutdown);
+            let _watch = fs::caller::watch(move || {
+                stopping
+                    .load(Ordering::SeqCst)
+                    .then_some(fs::caller::Gone::Stopping)
+            });
             registry.save_pending_parsed();
             if checkpoint_at.elapsed() >= Duration::from_mins(1) {
                 registry.save_observation_checkpoints();
@@ -2562,6 +2641,30 @@ fn next_prewarm_delay(
     current.saturating_mul(2).min(quiet_max.max(base)).max(base)
 }
 
+/// Park a connection at a request boundary for a handover in progress, or
+/// respawn it if the handover was abandoned in the same instant.
+fn park_for_handover(
+    ctx: &Arc<ConnCtx>,
+    stream: UnixStream,
+    session: Session,
+    reading: Reading,
+) -> io::Result<()> {
+    stream.set_read_timeout(None)?;
+    let parked = Parked {
+        stream,
+        workspace: session.attached,
+        rev: session.rev,
+    };
+    if let Some((reading, kept)) = ctx.succession.park(reading, parked) {
+        let session = Session {
+            attached: kept.workspace,
+            rev: kept.rev,
+        };
+        return spawn_conn(ctx, kept.stream, session, reading);
+    }
+    Ok(())
+}
+
 /// Serve one connection: the request-line loop over the accepted socket, then —
 /// if a `sub` armed the connection — the push plane.
 fn serve_conn(
@@ -2582,25 +2685,17 @@ fn serve_conn(
         // A request boundary: no byte of a next request has been read here,
         // so whoever reads this socket next reads it whole. A handover parks
         // the connection exactly here — between two requests of a busy
-        // caller as well as in an idle one's wait.
-        if ctx.succession.quiescing() && pending.is_empty() && reader.buffer().is_empty() {
-            drop(reader);
-            drop(writer);
-            stream.set_read_timeout(None)?;
-            let parked = Parked {
-                stream,
-                workspace: session.attached,
-                rev: session.rev,
-            };
-            if let Some((reading, kept)) = ctx.succession.park(reading, parked) {
-                // The handover was abandoned in this instant: read on.
-                let session = Session {
-                    attached: kept.workspace,
-                    rev: kept.rev,
-                };
-                return spawn_conn(ctx, kept.stream, session, reading);
+        // caller as well as in an idle one's wait. On a non-handover stop,
+        // exit promptly so `stop()` can drain in-flight requests cleanly.
+        if pending.is_empty() && reader.buffer().is_empty() {
+            if ctx.succession.quiescing() {
+                drop(reader);
+                drop(writer);
+                return park_for_handover(ctx, stream, session, reading);
             }
-            return Ok(());
+            if ctx.shutdown.load(Ordering::SeqCst) {
+                return Ok(());
+            }
         }
         let eof = match reader.read_until(b'\n', &mut pending) {
             Ok(0) => true,
@@ -2629,14 +2724,28 @@ fn serve_conn(
                 succession::grant(&ctx.succession, &ctx.registry, &stream, line, &resume)?;
                 return Ok(());
             }
-            let armed = serve_one(
+            let armed = match serve_one(
                 &ctx.registry,
                 &mut session,
                 line,
                 &mut writer,
                 ctx.build_sha.as_deref(),
                 Some((&stream, &ctx.shutdown)),
-            )?;
+            ) {
+                Ok(armed) => armed,
+                Err(err) => {
+                    if should_drain_pipelined_fires(&err, &ctx.shutdown) {
+                        drain_pipelined_fires(
+                            &ctx.registry,
+                            &mut session,
+                            &mut reader,
+                            ctx.build_sha.as_deref(),
+                            &ctx.shutdown,
+                        );
+                    }
+                    return Err(err);
+                }
+            };
             // U20b framing: the request loop is left for good; the connection
             // is push-only from here. Desync is unrepresentable. Dual planes ⇒
             // two connections.
@@ -2668,6 +2777,102 @@ fn serve_conn(
         }
         if eof {
             return Ok(());
+        }
+    }
+}
+
+/// Whether a `serve_one` error came from the peer closing (rather than a daemon
+/// stop), so any complete `fire` requests already pipelined behind it in the
+/// socket buffer should still be read and executed before closing the
+/// connection.
+fn should_drain_pipelined_fires(err: &io::Error, shutdown: &Arc<AtomicBool>) -> bool {
+    if shutdown.load(Ordering::SeqCst) {
+        return false;
+    }
+    match err.kind() {
+        io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset => true,
+        io::ErrorKind::ConnectionAborted => {
+            err.get_ref()
+                .and_then(|inner| inner.downcast_ref::<fs::caller::Gone>())
+                != Some(&fs::caller::Gone::Stopping)
+        }
+        _ => false,
+    }
+}
+
+/// Cheap pre-check for a pipelined wire frame that must still run after a
+/// closed peer: a `hello` (which can rebind the connection's workspace and
+/// contract rev for frames behind it) or a `run` carrying at least one `fire`
+/// target. Non-fire lines behind a closed peer are skipped without dispatch.
+fn should_dispatch_in_drain(line: &str) -> bool {
+    let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(line) else {
+        return false;
+    };
+    match obj.get("op").and_then(Value::as_str) {
+        Some("hello") => true,
+        Some("run") => obj
+            .get("targets")
+            .and_then(Value::as_array)
+            .is_some_and(|targets| {
+                targets
+                    .iter()
+                    .any(|target| target.get("mode").and_then(Value::as_str) == Some("fire"))
+            }),
+        _ => false,
+    }
+}
+
+/// Read any complete lines already buffered behind a closed peer, running
+/// `hello` rebinds and lines that carry a `fire` target and skipping
+/// everything else. Answers are discarded because the caller's socket is gone;
+/// a daemon stop ends the drain.
+fn drain_pipelined_fires(
+    registry: &Registry,
+    session: &mut Session,
+    reader: &mut BufReader<UnixStream>,
+    build_sha: Option<&str>,
+    shutdown: &Arc<AtomicBool>,
+) {
+    let mut pending = Vec::new();
+    loop {
+        if shutdown.load(Ordering::SeqCst) {
+            break;
+        }
+        pending.clear();
+        let eof = match reader.read_until(b'\n', &mut pending) {
+            Ok(0) => true,
+            Ok(_) => !pending.ends_with(b"\n"),
+            Err(_) => break,
+        };
+        if pending.is_empty() {
+            break;
+        }
+        let Ok(raw) = String::from_utf8(std::mem::take(&mut pending)) else {
+            break;
+        };
+        let line = raw.strip_suffix('\n').unwrap_or(&raw);
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if !line.trim().is_empty() && should_dispatch_in_drain(line) {
+            let stopping = Arc::clone(shutdown);
+            let _watch = fs::caller::watch(move || {
+                stopping
+                    .load(Ordering::SeqCst)
+                    .then_some(fs::caller::Gone::Stopping)
+            });
+            let mut armed = None;
+            registry.note_request();
+            let _ = handle_line(
+                registry,
+                &mut session.attached,
+                &mut session.rev,
+                &mut armed,
+                line,
+                build_sha,
+                None,
+            );
+        }
+        if eof {
+            break;
         }
     }
 }
@@ -2883,6 +3088,7 @@ fn push_loop(
     probe.set_read_timeout(Some(PUSH_TICK))?;
     let ws_root = fs::WorkspaceRoot(ws.to_path_buf());
     let mut delivered = from_seq;
+    guard.served(delivered);
     // R2b: zero frames written for this long ⇒ drop. Any frame resets it.
     let mut last_write = Instant::now();
     // A handed-over daemon ends its subs: the client's redial reaches the
@@ -2896,7 +3102,16 @@ fn push_loop(
             timing::say!("registry: watch reconcile ({}): {e:?}", ws.display());
         }
         let mut wrote = false;
-        for frame in ring.frames_after(delivered) {
+        // A gap ends the subscription: the client redials with its cursor, is
+        // refused `root_unknown`, and resyncs by root (§7.1).
+        let Some(frames) = ring.frames_for(delivered) else {
+            timing::say!(
+                "registry: subscription past the ring's history after seq {delivered} ({}); closed",
+                ws.display()
+            );
+            return Ok(());
+        };
+        for frame in frames {
             wire_serve::ring::write_frame(writer, &frame, rev == Rev::V3)?;
             delivered = frame.delta.seq;
             last_write = Instant::now();
@@ -2904,6 +3119,7 @@ fn push_loop(
         }
         writer.flush()?;
         if wrote {
+            guard.served(delivered);
             ring.note_delivered(delivered);
             pushing.note_delivered(delivered);
         }
@@ -2922,7 +3138,7 @@ fn push_loop(
         // subscriber reads them strictly before EOF.
         let _ = writer.set_write_timeout(Some(deadlines.write.min(Duration::from_secs(2))));
         let mut wrote = false;
-        for frame in ring.frames_after(delivered) {
+        for frame in ring.frames_for(delivered).unwrap_or_default() {
             wire_serve::ring::write_frame(writer, &frame, rev == Rev::V3)?;
             delivered = frame.delta.seq;
             wrote = true;
@@ -3775,9 +3991,34 @@ fn dispatch_read(
         }
         // § A.11 corpus SQL — v3-only; the resident engine owns the cache
         // file and this daemon is its one append actor.
-        Op::Sql { query, snapshot } if v3 => crate::sql_op::serve(
-            registry, ws, &query, snapshot, &|| peer.is_some_and(caller_left), peer.and_then(peer_pid),
-        ),
+        Op::Sql { query, snapshot } if v3 => {
+            // Capture the asker before `sql_op::serve` opens its append hold,
+            // so both `sync_and_open_read` and `SqlRead::run_until` answer
+            // from the same watch (peer hangup + daemon stop) and record the
+            // drop for `log_dropped` and `serve_one`.
+            let asker = fs::caller::asker();
+            crate::sql_op::serve(
+                registry,
+                ws,
+                &query,
+                snapshot,
+                &|| asker.check().is_err(),
+                peer.and_then(peer_pid),
+            )
+        }
+        // § A.11.1 the same SQL over another checkout of this workspace.
+        Op::SqlWorktree { worktree, queries } if v3 => {
+            // The asker is captured before the append hold, as for `sql`.
+            let asker = fs::caller::asker();
+            crate::sql_worktree::serve(
+                registry,
+                ws,
+                Path::new(&worktree),
+                &queries,
+                &|| asker.check().is_err(),
+                peer.and_then(peer_pid),
+            )
+        }
         // U20b §4.7 push channel. Arm here; convert after ack (`serve_conn`).
         // S2: stands behind the same bind + deny ceiling as composed reads.
         // No actor: delta stream is not actor-scoped (identities/revs/spans only).
@@ -3879,6 +4120,7 @@ fn dispatch_read(
         | Op::Walk { .. }
         | Op::Pins
         | Op::Sql { .. }
+        | Op::SqlWorktree { .. }
         | Op::Mounts => Err(Box::new(ErrorBody::new(ErrorCode::UnknownOp))),
     }
 }
@@ -4001,26 +4243,12 @@ fn page_decorations_for_disk_read(
         path,
         doc,
         || {
-            if !crate::registry::regular_file_without_symlinks(ws, rel) {
-                return Ok(false);
-            }
             if engine.leaves.contains_key(rel) {
-                return Ok(true);
+                return Ok(fs::regular_file_without_symlinks(ws, rel));
             }
             let ws_root = fs::WorkspaceRoot(ws.to_path_buf());
             let domain = fs::domain::Domain::load(&ws_root).map_err(|e| warm_err_to_wire(&e))?;
-            let comps: Vec<_> = rel.components().collect();
-            let mut rel_dir = PathBuf::new();
-            for comp in &comps[..comps.len().saturating_sub(1)] {
-                let std::path::Component::Normal(seg) = comp else {
-                    return Ok(false);
-                };
-                rel_dir.push(seg);
-                if fs::domain::dot_segment(&seg.to_string_lossy()) || domain.prunes_dir(&rel_dir) {
-                    return Ok(false);
-                }
-            }
-            Ok(domain.contains(rel))
+            Ok(fs::tree_holds_file(&ws_root, &domain, rel))
         },
         |target_path, classify| {
             let target_rel = Path::new(target_path);

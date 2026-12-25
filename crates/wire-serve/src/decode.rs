@@ -203,6 +203,26 @@ pub fn decode(obj: &Map<String, Value>, rev: Rev) -> Result<Op, Box<ErrorBody>> 
                 snapshot: opt_bool(obj, "sql", "snapshot")?.unwrap_or(false),
             })
         }
+        "sql_worktree" => {
+            check_fields(obj, op, &["worktree", "queries"])?;
+            let malformed = || {
+                bad_request(
+                    "`queries` on `sql_worktree` must be a non-empty array of strings".to_owned(),
+                )
+            };
+            let queries = obj
+                .get("queries")
+                .and_then(Value::as_array)
+                .filter(|queries| !queries.is_empty())
+                .ok_or_else(malformed)?
+                .iter()
+                .map(|query| query.as_str().map(str::to_owned).ok_or_else(malformed))
+                .collect::<Result<_, _>>()?;
+            Ok(Op::SqlWorktree {
+                worktree: req_str(obj, op, "worktree")?,
+                queries,
+            })
+        }
         "read" => decode_read(obj),
         "check_write" => decode_check_write(obj),
         "splice" => decode_splice(obj, rev),

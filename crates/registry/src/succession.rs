@@ -290,6 +290,9 @@ struct Live {
 /// threads, its background threads and the handover driver.
 #[derive(Debug)]
 pub(crate) struct Succession {
+    /// Raised while one handover is preparing or draining: keeps a second
+    /// concurrent handover out without raising `quiesce` early.
+    granting: AtomicBool,
     /// Raised by a handover in progress: nothing accepts, and a connection
     /// parks at its next request boundary.
     quiesce: AtomicBool,
@@ -350,6 +353,7 @@ impl Drop for Pushing {
 impl Succession {
     pub(crate) fn new(listener: UnixListener, singleton: DrawerLock) -> Self {
         Succession {
+            granting: AtomicBool::new(false),
             quiesce: AtomicBool::new(false),
             handed: AtomicBool::new(false),
             live: Mutex::new(Live::default()),
@@ -413,6 +417,17 @@ impl Succession {
                 .iter()
                 .any(|tracker| tracker.delivered.load(Ordering::SeqCst) < tracker.ring.seq())
         });
+    }
+
+    /// Wait up to `bound` for all active request-mode connections to leave.
+    /// Returns the number still active when `bound` elapses.
+    pub(crate) fn wait_reading_drained(&self, bound: Duration) -> usize {
+        let readers = self.live();
+        let (readers, _) = self
+            .moved
+            .wait_timeout_while(readers, bound, |readers| readers.reading > 0)
+            .unwrap_or_else(PoisonError::into_inner);
+        readers.reading
     }
 
     /// Wait up to `bound` for all active `push_loop` threads to finish flushing
@@ -594,6 +609,15 @@ fn resume_all(succession: &Succession, resume: &dyn Fn(Parked), why: &str) {
     }
 }
 
+/// Clears `granting` when a handover ends or unwinds.
+struct GrantGuard<'a>(&'a Succession);
+
+impl Drop for GrantGuard<'_> {
+    fn drop(&mut self) {
+        self.0.granting.store(false, Ordering::SeqCst);
+    }
+}
+
 /// Resumes this daemon when the handover thread unwinds before the commit: a
 /// panic there must not leave it holding the socket and reading nothing.
 struct ResumeOnPanic<'a> {
@@ -636,10 +660,57 @@ fn covers(registry: &Registry, claimed: &[PathBuf], primed: Option<&[PathBuf]>) 
     true
 }
 
+/// Acquire the background-pass write lock before `deadline`.
+fn acquire_background(
+    succession: &Succession,
+    deadline: Instant,
+) -> Result<std::sync::RwLockWriteGuard<'_, ()>, Undrained> {
+    loop {
+        match succession.background.try_write() {
+            Ok(guard) => return Ok(guard),
+            Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            Err(_) => return Err(Undrained::Background),
+        }
+    }
+}
+
+/// Prepare for handover OUTSIDE `quiesce` (while callers keep being served and
+/// the listener keeps accepting): take the background lock, wait out any
+/// `sql_compaction` look, close currently idle sql caches (so `DuckDB`'s
+/// implicit checkpoint and buffer-pool free run without parking callers;
+/// active stores are left for the quiesced drain so overlapping queries never
+/// livelock handover), and refresh subscribed observations unlocked (without
+/// taking `.meridian/write.lock`) so untrusted feeds finish any floor sweep
+/// before `quiesce`.
+fn prepare_unquiesced<'a>(
+    succession: &'a Succession,
+    registry: &Registry,
+    claimed: &[PathBuf],
+    primed: Option<&[PathBuf]>,
+) -> Result<std::sync::RwLockWriteGuard<'a, ()>, Undrained> {
+    let deadline = Instant::now() + DRAIN_BOUND;
+    let background = acquire_background(succession, deadline)?;
+    while registry.sql_compaction().is_running() {
+        if Instant::now() >= deadline {
+            return Err(Undrained::SqlRebuild);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    registry.warm_subscribed_observations();
+    // Close currently idle sql caches LAST before `quiesce` so no sql call
+    // served during the observation warm can reopen them ahead of the drain.
+    let _ = registry.close_idle_sql_stores_locked();
+    if !covers(registry, claimed, primed) {
+        return Err(Undrained::Warm);
+    }
+    Ok(background)
+}
+
 /// The drain: every connection thread parks or ends, background work ends
 /// its pass and stays out, subscribed rings flush any dirty external edits,
 /// the sql caches close and the state file is flushed. `Err` names why the
 /// handover is abandoned, and for a `busy` one what was still running.
+#[cfg(test)]
 fn drain<'a>(
     succession: &'a Succession,
     registry: &Registry,
@@ -647,29 +718,29 @@ fn drain<'a>(
     primed: Option<&[PathBuf]>,
 ) -> Result<std::sync::RwLockWriteGuard<'a, ()>, Undrained> {
     let deadline = Instant::now() + DRAIN_BOUND;
+    let background = acquire_background(succession, deadline)?;
+    drain_quiesced(succession, registry, claimed, primed, background)
+}
+
+/// The bounded quiesced drain, entered with `background` already held and
+/// `quiesce` raised.
+fn drain_quiesced<'a>(
+    succession: &'a Succession,
+    registry: &Registry,
+    claimed: &[PathBuf],
+    primed: Option<&[PathBuf]>,
+    background: std::sync::RwLockWriteGuard<'a, ()>,
+) -> Result<std::sync::RwLockWriteGuard<'a, ()>, Undrained> {
+    let deadline = Instant::now() + DRAIN_BOUND;
     // Wake any reads queued behind a bloated cache's execution gate so drain
     // waits only for already-executing reads rather than the sum of a
     // serialized queue (merkle-spec §6.4). Dropping the guards on abandon
     // restores normal queueing.
     let _sql_read_drain = registry.begin_sql_read_drain();
-    let reading = {
-        let readers = succession.live();
-        let (readers, _) = succession
-            .moved
-            .wait_timeout_while(readers, DRAIN_BOUND, |readers| readers.reading > 0)
-            .unwrap_or_else(PoisonError::into_inner);
-        readers.reading
-    };
+    let reading = succession.wait_reading_drained(DRAIN_BOUND);
     if reading > 0 {
         return Err(Undrained::Requests(reading));
     }
-    let background = loop {
-        match succession.background.try_write() {
-            Ok(guard) => break guard,
-            Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
-            Err(_) => return Err(Undrained::Background),
-        }
-    };
     // A rebuild runs on its own thread, outside every background pass, and
     // holds no open cache while it builds; the reaper, held out by
     // `background`, starts no other.
@@ -759,16 +830,37 @@ pub(crate) fn grant(
         timing::say!("registry: handover refused ({})", Undrained::SqlRebuild);
         return refuse(stream, registry, Undrained::SqlRebuild);
     }
-    // One handover at a time.
-    if succession.quiesce.swap(true, Ordering::SeqCst) {
+    // One handover at a time, starting before `quiesce` so concurrent asks
+    // never race pre-quiesce preparation or park callers needlessly.
+    if succession.granting.swap(true, Ordering::SeqCst) {
         return refuse(stream, registry, Undrained::Taken);
     }
-    let _resume_on_panic = ResumeOnPanic { succession, resume };
-    let background = match drain(
+    let _grant_guard = GrantGuard(succession);
+    // Prepare outside `quiesce`: take the background lock, wait out sql
+    // compaction, close idle sql caches (`DuckDB` checkpointing), and warm
+    // subscribed observations unlocked while callers continue being served.
+    let background = match prepare_unquiesced(
         succession,
         registry,
         &claimed.warm,
         claimed.primed.as_deref(),
+    ) {
+        Ok(background) => background,
+        Err(why) => {
+            timing::say!("registry: handover refused ({why})");
+            return refuse(stream, registry, why);
+        }
+    };
+    if succession.quiesce.swap(true, Ordering::SeqCst) {
+        return refuse(stream, registry, Undrained::Taken);
+    }
+    let _resume_on_panic = ResumeOnPanic { succession, resume };
+    let background = match drain_quiesced(
+        succession,
+        registry,
+        &claimed.warm,
+        claimed.primed.as_deref(),
+        background,
     ) {
         Ok(background) => background,
         Err(why) => {
@@ -1278,6 +1370,183 @@ mod tests {
         assert!(
             DrawerLock::try_acquire(tmp.path()).unwrap().is_none(),
             "resident keeps its singleton lock"
+        );
+    }
+
+    #[test]
+    fn background_pass_refuses_in_prep_without_raising_quiesce() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (succession, registry) = resident_in(tmp.path());
+        let (resident, successor) = UnixStream::pair().unwrap();
+
+        let _pass = succession.background_pass().expect("background pass");
+        let request = r#"{"op":"handover","warm":[]}"#;
+        let saw_quiesce = Arc::new(AtomicBool::new(false));
+        let saw_quiesce_probe = Arc::clone(&saw_quiesce);
+        let succ_probe = Arc::clone(&succession);
+        let done = Arc::new(AtomicBool::new(false));
+        let done_probe = Arc::clone(&done);
+        let watcher = std::thread::spawn(move || {
+            while !done_probe.load(Ordering::Relaxed) {
+                if succ_probe.quiescing() {
+                    saw_quiesce_probe.store(true, Ordering::SeqCst);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+
+        let granted = grant(&succession, &registry, &resident, request, &|_| {}).unwrap();
+        done.store(true, Ordering::SeqCst);
+        watcher.join().unwrap();
+
+        assert!(matches!(granted, Granted::Kept));
+        assert!(
+            !saw_quiesce.load(Ordering::SeqCst),
+            "quiesce must stay false while waiting out background pass"
+        );
+        let mut answer = String::new();
+        BufReader::new(&successor).read_line(&mut answer).unwrap();
+        assert!(answer.contains("background work in a pass"), "{answer}");
+    }
+
+    #[test]
+    fn prep_closes_idle_sql_store_and_keeps_active_one_without_quiesce() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.md"), "# A\n").unwrap();
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        let (succession, registry) = resident_in(tmp.path());
+
+        let handle = registry.sql_store(&canonical).unwrap();
+        // While a query holds `handle` (`strong_count > 1`), pre-quiesce prep
+        // skips it without refusing so overlapping queries proceed to quiesce.
+        assert_eq!(registry.close_idle_sql_stores_locked(), 0);
+        assert!(!succession.quiescing());
+        assert_eq!(registry.open_sql_workspaces().len(), 1);
+
+        // Once the query releases its handle, pre-quiesce prep closes it.
+        drop(handle);
+        assert_eq!(registry.close_idle_sql_stores_locked(), 1);
+        assert_eq!(registry.open_sql_workspaces(), Vec::<PathBuf>::new());
+        assert!(!succession.quiescing());
+    }
+
+    #[test]
+    fn flush_detect_aborts_at_deadline_when_cycle_gate_is_held() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.md"), "# A\n").unwrap();
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        let (_succession, registry) = resident_in(tmp.path());
+        let ring = registry.ring(&canonical);
+        let ws_root = fs::WorkspaceRoot(canonical.clone());
+
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let ring_holder = Arc::clone(&ring);
+        let holder = std::thread::spawn(move || {
+            let _gate = ring_holder.lock_cycle_gate_for_test();
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv();
+        });
+        locked_rx.recv().unwrap();
+
+        let started = Instant::now();
+        let err = ring
+            .flush_detect(&ws_root, &registry, Duration::from_millis(120))
+            .expect_err("held cycle_gate must time out at budget");
+        let elapsed = started.elapsed();
+
+        let _ = release_tx.send(());
+        holder.join().unwrap();
+
+        assert_eq!(err.code, wire::ErrorCode::WorkspaceBusy, "{err:?}");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "flush_detect must respect budget: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn flush_detect_completes_when_feed_cannot_vouch_even_with_tiny_budget() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.md"), "# A\n").unwrap();
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        let (_succession, registry) = resident_in(tmp.path());
+
+        // Inject a watcher start failure so the workspace's feed cannot vouch
+        // (same unvouchable floor-walk shape as a failed watcher on Linux, a
+        // held-off feed, or an unordered macOS stream).
+        registry.fail_next_watcher_start(&canonical, "injected watch limit");
+        registry.warm_or_build(&canonical).unwrap();
+        assert!(
+            !registry.feed_can_vouch_now(&canonical),
+            "failed watcher must report feed_can_vouch_now == false"
+        );
+
+        let ring = registry.ring(&canonical);
+        let ws_root = fs::WorkspaceRoot(canonical.clone());
+        ring.prime_beside(&ws_root, &registry).unwrap();
+
+        // A 1 ns budget expires before the floor walk can finish; because this
+        // feed cannot vouch, `flush_detect` lets the single unavoidable walk
+        // complete instead of refusing all 12 handover retries.
+        let res = ring.flush_detect(&ws_root, &registry, Duration::from_nanos(1));
+        assert!(
+            res.is_ok(),
+            "unvouchable feed must complete its floor walk instead of refusing: {res:?}"
+        );
+    }
+
+    #[test]
+    fn flush_subscribed_rings_flushes_healthy_workspace_before_unvouchable_walk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_unvouchable = tmp.path().join("aaa_unvouchable");
+        let ws_healthy = tmp.path().join("zzz_healthy");
+        std::fs::create_dir_all(&ws_unvouchable).unwrap();
+        std::fs::create_dir_all(&ws_healthy).unwrap();
+        // Give the unvouchable workspace enough files that its floor walk takes
+        // longer than the healthy workspace's budget if run first.
+        for i in 0..120 {
+            std::fs::write(
+                ws_unvouchable.join(format!("f{i:03}.md")),
+                format!("# {i}\n"),
+            )
+            .unwrap();
+        }
+        std::fs::write(ws_healthy.join("a.md"), "# Healthy\n").unwrap();
+        let can_unv = workspace::canonicalize(&ws_unvouchable).unwrap();
+        let can_ok = workspace::canonicalize(&ws_healthy).unwrap();
+        let (_succession, registry) = resident_in(tmp.path());
+
+        registry.fail_next_watcher_start(&can_unv, "injected watch limit");
+        registry.warm_or_build(&can_unv).unwrap();
+        registry.warm_or_build(&can_ok).unwrap();
+        assert!(!registry.feed_can_vouch_now(&can_unv));
+        assert!(registry.feed_can_vouch_now(&can_ok));
+
+        let _sub_unv = registry.subscribe(&can_unv);
+        let _sub_ok = registry.subscribe(&can_ok);
+        registry
+            .ring(&can_unv)
+            .prime_beside(&fs::WorkspaceRoot(can_unv.clone()), &registry)
+            .unwrap();
+        registry
+            .ring(&can_ok)
+            .prime_beside(&fs::WorkspaceRoot(can_ok.clone()), &registry)
+            .unwrap();
+
+        // With healthy workspaces sorted ahead of unvouchable ones, `can_ok`
+        // vouches within a tight 200 ms budget before `can_unv`'s floor walk
+        // runs, so the combined flush succeeds.
+        let res = registry.flush_subscribed_rings(Instant::now() + Duration::from_millis(200));
+        assert!(
+            res.is_ok(),
+            "healthy workspace must flush before unvouchable walk spends the deadline: {res:?}"
         );
     }
 }

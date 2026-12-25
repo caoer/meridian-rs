@@ -1,0 +1,6 @@
+#!/bin/sh
+# A `git` for the front of PATH that writes a line to $COUNTED_GIT_LOG for each
+# run of the real one, $COUNTED_GIT_REAL. Checked in, never written by the test
+# process: see crates/git/tests/fixtures/git-shim.sh.
+echo run >> "$COUNTED_GIT_LOG"
+exec "$COUNTED_GIT_REAL" "$@"

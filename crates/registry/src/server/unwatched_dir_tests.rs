@@ -118,7 +118,12 @@ fn daemon(prepare: impl FnOnce(&RunningServer, &Path)) -> (TempDir, PathBuf, Run
 }
 
 fn bench() -> Bench {
-    let (tmp, ws, server, mut conn) = daemon(|_, _| ());
+    bench_on(|_| ())
+}
+
+/// [`bench`] over what `prepare` puts in the workspace first, watched.
+fn bench_on(prepare: impl FnOnce(&Path)) -> Bench {
+    let (tmp, ws, server, mut conn) = daemon(|_, ws| prepare(ws));
     let feed = server.registry.live_feed(&ws).expect("a live feed");
 
     feed.set_fail_adds_max_watches(true);
@@ -214,6 +219,48 @@ fn an_unwatched_config_that_ignores_itself_is_still_obeyed() {
         b.feed.stats().rescans,
         sweeps,
         "obeyed once, not swept again"
+    );
+    b.server.shutdown();
+}
+
+/// The rules changed, and another caller's barrier finds the unwatched
+/// directory quiet while sql walks under the new ones: that walk is the only
+/// one each plane pays.
+#[test]
+fn a_change_of_rules_costs_each_plane_one_walk() {
+    let config = |ignored: &str| format!("---\nignore:\n  - \"{ignored}/**\"\n---\n# Domain\n");
+    let mut b = bench_on(|ws| {
+        std::fs::create_dir(ws.join("meridian")).unwrap();
+        write(ws, "meridian/domain.md", &config("archive"));
+    });
+    let all = json!([["a/one.md"], ["late/x.md"], ["meridian/domain.md"]]);
+    // The second call finds both planes kept and quiet.
+    assert_eq!(b.conn.docs(), all);
+    assert_eq!(b.conn.docs(), all);
+    let before = b.feed.stats();
+
+    write(&b.ws, "meridian/domain.md", &config("a"));
+    let (arrived, walking) = std::sync::mpsc::channel();
+    let (go_on, release) = std::sync::mpsc::channel();
+    *b.server.registry.pause_in_base_walk.lock().unwrap() = Some((b.ws.clone(), arrived, release));
+    let ruled = json!([["late/x.md"], ["meridian/domain.md"]]);
+    std::thread::scope(|s| {
+        let sql = s.spawn(|| b.conn.docs());
+        walking
+            .recv_timeout(Duration::from_secs(20))
+            .expect("sql walks under the new rules");
+        let seen = b.feed.cookie_barrier(&b.ws, Duration::from_secs(5));
+        go_on.send(()).unwrap();
+        assert_eq!(seen, crate::feed::CookieOutcome::Seen);
+        assert_eq!(sql.join().unwrap(), ruled);
+    });
+    assert_eq!(b.conn.docs(), ruled);
+    let after = b.feed.stats();
+    assert_eq!(after.base_walks - before.base_walks, 1, "the .base plane");
+    assert_eq!(
+        after.exclusion_walks - before.exclusion_walks,
+        1,
+        "the exclusion plane"
     );
     b.server.shutdown();
 }
@@ -785,8 +832,14 @@ fn a_removal_older_than_the_walk_after_an_overflow_drops_no_watch() {
     let second = barrier();
     until("the second sentinel", || b.feed.cookie_written() > serial);
     events(slots + 1);
-    resume.send(()).unwrap();
-    sighted.recv().unwrap();
+    // One sentinel is sighted several times. Stop at the second one: only there
+    // has a part of the queue been read.
+    loop {
+        resume.send(()).unwrap();
+        if sighted.recv().unwrap() != serial {
+            break;
+        }
+    }
     let mode = std::fs::metadata(&b.ws).unwrap().permissions();
     std::fs::set_permissions(&b.ws, mode).unwrap();
     events(40); // the removal comes in a later read than the change above
@@ -831,5 +884,170 @@ fn the_watch_is_armed_again_when_the_kernel_has_room() {
     assert!(b.conn.read("late/x.md").contains("version three"));
     std::fs::remove_file(b.ws.join("late/x.md")).unwrap();
     assert_eq!(b.conn.docs(), json!([["a/one.md"]]));
+    b.server.shutdown();
+}
+
+/// A slow look at unwatched directories obeys the barrier's deadline — both
+/// inside its own walk and when waiting behind an in-flight look — returning
+/// `Unproven` without opening a doubt or holding the write lock past budget.
+#[test]
+fn a_slow_unwatched_look_respects_its_deadline() {
+    let mut b = bench();
+    for i in 0..12 {
+        std::fs::create_dir(b.ws.join(format!("late/d{i}"))).unwrap();
+        write(&b.ws, &format!("late/d{i}/x.md"), &format!("# T\n\n{i}\n"));
+    }
+    let cache = b.server.registry.domain_cache(&b.ws);
+    let rescans_before = b.feed.stats().rescans;
+
+    // 13 dirs * 35ms = ~455ms full look; a 120ms probe must return None well
+    // before the full walk finishes, without collapsing doubt.
+    b.feed.set_look_dir_delay(Some(Duration::from_millis(35)));
+    let started = Instant::now();
+    let probe =
+        b.server
+            .registry
+            .door_observation_vouched(&b.ws, &cache, Duration::from_millis(120));
+    let elapsed = started.elapsed();
+    assert!(
+        probe.is_none(),
+        "probe past deadline must return None, not vouch after {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(300),
+        "probe exceeded deadline: {elapsed:?}"
+    );
+    assert_eq!(
+        b.feed.stats().rescans,
+        rescans_before,
+        "look timeout must not collapse doubt"
+    );
+
+    // Concurrent barrier with a short budget waiting behind a long in-flight
+    // look must time out at its own deadline without breaking the in-flight one.
+    let feed = Arc::clone(&b.feed);
+    let ws = b.ws.clone();
+    let long = std::thread::spawn(move || feed.cookie_barrier(&ws, Duration::from_secs(5)));
+    std::thread::sleep(Duration::from_millis(60));
+    let wait_started = Instant::now();
+    let short =
+        b.server
+            .registry
+            .door_observation_vouched(&b.ws, &cache, Duration::from_millis(80));
+    let wait_elapsed = wait_started.elapsed();
+    assert!(
+        short.is_none(),
+        "waiter past deadline must return None after {wait_elapsed:?}"
+    );
+    assert!(
+        wait_elapsed < Duration::from_millis(220),
+        "waiter parked on in-flight look: {wait_elapsed:?}"
+    );
+    assert_eq!(
+        long.join().unwrap(),
+        crate::feed::CookieOutcome::Seen,
+        "in-flight look with enough budget still completes"
+    );
+
+    // Recovery once the look is fast again.
+    b.feed.set_look_dir_delay(None);
+    write(&b.ws, "late/d11/x.md", "# T\n\nafter\n");
+    assert!(b.conn.read("late/d11/x.md").contains("after"));
+    b.server.shutdown();
+}
+
+/// A subscriber receives a delta frame for an external edit in an unwatched
+/// directory without waiting for the 30 s backstop (`DETECT_FLOOR_CADENCE`).
+#[test]
+fn a_subscriber_hears_an_unwatched_edit_without_waiting_for_the_backstop() {
+    let b = bench();
+    let stream = UnixStream::connect(b.server.socket_path()).unwrap();
+    let mut sub = Conn {
+        writer: stream.try_clone().unwrap(),
+        reader: BufReader::new(stream),
+    };
+    let hello = sub.call(&json!({
+        "op": "hello", "proto": 1, "contract": "v3", "workspace": b.ws.to_str().unwrap(),
+    }));
+    assert_eq!(hello["ok"], true, "{hello}");
+    let ack = sub.call(&json!({"op": "sub"}));
+    assert_eq!(ack["ok"], true, "sub ack: {ack}");
+    sub.reader
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+
+    // Let one detect tick settle on the quiet baseline.
+    std::thread::sleep(Duration::from_millis(350));
+    let edited_at = Instant::now();
+    write(&b.ws, "late/x.md", "# T\n\nsubscriber edit\n");
+
+    let mut line = String::new();
+    let n = sub.reader.read_line(&mut line).unwrap_or(0);
+    let delay = edited_at.elapsed();
+    assert!(
+        n > 0,
+        "subscriber heard nothing in {delay:?} after edit in unwatched dir"
+    );
+    assert!(
+        line.contains("late/x.md"),
+        "pushed frame after {delay:?} did not name late/x.md: {line}"
+    );
+    assert!(
+        delay < Duration::from_secs(5),
+        "subscriber waited too long: {delay:?}"
+    );
+    b.server.shutdown();
+}
+
+/// When an unwatched-directory look takes longer than `DETECT_CADENCE` (250 ms),
+/// edits in watched directories still reach subscribers promptly (without
+/// waiting for the 30 s backstop) while the flock-held probe keeps its 250 ms
+/// bound.
+#[test]
+fn a_subscriber_hears_a_watched_edit_when_unwatched_look_exceeds_detect_cadence() {
+    let b = bench();
+    for i in 0..12 {
+        std::fs::create_dir(b.ws.join(format!("late/d{i}"))).unwrap();
+        write(&b.ws, &format!("late/d{i}/x.md"), &format!("# T\n\n{i}\n"));
+    }
+    let stream = UnixStream::connect(b.server.socket_path()).unwrap();
+    let mut sub = Conn {
+        writer: stream.try_clone().unwrap(),
+        reader: BufReader::new(stream),
+    };
+    let hello = sub.call(&json!({
+        "op": "hello", "proto": 1, "contract": "v3", "workspace": b.ws.to_str().unwrap(),
+    }));
+    assert_eq!(hello["ok"], true, "{hello}");
+    let ack = sub.call(&json!({"op": "sub"}));
+    assert_eq!(ack["ok"], true, "sub ack: {ack}");
+    sub.reader
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+
+    // 13 dirs * 50ms = ~650ms (> 250ms DETECT_CADENCE, < 2s unlocked budget).
+    b.feed.set_look_dir_delay(Some(Duration::from_millis(50)));
+    std::thread::sleep(Duration::from_millis(350));
+    let edited_at = Instant::now();
+    write(&b.ws, "a/one.md", "# T\n\nwatched edit under slow look\n");
+
+    let mut line = String::new();
+    let n = sub.reader.read_line(&mut line).unwrap_or(0);
+    let delay = edited_at.elapsed();
+    assert!(
+        n > 0,
+        "subscriber heard nothing in {delay:?} for watched edit under 650ms unwatched look"
+    );
+    assert!(
+        line.contains("a/one.md"),
+        "pushed frame after {delay:?} did not name a/one.md: {line}"
+    );
+    assert!(
+        delay < Duration::from_secs(5),
+        "subscriber waited too long for watched edit: {delay:?}"
+    );
+    b.feed.set_look_dir_delay(None);
     b.server.shutdown();
 }

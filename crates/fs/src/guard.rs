@@ -574,7 +574,7 @@ fn strict_domain_digests(
     let (members, links) = walk_strict(root, domain)?;
     let rels: Vec<PathBuf> = members
         .into_iter()
-        .filter(|rel| domain.contains(rel))
+        .filter(|rel| domain.contains_in_walked_dir(rel))
         .collect();
     let identities = crate::member_identities(&root.0, &rels, crate::PARALLEL_STAT_FLOOR)?;
     let mut files = BTreeMap::new();

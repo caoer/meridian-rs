@@ -406,6 +406,16 @@ cached 32-byte fold, a dirty bit, a `last_seq` stamp (§6.3).
   them. The journal survives a memo the feed replaces (§6.4, a re-baseline): what
   the two memos differ in is what the swap absorbed. The
   cost is O(foreign movers since the mark), zero when there are none.
+- **An overlay never outlives a newer write of the same file.** The run plane
+  renames its bytes in its executor and overlays them afterwards
+  (`delta_sink`). Between the two, another process can write the file and a
+  borrow can absorb that leaf, which consumes its event; the overlay then puts
+  the commit's older leaf over it with nothing left pending. So the hold that
+  overlays folds `root_after` and then reads each member it wrote again
+  (`feed::apply`): the chain and the journal keep the commit's leaf, the memo
+  ends on the file's, and the detector tells the newer write in its own frame.
+  A newer domain config is not folded as a leaf: it notes a loss (§6.7).
+  The cost is one read of the page.
 - **Write doors ride the same `DomainCache` the feed patches.** The daemon
   passes the workspace memo (`Registry::write_door_cache_within`) into each wire
   write door — an argument, not a process-wide hook. Single-record writes
@@ -465,6 +475,8 @@ in-place edit still refuses.
    and after the byte read; identity moved mid-read ⇒ discard and re-read. The
    no-follow walk is a directory-fd `openat(O_NOFOLLOW)` per component **from
    the workspace root down**: every component below the root refuses a symlink.
+   The open never waits: a pipe, a socket or a device under a member's name is
+   no member, and is refused.
    The root — trust anchor, not member — opens as the caller named it, symlinks
    in its own prefix followed; production roots are canonical at bind
    (`workspace::canonicalize`).
@@ -564,6 +576,13 @@ engine-side.
   memo; after an eviction the registration survives and it enters afresh,
   except a write door, which refuses rather than lead the arm it waited on.
   A sticky failed start arms nothing on a later entry.
+- **A memo from before an eviction.** A run, a door or a detect cycle that
+  borrowed the memo before an eviction keeps it privately, and the next cold
+  entry publishes another memo with a feed of its own. A feed hands its events
+  over once, so they go to the memo it reports to and to no other: an
+  observation on a private memo has no feed and walks the disk, and a guard on
+  the whole tree is refused `workspace_busy` there. A run takes the published
+  memo and its ring at its next commit (`RingSink::open`).
 - **The currency barrier (the cookie).** A guard-grade currency question writes
   its own sentinel, `.meridian/cookies/<token>-<serial>`, and waits for it to
   return through the ordered event stream. `Seen` — ordered delivery of all
@@ -653,7 +672,8 @@ engine-side.
   it holds there. Either way its count moves past a walk still running, whose
   older answer is then refused. The previous
   look spares bytes only: a file is not read again when its stat is equal and
-  its newest stamp was more than 2 s older than the sentinel's then. A directory that
+  its newest stamp was more than 2 s older than the sentinel's then, and the
+  bytes were read from the file that stat names. A directory that
   leaves the set gets one more look, for what changed before its watch armed.
   A directory inside an unwatched one that newly refuses to be listed is a
   missed-event.
@@ -662,26 +682,47 @@ engine-side.
     exchange of two directories names one of them as arrived first and as
     departed after, and an overflow loses the create behind a removal. So the
     disk decides. A watch that is still the kernel's watch on the directory at
-    the path stays, with the records under it. Any other goes, and a directory
+    the path stays, with the records under it. Where a directory above cannot be
+    searched the disk says nothing: the watch stays and the path is unwatched
+    until it can be read. Any other goes, and a directory
     there now is armed and enumerated as a re-armed one, ahead of the events of
-    the same step.
+    the same step. An unmount is a departure too: the kernel drops every watch
+    on the filesystem that left, and the directory it covered is armed. A mount
+    placed over a watched directory raises nothing, so what it brings is served
+    from the next sweep on, and its edits are not heard.
   - *Cost.* One listing per directory and one `stat` per file under the
     unwatched directories, per barrier, plus the bytes of each file that
     changed since the last look or is younger than 2 s. It
-    grows with the unwatched part of the tree, not with the workspace. A
-    watch refused at the limit opens no doubt of its own, so it sends no
-    answer to the floor. Where the workspace root itself is in the set, a look
-    would be the whole sweep: the barrier answers unproven at once and the
-    floor answers, until the root is armed again, which is a missed-event
-    once. A kernel queue overflow puts the root there: the lost events can
-    hold a directory's create, which nobody then armed, so the tree is walked
-    and armed again before the feed vouches for any of it.
+    grows with the unwatched part of the tree, not with the workspace. The
+    look shares the barrier's deadline — both waiting for an in-flight look
+    and walking the unwatched directories. If the deadline expires before the
+    look finishes, settled digests already read are kept apart from the last
+    finished look so a cold look longer than the barrier timeout warms
+    incrementally across barriers without tainting plane comparisons, and the
+    barrier answers `Unproven` without opening a doubt or cookie holdoff, so a
+    probe under the write flock (`DETECT_CADENCE`) releases the lock in time
+    and an unlocked caller falls through to the parallel floor sweep. A watch
+    refused at the limit opens no doubt of its own, so it sends no answer to
+    the floor. Where the workspace root itself is in the set, a look would be
+    the whole sweep: the barrier answers unproven at once and the floor
+    answers, until the root is armed again, which is a missed-event once. A
+    kernel queue overflow puts the root there: the lost events can hold a
+    directory's create, which nobody then armed, so the tree is walked and
+    armed again before the feed vouches for any of it.
   - *The way back.* A barrier that finds the set non-empty asks the watcher to
     arm it again, at most once per 10 s. Where the limit still refuses, that
     costs one failed watch.
-  - A consumer that asks no barrier (the prewarm quiet check, the detect
-    pre-check) learns of a change there from the next barrier or from the
-    backstop.
+  - The prewarm quiet check asks no barrier and learns of a change there from
+    the next barrier or from the backstop. The detect pre-check
+    (`vouched_quiet_under`) does not skip while unwatched directories are owed
+    — paced by ten times the last look's duration so small unwatched subtrees
+    deliver subscriber frames at `DETECT_CADENCE` while large ones bound their
+    CPU share, and an unwatched root triggers its re-arm request without
+    waiting for the backstop. An ordinary detect cycle gives its unlocked
+    probe `DOOR_COOKIE_TIMEOUT` while keeping `DETECT_CADENCE` under the write
+    flock; when the kernel cookie was sighted and only the unwatched look ran
+    out of time, watched-directory events still fold and staged frames still
+    publish (leaving `watch.unread` uncleared).
 - **The stream that can vouch.** `Seen` is a proof only where the stream
   hands the engine events in the order the kernel raised them. inotify does:
   one queue per watch instance, read in order. FSEvents does not. Its kernel
@@ -747,9 +788,21 @@ engine-side.
 | a dirty path that cannot be read and is not absent | no digest can be derived; the memo keeps its baseline, so a write door that already took its chain head can still commit, and the next pass is the full stat sweep, which reads the path or refuses naming it |
 | watcher instance change | one labeled re-baseline (1.45 s cold / 160 ms warm, measured) |
 
+  FSEvents names neither side of a rename nor that the path was a directory: a
+  renamed path that is gone is a departed prefix.
+  A row that records a prefix checks that directory as a whole, and can meet a
+  sweep that is still running and has read a file there which is gone since and
+  which no event names. The apply then also lists the directory as it is on
+  disk, and once the whole take is applied the sweep's commit leaves everything
+  under it to that check and brings the rest. An apply that gives up on a loss
+  takes nothing from the sweep: it answers with what it read, unvouched.
   The watcher never restarts across a rescan; a rebuilt index commits by swap.
   Self-echo dedupe is a cost saving only: overlay idempotence is the
-  correctness.
+  correctness. Closing a taken sweep-rung doubt (or a failed re-baseline)
+  notes a fresh event loss under the memo lock so no sweep that started before
+  the take can absorb it; the first full sweep started after the take observes
+  every edit that arrived while the doubt was open and absorbs both losses in
+  one pass.
 - **Idle re-check — suspicious-only, no timer.** Re-checks run only on a named
   doubt — a cause in the ladder above, a failed spot check (vouch failure), a
   cookie timeout, an outside edit of the domain config (§6.7) — and may ride a guard-path touch. Zero background
@@ -1937,19 +1990,37 @@ member's bytes per external batch — measured ~1/s under foreign writes.
   what the memo holds, as a write door does: outside edits that keep coming
   delay a frame by a round, never for good.
 - A write door's settle step (`WorkspaceRing::settle`) brings the watch root onto
-  the memo before the commit's bytes land. An outside change of at most 16 movers
+  the memo before the commit's bytes land. It classifies movers in `O(moved)`
+  via `DomainCache::root_moves_plan` (`WatchState::step_moved`) without cloning
+  the full leaf map under the memo lock, falling back to an `O(1)`
+  `LeafSnapshot` materialized off the memo lock only when the watch root is
+  outside the leaf-change log or carries blind entries. An outside change of at
+  most 16 movers
   and 512 KiB, by file metadata and held bodies, is told inline. Any other takes
   its place on the ring without its frame (`RootRing::reserve`): its `seq`, its
   two roots, its movers with both leaves, and the handles of the bodies before
   it. So does one behind a place still open, and one with a file mid-write. The
   watch root is then at the door's head, and the next door compares two roots.
   The next cycle, prime or handover flush mints the open places in order with no
-  lock held (`WorkspaceRing::drain`); a mover whose bytes are gone from disk by
-  then is told without rev or nodes. When the cycle had staged the same change
+  lock held (`WorkspaceRing::drain`; one question below takes a brief flock). A
+  mover whose bytes are gone from disk by then is told without rev or nodes. When the cycle had staged the same change
   before the door numbered it, that frame, its bytes read before the commit,
   goes in. `RootRing::frames_after` serves nothing from an open place on, and
-  `RootRing::batches_between` answers `root_unknown` across one. An open place
-  past the ring's 256 is dropped with its history.
+  `RootRing::batches_between` answers `root_unknown` across one. A place a live
+  subscription was not served yet, open or told, stays past the ring's 256, up to
+  `UNREAD_BOUND`; with nobody reading it goes at 256. A live subscription behind
+  an evicted place is closed (`WorkspaceRing::frames_for`), and the client
+  resyncs.
+- The armed hooks take each outside change once, also when its frame is minted
+  late. The step's own bytes come first. Where a commit took them, the hooks take
+  the body that commit left, which the watch holds or the next numbered step
+  does, never the disk. Where only an outside hand took them, the step that tells
+  the taking still holds the older body and compares with that. So while a place is
+  open no lagging body is read ahead, and once one is told, the later steps and
+  the watch that lagged on its old body lag on its new one. Which of the two
+  it was is asked after the read and under the workspace flock, so no commit is
+  between its rename and its record; that is the one thing the late mint asks
+  for under it, and only when a file was overtaken.
 - Every write door takes `root_before` from the settled chain head: the wire
   write doors (`splice`, `splice_set`, `create`, `remove`, `lock_write`) with no
   observation of their own (`DoorPlane::chain_head`), and the run plane's

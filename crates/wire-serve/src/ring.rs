@@ -27,6 +27,11 @@ use crate::rev::Position;
 /// (`root_unknown` → full resync), never to wrong data.
 pub const RING_BOUND: usize = 256;
 
+/// How far the history grows for a reader that has not been served it yet
+/// ([`RootRing::keep_after`]). Past it the oldest place goes, and that reader
+/// has a gap ([`RootRing::lost_after`]).
+pub const UNREAD_BOUND: usize = 16 * RING_BOUND;
+
 /// A resumption cursor (B-01, §4.7): a position AND the numbering it was
 /// minted under. A ring `seq` is meaningful only within one tree instance
 /// (§7.1 late law), so the pair travels together — a bare number is not a
@@ -115,6 +120,10 @@ impl Entry {
 #[derive(Debug)]
 pub struct RootRing {
     entries: VecDeque<Entry>,
+    /// The `seq` last evicted (0: none).
+    evicted: u64,
+    /// Keep every place after this `seq` past [`RING_BOUND`].
+    keep_after: Option<u64>,
     /// This epoch's tree instance id (B-01): minted at birth, immutable for
     /// the ring's life, never persisted — so a restart or a reap-and-rebirth
     /// can never revive an old cursor's numbering. Opaque to clients; they
@@ -136,6 +145,8 @@ impl Default for RootRing {
     fn default() -> Self {
         RootRing {
             entries: VecDeque::new(),
+            evicted: 0,
+            keep_after: None,
             instance: mint_instance(),
             reserved: AtomicU64::new(0),
         }
@@ -327,6 +338,8 @@ impl RootRing {
         let Self {
             entries,
             instance,
+            evicted: _,
+            keep_after: _,
             reserved: _,
         } = self;
         entries.iter().fold(
@@ -515,9 +528,36 @@ impl RootRing {
         self.push(Entry::Told(frame));
     }
 
+    /// The slowest reader was served every place up to `after`; `None`: nobody
+    /// reads. A place it was not served, open or told, stays past
+    /// [`RING_BOUND`], up to [`UNREAD_BOUND`].
+    pub fn keep_after(&mut self, after: Option<u64>) {
+        self.keep_after = after;
+    }
+
+    /// Did a place numbered after `after` leave the history? A reader that
+    /// consumed up to `after` then has a gap no later frame fills.
+    #[must_use]
+    pub fn lost_after(&self, after: u64) -> bool {
+        after < self.evicted
+    }
+
     fn push(&mut self, entry: Entry) {
-        if self.entries.len() == RING_BOUND {
-            self.entries.pop_front(); // oldest falls outside retained history
+        // A history grown past its bound shrinks as its readers catch up.
+        while self.entries.len() >= RING_BOUND {
+            let unread = self.entries.len() < UNREAD_BOUND
+                && self
+                    .entries
+                    .front()
+                    .zip(self.keep_after)
+                    .is_some_and(|(oldest, after)| oldest.seq() > after);
+            if unread {
+                break;
+            }
+            // The oldest falls outside retained history.
+            if let Some(oldest) = self.entries.pop_front() {
+                self.evicted = oldest.seq();
+            }
         }
         self.entries.push_back(entry);
     }
@@ -902,5 +942,32 @@ mod tests {
             ring.advance(frame(n));
         }
         assert_eq!(ring.batches_between(&root(3), &root(1), &root(3)), None);
+    }
+
+    /// A reader that was served up to a place keeps everything after it, up to
+    /// [`UNREAD_BOUND`]; the history shrinks to its bound as the reader
+    /// catches up, and a reader past that bound is told of its gap.
+    #[test]
+    fn unread_places_stay_until_their_reader_is_served() {
+        let mut ring = RootRing::new();
+        let push = |ring: &mut RootRing| {
+            let at = ring.seq();
+            ring.reserve(root(at), root(at + 1));
+        };
+        ring.keep_after(Some(3));
+        for _ in 0..RING_BOUND + 50 {
+            push(&mut ring);
+        }
+        assert_eq!(ring.oldest_seq(), Some(4));
+        assert!(!ring.lost_after(3));
+        ring.keep_after(Some(ring.seq()));
+        push(&mut ring);
+        assert_eq!(ring.entries.len(), RING_BOUND);
+        assert!(ring.lost_after(3));
+        ring.keep_after(Some(ring.seq()));
+        for _ in 0..=UNREAD_BOUND {
+            push(&mut ring);
+        }
+        assert_eq!(ring.entries.len(), UNREAD_BOUND);
     }
 }

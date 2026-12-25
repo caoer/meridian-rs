@@ -647,11 +647,11 @@ fn status_vibe_debt_ignores_a_committed_blob() {
     eprintln!("S11 composed (paid): {}", composed_line(&paid));
 }
 
-/// A pin whose file at `HEAD` is the pinned blob is settled there: the gauge
-/// reads zero and the reachable set is never built — its cache file, which
-/// every build writes, does not exist. A pin `HEAD` does not settle builds it.
+/// A pin whose file at `HEAD` is the pinned blob is settled there, and one whose
+/// file moved on by that file's own history: the gauge reads zero and no cache
+/// of what commits reach is built.
 #[test]
-fn status_vibe_debt_settles_a_head_pin_without_the_reachable_set() {
+fn status_vibe_debt_settles_a_committed_pin_without_a_cache() {
     let sb = sandbox();
     let ws = sb.workspace("vibehead");
     git(&ws, &["init"]);
@@ -669,7 +669,7 @@ fn status_vibe_debt_settles_a_head_pin_without_the_reachable_set() {
     )
     .expect("write effect");
 
-    let cache = ws.join(".git").join("meridian").join("reach-v1.bin");
+    let cache = ws.join(".git").join("meridian").join("reach-v2.bin");
     let paid = stdout(&sb.run(&ws, &["status"]));
     assert!(
         paid.contains("vibe-debt 0 blobs (0 bytes)"),
@@ -678,7 +678,7 @@ fn status_vibe_debt_settles_a_head_pin_without_the_reachable_set() {
     assert!(!cache.exists(), "HEAD settled every pin, so nothing walked");
 
     // The same pin once the file moved on: HEAD no longer holds that blob at
-    // that path, so the reachable set answers — and still says anchored.
+    // that path, and an earlier commit of the same file did.
     std::fs::write(ws.join("vibe.md"), "# Vibe\n\nmoved on\n").expect("rewrite vibe");
     git(&ws, &["commit", "-am", "move on"]);
     let still = stdout(&sb.run(&ws, &["status"]));
@@ -686,7 +686,7 @@ fn status_vibe_debt_settles_a_head_pin_without_the_reachable_set() {
         still.contains("vibe-debt 0 blobs (0 bytes)"),
         "an older committed blob is still anchored: {still}"
     );
-    assert!(cache.exists(), "a pin HEAD does not settle builds the set");
+    assert!(!cache.exists(), "the file's own history settled the pin");
 }
 
 /// S11 GATE 3 — ZERO RENDERS. A corpus that owes nothing still shows the gauge on the human

@@ -8,9 +8,9 @@ use std::sync::{Arc, Mutex};
 use wire::{Edit, EditShape, ErrorCode, HpathSeg, Path, PutAt, Root, SecRef, SpliceFile};
 
 use super::{
-    CreateArgs, LockWriteArgs, RemoveArgs, ResidentDoor, SpliceArgs, SpliceSetArgs, WriteCache,
-    before_memo_hold, create_with_cache, lock_write_with_cache, remove_with_guard, splice,
-    splice_set_with_cache,
+    CreateArgs, GUARDED_READS_IN_HOLD, LockWriteArgs, RemoveArgs, ResidentDoor, SpliceArgs,
+    SpliceSetArgs, WriteCache, before_memo_hold, create_with_cache, lock_write_with_cache,
+    remove_with_guard, splice, splice_set_with_cache,
 };
 use crate::guard::{Origin, Premise, PremiseValue};
 
@@ -236,8 +236,58 @@ fn a_remove_keeps_an_edit_saved_while_it_waits_for_the_memo() {
     };
     let result = remove_with_guard(&root, None, &death, &[], Some(door), None);
     assert_eq!(text(&root, "area/target.md"), THEIRS);
-    let err = result.err().expect("the page moved since the read");
+    let err = result.expect_err("the page moved since the read");
     assert_eq!(err.code, ErrorCode::CasMismatch);
+}
+
+/// A script names every file it read as a guard. They are read before the
+/// memo is taken, so readers do not wait for them; one that another writer
+/// changes after that is read again in the hold, and refuses the write.
+#[test]
+fn guarded_files_are_read_before_the_hold_and_again_only_when_they_moved() {
+    for moved in [false, true] {
+        let (_dir, root, cache) = ws();
+        let file = |rel: &str| {
+            let scope = PathBuf::from(rel);
+            let fs::ScopeToken::Token(token) =
+                cache.lock().unwrap().scope_token(&scope).expect("mint")
+            else {
+                panic!("the file is there");
+            };
+            Premise {
+                scope: Some(scope),
+                value: PremiseValue::Token(token.0),
+            }
+        };
+        let mut splice_args = args(file("area/target.md"));
+        splice_args.premises.push(file("area/second.md"));
+        splice_args.premises.push(file("area/sibling.md"));
+        if moved {
+            let sibling = root.0.join("area/sibling.md");
+            before_memo_hold(move || std::fs::write(&sibling, SIBLING).expect("sibling edit"));
+        }
+        GUARDED_READS_IN_HOLD.with(|n| n.set(0));
+        let observe = || cache.lock().unwrap().overlay_root();
+        let door = ResidentDoor {
+            cache: &cache,
+            observe: &observe,
+            sql_world: None,
+            feed: None,
+        };
+        let result = splice(&root, None, &splice_args, &[], Some(door));
+        assert_eq!(
+            GUARDED_READS_IN_HOLD.with(std::cell::Cell::get),
+            usize::from(moved),
+            "moved: {moved}"
+        );
+        if moved {
+            assert_eq!(text(&root, "area/target.md"), READ);
+            let err = result.expect_err("the guard is stale");
+            assert_eq!(err.code, ErrorCode::RootMismatch);
+        } else {
+            result.expect("every guard holds");
+        }
+    }
 }
 
 /// Somebody else keeps the memo: every door gives up within its budget and

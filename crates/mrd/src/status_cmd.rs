@@ -762,10 +762,9 @@ type StoreKey = Option<addr::MountName>;
 /// reaches, counted and summed in bytes.
 ///
 /// Three asks at most per store, never a call per blob: one batched
-/// `HEAD:<path>` lookup ([`git::Repo::anchored_at_head`]), the cached reachable
-/// set only for the pins HEAD does not settle
-/// ([`git::Repo::reachable_objects`], priced by the history new since it was
-/// last built) and one batched
+/// `HEAD:<path>` lookup ([`git::Repo::anchored_at_head`]), one question to the
+/// cached history for the pins HEAD does not settle ([`git::Repo::reached`],
+/// priced by what is new since it was cached) and one batched
 /// `git cat-file --batch-check`. Only `ObjectAnchor::PendingAnchor` is debt.
 /// Entries are grouped by the root their key names, and each group is asked of
 /// that root's repository ([`StoreKey`]). A value that is not an object id, or a
@@ -836,36 +835,39 @@ fn vibe_debt(workspace: &Path, rows: &[PinRow]) -> VibeDebt {
                 Err(detail) => return VibeDebt::unknown(detail),
             },
         };
-        // One handle per root, so a store's reachable set can never be read
+        // One handle per root, so one store's reachability can never be read
         // against another store's presence answer.
         let repo = git::Repo::at(root);
         let asks: Vec<(&str, &Path)> = pins
             .iter()
             .map(|(oid, path)| (oid.as_str(), path.as_path()))
             .collect();
-        let at_head = match repo.anchored_at_head(&asks) {
+        let mut anchored = match repo.anchored_at_head(&asks) {
             Ok(hits) => hits,
             Err(fail) => return VibeDebt::unknown(store_fail(store, &fail)),
         };
-        let reachable = if at_head.iter().all(|hit| *hit) {
-            None
-        } else {
-            match repo.reachable_objects() {
-                Ok(set) => Some(set),
+        let unsettled: Vec<usize> = (0..pins.len()).filter(|&i| !anchored[i]).collect();
+        if !unsettled.is_empty() {
+            let open: Vec<(&str, &Path)> = unsettled.iter().map(|&i| asks[i]).collect();
+            match repo.reached(&open) {
+                Ok(reached) => {
+                    for (i, reached) in unsettled.into_iter().zip(reached) {
+                        anchored[i] = reached;
+                    }
+                }
                 Err(fail) => return VibeDebt::unknown(store_fail(store, &fail)),
             }
-        };
+        }
         let refs: Vec<&str> = pins.iter().map(|(oid, _)| oid.as_str()).collect();
         let info = match repo.object_info(&refs) {
             Ok(info) => info,
             Err(fail) => return VibeDebt::unknown(store_fail(store, &fail)),
         };
 
-        for (((oid, _), info), hit) in pins.iter().zip(info).zip(at_head) {
+        for (info, reached) in info.into_iter().zip(anchored) {
             let facts = ObjectAnchorFacts {
                 object_present: info.is_some(),
-                reachable_from_commit: hit
-                    || reachable.as_ref().is_some_and(|set| set.contains(oid)),
+                reachable_from_commit: reached,
             };
             // `PendingAnchor` alone is debt: present, reachable from nothing.
             if ObjectAnchor::classify(&facts) == ObjectAnchor::PendingAnchor

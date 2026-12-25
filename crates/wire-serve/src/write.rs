@@ -29,12 +29,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::io::ErrorKind;
 use std::path::{Path as FsPath, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 // The uniform § A.6.3a refusal sentence — one owner beside the `MultiLineValue`
 // it renders, so this door, `set_property` and the preset birth door cannot
 // drift into three dialects of one law.
+use fs::regular_file_without_symlinks;
 use policy::defs::multi_line_value_refusal;
 use wire::{
     Armed, ArmedEdit, Delta, DeltaFile, DeltaFrame, Edit, EditShape, ErrorBody, ErrorCode,
@@ -113,7 +114,7 @@ pub trait DoorFeed {
         &self,
         cache: &'c WriteCache,
         budget: Duration,
-    ) -> std::io::Result<MutexGuard<'c, fs::DomainCache>>;
+    ) -> std::io::Result<fs::MemoGuard<'c, fs::DomainCache>>;
 }
 
 /// How long a door without a deadline of its own waits for the memo.
@@ -169,6 +170,7 @@ impl WriteCacheHandle<'_> {
         if let Some(feed) = self.feed
             && !guards.is_empty()
         {
+            self.check_deadline()?;
             self.wide.set(
                 feed.refresh(guards.if_root, guards.premises)
                     .map_err(|e| door_memo_refusal(&e))?,
@@ -195,6 +197,8 @@ impl WriteCacheHandle<'_> {
     /// pending events applied, the live bytes of `targets` compared, and
     /// every guard checked. The caller renames and overlays before it lets
     /// the memo go, so nothing can move the memo between check and rename.
+    /// Guarded files are read before the memo is taken, since a script can
+    /// name any number of them; the hold reads again only those that moved.
     ///
     /// # Errors
     /// `workspace_busy` past the budget; the first guard that does not hold.
@@ -203,7 +207,8 @@ impl WriteCacheHandle<'_> {
         root: &fs::WorkspaceRoot,
         guards: Guards<'_>,
         targets: &[&Path],
-    ) -> Result<MutexGuard<'_, fs::DomainCache>, Box<ErrorBody>> {
+    ) -> Result<fs::MemoGuard<'_, fs::DomainCache>, Box<ErrorBody>> {
+        let read = read_guarded_files(root, guards.premises);
         #[cfg(test)]
         run_before_memo_hold();
         let budget = self.deadline.map_or(MEMO_BUDGET, |end| {
@@ -228,7 +233,14 @@ impl WriteCacheHandle<'_> {
                 .0,
         );
         world_guard(guards.if_root, &head)?;
-        premise_guard(root, &mut memo, guards.premises, &head, self.wide.get())?;
+        premise_guard(
+            root,
+            &mut memo,
+            guards.premises,
+            &head,
+            self.wide.get(),
+            &read,
+        )?;
         Ok(memo)
     }
 }
@@ -239,14 +251,14 @@ struct Admission<'a> {
     door: &'a WriteCacheHandle<'a>,
     guards: Guards<'a>,
     targets: Vec<&'a Path>,
-    held: Option<MutexGuard<'a, fs::DomainCache>>,
+    held: Option<fs::MemoGuard<'a, fs::DomainCache>>,
 }
 
 impl<'a> Admission<'a> {
     fn hold(
         self,
         root: &fs::WorkspaceRoot,
-    ) -> Result<MutexGuard<'a, fs::DomainCache>, Box<ErrorBody>> {
+    ) -> Result<fs::MemoGuard<'a, fs::DomainCache>, Box<ErrorBody>> {
         match self.held {
             Some(memo) => Ok(memo),
             None => self.door.hold(root, self.guards, &self.targets),
@@ -257,7 +269,7 @@ impl<'a> Admission<'a> {
 /// End a commit's hold: the root it leaves on the chain, and the sink's
 /// publisher, which runs once the memo is free.
 fn close_hold<'s>(
-    mut memo: MutexGuard<'_, fs::DomainCache>,
+    mut memo: fs::MemoGuard<'_, fs::DomainCache>,
     seq: Option<&'s dyn crate::seq::SeqSink>,
 ) -> Result<(Root, Option<crate::seq::Publish<'s>>), Box<ErrorBody>> {
     let root_after = Root(memo.chain_root().map_err(|e| io_refusal(e.to_string()))?.0);
@@ -369,6 +381,8 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     static BEFORE_MEMO_HOLD: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    /// Guarded files read while the memo was held.
+    static GUARDED_READS_IN_HOLD: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Install a one-shot hook that runs under the flock, right before a splice
@@ -544,11 +558,15 @@ fn check_guards_precedence(
 /// # Errors
 /// Wire `io_error` when the memo holds no observation yet.
 pub fn overlay_written(cache: &WriteCache, written: &[(&str, &str)]) -> Result<(), Box<ErrorBody>> {
-    let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut cache = fs::lock_memo(cache);
     overlay_reserved(&mut cache, written)
 }
 
-fn overlay_reserved(
+/// [`overlay_written`] inside a memo hold its caller already has.
+///
+/// # Errors
+/// As [`overlay_written`].
+pub fn overlay_reserved(
     cache: &mut fs::DomainCache,
     written: &[(&str, &str)],
 ) -> Result<(), Box<ErrorBody>> {
@@ -797,7 +815,7 @@ pub fn splice_until(
     // never enters the mint prologue: no target load, no proof, no promotion.
     let retiring = args.pin.as_ref().filter(|spec| spec.retire == Some(true));
     if retiring.is_some() {
-        retire_guard(args)?;
+        retire_guard(root, args)?;
     }
     let mut pin = match minting {
         Some(spec) => Some(mint_pin(
@@ -826,6 +844,7 @@ pub fn splice_until(
     // pinning page: those promoted bytes are the pre-image this batch must be
     // composed against, because they are what disk carries when `commit_batch`
     // reads it back.
+    let loaded = Arc::clone(&doc.raw);
     if let Some(p) = pin.as_ref().and_then(|p| p.promotion.as_ref())
         && same_physical_file(&p.root, &p.target, root, &args.path)
     {
@@ -1141,6 +1160,8 @@ pub fn splice_until(
     // all (D14), and it is asserted in `s2fix_promotion`.
     let mut held = None;
     let mut promotion_row: Option<CommitPromotion> = None;
+    let mut mw_planned_on: Vec<Arc<String>> =
+        mw_entries.iter().map(|e| Arc::clone(&e.doc.raw)).collect();
     if let Some(minted) = pin.as_mut()
         && let Some(p) = minted.promotion.take()
     {
@@ -1154,6 +1175,16 @@ pub fn splice_until(
         // The promotion is this call's first write, so the hold starts here
         // and the batch below lands in the same one.
         let mut memo = door.hold(root, guards, &[&args.path])?;
+        // A page that moved refuses before the marker lands; the commit below
+        // compares the marker's own target.
+        still_as_loaded(root, &args.path, &loaded)?;
+        for (entry, planned_on) in mw_entries.iter().zip(&mut mw_planned_on) {
+            still_as_loaded(root, &entry.path, planned_on)?;
+            if same_physical_file(&p.root, &p.target, root, &entry.path) {
+                // A rule edits the page the marker lands in.
+                *planned_on = Arc::clone(&p.candidate.document().raw);
+            }
+        }
         staged
             .commit()
             .map_err(|e| commit_io_to_wire(&e, &p.target))?;
@@ -1224,6 +1255,7 @@ pub fn splice_until(
             &flock,
             &CommitRequest {
                 content_path: args.path.0.clone(),
+                planned_on: Arc::clone(&doc.raw),
                 batch,
                 receipt: receipt_input,
                 actor: args.actor.clone(),
@@ -1242,11 +1274,15 @@ pub fn splice_until(
         let mut entries: Vec<CommitSetEntry> = Vec::with_capacity(1 + mw_entries.len());
         entries.push(CommitSetEntry::Edit {
             content_path: args.path.0.clone(),
+            planned_on: Arc::clone(&doc.raw),
             batch,
         });
-        entries.extend(mw_entries.iter().map(|e| CommitSetEntry::Edit {
-            content_path: e.path.0.clone(),
-            batch: e.batch.clone(),
+        entries.extend(mw_entries.iter().zip(mw_planned_on).map(|(e, planned_on)| {
+            CommitSetEntry::Edit {
+                content_path: e.path.0.clone(),
+                planned_on,
+                batch: e.batch.clone(),
+            }
         }));
         entries.extend(mw.births.iter().map(|(p, c)| CommitSetEntry::Birth {
             content_path: p.0.clone(),
@@ -1908,6 +1944,19 @@ fn read_live_bytes(
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(commit_io_to_wire(&e, path)),
     }
+}
+
+/// Refuse `write_conflict` when the page at `path` is no longer `loaded`.
+fn still_as_loaded(
+    root: &fs::WorkspaceRoot,
+    path: &Path,
+    loaded: &str,
+) -> Result<(), Box<ErrorBody>> {
+    if read_live_bytes(root, path)?.as_deref() == Some(loaded.as_bytes()) {
+        return Ok(());
+    }
+    let conflict = fs::write_conflict(FsPath::new(&path.0));
+    Err(commit_io_to_wire(&conflict, path))
 }
 
 /// Commit a pre-staged primary target plus secondary middleware member edits
@@ -2750,6 +2799,7 @@ pub fn splice_set_with_cache(
         .iter()
         .map(|e| CommitSetEntry::Edit {
             content_path: e.path.0.clone(),
+            planned_on: Arc::clone(&e.doc.raw),
             batch: e.batch.clone(),
         })
         .collect();
@@ -3044,6 +3094,9 @@ pub enum CommitSetEntry {
     /// Splice this member's sealed batch over its read#2 pre-image.
     Edit {
         content_path: String,
+        /// The page's text the batch was planned on. An engine edit is a byte
+        /// span of it, so any other text refuses `write_conflict`.
+        planned_on: Arc<String>,
         batch: model::SpliceRequest,
     },
     /// Birth this member — the destination must be absent at commit.
@@ -3114,10 +3167,11 @@ fn validate_set_entries(
         let (before, sealed, candidate) = match entry {
             CommitSetEntry::Edit {
                 content_path,
+                planned_on,
                 batch,
             } => {
                 let before =
-                    fs::load(root, FsPath::new(content_path)).map_err(CommitSetError::Io)?;
+                    load_planned(root, content_path, planned_on).map_err(CommitSetError::Io)?;
                 let sealed = match model::validate_batch(
                     &before,
                     Some(&model::MerkleRoot(root_before.0.clone())),
@@ -3667,7 +3721,8 @@ pub fn create_with_cache(
         if birth_mw.used_sql && birth_mw.sql_head.as_ref() != Some(&root_before) {
             drift_path = Some(args.path.clone());
         }
-        if drift_path.is_none() {
+        if drift_path.is_none() && !birth_mw.read_files.is_empty() {
+            let drift = timing::op::phase("write.drift");
             for (rel, expected) in &birth_mw.read_files {
                 if rel == &args.path.0 {
                     continue;
@@ -3679,6 +3734,7 @@ pub fn create_with_cache(
                     break;
                 }
             }
+            drift.stop();
         }
         if let Some(conflict_path) = drift_path {
             drop(memo);
@@ -3714,10 +3770,12 @@ pub fn create_with_cache(
         // The if_absent CAS lives at the disk edge: an occupied path is
         // `AlreadyExists`, mapped to `cas_mismatch{expected:absent,
         // actual:occupant-rev}` (row 13, recovery refresh).
+        let land = timing::op::phase("write.land");
         let land_result = match staged {
             Some(staged) => staged.commit(),
             None => fs::create_file(root, fs_path, &after_doc),
         };
+        land.stop();
         if let Err(e) = land_result {
             return Err(match e.kind() {
                 ErrorKind::AlreadyExists => cas_mismatch(
@@ -3729,9 +3787,12 @@ pub fn create_with_cache(
         }
         // The birth is this commit's own write: overlay the born leaf, and if
         // it is a domain config, impose that membership on current leaves.
+        let overlay = timing::op::phase("write.overlay");
         overlay_reserved(&mut memo, &[(&args.path.0, after_doc.raw())])?;
         let (root_after, publish) = close_hold(memo, seq)?;
+        overlay.stop();
 
+        let commit = timing::op::phase("write.commit");
         let committed = birth_death_delta(
             seq,
             &flock,
@@ -3744,6 +3805,7 @@ pub fn create_with_cache(
         );
         // Under the flock, after the last fallible step — see `splice`.
         crate::seq::publish(publish, &flock, &committed);
+        commit.stop();
         return Ok(CreateOutcome {
             root_before,
             root_after: Some(root_after),
@@ -5591,33 +5653,57 @@ fn lock_engine_edit(
 }
 
 /// The § A.3 retire law's requiredness rung: a retire changes existing
-/// content, so a wire splice carries a premise covering the pinning page, or
-/// `force`. A supplied premise is checked later, as on every splice.
+/// content, so a wire splice carries a premise covering the pinning page when
+/// the tree holds it, or `force`. On a page outside the hash domain no tree
+/// premise sees it change and a retire carries no rev slot, so `force` is the
+/// only guard that covers it. A supplied premise is checked later, as on every
+/// splice.
 ///
 /// # Errors
-/// `guard_required` — a wire retire with no `if_root`, no premise covering
-/// the page, and no `force`.
-fn retire_guard(args: &SpliceArgs) -> Result<(), Box<ErrorBody>> {
-    if args.origin != crate::guard::Origin::Wire
-        || args.force
-        || args.if_root.is_some()
-        || args.premises.iter().any(|p| p.covers(&args.path))
-    {
+/// `guard_required` — a wire retire with no covering premise on an in-domain
+/// page, or any unforced wire retire on a page outside the hash domain.
+fn retire_guard(root: &fs::WorkspaceRoot, args: &SpliceArgs) -> Result<(), Box<ErrorBody>> {
+    if args.origin != crate::guard::Origin::Wire || args.force {
         return Ok(());
     }
-    let file = args.path.0.as_str();
-    let mut e = ErrorBody::new(ErrorCode::GuardRequired);
-    e.path = Some(args.path.clone());
-    e.message = Some(format!(
-        "retiring a pin row in {file} changes existing content with no fingerprint — a wire \
-         retire carries a premise covering the page (`if_root`, or a scoped premise at the \
-         page or an ancestor), or an explicit `force`. {} Fix: the token is the read you \
-         already did — send that read's fingerprint of {file} as the premise (MCP `put`: \
-         the read's `mint {{path}}` token as `if_fingerprint`, that path as `scope`; CLI: \
-         `mrd read {file} --json` mints one).",
-        crate::NO_PARTIAL_WRITE_CLAUSE
-    ));
-    Err(Box::new(e))
+    match crate::guard::tree_premise_covers(
+        &args.path,
+        &args.premises,
+        args.if_root.is_some(),
+        || in_hash_domain(root, &args.path),
+    )? {
+        crate::guard::TreeCover::Covered => Ok(()),
+        crate::guard::TreeCover::Unhashed => {
+            let file = args.path.0.as_str();
+            let mut e = ErrorBody::new(ErrorCode::GuardRequired);
+            e.path = Some(args.path.clone());
+            e.message = Some(format!(
+                "retiring a pin row in {file} changes existing content with no guard that sees it \
+                 change — {file} is outside the hash domain, so no root, folder or `absent` \
+                 premise sees another writer's commit, and a wire retire carries no rev slot. {} \
+                 Fix: pass `force` on the wire splice, or run \
+                 `mrd pin --retire {file} <target>#<selector>` (which sets `force`; MCP `put` \
+                 carries no `force` field).",
+                crate::NO_PARTIAL_WRITE_CLAUSE
+            ));
+            Err(Box::new(e))
+        }
+        crate::guard::TreeCover::Uncovered => {
+            let file = args.path.0.as_str();
+            let mut e = ErrorBody::new(ErrorCode::GuardRequired);
+            e.path = Some(args.path.clone());
+            e.message = Some(format!(
+                "retiring a pin row in {file} changes existing content with no fingerprint — a \
+                 wire retire carries a premise covering the page (`if_root`, or a scoped premise \
+                 at the page or an ancestor), or an explicit `force`. {} Fix: the token is the \
+                 read you already did — send that read's fingerprint of {file} as the premise \
+                 (MCP `put`: the read's `mint {{path}}` token as `if_fingerprint`, that path as \
+                 `scope`; CLI: `mrd read {file} --json` mints one).",
+                crate::NO_PARTIAL_WRITE_CLAUSE
+            ));
+            Err(Box::new(e))
+        }
+    }
 }
 
 /// Compose the pinning page's lock with one row retired (§ A.3 retire law):
@@ -5853,7 +5939,16 @@ fn locate_lock(doc: &model::Document) -> Result<Option<std::ops::Range<usize>>, 
 pub(crate) fn acquire_write_lock(
     root: &fs::WorkspaceRoot,
 ) -> Result<fs::WriteLock, Box<ErrorBody>> {
-    fs::WriteLock::acquire(root)
+    acquire_write_lock_within(root, Duration::ZERO)
+}
+
+/// [`acquire_write_lock`], waiting at most `budget` for the holder to finish:
+/// for the move door, whose plan costs a corpus read (`move.md` §8).
+pub(crate) fn acquire_write_lock_within(
+    root: &fs::WorkspaceRoot,
+    budget: Duration,
+) -> Result<fs::WriteLock, Box<ErrorBody>> {
+    fs::WriteLock::acquire_within(root, budget)
         .map(|lock| lock.timed("flock.hold.door"))
         .map_err(|e| {
             if e.kind() == ErrorKind::WouldBlock {
@@ -6383,34 +6478,6 @@ pub fn relative_respelling(root: &fs::WorkspaceRoot, path: &str) -> Option<Strin
     fs::workspace_relative(root, path)
 }
 
-/// True iff `rel` walks strictly through regular directories under `canonical`
-/// to a regular file (no `..`, no leading root, no symlink component).
-fn regular_file_without_symlinks(canonical: &FsPath, rel: &FsPath) -> bool {
-    let mut cursor = canonical.to_path_buf();
-    let mut components = rel.components().peekable();
-    if components.peek().is_none() {
-        return false;
-    }
-    while let Some(comp) = components.next() {
-        let std::path::Component::Normal(seg) = comp else {
-            return false;
-        };
-        cursor.push(seg);
-        let Ok(meta) = std::fs::symlink_metadata(&cursor) else {
-            return false;
-        };
-        let is_last = components.peek().is_none();
-        if is_last {
-            if !meta.file_type().is_file() {
-                return false;
-            }
-        } else if !meta.file_type().is_dir() {
-            return false;
-        }
-    }
-    true
-}
-
 /// Compare a write's target on disk with the memo that is about to judge a
 /// guard over it, and take an outside edit or removal into the memo. The disk
 /// is read under the memo's lock, so an event another reader applied is never
@@ -6469,12 +6536,13 @@ fn cached_domain<'a>(
 }
 
 /// Whether the bytes at `path` move the workspace fingerprint (§12.1): a
-/// member of the hash domain, reached through real directories. The tree
-/// holds no leaf at a path that runs through a symlink.
+/// member of the hash domain (including ancestor pruning), reached through
+/// real directories. The tree holds no leaf at a path that runs through a
+/// symlink or beneath a pruned directory.
 fn in_hash_domain(root: &fs::WorkspaceRoot, path: &Path) -> Result<bool, Box<ErrorBody>> {
     let rel = FsPath::new(&path.0);
     let domain = fs::domain::Domain::load(root).map_err(|e| io_refusal(e.to_string()))?;
-    Ok(domain.contains(rel) && regular_file_without_symlinks(&root.0, rel))
+    Ok(fs::tree_holds_file(root, &domain, rel))
 }
 
 /// Compare one resolved [`fs::ScopeToken`] against a caller's [`PremiseValue`].
@@ -6503,6 +6571,46 @@ fn check_scope_token(
     }
 }
 
+/// The guarded files' leaf digests, each with the identity it was read under.
+type GuardedFiles = BTreeMap<PathBuf, (fs::StatKey, [u8; 32])>;
+
+/// Read every member file a premise names, before the memo is taken. What
+/// cannot be read here is left out: the hold reads it and gives the refusal,
+/// in its place behind the wider guards.
+fn read_guarded_files(
+    root: &fs::WorkspaceRoot,
+    premises: &[crate::guard::Premise],
+) -> GuardedFiles {
+    let mut files = GuardedFiles::new();
+    let mut domain = None;
+    for scope in premises.iter().filter_map(|p| p.scope.as_deref()) {
+        if scope.is_absolute()
+            || scope
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            continue;
+        }
+        let abs = root.0.join(scope);
+        let Some(meta) = std::fs::symlink_metadata(&abs)
+            .ok()
+            .filter(std::fs::Metadata::is_file)
+        else {
+            continue;
+        };
+        let Ok(member) =
+            cached_domain(root, &mut domain).map(|dom| fs::tree_holds_file(root, dom, scope))
+        else {
+            return files;
+        };
+        if member && let Ok(bytes) = std::fs::read(&abs) {
+            let seen = (fs::StatKey::of(&meta), model::leaf_digest(&bytes));
+            files.insert(scope.to_path_buf(), seen);
+        }
+    }
+    files
+}
+
 /// Resolve a scoped premise against the resident tree for collisions/folders
 /// and against live bytes on disk for regular files (C1 Option 1: a named
 /// write checks its own file without a whole-tree observation).
@@ -6517,6 +6625,7 @@ fn resolve_live_scope_token(
     scope: &FsPath,
     loaded_domain: &mut Option<fs::domain::Domain>,
     wide: bool,
+    read: &GuardedFiles,
 ) -> Result<fs::ScopeToken, Box<ErrorBody>> {
     let cached_token = match memo.scope_token(scope) {
         Err(fs::ScopeTokenError::Unresolved(refusal)) => {
@@ -6531,14 +6640,23 @@ fn resolve_live_scope_token(
     };
     let abs = root.0.join(scope);
     match std::fs::symlink_metadata(&abs) {
+        Ok(meta) if meta.file_type().is_symlink() => Ok(fs::ScopeToken::Absent),
         Ok(meta) if meta.is_file() => {
             let dom = cached_domain(root, loaded_domain)?;
-            if !dom.contains(scope) {
+            if !fs::tree_holds_file(root, dom, scope) {
                 return Ok(fs::ScopeToken::Absent);
             }
-            let bytes = std::fs::read(&abs).map_err(|e| io_refusal(e.to_string()))?;
+            let digest = match read.get(scope) {
+                Some((key, digest)) if *key == fs::StatKey::of(&meta) => *digest,
+                _ => {
+                    #[cfg(test)]
+                    GUARDED_READS_IN_HOLD.with(|n| n.set(n.get() + 1));
+                    let bytes = std::fs::read(&abs).map_err(|e| io_refusal(e.to_string()))?;
+                    model::leaf_digest(&bytes)
+                }
+            };
             Ok(fs::ScopeToken::Token(
-                model::RootVersion::law2(dom.version()).token(model::leaf_digest(&bytes)),
+                model::RootVersion::law2(dom.version()).token(digest),
             ))
         }
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(fs::ScopeToken::Absent),
@@ -6577,12 +6695,15 @@ fn preflight_target_file_premises(
         if scope != target_fs {
             continue;
         }
-        if !std::fs::symlink_metadata(root.0.join(scope)).is_ok_and(|m| m.is_file()) {
+        let Ok(meta) = std::fs::symlink_metadata(root.0.join(scope)) else {
+            continue;
+        };
+        if !meta.is_file() && !meta.file_type().is_symlink() {
             continue;
         }
         let dom = cached_domain(root, &mut domain)?;
         let scope_str = scope.to_string_lossy();
-        let outcome = if dom.contains(scope) {
+        let outcome = if fs::tree_holds_file(root, dom, scope) {
             fs::ScopeToken::Token(
                 model::RootVersion::law2(dom.version()).token(model::leaf_digest(target_bytes)),
             )
@@ -6612,6 +6733,7 @@ fn premise_guard(
     premises: &[crate::guard::Premise],
     head: &Root,
     wide: bool,
+    read: &GuardedFiles,
 ) -> Result<(), Box<ErrorBody>> {
     if premises.is_empty() {
         return Ok(());
@@ -6663,7 +6785,7 @@ fn premise_guard(
                     return Err(scope_unresolved(&scope_str));
                 }
                 let outcome =
-                    resolve_live_scope_token(root, memo, scope, &mut loaded_domain, wide)?;
+                    resolve_live_scope_token(root, memo, scope, &mut loaded_domain, wide, read)?;
                 check_scope_token(&scope_str, outcome, &premise.value)?;
             }
         }
@@ -8478,6 +8600,9 @@ fn verdict_to_wire(
 #[derive(Debug, Clone)]
 pub struct CommitRequest {
     pub content_path: String,
+    /// The page's text the batch was planned on. An engine edit is a byte span
+    /// of it, so any other text refuses `write_conflict`.
+    pub planned_on: Arc<String>,
     pub batch: model::SpliceRequest,
     pub receipt: Option<(String, model::ReceiptAppend)>,
     pub actor: Option<String>,
@@ -8520,6 +8645,22 @@ pub enum CommitError {
     Io(std::io::Error),
 }
 
+/// Load the page a batch is about to land on, if it is still the text the
+/// batch was planned on.
+fn load_planned(
+    root: &fs::WorkspaceRoot,
+    path: &str,
+    planned_on: &str,
+) -> std::io::Result<model::Document> {
+    let path = FsPath::new(path);
+    let live = fs::load(root, path)?;
+    if live.raw.as_str() == planned_on {
+        Ok(live)
+    } else {
+        Err(fs::write_conflict(path))
+    }
+}
+
 /// Commit one batch and return its Delta (§7.1: one Delta = one batch = one
 /// root advance). The frame's `seq` comes from the [`crate::seq::SeqSink`],
 /// allocated here — after `root_after` is folded and while the caller's write
@@ -8549,7 +8690,8 @@ fn commit_batch<'s>(
     // to disagree with.
     let root = flock.root();
     // Pre-state: the documents the batch validates against.
-    let before_content = fs::load(root, FsPath::new(&req.content_path)).map_err(CommitError::Io)?;
+    let before_content =
+        load_planned(root, &req.content_path, &req.planned_on).map_err(CommitError::Io)?;
     let before_receipt = match &req.receipt {
         Some((rp, _)) => load_optional(root, rp)?,
         None => None,
