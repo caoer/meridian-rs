@@ -28,8 +28,8 @@ use std::collections::BTreeMap;
 use fs::WorkspaceRoot;
 
 pub use layer0::{
-    ClaimFinding, GREY_CANNOT_ASSESS, LockObject, OrphanedBlob, PinClass, PinPlane, PinRow,
-    WRITE_HISTORY_NOT_ASSESSED, claims_realised, lock_objects, pin_plane,
+    ClaimFinding, GREY_CANNOT_ASSESS, LiveSource, LockObject, OrphanedBlob, PinClass, PinPlane,
+    PinRow, WRITE_HISTORY_NOT_ASSESSED, claims_realised, lock_objects, pin_plane, pin_plane_with,
 };
 // Layer 1 exports no armed-input or fault type of its own: the input is
 // `policy::ArmedRule` and a fault is `policy::ArmedFault::Unevaluable`.
@@ -197,9 +197,22 @@ pub fn core_of(
     pins: &[PinRow],
     mounted: &BTreeMap<addr::MountName, std::path::PathBuf>,
 ) -> CoreReport {
+    core_of_with(root, objects, pins, mounted, LiveSource::Worktree)
+}
+
+/// As [`core_of`], choosing where the ambient root's orphan check reads each
+/// non-`HEAD` target's live blob oid (`ambient_live`).
+#[must_use]
+pub fn core_of_with(
+    root: &WorkspaceRoot,
+    objects: &[LockObject],
+    pins: &[PinRow],
+    mounted: &BTreeMap<addr::MountName, std::path::PathBuf>,
+    ambient_live: LiveSource,
+) -> CoreReport {
     CoreReport {
         drifted_claims: Vec::new(),
-        pins: pin_plane(root, objects, pins, mounted),
+        pins: pin_plane_with(root, objects, pins, mounted, ambient_live),
         orphans: Vec::new(),
     }
 }

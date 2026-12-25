@@ -185,16 +185,30 @@ impl WriteCacheHandle<'_> {
 
     /// [`DoorFeed::refresh`], called right before the write flock.
     fn refresh(&self, guards: Guards<'_>) -> Result<(), Box<ErrorBody>> {
+        self.refresh_with_sql(guards, false)
+    }
+
+    /// [`Self::refresh`], forcing a wide feed refresh when middleware ran
+    /// `ctx.sql` (`used_sql == true`), even if the caller passed
+    /// `if_root: None` and empty or file-only premises. This arms
+    /// `DoorPlane::guard_feed` so `door.hold` drains queued `WorkspaceFeed`
+    /// events and checks `pending_losses` before `sql_head` is compared
+    /// against `memo.overlay_root()`, while keeping `door.hold` on the
+    /// caller's `guards` so drift retries instead of refusing `RootMismatch`.
+    fn refresh_with_sql(&self, guards: Guards<'_>, used_sql: bool) -> Result<(), Box<ErrorBody>> {
         self.check_deadline()?;
-        if let Some(feed) = self.feed
-            && !guards.is_empty()
-        {
-            self.check_deadline()?;
-            self.wide.set(
-                feed.refresh(guards.if_root, guards.premises)
-                    .map_err(|e| door_memo_refusal(&e))?,
-            );
-            self.check_deadline()?;
+        if let Some(feed) = self.feed {
+            if !guards.is_empty() || used_sql {
+                self.check_deadline()?;
+                let sql_wide_root = used_sql.then(|| Root(String::new()));
+                self.wide.set(
+                    feed.refresh(guards.if_root.or(sql_wide_root.as_ref()), guards.premises)
+                        .map_err(|e| door_memo_refusal(&e))?,
+                );
+                self.check_deadline()?;
+            } else {
+                self.wide.set(false);
+            }
         }
         Ok(())
     }
@@ -1799,7 +1813,7 @@ fn splice_commit_only_lock(
         #[cfg(test)]
         run_before_commit_lock();
 
-        door.refresh(guards)?;
+        door.refresh_with_sql(guards, mw.used_sql)?;
         // ── Commit instant (tree flock held only from here to return/retry) ──
         let flock = acquire_write_lock(root)?;
         let root_before = observed_root(root, door)?;
@@ -1865,15 +1879,24 @@ fn splice_commit_only_lock(
 
         // C1 Unit 6 bounded re-validation at commit:
         // - If middleware ran `ctx.sql` (whole-tree read), the evaluation
-        //   holds ONLY while `root_before == mw.sql_head`.
+        //   holds ONLY while the live hold head (`memo.overlay_root()`) still
+        //   equals `mw.sql_head` (not pre-hold `root_before`, which misses
+        //   changes absorbed while waiting for `door.hold`).
         // - Regardless of `used_sql`, any file read via `ctx.read`, any
         //   secondary member edited by a rule, and any birth path must still
         //   match their pre-lock state.
         // On drift, drop the flock and staged temps, then re-evaluate outside
         // the lock up to `MAX_MW_RETRIES` times.
         let mut drift_path: Option<Path> = None;
-        if mw.used_sql && mw.sql_head.as_ref() != Some(&root_before) {
-            drift_path = Some(args.path.clone());
+        if mw.used_sql {
+            let live_head = Root(
+                memo.overlay_root()
+                    .map_err(|e| io_refusal(e.to_string()))?
+                    .0,
+            );
+            if mw.sql_head.as_ref() != Some(&live_head) {
+                drift_path = Some(args.path.clone());
+            }
         }
         if drift_path.is_none() {
             for (rel, expected) in &mw.read_files {
@@ -4530,7 +4553,7 @@ pub fn create_until(
                 .map_err(|e| io_to_wire(&e))?
         };
 
-        door.refresh(guards)?;
+        door.refresh_with_sql(guards, birth_mw.used_sql)?;
         // ── Commit instant (tree flock held only from here to return/retry) ──
         let flock = acquire_write_lock(root)?;
         let root_before = observed_root(root, &door)?;
@@ -4539,8 +4562,15 @@ pub fn create_until(
         let mut memo = door.hold(root, guards, &[&args.path])?;
 
         let mut drift_path: Option<Path> = None;
-        if birth_mw.used_sql && birth_mw.sql_head.as_ref() != Some(&root_before) {
-            drift_path = Some(args.path.clone());
+        if birth_mw.used_sql {
+            let live_head = Root(
+                memo.overlay_root()
+                    .map_err(|e| io_refusal(e.to_string()))?
+                    .0,
+            );
+            if birth_mw.sql_head.as_ref() != Some(&live_head) {
+                drift_path = Some(args.path.clone());
+            }
         }
         if drift_path.is_none() && !birth_mw.read_files.is_empty() {
             let drift = timing::op::phase("write.drift");
@@ -13447,6 +13477,378 @@ mod c1_unit6_rule_before_lock_tests {
             err.path,
             Some(Path("receipts/2026-07-18.md".into())),
             "attach_receipt conflict must name receipt path, not notes/plan.md: {err:?}"
+        );
+        assert_no_tmp_litter(dir.path());
+    }
+
+    /// Round 5 row 10 (`crates/wire-serve/src/write.rs`): when a `ctx.sql`
+    /// middleware rule evaluates on `head0`, and the resident memo advances to
+    /// `head1` AFTER `observed_root` captured `root_before == head0` but BEFORE
+    /// `door.hold` acquires the memo, `splice` must detect drift against the
+    /// hold's live `memo.overlay_root()` and retry middleware instead of
+    /// committing the stale `head0` evaluation.
+    #[test]
+    fn ctx_sql_splice_retries_when_memo_moves_after_observed_root() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+        write_page(&root, "tasks/a.md", "---\nstatus: open\n---\n# A\n");
+        write_page(&root, "tasks/b.md", "---\nstatus: open\n---\n# B\n");
+        arm_mw(
+            &root,
+            "000-r5-row10-splice",
+            "tasks/a.md",
+            "def middleware(ctx):\n    rows = ctx.sql(\"SELECT 1 AS n\")\n    set_field(path = ctx.after.path, key = \"seen\", value = str(rows[0][\"n\"]))\n",
+        );
+
+        let (cache, head0) = seed_cache(&root);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let world = HookSqlWorld {
+            cache: Arc::clone(&cache),
+            attempts: Arc::clone(&attempts),
+            on_query: Arc::new(|attempt, _head| i64::try_from(attempt).unwrap_or(0)),
+        };
+
+        let cache_hook = Arc::clone(&cache);
+        let b_abs = root.0.join("tasks/b.md");
+        super::before_memo_hold(move || {
+            let moved = "---\nstatus: moved-in-hold\n---\n# B\n";
+            std::fs::write(&b_abs, moved).expect("write moved b");
+            cache_hook
+                .lock()
+                .unwrap()
+                .absorb_leaf(
+                    std::path::Path::new("tasks/b.md"),
+                    model::leaf_digest(moved.as_bytes()),
+                )
+                .expect("absorb b");
+        });
+
+        let observe = || cache.lock().unwrap().overlay_root();
+        let out = splice(
+            &root,
+            None,
+            &status_splice("tasks/a.md", "review"),
+            &[],
+            Some(ResidentDoor {
+                cache: &cache,
+                observe: &observe,
+                sql_world: Some(&world),
+                feed: None,
+            }),
+        )
+        .expect("splice retries middleware against moved memo and commits");
+
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            2,
+            "middleware must re-evaluate after memo moved between observed_root and door.hold"
+        );
+        let delta = out.committed.expect("delta").delta;
+        assert_ne!(delta.root_before, head0, "must commit on post-move head");
+        let a_bytes = std::fs::read_to_string(dir.path().join("tasks/a.md")).unwrap();
+        assert!(
+            a_bytes.contains("seen: \"1\"") || a_bytes.contains("seen: 1"),
+            "must land retry attempt's ctx.sql output: {a_bytes}"
+        );
+        assert_no_tmp_litter(dir.path());
+    }
+
+    /// Round 5 row 10 (`crates/wire-serve/src/write.rs`): same hold-head drift
+    /// check for `create_with_cache` when birth middleware runs `ctx.sql`.
+    #[test]
+    fn ctx_sql_create_retries_when_memo_moves_after_observed_root() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+        write_page(&root, "tasks/b.md", "---\nstatus: open\n---\n# B\n");
+        arm_mw(
+            &root,
+            "000-r5-row10-create",
+            "tasks/born.md",
+            "def middleware(ctx):\n    rows = ctx.sql(\"SELECT 1 AS n\")\n    set_field(path = ctx.after.path, key = \"seen\", value = str(rows[0][\"n\"]))\n",
+        );
+
+        let (cache, head0) = seed_cache(&root);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let world = HookSqlWorld {
+            cache: Arc::clone(&cache),
+            attempts: Arc::clone(&attempts),
+            on_query: Arc::new(|attempt, _head| i64::try_from(attempt).unwrap_or(0)),
+        };
+
+        let cache_hook = Arc::clone(&cache);
+        let b_abs = root.0.join("tasks/b.md");
+        super::before_memo_hold(move || {
+            let moved = "---\nstatus: moved-in-hold\n---\n# B\n";
+            std::fs::write(&b_abs, moved).expect("write moved b");
+            cache_hook
+                .lock()
+                .unwrap()
+                .absorb_leaf(
+                    std::path::Path::new("tasks/b.md"),
+                    model::leaf_digest(moved.as_bytes()),
+                )
+                .expect("absorb b");
+        });
+
+        let observe = || cache.lock().unwrap().overlay_root();
+        let birth = super::CreateArgs {
+            id: None,
+            path: Path("tasks/born.md".into()),
+            body: "---\nstatus: open\n---\n# Born\n".into(),
+            actor: Some("agent:test".into()),
+            now: Some("2026-12-25T10:00:00Z".into()),
+            if_root: None,
+            dry: false,
+            fields: BTreeMap::default(),
+            props: BTreeMap::default(),
+        };
+        let out = super::create_with_cache(
+            &root,
+            None,
+            &birth,
+            &[],
+            Some(ResidentDoor {
+                cache: &cache,
+                observe: &observe,
+                sql_world: Some(&world),
+                feed: None,
+            }),
+        )
+        .expect("create retries birth middleware against moved memo and commits");
+
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            2,
+            "birth middleware must re-evaluate after memo moved between observed_root and door.hold"
+        );
+        let delta = out.committed.expect("delta").delta;
+        assert_ne!(delta.root_before, head0, "must commit on post-move head");
+        let born_bytes = std::fs::read_to_string(dir.path().join("tasks/born.md")).unwrap();
+        assert!(
+            born_bytes.contains("seen: \"1\"") || born_bytes.contains("seen: 1"),
+            "must land retry attempt's ctx.sql output: {born_bytes}"
+        );
+        assert_no_tmp_litter(dir.path());
+    }
+
+    /// Models `DoorPlane`'s `guard_feed` contract (`crates/registry/src/ring.rs`):
+    /// `refresh` arms `guard_feed` ONLY when a wide guard is supplied
+    /// (`if_root.is_some()` or a non-file premise), and `lock` drains queued
+    /// `WorkspaceFeed` events into the memo ONLY when `guard_feed` was armed.
+    struct GuardFeedGatedFeed {
+        root: fs::WorkspaceRoot,
+        guard_feed_armed: AtomicBool,
+        queued_change: Mutex<Option<(std::path::PathBuf, [u8; 32])>>,
+    }
+
+    impl super::DoorFeed for GuardFeedGatedFeed {
+        fn refresh(
+            &self,
+            if_root: Option<&Root>,
+            premises: &[crate::guard::Premise],
+        ) -> std::io::Result<bool> {
+            let wide = if_root.is_some()
+                || premises.iter().any(|p| {
+                    let Some(scope) = &p.scope else {
+                        return true;
+                    };
+                    match std::fs::symlink_metadata(self.root.0.join(scope)) {
+                        Ok(meta) => !meta.is_file(),
+                        Err(e) => {
+                            e.kind() != std::io::ErrorKind::NotFound
+                                || scope.extension().is_none_or(|ext| ext != "md")
+                        }
+                    }
+                });
+            if wide {
+                self.guard_feed_armed.store(true, Ordering::SeqCst);
+            }
+            Ok(wide)
+        }
+
+        fn lock<'c>(
+            &self,
+            cache: &'c WriteCache,
+            budget: std::time::Duration,
+        ) -> std::io::Result<fs::MemoGuard<'c, fs::DomainCache>> {
+            let mut memo = fs::lock_within(cache, Some(budget))?;
+            if self.guard_feed_armed.load(Ordering::SeqCst)
+                && let Some((rel, digest)) = self.queued_change.lock().unwrap().take()
+            {
+                memo.absorb_leaf(&rel, digest)?;
+            }
+            Ok(memo)
+        }
+    }
+
+    /// PR #655 review P1: `splice_commit_only_lock` with `mw.used_sql == true`
+    /// and `if_root: None` (empty or file-only caller premises) must still
+    /// request a wide `door.refresh` so `DoorPlane` arms `guard_feed` and
+    /// drains queued `WorkspaceFeed` events during `door.hold`, retrying
+    /// middleware instead of admitting a stale `ctx.sql` commit (and without
+    /// turning the caller's guardless write into `RootMismatch`).
+    #[test]
+    fn ctx_sql_splice_arms_wide_feed_refresh_without_wide_caller_guards() {
+        for with_file_premise in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+            write_page(&root, "tasks/a.md", "---\nstatus: open\n---\n# A\n");
+            write_page(&root, "tasks/b.md", "---\nstatus: open\n---\n# B\n");
+            write_page(&root, "tasks/c.md", "---\nstatus: open\n---\n# C\n");
+            arm_mw(
+                &root,
+                "000-pr655-p1-splice",
+                "tasks/a.md",
+                "def middleware(ctx):\n    rows = ctx.sql(\"SELECT 1 AS n\")\n    set_field(path = ctx.after.path, key = \"seen\", value = str(rows[0][\"n\"]))\n",
+            );
+
+            let (cache, head0) = seed_cache(&root);
+            let c_tok = match cache
+                .lock()
+                .unwrap()
+                .scope_token(std::path::Path::new("tasks/c.md"))
+                .expect("c token")
+            {
+                fs::ScopeToken::Token(tok) => tok.0,
+                fs::ScopeToken::Absent => panic!("tasks/c.md token missing"),
+            };
+
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let world = HookSqlWorld {
+                cache: Arc::clone(&cache),
+                attempts: Arc::clone(&attempts),
+                on_query: Arc::new(|attempt, _head| i64::try_from(attempt).unwrap_or(0)),
+            };
+
+            let moved = "---\nstatus: queued-event\n---\n# B\n";
+            std::fs::write(root.0.join("tasks/b.md"), moved).expect("write moved b");
+            let feed = GuardFeedGatedFeed {
+                root: root.clone(),
+                guard_feed_armed: AtomicBool::new(false),
+                queued_change: Mutex::new(Some((
+                    std::path::PathBuf::from("tasks/b.md"),
+                    model::leaf_digest(moved.as_bytes()),
+                ))),
+            };
+
+            let mut splice_args = status_splice("tasks/a.md", "review");
+            if with_file_premise {
+                splice_args.premises.push(crate::guard::Premise {
+                    scope: Some(std::path::PathBuf::from("tasks/c.md")),
+                    value: crate::guard::PremiseValue::Token(c_tok),
+                });
+            }
+
+            let observe = || cache.lock().unwrap().overlay_root();
+            let out = splice(
+                &root,
+                None,
+                &splice_args,
+                &[],
+                Some(ResidentDoor {
+                    cache: &cache,
+                    observe: &observe,
+                    sql_world: Some(&world),
+                    feed: Some(&feed),
+                }),
+            )
+            .expect("splice with ctx.sql must retry on drained feed event, not fail");
+
+            assert!(
+                feed.guard_feed_armed.load(Ordering::SeqCst),
+                "with_file_premise={with_file_premise}: ctx.sql must arm wide feed refresh"
+            );
+            assert_eq!(
+                attempts.load(Ordering::SeqCst),
+                2,
+                "with_file_premise={with_file_premise}: must re-evaluate ctx.sql after hold drained queued event"
+            );
+            let delta = out.committed.expect("delta").delta;
+            assert_ne!(delta.root_before, head0, "must commit on post-drain head");
+            let a_bytes = std::fs::read_to_string(dir.path().join("tasks/a.md")).unwrap();
+            assert!(
+                a_bytes.contains("seen: \"1\"") || a_bytes.contains("seen: 1"),
+                "must land retry attempt's ctx.sql output: {a_bytes}"
+            );
+            assert_no_tmp_litter(dir.path());
+        }
+    }
+
+    /// PR #655 review P1: `create_with_cache` with `birth_mw.used_sql == true`
+    /// and `if_root: None` must likewise request a wide `door.refresh` so
+    /// `DoorPlane` arms `guard_feed` and drains queued events during `door.hold`.
+    #[test]
+    fn ctx_sql_create_arms_wide_feed_refresh_without_wide_caller_guards() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+        write_page(&root, "tasks/b.md", "---\nstatus: open\n---\n# B\n");
+        arm_mw(
+            &root,
+            "000-pr655-p1-create",
+            "tasks/born.md",
+            "def middleware(ctx):\n    rows = ctx.sql(\"SELECT 1 AS n\")\n    set_field(path = ctx.after.path, key = \"seen\", value = str(rows[0][\"n\"]))\n",
+        );
+
+        let (cache, head0) = seed_cache(&root);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let world = HookSqlWorld {
+            cache: Arc::clone(&cache),
+            attempts: Arc::clone(&attempts),
+            on_query: Arc::new(|attempt, _head| i64::try_from(attempt).unwrap_or(0)),
+        };
+
+        let moved = "---\nstatus: queued-event\n---\n# B\n";
+        std::fs::write(root.0.join("tasks/b.md"), moved).expect("write moved b");
+        let feed = GuardFeedGatedFeed {
+            root: root.clone(),
+            guard_feed_armed: AtomicBool::new(false),
+            queued_change: Mutex::new(Some((
+                std::path::PathBuf::from("tasks/b.md"),
+                model::leaf_digest(moved.as_bytes()),
+            ))),
+        };
+
+        let observe = || cache.lock().unwrap().overlay_root();
+        let birth = super::CreateArgs {
+            id: None,
+            path: Path("tasks/born.md".into()),
+            body: "---\nstatus: open\n---\n# Born\n".into(),
+            actor: Some("agent:test".into()),
+            now: Some("2026-12-25T10:00:00Z".into()),
+            if_root: None,
+            dry: false,
+            fields: BTreeMap::default(),
+            props: BTreeMap::default(),
+        };
+        let out = super::create_with_cache(
+            &root,
+            None,
+            &birth,
+            &[],
+            Some(ResidentDoor {
+                cache: &cache,
+                observe: &observe,
+                sql_world: Some(&world),
+                feed: Some(&feed),
+            }),
+        )
+        .expect("create with ctx.sql must retry on drained feed event");
+
+        assert!(
+            feed.guard_feed_armed.load(Ordering::SeqCst),
+            "birth ctx.sql must arm wide feed refresh"
+        );
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            2,
+            "birth middleware must re-evaluate after hold drained queued event"
+        );
+        let delta = out.committed.expect("delta").delta;
+        assert_ne!(delta.root_before, head0, "must commit on post-drain head");
+        let born_bytes = std::fs::read_to_string(dir.path().join("tasks/born.md")).unwrap();
+        assert!(
+            born_bytes.contains("seen: \"1\"") || born_bytes.contains("seen: 1"),
+            "must land retry attempt's ctx.sql output: {born_bytes}"
         );
         assert_no_tmp_litter(dir.path());
     }
