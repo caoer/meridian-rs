@@ -1411,6 +1411,28 @@ fn trust_context_with(
     }
 }
 
+/// A memo's directory listings as [`DomainCache::kept_listings`] took them,
+/// not yet opened for a walk.
+#[derive(Debug)]
+pub struct KeptListings {
+    dirs: DirMemo,
+    calibration: Option<stable::Calibration>,
+}
+
+impl KeptListings {
+    /// Capture the watermark the walk about to start trusts these listings
+    /// under. It writes the probe file, and may calibrate, so it is called
+    /// with no lock held; a memo that has listed nothing writes nothing.
+    #[must_use]
+    pub fn open(mut self, root: &WorkspaceRoot) -> Listings {
+        if self.dirs.iter().next().is_none() {
+            return Listings::none();
+        }
+        let trust = trust_context_with(root, &mut self.calibration);
+        Listings::new(self.dirs, trust)
+    }
+}
+
 /// Snapshot taken under `Mutex<DomainCache>` in `O(1)` before an unlocked
 /// floor sweep (zero disk I/O, zero map cloning under the mutex).
 #[derive(Debug)]
@@ -2533,7 +2555,8 @@ impl DomainCache {
             files.append(&mut dir_files);
             offenders.append(&mut dir_offenders);
         }
-        Ok((files, offenders, scan.dirs, scan.enumerated))
+        let dirs = scan.dirs.into_iter().collect();
+        Ok((files, offenders, dirs, scan.enumerated))
     }
 
     /// How many directories this memo has ENUMERATED (`read_dir`) over its
@@ -2633,9 +2656,14 @@ impl DomainCache {
     /// The directory listings this memo keeps, for a walk of a plane beside it
     /// (`base-projection.md` §7). They are evidence, checked per directory by
     /// the walk that uses them, so they may be taken at any time and are never
-    /// stale to it. One watermark write, no walk.
-    pub fn kept_listings(&mut self, root: &WorkspaceRoot) -> Listings {
-        Listings::new(self.dirs.clone(), self.trust_context(root))
+    /// stale to it. `O(1)`, zero disk I/O: [`KeptListings::open`] captures the
+    /// watermark once the memo is released.
+    #[must_use]
+    pub fn kept_listings(&self) -> KeptListings {
+        KeptListings {
+            dirs: self.dirs.clone(),
+            calibration: self.calibration.clone(),
+        }
     }
 
     /// What the push plane's backstop (merkle-spec §6.7, detect row) compares
@@ -7019,6 +7047,14 @@ impl PreparedBaseline {
     #[must_use]
     pub fn identity(&self, path: &str) -> Option<model::bytes::ByteIdentity> {
         self.0.get(path).map(|entry| entry.identity)
+    }
+
+    /// Hold `path` as `other` does: its handle, no bytes. Without effect when
+    /// `other` lacks it.
+    pub fn share(&mut self, other: &Self, path: &str) {
+        if let Some(entry) = other.0.get(path) {
+            self.0.insert(path.to_owned(), entry.clone());
+        }
     }
 
     /// Lease one retained member's bytes from this prepared/cloned set without
