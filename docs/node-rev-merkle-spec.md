@@ -640,6 +640,14 @@ engine-side.
   leaves the set gets one more look, for what changed before its watch armed.
   A directory inside an unwatched one that newly refuses to be listed is a
   missed-event.
+  - *A departure is older than the disk.* When a removal or a rename away is
+    read, its path can hold a directory again that an earlier step armed: an
+    exchange of two directories names one of them as arrived first and as
+    departed after, and an overflow loses the create behind a removal. So the
+    disk decides. A watch that is still the kernel's watch on the directory at
+    the path stays, with the records under it. Any other goes, and a directory
+    there now is armed and enumerated as a re-armed one, ahead of the events of
+    the same step.
   - *Cost.* One listing per directory and one `stat` per file under the
     unwatched directories, per barrier, plus the bytes of each file that
     changed since the last look or is younger than 2 s. It
