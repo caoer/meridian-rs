@@ -1438,6 +1438,12 @@ fn status_residency_renders_non_inotify_and_multiple_degraded_watchers() {
     let doc: serde_json::Value =
         serde_json::from_str(&stdout(&sb.run(&ws, &["status", "--residency", "--json"])))
             .expect("json");
-    assert_eq!(doc["residency"]["watchers"]["state"], serde_json::json!("degraded"));
-    assert_eq!(doc["residency"]["watchers"]["watches"], serde_json::json!(225_000));
+    assert_eq!(
+        doc["residency"]["watchers"]["state"],
+        serde_json::json!("degraded")
+    );
+    assert_eq!(
+        doc["residency"]["watchers"]["watches"],
+        serde_json::json!(225_000)
+    );
 }
