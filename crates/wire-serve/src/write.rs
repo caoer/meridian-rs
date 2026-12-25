@@ -3875,6 +3875,11 @@ pub fn create_with_cache(
             });
         }
 
+        // Prune abandoned move journals whose OLD vanished before this birth
+        // lands, so recreating an externally deleted OLD cannot inherit a stale
+        // recovery journal (`move.md` §9). O(1) stat no-op when absent.
+        crate::relocate::prune_stale_move_journals(root);
+
         // The if_absent CAS lives at the disk edge: an occupied path is
         // `AlreadyExists`, mapped to `cas_mismatch{expected:absent,
         // actual:occupant-rev}` (row 13, recovery refresh).
@@ -4199,6 +4204,9 @@ pub fn remove_with_guard(
         ));
     }
     fs::remove_file(root, fs_path).map_err(|e| io_to_wire(&e))?;
+    // Prune any move journal whose OLD was this unlinked file (`move.md` §9).
+    // O(1) stat no-op when `.meridian/move-journal` does not exist.
+    crate::relocate::prune_stale_move_journals(root);
     // Death lands through the overlay, never a second observe.
     overlay_unlinked(&mut memo, &args.path.0)?;
     let (root_after, publish) = close_hold(memo, seq)?;
