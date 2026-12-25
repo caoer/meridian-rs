@@ -86,6 +86,11 @@ fn overlaid_root(
 }
 
 impl DeltaSink for RingSink<'_> {
+    fn preparing(&self, root: &fs::WorkspaceRoot) -> std::io::Result<()> {
+        let cache = self.cache(root)?;
+        DoorPlane::new(self.registry, root, &self.ring, cache).seed()
+    }
+
     fn opening(&self, root: &fs::WorkspaceRoot) -> std::io::Result<model::MerkleRoot> {
         let cache = self.cache(root)?;
         DoorPlane::new(self.registry, root, &self.ring, cache).observe()

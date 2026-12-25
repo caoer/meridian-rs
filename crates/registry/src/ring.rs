@@ -509,10 +509,12 @@ impl WorkspaceRing {
                     io_error_body(&e)
                 }
             })?;
+        // The observation above is the pass; under the flock only what a
+        // healthy feed delivered since is added. An unvouched probe leaves the
+        // memo at that pass and at the doors' own commits after it.
         for _ in 0..3 {
-            registry
-                .door_observation(&ws_root.0, &cache, rem())
-                .map_err(|e| io_error_body(&e))?;
+            let _ =
+                registry.door_observation_vouched(&ws_root.0, &cache, DETECT_CADENCE.min(rem()));
             let seen = memo_observation(&cache)?;
             let emitted = self.reconcile_seen(ws_root, &seen)?;
             if self.state().watch.root() == Some(&seen.root) {
@@ -1352,8 +1354,7 @@ impl WorkspaceRing {
     ///
     /// # Errors
     /// `WouldBlock` when the memo lock stayed held for the door's budget, or
-    /// an I/O failure seeding a memo that holds no observation. No byte has
-    /// landed.
+    /// when the memo holds no observation. No byte has landed.
     fn settle(
         &self,
         ws_root: &fs::WorkspaceRoot,
@@ -1384,10 +1385,11 @@ impl WorkspaceRing {
                     return Err(std::io::ErrorKind::WouldBlock.into());
                 }
             }
-            let head = match memo.overlay_root() {
-                Ok(root) => root,
-                Err(_) => memo.root(ws_root)?,
-            };
+            // Seeding a memo that holds no observation walks and hashes the
+            // tree: [`DoorPlane::seed`] does it before the flock, never here.
+            let head = memo
+                .overlay_root()
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::WouldBlock, e))?;
             memo.mark_overlay_moves();
             let behind_raw = (!already_deferred
                 && baseline.as_ref().is_some_and(|(root, scope)| {
@@ -1513,16 +1515,44 @@ impl<'a> DoorPlane<'a> {
                 }
             });
         if broad {
-            // Observation has two waits, the cookie and the memo.
-            let timeout = deadline.map_or(crate::registry::DOOR_COOKIE_TIMEOUT, |end| {
+            return self.refreshed();
+        }
+        self.seed()?;
+        Ok(self)
+    }
+
+    /// The whole tree observed now, outside the flock, by a vouch or the
+    /// floor. The step under the flock then settles what the feed has
+    /// delivered since, and refuses when it lost events in between.
+    pub(crate) fn refreshed(mut self) -> std::io::Result<Self> {
+        self.observe_unlocked()?;
+        self.guard_feed = self.registry.live_feed(&self.ws_root.0);
+        Ok(self)
+    }
+
+    /// Give a memo that holds no observation its first one, outside the
+    /// flock: it walks and hashes the tree. O(1) on any other memo.
+    pub(crate) fn seed(&self) -> std::io::Result<()> {
+        let seeded = fs::lock_within(self.cache, Some(door_budget(self.deadline)))?
+            .overlay_scope()
+            .is_ok();
+        if seeded {
+            return Ok(());
+        }
+        self.observe_unlocked()
+    }
+
+    fn observe_unlocked(&self) -> std::io::Result<()> {
+        // Observation has two waits, the cookie and the memo.
+        let timeout = self
+            .deadline
+            .map_or(crate::registry::DOOR_COOKIE_TIMEOUT, |end| {
                 crate::registry::DOOR_COOKIE_TIMEOUT
                     .min(end.saturating_duration_since(Instant::now()) / 2)
             });
-            self.registry
-                .door_observation(&self.ws_root.0, self.cache, timeout)?;
-            self.guard_feed = self.registry.live_feed(&self.ws_root.0);
-        }
-        Ok(self)
+        self.registry
+            .door_observation(&self.ws_root.0, self.cache, timeout)?;
+        Ok(())
     }
 
     /// The run/script/birth plane's delta-mint bracket opening: tries a
@@ -1562,8 +1592,8 @@ impl<'a> DoorPlane<'a> {
     /// The write door's commit-instant chain head (C1 Option 1, SA R2714):
     /// reads the workspace's current chain head from the resident memo without
     /// running a whole-tree `door_observation`, cookie barrier, or disk sweep
-    /// — even when the feed is untrusted. Only on a cold memo with no baseline
-    /// yet does it seed the baseline once via `memo.root()`.
+    /// — even when the feed is untrusted. A memo with no observation yet is
+    /// [`Self::seed`]'s, before the flock.
     ///
     /// Settles a primed watcher baseline onto the memo when an earlier read
     /// already moved the memo past the baseline, and starts the overlay
@@ -1572,7 +1602,7 @@ impl<'a> DoorPlane<'a> {
     ///
     /// # Errors
     /// `WouldBlock` when the memo lock stayed held for the door's budget, or
-    /// an I/O failure seeding a cold baseline.
+    /// when the memo holds no observation.
     pub(crate) fn chain_head(&self) -> std::io::Result<model::MerkleRoot> {
         let phase = timing::op::phase("write.head");
         #[cfg(test)]
@@ -2266,6 +2296,61 @@ mod tests {
             "DoorPlane::observe must never run a full-corpus floor sweep under .meridian/write.lock when cookie is unproven"
         );
         assert_eq!(head.0, expected_head.0);
+    }
+
+    /// Merkle-spec §6.8: the first observation of a memo is made before the
+    /// flock, so the step under it refuses an unobserved memo and never walks.
+    #[test]
+    fn the_step_under_the_flock_never_seeds_a_memo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = workspace(tmp.path(), &[("a.md", "# A\n"), ("b.md", "# B\n")]);
+        let reg = registry_in(tmp.path());
+        let ring = WorkspaceRing::new(&ws);
+        let cache = reg.domain_cache(&ws.0);
+        *cache.lock().unwrap() = fs::DomainCache::new();
+        let plane = DoorPlane::new(&reg, &ws, &ring, &cache);
+
+        let err = plane.chain_head().expect_err("nothing observed yet");
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(cache.lock().unwrap().sweeps(), 0);
+
+        let plane = plane.prepare_guards(None, &[], None).unwrap();
+        let seeded = cache.lock().unwrap().sweeps();
+        assert_eq!(seeded, 1, "a door's preparation seeds the memo");
+        assert_eq!(plane.chain_head().unwrap().0, disk_root(&ws).0);
+        assert_eq!(cache.lock().unwrap().sweeps(), seeded);
+    }
+
+    /// `docs/wire-contract.md` §A.3: the flush before a handover tells what is
+    /// on disk after one pass over the tree, and that pass is the one ahead of
+    /// `.meridian/write.lock`.
+    #[test]
+    fn a_handover_flush_on_an_unvouched_feed_walks_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = workspace(tmp.path(), &[("a.md", "# A\n"), ("b.md", "# B\n")]);
+        let reg = registry_in(tmp.path());
+        let ring = WorkspaceRing::new(&ws);
+        ring.prime(&ws, &reg).unwrap();
+        let blocker = ws.0.join(crate::feed::COOKIE_DIR);
+        let _ = std::fs::remove_dir_all(&blocker);
+        std::fs::create_dir_all(blocker.parent().unwrap()).unwrap();
+        std::fs::write(&blocker, "").unwrap();
+        write(&ws.0, "a.md", "# A edited before the handover\n");
+        let cache = reg.domain_cache(&ws.0);
+        let before = cache.lock().unwrap().sweeps();
+        let seq = ring.seq();
+
+        assert!(
+            ring.flush_detect(&ws, &reg, Duration::from_secs(10))
+                .unwrap()
+        );
+        assert_eq!(cache.lock().unwrap().sweeps(), before + 1);
+        let frames = ring.frames_after(seq);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(
+            told(&frames[0]),
+            [("a.md".to_owned(), wire::FileChange::Modified)]
+        );
     }
 
     #[test]

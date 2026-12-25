@@ -170,6 +170,16 @@ impl ApplyRequest<'_> {
 /// the plane stays free of the wire graph; the one production implementor is
 /// the registry's ring sink.
 pub trait DeltaSink: std::fmt::Debug {
+    /// A batch is about to take the workspace flock for [`Self::opening`]:
+    /// the host does here, unlocked, what it cannot do there in bounded time
+    /// (seeding a memo that holds no observation walks the tree).
+    ///
+    /// # Errors
+    /// As [`Self::opening`]; nothing has landed.
+    fn preparing(&self, _root: &fs::WorkspaceRoot) -> io::Result<()> {
+        Ok(())
+    }
+
     /// The workspace root a batch is about to advance from, observed under
     /// the caller's workspace flock before any byte lands — where the host
     /// also tells an external change still pending against its watcher, ahead
@@ -1400,7 +1410,10 @@ pub fn apply_under(
     // kill. The pre-commit facts are taken under the same flock; nothing has
     // landed yet, so a failure here refuses cleanly.
     let _delta_bracket = match req.delta {
-        Some(_) => Some(acquire_write_flock(root)?),
+        Some(sink) => {
+            sink.preparing(root).map_err(|e| observation_refusal(&e))?;
+            Some(acquire_write_flock(root)?)
+        }
         None => None,
     };
     let delta_pre = delta_pre_facts(root, req)?;
@@ -1531,16 +1544,19 @@ fn delta_pre_facts(
         Some(addr) => load_receipt_before(root, &addr.path)?,
         None => None,
     };
-    let root_before = sink.opening(root).map_err(|e| {
-        if e.kind() == io::ErrorKind::WouldBlock {
-            ExecError::WorkspaceBusy
-        } else {
-            ExecError::Io {
-                reason: format!("pre-commit root observation: {e}"),
-            }
-        }
-    })?;
+    let root_before = sink.opening(root).map_err(|e| observation_refusal(&e))?;
     Ok(Some((receipt_before, root_before)))
+}
+
+/// A sink's refused observation as the apply's own refusal.
+fn observation_refusal(e: &io::Error) -> ExecError {
+    if e.kind() == io::ErrorKind::WouldBlock {
+        ExecError::WorkspaceBusy
+    } else {
+        ExecError::Io {
+            reason: format!("pre-commit root observation: {e}"),
+        }
+    }
 }
 
 /// Step 8b: hand the committed batch's facts to the armed sink, actor

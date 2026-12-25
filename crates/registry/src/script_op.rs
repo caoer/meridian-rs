@@ -692,6 +692,9 @@ impl ScriptHost for LiveHost<'_> {
         let ring = self.registry.ring(&self.ws_path);
         let cache = self.registry.domain_cache(&self.ws_path);
         let plane = crate::ring::DoorPlane::new(self.registry, &self.ws, &ring, &cache);
+        plane
+            .seed()
+            .map_err(|e| refuse(format!("put: the workspace's first observation: {e}")))?;
         let observe = || plane.observe();
         let sql_world = crate::mw_sql::ResidentSql::new(self.registry, &self.ws_path, &cache);
         let outcome = wire_serve::write::splice(

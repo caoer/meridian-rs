@@ -1488,7 +1488,9 @@ it is `mrd daemon`.
   - During the drain, the resident runs a final `door_observation`-backed
     detect on every live subscribed or un-redialed handover workspace so dirty
     external edits already on disk are classified and recorded (with `effects`
-    / hook intents) before the handover commits, then waits briefly for active
+    / hook intents) before the handover commits; the observation runs before
+    `.meridian/write.lock` is taken, and under the lock only a bounded vouched
+    probe adds to it, never a walk of the tree. It then waits briefly for active
     `push_loop` threads to flush those frames onto their sockets before
     passing descriptors; after the commit, each `push_loop` drains any
     remaining frames before closing its socket (and the resident's shutdown
