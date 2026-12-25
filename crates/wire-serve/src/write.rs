@@ -905,6 +905,8 @@ pub fn splice_until(
         if_root: args.if_root.as_ref(),
         premises: &args.premises,
     };
+    #[cfg(test)]
+    run_before_commit_lock();
     door.refresh(guards)?;
     let flock = acquire_write_lock(root)?;
 
@@ -4545,6 +4547,8 @@ pub fn create_until(
                 .map_err(|e| io_to_wire(&e))?
         };
 
+        #[cfg(test)]
+        run_before_commit_lock();
         door.refresh_with_sql(guards, birth_mw.used_sql)?;
         // ── Commit instant (tree flock held only from here to return/retry) ──
         let flock = acquire_write_lock(root)?;
@@ -12773,6 +12777,9 @@ mod c1_unit5_commit_only_lock_tests {
 
 #[cfg(test)]
 mod guard_hold_tests;
+
+#[cfg(test)]
+mod armed_law_hold_tests;
 
 #[cfg(test)]
 mod deadline_tests;
