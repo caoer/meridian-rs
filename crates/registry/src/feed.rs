@@ -3339,8 +3339,8 @@ fn expand_prefixes_off_lock(
             // the check names every file there, those the memo never held too.
             if found.as_ref().is_ok_and(std::fs::Metadata::is_dir) {
                 if sweep_in_flight {
-                    let entries =
-                        enumerate_new_directory(prefix, &abs).map_err(|_| RescanCause::MissedEvent)?;
+                    let entries = enumerate_new_directory(prefix, &abs)
+                        .map_err(|_| RescanCause::MissedEvent)?;
                     expanded_total = expanded_total.saturating_add(entries.md.len());
                     if expanded_total > DIRTY_CAP {
                         return Err(RescanCause::Overflow);
@@ -3363,7 +3363,11 @@ fn expand_prefixes_off_lock(
     }
     let mut merged: BTreeSet<PathBuf> = paths.into_iter().collect();
     merged.extend(surviving);
-    Ok((direct_removes, merged.into_iter().collect(), enumerated_surviving))
+    Ok((
+        direct_removes,
+        merged.into_iter().collect(),
+        enumerated_surviving,
+    ))
 }
 
 /// Outcome of committing an [`OffLockPathsResult`] under `Mutex<DomainCache>`.
@@ -7283,5 +7287,112 @@ mod tests {
         let disk = fs::domain_snapshot(&root).unwrap().1;
         assert_eq!(cache.root(&root).unwrap(), disk);
         assert_eq!(cache.guard_currency(), fs::stable::GuardCurrency::Trusted);
+    }
+
+    /// Review P0 regression guard (red on `64fe86bb`):
+    /// 1. When a removed prefix's directory is gone during an in-flight floor
+    ///    sweep, `commit_paths_apply` calls `note_concurrent_prefix` so the
+    ///    stale floor sweep does not resurrect phantom `Trusted` members.
+    /// 2. When a removed prefix's directory still exists during an in-flight
+    ///    floor sweep (replaced dir), `expand_prefixes_off_lock` enumerates
+    ///    its new files so they are absorbed instead of dropped.
+    #[test]
+    fn unlocked_removed_prefix_notes_concurrent_prefix_and_enumerates_surviving_dir_during_sweep() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::WorkspaceRoot(dir.path().canonicalize().unwrap());
+        std::fs::create_dir_all(root.0.join("gone")).unwrap();
+        std::fs::create_dir_all(root.0.join("sub")).unwrap();
+        std::fs::write(root.0.join("gone/old.md"), "# Old\n").unwrap();
+        std::fs::write(root.0.join("sub/a.md"), "# A\n").unwrap();
+
+        let mut cache = fs::DomainCache::new();
+        let _ = cache.root(&root).unwrap();
+
+        // Case 1: directory removed while an unlocked floor sweep is in flight.
+        let scope = fs::domain::Scope::load(&root).unwrap();
+        let sweep_prep = cache.prepare_root_sweep(&root, scope);
+        let sweep_out = sweep_prep.run(&root).unwrap();
+
+        std::fs::remove_dir_all(root.0.join("gone")).unwrap();
+        let prep = prepare_paths_apply(&mut cache, Vec::new(), vec![PathBuf::from("gone")]);
+        let out = read_paths_off_lock(&root, prep);
+        let commit = commit_paths_apply(&mut cache, out);
+        assert!(matches!(
+            commit,
+            CommitPathsOutcome::Done {
+                applied: Applied::Members(1),
+                ..
+            }
+        ));
+        assert!(cache.leaf_digest(Path::new("gone/old.md")).is_none());
+
+        // Committing the stale floor sweep must NOT resurrect gone/old.md.
+        let _ = cache.try_commit_root_sweep(sweep_out).unwrap();
+        assert!(
+            cache.leaf_digest(Path::new("gone/old.md")).is_none(),
+            "stale floor sweep must not resurrect a directory removed under note_concurrent_prefix"
+        );
+
+        // Case 2: directory replaced/surviving while a floor sweep is in flight;
+        // new file under `sub/` must be enumerated and absorbed.
+        let scope2 = fs::domain::Scope::load(&root).unwrap();
+        let sweep_prep2 = cache.prepare_root_sweep(&root, scope2);
+        let _sweep_out2 = sweep_prep2.run(&root).unwrap();
+
+        let new_bytes = b"# Born in replaced dir\n";
+        std::fs::write(root.0.join("sub/new.md"), new_bytes).unwrap();
+        let prep2 = prepare_paths_apply(&mut cache, Vec::new(), vec![PathBuf::from("sub")]);
+        let out2 = read_paths_off_lock(&root, prep2);
+        let commit2 = commit_paths_apply(&mut cache, out2);
+        assert!(matches!(
+            commit2,
+            CommitPathsOutcome::Done {
+                applied: Applied::Members(1),
+                ..
+            }
+        ));
+        assert_eq!(
+            cache.leaf_digest(Path::new("sub/new.md")),
+            Some(model::leaf_digest(new_bytes)),
+            "surviving removed prefix during floor sweep must enumerate and absorb new files"
+        );
+    }
+
+    /// Review P1 regression guard (red on `64fe86bb`):
+    /// When `commit_rebaseline` hits `UnlockedApplyDiff::Invalidated` (e.g. a
+    /// concurrent floor sweep landed while `run_rebaseline_off_lock` ran and
+    /// left `pending_losses() == 0` / `Trusted`), escalating to `Applied::Sweep`
+    /// must call `note_loss(cause.name())` so `pending_losses() > 0` and
+    /// `GuardCurrency::Untrusted` hold until a follow-up sweep lands.
+    #[test]
+    fn commit_rebaseline_invalidated_notes_loss_for_sweep_escalation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::WorkspaceRoot(dir.path().canonicalize().unwrap());
+        std::fs::write(root.0.join("a.md"), "# A v1\n").unwrap();
+
+        let mut cache = fs::DomainCache::new();
+        let _ = cache.root(&root).unwrap();
+        assert_eq!(cache.pending_losses(), 0);
+        assert_eq!(cache.guard_currency(), fs::stable::GuardCurrency::Trusted);
+
+        let prep = prepare_rebaseline(&mut cache);
+        let fresh = run_rebaseline_off_lock(&root, prep.feed_gen).unwrap();
+
+        // A concurrent floor sweep lands and leaves guard currency Trusted.
+        let _ = cache.root(&root).unwrap();
+        assert_eq!(cache.pending_losses(), 0);
+        assert_eq!(cache.guard_currency(), fs::stable::GuardCurrency::Trusted);
+
+        let (applied, _cleanup) =
+            commit_rebaseline(&mut cache, prep.snap, fresh, RescanCause::InstanceChange);
+        assert_eq!(applied, Applied::Sweep(RescanCause::InstanceChange));
+        assert!(
+            cache.pending_losses() > 0,
+            "Invalidated commit_rebaseline must note_loss so pending_losses() > 0"
+        );
+        assert!(matches!(
+            cache.guard_currency(),
+            fs::stable::GuardCurrency::Untrusted { .. }
+        ));
     }
 }
