@@ -1369,7 +1369,11 @@ Debt never enters the findings verdict and never refuses a write; zero renders
   from and the sorted object ids they reach. Same tips → read as is. Every old
   tip still reached by the current tips → extend it with
   `git rev-list --objects <new tips> ^<old tips>`. Otherwise (a rewritten or
-  deleted unmerged branch) → rebuild with `git rev-list --objects <tips>`. One
+  deleted unmerged branch) → rebuild with `git rev-list --objects <tips>`. A
+  walk over more than 5,000 commits goes in pieces of that many, oldest first,
+  and writes the cache with the tips it has reached at most every 10 s, so a
+  process stopped part-way — a gate at its wall-clock bound — leaves its work
+  and the next one extends it. One
   process updates at a time (an exclusive lock on `reach-v1.lock` beside it);
   the others wait, then read its result. An unwritable cache costs speed, never
   the answer: the set is then built in memory for the one call.
