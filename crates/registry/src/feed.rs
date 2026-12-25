@@ -98,10 +98,12 @@ pub(crate) use unwatched::UnwatchedLooked;
 pub(crate) struct UnwatchedLooked;
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 impl UnwatchedLooked {
+    #[allow(clippy::unused_self)]
     pub(crate) const fn is_empty(&self) -> bool {
         true
     }
 
+    #[allow(clippy::unused_self)]
     pub(crate) fn note_prefixes(&self, _memo: &mut fs::DomainCache) {}
 }
 #[cfg(test)]

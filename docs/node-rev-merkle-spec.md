@@ -845,13 +845,17 @@ engine-side.
   newly-differing paths into the retry batch (escalating to `Overflow` past
   `DIRTY_CAP` counting both paths and `kept_prefixes`), while open doubt, cap
   overflow, unreadable member, or domain-config escalations still never note
-  the prefix. An incomplete unwatched listing whose `shut` set is non-empty
-  (e.g. `EACCES`/`EMFILE` while walking a directory) never suppresses an
-  in-flight sweep via `note_concurrent_prefix_window`; instead it always notes
-  a fresh event loss (`unwatched-look-shut`) so an in-flight sweep keeps its
-  complete reads under the prefix while guard currency stays `Untrusted` (and a
-  quiet memo with no sweep in flight never vouches an incomplete listing as
-  `Trusted`). Against an in-flight unlocked sweep prepared at
+  the prefix. An incomplete unwatched listing whose `shut` set contains any
+  directory not pruned by `memo.overlay_scope().domain.prunes_dir(d)` (e.g. an
+  in-domain `EACCES`/`EMFILE` directory, or an un-scoped memo) never suppresses
+  an in-flight sweep via `note_concurrent_prefix_window`; instead it always
+  notes a fresh event loss (`unwatched-look-shut`) so an in-flight sweep keeps
+  its complete reads under the prefix while guard currency stays `Untrusted`
+  (and a quiet memo with no sweep in flight never vouches an incomplete
+  in-domain listing as `Trusted`). When every directory in `shut` is pruned by
+  the active domain scope, no loss is noted and the prefix window is recorded
+  normally so custom-ignored unreadable directories never defeat O(1) vouching.
+  Against an in-flight unlocked sweep prepared at
   `S.started_order`: `S < L.started_at` suppresses the prefix so the older
   sweep cannot resurrect deleted files or revert edits; `S >= L.finished_at`
   ignores the prefix so the newer sweep keeps every fresher read as `Trusted`;
