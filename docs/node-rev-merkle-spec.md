@@ -954,14 +954,22 @@ M = max(64 MiB, 2 × next_pow2(max_body_rg_bytes)) accounts for both baseline
 per-thread working memory and `DuckDB` 2.0's ZSTD string row-group
 decompression buffer (a 2,048-row `hist.body_text` group allocates
 `next_pow2(rg_bytes)` per scanning thread, reaching 256–512 MiB on bloated
-caches, while clean/compacted caches with groups ≤ 32 MiB stay at
-64 MiB/thread); without an L, T is P. On open, `max_body_rg_bytes` is
-measured after pin and schema validation from `pragma_storage_info('hist.body_text')`
+caches with groups ≤ 32 MiB stay at
+64 MiB/thread); without an L, T is P. Each append commit (and fresh schema init,
+v17→v18 migration, and first checkpoint of an uncached v18 file) persists the
+running `(gen, max_rg_bytes, tail_rows, tail_rg_bytes)` geometry in the
+single-row `hist.body_text_rg` table inside the same transaction as `hist.pin`.
+On open, `open_limited` reads that row in O(1) when its `gen` matches
+`hist.pin.gen`; only when the table or matching row is absent (a pre-existing
+v18 file opened for the first time, or a v17 upgrade) does it fall back to
+measuring `max_body_rg_bytes` after pin and schema validation from
+`pragma_storage_info('hist.body_text')`
 cumulative physical row-group row counts (`start` is row-group-relative) joined
 by range to `hist.body_text.rowid` and `hist.body` spans without decompressing
 `text` (corrupt or missing-schema cache tables recreate empty; v17 caches
 upgrade atomically in place to v18 by backfilling `hist.doc_superseded` /
-`hist.base_superseded`, replacing views, and stamping a zero-delta `gen + 1`
+`hist.base_superseded`, replacing views, persisting `hist.body_text_rg`, and
+stamping a zero-delta `gen + 1`
 v18 pin row, falling back to recreate on corruption or memory-limit refusal;
 fresh v18 files stamp an atomic `gen = 0` schema sentinel in `hist.pin` so
 pre-v18 binaries safely recreate on downgrade; memory refusals and transient
@@ -970,7 +978,12 @@ clamp conservatively to T = 1 gated), set with L before the restore baseline, an
 updated on append commit across both aligned and transaction-local row-group
 boundaries so misaligned bulk appends after a partial tail do not
 under-estimate; tightening patches only `threads` and `worker_threads` in the
-restore baseline so concurrent caller `SET`s never leak into it. Because
+restore baseline so concurrent caller `SET`s never leak into it. In the
+registry, `SqlStore::open_limited` runs outside the global `sql_stores` map
+mutex via a per-workspace open singleflight so opening one workspace's
+`sql.duckdb` never blocks `sql` calls on other workspaces while concurrent
+callers on the same workspace coalesce into one open and handover close treats
+an in-flight open as in-use. Because
 `DuckDB`'s `threads` bounds the worker pool while each concurrent executing
 statement also scans on its own client thread, a cache with a finite L and
 oversized row groups (M > 64 MiB) serializes statement execution to one

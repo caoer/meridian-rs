@@ -347,6 +347,12 @@ CREATE TABLE hist.body_text (
     body_key TEXT,   -- full 64-hex blake3 of the chunk bytes (spec §4: corpus-wide address, full width)
     text     TEXT
 );
+CREATE TABLE hist.body_text_rg (
+    gen           BIGINT  NOT NULL,
+    max_rg_bytes  UBIGINT NOT NULL,
+    tail_rows     UBIGINT NOT NULL,
+    tail_rg_bytes UBIGINT NOT NULL
+);
 CREATE TABLE hist.pin (
     gen BIGINT, fingerprint VARCHAR, applied_at TIMESTAMP,
     files_added BIGINT, files_changed BIGINT, files_removed BIGINT,
@@ -497,6 +503,73 @@ CREATE OR REPLACE VIEW main._meridian_view AS
     QUALIFY row_number() OVER (ORDER BY gen DESC) = 1;
 ";
 
+const CREATE_BODY_TEXT_RG_SQL: &str = "\
+CREATE TABLE IF NOT EXISTS hist.body_text_rg (\
+    gen BIGINT NOT NULL, \
+    max_rg_bytes UBIGINT NOT NULL, \
+    tail_rows UBIGINT NOT NULL, \
+    tail_rg_bytes UBIGINT NOT NULL\
+)";
+
+fn write_body_text_rg(
+    conn: &Connection,
+    generation: i64,
+    rg: BodyTextRg,
+) -> Result<(), duckdb::Error> {
+    conn.execute_batch(CREATE_BODY_TEXT_RG_SQL)?;
+    conn.execute("DELETE FROM hist.body_text_rg", [])?;
+    conn.execute(
+        "INSERT INTO hist.body_text_rg (gen, max_rg_bytes, tail_rows, tail_rg_bytes) \
+         VALUES (?, ?, ?, ?)",
+        duckdb::params_from_iter(
+            [
+                Value::BigInt(generation),
+                Value::UBigInt(rg.max_rg_bytes),
+                Value::UBigInt(rg.tail_rows),
+                Value::UBigInt(rg.tail_rg_bytes),
+            ]
+            .iter(),
+        ),
+    )?;
+    Ok(())
+}
+
+fn is_missing_body_text_rg_table(err: &duckdb::Error) -> bool {
+    let msg = err.to_string();
+    msg.contains("body_text_rg") && msg.contains("does not exist")
+}
+
+fn read_cached_body_text_rg(
+    conn: &Connection,
+    expected_gen: i64,
+) -> Result<Option<BodyTextRg>, ViewError> {
+    #[cfg(test)]
+    if INJECT_PROBE_ERROR.with(|slot| slot.get().is_some()) {
+        return Ok(None);
+    }
+    let mut stmt = match conn
+        .prepare("SELECT gen, max_rg_bytes, tail_rows, tail_rg_bytes FROM hist.body_text_rg")
+    {
+        Ok(stmt) => stmt,
+        Err(ref err) if is_missing_body_text_rg_table(err) => return Ok(None),
+        Err(err) => return Err(ViewError::Duckdb(err)),
+    };
+    let mut rows = stmt.query([])?;
+    let Some(first) = rows.next()? else {
+        return Ok(None);
+    };
+    let generation: i64 = first.get(0)?;
+    let rg = BodyTextRg {
+        max_rg_bytes: first.get(1)?,
+        tail_rows: first.get(2)?,
+        tail_rg_bytes: first.get(3)?,
+    };
+    if rows.next()?.is_some() || generation != expected_gen {
+        return Ok(None);
+    }
+    Ok(Some(rg))
+}
+
 fn init_cache_schema(conn: &Connection) -> Result<(), duckdb::Error> {
     conn.execute_batch("BEGIN")?;
     let res = (|| -> Result<(), duckdb::Error> {
@@ -515,6 +588,7 @@ fn init_cache_schema(conn: &Connection) -> Result<(), duckdb::Error> {
              VALUES (0, '', now(), 0, 0, 0, ?, ?, NULL)",
             duckdb::params![env!("CARGO_PKG_VERSION"), CACHE_SCHEMA_VERSION],
         )?;
+        write_body_text_rg(conn, 0, BodyTextRg::default())?;
         Ok(())
     })();
     match res {
@@ -527,7 +601,7 @@ fn init_cache_schema(conn: &Connection) -> Result<(), duckdb::Error> {
 }
 
 enum OpenSchema {
-    Current,
+    Current(Pin),
     MigrateV17(Pin),
     Recreate,
 }
@@ -538,7 +612,11 @@ enum OpenSchema {
 /// `_meridian_view`), and append one zero-delta v18 pin row preserving
 /// `pin.fingerprint` and `pin.base_fold` so pre-v18 binaries refuse the file
 /// instead of silently corrupting `ANTI JOIN` views.
-fn migrate_v17_to_v18(conn: &Connection, pin: &Pin) -> Result<(), ViewError> {
+fn migrate_v17_to_v18(
+    conn: &Connection,
+    pin: &Pin,
+    body_text_rg: BodyTextRg,
+) -> Result<(), ViewError> {
     conn.execute_batch("BEGIN")?;
     let res = (|| -> Result<(), ViewError> {
         conn.execute_batch(
@@ -588,6 +666,7 @@ fn migrate_v17_to_v18(conn: &Connection, pin: &Pin) -> Result<(), ViewError> {
                 .iter(),
             ),
         )?;
+        write_body_text_rg(conn, pin.generation + 1, body_text_rg)?;
         Ok(())
     })();
     match res {
@@ -1517,6 +1596,11 @@ pub struct SqlStore {
     /// to tighten `threads` when a bloated row group would exceed per-thread
     /// ZSTD decompression headroom.
     body_text_rg: BodyTextRg,
+    /// Whether `body_text_rg` is already persisted in `hist.body_text_rg` for
+    /// the current committed `hist.pin.gen`. `false` only when opening an older
+    /// v18 file without a matching row; flipped to `true` on the next append
+    /// commit or checkpoint.
+    body_text_rg_persisted: bool,
     /// The rung: the raised `memory_limit` this instance's last escalated
     /// append succeeded under, in bytes (merkle-spec §6.4, the SQL memory
     /// policy). `None` while every append has fit the steady limit, and on
@@ -2387,7 +2471,15 @@ thread_local! {
 /// errors propagate so [`SqlStore::open_limited`] recreates only on catalog,
 /// binder, or corruption errors and otherwise opens conservatively at 1 thread
 /// gated without deleting the cache.
+#[cfg(test)]
+thread_local! {
+    /// Test-only counter of full [`measure_body_text_rg`] scans on this thread.
+    static RG_PROBE_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 fn measure_body_text_rg(conn: &Connection) -> Result<BodyTextRg, ViewError> {
+    #[cfg(test)]
+    RG_PROBE_CALLS.with(|c| c.set(c.get() + 1));
     #[cfg(test)]
     if let Some(msg) = INJECT_PROBE_ERROR.with(std::cell::Cell::take) {
         let escaped = msg.replace('\'', "''");
@@ -2674,75 +2766,143 @@ impl SqlStore {
         }
         let fresh = !file.exists();
         let had_wal_at_open = wal_nonempty(file);
+        let attach_span = timing::op::phase("sql.open.attach");
         let conn = match open_sql_cache(file) {
-            Ok(conn) => conn,
+            Ok(conn) => {
+                attach_span.stop();
+                conn
+            }
             // Unopenable and absent-lock: a torn/corrupt file. The DuckDB
             // lock error must NOT be repaired by deletion (a live holder
             // owns the file) — it is detectable by its message.
             Err(e) => {
+                attach_span.stop_as("sql.open.attach.err");
                 if is_lock_error(&e) {
                     return Err(ViewError::Duckdb(e));
                 }
                 return Self::recreate(file, memory_limit, max_threads);
             }
         };
+        let schema_span = timing::op::phase("sql.open.schema");
         let mut store = Self::adopt_base(conn, file, memory_limit, max_threads, had_wal_at_open)?;
         if fresh {
             init_cache_schema(&store.conn)?;
             store.uncheckpointed = true;
-            return Self::finalize_open(store, BodyTextRg::default());
+            store.body_text_rg_persisted = true;
+            schema_span.stop();
+            let fin_span = timing::op::phase("sql.open.finalize");
+            let out = Self::finalize_open(store, BodyTextRg::default());
+            fin_span.stop();
+            return out;
         }
         let open_schema = Self::classify_open_schema(&store)?;
-        if !matches!(open_schema, OpenSchema::Recreate) {
-            let body_text_rg = match measure_body_text_rg(&store.conn) {
-                Ok(rg) => Some(rg),
-                Err(ViewError::Duckdb(ref e)) if is_corrupt_or_schema_error(e) => None,
-                Err(err) => {
-                    // Spill IO (e.g. ENOSPC) or an unrecognized transient
-                    // error must not destroy a valid cache (or a freshly
-                    // compacted file in `swap_in`): keep it and open
-                    // conservatively at 1 thread gated.
-                    timing::say!(
-                        "sql-cache: {} row-group probe failed ({err}); opening at 1 thread gated \
-                         without recreating",
-                        store.file.display(),
-                    );
-                    Some(BodyTextRg {
-                        max_rg_bytes: u64::MAX,
-                        tail_rows: 0,
-                        tail_rg_bytes: 0,
-                    })
-                }
-            };
-            if let Some(body_text_rg) = body_text_rg {
-                if let OpenSchema::MigrateV17(ref pin) = open_schema {
-                    match migrate_v17_to_v18(&store.conn, pin) {
-                        Ok(()) => {
-                            // Do NOT cluster multi-generation hist.frontmatter
-                            // synchronously during open() (held under the global
-                            // sql_stores lock at threads=1); cold builds and
-                            // background compaction cluster the live-only gen-1
-                            // table off the hot open path.
-                            store.uncheckpointed = true;
-                            return Self::finalize_open(store, body_text_rg);
-                        }
-                        Err(ViewError::Duckdb(ref e))
-                            if is_corrupt_or_schema_error(e) || is_memory_limit_error(e) =>
-                        {
-                            timing::say!(
-                                "sql-cache: {} v17 → v18 migration fell back to recreate ({e})",
-                                store.file.display(),
-                            );
-                        }
-                        Err(err) => return Err(err),
+        schema_span.stop();
+        if let Some(body_text_rg) = Self::resolve_body_text_rg_at_open(&mut store, &open_schema)? {
+            if let OpenSchema::MigrateV17(ref pin) = open_schema {
+                match migrate_v17_to_v18(&store.conn, pin, body_text_rg) {
+                    Ok(()) => {
+                        // Do NOT cluster multi-generation hist.frontmatter
+                        // synchronously during open() at threads=1; cold builds
+                        // and background compaction cluster the live-only gen-1
+                        // table off the hot open path.
+                        store.uncheckpointed = true;
+                        store.body_text_rg_persisted = true;
+                        let fin_span = timing::op::phase("sql.open.finalize");
+                        let out = Self::finalize_open(store, body_text_rg);
+                        fin_span.stop();
+                        return out;
                     }
-                } else {
-                    return Self::finalize_open(store, body_text_rg);
+                    Err(ViewError::Duckdb(ref e))
+                        if is_corrupt_or_schema_error(e) || is_memory_limit_error(e) =>
+                    {
+                        timing::say!(
+                            "sql-cache: {} v17 → v18 migration fell back to recreate ({e})",
+                            store.file.display(),
+                        );
+                    }
+                    Err(err) => return Err(err),
                 }
+            } else {
+                let fin_span = timing::op::phase("sql.open.finalize");
+                let out = Self::finalize_open(store, body_text_rg);
+                fin_span.stop();
+                return out;
             }
         }
         drop(store);
         Self::recreate(file, memory_limit, max_threads)
+    }
+
+    /// Resolve `hist.body_text`'s row-group geometry at open: O(1) lookup from
+    /// `hist.body_text_rg` when stamped at `pin.generation`, falling back to
+    /// [`measure_body_text_rg`] only for pre-existing uncached files or v17
+    /// upgrades. Returns `Ok(None)` when the file should be recreated.
+    fn resolve_body_text_rg_at_open(
+        store: &mut SqlStore,
+        open_schema: &OpenSchema,
+    ) -> Result<Option<BodyTextRg>, ViewError> {
+        let rg_span = timing::op::phase("sql.open.rg_probe");
+        match open_schema {
+            OpenSchema::Recreate => {
+                rg_span.stop();
+                return Ok(None);
+            }
+            OpenSchema::Current(pin) => match read_cached_body_text_rg(&store.conn, pin.generation)
+            {
+                Ok(Some(rg)) => {
+                    store.body_text_rg_persisted = true;
+                    rg_span.stop_as("sql.open.rg_cached");
+                    return Ok(Some(rg));
+                }
+                Ok(None) => {}
+                Err(ViewError::Duckdb(ref e)) if is_corrupt_or_schema_error(e) => {
+                    rg_span.stop_as("sql.open.rg_cached.corrupt");
+                    return Ok(None);
+                }
+                Err(err) => {
+                    rg_span.stop_as("sql.open.rg_cached.err");
+                    timing::say!(
+                        "sql-cache: {} cached row-group read failed ({err}); opening at 1 thread \
+                         gated without recreating",
+                        store.file.display(),
+                    );
+                    return Ok(Some(BodyTextRg {
+                        max_rg_bytes: u64::MAX,
+                        tail_rows: 0,
+                        tail_rg_bytes: 0,
+                    }));
+                }
+            },
+            OpenSchema::MigrateV17(_) => {}
+        }
+        match measure_body_text_rg(&store.conn) {
+            Ok(rg) => {
+                store.body_text_rg_persisted = false;
+                rg_span.stop();
+                Ok(Some(rg))
+            }
+            Err(ViewError::Duckdb(ref e)) if is_corrupt_or_schema_error(e) => {
+                rg_span.stop_as("sql.open.rg_probe.corrupt");
+                Ok(None)
+            }
+            Err(err) => {
+                rg_span.stop_as("sql.open.rg_probe.err");
+                // Spill IO (e.g. ENOSPC) or an unrecognized transient error
+                // must not destroy a valid cache (or a freshly compacted file
+                // in `swap_in`): keep it and open conservatively at 1 thread
+                // gated.
+                timing::say!(
+                    "sql-cache: {} row-group probe failed ({err}); opening at 1 thread gated \
+                     without recreating",
+                    store.file.display(),
+                );
+                Ok(Some(BodyTextRg {
+                    max_rg_bytes: u64::MAX,
+                    tail_rows: 0,
+                    tail_rg_bytes: 0,
+                }))
+            }
+        }
     }
 
     fn classify_open_schema(store: &SqlStore) -> Result<OpenSchema, ViewError> {
@@ -2752,7 +2912,7 @@ impl SqlStore {
         // recreates cleanly and instantly.
         match store.raw_pin() {
             Ok(Some(pin)) if pin.cache_schema_version == CACHE_SCHEMA_VERSION => {
-                Ok(OpenSchema::Current)
+                Ok(OpenSchema::Current(pin))
             }
             Ok(Some(pin))
                 if pin.generation > 0
@@ -2777,7 +2937,8 @@ impl SqlStore {
         let _ = std::fs::remove_file(wal_path(file));
         let conn = open_sql_cache(file)?;
         init_cache_schema(&conn)?;
-        let store = Self::adopt_base(conn, file, memory_limit, max_threads, true)?;
+        let mut store = Self::adopt_base(conn, file, memory_limit, max_threads, true)?;
+        store.body_text_rg_persisted = true;
         Self::finalize_open(store, BodyTextRg::default())
     }
 
@@ -2801,6 +2962,7 @@ impl SqlStore {
             max_threads,
             threads: 1,
             body_text_rg: BodyTextRg::default(),
+            body_text_rg_persisted: false,
             rung: None,
             manifest: None,
             uncheckpointed: dirty || wal_nonempty(file),
@@ -3042,7 +3204,9 @@ impl SqlStore {
         // held in memory between appends (module docs § Delta grain). Taken out
         // of the store for this sync and put back only on a clean no-op or once
         // its append has committed.
+        let manifest_span = timing::op::phase("sql.sync.manifest");
         let mut manifest = self.take_manifest(pin.as_ref())?;
+        manifest_span.stop();
 
         // Other roots' contents move no ambient fingerprint (§ Rooted rows),
         // so this runs BEFORE the no-op check, from the in-memory rooted index.
@@ -3067,7 +3231,9 @@ impl SqlStore {
         }
 
         let (added, changed, removed, base_delta) = {
+            let ds_span = timing::op::phase("sql.sync.doc_state");
             let doc_state = manifest.ensure_doc_state(&self.conn)?;
+            ds_span.stop();
             let (added, changed, removed) =
                 Self::diff_revisions(pin.as_ref(), &doc_state.revs, docs, fingerprint);
             let base_delta = Self::base_delta(pin.as_ref(), &doc_state.base_revs, base);
@@ -3102,11 +3268,14 @@ impl SqlStore {
         reproject.extend(changed.iter().map(|p| (*p).to_owned()));
         reproject.extend(affected.iter().cloned());
         if !reproject.is_empty() {
+            let bk_span = timing::op::phase("sql.sync.body_keys");
             manifest.ensure_body_keys(&self.conn)?;
+            bk_span.stop();
         }
         let prev_max_rg_bytes = self.body_text_rg.max_rg_bytes;
         self.uncheckpointed = true;
         self.checkpoint_failed = false;
+        let app_span = timing::op::phase("sql.sync.append");
         let body_text_rg = self.append_batched(
             AppendPlan {
                 docs,
@@ -3124,7 +3293,9 @@ impl SqlStore {
             },
             &mut manifest,
         )?;
+        app_span.stop();
         self.body_text_rg = body_text_rg;
+        self.body_text_rg_persisted = true;
         let doc_state = manifest.ensure_doc_state(&self.conn)?;
         Self::update_doc_manifest_after_append(
             doc_state,
@@ -3352,18 +3523,22 @@ impl SqlStore {
                 .doc_state
                 .as_ref()
                 .expect("ensure_doc_state ran before append_batched");
-            self.append_tail(&plan, doc_state)?;
+            let final_rg = body_text_txn.finish();
+            self.append_tail(&plan, doc_state, final_rg)?;
             self.policy.check()?;
-            Ok(())
+            Ok(final_rg)
         })();
-        match appended {
-            Ok(()) => self.conn.execute_batch("COMMIT")?,
+        let final_rg = match appended {
+            Ok(rg) => {
+                self.conn.execute_batch("COMMIT")?;
+                rg
+            }
             Err(e) => {
                 let _ = self.conn.execute_batch("ROLLBACK");
                 return Err(e);
             }
-        }
-        Ok(body_text_txn.finish())
+        };
+        Ok(final_rg)
     }
 
     /// Lower `threads`, activate the bloated-cache read gate, warn when
@@ -3720,6 +3895,7 @@ impl SqlStore {
         &self,
         plan: &AppendPlan<'_>,
         doc_state: &manifest::DocManifest,
+        body_text_rg: BodyTextRg,
     ) -> Result<(), ViewError> {
         let generation = Value::BigInt(plan.counts.generation);
         if !plan.removed.is_empty() {
@@ -3803,6 +3979,7 @@ impl SqlStore {
                 .iter(),
             ),
         )?;
+        write_body_text_rg(&self.conn, plan.counts.generation, body_text_rg)?;
         Ok(())
     }
 
@@ -4177,7 +4354,29 @@ impl SqlStore {
     ///
     /// # Errors
     /// `DuckDB` checkpoint failure (including memory-limit refusals).
+    /// Whether `hist.body_text_rg` is already persisted for the current pin
+    /// generation.
+    #[must_use]
+    pub fn has_persisted_body_text_rg(&self) -> bool {
+        self.body_text_rg_persisted
+    }
+
     pub fn checkpoint(&mut self) -> Result<(), ViewError> {
+        if !self.body_text_rg_persisted
+            && let Ok(Some(pin)) = self.raw_pin()
+        {
+            self.conn.execute_batch("BEGIN")?;
+            let wrote = write_body_text_rg(&self.conn, pin.generation, self.body_text_rg);
+            match wrote {
+                Ok(()) => self.conn.execute_batch("COMMIT")?,
+                Err(err) => {
+                    let _ = self.conn.execute_batch("ROLLBACK");
+                    return Err(err.into());
+                }
+            }
+            self.body_text_rg_persisted = true;
+            self.uncheckpointed = true;
+        }
         if let Err(err) = self.conn.execute_batch("CHECKPOINT") {
             self.prepare_close_without_checkpoint();
             InstancePolicy::retire(&self.policy, "sql cache checkpoint failed");
@@ -7836,6 +8035,75 @@ mod config_scope_tests {
             .expect("lane")
             .expect("rows survive");
         assert!(rows[0][0].as_u64().unwrap_or(0) > 0);
+    }
+
+    /// Reopening a committed v18 cache reads the persisted `hist.body_text_rg`
+    /// row in O(1) without running the full `measure_body_text_rg` scan. An
+    /// older v18 cache without the table (or with a stale generation) falls
+    /// back to `measure_body_text_rg` and persists the row on the next
+    /// `checkpoint()`.
+    #[test]
+    fn reopen_uses_persisted_body_text_rg_without_running_full_probe() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let file = tmp_store(&dir);
+        let mut store = SqlStore::open_limited(&file, Some(256 << 20)).expect("open");
+        sync_ambient(&mut store, &fixture_v1(), "b3b:v1").expect("sync");
+        let expected = store.body_text_rg;
+        assert!(store.has_persisted_body_text_rg());
+        drop(store);
+
+        let before = RG_PROBE_CALLS.with(std::cell::Cell::get);
+        let reopened = SqlStore::open_limited(&file, Some(256 << 20)).expect("cached reopen");
+        let after = RG_PROBE_CALLS.with(std::cell::Cell::get);
+        assert_eq!(
+            after, before,
+            "reopen of a committed cache must use hist.body_text_rg without scanning hist.body"
+        );
+        assert_eq!(reopened.body_text_rg, expected);
+        assert!(reopened.has_persisted_body_text_rg());
+
+        // Simulate a pre-upgrade v18 file without `hist.body_text_rg`.
+        reopened
+            .conn
+            .execute_batch("DROP TABLE hist.body_text_rg; CHECKPOINT;")
+            .expect("drop body_text_rg");
+        drop(reopened);
+
+        let before_fallback = RG_PROBE_CALLS.with(std::cell::Cell::get);
+        let mut fallback =
+            SqlStore::open_limited(&file, Some(256 << 20)).expect("fallback reopen");
+        let after_fallback = RG_PROBE_CALLS.with(std::cell::Cell::get);
+        assert_eq!(
+            after_fallback,
+            before_fallback + 1,
+            "missing hist.body_text_rg must fall back to measure_body_text_rg"
+        );
+        assert_eq!(fallback.body_text_rg, expected);
+        assert!(!fallback.has_persisted_body_text_rg());
+
+        // Checkpointing persists the row so the next open skips the probe.
+        fallback.checkpoint().expect("checkpoint persists rg");
+        assert!(fallback.has_persisted_body_text_rg());
+        drop(fallback);
+
+        let before_after_ckpt = RG_PROBE_CALLS.with(std::cell::Cell::get);
+        let fast = SqlStore::open_limited(&file, Some(256 << 20)).expect("post-ckpt reopen");
+        let after_after_ckpt = RG_PROBE_CALLS.with(std::cell::Cell::get);
+        assert_eq!(after_after_ckpt, before_after_ckpt);
+        assert_eq!(fast.body_text_rg, expected);
+
+        // A stale gen row falls back to measure_body_text_rg rather than trusting
+        // out-of-date geometry.
+        fast.conn
+            .execute_batch("UPDATE hist.body_text_rg SET gen = gen - 1; CHECKPOINT;")
+            .expect("stale gen");
+        drop(fast);
+
+        let before_stale = RG_PROBE_CALLS.with(std::cell::Cell::get);
+        let stale = SqlStore::open_limited(&file, Some(256 << 20)).expect("stale reopen");
+        let after_stale = RG_PROBE_CALLS.with(std::cell::Cell::get);
+        assert_eq!(after_stale, before_stale + 1);
+        assert_eq!(stale.body_text_rg, expected);
     }
 
     /// A limited store keeps its limit whenever it reopens its file: when a
