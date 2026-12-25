@@ -186,7 +186,7 @@ impl LinkCensus {
 }
 
 /// The whole plan (`move.md` §7).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MovePlan {
     /// Every corpus member that moves, `(from, to)`.
     pub renames: Vec<(String, String)>,
@@ -238,12 +238,153 @@ pub fn under_prefix(prefix: &str, path: &str) -> bool {
 
 /// Plan the move: nothing is applied.
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn plan(index: &CorpusIndex, docs: &Docs, canvases: &Canvases, spec: &MoveSpec) -> MovePlan {
+    prepare(index, docs, canvases, spec).plan
+}
+
+/// A plan with what it takes to bring its page rewrites to a corpus that moved
+/// after it was made ([`Prepared::refresh`]).
+#[derive(Debug)]
+pub struct Prepared {
+    pub plan: MovePlan,
+    mapping: BTreeMap<String, String>,
+    /// The post-move index.
+    after: CorpusIndex,
+    /// The index buckets the plan's answers were read from, as lookup keys:
+    /// every name a reference to a moved page can resolve through, before or
+    /// after the move, and every name a link held by a moved page asks for.
+    /// Outside them the two indexes hold the same rows, so a reference there
+    /// keeps its spelling whatever joins or leaves its bucket.
+    keys: BTreeSet<String>,
+}
+
+impl Prepared {
+    /// The rewrites of the `touched` pages — each path whose page changed,
+    /// joined or left the corpus between `was`, which this plan was made over,
+    /// and `docs`/`index` — as `(path, its rewrite now)`. Every other page's
+    /// rewrite stands as planned. The plan itself, its census included, still
+    /// describes `was`.
+    ///
+    /// `None` when the change can reach a page that did not itself change, or
+    /// refuses the move: the caller plans again over `docs`. One call per
+    /// plan; the post-move index is patched in place.
+    #[must_use]
+    pub fn refresh(
+        &mut self,
+        spec: &MoveSpec,
+        was: &Docs,
+        index: &CorpusIndex,
+        docs: &Docs,
+        touched: &[String],
+    ) -> Option<Vec<(String, Option<FileRewrite>)>> {
+        for path in touched {
+            let (before, now) = (was.get(path), docs.get(path));
+            let old_aliases = before.map(|d| model::doc_aliases(d)).unwrap_or_default();
+            let new_aliases = now.map(|d| model::doc_aliases(d)).unwrap_or_default();
+            let member_moved = before.is_some() != now.is_some();
+            if !member_moved && old_aliases == new_aliases {
+                continue;
+            }
+            // OLD's own member set or names: the mapping, or the ways to reach
+            // a moved page, are no longer the plan's.
+            if under_prefix(&spec.old, path) {
+                return None;
+            }
+            let mut renamed = old_aliases
+                .iter()
+                .filter(|a| !new_aliases.contains(a))
+                .chain(new_aliases.iter().filter(|a| !old_aliases.contains(a)));
+            if renamed.any(|key| self.keys.contains(key))
+                || (member_moved && self.keys.contains(&model::basename_lc(path)))
+            {
+                return None;
+            }
+            if before.is_some() {
+                self.after.remove_aliases(path, &old_aliases);
+            }
+            if let Some(doc) = now {
+                self.after.insert_ordered(path, doc);
+            }
+        }
+        let ctx = Ctx {
+            index,
+            after: &self.after,
+            docs,
+            mapping: &self.mapping,
+            spec,
+        };
+        let mut out = Vec::with_capacity(touched.len());
+        for path in touched {
+            let mut page = MovePlan::default();
+            if let Some(doc) = docs.get(path) {
+                ctx.plan_page(path, doc, &mut page);
+            }
+            if !page.ambiguous.is_empty() {
+                return None;
+            }
+            out.push((path.clone(), page.rewrites.pop()));
+        }
+        Some(out)
+    }
+}
+
+/// [`Prepared::keys`] for a mapping: each name with its last segment, because
+/// a qualified spelling is looked up by its basename first.
+fn answer_keys(
+    docs: &Docs,
+    canvases: &Canvases,
+    spec: &MoveSpec,
+    mapping: &BTreeMap<String, String>,
+) -> BTreeSet<String> {
+    let mut keys = BTreeSet::new();
+    let mut add = |key: String| {
+        if let Some((_, base)) = key.rsplit_once('/') {
+            keys.insert(base.to_owned());
+        }
+        keys.insert(key);
+    };
+    for (old, new) in mapping {
+        add(model::basename_lc(old));
+        add(model::basename_lc(new));
+        let Some(doc) = docs.get(old) else { continue };
+        model::doc_aliases(doc).into_iter().for_each(&mut add);
+        for occ in occurrences(doc) {
+            add(model::link_key(&occ.target));
+        }
+    }
+    for (path, bytes) in canvases {
+        if map_string_path(spec, path).is_none() {
+            continue;
+        }
+        let Some(slots) = std::str::from_utf8(bytes).ok().and_then(canvas::slots) else {
+            continue;
+        };
+        for slot in &slots.texts {
+            for link in scan_wikilinks(&slot.value) {
+                add(model::link_key(&link.target));
+            }
+        }
+    }
+    keys
+}
+
+/// [`plan`], kept with what [`Prepared::refresh`] needs.
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn prepare(index: &CorpusIndex, docs: &Docs, canvases: &Canvases, spec: &MoveSpec) -> Prepared {
     let mapping = mapping_of(docs, spec);
+    // Unmoved pages in path order, then each moved page at its sorted place:
+    // the index a build over the moved tree would make.
     let mut after = CorpusIndex::new();
     for (path, doc) in docs {
-        after.insert(&mapped(&mapping, path), doc);
+        if !mapping.contains_key(path) {
+            after.insert(path, doc);
+        }
+    }
+    for (old, new) in &mapping {
+        if let Some(doc) = docs.get(old) {
+            after.insert_ordered(new, doc);
+        }
     }
     let after_keys: BTreeSet<String> = docs.keys().map(|p| mapped(&mapping, p)).collect();
     let ctx = Ctx {
@@ -259,136 +400,11 @@ pub fn plan(index: &CorpusIndex, docs: &Docs, canvases: &Canvases, spec: &MoveSp
             .iter()
             .map(|(a, b)| (a.clone(), b.clone()))
             .collect(),
-        rewrites: Vec::new(),
-        canvases: Vec::new(),
-        immutable: Vec::new(),
-        ambiguous: Vec::new(),
-        lock_unreadable: Vec::new(),
-        canvas_unreadable: Vec::new(),
-        before: LinkCensus::default(),
-        after: LinkCensus::default(),
+        ..MovePlan::default()
     };
 
     for (path, doc) in docs {
-        let frozen = spec.immutable.iter().any(|p| under_prefix(p, path));
-        let src_after = mapped(&mapping, path);
-        let mut file = FileRewrite {
-            path: path.clone(),
-            links: Vec::new(),
-            lock: None,
-        };
-
-        for occ in occurrences(doc) {
-            let ambient = !addr::head_carries_root_separator(&occ.target);
-            if ambient {
-                plan.before
-                    .tally(index.resolve_linkpath(&occ.target, path).is_some());
-            }
-            let spelled_after = match ctx.decide(path, &src_after, &occ.target) {
-                Decision::Keep => occ.target.clone(),
-                Decision::Rewrite(new) => {
-                    if frozen {
-                        plan.immutable.push(Skip {
-                            path: path.clone(),
-                            line: line_of(&doc.raw, occ.slot.start),
-                            kind: occ.kind,
-                            old: occ.target.clone(),
-                            new,
-                        });
-                        occ.target.clone()
-                    } else {
-                        file.links.push(Rewrite {
-                            span: occ.slot.clone(),
-                            text: new.clone(),
-                            kind: occ.kind,
-                            old: occ.target.clone(),
-                            new: new.clone(),
-                        });
-                        new
-                    }
-                }
-                Decision::Ambiguous(candidates) => {
-                    if frozen {
-                        plan.immutable.push(Skip {
-                            path: path.clone(),
-                            line: line_of(&doc.raw, occ.slot.start),
-                            kind: occ.kind,
-                            old: occ.target.clone(),
-                            new: ctx.full_form(path, &occ.target),
-                        });
-                    } else {
-                        plan.ambiguous.push(Ambiguity {
-                            source: path.clone(),
-                            linkpath: occ.target.clone(),
-                            candidates,
-                        });
-                    }
-                    occ.target.clone()
-                }
-            };
-            if ambient {
-                plan.after
-                    .tally(after.resolve_linkpath(&spelled_after, &src_after).is_some());
-            }
-        }
-
-        // Class 3 — frontmatter rooted strings naming this root.
-        if let Some(fm) = frontmatter_span(doc) {
-            for occ in frontmatter_rooted(&doc.raw, fm, &spec.root_names) {
-                let Some(new) = map_string_path(spec, &occ.path) else {
-                    continue;
-                };
-                if frozen {
-                    plan.immutable.push(Skip {
-                        path: path.clone(),
-                        line: line_of(&doc.raw, occ.slot.start),
-                        kind: RefKind::Rooted,
-                        old: occ.path.clone(),
-                        new,
-                    });
-                } else {
-                    file.links.push(Rewrite {
-                        span: occ.slot.clone(),
-                        text: new.clone(),
-                        kind: RefKind::Rooted,
-                        old: occ.path.clone(),
-                        new,
-                    });
-                }
-            }
-        }
-
-        // Class 4 — lock rows. An immutable prefix does not reach them
-        // (`move.md` §6): the row's claim is `hash:` + `fingerprint:`, which
-        // the move leaves intact, and `object:` is a pointer this engine mints
-        // and owns — so it is repointed in a frozen file exactly as anywhere
-        // else, the path slot and nothing more.
-        match lock::find(doc) {
-            Ok(Some(found)) => {
-                let mut updated = found.lock.clone();
-                let mut rows = Vec::new();
-                for pin in &mut updated.pins {
-                    let Some(new_object) = ctx.repoint_object(path, &pin.object) else {
-                        continue;
-                    };
-                    rows.push((pin.object.clone(), new_object.clone()));
-                    pin.object = new_object;
-                }
-                if !rows.is_empty() {
-                    file.lock = Some(LockRewrite {
-                        span: found.span.clone(),
-                        text: lock::render(&updated),
-                        rows,
-                    });
-                }
-            }
-            Ok(None) => {}
-            Err(_) => plan.lock_unreadable.push(path.clone()),
-        }
-
-        if !file.links.is_empty() || file.lock.is_some() {
-            plan.rewrites.push(file);
-        }
+        ctx.plan_page(path, doc, &mut plan);
     }
 
     // Class 5 — `.canvas` carriers (`move.md` §4). A canvas is not a corpus
@@ -513,7 +529,13 @@ pub fn plan(index: &CorpusIndex, docs: &Docs, canvases: &Canvases, spec: &MoveSp
             plan.canvases.push(file);
         }
     }
-    plan
+    let keys = answer_keys(docs, canvases, spec, &mapping);
+    Prepared {
+        plan,
+        mapping,
+        after,
+        keys,
+    }
 }
 
 /// The census over a corpus as it stands: every ambient body and frontmatter
@@ -573,6 +595,133 @@ enum Decision {
 }
 
 impl Ctx<'_> {
+    /// Everything the plan says about one page, added to `plan`.
+    #[allow(clippy::too_many_lines)]
+    fn plan_page(&self, path: &str, doc: &Document, plan: &mut MovePlan) {
+        let frozen = self.spec.immutable.iter().any(|p| under_prefix(p, path));
+        let src_after = mapped(self.mapping, path);
+        let mut file = FileRewrite {
+            path: path.to_owned(),
+            links: Vec::new(),
+            lock: None,
+        };
+
+        for occ in occurrences(doc) {
+            let ambient = !addr::head_carries_root_separator(&occ.target);
+            if ambient {
+                plan.before
+                    .tally(self.index.resolve_linkpath(&occ.target, path).is_some());
+            }
+            let spelled_after = match self.decide(path, &src_after, &occ.target) {
+                Decision::Keep => occ.target.clone(),
+                Decision::Rewrite(new) => {
+                    if frozen {
+                        plan.immutable.push(Skip {
+                            path: path.to_owned(),
+                            line: line_of(&doc.raw, occ.slot.start),
+                            kind: occ.kind,
+                            old: occ.target.clone(),
+                            new,
+                        });
+                        occ.target.clone()
+                    } else {
+                        file.links.push(Rewrite {
+                            span: occ.slot.clone(),
+                            text: new.clone(),
+                            kind: occ.kind,
+                            old: occ.target.clone(),
+                            new: new.clone(),
+                        });
+                        new
+                    }
+                }
+                Decision::Ambiguous(candidates) => {
+                    if frozen {
+                        plan.immutable.push(Skip {
+                            path: path.to_owned(),
+                            line: line_of(&doc.raw, occ.slot.start),
+                            kind: occ.kind,
+                            old: occ.target.clone(),
+                            new: self.full_form(path, &occ.target),
+                        });
+                    } else {
+                        plan.ambiguous.push(Ambiguity {
+                            source: path.to_owned(),
+                            linkpath: occ.target.clone(),
+                            candidates,
+                        });
+                    }
+                    occ.target.clone()
+                }
+            };
+            if ambient {
+                plan.after.tally(
+                    self.after
+                        .resolve_linkpath(&spelled_after, &src_after)
+                        .is_some(),
+                );
+            }
+        }
+
+        // Class 3 — frontmatter rooted strings naming this root.
+        if let Some(fm) = frontmatter_span(doc) {
+            for occ in frontmatter_rooted(&doc.raw, fm, &self.spec.root_names) {
+                let Some(new) = map_string_path(self.spec, &occ.path) else {
+                    continue;
+                };
+                if frozen {
+                    plan.immutable.push(Skip {
+                        path: path.to_owned(),
+                        line: line_of(&doc.raw, occ.slot.start),
+                        kind: RefKind::Rooted,
+                        old: occ.path.clone(),
+                        new,
+                    });
+                } else {
+                    file.links.push(Rewrite {
+                        span: occ.slot.clone(),
+                        text: new.clone(),
+                        kind: RefKind::Rooted,
+                        old: occ.path.clone(),
+                        new,
+                    });
+                }
+            }
+        }
+
+        // Class 4 — lock rows. An immutable prefix does not reach them
+        // (`move.md` §6): the row's claim is `hash:` + `fingerprint:`, which
+        // the move leaves intact, and `object:` is a pointer this engine mints
+        // and owns — so it is repointed in a frozen file exactly as anywhere
+        // else, the path slot and nothing more.
+        match lock::find(doc) {
+            Ok(Some(found)) => {
+                let mut updated = found.lock.clone();
+                let mut rows = Vec::new();
+                for pin in &mut updated.pins {
+                    let Some(new_object) = self.repoint_object(path, &pin.object) else {
+                        continue;
+                    };
+                    rows.push((pin.object.clone(), new_object.clone()));
+                    pin.object = new_object;
+                }
+                if !rows.is_empty() {
+                    file.lock = Some(LockRewrite {
+                        span: found.span.clone(),
+                        text: lock::render(&updated),
+                        rows,
+                    });
+                }
+            }
+            Ok(None) => {}
+            Err(_) => plan.lock_unreadable.push(path.to_owned()),
+        }
+
+        if !file.links.is_empty() || file.lock.is_some() {
+            plan.rewrites.push(file);
+        }
+    }
+
     fn names_this_root(&self, name: &addr::MountName) -> bool {
         self.spec.root_names.iter().any(|n| n == name.as_str())
     }
@@ -994,6 +1143,110 @@ mod tests {
             .iter()
             .find(|f| f.path == path)
             .unwrap_or_else(|| panic!("{path} is rewritten: {plan:#?}"))
+    }
+
+    /// [`Prepared::refresh`] against its law: whenever it answers, the plan's
+    /// rewrites with the touched pages' replaced are the rewrites a plan made
+    /// over the changed corpus has. Small name pools make basename, alias and
+    /// qualified-path collisions common.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn a_refreshed_plan_is_the_plan_made_again() {
+        const PATHS: [&str; 10] = [
+            "a/x.md", "a/y.md", "a/s/x.md", "b/x.md", "b/z.md", "x.md", "c/w.md", "c/n.md",
+            "d/a/x.md", "d/v.md",
+        ];
+        const LINKS: [&str; 10] = [
+            "x", "y", "a/x", "n", "k", "w", "z", "s/x", "wiki:a/x", "a/k",
+        ];
+        const ALIASES: [&str; 5] = ["k", "n", "a/k", "x", "q"];
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut pick = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            usize::try_from(state % 1_000_003).unwrap() % n
+        };
+        let page = |pick: &mut dyn FnMut(usize) -> usize| {
+            let alias = if pick(4) == 0 {
+                format!("aliases: [{}]\n", ALIASES[pick(ALIASES.len())])
+            } else {
+                String::new()
+            };
+            let (one, two, three) = (pick(10), pick(10), pick(10));
+            format!(
+                "---\n{alias}owner: \"[[{}]]\"\n---\n[[{}]] and [[{}]]\n",
+                LINKS[one], LINKS[two], LINKS[three]
+            )
+        };
+        let (mut kept, mut again) = (0, 0);
+        for _ in 0..4000 {
+            let mut was: BTreeMap<&str, String> = BTreeMap::new();
+            for path in PATHS {
+                if path == "a/x.md" || pick(3) > 0 {
+                    was.insert(path, page(&mut pick));
+                }
+            }
+            let mut now = was.clone();
+            for _ in 0..=pick(2) {
+                let path = PATHS[pick(PATHS.len())];
+                if pick(3) == 0 {
+                    now.remove(path);
+                } else {
+                    now.insert(path, page(&mut pick));
+                }
+            }
+            let build = |pages: &BTreeMap<&str, String>| {
+                let rows: Vec<(&str, &str)> = pages.iter().map(|(p, b)| (*p, b.as_str())).collect();
+                corpus(&rows)
+            };
+            let (was_index, was_docs) = build(&was);
+            let (now_index, now_docs) = build(&now);
+            let touched: Vec<String> = PATHS
+                .iter()
+                .filter(|p| was.get(**p) != now.get(**p))
+                .map(|p| (*p).to_owned())
+                .collect();
+            let spec = match pick(3) {
+                0 => spec("a/x.md", "c/m.md", false),
+                1 => spec("a/x.md", "e/x.md", false),
+                _ => spec("a", "e", true),
+            };
+            let none = Canvases::new();
+            let mut prepared = prepare(&was_index, &was_docs, &none, &spec);
+            if !prepared.plan.ambiguous.is_empty() {
+                continue;
+            }
+            let Some(pages) = prepared.refresh(&spec, &was_docs, &now_index, &now_docs, &touched)
+            else {
+                again += 1;
+                continue;
+            };
+            kept += 1;
+            let mut landing: BTreeMap<String, FileRewrite> = prepared
+                .plan
+                .rewrites
+                .iter()
+                .map(|f| (f.path.clone(), f.clone()))
+                .collect();
+            for (path, rewrite) in pages {
+                landing.remove(&path);
+                if let Some(file) = rewrite {
+                    landing.insert(path, file);
+                }
+            }
+            let fresh = plan(&now_index, &now_docs, &none, &spec);
+            assert!(fresh.ambiguous.is_empty(), "{was:#?}\n{now:#?}\n{fresh:#?}");
+            assert_eq!(
+                landing.into_values().collect::<Vec<_>>(),
+                fresh.rewrites,
+                "{was:#?}\n{now:#?}"
+            );
+        }
+        assert!(
+            kept > 300 && again > 300,
+            "both answers met: {kept} {again}"
+        );
     }
 
     /// A bare link whose basename does not change still resolves after the

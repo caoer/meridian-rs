@@ -425,3 +425,58 @@ fn a_failed_start_arms_nothing_on_a_later_entry() {
         "and the memo is published without a feed"
     );
 }
+
+/// A run keeps the memo of its first commit. Its workspace is evicted before
+/// the second and a reader enters it afresh: the feed at that path reports to
+/// the reader's memo now, and the run takes none of its events.
+#[test]
+fn a_run_that_outlives_an_eviction_takes_no_event_from_the_new_memo() {
+    use run::executor::DeltaSink as _;
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry_in(home.path());
+    let ws = workspace(&reg, home.path(), "a");
+    let root = fs::WorkspaceRoot(ws.clone());
+    let sink = crate::delta_sink::RingSink::new(&reg, &ws);
+    sink.opening(&root).unwrap();
+    reg.rings.lock().unwrap().remove(&ws);
+    reg.evict(std::slice::from_ref(&ws), true);
+    reg.currency_refresh(&ws, DOOR_COOKIE_TIMEOUT).unwrap();
+    std::fs::write(ws.join("a.md"), "# A, outside\n").unwrap();
+    // The feed holds the change before the run opens again.
+    let feed = reg.live_feed(&ws).unwrap();
+    let seen = feed.cookie_barrier(&ws, ANSWERS_WITHIN);
+    assert_eq!(seen, feed::CookieOutcome::Seen);
+    let opened = sink.opening(&root).unwrap();
+    let (head, _) = reg.currency_refresh(&ws, DOOR_COOKIE_TIMEOUT).unwrap();
+    let disk = fs::domain_snapshot(&root).unwrap().1;
+    assert_eq!(head.0, disk.0, "the published memo's root");
+    assert_eq!(opened.0, disk.0, "the run opens on the published memo");
+}
+
+/// Any holder of a memo from before an eviction: its observation walks the
+/// disk, the new feed's events stay for the published memo, and a guard on the
+/// whole tree is refused.
+#[test]
+fn a_memo_from_before_an_eviction_takes_no_event_and_guards_no_tree() {
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry_in(home.path());
+    let ws = workspace(&reg, home.path(), "a");
+    let root = fs::WorkspaceRoot(ws.clone());
+    let private = reg.domain_cache(&ws);
+    reg.evict(std::slice::from_ref(&ws), true);
+    let (entered, _) = reg.currency_refresh(&ws, DOOR_COOKIE_TIMEOUT).unwrap();
+    std::fs::write(ws.join("a.md"), "# A, outside\n").unwrap();
+    let disk = fs::domain_snapshot(&root).unwrap().1;
+    let vouched = reg.door_observation_vouched(&ws, &private, DOOR_COOKIE_TIMEOUT);
+    assert!(vouched.is_none(), "no feed vouches for a private memo");
+    let walked = reg.door_observation(&ws, &private, DOOR_COOKIE_TIMEOUT);
+    assert_eq!(walked.unwrap().0, disk.0, "it walks instead");
+    let ring = reg.ring(&ws);
+    let guard = wire::Root(entered.0);
+    let refused = crate::ring::DoorPlane::new(&reg, &root, &ring, &private)
+        .prepare_guards(Some(&guard), &[], None)
+        .map(|_| ());
+    assert_eq!(refused.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    let (head, _) = reg.currency_refresh(&ws, DOOR_COOKIE_TIMEOUT).unwrap();
+    assert_eq!(head.0, disk.0, "the published memo's root");
+}

@@ -47,7 +47,8 @@ Refusals, each exit 1 with nothing written: OLD absent (`file_not_found`); NEW
 occupied — a file already there, or the into-form landing on an existing path
 (`bad_path`); NEW inside OLD, or equal to it (`bad_path`); OLD or NEW under an
 immutable prefix (§6, `bad_path`); the ambiguity class (§5); the workspace
-write lock held by another writer (`workspace_busy`).
+write lock still held by another writer at the end of the door's wait for it,
+or a corpus that kept moving under the plan (`workspace_busy`, §8).
 
 ## §3 The rename
 
@@ -197,11 +198,14 @@ operator owns.
 ## §7 Plan and receipt
 
 `--dry` prints the whole plan and writes nothing. The real run prints the same
-plan as its receipt, plus the reading back from disk. The plan is: the renames
+plan as its receipt — made over the corpus as it stood when the write lock was
+taken — plus the reading back from disk. The plan is: the renames
 (one row per corpus member), per-file rewrite counts by class — canvases listed
 among the rewritten files, counted under `canvas` — every immutable skip, the
 out-of-domain count, and the link census. After a real run the `after` census is
-re-read from disk, never copied from the plan; a delta larger than the reported
+re-read from disk, never copied from the plan: every page and path the move
+touched is read back under the lock, and a page it did not touch counts as the
+sweep under that lock found it (§8). A delta larger than the reported
 immutable skips is printed as such and exits 1 — the bytes landed, the plan was
 wrong, and the receipt says so.
 
@@ -226,10 +230,44 @@ plane and the write doors, not a fact op — a wire op would have to carry the
 emission algebra of §4, which is a corpus convention, not a wire noun. The door
 therefore runs in-process, on the same guarded write functions the daemon
 serves (`wire_serve::relocate::relocate`, beside `create` and `remove` that the
-preset lane calls), under the workspace write flock: cooperating writers
-serialize, and a resident daemon reads the changed files back and reports the
-rename on its watch plane as a `renamed` change once the origin has left the
-disk.
+preset lane calls): the landing holds the workspace write flock, so
+cooperating writers serialize, and a resident daemon reads the changed files
+back and reports the rename on its watch plane as a `renamed` change once the
+origin has left the disk.
+
+**What the write flock covers.** No whole-corpus read or parse runs under
+`.meridian/write.lock`; other writers land while the door plans.
+
+1. *Before the lock*: the corpus is read and parsed, caught up with what other
+   writers landed meanwhile, the move is planned, and every rewritten page is
+   staged to a temp file beside its destination. A page another writer removes
+   or moves while the corpus is being read is one that left, and the read goes
+   on.
+2. *Under the lock*: the operands are checked again, and one sweep of the hash
+   domain — a `stat` per directory and member, bytes only for a member that
+   moved — names the pages that changed since the plan. Those pages alone are
+   read, planned and staged again, so a link another writer landed during the
+   move is rewritten like any other. The canvases that sweep listed are read
+   and compared with the ones the plan read. Then the pages land, OLD is
+   renamed (§9), and what the move touched is read back: each rewritten page,
+   and the member set under NEW.
+3. *After the lock*: the canvases are read back and the census is computed.
+
+A change since the plan that could alter the answer for a page that did not
+itself change releases the lock, and the door catches up and plans again off
+it: a page added, removed or re-aliased under a name a reference to a moved
+page, or a link held by one, can resolve through; a member added to or removed
+from OLD; a canvas written, added or removed; more than 64 changed members.
+After four plans the door refuses `workspace_busy` with nothing moved. A lock
+another writer holds is waited on for at most 5 s, then `workspace_busy`.
+
+A `.canvas` is no cooperating writer's file, so the lock orders nothing about
+one: a canvas written after the lock's comparison is not seen. A rewritten one
+is compared again, like a page, as it is replaced (§9).
+
+NEW may lie in a directory reached through a symlink. The corpus walk follows
+none: it finds the file at its real path, so a link that names NEW dangles, the
+census read back counts it so, and the exit is 1.
 
 The in-process consequences are stated, not hidden: there is no seq sink, so
 no Delta is minted and `changes_seq` does not move (the fingerprint does —
@@ -249,6 +287,12 @@ nothing left to rewrite and performs the rename. A crash mid-rewrite leaves
 some pages rewritten; the re-run rewrites the rest. Multi-file atomicity is
 absent, as `wire §6.5` says of every multi-file write, and a rename-first order
 would have left the origin gone with no command that converges.
+
+Each rewritten page and canvas is compared with the bytes its plan indexed
+immediately before it is replaced. A file some writer outside the lock changed in that
+moment is not overwritten: when nothing has landed yet the door plans again;
+when some pages have, it refuses, says how many, and the same command run again
+converges as above.
 
 ## §10 Jurisdiction and stated limits
 
@@ -279,9 +323,10 @@ would have left the origin gone with no command that converges.
   ```text
   grep -rln 'domains/knowledge/meridian' --include='*.base' .
   ```
-- **Performance.** One corpus parse for the plan, one for the read-back; a
-  directory move over a ten-thousand-file corpus is bounded by those two
-  parses, never by the reference count.
+- **Performance.** One corpus parse, before the write lock. The hold is one
+  stat sweep of the hash domain plus the pages the move writes and, for a
+  directory, a walk of its subtree; it does not grow with the bytes of the
+  corpus. `MRD_TIMING` reports the parts (`run-plane.md` § Timing phases).
 
 ## §11 Exit triad
 

@@ -102,7 +102,7 @@ struct Moved {
 
 /// One change of the corpus from the watch root to an observed root, with all
 /// its frame needs but the new bytes.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Step {
     root_before: Root,
     root_after: Root,
@@ -177,11 +177,35 @@ impl Step {
             .saturating_add(self.root_after.0.capacity())
     }
 
-    /// The members it moved whose body in `held` is not the one at its start,
+    /// The step before this one on some path, `told`, reached the hooks with the
+    /// bodies in `minted`. Where this one lags on the same old body, it lags on
+    /// that one from here on, so no hook sees one change twice.
+    ///
+    /// A path this step holds at its own start is `settled`: a commit or an
+    /// outside undo left that body, whatever older one it equals, and no step
+    /// behind this one lags on `told`'s either.
+    pub fn rebase(&mut self, told: &Step, minted: &Minted, settled: &mut BTreeSet<String>) {
+        let (fewer, more) = if self.moved.len() < told.moved.len() {
+            (&self.moved, &told.moved)
+        } else {
+            (&told.moved, &self.moved)
+        };
+        for path in fewer.keys().filter(|path| more.contains_key(*path)) {
+            let digest = |held: &fs::PreparedBaseline| held.identity(path).map(|body| body.digest);
+            let held = digest(&self.held);
+            if held == self.moved[path].before {
+                settled.insert(path.clone());
+            } else if held == digest(&told.held) && !settled.contains(path) {
+                self.held.share(&minted.after, path);
+            }
+        }
+    }
+
+    /// The members it moved whose body at its start is not among its handles,
     /// or is not among the bytes `before`.
-    fn lagging(&self, held: &fs::PreparedBaseline, before: &Bodies) -> BTreeSet<String> {
+    fn lagging(&self, before: &Bodies) -> BTreeSet<String> {
         let moved = self.moved.iter().filter(|(path, moved)| {
-            let body = held.identity(path).map(|body| body.digest);
+            let body = self.held.identity(path).map(|body| body.digest);
             moved.before.is_some() && (body != moved.before || !before.contains_key(*path))
         });
         moved.map(|(path, _)| path.clone()).collect()
@@ -431,6 +455,28 @@ impl WatchState {
         })
     }
 
+    /// `told` reached the hooks with `bodies`. A member that lags behind it on
+    /// the same old body lags on the new one, unless a later step `settled` it
+    /// ([`Step::rebase`]).
+    fn rebase(
+        &mut self,
+        told: &Step,
+        bodies: &fs::PreparedBaseline,
+        settled: &BTreeSet<String>,
+    ) -> Retired {
+        let mut newer = fs::PreparedBaseline::default();
+        for path in self.behind.keys() {
+            let old = told.held.identity(path).map(|body| body.digest);
+            if told.moved.contains_key(path)
+                && self.watcher.entry_leaf(path) == old
+                && !settled.contains(path)
+            {
+                newer.share(bodies, path);
+            }
+        }
+        Retired(vec![self.watcher.advance(newer, &[])])
+    }
+
     /// Follow a recorded commit: `moved` are its own leaves (merkle-spec §6.1,
     /// the overlay journal), `scope` and `root` where it left the corpus. Its
     /// files are re-read; one already rewritten lags, and the next step tells
@@ -475,7 +521,7 @@ impl WatchState {
     pub fn since(&self, step: &Step, later: &[std::sync::Arc<Step>]) -> Since {
         let mut since = Since::default();
         for (path, moved) in &step.moved {
-            let Some(leaf) = moved.after else {
+            if moved.after.is_none() {
                 // Back in the corpus, so what is on disk is no sign that the
                 // removed file stayed. One the step's rules dropped did stay.
                 if step.scope.domain.contains(std::path::Path::new(path))
@@ -484,10 +530,11 @@ impl WatchState {
                     since.back.insert(path.clone());
                 }
                 continue;
-            };
+            }
             // The body the last commit left before an outside hand moved the
-            // path again. A later step that holds an older body than that
-            // compares with it, and takes this change to the hooks itself.
+            // path again; it can be the step's own, put back. A later step that
+            // holds an older body than that compares with it, and takes this
+            // change to the hooks itself.
             let next = later
                 .iter()
                 .find_map(|next| Some((next, next.moved.get(path)?.before)));
@@ -499,7 +546,7 @@ impl WatchState {
                 (&own, self.told_leaf(path))
             };
             let body = held.identity(path).map(|body| body.digest);
-            if body.is_some() && body == told && told != Some(leaf) {
+            if body.is_some() && body == told {
                 since.committed.share(held, path);
             }
         }
@@ -771,7 +818,7 @@ pub fn stage(ws_root: &fs::WorkspaceRoot, step: &Step) -> Result<Option<Minted>,
         }
     }
     let unseen = Unseen {
-        before: step.lagging(&step.held, &before),
+        before: step.lagging(&before),
         ..Unseen::default()
     };
     let payload = mint(ws_root, step, before, &after, &unseen);
@@ -809,12 +856,9 @@ pub struct Late {
 }
 
 impl Late {
-    /// Read `step`. `carried` are the bodies its numbered predecessors ended
-    /// at ([`Self::mint`]'s, by [`Minted::carry`]): the right side to compare
-    /// with where the step itself holds an older one.
+    /// Read `step`.
     #[must_use]
-    pub fn read(ws_root: &fs::WorkspaceRoot, step: &Step, carried: &fs::PreparedBaseline) -> Self {
-        let mut held = fs::PreparedBaseline::default();
+    pub fn read(ws_root: &fs::WorkspaceRoot, step: &Step) -> Self {
         let mut late = Late {
             before: Bodies::new(),
             after: Bodies::new(),
@@ -822,12 +866,7 @@ impl Late {
             overtaken: false,
         };
         for (path, moved) in &step.moved {
-            let ended_at = carried.identity(path).map(|body| body.digest);
-            held.share(&step.held, path);
-            if ended_at.is_some() && ended_at == moved.before {
-                held.share(carried, path);
-            }
-            if let Ok(Some(body)) = held.pin_bytes(path) {
+            if let Ok(Some(body)) = step.held.pin_bytes(path) {
                 late.before.insert(path.clone(), body.bytes().to_vec());
             }
             if moved.after.is_none() {
@@ -843,7 +882,7 @@ impl Late {
                 late.overtaken = true;
             }
         }
-        late.unseen.before = step.lagging(&held, &late.before);
+        late.unseen.before = step.lagging(&late.before);
         late
     }
 
@@ -859,19 +898,32 @@ impl Late {
     pub fn mint(self, ws_root: &fs::WorkspaceRoot, step: &Step, since: &Since) -> Minted {
         let Late {
             before,
-            after,
+            mut after,
             mut unseen,
             overtaken: _,
         } = self;
         unseen.gone.extend(since.back.iter().cloned());
-        for path in &unseen.after {
-            match since.committed.pin_bytes(path) {
-                Ok(Some(body)) => {
-                    unseen.committed.insert(path.clone(), body.bytes().to_vec());
+        for path in std::mem::take(&mut unseen.after) {
+            let digest = since.committed.identity(&path).map(|body| body.digest);
+            let bytes = match since.committed.pin_bytes(&path) {
+                Ok(body) => body.map(|body| body.bytes().to_vec()),
+                Err(error) => {
+                    timing::say!("watch: no hook sees {path} under a commit: {error}");
+                    None
                 }
-                Ok(None) => {}
-                Err(error) => timing::say!("watch: no hook sees {path} under a commit: {error}"),
+            };
+            match bytes {
+                // The step's own bytes, held since a commit or a reader.
+                Some(bytes) if digest == step.moved[&path].after => {
+                    after.insert(path, bytes);
+                    continue;
+                }
+                Some(bytes) => {
+                    unseen.committed.insert(path.clone(), bytes);
+                }
+                None => {}
             }
+            unseen.after.insert(path);
         }
         let payload = mint(ws_root, step, before, &after, &unseen);
         let after = step.prepare(ws_root, after).unwrap_or_else(|error| {
@@ -879,16 +931,6 @@ impl Late {
             fs::PreparedBaseline::default()
         });
         Minted { payload, after }
-    }
-}
-
-impl Minted {
-    /// Keep in `carried` the bodies this step ended at that `later` steps
-    /// moved on from.
-    pub fn carry(&self, carried: &mut fs::PreparedBaseline, later: &[std::sync::Arc<Step>]) {
-        for path in later.iter().flat_map(|step| step.moved.keys()) {
-            carried.share(&self.after, path);
-        }
     }
 }
 
@@ -967,15 +1009,19 @@ pub fn reserve(ring: &mut RootRing, watch: &mut WatchState, step: &Step) -> (u64
 
 /// Tell a numbered step in its place. `false` when that place is past the
 /// ring's history. No flock is needed: the order was fixed by [`reserve`].
+/// `settled`: what [`Step::rebase`] of the later steps said.
 pub fn fill(
     ring: &mut RootRing,
     watch: &mut WatchState,
     seq: u64,
     step: &Step,
     minted: Minted,
+    settled: &BTreeSet<String>,
 ) -> (bool, Retired) {
     let told = ring.fill(minted.payload.frame(seq, step));
-    (told, watch.absorb(minted.after))
+    let mut retired = watch.rebase(step, &minted.after, settled);
+    retired.0.extend(watch.absorb(minted.after).0);
+    (told, retired)
 }
 
 /// Priming's unlocked half (merkle-spec §6.7, the watch plane): every

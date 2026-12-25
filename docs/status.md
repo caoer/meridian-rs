@@ -1168,9 +1168,11 @@ worktree the daemon does not hold, they run through the daemon's held checkout
 of the same repository (`sql_worktree`, `wire-contract.md` § A.11.1), which
 reads the worktree, answers from its own projection with the differing pages
 laid over it, and registers nothing. When neither serves (no held checkout, no
-daemon, a daemon without the cap, or a worktree that differs by more than the
-op's bound), the check falls back to the in-process corpus build so corpus-wide
-rules never answer falsely from a partial tree. A pin target that is not a served page at its
+daemon, a daemon without the cap, a worktree that differs by more than the op's
+bound, or any refusal or lost answer of `sql_worktree`, named in one stderr
+line), the check falls back to the in-process corpus build so corpus-wide rules
+never answer falsely from a partial tree and the held checkout's own fault never
+fails a worktree's check. A pin target that is not a served page at its
 exact path (in the worktree, or in the index under `--staged`) is resolved by
 the resolver's own rules — path tail, basename, then frontmatter alias — over
 every page name of its root, tracked or not, and only the pages that can answer
@@ -1194,11 +1196,10 @@ reason on stderr (`MRD_CHECK_TIMEOUT_SECS=0` disables the bound when
 requested). The unscoped commit fence (`mrd check --commit-gate` with no `--
 PATH…`) stays whole-commit and is not bounded by this fast path.
 On the anchoring plane, `HEAD:<path>` (`git ls-tree -r -z HEAD -- <paths>` when
-small), the path's own history across anchoring refs (`git log --all` minus
-annex refs, `--raw --no-abbrev -z -- <paths>`), and live-file blob hashing
-(`git hash-object` / unchanged index oids) settle committed and
-staged-at-live-file blobs before a whole-repository `rev-list --objects` is
-ever asked.
+small) and live-file blob hashing (`git hash-object` / unchanged index oids)
+settle committed and staged-at-live-file blobs before any history is asked. A
+blob its live file still hashes to is `pending-anchor`, not `anchored`, also
+where an older commit holds it: neither is a finding, and nothing was asked.
 
 **One-at-a-time slot and session-lifetime guard.** `mrd check` takes a
 non-blocking exclusive `flock` before doing corpus or git work, so two checks
@@ -1379,13 +1380,19 @@ Debt never enters the findings verdict and never refuses a write; zero renders
   branch `refs/remotes/origin/HEAD` names, else the one checked out.
   `<git common dir>/meridian/reach-v2.bin` holds one or more of its commits and
   the sorted ids of every object they reach. It is good while the anchoring refs
-  still reach those commits, whichever other branches come and go; otherwise (a
-  rewritten base) it is built anew. A blob it holds is answered from it, and no
+  still reach those commits, whichever other branches come and go; otherwise, and
+  where the base no longer reaches them (a rewritten base, another branch checked
+  out), it is built anew. A blob it holds is answered from it, and no
   history is walked.
 - **The other refs are walked only for a blob the cache does not hold**, once
   for all such blobs of a check: `git rev-list --objects <refs> ^<cached
   commits>`, which also covers the base's newest commits. This part is never
   written.
+- **Before a cache that has to be built, or to move by more than 1,000 commits,
+  the asked pages' own history**: one
+  `git log --all --raw -- <pages>` over the anchoring refs, stopped after 5 s.
+  A blob it names is reached; what it names before the stop counts. Above 64
+  pages it is not asked.
 - **The cache moves forward in pieces.** Such a question finds the base 250
   commits or more past the cache, or no cache: the base's history from there is
   walked first, oldest commits first, 250 commits a piece, four pieces beside
