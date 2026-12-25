@@ -3675,6 +3675,7 @@ dependencies = [
  "libc",
  "lock",
  "model",
+ "notify",
  "policy",
  "query",
  "receipt",

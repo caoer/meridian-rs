@@ -2096,6 +2096,36 @@ impl DomainCache {
         Ok(self.served_fold(scope.domain.version()))
     }
 
+    /// [`moving_root`](Self::moving_root) bounded to at most `max_movers`
+    /// changed or vanished members. Checked right after the stat merge and
+    /// BEFORE reading or hashing any mover's bytes: returns `Ok(None)` without
+    /// modifying the leaf memo when more than `max_movers` members moved.
+    ///
+    /// # Errors
+    /// As [`moving_root`](Self::moving_root).
+    pub fn moving_root_bounded(
+        &mut self,
+        root: &WorkspaceRoot,
+        max_movers: usize,
+    ) -> io::Result<Option<model::MerkleRoot>> {
+        for _ in 0..SCOPE_ATTEMPTS {
+            let scope = domain::Scope::load(root)?;
+            match self.observe_in_place(
+                root,
+                &scope,
+                ObserveLaw::Moving,
+                PARALLEL_READ_FLOOR,
+                Some(max_movers),
+            ) {
+                Ok(_) => return Ok(Some(self.served_fold(scope.domain.version()))),
+                Err(ObserveRefusal::ScopeMoved) => {}
+                Err(ObserveRefusal::TooManyMovers) => return Ok(None),
+                Err(refusal) => return Err(plain_refusal(refusal)),
+            }
+        }
+        Err(plain_refusal(ObserveRefusal::ScopeMoved))
+    }
+
     /// One plain observation under the scope on disk, which it returns. The
     /// scope is loaded before the members are read, so a config edit between
     /// the two would leave the new config's leaf under the old rules: the pass
@@ -2107,7 +2137,7 @@ impl DomainCache {
     ) -> io::Result<domain::Scope> {
         for _ in 0..SCOPE_ATTEMPTS {
             let scope = domain::Scope::load(root)?;
-            match self.observe_in_place(root, &scope, law, PARALLEL_READ_FLOOR) {
+            match self.observe_in_place(root, &scope, law, PARALLEL_READ_FLOOR, None) {
                 Ok(_) => return Ok(scope),
                 Err(ObserveRefusal::ScopeMoved) => {}
                 Err(refusal) => return Err(plain_refusal(refusal)),
@@ -2642,7 +2672,7 @@ impl DomainCache {
         law: ObserveLaw,
         read_floor: usize,
     ) -> Result<ObservedDomain, ObserveRefusal> {
-        let offenders = self.observe_in_place(root, scope, law, read_floor)?;
+        let offenders = self.observe_in_place(root, scope, law, read_floor, None)?;
         Ok((self.rows(), offenders))
     }
 
@@ -2659,6 +2689,7 @@ impl DomainCache {
         scope: &domain::Scope,
         law: ObserveLaw,
         read_floor: usize,
+        max_movers: Option<usize>,
     ) -> Result<Vec<String>, ObserveRefusal> {
         // Losses counted before the pass are re-derived by the pass (a
         // completed observation IS the full sweep the rescan ladder floors
@@ -2725,6 +2756,14 @@ impl DomainCache {
                 }
             }
             vanished.extend(remembered.map(|(prior, _)| prior.clone()));
+        }
+        // Check the caller's mover bound BEFORE reading or hashing any mover's
+        // bytes so a burst of changes under a lock exits immediately without
+        // paying I/O for files the caller would discard.
+        if let Some(limit) = max_movers
+            && movers.len().saturating_add(vanished.len()) > limit
+        {
+            return Err(ObserveRefusal::TooManyMovers);
         }
         // Movers are read in parallel across members (on a cold memo every
         // member is one). A refusal leaves the leaf memo as it was.
@@ -3938,6 +3977,9 @@ pub(crate) enum ObserveRefusal {
     },
     /// The domain config moved while the pass read the members.
     ScopeMoved,
+    /// More than the caller's `max_movers` bound moved or vanished; refused
+    /// before reading any mover's bytes.
+    TooManyMovers,
 }
 
 impl From<io::Error> for ObserveRefusal {
@@ -4001,6 +4043,10 @@ fn plain_refusal(refusal: ObserveRefusal) -> io::Error {
         ObserveRefusal::ScopeMoved => io::Error::new(
             io::ErrorKind::WouldBlock,
             "the domain config kept moving under the observation; transient — retry",
+        ),
+        ObserveRefusal::TooManyMovers => io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "more than the caller's mover bound changed during the observation",
         ),
     }
 }
@@ -12726,5 +12772,42 @@ mod stable_trust_tests {
             "second sweep re-read retained files: second={second_reads}, kept={kept}"
         );
         assert_eq!(root_after, crate::domain_snapshot(&root).unwrap().1);
+    }
+
+    #[test]
+    fn moving_root_bounded_bails_before_reading_movers() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = WorkspaceRoot(dir.path().to_path_buf());
+        for i in 0..8 {
+            std::fs::write(root.0.join(format!("p{i}.md")), format!("# Page {i}\n")).unwrap();
+        }
+        let mut cache = DomainCache::new();
+        let first = cache.moving_root(&root).unwrap();
+        assert_eq!(cache.leaves_read(), 8);
+
+        // Mutate 5 files with a bound of 3: moving_root_bounded must bail
+        // BEFORE reading a single mover's bytes and leave the memo intact.
+        for i in 0..5 {
+            std::fs::write(
+                root.0.join(format!("p{i}.md")),
+                format!("# Page {i} updated with extra bytes\n"),
+            )
+            .unwrap();
+        }
+        let reads_before = cache.leaves_read();
+        let bounded = cache.moving_root_bounded(&root, 3).unwrap();
+        assert!(bounded.is_none(), "expected None when 5 > 3 movers changed");
+        assert_eq!(
+            cache.leaves_read(),
+            reads_before,
+            "moving_root_bounded must bail before reading any mover's bytes"
+        );
+        assert_eq!(cache.overlay_root().unwrap(), first);
+
+        // With a bound of 5, all 5 movers are read and the root advances.
+        let within = cache.moving_root_bounded(&root, 5).unwrap();
+        assert!(within.is_some());
+        assert_ne!(within.unwrap(), first);
+        assert_eq!(cache.leaves_read(), reads_before + 5);
     }
 }
