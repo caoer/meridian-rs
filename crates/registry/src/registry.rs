@@ -291,6 +291,12 @@ pub struct Registry {
     /// and dropped alongside [`Self::domain_caches`] so a named read can stamp
     /// the chain's current head without waiting on the memo mutex.
     served_mirrors: Mutex<HashMap<PathBuf, Arc<RwLock<Option<model::MerkleRoot>>>>>,
+    /// Unix `(dev, ino)` of the workspace root captured when the published
+    /// [`Self::domain_caches`] memo was created, updated and removed in
+    /// lockstep with [`Self::served_mirrors`] so replaced workspace roots are
+    /// detected and retired even when `feeds` holds `FeedSlot::Failed`.
+    #[cfg(unix)]
+    memo_root_ids: Mutex<HashMap<PathBuf, (u64, u64)>>,
     /// The §6.4 event feed per workspace (kernel watcher + registry-held
     /// dirty set). Registration-lifetime (kimi D1), bounded by the resident
     /// budget: created with the workspace's first resident state, kept
@@ -2365,6 +2371,8 @@ impl Registry {
             // Cold: no memo; the first currency pass reads every member once.
             domain_caches: Mutex::new(HashMap::new()),
             served_mirrors: Mutex::new(HashMap::new()),
+            #[cfg(unix)]
+            memo_root_ids: Mutex::new(HashMap::new()),
             // Cold: feeds start with the first resident state per workspace.
             feeds: Mutex::new(HashMap::new()),
             cold_entries: Mutex::new(HashMap::new()),
@@ -3665,6 +3673,8 @@ impl Registry {
                 match self.enter_warm_flight_until(
                     &canonical,
                     &fingerprint,
+                    #[cfg(unix)]
+                    root_id,
                     allow_snapshot,
                     deadline,
                 ) {
@@ -3952,6 +3962,7 @@ impl Registry {
         &self,
         canonical: &Path,
         fingerprint: &model::MerkleRoot,
+        #[cfg(unix)] root_id: Option<(u64, u64)>,
         allow_snapshot: bool,
         deadline: Option<Instant>,
     ) -> WarmFlight<'_> {
@@ -4012,7 +4023,18 @@ impl Registry {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .get(canonical)
-            .filter(|engine| engine.at_fingerprint == *fingerprint)
+            .filter(|engine| {
+                engine.at_fingerprint == *fingerprint && {
+                    #[cfg(unix)]
+                    {
+                        engine.root_id_matches(root_id)
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        true
+                    }
+                }
+            })
             .map(Arc::clone);
         match (resident, lead) {
             (Some(engine), _) => WarmFlight::Adopted(engine),
@@ -4110,7 +4132,50 @@ impl Registry {
         match self.published_memo(canonical) {
             None => false,
             Some((_, Some(feed))) => !feed.root_replaced_meta(root_meta),
-            Some((_, None)) => true,
+            Some((_, None)) => {
+                #[cfg(unix)]
+                {
+                    self.memo_root_matches(canonical, root_meta)
+                }
+                #[cfg(not(unix))]
+                {
+                    true
+                }
+            }
+        }
+    }
+
+    /// True iff the published memo's recorded Unix `(dev, ino)` still matches
+    /// `meta` (or no identity was recorded).
+    #[cfg(unix)]
+    fn memo_root_matches(&self, workspace: &Path, meta: &std::fs::Metadata) -> bool {
+        let recorded = self
+            .memo_root_ids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(workspace)
+            .copied();
+        recorded.is_none_or(|expected| feed::dir_identity_from_meta(meta) == expected)
+    }
+
+    /// True iff the published memo's recorded Unix `(dev, ino)` no longer
+    /// matches `workspace` on disk (used when `feeds` holds `FeedSlot::Failed`
+    /// and there is no live feed to run [`feed::WorkspaceFeed::detect_root_lost`]).
+    fn memo_root_replaced(&self, workspace: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            let recorded = self
+                .memo_root_ids
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(workspace)
+                .copied();
+            recorded.is_some_and(|expected| feed::dir_identity(workspace).ok() != Some(expected))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = workspace;
+            false
         }
     }
 
@@ -4783,9 +4848,14 @@ impl Registry {
                 (None, feed::ApplyCleanup::default())
             };
             drop(cleanup);
-            if let Some(feed) = feed.filter(|feed| feed.detect_root_lost()) {
-                self.retire_lost_feed(workspace, &feed, &cache);
+            if let Some(feed) = feed.as_ref().filter(|feed| feed.detect_root_lost()) {
+                self.retire_lost_feed(workspace, feed, &cache);
                 if !apply_feed && attempt == 0 {
+                    continue;
+                }
+            } else if feed.is_none() && self.memo_root_replaced(workspace) {
+                self.retire_replaced_memo(workspace, &cache);
+                if attempt == 0 {
                     continue;
                 }
             }
@@ -4847,11 +4917,18 @@ impl Registry {
                 .served_mirrors
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
+            #[cfg(unix)]
+            let mut root_ids = self
+                .memo_root_ids
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             if !held(feeds.get(workspace)) {
                 return;
             }
             let memo = if caches.get(workspace).is_some_and(|c| Arc::ptr_eq(c, cache)) {
                 mirrors.remove(workspace);
+                #[cfg(unix)]
+                root_ids.remove(workspace);
                 caches.remove(workspace)
             } else {
                 None
@@ -4868,6 +4945,98 @@ impl Registry {
         // map lock.
         drop(memo);
         drop(slot);
+        if let Some(stale) = stale_engine {
+            let removed = {
+                let mut engines = self.engines.write().unwrap_or_else(PoisonError::into_inner);
+                if engines
+                    .get(workspace)
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &stale))
+                {
+                    engines.remove(workspace)
+                } else {
+                    None
+                }
+            };
+            drop(removed);
+        }
+        self.floor_flights.remove(workspace);
+        self.base_unproven_flights.remove(workspace);
+        self.exclusion_unproven_flights.remove(workspace);
+    }
+
+    /// Retire an unwatched (`FeedSlot::Failed`) published memo whose workspace
+    /// root `(dev, ino)` was replaced on disk. Keeps `FeedSlot::Failed` sticky
+    /// while dropping the stale memo, mirror, root identity, checkpoint, and
+    /// resident engine so subsequent reads and direct writes rebuild cleanly on
+    /// the new root without folding onto ghost leaves from the deleted root.
+    fn retire_replaced_memo(
+        &self,
+        workspace: &Path,
+        cache: &Arc<Mutex<fs::DomainCache>>,
+    ) {
+        let still_unwatched_cache = |feeds: &HashMap<PathBuf, FeedSlot>,
+                                     caches: &HashMap<PathBuf, Arc<Mutex<fs::DomainCache>>>| {
+            !matches!(feeds.get(workspace), Some(FeedSlot::Live(_)))
+                && caches.get(workspace).is_some_and(|c| Arc::ptr_eq(c, cache))
+        };
+        let save = self
+            .persistence_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        {
+            let feeds = self.feeds.lock().unwrap_or_else(PoisonError::into_inner);
+            let caches = self
+                .domain_caches
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !still_unwatched_cache(&feeds, &caches) {
+                return;
+            }
+        }
+        self.checkpoints
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(workspace);
+        crate::checkpoint::discard(&self.cache_root, workspace);
+        self.saved_observation
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(workspace);
+        let stale_engine = self.engine_snapshot(workspace);
+        let memo = {
+            let _entries = self
+                .cold_entries
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let feeds = self.feeds.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut caches = self
+                .domain_caches
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let mut mirrors = self
+                .served_mirrors
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            #[cfg(unix)]
+            let mut root_ids = self
+                .memo_root_ids
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !still_unwatched_cache(&feeds, &caches) {
+                return;
+            }
+            mirrors.remove(workspace);
+            #[cfg(unix)]
+            root_ids.remove(workspace);
+            caches.remove(workspace)
+        };
+        drop(save);
+        timing::say!(
+            "memo: workspace root {} was replaced without a live feed — memo retired; \
+             the next borrow enters cold on the new root",
+            workspace.display()
+        );
+        drop(memo);
         if let Some(stale) = stale_engine {
             let removed = {
                 let mut engines = self.engines.write().unwrap_or_else(PoisonError::into_inner);
@@ -5194,6 +5363,8 @@ impl Registry {
         // restore takes a sweep that fails for rows that contradict the disk
         // and deletes the checkpoint, which a caller that left is no sign of.
         let _finish = fs::caller::hold();
+        #[cfg(unix)]
+        let root_id = feed::dir_identity(workspace).ok();
         let (memo, receipt) = match self.restore_checkpoint(workspace, cell.clone()) {
             Some((memo, receipt)) => (memo, Some(receipt)),
             None => (fs::DomainCache::with_feed(cell), None),
@@ -5217,6 +5388,11 @@ impl Registry {
                     .served_mirrors
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
+                #[cfg(unix)]
+                let mut root_ids = self
+                    .memo_root_ids
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
                 if let Some(slot) = slot.take() {
                     if let FeedSlot::Live(live) = &slot {
                         feed = Some(Arc::clone(live));
@@ -5225,6 +5401,14 @@ impl Registry {
                 }
                 caches.insert(workspace.to_path_buf(), Arc::clone(&cache));
                 mirrors.insert(workspace.to_path_buf(), mirror);
+                #[cfg(unix)]
+                if let Some(id) = root_id {
+                    root_ids.insert(workspace.to_path_buf(), id);
+                } else {
+                    root_ids.remove(workspace);
+                }
+                #[cfg(unix)]
+                drop(root_ids);
                 drop(mirrors);
                 drop(caches);
                 drop(feeds);
@@ -7577,6 +7761,11 @@ impl Registry {
                     .served_mirrors
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
+                #[cfg(unix)]
+                let mut root_ids = self
+                    .memo_root_ids
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
                 let mut stale = Vec::new();
                 for key in &candidates {
                     if matches!(feeds.get(key), Some(FeedSlot::Live(_))) {
@@ -7585,6 +7774,8 @@ impl Registry {
                     }
                     if let Some(cache) = caches.remove(key) {
                         mirrors.remove(key);
+                        #[cfg(unix)]
+                        root_ids.remove(key);
                         demoted.insert(key.clone());
                         stale.push(cache);
                     }
@@ -7891,8 +8082,15 @@ impl Registry {
             .served_mirrors
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        #[cfg(unix)]
+        let mut root_ids = self
+            .memo_root_ids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         for key in workspaces {
             mirrors.remove(key);
+            #[cfg(unix)]
+            root_ids.remove(key);
         }
         (
             workspaces

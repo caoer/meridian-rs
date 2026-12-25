@@ -9502,4 +9502,141 @@ mod read_during_batch_apply_tests {
 
         server.shutdown();
     }
+
+    /// Review P1 (1) regression: under `FeedSlot::Failed`, deleting and
+    /// rewriting a workspace root with IDENTICAL content keeps the same
+    /// corpus `at_fingerprint` while changing the Unix `(dev, ino)` root
+    /// identity. `enter_warm_flight_until` must not adopt the stale-`root_id`
+    /// engine; rebuilding must stamp the new `root_id` so subsequent named
+    /// reads return to the fast path rather than looping in `FullPass`.
+    #[cfg(unix)]
+    #[test]
+    fn failed_feed_identical_content_folder_rewrite_rebuilds_engine_root_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("rewritten-same-content");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.md"), "# A\n\nidentical body\n").unwrap();
+        let ws = workspace::canonicalize(&ws).unwrap();
+
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let reg = server.registry();
+        let sock = server.socket_path().to_path_buf();
+
+        let warm = call(
+            &sock,
+            &ws,
+            &json!({"op": "read", "path": "a.md", "sections": [wire::ReadSel::parse("A")]}),
+        );
+        assert_eq!(warm["ok"], json!(true), "{warm}");
+        let old_root_id = reg
+            .engine_snapshot(&ws)
+            .expect("warm engine")
+            .root_id()
+            .expect("unix root_id");
+
+        // Switch workspace to FeedSlot::Failed (unwatched).
+        reg.fail_feed(&ws);
+
+        // Delete and recreate with byte-identical content (same corpus fingerprint,
+        // new directory inode — keep the old inode pinned via a temp dir if the
+        // filesystem reuses freed inodes immediately).
+        let old_dir_pin = tmp.path().join("pin-old-dir");
+        std::fs::rename(&ws, &old_dir_pin).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.md"), "# A\n\nidentical body\n").unwrap();
+        let new_root_id = crate::feed::dir_identity(&ws).unwrap();
+        assert_ne!(
+            old_root_id, new_root_id,
+            "precondition: recreated root must have a distinct (dev, ino)"
+        );
+
+        let after = call(
+            &sock,
+            &ws,
+            &json!({"op": "read", "path": "a.md", "sections": [wire::ReadSel::parse("A")]}),
+        );
+        assert_eq!(after["ok"], json!(true), "{after}");
+        let updated_root_id = reg
+            .engine_snapshot(&ws)
+            .expect("rebuilt engine")
+            .root_id();
+        assert_eq!(
+            updated_root_id,
+            Some(new_root_id),
+            "identical-content rewrite under FeedSlot::Failed must stamp the new root_id, not adopt the stale engine"
+        );
+        drop(old_dir_pin);
+        server.shutdown();
+    }
+
+    /// Review P1 (2) regression: under `FeedSlot::Failed` (`feed` is `None`),
+    /// deleting and rewriting a workspace root without a previously indexed
+    /// file (`ghost.md`), followed immediately by a direct forced `splice`,
+    /// must retire the stale `DomainCache` instead of folding onto ghost
+    /// leaves from the deleted root and returning a wrong `fingerprint_after`.
+    #[cfg(unix)]
+    #[test]
+    fn failed_feed_direct_splice_after_folder_rewrite_drops_ghost_leaves() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("rewritten-failed-feed");
+        std::fs::create_dir_all(ws.join("graph")).unwrap();
+        std::fs::write(ws.join("ghost.md"), "# Ghost\n\nold file\n").unwrap();
+        std::fs::write(
+            ws.join("graph/source.md"),
+            "# Source\n\n## Q3\n\nship by August\n",
+        )
+        .unwrap();
+        let ws = workspace::canonicalize(&ws).unwrap();
+
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let reg = server.registry();
+        let sock = server.socket_path().to_path_buf();
+
+        // Warm the workspace (populates DomainCache with both ghost.md and graph/source.md).
+        let warm = call(
+            &sock,
+            &ws,
+            &json!({"op": "read", "path": "graph/source.md", "sections": [wire::ReadSel::parse("Source/Q3")]}),
+        );
+        assert_eq!(warm["ok"], json!(true), "{warm}");
+
+        // Switch workspace to FeedSlot::Failed so cache_within sees feed == None.
+        reg.fail_feed(&ws);
+
+        // Replace the folder from outside without ghost.md (rename aside to guarantee
+        // a distinct directory inode even on aggressive inode-reusing filesystems).
+        let old_dir_pin = tmp.path().join("pin-old-dir");
+        std::fs::rename(&ws, &old_dir_pin).unwrap();
+        std::fs::create_dir_all(ws.join("graph")).unwrap();
+        std::fs::write(
+            ws.join("graph/source.md"),
+            "# Source\n\n## Q3\n\nship by August\n",
+        )
+        .unwrap();
+
+        // Direct forced splice with no prior read must fold onto the new root alone.
+        let direct_put = call(
+            &sock,
+            &ws,
+            &json!({
+                "op": "splice",
+                "path": "graph/source.md",
+                "force": true,
+                "edits": [{
+                    "target": {"hpath": [{"h": "Source"}, {"h": "Q3"}]},
+                    "edit": {"match": {"old": "ship by August", "new": "shipped"}},
+                }],
+            }),
+        );
+        assert_eq!(direct_put["ok"], json!(true), "{direct_put}");
+        let (_, _, expected_fp_after) =
+            fs::domain_snapshot_with_leaves(&fs::WorkspaceRoot(ws.clone())).unwrap();
+        assert_eq!(
+            direct_put["body"]["fingerprint_after"].as_str(),
+            Some(expected_fp_after.0.as_str()),
+            "direct splice under FeedSlot::Failed after folder rewrite must not include deleted ghost.md in fingerprint_after: {direct_put}"
+        );
+        drop(old_dir_pin);
+        server.shutdown();
+    }
 }

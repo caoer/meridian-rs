@@ -366,7 +366,7 @@ struct FeedSync {
     /// `Unproven` and never re-arms [`COOKIE_DIR`] inside it, and the
     /// registry retires the feed at the next borrow so a fresh one arms on
     /// the new root (merkle-spec §6.4, the cookie).
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(unix)]
     root_lost: AtomicBool,
     /// Test seam: drop the root's own events, as a queue overflow would.
     #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
@@ -605,7 +605,7 @@ impl FeedSync {
     /// The root watch is gone ([`Self::root_lost`]): collapse once as a
     /// missed-event and wake every parked barrier. Later calls are no-ops,
     /// so the rescan record names the loss once.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(unix)]
     fn lose_root(&self, s: &mut FeedState) {
         if !self.root_lost.swap(true, Ordering::AcqRel) {
             timing::say!("feed: missed-event (root-lost)");
@@ -1134,7 +1134,7 @@ impl WorkspaceFeed {
             cookie: Condvar::new(),
             #[cfg(any(target_os = "linux", target_os = "android"))]
             cookie_watch_lost: AtomicBool::new(false),
-            #[cfg(any(target_os = "linux", target_os = "android"))]
+            #[cfg(unix)]
             root_lost: AtomicBool::new(false),
             #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
             drop_root_self: AtomicBool::new(START_SEAM.with(|seam| seam.drop_root_self.get())),
@@ -1252,13 +1252,13 @@ impl WorkspaceFeed {
     /// Whether this feed lost its root ([`FeedSync::root_lost`]): the
     /// registry retires such a feed so the next borrow arms a fresh watch on
     /// whatever root stands at the path now. Always `false` off inotify.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(unix)]
     pub(crate) fn root_lost(&self) -> bool {
         self.sync.root_lost.load(Ordering::Acquire)
     }
 
-    /// Off inotify a feed never loses its root this way.
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    /// Off Unix a feed never loses its root this way.
+    #[cfg(not(unix))]
     #[allow(clippy::unused_self)]
     pub(crate) const fn root_lost(&self) -> bool {
         false
@@ -1292,15 +1292,12 @@ impl WorkspaceFeed {
         if let Some(expected) = self.root_id
             && dir_identity(&self.root).ok() != Some(expected)
         {
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            {
-                let mut s = self
-                    .sync
-                    .state
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                self.sync.lose_root(&mut s);
-            }
+            let mut s = self
+                .sync
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            self.sync.lose_root(&mut s);
             return true;
         }
         false
@@ -1525,7 +1522,7 @@ impl WorkspaceFeed {
         if s.doubt.is_some() {
             return None;
         }
-        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[cfg(unix)]
         if self.sync.root_lost.load(Ordering::Acquire) {
             return None;
         }
@@ -1631,9 +1628,9 @@ impl WorkspaceFeed {
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[cfg(unix)]
         let root_lost = self.sync.root_lost.load(Ordering::Acquire);
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        #[cfg(not(unix))]
         let root_lost = false;
         if s.doubt.is_none() && !root_lost && s.losses == losses {
             if vouch_serial.is_some_and(|need| s.cookie_seen >= need) {
