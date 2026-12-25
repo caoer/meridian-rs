@@ -278,7 +278,10 @@ fn prune_stale_move_journals(root: &fs::WorkspaceRoot) {
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if !name_str.ends_with(".json") {
+        if !FsPath::new(name_str)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+        {
             continue;
         }
         let rel = format!("{MOVE_JOURNAL_DIR}/{name_str}");
