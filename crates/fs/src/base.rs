@@ -86,7 +86,7 @@ pub fn base_snapshot_from(
 ) -> io::Result<(BaseSnapshot, u64)> {
     let span = timing::op::phase("base.snapshot");
     let found = crate::walk_extension(root, domain, "base", kept);
-    let members: Vec<BaseMember> = found
+    let mut members: Vec<BaseMember> = found
         .rels
         .iter()
         .filter_map(|rel| {
@@ -95,6 +95,8 @@ pub fn base_snapshot_from(
             Some(BaseMember { path, bytes })
         })
         .collect();
+    // The walk sorts by path component; members are searched by string.
+    members.sort_unstable_by(|a, b| a.path.cmp(&b.path));
 
     let fold = fold_members(&members);
     let complete = found.complete && members.iter().all(|m| m.bytes.is_ok());
