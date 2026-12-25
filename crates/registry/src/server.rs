@@ -3777,9 +3777,21 @@ fn dispatch_read(
         }
         // § A.11 corpus SQL — v3-only; the resident engine owns the cache
         // file and this daemon is its one append actor.
-        Op::Sql { query, snapshot } if v3 => crate::sql_op::serve(
-            registry, ws, &query, snapshot, &|| peer.is_some_and(caller_left), peer.and_then(peer_pid),
-        ),
+        Op::Sql { query, snapshot } if v3 => {
+            // Capture the asker before `sql_op::serve` opens its append hold,
+            // so both `sync_and_open_read` and `SqlRead::run_until` answer
+            // from the same watch (peer hangup + daemon stop) and record the
+            // drop for `log_dropped` and `serve_one`.
+            let asker = fs::caller::asker();
+            crate::sql_op::serve(
+                registry,
+                ws,
+                &query,
+                snapshot,
+                &|| asker.check().is_err(),
+                peer.and_then(peer_pid),
+            )
+        }
         // U20b §4.7 push channel. Arm here; convert after ack (`serve_conn`).
         // S2: stands behind the same bind + deny ceiling as composed reads.
         // No actor: delta stream is not actor-scoped (identities/revs/spans only).

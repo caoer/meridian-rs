@@ -28,7 +28,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::io::ErrorKind;
 use std::path::{Path as FsPath, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Instant;
 
 // The uniform § A.6.3a refusal sentence — one owner beside the `MultiLineValue`
@@ -110,7 +110,7 @@ impl WriteCacheHandle<'_> {
         Ok(())
     }
 
-    fn reserve_memo(&self) -> Result<MutexGuard<'_, fs::DomainCache>, Box<ErrorBody>> {
+    fn reserve_memo(&self) -> Result<fs::MemoGuard<'_, fs::DomainCache>, Box<ErrorBody>> {
         let left = self
             .deadline
             .map(|end| end.saturating_duration_since(Instant::now()));
