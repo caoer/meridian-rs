@@ -1337,7 +1337,7 @@ fn scoped_check_resolves_a_target_like_the_whole_check() {
             },
             &["notes/a.md"],
             0,
-            0,
+            1, // worktree resolves the untracked tail; commit-gate refuses since it is absent from the index
         ),
         (
             "an alias with a slash",
@@ -2056,4 +2056,305 @@ fn commit_gate_ignores_untracked_or_omitted_wip_holders() {
         "partial commit temp index omitting new holder+target must pass: {}",
         text(&partial)
     );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // covers Row G1: untracked red/grey/foreign/require-pins + partial commit
+fn commit_gate_excludes_unindexed_holders_on_claim_plane() {
+    let s = Sandbox::new();
+    let ext = s.tmp.path().join("ext");
+    std::fs::create_dir_all(&ext).expect("mkdir ext");
+    std::fs::write(
+        ext.join("MERIDIAN.md"),
+        "---\ntype: meridian-root\nversion: 1\nname: ext\n---\n\n# Ext\n",
+    )
+    .expect("ext root");
+    std::fs::write(ext.join("spec.md"), "# Spec\n\n## Law\n\nv1\n").expect("ext spec");
+    git(&ext, &["init", "-q"]);
+    commit_all(&ext, "seed ext");
+    std::fs::write(
+        s.home.join("MERIDIAN.md"),
+        format!(
+            "---\ntype: meridian-config\nversion: 1\n---\n\n# This machine\n\n\
+             ```meridian-mount\nname: ext\npath: {}\n```\n",
+            ext.display()
+        ),
+    )
+    .expect("home mounts");
+
+    git(&s.ws, &["init", "-q"]);
+    s.write("source.md", "# Source\n\n## Rule\n\nv1\n");
+    s.write("notes/b.md", "---\ntags: [note]\n---\n\n# b\n");
+    commit_all(&s.ws, "seed");
+
+    // 1. `--require-pins`: an untracked WIP holder with a green pin to a HEAD-anchored
+    //    target must NOT satisfy `--require-pins` when no committed holder declares pins.
+    s.write(
+        "notes/wip-green.md",
+        "---\ntags: [note]\n---\n\n# wip green\n",
+    );
+    let pin_green = s.run(&["pin", "notes/wip-green.md", "source.md#Source/Rule"]);
+    assert_eq!(pin_green.status.code(), Some(0), "{}", text(&pin_green));
+    common::reap_daemon(&s.home, &s.cache_home);
+    for verb in [
+        &["check", "--commit-gate", "--require-pins", "--json"][..],
+        &[
+            "check",
+            "--commit-gate",
+            "--require-pins",
+            "--json",
+            "--",
+            "notes/",
+        ],
+    ] {
+        let out = s.run(verb);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "untracked WIP holder must not satisfy --require-pins ({verb:?}): {}",
+            text(&out)
+        );
+        let json: Value = serde_json::from_slice(&out.stdout).expect("check --json");
+        assert_eq!(
+            json["commit_gate"]["verdict"], "no-pin-coverage",
+            "expected no-pin-coverage ({verb:?}): {json}"
+        );
+    }
+
+    // 2. Untracked WIP holders with:
+    //    - a RED (drifted) pin to a HEAD-anchored target (pending==0, never==0),
+    //    - a GREY (lock-refused) corrupt block,
+    //    - a mounted foreign-root pin with an orphaned blob
+    //    must NOT refuse unrelated `--commit-gate` commits under either Coincides or Diverges.
+    s.write("notes/wip-red.md", "---\ntags: [note]\n---\n\n# wip red\n");
+    let pin_red = s.run(&["pin", "notes/wip-red.md", "source.md#Source/Rule"]);
+    assert_eq!(pin_red.status.code(), Some(0), "{}", text(&pin_red));
+    // Mutate the recorded fingerprint in notes/wip-red.md so it is RED (content-drifted)
+    // while source.md stays clean at HEAD (pending==0, never==0).
+    let red_body = std::fs::read_to_string(s.ws.join("notes/wip-red.md")).expect("read wip-red");
+    let fp_start = red_body.find("fp1.span2.b3.").expect("fp1 token");
+    let fp_hex_start = fp_start + "fp1.span2.b3.".len();
+    let replacement_char = if &red_body[fp_hex_start..=fp_hex_start] == "0" {
+        "1"
+    } else {
+        "0"
+    };
+    let mut drifted_body = red_body.clone();
+    drifted_body.replace_range(fp_hex_start..=fp_hex_start, replacement_char);
+    s.write("notes/wip-red.md", &drifted_body);
+
+    s.write(
+        "notes/wip-grey.md",
+        "# wip grey\n\n```meridian-lock\nnot valid lock syntax ::::\n```\n",
+    );
+
+    // Mounted foreign-root orphan on an untracked WIP holder.
+    std::fs::write(ext.join("spec.md"), "# Spec\n\n## Law\n\nuncommitted B\n").expect("ext v2");
+    s.write("notes/wip-ext.md", "# wip ext\n");
+    let pin_ext = s.run(&["pin", "notes/wip-ext.md", "ext:spec.md#Spec/Law"]);
+    assert_eq!(pin_ext.status.code(), Some(0), "{}", text(&pin_ext));
+    std::fs::write(ext.join("spec.md"), "# Spec\n\n## Law\n\noverwritten C\n").expect("ext v3");
+    common::reap_daemon(&s.home, &s.cache_home);
+
+    // Worktree check MUST still report the red/grey/orphan findings (truthful to disk).
+    let plain = s.run(&["check"]);
+    assert_eq!(
+        plain.status.code(),
+        Some(1),
+        "plain worktree check must still see untracked WIP findings: {}",
+        text(&plain)
+    );
+
+    // Coincides: no tracked path diverged.
+    for verb in [
+        &["check", "--commit-gate", "--json"][..],
+        &["check", "--commit-gate", "--json", "--", "notes/"],
+    ] {
+        let out = s.run(verb);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "untracked red/grey/foreign WIP holders must not block clean commit ({verb:?}): {}",
+            text(&out)
+        );
+        let json: Value = serde_json::from_slice(&out.stdout).expect("check --json");
+        assert_eq!(json["commit_gate"]["gated_interval"], "staged");
+        assert_eq!(json["commit_gate"]["permits"], true);
+    }
+
+    // Diverges: edit a tracked file without staging.
+    s.write(
+        "notes/b.md",
+        "---\ntags: [note]\n---\n\n# b\n\nunstaged edit\n",
+    );
+    for verb in [
+        &["check", "--commit-gate", "--json"][..],
+        &["check", "--commit-gate", "--json", "--", "notes/"],
+    ] {
+        let out = s.run(verb);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "untracked red/grey/foreign WIP holders must not block diverged commit ({verb:?}): {}",
+            text(&out)
+        );
+    }
+
+    // 3. Partial pathspec commit `git commit -- notes/a.md`:
+    //    `notes/wip-partial.md` is newly staged in `.git/index` pinning `source.md` at v2,
+    //    while git's temporary GIT_INDEX_FILE reverts `source.md` to HEAD (v1) and omits
+    //    `notes/wip-partial.md`. Both unscoped and scoped `--commit-gate` must PASS.
+    s.write("notes/b.md", "---\ntags: [note]\n---\n\n# b\n");
+    for f in [
+        "notes/wip-green.md",
+        "notes/wip-red.md",
+        "notes/wip-grey.md",
+        "notes/wip-ext.md",
+    ] {
+        std::fs::remove_file(s.ws.join(f)).expect("rm wip");
+    }
+    s.write("notes/a.md", "---\ntags: [note]\n---\n\n# a\n\nupdated a\n");
+    git(&s.ws, &["add", "notes/a.md"]);
+    let tmp_idx = s.ws.join(".git/next-index-partial-claim.lock");
+    std::fs::copy(s.ws.join(".git/index"), &tmp_idx).expect("snapshot temp index with source v1");
+
+    s.write("source.md", "# Source\n\n## Rule\n\nv2 staged\n");
+    s.write(
+        "notes/wip-partial.md",
+        "---\ntags: [note]\n---\n\n# wip partial\n",
+    );
+    let pin_partial = s.run(&["pin", "notes/wip-partial.md", "source.md#Source/Rule"]);
+    assert_eq!(pin_partial.status.code(), Some(0), "{}", text(&pin_partial));
+    git(&s.ws, &["add", "source.md", "notes/wip-partial.md"]);
+    common::reap_daemon(&s.home, &s.cache_home);
+
+    for verb in [
+        &["check", "--commit-gate"][..],
+        &["check", "--commit-gate", "--", "notes/"],
+    ] {
+        let out = s.run_with(
+            verb,
+            &[("GIT_INDEX_FILE", tmp_idx.to_str().expect("utf-8"))],
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "partial commit temp index omitting newly staged holder while reverting target to HEAD must pass ({verb:?}): {}",
+            text(&out)
+        );
+    }
+}
+
+#[test]
+fn commit_gate_refuses_untracked_target_even_when_blob_exists_in_history() {
+    let s = Sandbox::new();
+    git(&s.ws, &["init", "-q"]);
+    let shared_body = "# Target\n\n## Rule\n\nidentical bytes already in git history\n";
+    s.write("untracked-target.md", shared_body);
+    s.write("notes/b.md", "---\ntags: [note]\n---\n\n# b\n");
+    commit_all(&s.ws, "seed");
+
+    // Pin once while tracked so any target-side promotion bytes are committed
+    // in git history, then remove the target in a commit and reset notes/a.md.
+    let seed_pin = s.run(&["pin", "notes/a.md", "untracked-target.md#Target/Rule"]);
+    assert_eq!(seed_pin.status.code(), Some(0), "{}", text(&seed_pin));
+    let committed_bytes =
+        std::fs::read_to_string(s.ws.join("untracked-target.md")).expect("read promoted target");
+    git(&s.ws, &["checkout", "--", "notes/a.md"]);
+    git(&s.ws, &["add", "untracked-target.md"]);
+    git(
+        &s.ws,
+        &["commit", "-q", "-m", "anchor promoted target blob"],
+    );
+    git(&s.ws, &["rm", "-q", "untracked-target.md"]);
+    git(&s.ws, &["commit", "-q", "-m", "remove target"]);
+
+    // Recreate `untracked-target.md` as an UNTRACKED file with the exact same
+    // bytes from history, so `repo.reached()` returns `true` (`Anchored`).
+    s.write("untracked-target.md", &committed_bytes);
+    let pin = s.run(&["pin", "notes/a.md", "untracked-target.md#Target/Rule"]);
+    assert_eq!(pin.status.code(), Some(0), "{}", text(&pin));
+    git(&s.ws, &["add", "notes/a.md"]);
+    common::reap_daemon(&s.home, &s.cache_home);
+
+    // Worktree check still accepts the target on disk.
+    let plain = s.run(&["check"]);
+    assert_eq!(
+        plain.status.code(),
+        Some(0),
+        "plain worktree check sees untracked target on disk: {}",
+        text(&plain)
+    );
+
+    // Under Coincides: both unscoped and scoped `--commit-gate` must REFUSE exit 1
+    // because `untracked-target.md` is absent from the staged commit tree.
+    for verb in [
+        &["check", "--commit-gate", "--json"][..],
+        &["check", "--commit-gate", "--json", "--", "notes/a.md"],
+    ] {
+        let out = s.run(verb);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "Row G2: untracked target whose blob exists in history must refuse under Coincides ({verb:?}): {}",
+            text(&out)
+        );
+        let json: Value = serde_json::from_slice(&out.stdout).expect("check --json");
+        assert_eq!(
+            json["pins"]["red"],
+            serde_json::json!([]),
+            "worktree report stays clean ({verb:?}): {json}"
+        );
+        assert_eq!(json["interval"]["state"], "diverges", "{verb:?}: {json}");
+        assert_eq!(
+            json["commit_gate"]["gated_interval"], "staged",
+            "{verb:?}: {json}"
+        );
+        assert_eq!(
+            json["interval"]["staged"]["pins"]["red"]
+                .as_array()
+                .map(Vec::len),
+            Some(1),
+            "staged claim plane must flag missing untracked target ({verb:?}): {json}"
+        );
+    }
+
+    // Under Diverges (another tracked file edited unstaged): must ALSO refuse.
+    s.write("notes/b.md", "---\ntags: [note]\n---\n\n# b\n\nunstaged\n");
+    for verb in [
+        &["check", "--commit-gate", "--json"][..],
+        &["check", "--commit-gate", "--json", "--", "notes/a.md"],
+    ] {
+        let out = s.run(verb);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "Row G2: untracked target whose blob exists in history must refuse under Diverges ({verb:?}): {}",
+            text(&out)
+        );
+        let json: Value = serde_json::from_slice(&out.stdout).expect("check --json");
+        assert_eq!(
+            json["interval"]["staged"]["pins"]["red"]
+                .as_array()
+                .map(Vec::len),
+            Some(1),
+            "staged claim plane must flag missing untracked target under Diverges ({verb:?}): {json}"
+        );
+    }
+
+    // Once the target IS staged, `--commit-gate` passes.
+    git(&s.ws, &["add", "untracked-target.md"]);
+    common::reap_daemon(&s.home, &s.cache_home);
+    for verb in [
+        &["check", "--commit-gate"][..],
+        &["check", "--commit-gate", "--", "notes/a.md"],
+    ] {
+        let out = s.run(verb);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "once target is staged, --commit-gate passes ({verb:?}): {}",
+            text(&out)
+        );
+    }
 }
