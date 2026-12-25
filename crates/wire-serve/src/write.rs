@@ -5102,6 +5102,50 @@ pub fn remove_with_guard_until(
             &NodeRev(live.root.node_rev.0.clone()),
         ));
     }
+    // Round 3 row 5: `door.hold` may have waited for the memo and applied
+    // queued feed events (such as a new inbound link to `args.path`). The
+    // referrer check above was verified against `root_before`; if the memo
+    // moved past `root_before`, do not unlink without re-checking referrers.
+    let hold_root = Root(
+        memo.overlay_root()
+            .map_err(|e| io_refusal(e.to_string()))?
+            .0,
+    );
+    if hold_root != root_before {
+        if check_referrers.is_some() {
+            return Ok(RemoveGuardOutcome::DriftRetry);
+        }
+        drop(memo);
+        let fresh_referrers = inbound_referrers(&args.path.0, referential_files(root)?);
+        if !fresh_referrers.is_empty() {
+            return Err(remove_refused(&args.path, fresh_referrers));
+        }
+        // No inbound referrer appeared in the absorbed change: re-take the
+        // memo hold and verify neither the target nor the memo moved again
+        // during the disk scan before unlinking (merkle-spec §6.1, §6.7).
+        memo = door.hold(root, guards, &[&args.path])?;
+        let live_after = load_doc(root, &args.path)?;
+        if live_after.raw != before_doc.raw {
+            return Err(cas_mismatch(
+                if_file_rev,
+                &NodeRev(live_after.root.node_rev.0.clone()),
+            ));
+        }
+        let rehold_root = Root(
+            memo.overlay_root()
+                .map_err(|e| io_refusal(e.to_string()))?
+                .0,
+        );
+        if rehold_root != hold_root {
+            let mut busy = ErrorBody::new(ErrorCode::WorkspaceBusy);
+            busy.message = Some(
+                "workspace kept moving while remove re-checked referrers — nothing was removed; \
+                 transient, retry"
+                    .to_owned(),
+            );
+            return Err(Box::new(busy));
+        }
+    }
     fs::remove_file(root, fs_path).map_err(|e| io_to_wire(&e))?;
     // Prune any move journal whose OLD was this unlinked file (`move.md` §9).
     // O(1) stat no-op when `.meridian/move-journal` does not exist.
