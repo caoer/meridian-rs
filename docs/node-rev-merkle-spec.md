@@ -1985,8 +1985,9 @@ member's bytes per external batch — measured ~1/s under foreign writes.
   there (`WatchState::behind`), and its body is read later: bodies lag, leaves
   do not.
 - On a moved root or a moved scope the steady-state detect cycle mints the frame
-  UNLOCKED before taking the workspace flock: it reads the memo pair under one
-  lock hold, copies only the lightweight baseline entry handles for movers under
+  UNLOCKED before taking the workspace flock: it takes an `O(1)` `LeafSnapshot`
+  plus root and scope under one brief memo lock hold (`raw_observation_at`) and
+  materializes the `String`-keyed view after releasing `Mutex<DomainCache>`, copies only the lightweight baseline entry handles for movers under
   a brief ring-state lock, and runs verified disk reads, `RawStore` retention,
   wire classification, and batched armed reaction hook evaluation (`ArmedBatch`,
   parsing the armed artifact and each firing rule page at most once per batch)
@@ -2000,7 +2001,10 @@ member's bytes per external batch — measured ~1/s under foreign writes.
 - A write door's settle step (`WorkspaceRing::settle`) brings the watch root onto
   the memo before the commit's bytes land. It classifies movers in `O(moved)`
   via `DomainCache::root_moves_plan` (`WatchState::step_moved`) without cloning
-  the full leaf map under the memo lock, falling back to an `O(1)`
+  the full leaf map under the memo lock — including after an overlapped commit
+  whose `chain_root` differs from the memo's served root, because `chain_root`
+  records the folded root alongside its ahead paths in the root-history table —
+  falling back to an `O(1)`
   `LeafSnapshot` materialized off the memo lock only when the watch root is
   outside the leaf-change log or carries blind entries. An outside change of at
   most 16 movers

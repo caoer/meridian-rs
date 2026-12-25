@@ -2073,11 +2073,8 @@ impl wire_serve::seq::SeqSink for DoorPlane<'_> {
     }
 }
 
-/// A memo's leaves by String-spelled workspace-relative path.
-type LeafView = BTreeMap<String, [u8; 32]>;
-
-/// The overlay journal's movers by String-spelled path, the spelling a
-/// [`LeafView`] keeps: a non-UTF-8 name stays baseline-invisible.
+/// The overlay journal's movers by String-spelled path, the spelling an
+/// [`Observation`] keeps: a non-UTF-8 name stays baseline-invisible.
 fn string_spelled(
     moved: impl IntoIterator<Item = (std::path::PathBuf, Option<[u8; 32]>)>,
 ) -> BTreeMap<String, Option<[u8; 32]>> {
@@ -2163,14 +2160,14 @@ enum Locked {
 
 struct RawObservation {
     root: Root,
-    leaves: model::Leaves,
+    leaves: fs::LeafSnapshot,
     scope: fs::domain::Scope,
 }
 
-/// The memo's root, its leaf view and its scope, read under one lock hold so
-/// the root folds exactly those leaves under that scope (merkle-spec §6.7, the
-/// watch plane). The `PathBuf → String` conversion runs AFTER releasing the
-/// memo lock, reusing each `PathBuf`'s heap buffer without copying.
+/// The memo's root, its `O(1)` leaf snapshot and its scope, read under one
+/// lock hold so the root folds exactly those leaves under that scope
+/// (merkle-spec §6.7, the watch plane). Materializing the `String`-keyed
+/// leaf view runs AFTER releasing `Mutex<DomainCache>`.
 ///
 /// # Errors
 /// The memo holds no observation yet.
@@ -2188,20 +2185,15 @@ fn memo_observation(cache: &Arc<Mutex<fs::DomainCache>>) -> Result<Observation, 
 fn raw_observation_at(memo: &fs::DomainCache, root: Root) -> std::io::Result<RawObservation> {
     Ok(RawObservation {
         root,
-        leaves: memo.leaf_digests(),
+        leaves: memo.leaves_snapshot(),
         scope: memo.overlay_scope()?.clone(),
     })
 }
 
 fn into_observation(raw: RawObservation) -> Observation {
-    let leaves: LeafView = raw
-        .leaves
-        .into_iter()
-        .filter_map(|(rel, digest)| rel.into_os_string().into_string().ok().map(|s| (s, digest)))
-        .collect();
     Observation {
         root: raw.root,
-        leaves,
+        leaves: raw.leaves.to_string_leaves(),
         scope: raw.scope,
     }
 }
