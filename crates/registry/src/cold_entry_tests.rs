@@ -744,3 +744,181 @@ fn a_subscribe_overlapping_eviction_never_primes_from_dropped_memo() {
     );
     assert_eq!(all_frames[0].delta.root_after.0, disk.0);
 }
+
+/// A subscribe whose prime overlaps `Registry::unregister` refuses
+/// `WorkspaceBusy` instead of retrying cold entry on a dead orphaned ring and
+/// leaking an unreapable watcher/memo into `feeds`/`domain_caches`.
+#[test]
+fn a_subscribe_overlapping_unregister_refuses_and_leaks_no_resident() {
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry_in(home.path());
+    let ws = workspace(&reg, home.path(), "a");
+    let root = fs::WorkspaceRoot(ws.clone());
+    let _ = reg.domain_cache(&ws);
+    let sub = reg.subscribe(&ws);
+    let (announced, resume) = sub.ring().pause_next_prime_snapshot();
+
+    let result = std::thread::scope(|s| {
+        let ring_ref = sub.ring();
+        let (root_ref, reg_ref) = (&root, &reg);
+        let priming = s.spawn(move || ring_ref.prime(root_ref, reg_ref));
+        announced.recv_timeout(ANSWERS_WITHIN).unwrap();
+
+        assert!(reg.unregister(&ws));
+        resume.send(()).unwrap();
+        priming.join().unwrap()
+    });
+
+    let err = result.expect_err("unregister during prime must refuse, not ack orphaned ring");
+    assert_eq!(err.code, wire::ErrorCode::WorkspaceBusy);
+    assert!(
+        !reg.domain_caches.lock().unwrap().contains_key(&ws),
+        "unregister during prime must not leak a memo back into domain_caches"
+    );
+    assert!(
+        !reg.feeds.lock().unwrap().contains_key(&ws),
+        "unregister during prime must not leak a watcher back into feeds"
+    );
+}
+
+/// Concurrent write doors hitting a published unfilled memo coalesce their
+/// unlocked cold fill through `floor_flights` so only one full-corpus sweep
+/// runs instead of N parallel sweeps racing each other.
+#[test]
+fn concurrent_cold_door_pair_within_coalesces_into_one_sweep() {
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry_in(home.path());
+    let ws = workspace(&reg, home.path(), "a");
+    let cache = reg.domain_cache(&ws);
+    let _ring = reg.ring(&ws);
+    assert_eq!(cache.lock().unwrap().sweeps(), 0);
+    assert!(cache.lock().unwrap().overlay_root().is_err());
+
+    let (arrived, mut release) = arm(&reg.pause_in_floor_sweep, &ws);
+    std::thread::scope(|s| {
+        let reg_ref = &reg;
+        let ws_ref = &ws;
+        let leader = s.spawn(move || {
+            reg_ref
+                .door_pair_within(ws_ref, Some(ANSWERS_WITHIN), false)
+                .unwrap()
+        });
+        arrived.recv_timeout(ANSWERS_WITHIN).unwrap();
+
+        let waiters: Vec<_> = (0..3)
+            .map(|_| {
+                s.spawn(move || {
+                    reg_ref
+                        .door_pair_within(ws_ref, Some(ANSWERS_WITHIN), false)
+                        .unwrap()
+                })
+            })
+            .collect();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while reg.floor_flights.waits.load(Ordering::SeqCst) < 3 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        release.now();
+
+        let _ = leader.join().unwrap();
+        for waiter in waiters {
+            let _ = waiter.join().unwrap();
+        }
+    });
+
+    assert!(
+        reg.floor_flights.waits.load(Ordering::SeqCst) >= 3,
+        "concurrent cold door_pair_within callers must coalesce via floor_flights"
+    );
+    assert_eq!(
+        cache.lock().unwrap().sweeps(),
+        1,
+        "four concurrent cold writers must run one sweep, not four"
+    );
+}
+
+/// When a caller running `door_floor_sweep` without `fs::caller::hold()` leaves
+/// after the unlocked walk already finished, the commit lock still commits the
+/// completed sweep into the shared memo instead of discarding it.
+#[test]
+fn door_floor_sweep_commits_finished_walk_when_caller_leaves_at_commit_lock() {
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry_in(home.path());
+    let ws = workspace(&reg, home.path(), "a");
+    let cache = reg.domain_cache(&ws);
+    assert_eq!(cache.lock().unwrap().sweeps(), 0);
+
+    let (arrived, mut release) = arm(&reg.pause_in_floor_sweep, &ws);
+    let gone = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let gone_bg = Arc::clone(&gone);
+    let cache_bg = Arc::clone(&cache);
+    let res = std::thread::scope(|s| {
+        let reg_ref = &reg;
+        let ws_ref = &ws;
+        let caller = s.spawn(move || {
+            let _watch = fs::caller::watch(move || {
+                gone_bg
+                    .load(Ordering::SeqCst)
+                    .then_some(fs::caller::Gone::Left)
+            });
+            reg_ref.door_observation_as(ws_ref, &cache_bg, ANSWERS_WITHIN, false)
+        });
+        arrived.recv_timeout(ANSWERS_WITHIN).unwrap();
+        gone.store(true, Ordering::SeqCst);
+        release.now();
+        caller.join().unwrap()
+    });
+
+    assert!(
+        res.is_err(),
+        "departed caller still receives its cancellation error"
+    );
+    assert_eq!(
+        cache.lock().unwrap().sweeps(),
+        1,
+        "finished walk must be committed to the shared memo, not dropped"
+    );
+    assert!(
+        cache.lock().unwrap().overlay_root().is_ok(),
+        "shared memo must carry the baseline the finished walk computed"
+    );
+}
+
+/// A published `DoorPlane` pins its workspace against eviction/reap from
+/// `require_published_pair` until drop so no reaper can evict the `(ring, memo)`
+/// pair out from under an in-flight flock-held commit.
+#[test]
+fn a_published_door_plane_pins_its_workspace_against_eviction_until_drop() {
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry_in(home.path());
+    let ws = workspace(&reg, home.path(), "a");
+    let root = fs::WorkspaceRoot(ws.clone());
+    let (ring, cache) = reg
+        .door_pair_within(&ws, Some(ANSWERS_WITHIN), false)
+        .unwrap();
+
+    {
+        let plane = crate::ring::DoorPlane::published(&reg, &root, &ring, &cache);
+        plane.require_published_pair().unwrap();
+
+        assert!(
+            reg.floor_victim(&[]).is_none(),
+            "floor_victim must skip a workspace with a pinned DoorPlane"
+        );
+        assert!(
+            reg.reap(u64::MAX, 0).is_empty(),
+            "idle reap must skip a workspace with a pinned DoorPlane"
+        );
+        assert!(
+            reg.is_published_pair(&ws, &ring, &cache),
+            "published pair must stay live while DoorPlane is pinned"
+        );
+    }
+
+    assert_eq!(
+        reg.floor_victim(&[]),
+        Some(ws.clone()),
+        "workspace becomes evictable once DoorPlane drops"
+    );
+}
