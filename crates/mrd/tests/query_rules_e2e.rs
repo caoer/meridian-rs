@@ -731,7 +731,9 @@ fn a_worktree_check_over_the_held_checkout_answers_as_the_in_process_build() {
     let verdicts = |answer: &Value| -> Value {
         let mut rules = answer["rules"].clone();
         for rule in rules.as_array_mut().expect("rules") {
-            let error = rule["error"].as_str().and_then(|error| error.lines().next());
+            let error = rule["error"]
+                .as_str()
+                .and_then(|error| error.lines().next());
             if let Some(error) = error.map(str::to_owned) {
                 rule["error"] = Value::String(error);
             }
