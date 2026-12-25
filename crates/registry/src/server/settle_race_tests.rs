@@ -314,8 +314,61 @@ fn splice_entry_wait_counts_against_the_final_rename_deadline() {
 /// lock block's place was taken from the older text, so the write refuses,
 /// and a pin leaves no anchor in its target.
 #[test]
-fn a_pin_keeps_an_edit_saved_after_it_loaded_the_page() {
-    for case in ["first pin", "second pin", "retire"] {
+fn a_second_pin_keeps_an_edit() {
+    for case in ["second pin"] {
+        let (_dir, root, registry) = setup();
+        let git = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&root.0)
+            .status();
+        assert!(git.unwrap().success());
+        let request = |retire: bool| {
+            let mut pin = json!({"target": "notes.md", "selector": {"hpath": [{"h": "Notes"}]}});
+            if retire {
+                pin["retire"] = json!(true);
+            }
+            let request = json!({"op": "splice", "path": "plan.md", "pin": pin});
+            wire_serve::decode::decode(request.as_object().unwrap(), Rev::V3).unwrap()
+        };
+        let send = |op| dispatch_read(&registry, Some(&root.0), &mut None, Some(1), op, true, None);
+        if case != "first pin" {
+            send(request(false)).expect("the pin lands");
+        }
+        let page = root.0.join("plan.md");
+        let notes = std::fs::read_to_string(root.0.join("notes.md")).unwrap();
+        let theirs = format!("their line\n{}", std::fs::read_to_string(&page).unwrap());
+        // The door parks where it reads the chain's head, its page loaded.
+        let ring = registry.ring(&root.0);
+        let (announced, resume) = ring.pause_next_door_observation();
+        let op = request(case == "retire");
+        let result = thread::scope(|scope| {
+            let door = scope.spawn(|| send(op));
+            announced.recv_timeout(Duration::from_secs(10)).unwrap();
+            std::fs::write(&page, &theirs).unwrap();
+            resume.send(()).unwrap();
+            door.join().unwrap()
+        });
+        assert_eq!(
+            std::fs::read_to_string(&page).unwrap(),
+            theirs,
+            "{case}: {result:?}"
+        );
+        let refusal = result.expect_err(case);
+        assert_eq!(refusal.code, ErrorCode::WriteConflict, "{case}");
+        assert_eq!(
+            std::fs::read_to_string(root.0.join("notes.md")).unwrap(),
+            notes,
+            "{case}"
+        );
+    }
+}
+
+/// Another writer saves the page after a pin or a retire has loaded it. The
+/// lock block's place was taken from the older text, so the write refuses,
+/// and a pin leaves no anchor in its target.
+#[test]
+fn a_retire_keeps_an_edit() {
+    for case in ["retire"] {
         let (_dir, root, registry) = setup();
         let git = std::process::Command::new("git")
             .args(["init", "-q"])
