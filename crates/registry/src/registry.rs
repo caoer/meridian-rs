@@ -238,6 +238,11 @@ struct SqlHandle {
     used: u64,
 }
 
+/// Published memo `Arc` paired with the workspace root's Unix `(dev, ino)`
+/// captured at cold entry, stored in [`Registry::memo_root_ids`].
+#[cfg(unix)]
+type MemoRootEntry = (Arc<Mutex<fs::DomainCache>>, Option<(u64, u64)>);
+
 /// Daemon workspace registry: guarded map, state store, drawer cache root.
 ///
 /// `engines` is resident query state (U1): warm `WorkspaceEngine` per workspace,
@@ -298,7 +303,7 @@ pub struct Registry {
     /// holds `FeedSlot::Failed` and a concurrent caller holding a retired memo
     /// cannot mistake a newer memo's `root_id` for its own.
     #[cfg(unix)]
-    memo_root_ids: Mutex<HashMap<PathBuf, (Arc<Mutex<fs::DomainCache>>, Option<(u64, u64)>)>>,
+    memo_root_ids: Mutex<HashMap<PathBuf, MemoRootEntry>>,
     /// The §6.4 event feed per workspace (kernel watcher + registry-held
     /// dirty set). Registration-lifetime (kimi D1), bounded by the resident
     /// budget: created with the workspace's first resident state, kept
@@ -4160,22 +4165,20 @@ impl Registry {
             .memo_root_ids
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        root_ids.get(workspace).is_some_and(|(published, recorded)| {
-            Arc::ptr_eq(published, cache)
-                && *recorded == Some(feed::dir_identity_from_meta(meta))
-        })
+        root_ids
+            .get(workspace)
+            .is_some_and(|(published, recorded)| {
+                Arc::ptr_eq(published, cache)
+                    && *recorded == Some(feed::dir_identity_from_meta(meta))
+            })
     }
 
-    /// True iff `cache` is no longer the current published memo for `workspace`
-    /// or its recorded Unix `(dev, ino)` no longer matches `workspace` on disk
-    /// (fails closed when `enter_cold` recorded `None` during a transient gap;
-    /// used when `feeds` holds `FeedSlot::Failed` and there is no live feed to
-    /// run [`feed::WorkspaceFeed::detect_root_lost`]).
-    fn memo_root_replaced(
-        &self,
-        workspace: &Path,
-        cache: &Arc<Mutex<fs::DomainCache>>,
-    ) -> bool {
+    /// True iff `workspace` currently has a published memo entry whose `Arc`
+    /// moved past `cache` or whose recorded Unix `(dev, ino)` no longer matches
+    /// `workspace` on disk (returns `false` when no memo is published, e.g. a
+    /// cold entry cancelled by `unregister` or eviction, so callers never
+    /// retry a cancelled entry).
+    fn memo_root_replaced(&self, workspace: &Path, cache: &Arc<Mutex<fs::DomainCache>>) -> bool {
         #[cfg(unix)]
         {
             let recorded = {
@@ -4185,7 +4188,8 @@ impl Registry {
                     .unwrap_or_else(PoisonError::into_inner);
                 match root_ids.get(workspace) {
                     Some((published, id)) if Arc::ptr_eq(published, cache) => *id,
-                    _ => return true,
+                    Some(_) => return true,
+                    None => return false,
                 }
             };
             let current = feed::dir_identity(workspace).ok();
@@ -4852,12 +4856,12 @@ impl Registry {
             if !apply_feed {
                 if let Some(feed) = feed.as_ref().filter(|feed| feed.detect_root_lost()) {
                     self.retire_lost_feed(workspace, feed, &cache);
-                    if attempt == 0 {
+                    if attempt == 0 && workspace.is_dir() {
                         continue;
                     }
                 } else if feed.is_none() && self.memo_root_replaced(workspace, &cache) {
                     self.retire_replaced_memo(workspace, &cache);
-                    if attempt == 0 {
+                    if attempt == 0 && workspace.is_dir() {
                         continue;
                     }
                 }
@@ -4884,12 +4888,12 @@ impl Registry {
             drop(cleanup);
             if let Some(feed) = feed.as_ref().filter(|feed| feed.detect_root_lost()) {
                 self.retire_lost_feed(workspace, feed, &cache);
-                if !apply_feed && attempt == 0 {
+                if !apply_feed && attempt == 0 && workspace.is_dir() {
                     continue;
                 }
             } else if feed.is_none() && self.memo_root_replaced(workspace, &cache) {
                 self.retire_replaced_memo(workspace, &cache);
-                if attempt == 0 {
+                if attempt == 0 && workspace.is_dir() {
                     continue;
                 }
             }
@@ -5003,16 +5007,13 @@ impl Registry {
     /// while dropping the stale memo, mirror, root identity, checkpoint, and
     /// resident engine so subsequent reads and direct writes rebuild cleanly on
     /// the new root without folding onto ghost leaves from the deleted root.
-    fn retire_replaced_memo(
-        &self,
-        workspace: &Path,
-        cache: &Arc<Mutex<fs::DomainCache>>,
-    ) {
-        let still_unwatched_cache = |feeds: &HashMap<PathBuf, FeedSlot>,
-                                     caches: &HashMap<PathBuf, Arc<Mutex<fs::DomainCache>>>| {
-            !matches!(feeds.get(workspace), Some(FeedSlot::Live(_)))
-                && caches.get(workspace).is_some_and(|c| Arc::ptr_eq(c, cache))
-        };
+    fn retire_replaced_memo(&self, workspace: &Path, cache: &Arc<Mutex<fs::DomainCache>>) {
+        let still_unwatched_cache =
+            |feeds: &HashMap<PathBuf, FeedSlot>,
+             caches: &HashMap<PathBuf, Arc<Mutex<fs::DomainCache>>>| {
+                !matches!(feeds.get(workspace), Some(FeedSlot::Live(_)))
+                    && caches.get(workspace).is_some_and(|c| Arc::ptr_eq(c, cache))
+            };
         let save = self
             .persistence_gate
             .lock()
@@ -5405,6 +5406,11 @@ impl Registry {
         };
         let mirror = memo.served_mirror();
         let cache = Arc::new(Mutex::new(memo));
+        // If the workspace directory is currently absent (e.g. mid `rm -rf`/`mkdir`
+        // gap), publish nothing — neither a sticky `FeedSlot::Failed` nor an empty
+        // memo with `root_id = None` — so the next borrow after `mkdir` arms a
+        // fresh live watcher (or fresh memo under already-sticky `Failed`).
+        let missing_dir = !workspace.is_dir();
         let mut feed = None;
         let mut replaced = None;
         {
@@ -5412,7 +5418,7 @@ impl Registry {
                 .cold_entries
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            if !leading.entry.cancelled() {
+            if !leading.entry.cancelled() && !missing_dir {
                 let mut feeds = self.feeds.lock().unwrap_or_else(PoisonError::into_inner);
                 let mut caches = self
                     .domain_caches
@@ -5627,6 +5633,44 @@ impl Registry {
         ))
     }
 
+    /// If the workspace root was replaced (live feed lost its root or an
+    /// unwatched published memo's Unix `(dev, ino)` moved), retire the stale
+    /// entry and, when the replacement directory already exists on disk,
+    /// re-borrow a fresh published memo so the fallback sweep populates it
+    /// instead of dropping its work into the retired private cache.
+    fn retire_and_reborrow_if_replaced(
+        &self,
+        workspace: &Path,
+        cache: Arc<Mutex<fs::DomainCache>>,
+        cache_feed: Option<&Arc<feed::WorkspaceFeed>>,
+        deadline: Option<Instant>,
+    ) -> io::Result<Arc<Mutex<fs::DomainCache>>> {
+        let retired = if let Some(feed) = cache_feed.filter(|feed| feed.detect_root_lost()) {
+            self.retire_lost_feed(workspace, feed, &cache);
+            true
+        } else if cache_feed.is_none() && self.memo_root_replaced(workspace, &cache) {
+            self.retire_replaced_memo(workspace, &cache);
+            true
+        } else {
+            false
+        };
+        if deadline.is_some_and(|end| Instant::now() >= end) {
+            return Err(deadline_would_block());
+        }
+        if retired && workspace.is_dir() {
+            let left = || deadline.map(|end| end.saturating_duration_since(Instant::now()));
+            let ((fresh_cache, _), fresh_ring) = self.resolve_memo_and_ring(workspace, &left)?;
+            let mut memo = match remaining_budget(deadline)? {
+                Some(rem) => fs::lock_within(&fresh_cache, Some(rem))?,
+                None => fs::lock_memo_for_caller(&fresh_cache)?,
+            };
+            Self::bind_memo_stamps(&mut memo, fresh_ring);
+            drop(memo);
+            return Ok(fresh_cache);
+        }
+        Ok(cache)
+    }
+
     fn currency_pass<R>(
         &self,
         workspace: &Path,
@@ -5706,17 +5750,21 @@ impl Registry {
                 (memo, None, feed::ApplyCleanup::default())
             };
             Self::bind_memo_stamps(&mut memo, ring);
+            let root_lost = cache_feed
+                .as_ref()
+                .is_some_and(|feed| feed.detect_root_lost());
             let collapse = applied.as_ref().is_some_and(feed::Applied::collapses_doubt);
-            match vouch(cookie, collapse, &mut memo) {
+            match if root_lost {
+                Err(FloorTrigger::Collapse)
+            } else {
+                vouch(cookie, collapse, &mut memo)
+            } {
                 Ok(root) => {
                     vouched_span.stop();
                     let answer = then(&mut memo);
                     let observation = self.observations.fetch_add(1, Ordering::SeqCst) + 1;
                     drop(memo);
                     drop(cleanup);
-                    if let Some(feed) = cache_feed.filter(|feed| feed.detect_root_lost()) {
-                        self.retire_lost_feed(workspace, &feed, &cache);
-                    }
                     return Ok(CurrencyPass {
                         root,
                         vouched: true,
@@ -5732,37 +5780,8 @@ impl Registry {
                 }
             }
         };
-        let retired = if let Some(feed) = cache_feed.as_ref().filter(|feed| feed.detect_root_lost()) {
-            self.retire_lost_feed(workspace, feed, &cache);
-            true
-        } else if cache_feed.is_none() && self.memo_root_replaced(workspace, &cache) {
-            self.retire_replaced_memo(workspace, &cache);
-            true
-        } else {
-            false
-        };
-        if deadline.is_some_and(|end| Instant::now() >= end) {
-            return Err(deadline_would_block());
-        }
-        // When we just retired a replaced root's feed or unwatched memo,
-        // re-borrow a fresh published memo on the new root before running the
-        // fallback sweep so the sweep populates the published memo (with fresh
-        // `memo_root_ids` and, when live, a fresh watcher) instead of dropping
-        // its work into the retired private cache and forcing a second full
-        // sweep on the next named read.
-        let cache = if retired {
-            let ((fresh_cache, _), fresh_ring) = self.resolve_memo_and_ring(workspace, &left)?;
-            {
-                let mut memo = match remaining_budget(deadline)? {
-                    Some(rem) => fs::lock_within(&fresh_cache, Some(rem))?,
-                    None => fs::lock_memo_for_caller(&fresh_cache)?,
-                };
-                Self::bind_memo_stamps(&mut memo, fresh_ring);
-            }
-            fresh_cache
-        } else {
-            cache
-        };
+        let cache =
+            self.retire_and_reborrow_if_replaced(workspace, cache, cache_feed.as_ref(), deadline)?;
         // The FALLBACK. Coalesced through strictly-linearizable wave
         // singleflight and run with `Mutex<DomainCache>` released across the
         // filesystem walk, stat pass, and mover reads so concurrent readers,
@@ -6265,6 +6284,37 @@ impl Registry {
     ///
     /// # Errors
     /// As [`Self::door_observation`].
+    /// If `workspace`'s root was replaced under a live feed or an unwatched
+    /// published memo, retire it and return `WouldBlock` (or `NotFound` when
+    /// absent) so a write door retries immediately on a fresh published pair
+    /// without paying a wasted full-corpus sweep on the retired handle.
+    fn retire_replaced_door_cache(
+        &self,
+        workspace: &Path,
+        cache: &Arc<Mutex<fs::DomainCache>>,
+        feed: Option<&Arc<feed::WorkspaceFeed>>,
+    ) -> Option<io::Error> {
+        let retired = if let Some(feed) = feed.filter(|feed| feed.detect_root_lost()) {
+            self.retire_lost_feed(workspace, feed, cache);
+            true
+        } else if feed.is_none() && self.memo_root_replaced(workspace, cache) {
+            self.retire_replaced_memo(workspace, cache);
+            true
+        } else {
+            false
+        };
+        retired.then(|| {
+            if workspace.is_dir() {
+                io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "workspace root replaced; retry door observation on fresh memo",
+                )
+            } else {
+                io::Error::new(io::ErrorKind::NotFound, "workspace root removed")
+            }
+        })
+    }
+
     pub(crate) fn door_observation_as(
         &self,
         workspace: &Path,
@@ -6349,8 +6399,11 @@ impl Registry {
             }
         };
         let lock_wait_elapsed = lock_wait_started.elapsed();
+        let root_lost = feed.as_ref().is_some_and(|feed| feed.detect_root_lost());
         let collapse = applied.as_ref().is_some_and(feed::Applied::collapses_doubt);
-        let trigger = if feed.is_some() && !ordered {
+        let trigger = if root_lost {
+            FloorTrigger::Collapse
+        } else if feed.is_some() && !ordered {
             FloorTrigger::StreamUnordered
         } else {
             match vouch(cookie, collapse, &mut memo) {
@@ -6365,6 +6418,11 @@ impl Registry {
         };
         drop(memo);
         drop(cleanup);
+        if let Some(err) = self.retire_replaced_door_cache(workspace, cache, feed.as_ref()) {
+            let (_, refused) = trigger.door();
+            floor_span.stop_as(refused);
+            return Err(err);
+        }
         // The FALLBACK, on the write plane. Prepare under a brief memo lock,
         // release the mutex across the filesystem walk, stat pass, and mover
         // reads, then re-acquire within the remaining single lock budget to

@@ -1692,6 +1692,9 @@ impl WorkspaceFeed {
             let outcome =
                 self.await_sighting(target, losses, attempt_deadline, collapse_on_timeout);
             waiting.stop();
+            if matches!(outcome, BarrierAttempt::Seen) && self.detect_root_lost() {
+                return BarrierAttempt::Unproven;
+            }
             return outcome;
         }
         let dir = workspace.join(dir);
@@ -1730,6 +1733,11 @@ impl WorkspaceFeed {
         let waiting = timing::op::phase("cookie.wait");
         let outcome = self.await_sighting(target, losses, attempt_deadline, collapse_on_timeout);
         waiting.stop();
+        let outcome = if matches!(outcome, BarrierAttempt::Seen) && self.detect_root_lost() {
+            BarrierAttempt::Unproven
+        } else {
+            outcome
+        };
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let outcome = match outcome {
             BarrierAttempt::Seen => {

@@ -9397,7 +9397,10 @@ mod read_during_batch_apply_tests {
             &json!({"op": "read", "path": "old.md", "sections": [wire::ReadSel::parse("Old")]}),
         );
         assert_eq!(warm_read["ok"], json!(true), "{warm_read}");
-        let old_fp = warm_read["body"]["fingerprint"].as_str().unwrap().to_owned();
+        let old_fp = warm_read["body"]["fingerprint"]
+            .as_str()
+            .unwrap()
+            .to_owned();
 
         // Case 1: Delete and rewrite the folder from outside, wait for inotify
         // `root_lost` on Linux, then send a named `read` as the very first op.
@@ -9457,8 +9460,11 @@ mod read_during_batch_apply_tests {
         // followed by a named `toc` — must also return the new root's fingerprint.
         std::fs::remove_dir_all(&ws).unwrap();
         std::fs::create_dir_all(ws.join("tasks")).unwrap();
-        std::fs::write(ws.join("tasks/card.md"), "---\nstatus: todo\n---\n\n# Card\n\nbody\n")
-            .unwrap();
+        std::fs::write(
+            ws.join("tasks/card.md"),
+            "---\nstatus: todo\n---\n\n# Card\n\nbody\n",
+        )
+        .unwrap();
         let (_, _, expected_fp2) =
             fs::domain_snapshot_with_leaves(&fs::WorkspaceRoot(ws.clone())).unwrap();
         let first_toc = call(&sock, &ws, &json!({"op": "toc", "path": "tasks/card.md"}));
@@ -9556,10 +9562,7 @@ mod read_during_batch_apply_tests {
             &json!({"op": "read", "path": "a.md", "sections": [wire::ReadSel::parse("A")]}),
         );
         assert_eq!(after["ok"], json!(true), "{after}");
-        let updated_root_id = reg
-            .engine_snapshot(&ws)
-            .expect("rebuilt engine")
-            .root_id();
+        let updated_root_id = reg.engine_snapshot(&ws).expect("rebuilt engine").root_id();
         assert_eq!(
             updated_root_id,
             Some(new_root_id),
@@ -9645,6 +9648,156 @@ mod read_during_batch_apply_tests {
             direct_put["body"]["fingerprint_after"].as_str(),
             Some(expected_fp_after.0.as_str()),
             "direct splice under FeedSlot::Failed after folder rewrite must not include deleted ghost.md in fingerprint_after: {direct_put}"
+        );
+        drop(old_dir_pin);
+        server.shutdown();
+    }
+
+    /// Review R3 P1 (1) regression: an op arriving during an `rm -rf`/`mkdir`
+    /// ENOENT gap after a live feed loses its root must NOT persist sticky
+    /// `FeedSlot::Failed` when `FeedSlot::start` sees the missing directory;
+    /// once the directory is recreated, the next op arms a fresh live feed.
+    #[cfg(unix)]
+    #[test]
+    fn removed_root_during_gap_does_not_stick_failed_feed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("gap-ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.md"), "# A\n\nbody\n").unwrap();
+        let ws = workspace::canonicalize(&ws).unwrap();
+
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let reg = server.registry();
+        let sock = server.socket_path().to_path_buf();
+
+        let warm = call(
+            &sock,
+            &ws,
+            &json!({"op": "read", "path": "a.md", "sections": [wire::ReadSel::parse("A")]}),
+        );
+        assert_eq!(warm["ok"], json!(true), "{warm}");
+        assert!(reg.live_feed(&ws).is_some(), "precondition: live feed");
+
+        std::fs::remove_dir_all(&ws).unwrap();
+
+        let during_gap = call(
+            &sock,
+            &ws,
+            &json!({"op": "read", "path": "a.md", "sections": [wire::ReadSel::parse("A")]}),
+        );
+        assert_eq!(during_gap["ok"], json!(false), "{during_gap}");
+        assert!(
+            reg.unwatched().is_none(),
+            "ENOENT gap must not persist sticky FeedSlot::Failed: {:?}",
+            reg.unwatched()
+        );
+
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.md"), "# A\n\nrecreated\n").unwrap();
+        let after = call(
+            &sock,
+            &ws,
+            &json!({"op": "read", "path": "a.md", "sections": [wire::ReadSel::parse("A")]}),
+        );
+        assert_eq!(after["ok"], json!(true), "{after}");
+        assert!(
+            reg.live_feed(&ws).is_some(),
+            "recreated workspace after ENOENT gap must arm a fresh live feed"
+        );
+        assert!(reg.unwatched().is_none());
+        server.shutdown();
+    }
+
+    /// Review R3 P1 (2) regression: if the workspace root is replaced after
+    /// `cookie_barrier` returns `Seen` and before `currency_pass_until`'s
+    /// vouched arm returns, the vouched arm must decline vouch, retire the
+    /// feed, re-borrow on the new root, and sweep the new corpus rather than
+    /// returning `Ok(CurrencyPass)` on the retired cache.
+    #[cfg(unix)]
+    #[test]
+    fn vouched_currency_pass_never_returns_ok_on_replaced_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("vouched-replaced-ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.md"), "# A\n\nv1\n").unwrap();
+        let ws = workspace::canonicalize(&ws).unwrap();
+
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let reg = server.registry();
+        let sock = server.socket_path().to_path_buf();
+
+        let warm = call(&sock, &ws, &json!({"op": "read", "path": "a.md"}));
+        assert_eq!(warm["ok"], json!(true), "{warm}");
+        let old_feed = reg.live_feed(&ws).expect("live feed");
+
+        std::fs::write(ws.join("a.md"), "# A\n\nv2\n").unwrap();
+        old_feed.note_dirty([Path::new("a.md")]);
+        let (arrived_tx, arrived_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        *reg.pause_in_feed_apply.lock().unwrap() = Some((ws.clone(), arrived_tx, release_rx));
+
+        let old_dir_pin = tmp.path().join("pin-old-dir");
+        let (_, expected_new_fp) = std::thread::scope(|s| {
+            let reader = s.spawn(|| reg.warm_generation(&ws));
+            arrived_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("currency_pass_until must park in apply_pending_and_lock");
+            std::fs::rename(&ws, &old_dir_pin).unwrap();
+            std::fs::create_dir_all(&ws).unwrap();
+            std::fs::write(ws.join("new.md"), "# New\n\nreplacement\n").unwrap();
+            let (_, _, expected_fp) =
+                fs::domain_snapshot_with_leaves(&fs::WorkspaceRoot(ws.clone())).unwrap();
+            let _ = release_tx.send(());
+            let (_, engine) = reader.join().unwrap().expect("warm_generation");
+            (engine, expected_fp)
+        });
+        assert_eq!(
+            reg.engine_snapshot(&ws).expect("engine").at_fingerprint,
+            expected_new_fp,
+            "vouched currency_pass_until must not return old root after replacement"
+        );
+        drop(old_dir_pin);
+        server.shutdown();
+    }
+
+    /// Review R3 row (3) regression: `door_observation` on a replaced root
+    /// must retire the dead feed/memo immediately and return `WouldBlock`
+    /// without leaving the dead-inode watcher published for later doors.
+    #[cfg(unix)]
+    #[test]
+    fn door_observation_retires_replaced_root_and_returns_would_block() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("door-obs-replaced-ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.md"), "# A\n\nv1\n").unwrap();
+        let ws = workspace::canonicalize(&ws).unwrap();
+
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let reg = server.registry();
+        let sock = server.socket_path().to_path_buf();
+
+        let warm = call(&sock, &ws, &json!({"op": "read", "path": "a.md"}));
+        assert_eq!(warm["ok"], json!(true), "{warm}");
+        let old_feed = reg.live_feed(&ws).expect("live feed");
+        let cache = reg
+            .write_door_cache_within(&ws, Duration::from_secs(5))
+            .unwrap();
+
+        let old_dir_pin = tmp.path().join("pin-old-dir");
+        std::fs::rename(&ws, &old_dir_pin).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.md"), "# A\n\nv1\n").unwrap();
+
+        let err = reg
+            .door_observation(&ws, &cache, Duration::from_secs(5))
+            .expect_err(
+                "door_observation must refuse replaced root so caller retries on fresh pair",
+            );
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock, "{err}");
+        assert!(
+            !reg.live_feed(&ws)
+                .is_some_and(|cur| std::sync::Arc::ptr_eq(&cur, &old_feed)),
+            "door_observation must retire the dead-inode watcher"
         );
         drop(old_dir_pin);
         server.shutdown();

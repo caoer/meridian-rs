@@ -499,7 +499,7 @@ impl WorkspaceEngine {
             delta_chain,
             generation_seq: _,
             #[cfg(unix)]
-            root_id: _,
+                root_id: _,
         } = self;
         let bodies = match bodies {
             Bodies::Eager(docs, roots) => docs
