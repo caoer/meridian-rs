@@ -577,32 +577,30 @@ fn unregistered_worktree_check_leaves_daemon_workspace_list_unchanged() {
     );
 }
 
-/// `mrd check -- PATH…` in a git worktree the daemon does not hold is answered
-/// through the daemon's held checkout (`docs/wire-contract.md` § A.11.1) with
-/// exactly the rows of the in-process build, and the daemon holds nothing more
-/// than before.
-#[test]
-fn a_worktree_check_over_the_held_checkout_answers_as_the_in_process_build() {
-    // Every face relation whole: a row the overlay gets wrong anywhere differs.
-    const EVERY_ROW: &str = "SELECT path, detail FROM (
-        SELECT path, 'doc ' || t::VARCHAR AS detail FROM doc t
-        UNION ALL SELECT path, 'frontmatter ' || t::VARCHAR FROM frontmatter t
-        UNION ALL SELECT path, 'section ' || t::VARCHAR FROM section t
-        UNION ALL SELECT src_path, 'link ' || t::VARCHAR FROM link t
-        UNION ALL SELECT src_path, 'frontmatter_link ' || t::VARCHAR FROM frontmatter_link t
-        UNION ALL SELECT src_path, 'lock ' || t::VARCHAR FROM lock t
-        UNION ALL SELECT path, 'tag_all ' || t::VARCHAR FROM tag_all t
-        UNION ALL SELECT path, 'frontmatter_fault ' || t::VARCHAR FROM frontmatter_fault t
-        UNION ALL SELECT path, 'task ' || t::VARCHAR FROM task t
-        UNION ALL SELECT path, 'body ' || t::VARCHAR FROM main.body t
-        UNION ALL SELECT path, 'base ' || t::VARCHAR FROM base t
-        UNION ALL SELECT path, 'base_view ' || t::VARCHAR FROM base_view t
-        UNION ALL SELECT path, 'base_formula ' || t::VARCHAR FROM base_formula t
-        UNION ALL SELECT path, 'backlink ' || t::VARCHAR FROM backlink t
-        UNION ALL SELECT src_path, 'dangling ' || t::VARCHAR FROM dangling t
-        UNION ALL SELECT path, 'record ' || t::VARCHAR FROM record t
-        UNION ALL SELECT 'notes/stamp', as_of_fingerprint || ' ' || base_fold FROM _meridian_view
-    ) ORDER BY ALL";
+/// Every face relation whole: a row the overlay gets wrong anywhere differs.
+const EVERY_ROW: &str = "SELECT path, detail FROM (
+    SELECT path, 'doc ' || t::VARCHAR AS detail FROM doc t
+    UNION ALL SELECT path, 'frontmatter ' || t::VARCHAR FROM frontmatter t
+    UNION ALL SELECT path, 'section ' || t::VARCHAR FROM section t
+    UNION ALL SELECT src_path, 'link ' || t::VARCHAR FROM link t
+    UNION ALL SELECT src_path, 'frontmatter_link ' || t::VARCHAR FROM frontmatter_link t
+    UNION ALL SELECT src_path, 'lock ' || t::VARCHAR FROM lock t
+    UNION ALL SELECT path, 'tag_all ' || t::VARCHAR FROM tag_all t
+    UNION ALL SELECT path, 'frontmatter_fault ' || t::VARCHAR FROM frontmatter_fault t
+    UNION ALL SELECT path, 'task ' || t::VARCHAR FROM task t
+    UNION ALL SELECT path, 'body ' || t::VARCHAR FROM main.body t
+    UNION ALL SELECT path, 'base ' || t::VARCHAR FROM base t
+    UNION ALL SELECT path, 'base_view ' || t::VARCHAR FROM base_view t
+    UNION ALL SELECT path, 'base_formula ' || t::VARCHAR FROM base_formula t
+    UNION ALL SELECT path, 'backlink ' || t::VARCHAR FROM backlink t
+    UNION ALL SELECT src_path, 'dangling ' || t::VARCHAR FROM dangling t
+    UNION ALL SELECT path, 'record ' || t::VARCHAR FROM record t
+    UNION ALL SELECT 'notes/stamp', as_of_fingerprint || ' ' || base_fold FROM _meridian_view
+) ORDER BY ALL";
+
+/// A repository with two query rules armed and a worktree of it whose pages,
+/// names, pins and `.base` files differ in every way a branch can.
+fn checkout_and_worktree() -> (Sandbox, PathBuf) {
     let s = Sandbox::new();
     git(&s.ws, &["init", "-q"]);
     git(&s.ws, &["config", "user.email", "test@example.invalid"]);
@@ -656,7 +654,47 @@ fn a_worktree_check_over_the_held_checkout_answers_as_the_in_process_build() {
     );
     std::fs::remove_file(wt.join("bases/two.base")).expect("rm");
     write("bases/three.base", "views: 7\n");
+    (s, wt)
+}
 
+/// The `every-row` rule's rows in a `check --json` answer.
+fn every_row(answer: &Value) -> Vec<String> {
+    let rules = answer["rules"].as_array().expect("rules");
+    let rule = rules
+        .iter()
+        .find(|rule| rule["id"] == "every-row")
+        .expect("every-row");
+    rule["rows"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .map(Value::to_string)
+        .collect()
+}
+
+/// The rules of a `check --json` answer.
+/// `DuckDB`'s "Did you mean" hint names whatever tables a lane holds, so an
+/// error is compared by its first line.
+fn verdicts(answer: &Value) -> Value {
+    let mut rules = answer["rules"].clone();
+    for rule in rules.as_array_mut().expect("rules") {
+        let error = rule["error"]
+            .as_str()
+            .and_then(|error| error.lines().next());
+        if let Some(error) = error.map(str::to_owned) {
+            rule["error"] = Value::String(error);
+        }
+    }
+    rules
+}
+
+/// `mrd check -- PATH…` in a git worktree the daemon does not hold is answered
+/// through the daemon's held checkout (`docs/wire-contract.md` § A.11.1) with
+/// exactly the rows of the in-process build, and the daemon holds nothing more
+/// than before.
+#[test]
+fn a_worktree_check_over_the_held_checkout_answers_as_the_in_process_build() {
+    let (s, wt) = checkout_and_worktree();
     let check = |daemon_bin: PathBuf| -> Output {
         common::mrd_command(&s.home, &s.cache_home)
             .args(["check", "--json", "--", "notes", "other", "bases"])
@@ -702,20 +740,7 @@ fn a_worktree_check_over_the_held_checkout_answers_as_the_in_process_build() {
         serde_json::from_slice(&served.stdout).expect("json"),
         serde_json::from_slice(&built.stdout).expect("json"),
     );
-    let rows = |answer: &Value| -> Vec<String> {
-        let rules = answer["rules"].as_array().expect("rules");
-        let rule = rules
-            .iter()
-            .find(|rule| rule["id"] == "every-row")
-            .expect("every-row");
-        rule["rows"]
-            .as_array()
-            .expect("rows")
-            .iter()
-            .map(Value::to_string)
-            .collect()
-    };
-    let (served_rows, built_rows) = (rows(&served), rows(&built));
+    let (served_rows, built_rows) = (every_row(&served), every_row(&built));
     assert!(built_rows.len() > 60, "{built_rows:#?}");
     let odd: Vec<_> = served_rows
         .iter()
@@ -726,20 +751,6 @@ fn a_worktree_check_over_the_held_checkout_answers_as_the_in_process_build() {
         "rows only the daemon's answer has: {odd:#?}"
     );
     assert_eq!(served_rows, built_rows);
-    // DuckDB's "Did you mean" hint names whatever tables a lane holds, so an
-    // error is compared by its first line.
-    let verdicts = |answer: &Value| -> Value {
-        let mut rules = answer["rules"].clone();
-        for rule in rules.as_array_mut().expect("rules") {
-            let error = rule["error"]
-                .as_str()
-                .and_then(|error| error.lines().next());
-            if let Some(error) = error.map(str::to_owned) {
-                rule["error"] = Value::String(error);
-            }
-        }
-        rules
-    };
     assert_eq!(verdicts(&served), verdicts(&built));
 }
 
