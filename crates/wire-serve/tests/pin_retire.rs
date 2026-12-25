@@ -282,6 +282,7 @@ fn a_tree_premise_never_admits_a_retire_on_an_unhashed_page() {
     let message = e.message.expect("teaching");
     assert!(message.contains("outside the hash domain"), "{message}");
     assert!(message.contains("force"), "{message}");
+    assert!(message.contains("mrd pin --retire"), "{message}");
 
     // `force` still retires the row on an unhashed page.
     a.force = true;
