@@ -2629,14 +2629,28 @@ fn serve_conn(
                 succession::grant(&ctx.succession, &ctx.registry, &stream, line, &resume)?;
                 return Ok(());
             }
-            let armed = serve_one(
+            let armed = match serve_one(
                 &ctx.registry,
                 &mut session,
                 line,
                 &mut writer,
                 ctx.build_sha.as_deref(),
                 Some((&stream, &ctx.shutdown)),
-            )?;
+            ) {
+                Ok(armed) => armed,
+                Err(err) => {
+                    if should_drain_pipelined_fires(&err, &ctx.shutdown) {
+                        drain_pipelined_fires(
+                            &ctx.registry,
+                            &mut session,
+                            &mut reader,
+                            ctx.build_sha.as_deref(),
+                            &ctx.shutdown,
+                        );
+                    }
+                    return Err(err);
+                }
+            };
             // U20b framing: the request loop is left for good; the connection
             // is push-only from here. Desync is unrepresentable. Dual planes ⇒
             // two connections.
@@ -2668,6 +2682,102 @@ fn serve_conn(
         }
         if eof {
             return Ok(());
+        }
+    }
+}
+
+/// Whether a `serve_one` error came from the peer closing (rather than a daemon
+/// stop), so any complete `fire` requests already pipelined behind it in the
+/// socket buffer should still be read and executed before closing the
+/// connection.
+fn should_drain_pipelined_fires(err: &io::Error, shutdown: &Arc<AtomicBool>) -> bool {
+    if shutdown.load(Ordering::SeqCst) {
+        return false;
+    }
+    match err.kind() {
+        io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset => true,
+        io::ErrorKind::ConnectionAborted => {
+            err.get_ref()
+                .and_then(|inner| inner.downcast_ref::<fs::caller::Gone>())
+                != Some(&fs::caller::Gone::Stopping)
+        }
+        _ => false,
+    }
+}
+
+/// Cheap pre-check for a pipelined wire frame that must still run after a
+/// closed peer: a `hello` (which can rebind the connection's workspace and
+/// contract rev for frames behind it) or a `run` carrying at least one `fire`
+/// target. Non-fire lines behind a closed peer are skipped without dispatch.
+fn should_dispatch_in_drain(line: &str) -> bool {
+    let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(line) else {
+        return false;
+    };
+    match obj.get("op").and_then(Value::as_str) {
+        Some("hello") => true,
+        Some("run") => obj
+            .get("targets")
+            .and_then(Value::as_array)
+            .is_some_and(|targets| {
+                targets
+                    .iter()
+                    .any(|target| target.get("mode").and_then(Value::as_str) == Some("fire"))
+            }),
+        _ => false,
+    }
+}
+
+/// Read any complete lines already buffered behind a closed peer, running
+/// `hello` rebinds and lines that carry a `fire` target and skipping
+/// everything else. Answers are discarded because the caller's socket is gone;
+/// a daemon stop ends the drain.
+fn drain_pipelined_fires(
+    registry: &Registry,
+    session: &mut Session,
+    reader: &mut BufReader<UnixStream>,
+    build_sha: Option<&str>,
+    shutdown: &Arc<AtomicBool>,
+) {
+    let mut pending = Vec::new();
+    loop {
+        if shutdown.load(Ordering::SeqCst) {
+            break;
+        }
+        pending.clear();
+        let eof = match reader.read_until(b'\n', &mut pending) {
+            Ok(0) => true,
+            Ok(_) => !pending.ends_with(b"\n"),
+            Err(_) => break,
+        };
+        if pending.is_empty() {
+            break;
+        }
+        let Ok(raw) = String::from_utf8(std::mem::take(&mut pending)) else {
+            break;
+        };
+        let line = raw.strip_suffix('\n').unwrap_or(&raw);
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if !line.trim().is_empty() && should_dispatch_in_drain(line) {
+            let stopping = Arc::clone(shutdown);
+            let _watch = fs::caller::watch(move || {
+                stopping
+                    .load(Ordering::SeqCst)
+                    .then_some(fs::caller::Gone::Stopping)
+            });
+            let mut armed = None;
+            registry.note_request();
+            let _ = handle_line(
+                registry,
+                &mut session.attached,
+                &mut session.rev,
+                &mut armed,
+                line,
+                build_sha,
+                None,
+            );
+        }
+        if eof {
+            break;
         }
     }
 }

@@ -434,6 +434,126 @@ fn a_stop_ends_parked_requests_and_waits_out_a_commit() {
     });
 }
 
+/// A fire sent behind another request on the same connection still runs after
+/// the caller closes its socket (both after `EPIPE` on a finished fire and
+/// after `ConnectionAborted` on a dropped read).
+#[test]
+fn a_fire_sent_behind_another_on_one_connection_still_runs() {
+    let tmp = TempDir::new().unwrap();
+    let ws = workspace(&tmp);
+    let hook = |body: &str| {
+        format!(
+            "---\ncaps: [md.create]\n---\n\n# Hooks\n\n```starlark\ndeclare(on = \"Join\")\n\n\
+             def run(event):\n    {body}\n```\n^hook\n"
+        )
+    };
+    std::fs::write(
+        ws.join("first.md"),
+        hook("bash(cmd = \"touch started; until [ -e go ]; do sleep 0.05; done\")"),
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("second.md"),
+        hook("create(path = \"born.md\", body = \"# Born\\n\")"),
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("third.md"),
+        hook("create(path = \"born-after-drop.md\", body = \"# Born2\\n\")"),
+    )
+    .unwrap();
+    let server = RunningServer::start(test_config(&tmp)).unwrap();
+    let (mut c, c_in) = bound(server.socket_path(), &ws);
+    let run = |id: u64, page: &str| {
+        json!({"id": id, "op": "run", "invocation": format!("i{id}"),
+               "targets": [{"page": page, "block": "hook", "mode": "fire", "input": {}}]})
+    };
+    send(&mut c, &run(2, "first.md"));
+    send(&mut c, &run(3, "second.md"));
+    assert!(until(Duration::from_secs(30), || ws
+        .join("started")
+        .exists()));
+    drop((c, c_in));
+    std::fs::write(ws.join("go"), "").unwrap();
+    assert!(
+        until(Duration::from_secs(30), || ws.join("born.md").exists()),
+        "the pipelined fire behind a finished fire was never read"
+    );
+
+    // Same behind a droppable read parked on the memo (ConnectionAborted path).
+    let (mut client, reader) = bound(server.socket_path(), &ws);
+    let memo = memo(&server, &ws);
+    let held = memo.lock().unwrap();
+    send(&mut client, &json!({"id": 4, "op": "walk", "path": "a.md"}));
+    send(&mut client, &run(5, "third.md"));
+    std::thread::sleep(Duration::from_millis(300));
+    drop((client, reader));
+    assert!(
+        until(STOP_BOUND, || dropped(&ws)
+            .iter()
+            .any(|line| line.contains("dropped walk on "))),
+        "walk never dropped"
+    );
+    drop(held);
+    assert!(
+        until(Duration::from_secs(30), || ws
+            .join("born-after-drop.md")
+            .exists()),
+        "the pipelined fire behind a dropped read was never read"
+    );
+}
+
+/// A pipelined `hello` rebinding the connection to workspace B before a fire
+/// must run in the drain so the fire lands on workspace B, not workspace A.
+#[test]
+fn a_pipelined_hello_rebinds_workspace_for_a_fire_behind_it() {
+    let tmp = TempDir::new().unwrap();
+    let ws = workspace(&tmp);
+    let ws_b = tmp.path().join("ws_b");
+    std::fs::create_dir_all(&ws_b).unwrap();
+    std::fs::write(ws_b.join("b.md"), "# B\n").unwrap();
+    let hook = "---\ncaps: [md.create]\n---\n\n# Hooks\n\n```starlark\ndeclare(on = \"Join\")\n\n\
+                def run(event):\n    create(path = \"born-on-b.md\", body = \"# Born B\\n\")\n```\n^hook\n";
+    std::fs::write(ws_b.join("rebound.md"), hook).unwrap();
+    let server = RunningServer::start(test_config(&tmp)).unwrap();
+    let _warm_b = bound(server.socket_path(), &ws_b);
+
+    let (mut rebind_stream, rebind_in) = bound(server.socket_path(), &ws);
+    let memo = memo(&server, &ws);
+    let held_a = memo.lock().unwrap();
+    send(
+        &mut rebind_stream,
+        &json!({"id": 6, "op": "walk", "path": "a.md"}),
+    );
+    send(
+        &mut rebind_stream,
+        &json!({
+            "op": "hello",
+            "proto": 1,
+            "contract": "v3",
+            "workspace": ws_b.to_str().unwrap()
+        }),
+    );
+    send(
+        &mut rebind_stream,
+        &json!({"id": 7, "op": "run", "invocation": "i7",
+                "targets": [{"page": "rebound.md", "block": "hook", "mode": "fire", "input": {}}]}),
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    drop((rebind_stream, rebind_in));
+    assert!(
+        until(Duration::from_secs(30), || ws_b
+            .join("born-on-b.md")
+            .exists()),
+        "the pipelined fire behind a pipelined hello never landed on workspace B"
+    );
+    assert!(
+        !ws.join("born-on-b.md").exists(),
+        "the pipelined fire landed on workspace A instead of workspace B"
+    );
+    drop(held_a);
+}
+
 /// A hook that ran a child lands what it asked for after it, though its caller
 /// left while the child ran and another writer holds the lock.
 #[test]
