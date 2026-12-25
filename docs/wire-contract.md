@@ -747,7 +747,7 @@ The md rendering is a shipped default template any consumer replaces freely; the
 
 ### §6.5 Crash honesty
 
-The batch writes two files via tmp+fsync+rename each; a crash between the renames can land content without its receipt. Recovery is re-derive (cold rebuild → correct fingerprint, never wrong data), and the lint finds the missing receipt (§13.6).
+The batch writes two files via tmp+fsync+rename each; a crash between the renames can land content without its receipt. The receipt file is compared with its staged pre-image again right before its own rename; when another writer has added to it meanwhile, the content file goes back to its pre-image and the write refuses `write_conflict`. A batch whose rules edit or create other files (§ A.2.1) commits all of them as the set below. Recovery is re-derive (cold rebuild → correct fingerprint, never wrong data), and the lint finds the missing receipt (§13.6).
 
 **A set commit (§4.4 set form) widens the sequence and keeps the posture — in-memory rollback, no journal.** It stages every file, verifies every pre-image, then renames in member order with the receipt **last**, comparing each file with its pre-image once more right before its own rename. A rename failure mid-sequence (process alive), or a file another writer saved after the first verify, restores every already-renamed member from its held pre-image bytes, and the error names what failed and what was restored. A moved file refuses `write_conflict`, and the other writer's save stands. Three limits:
 
