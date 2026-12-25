@@ -1087,3 +1087,142 @@ fn unregister_during_cold_prime_entry_leaks_no_watcher_or_memo() {
     assert!(!reg.domain_caches.lock().unwrap().contains_key(&ws));
     assert!(!reg.feeds.lock().unwrap().contains_key(&ws));
 }
+
+/// R2 P1 #1 regression test:
+/// 1) `floor_victim` must end resident `domain_caches`/`feeds` under the SAME
+///    `rings` critical section that removes the victim's ring, so no concurrent
+///    `door_pair_within` can borrow the doomed memo, mint a fresh ring R2, and
+///    pin R2 under `write.lock` before `evict` tears down the memo.
+/// 2) Live-feed idle `reap` must guard `unbind_stamps` by the removed ring's
+///    identity so it never unbinds stamps already rebound to a newer ring R2.
+#[test]
+fn eviction_and_reap_hold_rings_across_end_resident_and_preserve_live_rebound_stamps() {
+    // Part 1: floor_victim removes ring + domain_cache + feed atomically.
+    {
+        let home = tempfile::tempdir().unwrap();
+        let reg = registry_in(home.path());
+        let ws = workspace(&reg, home.path(), "a");
+        let _ = reg
+            .door_pair_within(&ws, Some(ANSWERS_WITHIN), false)
+            .unwrap();
+        assert!(reg.domain_caches.lock().unwrap().contains_key(&ws));
+
+        let victim = reg.floor_victim(&[]);
+        assert_eq!(victim, Some(ws.clone()));
+        assert!(
+            !reg.domain_caches.lock().unwrap().contains_key(&ws),
+            "floor_victim must remove the victim's memo under the same rings lock as ring removal"
+        );
+        assert!(
+            !reg.feeds.lock().unwrap().contains_key(&ws),
+            "floor_victim must remove the victim's feed under the same rings lock as ring removal"
+        );
+    }
+
+    // Part 2: live-feed idle reap must not unbind stamps rebound to a newer ring R2.
+    {
+        let home = tempfile::tempdir().unwrap();
+        let reg = registry_in(home.path());
+        let ws = workspace(&reg, home.path(), "a");
+        let (ring1, cache) = reg
+            .door_pair_within(&ws, Some(ANSWERS_WITHIN), false)
+            .unwrap();
+        assert_eq!(
+            cache.lock().unwrap().stamp_instance(),
+            Some(ring1.instance_str())
+        );
+
+        let ring2_instance = std::thread::scope(|s| {
+            let mut memo = cache.lock().unwrap();
+            let reg_ref = &reg;
+            let reaped = s.spawn(move || reg_ref.reap(u64::MAX, 0));
+
+            let deadline = Instant::now() + ANSWERS_WITHIN;
+            while reg.rings.lock().unwrap().contains_key(&ws) {
+                assert!(
+                    Instant::now() < deadline,
+                    "reap did not remove ring1 within deadline"
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+
+            // Concurrent caller mints R2 and rebinds the surviving live-feed memo's
+            // stamps to R2 while `reap` waits on `cache.lock()` to unbind R1's stamps.
+            let ring2 = reg.ring(&ws);
+            let ring2_id = ring2.instance();
+            assert_ne!(ring2_id, ring1.instance_str());
+            Registry::bind_memo_stamps(&mut memo, Some(Arc::clone(&ring2)));
+            drop(memo);
+
+            let _ = reaped.join().unwrap();
+            ring2_id
+        });
+
+        assert_eq!(
+            cache.lock().unwrap().stamp_instance(),
+            Some(ring2_instance.as_str()),
+            "live-feed idle reap must not unbind stamps already rebound to newer ring R2"
+        );
+    }
+}
+
+/// R2 P1 #2 regression test:
+/// 1) `fill_cold_memo_within` must refuse `WouldBlock` immediately when its
+///    deadline has already expired instead of flooring to `DOOR_SWEEP_COMMIT_MIN_BUDGET`
+///    and launching a fresh full-corpus walk past the caller's deadline.
+/// 2) `WaveEntry::Lead` must propagate `fs::lock_within` errors instead of
+///    swallowing them and falling through to `door_observation_as`.
+#[test]
+fn fill_cold_memo_within_propagates_lock_error_and_refuses_expired_deadline() {
+    // Part 1: already-expired deadline must refuse WouldBlock with zero sweeps.
+    {
+        let home = tempfile::tempdir().unwrap();
+        let reg = registry_in(home.path());
+        let ws = workspace(&reg, home.path(), "a");
+        let cache = reg.domain_cache(&ws);
+        assert_eq!(cache.lock().unwrap().sweeps(), 0);
+
+        let expired = Instant::now().checked_sub(Duration::from_millis(1)).unwrap();
+        let err = reg
+            .fill_cold_memo_within(&ws, &cache, Some(expired))
+            .expect_err("expired deadline must refuse instead of starting a new sweep");
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(
+            cache.lock().unwrap().sweeps(),
+            0,
+            "expired deadline must launch no full-corpus sweep"
+        );
+    }
+
+    // Part 2: WaveEntry::Lead must propagate fs::lock_within WouldBlock on a
+    // contended (already-filled) memo instead of swallowing it and falling
+    // through to door_observation_as with a resurrected 250ms budget.
+    {
+        let home = tempfile::tempdir().unwrap();
+        let reg = registry_in(home.path());
+        let ws = workspace(&reg, home.path(), "a");
+        let (_ring, cache) = reg
+            .door_pair_within(&ws, Some(ANSWERS_WITHIN), false)
+            .unwrap();
+        assert_eq!(cache.lock().unwrap().sweeps(), 1);
+
+        let err = std::thread::scope(|s| {
+            let held = cache.lock().unwrap();
+            let reg_ref = &reg;
+            let ws_ref = &ws;
+            let cache_ref = &cache;
+            let caller = s.spawn(move || {
+                reg_ref.fill_cold_memo_within(
+                    ws_ref,
+                    cache_ref,
+                    Some(Instant::now() + Duration::from_millis(20)),
+                )
+            });
+            std::thread::sleep(Duration::from_millis(60));
+            drop(held);
+            caller.join().unwrap()
+        })
+        .expect_err("Lead must propagate lock_within WouldBlock past deadline");
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+    }
+}
