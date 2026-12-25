@@ -49,15 +49,15 @@ root refuses `cross_root` with nothing moved. The §1 path law of `addr`
 Refusals, each exit 1 with nothing written: OLD absent (`file_not_found`); OLD
 reached through a symlinked directory, or spelled in another letter case than
 the disk holds (`bad_path`, naming the on-disk spelling when it lies inside the
-root); OLD or NEW touching an engine machinery directory (`.git`, `.meridian`,
-or `meridian` at any depth, case-insensitively, `bad_path`); NEW occupied — a
-file already there, or the into-form landing on an existing path (`bad_path`);
-NEW below a file or broken symlink (`bad_path`); NEW inside OLD (lexically or
-through a symlinked directory), on another filesystem, or equal to OLD
-(`bad_path`); OLD or NEW under an immutable prefix (§6, `bad_path`); the
-ambiguity class (§5); the workspace write lock still held by another writer at
-the end of the door's wait for it, or a corpus that kept moving under the plan
-(`workspace_busy`, §8).
+root); OLD or NEW touching an engine machinery directory (`.git` or `.meridian`
+at any depth, or `meridian` at the root, case-insensitively, `bad_path`); NEW
+occupied — a file already there, or the into-form landing on an existing path
+(`bad_path`); NEW below a file or broken symlink (`bad_path`); NEW inside OLD
+(lexically, through a symlinked directory, or in another letter case), on
+another filesystem, or equal to OLD (`bad_path`); OLD or NEW under an immutable
+prefix (§6, `bad_path`); the ambiguity class (§5); the workspace write lock
+still held by another writer at the end of the door's wait for it, or a corpus
+that kept moving under the plan (`workspace_busy`, §8).
 
 ## §3 The rename
 
@@ -320,12 +320,26 @@ that refusal — or any other rename failure after pages landed — every commit
 file whose live bytes still match what this move just wrote is restored to its
 pre-image under `write.lock`, never overwriting a newer outside save. When all
 are restored, nothing on disk names NEW and freeing NEW by any means (including
-`mrd move`) leaves every link intact. If any file could not be restored because
-an outside writer saved to it in that window, the error says how many files
-still name NEW and tells the caller to move what is at NEW away with a plain
-filesystem `mv` (not `mrd move`, which would retarget those links) before
-retrying. A failure after the rename — a directory sync, the read-back — is an
-error that says OLD was moved: the move stands and is not to be run again.
+`mrd move`) leaves every link intact; if NEW is now occupied by a directory,
+the refusal warns to move or remove that directory before retrying so the same
+command does not take the into-form and land OLD inside it. If any file could
+not be restored because an outside writer saved to it in that window, the error
+says how many files still name NEW and tells the caller to move what is at NEW
+away with a plain filesystem `mv` (not `mrd move`, which would retarget those
+links) before retrying.
+
+On a case-insensitive filesystem, a case-only rename of OLD's leaf uses one
+atomic `rename(2)` where the OS updates directory casing in place (macOS).
+Where plain `rename(2)` is a case-preserving no-op (Linux `casefold`), the door
+renames through a sibling `.mrd-move-case.<pid>.<ns>.tmp`: if step 2 fails and
+restoring OLD also fails (e.g., an outside writer recreated OLD in that
+two-syscall window), the error names the `.mrd-move-case.*` path where OLD's
+bytes remain so the caller can restore it with a plain filesystem `mv`; a kill
+between the two syscalls leaves the same dot-prefixed temp file beside OLD for
+the same manual `mv` back before retrying.
+
+A failure after the rename — a directory sync, the read-back — is an error that
+says OLD was moved: the move stands and is not to be run again.
 
 ## §10 Jurisdiction and stated limits
 
