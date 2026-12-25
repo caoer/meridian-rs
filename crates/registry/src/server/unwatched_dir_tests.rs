@@ -196,6 +196,29 @@ fn a_file_no_look_ever_listed_leaves_with_the_disk() {
     b.server.shutdown();
 }
 
+/// Two looks list the same file, and between them a sweep read another one in
+/// its place: the look answers to what the memo holds, not to the look before.
+#[test]
+fn a_directory_away_during_a_sweep_and_back_is_served() {
+    let mut b = bench();
+    std::fs::create_dir(b.ws.join("late/d")).unwrap();
+    write(&b.ws, "late/d/y.md", "# T\n\ny\n");
+    // Old enough that an equal stat proves equal bytes.
+    std::thread::sleep(Duration::from_millis(2500));
+    let before = b.conn.world();
+    let away = b.ws.parent().unwrap().join("away");
+    std::fs::rename(b.ws.join("late/d"), &away).unwrap();
+    b.feed.rescan(crate::feed::RescanCause::MissedEvent);
+    assert_ne!(b.conn.world(), before, "the sweep sees it gone");
+    std::fs::rename(&away, b.ws.join("late/d")).unwrap();
+    assert_eq!(b.conn.world(), before);
+    assert_eq!(
+        b.conn.docs(),
+        json!([["a/one.md"], ["late/d/y.md"], ["late/x.md"]])
+    );
+    b.server.shutdown();
+}
+
 /// The same for the two planes the feed keeps beside the memo: a walk that ran
 /// between two looks holds a file neither listed.
 #[test]
@@ -226,14 +249,16 @@ fn a_kept_plane_drops_a_file_no_look_ever_listed() {
     std::fs::remove_file(b.ws.join("late/v.base")).unwrap();
     std::fs::remove_file(b.ws.join("late/n.txt")).unwrap();
     look();
+    let verifies =
+        |removed: &std::collections::BTreeSet<PathBuf>| removed.contains(Path::new("late"));
     assert!(
-        matches!(b.feed.plan_base_walk(&domain), PlanePlan::Patch { dirty, .. }
-            if dirty.contains(Path::new("late/v.base"))),
+        matches!(b.feed.plan_base_walk(&domain), PlanePlan::Patch { removed_prefixes, .. }
+            if verifies(&removed_prefixes)),
         "the .base plane"
     );
     assert!(
-        matches!(b.feed.plan_exclusion_index(&domain), PlanePlan::Patch { dirty, .. }
-            if dirty.contains(Path::new("late/n.txt"))),
+        matches!(b.feed.plan_exclusion_index(&domain), PlanePlan::Patch { removed_prefixes, .. }
+            if verifies(&removed_prefixes)),
         "the exclusion plane"
     );
     b.server.shutdown();
@@ -369,6 +394,45 @@ fn while_the_watcher_waits(b: &Bench, unread: impl FnOnce(&Path)) {
     drop(resume);
     drop(sighted);
     parked.join().unwrap();
+}
+
+/// A directory moved out of the tree in an overflow, with a new one at its
+/// path: the old one's watch must not speak for the new one.
+#[test]
+fn a_replaced_directory_hears_nothing_from_the_old_one() {
+    let mut b = bench();
+    b.feed.set_fail_adds_max_watches(false);
+    b.feed.set_rearm_every(Duration::ZERO);
+    std::fs::create_dir_all(b.ws.join("z/sub")).unwrap();
+    std::fs::create_dir(b.ws.join(".trash")).unwrap();
+    let watched = |b: &mut Bench| {
+        until("every directory to be watched", || {
+            b.conn.world();
+            b.feed.incomplete_watch_count() == 0
+        });
+    };
+    watched(&mut b);
+    in_a_queue_overflow(&b, |ws| {
+        std::fs::rename(ws.join("z"), ws.join(".trash/z")).unwrap();
+        std::fs::create_dir_all(ws.join("z/sub")).unwrap();
+        write(ws, "z/sub/x.md", "# T\n\nversion one\n");
+    });
+    // Until the feed vouches, the walk after the overflow may be to come.
+    until("the feed to vouch again", || {
+        let pass = b
+            .server
+            .registry
+            .currency_refresh(&b.ws, Duration::from_secs(5));
+        pass.unwrap().1
+    });
+    std::fs::remove_dir_all(b.ws.join(".trash/z")).unwrap();
+    b.conn.world();
+    for body in ["version two", "version three"] {
+        let before = b.conn.world();
+        write(&b.ws, "z/sub/x.md", &format!("# T\n\n{body}\n"));
+        assert_ne!(b.conn.world(), before, "{body} moves the world");
+    }
+    b.server.shutdown();
 }
 
 /// A directory replaced by a link to a watched one before its create is read:

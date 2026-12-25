@@ -1188,7 +1188,11 @@ fn create_waiting_out_busy(
             None => wire_serve::write::create(root, None, args, &[]),
         };
         match outcome {
-            Err(e) if e.code == wire::ErrorCode::WorkspaceBusy && Instant::now() < deadline => {
+            Err(e)
+                if e.code == wire::ErrorCode::WorkspaceBusy
+                    && Instant::now() < deadline
+                    && fs::caller::check().is_ok() =>
+            {
                 std::thread::sleep(Duration::from_millis(10));
             }
             outcome => return outcome,
@@ -1500,7 +1504,7 @@ fn acquire_write_flock(root: &fs::WorkspaceRoot) -> Result<fs::WriteLock, ExecEr
                 return Ok(lock.timed("flock.hold.run"));
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                if Instant::now() >= deadline {
+                if Instant::now() >= deadline || fs::caller::check().is_err() {
                     wait.stop();
                     return Err(ExecError::WorkspaceBusy);
                 }

@@ -674,7 +674,9 @@ Two questions, two laws:
 - **Door scope:** the doors under A.1's pure-write demand, which declare their write set in the request (`splice` in every form, `create`, `remove`). The script door (§ A.7) is admitted by its own law — its commit premise is the engine-computed touch set, which always contains the armed writes, so a guardless pure script passes with an empty `G`, and caller premises there are widening only. Effects doors hold no premise (§ A.8).
 - **Engine-generated writes outside `W`** (the receipt rider, crossing scopes in one commit) are verified by the engine against the live tree at commit; `G` covers the caller-authored targets only.
 
-A content edit's `if_node_rev` is such an exact-section premise, so A.1's demand is unchanged in effect; the set form's natural cover is each target file's own leaf token (one per file, membership-safe within it); a root premise covers everything (today's `if_fingerprint`).
+A content edit's `if_node_rev` is such an exact-section premise, so A.1's demand is unchanged in effect; the set form's natural cover is each target file's own leaf token (one per file, membership-safe within it); a root premise covers every file in the hash domain (today's `if_fingerprint`).
+
+**A file outside the hash domain (§12.1) is covered by its own rev alone.** Its bytes move no fold: the root and every folder stand still when it changes, and its own scope answers `absent` while the file is there. A path that runs through a symlinked directory holds no leaf in the tree either; its own file scope is compared with the live bytes, so there a file token covers too. Any other root, folder or `absent` premise is still checked, and satisfies no demand on such a target. An edit that needs a token and carries none refuses `guard_required`, naming the rev to send.
 
 ### §5.6 `absent`
 
@@ -879,6 +881,16 @@ Two consequences, both **client law** — the wire cannot rule on frames it neve
 A **blind re-send without `force` cannot double-apply**: the wire-origin guard demand (A.1, A.3) refuses every arm — a guarded edit's token re-derived against post-commit bytes (`cas_mismatch`, §5.1), a birth whose subject now exists (`cas_mismatch`, absence guard), an unguarded content edit (`guard_required`). The refusal cannot say whose write landed, hence the read first, but nothing applies twice. **`force` strips the node-grain tokens (A.1) and reopens the double-apply; a post-loss re-send MUST NOT carry `force`.**
 
 Reads are idempotent: after a lost answer, re-send freely.
+
+#### §8.1.1 A caller that left
+
+A caller that gives up closes its connection, and that close is the signal: its deadline stays its own and never crosses the wire. The daemon looks at the connection of a request in dispatch at most every 50 ms and, once the peer has closed it, drops the work at the next point where nothing is half done. A half-close (`shutdown(SHUT_WR)`) is no close (§ A.11). A client that stops waiting and keeps the connection open is still a caller, and its request is worked to the end.
+
+- **Which requests:** `run` and every op that writes nothing in the workspace (`toc`, `cat`, `extract`, `read`, `resolve`, `links`, `root`, `diff`, `walk`, `pins`, `check_write`, `sql`). `splice`, `create`, `remove` and `script` run to their own verdict, whoever still waits for it.
+- **Where it ends:** waiting for the resident memo, for the workspace's cold entry, for another call's floor sweep or rebuild, for `write.lock`; between two files or folders of a floor sweep; between two targets of a `run`.
+- **Where it never ends:** from the first byte a `run` target moves, or the child it starts, to the end of that target. Its batch, receipt and frame are whole, and the targets after it do not start. A dropped target leaves what a refused one leaves: nothing in the corpus. A generation being rebuilt is finished, and so is a floor sweep another call waits for: both serve everyone.
+- **A daemon that is stopping** answers nobody, so the same requests end at the same points for every caller, a floor sweep others wait for included. Their connections close without an answer (§8.1). Before it releases its lock the daemon takes each served workspace's `write.lock`, for at most 5 s in all, so a batch in its commit is whole when the process ends.
+- The engine log carries one line per dropped request (`run-plane.md` § The slow-op line).
 
 ### §8.2 Register-law refusal texts
 
@@ -1254,7 +1266,7 @@ These are **current law**, not optional history. Implementation detail may lag; 
 
 Content-mutating writes on the **wire door** (the daemon socket, the only door, §3.3) require fingerprint match **or** `force`. Guard fields stay **schema-optional**: a guardless frame still **decodes**, and a write with neither fingerprint nor `force` is refused **after decode** as `guard_required` (recovery: `fix`) — a semantic refusal, not a frame rejection. `force` is any client's refuse→rewrite path; MCP is not a separate trust plane. In-process paths (`mrd` without the wire door) are out of scope, not out of trust.
 
-The satisfying set is the §5.4 premise vocabulary: any legal tree token, judged by the Coverage Law at admission. `guard_required` means no premise and no `force`; premises that fail coverage refuse `scope_does_not_cover{uncovered}` (§5.5, §8.2). `if_node_rev` covers its own edit; `if_fingerprint` covers everything.
+The satisfying set is the §5.4 premise vocabulary: any legal tree token, judged by the Coverage Law at admission. `guard_required` means no premise and no `force`; premises that fail coverage refuse `scope_does_not_cover{uncovered}` (§5.5, §8.2). `if_node_rev` covers its own edit; `if_fingerprint` covers every file in the hash domain. A write to a file outside the hash domain (§12.1) carries its node or file rev, or `force`: with neither it refuses `guard_required`, whatever tree premises ride with it (§5.5).
 
 The demand binds every op that lands content by declaring its write set in the request: `splice` in every form with its composed fields (§ A.3/§ A.5), `create`, `remove`. It does not bind the effects lane: `run` (§ A.8) and `script` carrying `effects` (§ A.7) are unguarded by ruling — no CAS premise, no fingerprint requiredness, no synthesized touch-set guard. Execution is something `mrd` cannot bound, so a guard there would promise what it cannot keep. A guard field there refuses `bad_request` at the §3.2 strict wall (inapplicable to the op — § A.8; teaching: §8.2), never `guard_required`, a pure-write-door refusal only. `script` without `effects` satisfies the demand by construction: its commit premise is the engine-computed touch set (§ A.7), caller premises legal as widening. The one-door transport law (§3.3) is untouched — the limit is op scope, not transport scope.
 
@@ -3251,7 +3263,7 @@ the step inherits it, declared contract pairs shadow inherited values, and the
 plane's own `MERIDIAN_PROJECT_ROOT` shadows everything. On this op the task
 step's working directory is the bound workspace root. A long-running target
 parks only its own connection (§ A.7's containment
-posture); `run.lock` refusals answer as `class:"run"` rows, never hangs.
+posture), and a `run` whose caller left starts no further target (§8.1.1); `run.lock` refusals answer as `class:"run"` rows, never hangs.
 
 **Delta honesty (the § A.8 half of §18 row 12 is discharged).** Run applies
 here mint Deltas like every other daemon-side write:
@@ -3514,8 +3526,10 @@ one borrow; per-row `rev` and `revs_read` carry falsifiability.
   registry's current one — a call may already have appended a newer one, and
   an older append would move the pin back. Latency only — the per-call pin
   check stays the correctness path.
-- **Middleware currency**. To reuse a pin for `ctx.sql`, the daemon checks
-  the ambient head and the complete base fold after a feed barrier. If the
+- **Middleware currency**. To reuse a pin for `ctx.sql`, the daemon passes a
+  feed barrier, applies the markdown edits the feed then holds, and checks
+  the ambient head and the complete base fold after that. An edit made
+  outside the daemon before the write arrived is in the rows. If the
   corpus links into other roots, it checks their current destinations through
   the same catalog sync as an entry read.
 - **Concurrent walks**. A request with `snapshot:true` can use the committed
@@ -3542,7 +3556,8 @@ one borrow; per-row `rev` and `revs_read` carry falsifiability.
   socket reporting a hangup only once its write side has ended, and is
   unmeasured. The answer, a `sql` body
   with the engine's interrupt words in `error`, goes to no one. The append and the
-  store-mutex wait before the statement run to their end either way.
+  store-mutex wait before the statement run to their end either way; the
+  currency pass before those ends as any other read's does (§8.1.1).
 - **History compaction** (on by default at multiple `2`;
   `MRD_SQL_COMPACTION` sets a whole number m ≥ 2, or `0` to disable):
   once a reap interval the daemon checks each open cache of a registered

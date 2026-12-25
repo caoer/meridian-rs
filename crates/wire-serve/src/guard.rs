@@ -344,6 +344,7 @@ pub fn guard_batch(
     edits: &mut [Edit],
     premises: &[Premise],
     root_premise: bool,
+    hashed: impl FnOnce() -> Result<bool, Box<ErrorBody>>,
 ) -> Result<Vec<Bypass>, Box<ErrorBody>> {
     let demands = coverage_gate(
         origin,
@@ -354,6 +355,7 @@ pub fn guard_batch(
         edits,
         premises,
         root_premise,
+        hashed,
     )?;
     validity_gate(force, path, demands, edits)
 }
@@ -373,9 +375,13 @@ pub struct BatchDemands {
 /// requiredness is exactly what `force` bypasses — so the caller can still
 /// name every bypassed plane.
 ///
+/// `hashed` answers whether `path` is in the hash domain, asked only when a
+/// tree premise would waive a demand. No fold moves with a file outside it,
+/// so only its own rev covers it, or its own file token (§5.5).
+///
 /// # Errors
-/// `guard_required` | `scope_does_not_cover`; nothing written when either
-/// returns.
+/// `guard_required` | `scope_does_not_cover`, or `hashed`'s own failure;
+/// nothing written when any returns.
 #[allow(clippy::too_many_arguments)]
 pub fn coverage_gate(
     origin: Origin,
@@ -386,6 +392,7 @@ pub fn coverage_gate(
     edits: &[Edit],
     premises: &[Premise],
     root_premise: bool,
+    hashed: impl FnOnce() -> Result<bool, Box<ErrorBody>>,
 ) -> Result<BatchDemands, Box<ErrorBody>> {
     if origin == Origin::InProcess {
         return Ok(BatchDemands {
@@ -404,16 +411,22 @@ pub fn coverage_gate(
     // §5.5 coverage: a batch premise at this file or an ancestor covers the
     // missing-token demands (requiredness). Stale-token and occupied-birth
     // demands are validity, not requiredness — never waived.
+    let no_guard = |d: &Demand| matches!(d.unmet, Unmet::NoGuard { .. });
     let covered = root_premise || premises.iter().any(|p| p.covers(path));
-    if covered {
-        unmet.retain(|d| !matches!(d.unmet, Unmet::NoGuard { .. }));
+    // The door compares the target's own token with its live bytes.
+    let own_token = premises.iter().any(|p| {
+        p.scope.as_deref() == Some(std::path::Path::new(&path.0))
+            && matches!(p.value, PremiseValue::Token(_))
+    });
+    let unhashed = covered && !own_token && unmet.iter().any(no_guard) && !hashed()?;
+    if covered && !unhashed {
+        unmet.retain(|d| !no_guard(d));
     }
 
-    if !force
-        && let Some(first) = unmet
-            .iter()
-            .find(|d| matches!(d.unmet, Unmet::NoGuard { .. }))
-    {
+    if !force && let Some(first) = unmet.iter().find(|d| no_guard(d)) {
+        if unhashed {
+            return Err(unhashed_refusal(path, first));
+        }
         // A.1's split: NO premise at all → `guard_required` with its
         // teaching (today's refusal, byte-identical); premises present
         // but not covering → `scope_does_not_cover` naming the set.
@@ -514,6 +527,20 @@ fn coverage_refusal(path: &Path, unmet: &[Demand]) -> Box<ErrorBody> {
     e.message = Some(wire::scope_does_not_cover_teaching(&joined, &path.0));
     e.uncovered = Some(uncovered);
     Box::new(e)
+}
+
+/// A tree premise was sent for a file no fold covers: the demand's own
+/// `guard_required`, saying why the premise does not stand in for the rev.
+fn unhashed_refusal(path: &Path, demand: &Demand) -> Box<ErrorBody> {
+    let mut e = refusal(path, demand);
+    e.message = e.message.map(|m| {
+        format!(
+            "{m} {} is outside the hash domain, so no root, folder or `absent` premise sees it \
+             change.",
+            path.0
+        )
+    });
+    e
 }
 
 /// The native face: every edit is judged on the lowered/native `Edit` itself.

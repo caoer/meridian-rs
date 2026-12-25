@@ -11,7 +11,7 @@
 use std::path::{Path, PathBuf};
 
 use std::collections::BTreeMap;
-use wire::{Edit, EditShape, ErrorBody, ErrorCode, HpathSeg, Path as WPath, SecRef};
+use wire::{Edit, EditShape, ErrorBody, ErrorCode, HpathSeg, Path as WPath, PutAt, SecRef};
 use wire_serve::guard::{Origin, Premise, PremiseValue};
 use wire_serve::write::{SpliceArgs, SpliceOutcome, scope_token, splice};
 
@@ -490,5 +490,126 @@ fn a_truncated_token_refuses_as_bad_input() {
     assert!(
         message.contains("\"b3c:7affb769\""),
         "the raw spelling is quoted: {message}"
+    );
+}
+
+// ── A target outside the hash domain ────────────────────────────────────────
+
+/// A whole-slot write planned on an old read, with no rev of its own: the
+/// native form, which `mrd put` sends as given. (The plan form's
+/// `replace_section` demands its rev again at lowering.)
+fn stale_put(path: &str, at: PutAt, premises: Vec<Premise>) -> SpliceArgs {
+    let text = match at {
+        PutAt::All => "# Target\n\nplanned on the old read.\n",
+        _ => "\nplanned on the old read.\n",
+    };
+    SpliceArgs {
+        path: WPath(path.into()),
+        edits: vec![Edit {
+            target: SecRef::Hpath {
+                hpath: vec![seg("Target")],
+            },
+            edit: EditShape::Put {
+                at,
+                text: text.into(),
+            },
+            if_node_rev: None,
+        }],
+        ..args(premises)
+    }
+}
+
+/// No fold moves with a file outside the hash domain, so no tree premise
+/// notices a commit made since the read: only the section's own rev does.
+#[test]
+fn a_tree_premise_never_stands_in_for_the_rev_of_an_unhashed_file() {
+    for path in [".notes/page.md", "drafts/page.md", "linked/page.md"] {
+        let (_dir, root) = ws();
+        std::fs::create_dir(root.0.join(".real")).expect("mkdir");
+        std::os::unix::fs::symlink(".real", root.0.join("linked")).expect("symlink");
+        std::fs::create_dir_all(root.0.join("meridian")).expect("mkdir");
+        std::fs::write(
+            root.0.join("meridian/domain.md"),
+            "---\nversion: 1\nignore:\n  - \"drafts/\"\n---\n",
+        )
+        .expect("domain");
+        let file = root.0.join(path);
+        std::fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&file, DOC).expect("seed");
+
+        let world = scope_token(&root, None, None).expect("mint").expect("root");
+        let folder = Path::new(path).parent().expect("folder").to_path_buf();
+        // Another writer commits after the read.
+        let theirs = "# Target\n\nanother writer's line.\n";
+        std::fs::write(&file, theirs).expect("their commit");
+
+        for (scope, value) in [
+            (None, PremiseValue::Token(world)),
+            (Some(folder), PremiseValue::Absent),
+            (Some(PathBuf::from(path)), PremiseValue::Absent),
+        ] {
+            let premise = Premise { scope, value };
+            for at in [PutAt::Content, PutAt::All] {
+                let result = run(&root, &stale_put(path, at, vec![premise.clone()]));
+                assert_eq!(
+                    std::fs::read_to_string(&file).expect("read back"),
+                    theirs,
+                    "{path} under {premise:?}: the other writer's commit survives"
+                );
+                let err = result.expect_err("no rev covers this target");
+                if path.starts_with("linked/") && premise.scope == Some(PathBuf::from(path)) {
+                    // Its own scope is compared with the live bytes.
+                    assert_eq!(err.code, ErrorCode::RootMismatch, "{path}: {err:?}");
+                    continue;
+                }
+                assert_eq!(err.code, ErrorCode::GuardRequired, "{path}: {err:?}");
+                let message = err.message.expect("teaching");
+                assert!(message.contains("outside the hash domain"), "{message}");
+            }
+        }
+
+        // `force` still reaches it, and names what it bypassed.
+        let forced = SpliceArgs {
+            force: true,
+            ..stale_put(path, PutAt::Content, Vec::new())
+        };
+        assert!(run(&root, &forced).expect("forced").committed.is_some());
+    }
+}
+
+/// Behind a symlinked directory the tree holds no leaf, but the file's own
+/// token is compared with its live bytes: a fresh one admits, a stale one
+/// refuses.
+#[test]
+fn a_file_token_covers_a_target_behind_a_symlinked_directory() {
+    let (_dir, root) = ws();
+    let path = "linked/page.md";
+    std::fs::create_dir(root.0.join(".real")).expect("mkdir");
+    std::os::unix::fs::symlink(".real", root.0.join("linked")).expect("symlink");
+    std::fs::write(root.0.join(path), DOC).expect("seed");
+    let own = |value| Premise {
+        scope: Some(PathBuf::from(path)),
+        value,
+    };
+    let live = run(
+        &root,
+        &stale_put(path, PutAt::Content, vec![own(PremiseValue::Absent)]),
+    )
+    .expect_err("the file is there")
+    .actual
+    .expect("the live token");
+    let guarded = stale_put(path, PutAt::Content, vec![own(PremiseValue::Token(live.0))]);
+    assert!(
+        run(&root, &guarded)
+            .expect("fresh token")
+            .committed
+            .is_some()
+    );
+    let landed = std::fs::read_to_string(root.0.join(path)).expect("read back");
+    let err = run(&root, &guarded).expect_err("the token is stale now");
+    assert_eq!(err.code, ErrorCode::RootMismatch, "{err:?}");
+    assert_eq!(
+        std::fs::read_to_string(root.0.join(path)).expect("read back"),
+        landed
     );
 }

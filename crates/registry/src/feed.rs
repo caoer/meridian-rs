@@ -1591,7 +1591,7 @@ impl WorkspaceFeed {
     /// Off inotify no directory is unwatched.
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     #[allow(clippy::unused_self)]
-    pub(crate) const fn enter_unlisted(&self, _memo: &fs::DomainCache) {}
+    pub(crate) const fn enter_unlisted(&self, _memo: &mut fs::DomainCache) {}
 
     /// Take whatever is pending, leaving the set clean.
     ///
@@ -5186,6 +5186,52 @@ mod tests {
                 ws.join("unwatched"),
                 std::fs::Permissions::from_mode(0o755),
             );
+        }
+    }
+
+    /// A watched directory renamed into one the watcher has not armed yet: the
+    /// arm of the new parent finds the same inode and takes its descriptor
+    /// over, and the rename's old name, read after it, must not drop it.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn inotify_directory_renamed_into_a_new_one_keeps_its_watch() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().canonicalize().unwrap().join("ws");
+        std::fs::create_dir_all(ws.join("a")).unwrap();
+        std::fs::write(ws.join("a/x.md"), "# X\n").unwrap();
+        let feed =
+            Arc::new(WorkspaceFeed::start(&ws, fs::stable::FeedGen::default()).expect("watcher"));
+
+        // Hold the watcher on a sighting while both changes happen.
+        let (sighted, resume) = feed.park_after_sightings();
+        let parked = {
+            let (feed, ws) = (Arc::clone(&feed), ws.clone());
+            std::thread::spawn(move || feed.cookie_barrier(&ws, Duration::from_secs(20)))
+        };
+        sighted.recv().unwrap();
+        std::fs::create_dir(ws.join("p")).unwrap();
+        std::fs::rename(ws.join("a"), ws.join("p/a")).unwrap();
+        drop(resume);
+        drop(sighted);
+        parked.join().unwrap();
+        while feed.cookie_barrier(&ws, Duration::from_secs(5)) != CookieOutcome::Seen {
+            let _ = feed.take();
+        }
+        let _ = feed.take();
+
+        std::fs::write(ws.join("p/a/x.md"), "# X\n\nedited\n").unwrap();
+        assert_eq!(
+            feed.cookie_barrier(&ws, Duration::from_secs(5)),
+            CookieOutcome::Seen
+        );
+        match feed.take() {
+            Pending::Paths(paths) | Pending::Updates { paths, .. } => {
+                assert!(
+                    paths.iter().any(|p| p == Path::new("p/a/x.md")),
+                    "{paths:?}"
+                );
+            }
+            other => panic!("the edit under the renamed directory raised nothing: {other:?}"),
         }
     }
 
