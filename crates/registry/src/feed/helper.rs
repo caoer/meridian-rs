@@ -5,7 +5,7 @@
 //! One thread per feed owns the link. It subscribes, qualifies the tree,
 //! switches the feed's source to the helper, and admits the helper's records
 //! through the same door the kernel watcher's events take
-//! ([`FeedSync::path_event`]). The feed's start waits for the first attempt
+//! ([`FeedSync::path_event_with_hints`]). The feed's start waits for the first attempt
 //! to settle, so a feed that can be on the helper is on it before its first
 //! observation. When the subscription ends, for any reason, the thread
 //! switches the source back and parks; a write door that finds the feed on
@@ -29,7 +29,7 @@ use fsevents_helper::{fse, wire};
 use notify::EventKind;
 use notify::event::{CreateKind, DataChange, MetadataKind, ModifyKind, RemoveKind, RenameMode};
 
-use super::{FeedSync, RescanCause, hideable_prefix};
+use super::{EventHints, FeedSync, RescanCause, hideable_prefix};
 
 /// The directory name the kernel withholds events under, from a watcher that
 /// is not an Apple system service, and that can hold members: its two
@@ -326,8 +326,13 @@ fn admit_record(
         return false;
     }
     let kind = event_kind(record, &abs);
+    let hints = EventHints {
+        rearmed: false,
+        is_dir: record.node == wire::Node::Dir,
+        known_file: record.node == wire::Node::File,
+    };
     let s = sync.state.lock().unwrap_or_else(PoisonError::into_inner);
-    let s = sync.path_event(s, rel, &abs, kind, sentinel_prefix);
+    let s = sync.path_event_with_hints(s, rel, &abs, kind, sentinel_prefix, hints);
     let doubt = s.doubt.is_some();
     drop(s);
     if doubt {

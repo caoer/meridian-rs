@@ -3939,6 +3939,23 @@ impl DomainCache {
         Ok(self.served_fold(version))
     }
 
+    /// Compute the served root with `delta` overlaid on this memo's resident
+    /// tree iff the memo's current root matches `expected_root`, leaving the
+    /// memo unchanged. Returns `None` when the memo has no baseline or has
+    /// moved past `expected_root`.
+    pub fn overlay_root_with_delta(
+        &mut self,
+        expected_root: &model::MerkleRoot,
+        delta: &BTreeMap<PathBuf, Option<[u8; 32]>>,
+    ) -> Option<model::MerkleRoot> {
+        let version = self.overlay_scope().ok()?.domain.version();
+        if self.served_fold(version) != *expected_root {
+            return None;
+        }
+        let raw = self.tree.fingerprint_with_delta(delta);
+        Some(model::RootVersion::law2(version).token(raw))
+    }
+
     /// The cached served root, if the last fold is still current — a pure
     /// peek: no walk, no stat, no fold. `None` whenever any overlay or
     /// observation advanced the tree since the last fold (the advance clears

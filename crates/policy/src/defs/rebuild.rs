@@ -292,11 +292,14 @@ impl<'a> DocView<'a> {
                     .enumerate()
                     .all(|(i, sel)| *sel.h == *s.hpath[i] && sel.n.is_none_or(|k| k == s.occ[i]))
         };
-        let hits: Vec<&SecX> = self
-            .sections
-            .iter()
-            .filter(|s| chain_matches(s) || bare.is_some_and(|b| &*s.title == b))
-            .collect();
+        let exact: Vec<&SecX> = self.sections.iter().filter(|s| chain_matches(s)).collect();
+        let hits: Vec<&SecX> = if exact.is_empty()
+            && let Some(b) = bare
+        {
+            self.sections.iter().filter(|s| &*s.title == b).collect()
+        } else {
+            exact
+        };
         match hits.len() {
             0 => Err(BodyError {
                 code: "E_NO_MATCH".to_string(),

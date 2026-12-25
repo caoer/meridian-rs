@@ -381,6 +381,11 @@ pub struct WorkspaceEngine {
     /// `at_fingerprint`, so downstream consumers (such as `SqlStore::sync_catalog`)
     /// can diff in O(changed) without scanning every member.
     delta_chain: DeltaChain,
+    /// Monotonic publication sequence assigned when installed into
+    /// `Registry::engines` (`0` before installation). Used by `sql_op` to
+    /// ensure a late caller never moves the shared `SqlStore` back to an older
+    /// generation.
+    generation_seq: u64,
 }
 
 impl WorkspaceEngine {
@@ -402,6 +407,7 @@ impl WorkspaceEngine {
             at_fingerprint,
             leaves,
             delta_chain: DeltaChain::default(),
+            generation_seq: 0,
         }
     }
 
@@ -425,7 +431,21 @@ impl WorkspaceEngine {
             at_fingerprint: update.root,
             leaves: update.leaves,
             delta_chain,
+            generation_seq: 0,
         }
+    }
+
+    /// Stamp this generation with its monotonic publication sequence.
+    #[must_use]
+    pub(crate) fn with_generation_seq(mut self, seq: u64) -> Self {
+        self.generation_seq = seq;
+        self
+    }
+
+    /// Monotonic publication sequence (`0` when not installed in a registry).
+    #[must_use]
+    pub(crate) fn generation_seq(&self) -> u64 {
+        self.generation_seq
     }
 
     /// Requested heap this generation's metadata owns, each shared
@@ -443,6 +463,7 @@ impl WorkspaceEngine {
             at_fingerprint,
             leaves,
             delta_chain,
+            generation_seq: _,
         } = self;
         let bodies = match bodies {
             Bodies::Eager(docs, roots) => docs
@@ -483,6 +504,7 @@ impl WorkspaceEngine {
             at_fingerprint: update.root,
             leaves: update.leaves,
             delta_chain: DeltaChain::default(),
+            generation_seq: 0,
         }
     }
 
@@ -507,6 +529,7 @@ impl WorkspaceEngine {
             at_fingerprint: update.root,
             leaves: update.leaves,
             delta_chain,
+            generation_seq: 0,
         }
     }
 

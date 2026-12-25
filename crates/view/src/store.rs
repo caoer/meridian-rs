@@ -1531,6 +1531,10 @@ pub struct SqlStore {
     /// [`SqlStore::is_clean_for_close`] so quiesced handover never triggers an
     /// unbounded implicit `DuckDB` checkpoint on drop.
     uncheckpointed: bool,
+    /// Highest monotonic engine generation sequence synced into this store
+    /// (in-process, preserved across reopens/swaps). Prevents a late caller
+    /// carrying an older generation from reverting the shared store.
+    synced_seq: u64,
 }
 
 /// Running geometry of `hist.body_text`'s 2,048-row physical groups.
@@ -2612,6 +2616,7 @@ impl SqlStore {
 
     fn replace_instance(&mut self, mut next: Self) -> Result<(), ViewError> {
         next.snapshots = self.snapshots.clone();
+        next.synced_seq = self.synced_seq;
         *self = next;
         if Arc::strong_count(&self.snapshots.0) > 1 {
             self.snapshot_reader()?;
@@ -2792,6 +2797,7 @@ impl SqlStore {
             rung: None,
             manifest: None,
             uncheckpointed: dirty || wal_nonempty(file),
+            synced_seq: 0,
         };
         apply_spill_containment(&store.conn, &store.spill_dir())?;
         // One completed 2,048-row group is eligible for optimistic disk
@@ -4133,6 +4139,18 @@ impl SqlStore {
     #[must_use]
     pub fn memory_limit(&self) -> Option<u64> {
         self.memory_limit
+    }
+
+    /// Highest monotonic engine generation sequence recorded as synced into
+    /// this store (`0` when no sequence has been recorded).
+    #[must_use]
+    pub fn synced_seq(&self) -> u64 {
+        self.synced_seq
+    }
+
+    /// Record that the store has been synced to at least generation sequence `seq`.
+    pub fn record_synced_seq(&mut self, seq: u64) {
+        self.synced_seq = self.synced_seq.max(seq);
     }
 
     /// Flush the WAL into the database file explicitly so a caller (such as

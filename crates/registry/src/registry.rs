@@ -320,6 +320,11 @@ pub struct Registry {
     /// Each handle carries the tick of its last use, so a host's
     /// [`crate::residency::SqlBudget`] closes the least recently used one.
     sql_stores: Mutex<HashMap<PathBuf, SqlHandle>>,
+    /// High-water `engine_seq` synced into each workspace's `SqlStore`,
+    /// preserved across idle-close/LRU eviction and cleared only on
+    /// `unregister`, so a reopened store cannot be rolled back by a late
+    /// caller holding an older generation.
+    sql_synced_seqs: Mutex<HashMap<PathBuf, u64>>,
     /// The tick [`Self::sql_store`] stamps a handle with.
     sql_clock: AtomicU64,
     /// The sql caches' history compaction: one rebuild at a time, and the
@@ -381,6 +386,9 @@ pub struct Registry {
     /// its generation (merkle-spec §6.8). Never held while another lock is
     /// taken.
     warm_flights: Mutex<WarmFlights>,
+    /// Monotonic publication counter stamped onto every `WorkspaceEngine`
+    /// installed into `self.engines`.
+    next_engine_seq: AtomicU64,
     /// Signaled each time a flight leaves `warm_flights`.
     warm_flights_done: Condvar,
     /// Singleflight flights for `.base` walks/patches per workspace.
@@ -2342,6 +2350,7 @@ impl Registry {
             // Cold: no open sql handles; first `sql` op opens (or cold-builds)
             // each workspace's file.
             sql_stores: Mutex::new(HashMap::new()),
+            sql_synced_seqs: Mutex::new(HashMap::new()),
             sql_clock: AtomicU64::new(0),
             sql_compaction: crate::sql_compact::State::default(),
             sql_budget: None,
@@ -2366,6 +2375,7 @@ impl Registry {
             batch_warms: Mutex::new(std::collections::HashSet::new()),
             batch_warms_done: Condvar::new(),
             warm_flights: Mutex::new(WarmFlights::default()),
+            next_engine_seq: AtomicU64::new(1),
             warm_flights_done: Condvar::new(),
             base_flights: PlaneFlights::default(),
             exclusion_flights: PlaneFlights::default(),
@@ -3657,7 +3667,8 @@ impl Registry {
                     )));
                 }
                 if resident == witness && self.validate(&canonical, observation) {
-                    let engine = Arc::new(engine);
+                    let seq = self.next_engine_seq.fetch_add(1, Ordering::Relaxed);
+                    let engine = Arc::new(engine.with_generation_seq(seq));
                     let replaced = engines.insert(canonical.clone(), Arc::clone(&engine));
                     drop(engines);
                     // Published: release the flight BEFORE dropping the
@@ -3687,6 +3698,64 @@ impl Registry {
             // both cases this build may be the older disk state. Never regress
             // on a guess — go around and re-derive.
         }
+    }
+
+    /// Monotonic publication sequence of the currently resident engine for
+    /// `workspace`, or `0` when none is resident.
+    pub(crate) fn resident_engine_seq(&self, workspace: &Path) -> u64 {
+        let canonical =
+            workspace::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+        self.engines
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&canonical)
+            .map_or(0, |e| e.generation_seq())
+    }
+
+    /// High-water `engine_seq` already synced into `workspace`'s `SqlStore`
+    /// (`0` if never synced since register).
+    pub(crate) fn sql_synced_seq(&self, workspace: &Path) -> u64 {
+        let canonical =
+            workspace::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+        self.sql_synced_seqs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&canonical)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Record that `workspace`'s `SqlStore` has synced at least `seq`.
+    pub(crate) fn record_sql_synced_seq(&self, workspace: &Path, seq: u64) {
+        if seq == 0 {
+            return;
+        }
+        let canonical =
+            workspace::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+        let mut map = self
+            .sql_synced_seqs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let entry = map.entry(canonical).or_insert(0);
+        if seq > *entry {
+            *entry = seq;
+        }
+    }
+
+    /// Compute a worktree's served root in `O(|delta| * depth)` by overlaying
+    /// `delta` onto `workspace`'s resident merkle tree iff that tree is still
+    /// at `expected_root`. Leaves the resident tree unchanged; returns `None`
+    /// if the memo is absent or has moved past `expected_root`.
+    pub(crate) fn overlay_worktree_fingerprint(
+        &self,
+        workspace: &Path,
+        expected_root: &model::MerkleRoot,
+        delta: &std::collections::BTreeMap<PathBuf, Option<[u8; 32]>>,
+    ) -> Option<model::MerkleRoot> {
+        let canonical = workspace::canonicalize(workspace).ok()?;
+        let (cache, _) = self.published_memo(&canonical)?;
+        let mut memo = fs::lock_memo(&cache);
+        memo.overlay_root_with_delta(expected_root, delta)
     }
 
     /// Record that the resident engine of `canonical` stands on
@@ -4121,10 +4190,14 @@ impl Registry {
             return Ok(store);
         }
         let drawer = cache::drawer_dir(&self.cache_root, workspace);
-        let store = view::store::SqlStore::open_limited(
+        let mut store = view::store::SqlStore::open_limited(
             &drawer.join(view::store::SQL_CACHE_FILENAME),
             budget.map(|budget| budget.cache_limit),
         )?;
+        let high_water = self.sql_synced_seq(workspace);
+        if high_water > 0 && store.pin().ok().flatten().is_some() {
+            store.record_synced_seq(high_water);
+        }
         let snapshots = store.snapshot_reader()?;
         let store = Arc::new(Mutex::new(store));
         stores.insert(
@@ -6997,6 +7070,10 @@ impl Registry {
         // `sql` call instead of the cold build the removal asked for.
         let sql_store = self
             .sql_stores
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&key);
+        self.sql_synced_seqs
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&key);

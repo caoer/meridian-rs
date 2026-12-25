@@ -3806,13 +3806,25 @@ projection, with only the pages that differ projected again. It exists for
 - **It holds nothing.** The worktree becomes no workspace: no registration, no
   watch, no engine, no cache. The overlay lives in connection-private temp
   tables and goes with the call; `sql.duckdb` is not written for the worktree.
-- **What it reads**: the worktree is walked under its own
-  `meridian/domain.md` and every member is read and hashed. No stat is trusted.
-  Only then does the bound workspace's entry path (§ A.11) supply the
-  generation the leaves are compared with, and the store is synced to it and the
-  read opened at once, as `sql` does. So a generation another caller publishes
-  while the worktree is read is never put back, and no read of the store is open
-  for as long as a tree takes to read.
+- **What it reads**: when `worktree` is a linked git worktree of the bound
+  workspace's repository (same `--git-common-dir`, matching top-level prefix,
+  identical `meridian/domain.md` scope, no sparse-checkout, worktree-specific
+  config, or `.gitmodules`), the op asks git for the paths that differ between
+  the two checkouts (`diff` between their `HEAD` commits plus dirty, untracked,
+  and ignored paths in each, plus any path the bound workspace's resident
+  engine moved while git ran) and reads and hashes only those candidate paths;
+  unchanged tracked members inherit their leaf digests from the bound
+  workspace's resident generation, and the worktree's `.base` snapshot and
+  out-of-domain link fallback index are patched from the bound workspace's
+  cached planes. Otherwise (not a linked worktree, or the domain config
+  changed) the worktree is walked under its own `meridian/domain.md` and every
+  member is read and hashed. Either way, every walk of the worktree — including
+  the `.base` plane and the out-of-domain link fallback index — finishes before
+  the store read is opened, so no read of the store is open across any walk of
+  the worktree. Only then does the bound workspace's entry path (§ A.11) supply
+  the generation the leaves are compared with, sync the store without moving it
+  back to an older generation (re-taking a newer resident or already-synced
+  generation, bounded, before syncing), and open the read.
 - **What it projects again**: every member whose bytes differ or that the
   generation lacks; and every unchanged page with a link, frontmatter link or
   pin that spells a name or alias the difference added or took away. A page the
