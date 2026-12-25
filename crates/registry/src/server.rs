@@ -4461,14 +4461,6 @@ mod backoff_tests {
     }
 }
 
-/// p2-recovery-class-truth red gates (contract §8): two read-path refusals
-/// teach the wrong recovery class. The truthful class for both is `retry` —
-/// a benign race with a cooperating actor (the idle reaper; a concurrent
-/// delete), where the same request re-derives from the current world.
-///
-/// Deterministic via the `pause_before_borrow` seam (the PR #9
-/// `pause_before_insert` precedent, disclosed): a real reap cannot be
-/// scheduled into the warm→borrow gap from outside the process.
 /// A successor whose watcher for a workspace did not start asks for nothing
 /// (`docs/wire-contract.md` §A.3, Watchers first).
 #[cfg(test)]
@@ -4518,6 +4510,14 @@ mod successor_watcher_tests {
     }
 }
 
+/// p2-recovery-class-truth red gates (contract §8): two read-path refusals
+/// teach the wrong recovery class. The truthful class for both is `retry` —
+/// a benign race with a cooperating actor (the idle reaper; a concurrent
+/// delete), where the same request re-derives from the current world.
+///
+/// Deterministic via the `pause_before_borrow` seam (the PR #9
+/// `pause_before_insert` precedent, disclosed): a real reap cannot be
+/// scheduled into the warm→borrow gap from outside the process.
 #[cfg(test)]
 mod recovery_class_truth_tests {
     use super::warm_engine_read;
