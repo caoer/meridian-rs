@@ -168,7 +168,7 @@ pub(crate) fn run(successor: bool) -> Result<(), Fail> {
         // SIGTERM interrupts `succeed_until`, removes this successor's own
         // backing store promptly, and leaves the serving daemon untouched.
         // A signal arriving after the commit falls through into the loop below
-        // and runs `server.shutdown()`.
+        // and runs `server.stop_process()`.
         install_signal_handlers();
         let server = RunningServer::succeed_until(config, &SIGNALLED).map_err(|e| {
             Fail::tool(format!(
@@ -204,11 +204,10 @@ pub(crate) fn run(successor: bool) -> Result<(), Fail> {
     }
     if server.handed_over() {
         timing::say!("handed over to a successor; exiting");
-        server.exit_after_handover(|| sweeper.stop());
+    } else {
+        timing::say!("shutting down");
     }
-    timing::say!("shutting down");
-    server.shutdown();
-    sweeper.stop();
+    server.stop_process(|| sweeper.stop());
     Ok(())
 }
 

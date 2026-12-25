@@ -7,7 +7,7 @@ use std::io;
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cache::DrawerLock;
@@ -141,18 +141,18 @@ impl RawStore {
     /// files written during warming are reclaimed immediately even while worker
     /// threads are still unwinding.
     pub fn abort(&self) {
-        if let Ok(mut writer) = lock(&self.writer) {
-            writer.closed = true;
-            writer.active = None;
-            writer.end = 0;
-            if let Err(error) = fs::remove_dir_all(&self.directory.path)
-                && error.kind() != io::ErrorKind::NotFound
-            {
-                timing::say!(
-                    "raw-store: cannot abort {}: {error}",
-                    self.directory.path.display()
-                );
-            }
+        // A writer that panicked still leaves a directory to remove.
+        let mut writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        writer.closed = true;
+        writer.active = None;
+        writer.end = 0;
+        if let Err(error) = fs::remove_dir_all(&self.directory.path)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            timing::say!(
+                "raw-store: cannot abort {}: {error}",
+                self.directory.path.display()
+            );
         }
     }
 
