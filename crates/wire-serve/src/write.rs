@@ -7591,9 +7591,10 @@ fn absorb_live_leaf(
     let recorded = memo.leaf_digest(rel);
     if live_digest != recorded && memo.overlay_scope().is_ok() {
         match live_digest {
-            Some(digest) => memo.absorb_leaf(rel, digest).map_err(|e| io_to_wire(&e))?,
-            None => memo.absorb_remove(rel).map_err(|e| io_to_wire(&e))?,
+            Some(digest) => memo.absorb_leaf(rel, digest),
+            None => memo.absorb_remove(rel),
         }
+        .map_err(|e| io_to_wire(&e))?;
     }
     Ok(live)
 }
