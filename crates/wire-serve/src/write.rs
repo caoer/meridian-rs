@@ -158,6 +158,16 @@ struct WriteCacheHandle<'a> {
     wide: Cell<bool>,
 }
 
+/// One covered target's bytes and leaf digest read under the memo lock so
+/// `world_guard`, `premise_guard`, and set-member validation share one read.
+struct LiveLeaf {
+    bytes: Vec<u8>,
+    digest: [u8; 32],
+}
+
+/// The memo guard and raw target bytes captured by [`WriteCacheHandle::hold_capturing`].
+type HeldTargets<'a> = (fs::MemoGuard<'a, fs::DomainCache>, HashMap<String, Vec<u8>>);
+
 impl WriteCacheHandle<'_> {
     fn check_deadline(&self) -> Result<(), Box<ErrorBody>> {
         if self.deadline.is_some_and(|end| Instant::now() >= end) {
@@ -212,6 +222,30 @@ impl WriteCacheHandle<'_> {
         guards: Guards<'_>,
         targets: &[&Path],
     ) -> Result<fs::MemoGuard<'_, fs::DomainCache>, Box<ErrorBody>> {
+        self.hold_inner(root, guards, targets, None)
+    }
+
+    /// Like [`Self::hold`], and returns the raw bytes read for each covered
+    /// target so `splice_set` validates members on the exact bytes its guards
+    /// checked instead of reading them again from disk.
+    fn hold_capturing(
+        &self,
+        root: &fs::WorkspaceRoot,
+        guards: Guards<'_>,
+        targets: &[&Path],
+    ) -> Result<HeldTargets<'_>, Box<ErrorBody>> {
+        let mut captured = HashMap::with_capacity(targets.len());
+        let memo = self.hold_inner(root, guards, targets, Some(&mut captured))?;
+        Ok((memo, captured))
+    }
+
+    fn hold_inner(
+        &self,
+        root: &fs::WorkspaceRoot,
+        guards: Guards<'_>,
+        targets: &[&Path],
+        mut captured: Option<&mut HashMap<String, Vec<u8>>>,
+    ) -> Result<fs::MemoGuard<'_, fs::DomainCache>, Box<ErrorBody>> {
         let read = read_guarded_files(root, guards.premises);
         #[cfg(test)]
         run_before_memo_hold();
@@ -228,8 +262,14 @@ impl WriteCacheHandle<'_> {
         if guards.is_empty() {
             return Ok(memo);
         }
+        let mut absorbed: BTreeMap<PathBuf, [u8; 32]> = BTreeMap::new();
         for path in targets.iter().filter(|path| guards.cover(path)) {
-            absorb_live_leaf(root, &mut memo, path)?;
+            if let Some(leaf) = absorb_live_leaf(root, &mut memo, path)? {
+                absorbed.insert(PathBuf::from(&path.0), leaf.digest);
+                if let Some(cap) = captured.as_deref_mut() {
+                    cap.insert(path.0.clone(), leaf.bytes);
+                }
+            }
         }
         let head = Root(
             memo.overlay_root()
@@ -244,6 +284,7 @@ impl WriteCacheHandle<'_> {
             &head,
             self.wide.get(),
             &read,
+            &absorbed,
         )?;
         Ok(memo)
     }
@@ -385,8 +426,26 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     static BEFORE_MEMO_HOLD: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    static AFTER_SET_GUARD_HOLD: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
     /// Guarded files read while the memo was held.
     static GUARDED_READS_IN_HOLD: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Install a one-shot hook that runs in `splice_set_with_cache` immediately
+/// after the initial guard hold releases and before `validate_set_member`.
+/// Production has no hook.
+#[cfg(test)]
+fn after_set_guard_hold(hook: impl FnOnce() + 'static) {
+    AFTER_SET_GUARD_HOLD.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[cfg(test)]
+fn run_after_set_guard_hold() {
+    let hook = AFTER_SET_GUARD_HOLD.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
 }
 
 /// Install a one-shot hook that runs under the flock, right before a splice
@@ -1095,9 +1154,16 @@ pub fn splice_until(
             force: false,
         };
         for file in &member_args.files {
-            let entry =
-                validate_set_member(root, &member_args, file, &root_before, &[], &mut verdicts)
-                    .map_err(|e| mw_member_refusal(&file.path, e))?;
+            let entry = validate_set_member(
+                root,
+                &member_args,
+                file,
+                &root_before,
+                &[],
+                &mut verdicts,
+                None,
+            )
+            .map_err(|e| mw_member_refusal(&file.path, e))?;
             mw_entries.push(entry);
         }
     }
@@ -1164,8 +1230,7 @@ pub fn splice_until(
     // all (D14), and it is asserted in `s2fix_promotion`.
     let mut held = None;
     let mut promotion_row: Option<CommitPromotion> = None;
-    let mut mw_planned_on: Vec<Arc<String>> =
-        mw_entries.iter().map(|e| Arc::clone(&e.doc.raw)).collect();
+    let mut mw_planned: Vec<model::Document> = mw_entries.iter().map(|e| e.doc.clone()).collect();
     if let Some(minted) = pin.as_mut()
         && let Some(p) = minted.promotion.take()
     {
@@ -1182,11 +1247,11 @@ pub fn splice_until(
         // A page that moved refuses before the marker lands; the commit below
         // compares the marker's own target.
         still_as_loaded(root, &args.path, &loaded)?;
-        for (entry, planned_on) in mw_entries.iter().zip(&mut mw_planned_on) {
-            still_as_loaded(root, &entry.path, planned_on)?;
+        for (entry, planned) in mw_entries.iter().zip(&mut mw_planned) {
+            still_as_loaded(root, &entry.path, &planned.raw)?;
             if same_physical_file(&p.root, &p.target, root, &entry.path) {
                 // A rule edits the page the marker lands in.
-                *planned_on = Arc::clone(&p.candidate.document().raw);
+                *planned = p.candidate.document().clone();
             }
         }
         staged
@@ -1272,19 +1337,19 @@ pub fn splice_until(
         .map_err(|e| match e {
             CommitError::Refused(v) => verdict_to_wire(&v, &effective_edits, &doc, &args.path),
             CommitError::Env(err) => err,
-            CommitError::Io(err) => commit_io_to_wire(&err, &args.path),
+            CommitError::Io(err) => commit_io_to_wire_in_root(root, &err, &args.path),
         })?
     } else {
         let mut entries: Vec<CommitSetEntry> = Vec::with_capacity(1 + mw_entries.len());
         entries.push(CommitSetEntry::Edit {
             content_path: args.path.0.clone(),
-            planned_on: Arc::clone(&doc.raw),
+            planned: Box::new(doc.clone()),
             batch,
         });
-        entries.extend(mw_entries.iter().zip(mw_planned_on).map(|(e, planned_on)| {
+        entries.extend(mw_entries.iter().zip(mw_planned).map(|(e, planned)| {
             CommitSetEntry::Edit {
                 content_path: e.path.0.clone(),
-                planned_on,
+                planned: Box::new(planned),
                 batch: e.batch.clone(),
             }
         }));
@@ -1322,7 +1387,7 @@ pub fn splice_until(
                 }
             }
             CommitSetError::Env(err) => err,
-            CommitSetError::Io(err) => commit_io_to_wire(&err, &args.path),
+            CommitSetError::Io(err) => commit_io_to_wire_in_root(root, &err, &args.path),
         })?
     };
 
@@ -1600,6 +1665,7 @@ fn splice_commit_only_lock(
                     &placeholder_root,
                     &[],
                     &mut verdicts,
+                    None,
                 )
                 .map_err(|e| with_guard_precedence(mw_member_refusal(&file.path, e)))?;
                 mw_entries.push(entry);
@@ -2658,8 +2724,8 @@ pub fn splice_set_with_cache(
         }
     }
 
-    // One flock spans the whole critical section: every read#1, every
-    // validation, and the commit's read#2 → verify → renames (§3 one bracket).
+    // One flock spans the whole critical section: guard check + member read,
+    // validation, and the commit's hold → verify → renames (§3 one bracket).
     let door = door_cache(root, supplied);
     let guards = Guards {
         if_root: args.if_root.as_ref(),
@@ -2672,20 +2738,37 @@ pub fn splice_set_with_cache(
     let root_before = observed_root(root, &door)?;
     // §5.1 order: the world guard and the §5.4 premises first, once for the
     // set and wider than every member's per-edit CAS, so a failing guard skips
-    // all member work. They are judged again in the hold the renames run in.
-    // Per-member §5.5 coverage rides each member's guard step below.
+    // all member work. Covered members' bytes are captured here so member
+    // validation plans on the exact bytes the guards judged, and the guards
+    // are judged again in the hold the renames run in. Per-member §5.5
+    // coverage rides each member's guard step below.
     world_guard(args.if_root.as_ref(), &root_before)?;
-    if !guards.is_empty() {
-        drop(door.hold(root, guards, &targets)?);
-    }
+    let mut captured_members = if guards.is_empty() {
+        HashMap::new()
+    } else {
+        let (memo, captured) = door.hold_capturing(root, guards, &targets)?;
+        drop(memo);
+        captured
+    };
+    #[cfg(test)]
+    run_after_set_guard_hold();
     // §6.6 pre-flight, once per set: the anchor is resolved before any byte.
     preflight_receipt_anchor(root, args.receipt.as_ref())?;
 
     let mut entries: Vec<SetEntryState> = Vec::with_capacity(args.files.len());
     let mut verdicts: Vec<Verdict> = Vec::new();
     for (i, file) in args.files.iter().enumerate() {
-        let entry = validate_set_member(root, args, file, &root_before, rulesets, &mut verdicts)
-            .map_err(|e| set_member_refusal(i, &file.path, e))?;
+        let preloaded = captured_members.remove(&file.path.0);
+        let entry = validate_set_member(
+            root,
+            args,
+            file,
+            &root_before,
+            rulesets,
+            &mut verdicts,
+            preloaded,
+        )
+        .map_err(|e| set_member_refusal(i, &file.path, e))?;
         entries.push(entry);
     }
 
@@ -2729,7 +2812,7 @@ pub fn splice_set_with_cache(
         .iter()
         .map(|e| CommitSetEntry::Edit {
             content_path: e.path.0.clone(),
-            planned_on: Arc::clone(&e.doc.raw),
+            planned: Box::new(e.doc.clone()),
             batch: e.batch.clone(),
         })
         .collect();
@@ -2762,11 +2845,7 @@ pub fn splice_set_with_cache(
             )
         }
         CommitSetError::Env(err) => err,
-        CommitSetError::Io(err) => {
-            // The path in the io frame names the set's first member; the fs
-            // error text itself names the file that measured the failure.
-            commit_io_to_wire(&err, &entries[0].path)
-        }
+        CommitSetError::Io(err) => commit_io_to_wire_in_root(root, &err, &entries[0].path),
     })?;
 
     // The put-path HOOK feed is retired (§ A.2.1): no reaction envelopes on
@@ -2805,6 +2884,21 @@ pub fn splice_set_with_cache(
     })
 }
 
+fn doc_from_bytes(path: &Path, bytes: Vec<u8>) -> Result<model::Document, Box<ErrorBody>> {
+    let raw = String::from_utf8(bytes).map_err(|_| {
+        let mut err = ErrorBody::new(ErrorCode::InvalidUtf8);
+        err.path = Some(path.clone());
+        err.message = Some(format!(
+            "{} is not UTF-8 — the file serves no spans/nodes; its bytes stay under \
+             the root",
+            path.0
+        ));
+        Box::new(err)
+    })?;
+    let nodes = syntax::parse(&raw);
+    Ok(model::build(raw, nodes))
+}
+
 /// One member through the single-form validation pipeline (the §4.4 batch
 /// laws per file): lower → fingerprint-or-force guard → resolve + validate →
 /// one reparse → `@fp` strip → stored-form translation → lock artifact guard
@@ -2818,8 +2912,12 @@ fn validate_set_member(
     root_before: &Root,
     rulesets: &[policy::CompiledRuleset],
     verdicts: &mut Vec<Verdict>,
+    preloaded: Option<Vec<u8>>,
 ) -> Result<SetEntryState, Box<ErrorBody>> {
-    let doc = load_doc(root, &file.path)?;
+    let doc = match preloaded {
+        Some(bytes) => doc_from_bytes(&file.path, bytes)?,
+        None => load_doc(root, &file.path)?,
+    };
     let (mut effective_edits, born) = if file.plan_edits.is_empty() {
         let n = file.edits.len();
         (file.edits.clone(), vec![None; n])
@@ -3017,16 +3115,19 @@ fn receipt_set_input(
     ))
 }
 
-/// One set member at the commit seam: an edit (path + model batch) or a
-/// birth (path + full body bytes, post-strip/translate — armed-plane Part A2).
+/// One set member at the commit seam: an edit (path + planned pre-image +
+/// model batch) or a birth (path + full body bytes, post-strip/translate —
+/// armed-plane Part A2).
 #[derive(Debug, Clone)]
 pub enum CommitSetEntry {
-    /// Splice this member's sealed batch over its read#2 pre-image.
+    /// Splice this member's sealed batch over the pre-image it was planned on.
     Edit {
         content_path: String,
-        /// The page's text the batch was planned on. An engine edit is a byte
-        /// span of it, so any other text refuses `write_conflict`.
-        planned_on: Arc<String>,
+        /// The page's parsed pre-image the batch was planned on. An engine edit
+        /// is a byte span of `planned.raw`; `StagedSet::commit` compares
+        /// `planned.raw` against live disk bytes before any rename and right
+        /// before each rename, refusing `write_conflict` on any drift.
+        planned: Box<model::Document>,
         batch: model::SpliceRequest,
     },
     /// Birth this member — the destination must be absent at commit.
@@ -3073,14 +3174,14 @@ pub enum CommitSetError {
     Io(std::io::Error),
 }
 
-/// Read#2 + re-validate every set entry before any byte moves (the commit
-/// seam's own pass). A birth's read#2 is the occupancy check (verified again
-/// at the fs verify wall); its candidate is built from the body bytes the
-/// driver already gated. ONE stored-form guard discharge per entry, edit and
-/// birth alike (U12: this is the seam's single mint + discharge site).
+/// Seal every set entry against its planned pre-image before any byte moves
+/// (the commit seam's own pass). Live disk bytes are compared with each
+/// member's `expected_content` (`planned.raw`) by `StagedSet::commit` inside
+/// the memo hold, and a birth's occupancy check runs at the same fs verify
+/// wall. ONE stored-form guard discharge per entry, edit and birth alike
+/// (U12: this is the seam's single mint + discharge site).
 #[allow(clippy::type_complexity)]
 fn validate_set_entries(
-    root: &fs::WorkspaceRoot,
     entries: &[CommitSetEntry],
     root_before: &Root,
 ) -> Result<
@@ -3097,13 +3198,11 @@ fn validate_set_entries(
         let (before, sealed, candidate) = match entry {
             CommitSetEntry::Edit {
                 content_path,
-                planned_on,
+                planned,
                 batch,
             } => {
-                let before =
-                    load_planned(root, content_path, planned_on).map_err(CommitSetError::Io)?;
                 let sealed = match model::validate_batch(
-                    &before,
+                    planned.as_ref(),
                     Some(&model::MerkleRoot(root_before.0.clone())),
                     batch,
                     None,
@@ -3117,7 +3216,7 @@ fn validate_set_entries(
                     }
                 };
                 let candidate = model::candidate_of_batch(content_path, &sealed);
-                (Some(before), Some(sealed), candidate)
+                (Some((**planned).clone()), Some(sealed), candidate)
             }
             CommitSetEntry::Birth { content_path, body } => {
                 (None, None, birth_candidate(content_path, body.clone()))
@@ -3140,11 +3239,11 @@ fn validate_set_entries(
 
 /// Commit one SET and return its one Delta (§7.1 generalized: one Delta =
 /// one sealed set = one root advance, `files[]` carrying every member plus
-/// the receipt — cardinality is data). The `commit_batch` discipline per
-/// member: read#2 from disk, re-validate, seal, candidate-tie; then ONE
-/// `fs::apply_set` (verify-all → rename member order, receipt last,
-/// in-memory rollback on failure), one `seq` allocation under the caller's
-/// flock.
+/// the receipt — cardinality is data). Seals each member from its planned
+/// pre-image, stages temps, then in one memo hold re-checks guards and runs
+/// `fs::StagedSet::commit` (verify-all → rename member order, receipt last,
+/// in-memory rollback on failure), with one `seq` allocation under the
+/// caller's flock.
 ///
 /// # Errors
 /// [`CommitSetError`] — in every error case nothing was emitted and, short
@@ -3159,8 +3258,8 @@ fn commit_set<'s>(
 ) -> Result<(DeltaFrame, Option<crate::seq::Publish<'s>>), CommitSetError> {
     let root = flock.root();
 
-    // Read#2 + re-validate every member before any byte moves.
-    let (befores, owned) = validate_set_entries(root, &req.entries, root_before)?;
+    // Seal every member against its planned pre-image before any byte moves.
+    let (befores, owned) = validate_set_entries(&req.entries, root_before)?;
     let before_receipt = match &req.receipt {
         Some((rp, _)) => load_optional_set(root, rp)?,
         None => None,
@@ -6411,27 +6510,33 @@ pub fn relative_respelling(root: &fs::WorkspaceRoot, path: &str) -> Option<Strin
 /// Compare a write's target on disk with the memo that is about to judge a
 /// guard over it, and take an outside edit or removal into the memo. The disk
 /// is read under the memo's lock, so an event another reader applied is never
-/// put back to older bytes.
+/// put back to older bytes. Returns the read bytes and their leaf digest when
+/// the path is a live regular file without symlinks, so callers can reuse that
+/// same read for premises and member planning.
 fn absorb_live_leaf(
     root: &fs::WorkspaceRoot,
     memo: &mut fs::DomainCache,
     path: &Path,
-) -> Result<(), Box<ErrorBody>> {
+) -> Result<Option<LiveLeaf>, Box<ErrorBody>> {
     let rel = FsPath::new(&path.0);
     let live = if regular_file_without_symlinks(&root.0, rel) {
-        read_live_bytes(root, path)?.map(|bytes| model::leaf_digest(&bytes))
+        read_live_bytes(root, path)?.map(|bytes| {
+            let digest = model::leaf_digest(&bytes);
+            LiveLeaf { bytes, digest }
+        })
     } else {
         None
     };
+    let live_digest = live.as_ref().map(|leaf| leaf.digest);
     let recorded = memo.leaf_digest(rel);
-    if live != recorded {
-        match live {
+    if live_digest != recorded {
+        match live_digest {
             Some(digest) => memo.absorb_leaf(rel, digest),
             None => memo.absorb_remove(rel),
         }
         .map_err(|e| io_to_wire(&e))?;
     }
-    Ok(())
+    Ok(live)
 }
 
 /// The §5.1 world guard, shared by `create`/`remove`: refuse `root_mismatch` if
@@ -6556,6 +6661,7 @@ fn resolve_live_scope_token(
     loaded_domain: &mut Option<fs::domain::Domain>,
     wide: bool,
     read: &GuardedFiles,
+    absorbed: &BTreeMap<PathBuf, [u8; 32]>,
 ) -> Result<fs::ScopeToken, Box<ErrorBody>> {
     let cached_token = match memo.scope_token(scope) {
         Err(fs::ScopeTokenError::Unresolved(refusal)) => {
@@ -6576,13 +6682,17 @@ fn resolve_live_scope_token(
             if !fs::tree_holds_file(root, dom, scope) {
                 return Ok(fs::ScopeToken::Absent);
             }
-            let digest = match read.get(scope) {
-                Some((key, digest)) if *key == fs::StatKey::of(&meta) => *digest,
-                _ => {
-                    #[cfg(test)]
-                    GUARDED_READS_IN_HOLD.with(|n| n.set(n.get() + 1));
-                    let bytes = std::fs::read(&abs).map_err(|e| io_refusal(e.to_string()))?;
-                    model::leaf_digest(&bytes)
+            let digest = if let Some(digest) = absorbed.get(scope) {
+                *digest
+            } else {
+                match read.get(scope) {
+                    Some((key, digest)) if *key == fs::StatKey::of(&meta) => *digest,
+                    _ => {
+                        #[cfg(test)]
+                        GUARDED_READS_IN_HOLD.with(|n| n.set(n.get() + 1));
+                        let bytes = std::fs::read(&abs).map_err(|e| io_refusal(e.to_string()))?;
+                        model::leaf_digest(&bytes)
+                    }
                 }
             };
             Ok(fs::ScopeToken::Token(
@@ -6664,6 +6774,7 @@ fn premise_guard(
     head: &Root,
     wide: bool,
     read: &GuardedFiles,
+    absorbed: &BTreeMap<PathBuf, [u8; 32]>,
 ) -> Result<(), Box<ErrorBody>> {
     if premises.is_empty() {
         return Ok(());
@@ -6714,8 +6825,15 @@ fn premise_guard(
                 {
                     return Err(scope_unresolved(&scope_str));
                 }
-                let outcome =
-                    resolve_live_scope_token(root, memo, scope, &mut loaded_domain, wide, read)?;
+                let outcome = resolve_live_scope_token(
+                    root,
+                    memo,
+                    scope,
+                    &mut loaded_domain,
+                    wide,
+                    read,
+                    absorbed,
+                )?;
                 check_scope_token(&scope_str, outcome, &premise.value)?;
             }
         }
@@ -6895,6 +7013,38 @@ fn cas_mismatch(expected: &NodeRev, actual: &NodeRev) -> Box<ErrorBody> {
     Box::new(e)
 }
 
+/// Resolve the workspace-relative path of a [`fs::WriteConflict`] error so a
+/// multi-file set or receipt conflict names the file that actually moved rather
+/// than the caller's fallback path.
+fn write_conflict_wire_path(
+    root: Option<&fs::WorkspaceRoot>,
+    err: &std::io::Error,
+    fallback: &Path,
+) -> Path {
+    let Some(conflict) = err
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<fs::WriteConflict>())
+    else {
+        return fallback.clone();
+    };
+    if let Some(root) = root {
+        if let Ok(rel) = conflict.path.strip_prefix(&root.0)
+            && !rel.as_os_str().is_empty()
+        {
+            return Path(rel.to_string_lossy().into_owned());
+        }
+        if conflict.path.is_absolute()
+            && let Some(rel) = fs::workspace_relative(root, &conflict.path.to_string_lossy())
+        {
+            return Path(rel);
+        }
+    }
+    if !conflict.path.is_absolute() && !conflict.path.as_os_str().is_empty() {
+        return Path(conflict.path.to_string_lossy().into_owned());
+    }
+    fallback.clone()
+}
+
 /// Map a commit-path I/O error onto its wire envelope: the typed fs
 /// write-conflict (D8 — live bytes drifted from the validated pre-image
 /// between validate and rename) becomes `write_conflict` (refresh: re-read,
@@ -6902,7 +7052,26 @@ fn cas_mismatch(expected: &NodeRev, actual: &NodeRev) -> Box<ErrorBody> {
 fn commit_io_to_wire(err: &std::io::Error, path: &Path) -> Box<ErrorBody> {
     if fs::is_write_conflict(err) {
         let mut w = ErrorBody::new(ErrorCode::WriteConflict);
-        w.path = Some(path.clone());
+        w.path = Some(write_conflict_wire_path(None, err, path));
+        w.message = Some(err.to_string());
+        return Box::new(w);
+    }
+    let mut w = ErrorBody::new(ErrorCode::IoError);
+    w.cause = Some(err.to_string());
+    Box::new(w)
+}
+
+/// [`commit_io_to_wire`] when the workspace root is in hand, so an absolute
+/// staged destination path in [`fs::WriteConflict`] maps back to its
+/// workspace-relative spelling.
+fn commit_io_to_wire_in_root(
+    root: &fs::WorkspaceRoot,
+    err: &std::io::Error,
+    fallback_path: &Path,
+) -> Box<ErrorBody> {
+    if fs::is_write_conflict(err) {
+        let mut w = ErrorBody::new(ErrorCode::WriteConflict);
+        w.path = Some(write_conflict_wire_path(Some(root), err, fallback_path));
         w.message = Some(err.to_string());
         return Box::new(w);
     }
@@ -10861,6 +11030,167 @@ mod resident_write_path {
             );
             assert_ne!(served, ambient_root(&root).expect("oracle"));
         }
+    }
+
+    #[test]
+    fn a_set_refuses_a_member_that_moved_after_its_premise_was_checked() {
+        let (dir, root) = ws();
+        page(&dir, "a.md", "w1");
+        page(&dir, "b.md", "w1");
+        let world = super::scope_token(&root, None, None).unwrap().unwrap();
+        let whole = |path: &str| {
+            let mut m = set_member(path, "w1", "w2");
+            m.edits[0].edit = EditShape::Put {
+                at: wire::PutAt::Content,
+                text: "\nplanned\n".into(),
+            };
+            m
+        };
+        let mut args = set_args(vec![whole("a.md"), whole("b.md")]);
+        args.origin = crate::guard::Origin::Wire;
+        args.if_root = Some(Root(world));
+        let theirs = "# Alpha\n\n## Beta\n\nanother writer's line\n";
+        let target = dir.path().join("a.md");
+        let hooked = target.clone();
+        super::after_door_observe(move || std::fs::write(&hooked, theirs).unwrap());
+        let result = splice_set(&root, None, &args, &[]);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), theirs);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn a_dry_set_refuses_a_member_that_moved_after_its_premise_was_checked() {
+        let (dir, root) = ws();
+        page(&dir, "a.md", "w1");
+        page(&dir, "b.md", "w1");
+        let world = super::scope_token(&root, None, None).unwrap().unwrap();
+        let whole = |path: &str| {
+            let mut m = set_member(path, "w1", "w2");
+            m.edits[0].edit = EditShape::Put {
+                at: wire::PutAt::Content,
+                text: "\nplanned\n".into(),
+            };
+            m
+        };
+        let mut args = set_args(vec![whole("a.md"), whole("b.md")]);
+        args.origin = crate::guard::Origin::Wire;
+        args.if_root = Some(Root(world));
+        args.dry = true;
+        let theirs = "# Alpha\n\n## Beta\n\nanother writer's line\n";
+        let target = dir.path().join("a.md");
+        let hooked = target.clone();
+        super::after_door_observe(move || std::fs::write(&hooked, theirs).unwrap());
+        let result = splice_set(&root, None, &args, &[]);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), theirs);
+        assert!(
+            result.is_err(),
+            "dry set must refuse moved member: {result:?}"
+        );
+    }
+
+    #[test]
+    fn a_dry_set_plans_on_the_bytes_its_guard_checked() {
+        let (dir, root) = ws();
+        page(&dir, "a.md", "w1");
+        page(&dir, "b.md", "w1");
+        let beta_rev_before = {
+            let doc = fs::load(&root, std::path::Path::new("a.md")).unwrap();
+            let alpha = &doc.root.children[0];
+            NodeRev(alpha.children[0].node_rev.0.clone())
+        };
+        let world = super::scope_token(&root, None, None).unwrap().unwrap();
+        let whole = |path: &str| {
+            let mut m = set_member(path, "w1", "w2");
+            m.edits[0].edit = EditShape::Put {
+                at: wire::PutAt::Content,
+                text: "\nplanned\n".into(),
+            };
+            m
+        };
+        let mut args = set_args(vec![whole("a.md"), whole("b.md")]);
+        args.origin = crate::guard::Origin::Wire;
+        args.if_root = Some(Root(world));
+        args.dry = true;
+        // Overwrite a.md removing `## Beta` right after the initial guard hold.
+        // Without reusing the guard-checked bytes, validate_set_member would
+        // re-read the moved file and fail with ref_not_found instead of
+        // rehearsing on the bytes the guard checked.
+        let theirs = "# Alpha\n\n## Gamma\n\nanother writer's line\n";
+        let target = dir.path().join("a.md");
+        let hooked = target.clone();
+        super::after_set_guard_hold(move || std::fs::write(&hooked, theirs).unwrap());
+        let outcome = splice_set(&root, None, &args, &[])
+            .expect("dry set plans on the exact bytes its guard checked");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), theirs);
+        let wire::ResponseBody::SpliceSet { armed, dry, .. } = outcome.body else {
+            panic!("expected SpliceSet response");
+        };
+        assert_eq!(dry, Some(true));
+        assert_eq!(armed[0].edits[0].node_rev_before, beta_rev_before);
+    }
+
+    #[test]
+    fn a_set_refuses_root_mismatch_when_a_member_moves_after_initial_guard_hold() {
+        let (dir, root) = ws();
+        page(&dir, "a.md", "w1");
+        page(&dir, "b.md", "w1");
+        let world = super::scope_token(&root, None, None).unwrap().unwrap();
+        let whole = |path: &str| {
+            let mut m = set_member(path, "w1", "w2");
+            m.edits[0].edit = EditShape::Put {
+                at: wire::PutAt::Content,
+                text: "\nplanned\n".into(),
+            };
+            m
+        };
+        let mut args = set_args(vec![whole("a.md"), whole("b.md")]);
+        args.origin = crate::guard::Origin::Wire;
+        args.if_root = Some(Root(world));
+        let theirs = "# Alpha\n\n## Gamma\n\nanother writer's line\n";
+        let target = dir.path().join("a.md");
+        let hooked = target.clone();
+        super::after_set_guard_hold(move || std::fs::write(&hooked, theirs).unwrap());
+        let err = splice_set(&root, None, &args, &[]).expect_err("commit hold refuses moved file");
+        assert_eq!(err.code, ErrorCode::RootMismatch, "{err:?}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), theirs);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("b.md")).unwrap(),
+            page_body("w1")
+        );
+    }
+
+    #[test]
+    fn a_set_write_conflict_names_the_member_that_moved() {
+        let (dir, root) = ws();
+        page(&dir, "a.md", "w1");
+        page(&dir, "b.md", "w1");
+        let beta_rev = |rel: &str| {
+            let doc = fs::load(&root, std::path::Path::new(rel)).unwrap();
+            let alpha = &doc.root.children[0];
+            NodeRev(alpha.children[0].node_rev.0.clone())
+        };
+        let mut a = set_member("a.md", "w1", "w2");
+        a.edits[0].if_node_rev = Some(beta_rev("a.md"));
+        let mut b = set_member("b.md", "w1", "w2");
+        b.edits[0].if_node_rev = Some(beta_rev("b.md"));
+        let mut args = set_args(vec![a, b]);
+        args.origin = crate::guard::Origin::Wire;
+        let theirs = "# Alpha\n\n## Beta\n\nanother writer's line\n";
+        let target_b = dir.path().join("b.md");
+        let hooked = target_b.clone();
+        super::before_memo_hold(move || std::fs::write(&hooked, theirs).unwrap());
+        let err = splice_set(&root, None, &args, &[]).expect_err("drifted member refuses");
+        assert_eq!(err.code, ErrorCode::WriteConflict, "{err:?}");
+        assert_eq!(
+            err.path.as_ref(),
+            Some(&Path("b.md".into())),
+            "write_conflict must name the member that moved (b.md), not entries[0] (a.md): {err:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.md")).unwrap(),
+            page_body("w1")
+        );
+        assert_eq!(std::fs::read_to_string(&target_b).unwrap(), theirs);
     }
 }
 
