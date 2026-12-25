@@ -3999,11 +3999,15 @@ fn read_movers(
 ///
 /// `rel` must be relative; an absolute or prefixed `rel` is `InvalidInput`.
 ///
+/// The open waits for nobody: a FIFO with no writer would hold the caller, and
+/// the lock it reads under, for good. A pipe, a socket or a device is refused
+/// with the `ENXIO` a socket's open answers.
+///
 /// # Errors
 /// Returns an `io::Error` if any path component contains NUL, `rel` is not
-/// relative, a component does not exist, or a symlink is encountered along
+/// relative, a component does not exist, a symlink is encountered along
 /// `rel` (`ENOTDIR` for an intermediate symlink on Linux, `ELOOP` for a leaf
-/// symlink or on Darwin).
+/// symlink or on Darwin), or `rel` is neither a file nor a directory (`ENXIO`).
 #[cfg(unix)]
 pub(crate) fn open_nofollow(root: &Path, rel: &Path) -> io::Result<File> {
     use std::ffi::CString;
@@ -4013,7 +4017,8 @@ pub(crate) fn open_nofollow(root: &Path, rel: &Path) -> io::Result<File> {
 
     const INTERMEDIATE: libc::c_int =
         libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-    const LEAF: libc::c_int = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    const LEAF: libc::c_int =
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
 
     fn openat_name(dirfd: libc::c_int, name: &[u8], flags: libc::c_int) -> io::Result<OwnedFd> {
         let cname = CString::new(name).map_err(|_| {
@@ -4062,7 +4067,12 @@ pub(crate) fn open_nofollow(root: &Path, rel: &Path) -> io::Result<File> {
         };
         current = openat_name(current.as_raw_fd(), name, flags)?;
     }
-    Ok(File::from(current))
+    let file = File::from(current);
+    let kind = file.metadata()?.file_type();
+    if !kind.is_file() && !kind.is_dir() {
+        return Err(io::Error::from_raw_os_error(libc::ENXIO));
+    }
+    Ok(file)
 }
 
 /// Off unix there is no `O_NOFOLLOW`; the guarded walk has already refused
@@ -4077,8 +4087,9 @@ pub(crate) fn open_nofollow(root: &Path, rel: &Path) -> io::Result<File> {
 
 /// Read a workspace member without following any symlink below `root`.
 ///
-/// Returns `Ok(None)` when the path is absent or hits a symlink along `rel`
-/// (`ELOOP` or `ENOTDIR` on Unix). Directories and unreadable files propagate
+/// Returns `Ok(None)` when the path is absent, hits a symlink along `rel`
+/// (`ELOOP` or `ENOTDIR` on Unix), or names a pipe, a socket or a device
+/// (`ENXIO`), which no walk lists as a member. Directories and unreadable files propagate
 /// their `io::Error` (e.g. `EISDIR`, `EACCES`) so callers distinguish I/O
 /// failures from absence.
 ///
@@ -4099,7 +4110,12 @@ pub fn read_member_keyed(root: &Path, rel: &Path) -> io::Result<Option<(StatKey,
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         #[cfg(unix)]
-        Err(e) if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => {
+        Err(e)
+            if matches!(
+                e.raw_os_error(),
+                Some(libc::ELOOP | libc::ENOTDIR | libc::ENXIO)
+            ) =>
+        {
             return Ok(None);
         }
         Err(e) => return Err(e),
@@ -4493,7 +4509,7 @@ pub fn file_scope_token(root: &WorkspaceRoot, scope: &Path) -> io::Result<Option
         Err(e)
             if matches!(
                 e.raw_os_error(),
-                Some(libc::ELOOP | libc::ENOTDIR | libc::EISDIR)
+                Some(libc::ELOOP | libc::ENOTDIR | libc::EISDIR | libc::ENXIO)
             ) =>
         {
             return Ok(None);
@@ -11283,6 +11299,28 @@ mod stable_trust_tests {
             None
         );
         assert!(super::read_member_nofollow(&ws, Path::new("dir_as_md.md")).is_err());
+    }
+
+    /// A pipe under a member's name is no member, and nobody waits for its
+    /// other end.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_under_a_member_name_holds_no_reader() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().canonicalize().unwrap();
+        let pipe = std::ffi::CString::new(ws.join("pipe.md").as_os_str().as_bytes()).unwrap();
+        // SAFETY: `pipe` is a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o644) }, 0);
+        let (done, read) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(super::read_member_nofollow(&ws, Path::new("pipe.md")));
+        });
+        let read = read
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the pipe holds its reader");
+        assert_eq!(read.unwrap(), None);
     }
 
     #[test]
