@@ -44,7 +44,7 @@ impl<K: Ord + Clone, V: Clone> Page<K, V> {
     fn split(&mut self) -> (K, Arc<Self>) {
         fn divide<T>(rows: &mut Vec<T>) -> Vec<T> {
             let right = rows.split_off(rows.len() / 2);
-            // Sorted builds leave every left page at this size.
+            // Ascending inserts leave every left page at this size.
             rows.shrink_to_fit();
             right
         }
@@ -453,9 +453,69 @@ mod tests {
             assert_eq!(snapshot.len(), n);
             assert!(snapshot.iter().all(|(k, v)| *v == *k + 1));
         }
-        let rows = [(2, 0), (1, 1), (2, 2), (2, 3), (0, 4)];
-        let actual: GenerationMap<_, _> = rows.into_iter().collect();
-        assert!(actual.into_iter().eq(BTreeMap::from(rows)));
+    }
+
+    #[test]
+    fn unsorted_input_with_repeats_collects_every_row() {
+        const N: usize = WIDTH * 8;
+        // Ascending past the first page, then each key again out of order.
+        let rows = (0..N).chain((0..N).map(|i| i * 73 % N)).zip(0..);
+        let actual: GenerationMap<_, _> = rows.clone().collect();
+        assert_eq!(actual.len(), N);
+        assert!(actual.into_iter().eq(rows.collect::<BTreeMap<_, _>>()));
+    }
+
+    #[test]
+    fn equal_keys_keep_the_first_key_and_the_last_value() {
+        #[derive(Clone, Debug)]
+        struct Tagged(usize, &'static str);
+        impl PartialEq for Tagged {
+            fn eq(&self, other: &Self) -> bool {
+                self.0 == other.0
+            }
+        }
+        impl Eq for Tagged {}
+        impl PartialOrd for Tagged {
+            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+        impl Ord for Tagged {
+            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                self.0.cmp(&other.0)
+            }
+        }
+        let sorted = [(Tagged(1, "first"), 1), (Tagged(1, "last"), 2)];
+        let unsorted = [
+            (Tagged(1, "first"), 1),
+            (Tagged(0, "first"), 2),
+            (Tagged(1, "last"), 2),
+        ];
+        for rows in [sorted.to_vec(), unsorted.to_vec()] {
+            let map: GenerationMap<_, _> = rows.into_iter().collect();
+            assert!(
+                map.iter()
+                    .all(|(key, value)| key.1 == "first" && *value == 2)
+            );
+        }
+    }
+
+    #[test]
+    fn a_collected_map_takes_edits_in_its_middle() {
+        const N: usize = WIDTH * WIDTH + 1;
+        let even = (0..N).map(|i| (i * 2, i));
+        let mut map: GenerationMap<_, _> = even.clone().collect();
+        let mut oracle: BTreeMap<_, _> = even.collect();
+        for i in 0..N {
+            let odd = (i * 73 % N) * 2 + 1;
+            assert_eq!(map.insert(odd, i), oracle.insert(odd, i));
+            let even = (i * 517 % N) * 2;
+            assert_eq!(map.remove(&even), oracle.remove(&even));
+            if i % WIDTH == 0 {
+                assert!(map.iter().eq(oracle.iter()));
+            }
+        }
+        assert!(map.iter().eq(oracle.iter()));
     }
 
     #[test]
