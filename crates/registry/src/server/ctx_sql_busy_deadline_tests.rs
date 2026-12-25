@@ -12,6 +12,10 @@ fn test_config(tmp: &tempfile::TempDir) -> Config {
     c.socket_path = tmp.path().join("mrd.sock");
     c.state_path = tmp.path().join("state.json");
     c.drain_cold_builds = Duration::from_secs(30);
+    // A pre-warm pass writes a sentinel of its own: landing between
+    // `park_after_sightings` and the test's barrier, it parks the watcher
+    // before that barrier's sentinel is delivered.
+    c.prewarm_interval = Duration::from_hours(24);
     c
 }
 

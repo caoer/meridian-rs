@@ -946,6 +946,233 @@ fn bounded_wait_bash_step_exits_at_iteration_cap_without_go_file() {
     assert!(tmp.path().join("finished").exists());
 }
 
+/// Review round 2 row 6 (PR 573): a bash step whose child ends AFTER
+/// `mark_stopping` has its completion receipt refused, and must tell the caller
+/// that the step ran and its outcome is unrecorded — never "another run holds
+/// the lock — retry when it exits", which invites a double-run.
+#[test]
+fn a_bash_step_ending_after_mark_stopping_says_it_ran_and_is_unrecorded() {
+    let tmp = TempDir::new().unwrap();
+    let ws = workspace(&tmp);
+    std::fs::write(
+        ws.join("tasks.md"),
+        "---\ntask.once: \"[[#^once]]\"\n---\n# Tasks\n\n\
+         ```bash\necho ran >> runs.log\ntouch started\nuntil [ -e go ]; do sleep 0.05; done\n```\n^once\n",
+    )
+    .unwrap();
+    let server = RunningServer::start(test_config(&tmp)).unwrap();
+    let (mut stream, mut reader) = bound(server.socket_path(), &ws);
+
+    send(
+        &mut stream,
+        &json!({
+            "id": 2,
+            "op": "run",
+            "invocation": "cut-r6",
+            "targets": [{"page": "tasks.md", "task": "once"}]
+        }),
+    );
+    assert!(
+        until(Duration::from_secs(30), || ws.join("started").exists()),
+        "the bash step never started"
+    );
+
+    server.registry().mark_stopping();
+    std::fs::write(ws.join("go"), "").unwrap();
+
+    let answer = receive(&mut reader);
+    assert_eq!(answer["ok"], true, "{answer}");
+    let row = &answer["body"]["targets"][0];
+    assert_eq!(row["state"], "partial", "{answer}");
+
+    let ledger = std::fs::read_to_string(ws.join(".meridian/receipts/run.md")).unwrap();
+    assert!(
+        ledger.contains("^p-cut-r6-t0"),
+        "pre-exec receipt missing: {ledger}"
+    );
+    assert!(
+        !ledger.contains("^r-cut-r6-t0"),
+        "completion receipt must not land after mark_stopping: {ledger}"
+    );
+
+    let refused = row["refused"]["error"]
+        .as_str()
+        .expect("phase-2 refusal text on partial row");
+    assert!(
+        !refused.to_ascii_lowercase().contains("retry")
+            && !refused.contains("another run holds the lock"),
+        "refusal invites a double-run of a step that already ran: {refused}"
+    );
+    assert!(
+        refused.contains("stopping")
+            && refused.contains("step ran")
+            && refused.contains("unrecorded"),
+        "refusal must state engine stopping, step ran, and outcome unrecorded: {refused}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(ws.join("runs.log")).unwrap(),
+        "ran\n",
+        "the step must have executed once"
+    );
+    server.shutdown();
+}
+
+/// Review PR #656 P1 (1): when `.meridian/write.lock` is held and
+/// `mark_stopping` fires AFTER bash phase 1 has already landed (so
+/// `fs::caller::landed()` keeps `fs::caller::check()` returning `Ok(())`),
+/// phase 2's `acquire_write_flock` must observe `DeltaSink::is_stopping()`
+/// promptly instead of spinning the full 10 s `busy_wait_budget` and returning
+/// `CommitBusy`.
+#[test]
+fn a_bash_step_racing_write_lock_and_mark_stopping_refuses_engine_stopping_promptly() {
+    let tmp = TempDir::new().unwrap();
+    let ws = workspace(&tmp);
+    let canonical = std::fs::canonicalize(&ws).unwrap();
+    std::fs::write(
+        ws.join("tasks.md"),
+        "---\ntask.once: \"[[#^once]]\"\n---\n# Tasks\n\n\
+         ```bash\necho ran >> runs.log\ntouch started\nuntil [ -e go ]; do sleep 0.05; done\n```\n^once\n",
+    )
+    .unwrap();
+    let server = RunningServer::start(test_config(&tmp)).unwrap();
+    let (mut stream, mut reader) = bound(server.socket_path(), &ws);
+
+    send(
+        &mut stream,
+        &json!({
+            "id": 2,
+            "op": "run",
+            "invocation": "cut-r6-flock",
+            "targets": [{"page": "tasks.md", "task": "once"}]
+        }),
+    );
+    assert!(
+        until(Duration::from_secs(30), || ws.join("started").exists()),
+        "the bash step never started"
+    );
+
+    // Hold write.lock across bash exit so phase 2 passes prepare_delta_sink
+    // BEFORE mark_stopping, then enters acquire_write_flock's WouldBlock retry
+    // loop with state.landed == true, and only THEN fire mark_stopping.
+    let held_flock = fs::WriteLock::acquire(&fs::WorkspaceRoot(canonical)).unwrap();
+    std::fs::write(ws.join("go"), "").unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let t0 = Instant::now();
+    server.registry().mark_stopping();
+
+    let answer = receive(&mut reader);
+    let elapsed = t0.elapsed();
+    drop(held_flock);
+
+    assert_eq!(answer["ok"], true, "{answer}");
+    let row = &answer["body"]["targets"][0];
+    assert_eq!(row["state"], "partial", "{answer}");
+    let refused = row["refused"]["error"]
+        .as_str()
+        .expect("phase-2 refusal text on partial row");
+    assert!(
+        elapsed < Duration::from_secs(4),
+        "phase 2 spun on write.lock for {elapsed:?} instead of breaking promptly on mark_stopping (refused={refused:?})"
+    );
+    assert!(
+        refused.contains("stopping")
+            && refused.contains("step ran")
+            && refused.contains("unrecorded"),
+        "expected EngineStopping step-ran/unrecorded refusal, got: {refused}"
+    );
+    assert!(
+        !refused.to_ascii_lowercase().contains("retry"),
+        "refusal must never invite retry: {refused}"
+    );
+    server.shutdown();
+}
+
+/// Review PR #656 P1 (3): once `mark_stopping` fires after an earlier
+/// `md.create` birth (so `state.landed == true` keeps `fs::caller::check()`
+/// returning `Ok(())`), a subsequent `md.create` through `RingSink::create`
+/// must not spin `create_waiting_out_busy` for the full 10 s `busy_wait_budget`.
+#[test]
+fn a_post_landed_md_create_after_mark_stopping_does_not_spin_busy_wait() {
+    let tmp = TempDir::new().unwrap();
+    let ws = workspace(&tmp);
+    let canonical = std::fs::canonicalize(&ws).unwrap();
+    std::fs::write(
+        ws.join("tasks.md"),
+        "---\ncaps: [md.create]\ntask.births: \"[[#^births]]\"\n---\n# Tasks\n\n\
+         ```starlark\ncreate(path = \"first.md\", body = \"# First\\n\")\n\
+         create(path = \"second.md\", body = \"# Second\\n\")\n```\n^births\n",
+    )
+    .unwrap();
+    let server = RunningServer::start(test_config(&tmp)).unwrap();
+    let (mut stream, mut reader) = bound(server.socket_path(), &ws);
+    // Warm the workspace so RingSink's pair is live.
+    send(
+        &mut stream,
+        &json!({"id": 2, "op": "toc", "path": "tasks.md"}),
+    );
+    let _ = receive(&mut reader);
+
+    // Hold write.lock and mark stopping so create_waiting_out_busy hits
+    // WorkspaceBusy under state.landed == true via a direct run::executor::apply
+    // against RingSink (identical to the second birth in a multi-birth task).
+    let root = fs::WorkspaceRoot(canonical.clone());
+    let sink = crate::delta_sink::RingSink::new(server.registry(), &canonical);
+    let _watch = fs::caller::watch(|| Some(fs::caller::Gone::Stopping));
+    fs::caller::landed();
+    server.registry().mark_stopping();
+    let t0 = Instant::now();
+    let err = run::executor::apply(
+        &root,
+        &run::executor::ApplyRequest {
+            page: "tasks.md",
+            task: "births",
+            task_rev: "b3:rev",
+            invocation_id: "birth-stop",
+            now: Some("2026-12-25T19:00:00Z"),
+            effects: &[effects::Effect {
+                kind: effects::EffectKind::Create,
+                rule_id: "births".to_owned(),
+                seq: 0,
+                depth: 0,
+                provenance: effects::Provenance::Run {
+                    invocation_id: "birth-stop".to_owned(),
+                    root_at_eval: "b3:x".to_owned(),
+                },
+                args: std::collections::BTreeMap::from([
+                    (
+                        "path".to_owned(),
+                        effects::ArgValue::Str("second.md".to_owned()),
+                    ),
+                    (
+                        "body".to_owned(),
+                        effects::ArgValue::Str("# Second\n".to_owned()),
+                    ),
+                ]),
+            }],
+            authority: &run::caps::Authority::granted(
+                run::caps::CapSet::parse("md.create").unwrap(),
+            ),
+            observed_root: &model::MerkleRoot("b3:x".to_owned()),
+            receipt: None,
+            exec: None,
+            actor: None,
+            depth: 0,
+            delta: Some(&sink),
+            fields: &std::collections::BTreeMap::new(),
+            birth_door: Some(&sink),
+            ambient: None,
+        },
+    )
+    .expect_err("md.create must refuse after mark_stopping");
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "post-landed md.create spun create_waiting_out_busy for {elapsed:?} after mark_stopping (err={err:?})"
+    );
+    assert!(!ws.join("second.md").exists());
+    server.shutdown();
+}
+
 /// Once `end_commits` has marked the registry stopping, a late wire `splice`
 /// that enters `DoorPlane::chain_head` under `write.lock` must refuse with
 /// `workspace_busy` instead of mutating disk while the process exits.
