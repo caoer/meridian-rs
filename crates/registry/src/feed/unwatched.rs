@@ -7,9 +7,10 @@
 //! under such a directory raises no event, so a sighted cookie proves nothing
 //! about it. The watcher tells the set of these directories in the event
 //! stream itself, and every barrier that sights its cookie then looks at them:
-//! it lists and stats what they hold, compares that with its previous look,
-//! and hands each difference to the dirty set as an event would have. The
-//! rest of the workspace keeps the O(1) proof.
+//! it lists what they hold and compares it with what the memo and the two kept
+//! planes hold there, never with an earlier look: a write door, a sweep or a
+//! walk moves those between two looks. Each difference enters the dirty set as
+//! an event would have. The rest of the workspace keeps the O(1) proof.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::MetadataExt as _;
@@ -26,8 +27,8 @@ const REARM_EVERY: Duration = Duration::from_secs(10);
 
 /// How old a file's newest stamp must be, by the filesystem's own clock, for
 /// an equal stat to mean equal bytes: above the coarsest stamp a filesystem
-/// keeps (2 s, FAT), so no later write can share it. A younger file is handed
-/// over again at each look, and the apply re-reads it.
+/// keeps (2 s, FAT), so no later write can share it. A younger file is read
+/// again at each look.
 const SETTLED_AFTER_NS: i128 = 2_000_000_000;
 
 /// The unwatched set as the watcher last told it, in [`FeedState`].
@@ -105,7 +106,8 @@ impl Set {
     }
 }
 
-/// The feed's previous look, and the pace of its requests to the watcher.
+/// The feed's previous look, which spares the next one the bytes of every file
+/// that did not change, and the pace of its requests to the watcher.
 #[derive(Debug, Default)]
 pub(super) struct Looks {
     last: Mutex<BTreeMap<PathBuf, Arc<Listing>>>,
@@ -130,6 +132,17 @@ struct File {
     key: fs::StatKey,
     /// An equal key at the next look proves equal bytes.
     settled: bool,
+    leaf: Leaf,
+}
+
+/// What a file means to the memo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Leaf {
+    Digest([u8; 32]),
+    /// No member can have this path: another extension, or no regular file.
+    None,
+    /// It could not be read; the apply gives that its name.
+    Unread,
 }
 
 impl WorkspaceFeed {
@@ -138,8 +151,9 @@ impl WorkspaceFeed {
     /// set, so `Seen` holds for the whole workspace. `sentinel` gives the
     /// filesystem's own time of this barrier.
     ///
-    /// The cost is one listing per directory and one stat per file there. When the root itself is one of them
-    /// the look would be the floor's sweep, and the barrier answers `Unproven`.
+    /// The cost is one listing per directory and one stat per file there. When
+    /// the root itself is one of them the look would be the floor's sweep, and
+    /// the barrier answers `Unproven`.
     pub(super) fn look_at_unwatched(&self, workspace: &Path, sentinel: &Path) -> CookieOutcome {
         let entered = self.unwatched.finished.load(Ordering::Acquire);
         if self.lock_state().unwatched.owed().0.is_empty() {
@@ -162,7 +176,8 @@ impl WorkspaceFeed {
             let seen: BTreeMap<PathBuf, Arc<Listing>> = owed
                 .into_iter()
                 .map(|rel| {
-                    let listing = Listing::of(workspace, &rel, now);
+                    let before = last.get(&rel).map(Arc::as_ref);
+                    let listing = Listing::of(workspace, &rel, now, before);
                     (rel, Arc::new(listing))
                 })
                 .collect();
@@ -189,17 +204,35 @@ impl WorkspaceFeed {
         CookieOutcome::Seen
     }
 
-    /// Enter every member `memo` holds under an unwatched directory that the
-    /// latest look did not find there. A write door or a sweep can bring a
-    /// member in after one look, and it can be gone before the next: no two
-    /// listings differ by it. The caller holds the memo lock and takes next.
-    pub(crate) fn enter_unlisted(&self, memo: &fs::DomainCache) {
-        let mut s = self.lock_state();
-        for (rel, listing) in std::mem::take(&mut s.unwatched.looked) {
-            for member in memo.members_under(&rel) {
-                if !listing.files.contains_key(&member) {
-                    s.insert(&member);
+    /// Compare the latest looks with `memo` and enter every member that
+    /// differs: listed with other bytes, listed and not held, held and not
+    /// listed. The caller holds the memo lock and takes next.
+    pub(crate) fn enter_unlisted(&self, memo: &mut fs::DomainCache) {
+        let looked = std::mem::take(&mut self.lock_state().unwatched.looked);
+        let mut differ: Vec<PathBuf> = Vec::new();
+        for (rel, listing) in &looked {
+            let gone = |member: &PathBuf| {
+                let file = listing.files.get(member);
+                file.is_none_or(|file| file.leaf == Leaf::None)
+            };
+            differ.extend(memo.members_under(rel).into_iter().filter(gone));
+            for (path, file) in &listing.files {
+                let held = match file.leaf {
+                    Leaf::None => continue,
+                    Leaf::Digest(digest) => {
+                        memo.fold_at(path) == Ok(fs::resident::ScopeFold::Value(digest))
+                    }
+                    Leaf::Unread => false,
+                };
+                if !held && memo.overlay_scope().is_ok_and(|s| s.domain.contains(path)) {
+                    differ.push(path.clone());
                 }
+            }
+        }
+        if !differ.is_empty() {
+            let mut s = self.lock_state();
+            for path in &differ {
+                s.insert(path);
             }
         }
     }
@@ -261,69 +294,30 @@ impl WorkspaceFeed {
 }
 
 impl FeedState {
-    /// Enter what one look at the unwatched `rel` found: every file that is
-    /// new, gone, or not provably the one the previous look saw.
+    /// Enter one look at the unwatched `rel` into the two planes beside the
+    /// memo. What they hold there is verified again each time, which also moves
+    /// their count past any walk still running: it may have read the directory
+    /// before this look. The memo is compared by
+    /// [`WorkspaceFeed::enter_unlisted`].
     fn enter_look(&mut self, rel: &Path, before: Option<&Listing>, now: &Listing) {
-        // What a kept plane holds here and the look did not find, whether or
-        // not an earlier look ever listed it.
-        let gone = |path: &str| {
-            let path = Path::new(path);
-            (path.starts_with(rel) && !now.files.contains_key(path)).then(|| path.to_path_buf())
-        };
-        let kept = self.base.kept.as_ref();
-        let bases: Vec<PathBuf> = kept
-            .iter()
-            .flat_map(|kept| &kept.value.members)
-            .filter_map(|member| gone(&member.path))
-            .collect();
-        let kept = self.exclusion.kept.as_ref();
-        let excluded: Vec<PathBuf> = kept
-            .iter()
-            .flat_map(|kept| kept.value.paths_under(rel))
-            .filter_map(gone)
-            .collect();
-        for path in &bases {
-            self.base.mark_dirty(path);
-        }
-        for path in &excluded {
-            self.exclusion.mark_dirty(path);
-        }
-        let Some(before) = before else {
-            // The first look has nothing to compare with: everything here is
-            // suspect, and so is every member the memo still holds under it.
-            self.insert_removed_prefix(rel);
-            self.base.mark_removed_prefix(rel);
-            self.exclusion.mark_removed_prefix(rel);
-            for file in now.files.keys() {
-                self.enter_unwatched_file(file);
+        self.base.mark_removed_prefix(rel);
+        self.exclusion.mark_removed_prefix(rel);
+        for file in now.files.keys() {
+            if super::is_base_candidate(file) {
+                self.base.mark_dirty(file);
             }
-            self.enter_shut(rel, now.shut.iter());
-            return;
-        };
-        for (file, seen) in &now.files {
-            let same = before
-                .files
-                .get(file)
-                .is_some_and(|old| old.settled && old.key == seen.key);
-            if !same {
-                self.enter_unwatched_file(file);
+            let known = self.exclusion.kept.as_ref().is_some_and(|kept| {
+                kept.value.contains_path(file) || kept.domain.exclusion(file).is_none()
+            });
+            if !known {
+                self.exclusion.mark_dirty(file);
             }
         }
-        for file in before.files.keys() {
-            if !now.files.contains_key(file) {
-                self.enter_unwatched_file(file);
-            }
-        }
-        self.enter_shut(rel, now.shut.difference(&before.shut));
-    }
-
-    /// The marks an event on this file would have made.
-    fn enter_unwatched_file(&mut self, file: &Path) {
-        if super::is_base_candidate(file) {
-            self.base.mark_dirty(file);
-        }
-        self.exclusion.mark_dirty(file);
-        self.insert(file);
+        let shut = now.shut.iter();
+        self.enter_shut(
+            rel,
+            shut.filter(|dir| before.is_none_or(|before| !before.shut.contains(*dir))),
+        );
     }
 
     /// A directory inside `rel` that newly refuses to be listed is a doubt
@@ -343,7 +337,7 @@ impl FeedState {
 impl Listing {
     /// Everything under `rel` that could matter to a plane, symlinks not
     /// followed. A path that is gone holds nothing.
-    fn of(workspace: &Path, rel: &Path, now: Option<i128>) -> Listing {
+    fn of(workspace: &Path, rel: &Path, now: Option<i128>, before: Option<&Listing>) -> Listing {
         let mut listing = Listing::default();
         let mut stack = vec![rel.to_path_buf()];
         while let Some(dir) = stack.pop() {
@@ -369,7 +363,14 @@ impl Listing {
                     Ok(meta) => {
                         let settled = now.is_some_and(|now| newest(&meta) < now - SETTLED_AFTER_NS);
                         let key = fs::StatKey::of(&meta);
-                        listing.files.insert(child, File { key, settled });
+                        let known = before
+                            .and_then(|before| before.files.get(&child))
+                            .filter(|old| old.settled && old.key == key);
+                        let leaf = match known {
+                            Some(old) => old.leaf,
+                            None => Leaf::of(workspace, &child, &meta),
+                        };
+                        listing.files.insert(child, File { key, settled, leaf });
                     }
                     Err(e) if vanished(&e) => {}
                     Err(_) => {
@@ -379,6 +380,19 @@ impl Listing {
             }
         }
         listing
+    }
+}
+
+impl Leaf {
+    fn of(workspace: &Path, rel: &Path, meta: &std::fs::Metadata) -> Leaf {
+        if !meta.is_file() || !super::member_candidate(rel) {
+            return Leaf::None;
+        }
+        match fs::read_member_nofollow(workspace, rel) {
+            Ok(Some(bytes)) => Leaf::Digest(model::leaf_digest(&bytes)),
+            Ok(None) => Leaf::None,
+            Err(_) => Leaf::Unread,
+        }
     }
 }
 
