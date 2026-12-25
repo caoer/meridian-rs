@@ -2,8 +2,8 @@
 //!
 //! **Owns:** the operational blob-sha path (`git hash-object`, and the eager `-w`
 //! write), the object-reachability probe (the `HEAD:<path>` batch
-//! [`Repo::anchored_at_head`], and the reachable set [`Repo::reachable_objects`]
-//! cached per repository — `reach`), object presence/size lookups (one batched
+//! [`Repo::anchored_at_head`], and [`Repo::reached`] over the
+//! cached history of each repository — `reach`), object presence/size lookups (one batched
 //! `git cat-file --batch-check`), and the write history — the first-parent
 //! `git log --name-status` walk ([`Repo::path_history`]) plus the batched blob
 //! read ([`Repo::blobs_at`]). Every call runs against a [`Repo`] handle — a path
@@ -27,20 +27,20 @@
 //! `--no-filters` would mint an id that never appears in the object database.
 //!
 //! The three-state anchoring check: this crate gathers the facts;
-//! `receipt::anchor::ObjectAnchor` classifies them. One check, one `rev-list`:
+//! `receipt::anchor::ObjectAnchor` classifies them. One check, one question:
 //!
 //! ```no_run
 //! # use std::path::Path;
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let repo = git::Repo::at("/path/to/root");
-//! let reachable = repo.reachable_objects()?; // ONCE per check, never per blob
 //! let oid = repo.blob_oid(Path::new("notes/plan.md"))?;
+//! let reached = repo.reached(&[&oid])?; // ONCE per check, with every blob
 //! let present = repo.object_exists(&oid)?;
 //! // receipt::anchor::ObjectAnchor::classify(&ObjectAnchorFacts {
 //! //     object_present: present,
-//! //     reachable_from_commit: reachable.contains(&oid),
+//! //     reachable_from_commit: reached[0],
 //! // })
-//! # let _ = (present, reachable.contains(&oid));
+//! # let _ = (present, reached);
 //! # Ok(())
 //! # }
 //! ```
@@ -439,22 +439,22 @@ impl Repo {
         Ok(text.to_ascii_lowercase())
     }
 
-    /// Every object reachable from the anchoring refs — every ref except
-    /// git-annex's — the anchoring check's reachable set.
+    /// For each of `oids`, whether a commit reaches it: any commit of the
+    /// anchoring refs, which are every ref except git-annex's. Input order.
     ///
-    /// Call this **once per check** and answer membership from the returned set
-    /// ([`ReachableSet::contains`] is a binary search). The set is cached per
-    /// repository and updated by what changed since it was built
-    /// (`docs/status.md` § How "a commit reaches it" is asked), so a call costs
-    /// the new history, not the whole. An empty repository (no commits) yields
-    /// an empty set, not a failure.
+    /// Call this **once per check**, with every blob in question. What the
+    /// published branch reaches is cached per repository and moved forward by
+    /// what changed since; the other refs are walked only for a blob it does
+    /// not hold (`docs/status.md` § How "a commit reaches it" is asked). An
+    /// empty repository reaches nothing, and a string that is not an object id
+    /// is never reached; neither is a failure.
     ///
     /// # Errors
     /// [`GitFail::Spawn`], [`GitFail::NotARepo`], or [`GitFail::Refused`] per
     /// [`Repo::blob_oid`]; [`GitFail::Unexpected`] when git's output is not the
     /// documented `<oid> [path]` shape.
-    pub fn reachable_objects(&self) -> Result<ReachableSet, GitFail> {
-        self.reachable_cached()
+    pub fn reached(&self, oids: &[&str]) -> Result<Vec<bool>, GitFail> {
+        self.reached_through_cache(oids)
     }
 
     /// For each `(oid, path)`, whether the file at `HEAD:<path>` is that blob —
@@ -462,12 +462,12 @@ impl Repo {
     /// once and read against the asked paths, which costs less than a tree
     /// descent per path once there are many. `path` is relative to
     /// [`Repo::root`]. A `true` is anchored (HEAD reaches it); a `false` settles
-    /// nothing, and only those need [`Repo::reachable_objects`]. An unborn HEAD
+    /// nothing, and only those need [`Repo::reached`]. An unborn HEAD
     /// or an absent path answers `false`. Only tree objects are read, so a blob
     /// a partial clone's filter left out is still matched.
     ///
     /// # Errors
-    /// As [`Repo::reachable_objects`].
+    /// As [`Repo::reached`].
     pub fn anchored_at_head(&self, asks: &[(&str, &Path)]) -> Result<Vec<bool>, GitFail> {
         const WHAT: &str = "ls-tree -r HEAD";
         if asks.is_empty() {
@@ -529,7 +529,7 @@ impl Repo {
     /// (it may be uncommitted or committed at another path).
     ///
     /// # Errors
-    /// As [`Repo::reachable_objects`].
+    /// As [`Repo::reached`].
     pub fn anchored_in_path_history(&self, asks: &[(&str, &Path)]) -> Result<Vec<bool>, GitFail> {
         const WHAT: &str = "log --raw";
         if asks.is_empty() {
@@ -625,7 +625,7 @@ impl Repo {
     /// # Errors
     /// [`GitFail::BadOid`] (before anything is spawned) when an entry is not a
     /// hex object id — a ref name like `HEAD` would otherwise resolve and answer
-    /// a question nobody asked. Otherwise as [`Repo::reachable_objects`].
+    /// a question nobody asked. Otherwise as [`Repo::reached`].
     pub fn object_info(&self, oids: &[&str]) -> Result<Vec<Option<ObjectInfo>>, GitFail> {
         for oid in oids {
             if !is_oid(oid) {
@@ -1556,42 +1556,6 @@ impl Repo {
     }
 }
 
-/// The set of objects reachable from the anchoring refs, from ONE
-/// [`Repo::reachable_objects`] call: sorted object ids, so membership is a
-/// binary search and two million objects hold 64 MiB. The whole point is that
-/// the anchoring check never asks git per blob.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ReachableSet {
-    oids: Vec<reach::Oid>,
-}
-
-impl ReachableSet {
-    fn from_unsorted(mut oids: Vec<reach::Oid>) -> ReachableSet {
-        oids.sort_unstable();
-        oids.dedup();
-        ReachableSet { oids }
-    }
-
-    /// Whether `oid` is reachable from an anchoring ref. Either case answers
-    /// the same; a string that is not an object id is never reachable.
-    #[must_use]
-    pub fn contains(&self, oid: &str) -> bool {
-        reach::parse_oid(oid.as_bytes()).is_some_and(|oid| self.oids.binary_search(&oid).is_ok())
-    }
-
-    /// How many objects are reachable.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.oids.len()
-    }
-
-    /// Whether nothing is reachable — an empty repository, or one with no refs.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.oids.is_empty()
-    }
-}
-
 /// What git knows about one object in its database: its type (`blob`, `tree`,
 /// `commit`, `tag`) and its size in bytes — the byte count the vibe-debt gauge
 /// sums without a second git call.
@@ -2062,17 +2026,6 @@ mod tests {
                 .is_none()
         );
         assert!(parse_batch_line("garbage").is_err());
-    }
-
-    #[test]
-    fn reachable_set_answers_either_hex_case() {
-        let oid = reach::parse_oid(b"fd3959e7e0fc6795a7d18e476c6e4e4fd386d8d5").expect("oid");
-        let set = ReachableSet::from_unsorted(vec![oid, oid]);
-        assert!(set.contains("fd3959e7e0fc6795a7d18e476c6e4e4fd386d8d5"));
-        assert!(set.contains("FD3959E7E0FC6795A7D18E476C6E4E4FD386D8D5"));
-        assert!(!set.contains(&"0".repeat(40)));
-        assert_eq!(set.len(), 1);
-        assert!(!set.is_empty());
     }
 
     /// The oid guard runs BEFORE git is spawned: a ref name is refused as

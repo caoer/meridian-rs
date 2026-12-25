@@ -1364,19 +1364,25 @@ Debt never enters the findings verdict and never refuses a write; zero renders
   paths, answers every pin — a whole-tree listing costs less than a tree descent
   per pin.
   Only the pins it does not settle reach the reachable set.
-- **The reachable set is cached per repository** at
-  `<git common dir>/meridian/reach-v1.bin`: the anchoring tips it was built
-  from and the sorted object ids they reach. Same tips → read as is. Every old
-  tip still reached by the current tips → extend it with
-  `git rev-list --objects <new tips> ^<old tips>`. Otherwise (a rewritten or
-  deleted unmerged branch) → rebuild with `git rev-list --objects <tips>`. A
-  walk over more than 5,000 commits goes in pieces of that many, oldest first,
-  and writes the cache with the tips it has reached at most every 10 s, so a
+- **The base is asked first, and cached per repository.** The base is the
+  branch `refs/remotes/origin/HEAD` names, else the one checked out.
+  `<git common dir>/meridian/reach-v2.bin` holds one or more of its commits and
+  the sorted ids of every object they reach. It is good while the anchoring refs
+  still reach those commits, whichever other branches come and go; otherwise (a
+  rewritten base) it is built anew. A blob it holds is answered from it, and no
+  history is walked.
+- **The other refs are walked only for a blob the cache does not hold**, once
+  for all such blobs of a check: `git rev-list --objects <refs> ^<cached
+  commits>`, which also covers the base's newest commits. This part is never
+  written.
+- **The cache moves forward in pieces.** Such a question finds the base 250
+  commits or more past the cache, or no cache: the base's history from there is
+  walked first, oldest commits first, 250 commits a piece, four pieces beside
+  each other. What is done is written at most every 10 s and at the end, so a
   process stopped part-way — a gate at its wall-clock bound — leaves its work
-  and the next one extends it. One
-  process updates at a time (an exclusive lock on `reach-v1.lock` beside it);
-  the others wait, then read its result. An unwritable cache costs speed, never
-  the answer: the set is then built in memory for the one call.
+  and the next one goes on from it. One process does this at a time (an
+  exclusive lock on `reach-v2.lock` beside the cache); the others wait, then
+  read its result. An unwritable cache costs speed, never the answer.
 - **Every walk passes `--use-bitmap-index`.** A repository that carries a
   reachability bitmap answers from it; one without (a partial clone cannot
   build one) walks as before.
