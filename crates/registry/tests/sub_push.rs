@@ -1119,11 +1119,11 @@ fn a_frame_written_inside_the_horizon_resets_it() {
         if got == 0 {
             let mut ops = Conn::open(server.socket_path());
             ops.hello(&ws);
-            let served = ops.call(&json!({"op": "toc", "path": "plan.md"}));
+            let toc = ops.call(&json!({"op": "toc", "path": "plan.md"}));
             panic!(
                 "a subscriber that is being written to must survive the idle-write \
                  horizon — the timer bounds silence, not lifetime\n{rounds}\
-                 served at {:?}: {served}\non disk: {:?}",
+                 served at {:?}: {toc}\non disk: {:?}",
                 started.elapsed(),
                 fs::read_to_string(ws.join("plan.md"))
             );
