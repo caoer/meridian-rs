@@ -2516,6 +2516,15 @@ impl wire_serve::write::DoorFeed for DoorPlane<'_> {
         }
         Ok(memo)
     }
+
+    fn vouch_for_premises(
+        &self,
+        budget: Duration,
+        expected: &wire_serve::write::PremiseVouchExpectation<'_>,
+    ) -> bool {
+        self.registry
+            .door_observation_vouched_strict(&self.ws_root.0, self.cache, budget, expected)
+    }
 }
 
 impl wire_serve::seq::SeqSink for DoorPlane<'_> {
