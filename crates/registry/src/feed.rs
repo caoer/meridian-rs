@@ -362,6 +362,27 @@ struct FeedSync {
     /// ([`WorkspaceFeed::park_after_sightings`]).
     #[cfg(test)]
     sighting_gate: Mutex<Option<SightingGate>>,
+    /// Test seam: while true, the watcher blocks before recording any notify
+    /// event ([`WorkspaceFeed::pause_event_delivery`]).
+    #[cfg(test)]
+    pause_events: (Mutex<bool>, Condvar),
+}
+
+/// RAII guard returned by [`WorkspaceFeed::pause_event_delivery`]. Dropping it
+/// resumes watcher event delivery so a panicking test cannot deadlock the
+/// watcher thread.
+#[cfg(test)]
+pub(crate) struct EventDeliveryPause {
+    sync: Arc<FeedSync>,
+}
+
+#[cfg(test)]
+impl Drop for EventDeliveryPause {
+    fn drop(&mut self) {
+        let (lock, cv) = &self.sync.pause_events;
+        *lock.lock().unwrap_or_else(PoisonError::into_inner) = false;
+        cv.notify_all();
+    }
 }
 
 /// The watcher's side of [`WorkspaceFeed::park_after_sightings`]: announce
@@ -391,6 +412,14 @@ impl FeedSync {
         sentinel_prefix: &str,
         event: notify::Result<notify::Event>,
     ) {
+        #[cfg(test)]
+        {
+            let (lock, cv) = &self.pause_events;
+            let mut paused = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            while *paused {
+                paused = cv.wait(paused).unwrap_or_else(PoisonError::into_inner);
+            }
+        }
         let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         // Coverage, not a change: kept whichever source feeds.
         #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -1113,6 +1142,8 @@ impl WorkspaceFeed {
             drop_root_self: AtomicBool::new(START_SEAM.with(|seam| seam.drop_root_self.get())),
             #[cfg(test)]
             sighting_gate: Mutex::new(None),
+            #[cfg(test)]
+            pause_events: (Mutex::new(false), Condvar::new()),
         });
         let sink = Arc::clone(&sync);
         let root = workspace.to_path_buf();
@@ -1338,6 +1369,17 @@ impl WorkspaceFeed {
             resume: resumed,
         });
         (announced, resume)
+    }
+
+    /// Test seam: hold every incoming watcher event before `FeedSync` records
+    /// it, until the returned guard is dropped.
+    #[cfg(test)]
+    pub(crate) fn pause_event_delivery(&self) -> EventDeliveryPause {
+        let (lock, _) = &self.sync.pause_events;
+        *lock.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        EventDeliveryPause {
+            sync: Arc::clone(&self.sync),
+        }
     }
 
     /// Test seam: the serial of the last sentinel write that landed.
