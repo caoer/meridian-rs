@@ -2408,6 +2408,48 @@ mod tests {
         );
     }
 
+    #[test]
+    fn guarded_script_commit_refuses_outside_edit_when_cookie_misses() {
+        let tmp = tempfile::tempdir().unwrap();
+        let registry = registry_in(tmp.path());
+        let ws = seeded_ws(tmp.path());
+        registry.register(&ws);
+        let ws_root = ws_root_of(&ws);
+        let ring = registry.ring(&ws);
+        let (_primed, _) = ring.prime(&ws_root, &registry).unwrap();
+        let (world, root) = pinned_world(&registry, &ws);
+        let before_doc = std::fs::read_to_string(ws.join("doc.md")).unwrap();
+        let eval = eval_of(armed_on_doc(&world, &ws, &root), ScriptRecording::default());
+
+        // Block `.meridian/cookies` so `door_observation_vouched` misses under the flock.
+        let blocker = ws.join(crate::feed::COOKIE_DIR);
+        let _ = std::fs::remove_dir_all(&blocker);
+        std::fs::create_dir_all(blocker.parent().unwrap()).unwrap();
+        std::fs::write(&blocker, "").unwrap();
+
+        let (announced, resume) = ring.pause_next_door_observation();
+        let req = request_of(Some(root.clone()));
+        let leg = std::thread::scope(|scope| {
+            let h = scope.spawn(|| commit(&registry, &ws, &req, &eval, Entry::of(&world), &root.0));
+            announced
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+            // Outside edit lands after unlocked `refresh` and before `settle`.
+            write(ws.join("mover.md"), "# Mover\n\noutside edit.\n").unwrap();
+            assert!(registry.note_dirty(&ws, &[PathBuf::from("mover.md")]));
+            resume.send(()).unwrap();
+            h.join().unwrap()
+        });
+        assert!(
+            matches!(leg, CommitLeg::Conflict(_)),
+            "guarded script commit must refuse outside edit when cookie misses: {leg:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(ws.join("doc.md")).unwrap(),
+            before_doc
+        );
+    }
+
     /// The reachability answer for two clients on one workspace (dogfood
     /// be74ba9b D-04/R3 follow-up): the touch-set commit guard IS reachable —
     /// `.meridian/write.lock` serializes only the COMMITS, never the script's
