@@ -492,7 +492,7 @@ fn daemon_route_at(socket: &Path, workspace: &Path, args: &SqlArgs) -> Option<Fr
     }
 
     let mut ask = json!({"id": 1, "op": "sql", "query": query});
-    if args.currency == Currency::Snapshot && caps.iter().any(|c| c == "sql.snapshot") {
+    if args.currency == Currency::Snapshot && caps.iter().any(|c| c == "sql.snapshot.settled") {
         ask["snapshot"] = Value::Bool(true);
     }
     let mut frame = match daemon_call(&mut writer, &mut reader, socket, &ask) {

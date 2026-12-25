@@ -1179,49 +1179,6 @@ impl Repo {
         }
     }
 
-    /// Look up tracked/staged index paths matching any of `targets` either
-    /// case-insensitively at the workspace root (`:(icase,literal)<rel>`) or as
-    /// a whole-segment case-insensitive suffix (`:(icase,glob)**/<escaped>`).
-    ///
-    /// Reads only the git index (never walks the working tree or reads blobs),
-    /// so `mrd check --commit-gate -- PATH…` can tell a deleted target from a
-    /// subdir-qualified or case-folded spelling without falling back to a
-    /// whole-corpus build.
-    ///
-    /// # Errors
-    /// [`GitFail::NotARepo`], [`GitFail::Spawn`], or [`GitFail::Refused`].
-    pub fn find_icase_tail_paths(&self, targets: &[String]) -> Result<Vec<String>, GitFail> {
-        if targets.is_empty() {
-            return Ok(Vec::new());
-        }
-        self.require_repo()?;
-        let mut cmd = self.command();
-        cmd.env_remove("GIT_LITERAL_PATHSPECS");
-        cmd.args(["ls-files", "-z", "--"]);
-        let mut added = false;
-        for rel in targets {
-            let trimmed = rel.trim_start_matches('/');
-            if trimmed.is_empty() {
-                continue;
-            }
-            added = true;
-            cmd.arg(format!(":(icase,literal){trimmed}"));
-            cmd.arg(format!(":(icase,glob)**/{}", escape_git_glob(trimmed)));
-        }
-        if !added {
-            return Ok(Vec::new());
-        }
-        let stdout = self.run(cmd, "ls-files icase-tail")?;
-        let mut out: Vec<String> = stdout
-            .split(|b| *b == 0)
-            .filter(|r| !r.is_empty())
-            .map(|r| String::from_utf8_lossy(r).into_owned())
-            .collect();
-        out.sort();
-        out.dedup();
-        Ok(out)
-    }
-
     /// `git -C <root>` with a C locale, so a fatal's wording is the one
     /// [`NOT_A_REPO`] matches on any operator's machine. On Linux, when
     /// [`set_child_pdeathsig`] is enabled (by `mrd check`), sets
@@ -2086,19 +2043,6 @@ fn parse_check_attr_flags(stdout: &[u8], expected: usize) -> Option<Vec<bool>> {
     Some(out)
 }
 
-/// Escape git pathspec glob metacharacters (`\`, `*`, `?`, `[`) so a literal
-/// suffix path can be matched via `:(icase,glob)**/<escaped>`.
-fn escape_git_glob(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        if matches!(ch, '\\' | '*' | '?' | '[') {
-            out.push('\\');
-        }
-        out.push(ch);
-    }
-    out
-}
-
 /// The git program a bare [`Repo::at`] handle runs, for a caller that wants to
 /// name it in a diagnostic.
 #[must_use]
@@ -2294,48 +2238,6 @@ mod tests {
             spawn_from_exiting_thread(false),
             None,
             "disabling child PDEATHSIG must stop installing PR_SET_PDEATHSIG"
-        );
-
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn find_icase_tail_paths_matches_case_and_subdir_tails() {
-        let tmp =
-            std::env::temp_dir().join(format!("mrd-git-icase-tail-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp);
-        fs::create_dir_all(tmp.join("deep/nested")).expect("mkdir");
-        fs::write(tmp.join("deep/nested/Target.md"), "# T\n").expect("write");
-        fs::write(tmp.join("RootFile.md"), "# R\n").expect("write");
-
-        let run_git = |args: &[&str]| {
-            let out = Command::new("git")
-                .arg("-C")
-                .arg(&tmp)
-                .args(args)
-                .env("LC_ALL", "C")
-                .output()
-                .expect("git");
-            assert!(out.status.success(), "git {args:?}");
-        };
-        run_git(&["init", "-q"]);
-        run_git(&["add", "-A"]);
-
-        let repo = Repo::at(&tmp);
-        assert_eq!(
-            repo.find_icase_tail_paths(&["nested/target.md".to_owned()])
-                .expect("tail"),
-            vec!["deep/nested/Target.md".to_owned()]
-        );
-        assert_eq!(
-            repo.find_icase_tail_paths(&["rootfile.md".to_owned()])
-                .expect("root"),
-            vec!["RootFile.md".to_owned()]
-        );
-        assert_eq!(
-            repo.find_icase_tail_paths(&["nested/deleted.md".to_owned()])
-                .expect("missing"),
-            Vec::<String>::new()
         );
 
         let _ = fs::remove_dir_all(&tmp);

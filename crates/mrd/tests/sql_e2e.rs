@@ -932,10 +932,11 @@ fn fresh_takes_a_resident_stale_answer_as_fresh_at_entry_in_one_call() {
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixListener;
     for (flag, advertised) in [
-        (None, true),
-        (Some("--fresh"), true),
-        (Some("--snapshot"), true),
-        (Some("--snapshot"), false),
+        (None, Some("sql.snapshot.settled")),
+        (Some("--fresh"), Some("sql.snapshot.settled")),
+        (Some("--snapshot"), Some("sql.snapshot.settled")),
+        (Some("--snapshot"), Some("sql.snapshot")),
+        (Some("--snapshot"), None),
     ] {
         let sb = sandbox();
         let ws = write_bare_ws(&sb, "fresh-busy", &[("a.md", "# A\n")]);
@@ -957,14 +958,15 @@ fn fresh_takes_a_resident_stale_answer_as_fresh_at_entry_in_one_call() {
                 let request: Value = serde_json::from_str(&line).unwrap();
                 let response = if request["op"] == "hello" {
                     let mut caps = vec!["sql"];
-                    if advertised {
-                        caps.push("sql.snapshot");
+                    if let Some(cap) = advertised {
+                        caps.push(cap);
                     }
                     serde_json::json!({"ok":true,"body":{"caps":caps}})
                 } else {
                     assert_eq!(
                         request.get("snapshot"),
-                        (advertised && flag == Some("--snapshot")).then_some(&Value::Bool(true))
+                        (advertised == Some("sql.snapshot.settled") && flag == Some("--snapshot"))
+                            .then_some(&Value::Bool(true))
                     );
                     queries += 1;
                     serde_json::json!({"ok":true,"body":{

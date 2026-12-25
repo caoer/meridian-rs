@@ -273,6 +273,9 @@ pub(crate) fn serve(
             .warm_for_read(ws, snapshot)
             .map_err(|e| crate::server::warm_err_to_wire(&e))?
         {
+            // The append runs to its end (`docs/wire-contract.md` § A.11);
+            // the statement after it asks for its caller itself.
+            let _finish = fs::caller::hold();
             let opened =
                 try_with_appender(registry, ws, &engine, snapshot, |append, base_complete| {
                     sync_and_open_read(

@@ -59,17 +59,15 @@ pub(crate) fn serve(
         });
     }
 
-    let held = crate::sql_op::with_appender(registry, ws, &engine, |append, complete| {
-        crate::sql_op::sync_and_open_read(
-            registry,
-            ws,
-            append,
-            caller_left,
-            peer_pid,
-            false,
-            complete,
-        )
-    })?;
+    let held = {
+        // The append is everyone's and runs to its end, as `sql`'s does.
+        let _finish = fs::caller::hold();
+        crate::sql_op::with_appender(registry, ws, &engine, |append, complete| {
+            crate::sql_op::sync_and_open_read(
+                registry, ws, append, caller_left, peer_pid, false, complete,
+            )
+        })?
+    };
     let answers = match held {
         // The caller is gone, and so is whoever would read the answers.
         None => Vec::new(),
