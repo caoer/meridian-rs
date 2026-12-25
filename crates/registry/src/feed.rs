@@ -376,9 +376,13 @@ struct EventHints {
     /// Linux/Android `IN_ATTRIB | IN_ISDIR` on a directory that was previously
     /// unwatched or incompletely watched and was just re-armed before delivery.
     rearmed: bool,
-    /// Linux/Android `IN_ISDIR` carried on a rename event (`MOVED_FROM` /
-    /// `MOVED_TO`), distinguishing directory renames from file renames.
+    /// Backend directory hint (`IN_ISDIR` on inotify, `FSEVENT_DIR_INFO` on
+    /// FSEvents, `wire::Node::Dir` on the macOS helper).
     is_dir: bool,
+    /// Backend plain-file hint (`FSEVENT_FILE_INFO` on FSEvents,
+    /// `wire::Node::File` on the macOS helper), suppressing directory-prefix
+    /// slots on file renames.
+    known_file: bool,
 }
 
 impl FeedSync {
@@ -444,8 +448,15 @@ impl FeedSync {
                 let hints = EventHints {
                     rearmed: event.info() == Some(notify::inotify::INOTIFY_REARMED_INFO),
                     is_dir: event.info() == Some(notify::inotify::INOTIFY_DIR_INFO),
+                    known_file: false,
                 };
-                #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                #[cfg(target_os = "macos")]
+                let hints = EventHints {
+                    rearmed: false,
+                    is_dir: event.info() == Some(notify::fsevent::FSEVENT_DIR_INFO),
+                    known_file: event.info() == Some(notify::fsevent::FSEVENT_FILE_INFO),
+                };
+                #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
                 let hints = EventHints::default();
                 for path in &event.paths {
                     let Ok(rel) = path.strip_prefix(root) else {
@@ -496,18 +507,7 @@ impl FeedSync {
     /// of this feed's sentinels was raised after its barrier began, so its
     /// serial, read from the path, vouches exactly that barrier. A removal
     /// and another feed's sentinel prove nothing. Any other path is admitted
-    /// ([`FeedState::admit`]).
-    fn path_event<'a>(
-        &'a self,
-        s: std::sync::MutexGuard<'a, FeedState>,
-        rel: &Path,
-        abs: &Path,
-        kind: EventKind,
-        sentinel_prefix: &str,
-    ) -> std::sync::MutexGuard<'a, FeedState> {
-        self.path_event_with_hints(s, rel, abs, kind, sentinel_prefix, EventHints::default())
-    }
-
+    /// ([`FeedState::admit_with_hints`]).
     fn path_event_with_hints<'a>(
         &'a self,
         mut s: std::sync::MutexGuard<'a, FeedState>,
@@ -2018,7 +2018,7 @@ impl FeedState {
             || (hints.is_dir
                 && matches!(kind, EventKind::Modify(ModifyKind::Name(RenameMode::From))));
         if dir_departure {
-            self.admit_non_dir_planes(rel, kind, disk);
+            self.admit_non_dir_planes(rel, kind, disk, false);
             self.insert_removed_prefix(rel);
             if member_candidate(rel) {
                 self.insert(rel);
@@ -2083,16 +2083,25 @@ impl FeedState {
             }
         }
 
-        self.admit_non_dir_planes(rel, kind, disk);
+        self.admit_non_dir_planes(rel, kind, disk, hints.known_file);
         if rel == Path::new(fs::domain::CONFIG_FILE_NAME) {
             self.collapse(RescanCause::DomainConfig);
             return;
         }
-        // FSEvents says neither which side of a rename a path is nor that it
-        // was a directory. A path that is gone left the tree, and so did
-        // everything held under it: a directory moved out raises no more.
-        if matches!(disk, DiskState::Missing | DiskState::Other)
-            && matches!(kind, EventKind::Modify(ModifyKind::Name(RenameMode::Any)))
+        // FSEvents and the helper say neither which side of a rename a path is
+        // nor always what node left on `Remove(Any)`. Unless the event names a
+        // plain file, everything held under a path that is gone or replaced by
+        // a file may have left without child events.
+        if !hints.known_file
+            && matches!(
+                disk,
+                DiskState::Missing | DiskState::Other | DiskState::File
+            )
+            && matches!(
+                kind,
+                EventKind::Modify(ModifyKind::Name(RenameMode::Any))
+                    | EventKind::Remove(RemoveKind::Any)
+            )
         {
             self.insert_removed_prefix(rel);
         }
@@ -2149,7 +2158,13 @@ impl FeedState {
         true
     }
 
-    fn admit_non_dir_planes(&mut self, rel: &Path, kind: EventKind, disk: DiskState) {
+    fn admit_non_dir_planes(
+        &mut self,
+        rel: &Path,
+        kind: EventKind,
+        disk: DiskState,
+        known_file: bool,
+    ) {
         let base_name = is_base_candidate(rel);
         match kind {
             EventKind::Access(AccessKind::Close(AccessMode::Write))
@@ -2198,12 +2213,14 @@ impl FeedState {
                     // sits at `rel` may reflect a directory replaced by a file;
                     // `RenameMode::To` onto a file cannot replace a directory
                     // (POSIX EISDIR), so atomic `.tmp -> .md` writes stay cheap.
-                    if matches!(
-                        kind,
-                        EventKind::Modify(ModifyKind::Name(
-                            RenameMode::From | RenameMode::Any | RenameMode::Both
-                        )) | EventKind::Remove(RemoveKind::Any)
-                    ) {
+                    if !known_file
+                        && matches!(
+                            kind,
+                            EventKind::Modify(ModifyKind::Name(
+                                RenameMode::From | RenameMode::Any | RenameMode::Both
+                            )) | EventKind::Remove(RemoveKind::Any)
+                        )
+                    {
                         self.base.mark_removed_prefix(rel);
                         self.exclusion.mark_removed_prefix(rel);
                     }
@@ -2212,8 +2229,10 @@ impl FeedState {
                     if base_name {
                         self.base.mark_dirty(rel);
                     }
-                    self.base.mark_removed_prefix(rel);
-                    self.exclusion.mark_removed_prefix(rel);
+                    if !known_file {
+                        self.base.mark_removed_prefix(rel);
+                        self.exclusion.mark_removed_prefix(rel);
+                    }
                 }
                 DiskState::Unreadable => {
                     self.base.mark_rescan();
@@ -2781,13 +2800,93 @@ fn dedup_sorted_prefixes(removed_prefixes: Vec<PathBuf>) -> Vec<PathBuf> {
     kept
 }
 
-/// Expand `kept_prefixes` against `cache` bounded by [`DIRTY_CAP`]: prefixes
-/// absent on disk drop their cached leaves directly via `absorb_remove`
-/// without per-file syscalls; prefixes still present on disk (e.g. replaced
-/// by a new dir, file, or symlink) are merged into `paths` for no-follow
-/// verification. While a sweep runs, a prefix that is a directory now is also
-/// listed. Returns `Err(Applied)` on cap overflow, a directory that cannot be
-/// listed, or cold cache.
+/// Total directory entries inspected across all prefixes in one [`apply`] call
+/// while a sweep is in flight. Bounds lock-hold work under `Mutex<DomainCache>`
+/// while allowing clones or unpacks of non-markdown trees beside a sweep to
+/// apply without tripping a loss.
+const APPLY_PREFIX_ENUM_ENTRY_CAP: usize = 32_768;
+
+enum SweepPrefixEnumError {
+    Overflow,
+    Missed(&'static str),
+}
+
+/// Markdown members currently under `rel`, listed during [`apply`] while a
+/// sweep is in flight so `note_concurrent_prefix` hides no file from the sweep.
+///
+/// Unlike [`enumerate_new_directory`]:
+/// - skips symlinks (as `fs`'s domain walk does; symlinks are never members),
+/// - does not allocate or collect non-markdown paths,
+/// - shares one entry budget across every prefix in the take, and
+/// - inserts directly into `merged` so each distinct page counts once against
+///   [`DIRTY_CAP`].
+fn enumerate_sweep_prefix_md(
+    rel: &Path,
+    abs: &Path,
+    entries_seen: &mut usize,
+    entry_cap: usize,
+    merged: &mut BTreeSet<PathBuf>,
+) -> Result<(), SweepPrefixEnumError> {
+    let mut stack = vec![(abs.to_path_buf(), rel.to_path_buf())];
+    while let Some((dir, rel_dir)) = stack.pop() {
+        let listing = match std::fs::read_dir(&dir) {
+            Ok(listing) => listing,
+            // Gone before we looked: it hid nothing.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && dir == abs => {
+                return Ok(());
+            }
+            Err(_) => return Err(SweepPrefixEnumError::Missed("dir-unreadable")),
+        };
+        let mut probed_search = false;
+        for entry in listing {
+            let entry = entry.map_err(|_| SweepPrefixEnumError::Missed("dir-unreadable"))?;
+            if !probed_search {
+                match std::fs::symlink_metadata(entry.path()) {
+                    Ok(_) => probed_search = true,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        probed_search = true;
+                        continue;
+                    }
+                    Err(_) => return Err(SweepPrefixEnumError::Missed("dir-unwalkable")),
+                }
+            }
+            *entries_seen += 1;
+            if *entries_seen > entry_cap {
+                return Err(SweepPrefixEnumError::Overflow);
+            }
+            // The feed names paths in UTF-8 and a sweep reads the others too.
+            if entry.file_name().to_str().is_none() {
+                return Err(SweepPrefixEnumError::Missed("dir-name-not-utf8"));
+            }
+            let child = rel_dir.join(entry.file_name());
+            let file_type = entry
+                .file_type()
+                .map_err(|_| SweepPrefixEnumError::Missed("dir-unreadable"))?;
+            if file_type.is_symlink() {
+                continue;
+            } else if file_type.is_dir() {
+                if hideable_prefix(&child) {
+                    stack.push((entry.path(), child));
+                }
+            } else if file_type.is_file() && member_candidate(&child) {
+                merged.insert(child);
+                if merged.len() > DIRTY_CAP {
+                    return Err(SweepPrefixEnumError::Overflow);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Expand `kept_prefixes` against `cache` bounded by [`DIRTY_CAP`] distinct
+/// pages: prefixes absent on disk drop their cached leaves directly via
+/// `absorb_remove` without per-file syscalls; prefixes still present on disk
+/// (e.g. replaced by a new dir, file, or symlink) are merged into `paths` for
+/// no-follow verification. While a sweep runs, a prefix that is a directory
+/// now is also listed for its markdown members under a take-wide entry budget.
+/// Returns `Err(Applied)` on cap overflow, a directory that cannot be listed,
+/// or cold cache.
 fn apply_removed_prefixes(
     root: &fs::WorkspaceRoot,
     cache: &mut fs::DomainCache,
@@ -2798,39 +2897,50 @@ fn apply_removed_prefixes(
     if kept_prefixes.is_empty() {
         return Ok(paths);
     }
-    let mut expanded_total = paths.len();
-    let mut surviving: Vec<PathBuf> = Vec::new();
-    let mut direct_removes: Vec<PathBuf> = Vec::new();
+    let mut merged: BTreeSet<PathBuf> = paths.into_iter().collect();
+    let mut direct_removes: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut enum_entries_seen = 0usize;
     for prefix in kept_prefixes {
-        let remaining = DIRTY_CAP.saturating_sub(expanded_total);
-        let Some(members) = cache.members_under_capped(prefix, remaining) else {
+        let Some(members) = cache.members_under_capped(prefix, DIRTY_CAP) else {
             cache.feed_gen().note_loss(RescanCause::Overflow.name());
             return Err(Applied::Sweep(RescanCause::Overflow));
         };
-        expanded_total = expanded_total.saturating_add(members.len());
         let abs = root.0.join(prefix);
         let found = std::fs::symlink_metadata(&abs);
         // A sweep that runs now leaves this directory to this check, so the
-        // check names every file there, those the memo never held too.
+        // check names every markdown file there, those the memo never held too.
         if cache.sweep_in_flight() && found.as_ref().is_ok_and(std::fs::Metadata::is_dir) {
-            let cause = match enumerate_new_directory(prefix, &abs) {
-                Ok(entries) => {
-                    expanded_total = expanded_total.saturating_add(entries.md.len());
-                    surviving.extend(entries.md);
-                    (expanded_total > DIRTY_CAP).then_some(RescanCause::Overflow)
+            match enumerate_sweep_prefix_md(
+                prefix,
+                &abs,
+                &mut enum_entries_seen,
+                APPLY_PREFIX_ENUM_ENTRY_CAP,
+                &mut merged,
+            ) {
+                Ok(()) => {}
+                Err(SweepPrefixEnumError::Overflow) => {
+                    cache.feed_gen().note_loss(RescanCause::Overflow.name());
+                    return Err(Applied::Sweep(RescanCause::Overflow));
                 }
-                Err(_) => Some(RescanCause::MissedEvent),
-            };
-            if let Some(cause) = cause {
-                cache.feed_gen().note_loss(cause.name());
-                return Err(Applied::Sweep(cause));
+                Err(SweepPrefixEnumError::Missed(detail)) => {
+                    timing::say!("feed: missed-event ({detail}) rel={}", prefix.display());
+                    cache.feed_gen().note_loss(RescanCause::MissedEvent.name());
+                    return Err(Applied::Sweep(RescanCause::MissedEvent));
+                }
             }
         }
         let absent = found.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
         if absent {
-            direct_removes.extend(members);
+            for rel in members {
+                merged.remove(&rel);
+                direct_removes.insert(rel);
+            }
         } else {
-            surviving.extend(members);
+            merged.extend(members);
+        }
+        if merged.len().saturating_add(direct_removes.len()) > DIRTY_CAP {
+            cache.feed_gen().note_loss(RescanCause::Overflow.name());
+            return Err(Applied::Sweep(RescanCause::Overflow));
         }
     }
     for rel in direct_removes {
@@ -2839,11 +2949,6 @@ fn apply_removed_prefixes(
             Err(_) => return Err(Applied::Members(*applied)),
         }
     }
-    if surviving.is_empty() {
-        return Ok(paths);
-    }
-    let mut merged: BTreeSet<PathBuf> = paths.into_iter().collect();
-    merged.extend(surviving);
     Ok(merged.into_iter().collect())
 }
 
@@ -3636,6 +3741,140 @@ mod tests {
             memo.overlay_root().unwrap(),
             fs::DomainCache::default().root(&root).unwrap()
         );
+    }
+
+    /// A directory moved out and replaced by a regular file before admission
+    /// still drops its cached members on `RenameMode::Any` and `Remove(Any)`.
+    #[test]
+    fn a_directory_renamed_out_and_replaced_by_a_file_drops_its_members() {
+        for kind in [
+            EventKind::Modify(ModifyKind::Name(RenameMode::Any)),
+            EventKind::Remove(RemoveKind::Any),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = fs::WorkspaceRoot(dir.path().canonicalize().unwrap());
+            let elsewhere = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(root.0.join("d/sub")).unwrap();
+            for rel in ["d/a.md", "d/sub/b.md", "da.md"] {
+                std::fs::write(root.0.join(rel), "x\n").unwrap();
+            }
+            let mut memo = fs::DomainCache::default();
+            memo.root(&root).unwrap();
+            std::fs::rename(root.0.join("d"), elsewhere.path().join("d")).unwrap();
+            std::fs::write(root.0.join("d"), "file\n").unwrap();
+
+            let mut s = FeedState::default();
+            s.admit(Path::new("d"), &root.0.join("d"), kind);
+            assert_eq!(s.doubt, None);
+            assert_eq!(apply(&root, &mut memo, s.take()), Applied::Members(2));
+            assert_eq!(
+                memo.overlay_root().unwrap(),
+                fs::DomainCache::default().root(&root).unwrap()
+            );
+        }
+    }
+
+    /// Plain-file renames carrying `known_file` (FSEvents `IS_FILE` without
+    /// `IS_DIR`, helper `wire::Node::File`) do not spend prefix slots or trip
+    /// `DIRTY_CAP` on bursts of atomic saves.
+    #[test]
+    fn plain_file_renames_do_not_spend_prefix_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let mut s = FeedState::default();
+        let hints = EventHints {
+            rearmed: false,
+            is_dir: false,
+            known_file: true,
+        };
+        let kind = EventKind::Modify(ModifyKind::Name(RenameMode::Any));
+        for i in 0..=DIRTY_CAP + 100 {
+            let rel = PathBuf::from(format!("build/tmp_{i}.json"));
+            s.admit_with_hints(&rel, &root.join(&rel), kind, hints);
+        }
+        assert_eq!(s.doubt, None);
+        assert!(s.removed_prefixes.is_empty());
+    }
+
+    /// While a sweep runs, a prefix holding symlinks and >`NEW_DIR_ENUM_CAP`
+    /// non-markdown entries (a clone or unpack beside a sweep) still applies
+    /// without noting a loss or committing ghosts.
+    #[cfg(unix)]
+    #[test]
+    fn a_sweep_prefix_with_symlinks_and_many_non_md_entries_applies_without_loss() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::WorkspaceRoot(dir.path().canonicalize().unwrap());
+        std::fs::write(root.0.join("outside.md"), "o\n").unwrap();
+        let mut memo = fs::DomainCache::default();
+        memo.root(&root).unwrap();
+
+        let top = root.0.join("top");
+        std::fs::create_dir(&top).unwrap();
+        std::fs::write(top.join("kept.md"), "k\n").unwrap();
+        std::fs::write(top.join("ghost.md"), "g\n").unwrap();
+        std::os::unix::fs::symlink(root.0.join("outside.md"), top.join("link")).unwrap();
+        for i in 0..30 {
+            let sub = top.join(format!("d{i}"));
+            std::fs::create_dir(&sub).unwrap();
+            for j in 0..50 {
+                std::fs::write(sub.join(format!("f{j}.txt")), "t\n").unwrap();
+            }
+        }
+
+        let scope = fs::domain::Scope::load(&root).unwrap();
+        let sweep = memo.prepare_root_sweep(&root, scope).run(&root).unwrap();
+        std::fs::remove_file(top.join("ghost.md")).unwrap();
+
+        let mut s = FeedState::default();
+        s.insert_removed_prefix(Path::new("top"));
+        s.insert(Path::new("top/kept.md"));
+        let applied = apply(&root, &mut memo, s.take());
+        assert!(
+            matches!(applied, Applied::Members(_)),
+            "expected incremental apply, got {applied:?}"
+        );
+        let fs::SweepCommit::Committed(answer) = memo.try_commit_root_sweep(sweep).unwrap() else {
+            panic!("sweep sent back");
+        };
+        assert_eq!(answer, fs::DomainCache::default().root(&root).unwrap());
+        assert_eq!(memo.pending_losses(), 0);
+    }
+
+    /// While a sweep runs, each distinct page across `paths`, cached members,
+    /// and the apply-time directory listing counts once against `DIRTY_CAP`.
+    #[test]
+    fn a_sweep_prefix_counts_each_distinct_page_once_against_dirty_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::WorkspaceRoot(dir.path().canonicalize().unwrap());
+        for d in 0..3 {
+            let sub = root.0.join(format!("p{d}"));
+            std::fs::create_dir(&sub).unwrap();
+            for i in 0..700 {
+                std::fs::write(sub.join(format!("f{i}.md")), "a\n").unwrap();
+            }
+        }
+        let mut memo = fs::DomainCache::default();
+        memo.root(&root).unwrap();
+        let scope = fs::domain::Scope::load(&root).unwrap();
+        let sweep = memo.prepare_root_sweep(&root, scope).run(&root).unwrap();
+
+        // 2,100 distinct pages present in all three sets (6,300 raw > DIRTY_CAP).
+        let mut s = FeedState::default();
+        for d in 0..3 {
+            s.insert_removed_prefix(Path::new(&format!("p{d}")));
+            for i in 0..700 {
+                s.insert(Path::new(&format!("p{d}/f{i}.md")));
+            }
+        }
+        let applied = apply(&root, &mut memo, s.take());
+        assert!(
+            matches!(applied, Applied::Members(_)),
+            "2100 distinct pages should stay within DIRTY_CAP, got {applied:?}"
+        );
+        let fs::SweepCommit::Committed(_) = memo.try_commit_root_sweep(sweep).unwrap() else {
+            panic!("sweep sent back");
+        };
+        assert_eq!(memo.pending_losses(), 0);
     }
 
     /// `Seen` is illegal while a capture-gap doubt is open: the barrier
@@ -6021,6 +6260,7 @@ mod tests {
             EventHints {
                 rearmed: false,
                 is_dir: true,
+                known_file: false,
             },
         );
         assert!(s.doubt.is_none());
