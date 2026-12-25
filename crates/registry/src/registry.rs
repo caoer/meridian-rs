@@ -381,6 +381,9 @@ pub struct Registry {
     /// its generation (merkle-spec §6.8). Never held while another lock is
     /// taken.
     warm_flights: Mutex<WarmFlights>,
+    /// Monotonic publication counter stamped onto every `WorkspaceEngine`
+    /// installed into `self.engines`.
+    next_engine_seq: AtomicU64,
     /// Signaled each time a flight leaves `warm_flights`.
     warm_flights_done: Condvar,
     /// Singleflight flights for `.base` walks/patches per workspace.
@@ -2366,6 +2369,7 @@ impl Registry {
             batch_warms: Mutex::new(std::collections::HashSet::new()),
             batch_warms_done: Condvar::new(),
             warm_flights: Mutex::new(WarmFlights::default()),
+            next_engine_seq: AtomicU64::new(1),
             warm_flights_done: Condvar::new(),
             base_flights: PlaneFlights::default(),
             exclusion_flights: PlaneFlights::default(),
@@ -3657,7 +3661,8 @@ impl Registry {
                     )));
                 }
                 if resident == witness && self.validate(&canonical, observation) {
-                    let engine = Arc::new(engine);
+                    let seq = self.next_engine_seq.fetch_add(1, Ordering::Relaxed);
+                    let engine = Arc::new(engine.with_generation_seq(seq));
                     let replaced = engines.insert(canonical.clone(), Arc::clone(&engine));
                     drop(engines);
                     // Published: release the flight BEFORE dropping the
@@ -3687,6 +3692,34 @@ impl Registry {
             // both cases this build may be the older disk state. Never regress
             // on a guess — go around and re-derive.
         }
+    }
+
+    /// Monotonic publication sequence of the currently resident engine for
+    /// `workspace`, or `0` when none is resident.
+    pub(crate) fn resident_engine_seq(&self, workspace: &Path) -> u64 {
+        let canonical =
+            workspace::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+        self.engines
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&canonical)
+            .map_or(0, |e| e.generation_seq())
+    }
+
+    /// Compute a worktree's served root in `O(|delta| * depth)` by overlaying
+    /// `delta` onto `workspace`'s resident merkle tree iff that tree is still
+    /// at `expected_root`. Leaves the resident tree unchanged; returns `None`
+    /// if the memo is absent or has moved past `expected_root`.
+    pub(crate) fn overlay_worktree_fingerprint(
+        &self,
+        workspace: &Path,
+        expected_root: &model::MerkleRoot,
+        delta: &std::collections::BTreeMap<PathBuf, Option<[u8; 32]>>,
+    ) -> Option<model::MerkleRoot> {
+        let canonical = workspace::canonicalize(workspace).ok()?;
+        let (cache, _) = self.published_memo(&canonical)?;
+        let mut memo = fs::lock_memo(&cache);
+        memo.overlay_root_with_delta(expected_root, delta)
     }
 
     /// Record that the resident engine of `canonical` stands on

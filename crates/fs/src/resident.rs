@@ -382,6 +382,70 @@ impl ResidentTree {
         self.node(&[]).fold
     }
 
+    /// Compute the law-2 workspace fingerprint with `delta` (`path -> Some(digest)`
+    /// to insert/replace, `None` to remove) overlaid on `self`, leaving `self`
+    /// unchanged (leaves, folds, and ancestor `last_seq` stamps preserved).
+    /// Cost is `O(|delta| * depth)`, independent of total tree size.
+    pub fn fingerprint_with_delta(
+        &mut self,
+        delta: &BTreeMap<std::path::PathBuf, Option<[u8; 32]>>,
+    ) -> [u8; 32] {
+        if delta.is_empty() {
+            return self.fingerprint();
+        }
+        // Save prior leaf values and ancestor `last_seq` stamps so any
+        // directory temporarily pruned during a removal is restored verbatim.
+        let mut saved_leaves: Vec<(&Path, Option<[u8; 32]>)> = Vec::with_capacity(delta.len());
+        let mut saved_stamps: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
+        for (rel, next) in delta {
+            let prev = self.file_leaf(rel);
+            if prev == *next {
+                continue;
+            }
+            let path = crate::hash_name(rel);
+            let segs: Vec<&[u8]> = split_segments(path);
+            if let Some((_, dirs)) = segs.split_last() {
+                let mut key = Vec::new();
+                if let Some(node) = self.nodes.get(&key) {
+                    saved_stamps.entry(key.clone()).or_insert(node.last_seq);
+                }
+                for seg in dirs {
+                    push_segment(&mut key, seg);
+                    if let Some(node) = self.nodes.get(&key) {
+                        saved_stamps.entry(key.clone()).or_insert(node.last_seq);
+                    }
+                }
+            }
+            saved_leaves.push((rel.as_path(), prev));
+            match next {
+                Some(digest) => {
+                    self.set_leaf(rel, *digest);
+                }
+                None => {
+                    self.remove_leaf(rel);
+                }
+            }
+        }
+        let fp = self.fingerprint();
+        for (rel, prev) in saved_leaves.into_iter().rev() {
+            match prev {
+                Some(digest) => {
+                    self.set_leaf(rel, digest);
+                }
+                None => {
+                    self.remove_leaf(rel);
+                }
+            }
+        }
+        for (key, stamp) in saved_stamps {
+            if let Some(node) = self.nodes.get_mut(&key) {
+                node.last_seq = stamp;
+            }
+        }
+        self.refold(&[]);
+        fp
+    }
+
     /// [`Self::fingerprint`], asking `asker` between dirty directories so a
     /// full-corpus fold for a caller that left stops between subtrees.
     ///
@@ -1017,5 +1081,33 @@ mod tests {
         assert_eq!(tree.stamp_at(&p("a/b")), None, "pruned — no node revives");
         assert_eq!(tree.stamp_at(&p("a")), None, "pruned too");
         assert_eq!(tree.stamp_at(Path::new("")), Some(9), "the root records it");
+    }
+
+    #[test]
+    fn fingerprint_with_delta_matches_flat_and_leaves_tree_unchanged() {
+        let mut tree = ResidentTree::new();
+        tree.set_leaf(&p("a/b/x.md"), h(1));
+        tree.set_leaf(&p("c/y.md"), h(2));
+        tree.stamp_chain(&p("a/b/x.md"), 41);
+        let before_fp = tree.fingerprint();
+        let before_bytes = tree.heap_bytes();
+
+        let mut delta = BTreeMap::new();
+        delta.insert(p("a/b/x.md"), None); // prunes a/b and a
+        delta.insert(p("c/y.md"), Some(h(20))); // modifies
+        delta.insert(p("d/z.md"), Some(h(30))); // inserts new dir
+
+        let overlay_fp = tree.fingerprint_with_delta(&delta);
+
+        let mut expected = ResidentTree::new();
+        expected.set_leaf(&p("c/y.md"), h(20));
+        expected.set_leaf(&p("d/z.md"), h(30));
+        assert_eq!(overlay_fp, expected.fingerprint());
+
+        // Original tree, stamps, and memory accounting are unchanged.
+        assert_eq!(tree.fingerprint(), before_fp);
+        assert_eq!(tree.stamp_at(&p("a/b")), Some(41));
+        assert_eq!(tree.stamp_at(&p("a")), Some(41));
+        assert_eq!(tree.heap_bytes(), before_bytes);
     }
 }

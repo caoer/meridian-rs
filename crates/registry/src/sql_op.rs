@@ -258,6 +258,11 @@ fn committed_read(
     Err(Box::new(error))
 }
 
+/// Maximum attempts to re-take a newer resident generation when another caller
+/// advances the workspace or shared `SqlStore` between `warm_generation` and
+/// acquiring the store mutex.
+const MAX_SYNC_RETRIES: usize = 4;
+
 /// Serve a wire SQL call. A busy writer can be noticed before warming,
 /// during flight admission, or after preparing an append.
 pub(crate) fn serve(
@@ -283,16 +288,21 @@ pub(crate) fn serve(
         committed_read(registry, ws, peer_pid)?
     } else {
         crate::server::cold_gate_wire(registry, ws)?;
-        if let Some((_, engine)) = registry
-            .warm_for_read(ws, snapshot)
-            .map_err(|e| crate::server::warm_err_to_wire(&e))?
-        {
+        let mut attempt = 0usize;
+        loop {
+            let Some((_, engine)) = registry
+                .warm_for_read(ws, snapshot)
+                .map_err(|e| crate::server::warm_err_to_wire(&e))?
+            else {
+                break committed_read(registry, ws, peer_pid)?;
+            };
+            let retry_if_resident_newer = !snapshot && attempt + 1 < MAX_SYNC_RETRIES;
             // The append runs to its end (`docs/wire-contract.md` § A.11);
             // the statement after it asks for its caller itself.
             let _finish = fs::caller::hold();
             let opened =
                 try_with_appender(registry, ws, &engine, snapshot, |append, base_complete| {
-                    sync_and_open_read(
+                    sync_and_open_read_checked(
                         registry,
                         ws,
                         append,
@@ -300,12 +310,14 @@ pub(crate) fn serve(
                         peer_pid,
                         snapshot,
                         base_complete,
+                        engine.generation_seq(),
+                        retry_if_resident_newer,
                     )
                 })?;
             match opened {
-                None => committed_read(registry, ws, peer_pid)?,
-                Some(Some(pair)) => pair,
-                Some(None) => {
+                None => break committed_read(registry, ws, peer_pid)?,
+                Some(SyncReadOutcome::Ready(pair)) => break *pair,
+                Some(SyncReadOutcome::CallerLeft) => {
                     return Ok(ResponseBody::Sql {
                         as_of_fingerprint: engine.at_fingerprint.0.clone(),
                         live: None,
@@ -317,12 +329,68 @@ pub(crate) fn serve(
                         error: Some("Interrupt Error: Interrupted!".to_owned()),
                     });
                 }
+                Some(SyncReadOutcome::Superseded) => {
+                    if snapshot {
+                        break committed_read(registry, ws, peer_pid)?;
+                    }
+                    attempt += 1;
+                    if attempt >= MAX_SYNC_RETRIES {
+                        return Err(superseded_busy(ws));
+                    }
+                }
             }
-        } else {
-            committed_read(registry, ws, peer_pid)?
         }
     };
     answer(registry, ws, query, caller_left, held)
+}
+
+/// Warm `ws`, sync the shared `SqlStore` without ever moving it back to an
+/// older generation, and return both the synced generation and the held read
+/// opened on it (`None` if `caller_left` fired before the sync).
+pub(crate) fn warm_and_open_read(
+    registry: &Registry,
+    ws: &Path,
+    caller_left: &(dyn Fn() -> bool + Sync),
+    peer_pid: Option<u32>,
+) -> Result<Option<(std::sync::Arc<crate::engine::WorkspaceEngine>, HeldRead)>, Box<ErrorBody>> {
+    for attempt in 0..MAX_SYNC_RETRIES {
+        let (_, engine) = registry
+            .warm_generation(ws)
+            .map_err(|e| crate::server::warm_err_to_wire(&e))?;
+        let retry_if_resident_newer = attempt + 1 < MAX_SYNC_RETRIES;
+        let outcome = {
+            // The append is everyone's and runs to its end, as `sql`'s does.
+            let _finish = fs::caller::hold();
+            with_appender(registry, ws, &engine, |append, complete| {
+                sync_and_open_read_checked(
+                    registry,
+                    ws,
+                    append,
+                    caller_left,
+                    peer_pid,
+                    false,
+                    complete,
+                    engine.generation_seq(),
+                    retry_if_resident_newer,
+                )
+            })?
+        };
+        match outcome {
+            SyncReadOutcome::Ready(held) => return Ok(Some((engine, *held))),
+            SyncReadOutcome::CallerLeft => return Ok(None),
+            SyncReadOutcome::Superseded => {}
+        }
+    }
+    Err(superseded_busy(ws))
+}
+
+fn superseded_busy(ws: &Path) -> Box<ErrorBody> {
+    let mut err = ErrorBody::new(ErrorCode::WorkspaceBusy);
+    err.message = Some(format!(
+        "workspace generation advanced while syncing the sql cache; retry ({})",
+        ws.display()
+    ));
+    Box::new(err)
 }
 
 fn answer(
@@ -429,17 +497,42 @@ pub(crate) fn sync_and_open_read_for_middleware(
     ws: &Path,
     engine: &crate::engine::WorkspaceEngine,
 ) -> Result<view::store::SqlRead, String> {
-    let pair = with_appender(registry, ws, engine, |append, complete| {
-        sync_and_open_read(registry, ws, append, &|| false, None, false, complete)
+    let outcome = with_appender(registry, ws, engine, |append, complete| {
+        sync_and_open_read_checked(
+            registry,
+            ws,
+            append,
+            &|| false,
+            None,
+            false,
+            complete,
+            engine.generation_seq(),
+            false,
+        )
     })
     .map_err(|e| {
         e.message
             .unwrap_or_else(|| format!("sql store error ({:?})", e.code))
     })?;
-    let Some(HeldRead { read, .. }) = pair else {
-        return Err("sql store read interrupted".to_owned());
-    };
-    Ok(read)
+    match outcome {
+        SyncReadOutcome::Ready(held) => Ok(held.read),
+        SyncReadOutcome::CallerLeft => Err("sql store read interrupted".to_owned()),
+        SyncReadOutcome::Superseded => {
+            Err("sql store moved to a newer generation; retry".to_owned())
+        }
+    }
+}
+
+/// Outcome of acquiring the `SqlStore` mutex and syncing a prepared generation.
+enum SyncReadOutcome {
+    /// Store synced to this generation (or already at it) and held read opened.
+    Ready(Box<HeldRead>),
+    /// Caller disconnected before the sync ran.
+    CallerLeft,
+    /// A newer generation is already synced in the store (or already resident
+    /// in the registry while retries remain); caller should re-take the newer
+    /// generation rather than move the store backward.
+    Superseded,
 }
 
 /// Acquire the workspace's `SqlStore` mutex, sync the catalog, and open a held
@@ -450,7 +543,11 @@ pub(crate) struct HeldRead {
     base_complete: bool,
 }
 
-pub(crate) fn sync_and_open_read(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal sync gate carrying the caller's check, generation seq, and retry policy"
+)]
+fn sync_and_open_read_checked(
     registry: &Registry,
     ws: &Path,
     append: &mut Append<'_>,
@@ -458,9 +555,11 @@ pub(crate) fn sync_and_open_read(
     peer_pid: Option<u32>,
     snapshot: bool,
     base_complete: bool,
-) -> Result<Option<HeldRead>, Box<ErrorBody>> {
+    engine_seq: u64,
+    retry_if_resident_newer: bool,
+) -> Result<SyncReadOutcome, Box<ErrorBody>> {
     if caller_left() {
-        return Ok(None);
+        return Ok(SyncReadOutcome::CallerLeft);
     }
     // The registry's least-recently-used close counts a query as holding
     // the cache through this `Arc`. The read below takes its own clone of
@@ -476,7 +575,8 @@ pub(crate) fn sync_and_open_read(
             Err(TryLockError::Poisoned(p)) => p.into_inner(),
             Err(TryLockError::WouldBlock) => {
                 wait_span.stop();
-                return committed_read(registry, ws, peer_pid).map(Some);
+                return committed_read(registry, ws, peer_pid)
+                    .map(|held| SyncReadOutcome::Ready(Box::new(held)));
             }
         }
     } else {
@@ -484,7 +584,7 @@ pub(crate) fn sync_and_open_read(
             Ok(Some(guard)) => guard,
             Ok(None) => {
                 wait_span.stop();
-                return Ok(None);
+                return Ok(SyncReadOutcome::CallerLeft);
             }
             Err(err) => {
                 wait_span.stop_as("sql.store.wait.timeout");
@@ -494,12 +594,23 @@ pub(crate) fn sync_and_open_read(
     };
     wait_span.stop();
     if caller_left() {
-        return Ok(None);
+        return Ok(SyncReadOutcome::CallerLeft);
+    }
+    // Never move the shared store back to an older generation than one already
+    // synced into it, and while retries remain, advance when a newer generation
+    // is already resident in the registry.
+    if engine_seq != 0
+        && (guard.synced_seq() > engine_seq
+            || (retry_if_resident_newer && registry.resident_engine_seq(ws) > engine_seq))
+    {
+        drop(guard);
+        return Ok(SyncReadOutcome::Superseded);
     }
     let sync_span = timing::op::phase("sql.sync");
     let read = (|| {
         recover_retired_for_serve(&mut guard)?;
         append_escalating(registry, &mut guard, append)?;
+        guard.record_synced_seq(engine_seq);
         guard
             .begin_held_read_for(&store, peer_pid)
             .map_err(|e| store_error("cannot open a read on the sql cache", e))
@@ -508,11 +619,11 @@ pub(crate) fn sync_and_open_read(
         Ok(read) => {
             sync_span.stop();
             drop(guard);
-            Ok(Some(HeldRead {
+            Ok(SyncReadOutcome::Ready(Box::new(HeldRead {
                 store,
                 read,
                 base_complete,
-            }))
+            })))
         }
         Err(err) => {
             sync_span.stop_as("sql.sync.err");
