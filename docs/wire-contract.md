@@ -1467,7 +1467,7 @@ it is `mrd daemon`.
   `DuckDB` invalidates the attached database; the resident retires and reopens
   the cache (replaying the intact WAL so live `sql` calls keep serving if the
   handover is abandoned and escalated checkpoint retries run on a live
-  attachment) and marks it to close with `checkpoint_on_shutdown = false`, so a
+  attachment) and marks it to close with `PRAGMA disable_checkpoint_on_shutdown`, so a
   failed checkpoint never refuses the handover and leaves the intact WAL for the
   successor to replay. It then raises
   `quiesce`: stops accepting and stops reading new request lines; each

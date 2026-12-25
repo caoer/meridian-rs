@@ -1577,7 +1577,7 @@ mod tests {
         std::fs::create_dir_all(&ws).unwrap();
         for i in 0..doc_count {
             let mut body = format!("# Doc {i}\n\n");
-            for line in 0_u64..80 {
+            for line in 0_u64..400 {
                 let _ = writeln!(
                     body,
                     "row-{i}-{line}-payload-{:016x}-{:016x}",
@@ -1598,7 +1598,9 @@ mod tests {
         assert!(matches!(resp, wire::ResponseBody::Sql { error: None, .. }));
         // Close the seeder's store without checkpointing so the WAL remains
         // intact on disk for the tight-limit registry to open.
-        let store = seeder.open_sql_store(&canonical).expect("open seeder store");
+        let store = seeder
+            .open_sql_store(&canonical)
+            .expect("open seeder store");
         store.lock().unwrap().prepare_close_without_checkpoint();
         drop(store);
         drop(seeder);
@@ -1609,20 +1611,20 @@ mod tests {
     #[test]
     fn failed_pre_handover_checkpoint_reopens_cache_for_sql_and_allows_handover() {
         let tmp = tempfile::tempdir().unwrap();
-        let doc_count = 160;
+        let doc_count = 200;
         let (canonical, cache_file) = seed_uncheckpointed_sql_drawer(tmp.path(), doc_count);
 
         let listener = UnixListener::bind(tmp.path().join("daemon.sock")).unwrap();
         let lock = DrawerLock::try_acquire(tmp.path()).unwrap().unwrap();
         let succession = Arc::new(Succession::new(listener, lock));
-        // Tight steady limit AND cap (1 MiB) so pre-handover CHECKPOINT fails
+        // Tight steady limit AND cap (4 MiB) so pre-handover CHECKPOINT fails
         // with DuckDB OOM even after escalation, invalidating the ATTACHed DB.
         let registry = Registry::new(
             crate::state::StateStore::new(tmp.path().join("state.json")),
             tmp.path().to_path_buf(),
             Vec::new(),
         )
-        .with_sql_budget(1 << 20, 1 << 20);
+        .with_sql_budget(4 << 20, 4 << 20);
 
         // Open the seeded cache on the tight-limit registry via a no-op sync
         // read so it sits open and dirty in `sql_stores`.
@@ -1683,9 +1685,8 @@ mod tests {
         // Reopen the cache on the tight-limit registry so full `grant()` below
         // exercises `prepare_unquiesced` -> `close_idle_clean_sql_stores_locked`
         // -> `Granted::Handed` end-to-end.
-        let reopened =
-            crate::sql_op::serve_warm(&registry, &canonical, "SELECT count(*) FROM doc")
-                .expect("reopen after quiesced checkpoint-failed close must replay WAL");
+        let reopened = crate::sql_op::serve_warm(&registry, &canonical, "SELECT count(*) FROM doc")
+            .expect("reopen after quiesced checkpoint-failed close must replay WAL");
         match reopened {
             wire::ResponseBody::Sql {
                 error: None, rows, ..
@@ -1744,10 +1745,10 @@ mod tests {
     #[test]
     fn escalated_checkpoint_reopens_invalidated_cache_and_succeeds() {
         let tmp = tempfile::tempdir().unwrap();
-        let doc_count = 160;
+        let doc_count = 200;
         let (canonical, _cache_file) = seed_uncheckpointed_sql_drawer(tmp.path(), doc_count);
 
-        // Steady 1 MiB fails CHECKPOINT, while 64 MiB escalation cap suffices:
+        // Steady 4 MiB fails CHECKPOINT, while 64 MiB escalation cap suffices:
         // run_capped must recover the invalidated attachment between rungs so
         // the escalated CHECKPOINT succeeds and leaves the cache clean.
         let registry = Registry::new(
@@ -1755,7 +1756,7 @@ mod tests {
             tmp.path().to_path_buf(),
             Vec::new(),
         )
-        .with_sql_budget(1 << 20, 64 << 20);
+        .with_sql_budget(4 << 20, 64 << 20);
         let resp = crate::sql_op::serve_warm(&registry, &canonical, "SELECT count(*) FROM doc")
             .expect("initial sql serve");
         assert!(matches!(resp, wire::ResponseBody::Sql { error: None, .. }));

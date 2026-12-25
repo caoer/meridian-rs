@@ -4214,7 +4214,7 @@ impl SqlStore {
     pub fn prepare_close_without_checkpoint(&mut self) {
         let _ = self
             .conn
-            .execute_batch("SET checkpoint_on_shutdown = false");
+            .execute_batch("PRAGMA disable_checkpoint_on_shutdown");
     }
 
     /// Whether this store is live and has neither uncheckpointed writes nor a
@@ -8697,11 +8697,11 @@ mod escalation_tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("sql.duckdb");
         // Build a corpus large enough that compressing/checkpointing its WAL
-        // exceeds a 1 MiB DuckDB memory limit while WAL replay and SELECT fit.
+        // exceeds a 4 MiB DuckDB memory limit while WAL replay and SELECT fit.
         let mut docs = model::Docs::new();
-        for i in 0_u64..160 {
+        for i in 0_u64..200 {
             let mut body = format!("# Doc {i}\n\n");
-            for line in 0_u64..80 {
+            for line in 0_u64..400 {
                 let _ = writeln!(
                     body,
                     "row-{i}-{line}-payload-{:016x}-{:016x}",
@@ -8724,7 +8724,7 @@ mod escalation_tests {
             "prepare_close_without_checkpoint must leave the WAL intact on disk"
         );
 
-        let store = SqlStore::open_limited(&file, Some(1 << 20)).unwrap();
+        let store = SqlStore::open_limited(&file, Some(4 << 20)).unwrap();
         let reader = store.snapshot_reader().unwrap();
         let shared = Arc::new(Mutex::new(store));
         {
@@ -8732,7 +8732,7 @@ mod escalation_tests {
             let _pause = guard.pause_snapshot_reader();
             let err = guard
                 .checkpoint()
-                .expect_err("CHECKPOINT on multi-MiB WAL must fail under 1 MiB limit");
+                .expect_err("CHECKPOINT on multi-MiB WAL must fail under 4 MiB limit");
             assert!(
                 err.is_memory_limit(),
                 "expected memory-limit failure, got: {err}"
@@ -8756,14 +8756,14 @@ mod escalation_tests {
         {
             let guard = shared.lock().unwrap();
             let (_, rows) = guard.query("SELECT count(*) FROM doc").unwrap().unwrap();
-            assert_eq!(rows[0][0], serde_json::json!(160));
+            assert_eq!(rows[0][0], serde_json::json!(200));
         }
         let snap = reader
             .begin(&shared, None)
             .unwrap()
             .expect("snapshot reader restored after reopen");
         let (_, rows) = snap.run("SELECT count(*) FROM doc").unwrap().unwrap();
-        assert_eq!(rows[0][0], serde_json::json!(160));
+        assert_eq!(rows[0][0], serde_json::json!(200));
     }
 }
 

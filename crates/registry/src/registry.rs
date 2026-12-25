@@ -3016,8 +3016,8 @@ impl Registry {
     /// close open sql caches ONLY when every open cache is idle
     /// (`strong_count == 1`) AND either known clean (`is_clean_for_close`) or
     /// marked checkpoint-failed (`checkpoint_failed`, closed with
-    /// `checkpoint_on_shutdown = false` so the intact WAL is left for the
-    /// successor), so closing under `quiesce` never triggers a blocking
+    /// `PRAGMA disable_checkpoint_on_shutdown` so the intact WAL is left for
+    /// the successor), so closing under `quiesce` never triggers a blocking
     /// `DuckDB` checkpoint. Closes nothing on `Err`.
     pub(crate) fn close_clean_sql_stores(&self) -> Result<(), SqlCloseRefused> {
         let mut stores = self
