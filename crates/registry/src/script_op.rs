@@ -997,6 +997,22 @@ fn commit_premises(
     Ok((if_root, premises))
 }
 
+fn borrow_script_memo(
+    registry: &Registry,
+    ws: &Path,
+) -> Result<std::sync::Arc<std::sync::Mutex<fs::DomainCache>>, CommitLeg> {
+    registry
+        .domain_cache_within(ws, crate::registry::DOOR_COOKIE_TIMEOUT)
+        .map_err(|_| {
+            CommitLeg::Refused(Refusal::minted(
+                Recovery::Retry,
+                "the workspace's shared domain memo stayed held, or the workspace was still \
+                 entering cold, for this door's whole budget, so NO splice was issued — nothing \
+                 was sent, nothing landed, no fingerprint advanced. retry: re-run the entry",
+            ))
+        })
+}
+
 fn prepare_script_plane<'a>(
     registry: &'a Registry,
     ws_root: &'a fs::WorkspaceRoot,
@@ -1060,13 +1076,9 @@ fn commit(
     // program is free. The live-effects seam is a different decision — its
     // `run()` effects have already fired and cannot be re-run — and is carded
     // separately, not bounded here.
-    let Ok(cache) = registry.domain_cache_within(ws, crate::registry::DOOR_COOKIE_TIMEOUT) else {
-        return CommitLeg::Refused(Refusal::minted(
-            Recovery::Retry,
-            "the workspace's shared domain memo stayed held, or the workspace was still entering \
-             cold, for this door's whole budget, so NO splice was issued — nothing was sent, \
-             nothing landed, no fingerprint advanced. retry: re-run the entry",
-        ));
+    let cache = match borrow_script_memo(registry, ws) {
+        Ok(cache) => cache,
+        Err(leg) => return leg,
     };
     let plane = match prepare_script_plane(
         registry,
