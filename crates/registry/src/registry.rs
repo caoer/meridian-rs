@@ -12839,13 +12839,13 @@ mod engine_tests {
 
         // Release Caller A so commit lands.
         let _ = release_tx.send(());
-        let (r2_a, vouched_a) = caller_a.join().unwrap().unwrap();
-        let (r2_b, vouched_b) = caller_b.join().unwrap();
+        let (root_a, vouched_a) = caller_a.join().unwrap().unwrap();
+        let (root_b, vouched_b) = caller_b.join().unwrap();
         assert!(vouched_a);
         assert!(vouched_b);
-        assert_ne!(r2_a, r1, "foreign edit must advance the root");
+        assert_ne!(root_a, r1, "foreign edit must advance the root");
         assert_eq!(
-            r2_b, r2_a,
+            root_b, root_a,
             "second currency_refresh must observe R2, not R1"
         );
 
@@ -12860,7 +12860,7 @@ mod engine_tests {
             panic!("expected Sql response");
         };
         assert!(err2.is_none(), "sql query failed: {err2:?}");
-        assert_eq!(as_of_fingerprint, r2_a.0);
+        assert_eq!(as_of_fingerprint, root_a.0);
         assert_eq!(rows2.len(), 1);
         assert_eq!(rows2[0][0], serde_json::json!("x.md"));
         assert_ne!(
@@ -13028,7 +13028,7 @@ mod engine_tests {
         );
     }
 
-    /// PendingRollback restores a taken dirty set into the feed before
+    /// `PendingRollback` restores a taken dirty set into the feed before
     /// releasing `apply_gate` if a bounded commit lock expires, so no event
     /// is ever lost.
     #[test]
