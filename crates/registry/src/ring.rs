@@ -2939,6 +2939,9 @@ impl<'a> DoorPlane<'a> {
             .require_published_cache_root(&self.ws_root.0, self.cache)
             .is_err()
         {
+            if self.pinned.swap(false, Ordering::AcqRel) {
+                self.ring.unpin_door();
+            }
             return Err(std::io::Error::new(
                 std::io::ErrorKind::WouldBlock,
                 "workspace root replaced or memo retired before commit",

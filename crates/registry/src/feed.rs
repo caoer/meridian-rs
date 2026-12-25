@@ -1387,6 +1387,22 @@ impl WorkspaceFeed {
         false
     }
 
+    /// Unconditionally mark this feed's watched root as lost on Unix so the
+    /// next borrow retires and re-arms it even when `self.root_id` was `None`
+    /// or still matched disk while `memo_root_ids` disagreed.
+    #[cfg(unix)]
+    pub(crate) fn force_lose_root(&self) {
+        if self.root_lost() {
+            return;
+        }
+        let mut s = self
+            .sync
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.sync.lose_root(&mut s);
+    }
+
     /// Kernel watch descriptors currently held by this feed (`Some(n)` on
     /// Linux/Android inotify, read lock-free via an atomic counter; `None` on
     /// OS backends that watch one stream without per-directory descriptors,

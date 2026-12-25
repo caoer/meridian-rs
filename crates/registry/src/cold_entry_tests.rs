@@ -1614,3 +1614,49 @@ fn retired_cache_fails_closed_in_door_plane_and_lock_current() {
         );
     }
 }
+
+/// If `memo_root_ids` records `None` (or disagrees with disk) while a live
+/// feed's own `root_id` still matches disk, `require_published_cache_root`
+/// must collapse the live feed unconditionally via `force_lose_root()` and
+/// `DoorPlane::require_published_pair` must release its door pin immediately
+/// so the next borrow retires and re-arms rather than wedging in `WouldBlock`.
+#[cfg(unix)]
+#[test]
+fn require_published_cache_root_collapses_live_feed_on_memo_root_id_none() {
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry_in(home.path());
+    let ws = workspace(&reg, home.path(), "memo-root-none");
+    let root = fs::WorkspaceRoot(ws.clone());
+    let (ring, cache) = reg
+        .door_pair_within(&ws, Some(DOOR_COOKIE_TIMEOUT), false)
+        .unwrap();
+    let feed = reg.live_feed(&ws).expect("live feed");
+    reg.memo_root_ids
+        .lock()
+        .unwrap()
+        .insert(ws.clone(), (Arc::clone(&cache), None));
+
+    let plane = crate::ring::DoorPlane::published(&reg, &root, &ring, &cache);
+    assert_eq!(
+        plane.require_published_pair().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock,
+        "missing memo_root_ids entry must refuse WouldBlock"
+    );
+    assert!(
+        !ring.is_eviction_pinned(),
+        "DoorPlane::require_published_pair must unpin immediately on refusal"
+    );
+    assert!(
+        feed.root_lost(),
+        "live feed must be collapsed so the next borrow retires and re-arms instead of wedging"
+    );
+
+    // Next borrow retires the collapsed feed and restores a healthy pair.
+    let (_ring2, cache2) = reg
+        .door_pair_within(&ws, Some(DOOR_COOKIE_TIMEOUT), false)
+        .unwrap();
+    assert!(
+        !Arc::ptr_eq(&cache, &cache2),
+        "retry after collapsed feed publishes a fresh memo"
+    );
+}

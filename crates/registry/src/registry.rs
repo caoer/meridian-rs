@@ -4824,7 +4824,7 @@ impl Registry {
                 (Some(expected), Some(now)) if expected == now => Ok(Some(expected)),
                 _ => {
                     if let Some(feed) = feed {
-                        let _ = feed.detect_root_lost();
+                        feed.force_lose_root();
                     }
                     Err(())
                 }
