@@ -16350,6 +16350,168 @@ mod engine_tests {
         );
     }
 
+    /// Card `scope-widening-sweep-drops-new-file`: on a fully watched tree
+    /// where `meridian/domain.md` initially ignores `d/**` and `d/` exists,
+    /// widening the scope, parking the sweep after its walk, writing `d/new.md`,
+    /// calling `vouched_quiet` once (which consumes `d/new.md` under `old_scope`),
+    /// and releasing the sweep must NOT vouch a tree missing `d/new.md`.
+    #[test]
+    fn scope_widening_sweep_does_not_drop_new_file_consumed_by_vouched_quiet() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        fs::create_dir_all(ws.join("d")).unwrap();
+        fs::create_dir_all(ws.join("meridian")).unwrap();
+        fs::write(ws.join("a.md"), "# A\n").unwrap();
+        fs::write(
+            ws.join("meridian/domain.md"),
+            "---\nignore:\n  - \"d/**\"\n---\n",
+        )
+        .unwrap();
+
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        let reg = Arc::new(Registry::new(
+            StateStore::new(dir.path().join("state.json")),
+            dir.path().join("cache"),
+            Vec::new(),
+        ));
+        reg.register(&canonical);
+        let ws_root = ::fs::WorkspaceRoot(canonical.clone());
+
+        let (before_root, _) = reg
+            .currency_refresh(&canonical, DOOR_COOKIE_TIMEOUT)
+            .unwrap();
+        let feed = reg.live_feed(&canonical).expect("live feed");
+        assert!(reg.vouched_quiet(&canonical, &before_root));
+
+        // Widen the scope to admit `d/**` and park the floor sweep after its walk.
+        fs::write(
+            canonical.join("meridian/domain.md"),
+            "---\nignore: []\n---\n",
+        )
+        .unwrap();
+        assert_eq!(
+            feed.cookie_barrier(&canonical, DOOR_COOKIE_TIMEOUT),
+            feed::CookieOutcome::Seen
+        );
+
+        let (arrived_tx, arrived) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        *reg.pause_in_floor_sweep.lock().unwrap() =
+            Some((canonical.clone(), arrived_tx, release_rx));
+        let (r, w) = (Arc::clone(&reg), canonical.clone());
+        let sweep =
+            std::thread::spawn(move || r.currency_refresh(&w, DOOR_COOKIE_TIMEOUT).unwrap());
+        arrived
+            .recv_timeout(Duration::from_secs(5))
+            .expect("scope-widening sweep parked after walk");
+
+        // Write `d/new.md` while the sweep is parked, then consume its event
+        // through `vouched_quiet` (which runs `set_overlay_leaf` under old_scope).
+        fs::write(canonical.join("d/new.md"), "# New\n").unwrap();
+        assert_eq!(
+            feed.cookie_barrier(&canonical, DOOR_COOKIE_TIMEOUT),
+            feed::CookieOutcome::Seen
+        );
+        let _ = reg.vouched_quiet(&canonical, &before_root);
+
+        release.send(()).unwrap();
+        let (committed_root, _) = sweep.join().unwrap();
+
+        let disk = ::fs::domain_snapshot(&ws_root).unwrap().1;
+        assert!(
+            !reg.vouched_quiet(&canonical, &committed_root),
+            "scope-widening sweep must not vouch a tree missing d/new.md as Trusted"
+        );
+        assert_eq!(
+            reg.currency_refresh(&canonical, DOOR_COOKIE_TIMEOUT)
+                .unwrap()
+                .0,
+            disk,
+            "next vouched root must equal fresh walk including d/new.md"
+        );
+    }
+
+    /// Delete counterpart of `scope-widening-sweep-drops-new-file`: a file
+    /// under `d/` walked by a scope-widening sweep and deleted while the sweep
+    /// is parked, with its removal consumed by `vouched_quiet` under `old_scope`
+    /// (`remove_overlay_leaf`), must NOT be resurrected as `Trusted`.
+    #[test]
+    fn scope_widening_sweep_does_not_resurrect_deleted_file_consumed_by_vouched_quiet() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        fs::create_dir_all(ws.join("d")).unwrap();
+        fs::create_dir_all(ws.join("meridian")).unwrap();
+        fs::write(ws.join("a.md"), "# A\n").unwrap();
+        fs::write(ws.join("d/gone.md"), "# Gone\n").unwrap();
+        fs::write(
+            ws.join("meridian/domain.md"),
+            "---\nignore:\n  - \"d/**\"\n---\n",
+        )
+        .unwrap();
+
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        let reg = Arc::new(Registry::new(
+            StateStore::new(dir.path().join("state.json")),
+            dir.path().join("cache"),
+            Vec::new(),
+        ));
+        reg.register(&canonical);
+        let ws_root = ::fs::WorkspaceRoot(canonical.clone());
+
+        let (before_root, _) = reg
+            .currency_refresh(&canonical, DOOR_COOKIE_TIMEOUT)
+            .unwrap();
+        let feed = reg.live_feed(&canonical).expect("live feed");
+        assert!(reg.vouched_quiet(&canonical, &before_root));
+
+        // Widen the scope to admit `d/**` and park the sweep after it walked `d/gone.md`.
+        fs::write(
+            canonical.join("meridian/domain.md"),
+            "---\nignore: []\n---\n",
+        )
+        .unwrap();
+        assert_eq!(
+            feed.cookie_barrier(&canonical, DOOR_COOKIE_TIMEOUT),
+            feed::CookieOutcome::Seen
+        );
+
+        let (arrived_tx, arrived) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        *reg.pause_in_floor_sweep.lock().unwrap() =
+            Some((canonical.clone(), arrived_tx, release_rx));
+        let (r, w) = (Arc::clone(&reg), canonical.clone());
+        let sweep =
+            std::thread::spawn(move || r.currency_refresh(&w, DOOR_COOKIE_TIMEOUT).unwrap());
+        arrived
+            .recv_timeout(Duration::from_secs(5))
+            .expect("scope-widening sweep parked after walking d/gone.md");
+
+        // Delete `d/gone.md` while the sweep is parked, then consume its removal
+        // through `vouched_quiet` (`remove_overlay_leaf` under old_scope).
+        fs::remove_file(canonical.join("d/gone.md")).unwrap();
+        assert_eq!(
+            feed.cookie_barrier(&canonical, DOOR_COOKIE_TIMEOUT),
+            feed::CookieOutcome::Seen
+        );
+        let _ = reg.vouched_quiet(&canonical, &before_root);
+
+        release.send(()).unwrap();
+        let (committed_root, _) = sweep.join().unwrap();
+
+        let disk = ::fs::domain_snapshot(&ws_root).unwrap().1;
+        assert!(
+            !reg.vouched_quiet(&canonical, &committed_root),
+            "scope-widening sweep must not vouch a tree resurrecting deleted d/gone.md as Trusted"
+        );
+        assert_eq!(
+            reg.currency_refresh(&canonical, DOOR_COOKIE_TIMEOUT)
+                .unwrap()
+                .0,
+            disk,
+            "next vouched root must equal fresh walk without d/gone.md"
+        );
+    }
+
     /// PR #640 review P1 (`registry.rs:evict`): evicting a workspace must
     /// remove its `snapshot_samples` entry so a later cold entry never reuses
     /// an earlier feed's sample stamp or leaks evicted keys.
