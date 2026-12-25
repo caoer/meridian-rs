@@ -6537,6 +6537,25 @@ pub fn stage_create_if_parent_exists(
     Ok(Some(StagedCreate { file: Some(staged) }))
 }
 
+/// Stage a newborn file, making its parent directories: the commit lock's
+/// half of [`stage_create_if_parent_exists`], for a birth into a fresh
+/// subtree.
+///
+/// # Errors
+/// Any I/O failure at mkdir, tmp-write or fsync.
+pub fn stage_create(
+    root: &WorkspaceRoot,
+    rel_path: &Path,
+    candidate: &model::CandidateDocument,
+) -> io::Result<StagedCreate> {
+    let dst = root.0.join(rel_path);
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let staged = stage_file(&dst, candidate.raw().as_bytes())?;
+    Ok(StagedCreate { file: Some(staged) })
+}
+
 impl StagedCreate {
     /// Verify the destination is still absent (`if_absent`), then atomically
     /// rename and fsync the parent directory.
@@ -6849,6 +6868,78 @@ impl StagedCommit {
         self.rename_content()?;
         // ┄┄ §6.5 crash window: a crash HERE lands content-without-receipt ┄┄
         self.rename_receipt()
+    }
+
+    /// Commit this batch together with the files its rules edit and create:
+    /// the content file, then `replaces`, then `creates`, the receipt last.
+    ///
+    /// # Errors
+    /// As [`Self::commit`], for any of the files.
+    pub fn commit_with(
+        self,
+        replaces: Vec<StagedReplace>,
+        creates: Vec<StagedCreate>,
+    ) -> io::Result<()> {
+        self.commit_with_stepped(replaces, creates, |_| {})
+    }
+
+    /// [`Self::commit_with`] with `before_step` called ahead of each rename,
+    /// for the tests ([`StagedSet::commit_stepped`]).
+    fn commit_with_stepped(
+        self,
+        replaces: Vec<StagedReplace>,
+        creates: Vec<StagedCreate>,
+        mut before_step: impl FnMut(usize),
+    ) -> io::Result<()> {
+        if let Err(e) = self.verify_pre_images() {
+            self.discard();
+            return Err(e);
+        }
+        before_step(0);
+        if let Err(e) = self.rename_content() {
+            self.discard();
+            return Err(e);
+        }
+        let mut step = 1;
+        let mut landed = vec![(self.content.dst.clone(), self.content_expected.clone())];
+        let put_back = |landed: &[(PathBuf, Vec<u8>)]| {
+            for (dst, bytes) in landed.iter().rev() {
+                let _ = stage_file(dst, bytes).and_then(|s| commit_rename(&s));
+            }
+        };
+        for replace in replaces {
+            before_step(step);
+            step += 1;
+            let dst = replace.file.as_ref().map(|f| f.dst.clone());
+            let pre_image = replace.expected.clone();
+            if let Err(e) = replace.commit() {
+                put_back(&landed);
+                self.discard();
+                return Err(e);
+            }
+            landed.extend(dst.map(|dst| (dst, pre_image)));
+        }
+        let mut born: Vec<PathBuf> = Vec::new();
+        for create in creates {
+            before_step(step);
+            step += 1;
+            let dst = create.file.as_ref().map(|f| f.dst.clone());
+            if let Err(e) = create.commit() {
+                for dst in born.iter().rev() {
+                    let _ = fs::remove_file(dst);
+                }
+                put_back(&landed);
+                self.discard();
+                return Err(e);
+            }
+            born.extend(dst);
+        }
+        before_step(step);
+        if let Err(e) = self.rename_receipt() {
+            self.discard();
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// Stage and attach a receipt append to a pre-staged content commit.
@@ -8040,8 +8131,9 @@ impl Watcher {
 #[cfg(test)]
 mod tests {
     use super::{
-        SetMember, SetPayload, TEMP_SEQ, USER_RULES_DIR, WorkspaceRoot, apply_batch, apply_set,
-        is_write_conflict, stage_batch, stage_set, temp_path_for, user_rule_pages, walk,
+        SetMember, SetPayload, StagedCommit, StagedCreate, StagedReplace, TEMP_SEQ, USER_RULES_DIR,
+        WorkspaceRoot, apply_batch, apply_set, is_write_conflict, stage_batch, stage_create,
+        stage_replace, stage_set, temp_path_for, user_rule_pages, walk,
     };
     use std::fs;
     use std::io;
@@ -8562,6 +8654,119 @@ mod tests {
                 && msg.contains("f1.md"),
             "the error names the files it left: {msg}"
         );
+    }
+
+    /// `notes/plan.md` staged with its receipt line, one file a rule edits and
+    /// two it creates: the steps are plan, edited, first birth, second birth,
+    /// receipt.
+    fn staged_with_rules(
+        dir: &Path,
+        root: &WorkspaceRoot,
+        edited: &Path,
+        births: [&Path; 2],
+    ) -> (StagedCommit, Vec<StagedReplace>, Vec<StagedCreate>) {
+        fs::write(dir.join(content_rel()), PLAN_S0).unwrap();
+        let vb = validated(Some(receipt_append()));
+        let plan = stage_batch(
+            root,
+            &content_rel(),
+            Some(&receipt_rel()),
+            &vb,
+            PLAN_S0.as_bytes(),
+            &candidate(&vb),
+        )
+        .unwrap();
+        let text = model::candidate_of_batch("rule.md", &set_validated("set by a rule"));
+        let replace = stage_replace(root, edited, SET_S0.as_bytes(), &text).unwrap();
+        let creates = births.map(|rel| stage_create(root, rel, &text).unwrap());
+        (plan, vec![replace], creates.into())
+    }
+
+    /// Another writer saves one file of the write after it was renamed, and a
+    /// later birth then finds its path taken: the save stands, whichever file
+    /// it is on, and every other file is back at its pre-image.
+    #[test]
+    fn a_write_with_rule_files_rolls_back_over_no_save() {
+        for saved in 0..3 {
+            let (dir, root, rels) = set_workspace();
+            let births = [Path::new("notes/d2/a.md"), Path::new("notes/d3/b.md")];
+            let (plan, replaces, creates) = staged_with_rules(dir.path(), &root, &rels[0], births);
+            let files = [content_rel(), rels[0].clone(), births[0].to_path_buf()];
+            let taken = dir.path().join(births[1]);
+
+            let err = plan
+                .commit_with_stepped(replaces, creates, |step| {
+                    if step == 3 {
+                        fs::write(dir.path().join(&files[saved]), OUTSIDE).unwrap();
+                        fs::write(&taken, OUTSIDE).unwrap();
+                    }
+                })
+                .expect_err("a taken birth refuses the write");
+
+            for (i, pre_image) in [Some(PLAN_S0), Some(SET_S0), None].into_iter().enumerate() {
+                let want = if i == saved { Some(OUTSIDE) } else { pre_image };
+                assert_eq!(
+                    fs::read_to_string(dir.path().join(&files[i]))
+                        .ok()
+                        .as_deref(),
+                    want,
+                    "{} after a save on {}",
+                    files[i].display(),
+                    files[saved].display()
+                );
+            }
+            assert_eq!(fs::read_to_string(&taken).unwrap(), OUTSIDE);
+            assert_eq!(
+                fs::read_to_string(dir.path().join(receipt_rel())).unwrap(),
+                RECEIPT_OLD
+            );
+            assert!(is_write_conflict(&err), "typed write-conflict, got {err:?}");
+        }
+    }
+
+    /// Another writer appends to the receipt file after the content rename,
+    /// for a plain write and for one with rule files: the line stands, the
+    /// write refuses, and every file is back.
+    #[test]
+    fn a_write_keeps_a_receipt_line_appended_after_its_content_rename() {
+        for with_rules in [false, true] {
+            let (dir, root, rels) = set_workspace();
+            let births = [Path::new("notes/d2/a.md"), Path::new("notes/d3/b.md")];
+            let (plan, mut replaces, mut creates) =
+                staged_with_rules(dir.path(), &root, &rels[0], births);
+            if !with_rules {
+                replaces.clear();
+                creates.clear();
+            }
+            let last = 1 + replaces.len() + creates.len();
+            let receipt = dir.path().join(receipt_rel());
+            let appended = format!("{RECEIPT_OLD}another writer's line\n");
+
+            let result = plan.commit_with_stepped(replaces, creates, |step| {
+                if step == last {
+                    fs::write(&receipt, &appended).unwrap();
+                }
+            });
+
+            assert_eq!(
+                fs::read_to_string(&receipt).unwrap(),
+                appended,
+                "the other writer's line stands, rules: {with_rules}"
+            );
+            let err = result.expect_err("a receipt file that moved refuses the write");
+            assert!(is_write_conflict(&err), "typed write-conflict, got {err:?}");
+            assert_eq!(
+                fs::read_to_string(dir.path().join(content_rel())).unwrap(),
+                PLAN_S0
+            );
+            assert_eq!(
+                fs::read_to_string(dir.path().join(&rels[0])).unwrap(),
+                SET_S0
+            );
+            for rel in births {
+                assert!(!dir.path().join(rel).exists(), "{} is gone", rel.display());
+            }
+        }
     }
 
     /// SET GATE 5: the seam contract refuses fail-loud before any byte —

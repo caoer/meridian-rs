@@ -1825,24 +1825,19 @@ fn splice_commit_only_lock(
         let mut guard = staged.take().expect("non-dry splice staged content");
         // Atomic rename of pre-staged+fsynced temp file(s): primary target,
         // then secondary members, then secondary births, then receipt LAST.
-        if staged_members.is_empty() && staged_births.is_empty() {
-            guard
-                .take()
-                .expect("staged commit present")
-                .commit()
-                .map_err(|e| commit_io_to_wire(&e, &args.path))?;
-        } else {
-            commit_staged_with_secondary(
-                root,
-                &guard.take().expect("staged commit present"),
-                &doc,
-                &args.path,
-                staged_members,
-                &mw_entries,
-                staged_births,
-                &mw.births,
-            )?;
+        let mut births = Vec::with_capacity(staged_births.len());
+        for (staged_birth, (path, candidate)) in staged_births.into_iter().zip(&mw.births) {
+            births.push(match staged_birth {
+                Some(staged_birth) => staged_birth,
+                None => fs::stage_create(root, FsPath::new(&path.0), candidate)
+                    .map_err(|e| commit_io_to_wire(&e, path))?,
+            });
         }
+        guard
+            .take()
+            .expect("staged commit present")
+            .commit_with(staged_members, births)
+            .map_err(|e| commit_io_to_wire(&e, &args.path))?;
 
         // Overlay written leaf(s) and fold `root_after` (~21 µs), assembling
         // one ordered Delta frame matching `commit_set`'s exact order:
@@ -1957,80 +1952,6 @@ fn still_as_loaded(
     }
     let conflict = fs::write_conflict(FsPath::new(&path.0));
     Err(commit_io_to_wire(&conflict, path))
-}
-
-/// Commit a pre-staged primary target plus secondary middleware member edits
-/// (`StagedReplace`) and births (`StagedCreate` or `fs::create_file`) under
-/// the commit lock, renaming the optional receipt LAST. Every pre-image was
-/// verified before the first rename; if a mid-sequence OS rename fails,
-/// already-renamed files are restored from held in-memory pre-images and
-/// already-born files are unlinked (matching `fs::apply_set`'s rollback law).
-#[allow(clippy::too_many_arguments)]
-fn commit_staged_with_secondary(
-    root: &fs::WorkspaceRoot,
-    primary: &fs::StagedCommit,
-    primary_before: &model::Document,
-    primary_path: &Path,
-    staged_members: Vec<fs::StagedReplace>,
-    mw_entries: &[SetEntryState],
-    staged_births: Vec<Option<fs::StagedCreate>>,
-    mw_births: &[(Path, model::CandidateDocument)],
-) -> Result<(), Box<ErrorBody>> {
-    if let Err(err) = primary.verify_pre_images() {
-        primary.discard();
-        return Err(commit_io_to_wire(&err, primary_path));
-    }
-    if let Err(err) = primary.rename_content() {
-        primary.discard();
-        return Err(commit_io_to_wire(&err, primary_path));
-    }
-
-    for (committed_members, (staged_member, entry)) in
-        staged_members.into_iter().zip(mw_entries).enumerate()
-    {
-        if let Err(err) = staged_member.commit() {
-            for prev in mw_entries[..committed_members].iter().rev() {
-                let _ = fs::replace_bytes(root, FsPath::new(&prev.path.0), prev.doc.raw.as_bytes());
-            }
-            let _ = fs::replace_bytes(
-                root,
-                FsPath::new(&primary_path.0),
-                primary_before.raw.as_bytes(),
-            );
-            primary.discard();
-            return Err(commit_io_to_wire(&err, &entry.path));
-        }
-    }
-
-    for (committed_births, (staged_birth, (birth_path, candidate))) in
-        staged_births.into_iter().zip(mw_births).enumerate()
-    {
-        let land_res = match staged_birth {
-            Some(sc) => sc.commit(),
-            None => fs::create_file(root, FsPath::new(&birth_path.0), candidate),
-        };
-        if let Err(err) = land_res {
-            for (prev_birth, _) in mw_births[..committed_births].iter().rev() {
-                let _ = std::fs::remove_file(root.0.join(&prev_birth.0));
-            }
-            for prev in mw_entries.iter().rev() {
-                let _ = fs::replace_bytes(root, FsPath::new(&prev.path.0), prev.doc.raw.as_bytes());
-            }
-            let _ = fs::replace_bytes(
-                root,
-                FsPath::new(&primary_path.0),
-                primary_before.raw.as_bytes(),
-            );
-            primary.discard();
-            return Err(commit_io_to_wire(&err, birth_path));
-        }
-    }
-
-    if let Err(err) = primary.rename_receipt() {
-        primary.discard();
-        return Err(commit_io_to_wire(&err, primary_path));
-    }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
