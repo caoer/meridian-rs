@@ -14406,6 +14406,8 @@ mod engine_tests {
 
     #[test]
     fn an_edit_taken_while_the_first_sweep_runs_is_not_lost() {
+        // Bounds a hang, not a slow host.
+        const WAIT: Duration = Duration::from_secs(60);
         let dir = tempfile::tempdir().unwrap();
         let ws = dir.path().join("ws");
         fs::create_dir_all(&ws).unwrap();
@@ -14423,14 +14425,13 @@ mod engine_tests {
         *reg.pause_in_floor_sweep.lock().unwrap() =
             Some((canonical.clone(), arrived_tx, release_rx));
         let (r, w) = (Arc::clone(&reg), canonical.clone());
-        let first =
-            std::thread::spawn(move || r.currency_refresh(&w, DOOR_COOKIE_TIMEOUT).unwrap());
-        arrived.recv_timeout(Duration::from_secs(5)).unwrap();
+        let first = std::thread::spawn(move || r.currency_refresh(&w, WAIT).unwrap());
+        arrived.recv_timeout(WAIT).unwrap();
 
         fs::write(canonical.join("a.md"), "# A version two\n").unwrap();
         let feed = reg.live_feed(&canonical).unwrap();
         assert_eq!(
-            feed.cookie_barrier(&canonical, DOOR_COOKIE_TIMEOUT),
+            feed.cookie_barrier(&canonical, WAIT),
             feed::CookieOutcome::Seen
         );
         drop(reg.domain_cache(&canonical));
@@ -14440,7 +14441,7 @@ mod engine_tests {
         for i in 3..=12 {
             fs::write(canonical.join("a.md"), format!("# A version {i}\n")).unwrap();
             assert_eq!(
-                feed.cookie_barrier(&canonical, DOOR_COOKIE_TIMEOUT),
+                feed.cookie_barrier(&canonical, WAIT),
                 feed::CookieOutcome::Seen
             );
             drop(reg.domain_cache(&canonical));
@@ -14457,7 +14458,7 @@ mod engine_tests {
             "a first sweep whose concurrent edit was taken must not vouch its pre-edit root"
         );
         let (second_root, vouched_second) = reg
-            .currency_refresh(&canonical, DOOR_COOKIE_TIMEOUT)
+            .currency_refresh(&canonical, WAIT)
             .unwrap();
         assert!(
             !vouched_second,
@@ -14468,7 +14469,7 @@ mod engine_tests {
             "after the first sweep, the next refresh must serve the new bytes"
         );
         let (third_root, vouched_third) = reg
-            .currency_refresh(&canonical, DOOR_COOKIE_TIMEOUT)
+            .currency_refresh(&canonical, WAIT)
             .unwrap();
         assert!(
             vouched_third,

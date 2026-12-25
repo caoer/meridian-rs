@@ -1359,7 +1359,10 @@ fn files_admitted_by_a_removed_config_name_it_as_the_cause() {
 /// path the old rules kept out is a birth right after it.
 #[test]
 fn a_birth_after_a_scope_that_moved_alone_is_told_by_name() {
-    let world = World::new(false);
+    let mut world = World::new(false);
+    // A cycle that runs out of it has not proven its read, and the birth is
+    // then told as a count.
+    world.ring.probe_budget = Duration::from_secs(60);
     std::fs::remove_dir_all(world.root.0.join("drafts")).unwrap();
     let config = world.root.0.join(fs::domain::CONFIG_FILE_NAME);
     std::fs::write(&config, "ignore:\n  - \"drafts/**\"\n").unwrap();
