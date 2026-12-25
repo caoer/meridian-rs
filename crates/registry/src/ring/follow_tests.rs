@@ -1085,12 +1085,11 @@ fn a_run_commit_leaves_no_older_leaf_over_a_newer_write() {
                     None => std::fs::remove_file(path).unwrap(),
                 }
                 let mut memo = cache.lock().unwrap();
-                match absorb {
-                    Absorb::Observation => drop(memo.root(&world.root).unwrap()),
-                    _ => {
-                        let pending = crate::feed::Pending::Paths(vec!["a.md".into()]);
-                        crate::feed::apply(&world.root, &mut memo, pending);
-                    }
+                if matches!(absorb, Absorb::Observation) {
+                    memo.root(&world.root).unwrap();
+                } else {
+                    let pending = crate::feed::Pending::Paths(vec!["a.md".into()]);
+                    crate::feed::apply(&world.root, &mut memo, pending);
                 }
             });
             let disk = fs::domain_snapshot(&world.root).unwrap().1;
