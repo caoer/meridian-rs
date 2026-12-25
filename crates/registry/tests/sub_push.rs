@@ -1390,16 +1390,16 @@ fn push_loop_reports_served_so_ring_shrinks_back_to_ring_bound() {
     // Sequence 1 must now be evicted: resuming at seq 1 returns `root_unknown`.
     let mut resumer = Conn::open(server.socket_path());
     assert_eq!(resumer.hello(&ws)["ok"], json!(true));
-    let resumed = resumer.sub_at(&instance, 1);
+    let ack = resumer.sub_at(&instance, 1);
     assert_eq!(
-        resumed["ok"],
+        ack["ok"],
         json!(false),
-        "seq 1 must be evicted once the live subscriber was served past RING_BOUND: {resumed}"
+        "seq 1 must be evicted once the live subscriber was served past RING_BOUND: {ack}"
     );
-    assert_eq!(resumed["error"]["code"], json!("root_unknown"), "{resumed}");
+    assert_eq!(ack["error"]["code"], json!("root_unknown"), "{ack}");
     // R1 row 8: OutsideHistory directs clients to re-subscribe without a cursor
     // and re-read what they hold, never to diff-by-root.
-    let msg = resumed["error"]["message"].as_str().unwrap_or("");
+    let msg = ack["error"]["message"].as_str().unwrap_or("");
     assert!(
         msg.contains("re-subscribe without a cursor") && !msg.contains("diff-by-root"),
         "OutsideHistory message must direct re-subscribe without cursor: {msg:?}"

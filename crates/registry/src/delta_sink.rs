@@ -218,7 +218,7 @@ impl DeltaSink for RingSink<'_> {
         };
         let root_before = Root(facts.root_before.0.clone());
         let plane = DoorPlane::new(self.registry, root, ring, cache);
-        if ring.has_debt() {
+        if ring.has_untold() || ring.has_debt() {
             let mut pre = vec![(facts.page, facts.before.raw.as_bytes())];
             if let (Some(rp), Some(before)) = (facts.receipt_path, facts.receipt_before) {
                 pre.push((rp, before.raw.as_bytes()));

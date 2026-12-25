@@ -139,6 +139,10 @@ pub struct WorkspaceRing {
     pause_before_late_read: Mutex<Option<PauseGate>>,
     #[cfg(test)]
     pause_before_read_again: Mutex<Option<PauseGate>>,
+    /// Test-only pause gate for lagging debt absorb: announces itself after
+    /// `behind.read` and parks before taking `state_to_push()`. One-shot.
+    #[cfg(test)]
+    pause_before_debt_absorb: Mutex<Option<PauseGate>>,
     /// Test-only pause gate for a write door: the next
     /// [`DoorPlane::observe`] announces itself after its observation and
     /// parks before the settle step. One-shot.
@@ -373,6 +377,8 @@ impl WorkspaceRing {
             pause_before_late_read: Mutex::new(None),
             #[cfg(test)]
             pause_before_read_again: Mutex::new(None),
+            #[cfg(test)]
+            pause_before_debt_absorb: Mutex::new(None),
             #[cfg(test)]
             pause_after_door_observation: Mutex::new(None),
             #[cfg(test)]
@@ -1423,8 +1429,13 @@ impl WorkspaceRing {
                 for hole in holes.iter_mut().filter(|hole| hole.seq > seq) {
                     Arc::make_mut(&mut hole.step).rebase(&step, &minted, new_ver);
                 }
+                let later_steps: Vec<Arc<Step>> = holes
+                    .iter()
+                    .filter(|hole| hole.seq > seq)
+                    .map(|hole| Arc::clone(&hole.step))
+                    .collect();
                 let (filled, retired) =
-                    wire_serve::watch::fill(ring, watch, seq, &step, minted, new_ver);
+                    wire_serve::watch::fill(ring, watch, seq, &step, minted, new_ver, &later_steps);
                 told |= filled;
                 let ours = holes.front().is_some_and(|hole| hole.seq == seq);
                 let hole = if ours { holes.pop_front() } else { None };
@@ -1453,22 +1464,42 @@ impl WorkspaceRing {
             } else {
                 Vec::new()
             };
-            let mut per_path_effects: Vec<(String, Vec<wire::EffectEnvelope>)> = Vec::new();
+            let mut debt_pairs = Vec::with_capacity(debt_handles.len());
             for (path, before_handle) in &debt_handles {
                 let before = match before_handle.pin_bytes(path) {
                     Ok(Some(b)) => b.bytes().to_vec(),
-                    _ => continue,
+                    Ok(None) => continue,
+                    Err(e) => {
+                        timing::say!(
+                            "registry: drain debt before pin_bytes failed for {path}: {e}"
+                        );
+                        continue;
+                    }
                 };
                 let after = match bodies.pin_bytes(path) {
                     Ok(Some(b)) => b.bytes().to_vec(),
-                    _ => continue,
+                    Ok(None) => continue,
+                    Err(e) => {
+                        timing::say!("registry: drain debt after pin_bytes failed for {path}: {e}");
+                        continue;
+                    }
                 };
-                let effects = wire_serve::watch::settle_debt_effects(
-                    ws_root,
-                    &[(path.clone(), before, after)],
-                );
-                per_path_effects.push((path.clone(), effects));
+                debt_pairs.push((path.clone(), before, after));
             }
+            let per_path_effects =
+                wire_serve::watch::settle_debt_effects_by_path(ws_root, &debt_pairs);
+            let needs_frame = per_path_effects.iter().any(|(_, envs)| !envs.is_empty());
+            #[cfg(test)]
+            park(&self.pause_before_debt_absorb);
+            // P0: emitting a debt frame calls `allocate_seq` + `advance`, which
+            // MUST hold `.meridian/write.lock` so it never races a concurrent
+            // write door's `allocate -> record` window or `settle_step::publish`.
+            let debt_flock = if needs_frame && !flocked {
+                fs::WriteLock::acquire_within(ws_root, DETECT_CADENCE).ok()
+            } else {
+                None
+            };
+            let can_emit_frame = flocked || debt_flock.is_some();
             let retired = {
                 let mut state = self.state_to_push();
                 let mut debt_retired = wire_serve::watch::Retired::default();
@@ -1476,11 +1507,10 @@ impl WorkspaceRing {
                     let mut owed_paths = Vec::new();
                     let mut effects = Vec::new();
                     for (path, envs) in per_path_effects {
-                        if !state
-                            .watch
-                            .debt_handles(std::slice::from_ref(&path))
-                            .is_empty()
-                        {
+                        if !envs.is_empty() && !can_emit_frame {
+                            continue;
+                        }
+                        if state.watch.is_matching_debt(&path, &bodies) {
                             owed_paths.push(path);
                             effects.extend(envs);
                         }
@@ -1510,6 +1540,7 @@ impl WorkspaceRing {
                 let absorbed_retired = state.watch.absorb(bodies);
                 (debt_retired, absorbed_retired, debt_handles)
             };
+            drop(debt_flock);
             drop(retired);
         }
         told
@@ -1785,7 +1816,7 @@ impl WorkspaceRing {
         ws_root: &fs::WorkspaceRoot,
         evidence: Follow,
         written: Vec<(String, Vec<u8>)>,
-        pre_commit: BTreeMap<String, Vec<u8>>,
+        pre_commit: &BTreeMap<String, Vec<u8>>,
         frame: &mut DeltaFrame,
     ) {
         let (since, onto) = (
@@ -1808,66 +1839,29 @@ impl WorkspaceRing {
             }
             Follow::Journal(_) | Follow::Whole(_) => None,
         };
-        let written_prepared =
-            wire_serve::watch::prepare_bodies(ws_root, self.retention.as_ref(), written);
-        // R1 row 2: settle any hook debt on paths this commit is absorbing,
-        // using the door's pre-commit bytes (off `ring.state` lock) so the hook
-        // sees the outside change under the commit and never the door's edit.
-        let debt_handles = if self.has_debt() {
-            let mut moved_paths: Vec<String> = frame
-                .delta
-                .files
-                .iter()
-                .map(|file| file.path.0.clone())
-                .collect();
-            if let Some((Ok(ref moved), _)) = evidence {
-                for path in moved.keys() {
-                    if !moved_paths.contains(path) {
-                        moved_paths.push(path.clone());
-                    }
-                }
-            }
-            self.state().watch.debt_handles(&moved_paths)
+        let journal_moved = evidence.as_ref().and_then(|(moved, _)| moved.as_ref().ok());
+        let (at_before_peek, debt_handles) = self.peek_record_debt(&since, frame, journal_moved);
+        let written_prepared = if at_before_peek && evidence.is_some() && !written.is_empty() {
+            wire_serve::watch::prepare_bodies(ws_root, self.retention.as_ref(), written)
         } else {
-            Vec::new()
+            fs::PreparedBaseline::default()
         };
-        let mut per_path_effects: Vec<(String, Vec<wire::EffectEnvelope>)> = Vec::new();
-        for (path, before_handle) in &debt_handles {
-            let before = match before_handle.pin_bytes(path) {
-                Ok(Some(b)) => b.bytes().to_vec(),
-                _ => continue,
-            };
-            let after = if let Some(bytes) = pre_commit.get(path) {
-                bytes.clone()
-            } else if let Ok(Some(body)) = written_prepared.pin_bytes(path) {
-                body.bytes().to_vec()
-            } else {
-                continue;
-            };
-            let effects =
-                wire_serve::watch::settle_debt_effects(ws_root, &[(path.clone(), before, after)]);
-            per_path_effects.push((path.clone(), effects));
-        }
+        // R1 row 2 / P1 #1: settle any hook debt on paths this commit is
+        // absorbing ONLY against the door's pre-commit bytes (never falling
+        // back to `written_prepared`, which are the door's own post-commit
+        // bytes), running hooks off `ring.state` with a single `ArmedBatch`.
+        let (per_path_effects, clear_without_effects) =
+            evaluate_record_debt(ws_root, &debt_handles, pre_commit);
         let retired = {
             let mut state = self.state_to_push();
             let at_before = state.watch.root() == Some(&since);
-            let mut debt_retired = wire_serve::watch::Retired::default();
-            if !per_path_effects.is_empty() {
-                let mut owed = Vec::new();
-                for (path, envs) in per_path_effects {
-                    if !state
-                        .watch
-                        .debt_handles(std::slice::from_ref(&path))
-                        .is_empty()
-                    {
-                        owed.push(path);
-                        frame.effects.extend(envs);
-                    }
-                }
-                if !owed.is_empty() {
-                    debt_retired = state.watch.clear_debt(owed.iter().map(String::as_str));
-                }
-            }
+            let debt_retired = apply_record_debt(
+                &mut state,
+                at_before,
+                per_path_effects,
+                clear_without_effects,
+                frame,
+            );
             state.ring.advance(frame.clone());
             let follow_retired = at_before.then(|| match evidence {
                 Some((moved, scope)) => {
@@ -1881,6 +1875,36 @@ impl WorkspaceRing {
             (debt_retired, follow_retired, debt_handles)
         };
         drop(retired);
+    }
+
+    fn peek_record_debt(
+        &self,
+        since: &Root,
+        frame: &DeltaFrame,
+        journal_moved: Option<&BTreeMap<String, Option<[u8; 32]>>>,
+    ) -> (bool, Vec<(String, fs::PreparedBaseline)>) {
+        let state = self.state();
+        let at_before_peek = state.watch.root() == Some(since);
+        let debt_handles = if state.watch.has_debt() {
+            let mut moved_paths: Vec<String> = frame
+                .delta
+                .files
+                .iter()
+                .map(|file| file.path.0.clone())
+                .collect();
+            if let Some(moved) = journal_moved {
+                for path in moved.keys() {
+                    if !moved_paths.contains(path) {
+                        moved_paths.push(path.clone());
+                    }
+                }
+            }
+            moved_paths.retain(|path| !state.holes.iter().any(|hole| hole.step.moves_path(path)));
+            state.watch.debt_handles(&moved_paths)
+        } else {
+            Vec::new()
+        };
+        (at_before_peek, debt_handles)
     }
 
     /// The flock-held step: classify the memo's observation `seen` against the
@@ -2619,7 +2643,7 @@ impl wire_serve::seq::SeqSink for DoorPlane<'_> {
                 self.ws_root,
                 evidence,
                 written_owned,
-                pre_commit,
+                &pre_commit,
                 &mut frame,
             );
         })
@@ -2630,12 +2654,84 @@ impl wire_serve::seq::SeqSink for DoorPlane<'_> {
     }
 
     fn pre_commit(&self, files: &[(&str, &[u8])]) {
-        if self.ring.has_untold() {
+        let untold = self.ring.has_untold();
+        let debt = self.ring.has_debt();
+        if untold {
             self.ring.hand_pre_commit(self.ws_root, files);
         }
-        if self.ring.has_debt() {
+        // Record pre-commit bytes whenever either a hole is open (it may fill
+        // into `watch.debt` before `record`) or debt is already open (P1 #1).
+        if untold || debt {
             self.record_pre_commit_for_debt(files);
         }
+    }
+}
+
+/// Evaluate hook debt for a committing door using only its pre-commit bytes
+/// (P1 #1: never fall back to post-commit bytes) and a single `ArmedBatch`
+/// (P2 #3). Returns `(per_path_effects, clear_without_effects)`.
+fn evaluate_record_debt(
+    ws_root: &fs::WorkspaceRoot,
+    debt_handles: &[(String, fs::PreparedBaseline)],
+    pre_commit: &BTreeMap<String, Vec<u8>>,
+) -> (Vec<(String, Vec<wire::EffectEnvelope>)>, Vec<String>) {
+    let mut debt_pairs = Vec::with_capacity(debt_handles.len());
+    let mut clear_without_effects = Vec::new();
+    for (path, before_handle) in debt_handles {
+        let Some(after) = pre_commit.get(path) else {
+            clear_without_effects.push(path.clone());
+            continue;
+        };
+        match before_handle.pin_bytes(path) {
+            Ok(Some(b)) => {
+                debt_pairs.push((path.clone(), b.bytes().to_vec(), after.clone()));
+            }
+            Ok(None) => {
+                clear_without_effects.push(path.clone());
+            }
+            Err(e) => {
+                timing::say!("registry: record debt before pin_bytes failed for {path}: {e}");
+                clear_without_effects.push(path.clone());
+            }
+        }
+    }
+    let per_path_effects = wire_serve::watch::settle_debt_effects_by_path(ws_root, &debt_pairs);
+    (per_path_effects, clear_without_effects)
+}
+
+fn apply_record_debt(
+    state: &mut RingState,
+    at_before: bool,
+    per_path_effects: Vec<(String, Vec<wire::EffectEnvelope>)>,
+    clear_without_effects: Vec<String>,
+    frame: &mut DeltaFrame,
+) -> wire_serve::watch::Retired {
+    if per_path_effects.is_empty() && clear_without_effects.is_empty() {
+        return wire_serve::watch::Retired::default();
+    }
+    let mut owed = Vec::new();
+    for (path, envs) in per_path_effects {
+        if !state.holes.iter().any(|hole| hole.step.moves_path(&path))
+            && !state
+                .watch
+                .debt_handles(std::slice::from_ref(&path))
+                .is_empty()
+        {
+            owed.push(path);
+            frame.effects.extend(envs);
+        }
+    }
+    if at_before {
+        for path in clear_without_effects {
+            if !state.holes.iter().any(|hole| hole.step.moves_path(&path)) {
+                owed.push(path);
+            }
+        }
+    }
+    if owed.is_empty() {
+        wire_serve::watch::Retired::default()
+    } else {
+        state.watch.clear_debt(owed.iter().map(String::as_str))
     }
 }
 

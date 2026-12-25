@@ -154,6 +154,12 @@ impl Step {
         &self.scope
     }
 
+    /// Does this step move `path`?
+    #[must_use]
+    pub fn moves_path(&self, path: &str) -> bool {
+        self.moved.contains_key(path)
+    }
+
     /// Does `watch` still stand where this step starts?
     #[must_use]
     pub fn starts_at(&self, watch: &WatchState) -> bool {
@@ -563,13 +569,26 @@ impl WatchState {
         Retired(vec![retired])
     }
 
-    /// Take the bodies that are the lagging members' at the watch root.
+    /// Take the bodies that are the lagging members' at the watch root,
+    /// skipping any path that still carries unsettled hook debt so skipped,
+    /// flock-busy, or errored debt remains lagging in `self.behind` for retry
+    /// (P1 #3, P1 #5, P0 flock-busy).
     pub fn absorb(&mut self, bodies: fs::PreparedBaseline) -> Retired {
-        let (bodies, rest) = bodies.split_matching(&self.behind);
+        let (bodies, rest) = if self.debt.is_empty() {
+            bodies.split_matching(&self.behind)
+        } else {
+            let eligible: BTreeMap<String, [u8; 32]> = self
+                .behind
+                .iter()
+                .filter(|(path, _)| !self.debt.contains_key(*path))
+                .map(|(path, leaf)| (path.clone(), *leaf))
+                .collect();
+            bodies.split_matching(&eligible)
+        };
         let absorbed: Vec<String> = self
             .behind
             .keys()
-            .filter(|path| bodies.identity(path).is_some())
+            .filter(|path| !self.debt.contains_key(*path) && bodies.identity(path).is_some())
             .cloned()
             .collect();
         let retired = self.watcher.advance(bodies, &[]);
@@ -624,6 +643,17 @@ impl WatchState {
             })
             .map(|(path, held)| (path.clone(), held.clone()))
             .collect()
+    }
+
+    /// Does `path` still carry hook debt whose lagging leaf at `watch.root`
+    /// matches `bodies`?
+    #[must_use]
+    pub fn is_matching_debt(&self, path: &str, bodies: &fs::PreparedBaseline) -> bool {
+        self.debt.contains_key(path)
+            && self
+                .behind
+                .get(path)
+                .is_some_and(|leaf| bodies.identity(path).map(|body| body.digest) == Some(*leaf))
     }
 
     /// Clear settled debt paths, returning their retired handles to drop off lock.
@@ -1217,34 +1247,36 @@ impl Late {
 }
 
 /// Run the armed hooks for settled debt pairs `(path, before, after)` with no
-/// actor (§7.1). Pairs whose bytes are equal cancel out and emit nothing.
+/// actor (§7.1) using a single [`ArmedBatch`], returning `(path, effects)` per
+/// evaluated pair (including empty effects when hooks are unarmed or `before == after`
+/// so callers know the path was evaluated and its debt may be cleared).
 #[must_use]
-pub fn settle_debt_effects(
+pub fn settle_debt_effects_by_path(
     ws_root: &fs::WorkspaceRoot,
     pairs: &[(String, Vec<u8>, Vec<u8>)],
-) -> Vec<wire::EffectEnvelope> {
+) -> Vec<(String, Vec<wire::EffectEnvelope>)> {
     if pairs.is_empty() {
         return Vec::new();
     }
     let mut batch = crate::armed_disk::ArmedBatch::new(ws_root);
-    if batch.never_armed() {
-        return Vec::new();
-    }
-    let mut effects = Vec::new();
+    let armed = !batch.never_armed();
+    let mut out = Vec::with_capacity(pairs.len());
     for (path, before, after) in pairs {
-        if before == after {
-            continue;
-        }
-        effects.extend(crate::reaction::feed_landed_change_with_batch_bytes(
-            &mut batch,
-            path,
-            before,
-            after,
-            policy::ChangeOp::Splice,
-            None,
-        ));
+        let effects = if armed && before != after {
+            crate::reaction::feed_landed_change_with_batch_bytes(
+                &mut batch,
+                path,
+                before,
+                after,
+                policy::ChangeOp::Splice,
+                None,
+            )
+        } else {
+            Vec::new()
+        };
+        out.push((path.clone(), effects));
     }
-    effects
+    out
 }
 
 fn mint(
@@ -1315,8 +1347,15 @@ pub fn publish(
 
 /// Number `step` at the ring's tip, move the watch root over it and leave its
 /// frame to [`fill`]. The caller holds what [`publish`]'s does.
+///
+/// Ownership of any hook debt on `step.moved` transfers into `step.held`, so
+/// `watch.debt` is cleared for those paths to preserve single-owner debt
+/// accounting (P1 #2).
 pub fn reserve(ring: &mut RootRing, watch: &mut WatchState, step: &Step) -> (u64, Retired) {
-    let retired = watch.take(step, fs::PreparedBaseline::default());
+    let mut retired = watch.clear_debt(step.moved.keys().map(String::as_str));
+    retired
+        .0
+        .extend(watch.take(step, fs::PreparedBaseline::default()).0);
     let seq = ring.reserve(step.root_before.clone(), step.root_after.clone());
     (seq, retired)
 }
@@ -1336,6 +1375,9 @@ pub fn skip(ring: &mut RootRing, watch: &mut WatchState, step: &Step) -> (u64, R
 /// Tell a numbered step in its place. `false` when that place is past the
 /// ring's history. No flock is needed: the order was fixed by [`reserve`].
 /// `new_ver`: the body version stamped on every rebased step and watch entry.
+/// `later_steps`: open holes after `seq`; unfed paths already owned by a later
+/// open hole stay on that hole's `step.held` instead of re-entering `watch.debt`
+/// (P1 #2), and evicted/skipped fills (`!told`) record no debt (P2 #2).
 pub fn fill(
     ring: &mut RootRing,
     watch: &mut WatchState,
@@ -1343,6 +1385,7 @@ pub fn fill(
     step: &Step,
     minted: Minted,
     new_ver: u64,
+    later_steps: &[std::sync::Arc<Step>],
 ) -> (bool, Retired) {
     let Minted {
         payload,
@@ -1353,15 +1396,19 @@ pub fn fill(
     let mut retired = watch.clear_debt(
         step.moved
             .keys()
-            .filter(|path| !unfed.contains(*path))
+            .filter(|path| !told || !unfed.contains(*path))
             .map(String::as_str),
     );
-    for path in &unfed {
-        if !watch.debt.contains_key(path) {
-            let mut single = fs::PreparedBaseline::default();
-            single.share(&step.held, path);
-            if single.identity(path).is_some() {
-                watch.debt.insert(path.clone(), single);
+    if told {
+        for path in &unfed {
+            if !later_steps.iter().any(|later| later.moves_path(path))
+                && !watch.debt.contains_key(path)
+            {
+                let mut single = fs::PreparedBaseline::default();
+                single.share(&step.held, path);
+                if single.identity(path).is_some() {
+                    watch.debt.insert(path.clone(), single);
+                }
             }
         }
     }
@@ -2090,7 +2137,7 @@ mod tests {
         let minted = late.mint(&root, &step1, &since);
         let new_ver = watch.bump_ver();
         step2.rebase(&step1, &minted, new_ver);
-        let (_, retired) = fill(&mut ring, &mut watch, seq1, &step1, minted, new_ver);
+        let (_, retired) = fill(&mut ring, &mut watch, seq1, &step1, minted, new_ver, &[]);
         drop(retired);
 
         assert_eq!(

@@ -56,7 +56,7 @@ struct World {
     root: fs::WorkspaceRoot,
     registry: crate::Registry,
     ring: Arc<WorkspaceRing>,
-    _sub: Option<SubGuard>,
+    sub: Option<SubGuard>,
     whole: bool,
     files: BTreeMap<String, u32>,
     born: usize,
@@ -95,7 +95,7 @@ impl World {
         let root = fs::WorkspaceRoot(std::fs::canonicalize(ws).unwrap());
         let mut world = World {
             ring: Arc::new(WorkspaceRing::new(&root)),
-            _sub: None,
+            sub: None,
             _dir: dir,
             root,
             registry,
@@ -115,9 +115,9 @@ impl World {
     /// A new epoch: the subscriber left and another arrives, unprimed.
     fn fresh_ring(&mut self) {
         self.journal_follows += self.ring.journal_follows.load(Ordering::SeqCst);
-        self._sub = None;
+        let _ = self.sub.take();
         self.ring = Arc::new(WorkspaceRing::new(&self.root));
-        self._sub = Some(self.ring.subscribe());
+        self.sub = Some(self.ring.subscribe());
         self.ring.follow_whole.store(self.whole, Ordering::SeqCst);
         self.delivered = 0;
     }
@@ -125,8 +125,16 @@ impl World {
     /// Drop the live subscriber and clear the redial grace so `read_through()`
     /// is `None` (nobody reads).
     fn unsubscribe(&mut self) {
-        self._sub = None;
+        let _ = self.sub.take();
         self.ring.handover.lock().unwrap().last_unsubscribed = None;
+    }
+
+    /// Replace `probe_budget` on the sole `Arc<WorkspaceRing>` by briefly
+    /// dropping and re-acquiring the test's subscriber guard.
+    fn set_probe_budget(&mut self, budget: Duration) {
+        let _ = self.sub.take();
+        Arc::get_mut(&mut self.ring).unwrap().probe_budget = budget;
+        self.sub = Some(self.ring.subscribe());
     }
 
     /// One write door call, as the server's arms make it: the workspace
@@ -1375,7 +1383,7 @@ fn a_birth_after_a_scope_that_moved_alone_is_told_by_name() {
     let mut world = World::new(false);
     // A cycle that runs out of it has not proven its read, and the birth is
     // then told as a count.
-    world.ring.probe_budget = Duration::from_secs(60);
+    world.set_probe_budget(Duration::from_secs(60));
     std::fs::remove_dir_all(world.root.0.join("drafts")).unwrap();
     let config = world.root.0.join(fs::domain::CONFIG_FILE_NAME);
     std::fs::write(&config, "ignore:\n  - \"drafts/**\"\n").unwrap();

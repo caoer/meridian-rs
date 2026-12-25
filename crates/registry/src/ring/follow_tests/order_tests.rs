@@ -1115,3 +1115,228 @@ fn settle_behind_an_open_hole_does_not_fire_a_hook_twice() {
         "second step behind an open hole must rebase cleanly and never double-fire"
     );
 }
+
+/// PR #657 review P0: unlocked `drain_counted` settling hook debt must hold
+/// `.meridian/write.lock` before calling `allocate_seq` + `advance`, so it
+/// never pushes a seq past a concurrent write door's `allocate -> record`
+/// window or moves `ring.seq()` backwards.
+#[test]
+fn drain_debt_settlement_does_not_race_write_door_allocate_record() {
+    let mut world = World::new(false);
+    let (_root, seq) = numbered_review(&mut world);
+    let path = world.root.0.join(THEIRS);
+    let numbered = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, "").unwrap();
+    for _ in 0..=LATE_WAITS {
+        world.ring.drain(&world.root, None, false);
+    }
+    assert!(world.ring.has_debt(), "unfed path tracked as hook debt");
+    // Bytes return to disk so lagging absorb would emit a debt frame.
+    std::fs::write(&path, &numbered).unwrap();
+    // Simulate a write door holding `.meridian/write.lock` between `allocate`
+    // and `record`: unlocked `drain` must NOT allocate or advance past it.
+    let flock = fs::WriteLock::acquire(&world.root).unwrap();
+    let tip = world.ring.state().watch.root().unwrap().clone();
+    let door_seq = wire_serve::seq::SeqSink::allocate(&*world.ring, &tip, &tip, &[]);
+    world.ring.drain(&world.root, None, false);
+    assert_eq!(
+        world.ring.frames_after(seq).len(),
+        2,
+        "unlocked drain must not advance ring with a debt frame while write.lock is held"
+    );
+    assert!(
+        world.ring.has_debt(),
+        "debt must remain pending when write.lock is busy"
+    );
+    // Door finishes recording its frame at `door_seq`, then releases flock.
+    let door_frame = wire_serve::write::assemble_delta(
+        door_seq,
+        tip.clone(),
+        tip,
+        Some(alice()),
+        None,
+        Vec::new(),
+    );
+    world.ring.advance(door_frame);
+    drop(flock);
+    // Once unlocked, drain acquires write.lock and settles debt in monotonic order.
+    world.ring.drain(&world.root, None, false);
+    assert!(
+        !world.ring.has_debt(),
+        "debt cleared once write.lock is free"
+    );
+    let frames = world.ring.frames_after(seq);
+    let seqs: Vec<u64> = frames.iter().map(|f| f.delta.seq).collect();
+    assert!(
+        seqs.windows(2).all(|w| w[0] < w[1]),
+        "frame seqs must be strictly monotonic: {seqs:?}"
+    );
+    assert_eq!(intents(&frames), 1, "debt hook fires once after door frame");
+}
+
+/// PR #657 review P1 #1: `WorkspaceRing::record` must never fall back to the
+/// door's post-commit `written_prepared` bytes when `pre_commit` lacks a debt
+/// path (including when a hole fills into debt after `DoorPlane::pre_commit`
+/// ran while `has_debt` was still false).
+#[test]
+fn commit_does_not_fire_external_hook_on_door_edit_via_debt_fallback() {
+    use wire_serve::seq::SeqSink as _;
+
+    let mut world = World::new(false);
+    arm_hook(&world);
+    world.fresh_ring();
+    let (root, seq) = world.ring.prime(&world.root, &world.registry).unwrap();
+    let theirs = world.root.0.join(THEIRS);
+    // Outside burst modifies `THEIRS` while keeping `status: todo` (no hook!).
+    std::fs::write(&theirs, format!("{}\nOutside 1.\n", card("todo"))).unwrap();
+    land_burst(&mut world);
+    world.put_at("notes/b.md", 0).unwrap();
+    assert!(world.ring.has_untold(), "hole 1 open");
+    assert!(!world.ring.has_debt(), "no debt before hole 1 drains");
+
+    // Unnumbered outside edit overtakes `THEIRS` (still `status: todo`).
+    let pre_door = format!("{}\nOutside 2.\n", card("todo"));
+    std::fs::write(&theirs, &pre_door).unwrap();
+
+    // Door calls `pre_commit` while hole 1 is still open and `has_debt` is false.
+    let cache = world.registry.domain_cache(&world.root.0);
+    let plane = DoorPlane::new(&world.registry, &world.root, &world.ring, &cache);
+    assert!(plane.needs_pre_commit());
+    plane.pre_commit(&[(THEIRS, pre_door.as_bytes())]);
+
+    // Hole 1 drains past `LATE_WAITS` while overtaken, recording `THEIRS` in debt.
+    for _ in 0..=LATE_WAITS {
+        world.ring.drain(&world.root, None, false);
+    }
+    assert!(
+        world.ring.has_debt(),
+        "hole 1 filled into debt after pre_commit"
+    );
+
+    // Door now commits `status: review` (its own edit!) over `THEIRS`.
+    let door_body = card("review");
+    let before_root = world.ring.state().watch.root().unwrap().clone();
+    std::fs::write(&theirs, &door_body).unwrap();
+    let after_root = disk(&world);
+    let commit_seq = plane.allocate(&before_root, &after_root, &[]);
+    let frame = wire_serve::write::assemble_delta(
+        commit_seq,
+        before_root,
+        after_root,
+        Some(alice()),
+        None,
+        vec![wire::DeltaFile {
+            path: wire::Path(THEIRS.to_owned()),
+            change: wire::FileChange::Modified,
+            from_path: None,
+            file_rev_before: None,
+            file_rev_after: Some(wire::NodeRev(rev_on_disk(&world, THEIRS))),
+            nodes: Vec::new(),
+        }],
+    );
+    {
+        let mut memo = cache.lock().unwrap();
+        let _ = memo.root(&world.root).unwrap();
+        let publish = plane.prepare_commit_written(&mut memo, &[(THEIRS, &door_body)]);
+        publish(&frame);
+    }
+    let frames = receive(&world, "P1 #1 TOCTOU + no written fallback", &root, seq);
+    assert_eq!(
+        intents(&frames),
+        0,
+        "external armed hook must NOT fire on the door's own status: review edit"
+    );
+}
+
+/// PR #657 review P1 #2: when `watch::reserve` copies a debt path into a new
+/// open hole's `step.held`, it must transfer ownership out of `watch.debt` so a
+/// concurrent door commit does not fire the hook once and the hole drain again.
+#[test]
+fn reserved_hole_takes_ownership_of_debt_so_door_commit_does_not_double_fire() {
+    let mut world = World::new(false);
+    let (root, seq) = numbered_review(&mut world);
+    let theirs = world.root.0.join(THEIRS);
+    // Overtake hole 1 so `THEIRS` lands in `watch.debt` (before = todo).
+    std::fs::write(&theirs, format!("{}\nSecond outside.\n", card("review"))).unwrap();
+    for _ in 0..=LATE_WAITS {
+        world.ring.drain(&world.root, None, false);
+    }
+    assert!(world.ring.has_debt(), "THEIRS in watch.debt");
+
+    // A second burst (> SETTLE_MAX_MOVERS, including `THEIRS`) is observed and reserved as Hole 2.
+    std::fs::write(&theirs, format!("{}\nThird outside.\n", card("review"))).unwrap();
+    std::fs::create_dir_all(world.root.0.join("burst2")).unwrap();
+    for i in 0..BURST {
+        let rel = format!("burst2/n{i:02}.md");
+        std::fs::write(world.root.0.join(&rel), body(&rel, 0)).unwrap();
+    }
+    read(&world);
+    world.put_at("notes/c.md", 0).unwrap();
+    assert!(world.ring.has_untold(), "Hole 2 open on THEIRS");
+
+    // Before Hole 2 drains, a write door commits over `THEIRS`.
+    set_key(&world, THEIRS, "owner", "alice");
+    // Now drain Hole 2.
+    world.ring.cycle_now(&world.root, &world.registry).unwrap();
+
+    let frames = receive(&world, "P1 #2 reserved hole owns debt", &root, seq);
+    assert_eq!(
+        intents(&frames),
+        1,
+        "armed hook must fire ONCE, not on both door commit and hole drain"
+    );
+}
+
+/// PR #657 review P1 #3: when `!state.holes.is_empty()` causes `drain_counted`
+/// to skip debt settlement, it must NOT call `watch.absorb(bodies)` on the
+/// indebted path and strand `watch.debt` forever.
+#[test]
+fn drain_does_not_absorb_indebted_path_when_new_hole_skips_debt_settlement() {
+    let mut world = World::new(false);
+    let (root, seq) = numbered_review(&mut world);
+    let path = world.root.0.join(THEIRS);
+    let numbered = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, "").unwrap();
+    for _ in 0..=LATE_WAITS {
+        world.ring.drain(&world.root, None, false);
+    }
+    assert!(world.ring.has_debt(), "unfed path tracked as hook debt");
+    // Returning bytes are back on disk.
+    std::fs::write(&path, &numbered).unwrap();
+
+    // Park `drain` after `behind.read` and before `state_to_push()`; while
+    // parked, open a new Hole on an unrelated burst so `!state.holes.is_empty()`.
+    let (announce, announced) = std::sync::mpsc::channel();
+    let (resume, resumed) = std::sync::mpsc::channel();
+    *world.ring.pause_before_debt_absorb.lock().unwrap() = Some((announce, resumed));
+    let ring = Arc::clone(&world.ring);
+    let ws_root = world.root.clone();
+    let mut opened_hole = false;
+    std::thread::scope(|scope| {
+        let handle = scope.spawn(move || ring.drain(&ws_root, None, false));
+        announced.recv_timeout(Duration::from_secs(10)).unwrap();
+        std::fs::create_dir_all(world.root.0.join("burst2")).unwrap();
+        for i in 0..BURST {
+            let rel = format!("burst2/n{i:02}.md");
+            std::fs::write(world.root.0.join(&rel), body(&rel, 0)).unwrap();
+        }
+        read(&world);
+        world.put_at("notes/c.md", 0).unwrap();
+        opened_hole = world.ring.has_untold();
+        resume.send(()).unwrap();
+        handle.join().unwrap();
+    });
+    assert!(opened_hole, "unrelated hole opened mid-drain");
+
+    // Once the unrelated hole drains, the next drain must still settle THEIRS's
+    // debt rather than finding `watch.behind` already cleared.
+    world.ring.cycle_now(&world.root, &world.registry).unwrap();
+    world.ring.drain(&world.root, None, false);
+    assert!(!world.ring.has_debt(), "debt must settle, not be stranded");
+    let frames = receive(&world, "P1 #3 debt not stranded by absorb", &root, seq);
+    assert_eq!(
+        intents(&frames),
+        1,
+        "hook must fire once when debt settles after unrelated hole drains"
+    );
+}

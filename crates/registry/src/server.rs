@@ -9419,8 +9419,7 @@ mod read_during_batch_apply_tests {
         assert_eq!(
             retained.len(),
             count,
-            "finish_adopted_rings must retain all {} carried pending frames past RING_BOUND",
-            count
+            "finish_adopted_rings must retain all {count} carried pending frames past RING_BOUND"
         );
     }
 }
