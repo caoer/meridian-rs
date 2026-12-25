@@ -719,13 +719,51 @@ fn sync_and_open_read_checked_with_wait(
     if caller_left() {
         return Ok(SyncReadOutcome::CallerLeft);
     }
+    let (wait, by_door_deadline) = match deadline {
+        Some(end) => {
+            let rem = end.saturating_duration_since(Instant::now());
+            if rem < SQL_STORE_WAIT {
+                (rem, true)
+            } else {
+                (SQL_STORE_WAIT, false)
+            }
+        }
+        None => (SQL_STORE_WAIT, false),
+    };
+    let open_deadline = Instant::now() + wait;
     // The registry's least-recently-used close counts a query as holding
     // the cache through this `Arc`. The read below takes its own clone of
     // it (`begin_held_read_for`), so the cache stays held until the read
     // ends (merkle-spec §6.4).
-    let store = registry
-        .sql_store(ws)
-        .map_err(|e| io_error(format!("cannot open the sql cache: {e}")))?;
+    let store = match registry.sql_store_until(ws, caller_left, Some(open_deadline)) {
+        Ok(store) => store,
+        Err(crate::registry::SqlStoreError::CallerLeft) => {
+            return Ok(SyncReadOutcome::CallerLeft);
+        }
+        Err(crate::registry::SqlStoreError::TimedOut) => {
+            if by_door_deadline {
+                let mut e = ErrorBody::new(ErrorCode::WorkspaceBusy);
+                e.message = Some(
+                    "splice deadline elapsed before commit — nothing was committed; retry"
+                        .to_owned(),
+                );
+                return Err(Box::new(e));
+            }
+            let mut e = ErrorBody::new(ErrorCode::LockTimeout);
+            e.message = Some(format!(
+                "another sql call has been opening this workspace's projection cache for \
+                 longer than the {:.1}s service bound, so this call gave up its turn \
+                 rather than hold the connection past the host's request deadline. \
+                 Transient — the same request may succeed. Workspace: {}",
+                wait.as_secs_f32(),
+                ws.display()
+            ));
+            return Err(Box::new(e));
+        }
+        Err(crate::registry::SqlStoreError::View(e)) => {
+            return Err(io_error(format!("cannot open the sql cache: {e}")));
+        }
+    };
     let wait_span = timing::op::phase("sql.store.wait");
     let mut guard = if snapshot {
         match store.try_lock() {
@@ -738,7 +776,7 @@ fn sync_and_open_read_checked_with_wait(
             }
         }
     } else {
-        let (wait, by_door_deadline) = match deadline {
+        let (lock_wait, lock_by_door) = match deadline {
             Some(end) => {
                 let rem = end.saturating_duration_since(Instant::now());
                 if rem < SQL_STORE_WAIT {
@@ -749,7 +787,7 @@ fn sync_and_open_read_checked_with_wait(
             }
             None => (SQL_STORE_WAIT, false),
         };
-        match lock_store_bounded_for_caller(&store, ws, wait, caller_left, by_door_deadline) {
+        match lock_store_bounded_for_caller(&store, ws, lock_wait, caller_left, lock_by_door) {
             Ok(Some(guard)) => guard,
             Ok(None) => {
                 wait_span.stop();
@@ -1730,5 +1768,62 @@ mod tests {
             refreshed.sampled_mono, s4.sampled_mono,
             "newer SampleStamp for the same back fingerprint must refresh the stored stamp"
         );
+    }
+
+    /// PR #674 R2 P1 #1: production `sql_op` paths run inside
+    /// `fs::caller::hold()`, where `fs::caller::check()` always returns `Ok`.
+    /// A waiter parked on an in-flight `SqlOpenFlight` must still honor
+    /// `caller_left` (returning `None` / `CallerLeft`) and middleware
+    /// `deadline` (returning `ErrorCode::WorkspaceBusy`).
+    #[test]
+    fn sql_op_open_wait_honors_caller_left_and_deadline_inside_caller_hold() {
+        let home = tempfile::tempdir().unwrap();
+        let cache = home.path().join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let ws_dir = tempfile::tempdir().unwrap();
+        std::fs::write(ws_dir.path().join("a.md"), "# A\n").unwrap();
+        let ws = workspace::canonicalize(ws_dir.path()).unwrap();
+
+        let reg = std::sync::Arc::new(Registry::new(
+            crate::state::StateStore::new(home.path().join("state.json")),
+            cache,
+            Vec::new(),
+        ));
+        reg.register(&ws);
+        reg.warm_or_build(&ws).unwrap();
+
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *reg.pause_in_sql_open.lock().unwrap() = Some((ws.clone(), arrived_tx, release_rx));
+
+        let reg_leader = std::sync::Arc::clone(&reg);
+        let ws_leader = ws.clone();
+        let leader = std::thread::spawn(move || reg_leader.sql_store(&ws_leader));
+        arrived_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("leader parked in sql_store");
+
+        // 1. Middleware splice deadline inside `fs::caller::hold()` -> WorkspaceBusy.
+        let mw_deadline = Instant::now() + Duration::from_millis(80);
+        let mw_err = super::warm_and_open_read_for_middleware_until(&reg, &ws, Some(mw_deadline))
+            .expect_err("middleware waiter must fail when splice deadline expires");
+        assert_eq!(
+            mw_err.code,
+            ErrorCode::WorkspaceBusy,
+            "expected WorkspaceBusy on middleware deadline, got {mw_err:?}"
+        );
+
+        // 2. Peer departure (`caller_left`) inside `fs::caller::hold()` -> Ok(None).
+        let left_at = Instant::now() + Duration::from_millis(80);
+        let left_check = move || Instant::now() >= left_at;
+        let read_res = super::warm_and_open_read(&reg, &ws, &left_check, None)
+            .expect("caller_left must not surface as IoError");
+        assert!(
+            read_res.is_none(),
+            "caller_left during sql open wait must return None (CallerLeft)"
+        );
+
+        release_tx.send(()).unwrap();
+        assert!(leader.join().unwrap().is_ok());
     }
 }

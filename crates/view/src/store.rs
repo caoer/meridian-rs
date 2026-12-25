@@ -4494,16 +4494,14 @@ impl SqlStore {
     /// `DuckDB` checkpoint failure (including memory-limit refusals).
     pub fn checkpoint(&mut self) -> Result<(), ViewError> {
         if self.body_text_rg_state == BodyTextRgState::MeasuredUnpersisted
-            && let Ok(Some(pin)) = self.raw_pin()
+            && let Some(pin) = self.raw_pin()?
         {
             self.conn.execute_batch("BEGIN")?;
-            let wrote = write_body_text_rg(&self.conn, pin.generation, self.body_text_rg);
-            match wrote {
-                Ok(()) => self.conn.execute_batch("COMMIT")?,
-                Err(err) => {
-                    let _ = self.conn.execute_batch("ROLLBACK");
-                    return Err(err.into());
-                }
+            let wrote = write_body_text_rg(&self.conn, pin.generation, self.body_text_rg)
+                .and_then(|()| self.conn.execute_batch("COMMIT"));
+            if let Err(err) = wrote {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                return Err(err.into());
             }
             self.body_text_rg_state = BodyTextRgState::Persisted;
             self.uncheckpointed = true;

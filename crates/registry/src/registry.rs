@@ -267,6 +267,21 @@ struct SqlOpenFlight {
     unregistered: AtomicBool,
 }
 
+/// Error from [`Registry::sql_store_until`], distinguishing caller departure
+/// and wait-bound expiry from underlying `DuckDB` / I/O open failures.
+#[derive(Debug)]
+pub(crate) enum SqlStoreError {
+    CallerLeft,
+    TimedOut,
+    View(view::ViewError),
+}
+
+impl From<view::ViewError> for SqlStoreError {
+    fn from(err: view::ViewError) -> Self {
+        Self::View(err)
+    }
+}
+
 impl SqlOpenFlight {
     fn wait(&self) {
         let mut outcome = self.outcome.lock().unwrap_or_else(PoisonError::into_inner);
@@ -278,13 +293,28 @@ impl SqlOpenFlight {
         }
     }
 
-    fn wait_for_caller(&self) -> io::Result<FlightOutcome> {
+    fn wait_for_caller(
+        &self,
+        caller_left: &(dyn Fn() -> bool + Sync),
+        deadline: Option<Instant>,
+    ) -> Result<FlightOutcome, SqlStoreError> {
         let mut outcome = self.outcome.lock().unwrap_or_else(PoisonError::into_inner);
         while matches!(*outcome, FlightOutcome::Pending) {
-            fs::caller::check()?;
+            if caller_left() || fs::caller::check().is_err() {
+                return Err(SqlStoreError::CallerLeft);
+            }
+            let step = match deadline {
+                Some(end) => {
+                    let Some(rem) = end.checked_duration_since(Instant::now()) else {
+                        return Err(SqlStoreError::TimedOut);
+                    };
+                    rem.min(Duration::from_millis(25))
+                }
+                None => Duration::from_millis(25),
+            };
             let (guard, _) = self
                 .cv
-                .wait_timeout(outcome, Duration::from_millis(25))
+                .wait_timeout(outcome, step)
                 .unwrap_or_else(PoisonError::into_inner);
             outcome = guard;
         }
@@ -5047,11 +5077,31 @@ impl Registry {
     ///
     /// # Errors
     /// The file cannot be opened or initialised ([`view::store::SqlStore::open`]).
-    #[allow(clippy::too_many_lines)]
     pub(crate) fn sql_store(
         &self,
         workspace: &Path,
     ) -> Result<Arc<Mutex<view::store::SqlStore>>, view::ViewError> {
+        self.sql_store_until(workspace, &|| false, None)
+            .map_err(|err| match err {
+                SqlStoreError::CallerLeft => view::ViewError::Io(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "caller departed while waiting for sql store open",
+                )),
+                SqlStoreError::TimedOut => view::ViewError::Io(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "timed out waiting for sql store open",
+                )),
+                SqlStoreError::View(err) => err,
+            })
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn sql_store_until(
+        &self,
+        workspace: &Path,
+        caller_left: &(dyn Fn() -> bool + Sync),
+        deadline: Option<Instant>,
+    ) -> Result<Arc<Mutex<view::store::SqlStore>>, SqlStoreError> {
         let budget = self.sql_budget;
         loop {
             let tick = self.sql_clock.fetch_add(1, Ordering::Relaxed);
@@ -5073,8 +5123,10 @@ impl Registry {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
                 if let Some(store) = hit {
+                    let opening_len = opening.len();
+                    drop(opening);
                     if let Some(budget) = budget {
-                        Self::evict_idle_sql_stores(&mut stores, budget, opening.len());
+                        Self::evict_idle_sql_stores(&mut stores, budget, opening_len);
                     }
                     return Ok(store);
                 }
@@ -5083,37 +5135,46 @@ impl Registry {
                     drop(opening);
                     drop(stores);
                     let wait_span = timing::op::phase("sql.store.open_wait");
-                    let wait_outcome =
-                        wait_flight.wait_for_caller().map_err(view::ViewError::Io)?;
+                    let wait_outcome = wait_flight.wait_for_caller(caller_left, deadline)?;
                     wait_span.stop();
                     match wait_outcome {
                         FlightOutcome::Succeeded => continue,
                         FlightOutcome::Cancelled { unregistered: true } => {
-                            return Err(view::ViewError::Io(io::Error::new(
+                            return Err(SqlStoreError::View(view::ViewError::Io(io::Error::new(
                                 io::ErrorKind::Interrupted,
                                 "sql store open cancelled: workspace unregistered",
-                            )));
+                            ))));
                         }
                         FlightOutcome::Cancelled {
                             unregistered: false,
                         } => {
-                            fs::caller::check().map_err(view::ViewError::Io)?;
+                            if caller_left() || fs::caller::check().is_err() {
+                                return Err(SqlStoreError::CallerLeft);
+                            }
+                            if deadline.is_some_and(|end| Instant::now() >= end) {
+                                return Err(SqlStoreError::TimedOut);
+                            }
                             continue;
                         }
                         FlightOutcome::Failed(msg) => {
-                            return Err(view::ViewError::Io(io::Error::other(msg)));
+                            return Err(SqlStoreError::View(view::ViewError::Io(
+                                io::Error::other(msg),
+                            )));
                         }
                         FlightOutcome::Pending => unreachable!("wait_for_caller returned pending"),
                     }
                 }
-                if let Some(budget) = budget {
-                    // Close LRU idle caches under `sql_stores` before spawning
-                    // the open: the closed instance is gone before anyone can
-                    // reattach its file, so no file gets two instances.
-                    Self::evict_idle_sql_stores(&mut stores, budget, opening.len() + 1);
-                }
                 let flight = Arc::new(SqlOpenFlight::default());
                 opening.insert(workspace.to_path_buf(), Arc::clone(&flight));
+                let opening_len = opening.len();
+                drop(opening);
+                if let Some(budget) = budget {
+                    // Close LRU idle caches under `sql_stores` (with `sql_opening`
+                    // released so DuckDB teardown never blocks unrelated opens)
+                    // before spawning the open: the closed instance is gone before
+                    // anyone can reattach its file, so no file gets two instances.
+                    Self::evict_idle_sql_stores(&mut stores, budget, opening_len);
+                }
                 flight
             };
 
@@ -5147,7 +5208,7 @@ impl Registry {
                 Ok(pair) => pair,
                 Err(err) => {
                     finish_guard.outcome = Some(FlightOutcome::Failed(err.to_string()));
-                    return Err(err);
+                    return Err(SqlStoreError::View(err));
                 }
             };
 
@@ -5189,19 +5250,38 @@ impl Registry {
             }
             // Cancelled while opening (evict/reap/unregister): drop DuckDB
             // handles BEFORE removing `flight` from `sql_opening` and waking
-            // waiters / `unregister`, so no second in-process instance can
-            // ATTACH the file and `unregister` never races a live handle.
-            let unregistered = flight.unregistered.load(Ordering::Acquire);
+            // waiters / `unregister`, then read `unregistered` under the same
+            // `sql_opening` lock that removes `flight` so any `unregister` that
+            // observed `flight` in `sql_opening` has already stored
+            // `unregistered = true`.
             drop(pending);
-            finish_guard.outcome = Some(FlightOutcome::Cancelled { unregistered });
-            drop(finish_guard);
+            let unregistered = {
+                let mut opening = self
+                    .sql_opening
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if opening
+                    .get(workspace)
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &flight))
+                {
+                    opening.remove(workspace);
+                }
+                flight.unregistered.load(Ordering::Acquire)
+            };
+            finish_guard.finished = true;
+            flight.finish(FlightOutcome::Cancelled { unregistered });
             if unregistered {
-                return Err(view::ViewError::Io(io::Error::new(
+                return Err(SqlStoreError::View(view::ViewError::Io(io::Error::new(
                     io::ErrorKind::Interrupted,
                     "sql store open cancelled: workspace unregistered",
-                )));
+                ))));
             }
-            fs::caller::check().map_err(view::ViewError::Io)?;
+            if caller_left() || fs::caller::check().is_err() {
+                return Err(SqlStoreError::CallerLeft);
+            }
+            if deadline.is_some_and(|end| Instant::now() >= end) {
+                return Err(SqlStoreError::TimedOut);
+            }
         }
     }
 
@@ -9200,14 +9280,18 @@ impl Registry {
                 .sql_stores
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            let opening = self
-                .sql_opening
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            for key in &candidates {
-                if let Some(flight) = opening.get(key) {
-                    flight.cancelled.store(true, Ordering::Release);
+            {
+                let opening = self
+                    .sql_opening
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                for key in &candidates {
+                    if let Some(flight) = opening.get(key) {
+                        flight.cancelled.store(true, Ordering::Release);
+                    }
                 }
+            }
+            for key in &candidates {
                 if stores.remove(key).is_some() {
                     demoted.insert(key.clone());
                 }
