@@ -15,7 +15,7 @@ fn test_config(tmp: &tempfile::TempDir) -> Config {
     // A pre-warm pass writes a sentinel of its own: landing between
     // `park_after_sightings` and the test's barrier, it parks the watcher
     // before that barrier's sentinel is delivered.
-    c.prewarm_interval = Duration::from_secs(24 * 60 * 60);
+    c.prewarm_interval = Duration::from_hours(24);
     c
 }
 
