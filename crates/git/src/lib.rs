@@ -2144,9 +2144,18 @@ mod tests {
             let prog = sleeper.clone();
             let mut child = std::thread::spawn(move || {
                 let repo = Repo::at_with_program(&dir, &prog);
-                let mut cmd = repo.command();
-                cmd.stdout(Stdio::null()).stderr(Stdio::null());
-                cmd.spawn().expect("spawn sleeper")
+                loop {
+                    let mut cmd = repo.command();
+                    cmd.stdout(Stdio::null()).stderr(Stdio::null());
+                    match cmd.spawn() {
+                        // A child another test forked while the script was
+                        // open for writing holds it until that child execs.
+                        Err(error) if error.kind() == io::ErrorKind::ExecutableFileBusy => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        spawned => break spawned.expect("spawn sleeper"),
+                    }
+                }
             })
             .join()
             .expect("join spawner");
