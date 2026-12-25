@@ -1062,6 +1062,13 @@ impl WorkspaceRing {
     /// Capture the commit's evidence while the caller owns the memo.
     /// A watcher follows the journal's own leaves even if a reader has
     /// already moved another leaf past the door's observation.
+    #[cfg_attr(
+        not(test),
+        expect(
+            clippy::unused_self,
+            reason = "the equivalence test reads the ring's follow mode"
+        )
+    )]
     fn capture_follow(&self, memo: &mut fs::DomainCache) -> Follow {
         let journal = memo.overlay_moves();
         #[cfg(test)]
