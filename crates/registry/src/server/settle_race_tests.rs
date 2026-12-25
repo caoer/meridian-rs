@@ -402,3 +402,50 @@ fn an_absent_guard_sees_a_folder_born_after_the_refresh() {
             .contains("ship by August")
     );
 }
+
+/// The splice's own target, edited by another writer during preparation with
+/// no feed to report it: its live bytes refute the workspace guard. A pin
+/// riding the splice changes nothing about that.
+fn world_guard_against_an_edit_of_the_target(pinned: bool) {
+    let (_dir, root, registry) = setup();
+    let git = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&root.0)
+        .status();
+    assert!(git.unwrap().success());
+    let (start, _) = registry.ring(&root.0).prime(&root, &registry).unwrap();
+    registry.fail_feed(&root.0);
+    let mut request = json!({
+        "op": "splice", "path": "plan.md", "if_root": start.0,
+        "edits": [{
+            "target": {"hpath": [{"h": "Goals"}]},
+            "edit": {"put": {"at": "content", "text": "\nplanned on the old read\n"}},
+        }],
+    });
+    if pinned {
+        request["pin"] = json!({"target": "notes.md", "selector": {"hpath": [{"h": "Notes"}]}});
+    }
+    let theirs = "# Goals\n\nanother writer's line\n";
+    let target = root.0.join("plan.md");
+    let edited = target.clone();
+    after_prepare_guards(move || std::fs::write(&edited, theirs).unwrap());
+    let op = wire_serve::decode::decode(request.as_object().unwrap(), Rev::V3).unwrap();
+    let result = dispatch_read(&registry, Some(&root.0), &mut None, Some(1), op, true, None);
+    assert_eq!(
+        std::fs::read_to_string(&target).unwrap(),
+        theirs,
+        "{result:?}"
+    );
+    let refusal = result.expect_err("the guard is stale");
+    assert_eq!(refusal.code, ErrorCode::RootMismatch, "{refusal:?}");
+}
+
+#[test]
+fn a_world_guard_sees_an_unreported_edit_of_its_target() {
+    world_guard_against_an_edit_of_the_target(false);
+}
+
+#[test]
+fn a_world_guard_sees_an_unreported_edit_of_its_target_beside_a_pin() {
+    world_guard_against_an_edit_of_the_target(true);
+}
