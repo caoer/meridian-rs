@@ -98,10 +98,12 @@ pub(crate) use unwatched::UnwatchedLooked;
 pub(crate) struct UnwatchedLooked;
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 impl UnwatchedLooked {
+    #[allow(clippy::unused_self)]
     pub(crate) const fn is_empty(&self) -> bool {
         true
     }
 
+    #[allow(clippy::unused_self)]
     pub(crate) fn note_prefixes(&self, _memo: &mut fs::DomainCache) {}
 }
 #[cfg(test)]
@@ -398,6 +400,11 @@ struct FeedSync {
 /// the sighted serial, then wait to be resumed.
 #[cfg(test)]
 struct SightingGate {
+    /// The last serial issued when the gate was armed. One sentinel raises
+    /// more than one event (its creation, then its write), and its barrier
+    /// returns at the first: a later one must not park the watcher ahead of
+    /// the next barrier's sentinel.
+    after: u64,
     announce: std::sync::mpsc::Sender<u64>,
     resume: std::sync::mpsc::Receiver<()>,
 }
@@ -641,9 +648,9 @@ impl FeedSync {
             .sighting_gate
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let parked = gate
-            .as_ref()
-            .is_some_and(|g| g.announce.send(serial).is_ok() && g.resume.recv().is_ok());
+        let parked = gate.as_ref().is_some_and(|g| {
+            serial <= g.after || (g.announce.send(serial).is_ok() && g.resume.recv().is_ok())
+        });
         if !parked {
             *gate = None;
         }
@@ -962,6 +969,10 @@ struct FeedState {
     rescans_total: u64,
     /// Kernel events accepted into the set (post-filter), over the feed's life.
     events: u64,
+    /// Platform-independent monotonic counter bumped whenever synthetic
+    /// out-of-band dirty insertions (`note_dirty`) admit a path with
+    /// `Instant::now()`, invalidating pre-existing [`FeedAgeMark`]s.
+    age_invalidation_epoch: u64,
     /// The `.base` plane's kept snapshot, incremental dirty queue, and counters
     /// (`base-projection.md` §7).
     base: PlaneCache<fs::base::BaseSnapshot>,
@@ -1023,8 +1034,15 @@ pub(crate) struct FeedAgeMark {
     feed_id: u64,
     events: u64,
     losses: u64,
-    unwatched_epochs: u64,
+    age_epoch: u64,
     incomplete: bool,
+}
+
+impl FeedAgeMark {
+    #[must_use]
+    pub(crate) const fn feed_id(self) -> u64 {
+        self.feed_id
+    }
 }
 
 /// Published feed counters (the card's "counter published" receipt, probe
@@ -1387,6 +1405,12 @@ impl WorkspaceFeed {
         self.watcher.incomplete_watch_count()
     }
 
+    /// Process-unique monotonic instance identity of this feed.
+    #[must_use]
+    pub(crate) const fn id(&self) -> u64 {
+        self.id
+    }
+
     /// Capture the feed's event/trust cursor right before a corpus observation.
     #[must_use]
     pub(crate) fn age_mark(&self) -> FeedAgeMark {
@@ -1486,9 +1510,9 @@ impl WorkspaceFeed {
         }
     }
 
-    /// Test seam: park the watcher thread after every cookie sighting. Each
-    /// sighting's serial arrives on the receiver; one send resumes the
-    /// watcher. Dropping both ends disarms the gate.
+    /// Test seam: park the watcher thread after every sighting of a sentinel
+    /// written from now on. Each sighting's serial arrives on the receiver;
+    /// one send resumes the watcher. Dropping both ends disarms the gate.
     #[cfg(test)]
     pub(crate) fn park_after_sightings(
         &self,
@@ -1500,6 +1524,7 @@ impl WorkspaceFeed {
             .sighting_gate
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(SightingGate {
+            after: self.cookie_serial.load(Ordering::Relaxed),
             announce,
             resume: resumed,
         });
@@ -2069,8 +2094,12 @@ impl WorkspaceFeed {
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        let before = s.events;
         for path in paths {
             s.insert(path);
+        }
+        if s.events > before {
+            s.age_invalidation_epoch = s.age_invalidation_epoch.wrapping_add(1);
         }
         self.sync.answer_parked(&s);
     }
@@ -2864,6 +2893,14 @@ impl FeedState {
         (false, 0)
     }
 
+    fn age_gap_and_epoch(&self) -> (bool, u64) {
+        let (unwatched_gap, unwatched_epochs) = self.unwatched_gap_and_epoch();
+        (
+            unwatched_gap,
+            self.age_invalidation_epoch.wrapping_add(unwatched_epochs),
+        )
+    }
+
     /// Build a [`FeedAgeMark`] under the caller's stream-order trust flag
     /// (`STREAM_ORDERED || self.helper`).
     fn age_mark_with_order(
@@ -2872,36 +2909,36 @@ impl FeedState {
         incomplete_outer: bool,
         ordered: bool,
     ) -> FeedAgeMark {
-        let (unwatched_gap, unwatched_epochs) = self.unwatched_gap_and_epoch();
+        let (age_gap, age_epoch) = self.age_gap_and_epoch();
         FeedAgeMark {
             feed_id,
             events: self.events,
             losses: self.losses,
-            unwatched_epochs,
+            age_epoch,
             incomplete: incomplete_outer
                 || !ordered
-                || unwatched_gap
+                || age_gap
                 || self.doubt.is_some()
                 || self.cookie_timeout_at.is_some(),
         }
     }
 
     /// Return the first admitted change instant after `mark` when the feed
-    /// identity, stream order, unwatched coverage, cookie holdoff, and loss
-    /// counters all remain intact; `None` otherwise so callers fall back to
-    /// `sampled_mono`.
+    /// identity, stream order, unwatched/backstop coverage, cookie holdoff,
+    /// and loss counters all remain intact; `None` otherwise so callers fall
+    /// back to `sampled_mono`.
     fn first_change_since_with_order(
         &self,
         feed_id: u64,
         mark: FeedAgeMark,
         ordered: bool,
     ) -> Option<Instant> {
-        let (unwatched_gap, unwatched_epochs) = self.unwatched_gap_and_epoch();
+        let (age_gap, age_epoch) = self.age_gap_and_epoch();
         if feed_id != mark.feed_id
             || mark.incomplete
             || !ordered
-            || unwatched_gap
-            || unwatched_epochs != mark.unwatched_epochs
+            || age_gap
+            || age_epoch != mark.age_epoch
             || self.doubt.is_some()
             || self.cookie_timeout_at.is_some()
             || self.losses != mark.losses
@@ -6990,6 +7027,35 @@ mod tests {
         );
     }
 
+    /// A sentinel raises more than one event and its barrier returns at the
+    /// first: an event of it that arrives after the gate is armed does not
+    /// park the watcher, so the next barrier's sentinel is delivered.
+    #[test]
+    fn a_late_event_of_an_older_sentinel_does_not_park_the_watcher() {
+        let watched = tempfile::tempdir().unwrap();
+        let root = watched.path().canonicalize().unwrap();
+        let feed = WorkspaceFeed::start(&root, fs::stable::FeedGen::default()).expect("watcher");
+        assert_eq!(
+            feed.cookie_barrier(&root, Duration::from_secs(5)),
+            CookieOutcome::Seen
+        );
+        let older = feed.cookie_written();
+
+        let (sighted, resume) = feed.park_after_sightings();
+        let prefix = format!("{}-", feed.cookie_token);
+        let late = notify::Event::new(EventKind::Modify(ModifyKind::Data(
+            notify::event::DataChange::Any,
+        )))
+        .add_path(root.join(COOKIE_DIR).join(format!("{prefix}{older}")));
+        std::thread::scope(|scope| {
+            let delivery = scope.spawn(|| feed.sync.handle_notify_event(&root, &prefix, Ok(late)));
+            let parked = sighted.recv_timeout(Duration::from_millis(500)).ok();
+            drop((sighted, resume));
+            delivery.join().unwrap();
+            assert_eq!(parked, None, "parked on sentinel {older}, written before");
+        });
+    }
+
     /// §6.7 cookie 1-retry: a transient stall that exhausts attempt 1's half
     /// of the budget recovers on the single retry without collapsing to
     /// `CookieTimeout` or starting the 60 s holdoff.
@@ -8811,6 +8877,36 @@ mod tests {
         assert!(
             feed.first_change_since(mark_after_recovery).is_some(),
             "fresh mark after unwatched gap clears must resume reporting first change"
+        );
+    }
+
+    /// PR #640 review R3 P1 (`feed.rs:1899`): `WorkspaceFeed::note_dirty`
+    /// (called by `Registry::backstop` and `resolve_named_read_fast_path`)
+    /// inserts dirty paths with `Instant::now()`. Any prior [`FeedAgeMark`]
+    /// must return `None` from `first_change_since` so `STALE` `behind_ms`
+    /// falls back to `sampled_mono.elapsed()` and never understates.
+    #[test]
+    fn p1_note_dirty_invalidates_prior_age_mark() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = workspace::canonicalize(dir.path()).unwrap();
+
+        let feed = WorkspaceFeed::start(&ws, fs::stable::FeedGen::default()).unwrap();
+        feed.sync.state.lock().unwrap().helper = true;
+        let mark_before = feed.age_mark();
+        feed.note_dirty([Path::new("a.md")]);
+        assert!(
+            feed.first_change_since(mark_before).is_none(),
+            "note_dirty synthetic insert must invalidate prior FeedAgeMark"
+        );
+
+        let mark_after = feed.age_mark();
+        {
+            let mut s = feed.sync.state.lock().unwrap();
+            s.insert(Path::new("b.md"));
+        }
+        assert!(
+            feed.first_change_since(mark_after).is_some(),
+            "fresh FeedAgeMark after note_dirty must resume reporting kernel changes"
         );
     }
 
