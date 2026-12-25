@@ -3785,7 +3785,7 @@ impl Registry {
             // its leaves are the old root's, and a delta read from it builds
             // the old corpus under the new root's name.
             let sample_mark = self.live_feed(&canonical).map(|f| f.age_mark());
-            let mut sample_stamp = crate::engine::SampleStamp::now(sample_mark);
+            let sample_stamp = crate::engine::SampleStamp::now(sample_mark);
             let cookie_timeout = deadline.map_or(DOOR_COOKIE_TIMEOUT, |end| {
                 DOOR_COOKIE_TIMEOUT.min(end.saturating_duration_since(Instant::now()))
             });
@@ -3797,11 +3797,6 @@ impl Registry {
             } = self.currency_pass_until(&canonical, cookie_timeout, deadline, |_| ())?;
             #[cfg(unix)]
             let root_id = self.memo_root_id_of(&canonical, &cache);
-            if let Some(after_mark) = self.live_feed(&canonical).map(|f| f.age_mark())
-                && sample_mark.is_none_or(|before| before.feed_id() != after_mark.feed_id())
-            {
-                sample_stamp = crate::engine::SampleStamp::now(Some(after_mark));
-            }
 
             // Warm + unchanged → done. Nothing is copied out of the memo on
             // this path: it is the hot one, and a 20k-entry clone per currency
