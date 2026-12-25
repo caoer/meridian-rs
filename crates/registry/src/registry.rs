@@ -6580,6 +6580,37 @@ mod engine_tests {
     }
 
     #[test]
+    fn sql_after_forty_warms_diffs_only_the_new_members() {
+        use model::catalog::DocumentCatalog as _;
+
+        let home = tempfile::tempdir().unwrap();
+        let reg = registry_in(home.path());
+        let ws = write_ws(home.path(), &[("kept.md", "# Kept\n")]);
+        let ws = workspace::canonicalize(&ws).unwrap();
+        let query = "SELECT path FROM doc ORDER BY path";
+        let wire::ResponseBody::Sql {
+            as_of_fingerprint, ..
+        } = crate::sql_op::serve_warm(&reg, &ws, query).unwrap()
+        else {
+            panic!()
+        };
+        for n in 0..40 {
+            fs::write(ws.join(format!("{n}.md")), "# New\n").unwrap();
+            reg.warm_or_build(&ws).unwrap();
+        }
+        let engine = reg.engine_snapshot(&ws).unwrap();
+        let candidates = engine.changed_paths_since(&as_of_fingerprint).unwrap();
+        assert_eq!(candidates.len(), 40);
+        assert!(!candidates.contains(&"kept.md"));
+        let wire::ResponseBody::Sql { rows, .. } =
+            crate::sql_op::serve_warm(&reg, &ws, query).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(rows.len(), 41);
+    }
+
+    #[test]
     fn snapshot_during_first_sync_never_serves_the_schema_sentinel() {
         let home = tempfile::tempdir().unwrap();
         let reg = registry_in(home.path());

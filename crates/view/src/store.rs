@@ -2531,6 +2531,21 @@ impl SqlStore {
         Ok(self.snapshots.clone())
     }
 
+    // A reader upgrades the policy under this lock. Check for outstanding
+    // reads and close admission in the same critical section.
+    fn detach_reader(&self, busy: &str) -> Result<(), ViewError> {
+        let mut slot = self
+            .snapshots
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if Arc::strong_count(&self.policy) != 1 {
+            return Err(policy_error(busy));
+        }
+        slot.take();
+        Ok(())
+    }
+
     fn replace_instance(&mut self, mut next: Self) -> Result<(), ViewError> {
         next.snapshots = self.snapshots.clone();
         *self = next;
@@ -2929,18 +2944,7 @@ impl SqlStore {
         if let Some(p) = &pin
             && fingerprint_version(&p.fingerprint) != fingerprint_version(fingerprint)
         {
-            let mut slot = self
-                .snapshots
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if Arc::strong_count(&self.policy) != 1 {
-                return Err(policy_error(
-                    "sql cache domain change awaits outstanding reads",
-                ));
-            }
-            slot.take();
-            drop(slot);
+            self.detach_reader("sql cache domain change awaits outstanding reads")?;
             self.replace_instance(Self::recreate(
                 &self.file,
                 self.memory_limit,
@@ -4017,16 +4021,6 @@ impl SqlStore {
     /// next sync reopens whatever file stands at its path — the old one, with
     /// that WAL, in all but a failed reopen.
     pub fn swap_in(&mut self, built: &Path) -> Result<(), ViewError> {
-        let mut slot = self
-            .snapshots
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if Arc::strong_count(&self.policy) != 1 {
-            return Err(policy_error(
-                "a read on the sql cache is still open; the swap waits for it to end",
-            ));
-        }
         if wal_path(built).exists() {
             return Err(policy_error(format!(
                 "the rebuilt cache {} has a WAL beside it; its writer has not closed it",
@@ -4035,8 +4029,7 @@ impl SqlStore {
         }
         // Retired before the close, so a failure below leaves a store the
         // next sync reopens ([`SqlStore::recover_retired`]).
-        slot.take();
-        drop(slot);
+        self.detach_reader("a read on the sql cache is still open; the swap waits for it to end")?;
         InstancePolicy::retire(&self.policy, "history compaction swap");
         drop(std::mem::replace(
             &mut self.conn,
