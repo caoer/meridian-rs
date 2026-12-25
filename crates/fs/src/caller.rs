@@ -222,6 +222,8 @@ pub fn check() -> io::Result<()> {
 
 /// A byte is about to move in the workspace, or a child to start: from here to
 /// the request's next part the work is finished, whoever still waits for it.
+/// Marks the calling thread: when a helper thread starts the child, the thread
+/// that opened the watch says it again before its own next wait.
 pub fn landed() {
     with(|state| state.landed = true);
 }
