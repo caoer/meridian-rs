@@ -697,3 +697,66 @@ fn a_hook_sees_one_of_three_numbered_changes_once() {
     assert_eq!(rows(&frames, THEIRS).len(), 3);
     assert_eq!(intents(&frames), 1);
 }
+
+/// The burst moves the card to `review`, a door puts its old bytes back, and an
+/// outside hand moves it to `review` again: two moves, and the hook sees both.
+#[test]
+fn a_hook_sees_the_second_move_after_a_door_undid_the_first() {
+    let mut world = World::new(false);
+    arm_hook(&world);
+    world.fresh_ring();
+    let (root, seq) = world.ring.prime(&world.root, &world.registry).unwrap();
+    std::fs::write(world.root.0.join(THEIRS), card("review")).unwrap();
+    land_burst(&mut world);
+    cycle_with(&world, || {
+        set_key(&world, THEIRS, "status", "todo");
+        let back = std::fs::read_to_string(world.root.0.join(THEIRS)).unwrap();
+        assert_eq!(back, card("todo"));
+        std::fs::write(world.root.0.join(THEIRS), card("review")).unwrap();
+        append_outside(&world, "Once more.");
+        world.put_at("notes/c.md", 0).unwrap();
+    });
+    world.ring.cycle_now(&world.root, &world.registry).unwrap();
+    let frames = receive(&world, "undone and moved again", &root, seq);
+    let by_actor: Vec<_> = frames
+        .iter()
+        .filter(|frame| frame.delta.files.iter().any(|file| file.path.0 == THEIRS))
+        .map(|frame| {
+            let actor = frame.delta.actor.clone();
+            (actor, intents(std::slice::from_ref(frame)))
+        })
+        .collect();
+    assert_eq!(by_actor, [(None, 1), (Some(alice()), 0), (None, 1)]);
+}
+
+/// The ring keeps what the slowest of its subscriptions was not served, and is
+/// back at its bound once that one caught up or left.
+#[test]
+fn the_ring_keeps_what_the_slowest_subscription_was_not_served() {
+    let world = World::new(false);
+    let ring = Arc::new(WorkspaceRing::new(&world.root));
+    let push = |count: usize| {
+        for _ in 0..count {
+            let seq = ring.state().ring.allocate_seq();
+            let at = |seq: u64| Root(format!("b3:{seq:064x}"));
+            let (before, after) = (at(seq - 1), at(seq));
+            let frame =
+                wire_serve::write::assemble_delta(seq, before, after, None, None, Vec::new());
+            ring.advance(frame);
+        }
+    };
+    let bound = wire_serve::ring::RING_BOUND;
+    let (slow, fast) = (ring.subscribe(), ring.subscribe());
+    push(bound + 20);
+    slow.served(5);
+    fast.served(ring.seq());
+    push(1);
+    assert!(ring.frames_for(5).is_some());
+    assert!(ring.frames_for(4).is_none());
+    drop(slow);
+    push(1);
+    assert_eq!(
+        ring.state().ring.oldest_seq(),
+        Some(ring.seq() + 1 - bound as u64)
+    );
+}

@@ -177,17 +177,25 @@ impl Step {
             .saturating_add(self.root_after.0.capacity())
     }
 
-    /// The step before this one on some path, `told`, reached the hooks with
-    /// `bodies`: where this one compares with the same old body, it compares
-    /// with that one from here on, so no hook sees one change twice.
-    pub fn rebase(&mut self, told: &Step, minted: &Minted) {
-        for path in told
-            .moved
-            .keys()
-            .filter(|path| self.moved.contains_key(*path))
-        {
+    /// The step before this one on some path, `told`, reached the hooks with the
+    /// bodies in `minted`. Where this one lags on the same old body, it lags on
+    /// that one from here on, so no hook sees one change twice.
+    ///
+    /// A path this step holds at its own start is `settled`: a commit or an
+    /// outside undo left that body, whatever older one it equals, and no step
+    /// behind this one lags on `told`'s either.
+    pub fn rebase(&mut self, told: &Step, minted: &Minted, settled: &mut BTreeSet<String>) {
+        let (fewer, more) = if self.moved.len() < told.moved.len() {
+            (&self.moved, &told.moved)
+        } else {
+            (&told.moved, &self.moved)
+        };
+        for path in fewer.keys().filter(|path| more.contains_key(*path)) {
             let digest = |held: &fs::PreparedBaseline| held.identity(path).map(|body| body.digest);
-            if digest(&self.held) == digest(&told.held) {
+            let held = digest(&self.held);
+            if held == self.moved[path].before {
+                settled.insert(path.clone());
+            } else if held == digest(&told.held) && !settled.contains(path) {
                 self.held.share(&minted.after, path);
             }
         }
@@ -403,16 +411,21 @@ impl WatchState {
     }
 
     /// `told` reached the hooks with `bodies`. A member that lags behind it on
-    /// the same old body lags on the new one.
-    fn rebase(&mut self, told: &Step, bodies: &fs::PreparedBaseline) -> Retired {
+    /// the same old body lags on the new one, unless a later step `settled` it
+    /// ([`Step::rebase`]).
+    fn rebase(
+        &mut self,
+        told: &Step,
+        bodies: &fs::PreparedBaseline,
+        settled: &BTreeSet<String>,
+    ) -> Retired {
         let mut newer = fs::PreparedBaseline::default();
-        for path in told
-            .moved
-            .keys()
-            .filter(|path| self.behind.contains_key(*path))
-        {
+        for path in self.behind.keys() {
             let old = told.held.identity(path).map(|body| body.digest);
-            if self.watcher.entry_leaf(path) == old {
+            if told.moved.contains_key(path)
+                && self.watcher.entry_leaf(path) == old
+                && !settled.contains(path)
+            {
                 newer.share(bodies, path);
             }
         }
@@ -951,15 +964,17 @@ pub fn reserve(ring: &mut RootRing, watch: &mut WatchState, step: &Step) -> (u64
 
 /// Tell a numbered step in its place. `false` when that place is past the
 /// ring's history. No flock is needed: the order was fixed by [`reserve`].
+/// `settled`: what [`Step::rebase`] of the later steps said.
 pub fn fill(
     ring: &mut RootRing,
     watch: &mut WatchState,
     seq: u64,
     step: &Step,
     minted: Minted,
+    settled: &BTreeSet<String>,
 ) -> (bool, Retired) {
     let told = ring.fill(minted.payload.frame(seq, step));
-    let mut retired = watch.rebase(step, &minted.after);
+    let mut retired = watch.rebase(step, &minted.after, settled);
     retired.0.extend(watch.absorb(minted.after).0);
     (told, retired)
 }

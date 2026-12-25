@@ -29,7 +29,7 @@
 //! torn mid-batch state. Pre-check (unlocked fold vs baseline) keeps quiet
 //! cycles off the flock so writers are not spuriously `workspace_busy`.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -470,6 +470,15 @@ impl WorkspaceRing {
         self.has_subscribers() || self.awaited() && self.state().watch.root().is_some()
     }
 
+    /// [`Self::state`] for a caller that puts a place on the ring, which then
+    /// keeps what its readers were not served as of now.
+    fn state_to_push(&self) -> StateGuard<'_> {
+        let read = self.read_through();
+        let mut state = self.state();
+        state.ring.keep_after(read);
+        state
+    }
+
     /// The `seq` up to which every reader of this ring was served, a reader
     /// about to come back included. `None`: nobody reads.
     fn read_through(&self) -> Option<u64> {
@@ -511,7 +520,7 @@ impl WorkspaceRing {
         if frames.is_empty() {
             return;
         }
-        let mut state = self.state();
+        let mut state = self.state_to_push();
         for frame in frames {
             let mut seeded = frame.clone();
             seeded.delta.seq = state.ring.allocate_seq();
@@ -760,10 +769,8 @@ impl WorkspaceRing {
     /// The caller names no leaves, so the watch root follows the frame with
     /// its files unread ([`WatchState::follow_blind`]).
     pub fn advance(&self, frame: DeltaFrame) {
-        let read = self.read_through();
         let retired = {
-            let mut state = self.state();
-            state.ring.keep_after(read);
+            let mut state = self.state_to_push();
             let at_before = state.watch.root() == Some(&frame.delta.root_before);
             let retired = at_before.then(|| {
                 state
@@ -1146,10 +1153,12 @@ impl WorkspaceRing {
                 let RingState {
                     ring, watch, holes, ..
                 } = &mut *state;
+                let mut settled = BTreeSet::new();
                 for hole in holes.iter_mut().filter(|hole| hole.seq > seq) {
-                    Arc::make_mut(&mut hole.step).rebase(&step, &minted);
+                    Arc::make_mut(&mut hole.step).rebase(&step, &minted, &mut settled);
                 }
-                let (filled, retired) = wire_serve::watch::fill(ring, watch, seq, &step, minted);
+                let (filled, retired) =
+                    wire_serve::watch::fill(ring, watch, seq, &step, minted, &settled);
                 told |= filled;
                 let ours = holes.front().is_some_and(|hole| hole.seq == seq);
                 let hole = if ours { holes.pop_front() } else { None };
@@ -1309,7 +1318,7 @@ impl WorkspaceRing {
                 #[cfg(test)]
                 park(&self.pause_after_memo_observation);
                 let retired = {
-                    let mut state = self.state();
+                    let mut state = self.state_to_push();
                     let RingState { ring, watch, .. } = &mut *state;
                     let (step, minted) = *staged;
                     let (_, retired) = wire_serve::watch::publish(ring, watch, &step, minted);
@@ -1429,10 +1438,8 @@ impl WorkspaceRing {
             }
             Follow::Journal(_) | Follow::Whole(_) => None,
         };
-        let read = self.read_through();
         let retired = {
-            let mut state = self.state();
-            state.ring.keep_after(read);
+            let mut state = self.state_to_push();
             let at_before = state.watch.root() == Some(since);
             state.ring.advance(frame.clone());
             at_before.then(|| match evidence {
@@ -1456,7 +1463,7 @@ impl WorkspaceRing {
         ws_root: &fs::WorkspaceRoot,
         seen: &Observation,
     ) -> Result<bool, Box<ErrorBody>> {
-        let mut state = self.state();
+        let mut state = self.state_to_push();
         let RingState { ring, watch, .. } = &mut *state;
         Ok(wire_serve::watch::reconcile_delta(ws_root, ring, watch, seen)?.is_some())
     }
@@ -1493,9 +1500,7 @@ impl WorkspaceRing {
         } else {
             None
         };
-        let read = self.read_through();
-        let mut state = self.state();
-        state.ring.keep_after(read);
+        let mut state = self.state_to_push();
         let RingState {
             ring, watch, holes, ..
         } = &mut *state;
