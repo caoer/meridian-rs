@@ -1700,6 +1700,7 @@ mod tests {
             cache,
             Vec::new(),
         );
+        let _ = reg.sql_store(&ws).unwrap();
         let s1 = crate::engine::SampleStamp::now(None);
         reg.record_snapshot_sample(&ws, "b3c:v1", s1);
         std::thread::sleep(Duration::from_millis(20));
@@ -1715,6 +1716,19 @@ mod tests {
         assert_eq!(
             got.sampled_mono, s3.sampled_mono,
             "reverted v1 must carry the fresh sample stamp, not the pre-v2 stamp"
+        );
+
+        // Same back fingerprint with a strictly newer `sampled_mono` (e.g.
+        // degraded->clean re-sample or non-SQL v1->v2->v1) must also refresh.
+        std::thread::sleep(Duration::from_millis(20));
+        let s4 = crate::engine::SampleStamp::now(None);
+        reg.record_snapshot_sample(&ws, "b3c:v1", s4);
+        let refreshed = reg
+            .snapshot_sample(&ws, "b3c:v1")
+            .expect("v1 must remain recorded after same-fp refresh");
+        assert_eq!(
+            refreshed.sampled_mono, s4.sampled_mono,
+            "newer SampleStamp for the same back fingerprint must refresh the stored stamp"
         );
     }
 }

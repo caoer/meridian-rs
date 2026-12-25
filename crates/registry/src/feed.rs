@@ -962,6 +962,10 @@ struct FeedState {
     rescans_total: u64,
     /// Kernel events accepted into the set (post-filter), over the feed's life.
     events: u64,
+    /// Platform-independent monotonic counter bumped whenever synthetic
+    /// out-of-band dirty insertions (`note_dirty`) admit a path with
+    /// `Instant::now()`, invalidating pre-existing [`FeedAgeMark`]s.
+    age_invalidation_epoch: u64,
     /// The `.base` plane's kept snapshot, incremental dirty queue, and counters
     /// (`base-projection.md` §7).
     base: PlaneCache<fs::base::BaseSnapshot>,
@@ -1023,8 +1027,15 @@ pub(crate) struct FeedAgeMark {
     feed_id: u64,
     events: u64,
     losses: u64,
-    unwatched_epochs: u64,
+    age_epoch: u64,
     incomplete: bool,
+}
+
+impl FeedAgeMark {
+    #[must_use]
+    pub(crate) const fn feed_id(self) -> u64 {
+        self.feed_id
+    }
 }
 
 /// Published feed counters (the card's "counter published" receipt, probe
@@ -1385,6 +1396,12 @@ impl WorkspaceFeed {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(crate) fn incomplete_watch_count(&self) -> usize {
         self.watcher.incomplete_watch_count()
+    }
+
+    /// Process-unique monotonic instance identity of this feed.
+    #[must_use]
+    pub(crate) const fn id(&self) -> u64 {
+        self.id
     }
 
     /// Capture the feed's event/trust cursor right before a corpus observation.
@@ -2069,8 +2086,12 @@ impl WorkspaceFeed {
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        let before = s.events;
         for path in paths {
             s.insert(path);
+        }
+        if s.events > before {
+            s.age_invalidation_epoch = s.age_invalidation_epoch.wrapping_add(1);
         }
         self.sync.answer_parked(&s);
     }
@@ -2864,6 +2885,14 @@ impl FeedState {
         (false, 0)
     }
 
+    fn age_gap_and_epoch(&self) -> (bool, u64) {
+        let (unwatched_gap, unwatched_epochs) = self.unwatched_gap_and_epoch();
+        (
+            unwatched_gap,
+            self.age_invalidation_epoch.wrapping_add(unwatched_epochs),
+        )
+    }
+
     /// Build a [`FeedAgeMark`] under the caller's stream-order trust flag
     /// (`STREAM_ORDERED || self.helper`).
     fn age_mark_with_order(
@@ -2872,36 +2901,36 @@ impl FeedState {
         incomplete_outer: bool,
         ordered: bool,
     ) -> FeedAgeMark {
-        let (unwatched_gap, unwatched_epochs) = self.unwatched_gap_and_epoch();
+        let (age_gap, age_epoch) = self.age_gap_and_epoch();
         FeedAgeMark {
             feed_id,
             events: self.events,
             losses: self.losses,
-            unwatched_epochs,
+            age_epoch,
             incomplete: incomplete_outer
                 || !ordered
-                || unwatched_gap
+                || age_gap
                 || self.doubt.is_some()
                 || self.cookie_timeout_at.is_some(),
         }
     }
 
     /// Return the first admitted change instant after `mark` when the feed
-    /// identity, stream order, unwatched coverage, cookie holdoff, and loss
-    /// counters all remain intact; `None` otherwise so callers fall back to
-    /// `sampled_mono`.
+    /// identity, stream order, unwatched/backstop coverage, cookie holdoff,
+    /// and loss counters all remain intact; `None` otherwise so callers fall
+    /// back to `sampled_mono`.
     fn first_change_since_with_order(
         &self,
         feed_id: u64,
         mark: FeedAgeMark,
         ordered: bool,
     ) -> Option<Instant> {
-        let (unwatched_gap, unwatched_epochs) = self.unwatched_gap_and_epoch();
+        let (age_gap, age_epoch) = self.age_gap_and_epoch();
         if feed_id != mark.feed_id
             || mark.incomplete
             || !ordered
-            || unwatched_gap
-            || unwatched_epochs != mark.unwatched_epochs
+            || age_gap
+            || age_epoch != mark.age_epoch
             || self.doubt.is_some()
             || self.cookie_timeout_at.is_some()
             || self.losses != mark.losses
@@ -8811,6 +8840,36 @@ mod tests {
         assert!(
             feed.first_change_since(mark_after_recovery).is_some(),
             "fresh mark after unwatched gap clears must resume reporting first change"
+        );
+    }
+
+    /// PR #640 review R3 P1 (`feed.rs:1899`): `WorkspaceFeed::note_dirty`
+    /// (called by `Registry::backstop` and `resolve_named_read_fast_path`)
+    /// inserts dirty paths with `Instant::now()`. Any prior [`FeedAgeMark`]
+    /// must return `None` from `first_change_since` so `STALE` `behind_ms`
+    /// falls back to `sampled_mono.elapsed()` and never understates.
+    #[test]
+    fn p1_note_dirty_invalidates_prior_age_mark() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = workspace::canonicalize(dir.path()).unwrap();
+
+        let feed = WorkspaceFeed::start(&ws, fs::stable::FeedGen::default()).unwrap();
+        feed.sync.state.lock().unwrap().helper = true;
+        let mark_before = feed.age_mark();
+        feed.note_dirty([Path::new("a.md")]);
+        assert!(
+            feed.first_change_since(mark_before).is_none(),
+            "note_dirty synthetic insert must invalidate prior FeedAgeMark"
+        );
+
+        let mark_after = feed.age_mark();
+        {
+            let mut s = feed.sync.state.lock().unwrap();
+            s.insert(Path::new("b.md"));
+        }
+        assert!(
+            feed.first_change_since(mark_after).is_some(),
+            "fresh FeedAgeMark after note_dirty must resume reporting kernel changes"
         );
     }
 
