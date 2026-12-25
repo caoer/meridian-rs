@@ -12,8 +12,8 @@
 # case — a tag on an already-published main commit — a seconds-long no-op that
 # re-prints the pin instead of rebuilding it.
 #
-# Separate FILE, not a step in ci.yaml, because `labels` selects the agent per
-# WORKFLOW: the tag lanes run on workstation-nyc-2, ci.yaml on the pool.
+# Separate FILE, not a step in ci.yaml: as a workflow of its own it starts only
+# after every ci lane has passed (`depends_on` below), on the same bm pool slots.
 when:
   # RELEASE-SHAPED TAGS ONLY (docs/release.md §5.2 — `v<MAJOR>.<MINOR>.<PATCH>`).
   # The repo also carries component and snapshot tags (`sidecar-v0.1.0`,
@@ -41,8 +41,11 @@ when:
 depends_on:
   - ci
 
+# The bm build pool slots ci.yaml runs on (see its `labels`).
 labels:
-  hostname: workstation-nyc-2
+  pool: bm
+  lane: build
+  cpu: modern
 
 # Non-rotating clone credential — the fix for exactly this lane's recorded
 # failure (a clone 18 min after `ci`: "could not read Username", exit 128).

@@ -287,12 +287,18 @@ CREATE VIEW dangling AS                            -- broken VAULT refs with NO 
      WHERE kind IN ('wikilink','embed') AND dest_path IS NULL AND dest_root IS NULL
        AND exclusion IS NULL;
 CREATE VIEW record AS                              -- one row per frontmatter-carrying record, corpus-wide: pivot frontmatter
-    SELECT d.path,
-        max(fm.value) FILTER (fm.key = 'type')    AS type,
-        max(fm.value) FILTER (fm.key = 'status')  AS status,
-        max(fm.value) FILTER (fm.key = 'owner')   AS owner,
-        max(fm.value) FILTER (fm.key = 'session') AS session
-    FROM doc d LEFT JOIN frontmatter fm USING (path) GROUP BY d.path;
+    SELECT d.path, fm.type, fm.status, fm.owner, fm.session
+    FROM doc d
+    LEFT JOIN (
+        SELECT path,
+            max(value) FILTER (key = 'type')    AS type,
+            max(value) FILTER (key = 'status')  AS status,
+            max(value) FILTER (key = 'owner')   AS owner,
+            max(value) FILTER (key = 'session') AS session
+        FROM frontmatter
+        WHERE key IN ('type', 'status', 'owner', 'session')
+        GROUP BY path
+    ) fm USING (path);
 CREATE VIEW tag_all AS                             -- B2: the union — inline + frontmatter, source-labeled + addressed
     SELECT path, tag, 'inline'      AS source, span_start, span_end, node_rev FROM tag
     UNION ALL

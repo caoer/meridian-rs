@@ -20,8 +20,9 @@
 #   - the SDK files: mrd links CoreFoundation and CoreServices (notify's
 #     FSEvents backend) and libc++, which only a macOS SDK carries, as `.tbd`
 #     text stubs, plus the SDK's libc++ headers. The SDK is Apple's and is NOT
-#     redistributable, so it is never in this repo or the (publicly readable)
-#     package registry: it is a tarball in the runner's own `/ci-cache`, checked
+#     redistributable, so it is never in this repo or the package registry: it
+#     is a tarball in the private repo caoer115/macos-sdk-stubs, fetched with
+#     the clone token into the runner's `/ci-cache` when absent and checked
 #     against the digest pinned below on every run. Making it: docs/release.md
 #     §5.4, "The darwin SDK tarball".
 #   - NO `SDKROOT`: cargo-zigbuild turns it into `--sysroot`, and zig prefixes
@@ -51,9 +52,11 @@ when:
 depends_on:
   - ci
 
-# Pinned to the host whose /ci-cache holds the SDK tarball.
+# The bm build pool slots ci.yaml runs on (see its `labels`).
 labels:
-  hostname: workstation-nyc-2
+  pool: bm
+  lane: build
+  cpu: modern
 
 clone:
   - name: git
@@ -74,8 +77,9 @@ steps:
     pull: false
     environment:
       CARGO_HOME: /ci-cache/meridian-rs/cargo
-      # workstation-nyc-2 has 16c / 58.8 GiB (cap=2 -> max 12 cc1plus ~18 GiB).
-      CARGO_BUILD_JOBS: "6"
+      # ci.yaml's build_jobs: a bm pool slot has 11.7-16 GiB, and 4 jobs bound the
+      # cc1plus instances (~1.5 GB each) and the link inside it.
+      CARGO_BUILD_JOBS: "4"
       CARGO_INCREMENTAL: "0"
       CARGO_TERM_COLOR: always
       # The floor, docs/release.md §5.4: below 15.4 every object carries a weak
@@ -89,8 +93,12 @@ steps:
       CARGO_ZIGBUILD_VERSION: "0.23.4"
       MACOS_SDK_TARBALL: /ci-cache/macos-sdk/MacOSX27.0-tbd-cxx.tar.gz
       MACOS_SDK_SHA256: af014a0eddd0b06c0c1b465fb044b4c5925893b36b23a85733898174b69f29cd
+      # The private repo's file at a pinned commit; the sha256 above stays the check.
+      MACOS_SDK_URL: https://git.0xdao.app/api/v1/repos/caoer115/macos-sdk-stubs/raw/MacOSX27.0-tbd-cxx.tar.gz?ref=a9bde533f2b38d71d89064bc381da5581aeff18d
       FORGEJO_TOKEN:
         from_secret: forgejo_token
+      FORGEJO_CLONE_TOKEN:
+        from_secret: forgejo_clone_token
     commands:
       # ASK THE REGISTRY FIRST — the .sha256 sidecar answers "published?" and
       # "which digest?" in one request (tag-linux-amd64.yaml has the reasoning).
@@ -117,9 +125,12 @@ steps:
         set -eu
         . /tmp/lane.env
         [ "$${SKIP_BUILD}" = "0" ] || exit 0
-        if [ ! -f "$${MACOS_SDK_TARBALL}" ]; then
-          echo "no SDK tarball at $${MACOS_SDK_TARBALL} — make it per docs/release.md §5.4 (The darwin SDK tarball)"
-          exit 1
+        if ! echo "$${MACOS_SDK_SHA256}  $${MACOS_SDK_TARBALL}" | sha256sum -c - >/dev/null 2>&1; then
+          echo "fetching the SDK tarball from caoer115/macos-sdk-stubs"
+          mkdir -p "$$(dirname "$${MACOS_SDK_TARBALL}")"
+          curl -fsSL --retry 3 -H "Authorization: token $${FORGEJO_CLONE_TOKEN}" \
+            -o "$${MACOS_SDK_TARBALL}.part" "$${MACOS_SDK_URL}"
+          mv "$${MACOS_SDK_TARBALL}.part" "$${MACOS_SDK_TARBALL}"
         fi
         echo "$${MACOS_SDK_SHA256}  $${MACOS_SDK_TARBALL}" | sha256sum -c -
         mkdir -p /tmp/sdk && tar -C /tmp/sdk -xzf "$${MACOS_SDK_TARBALL}"

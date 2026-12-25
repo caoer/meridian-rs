@@ -1045,6 +1045,8 @@ Which files' bytes enter the workspace **fingerprint** (the merkle content hash)
 
 **Hash domain ⊂ addressable domain — one answer at every door.** The filter gates hashing, not load. An out-of-domain path — an ignored `.md`, a dot-segment path — is still served by `toc`/`cat`/`read`/`extract`/`check_write`/`splice`. The read door serves its spans and mints its `file_rev` as for a member; the write door commits, and its bytes do not move the fingerprint (`fingerprint_before == fingerprint_after`). A door that refuses one is a door defect, and its CAS token (`node_rev_before` / `file_rev`) is mintable at the read door like any other. `file_not_found` means one thing at every door — **no such file under the workspace root** — never domain exclusion.
 
+**A read's miss names the pages of that name.** When the hash domain holds pages with the missing path's file name (compared without case), the `file_not_found` message of `toc`/`cat`/`read`/`extract` names them right after the miss: all of them up to five, and past five only how many there are. The code, the recovery class and the echoed `path` do not change, and nothing is served in the missing page's place: the caller reads the address it picks.
+
 **The rule above binds a door family — every door the caller names a path at.** `links <PATH>`, `walk <PAGE>` and `repair <PAGE>` take a caller path as `cat` does. The same predicate bounds the rooted-ref lane: every door the caller names a page at resolves the agent-plane `[root:]path` spelling (§ A.12, `address-grammar.md` § 4.6).
 
 **Enumerators are bound to say, not to admit.** A whole-corpus enumeration — `retire`'s sweep, the `sql` projection, `check`, bare `links` — MAY exclude what its `as_of` fingerprint cannot cover, **never silently**. **The exclusion is named in the output, and an enumeration that certifies absence either refuses or names what it did not see.**
@@ -3260,7 +3262,7 @@ path is never claimed by the `renamed` pairing, and a frozen v2 session gets
 such a row demoted to `deleted`, keeping v2's birth vocabulary.
 
 **2. The `rescope` batch summary.** When the effective domain configuration
-changed between the detector's baselines — compared as parsed scope rules
+changed between the detector's baselines, or by a commit — compared as parsed scope rules
 (config identity + `Domain` semantics), so a prose-only edit to
 `meridian/domain.md` re-scopes nothing — the frame carries a root-level
 sibling of `delta`:
@@ -3279,13 +3281,21 @@ the file now in effect; on a removal, the departed one). Under a `rescope`:
 - disk-true and content rows still ride: the cause file's row **first in the
   batch** (law), genuine `deleted`, `modified` in full node grain, `renamed`
   pairs.
+- a commit that moves the scope carries the `rescope` on its own frame, with its
+  actor. `unattested` counts the members its rules dropped, taken from the
+  engine's own leaf set without a disk probe, except those the commit also wrote:
+  these have their row; `attested` is 0, because a commit
+  does not read what its rules admit. The next actor-absent frames count those
+  files in their own `rescope`, `cause` the config in effect, until a full
+  observation has told them all. A path the replaced rules already admitted is
+  a birth and keeps its row.
 - disposition is `resync` (§8): re-derive what you watch, then continue from
   the cursor. Replay ≡ live holds — the ring stores the collapsed frame,
   `diff` replays it byte-identical (§7.3).
 
 **3. The `overflow` marker — the feed bounds itself before any transport
 does.** A frame's file enumeration is bounded at assembly (`MAX_DELTA_FILES`,
-128). Rows past the bound — deterministic order: cause first, then
+1024). Rows past the bound — deterministic order: cause first, then
 path-sorted — are dropped and counted:
 
 ```json

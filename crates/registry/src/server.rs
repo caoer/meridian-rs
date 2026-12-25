@@ -1488,8 +1488,8 @@ pub fn default_socket_path() -> io::Result<PathBuf> {
 #[derive(Debug)]
 pub struct RunningServer {
     shutdown: Arc<AtomicBool>,
-    /// G11: raised by the reaper when the idle-exit horizon passes. A request,
-    /// not the act — see [`RunningServer::idle_exit_requested`].
+    /// G11: raised by the reaper when the idle-exit horizon passes or the
+    /// registry directory is gone or replaced. A request, not the act — see [`RunningServer::idle_exit_requested`].
     exit_requested: Arc<AtomicBool>,
     accept: Option<JoinHandle<()>>,
     reaper: Option<JoinHandle<()>>,
@@ -1505,6 +1505,10 @@ pub struct RunningServer {
     /// only while the socket path still names this file and the pidfile names
     /// no other pid ([`RunningServer::successor_owns_files`]).
     socket_file: Option<(u64, u64)>,
+    /// The drawer this daemon serves ([`ServedDrawer`]): whoever sees it lost
+    /// retires the registry ([`Registry::retire`]), so no path writes state,
+    /// parsed caches or checkpoints any more.
+    drawer: Arc<ServedDrawer>,
     drain_cold_builds: Duration,
     /// The singleton flock and a copy of the listening socket, held until
     /// this daemon stops or hands both to a successor
@@ -1722,6 +1726,7 @@ impl RunningServer {
             );
         }
 
+        let drawer = Arc::new(ServedDrawer::new(dir, singleton.held()));
         let shutdown = Arc::new(AtomicBool::new(false));
         let exit_requested = Arc::new(AtomicBool::new(false));
         let succession = Arc::new(Succession::new(listener.try_clone()?, singleton));
@@ -1746,6 +1751,7 @@ impl RunningServer {
             shutdown.clone(),
             succession.clone(),
             &config,
+            drawer.clone(),
             exit_requested.clone(),
         );
         let prewarm = spawn_prewarm(
@@ -1755,7 +1761,12 @@ impl RunningServer {
             config.prewarm_interval,
             config.prewarm_quiet_max,
         );
-        let saver = spawn_saver(registry.clone(), shutdown.clone(), succession.clone());
+        let saver = spawn_saver(
+            registry.clone(),
+            shutdown.clone(),
+            succession.clone(),
+            drawer.clone(),
+        );
 
         Ok(RunningServer {
             shutdown,
@@ -1768,6 +1779,7 @@ impl RunningServer {
             socket_path: config.socket_path,
             socket_pointer,
             socket_file,
+            drawer,
             drain_cold_builds: config.drain_cold_builds,
             succession,
         })
@@ -1779,13 +1791,14 @@ impl RunningServer {
         &self.socket_path
     }
 
-    /// G11: has the daemon been idle past its exit horizon?
+    /// G11: has the daemon been idle past its exit horizon, or is its
+    /// registry directory gone or replaced?
     ///
     /// The host process polls this and calls
     /// [`stop_process`](Self::stop_process) itself. The reaper cannot tear the
     /// server down from inside a reaper thread — the stop joins that very
-    /// thread — so the horizon is reported,
-    /// never acted on, by the thread that observes it.
+    /// thread — so either condition is reported, never acted on, by the thread
+    /// that observes it.
     #[must_use]
     pub fn idle_exit_requested(&self) -> bool {
         self.exit_requested.load(Ordering::SeqCst)
@@ -1889,13 +1902,27 @@ impl RunningServer {
             self.succession.drain_pushing(Duration::from_secs(2));
             return;
         }
-        // Capture in-memory last_use bumps that resolve made without persisting.
-        self.registry.flush();
-        // Persist every resident memo as a §6.5 checkpoint: this is the moment
-        // the process — and the in-memory tree with it — dies, so it is the
-        // one hook that makes the next start O(changes while down) instead of
-        // a cold rebuild (merkle-spec §6.5).
-        self.registry.save_checkpoints();
+        let lost = self.drawer.lost();
+        if lost {
+            // The drawer is no longer this daemon's: the state file and the
+            // checkpoints would land in a recreated tree or another daemon's
+            // drawer. The guarded unlinks below still run, but the pointer is
+            // left alone — it lives in the registry directory, so it is now
+            // another daemon's or nobody's.
+            self.registry.retire();
+            timing::say!(
+                "registry: registry directory {} is gone or replaced — shutdown saves no state",
+                self.drawer.dir.display()
+            );
+        } else {
+            // Capture in-memory last_use bumps that resolve made without persisting.
+            self.registry.flush();
+            // Persist every resident memo as a §6.5 checkpoint: this is the moment
+            // the process — and the in-memory tree with it — dies, so it is the
+            // one hook that makes the next start O(changes while down) instead of
+            // a cold rebuild (merkle-spec §6.5).
+            self.registry.save_checkpoints();
+        }
         // The three files are removed only while they are still this
         // daemon's. The flock is on the registry directory's inode, so a
         // directory removed and recreated under a running daemon lets a
@@ -1913,7 +1940,11 @@ impl RunningServer {
         // unlink, which narrows a successor's bind racing this stop to the
         // instant between that read and the unlink.
         let pid_file = self.socket_path.with_extension("pid");
-        for path in [&self.socket_path, &pid_file, &self.socket_pointer] {
+        let mut ours = vec![&self.socket_path, &pid_file];
+        if !lost {
+            ours.push(&self.socket_pointer);
+        }
+        for path in ours {
             if let Some(owner) = self.successor_owns_files() {
                 timing::say!(
                     "registry: shutdown leaves {} in place: {owner}",
@@ -1966,6 +1997,62 @@ fn file_identity(path: &Path) -> Option<(u64, u64)> {
     std::fs::symlink_metadata(path)
         .ok()
         .map(|m| (m.dev(), m.ino()))
+}
+
+/// The registry directory this daemon serves and the `(dev, ino)` of the
+/// directory its flock is on — read off the held descriptor, not the path, so
+/// a directory replaced between the flock and here, or before a successor
+/// inherited the lock, is still told apart.
+#[derive(Debug)]
+struct ServedDrawer {
+    dir: PathBuf,
+    /// `None` when the fstat failed: the drawer is then never lost
+    /// (unexaminable is not gone).
+    locked: Option<(u64, u64)>,
+    /// Sticky: once lost, lost for good.
+    gone: AtomicBool,
+}
+
+impl ServedDrawer {
+    fn new(dir: PathBuf, lock: &std::fs::File) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        let locked = lock.metadata().ok().map(|m| (m.dev(), m.ino()));
+        ServedDrawer {
+            dir,
+            locked,
+            gone: AtomicBool::new(false),
+        }
+    }
+
+    /// Is the drawer OBSERVED lost: the path names nothing, runs through a
+    /// non-directory, names a stale network handle, or resolves to another
+    /// inode than the locked one? Its lock then guards nothing — the next
+    /// client spawns a daemon on the new drawer — so the caller retires the
+    /// registry and this daemon asks to exit. Symlinks are followed, as the flock's `open`
+    /// followed them. A path that cannot be examined otherwise (permissions,
+    /// I/O) is not lost.
+    fn lost(&self) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        if self.gone.load(Ordering::SeqCst) {
+            return true;
+        }
+        let Some(locked) = self.locked else {
+            return false;
+        };
+        let gone = match std::fs::metadata(&self.dir) {
+            Ok(m) => (m.dev(), m.ino()) != locked,
+            Err(e) => matches!(
+                e.kind(),
+                io::ErrorKind::NotFound
+                    | io::ErrorKind::NotADirectory
+                    | io::ErrorKind::StaleNetworkFileHandle
+            ),
+        };
+        if gone {
+            self.gone.store(true, Ordering::SeqCst);
+        }
+        gone
+    }
 }
 
 impl Drop for RunningServer {
@@ -2215,6 +2302,7 @@ fn spawn_reaper(
     shutdown: Arc<AtomicBool>,
     succession: Arc<Succession>,
     config: &Config,
+    drawer: Arc<ServedDrawer>,
     exit_requested: Arc<AtomicBool>,
 ) -> JoinHandle<()> {
     let threshold_secs = config.idle_threshold.as_secs();
@@ -2228,6 +2316,20 @@ fn spawn_reaper(
         while !shutdown.load(Ordering::SeqCst) {
             thread::sleep(REAP_TICK);
             elapsed += REAP_TICK;
+            // Root-gone exit, read every tick (one stat): a deleted or
+            // replaced registry directory leaves this daemon serving a drawer
+            // no client can reach again, so it asks to exit at once —
+            // subscribers, a handover hold and the idle horizon do not hold
+            // it. Same request-not-act split as the idle exit below.
+            if drawer.lost() {
+                registry.retire();
+                timing::say!(
+                    "registry: registry directory {} is gone or replaced — shutting down",
+                    drawer.dir.display()
+                );
+                exit_requested.store(true, Ordering::SeqCst);
+                return;
+            }
             if elapsed < reap_interval {
                 continue;
             }
@@ -2336,6 +2438,7 @@ fn spawn_saver(
     registry: Arc<Registry>,
     shutdown: Arc<AtomicBool>,
     succession: Arc<Succession>,
+    drawer: Arc<ServedDrawer>,
 ) -> JoinHandle<()> {
     thread::spawn(move || {
         let mut checkpoint_at = Instant::now();
@@ -2347,6 +2450,12 @@ fn spawn_saver(
             let Some(_pass) = succession.background_pass() else {
                 continue;
             };
+            // A lost drawer takes no more writes: they would recreate a
+            // deleted root or land in another daemon's drawer.
+            if drawer.lost() {
+                registry.retire();
+                break;
+            }
             registry.save_pending_parsed();
             if checkpoint_at.elapsed() >= Duration::from_mins(1) {
                 registry.save_observation_checkpoints();
@@ -3930,17 +4039,52 @@ fn resolve_cold(
 /// out-of-domain file is unservable, the opposite of the law (dogfood
 /// 2026-08-09, s10).
 pub(crate) fn file_not_found(path: &wire::Path) -> Box<ErrorBody> {
+    file_not_found_naming(path, "")
+}
+
+/// [`file_not_found`] with what the corpus knows of the missing name set
+/// right after the miss, where a caller reads first.
+fn file_not_found_naming(path: &wire::Path, same_name: &str) -> Box<ErrorBody> {
     let mut e = ErrorBody::new(ErrorCode::FileNotFound);
     e.path = Some(path.clone());
     e.message = Some(format!(
-        "file_not_found: no file at {} under the workspace root. Nothing was read and no rev \
-         was minted. Fix: check the workspace-relative spelling (`results/f.md`, never \
+        "file_not_found: no file at {} under the workspace root.{same_name} Nothing was read and \
+         no rev was minted. Fix: check the workspace-relative spelling (`results/f.md`, never \
          absolute). Being outside the hash domain is NOT this refusal: an ignored path is \
          served by explicit path like any other (wire-contract §12.1); its bytes simply do \
          not move the fingerprint.",
         path.0
     ));
     Box::new(e)
+}
+
+/// How many same-name pages a miss spells out; past this the list is longer
+/// than it is useful (`README.md`) and only the count is told.
+const SAME_NAME_SHOWN: usize = 5;
+
+/// The sentence naming the corpus members that carry the missing path's file
+/// name, compared without case (§12.1). Empty when there is none.
+fn same_name_sentence<'a>(members: impl Iterator<Item = &'a PathBuf>, missing: &str) -> String {
+    let Some(name) = Path::new(missing).file_name().map(|n| n.to_string_lossy()) else {
+        return String::new();
+    };
+    let wanted = name.to_lowercase();
+    let found: Vec<String> = members
+        .filter(|member| {
+            member
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().to_lowercase() == wanted)
+        })
+        .map(|member| member.to_string_lossy().replace('\\', "/"))
+        .collect();
+    match found.as_slice() {
+        [] => String::new(),
+        [one] => format!(" The page of that name is at {one}."),
+        few if few.len() <= SAME_NAME_SHOWN => {
+            format!(" The pages of that name are at {}.", few.join(", "))
+        }
+        many => format!(" {} pages carry the name {name}.", many.len()),
+    }
 }
 
 /// Compute over `path` on this snapshot, or return the refusal the miss means.
@@ -3968,7 +4112,7 @@ fn with_engine_document<R>(
     )
     .map_err(|error| {
         if error.code == ErrorCode::FileNotFound {
-            file_not_found(path)
+            file_not_found_naming(path, &same_name_sentence(engine.leaves.keys(), &path.0))
         } else {
             error
         }
