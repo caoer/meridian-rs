@@ -1845,8 +1845,9 @@ member's bytes per external batch — measured ~1/s under foreign writes.
   overlay journal keeps the scope at the mark and the members the new rules
   dropped (`DomainCache::overlay_rescope`), and the door's sink stamps the frame
   before it is recorded. The files the rules admit are unread then. The baseline
-  keeps each scope a step replaced, told or silent, until it has taken in a full
-  observation made after that step (a write door's step makes none); an added path one of those scopes excludes
+  keeps each scope a step replaced, told or silent, until the detector or a silent
+  baseline sync has taken in a full observation made after that step (a door's
+  settle step does not end it); an added path one of those scopes excludes
   is counted as `attested`, any other is a birth.
 - A mover whose re-read digest disagrees with the observed leaf is a mid-cycle
   race: the cycle emits nothing and holds its baseline; the racing write's event

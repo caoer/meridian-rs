@@ -786,7 +786,7 @@ Rule 1 alone cannot do this: it excludes `[` and `]` (so the punctuation must be
 
 ### §7.1 Shape
 
-One Delta = one batch = one fingerprint advance. A §4.4 set commit mints one Delta whose `files[]` carries every content file plus the receipt — cardinality is data; never assume ≤2 files. E3's delta, every value computed:
+One Delta = one batch = one fingerprint advance; the one exception is a commit that moves the domain scope and no leaf, whose Delta has two equal fingerprints and carries the `rescope` (§ A.9). A §4.4 set commit mints one Delta whose `files[]` carries every content file plus the receipt — cardinality is data; never assume ≤2 files. E3's delta, every value computed:
 
 ```json
 {"delta":{
@@ -3205,11 +3205,12 @@ here mint Deltas like every other daemon-side write:
   apply with nothing written); `root_after` is that head with the page's and
   receipt's own leaves replaced (`DomainCache::chain_root`). A
   receipt outside the hash domain leaves the overlay unchanged.
-- A committed batch that advances the fingerprint mints one Delta (§7.1), the
+- A committed batch that advances the fingerprint or moves the domain scope
+  (§ A.9) mints one Delta (§7.1), the
   content page and the receipt file as two entries of one frame's `files`. A
   batch that commits only its receipt — both of a bash task's batches, and any
   run that applies no `md.*` effect — writes only the run ledger, which lies
-  outside the hash domain (§6.1): no fingerprint advance, so no Delta.
+  outside the hash domain (§6.1): neither moves, so no Delta.
 - Identity is §9's: a supplied `actor` threads verbatim; absent, the frame
   carries the plane's own `run:<task>` self-label, so `actor`-absent still
   means exactly "edited outside the face". `now` is the caller's or absent,
@@ -3285,8 +3286,8 @@ the file now in effect; on a removal, the departed one). Under a `rescope`:
   engine's own leaf set without a disk probe, except those the commit also wrote:
   these have their row; `attested` is 0, because a commit
   does not read what its rules admit. The next actor-absent frames count those
-  files in their own `rescope`, `cause` the config in effect, until a full
-  observation has told them all. A path the replaced rules already admitted is
+  files in their own `rescope`, `cause` as above, until the
+  detector has told them all from a full observation (merkle-spec § 6.7). A path the replaced rules already admitted is
   a birth and keeps its row.
 - disposition is `resync` (§8): re-derive what you watch, then continue from
   the cursor. Replay ≡ live holds — the ring stores the collapsed frame,

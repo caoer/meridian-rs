@@ -1083,23 +1083,20 @@ fn files_a_door_admits_are_attested_however_many_frames_tell_them() {
     assert_eq!(attested, 2, "{told:?}");
 }
 
-/// A run that commits the domain config folds it, and the receipt beside it,
-/// under the rules it wrote.
-#[test]
-fn a_run_that_commits_the_config_folds_under_its_rules() {
+/// Commit `text` as the domain config, `receipt` beside it, through one run
+/// bracket. The files are written between its opening and its commit.
+fn run_commits_config(world: &World, ring: &WorkspaceRing, text: &str, receipt: Option<&str>) {
     use run::executor::{CommitFacts, DeltaSink as _};
     let config = fs::domain::DOMAIN_CONFIG_PATH;
-    let receipt = "drafts/receipt.md";
-    let mut world = World::new(false);
-    world.create(config, "# Domain\n".to_owned()).unwrap();
-    let ring = world.registry.ring(&world.root.0);
     ring.prime(&world.root, &world.registry).unwrap();
     let sink = crate::delta_sink::RingSink::new(&world.registry, &world.root.0);
-    let flock = fs::WriteLock::acquire(&world.root).unwrap();
+    let _flock = fs::WriteLock::acquire(&world.root).unwrap();
     let opened = sink.opening(&world.root).unwrap();
     let before = fs::load(&world.root, Path::new(config)).unwrap();
-    std::fs::write(world.root.0.join(config), DOMAIN_CONFIG).unwrap();
-    std::fs::write(world.root.0.join(receipt), "# Receipt\n").unwrap();
+    std::fs::write(world.root.0.join(config), text).unwrap();
+    if let Some(receipt) = receipt {
+        std::fs::write(world.root.0.join(receipt), "# Receipt\n").unwrap();
+    }
     let after = fs::load(&world.root, Path::new(config)).unwrap();
     sink.committed(
         &world.root,
@@ -1107,7 +1104,7 @@ fn a_run_that_commits_the_config_folds_under_its_rules() {
             page: config,
             before: &before,
             after: &after,
-            receipt_path: Some(receipt),
+            receipt_path: receipt,
             receipt_before: None,
             root_before: &opened,
             actor: "run:t1",
@@ -1115,13 +1112,46 @@ fn a_run_that_commits_the_config_folds_under_its_rules() {
             fields: &BTreeMap::default(),
         },
     );
-    drop(flock);
+}
+
+/// A run that commits the domain config folds it, and the receipt beside it,
+/// under the rules it wrote.
+#[test]
+fn a_run_that_commits_the_config_folds_under_its_rules() {
+    let config = fs::domain::DOMAIN_CONFIG_PATH;
+    let mut world = World::new(false);
+    world.create(config, "# Domain\n".to_owned()).unwrap();
+    let ring = world.registry.ring(&world.root.0);
+    run_commits_config(&world, &ring, DOMAIN_CONFIG, Some("drafts/receipt.md"));
 
     let frames = ring.frames_after(0);
     assert_eq!(frames.len(), 1, "{frames:#?}");
     let disk = fs::domain_snapshot(&world.root).unwrap().1;
     assert_eq!(frames[0].delta.root_after.0, disk.0);
     assert_eq!(rescopes_on(&ring), [Some((config.to_owned(), 2, 0))]);
+}
+
+/// A run whose config moves the rules and no leaf tells it, and the next
+/// outside birth is told by name.
+#[test]
+fn a_run_that_moves_the_rules_alone_tells_its_rescope() {
+    let config = fs::domain::DOMAIN_CONFIG_PATH;
+    let mut world = World::new(false);
+    let ignores_itself = "---\nignore:\n  - \"meridian/**\"\n---\n# Domain\n";
+    world.create(config, ignores_itself.to_owned()).unwrap();
+    let ring = world.registry.ring(&world.root.0);
+    let more = "---\nignore:\n  - \"meridian/**\"\n  - \"nowhere/**\"\n---\n# Domain\n";
+    run_commits_config(&world, &ring, more, None);
+    std::fs::write(world.root.0.join("late.md"), "# Born behind the engine\n").unwrap();
+    ring.cycle_now(&world.root, &world.registry).unwrap();
+    assert_eq!(
+        told_on(&ring),
+        [
+            (Some("run:t1".to_owned()), vec![config.to_owned()]),
+            (None, vec!["late.md".to_owned()]),
+        ]
+    );
+    assert_eq!(rescopes_on(&ring), [Some((config.to_owned(), 0, 0)), None]);
 }
 
 /// A door whose settle step is held (a file mid-rewrite) widens the domain,
