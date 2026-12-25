@@ -1,0 +1,390 @@
+//! Ordered copy-on-write maps for generation snapshots (merkle-spec §6.8).
+//! A branch stores each child's least key. Only leaves carry values.
+use std::borrow::Borrow;
+use std::sync::Arc;
+
+use crate::allocation::{Seen, arc_bytes};
+
+const WIDTH: usize = 64;
+
+#[derive(Clone, Debug)]
+enum Page<K, V> {
+    Leaf(Vec<(K, V)>),
+    Branch(Vec<(K, Arc<Self>)>),
+}
+
+/// An immutable snapshot costs one root reference. A mutation detaches the
+/// shared pages it visits, with no chain of earlier generations to search.
+#[derive(Clone, Debug)]
+pub struct GenerationMap<K, V> {
+    root: Arc<Page<K, V>>,
+    len: usize,
+}
+
+fn child<K: Borrow<Q>, Q: Ord + ?Sized, V>(rows: &[(K, V)], key: &Q) -> usize {
+    rows.partition_point(|(k, _)| k.borrow() <= key)
+        .saturating_sub(1)
+}
+
+impl<K: Ord + Clone, V: Clone> Page<K, V> {
+    fn width(&self) -> usize {
+        match self {
+            Self::Leaf(rows) => rows.len(),
+            Self::Branch(rows) => rows.len(),
+        }
+    }
+
+    fn first(&self) -> &K {
+        match self {
+            Self::Leaf(rows) => &rows[0].0,
+            Self::Branch(rows) => &rows[0].0,
+        }
+    }
+
+    fn split(&mut self) -> (K, Arc<Self>) {
+        let middle = self.width() / 2;
+        let right = match self {
+            Self::Leaf(rows) => Self::Leaf(rows.split_off(middle)),
+            Self::Branch(rows) => Self::Branch(rows.split_off(middle)),
+        };
+        (right.first().clone(), Arc::new(right))
+    }
+
+    fn insert(&mut self, key: K, value: V) -> Option<V> {
+        match self {
+            Self::Leaf(rows) => match rows.binary_search_by(|(k, _)| k.cmp(&key)) {
+                Ok(i) => Some(std::mem::replace(&mut rows[i].1, value)),
+                Err(i) => {
+                    rows.insert(i, (key, value));
+                    None
+                }
+            },
+            Self::Branch(rows) => {
+                let i = child(rows, &key);
+                if key < rows[i].0 {
+                    rows[i].0 = key.clone();
+                }
+                let page = Arc::make_mut(&mut rows[i].1);
+                let old = page.insert(key, value);
+                if page.width() > WIDTH {
+                    let right = page.split();
+                    rows.insert(i + 1, right);
+                }
+                old
+            }
+        }
+    }
+
+    fn remove<Q: Ord + ?Sized>(&mut self, key: &Q) -> Option<V>
+    where
+        K: Borrow<Q>,
+    {
+        match self {
+            Self::Leaf(rows) => {
+                let i = rows.binary_search_by(|(k, _)| k.borrow().cmp(key)).ok()?;
+                Some(rows.remove(i).1)
+            }
+            Self::Branch(rows) => {
+                let i = child(rows, key);
+                let (min, page) = &mut rows[i];
+                let page = Arc::make_mut(page);
+                let removed = page.remove(key)?;
+                // Every non-root page started at least half full.
+                if (*min).borrow() == key {
+                    *min = page.first().clone();
+                }
+                if page.width() < WIDTH / 2 {
+                    let left = i.saturating_sub(1);
+                    let right = Arc::unwrap_or_clone(rows.remove(left + 1).1);
+                    let page = Arc::make_mut(&mut rows[left].1);
+                    match (&mut *page, right) {
+                        (Self::Leaf(a), Self::Leaf(b)) => a.extend(b),
+                        (Self::Branch(a), Self::Branch(b)) => a.extend(b),
+                        _ => unreachable!("siblings share a level"),
+                    }
+                    if page.width() > WIDTH {
+                        let right = page.split();
+                        rows.insert(left + 1, right);
+                    }
+                }
+                Some(removed)
+            }
+        }
+    }
+}
+
+impl<K, V> Default for GenerationMap<K, V> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<K, V> GenerationMap<K, V> {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            root: Arc::new(Page::Leaf(Vec::new())),
+            len: 0,
+        }
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn get<Q: Ord + ?Sized>(&self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+    {
+        let mut page = self.root.as_ref();
+        loop {
+            match page {
+                Page::Leaf(rows) => {
+                    let i = rows.binary_search_by(|(k, _)| k.borrow().cmp(key)).ok()?;
+                    return Some(&rows[i].1);
+                }
+                Page::Branch(rows) => page = &rows[child(rows, key)].1,
+            }
+        }
+    }
+
+    pub fn contains_key<Q: Ord + ?Sized>(&self, key: &Q) -> bool
+    where
+        K: Borrow<Q>,
+    {
+        self.get(key).is_some()
+    }
+
+    pub fn iter(&self) -> Iter<'_, K, V> {
+        Iter {
+            pages: vec![&self.root],
+            rows: [].iter(),
+        }
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &K> {
+        self.iter().map(|(k, _)| k)
+    }
+    pub fn values(&self) -> impl Iterator<Item = &V> {
+        self.iter().map(|(_, v)| v)
+    }
+}
+
+impl<K: Ord + Clone, V: Clone> GenerationMap<K, V> {
+    pub fn insert(&mut self, key: K, value: V) -> Option<V> {
+        let root = Arc::make_mut(&mut self.root);
+        let old = root.insert(key, value);
+        self.len += usize::from(old.is_none());
+        if root.width() > WIDTH {
+            let right = root.split();
+            let left = (root.first().clone(), Arc::clone(&self.root));
+            self.root = Arc::new(Page::Branch(vec![left, right]));
+        }
+        old
+    }
+
+    pub fn remove<Q: Ord + ?Sized>(&mut self, key: &Q) -> Option<V>
+    where
+        K: Borrow<Q>,
+    {
+        let removed = Arc::make_mut(&mut self.root).remove(key)?;
+        self.len -= 1;
+        if let Page::Branch(rows) = self.root.as_ref()
+            && rows.len() == 1
+        {
+            self.root = Arc::clone(&rows[0].1);
+        }
+        Some(removed)
+    }
+
+    pub fn get_mut<Q: Ord + ?Sized>(&mut self, key: &Q) -> Option<&mut V>
+    where
+        K: Borrow<Q>,
+    {
+        let mut page = &mut self.root;
+        loop {
+            match Arc::make_mut(page) {
+                Page::Leaf(rows) => {
+                    let i = rows.binary_search_by(|(k, _)| k.borrow().cmp(key)).ok()?;
+                    return Some(&mut rows[i].1);
+                }
+                Page::Branch(rows) => {
+                    let i = child(rows, key);
+                    page = &mut rows[i].1;
+                }
+            }
+        }
+    }
+}
+
+impl<K: Borrow<Q>, V, Q: Ord + ?Sized> std::ops::Index<&Q> for GenerationMap<K, V> {
+    type Output = V;
+    fn index(&self, key: &Q) -> &V {
+        self.get(key).expect("missing generation member")
+    }
+}
+
+impl<K: PartialEq, V: PartialEq> PartialEq for GenerationMap<K, V> {
+    fn eq(&self, other: &Self) -> bool {
+        self.len == other.len && self.iter().eq(other.iter())
+    }
+}
+impl<K: Eq, V: Eq> Eq for GenerationMap<K, V> {}
+
+impl<K: Ord + Clone, V: Clone> FromIterator<(K, V)> for GenerationMap<K, V> {
+    fn from_iter<T: IntoIterator<Item = (K, V)>>(iter: T) -> Self {
+        let mut map = Self::new();
+        for (k, v) in iter {
+            map.insert(k, v);
+        }
+        map
+    }
+}
+impl<K: Ord + Clone, V: Clone, const N: usize> From<[(K, V); N]> for GenerationMap<K, V> {
+    fn from(rows: [(K, V); N]) -> Self {
+        rows.into_iter().collect()
+    }
+}
+
+/// Iteration visits the leaves in ascending key order.
+pub struct Iter<'a, K, V> {
+    pages: Vec<&'a Page<K, V>>,
+    rows: std::slice::Iter<'a, (K, V)>,
+}
+
+impl<'a, K, V> Iterator for Iter<'a, K, V> {
+    type Item = (&'a K, &'a V);
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some((k, v)) = self.rows.next() {
+                return Some((k, v));
+            }
+            match self.pages.pop()? {
+                Page::Leaf(rows) => self.rows = rows.iter(),
+                Page::Branch(rows) => self
+                    .pages
+                    .extend(rows.iter().rev().map(|(_, p)| p.as_ref())),
+            }
+        }
+    }
+}
+
+impl<'a, K, V> IntoIterator for &'a GenerationMap<K, V> {
+    type Item = (&'a K, &'a V);
+    type IntoIter = Iter<'a, K, V>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl<K: Clone, V: Clone> IntoIterator for GenerationMap<K, V> {
+    type Item = (K, V);
+    type IntoIter = std::vec::IntoIter<(K, V)>;
+    fn into_iter(self) -> Self::IntoIter {
+        let mut pages = vec![self.root];
+        let mut entries = Vec::with_capacity(self.len);
+        while let Some(page) = pages.pop() {
+            match Arc::unwrap_or_clone(page) {
+                Page::Leaf(rows) => entries.extend(rows),
+                Page::Branch(rows) => pages.extend(rows.into_iter().rev().map(|(_, p)| p)),
+            }
+        }
+        entries.into_iter()
+    }
+}
+
+impl<K: 'static, V: 'static> GenerationMap<K, V> {
+    /// Count each page and its keys once. The caller accounts for the
+    /// value's own allocations, including anything shared between pages.
+    pub fn heap_bytes(
+        &self,
+        seen: &mut Seen,
+        key: impl Fn(&K) -> usize,
+        value: impl Fn(&V, &mut Seen) -> usize,
+    ) -> usize {
+        let mut bytes = 0usize;
+        let mut pages = vec![&self.root];
+        while let Some(page) = pages.pop() {
+            if !seen.first(page) {
+                continue;
+            }
+            bytes = bytes.saturating_add(arc_bytes::<Page<K, V>>());
+            match page.as_ref() {
+                Page::Leaf(rows) => {
+                    bytes =
+                        bytes.saturating_add(rows.capacity().saturating_mul(size_of::<(K, V)>()));
+                    for (k, v) in rows {
+                        bytes = bytes.saturating_add(key(k)).saturating_add(value(v, seen));
+                    }
+                }
+                Page::Branch(rows) => {
+                    bytes = bytes.saturating_add(rows.capacity().saturating_mul(size_of::<(
+                        K,
+                        Arc<Page<K, V>>,
+                    )>(
+                    )));
+                    for (k, p) in rows {
+                        bytes = bytes.saturating_add(key(k));
+                        pages.push(p);
+                    }
+                }
+            }
+        }
+        bytes
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn snapshots_keep_order_across_splits_merges_and_root_collapse() {
+        const N: usize = WIDTH * WIDTH * 2;
+        let mut map = GenerationMap::new();
+        let mut oracle = BTreeMap::new();
+        // An odd stride permutes a power-of-two key space.
+        for i in 0..N {
+            let key = i * 73 % N;
+            assert_eq!(map.insert(key, i), oracle.insert(key, i));
+        }
+        let snapshot = map.clone();
+        let baseline = oracle.clone();
+        for i in 0..N {
+            let key = i * 517 % N;
+            assert_eq!(map.get(&key), oracle.get(&key));
+            if i % WIDTH == 0 {
+                assert!(map.iter().eq(oracle.iter()));
+                assert_eq!(map.len(), oracle.len());
+                assert_eq!(map.insert(key, N), oracle.insert(key, N));
+            }
+            assert_eq!(map.remove(&key), oracle.remove(&key));
+        }
+        assert!(map.is_empty());
+        assert!(snapshot.iter().eq(baseline.iter()));
+        assert!(snapshot.into_iter().eq(baseline));
+    }
+
+    #[test]
+    fn a_snapshot_charges_only_pages_on_the_changed_path() {
+        let original: GenerationMap<_, _> = (0..10_000).map(|i| (i, i)).collect();
+        let mut next = original.clone();
+        let mut seen = Seen::default();
+        let count =
+            |map: &GenerationMap<i32, i32>, seen: &mut Seen| map.heap_bytes(seen, |_| 0, |_, _| 0);
+        let total = count(&original, &mut seen);
+        assert_eq!(count(&next, &mut seen), 0);
+        *next.get_mut(&1234).unwrap() = 7;
+        let extra = count(&next, &mut seen);
+        assert!(extra > 0 && extra < total / 10, "{extra} / {total}");
+        assert_eq!(original[&1234], 1234);
+        assert_eq!(next[&1234], 7);
+    }
+}

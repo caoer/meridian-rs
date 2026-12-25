@@ -616,7 +616,7 @@ mod tests {
     #[test]
     fn lock_only_page_renders_its_pin_verdict_on_the_board() {
         let target = "# Target\n\nbody\n";
-        let mut docs = BTreeMap::new();
+        let mut docs = model::Docs::new();
         docs.insert(
             "effect.md".to_string(),
             doc(&lock_page(&[("sources/target-page.md", &fp("cd"))])),
@@ -659,7 +659,7 @@ mod tests {
         let live = model::fingerprint::fingerprint(&doc(target), &doc(target).root)
             .expect("the fixture target has content")
             .into_string();
-        let mut green_docs = BTreeMap::new();
+        let mut green_docs = model::Docs::new();
         green_docs.insert(
             "effect.md".to_string(),
             doc(&lock_page(&[("sources/target-page.md", &live)])),
@@ -736,7 +736,7 @@ mod tests {
     #[test]
     fn refusal_row_projects_one_grey_lock_refused_row() {
         let malformed = "# A\n\n```meridian-lock\nversion: 2\ngarbage here\n```\n";
-        let mut docs = BTreeMap::new();
+        let mut docs = model::Docs::new();
         docs.insert("a.md".to_string(), doc(malformed));
         let conn = open_board(&docs).expect("board");
 

@@ -3,8 +3,6 @@
 //! computes the color `mrd walk` / `mrd status` render, and
 //! `wire_serve::read::page_decorations` mints the `@fp` tone word a read carries.
 
-use std::collections::BTreeMap;
-
 /// The corpus: `a/b.md` carries the pinned section; `b.md` is a decoy with the same basename
 /// and a same-titled section of different bytes, so resolving to it is measurably wrong. The
 /// ref is a heading (`a/bSection`), which is what a pin fingerprint covers.
@@ -12,7 +10,7 @@ fn corpus() -> (model::Docs, String) {
     let target = "# Page\n\n## Section\n\nthe pinned body\n";
     let decoy = "# Page\n\n## Section\n\nDIFFERENT bytes entirely\n";
 
-    let mut docs: model::Docs = BTreeMap::new();
+    let mut docs: model::Docs = model::Docs::new();
     docs.insert("a/b.md".to_string(), doc(target));
     docs.insert("b.md".to_string(), doc(decoy));
 

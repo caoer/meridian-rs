@@ -119,7 +119,7 @@ fn the_ambient_projection_is_unchanged_by_the_cross_root_columns() {
 /// the schema rather than in the projector's discipline.
 #[test]
 fn the_schema_refuses_an_inconsistent_destination() {
-    let docs = BTreeMap::new();
+    let docs = model::Docs::new();
     let conn = view::build_memory(&docs, &fold(&docs)).expect("view");
     conn.execute_batch("INSERT INTO doc VALUES ('claim.md','r',1,10);")
         .expect("doc row");

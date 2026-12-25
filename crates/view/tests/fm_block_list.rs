@@ -21,8 +21,6 @@
 //! and a flow list the same way (`model::parse_alias_list` /
 //! `model::parse_tag_list` already do).
 
-use std::collections::BTreeMap;
-
 use duckdb::Connection;
 
 fn doc(raw: &str) -> std::sync::Arc<model::Document> {
@@ -78,7 +76,7 @@ created: 2026-08-21T15:54:24-0400
 /// and the empty-string census that read 50/50 on the fleet reads zero.
 #[test]
 fn block_sequence_agents_project_their_ids() {
-    let mut docs = BTreeMap::new();
+    let mut docs = model::Docs::new();
     docs.insert("rosters/0016.md".to_string(), doc(ROSTER));
     let conn = build(&docs);
 
@@ -108,7 +106,7 @@ fn block_sequence_agents_project_their_ids() {
 /// line would have been served verbatim (§ A.6.1: a flow collection is plain).
 #[test]
 fn every_list_valued_key_renders_flow_style() {
-    let mut docs = BTreeMap::new();
+    let mut docs = model::Docs::new();
     docs.insert(
         "card.md".to_string(),
         doc("---\nhandoff-to:\n  - \"[[a1b2c3d4]]\"\n  - '[[e5f6a7b8]]'\ninputs:\n  # pinned floors\n  - floor/one\n\n  - floor/two\n---\n# H\n"),
@@ -129,7 +127,7 @@ fn every_list_valued_key_renders_flow_style() {
 /// flow list, empty list, scalar — plus the bare key, which is NOT a list.
 #[test]
 fn block_flow_empty_scalar_and_bare() {
-    let mut docs = BTreeMap::new();
+    let mut docs = model::Docs::new();
     docs.insert(
         "shapes.md".to_string(),
         doc("---\nblock:\n  - a\n  - b\nflow: [a, b]\nempty: []\nscalar: a\nbare:\nquoted: \"[a, b]\"\nsplit: [a,\n  b]\n---\n# H\n"),
@@ -160,7 +158,7 @@ fn block_flow_empty_scalar_and_bare() {
 /// non-item stops it, serving what it read and never a guess.
 #[test]
 fn a_nested_shape_ends_the_walk() {
-    let mut docs = BTreeMap::new();
+    let mut docs = model::Docs::new();
     docs.insert(
         "nested.md".to_string(),
         doc("---\nagents:\n  - a\n  nested:\n    - b\n---\n# H\n"),
@@ -173,7 +171,7 @@ fn a_nested_shape_ends_the_walk() {
 /// projects a block-sequence `tags:` item by item (gate 17's block form).
 #[test]
 fn tag_rows_still_project_from_the_shared_walk() {
-    let mut docs = BTreeMap::new();
+    let mut docs = model::Docs::new();
     docs.insert(
         "block.md".to_string(),
         doc("---\ntags:\n  - type/agent\n  - type/task\n---\n# H\n"),

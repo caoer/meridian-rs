@@ -26,7 +26,9 @@ pub mod bytes;
 pub mod catalog;
 pub mod delta;
 pub mod fingerprint;
+pub mod generation;
 pub mod gotext;
+pub use generation::GenerationMap;
 pub mod scalar;
 pub mod selector;
 pub mod walk;
@@ -240,10 +242,11 @@ impl Document {
 /// The parsed corpus: workspace-relative path → shared parsed document.
 ///
 /// Documents are immutable once built (`model` law: derived, disposable), so
-/// the corpus carries them by shared reference — an incremental rebuild
-/// clones pointers for unmoved members, never document bodies
-/// (node-rev-merkle-spec §6.8: sharing changes ownership, never content).
-pub type Docs = BTreeMap<String, Arc<Document>>;
+/// a generation shares unchanged pages and the documents they reference.
+pub type Docs = GenerationMap<String, Arc<Document>>;
+
+/// The ordered leaf digests of one generation (merkle-spec §6.8).
+pub type Leaves = GenerationMap<std::path::PathBuf, [u8; 32]>;
 
 /// Build the governed tree from `syntax`'s dialect stream — the syntax→model
 /// seam.
@@ -2771,6 +2774,35 @@ impl ServingVersion {
     }
 }
 
+type NameTable = GenerationMap<String, Candidates>;
+
+/// Most names resolve to one path. Keep that path inline so the census
+/// visits one shared allocation per page. A collision can be arbitrarily
+/// large, so detaching an adjacent row must share the list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Candidates {
+    One(String),
+    Many(Arc<Vec<String>>),
+}
+
+impl Candidates {
+    fn as_slice(&self) -> &[String] {
+        match self {
+            Self::One(path) => std::slice::from_ref(path),
+            Self::Many(paths) => paths,
+        }
+    }
+
+    fn heap_bytes(&self, seen: &mut allocation::Seen) -> usize {
+        match self {
+            Self::One(path) => path.capacity(),
+            Self::Many(paths) if seen.first(paths) => allocation::arc_bytes::<Vec<String>>()
+                .saturating_add(allocation::strings_bytes(paths, paths.capacity())),
+            Self::Many(_) => 0,
+        }
+    }
+}
+
 /// The resident corpus name index — derived, disposable model state (law 2).
 /// `query` and `policy` borrow it as a capability parameter; neither owns it.
 ///
@@ -2779,8 +2811,8 @@ impl ServingVersion {
 /// frontmatter alias → paths, both lowercased (stage 1 is case-insensitive).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct CorpusIndex {
-    by_basename: BTreeMap<String, Vec<String>>,
-    by_alias: BTreeMap<String, Vec<String>>,
+    by_basename: NameTable,
+    by_alias: NameTable,
 }
 
 impl CorpusIndex {
@@ -2790,35 +2822,27 @@ impl CorpusIndex {
         Self::default()
     }
 
-    /// Requested heap this index owns: both maps' node storage (an upper
-    /// bound, [`allocation::btree_bytes`]), each key, each bucket and each
-    /// path in it. The inline struct is its owner's.
+    /// Heap owned by this index in isolation.
     #[must_use]
     pub fn heap_bytes(&self) -> usize {
-        let Self {
-            by_basename,
-            by_alias,
-        } = self;
-        [by_basename, by_alias]
+        self.shared_heap_bytes(&mut allocation::Seen::default())
+    }
+
+    /// Heap that this index adds to the generations already counted.
+    pub fn shared_heap_bytes(&self, seen: &mut allocation::Seen) -> usize {
+        [&self.by_basename, &self.by_alias]
             .into_iter()
-            .fold(0usize, |bytes, map| {
-                map.iter().fold(
-                    bytes.saturating_add(allocation::btree_bytes::<String, Vec<String>>(map.len())),
-                    |bytes, (key, paths)| {
-                        bytes
-                            .saturating_add(key.capacity())
-                            .saturating_add(allocation::strings_bytes(paths, paths.capacity()))
-                    },
-                )
+            .fold(0usize, |sum, map| {
+                sum.saturating_add(map.heap_bytes(seen, String::capacity, Candidates::heap_bytes))
             })
     }
 
     /// Index one document under its vault `path`: its file basename and every
     /// frontmatter alias, both lowercased (stage-1 case-insensitivity, §4.5).
     pub fn insert(&mut self, path: &str, doc: &Document) {
-        push_unique(self.by_basename.entry(basename_lc(path)).or_default(), path);
+        add_to(&mut self.by_basename, basename_lc(path), path, push_unique);
         for alias in doc_aliases(doc) {
-            push_unique(self.by_alias.entry(alias).or_default(), path);
+            add_to(&mut self.by_alias, alias, path, push_unique);
         }
     }
 
@@ -2828,9 +2852,14 @@ impl CorpusIndex {
     /// incremental corpus pass patches a prior build's index with it
     /// (merkle-spec §6.8), so the patched index equals the from-scratch one.
     pub fn insert_ordered(&mut self, path: &str, doc: &Document) {
-        insert_sorted(self.by_basename.entry(basename_lc(path)).or_default(), path);
+        add_to(
+            &mut self.by_basename,
+            basename_lc(path),
+            path,
+            insert_sorted,
+        );
         for alias in doc_aliases(doc) {
-            insert_sorted(self.by_alias.entry(alias).or_default(), path);
+            add_to(&mut self.by_alias, alias, path, insert_sorted);
         }
     }
 
@@ -2926,6 +2955,7 @@ impl CorpusIndex {
             if let Some(same_basename) = self.by_basename.get(base) {
                 let qualified = format!("{key}.md");
                 let narrowed: Vec<String> = same_basename
+                    .as_slice()
                     .iter()
                     .filter(|p| matches_qualified_path(p, &qualified))
                     .cloned()
@@ -3349,14 +3379,40 @@ fn insert_sorted(bucket: &mut Vec<String>, value: &str) {
     }
 }
 
+fn add_to(map: &mut NameTable, key: String, path: &str, add: fn(&mut Vec<String>, &str)) {
+    match map.get_mut(&key) {
+        None => {
+            map.insert(key, Candidates::One(path.to_owned()));
+        }
+        Some(Candidates::Many(paths)) => add(Arc::make_mut(paths), path),
+        Some(bucket) => {
+            if bucket.as_slice()[0] != path {
+                let mut paths = bucket.as_slice().to_vec();
+                add(&mut paths, path);
+                *bucket = Candidates::Many(Arc::new(paths));
+            }
+        }
+    }
+}
+
 /// Remove `value` from `key`'s bucket; an emptied bucket leaves the map.
-fn remove_from(map: &mut BTreeMap<String, Vec<String>>, key: &str, value: &str) {
+fn remove_from(map: &mut NameTable, key: &str, value: &str) {
     let Some(bucket) = map.get_mut(key) else {
         return;
     };
-    bucket.retain(|v| v != value);
-    if bucket.is_empty() {
-        map.remove(key);
+    match bucket {
+        Candidates::One(path) => {
+            if path == value {
+                map.remove(key);
+            }
+        }
+        Candidates::Many(paths) => {
+            let paths = Arc::make_mut(paths);
+            paths.retain(|path| path != value);
+            if paths.len() == 1 {
+                *bucket = Candidates::One(paths.remove(0));
+            }
+        }
     }
 }
 

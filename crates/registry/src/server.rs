@@ -4021,7 +4021,7 @@ fn resolve_cold(
         Box::new(err)
     })?;
     let mut index = model::CorpusIndex::new();
-    let mut docs = BTreeMap::new();
+    let mut docs = model::Docs::new();
     for rel in rels {
         let rel_str = rel.to_string_lossy().replace('\\', "/");
         if let Ok(doc) = fs::load(&root, &rel) {

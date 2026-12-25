@@ -1796,7 +1796,7 @@ fn resident_update(
 ) -> io::Result<fs::CorpusUpdate<crate::residency::catalog::Slots>> {
     let slots = crate::residency::catalog::Slots::default();
     let unserved = std::collections::BTreeMap::new();
-    let leaves = std::collections::BTreeMap::new();
+    let leaves = model::Leaves::new();
     let index = Arc::new(model::CorpusIndex::new());
     let previous = prior
         .and_then(WorkspaceEngine::resident_prior)
@@ -2896,8 +2896,8 @@ impl Registry {
 
             // Content changed → incremental pass against the resident build
             // (movers only — see the stamp law above); cold → the one
-            // whole-corpus parse site. Leaf-set clones happen on this rebuild
-            // path only, never per currency pass.
+            // whole-corpus parse site. Each incremental pass starts with
+            // the prior generation’s shared map roots.
             let building = timing::op::phase("warm.build");
             let cold = prior.is_none();
             let restored = if cold && self.residency.is_none() {

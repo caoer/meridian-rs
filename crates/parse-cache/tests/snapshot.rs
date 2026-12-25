@@ -50,20 +50,19 @@ fn a_maximum_unwanted_record_is_streamed_in_small_reads() {
     let payload_at = length_at + 8 + 32;
     let input =
         (&bytes[..payload_at]).chain(io::repeat(0).take(parse_cache::MAX_ENTRY_BYTES as u64));
-    let restored =
-        parse_cache::snapshot::read(SmallReads(input), Path::new("/workspace"), &BTreeMap::new())
-            .unwrap();
+    let restored = parse_cache::snapshot::read(
+        SmallReads(input),
+        Path::new("/workspace"),
+        &model::Leaves::new(),
+    )
+    .unwrap();
     assert!(restored.docs.is_empty());
     assert!(!restored.complete);
 }
 
-fn fixture() -> (
-    model::Docs,
-    BTreeMap<String, String>,
-    BTreeMap<PathBuf, [u8; 32]>,
-) {
+fn fixture() -> (model::Docs, BTreeMap<String, String>, model::Leaves) {
     let mut docs = model::Docs::new();
-    let mut leaves = BTreeMap::new();
+    let mut leaves = model::Leaves::new();
     for (path, raw) in [("a.md", "# Unique A\n"), ("b.md", "# Unique B\n")] {
         docs.insert(
             path.to_owned(),
@@ -82,7 +81,7 @@ fn fixture() -> (
     )
 }
 
-fn encoded() -> (Vec<u8>, BTreeMap<PathBuf, [u8; 32]>) {
+fn encoded() -> (Vec<u8>, model::Leaves) {
     let (docs, unserved, leaves) = fixture();
     let mut bytes = Vec::new();
     assert_eq!(
