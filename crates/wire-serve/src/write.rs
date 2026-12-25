@@ -380,59 +380,57 @@ fn check_guards_precedence(
     Ok(())
 }
 
-/// Apply one landed write to the resident tree (own-write overlay, insert
-/// half): the commit knows the exact bytes it wrote. Returns whether the
-/// tree advanced. A path outside the observed domain is a no-op (`false`).
+/// Apply a commit's landed files (own-write overlay, insert half), each its
+/// path and the exact text written, under one memo hold. A domain config goes
+/// first, with its membership ([`fs::DomainCache::overlay_config`]): the rules
+/// the commit wrote say which of its other files are members, whatever their
+/// order. A path outside the domain is a no-op.
 ///
 /// # Errors
 /// As [`overlaid_root`] (an overlay needs an observed baseline).
-fn overlay_written(cache: &WriteCache, rel: &str, bytes: &[u8]) -> Result<bool, Box<ErrorBody>> {
+fn overlay_written(cache: &WriteCache, written: &[(&str, &str)]) -> Result<(), Box<ErrorBody>> {
     let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
-    cache
-        .overlay_leaf(FsPath::new(rel), model::leaf_digest(bytes))
-        .map_err(|e| io_refusal(e.to_string()))
-}
-
-/// Does a write at `rel` move the DOMAIN itself?
-fn touches_domain_config(rel: &str) -> bool {
-    rel == fs::domain::DOMAIN_CONFIG_PATH || rel == fs::domain::CONFIG_FILE_NAME
-}
-
-/// The scope the commit just wrote. `None` when `rel` is not a
-/// domain-config surface.
-fn scope_from_own_bytes(rel: &str, bytes: &str) -> Option<fs::domain::Scope> {
-    if rel == fs::domain::DOMAIN_CONFIG_PATH {
-        Some(fs::domain::Scope::markdown(bytes))
-    } else if rel == fs::domain::CONFIG_FILE_NAME {
-        Some(fs::domain::Scope::legacy(bytes))
-    } else {
-        None
+    let (configs, pages): (Vec<_>, Vec<_>) = written
+        .iter()
+        .map(|&(rel, text)| {
+            let digest = model::leaf_digest(text.as_bytes());
+            (FsPath::new(rel), digest, scope_after(rel, Some(text)))
+        })
+        .partition(|(_, _, scope)| scope.is_some());
+    for (rel, digest, scope) in configs.into_iter().chain(pages) {
+        match scope {
+            Some(scope) => cache.overlay_config(rel, Some(digest), scope),
+            None => cache.overlay_leaf(rel, digest),
+        }
+        .map_err(|e| io_refusal(e.to_string()))?;
     }
+    Ok(())
 }
 
-/// Apply the commit's own domain-config bytes as a membership overlay
-/// ([`fs::DomainCache::overlay_membership`]): new scope from those bytes,
-/// imposed on the overlay's current leaves. Never a second observation.
-fn overlay_membership_from(
-    cache: &WriteCache,
-    rel: &str,
-    bytes: &str,
-) -> Result<bool, Box<ErrorBody>> {
-    let Some(scope) = scope_from_own_bytes(rel, bytes) else {
-        return Ok(false);
+/// The scope in effect once `rel` holds `text`, `None` for a file the commit
+/// unlinked: removing the domain config reverts to the built-in scope. `None`
+/// when `rel` is not a domain-config surface.
+fn scope_after(rel: &str, text: Option<&str>) -> Option<fs::domain::Scope> {
+    let stated: fn(&str) -> fs::domain::Scope = if rel == fs::domain::DOMAIN_CONFIG_PATH {
+        fs::domain::Scope::markdown
+    } else if rel == fs::domain::CONFIG_FILE_NAME {
+        fs::domain::Scope::legacy
+    } else {
+        return None;
     };
-    let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
-    cache
-        .overlay_membership(scope)
-        .map_err(|e| io_refusal(e.to_string()))
+    Some(text.map_or_else(fs::domain::Scope::builtin, stated))
 }
 
 /// Own-write overlay, removal half.
-fn overlay_unlinked(cache: &WriteCache, rel: &str) -> Result<bool, Box<ErrorBody>> {
+fn overlay_unlinked(cache: &WriteCache, rel: &str) -> Result<(), Box<ErrorBody>> {
+    let path = FsPath::new(rel);
     let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
-    cache
-        .overlay_remove(FsPath::new(rel))
-        .map_err(|e| io_refusal(e.to_string()))
+    match scope_after(rel, None) {
+        Some(scope) => cache.overlay_config(path, None, scope),
+        None => cache.overlay_remove(path),
+    }
+    .map_err(|e| io_refusal(e.to_string()))?;
+    Ok(())
 }
 
 /// Engine-composed receipt bytes: the pre-image plus the sealed append.
@@ -994,8 +992,7 @@ pub fn splice(
             let frame_path = promotion_frame_path(root, &p);
             let advanced = match frame_path.as_deref() {
                 Some(rel) => {
-                    overlay_written(&door.cache, rel, p.candidate.raw().as_bytes())?;
-                    overlay_membership_from(&door.cache, rel, p.candidate.raw())?;
+                    overlay_written(&door.cache, &[(rel, p.candidate.raw())])?;
                     overlaid_root(&door.cache)?
                 }
                 None => overlaid_root(&door.cache)?,
@@ -1629,15 +1626,30 @@ fn splice_commit_only_lock(
         // Overlay written leaf(s) and fold `root_after` (~21 µs), assembling
         // one ordered Delta frame matching `commit_set`'s exact order:
         // primary target, secondary members, secondary births, receipt.
+        let receipt_state = receipt_state.map(|(rp, append, before)| {
+            let composed = compose_receipt(before.as_ref(), &append);
+            (rp, composed, before)
+        });
+        let mut written = vec![(args.path.0.as_str(), after_doc.raw())];
+        written.extend(
+            mw_entries
+                .iter()
+                .map(|entry| (entry.path.0.as_str(), entry.after_doc.raw())),
+        );
+        written.extend(
+            mw.births
+                .iter()
+                .map(|(path, candidate)| (path.0.as_str(), candidate.raw())),
+        );
+        if let Some((rp, composed, _)) = &receipt_state {
+            written.push((rp, composed));
+        }
+        overlay_written(&door.cache, &written)?;
         let mut files: Vec<DeltaFile> = Vec::new();
-        overlay_written(&door.cache, &args.path.0, after_doc.raw().as_bytes())?;
-        overlay_membership_from(&door.cache, &args.path.0, after_doc.raw())?;
         if let Some(fd) = model::delta::file_delta(Some(&doc), Some(after_doc.document())) {
             files.push(wire_map::project_file_delta(&args.path.0, &fd));
         }
         for entry in &mw_entries {
-            overlay_written(&door.cache, &entry.path.0, entry.after_doc.raw().as_bytes())?;
-            overlay_membership_from(&door.cache, &entry.path.0, entry.after_doc.raw())?;
             if let Some(fd) =
                 model::delta::file_delta(Some(&entry.doc), Some(entry.after_doc.document()))
             {
@@ -1645,16 +1657,11 @@ fn splice_commit_only_lock(
             }
         }
         for (birth_path, candidate) in &mw.births {
-            overlay_written(&door.cache, &birth_path.0, candidate.raw().as_bytes())?;
-            overlay_membership_from(&door.cache, &birth_path.0, candidate.raw())?;
             if let Some(fd) = model::delta::file_delta(None, Some(candidate.document())) {
                 files.push(wire_map::project_file_delta(&birth_path.0, &fd));
             }
         }
-        if let Some((rp, append, before_receipt)) = receipt_state {
-            let composed = compose_receipt(before_receipt.as_ref(), &append);
-            overlay_written(&door.cache, &rp, composed.as_bytes())?;
-            overlay_membership_from(&door.cache, &rp, &composed)?;
+        if let Some((rp, composed, before_receipt)) = receipt_state {
             let after_receipt = build_doc(&Path(rp.clone()), &composed);
             if let Some(fd) =
                 model::delta::file_delta(before_receipt.as_ref(), Some(&after_receipt))
@@ -3010,21 +3017,28 @@ pub fn commit_set(
     // candidate's own bytes; the receipt leaf is the engine-composed
     // append, never a reload. Membership overlay when a member is a
     // domain-config surface. One advanced root serves the whole set.
+    let receipt_state = req
+        .receipt
+        .as_ref()
+        .map(|(rp, append)| (rp, compose_receipt(before_receipt.as_ref(), append)));
+    let mut written: Vec<(&str, &str)> = req
+        .entries
+        .iter()
+        .zip(&owned)
+        .map(|(entry, (_, candidate))| (entry.content_path(), candidate.raw()))
+        .collect();
+    if let Some((rp, composed)) = &receipt_state {
+        written.push((rp, composed));
+    }
+    overlay_written(cache, &written).map_err(CommitSetError::Env)?;
     let mut files: Vec<DeltaFile> = Vec::new();
     for (entry, (before, (_, candidate))) in req.entries.iter().zip(befores.iter().zip(&owned)) {
-        overlay_written(cache, entry.content_path(), candidate.raw().as_bytes())
-            .map_err(CommitSetError::Env)?;
-        overlay_membership_from(cache, entry.content_path(), candidate.raw())
-            .map_err(CommitSetError::Env)?;
         if let Some(fd) = model::delta::file_delta(before.as_ref(), Some(candidate.document())) {
             files.push(wire_map::project_file_delta(entry.content_path(), &fd));
         }
     }
-    if let Some((rp, append)) = &req.receipt {
-        let composed = compose_receipt(before_receipt.as_ref(), append);
-        overlay_written(cache, rp, composed.as_bytes()).map_err(CommitSetError::Env)?;
-        overlay_membership_from(cache, rp, &composed).map_err(CommitSetError::Env)?;
-        let after_receipt = build_doc(&Path(rp.clone()), &composed);
+    if let Some((rp, composed)) = &receipt_state {
+        let after_receipt = build_doc(&Path((*rp).clone()), composed);
         if let Some(fd) = model::delta::file_delta(before_receipt.as_ref(), Some(&after_receipt)) {
             files.push(wire_map::project_file_delta(rp, &fd));
         }
@@ -3514,8 +3528,7 @@ pub fn create_with_cache(
         }
         // The birth is this commit's own write: overlay the born leaf, and if
         // it is a domain config, impose that membership on current leaves.
-        overlay_written(&door.cache, &args.path.0, after_doc.raw().as_bytes())?;
-        overlay_membership_from(&door.cache, &args.path.0, after_doc.raw())?;
+        overlay_written(&door.cache, &[(&args.path.0, after_doc.raw())])?;
         let root_after = overlaid_root(&door.cache)?;
 
         let committed = birth_death_delta(
@@ -3795,15 +3808,7 @@ pub fn remove_with_guard(
     }
 
     fs::remove_file(root, fs_path).map_err(|e| io_to_wire(&e))?;
-    // Death lands through overlay_remove, never a second observe. Removing
-    // the domain config reverts membership to the default Domain against
-    // current leaves.
-    if touches_domain_config(&args.path.0) {
-        let mut cache = door.cache.lock().unwrap_or_else(PoisonError::into_inner);
-        cache
-            .overlay_membership(fs::domain::Scope::builtin())
-            .map_err(|e| io_refusal(e.to_string()))?;
-    }
+    // Death lands through the overlay, never a second observe.
     overlay_unlinked(&door.cache, &args.path.0)?;
     let root_after = overlaid_root(&door.cache)?;
 
@@ -4108,8 +4113,7 @@ pub fn lock_write_with_cache(
     } else {
         fs::replace_file(root, fs_path, &after_doc).map_err(|e| io_to_wire(&e))?;
     }
-    overlay_written(&door.cache, &args.path.0, after_doc.raw().as_bytes())?;
-    overlay_membership_from(&door.cache, &args.path.0, after_doc.raw())?;
+    overlay_written(&door.cache, &[(&args.path.0, after_doc.raw())])?;
     let root_after = overlaid_root(&door.cache)?;
 
     let files = model::delta::file_delta(Some(&before_doc), Some(after_doc.document()))
@@ -8278,18 +8282,16 @@ pub fn commit_batch(
     .map_err(CommitError::Io)?;
 
     // Overlay from the engine's own bytes — never a post-apply reload.
-    overlay_written(cache, &req.content_path, candidate.raw().as_bytes())
-        .map_err(CommitError::Env)?;
-    overlay_membership_from(cache, &req.content_path, candidate.raw()).map_err(CommitError::Env)?;
-    let after_receipt = match &req.receipt {
-        Some((rp, append)) => {
-            let composed = compose_receipt(before_receipt.as_ref(), append);
-            overlay_written(cache, rp, composed.as_bytes()).map_err(CommitError::Env)?;
-            overlay_membership_from(cache, rp, &composed).map_err(CommitError::Env)?;
-            Some(build_doc(&Path(rp.clone()), &composed))
-        }
-        None => None,
-    };
+    let receipt_state = req
+        .receipt
+        .as_ref()
+        .map(|(rp, append)| (rp, compose_receipt(before_receipt.as_ref(), append)));
+    let mut written = vec![(req.content_path.as_str(), candidate.raw())];
+    if let Some((rp, composed)) = &receipt_state {
+        written.push((rp, composed));
+    }
+    overlay_written(cache, &written).map_err(CommitError::Env)?;
+    let after_receipt = receipt_state.map(|(rp, composed)| build_doc(&Path(rp.clone()), &composed));
     let root_after = overlaid_root(cache).map_err(CommitError::Env)?;
 
     // Change facts → wire projection, in §7.1 print order: content file first,

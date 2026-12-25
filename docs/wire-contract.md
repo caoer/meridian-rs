@@ -3302,7 +3302,7 @@ the file now in effect; on a removal, the departed one). Under a `rescope`:
 
 **3. The `overflow` marker — the feed bounds itself before any transport
 does.** A frame's file enumeration is bounded at assembly (`MAX_DELTA_FILES`,
-128). Rows past the bound — deterministic order: cause first, then
+1024). Rows past the bound — deterministic order: cause first, then
 path-sorted — are dropped and counted:
 
 ```json
