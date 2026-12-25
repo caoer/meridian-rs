@@ -1,3 +1,11 @@
+# Cargo names a workspace crate by its path inside the workspace and judges it by
+# file times, so two checkouts built into one CARGO_TARGET_DIR linked each
+# other's crates. What cargo builds from stays in its own checkout;
+# CARGO_TARGET_DIR says only where the finished binaries go. A lane that owns a
+# target dir sets CARGO_BUILD_BUILD_DIR to it as well.
+[build]
+build-dir = "{workspace-root}/target"
+
 # Fetch git dependencies with the git CLI, not cargo's built-in client. Build
 # hosts that rewrite https://git.0xdao.app/ to ssh reach the forge only through
 # their ssh client configuration, which the built-in client does not read, so
