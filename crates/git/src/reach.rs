@@ -153,6 +153,7 @@ impl Repo {
             });
             open.is_empty()
         };
+        let initial_stamp = self.current_cache_stamp();
         let mut held = self.held(&tips);
         if settle(&mut open, &|oid| held.holds(oid)) {
             return Ok(reached);
@@ -172,7 +173,7 @@ impl Repo {
                 }
             }
             let wanted: Vec<Oid> = open.iter().map(|&(_, oid)| oid).collect();
-            held = self.move_to(pieces, &wanted)?;
+            held = self.move_to(pieces, &wanted, initial_stamp)?;
             if settle(&mut open, &|oid| held.holds(oid)) {
                 return Ok(reached);
             }
@@ -269,12 +270,24 @@ impl Repo {
         Ok((out.status.success() && !target.is_empty()).then_some(target))
     }
 
+    /// Whether `tips` still reach every tip recorded in `cached`.
+    fn is_valid_for(&self, tips: &[String], cached: &Cached) -> bool {
+        cached.tips.iter().all(|tip| tips.contains(tip)) || self.covers(tips, &cached.tips)
+    }
+
     /// The cache, where `tips` still reach all of it; else an empty one.
     fn held(&self, tips: &[String]) -> Cached {
         self.cache_dir()
             .and_then(|dir| read_cache(&dir.join(FILE)).ok().flatten())
-            .filter(|c| c.tips.iter().all(|tip| tips.contains(tip)) || self.covers(tips, &c.tips))
+            .filter(|c| self.is_valid_for(tips, c))
             .unwrap_or_default()
+    }
+
+    /// Read-only metadata stamp of the current cache file, without creating
+    /// directories or touching locks.
+    fn current_cache_stamp(&self) -> Option<CacheStamp> {
+        let common = self.common_dir().ok()?;
+        cache_stamp(&common.join("meridian"))
     }
 
     /// Bring the cache to the current base, piece by piece, and return it.
@@ -285,12 +298,17 @@ impl Repo {
     /// OID in `wanted` or reaches `base`, take over if the builder exits, and
     /// degrade read-only only if the cache shows no progress for
     /// `2 * write_every + lock_wait` (or the lock directory is unwritable).
-    fn move_to(&self, pieces: Pieces, wanted: &[Oid]) -> Result<Cached, GitFail> {
+    fn move_to(
+        &self,
+        pieces: Pieces,
+        wanted: &[Oid],
+        initial_stamp: Option<CacheStamp>,
+    ) -> Result<Cached, GitFail> {
         let Some(dir) = self.cache_dir() else {
             let fresh_tips = self.anchoring_tips()?;
             return Ok(self.held(&fresh_tips));
         };
-        let lock = match self.acquire_or_follow(&dir, pieces, wanted)? {
+        let lock = match self.acquire_or_follow(&dir, pieces, wanted, initial_stamp)? {
             WaitOutcome::Locked(lock) => lock,
             WaitOutcome::Settled(cached) => return Ok(cached),
         };
@@ -326,8 +344,10 @@ impl Repo {
             .collect();
         stops.push(base.clone());
         stops.dedup();
+        let mut chunks = stops.chunks(pieces.abreast).peekable();
         let mut written = Instant::now();
-        for abreast in stops.chunks(pieces.abreast) {
+        let mut checkpointed = false;
+        while let Some(abreast) = chunks.next() {
             // `held` is what its tips reach after every round, so any process
             // can go on from it.
             let done = &held.tips;
@@ -354,9 +374,11 @@ impl Repo {
             }
             held.add(found);
             held.tips.extend_from_slice(abreast);
-            if written.elapsed() >= pieces.write_every {
+            if chunks.peek().is_some() && (!checkpointed || written.elapsed() >= pieces.write_every)
+            {
                 write(&held);
                 written = Instant::now();
+                checkpointed = true;
             }
         }
         // The base reaches every earlier stop.
@@ -364,6 +386,16 @@ impl Repo {
         write(&held);
         drop(lock);
         Ok(held)
+    }
+
+    /// Whether `tip` has at least one commit not reached by `done` (`rev-list -n 1`).
+    fn has_commits_ahead(&self, tip: &str, done: &[String]) -> Result<bool, GitFail> {
+        const WHAT: &str = "rev-list -n 1";
+        let mut cmd = self.command();
+        cmd.args(["rev-list", "-n", "1", "--stdin"]);
+        let revs = revs(&[tip.to_owned()], done);
+        let stdout = self.run_with_stdin(cmd, WHAT, revs.into_bytes())?;
+        Ok(!stdout.iter().all(u8::is_ascii_whitespace))
     }
 
     /// The commits `tip` reaches and `done` does not, each after its parents.
@@ -444,12 +476,13 @@ impl Repo {
         dir: &Path,
         pieces: Pieces,
         wanted: &[Oid],
+        initial_stamp: Option<CacheStamp>,
     ) -> Result<WaitOutcome, GitFail> {
         let stale_wait = pieces
             .write_every
             .saturating_mul(2)
             .saturating_add(pieces.lock_wait);
-        let mut last_stamp = cache_stamp(dir);
+        let mut last_stamp = initial_stamp;
         let mut last_progress = Instant::now();
         loop {
             match try_acquire_lock(dir) {
@@ -463,19 +496,26 @@ impl Repo {
             let stamp = cache_stamp(dir);
             if stamp.is_some() && stamp != last_stamp {
                 last_stamp = stamp;
+                if let Some(cached) = read_cache(&dir.join(FILE)).ok().flatten() {
+                    let settles_wanted =
+                        !wanted.is_empty() && wanted.iter().all(|oid| cached.holds(*oid));
+                    if settles_wanted {
+                        let fresh_tips = self.anchoring_tips()?;
+                        if self.is_valid_for(&fresh_tips, &cached) {
+                            return Ok(WaitOutcome::Settled(cached));
+                        }
+                    } else if cached.tips.len() == 1 {
+                        let fresh_tips = self.anchoring_tips()?;
+                        if let Some(base) = self.base(&fresh_tips)?
+                            && (cached.tips.contains(&base)
+                                || !self.has_commits_ahead(&base, &cached.tips).unwrap_or(true))
+                            && self.is_valid_for(&fresh_tips, &cached)
+                        {
+                            return Ok(WaitOutcome::Settled(cached));
+                        }
+                    }
+                }
                 last_progress = Instant::now();
-                let fresh_tips = self.anchoring_tips()?;
-                let held = self.held(&fresh_tips);
-                if !wanted.is_empty() && wanted.iter().all(|oid| held.holds(*oid)) {
-                    return Ok(WaitOutcome::Settled(held));
-                }
-                if let Some(base) = self.base(&fresh_tips)?
-                    && (held.tips.contains(&base)
-                        || (!held.tips.is_empty()
-                            && self.commits(&base, &held.tips).is_ok_and(|c| c.is_empty())))
-                {
-                    return Ok(WaitOutcome::Settled(held));
-                }
             }
             let Some(left) = stale_wait.checked_sub(last_progress.elapsed()) else {
                 let fresh_tips = self.anchoring_tips()?;
@@ -828,7 +868,9 @@ fn try_acquire_lock(dir: &Path) -> LockState {
 /// a truncated cache.
 fn purge_shallow_cache(common: &Path) {
     let dir = common.join("meridian");
-    if !dir.is_dir() {
+    let v3 = dir.join(FILE);
+    let v2 = dir.join(LEGACY_V2_FILE);
+    if !v3.exists() && !v2.exists() {
         return;
     }
     let _lock = match try_acquire_lock(&dir) {
@@ -836,8 +878,8 @@ fn purge_shallow_cache(common: &Path) {
         LockState::Contended => return,
         LockState::Unwritable => None,
     };
-    let _ = fs::remove_file(dir.join(FILE));
-    let _ = fs::remove_file(dir.join(LEGACY_V2_FILE));
+    let _ = fs::remove_file(v3);
+    let _ = fs::remove_file(v2);
 }
 
 /// Remove any `reach-v3.bin.*.tmp` (and legacy `reach-v2.bin.*.tmp`) files left
@@ -1249,7 +1291,7 @@ mod tests {
         git(dir.path(), &["branch", "-q", "ahead", "main"]);
         git(dir.path(), &["reset", "-q", "--hard", "HEAD~1"]);
         let got = repo
-            .move_to(EACH_COMMIT, &[])
+            .move_to(EACH_COMMIT, &[], None)
             .expect("move_to behind cache");
         assert!(
             got.holds(g_oid),
@@ -1354,11 +1396,16 @@ mod tests {
         );
 
         let shallow_repo = Repo::at(&shallow);
+        fs::create_dir_all(shallow.join(".git/meridian")).expect("mkdir");
         assert_eq!(
             shallow_repo
                 .reached_in(EACH_COMMIT, &nowhere(&[&e]))
                 .expect("while shallow"),
             [true]
+        );
+        assert!(
+            !shallow.join(".git/meridian").join(LOCK_FILE).exists(),
+            "shallow purge must not create reach-v3.lock when no cache files exist"
         );
 
         git(&shallow, &["fetch", "-q", "--unshallow"]);
@@ -1371,12 +1418,112 @@ mod tests {
         );
     }
 
-    /// While an active builder holds the cache lock and flushes checkpoints, a
-    /// concurrent caller must follow those checkpoints instead of giving up at
-    /// `lock_wait` and launching a duplicate uncached full-history `walk_all`.
+    /// While an active builder holds the cache lock and flushes intermediate
+    /// historical-stop checkpoints before the final one, a concurrent caller
+    /// must follow those checkpoints without running `covers` (`rev-list
+    /// --objects`) or launching a duplicate full-history walk.
     #[cfg(unix)]
     #[test]
     fn an_active_builder_prevents_duplicate_full_history_walks() {
+        let dir = history();
+        let repo = Repo::at(dir.path());
+        let e = blob(&repo, "e");
+        let e_oid = parse_oid(e.as_bytes()).expect("e oid");
+        let commits = repo.commits("main", &[]).expect("commits");
+        assert!(commits.len() >= 4, "need intermediate stops before tip");
+        let tip = commits.last().expect("tip").clone();
+
+        // Intermediate multi-stop checkpoint (historical stops, does not hold e).
+        let mut cp_multi = Cached {
+            tips: vec![commits[0].clone(), commits[1].clone()],
+            oids: Vec::new(),
+        };
+        cp_multi.add(repo.walk_all(&cp_multi.tips, &[]).expect("cp_multi walk"));
+        assert!(!cp_multi.holds(e_oid));
+
+        // Intermediate single-stop checkpoint (historical stop, does not hold e).
+        let mut cp_single = Cached {
+            tips: vec![commits[2].clone()],
+            oids: Vec::new(),
+        };
+        cp_single.add(repo.walk_all(&cp_single.tips, &[]).expect("cp_single walk"));
+        assert!(!cp_single.holds(e_oid));
+
+        // Final checkpoint at tip (holds e).
+        let mut built = Cached {
+            tips: vec![tip.clone()],
+            oids: Vec::new(),
+        };
+        built.add(
+            repo.walk_all(std::slice::from_ref(&tip), &[])
+                .expect("walk"),
+        );
+        assert!(built.holds(e_oid));
+
+        let cache_dir = dir.path().join(".git/meridian");
+        fs::create_dir_all(&cache_dir).expect("mkdir");
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(cache_dir.join(LOCK_FILE))
+            .expect("open lock");
+        lock.lock().expect("lock");
+
+        let root = dir.path().to_path_buf();
+        let e_owned = e.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let r = Repo::at_with_program(root, COUNTING_GIT);
+            let pieces = Pieces {
+                commits: 1,
+                abreast: 1,
+                write_every: Duration::from_millis(500),
+                page_history: Duration::ZERO,
+                lock_wait: Duration::from_millis(100),
+            };
+            let res = r.reached_in(pieces, &nowhere(&[e_owned.as_str()]));
+            let _ = tx.send(res);
+        });
+
+        // Flush multi-stop and single-stop historical checkpoints while holding
+        // the lock, then the final checkpoint.
+        std::thread::sleep(Duration::from_millis(150));
+        write_cache(&cache_dir, &cp_multi).expect("cp_multi write");
+        std::thread::sleep(Duration::from_millis(150));
+        write_cache(&cache_dir, &cp_single).expect("cp_single write");
+        std::thread::sleep(Duration::from_millis(150));
+        write_cache(&cache_dir, &built).expect("final checkpoint write");
+        std::thread::sleep(Duration::from_millis(150));
+        drop(lock);
+
+        let answer = rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("waiter finished")
+            .expect("answer");
+        let _ = waiter.join();
+        assert_eq!(answer, [true]);
+
+        let walks = fs::read_to_string(dir.path().join("git-walks.log"))
+            .unwrap_or_default()
+            .lines()
+            .count();
+        assert_eq!(
+            walks, 0,
+            "waiter must follow intermediate and final checkpoints without spawning any object walk"
+        );
+    }
+
+    /// A checkpoint flushed while a caller is inside `blobs_seen_at` must be
+    /// inspected immediately on lock contention rather than waiting for the
+    /// next checkpoint or `stale_wait`.
+    #[cfg(unix)]
+    #[test]
+    fn a_checkpoint_written_during_page_history_settles_immediately() {
+        const HANGING_LOG: &str = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/git-hanging-log.sh"
+        );
         let dir = history();
         let repo = Repo::at(dir.path());
         let e = blob(&repo, "e");
@@ -1409,39 +1556,59 @@ mod tests {
         let e_owned = e.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         let waiter = std::thread::spawn(move || {
-            let r = Repo::at_with_program(root, COUNTING_GIT);
+            let r = Repo::at_with_program(root, HANGING_LOG);
             let pieces = Pieces {
                 commits: 1,
                 abreast: 1,
-                write_every: Duration::from_millis(250),
-                page_history: Duration::ZERO,
-                lock_wait: Duration::from_millis(50),
+                write_every: Duration::from_secs(5),
+                page_history: Duration::from_millis(200),
+                lock_wait: Duration::from_secs(5),
             };
-            let res = r.reached_in(pieces, &nowhere(&[e_owned.as_str()]));
+            let res = r.reached_in(pieces, &[(e_owned.as_str(), Path::new("e"))]);
             let _ = tx.send(res);
         });
 
-        // Simulate an active builder that flushes a checkpoint after lock_wait
-        // (150ms > 50ms) and holds the lock slightly longer (350ms total).
-        std::thread::sleep(Duration::from_millis(150));
-        write_cache(&cache_dir, &built).expect("checkpoint write");
-        std::thread::sleep(Duration::from_millis(200));
+        // Flush checkpoint while waiter is still blocked inside blobs_seen_at.
+        std::thread::sleep(Duration::from_millis(80));
+        write_cache(&cache_dir, &built).expect("checkpoint during page_history");
+
+        // Must settle well before stale_wait (15s) even while lock stays held.
+        let received = rx.recv_timeout(Duration::from_secs(3));
         drop(lock);
-
-        let answer = rx
-            .recv_timeout(Duration::from_secs(30))
-            .expect("waiter finished")
-            .expect("answer");
         let _ = waiter.join();
+        let answer = received
+            .expect("waiter must inspect checkpoint written during blobs_seen_at without waiting for stale_wait")
+            .expect("answer");
         assert_eq!(answer, [true]);
+    }
 
-        let walks = fs::read_to_string(dir.path().join("git-walks.log"))
-            .unwrap_or_default()
-            .lines()
-            .count();
-        assert_eq!(
-            walks, 0,
-            "waiter must settle from active builder checkpoint without spawning a full-history walk"
+    /// A multi-round build flushes its first checkpoint after the first round
+    /// even when `write_every` has not elapsed, so waiting callers observe
+    /// progress well inside `stale_wait`.
+    #[cfg(unix)]
+    #[test]
+    fn first_round_flushes_checkpoint_before_write_every() {
+        let dir = history();
+        let stop = dir.path().join("stop-walks");
+        let repo = Repo::at_with_program(dir.path(), COUNTING_GIT);
+        let e = blob(&repo, "e");
+
+        fs::write(&stop, "").expect("stop");
+        let pieces = Pieces {
+            commits: 1,
+            abreast: 1,
+            write_every: Duration::from_secs(60),
+            page_history: Duration::ZERO,
+            lock_wait: Duration::from_millis(50),
+        };
+        repo.reached_in(pieces, &nowhere(&[&e]))
+            .expect_err("stopped at walk 4");
+        let flushed = read_cache(&dir.path().join(".git/meridian").join(FILE))
+            .expect("read")
+            .expect("first round must flush a checkpoint before write_every");
+        assert!(
+            !flushed.tips.is_empty(),
+            "first checkpoint must record completed stop tips"
         );
     }
 

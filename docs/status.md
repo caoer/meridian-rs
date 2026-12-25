@@ -1402,9 +1402,10 @@ Debt never enters the findings verdict and never refuses a write; zero renders
 - **The cache moves forward in pieces.** Such a question finds the base 250
   commits or more past the cache, or no cache: the base's history from there is
   walked first, oldest commits first, 250 commits a piece, four pieces beside
-  each other. What is done is written at most every 10 s and at the end, so a
-  process stopped part-way — a gate at its wall-clock bound — leaves its work
-  and the next one goes on from it. One process does this at a time under an
+  each other. What is done is written after the first round, then at most every
+  10 s, and at the end, so a process stopped part-way — a gate at its
+  wall-clock bound — leaves its work and the next one goes on from it. One
+  process does this at a time under an
   exclusive lock on `reach-v3.lock` beside the cache: under the lock it sweeps
   any leftover `reach-v3.bin.*.tmp` (and legacy `reach-v2.bin.*.tmp`) from a
   killed writer, re-reads the anchoring tips and base, and leaves a cache whose
