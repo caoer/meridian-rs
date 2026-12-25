@@ -745,6 +745,490 @@ fn a_subscribe_overlapping_eviction_never_primes_from_dropped_memo() {
     assert_eq!(all_frames[0].delta.root_after.0, disk.0);
 }
 
+/// A subscribe whose prime overlaps `Registry::unregister` refuses
+/// `WorkspaceBusy` instead of retrying cold entry on a dead orphaned ring and
+/// leaking an unreapable watcher/memo into `feeds`/`domain_caches`.
+#[test]
+fn a_subscribe_overlapping_unregister_refuses_and_leaks_no_resident() {
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry_in(home.path());
+    let ws = workspace(&reg, home.path(), "a");
+    let root = fs::WorkspaceRoot(ws.clone());
+    let _ = reg.domain_cache(&ws);
+    let sub = reg.subscribe(&ws);
+    let (announced, resume) = sub.ring().pause_next_prime_snapshot();
+
+    let result = std::thread::scope(|s| {
+        let ring_ref = sub.ring();
+        let (root_ref, reg_ref) = (&root, &reg);
+        let priming = s.spawn(move || ring_ref.prime(root_ref, reg_ref));
+        announced.recv_timeout(ANSWERS_WITHIN).unwrap();
+
+        assert!(reg.unregister(&ws));
+        resume.send(()).unwrap();
+        priming.join().unwrap()
+    });
+
+    let err = result.expect_err("unregister during prime must refuse, not ack orphaned ring");
+    assert_eq!(err.code, wire::ErrorCode::WorkspaceBusy);
+    assert!(
+        !reg.domain_caches.lock().unwrap().contains_key(&ws),
+        "unregister during prime must not leak a memo back into domain_caches"
+    );
+    assert!(
+        !reg.feeds.lock().unwrap().contains_key(&ws),
+        "unregister during prime must not leak a watcher back into feeds"
+    );
+}
+
+/// Concurrent write doors hitting a published unfilled memo coalesce their
+/// unlocked cold fill through `cold_fill_flights` so only one full-corpus sweep
+/// runs instead of N parallel sweeps racing each other.
+#[test]
+fn concurrent_cold_door_pair_within_coalesces_into_one_sweep() {
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry_in(home.path());
+    let ws = workspace(&reg, home.path(), "a");
+    let cache = reg.domain_cache(&ws);
+    let _ring = reg.ring(&ws);
+    assert_eq!(cache.lock().unwrap().sweeps(), 0);
+    assert!(cache.lock().unwrap().overlay_root().is_err());
+
+    let (arrived, mut release) = arm(&reg.pause_in_floor_sweep, &ws);
+    std::thread::scope(|s| {
+        let reg_ref = &reg;
+        let ws_ref = &ws;
+        let leader = s.spawn(move || {
+            reg_ref
+                .door_pair_within(ws_ref, Some(ANSWERS_WITHIN), false)
+                .unwrap()
+        });
+        arrived.recv_timeout(ANSWERS_WITHIN).unwrap();
+
+        let waiters: Vec<_> = (0..3)
+            .map(|_| {
+                s.spawn(move || {
+                    reg_ref
+                        .door_pair_within(ws_ref, Some(ANSWERS_WITHIN), false)
+                        .unwrap()
+                })
+            })
+            .collect();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while reg.cold_fill_flights.waits.load(Ordering::SeqCst) < 3 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        release.now();
+
+        let _ = leader.join().unwrap();
+        for waiter in waiters {
+            let _ = waiter.join().unwrap();
+        }
+    });
+
+    assert!(
+        reg.cold_fill_flights.waits.load(Ordering::SeqCst) >= 3,
+        "concurrent cold door_pair_within callers must coalesce via cold_fill_flights"
+    );
+    assert_eq!(
+        cache.lock().unwrap().sweeps(),
+        1,
+        "four concurrent cold writers must run one sweep, not four"
+    );
+}
+
+/// When a caller running `door_floor_sweep` without `fs::caller::hold()` leaves
+/// after the unlocked walk already finished, the commit lock still commits the
+/// completed sweep into the shared memo instead of discarding it.
+#[test]
+fn door_floor_sweep_commits_finished_walk_when_caller_leaves_at_commit_lock() {
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry_in(home.path());
+    let ws = workspace(&reg, home.path(), "a");
+    let cache = reg.domain_cache(&ws);
+    assert_eq!(cache.lock().unwrap().sweeps(), 0);
+
+    let (arrived, mut release) = arm(&reg.pause_in_floor_sweep, &ws);
+    let gone = Arc::new(AtomicBool::new(false));
+    let gone_bg = Arc::clone(&gone);
+    let cache_bg = Arc::clone(&cache);
+    let res = std::thread::scope(|s| {
+        let reg_ref = &reg;
+        let ws_ref = &ws;
+        let caller = s.spawn(move || {
+            let _watch = fs::caller::watch_every(Duration::ZERO, move || {
+                gone_bg
+                    .load(Ordering::SeqCst)
+                    .then_some(fs::caller::Gone::Left)
+            });
+            reg_ref.door_observation_as(ws_ref, &cache_bg, ANSWERS_WITHIN, false)
+        });
+        arrived.recv_timeout(ANSWERS_WITHIN).unwrap();
+        gone.store(true, Ordering::SeqCst);
+        release.now();
+        caller.join().unwrap()
+    });
+
+    assert!(
+        res.is_err(),
+        "departed caller still receives its cancellation error"
+    );
+    assert_eq!(
+        cache.lock().unwrap().sweeps(),
+        1,
+        "finished walk must be committed to the shared memo, not dropped"
+    );
+    assert!(
+        cache.lock().unwrap().overlay_root().is_ok(),
+        "shared memo must carry the baseline the finished walk computed"
+    );
+}
+
+/// A published `DoorPlane` pins its workspace against eviction/reap from
+/// `require_published_pair` until drop so no reaper can evict the `(ring, memo)`
+/// pair out from under an in-flight flock-held commit.
+#[test]
+fn a_published_door_plane_pins_its_workspace_against_eviction_until_drop() {
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry_in(home.path());
+    let ws = workspace(&reg, home.path(), "a");
+    let root = fs::WorkspaceRoot(ws.clone());
+    let (ring, cache) = reg
+        .door_pair_within(&ws, Some(ANSWERS_WITHIN), false)
+        .unwrap();
+
+    {
+        let plane = crate::ring::DoorPlane::published(&reg, &root, &ring, &cache);
+        plane.require_published_pair().unwrap();
+
+        assert!(
+            reg.floor_victim(&[]).is_none(),
+            "floor_victim must skip a workspace with a pinned DoorPlane"
+        );
+        assert!(
+            reg.reap(u64::MAX, 0).is_empty(),
+            "idle reap must skip a workspace with a pinned DoorPlane"
+        );
+        assert!(
+            reg.is_published_pair(&ws, &ring, &cache),
+            "published pair must stay live while DoorPlane is pinned"
+        );
+    }
+
+    assert_eq!(
+        reg.floor_victim(&[]),
+        Some(ws.clone()),
+        "workspace becomes evictable once DoorPlane drops"
+    );
+}
+
+/// P0 regression test: cold-memo write-door fills (`fill_cold_memo_within`)
+/// must never share `floor_flights` with `currency_floor_pass` or finish a
+/// wave with an unrefreshed `memo.overlay_root()`, or a reader arriving after
+/// an outside write (`R0 -> R1`) adopts stale `R0`.
+#[test]
+fn cold_fill_wave_never_hands_stale_root_to_concurrent_currency_reader() {
+    for attempt in 0..24 {
+        let home = tempfile::tempdir().unwrap();
+        let reg = registry_in(home.path());
+        let ws = workspace(&reg, home.path(), "a");
+        let root = fs::WorkspaceRoot(ws.clone());
+        // Force unwatched path so `currency_refresh` always hits `currency_floor_pass`.
+        reg.fail_feed_start
+            .lock()
+            .unwrap()
+            .insert(ws.clone(), "synthetic unwatched workspace".to_owned());
+        let cache = reg.domain_cache(&ws);
+        let _ring = reg.ring(&ws);
+        assert!(cache.lock().unwrap().overlay_root().is_err());
+
+        let (arrived, mut release) = arm(&reg.pause_in_floor_sweep, &ws);
+        let (expected_root, reader_root) = std::thread::scope(|s| {
+            let reg_ref = &reg;
+            let ws_ref = &ws;
+            // Wave 1 leader: cold write door scans disk at R0, parks before commit.
+            let w1 = s.spawn(move || {
+                reg_ref
+                    .door_pair_within(ws_ref, Some(ANSWERS_WITHIN), false)
+                    .unwrap()
+            });
+            arrived.recv_timeout(ANSWERS_WITHIN).unwrap();
+
+            // Second cold write door queues behind W1.
+            let w2 = s.spawn(move || {
+                reg_ref
+                    .door_pair_within(ws_ref, Some(ANSWERS_WITHIN), false)
+                    .unwrap()
+            });
+            std::thread::sleep(Duration::from_millis(25));
+
+            // External write advances disk R0 -> R1 before the reader arrives.
+            std::fs::write(ws.join("a.md"), format!("# A updated {attempt}\n")).unwrap();
+            let expected = fs::domain_snapshot(&root).unwrap().1;
+
+            // Reader enters after R1 is on disk; linearizability requires R1.
+            let reader = s.spawn(move || {
+                reg_ref
+                    .currency_refresh(ws_ref, DOOR_COOKIE_TIMEOUT)
+                    .unwrap()
+                    .0
+            });
+            std::thread::sleep(Duration::from_millis(25));
+
+            release.now();
+            let _ = w1.join().unwrap();
+            let _ = w2.join().unwrap();
+            let observed = reader.join().unwrap();
+            (expected, observed)
+        });
+
+        assert_eq!(
+            reader_root, expected_root,
+            "attempt {attempt}: currency_refresh adopted stale root R0 from cold-fill wave after disk moved to R1"
+        );
+    }
+}
+
+/// If `RingSink::opening` fails in `DoorPlane::observe()` (e.g. unfilled memo
+/// under write.lock), it must release the `DoorPin` it acquired so the
+/// workspace is not pinned against eviction for the rest of the run RPC.
+#[test]
+fn ring_sink_opening_error_releases_eviction_pin() {
+    use run::executor::DeltaSink as _;
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry_in(home.path());
+    let ws = workspace(&reg, home.path(), "a");
+    let root = fs::WorkspaceRoot(ws.clone());
+    // Published (ring, memo) pair with an unfilled memo: `observe()` refuses
+    // `WouldBlock` under write.lock.
+    let cache = reg.domain_cache(&ws);
+    let _ring = reg.ring(&ws);
+    assert!(cache.lock().unwrap().overlay_root().is_err());
+
+    let sink = crate::delta_sink::RingSink::new(&reg, &ws);
+    assert!(
+        sink.opening(&root, &["a.md"]).is_err(),
+        "opening on unfilled published memo must refuse WouldBlock"
+    );
+    assert_eq!(
+        reg.floor_victim(&[]),
+        Some(ws.clone()),
+        "failed RingSink::opening must release its DoorPin immediately"
+    );
+}
+
+/// If `fs::apply_batch` aborts after `RingSink::opening` succeeded,
+/// `DeltaSink::aborted` releases the `DoorPin` so the workspace stays
+/// evictable for subsequent targets in a multi-target run RPC.
+#[test]
+fn ring_sink_aborted_releases_eviction_pin() {
+    use run::executor::DeltaSink as _;
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry_in(home.path());
+    let ws = workspace(&reg, home.path(), "a");
+    let root = fs::WorkspaceRoot(ws.clone());
+    let _ = reg
+        .door_pair_within(&ws, Some(ANSWERS_WITHIN), false)
+        .unwrap();
+
+    let sink = crate::delta_sink::RingSink::new(&reg, &ws);
+    sink.opening(&root, &["a.md"]).unwrap();
+    assert!(
+        reg.floor_victim(&[]).is_none(),
+        "successful RingSink::opening pins the workspace until commit or abort"
+    );
+    sink.aborted(&root);
+    assert_eq!(
+        reg.floor_victim(&[]),
+        Some(ws.clone()),
+        "DeltaSink::aborted must release the DoorPin immediately"
+    );
+}
+
+/// Even when `Registry::unregister` races a cold `WorkspaceRing::prime` during
+/// `enter_cold` (before `feeds`/`domain_caches` publish), `domain_cache_for_ring`
+/// refuses to publish and leaves no leaked watcher or memo behind.
+#[test]
+fn unregister_during_cold_prime_entry_leaks_no_watcher_or_memo() {
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry_in(home.path());
+    let ws = workspace(&reg, home.path(), "a");
+    let root = fs::WorkspaceRoot(ws.clone());
+    let sub = reg.subscribe(&ws);
+    assert!(!reg.domain_caches.lock().unwrap().contains_key(&ws));
+
+    let (arrived, mut release) = arm(&reg.pause_in_feed_start, &ws);
+    let result = std::thread::scope(|s| {
+        let ring_ref = sub.ring();
+        let (root_ref, reg_ref) = (&root, &reg);
+        let priming = s.spawn(move || ring_ref.prime(root_ref, reg_ref));
+        arrived.recv_timeout(ANSWERS_WITHIN).unwrap();
+
+        assert!(reg.unregister(&ws));
+        release.now();
+        priming.join().unwrap()
+    });
+
+    let err = result.expect_err("unregister during cold prime entry must refuse WorkspaceBusy");
+    assert_eq!(err.code, wire::ErrorCode::WorkspaceBusy);
+    assert!(
+        !reg.domain_caches.lock().unwrap().contains_key(&ws),
+        "must not leak a memo into domain_caches"
+    );
+    assert!(
+        !reg.feeds.lock().unwrap().contains_key(&ws),
+        "must not leak a watcher into feeds"
+    );
+    assert!(
+        reg.domain_cache_for_ring(&ws, sub.ring()).is_none(),
+        "post-unregister domain_cache_for_ring must refuse without starting cold entry"
+    );
+    assert!(!reg.domain_caches.lock().unwrap().contains_key(&ws));
+    assert!(!reg.feeds.lock().unwrap().contains_key(&ws));
+}
+
+/// R2 P1 #1 regression test:
+/// 1) `floor_victim` must end resident `domain_caches`/`feeds` under the SAME
+///    `rings` critical section that removes the victim's ring, so no concurrent
+///    `door_pair_within` can borrow the doomed memo, mint a fresh ring R2, and
+///    pin R2 under `write.lock` before `evict` tears down the memo.
+/// 2) Live-feed idle `reap` must guard `unbind_stamps` by the removed ring's
+///    identity so it never unbinds stamps already rebound to a newer ring R2.
+#[test]
+fn eviction_and_reap_hold_rings_across_end_resident_and_preserve_live_rebound_stamps() {
+    // Part 1: floor_victim removes ring + domain_cache + feed atomically.
+    {
+        let home = tempfile::tempdir().unwrap();
+        let reg = registry_in(home.path());
+        let ws = workspace(&reg, home.path(), "a");
+        let _ = reg
+            .door_pair_within(&ws, Some(ANSWERS_WITHIN), false)
+            .unwrap();
+        assert!(reg.domain_caches.lock().unwrap().contains_key(&ws));
+
+        let victim = reg.floor_victim(&[]);
+        assert_eq!(victim, Some(ws.clone()));
+        assert!(
+            !reg.domain_caches.lock().unwrap().contains_key(&ws),
+            "floor_victim must remove the victim's memo under the same rings lock as ring removal"
+        );
+        assert!(
+            !reg.feeds.lock().unwrap().contains_key(&ws),
+            "floor_victim must remove the victim's feed under the same rings lock as ring removal"
+        );
+    }
+
+    // Part 2: live-feed idle reap must not unbind stamps rebound to a newer ring R2.
+    {
+        let home = tempfile::tempdir().unwrap();
+        let reg = registry_in(home.path());
+        let ws = workspace(&reg, home.path(), "a");
+        let (ring1, cache) = reg
+            .door_pair_within(&ws, Some(ANSWERS_WITHIN), false)
+            .unwrap();
+        assert_eq!(
+            cache.lock().unwrap().stamp_instance(),
+            Some(ring1.instance_str())
+        );
+
+        let ring2_instance = std::thread::scope(|s| {
+            let mut memo = cache.lock().unwrap();
+            let reg_ref = &reg;
+            let reaped = s.spawn(move || reg_ref.reap(u64::MAX, 0));
+
+            let deadline = Instant::now() + ANSWERS_WITHIN;
+            while reg.rings.lock().unwrap().contains_key(&ws) {
+                assert!(
+                    Instant::now() < deadline,
+                    "reap did not remove ring1 within deadline"
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+
+            // Concurrent caller mints R2 and rebinds the surviving live-feed memo's
+            // stamps to R2 while `reap` waits on `cache.lock()` to unbind R1's stamps.
+            let ring2 = reg.ring(&ws);
+            let ring2_id = ring2.instance();
+            assert_ne!(ring2_id, ring1.instance_str());
+            Registry::bind_memo_stamps(&mut memo, Some(Arc::clone(&ring2)));
+            drop(memo);
+
+            let _ = reaped.join().unwrap();
+            ring2_id
+        });
+
+        assert_eq!(
+            cache.lock().unwrap().stamp_instance(),
+            Some(ring2_instance.as_str()),
+            "live-feed idle reap must not unbind stamps already rebound to newer ring R2"
+        );
+    }
+}
+
+/// R2 P1 #2 regression test:
+/// 1) `fill_cold_memo_within` must refuse `WouldBlock` immediately when its
+///    deadline has already expired instead of flooring to `DOOR_SWEEP_COMMIT_MIN_BUDGET`
+///    and launching a fresh full-corpus walk past the caller's deadline.
+/// 2) `WaveEntry::Lead` must propagate `fs::lock_within` errors instead of
+///    swallowing them and falling through to `door_observation_as`.
+#[test]
+fn fill_cold_memo_within_propagates_lock_error_and_refuses_expired_deadline() {
+    // Part 1: already-expired deadline must refuse WouldBlock with zero sweeps.
+    {
+        let home = tempfile::tempdir().unwrap();
+        let reg = registry_in(home.path());
+        let ws = workspace(&reg, home.path(), "a");
+        let cache = reg.domain_cache(&ws);
+        assert_eq!(cache.lock().unwrap().sweeps(), 0);
+
+        let expired = Instant::now()
+            .checked_sub(Duration::from_millis(1))
+            .unwrap();
+        let err = reg
+            .fill_cold_memo_within(&ws, &cache, Some(expired))
+            .expect_err("expired deadline must refuse instead of starting a new sweep");
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(
+            cache.lock().unwrap().sweeps(),
+            0,
+            "expired deadline must launch no full-corpus sweep"
+        );
+    }
+
+    // Part 2: WaveEntry::Lead must propagate fs::lock_within WouldBlock on a
+    // contended (already-filled) memo instead of swallowing it and falling
+    // through to door_observation_as with a resurrected 250ms budget.
+    {
+        let home = tempfile::tempdir().unwrap();
+        let reg = registry_in(home.path());
+        let ws = workspace(&reg, home.path(), "a");
+        let (_ring, cache) = reg
+            .door_pair_within(&ws, Some(ANSWERS_WITHIN), false)
+            .unwrap();
+        assert_eq!(cache.lock().unwrap().sweeps(), 1);
+
+        let err = std::thread::scope(|s| {
+            let held = cache.lock().unwrap();
+            let reg_ref = &reg;
+            let ws_ref = &ws;
+            let cache_ref = &cache;
+            let caller = s.spawn(move || {
+                reg_ref.fill_cold_memo_within(
+                    ws_ref,
+                    cache_ref,
+                    Some(Instant::now() + Duration::from_millis(20)),
+                )
+            });
+            std::thread::sleep(Duration::from_millis(60));
+            drop(held);
+            caller.join().unwrap()
+        })
+        .expect_err("Lead must propagate lock_within WouldBlock past deadline");
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+    }
+}
+
 /// A cold entry against a workspace removed in an `rm -rf`/`mkdir` gap must
 /// neither resurrect the deleted directory (via `cookie_dir_ready`'s
 /// `create_dir_all`) nor persist a sticky `FeedSlot::Failed`. Once the

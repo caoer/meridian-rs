@@ -1037,13 +1037,26 @@ fn borrow_script_pair(
 ) -> Result<crate::registry::DoorPair, CommitLeg> {
     registry
         .door_pair_within(ws, Some(crate::registry::DOOR_COOKIE_TIMEOUT), true)
-        .map_err(|_| {
-            CommitLeg::Refused(Refusal::minted(
-                Recovery::Retry,
-                "the workspace's shared domain memo stayed held, or the workspace was still \
-                 entering cold, for this door's whole budget, so NO splice was issued — nothing \
-                 was sent, nothing landed, no fingerprint advanced. retry: re-run the entry",
-            ))
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::WouldBlock {
+                CommitLeg::Refused(Refusal::minted(
+                    Recovery::Retry,
+                    format!(
+                        "the workspace's shared domain memo could not be prepared within this \
+                         door's budget ({e}), so NO splice was issued — nothing was sent, \
+                         nothing landed, no fingerprint advanced. retry: re-run the entry"
+                    ),
+                ))
+            } else {
+                CommitLeg::Refused(Refusal::minted(
+                    Recovery::Env,
+                    format!(
+                        "the workspace's shared domain memo could not be prepared ({e}), so NO \
+                         splice was issued — nothing was sent, nothing landed, no fingerprint \
+                         advanced"
+                    ),
+                ))
+            }
         })
 }
 

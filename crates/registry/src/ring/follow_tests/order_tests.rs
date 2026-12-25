@@ -292,6 +292,7 @@ fn a_burst_taken_back_leaves_no_later_door_untold() {
     let cache = world.registry.domain_cache(&world.root.0);
     let plane = DoorPlane::new(&world.registry, &world.root, &world.ring, &cache);
     plane.chain_head().unwrap();
+    drop(plane);
     std::fs::remove_dir_all(world.root.0.join("burst")).unwrap();
     std::fs::write(world.root.0.join("a.md"), body("a.md", before)).unwrap();
     world.files.insert("a.md".to_owned(), before);
