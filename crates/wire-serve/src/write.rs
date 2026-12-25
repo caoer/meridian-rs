@@ -25,7 +25,7 @@
 //! data for the caller's response; a ringless in-process caller discards it.
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::ErrorKind;
 use std::path::{Path as FsPath, PathBuf};
@@ -98,6 +98,18 @@ pub struct ResidentDoor<'a> {
     pub feed: Option<&'a dyn DoorFeed>,
 }
 
+/// Expected memo baseline state required for `premise_guard_with_preverified`
+/// to take its O(changed) fast path. Passing this into
+/// [`DoorFeed::vouch_for_premises`] ensures `hold_inner` never skips
+/// `refresh_fallback_guarded_files` unless the fast path is actually eligible.
+#[derive(Debug, Clone)]
+pub struct PremiseVouchExpectation<'a> {
+    pub instance_id: u64,
+    pub losses: u64,
+    pub leaf_seq: u64,
+    pub scope: &'a fs::domain::Scope,
+}
+
 /// What a write door asks of the feed behind its memo (merkle-spec §6.1).
 pub trait DoorFeed {
     /// Bring the memo up to date with the disk for guards wider than one
@@ -122,6 +134,19 @@ pub trait DoorFeed {
         cache: &'c WriteCache,
         budget: Duration,
     ) -> std::io::Result<fs::MemoGuard<'c, fs::DomainCache>>;
+
+    /// Run a fresh, hold-instant ordered cookie probe + bounded non-rebaseline
+    /// pending apply on a live, non-degraded feed and verify `expected`
+    /// fast-path eligibility so `premise_guard` can verify pre-verified file
+    /// premises in O(changed) under `.meridian/write.lock`. Default returns
+    /// `false` (no vouched fast path).
+    fn vouch_for_premises(
+        &self,
+        _budget: Duration,
+        _expected: &PremiseVouchExpectation<'_>,
+    ) -> bool {
+        false
+    }
 }
 
 /// How long a door without a deadline of its own waits for the memo.
@@ -159,6 +184,9 @@ struct WriteCacheHandle<'a> {
     /// Whether the memo was brought up to date for a guard on a folder. A
     /// door without a feed observes the disk itself.
     wide: Cell<bool>,
+    /// Multi-premise file verification completed off `.meridian/write.lock`
+    /// during [`Self::refresh`].
+    preverified: std::cell::RefCell<Option<PreverifiedPremises>>,
 }
 
 /// One covered target's bytes and leaf digest read under the memo lock so
@@ -182,19 +210,8 @@ impl WriteCacheHandle<'_> {
         Ok(())
     }
 
-    /// [`DoorFeed::refresh`], called right before the write flock.
-    fn refresh(&self, guards: Guards<'_>) -> Result<(), Box<ErrorBody>> {
-        self.refresh_with_sql(guards, false)
-    }
-
-    /// [`Self::refresh`], forcing a wide feed refresh when middleware ran
-    /// `ctx.sql` (`used_sql == true`), even if the caller passed
-    /// `if_root: None` and empty or file-only premises. This arms
-    /// `DoorPlane::guard_feed` so `door.hold` drains queued `WorkspaceFeed`
-    /// events and checks `pending_losses` before `sql_head` is compared
-    /// against `memo.overlay_root()`, while keeping `door.hold` on the
-    /// caller's `guards` so drift retries instead of refusing `RootMismatch`.
-    fn refresh_with_sql(&self, guards: Guards<'_>, used_sql: bool) -> Result<(), Box<ErrorBody>> {
+    /// [`DoorFeed::refresh`] alone (without file pre-verification).
+    fn refresh_feed(&self, guards: Guards<'_>, used_sql: bool) -> Result<(), Box<ErrorBody>> {
         self.check_deadline()?;
         if let Some(feed) = self.feed {
             if !guards.is_empty() || used_sql {
@@ -212,6 +229,31 @@ impl WriteCacheHandle<'_> {
         Ok(())
     }
 
+    /// [`DoorFeed::refresh`] plus unlocked file-premise pre-verification,
+    /// called right before `.meridian/write.lock` is acquired.
+    fn refresh(&self, root: &fs::WorkspaceRoot, guards: Guards<'_>) -> Result<(), Box<ErrorBody>> {
+        self.refresh_with_sql(root, guards, false)
+    }
+
+    /// [`Self::refresh`], forcing a wide feed refresh when middleware ran
+    /// `ctx.sql` (`used_sql == true`), even if the caller passed
+    /// `if_root: None` and empty or file-only premises. This arms
+    /// `DoorPlane::guard_feed` so `door.hold` drains queued `WorkspaceFeed`
+    /// events and checks `pending_losses` before `sql_head` is compared
+    /// against `memo.overlay_root()`, while keeping `door.hold` on the
+    /// caller's `guards` so drift retries instead of refusing `RootMismatch`.
+    fn refresh_with_sql(
+        &self,
+        root: &fs::WorkspaceRoot,
+        guards: Guards<'_>,
+        used_sql: bool,
+    ) -> Result<(), Box<ErrorBody>> {
+        self.refresh_feed(guards, used_sql)?;
+        let pre = preverify_file_premises(root, self, guards.premises)?;
+        self.preverified.replace(pre);
+        Ok(())
+    }
+
     /// Refuse a stale `if_root` before preparation, off the flock. The memo's
     /// last root can be behind the disk, so a mismatch refuses only once the
     /// memo has been refreshed. The hold is what judges the guard.
@@ -222,7 +264,7 @@ impl WriteCacheHandle<'_> {
         if guards.if_root.is_none() || stale(self).is_ok() {
             return Ok(());
         }
-        self.refresh(guards)?;
+        self.refresh_feed(guards, false)?;
         stale(self)
     }
 
@@ -265,9 +307,39 @@ impl WriteCacheHandle<'_> {
         targets: &[&Path],
         mut captured: Option<&mut HashMap<String, Vec<u8>>>,
     ) -> Result<fs::MemoGuard<'_, fs::DomainCache>, Box<ErrorBody>> {
-        let read = read_guarded_files(root, guards.premises, targets);
+        self.check_deadline()?;
+        let preverified = self.preverified.borrow();
+        let active_preverified = preverified.as_ref().filter(|_| !guards.premises.is_empty());
+        let budget = self.deadline.map_or(MEMO_BUDGET, |end| {
+            end.saturating_duration_since(Instant::now())
+        });
+        let vouched_now = active_preverified.is_some_and(|pre| {
+            let Some(ms) = pre.memo_state.as_ref() else {
+                return false;
+            };
+            let config_unchanged =
+                DomainConfigKeys::read(root).is_ok_and(|cur| cur == pre.config_keys);
+            if !config_unchanged {
+                return false;
+            }
+            let expected = PremiseVouchExpectation {
+                instance_id: ms.instance_id,
+                losses: ms.losses,
+                leaf_seq: ms.leaf_seq,
+                scope: &ms.scope,
+            };
+            self.feed.is_some_and(|feed| {
+                feed.vouch_for_premises(budget.min(Duration::from_millis(250)), &expected)
+            })
+        });
+        let read = match active_preverified {
+            None => read_guarded_files(root, guards.premises, targets),
+            Some(_) if vouched_now => GuardedFiles::new(),
+            Some(pre) => refresh_fallback_guarded_files(root, pre, guards.premises, targets),
+        };
         #[cfg(test)]
         run_before_memo_hold();
+        self.check_deadline()?;
         let budget = self.deadline.map_or(MEMO_BUDGET, |end| {
             end.saturating_duration_since(Instant::now())
         });
@@ -296,7 +368,7 @@ impl WriteCacheHandle<'_> {
                 .0,
         );
         world_guard(guards.if_root, &head)?;
-        premise_guard(
+        premise_guard_with_preverified(
             root,
             &mut memo,
             guards.premises,
@@ -304,6 +376,8 @@ impl WriteCacheHandle<'_> {
             self.wide.get(),
             &read,
             &absorbed,
+            active_preverified,
+            vouched_now,
         )?;
         Ok(memo)
     }
@@ -356,6 +430,7 @@ fn door_cache<'a>(
             sql_world: door.sql_world,
             feed: door.feed,
             wide: Cell::new(door.feed.is_none()),
+            preverified: std::cell::RefCell::new(None),
         },
         None => WriteCacheHandle {
             deadline: None,
@@ -364,6 +439,7 @@ fn door_cache<'a>(
             sql_world: None,
             feed: None,
             wide: Cell::new(true),
+            preverified: std::cell::RefCell::new(None),
         },
     }
 }
@@ -704,7 +780,7 @@ fn check_guards_precedence(
     if guards.is_empty() {
         return Ok(());
     }
-    door.refresh(guards)?;
+    door.refresh(root, guards)?;
     let _flock = acquire_write_lock(root)?;
     let root_before = observed_root(root, door)?;
     world_guard(guards.if_root, &root_before)?;
@@ -957,7 +1033,7 @@ pub fn splice_until(
     };
     #[cfg(test)]
     run_before_commit_lock();
-    door.refresh(guards)?;
+    door.refresh(root, guards)?;
     let flock = acquire_write_lock(root)?;
     // Round 3 row 6: re-verify the pre-flock armed-law snapshot under
     // `.meridian/write.lock` so a rule armed (or pinned page edited) between
@@ -1928,7 +2004,7 @@ fn splice_commit_only_lock(
         #[cfg(test)]
         run_before_commit_lock();
 
-        door.refresh_with_sql(guards, mw.used_sql)?;
+        door.refresh_with_sql(root, guards, mw.used_sql)?;
         // ── Commit instant (tree flock held only from here to return/retry) ──
         let flock = acquire_write_lock(root)?;
         let receipt = args.receipt.as_ref().map(|addr| &addr.path);
@@ -1979,6 +2055,10 @@ fn splice_commit_only_lock(
             _ => Ok(None),
         };
 
+        // Declare before `memo` so even on an early error after rename, `memo`
+        // drops first (releasing `Mutex<DomainCache>`) and `pending_syncs`
+        // flushes parent dirs after it, still under `flock`.
+        let pending_syncs;
         // Every guard is judged in the hold the renames run in.
         let mut memo = door.hold(root, guards, &targets)?;
         // Re-read live bytes of the target record under the commit lock.
@@ -2106,10 +2186,10 @@ fn splice_commit_only_lock(
                     .map_err(|e| commit_io_to_wire_in_root(root, &e, path))?,
             });
         }
-        guard
+        pending_syncs = guard
             .take()
             .expect("staged commit present")
-            .commit_with(staged_members, births)
+            .commit_with_defer_dir_sync(staged_members, births)
             .map_err(|e| commit_io_to_wire_in_root(root, &e, &args.path))?;
 
         // Overlay written leaf(s) and fold `root_after` (~21 µs), assembling
@@ -2135,6 +2215,7 @@ fn splice_commit_only_lock(
         }
         overlay_reserved(&mut memo, &written)?;
         let (root_after, publish) = close_hold(memo, seq)?;
+        pending_syncs.flush();
 
         let mut files: Vec<DeltaFile> = Vec::new();
         if let Some(fd) = model::delta::file_delta(Some(&doc), Some(after_doc.document())) {
@@ -3095,7 +3176,7 @@ fn splice_pin_commit_only_lock(
         }
 
         door.check_deadline()?;
-        door.refresh(guards)?;
+        door.refresh(root, guards)?;
 
         // ── Commit instant (tree flock held only from here to return/retry) ──
         let flock = acquire_write_lock(root)?;
@@ -3546,7 +3627,7 @@ pub fn splice_set_until(
         .map(|file| &file.path)
         .chain(receipt)
         .collect();
-    door.refresh(guards)?;
+    door.refresh(root, guards)?;
     let flock = acquire_write_lock(root)?;
 
     let root_before = settled_root(root, seq, &door, targets.iter().copied())?;
@@ -4186,6 +4267,7 @@ fn commit_set<'s>(
         };
         staged.prepend_replace(staged_promo);
     }
+    let pending_syncs;
     let mut memo = match admission.hold(root) {
         Ok(memo) => memo,
         Err(refusal) => {
@@ -4193,7 +4275,7 @@ fn commit_set<'s>(
             return Err(CommitSetError::Env(refusal));
         }
     };
-    staged.commit().map_err(CommitSetError::Io)?;
+    pending_syncs = staged.commit_defer_dir_sync().map_err(CommitSetError::Io)?;
 
     // The set's own overlay (§6.1): runs only AFTER the commit succeeded, so a
     // refusal never mutates the shared resident memo.
@@ -4234,6 +4316,7 @@ fn commit_set<'s>(
     }
     overlay_reserved(&mut memo, &written).map_err(CommitSetError::Env)?;
     let (root_after, publish) = close_hold(memo, seq).map_err(CommitSetError::Env)?;
+    pending_syncs.flush();
     let mut files: Vec<DeltaFile> = Vec::new();
     for (idx, (entry, (before, (_, candidate)))) in req
         .entries
@@ -4687,11 +4770,12 @@ pub fn create_until(
 
         #[cfg(test)]
         run_before_commit_lock();
-        door.refresh_with_sql(guards, birth_mw.used_sql)?;
+        door.refresh_with_sql(root, guards, birth_mw.used_sql)?;
         // ── Commit instant (tree flock held only from here to return/retry) ──
         let flock = acquire_write_lock(root)?;
         let root_before = settled_root(root, seq, &door, [&args.path])?;
         world_guard(args.if_root.as_ref(), &root_before)?;
+        let pending_syncs;
         let mut memo = door.hold(root, guards, &[&args.path])?;
 
         let mut drift_path: Option<Path> = None;
@@ -4764,25 +4848,29 @@ pub fn create_until(
         // actual:occupant-rev}` (row 13, recovery refresh).
         let land = timing::op::phase("write.land");
         let land_result = match staged {
-            Some(staged) => staged.commit(),
-            None => fs::create_file(root, fs_path, &after_doc),
+            Some(staged) => staged.commit_defer_dir_sync(),
+            None => fs::create_file_defer_dir_sync(root, fs_path, &after_doc),
         };
         land.stop();
-        if let Err(e) = land_result {
-            return Err(match e.kind() {
-                ErrorKind::AlreadyExists => cas_mismatch(
-                    &absent_rev(),
-                    &occupant_rev(root, &args.path)?.unwrap_or_else(absent_rev),
-                ),
-                _ => io_to_wire(&e),
-            });
-        }
+        pending_syncs = match land_result {
+            Ok(syncs) => syncs,
+            Err(e) => {
+                return Err(match e.kind() {
+                    ErrorKind::AlreadyExists => cas_mismatch(
+                        &absent_rev(),
+                        &occupant_rev(root, &args.path)?.unwrap_or_else(absent_rev),
+                    ),
+                    _ => io_to_wire(&e),
+                });
+            }
+        };
         // The birth is this commit's own write: overlay the born leaf, and if
         // it is a domain config, impose that membership on current leaves.
         let overlay = timing::op::phase("write.overlay");
         overlay_reserved(&mut memo, &[(&args.path.0, after_doc.raw())])?;
         let (root_after, publish) = close_hold(memo, seq)?;
         overlay.stop();
+        pending_syncs.flush();
 
         let commit = timing::op::phase("write.commit");
         let committed = birth_death_delta(
@@ -5092,6 +5180,7 @@ pub fn remove_with_guard_until(
         })));
     }
 
+    let pending_syncs;
     let mut memo = door.hold(root, guards, &[&args.path])?;
     // The hold may have waited for the memo, and the flock stops no editor:
     // the unlink takes only the bytes the checks above were judged on.
@@ -5146,13 +5235,16 @@ pub fn remove_with_guard_until(
             return Err(Box::new(busy));
         }
     }
-    fs::remove_file(root, fs_path).map_err(|e| io_to_wire(&e))?;
-    // Prune any move journal whose OLD was this unlinked file (`move.md` §9).
-    // O(1) stat no-op when `.meridian/move-journal` does not exist.
-    crate::relocate::prune_stale_move_journals(root);
+    pending_syncs = fs::remove_file_defer_dir_sync(root, fs_path).map_err(|e| io_to_wire(&e))?;
     // Death lands through the overlay, never a second observe.
     overlay_unlinked(&mut memo, &args.path.0)?;
     let (root_after, publish) = close_hold(memo, seq)?;
+    pending_syncs.flush();
+    // Prune any move journal whose OLD was this unlinked file (`move.md` §9).
+    // Runs after `pending_syncs.flush()` so journal deletion cannot persist
+    // ahead of OLD's dir fsync or hold `memo` during fsync.
+    // O(1) stat no-op when `.meridian/move-journal` does not exist.
+    crate::relocate::prune_stale_move_journals(root);
 
     let committed = birth_death_delta(
         seq,
@@ -5427,10 +5519,11 @@ pub fn lock_write_with_cache(
 
     // Commit instant: acquire the tree flock, read chain head, verify world
     // guard and pre-image, atomic rename, overlay + fold, emit Delta.
-    door.refresh(guards)?;
+    door.refresh(root, guards)?;
     let flock = acquire_write_lock(root)?;
     let root_before = settled_root(root, seq, &door, [&args.path])?;
     world_guard(args.if_root.as_ref(), &root_before)?;
+    let pending_syncs;
     let mut memo = door.hold(root, guards, &[&args.path])?;
 
     if args.dry {
@@ -5450,15 +5543,16 @@ pub fn lock_write_with_cache(
         });
     }
 
-    if let Some(staged) = staged {
+    pending_syncs = if let Some(staged) = staged {
         staged
-            .commit()
-            .map_err(|e| commit_io_to_wire(&e, &args.path))?;
+            .commit_defer_dir_sync()
+            .map_err(|e| commit_io_to_wire(&e, &args.path))?
     } else {
-        fs::replace_file(root, fs_path, &after_doc).map_err(|e| io_to_wire(&e))?;
-    }
+        fs::replace_file_defer_dir_sync(root, fs_path, &after_doc).map_err(|e| io_to_wire(&e))?
+    };
     overlay_reserved(&mut memo, &[(&args.path.0, after_doc.raw())])?;
     let (root_after, publish) = close_hold(memo, seq)?;
+    pending_syncs.flush();
 
     let files = model::delta::file_delta(Some(&before_doc), Some(after_doc.document()))
         .map(|fd| vec![wire_map::project_file_delta(&args.path.0, &fd)])
@@ -7755,6 +7849,346 @@ fn check_scope_token(
     }
 }
 
+thread_local! {
+    static PREMISE_READS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Reset the per-thread counter of disk file reads performed by premise
+/// verification under `.meridian/write.lock`.
+#[doc(hidden)]
+pub fn reset_premise_reads() {
+    PREMISE_READS.with(|c| c.set(0));
+}
+
+/// Number of disk file reads performed by premise verification under
+/// `.meridian/write.lock` on this thread since the last
+/// [`reset_premise_reads`] call.
+#[doc(hidden)]
+#[must_use]
+pub fn premise_reads() -> usize {
+    PREMISE_READS.with(Cell::get)
+}
+
+fn count_premise_read() {
+    PREMISE_READS.with(|c| c.set(c.get().saturating_add(1)));
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DomainConfigKeys {
+    domain_md: Option<[u8; 32]>,
+    legacy_yaml: Option<[u8; 32]>,
+}
+
+impl DomainConfigKeys {
+    fn digest_opt(path: &FsPath) -> Result<Option<[u8; 32]>, Box<ErrorBody>> {
+        match std::fs::read(path) {
+            Ok(bytes) => Ok(Some(model::leaf_digest(&bytes))),
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                Ok(None)
+            }
+            Err(e) => Err(io_refusal(e.to_string())),
+        }
+    }
+
+    fn read(root: &fs::WorkspaceRoot) -> Result<Self, Box<ErrorBody>> {
+        Ok(Self {
+            domain_md: Self::digest_opt(&root.0.join(fs::domain::DOMAIN_CONFIG_PATH))?,
+            legacy_yaml: Self::digest_opt(&root.0.join(fs::domain::CONFIG_FILE_NAME))?,
+        })
+    }
+}
+
+struct PreverifiedMemoState {
+    instance_id: u64,
+    leaf_seq: u64,
+    losses: u64,
+    scope: fs::domain::Scope,
+}
+
+enum PreverifiedKind {
+    Root,
+    Unconfined,
+    RegularFile {
+        /// Present for in-domain regular files; `None` for out-of-domain
+        /// regular files (whose live token is `Absent`).
+        guarded: Option<fs::GuardedLeafRead>,
+        /// True when `guarded` was settled outside the pre-lock racy window
+        /// against a measured calibration.
+        pre_settled: bool,
+    },
+    Absent,
+    NonFile,
+}
+
+struct PreverifiedEntry {
+    orig_idx: usize,
+    kind: PreverifiedKind,
+}
+
+struct PreverifiedPremises {
+    entries: Vec<PreverifiedEntry>,
+    config_keys: DomainConfigKeys,
+    memo_state: Option<PreverifiedMemoState>,
+    always_check: Vec<usize>,
+    file_index: HashMap<PathBuf, usize>,
+}
+
+/// Pre-verify file-scoped premises UNLOCKED before acquiring
+/// `.meridian/write.lock` (merkle-spec §6.7: file-scoped premise verification
+/// off the write flock). Skipped for 0–1 premises so single-file writes pay
+/// zero extra overhead, and skipped when grammar or domain-config loading
+/// fails so the locked door preserves exact §5.1/§5.7 refusal precedence.
+#[allow(clippy::too_many_lines)]
+fn preverify_file_premises(
+    root: &fs::WorkspaceRoot,
+    door: &WriteCacheHandle<'_>,
+    premises: &[crate::guard::Premise],
+) -> Result<Option<PreverifiedPremises>, Box<ErrorBody>> {
+    if premises.len() <= 1 || !premises.iter().any(|p| p.scope.is_some()) {
+        return Ok(None);
+    }
+
+    let mut ordered_indices: Vec<usize> = (0..premises.len()).collect();
+    ordered_indices.sort_by_key(|&i| {
+        premises[i]
+            .scope
+            .as_ref()
+            .map_or(0, |s| 1 + s.components().count())
+    });
+
+    for &orig_idx in &ordered_indices {
+        if let crate::guard::PremiseValue::Token(t) = &premises[orig_idx].value {
+            let scope = premises[orig_idx]
+                .scope
+                .as_ref()
+                .map(|s| s.to_string_lossy());
+            if malformed_value(scope.as_deref(), t).is_some() {
+                return Ok(None);
+            }
+        }
+    }
+
+    let Ok(config_keys) = DomainConfigKeys::read(root) else {
+        return Ok(None);
+    };
+    let budget = door.deadline.map_or(MEMO_BUDGET, |end| {
+        end.saturating_duration_since(Instant::now())
+    });
+    let (snap, memo_state) = {
+        let mut memo =
+            fs::lock_within(&door.cache, Some(budget)).map_err(|e| door_memo_refusal(&e))?;
+        let snap = memo.backstop_snapshot(root);
+        let state = snap.as_ref().map(|s| PreverifiedMemoState {
+            instance_id: memo.instance_id(),
+            leaf_seq: memo.leaf_seq(),
+            losses: memo.pending_losses(),
+            scope: s.scope().clone(),
+        });
+        (snap, state)
+    };
+
+    let granule_ns = snap
+        .as_ref()
+        .and_then(fs::BackstopSnapshot::calibration)
+        .and_then(|cal| match cal {
+            fs::stable::Calibration::Measured { granule_ns } => Some(*granule_ns),
+            fs::stable::Calibration::Unavailable { .. } => None,
+        });
+    let wm_stamp =
+        granule_ns.and_then(|_| fs::stable::watermark(&fs::stable::meridian_dir(root)).ok());
+    let guarded_wm = fs::guarded_watermark(root);
+
+    let mut loaded_domain: Option<fs::domain::Domain> = None;
+    let mut entries = Vec::with_capacity(ordered_indices.len());
+    let mut always_check = Vec::new();
+    let mut file_index: HashMap<PathBuf, usize> = HashMap::new();
+
+    for (entry_idx, &orig_idx) in ordered_indices.iter().enumerate() {
+        let premise = &premises[orig_idx];
+        let Some(scope) = premise.scope.as_ref() else {
+            entries.push(PreverifiedEntry {
+                orig_idx,
+                kind: PreverifiedKind::Root,
+            });
+            always_check.push(entry_idx);
+            continue;
+        };
+        if scope.is_absolute()
+            || scope
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            entries.push(PreverifiedEntry {
+                orig_idx,
+                kind: PreverifiedKind::Unconfined,
+            });
+            always_check.push(entry_idx);
+            continue;
+        }
+        let abs = root.0.join(scope);
+        match std::fs::symlink_metadata(&abs) {
+            Ok(meta) if meta.is_file() => {
+                let Ok(dom) = cached_domain(root, &mut loaded_domain) else {
+                    return Ok(None);
+                };
+                let same_snap_domain = snap.as_ref().is_some_and(|s| s.scope().domain == *dom);
+
+                if fs::tree_holds_file(root, dom, scope) {
+                    let disk_key = fs::StatKey::of(&meta);
+                    let guarded = if same_snap_domain
+                        && let Some(cached_read) = snap
+                            .as_ref()
+                            .and_then(|s| s.trusted_guarded_read(scope.as_path(), &disk_key))
+                    {
+                        cached_read
+                    } else {
+                        match fs::read_guarded_leaf(root, scope, guarded_wm) {
+                            Ok(r) => r,
+                            Err(e) if e.kind() == ErrorKind::NotFound => {
+                                entries.push(PreverifiedEntry {
+                                    orig_idx,
+                                    kind: PreverifiedKind::Absent,
+                                });
+                                always_check.push(entry_idx);
+                                continue;
+                            }
+                            Err(_) => {
+                                entries.push(PreverifiedEntry {
+                                    orig_idx,
+                                    kind: PreverifiedKind::NonFile,
+                                });
+                                always_check.push(entry_idx);
+                                continue;
+                            }
+                        }
+                    };
+                    let token = fs::ScopeToken::Token(
+                        model::RootVersion::law2(dom.version()).token(guarded.digest()),
+                    );
+                    let scope_str = scope.to_string_lossy();
+                    let matched = check_scope_token(&scope_str, token, &premise.value).is_ok();
+                    let pre_settled = guarded.is_settled()
+                        && match (granule_ns, wm_stamp) {
+                            (Some(g), Some(w)) => !fs::stable::racy(&guarded.key(), w, g),
+                            _ => false,
+                        };
+                    let snap_matches_live = same_snap_domain
+                        && guarded.is_settled()
+                        && snap.as_ref().and_then(|s| s.leaf_digest(scope.as_path()))
+                            == Some(guarded.digest());
+                    if !snap_matches_live || !matched {
+                        always_check.push(entry_idx);
+                    }
+                    if let Some(prev_idx) = file_index.insert(scope.clone(), entry_idx) {
+                        always_check.push(prev_idx);
+                        always_check.push(entry_idx);
+                    }
+                    entries.push(PreverifiedEntry {
+                        orig_idx,
+                        kind: PreverifiedKind::RegularFile {
+                            guarded: Some(guarded),
+                            pre_settled,
+                        },
+                    });
+                } else {
+                    always_check.push(entry_idx);
+                    if let Some(prev_idx) = file_index.insert(scope.clone(), entry_idx) {
+                        always_check.push(prev_idx);
+                    }
+                    entries.push(PreverifiedEntry {
+                        orig_idx,
+                        kind: PreverifiedKind::RegularFile {
+                            guarded: None,
+                            pre_settled: false,
+                        },
+                    });
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                entries.push(PreverifiedEntry {
+                    orig_idx,
+                    kind: PreverifiedKind::Absent,
+                });
+                always_check.push(entry_idx);
+            }
+            _ => {
+                entries.push(PreverifiedEntry {
+                    orig_idx,
+                    kind: PreverifiedKind::NonFile,
+                });
+                always_check.push(entry_idx);
+            }
+        }
+    }
+
+    Ok(Some(PreverifiedPremises {
+        entries,
+        config_keys,
+        memo_state,
+        always_check,
+        file_index,
+    }))
+}
+
+/// Before taking `Mutex<DomainCache>` on the fallback path (failed watcher,
+/// unwatched dir, cookie miss, or bare door), refresh any pre-verified file
+/// whose `StatKey` moved or whose pre-lock read was not settled outside the
+/// racy window so live disk reads never run while holding `Mutex<DomainCache>`.
+fn refresh_fallback_guarded_files(
+    root: &fs::WorkspaceRoot,
+    pre: &PreverifiedPremises,
+    premises: &[crate::guard::Premise],
+    targets: &[&Path],
+) -> GuardedFiles {
+    let mut files = GuardedFiles::new();
+    let config_unchanged = DomainConfigKeys::read(root).is_ok_and(|cur| cur == pre.config_keys);
+    let mut domain = None;
+    let mut watermark = None;
+    for entry in &pre.entries {
+        let PreverifiedKind::RegularFile {
+            guarded,
+            pre_settled,
+        } = &entry.kind
+        else {
+            continue;
+        };
+        let Some(scope) = premises[entry.orig_idx].scope.as_deref() else {
+            continue;
+        };
+        if targets.iter().any(|t| std::path::Path::new(&t.0) == scope) {
+            continue;
+        }
+        let abs = root.0.join(scope);
+        let Ok(meta) = std::fs::symlink_metadata(&abs) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let unchanged_settled = config_unchanged
+            && *pre_settled
+            && guarded
+                .as_ref()
+                .is_some_and(|g| g.key() == fs::StatKey::of(&meta));
+        if unchanged_settled {
+            continue;
+        }
+        let Ok(member) =
+            cached_domain(root, &mut domain).map(|dom| fs::tree_holds_file(root, dom, scope))
+        else {
+            return files;
+        };
+        if member {
+            let wm = *watermark.get_or_insert_with(|| fs::guarded_watermark(root));
+            if let Ok(read) = fs::read_guarded_leaf(root, scope, wm) {
+                count_premise_read();
+                files.insert(scope.to_path_buf(), read);
+            }
+        }
+    }
+    files
+}
+
 /// The guarded files' settled pre-hold reads, each carrying its fd-true
 /// identity, leaf digest, and observation watermark (merkle-spec §6.2).
 type GuardedFiles = BTreeMap<PathBuf, fs::GuardedLeafRead>;
@@ -7796,11 +8230,80 @@ fn read_guarded_files(
         if member {
             let wm = *watermark.get_or_insert_with(|| fs::guarded_watermark(root));
             if let Ok(read) = fs::read_guarded_leaf(root, scope, wm) {
+                count_premise_read();
                 files.insert(scope.to_path_buf(), read);
             }
         }
     }
     files
+}
+
+fn scope_token_from_memo(
+    memo: &mut fs::DomainCache,
+    scope: &FsPath,
+) -> Result<fs::ScopeToken, Box<ErrorBody>> {
+    match memo.scope_token(scope) {
+        Err(fs::ScopeTokenError::Unresolved(refusal)) => Err(scope_unresolved(&refusal.path)),
+        Err(fs::ScopeTokenError::NoBaseline) => Err(io_refusal(
+            "premise check before any observation — caller-order defect".to_owned(),
+        )),
+        Ok(tok) => Ok(tok),
+    }
+}
+
+fn scope_became_folder_busy(scope: &FsPath) -> Box<ErrorBody> {
+    let mut busy = ErrorBody::new(ErrorCode::WorkspaceBusy);
+    busy.message = Some(format!(
+        "`{}` became a folder while this write was prepared — nothing was committed; \
+         transient, retry",
+        scope.display()
+    ));
+    Box::new(busy)
+}
+
+fn dir_scope_token(
+    memo: &mut fs::DomainCache,
+    scope: &FsPath,
+    wide: bool,
+) -> Result<fs::ScopeToken, Box<ErrorBody>> {
+    // PR #660: a path whose resident memo still records a file leaf became a
+    // directory since the memo was observed — refuse `WorkspaceBusy` even when
+    // `wide == true` instead of admitting on the stale leaf token.
+    if wide && memo.leaf_digest(scope).is_none() {
+        scope_token_from_memo(memo, scope)
+    } else {
+        Err(scope_became_folder_busy(scope))
+    }
+}
+
+fn read_regular_file_live_token(
+    root: &fs::WorkspaceRoot,
+    memo: &mut fs::DomainCache,
+    scope: &FsPath,
+    loaded_domain: &mut Option<fs::domain::Domain>,
+    wide: bool,
+) -> Result<fs::ScopeToken, Box<ErrorBody>> {
+    let dom = cached_domain(root, loaded_domain)?;
+    if !fs::tree_holds_file(root, dom, scope) {
+        return Ok(fs::ScopeToken::Absent);
+    }
+    count_premise_read();
+    #[cfg(test)]
+    {
+        GUARDED_READS_IN_HOLD.with(|n| n.set(n.get() + 1));
+        run_before_guarded_fallback_read();
+    }
+    let bytes = match fs::read_member_nofollow(&root.0, scope) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Ok(fs::ScopeToken::Absent),
+        Err(e) if e.kind() == ErrorKind::IsADirectory => {
+            return dir_scope_token(memo, scope, wide);
+        }
+        Err(e) => return Err(io_refusal(e.to_string())),
+    };
+    Ok(fs::ScopeToken::Token(
+        model::RootVersion::law2(dom.version()).token(model::leaf_digest(&bytes)),
+    ))
 }
 
 /// Resolve a scoped premise against the resident tree for collisions/folders
@@ -7820,17 +8323,7 @@ fn resolve_live_scope_token(
     read: &GuardedFiles,
     absorbed: &BTreeMap<PathBuf, [u8; 32]>,
 ) -> Result<fs::ScopeToken, Box<ErrorBody>> {
-    let cached_token = match memo.scope_token(scope) {
-        Err(fs::ScopeTokenError::Unresolved(refusal)) => {
-            return Err(scope_unresolved(&refusal.path));
-        }
-        Err(fs::ScopeTokenError::NoBaseline) => {
-            return Err(io_refusal(
-                "premise check before any observation — caller-order defect".to_owned(),
-            ));
-        }
-        Ok(tok) => tok,
-    };
+    let cached_token = scope_token_from_memo(memo, scope)?;
     let abs = root.0.join(scope);
     match std::fs::symlink_metadata(&abs) {
         Ok(meta) if meta.file_type().is_symlink() => Ok(fs::ScopeToken::Absent),
@@ -7845,6 +8338,7 @@ fn resolve_live_scope_token(
                 match read.get(scope) {
                     Some(pre) if memo.trusts_guarded_read(pre, &meta) => pre.digest(),
                     _ => {
+                        count_premise_read();
                         #[cfg(test)]
                         {
                             GUARDED_READS_IN_HOLD.with(|n| n.set(n.get() + 1));
@@ -7867,13 +8361,7 @@ fn resolve_live_scope_token(
             if wide && memo.leaf_digest(scope).is_none() {
                 Ok(cached_token)
             } else {
-                let mut busy = ErrorBody::new(ErrorCode::WorkspaceBusy);
-                busy.message = Some(format!(
-                    "`{}` became a folder while this write was prepared — nothing was committed; \
-                     transient, retry",
-                    scope.display()
-                ));
-                Err(Box::new(busy))
+                Err(scope_became_folder_busy(scope))
             }
         }
         Ok(_) => Ok(fs::ScopeToken::Absent),
@@ -7922,6 +8410,264 @@ fn preflight_target_file_premises(
             fs::ScopeToken::Absent
         };
         check_scope_token(&scope_str, outcome, &premise.value)?;
+    }
+    Ok(())
+}
+
+fn check_root_premise(
+    value: &crate::guard::PremiseValue,
+    head: &Root,
+) -> Result<(), Box<ErrorBody>> {
+    match value {
+        crate::guard::PremiseValue::Token(t) => world_guard(Some(&Root(t.clone())), head),
+        crate::guard::PremiseValue::Absent => {
+            let mut e = ErrorBody::new(ErrorCode::RootMismatch);
+            e.expected = Some(NodeRev("absent".to_owned()));
+            e.actual = Some(NodeRev(head.0.clone()));
+            Err(Box::new(e))
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+fn premise_guard_with_preverified(
+    root: &fs::WorkspaceRoot,
+    memo: &mut fs::DomainCache,
+    premises: &[crate::guard::Premise],
+    head: &Root,
+    wide: bool,
+    read: &GuardedFiles,
+    absorbed: &BTreeMap<PathBuf, [u8; 32]>,
+    preverified: Option<&PreverifiedPremises>,
+    vouched_now: bool,
+) -> Result<(), Box<ErrorBody>> {
+    if premises.is_empty() {
+        return Ok(());
+    }
+    let Some(pre) = preverified else {
+        return premise_guard(root, memo, premises, head, wide, read, absorbed);
+    };
+
+    let config_unchanged = DomainConfigKeys::read(root).is_ok_and(|cur| cur == pre.config_keys);
+    let cur_scope = match memo.overlay_scope() {
+        Ok(s) => s.clone(),
+        Err(_) => {
+            return Err(io_refusal(
+                "premise check before any observation — caller-order defect".to_owned(),
+            ));
+        }
+    };
+    let has_collisions = memo.has_collisions();
+
+    // Fast path (O(changed), ~O(1) on steady state): ONLY when THIS hold's own
+    // `DoorFeed::vouch_for_premises` completed a fresh ordered, non-degraded
+    // cookie probe immediately before locking the memo.
+    let fast_movers: Option<Vec<PathBuf>> = if vouched_now && config_unchanged && !has_collisions {
+        pre.memo_state.as_ref().and_then(|ms| {
+            let same_instance = memo.instance_id() == ms.instance_id;
+            let same_losses = memo.pending_losses() == ms.losses;
+            let trusted = matches!(memo.guard_currency(), fs::stable::GuardCurrency::Trusted);
+            let same_scope = cur_scope == ms.scope;
+            if same_instance && same_losses && trusted && same_scope {
+                memo.changed_paths_since(ms.leaf_seq)
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+
+    if let Some(movers) = fast_movers {
+        let mut to_check: Vec<usize> = pre.always_check.clone();
+        for rel in movers {
+            if let Some(&idx) = pre.file_index.get(&rel) {
+                to_check.push(idx);
+            }
+        }
+        for rel in absorbed.keys() {
+            if let Some(&idx) = pre.file_index.get(rel) {
+                to_check.push(idx);
+            }
+        }
+        to_check.sort_unstable();
+        to_check.dedup();
+        let mut loaded_domain: Option<fs::domain::Domain> = None;
+        for entry_idx in to_check {
+            let entry = &pre.entries[entry_idx];
+            let premise = &premises[entry.orig_idx];
+            match &entry.kind {
+                PreverifiedKind::Root => check_root_premise(&premise.value, head)?,
+                PreverifiedKind::Unconfined => {
+                    let scope_str = premise
+                        .scope
+                        .as_ref()
+                        .expect("unconfined has scope")
+                        .to_string_lossy();
+                    return Err(scope_unresolved(&scope_str));
+                }
+                PreverifiedKind::RegularFile { .. }
+                | PreverifiedKind::Absent
+                | PreverifiedKind::NonFile => {
+                    let scope = premise.scope.as_ref().expect("scoped entry has scope");
+                    let scope_str = scope.to_string_lossy();
+                    let outcome = resolve_live_scope_token(
+                        root,
+                        memo,
+                        scope,
+                        &mut loaded_domain,
+                        wide,
+                        read,
+                        absorbed,
+                    )?;
+                    check_scope_token(&scope_str, outcome, &premise.value)?;
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    // Fallback path (failed watcher, unwatched dir, unordered stream, cookie
+    // miss, bare ResidentDoor, domain config changed, collisions, or evicted
+    // leaf log): verify collision/kind-conflict/folder scopes, re-check
+    // `fs::tree_holds_file` (defeating parent-dir symlink swaps), and trust
+    // pre-lock or pre-hold `GuardedLeafRead`s via `memo.trusts_guarded_read`.
+    let mut loaded_domain: Option<fs::domain::Domain> = None;
+    let mut dir_node_ok: HashMap<&FsPath, bool> = HashMap::new();
+    let mut checked_scopes: HashSet<&FsPath> = HashSet::new();
+
+    for entry in &pre.entries {
+        let premise = &premises[entry.orig_idx];
+        match &entry.kind {
+            PreverifiedKind::Root => check_root_premise(&premise.value, head)?,
+            PreverifiedKind::Unconfined => {
+                let scope_str = premise
+                    .scope
+                    .as_ref()
+                    .expect("unconfined has scope")
+                    .to_string_lossy();
+                return Err(scope_unresolved(&scope_str));
+            }
+            PreverifiedKind::NonFile => {
+                let scope = premise.scope.as_ref().expect("non-file has scope");
+                let scope_str = scope.to_string_lossy();
+                let outcome = resolve_live_scope_token(
+                    root,
+                    memo,
+                    scope,
+                    &mut loaded_domain,
+                    wide,
+                    read,
+                    absorbed,
+                )?;
+                check_scope_token(&scope_str, outcome, &premise.value)?;
+            }
+            PreverifiedKind::RegularFile { guarded, .. } => {
+                let scope = premise.scope.as_ref().expect("file has scope");
+                let scope_str = scope.to_string_lossy();
+                if has_collisions {
+                    scope_token_from_memo(memo, scope)?;
+                } else {
+                    let parent = scope.parent().unwrap_or_else(|| FsPath::new(""));
+                    let ok = *dir_node_ok
+                        .entry(parent)
+                        .or_insert_with(|| memo.has_dir_node(parent));
+                    if !ok && checked_scopes.insert(scope.as_path()) {
+                        scope_token_from_memo(memo, scope)?;
+                    }
+                }
+                let abs = root.0.join(scope);
+                let outcome = match std::fs::symlink_metadata(&abs) {
+                    Ok(meta) if meta.file_type().is_symlink() => fs::ScopeToken::Absent,
+                    Ok(meta) if meta.is_file() => {
+                        let dom = cached_domain(root, &mut loaded_domain)?;
+                        if !fs::tree_holds_file(root, dom, scope) {
+                            fs::ScopeToken::Absent
+                        } else if let Some(digest) = absorbed.get(scope.as_path()) {
+                            fs::ScopeToken::Token(
+                                model::RootVersion::law2(dom.version()).token(*digest),
+                            )
+                        } else if let Some(fresh) = read.get(scope.as_path())
+                            && memo.trusts_guarded_read(fresh, &meta)
+                        {
+                            fs::ScopeToken::Token(
+                                model::RootVersion::law2(dom.version()).token(fresh.digest()),
+                            )
+                        } else if config_unchanged
+                            && let Some(pre_read) = guarded.as_ref()
+                            && memo.trusts_guarded_read(pre_read, &meta)
+                        {
+                            fs::ScopeToken::Token(
+                                model::RootVersion::law2(dom.version()).token(pre_read.digest()),
+                            )
+                        } else {
+                            read_regular_file_live_token(
+                                root,
+                                memo,
+                                scope,
+                                &mut loaded_domain,
+                                wide,
+                            )?
+                        }
+                    }
+                    Ok(meta) if meta.is_dir() => dir_scope_token(memo, scope, wide)?,
+                    Ok(_) => fs::ScopeToken::Absent,
+                    Err(e)
+                        if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
+                    {
+                        fs::ScopeToken::Absent
+                    }
+                    Err(e) => return Err(io_refusal(e.to_string())),
+                };
+                check_scope_token(&scope_str, outcome, &premise.value)?;
+            }
+            PreverifiedKind::Absent => {
+                let scope = premise.scope.as_ref().expect("absent has scope");
+                let scope_str = scope.to_string_lossy();
+                if has_collisions {
+                    scope_token_from_memo(memo, scope)?;
+                } else {
+                    let parent = scope.parent().unwrap_or_else(|| FsPath::new(""));
+                    let ok = *dir_node_ok
+                        .entry(parent)
+                        .or_insert_with(|| memo.has_dir_node(parent));
+                    if !ok && checked_scopes.insert(scope.as_path()) {
+                        scope_token_from_memo(memo, scope)?;
+                    }
+                }
+                let abs = root.0.join(scope);
+                let outcome = match std::fs::symlink_metadata(&abs) {
+                    Ok(meta) if meta.file_type().is_symlink() => fs::ScopeToken::Absent,
+                    Ok(meta) if meta.is_file() => {
+                        let dom = cached_domain(root, &mut loaded_domain)?;
+                        if !fs::tree_holds_file(root, dom, scope) {
+                            fs::ScopeToken::Absent
+                        } else if let Some(digest) = absorbed.get(scope.as_path()) {
+                            fs::ScopeToken::Token(
+                                model::RootVersion::law2(dom.version()).token(*digest),
+                            )
+                        } else {
+                            read_regular_file_live_token(
+                                root,
+                                memo,
+                                scope,
+                                &mut loaded_domain,
+                                wide,
+                            )?
+                        }
+                    }
+                    Ok(meta) if meta.is_dir() => dir_scope_token(memo, scope, wide)?,
+                    Ok(_) => fs::ScopeToken::Absent,
+                    Err(e)
+                        if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
+                    {
+                        fs::ScopeToken::Absent
+                    }
+                    Err(e) => return Err(io_refusal(e.to_string())),
+                };
+                check_scope_token(&scope_str, outcome, &premise.value)?;
+            }
+        }
     }
     Ok(())
 }
@@ -10154,11 +10900,12 @@ fn commit_batch<'s>(
         Vec::new()
     };
 
+    let pending_syncs;
     let mut memo = admission.hold(root).map_err(CommitError::Env)?;
-    staged
+    pending_syncs = staged
         .take()
         .expect("staged commit present")
-        .commit_with_leading(replaces, Vec::new(), Vec::new())
+        .commit_with_leading_defer_dir_sync(replaces, Vec::new(), Vec::new())
         .map_err(CommitError::Io)?;
 
     // Overlay from the engine's own bytes — ONLY after the commit succeeded,
@@ -10195,6 +10942,7 @@ fn commit_batch<'s>(
     }
     overlay_reserved(&mut memo, &written).map_err(CommitError::Env)?;
     let (root_after, publish) = close_hold(memo, seq).map_err(CommitError::Env)?;
+    pending_syncs.flush();
     let after_receipt = receipt_state.map(|(rp, composed)| build_doc(&Path(rp.clone()), &composed));
 
     // Change facts → wire projection, in §7.1 print order: content file first,
@@ -14250,5 +14998,541 @@ mod c1_unit6_rule_before_lock_tests {
             outside_d
         );
         assert_no_tmp_litter(dir.path());
+    }
+}
+
+#[cfg(test)]
+mod preverified_premise_tests {
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+
+    use wire::{Edit, EditShape, ErrorCode, HpathSeg, Path, PinSpec, PutAt, ReadSel, Root, SecRef};
+
+    use super::{ResidentDoor, SpliceArgs, before_guarded_fallback_read, before_memo_hold, splice};
+    use crate::guard::{Origin, Premise, PremiseValue};
+
+    fn simple_splice_args(premises: Vec<Premise>) -> SpliceArgs {
+        SpliceArgs {
+            id: None,
+            origin: Origin::Wire,
+            path: Path("target.md".into()),
+            actor: Some("agent:test".into()),
+            now: None,
+            receipt: None,
+            if_root: None,
+            premises,
+            dry: false,
+            force: false,
+            edits: vec![Edit {
+                target: SecRef::Hpath {
+                    hpath: vec![HpathSeg {
+                        h: "Target".into(),
+                        n: None,
+                    }],
+                },
+                edit: EditShape::Put {
+                    at: PutAt::Content,
+                    text: "\nnew body\n".into(),
+                },
+                if_node_rev: None,
+            }],
+            plan_edits: Vec::new(),
+            pin: None,
+            fields: BTreeMap::default(),
+        }
+    }
+
+    #[test]
+    fn preverified_file_premise_refuses_edit_landing_between_preverify_and_flock() {
+        let dir = tempfile::tempdir().unwrap();
+        let target_initial = "# Target\n\ninitial\n";
+        let sibling_initial = "# Sibling\n\ninitial\n";
+        std::fs::write(dir.path().join("target.md"), target_initial).unwrap();
+        std::fs::write(dir.path().join("sibling.md"), sibling_initial).unwrap();
+
+        let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+        let mut memo = fs::DomainCache::new();
+        memo.root(&root).unwrap();
+        let fs::ScopeToken::Token(target_tok) =
+            memo.scope_token(std::path::Path::new("target.md")).unwrap()
+        else {
+            panic!("expected target file scope token");
+        };
+        let fs::ScopeToken::Token(sib_tok) = memo
+            .scope_token(std::path::Path::new("sibling.md"))
+            .unwrap()
+        else {
+            panic!("expected file scope token");
+        };
+        let cache = Arc::new(Mutex::new(memo));
+
+        let sib_abs = dir.path().join("sibling.md");
+        before_memo_hold(move || {
+            // Outside writer edits `sibling.md` AFTER `preverify_file_premises`
+            // completed in `door.refresh` and BEFORE `hold`, with NO event sent
+            // to the resident memo.
+            std::fs::write(&sib_abs, "# Sibling\n\nedited right before hold\n").unwrap();
+        });
+
+        let observe = || cache.lock().unwrap().overlay_root();
+        let args = simple_splice_args(vec![
+            Premise {
+                scope: Some(PathBuf::from("target.md")),
+                value: PremiseValue::Token(target_tok.0),
+            },
+            Premise {
+                scope: Some(PathBuf::from("sibling.md")),
+                value: PremiseValue::Token(sib_tok.0),
+            },
+        ]);
+
+        let err = splice(
+            &root,
+            None,
+            &args,
+            &[],
+            Some(ResidentDoor {
+                cache: &cache,
+                observe: &observe,
+                sql_world: None,
+                feed: None,
+            }),
+        )
+        .expect_err("edit landing between preverify and hold must refuse");
+
+        assert_eq!(err.code, ErrorCode::RootMismatch, "{err:?}");
+        assert_eq!(err.scope.as_deref(), Some("sibling.md"), "{err:?}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("target.md")).unwrap(),
+            target_initial,
+            "target must remain untouched on refused commit"
+        );
+    }
+
+    /// P1 #4 regression: swapping a premised file's parent directory to a
+    /// symlink pointing at the moved directory preserves the file's `StatKey`,
+    /// but removes the path from the hash domain (`fs::tree_holds_file`). The
+    /// fallback path must re-check `fs::tree_holds_file` and refuse.
+    #[cfg(unix)]
+    #[test]
+    fn fallback_refuses_parent_directory_symlink_swap() {
+        let dir = tempfile::tempdir().unwrap();
+        let target_initial = "# Target\n\ninitial\n";
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("target.md"), target_initial).unwrap();
+        std::fs::write(dir.path().join("sub/sib.md"), "# Sib\n\ninitial\n").unwrap();
+
+        let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+        let mut memo = fs::DomainCache::new();
+        memo.root(&root).unwrap();
+        let granule = match memo.calibration() {
+            Some(fs::stable::Calibration::Measured { granule_ns }) => *granule_ns,
+            _ => 20_000_000,
+        };
+        std::thread::sleep(std::time::Duration::from_nanos(
+            granule.saturating_mul(2).max(20_000_000),
+        ));
+        let fs::ScopeToken::Token(target_tok) =
+            memo.scope_token(std::path::Path::new("target.md")).unwrap()
+        else {
+            panic!("expected target token");
+        };
+        let fs::ScopeToken::Token(sib_tok) = memo
+            .scope_token(std::path::Path::new("sub/sib.md"))
+            .unwrap()
+        else {
+            panic!("expected sub/sib token");
+        };
+        let cache = Arc::new(Mutex::new(memo));
+
+        let ws_path = dir.path().to_path_buf();
+        before_memo_hold(move || {
+            // Rename `sub` -> `real_sub` and replace `sub` with a symlink to
+            // `real_sub`: `sub/sib.md` keeps the EXACT same inode + StatKey
+            // while leaving the hash domain.
+            std::fs::rename(ws_path.join("sub"), ws_path.join("real_sub")).unwrap();
+            std::os::unix::fs::symlink(ws_path.join("real_sub"), ws_path.join("sub")).unwrap();
+        });
+
+        let observe = || cache.lock().unwrap().overlay_root();
+        let args = simple_splice_args(vec![
+            Premise {
+                scope: Some(PathBuf::from("target.md")),
+                value: PremiseValue::Token(target_tok.0),
+            },
+            Premise {
+                scope: Some(PathBuf::from("sub/sib.md")),
+                value: PremiseValue::Token(sib_tok.0),
+            },
+        ]);
+
+        let err = splice(
+            &root,
+            None,
+            &args,
+            &[],
+            Some(ResidentDoor {
+                cache: &cache,
+                observe: &observe,
+                sql_world: None,
+                feed: None,
+            }),
+        )
+        .expect_err("parent directory symlink swap must refuse stale token premise");
+
+        assert_eq!(err.code, ErrorCode::ScopeDoesNotCover, "{err:?}");
+        assert_eq!(err.scope.as_deref(), Some("sub/sib.md"), "{err:?}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("target.md")).unwrap(),
+            target_initial,
+            "target must remain untouched"
+        );
+    }
+
+    /// PR #646 R2 P1 (1) regression: a pinned splice with `if_root` and >= 2
+    /// premises populates `door.preverified` in `door.refresh`, then calls
+    /// `door.hold(root, Guards { premises: &[], ..guards }, &[&args.path])`.
+    /// `hold_inner` must not pass `preverified` to `refresh_fallback_guarded_files`
+    /// when `guards.premises` is empty (otherwise `premises[entry.orig_idx]`
+    /// panics out-of-bounds under `.meridian/write.lock`).
+    #[test]
+    fn pinned_splice_with_if_root_and_multi_premises_does_not_panic_in_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("meridian")).unwrap();
+        std::fs::write(
+            dir.path().join("meridian/domain.md"),
+            "---\nversion: 1\nignore: []\n---\n# Domain\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("target.md"), "# Target\n\ninitial\n").unwrap();
+        std::fs::write(dir.path().join("sibling.md"), "# Sibling\n\ninitial\n").unwrap();
+
+        let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+        let mut memo = fs::DomainCache::new();
+        let head_root = memo.root(&root).unwrap().0;
+        let fs::ScopeToken::Token(target_tok) =
+            memo.scope_token(std::path::Path::new("target.md")).unwrap()
+        else {
+            panic!("expected target token");
+        };
+        let fs::ScopeToken::Token(sib_tok) = memo
+            .scope_token(std::path::Path::new("sibling.md"))
+            .unwrap()
+        else {
+            panic!("expected sibling token");
+        };
+        let cache = Arc::new(Mutex::new(memo));
+        let observe = || cache.lock().unwrap().overlay_root();
+
+        let mut args = simple_splice_args(vec![
+            Premise {
+                scope: Some(PathBuf::from("target.md")),
+                value: PremiseValue::Token(target_tok.0),
+            },
+            Premise {
+                scope: Some(PathBuf::from("sibling.md")),
+                value: PremiseValue::Token(sib_tok.0),
+            },
+        ]);
+        args.if_root = Some(Root(head_root));
+        args.pin = Some(PinSpec {
+            target: Path("sibling.md".into()),
+            selector: ReadSel::Hpath {
+                hpath: vec![HpathSeg {
+                    h: "Sibling".into(),
+                    n: None,
+                }],
+            },
+            vibe: None,
+            fingerprint: None,
+            sec_rev: None,
+            retire: Some(true),
+        });
+
+        // Retire refuses cleanly because target.md has no pin lock row; the
+        // point is reaching past `door.hold(..., premises: &[], ...)` without
+        // panicking out-of-bounds.
+        let res = splice(
+            &root,
+            None,
+            &args,
+            &[],
+            Some(ResidentDoor {
+                cache: &cache,
+                observe: &observe,
+                sql_world: None,
+                feed: None,
+            }),
+        );
+        assert!(
+            res.is_err(),
+            "retire with no stored pin row should refuse cleanly, not panic"
+        );
+    }
+
+    /// PR #646 R2 P1 (2) regression: on the preverified fallback live-read
+    /// path (`read_regular_file_live_token`), swapping the premised file to a
+    /// symlink between `symlink_metadata` and open must not follow the symlink
+    /// (preserves PR #641's `fs::read_member_nofollow` mend).
+    #[cfg(unix)]
+    #[test]
+    fn fallback_read_regular_file_live_token_refuses_symlink_swap_toctou() {
+        let dir = tempfile::tempdir().unwrap();
+        let target_initial = "# Target\n\ninitial\n";
+        let sib_initial = "# Sibling\n\ninitial\n";
+        std::fs::write(dir.path().join("target.md"), target_initial).unwrap();
+        std::fs::write(dir.path().join("sibling.md"), sib_initial).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret.md");
+        std::fs::write(&secret, sib_initial).unwrap();
+
+        let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+        let mut memo = fs::DomainCache::new();
+        memo.root(&root).unwrap();
+        let fs::ScopeToken::Token(target_tok) =
+            memo.scope_token(std::path::Path::new("target.md")).unwrap()
+        else {
+            panic!("expected target token");
+        };
+        let fs::ScopeToken::Token(sib_tok) = memo
+            .scope_token(std::path::Path::new("sibling.md"))
+            .unwrap()
+        else {
+            panic!("expected sibling token");
+        };
+        let cache = Arc::new(Mutex::new(memo));
+        let observe = || cache.lock().unwrap().overlay_root();
+
+        let sib_move = dir.path().join("sibling.md");
+        before_memo_hold(move || {
+            // Mutate sibling so StatKey mismatches and forces in-hold fallback read.
+            std::fs::write(&sib_move, "# Changed size to force fallback\n").unwrap();
+        });
+        let sib_abs = dir.path().join("sibling.md");
+        let secret_copy = secret.clone();
+        before_guarded_fallback_read(move || {
+            std::fs::remove_file(&sib_abs).unwrap();
+            std::os::unix::fs::symlink(&secret_copy, &sib_abs).unwrap();
+        });
+
+        let args = simple_splice_args(vec![
+            Premise {
+                scope: Some(PathBuf::from("target.md")),
+                value: PremiseValue::Token(target_tok.0),
+            },
+            Premise {
+                scope: Some(PathBuf::from("sibling.md")),
+                value: PremiseValue::Token(sib_tok.0),
+            },
+        ]);
+
+        let err = splice(
+            &root,
+            None,
+            &args,
+            &[],
+            Some(ResidentDoor {
+                cache: &cache,
+                observe: &observe,
+                sql_world: None,
+                feed: None,
+            }),
+        )
+        .expect_err("symlink swap before fallback live read must refuse instead of following");
+
+        assert_eq!(err.code, ErrorCode::ScopeDoesNotCover, "{err:?}");
+        assert_eq!(err.scope.as_deref(), Some("sibling.md"), "{err:?}");
+    }
+
+    /// PR #646 R3 P1 #3 regression: when domain config changes between
+    /// `door.refresh` and `door.hold`, `hold_inner` must NOT skip
+    /// `refresh_fallback_guarded_files` even if the feed would vouch, so
+    /// guarded files are refreshed off `Mutex<DomainCache>` (zero in-hold reads).
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn hold_inner_refreshes_off_memo_lock_when_domain_config_changes_before_vouch() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        struct AlwaysVouchFeed {
+            vouch_called: AtomicBool,
+        }
+        impl super::DoorFeed for AlwaysVouchFeed {
+            fn refresh(
+                &self,
+                _if_root: Option<&Root>,
+                _premises: &[Premise],
+            ) -> std::io::Result<bool> {
+                Ok(false)
+            }
+            fn lock<'c>(
+                &self,
+                cache: &'c super::WriteCache,
+                budget: Duration,
+            ) -> std::io::Result<fs::MemoGuard<'c, fs::DomainCache>> {
+                fs::lock_within(cache, Some(budget))
+            }
+            fn vouch_for_premises(
+                &self,
+                _budget: Duration,
+                _expected: &super::PremiseVouchExpectation<'_>,
+            ) -> bool {
+                self.vouch_called.store(true, Ordering::SeqCst);
+                true
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("meridian")).unwrap();
+        std::fs::write(
+            dir.path().join("meridian/domain.md"),
+            "---\nversion: 1\nignore: []\n---\n# Domain\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("target.md"), "# Target\n\ninitial\n").unwrap();
+        std::fs::write(dir.path().join("sibling.md"), "# Sibling\n\ninitial\n").unwrap();
+
+        let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+        let mut memo = fs::DomainCache::new();
+        memo.root(&root).unwrap();
+        let granule = match memo.calibration() {
+            Some(fs::stable::Calibration::Measured { granule_ns }) => *granule_ns,
+            _ => 20_000_000,
+        };
+        std::thread::sleep(Duration::from_nanos(
+            granule.saturating_mul(2).max(20_000_000),
+        ));
+        let fs::ScopeToken::Token(target_tok) =
+            memo.scope_token(std::path::Path::new("target.md")).unwrap()
+        else {
+            panic!("expected target token");
+        };
+        let fs::ScopeToken::Token(sib_tok) = memo
+            .scope_token(std::path::Path::new("sibling.md"))
+            .unwrap()
+        else {
+            panic!("expected sibling token");
+        };
+        let cache = Arc::new(Mutex::new(memo));
+        let observe = || cache.lock().unwrap().overlay_root();
+        let feed = AlwaysVouchFeed {
+            vouch_called: AtomicBool::new(false),
+        };
+        let door = super::door_cache(
+            &root,
+            Some(ResidentDoor {
+                cache: &cache,
+                observe: &observe,
+                sql_world: None,
+                feed: Some(&feed),
+            }),
+        );
+        let premises = vec![
+            Premise {
+                scope: Some(PathBuf::from("target.md")),
+                value: PremiseValue::Token(target_tok.0),
+            },
+            Premise {
+                scope: Some(PathBuf::from("sibling.md")),
+                value: PremiseValue::Token(sib_tok.0),
+            },
+        ];
+        let guards = super::Guards {
+            if_root: None,
+            premises: &premises,
+        };
+        door.refresh(&root, guards).unwrap();
+
+        // Mutate meridian/domain.md AFTER preverify_file_premises and BEFORE
+        // hold_inner: fast_movers will be None, so hold_inner must NOT skip
+        // refresh_fallback_guarded_files and must do 0 guarded reads in hold.
+        std::fs::write(
+            dir.path().join("meridian/domain.md"),
+            "---\nversion: 1\nignore:\n  - scratch\n---\n# Domain\n",
+        )
+        .unwrap();
+
+        super::GUARDED_READS_IN_HOLD.with(|n| n.set(0));
+        let target_path = Path("target.md".into());
+        let memo_guard = door.hold(&root, guards, &[&target_path]).unwrap();
+        drop(memo_guard);
+
+        assert!(
+            !feed.vouch_called.load(Ordering::SeqCst),
+            "hold_inner must not vouch fast path when domain config changed"
+        );
+        assert_eq!(
+            super::GUARDED_READS_IN_HOLD.with(std::cell::Cell::get),
+            0,
+            "fallback guarded files must be refreshed off Mutex<DomainCache>"
+        );
+    }
+
+    /// PR #646 R4 P1 #1 regression: on the >=2-premise preverified fallback path
+    /// with `wide == true`, replacing a guarded file with a directory must still
+    /// refuse `WorkspaceBusy` (preserving PR #660's `memo.leaf_digest().is_none()`
+    /// check).
+    #[test]
+    fn preverified_file_replaced_by_dir_refuses_workspace_busy_even_under_wide_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let target_initial = "# Target\n\ninitial\n";
+        std::fs::write(dir.path().join("target.md"), target_initial).unwrap();
+        std::fs::write(dir.path().join("sibling.md"), "# Sibling\n\ninitial\n").unwrap();
+
+        let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+        let mut memo = fs::DomainCache::new();
+        let head_root = memo.root(&root).unwrap().0;
+        let fs::ScopeToken::Token(target_tok) =
+            memo.scope_token(std::path::Path::new("target.md")).unwrap()
+        else {
+            panic!("expected target token");
+        };
+        let fs::ScopeToken::Token(sib_tok) = memo
+            .scope_token(std::path::Path::new("sibling.md"))
+            .unwrap()
+        else {
+            panic!("expected sibling token");
+        };
+        let cache = Arc::new(Mutex::new(memo));
+        let observe = || cache.lock().unwrap().overlay_root();
+
+        let sib_abs = dir.path().join("sibling.md");
+        before_memo_hold(move || {
+            std::fs::remove_file(&sib_abs).unwrap();
+            std::fs::create_dir(&sib_abs).unwrap();
+        });
+
+        let mut args = simple_splice_args(vec![
+            Premise {
+                scope: Some(PathBuf::from("target.md")),
+                value: PremiseValue::Token(target_tok.0),
+            },
+            Premise {
+                scope: Some(PathBuf::from("sibling.md")),
+                value: PremiseValue::Token(sib_tok.0),
+            },
+        ]);
+        args.if_root = Some(Root(head_root));
+
+        let err = splice(
+            &root,
+            None,
+            &args,
+            &[],
+            Some(ResidentDoor {
+                cache: &cache,
+                observe: &observe,
+                sql_world: None,
+                feed: None,
+            }),
+        )
+        .expect_err("guarded file replaced by dir must refuse WorkspaceBusy under wide guard");
+
+        assert_eq!(err.code, ErrorCode::WorkspaceBusy, "{err:?}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("target.md")).unwrap(),
+            target_initial
+        );
     }
 }

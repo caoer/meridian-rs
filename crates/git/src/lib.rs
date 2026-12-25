@@ -1092,7 +1092,7 @@ impl Repo {
             let Some((meta, path)) = text.split_once('\t') else {
                 continue;
             };
-            if !narrow && !wanted.contains(path) {
+            if !wanted.contains(path) {
                 continue;
             }
             let mut fields = meta.split(' ');
@@ -2544,6 +2544,49 @@ mod tests {
             InheritedEnvPlan::KeepCommitting {
                 index_file: Some(main_idx),
             }
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn index_entries_narrow_does_not_expand_directory_prefix() {
+        let base = std::env::temp_dir().join(format!(
+            "meridian-git-index-entries-narrow-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        fs::create_dir_all(base.join("notes")).expect("mkdir notes");
+        fs::write(base.join("notes/a.md"), "a\n").expect("write a");
+        fs::write(base.join("notes/b.md"), "b\n").expect("write b");
+
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(&base)
+                .args(args)
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init", "-q"]);
+        run_git(&["add", "notes/a.md", "notes/b.md"]);
+
+        let repo = Repo::at(&base);
+        let got = repo
+            .index_entries(&["notes".to_owned()])
+            .expect("index_entries");
+        assert!(
+            got.is_empty(),
+            "narrow index_entries must not expand directory prefixes: {:?}",
+            got.keys().collect::<Vec<_>>()
         );
 
         let _ = fs::remove_dir_all(&base);

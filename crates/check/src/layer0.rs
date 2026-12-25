@@ -324,6 +324,25 @@ pub fn pin_plane(
     pin_plane_with(root, objects, pins, mounted, LiveSource::Worktree)
 }
 
+/// Per-mounted-root anchoring reading reusable across two intervals (worktree
+/// and staged) of the same check invocation. Mounted foreign roots always read
+/// [`LiveSource::Worktree`], so a foreign store whose object set is identical
+/// across both intervals is asked once rather than twice.
+#[derive(Debug, Default)]
+pub struct ForeignAnchoringCache {
+    stores: BTreeMap<addr::MountName, CachedForeignStore>,
+}
+
+#[derive(Debug)]
+struct CachedForeignStore {
+    objects: Vec<(String, String, String)>,
+    anchored: usize,
+    pending: usize,
+    never: usize,
+    orphaned: Vec<OrphanedBlob>,
+    cannot_ask: Option<String>,
+}
+
 /// As [`pin_plane`], choosing where the ambient root's orphan check reads each
 /// non-`HEAD` target's live blob oid (`ambient_live`). Mounted foreign roots
 /// always read [`LiveSource::Worktree`] because a commit in the ambient
@@ -335,6 +354,21 @@ pub fn pin_plane_with(
     pins: &[PinRow],
     mounted: &BTreeMap<addr::MountName, PathBuf>,
     ambient_live: LiveSource,
+) -> PinPlane {
+    pin_plane_with_cache(root, objects, pins, mounted, ambient_live, None)
+}
+
+/// As [`pin_plane_with`], reusing cached mounted-foreign-root anchoring results
+/// from `foreign_cache` whenever a foreign root's deduplicated object set is
+/// unchanged.
+#[must_use]
+pub fn pin_plane_with_cache(
+    root: &WorkspaceRoot,
+    objects: &[LockObject],
+    pins: &[PinRow],
+    mounted: &BTreeMap<addr::MountName, PathBuf>,
+    ambient_live: LiveSource,
+    mut foreign_cache: Option<&mut ForeignAnchoringCache>,
 ) -> PinPlane {
     let mut plane = PinPlane {
         red: Vec::new(),
@@ -368,12 +402,62 @@ pub fn pin_plane_with(
                 plane.cannot_ask = Some(detail);
             }
             for (name, objects) in &grouped.foreign {
+                let key: Vec<(String, String, String)> = objects
+                    .iter()
+                    .map(|o| (o.src_path.clone(), o.key.clone(), o.blob_sha.clone()))
+                    .collect();
+                if let Some(cached) = foreign_cache
+                    .as_deref()
+                    .and_then(|cache| cache.stores.get(name))
+                    .filter(|cached| cached.objects == key)
+                {
+                    plane.anchored += cached.anchored;
+                    plane.pending += cached.pending;
+                    plane.never += cached.never;
+                    plane.orphaned.extend(cached.orphaned.iter().cloned());
+                    if let Some(detail) = &cached.cannot_ask {
+                        plane.cannot_ask = Some(detail.clone());
+                    }
+                    continue;
+                }
                 let store = &mounted[name];
-                if let Err(detail) = ask_store(store, objects, LiveSource::Worktree, &mut plane) {
+                let mut delta = PinPlane {
+                    red: Vec::new(),
+                    grey: Vec::new(),
+                    unattested: Vec::new(),
+                    orphaned: Vec::new(),
+                    anchored: 0,
+                    pending: 0,
+                    never: 0,
+                    cannot_ask: None,
+                    declared: 0,
+                    out_of_jurisdiction: Vec::new(),
+                };
+                if let Err(detail) = ask_store(store, objects, LiveSource::Worktree, &mut delta) {
                     // One unaskable store leaves the PLANE unread (grey,
                     // never falsely clean), and the refusal names WHICH
                     // root could not answer.
-                    plane.cannot_ask = Some(format!("mounted root `{name}`: {detail}"));
+                    delta.cannot_ask = Some(format!("mounted root `{name}`: {detail}"));
+                }
+                plane.anchored += delta.anchored;
+                plane.pending += delta.pending;
+                plane.never += delta.never;
+                plane.orphaned.extend(delta.orphaned.iter().cloned());
+                if let Some(detail) = &delta.cannot_ask {
+                    plane.cannot_ask = Some(detail.clone());
+                }
+                if let Some(cache) = foreign_cache.as_deref_mut() {
+                    cache.stores.insert(
+                        name.clone(),
+                        CachedForeignStore {
+                            objects: key,
+                            anchored: delta.anchored,
+                            pending: delta.pending,
+                            never: delta.never,
+                            orphaned: delta.orphaned,
+                            cannot_ask: delta.cannot_ask,
+                        },
+                    );
                 }
             }
         }
@@ -511,8 +595,12 @@ fn objects_in(
 enum LiveReading {
     /// The file (on disk or in the git index) hashes to this blob oid.
     Oid(String),
-    /// The file has no stage-0 blob entry in the git index.
+    /// The target file has no stage-0 regular-file entry in the git index.
     AbsentFromIndex,
+    /// The holding page has no stage-0 regular-file entry in the git index, so
+    /// this pin is not part of the staged commit and is omitted from staged
+    /// anchoring totals and orphan checks.
+    HolderAbsentFromIndex,
     /// Hashing the worktree file failed with this error.
     Unhashable(git::GitFail),
 }
@@ -533,6 +621,7 @@ enum LiveReading {
 /// [`git::Repo::blob_oids`] for [`LiveSource::Worktree`] (the index for an
 /// unchanged file, one batched `git hash-object` for the rest) or through
 /// [`git::Repo::index_blob_oids`] for [`LiveSource::Index`].
+#[allow(clippy::too_many_lines)] // batched HEAD + live + history + classification pass
 fn ask_store(
     store_root: &Path,
     objects: &[ObjectRef],
@@ -561,9 +650,9 @@ fn ask_store(
     let unsettled: Vec<usize> = (0..objects.len()).filter(|&i| !anchored[i]).collect();
     let live_files: Vec<&Path> = unsettled.iter().map(|&i| paths[i].as_path()).collect();
     let mut live_hashes: Vec<Option<LiveReading>> = (0..objects.len()).map(|_| None).collect();
-    if !live_files.is_empty() {
-        match live_source {
-            LiveSource::Worktree => {
+    match live_source {
+        LiveSource::Worktree => {
+            if !live_files.is_empty() {
                 for (&i, live) in unsettled.iter().zip(repo.blob_oids(&live_files)) {
                     live_hashes[i] = Some(match live {
                         Ok(oid) => LiveReading::Oid(oid),
@@ -571,19 +660,38 @@ fn ask_store(
                     });
                 }
             }
-            LiveSource::Index => {
-                // Keep holder and target membership symmetric in the active
-                // GIT_INDEX_FILE in ONE batched `index_blob_oids` call: an
-                // untracked WIP holder (or a newly staged holder omitted from a
-                // `git commit -- <pathspec>` temporary index) is not part of
-                // this commit and must not gate unrelated commits.
-                let mut query_paths: Vec<&Path> = Vec::with_capacity(unsettled.len() * 2);
-                query_paths.extend(&live_files);
-                query_paths.extend(unsettled.iter().map(|&i| Path::new(&objects[i].src_path)));
+        }
+        LiveSource::Index => {
+            // Check EVERY object's holder (including HEAD-anchored ones) plus
+            // every unsettled target against the active GIT_INDEX_FILE in ONE
+            // batched `index_blob_oids` call so absent holders never enter
+            // staged `anchored`/`pending`/`never` totals or orphan checks.
+            let mut unique_holders: Vec<&str> =
+                objects.iter().map(|o| o.src_path.as_str()).collect();
+            unique_holders.sort_unstable();
+            unique_holders.dedup();
+            let mut query_paths: Vec<&Path> =
+                Vec::with_capacity(live_files.len() + unique_holders.len());
+            query_paths.extend(&live_files);
+            query_paths.extend(unique_holders.iter().map(Path::new));
+            if !query_paths.is_empty() {
                 let indexed = repo.index_blob_oids(&query_paths).map_err(asked)?;
-                let (target_oids, holder_oids) = indexed.split_at(unsettled.len());
-                for ((&i, target), holder) in unsettled.iter().zip(target_oids).zip(holder_oids) {
-                    if holder.is_none() {
+                let (target_oids, holder_oids) = indexed.split_at(live_files.len());
+                let holder_present: BTreeMap<&str, bool> = unique_holders
+                    .into_iter()
+                    .zip(holder_oids.iter().map(Option::is_some))
+                    .collect();
+                for (i, object) in objects.iter().enumerate() {
+                    if !holder_present
+                        .get(object.src_path.as_str())
+                        .copied()
+                        .unwrap_or(false)
+                    {
+                        live_hashes[i] = Some(LiveReading::HolderAbsentFromIndex);
+                    }
+                }
+                for (&i, target) in unsettled.iter().zip(target_oids) {
+                    if matches!(live_hashes[i], Some(LiveReading::HolderAbsentFromIndex)) {
                         continue;
                     }
                     live_hashes[i] = Some(match target {
@@ -604,7 +712,7 @@ fn ask_store(
         .into_iter()
         .filter(|&i| {
             let settled_by_live = match &live_hashes[i] {
-                None => true,
+                None | Some(LiveReading::HolderAbsentFromIndex) => true,
                 Some(LiveReading::Oid(oid)) => oid.eq_ignore_ascii_case(&objects[i].blob_sha),
                 Some(LiveReading::AbsentFromIndex | LiveReading::Unhashable(_)) => false,
             };
@@ -620,6 +728,9 @@ fn ask_store(
     }
 
     for (i, ((object, present), hit)) in objects.iter().zip(info).zip(anchored).enumerate() {
+        if matches!(live_hashes[i], Some(LiveReading::HolderAbsentFromIndex)) {
+            continue;
+        }
         let facts = ObjectAnchorFacts {
             object_present: present.is_some(),
             reachable_from_commit: hit,
@@ -640,7 +751,7 @@ fn ask_store(
             Some(LiveReading::Oid(oid)) => oid,
             Some(LiveReading::AbsentFromIndex) => "nothing (not in the git index)".to_owned(),
             Some(LiveReading::Unhashable(e)) => format!("the file could not be hashed ({e})"),
-            None => continue,
+            Some(LiveReading::HolderAbsentFromIndex) | None => continue,
         };
         plane.orphaned.push(OrphanedBlob {
             src_path: object.src_path.clone(),
@@ -1109,5 +1220,65 @@ mod tests {
         let err = claims_realised(&root, std::slice::from_ref(&claim))
             .expect_err("a faulting observation is an error, not a drift");
         assert_eq!(err.reason, "observation faulted");
+    }
+
+    #[test]
+    fn index_live_source_omits_absent_holders_from_anchoring_counts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(dir.path())
+                .args(args)
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "user.name", "Test"]);
+        std::fs::write(dir.path().join("source.md"), "# S\n\nv1\n").expect("write source v1");
+        std::fs::write(dir.path().join("head-anchored.md"), "# H\n\nstable\n")
+            .expect("write head-anchored");
+        run_git(&["add", "source.md", "head-anchored.md"]);
+        run_git(&["commit", "-qm", "seed"]);
+
+        // Edit source.md on disk (uncommitted, unstaged) and record both its
+        // unsettled blob oid and the HEAD-anchored blob oid in an untracked WIP
+        // holder `notes/wip.md`.
+        let head_oid = git::Repo::at(dir.path())
+            .blob_oid(Path::new("head-anchored.md"))
+            .expect("head blob_oid");
+        std::fs::write(dir.path().join("source.md"), "# S\n\nv2\n").expect("write source v2");
+        let oid = git::Repo::at(dir.path())
+            .blob_oid(Path::new("source.md"))
+            .expect("blob_oid");
+        let objects = vec![
+            LockObject {
+                src_path: "notes/wip.md".to_owned(),
+                key: "source".to_owned(),
+                hash: oid,
+            },
+            LockObject {
+                src_path: "notes/wip.md".to_owned(),
+                key: "head-anchored".to_owned(),
+                hash: head_oid,
+            },
+        ];
+        let root = WorkspaceRoot(dir.path().to_path_buf());
+        let plane = pin_plane_with(&root, &objects, &[], &BTreeMap::new(), LiveSource::Index);
+        assert!(
+            plane.orphaned.is_empty(),
+            "absent holder must not emit orphan: {plane:?}"
+        );
+        assert_eq!(
+            (plane.anchored, plane.pending, plane.never),
+            (0, 0, 0),
+            "absent holder must not be counted in staged anchoring totals: {plane:?}"
+        );
     }
 }

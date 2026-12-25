@@ -216,6 +216,7 @@ pub(crate) fn dispatch(args: &[String]) -> Result<(), Fail> {
                         let plane = session.pins(&canonical, parsed.format)?;
                         crate::voice_excluded_note(&plane.excluded);
                         let stores = mounted_stores(&plane.rows);
+                        let mut foreign_cache = check::ForeignAnchoringCache::default();
                         let worktree = assess_rows(
                             &root,
                             &domain,
@@ -223,8 +224,9 @@ pub(crate) fn dispatch(args: &[String]) -> Result<(), Fail> {
                             &stores,
                             &paths,
                             check::LiveSource::Worktree,
+                            Some(&mut foreign_cache),
                         )?;
-                        let staged = promote_index_orphans(
+                        let staged = reconcile_coinciding_staged(
                             &root,
                             &domain,
                             &plane.rows,
@@ -232,6 +234,7 @@ pub(crate) fn dispatch(args: &[String]) -> Result<(), Fail> {
                             &paths,
                             &mut interval,
                             &worktree,
+                            &mut foreign_cache,
                         )?;
                         (interval, worktree, staged, None)
                     }
@@ -259,6 +262,7 @@ pub(crate) fn dispatch(args: &[String]) -> Result<(), Fail> {
                     let plane = session.pins(&canonical, parsed.format)?;
                     crate::voice_excluded_note(&plane.excluded);
                     let stores = mounted_stores(&plane.rows);
+                    let mut foreign_cache = check::ForeignAnchoringCache::default();
                     let worktree = assess_rows(
                         &root,
                         &domain,
@@ -266,8 +270,9 @@ pub(crate) fn dispatch(args: &[String]) -> Result<(), Fail> {
                         &stores,
                         &paths,
                         check::LiveSource::Worktree,
+                        Some(&mut foreign_cache),
                     )?;
-                    let staged = promote_index_orphans(
+                    let staged = reconcile_coinciding_staged(
                         &root,
                         &domain,
                         &plane.rows,
@@ -275,6 +280,7 @@ pub(crate) fn dispatch(args: &[String]) -> Result<(), Fail> {
                         &paths,
                         &mut interval,
                         &worktree,
+                        &mut foreign_cache,
                     )?;
                     (interval, worktree, staged, Some(armed))
                 }
@@ -302,6 +308,7 @@ pub(crate) fn dispatch(args: &[String]) -> Result<(), Fail> {
                     let armed = pending.eval_via_session(session, &canonical, parsed.format)?;
                     crate::voice_excluded_note(&plane.excluded);
                     let stores = mounted_stores(&plane.rows);
+                    let mut foreign_cache = check::ForeignAnchoringCache::default();
                     let worktree = assess_rows(
                         &root,
                         &domain,
@@ -309,8 +316,9 @@ pub(crate) fn dispatch(args: &[String]) -> Result<(), Fail> {
                         &stores,
                         &paths,
                         check::LiveSource::Worktree,
+                        Some(&mut foreign_cache),
                     )?;
-                    let staged = promote_index_orphans(
+                    let staged = reconcile_coinciding_staged(
                         &root,
                         &domain,
                         &plane.rows,
@@ -318,6 +326,7 @@ pub(crate) fn dispatch(args: &[String]) -> Result<(), Fail> {
                         &paths,
                         &mut interval,
                         &worktree,
+                        &mut foreign_cache,
                     )?;
                     (interval, worktree, staged, Some(armed))
                 }
@@ -900,10 +909,30 @@ enum Interval {
     CannotAsk(String),
 }
 
-/// The staged interval's own bytes: the overlaid snapshot and the paths that diverge.
+/// The staged interval's own bytes: the overlaid snapshot, the paths that
+/// diverge, and the in-domain paths known absent from the active index.
 struct StagedBytes {
     paths: Vec<String>,
     files: fs::DomainFiles,
+    removed: BTreeSet<String>,
+}
+
+/// Ambient existence view for the staged interval: in-domain paths known absent
+/// from the active `GIT_INDEX_FILE` answer `Some(false)` even while a copy
+/// still sits on disk; all other paths delegate to the worktree root.
+#[derive(Debug)]
+struct StagedAmbientDisk<'a> {
+    worktree: &'a fs::WorkspaceRoot,
+    absent_in_index: &'a BTreeSet<String>,
+}
+
+impl model::AmbientDisk for StagedAmbientDisk<'_> {
+    fn exists(&self, rel: &str) -> Option<bool> {
+        if self.absent_in_index.contains(rel) {
+            return Some(false);
+        }
+        self.worktree.exists(rel)
+    }
 }
 
 /// Everything the in-process lane read.
@@ -1088,6 +1117,77 @@ fn assess_scoped(
         &worktree_docs,
         &mut staged_docs,
     );
+
+    // Exclude holders and in-domain targets absent from the active GIT_INDEX_FILE
+    // from the staged interval before unresolved lookup and colouring.
+    let mut staged_excluded_holders = excluded_holders.clone();
+    let mut absent_in_index: BTreeSet<String> = div_map
+        .iter()
+        .filter(|(rel, bytes)| bytes.is_none() && domain.contains(Path::new(rel)))
+        .map(|(rel, _)| rel.clone())
+        .collect();
+    let mut index_checked: BTreeMap<String, bool> = div_map
+        .iter()
+        .map(|(rel, bytes)| (rel.clone(), bytes.is_some()))
+        .collect();
+    let mut unindexed_diverged: BTreeSet<String> = BTreeSet::new();
+    if staged && git_status.is_none() {
+        // Purge out-of-domain holders already known removed from the index via
+        // `div_map` (`git rm --cached`): `index_checked` is pre-seeded from
+        // `div_map`, so they will not appear in `to_check` below.
+        for (rel, bytes) in &div_map {
+            if bytes.is_none()
+                && let Some(doc) = staged_excluded_holders.remove(rel)
+                && !view::read_face::page_lock_items(&doc).is_empty()
+            {
+                unindexed_diverged.insert(rel.clone());
+            }
+        }
+        let mut to_check: Vec<String> = staged_in_domain
+            .keys()
+            .chain(staged_excluded_holders.keys())
+            .chain(staged_docs.keys())
+            .filter(|rel| !index_checked.contains_key(rel.as_str()))
+            .cloned()
+            .collect();
+        to_check.sort();
+        to_check.dedup();
+        if !to_check.is_empty() {
+            let refs: Vec<&Path> = to_check.iter().map(Path::new).collect();
+            match repo.index_blob_oids(&refs) {
+                Ok(oids) => {
+                    for (rel, oid) in to_check.into_iter().zip(oids) {
+                        let present = oid.is_some();
+                        index_checked.insert(rel.clone(), present);
+                        if !present {
+                            let in_domain = domain.contains(Path::new(&rel));
+                            if in_domain {
+                                absent_in_index.insert(rel.clone());
+                            }
+                            if let Some(doc) = staged_in_domain.remove(&rel)
+                                && !view::read_face::page_lock_items(&doc).is_empty()
+                            {
+                                unindexed_diverged.insert(rel.clone());
+                            }
+                            if let Some(doc) = staged_excluded_holders.remove(&rel)
+                                && !view::read_face::page_lock_items(&doc).is_empty()
+                            {
+                                unindexed_diverged.insert(rel.clone());
+                            }
+                            if staged_docs.remove(&rel).is_some()
+                                && in_domain
+                                && ambient_targets.contains(&rel)
+                            {
+                                unindexed_diverged.insert(rel);
+                            }
+                        }
+                    }
+                }
+                Err(other) => git_status = Some(Interval::CannotAsk(other.to_string())),
+            }
+        }
+    }
+
     let unresolved: Vec<String> = ambient_targets
         .iter()
         .filter(|rel| {
@@ -1134,13 +1234,151 @@ fn assess_scoped(
             &worktree_docs,
             &mut staged_docs,
         );
+        if staged && git_status.is_none() {
+            // Drop any candidate already known absent from the index so
+            // `overlay_targets` cannot resurrect an evicted unindexed file.
+            for rel in &candidates {
+                if index_checked.get(rel.as_str()) == Some(&false) {
+                    staged_docs.remove(rel);
+                }
+            }
+            let mut new_candidates: Vec<String> = candidates
+                .iter()
+                .filter(|rel| {
+                    staged_docs.contains_key(rel.as_str())
+                        && !index_checked.contains_key(rel.as_str())
+                })
+                .cloned()
+                .collect();
+            new_candidates.sort();
+            new_candidates.dedup();
+            if !new_candidates.is_empty() {
+                let refs: Vec<&Path> = new_candidates.iter().map(Path::new).collect();
+                match repo.index_blob_oids(&refs) {
+                    Ok(oids) => {
+                        for (rel, oid) in new_candidates.into_iter().zip(oids) {
+                            let present = oid.is_some();
+                            index_checked.insert(rel.clone(), present);
+                            if !present {
+                                if domain.contains(Path::new(&rel)) {
+                                    absent_in_index.insert(rel.clone());
+                                }
+                                if staged_docs.remove(&rel).is_some() {
+                                    unindexed_diverged.insert(rel);
+                                }
+                            }
+                        }
+                    }
+                    Err(other) => git_status = Some(Interval::CannotAsk(other.to_string())),
+                }
+            }
+            // If an untracked path-matching decoy suppressed alias lookup in
+            // `resolution_candidates` and was just evicted above, run alias
+            // lookup now for any unresolved key with no indexed path match.
+            if git_status.is_none() {
+                let mut alias_fallback_keys = BTreeSet::new();
+                for rel in &unresolved {
+                    let key = model::link_key(rel);
+                    let has_indexed_path_match = candidates.iter().any(|cand| {
+                        names_page(&key, cand)
+                            && index_checked.get(cand.as_str()).copied().unwrap_or(false)
+                    });
+                    if !has_indexed_path_match {
+                        alias_fallback_keys.insert(key);
+                    }
+                }
+                if !alias_fallback_keys.is_empty() {
+                    let mut names = PageNames {
+                        root,
+                        domain,
+                        walked: None,
+                    };
+                    let declaring = names.declaring_aliases()?;
+                    let mut aliased: BTreeSet<String> =
+                        pages_with_alias(&root.0, &declaring, &alias_fallback_keys)
+                            .map_err(|e| Fail::tool(format!("cannot read the corpus: {e}")))?
+                            .into_iter()
+                            .collect();
+                    // Also scan diverged staged blobs so aliases declared only
+                    // in the git index (or deleted unstaged on disk) are found.
+                    let mut staged_alias_side = IndexSide::of(&repo, domain);
+                    let all_index_names: Vec<String> =
+                        staged_alias_side.names.iter().cloned().collect();
+                    staged_alias_side.load(&all_index_names);
+                    if let Some(fail) = staged_alias_side.failed {
+                        git_status = Some(Interval::CannotAsk(fail.to_string()));
+                    } else {
+                        for (rel, bytes) in &staged_alias_side.read {
+                            if let Some(bytes) = bytes
+                                && declares_alias(bytes.as_slice(), &alias_fallback_keys)
+                                    .unwrap_or(false)
+                            {
+                                aliased.insert(rel.clone());
+                                div_map.entry(rel.clone()).or_insert(Some(bytes.clone()));
+                            }
+                        }
+                    }
+                    if git_status.is_none() && !aliased.is_empty() {
+                        let aliased_list: Vec<String> = aliased.into_iter().collect();
+                        let refs: Vec<&Path> = aliased_list.iter().map(Path::new).collect();
+                        match repo.index_blob_oids(&refs) {
+                            Ok(oids) => {
+                                let mut indexed_list: Vec<String> = Vec::new();
+                                let mut indexed_oids: Vec<String> = Vec::new();
+                                for (rel, oid) in aliased_list.into_iter().zip(oids) {
+                                    index_checked.insert(rel.clone(), oid.is_some());
+                                    if let Some(oid) = oid
+                                        && domain.contains(Path::new(&rel))
+                                    {
+                                        indexed_list.push(rel);
+                                        indexed_oids.push(oid);
+                                    }
+                                }
+                                if !indexed_list.is_empty() {
+                                    let oid_refs: Vec<&str> =
+                                        indexed_oids.iter().map(String::as_str).collect();
+                                    match repo.blobs_at(&oid_refs) {
+                                        Ok(blobs) => {
+                                            for (rel, blob) in indexed_list.into_iter().zip(blobs) {
+                                                let Some(bytes) = blob else {
+                                                    git_status = Some(Interval::CannotAsk(
+                                                        format!(
+                                                            "staged alias target `{rel}` blob is absent from the object store"
+                                                        ),
+                                                    ));
+                                                    break;
+                                                };
+                                                parse_scoped_doc(
+                                                    &rel,
+                                                    bytes,
+                                                    &mut staged_docs,
+                                                    &mut unserved,
+                                                );
+                                            }
+                                        }
+                                        Err(other) => {
+                                            git_status =
+                                                Some(Interval::CannotAsk(other.to_string()));
+                                        }
+                                    }
+                                }
+                            }
+                            Err(other) => git_status = Some(Interval::CannotAsk(other.to_string())),
+                        }
+                    }
+                }
+            }
+        }
     }
 
-    let diverged_paths: Vec<String> = div_map
+    let mut diverged_paths: Vec<String> = div_map
         .keys()
         .filter(|rel| domain.contains(Path::new(rel)))
         .cloned()
+        .chain(unindexed_diverged)
         .collect();
+    diverged_paths.sort();
+    diverged_paths.dedup();
     let mut interval = if staged {
         match git_status {
             Some(settled) => settled,
@@ -1148,6 +1386,7 @@ fn assess_scoped(
             None => Interval::Diverges(StagedBytes {
                 paths: diverged_paths.clone(),
                 files: fs::DomainFiles::default(),
+                removed: BTreeSet::new(),
             }),
         }
     } else {
@@ -1176,10 +1415,13 @@ fn assess_scoped(
         mounted_docs.insert(name.clone(), docs);
     }
 
-    let rows_for = |docs: &model::Docs, holders: &model::Docs| {
+    let rows_for = |docs: &model::Docs,
+                    holders: &model::Docs,
+                    excluded: &model::Docs,
+                    disk: &dyn model::AmbientDisk| {
         let mut corpus = model::RootedCorpus::ambient(docs)
             .with_hash_domain(domain)
-            .with_ambient_disk(root);
+            .with_ambient_disk(disk);
         for (name, mdocs) in &mounted_docs {
             corpus = corpus.with_root(name.clone(), mdocs);
         }
@@ -1189,14 +1431,15 @@ fn assess_scoped(
             &mount_set,
             holders
                 .iter()
-                .chain(excluded_holders.iter())
+                .chain(excluded.iter())
                 .map(|(p, d)| (p.as_str(), d.as_ref())),
         );
         colouring.stop();
         crate::pins_lane::rows(colors)
     };
 
-    let worktree_rows = rows_for(&worktree_docs, &worktree_in_domain);
+    let worktree_rows = rows_for(&worktree_docs, &worktree_in_domain, &excluded_holders, root);
+    let mut foreign_cache = check::ForeignAnchoringCache::default();
     let worktree = assess_rows(
         root,
         domain,
@@ -1204,21 +1447,34 @@ fn assess_scoped(
         &mounted_stores,
         paths,
         check::LiveSource::Worktree,
+        Some(&mut foreign_cache),
     )?;
     let staged = match &interval {
-        Interval::Diverges(_) => Some(Assessed {
-            paths: diverged_paths,
-            report: assess_rows(
-                root,
-                domain,
-                &rows_for(&staged_docs, &staged_in_domain),
-                &mounted_stores,
-                paths,
-                check::LiveSource::Index,
-            )?
-            .report,
-        }),
-        Interval::Coincides => promote_index_orphans(
+        Interval::Diverges(_) => {
+            let staged_disk = StagedAmbientDisk {
+                worktree: root,
+                absent_in_index: &absent_in_index,
+            };
+            Some(Assessed {
+                paths: diverged_paths,
+                report: assess_rows(
+                    root,
+                    domain,
+                    &rows_for(
+                        &staged_docs,
+                        &staged_in_domain,
+                        &staged_excluded_holders,
+                        &staged_disk,
+                    ),
+                    &mounted_stores,
+                    paths,
+                    check::LiveSource::Index,
+                    Some(&mut foreign_cache),
+                )?
+                .report,
+            })
+        }
+        Interval::Coincides => reconcile_coinciding_staged(
             root,
             domain,
             &worktree_rows,
@@ -1226,6 +1482,7 @@ fn assess_scoped(
             paths,
             &mut interval,
             &worktree,
+            &mut foreign_cache,
         )?,
         _ => None,
     };
@@ -1788,6 +2045,7 @@ fn bind_mount_table_headers() -> (addr::MountSet, BTreeMap<addr::MountName, Path
 
 /// The in-process lane: one read of the worktree, whose bytes feed the fold, the
 /// corpus, every interval's pin rows and the armed queries.
+#[allow(clippy::too_many_lines)] // linear worktree + staged + armed assembly over one snapshot
 fn assess_in_process(
     root: &fs::WorkspaceRoot,
     domain: &fs::domain::Domain,
@@ -1811,7 +2069,7 @@ fn assess_in_process(
     // worktree interval: the excluded population is domain-derived, and both
     // intervals stand under the same domain.
     crate::voice_excluded_listed(&outside, &worktree_docs);
-    let staged_docs = match &interval {
+    let mut staged_docs = match &interval {
         Interval::Diverges(bytes) => Some(build_corpus(bytes.files.clone())),
         _ => None,
     };
@@ -1845,15 +2103,18 @@ fn assess_in_process(
 
     // One interval's rows: coloured through the one computer with the real mount
     // table, under the same domain its snapshot was taken under.
-    let rows_of = |docs: &model::Docs| {
-        let corpus = mounts.rooted(docs, domain, root);
+    let rows_of = |docs: &model::Docs,
+                   extra_holders: &model::Docs,
+                   disk: &dyn model::AmbientDisk| {
+        let corpus = mounts.rooted(docs, domain, root).with_ambient_disk(disk);
         let colouring = timing::phase("check.pins");
         let colors =
-            view::walk::lock_pin_colors_rooted_with_sources(&corpus, mounts.set(), &excluded);
+            view::walk::lock_pin_colors_rooted_with_sources(&corpus, mounts.set(), extra_holders);
         colouring.stop();
         crate::pins_lane::rows(colors)
     };
-    let worktree_rows = rows_of(&worktree_docs);
+    let worktree_rows = rows_of(&worktree_docs, &excluded, root);
+    let mut foreign_cache = check::ForeignAnchoringCache::default();
     let worktree = assess_rows(
         root,
         domain,
@@ -1861,21 +2122,50 @@ fn assess_in_process(
         &mounted,
         paths,
         check::LiveSource::Worktree,
+        Some(&mut foreign_cache),
     )?;
-    let staged = match (&interval, &staged_docs) {
-        (Interval::Diverges(bytes), Some(docs)) => Some(Assessed {
-            paths: bytes.paths.clone(),
-            report: assess_rows(
+    let staged = match (&mut interval, &mut staged_docs) {
+        (Interval::Diverges(bytes), Some(docs)) => {
+            match filter_staged_corpus_against_index(
                 root,
                 domain,
-                &rows_of(docs),
-                &mounted,
+                &mounts,
+                docs,
+                &excluded,
                 paths,
-                check::LiveSource::Index,
-            )?
-            .report,
-        }),
-        (Interval::Coincides, _) => promote_index_orphans(
+                &mut bytes.removed,
+            ) {
+                Ok((staged_excluded, extra_diverged)) => {
+                    if !extra_diverged.is_empty() {
+                        bytes.paths.extend(extra_diverged);
+                        bytes.paths.sort();
+                        bytes.paths.dedup();
+                    }
+                    let staged_disk = StagedAmbientDisk {
+                        worktree: root,
+                        absent_in_index: &bytes.removed,
+                    };
+                    Some(Assessed {
+                        paths: bytes.paths.clone(),
+                        report: assess_rows(
+                            root,
+                            domain,
+                            &rows_of(docs, &staged_excluded, &staged_disk),
+                            &mounted,
+                            paths,
+                            check::LiveSource::Index,
+                            Some(&mut foreign_cache),
+                        )?
+                        .report,
+                    })
+                }
+                Err(fail) => {
+                    interval = Interval::CannotAsk(fail.to_string());
+                    None
+                }
+            }
+        }
+        (Interval::Coincides, _) => reconcile_coinciding_staged(
             root,
             domain,
             &worktree_rows,
@@ -1883,6 +2173,7 @@ fn assess_in_process(
             paths,
             &mut interval,
             &worktree,
+            &mut foreign_cache,
         )?,
         _ => None,
     };
@@ -1901,15 +2192,454 @@ fn assess_in_process(
     })
 }
 
+/// Resolved in-domain ambient targets currently present in `staged_docs` for
+/// `holders`. Builds only an ambient `CorpusIndex` (never re-indexing mounted
+/// roots).
+fn resolved_staged_targets(
+    domain: &fs::domain::Domain,
+    mounts: &addr::MountSet,
+    staged_docs: &model::Docs,
+    extra_holders: &model::Docs,
+    holders: &[String],
+) -> BTreeSet<String> {
+    let corpus = model::RootedCorpus::ambient(staged_docs).with_hash_domain(domain);
+    let index = view::read_face::corpus_index(staged_docs);
+    let mut targets = BTreeSet::new();
+    for holder in holders {
+        let Some(doc) = staged_docs
+            .get(holder)
+            .or_else(|| extra_holders.get(holder))
+        else {
+            continue;
+        };
+        for item in
+            view::read_face::page_lock_items_in_rooted_corpus(holder, doc, &index, &corpus, mounts)
+        {
+            if item.lock_refusal.is_none()
+                && item.to_root.is_none()
+                && item.root_refusal.is_none()
+                && staged_docs.contains_key(&item.to_path)
+            {
+                targets.insert(item.to_path);
+            }
+        }
+    }
+    targets
+}
+
+/// Remove lock-holding pages and their resolved in-domain ambient targets that
+/// are absent from the active `GIT_INDEX_FILE` from `staged_docs` (and return
+/// the indexed subset of `excluded` plus any newly discovered diverged paths).
+///
+/// Queries git ONLY for actual lock holders under `paths` and their resolved
+/// ambient targets, never enumerating unrelated untracked files across a large
+/// multi-agent tree.
+fn filter_staged_corpus_against_index(
+    root: &fs::WorkspaceRoot,
+    domain: &fs::domain::Domain,
+    mounts: &crate::walk_cmd::Mounts,
+    staged_docs: &mut model::Docs,
+    excluded: &model::Docs,
+    paths: &[String],
+    absent_in_index: &mut BTreeSet<String>,
+) -> Result<(model::Docs, Vec<String>), git::GitFail> {
+    let mut staged_excluded = excluded.clone();
+    let mut candidate_holders: Vec<String> = staged_docs
+        .iter()
+        .chain(excluded.iter())
+        .filter(|(rel, doc)| {
+            crate::check_armed::under(paths, rel)
+                && !view::read_face::page_lock_items(doc).is_empty()
+        })
+        .map(|(rel, _)| rel.clone())
+        .collect();
+    candidate_holders.sort();
+    candidate_holders.dedup();
+    if candidate_holders.is_empty() {
+        return Ok((staged_excluded, Vec::new()));
+    }
+
+    let repo = git::Repo::at(&root.0);
+    let mut index_checked: BTreeMap<String, bool> = BTreeMap::new();
+    let mut extra_diverged: Vec<String> = Vec::new();
+
+    // Batch holders + their initial resolved ambient targets into ONE git call.
+    let mut initial_batch: BTreeSet<String> = candidate_holders.iter().cloned().collect();
+    initial_batch.extend(resolved_staged_targets(
+        domain,
+        mounts.set(),
+        staged_docs,
+        excluded,
+        &candidate_holders,
+    ));
+
+    let batch_list: Vec<String> = initial_batch.into_iter().collect();
+    let batch_refs: Vec<&Path> = batch_list.iter().map(Path::new).collect();
+    let oids = repo.index_blob_oids(&batch_refs)?;
+    for (rel, oid) in batch_list.into_iter().zip(oids) {
+        index_checked.insert(rel, oid.is_some());
+    }
+
+    let mut indexed_holders: Vec<String> = Vec::new();
+    for holder in candidate_holders {
+        if index_checked.get(&holder).copied().unwrap_or(false) {
+            indexed_holders.push(holder);
+        } else {
+            if domain.contains(Path::new(&holder)) {
+                absent_in_index.insert(holder.clone());
+            }
+            staged_docs.remove(&holder);
+            staged_excluded.remove(&holder);
+            extra_diverged.push(holder);
+        }
+    }
+
+    // Remove any unindexed in-domain targets resolved by indexed holders. If
+    // removing an untracked basename/alias decoy reveals another candidate in
+    // `staged_docs`, repeat until fixed point (each pass removes >= 1 doc).
+    loop {
+        let resolved_targets = resolved_staged_targets(
+            domain,
+            mounts.set(),
+            staged_docs,
+            &staged_excluded,
+            &indexed_holders,
+        );
+        let to_check: Vec<String> = resolved_targets
+            .iter()
+            .filter(|rel| !index_checked.contains_key(rel.as_str()))
+            .cloned()
+            .collect();
+        if !to_check.is_empty() {
+            let refs: Vec<&Path> = to_check.iter().map(Path::new).collect();
+            let oids = repo.index_blob_oids(&refs)?;
+            for (rel, oid) in to_check.into_iter().zip(oids) {
+                index_checked.insert(rel, oid.is_some());
+            }
+        }
+        let mut removed_any = false;
+        for target in resolved_targets {
+            if !index_checked.get(&target).copied().unwrap_or(false) {
+                if domain.contains(Path::new(&target)) {
+                    absent_in_index.insert(target.clone());
+                }
+                if staged_docs.remove(&target).is_some() {
+                    extra_diverged.push(target);
+                    removed_any = true;
+                }
+            }
+        }
+        if !removed_any {
+            break;
+        }
+    }
+
+    extra_diverged.sort();
+    extra_diverged.dedup();
+    Ok((staged_excluded, extra_diverged))
+}
+
+fn orphan_key(o: &check::OrphanedBlob) -> (&str, &str, &str) {
+    (o.src_path.as_str(), o.key.as_str(), o.blob_sha.as_str())
+}
+
+/// Load in-domain indexed pages directly from their stage-0 git blob OIDs in
+/// `index_map`, failing closed on missing OIDs, missing blobs, git errors, or
+/// non-UTF-8 content.
+fn load_indexed_docs_from_blobs(
+    domain: &fs::domain::Domain,
+    repo: &git::Repo,
+    targets: &BTreeSet<String>,
+    index_map: &BTreeMap<String, Option<String>>,
+    docs: &mut model::Docs,
+) -> Result<(), String> {
+    let mut to_load: Vec<(&str, &str)> = Vec::new();
+    for rel in targets {
+        if docs.contains_key(rel.as_str())
+            || !is_corpus_spelling(rel)
+            || !domain.contains(Path::new(rel))
+        {
+            continue;
+        }
+        let Some(oid) = index_map.get(rel).and_then(Option::as_deref) else {
+            return Err(format!(
+                "indexed target `{rel}` has no stage-0 blob oid while re-colouring staged pins"
+            ));
+        };
+        to_load.push((rel.as_str(), oid));
+    }
+    if to_load.is_empty() {
+        return Ok(());
+    }
+    let oids: Vec<&str> = to_load.iter().map(|(_, oid)| *oid).collect();
+    let blobs = repo
+        .blobs_at(&oids)
+        .map_err(|fail| format!("the object store could not read staged target blobs: {fail}"))?;
+    for ((rel, _), blob) in to_load.into_iter().zip(blobs) {
+        let Some(bytes) = blob else {
+            return Err(format!(
+                "staged target `{rel}` blob is absent from the object store"
+            ));
+        };
+        let Ok(text) = String::from_utf8(bytes) else {
+            return Err(format!(
+                "staged target `{rel}` is not valid UTF-8 in the git index"
+            ));
+        };
+        docs.insert(
+            rel.to_owned(),
+            std::sync::Arc::new(model::build(text.clone(), syntax::parse(&text))),
+        );
+    }
+    Ok(())
+}
+
+/// Re-resolve and re-colour the ambient pins of `holders` against ONLY the
+/// indexed target pages (excluding every path absent from the active
+/// `GIT_INDEX_FILE`), so untracked decoys neither mask drifted tracked targets
+/// nor falsely shadow clean tracked fallbacks or case-mismatched APFS paths.
+///
+/// Returns `Ok(Err(detail))` when candidate lookup fails closed (`>16` matches
+/// or git error) so callers turn that into `Interval::CannotAsk(detail)`.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn recolor_indexed_holders_ambient(
+    root: &fs::WorkspaceRoot,
+    domain: &fs::domain::Domain,
+    repo: &git::Repo,
+    holders: &BTreeSet<String>,
+    index_map: &mut BTreeMap<String, Option<String>>,
+    absent_in_index: &mut BTreeSet<String>,
+    unindexed_targets: &mut BTreeSet<String>,
+) -> Result<Result<BTreeMap<String, Vec<wire::PinRow>>, String>, Fail> {
+    // Read each indexed holder directly from its staged git blob OID so a
+    // concurrent worktree deletion/edit never drops its pins (and fail closed
+    // on missing blobs or non-UTF-8 holders).
+    let holder_list: Vec<String> = holders.iter().cloned().collect();
+    let mut holder_oids: Vec<&str> = Vec::with_capacity(holder_list.len());
+    for rel in &holder_list {
+        let Some(oid) = index_map.get(rel).and_then(Option::as_deref) else {
+            return Ok(Err(format!(
+                "indexed holder `{rel}` has no stage-0 blob oid while re-colouring staged pins"
+            )));
+        };
+        holder_oids.push(oid);
+    }
+    let blobs = match repo.blobs_at(&holder_oids) {
+        Ok(blobs) => blobs,
+        Err(fail) => {
+            return Ok(Err(format!(
+                "the object store could not read staged holder blobs: {fail}"
+            )));
+        }
+    };
+    let mut holder_in_domain = model::Docs::new();
+    let mut holder_excluded = model::Docs::new();
+    for (rel, blob) in holder_list.into_iter().zip(blobs) {
+        let Some(bytes) = blob else {
+            return Ok(Err(format!(
+                "staged holder `{rel}` blob is absent from the object store"
+            )));
+        };
+        let Ok(text) = String::from_utf8(bytes) else {
+            return Ok(Err(format!(
+                "staged holder `{rel}` is not valid UTF-8 in the git index"
+            )));
+        };
+        let doc = std::sync::Arc::new(model::build(text.clone(), syntax::parse(&text)));
+        if domain.contains(Path::new(&rel)) {
+            holder_in_domain.insert(rel, doc);
+        } else {
+            holder_excluded.insert(rel, doc);
+        }
+    }
+
+    let mut ambient_targets: BTreeSet<String> = BTreeSet::new();
+    for doc in holder_in_domain.values().chain(holder_excluded.values()) {
+        for item in view::read_face::page_lock_items(doc) {
+            if item.lock_refusal.is_some() {
+                continue;
+            }
+            if let Ok(parsed) = addr::Addr::parse(&item.to_path)
+                && parsed.root().is_none()
+            {
+                ambient_targets.insert(item.to_path);
+            }
+        }
+    }
+
+    // Load exact indexed ambient targets directly from their stage-0 git blobs,
+    // then resolve any remaining spellings (including unindexed exact targets
+    // that might have a tracked fallback, or case-mismatched paths on APFS)
+    // against disk candidates and keep ONLY the indexed ones (also read from
+    // their stage-0 git blobs).
+    let mut target_docs = holder_in_domain.clone();
+    let exact_indexed: BTreeSet<String> = ambient_targets
+        .iter()
+        .filter(|rel| {
+            index_map
+                .get(rel.as_str())
+                .and_then(Option::as_deref)
+                .is_some()
+        })
+        .cloned()
+        .collect();
+    if let Err(detail) =
+        load_indexed_docs_from_blobs(domain, repo, &exact_indexed, index_map, &mut target_docs)
+    {
+        return Ok(Err(detail));
+    }
+
+    let need_resolve: Vec<String> = ambient_targets
+        .iter()
+        .filter(|rel| !target_docs.contains_key(rel.as_str()))
+        .cloned()
+        .collect();
+    if !need_resolve.is_empty() {
+        let candidates =
+            match resolution_candidates(root, domain, &need_resolve, &mut IndexSide::default())? {
+                Ok(candidates) => candidates,
+                Err(reason) => {
+                    return Ok(Err(format!(
+                        "cannot verify staged target index membership: {reason}"
+                    )));
+                }
+            };
+        let to_check: Vec<String> = candidates
+            .iter()
+            .filter(|rel| !index_map.contains_key(rel.as_str()))
+            .cloned()
+            .collect();
+        if !to_check.is_empty() {
+            let refs: Vec<&Path> = to_check.iter().map(Path::new).collect();
+            let oids = match repo.index_blob_oids(&refs) {
+                Ok(oids) => oids,
+                Err(fail) => {
+                    return Ok(Err(format!("the object store could not be asked: {fail}")));
+                }
+            };
+            for (rel, oid) in to_check.into_iter().zip(oids) {
+                index_map.insert(rel, oid);
+            }
+        }
+        let mut indexed_candidates = BTreeSet::new();
+        for rel in &candidates {
+            if index_map.get(rel).and_then(Option::as_deref).is_some() {
+                indexed_candidates.insert(rel.clone());
+            } else if domain.contains(Path::new(rel)) {
+                absent_in_index.insert(rel.clone());
+                unindexed_targets.insert(rel.clone());
+            }
+        }
+        // If an untracked path-matching decoy suppressed alias lookup in
+        // `resolution_candidates` and was just evicted above, run alias lookup
+        // for any key that has no indexed path-matching candidate left.
+        let mut alias_fallback_keys = BTreeSet::new();
+        for rel in &need_resolve {
+            let key = model::link_key(rel);
+            let has_indexed_path_match =
+                indexed_candidates.iter().any(|cand| names_page(&key, cand));
+            if !has_indexed_path_match {
+                alias_fallback_keys.insert(key);
+            }
+        }
+        if !alias_fallback_keys.is_empty() {
+            let mut names = PageNames {
+                root,
+                domain,
+                walked: None,
+            };
+            let declaring = names.declaring_aliases()?;
+            let aliased = match pages_with_alias(&root.0, &declaring, &alias_fallback_keys) {
+                Ok(aliased) => aliased,
+                Err(err) => {
+                    return Ok(Err(format!(
+                        "cannot read alias frontmatter while re-colouring staged targets: {err}"
+                    )));
+                }
+            };
+            let alias_check: Vec<String> = aliased
+                .iter()
+                .filter(|rel| !index_map.contains_key(rel.as_str()))
+                .cloned()
+                .collect();
+            if !alias_check.is_empty() {
+                let refs: Vec<&Path> = alias_check.iter().map(Path::new).collect();
+                let oids = match repo.index_blob_oids(&refs) {
+                    Ok(oids) => oids,
+                    Err(fail) => {
+                        return Ok(Err(format!("the object store could not be asked: {fail}")));
+                    }
+                };
+                for (rel, oid) in alias_check.into_iter().zip(oids) {
+                    index_map.insert(rel, oid);
+                }
+            }
+            for rel in aliased {
+                if index_map.get(&rel).and_then(Option::as_deref).is_some() {
+                    indexed_candidates.insert(rel);
+                } else if domain.contains(Path::new(&rel)) {
+                    absent_in_index.insert(rel.clone());
+                    unindexed_targets.insert(rel);
+                }
+            }
+        }
+        if let Err(detail) = load_indexed_docs_from_blobs(
+            domain,
+            repo,
+            &indexed_candidates,
+            index_map,
+            &mut target_docs,
+        ) {
+            return Ok(Err(detail));
+        }
+    }
+
+    let (mount_set, _bound_roots) = bind_mount_table_headers();
+    let staged_disk = StagedAmbientDisk {
+        worktree: root,
+        absent_in_index,
+    };
+    let corpus = model::RootedCorpus::ambient(&target_docs)
+        .with_hash_domain(domain)
+        .with_ambient_disk(&staged_disk);
+    let colors = view::walk::lock_pin_colors_for_holders(
+        &corpus,
+        &mount_set,
+        holder_in_domain
+            .iter()
+            .chain(holder_excluded.iter())
+            .map(|(p, d)| (p.as_str(), d.as_ref())),
+    );
+    let mut by_holder: BTreeMap<String, Vec<wire::PinRow>> = BTreeMap::new();
+    for row in crate::pins_lane::rows(colors) {
+        let is_foreign = row
+            .object
+            .as_deref()
+            .and_then(|obj| addr::Addr::parse(obj).ok())
+            .is_some_and(|parsed| parsed.root().is_some());
+        if !is_foreign {
+            by_holder.entry(row.holder.clone()).or_default().push(row);
+        }
+    }
+    Ok(Ok(by_holder))
+}
+
 /// When `--staged` / `--commit-gate` observed `Interval::Coincides` (no tracked
-/// path diverged) and the worktree holds non-`HEAD` pinned blobs, check those
-/// blobs against the git index. If index anchoring disagrees with worktree
-/// anchoring (for example, a staged holder pins an untracked target, or an
-/// untracked WIP holder has an orphan on disk that the commit will not carry),
-/// promote `interval` to `Interval::Diverges` and return the index-assessed
-/// report as `staged`, keeping `worktree` truthful to disk and naming `staged`
-/// on the gate.
-fn promote_index_orphans(
+/// in-domain path diverged), check scoped pin holders first and then indexed
+/// holders' ambient targets against the active `GIT_INDEX_FILE`.
+///
+/// - Clean commits whose holders and targets are all in the index return
+///   `Ok(None)` immediately with ZERO duplicate `ask_store` calls on ambient or
+///   mounted foreign roots.
+/// - Holders absent from the active `GIT_INDEX_FILE` (untracked WIP files or
+///   newly staged files omitted from a partial-commit temporary index) are
+///   excluded from the staged claim plane, `--require-pins` coverage, and
+///   anchoring totals before any target resolution runs.
+/// - Whenever any exact or non-exact target candidate of an indexed holder is
+///   absent from the active `GIT_INDEX_FILE`, the affected indexed holders are
+///   re-resolved and re-coloured against ONLY the indexed corpus.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn reconcile_coinciding_staged(
     root: &fs::WorkspaceRoot,
     domain: &fs::domain::Domain,
     rows: &[wire::PinRow],
@@ -1917,41 +2647,298 @@ fn promote_index_orphans(
     paths: &[String],
     interval: &mut Interval,
     worktree: &Assessed,
+    foreign_cache: &mut check::ForeignAnchoringCache,
 ) -> Result<Option<Assessed>, Fail> {
     if !matches!(interval, Interval::Coincides) {
         return Ok(None);
     }
-    if worktree.report.pins.pending == 0 && worktree.report.pins.never == 0 {
+    let scoped_rows: Vec<&wire::PinRow> = rows
+        .iter()
+        .filter(|row| crate::check_armed::under(paths, &row.holder))
+        .collect();
+    if scoped_rows.is_empty() {
         return Ok(None);
     }
-    let staged = assess_rows(root, domain, rows, mounted, paths, check::LiveSource::Index)?;
-    if staged.report.pins.orphaned == worktree.report.pins.orphaned
-        && staged.report.pins.cannot_ask == worktree.report.pins.cannot_ask
-    {
+
+    // Phase 1: check holders FIRST so untracked/omitted WIP holders never enter
+    // target resolution or trigger `MAX_CANDIDATES_PER_TARGET` failures.
+    let repo = git::Repo::at(&root.0);
+    let mut unique_holders: Vec<String> = scoped_rows.iter().map(|r| r.holder.clone()).collect();
+    unique_holders.sort();
+    unique_holders.dedup();
+    let holder_refs: Vec<&Path> = unique_holders.iter().map(Path::new).collect();
+    let holder_oids = match repo.index_blob_oids(&holder_refs) {
+        Ok(oids) => oids,
+        Err(fail) => {
+            *interval = Interval::CannotAsk(format!("the object store could not be asked: {fail}"));
+            return Ok(None);
+        }
+    };
+    let mut index_map: BTreeMap<String, Option<String>> =
+        unique_holders.into_iter().zip(holder_oids).collect();
+    let unindexed_holders: BTreeSet<String> = index_map
+        .iter()
+        .filter(|(_, oid)| oid.is_none())
+        .map(|(h, _)| h.clone())
+        .collect();
+
+    let indexed_rows: Vec<&wire::PinRow> = scoped_rows
+        .iter()
+        .copied()
+        .filter(|row| !unindexed_holders.contains(&row.holder))
+        .collect();
+
+    // Phase 2: check ambient targets of INDEXED holders only.
+    let mut target_query: BTreeSet<String> = BTreeSet::new();
+    let mut exact_in_domain_targets: BTreeSet<String> = BTreeSet::new();
+    let mut ood_targets_to_check: Vec<String> = Vec::new();
+    let mut non_exact_targets: Vec<String> = Vec::new();
+    for row in &indexed_rows {
+        let Some(obj) = row.object.as_deref() else {
+            continue;
+        };
+        let Ok(parsed) = addr::Addr::parse(obj) else {
+            continue;
+        };
+        if parsed.root().is_some() {
+            continue;
+        }
+        let exact = format!("{obj}.md");
+        if is_corpus_spelling(&exact) && is_walked_file(&root.0, &exact) {
+            if domain.contains(Path::new(&exact)) {
+                exact_in_domain_targets.insert(exact.clone());
+                target_query.insert(exact);
+            } else if row.reason.as_deref() == Some("outside-hash-domain") {
+                if worktree.report.pins.pending > 0 || worktree.report.pins.never > 0 {
+                    ood_targets_to_check.push(exact.clone());
+                    target_query.insert(exact);
+                }
+            } else if row.reason.as_deref() != Some("file-not-found") {
+                // Out-of-domain file whose spelling resolved to an in-domain
+                // alias: treat as non-exact so the in-domain target is checked.
+                non_exact_targets.push(exact);
+            }
+        } else if row.reason.as_deref() != Some("file-not-found") {
+            non_exact_targets.push(exact);
+        }
+    }
+    non_exact_targets.sort();
+    non_exact_targets.dedup();
+
+    let mut resolved_non_exact: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    if !non_exact_targets.is_empty() {
+        let candidates = match resolution_candidates(
+            root,
+            domain,
+            &non_exact_targets,
+            &mut IndexSide::default(),
+        )? {
+            Ok(candidates) => candidates,
+            Err(reason) => {
+                *interval = Interval::CannotAsk(format!(
+                    "cannot verify staged target index membership: {reason}"
+                ));
+                return Ok(None);
+            }
+        };
+        let all_candidates: Vec<String> = candidates.iter().cloned().collect();
+        for exact in &non_exact_targets {
+            let key = model::link_key(exact);
+            let mut matched: Vec<String> = candidates
+                .iter()
+                .filter(|path| names_page(&key, path))
+                .cloned()
+                .collect();
+            if matched.is_empty() {
+                let keys = BTreeSet::from([key]);
+                matched = match pages_with_alias(&root.0, &all_candidates, &keys) {
+                    Ok(aliased) => aliased,
+                    Err(err) => {
+                        *interval = Interval::CannotAsk(format!(
+                            "cannot read alias frontmatter while verifying staged targets: {err}"
+                        ));
+                        return Ok(None);
+                    }
+                };
+            }
+            for path in &matched {
+                target_query.insert(path.clone());
+            }
+            resolved_non_exact.insert(exact.clone(), matched);
+        }
+    }
+
+    let unchecked_targets: Vec<String> = target_query
+        .into_iter()
+        .filter(|rel| !index_map.contains_key(rel.as_str()))
+        .collect();
+    if !unchecked_targets.is_empty() {
+        let refs: Vec<&Path> = unchecked_targets.iter().map(Path::new).collect();
+        let oids = match repo.index_blob_oids(&refs) {
+            Ok(oids) => oids,
+            Err(fail) => {
+                *interval =
+                    Interval::CannotAsk(format!("the object store could not be asked: {fail}"));
+                return Ok(None);
+            }
+        };
+        for (rel, oid) in unchecked_targets.into_iter().zip(oids) {
+            index_map.insert(rel, oid);
+        }
+    }
+
+    let mut unindexed_targets: BTreeSet<String> = BTreeSet::new();
+    let mut absent_in_index: BTreeSet<String> = BTreeSet::new();
+    let mut recolor_holders: BTreeSet<String> = BTreeSet::new();
+    for row in &indexed_rows {
+        let Some(obj) = row.object.as_deref() else {
+            continue;
+        };
+        let Ok(parsed) = addr::Addr::parse(obj) else {
+            continue;
+        };
+        if parsed.root().is_some() {
+            continue;
+        }
+        let exact = format!("{obj}.md");
+        if exact_in_domain_targets.contains(&exact) {
+            if index_map.get(&exact).and_then(Option::as_deref).is_none() {
+                absent_in_index.insert(exact.clone());
+                unindexed_targets.insert(exact);
+                recolor_holders.insert(row.holder.clone());
+            }
+        } else if let Some(matched) = resolved_non_exact.get(&exact) {
+            let mut any_unindexed = false;
+            for path in matched {
+                if index_map.get(path).and_then(Option::as_deref).is_none() {
+                    any_unindexed = true;
+                    if domain.contains(Path::new(path)) {
+                        absent_in_index.insert(path.clone());
+                        unindexed_targets.insert(path.clone());
+                    }
+                }
+            }
+            if any_unindexed {
+                recolor_holders.insert(row.holder.clone());
+            }
+        }
+    }
+
+    let mut ood_diverged: Vec<String> = Vec::new();
+    if !ood_targets_to_check.is_empty() {
+        ood_targets_to_check.sort();
+        ood_targets_to_check.dedup();
+        let ood_refs: Vec<&Path> = ood_targets_to_check.iter().map(Path::new).collect();
+        for (rel, disk) in ood_targets_to_check.iter().zip(repo.blob_oids(&ood_refs)) {
+            let idx = index_map.get(rel).and_then(Option::as_deref);
+            match (disk, idx) {
+                (Ok(disk_oid), Some(idx_oid)) if disk_oid.eq_ignore_ascii_case(idx_oid) => {}
+                _ => ood_diverged.push(rel.clone()),
+            }
+        }
+    }
+
+    if unindexed_holders.is_empty() && recolor_holders.is_empty() && ood_diverged.is_empty() {
         return Ok(None);
     }
-    let mut diverged: Vec<String> = staged
+
+    let recolored_ambient: BTreeMap<String, Vec<wire::PinRow>> = if recolor_holders.is_empty() {
+        BTreeMap::new()
+    } else {
+        match recolor_indexed_holders_ambient(
+            root,
+            domain,
+            &repo,
+            &recolor_holders,
+            &mut index_map,
+            &mut absent_in_index,
+            &mut unindexed_targets,
+        )? {
+            Ok(map) => map,
+            Err(detail) => {
+                *interval = Interval::CannotAsk(detail);
+                return Ok(None);
+            }
+        }
+    };
+
+    let mut staged_rows: Vec<wire::PinRow> = Vec::with_capacity(indexed_rows.len());
+    let mut emitted_recolored: BTreeSet<String> = BTreeSet::new();
+    for row in &indexed_rows {
+        let is_foreign = row
+            .object
+            .as_deref()
+            .and_then(|obj| addr::Addr::parse(obj).ok())
+            .is_some_and(|parsed| parsed.root().is_some());
+        if !is_foreign && recolor_holders.contains(&row.holder) {
+            if emitted_recolored.insert(row.holder.clone())
+                && let Some(fresh) = recolored_ambient.get(&row.holder)
+            {
+                staged_rows.extend(fresh.iter().cloned());
+            }
+            continue;
+        }
+        staged_rows.push((*row).clone());
+    }
+
+    let staged = assess_rows(
+        root,
+        domain,
+        &staged_rows,
+        mounted,
+        paths,
+        check::LiveSource::Index,
+        Some(foreign_cache),
+    )?;
+
+    let worktree_orphans: BTreeSet<(&str, &str, &str)> = worktree
         .report
         .pins
         .orphaned
         .iter()
-        .filter(|o| !worktree.report.pins.orphaned.contains(o))
-        .map(|o| format!("{}.md", o.key))
+        .map(orphan_key)
+        .collect();
+    let staged_orphans: BTreeSet<(&str, &str, &str)> =
+        staged.report.pins.orphaned.iter().map(orphan_key).collect();
+
+    let mut diverged: Vec<String> = unindexed_holders
+        .into_iter()
+        .chain(unindexed_targets)
+        .chain(ood_diverged)
+        .chain(
+            staged
+                .report
+                .pins
+                .orphaned
+                .iter()
+                .filter(|o| !worktree_orphans.contains(&orphan_key(o)))
+                .map(|o| format!("{}.md", o.key)),
+        )
         .chain(
             worktree
                 .report
                 .pins
                 .orphaned
                 .iter()
-                .filter(|o| !staged.report.pins.orphaned.contains(o))
+                .filter(|o| !staged_orphans.contains(&orphan_key(o)))
                 .map(|o| o.src_path.clone()),
         )
         .collect();
     diverged.sort();
     diverged.dedup();
+
+    if diverged.is_empty()
+        && worktree.report.pins.cannot_ask.is_none()
+        && let Some(detail) = staged.report.pins.cannot_ask
+    {
+        *interval = Interval::CannotAsk(detail);
+        return Ok(None);
+    }
+
     *interval = Interval::Diverges(StagedBytes {
         paths: diverged.clone(),
         files: fs::DomainFiles::default(),
+        removed: BTreeSet::new(),
     });
     Ok(Some(Assessed {
         paths: diverged,
@@ -1969,6 +2956,7 @@ fn assess_rows(
     mounted: &BTreeMap<addr::MountName, PathBuf>,
     paths: &[String],
     ambient_live: check::LiveSource,
+    foreign_cache: Option<&mut check::ForeignAnchoringCache>,
 ) -> Result<Assessed, Fail> {
     let mut pins = Vec::new();
     // `-- PATH…`: a pin counts where its holding page lies under the paths.
@@ -2008,7 +2996,8 @@ fn assess_rows(
         })
         .collect();
     let core = timing::phase("check.core");
-    let report = check::core_of_with(root, &objects, &pins, mounted, ambient_live);
+    let report =
+        check::core_of_with_cache(root, &objects, &pins, mounted, ambient_live, foreign_cache);
     core.stop();
     Ok(Assessed {
         paths: Vec::new(),
@@ -2147,8 +3136,17 @@ fn staged_interval(
     match probe {
         StagedProbe::Settled(interval) => interval,
         StagedProbe::Diverges { divergence, paths } => {
+            let removed: BTreeSet<String> = divergence
+                .iter()
+                .filter(|(rel, bytes)| bytes.is_none() && domain.contains(Path::new(rel)))
+                .map(|(rel, _)| rel.clone())
+                .collect();
             let (files, _fold) = fs::overlay_snapshot(worktree_files, &divergence, domain);
-            Interval::Diverges(StagedBytes { paths, files })
+            Interval::Diverges(StagedBytes {
+                paths,
+                files,
+                removed,
+            })
         }
     }
 }
@@ -2966,6 +3964,7 @@ mod tests {
         let interval = interval_line(&Interval::Diverges(StagedBytes {
             paths: all.clone(),
             files: fs::DomainFiles::default(),
+            removed: BTreeSet::new(),
         }));
         assert!(
             interval.contains(&format!("{} path(s) differ", all.len())),

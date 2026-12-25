@@ -7160,6 +7160,148 @@ impl Registry {
         }
     }
 
+    /// Hold-instant strict vouched probe for pre-verified file premises
+    /// (merkle-spec §6.7): requires a live, ordered, non-degraded feed
+    /// (`degraded_cause().is_none()`), a fresh cookie `Seen` returned by THIS
+    /// call, bounded non-rebaseline pending apply (never running a full-tree
+    /// `Rung::Rebaseline` or unbounded dirty reads under `.meridian/write.lock`),
+    /// no collapse, `GuardCurrency::Trusted`, and full `fast_movers`
+    /// eligibility matching `expected`.
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn door_observation_vouched_strict(
+        &self,
+        workspace: &Path,
+        cache: &Arc<Mutex<fs::DomainCache>>,
+        budget: Duration,
+        expected: &wire_serve::write::PremiseVouchExpectation<'_>,
+    ) -> bool {
+        const MAX_VOUCH_DIRTY_PATHS: usize = 256;
+        let started = Instant::now();
+        let left = || budget.saturating_sub(started.elapsed());
+        let Some(feed) = self.feed_of(workspace, cache) else {
+            return false;
+        };
+        if !self.stream_ordered(Some(&feed)) || feed.degraded_cause().is_some() {
+            return false;
+        }
+        // Quick pre-check before cookie I/O or feed.take(): bail if already
+        // lost, colliding, wrong instance/scope, or evicted leaf log.
+        {
+            let Ok(memo) = fs::lock_within(cache, Some(left())) else {
+                return false;
+            };
+            if memo.pending_losses() != expected.losses
+                || memo.pending_losses() > 0
+                || memo.has_collisions()
+                || memo.instance_id() != expected.instance_id
+                || memo.overlay_scope().ok() != Some(expected.scope)
+                || memo.changed_paths_since(expected.leaf_seq).is_none()
+            {
+                return false;
+            }
+        }
+        if !matches!(
+            feed.cookie_probe_outcome(workspace, left()),
+            feed::ProbeOutcome::Seen
+        ) {
+            return false;
+        }
+        let Ok(_apply_guard) = feed.lock_apply(Some(left())) else {
+            return false;
+        };
+        // Any unwatched directory disqualifies the vouched fast path; return
+        // without consuming `enter_unlisted` under `.meridian/write.lock`.
+        if feed.has_unwatched_looked() {
+            return false;
+        }
+        let pending = feed.take();
+        let (memo, applied, cleanup) = match pending {
+            feed::Pending::Clean => {
+                let Ok(memo) = fs::lock_within(cache, Some(left())) else {
+                    return false;
+                };
+                (memo, None, feed::ApplyCleanup::default())
+            }
+            feed::Pending::All(cause) => {
+                // Never run Rung::Rebaseline (whole-tree walk) or Sweep under
+                // `.meridian/write.lock`; requeue intact and fall back.
+                feed.requeue_pending(feed::Pending::All(cause));
+                return false;
+            }
+            feed::Pending::Paths(paths) => {
+                if paths.len() > MAX_VOUCH_DIRTY_PATHS {
+                    feed.requeue_pending(feed::Pending::Paths(paths));
+                    return false;
+                }
+                let root = fs::WorkspaceRoot(workspace.to_path_buf());
+                let Ok(res) = apply_paths_unlocked_inner(
+                    workspace,
+                    &root,
+                    cache,
+                    None,
+                    &feed,
+                    paths,
+                    Vec::new(),
+                    feed::UnwatchedLooked::default(),
+                    false,
+                    true,
+                    &|| Some(left()),
+                    #[cfg(test)]
+                    None,
+                ) else {
+                    return false;
+                };
+                res
+            }
+            feed::Pending::Updates {
+                paths,
+                removed_prefixes,
+            } => {
+                // Never expand removed_prefixes (up to 4,096 reads / 32,768 dir
+                // entries x 4 retries) or >MAX_VOUCH_DIRTY_PATHS under write.lock.
+                if !removed_prefixes.is_empty() || paths.len() > MAX_VOUCH_DIRTY_PATHS {
+                    feed.requeue_pending(feed::Pending::Updates {
+                        paths,
+                        removed_prefixes,
+                    });
+                    return false;
+                }
+                let root = fs::WorkspaceRoot(workspace.to_path_buf());
+                let Ok(res) = apply_paths_unlocked_inner(
+                    workspace,
+                    &root,
+                    cache,
+                    None,
+                    &feed,
+                    paths,
+                    removed_prefixes,
+                    feed::UnwatchedLooked::default(),
+                    false,
+                    true,
+                    &|| Some(left()),
+                    #[cfg(test)]
+                    None,
+                ) else {
+                    return false;
+                };
+                res
+            }
+        };
+        let mut memo = memo;
+        let collapse = applied.as_ref().is_some_and(feed::Applied::collapses_doubt);
+        let ok = feed.degraded_cause().is_none()
+            && vouch(Some(feed::CookieOutcome::Seen), collapse, &mut memo).is_ok()
+            && !memo.has_collisions()
+            && memo.instance_id() == expected.instance_id
+            && memo.pending_losses() == expected.losses
+            && matches!(memo.guard_currency(), fs::stable::GuardCurrency::Trusted)
+            && memo.overlay_scope().ok() == Some(expected.scope)
+            && memo.changed_paths_since(expected.leaf_seq).is_some();
+        drop(memo);
+        drop(cleanup);
+        ok
+    }
+
     /// Restore this workspace's §6.5 checkpoint, adjudicating its journal
     /// cursor against the LIVE ring — read without creating one, because no
     /// ring is no journal and no cursor can anchor against a journal that
@@ -15990,6 +16132,73 @@ mod engine_tests {
         assert!(
             reg.snapshot_sample(&ws, "b3c:v1").is_none(),
             "evict must clear snapshot_samples for evicted workspaces"
+        );
+    }
+
+    /// PR #646 R3 P1 #4 regression: `door_observation_vouched_strict` runs
+    /// under `.meridian/write.lock` and must never execute `Rung::Rebaseline`
+    /// (`Pending::All(InstanceChange)`); it must requeue the pending rescan
+    /// intact and return `false`.
+    #[test]
+    fn door_observation_vouched_strict_refuses_pending_all_rebaseline_and_requeues() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let cache_dir = dir.path().join("cache");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::write(ws.join("a.md"), "# A\n").unwrap();
+        let canonical = workspace::canonicalize(&ws).unwrap();
+
+        let reg = Arc::new(Registry::new(
+            crate::state::StateStore::new(dir.path().join("state.json")),
+            cache_dir,
+            Vec::new(),
+        ));
+        reg.register(&canonical);
+        reg.currency_refresh(&canonical, DOOR_COOKIE_TIMEOUT)
+            .unwrap();
+        let cache = reg.domain_cache(&canonical);
+        let feed = reg.feed_of(&canonical, &cache).expect("live feed");
+        let (instance_id, losses, leaf_seq, scope) = {
+            let memo = cache.lock().unwrap();
+            (
+                memo.instance_id(),
+                memo.pending_losses(),
+                memo.leaf_seq(),
+                memo.overlay_scope().unwrap().clone(),
+            )
+        };
+        let expected = wire_serve::write::PremiseVouchExpectation {
+            instance_id,
+            losses,
+            leaf_seq,
+            scope: &scope,
+        };
+
+        // Queue a Pending::All(InstanceChange) which would trigger a full-tree
+        // Rung::Rebaseline walk if apply_pending_and_lock were called.
+        feed.rescan(feed::RescanCause::InstanceChange);
+        let vouched = reg.door_observation_vouched_strict(
+            &canonical,
+            &cache,
+            Duration::from_millis(250),
+            &expected,
+        );
+        assert!(
+            !vouched,
+            "Pending::All(InstanceChange) must never vouch under write.lock"
+        );
+        assert_eq!(
+            cache.lock().unwrap().instance_id(),
+            instance_id,
+            "Rung::Rebaseline must not have run under write.lock"
+        );
+        assert!(
+            matches!(
+                feed.take(),
+                feed::Pending::All(feed::RescanCause::InstanceChange)
+            ),
+            "Pending::All(InstanceChange) must remain requeued for an unlocked pass"
         );
     }
 }
