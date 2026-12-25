@@ -997,6 +997,9 @@ pub struct DomainCache {
     committed_sweep_start_seq: u64,
     observe_seq: u64,
     membership_seq: u64,
+    /// `membership_seq` at the last full observation. Behind it, a commit has
+    /// moved the membership since, and the memo can lack files its rules admit.
+    observed_membership_seq: u64,
     mut_seq: u64,
     evicted_mut_seq: u64,
     active_sweeps: Arc<AtomicUsize>,
@@ -1426,6 +1429,7 @@ impl Default for DomainCache {
             committed_sweep_start_seq: 0,
             observe_seq: 0,
             membership_seq: 0,
+            observed_membership_seq: 0,
             mut_seq: 0,
             evicted_mut_seq: 0,
             active_sweeps: Arc::new(AtomicUsize::new(0)),
@@ -1483,6 +1487,7 @@ impl DomainCache {
             committed_sweep_start_seq: _,
             observe_seq: _,
             membership_seq: _,
+            observed_membership_seq: _,
             mut_seq: _,
             evicted_mut_seq: _,
             active_sweeps: _,
@@ -1732,7 +1737,9 @@ impl DomainCache {
         if (self.instance_id == out.instance_id
             && self.membership_seq == out.membership_seq
             && self.committed_sweep_start_seq > out.sweep_start_seq
-            || self.instance_id != out.instance_id && !self.restored_unobserved)
+            || self.instance_id != out.instance_id
+                && self.membership_seq == self.observed_membership_seq
+                && !self.restored_unobserved)
             && self.scope_seen.is_some()
         {
             self.release_sweep_guard(out.guard);
@@ -1809,6 +1816,7 @@ impl DomainCache {
         self.restored_unobserved = false;
         self.committed_sweep_start_seq = self.committed_sweep_start_seq.max(out.sweep_start_seq);
         self.observe_seq += 1;
+        self.observed_membership_seq = self.membership_seq;
         self.mut_seq += 1;
         self.release_sweep_guard(out.guard);
         Ok(SweepCommit::Committed(self.served_fold(version)))
@@ -2112,6 +2120,7 @@ impl DomainCache {
         self.restored_unobserved = false;
         self.committed_sweep_start_seq = self.committed_sweep_start_seq.max(sweep_start_seq);
         self.observe_seq += 1;
+        self.observed_membership_seq = self.membership_seq;
         self.mut_seq += 1;
         Ok(offenders)
     }
