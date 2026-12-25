@@ -1629,12 +1629,6 @@ fn land(
             }
             Err(e) => {
                 if !fs::is_write_conflict(&e) {
-                    committed.push((
-                        item.path.clone(),
-                        item.pre_image,
-                        item.post_image,
-                        item.mints_new,
-                    ));
                     let (kept, surviving_new) = rollback_committed_tracked(root, &committed);
                     sync_journal_after_failure(root, ops, &prior_entries, &surviving_new, None);
                     if kept == 0 {
@@ -1836,12 +1830,8 @@ impl ReadBack {
                 path.clone()
             };
             if rewritten_canvases.binary_search(path).is_ok() {
-                match std::fs::read(root.0.join(&now_path)) {
-                    Ok(fresh) => {
-                        canvases.insert(now_path, fresh);
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(io_to_wire(&e)),
+                if let Some(fresh) = read(&now_path)? {
+                    canvases.insert(now_path, fresh);
                 }
             } else {
                 canvases.insert(now_path, bytes.clone());
@@ -4973,5 +4963,50 @@ mod tests {
             !jpath.exists(),
             "zero-commit rollback must clear journal instead of keeping unadmitted edited entry"
         );
+    }
+
+    /// PR #662 R1 P1 #2 (`relocate.rs:1839`): `ReadBack::take` reads rewritten
+    /// `.canvas` files under `.meridian/write.lock` via `fs::read_member_nofollow`,
+    /// never following a symlink outside the root or blocking on a FIFO.
+    #[cfg(unix)]
+    #[test]
+    fn read_back_rewritten_canvas_does_not_follow_symlink_or_block_on_fifo() {
+        let outside = tempfile::tempdir().unwrap();
+        let outside_canvas = outside.path().join("escape.canvas");
+        std::fs::write(
+            &outside_canvas,
+            r#"{"nodes":[{"id":"1","type":"text","text":"[[missing-escape]]"}],"edges":[]}"#,
+        )
+        .unwrap();
+
+        let board = r#"{"nodes":[{"id":"1","type":"file","file":"a/old.md","x":0,"y":0,"width":100,"height":100}],"edges":[]}"#;
+        let (_tmp, root) = corpus(&[("a/old.md", "# Old\n"), ("board.canvas", board)]);
+        let out = relocate_inner(&root, &args("a/old.md", "c/old.md"), &mut |step| {
+            if step == Step::Renamed {
+                let p = root.0.join("board.canvas");
+                std::fs::remove_file(&p).unwrap();
+                std::os::unix::fs::symlink(&outside_canvas, &p).unwrap();
+            }
+        })
+        .unwrap();
+        assert!(out.applied);
+        assert_eq!(
+            out.read_back.unwrap().dangling,
+            0,
+            "ReadBack::take must not follow symlinked rewritten canvas to outside target"
+        );
+
+        let (_tmp2, root2) = corpus(&[("a/old.md", "# Old\n"), ("board.canvas", board)]);
+        let out2 = relocate_inner(&root2, &args("a/old.md", "c/old.md"), &mut |step| {
+            if step == Step::Renamed {
+                let p = root2.0.join("board.canvas");
+                std::fs::remove_file(&p).unwrap();
+                let cpath = std::ffi::CString::new(p.as_os_str().as_encoded_bytes()).unwrap();
+                let rc = unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) };
+                assert_eq!(rc, 0, "mkfifo failed");
+            }
+        })
+        .unwrap();
+        assert!(out2.applied);
     }
 }
