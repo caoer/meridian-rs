@@ -10165,8 +10165,9 @@ mod observe_moving_tests {
             });
             let strict = posture == listing::Posture::Strict;
             assert_eq!(scan.err.is_some(), strict);
-            assert!(scan.dirs.get(Path::new("b")).is_none());
-            assert!(strict || scan.dirs.get(Path::new("c")).is_some());
+            let listed = |dir| scan.dirs.iter().any(|(rel, _)| rel == Path::new(dir));
+            assert!(!listed("b"));
+            assert!(strict || listed("c"));
         }
     }
 }
