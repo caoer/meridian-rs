@@ -29,7 +29,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::io::ErrorKind;
 use std::path::{Path as FsPath, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 // The uniform § A.6.3a refusal sentence — one owner beside the `MultiLineValue`
@@ -113,7 +113,7 @@ pub trait DoorFeed {
         &self,
         cache: &'c WriteCache,
         budget: Duration,
-    ) -> std::io::Result<MutexGuard<'c, fs::DomainCache>>;
+    ) -> std::io::Result<fs::MemoGuard<'c, fs::DomainCache>>;
 }
 
 /// How long a door without a deadline of its own waits for the memo.
@@ -206,7 +206,7 @@ impl WriteCacheHandle<'_> {
         root: &fs::WorkspaceRoot,
         guards: Guards<'_>,
         targets: &[&Path],
-    ) -> Result<MutexGuard<'_, fs::DomainCache>, Box<ErrorBody>> {
+    ) -> Result<fs::MemoGuard<'_, fs::DomainCache>, Box<ErrorBody>> {
         let read = read_guarded_files(root, guards.premises);
         #[cfg(test)]
         run_before_memo_hold();
@@ -250,14 +250,14 @@ struct Admission<'a> {
     door: &'a WriteCacheHandle<'a>,
     guards: Guards<'a>,
     targets: Vec<&'a Path>,
-    held: Option<MutexGuard<'a, fs::DomainCache>>,
+    held: Option<fs::MemoGuard<'a, fs::DomainCache>>,
 }
 
 impl<'a> Admission<'a> {
     fn hold(
         self,
         root: &fs::WorkspaceRoot,
-    ) -> Result<MutexGuard<'a, fs::DomainCache>, Box<ErrorBody>> {
+    ) -> Result<fs::MemoGuard<'a, fs::DomainCache>, Box<ErrorBody>> {
         match self.held {
             Some(memo) => Ok(memo),
             None => self.door.hold(root, self.guards, &self.targets),
@@ -268,7 +268,7 @@ impl<'a> Admission<'a> {
 /// End a commit's hold: the root it leaves on the chain, and the sink's
 /// publisher, which runs once the memo is free.
 fn close_hold<'s>(
-    mut memo: MutexGuard<'_, fs::DomainCache>,
+    mut memo: fs::MemoGuard<'_, fs::DomainCache>,
     seq: Option<&'s dyn crate::seq::SeqSink>,
 ) -> Result<(Root, Option<crate::seq::Publish<'s>>), Box<ErrorBody>> {
     let root_after = Root(memo.chain_root().map_err(|e| io_refusal(e.to_string()))?.0);
