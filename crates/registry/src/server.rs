@@ -120,6 +120,7 @@ pub(crate) const SLOW_OP_LOG: Duration = Duration::from_secs(5);
 pub(crate) struct SlowOpMeta<'a> {
     pub(crate) peer_pid: Option<u32>,
     pub(crate) query_hash: Option<&'a str>,
+    pub(crate) actor: Option<&'a str>,
 }
 
 pub(crate) fn log_slow_op(
@@ -195,6 +196,16 @@ fn slow_op_line(
     }
     if let Some(hash) = meta.query_hash {
         let _ = write!(attrs, " query_hash={hash}");
+    }
+    if let Some(actor) = meta.actor {
+        attrs.push_str(" actor=");
+        for c in actor.chars() {
+            if c.is_ascii_graphic() {
+                attrs.push(c);
+            } else {
+                let _ = write!(attrs, "\\u{{{:x}}}", c as u32);
+            }
+        }
     }
     Some(format!(
         "registry: slow op {op} duration_us={duration_us} started_unix_ms={started_unix_ms} \
@@ -3182,6 +3193,10 @@ fn serve_wire(
                 _ => None,
             };
             let client_pid = peer.and_then(peer_pid);
+            let actor = obj
+                .get("actor")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
             let ledger = timing::op::begin();
             let started = Instant::now();
             let body = dispatch_read(registry, attached, armed, id, op, rev == Rev::V3, peer);
@@ -3195,6 +3210,7 @@ fn serve_wire(
                 SlowOpMeta {
                     peer_pid: client_pid,
                     query_hash: sql_hash.as_deref(),
+                    actor,
                 },
             );
             (body, Some(duration_us))
@@ -7394,5 +7410,60 @@ mod read_during_batch_apply_tests {
             "folder-scope mint must still run the whole-tree currency pass: {line}"
         );
         server.shutdown();
+    }
+
+    #[test]
+    fn slow_op_line_includes_actor_and_escapes_non_graphic_chars() {
+        let ledger = timing::op::begin();
+        let line_with_actor = slow_op_line(
+            "remove",
+            SLOW_OP_LOG,
+            Some(Path::new("/ws")),
+            &ledger,
+            SlowOpMeta {
+                peer_pid: Some(42),
+                query_hash: None,
+                actor: Some("agent:76b25662"),
+            },
+            UNIX_EPOCH + Duration::from_secs(100),
+        )
+        .expect("at threshold prints slow-op line");
+        assert!(
+            line_with_actor.contains(" peer_pid=42 actor=agent:76b25662 phases_us["),
+            "expected actor attribution in slow-op line: {line_with_actor}"
+        );
+
+        let line_without_actor = slow_op_line(
+            "read",
+            SLOW_OP_LOG,
+            Some(Path::new("/ws")),
+            &ledger,
+            SlowOpMeta::default(),
+            UNIX_EPOCH + Duration::from_secs(100),
+        )
+        .expect("at threshold prints slow-op line");
+        assert!(
+            !line_without_actor.contains(" actor="),
+            "absent actor must omit actor= field: {line_without_actor}"
+        );
+
+        let line_escaped = slow_op_line(
+            "splice",
+            SLOW_OP_LOG,
+            Some(Path::new("/ws")),
+            &ledger,
+            SlowOpMeta {
+                peer_pid: None,
+                query_hash: None,
+                actor: Some("a b\nc"),
+            },
+            UNIX_EPOCH + Duration::from_secs(100),
+        )
+        .expect("at threshold prints slow-op line");
+        assert!(
+            line_escaped.contains(" actor=a\\u{20}b\\u{a}c phases_us[")
+                && !line_escaped.contains('\n'),
+            "non-graphic actor chars must be escaped onto one line: {line_escaped}"
+        );
     }
 }

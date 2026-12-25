@@ -2096,6 +2096,11 @@ registry: slow op run duration_us=10310944 started_unix_ms=1792405850330 on /ws 
 
 - `started_unix_ms` is when dispatch began (wall clock at print, minus the
   duration): it is how the line is matched to the caller's own log.
+- Optional attribution fields sit between `on <workspace>` and `phases_us[…]`
+  when known: `peer_pid=<pid>` (Unix socket peer credentials), `query_hash=<h>`
+  (`sql` ops), and `actor=<actor>` (non-empty `actor` string from the wire
+  request, with non-ASCII-graphic characters `\u{…}`-escaped so the log stays
+  one line).
 - `phases_us[…]` is the op's **ledger**: every phase that completed on the
   serving thread while the op was in dispatch, in the order each name first
   completed, its microseconds summed; `xN` follows when the name completed N > 1

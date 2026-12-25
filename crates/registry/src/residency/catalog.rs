@@ -252,7 +252,7 @@ impl Slot {
             link_roots: model::catalog::link_roots(doc).into_iter().collect(),
             lock_roots: view::walk::lock_fact(doc).map(|roots| roots.into_iter().collect()),
             aliases: model::doc_aliases(doc).into(),
-            link_bloom: model::catalog::ambient_link_bloom(doc),
+            link_bloom: query::ambient_referrer_bloom(doc),
         })
     }
 }
@@ -414,9 +414,10 @@ impl Catalog {
         &self.entries
     }
 
-    /// Workspace-relative paths whose ambient link Bloom filter matches at
+    /// Workspace-relative paths whose ambient referrer Bloom filter matches at
     /// least one probe mask in `masks` (0% false negatives for body
-    /// wikilinks/embeds and keyed frontmatter wikilinks).
+    /// wikilinks/embeds, keyed frontmatter wikilinks, and ambient
+    /// `meridian-lock` pins).
     #[must_use]
     pub(crate) fn link_candidates(&self, masks: &[u128]) -> Vec<&str> {
         self.entries

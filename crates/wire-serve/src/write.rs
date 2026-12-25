@@ -3598,6 +3598,74 @@ pub enum RemoveGuardOutcome {
     DriftRetry,
 }
 
+/// Per-edge inbound referrer tally keyed by `(source_path, kind,
+/// frontmatter_key)`. Shared by standalone [`inbound_referrers`] and the
+/// daemon's resident `remove` door so three-plane aggregation and row ordering
+/// have one owner (`docs/laws.md` Law 3).
+pub type ReferrerCounts = BTreeMap<(String, ReferrerKind, Option<String>), u64>;
+
+/// Accumulate every inbound reference from `doc` at `src` targeting `target`
+/// across all three wire-contract § A.3 planes (wikilinks/embeds, ambient
+/// `meridian-lock` pins, and keyed frontmatter wikilinks). Self-edges
+/// (`src == target`) are excluded.
+pub fn add_doc_referrers(
+    index: &model::CorpusIndex,
+    src: &str,
+    doc: &model::Document,
+    target: &str,
+    counts: &mut ReferrerCounts,
+) {
+    if src == target {
+        return;
+    }
+    for b in query::backlinks_in_doc(index, src, doc, target) {
+        let kind = match b.kind {
+            query::BacklinkKind::Wikilink => ReferrerKind::Wikilink,
+            query::BacklinkKind::Embed => ReferrerKind::Embed,
+        };
+        *counts.entry((b.path, kind, None)).or_insert(0) += 1;
+    }
+    let pins = query::lock_pin_referrers_in_doc(index, src, doc, target);
+    if pins > 0 {
+        *counts
+            .entry((src.to_owned(), ReferrerKind::Pin, None))
+            .or_insert(0) += u64::try_from(pins).unwrap_or(u64::MAX);
+    }
+    for key in query::frontmatter_referrers_in_doc(index, src, doc, target) {
+        *counts
+            .entry((src.to_owned(), ReferrerKind::Frontmatter, Some(key)))
+            .or_insert(0) += 1;
+    }
+}
+
+/// Project a [`ReferrerCounts`] tally into wire [`Referrer`] rows in canonical
+/// `(path, kind, key)` order.
+#[must_use]
+pub fn into_referrers(counts: ReferrerCounts) -> Vec<Referrer> {
+    counts
+        .into_iter()
+        .map(|((path, kind, key), count)| Referrer {
+            path,
+            kind,
+            key,
+            count,
+        })
+        .collect()
+}
+
+/// Resident inbound-referrer guard supplied to [`remove_with_guard`].
+pub struct ResidentRemoveGuard<'a> {
+    /// Checked immediately after `observed_root` and before `world_guard`: when
+    /// `true`, the flock-held observation could not vouch without a full-corpus
+    /// floor walk, so [`remove_with_guard`] releases `.meridian/write.lock` via
+    /// [`RemoveGuardOutcome::DriftRetry`] and lets the caller re-warm outside
+    /// the lock.
+    pub observed_unvouched: &'a dyn Fn() -> bool,
+    /// Verifies pre-computed inbound referrers against `root_before` inside the
+    /// write flock after `world_guard`, `load_doc`, and `if_file_rev` CAS pass.
+    pub verify: &'a ResidentReferrerCheck<'a>,
+}
+
 /// Resident inbound-referrer verifier invoked inside [`remove_with_guard`]'s
 /// write flock after `root_before`, `world_guard`, `load_doc`, and
 /// `if_file_rev` CAS pass.
@@ -3641,7 +3709,7 @@ pub fn remove_with_guard(
     args: &RemoveArgs,
     rulesets: &[policy::CompiledRuleset],
     supplied: Option<ResidentDoor<'_>>,
-    check_referrers: Option<&ResidentReferrerCheck<'_>>,
+    check_referrers: Option<&ResidentRemoveGuard<'_>>,
 ) -> Result<RemoveGuardOutcome, Box<ErrorBody>> {
     let fs_path = FsPath::new(&args.path.0);
     path_confined(root, &args.path)?;
@@ -3656,6 +3724,9 @@ pub fn remove_with_guard(
     // world guard. The referential check is a different read (query
     // instruments over hash-domain bytes), never a second fold.
     let root_before = observed_root(root, &door)?;
+    if check_referrers.is_some_and(|guard| (guard.observed_unvouched)()) {
+        return Ok(RemoveGuardOutcome::DriftRetry);
+    }
     world_guard(args.if_root.as_ref(), &root_before)?;
 
     // Load what is there — you cannot remove nothing (`file_not_found`, env).
@@ -3681,7 +3752,7 @@ pub fn remove_with_guard(
     // pre-computed resident-index check, verify it against `root_before` here;
     // standalone callers fall back to parsing hash-domain bytes directly.
     let referrers = match check_referrers {
-        Some(check) => match check(root, &door.cache, &root_before, &before_doc)? {
+        Some(guard) => match (guard.verify)(root, &door.cache, &root_before, &before_doc)? {
             ReferrerCheck::Ready(referrers) => referrers,
             ReferrerCheck::DriftRetry => return Ok(RemoveGuardOutcome::DriftRetry),
         },
@@ -3793,44 +3864,11 @@ pub(crate) fn referential_files(
 /// per key). Self-edges are excluded: a record cannot hold itself alive.
 fn inbound_referrers(target: &str, files: fs::DomainFiles) -> Vec<Referrer> {
     let (index, docs, _unserved) = fs::build_corpus(files);
-    let mut counts: BTreeMap<(String, ReferrerKind, Option<String>), u64> = BTreeMap::new();
-
-    for b in query::backlinks(&index, &docs, target) {
-        if b.path == target {
-            continue;
-        }
-        let kind = match b.kind {
-            query::BacklinkKind::Wikilink => ReferrerKind::Wikilink,
-            query::BacklinkKind::Embed => ReferrerKind::Embed,
-        };
-        *counts.entry((b.path, kind, None)).or_insert(0) += 1;
+    let mut counts = ReferrerCounts::new();
+    for (src, doc) in &docs {
+        add_doc_referrers(&index, src, doc, target, &mut counts);
     }
-
-    for src in query::lock_pin_referrers(&index, &docs, target) {
-        if src == target {
-            continue;
-        }
-        *counts.entry((src, ReferrerKind::Pin, None)).or_insert(0) += 1;
-    }
-
-    for (src, key) in query::frontmatter_referrers(&index, &docs, target) {
-        if src == target {
-            continue;
-        }
-        *counts
-            .entry((src, ReferrerKind::Frontmatter, Some(key)))
-            .or_insert(0) += 1;
-    }
-
-    counts
-        .into_iter()
-        .map(|((path, kind, key), count)| Referrer {
-            path,
-            kind,
-            key,
-            count,
-        })
-        .collect()
+    into_referrers(counts)
 }
 
 /// The `remove_refused` refusal (§ A.3): the record still has inbound
@@ -5606,7 +5644,7 @@ pub(crate) fn acquire_write_lock(
 /// WHICH tree a path is joined onto: a `root:`-bearing spelling at a write door
 /// is an address, never a corpus path, and is refused rather than creating a
 /// document no address can name (§4.2, D11).
-pub(crate) fn path_confined(root: &fs::WorkspaceRoot, path: &Path) -> Result<(), Box<ErrorBody>> {
+pub fn path_confined(root: &fs::WorkspaceRoot, path: &Path) -> Result<(), Box<ErrorBody>> {
     if !addr::confined(&path.0) {
         let mut e = ErrorBody::new(ErrorCode::BadPath);
         e.path = Some(path.clone());

@@ -202,19 +202,6 @@ pub fn file_links(
     entry
 }
 
-/// Every ambient `meridian-lock` pin edge in the corpus landing on `target`
-/// (a corpus path): one row per edge, the pinning file's path, in path order —
-/// the walk plane's Down predicate at corpus grain, homed here because
-/// inbound-edge enumeration is this crate's charter and `view` is a write-only
-/// leaf no correctness crate may consume (C2, `view/tests/topology_assert`).
-///
-/// Parse via [`lock::find`] (the format's one parser — a malformed lock
-/// declares no edge, exactly as the walk plane's refusal rows never enter
-/// reverse adjacency); the declared object resolves as `<object>.md` through
-/// the same edge resolution the link plane uses ([`resolve_edge`]), ambient
-/// hits only — a rooted or unresolvable spelling is a different corpus (the
-/// wire-contract § A.3 stated limit). Self-edges are returned; excluding them
-/// is the consumer's semantics.
 /// Ambient `meridian-lock` pin edges in one document `doc` at `src` resolving
 /// to `target`. Shared by [`lock_pin_referrers`] and the daemon's resident
 /// `remove` door so corpus-wide and per-candidate checks cannot diverge.
@@ -231,18 +218,44 @@ pub fn lock_pin_referrers_in_doc(
     let mut count = 0;
     for pin in &found.lock.pins {
         let declared = format!("{}.md", pin.object);
-        let dest = if declared.is_empty() {
-            Some(src.to_owned())
-        } else {
-            index.resolve_linkpath(&declared, src)
-        };
-        if dest.as_deref() == Some(target) {
+        if index.resolve_linkpath(&declared, src).as_deref() == Some(target) {
             count += 1;
         }
     }
     count
 }
 
+/// Inline ambient referrer Bloom filter for one document: combines
+/// [`model::catalog::ambient_link_bloom`] (body wikilinks/embeds and keyed
+/// frontmatter wikilinks) with every ambient `meridian-lock` pin target
+/// (`<object>.md`) parsed by [`lock::find`], so resident `remove` candidate
+/// filtering covers all four referrer planes with 0% false negatives and no
+/// unconditional `lock_holders()` body hydration.
+#[must_use]
+pub fn ambient_referrer_bloom(doc: &Document) -> model::catalog::LinkBloom {
+    let mut bloom = model::catalog::ambient_link_bloom(doc);
+    if let Ok(Some(found)) = lock::find(doc) {
+        for pin in &found.lock.pins {
+            let declared = format!("{}.md", pin.object);
+            bloom.insert_linkpath(&declared);
+        }
+    }
+    bloom
+}
+
+/// Every ambient `meridian-lock` pin edge in the corpus landing on `target`
+/// (a corpus path): one row per edge, the pinning file's path, in path order —
+/// the walk plane's Down predicate at corpus grain, homed here because
+/// inbound-edge enumeration is this crate's charter and `view` is a write-only
+/// leaf no correctness crate may consume (C2, `view/tests/topology_assert`).
+///
+/// Parse via [`lock::find`] (the format's one parser — a malformed lock
+/// declares no edge, exactly as the walk plane's refusal rows never enter
+/// reverse adjacency); the declared object resolves as `<object>.md` through
+/// the same edge resolution the link plane uses ([`resolve_edge`]), ambient
+/// hits only — a rooted or unresolvable spelling is a different corpus (the
+/// wire-contract § A.3 stated limit). Self-edges are returned; excluding them
+/// is the consumer's semantics.
 #[must_use]
 pub fn lock_pin_referrers(index: &CorpusIndex, docs: &model::Docs, target: &str) -> Vec<String> {
     let mut out = Vec::new();

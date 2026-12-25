@@ -1858,7 +1858,7 @@ guarded put):**
   `guard_required` (fix) after decode, teaching the slot and the read that
   mints the token; stale → `cas_mismatch{expected,actual}` (refresh). The
   world-grain `if_fingerprint` is honored when present (`fingerprint_mismatch`,
-  resync), never demanded: the referential check is recomputed inside the
+  resync), never demanded: the referential check is verified inside the
   critical section (scope-key law: node-grain wherever a node token exists).
 - **The referential guard — refuse while referenced.** The guard checks three
   planes: wikilinks and embeds through `query::backlinks` (link-plane
@@ -1869,16 +1869,21 @@ guarded put):**
   finds under a top-level key, the ones the move door rewrites and
   `frontmatter_link` lists (§ A.11), resolved by the same call with the
   writing page as the source; a `root:` head and a same-page anchor are not
-  referrers — never a merkle fold. Under the resident daemon, the guard computes
-  inbound referrers from the warmed resident `WorkspaceEngine` (`DocumentCatalog`
-  with per-slot ambient link bloom filtering, `CorpusIndex`, and
-  `LockFacts::lock_holders`) **outside** `.meridian/write.lock`, then verifies
-  under the unlink's write flock that the observed chain head (`root_before`)
-  matches `engine.at_fingerprint` (or, for a small non-resolution-affecting
-  drift of at most 64 files between `engine.leaves` and the observed leaves,
-  incrementally verifies only the drifted members under the flock; otherwise it
-  releases the flock, re-warms outside the lock, and retries up to a bounded
-  limit before refusing `workspace_busy`). Standalone in-process callers with
+  referrers — never a merkle fold. Under the resident daemon, the guard runs
+  through the §3.2 cold gate and computes inbound referrers from the warmed
+  resident `WorkspaceEngine` (`DocumentCatalog` with per-slot ambient referrer
+  Bloom filtering covering wikilinks, embeds, keyed frontmatter links, and
+  ambient `meridian-lock` pins, plus `CorpusIndex`) **outside**
+  `.meridian/write.lock`. Inside `.meridian/write.lock`, it vouches live disk
+  currency via the feed's cookie barrier (`door_observation_vouched` on ordered
+  feeds — releasing the lock and re-warming outside it if the feed is in doubt
+  or timed out — or `door_observation` when no ordered feed is present), and
+  verifies that the observed `root_before` matches `engine.at_fingerprint` (or,
+  for a small non-resolution-affecting and non-domain-config drift of at most
+  64 files between `engine.leaves` and the observed leaves, incrementally
+  verifies only the drifted members under the flock; otherwise it releases the
+  flock, re-warms outside the lock, and retries up to a bounded limit before
+  refusing `workspace_busy`). Standalone in-process callers with
   no resident engine list the hash domain (`fs::hash_domain`) and parse member
   bytes directly. Any inbound edge → `remove_refused` (fix), unlink never runs.
   Self-edges are excluded; a dangling inbound spelling does not block.
@@ -1889,11 +1894,11 @@ guarded put):**
   the links, one row per key. Then the teaching register: these records still
   reference this one and removing it would strand them dangling, so unlink or
   retarget each named edge, then resend.
-- **Check and unlink are one critical section:** check, `if_file_rev` CAS and
-  unlink all run under the workspace write flock, so no cooperating writer
-  lands a link in a TOCTOU window. Editors that never take the flock (a
-  human's editor, raw `rm`) stay outside every write door's serialization — the
-  residual every door carries.
+- **Verification and unlink are one critical section:** referential verification,
+  `if_file_rev` CAS and unlink all run under the workspace write flock, so no
+  cooperating writer lands a link in a TOCTOU window. Editors that never take
+  the flock (a human's editor, raw `rm`) stay outside every write door's
+  serialization — the residual every door carries.
 - **No `force`, by ruling.** No `force` field; strict decode refuses a frame
   carrying one. Deletion is the one irreversible op, so the one door with no
   escape hatch — the forced-birth precedent applied to death. A stale rev →
@@ -1916,7 +1921,11 @@ guarded put):**
   `cas_mismatch{expected,actual}` (refresh — drifted from the read rev) ·
   `remove_refused{referrers}` (fix — inbound references exist) ·
   `fingerprint_mismatch{expected,actual}` (resync — stale world guard) ·
-  `file_not_found` (env) · `bad_path` (fix — escapes the workspace). The
+  `file_not_found` (env) · `bad_path` (fix — escapes the workspace) ·
+  `corpus_warming` (retry — §3.2 cold gate) · `workspace_busy` (retry —
+  contention or bounded resident drift retries exhausted) · `corpus_race`
+  (retry — corpus moved during warm) · `io_error{cause}` (env — retained-member
+  or filesystem I/O fault). The
   armed-plane gate runs over the death's before-state (`ChangeOp::Remove`) as
   at every door; the index-integrity floor (the armed index and once-armed
   marker refuse removal) is unchanged and predates this door.

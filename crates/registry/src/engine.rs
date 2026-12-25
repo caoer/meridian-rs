@@ -583,17 +583,28 @@ impl WorkspaceEngine {
         }
     }
 
-    /// Candidate source paths whose ambient wikilinks, embeds, or frontmatter
-    /// wikilinks may resolve to a target described by `masks` (using the
-    /// residency slot's inline [`model::catalog::LinkBloom`] without hydrating
-    /// cold bodies; eager generations check each in-memory document).
+    /// In-memory document map for eager generations; `None` when bodies are
+    /// residency-managed on disk.
+    #[must_use]
+    pub(crate) fn eager_docs(&self) -> Option<&model::Docs> {
+        match &self.bodies {
+            Bodies::Eager(docs, _) => Some(docs),
+            Bodies::Resident(..) => None,
+        }
+    }
+
+    /// Candidate source paths whose ambient wikilinks, embeds, frontmatter
+    /// wikilinks, or `meridian-lock` pins may resolve to a target described by
+    /// `masks` (using the residency slot's inline [`model::catalog::LinkBloom`]
+    /// without hydrating cold bodies; eager generations check each in-memory
+    /// document).
     #[must_use]
     pub(crate) fn link_candidates(&self, masks: &[u128]) -> Vec<&str> {
         match &self.bodies {
             Bodies::Resident(catalog, _) => catalog.link_candidates(masks),
             Bodies::Eager(docs, _) => docs
                 .iter()
-                .filter(|(_, doc)| model::catalog::ambient_link_bloom(doc).might_contain_any(masks))
+                .filter(|(_, doc)| query::ambient_referrer_bloom(doc).might_contain_any(masks))
                 .map(|(path, _)| path.as_str())
                 .collect(),
         }

@@ -1,41 +1,46 @@
 //! Resident-index `remove` door (`docs/wire-contract.md` § A.3,
 //! `docs/node-rev-merkle-spec.md` § 6.8).
 //!
-//! Computes inbound referrers (body wikilinks/embeds, `meridian-lock` pins,
-//! and keyed frontmatter wikilinks) against the warmed resident
+//! Computes inbound referrers (body wikilinks/embeds, ambient `meridian-lock`
+//! pins, and keyed frontmatter wikilinks) against the warmed resident
 //! [`WorkspaceEngine`] **outside** `.meridian/write.lock`, using each residency
-//! slot's inline [`model::catalog::LinkBloom`] plus [`LockFacts::lock_holders`]
-//! so non-referring cold bodies are never hydrated.
+//! slot's inline [`model::catalog::LinkBloom`] so non-referring cold bodies
+//! (including non-referring lock holders) are never hydrated.
 //!
-//! Inside `.meridian/write.lock`, verifies that `root_before` matches
-//! `engine.at_fingerprint`. If a small concurrent drift (`<= MAX_DRIFT_FILES`)
-//! landed between the unlocked scan and lock acquisition and no drifted file
-//! collides with the target's basename or aliases (so resolution of every
-//! unchanged file is mathematically identical), incrementally checks only the
-//! drifted files under the lock. Otherwise releases `.meridian/write.lock`,
-//! re-warms outside the lock, and retries up to [`MAX_REMOVE_ATTEMPTS`].
+//! Inside `.meridian/write.lock`, vouches live disk currency via the feed's
+//! cookie barrier (`door_observation_vouched` on ordered feeds — releasing the
+//! lock to re-warm outside it if the feed is in doubt or timed out — or
+//! `door_observation` when no ordered feed is present), then verifies that
+//! `root_before` matches `engine.at_fingerprint`. If a small non-domain-config
+//! drift (`<= MAX_DRIFT_FILES`) landed between the unlocked scan and lock
+//! acquisition and no drifted file collides with the target's basename or
+//! aliases (including slash-bearing qualified aliases), incrementally checks
+//! only the drifted files under the lock. Otherwise releases
+//! `.meridian/write.lock`, re-warms outside the lock, and retries up to
+//! [`MAX_REMOVE_ATTEMPTS`].
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use view::walk::LockFacts as _;
-use wire::{ErrorBody, ErrorCode, Referrer, ReferrerKind, ResponseBody, Root};
-use wire_serve::write::{ReferrerCheck, RemoveArgs, RemoveGuardOutcome, ResidentDoor, WriteCache};
+use wire::{ErrorBody, ErrorCode, ResponseBody, Root};
+use wire_serve::write::{
+    ReferrerCheck, ReferrerCounts, RemoveArgs, RemoveGuardOutcome, ResidentDoor,
+    ResidentRemoveGuard, WriteCache, add_doc_referrers, into_referrers, path_confined,
+};
 
 use crate::engine::WorkspaceEngine;
 use crate::registry::{DOOR_COOKIE_TIMEOUT, Registry};
-use crate::server::{warm_err_to_wire, write_door_memo};
+use crate::server::{cold_gate_wire, warm_err_to_wire, write_door_memo};
 
 /// Bounded outer warm-and-verify attempts when concurrent writers continuously
-/// trigger resolution-affecting or bulk (> [`MAX_DRIFT_FILES`]) drift.
+/// trigger resolution-affecting, domain-config, unvouched-feed, or bulk
+/// (`> MAX_DRIFT_FILES`) drift.
 const MAX_REMOVE_ATTEMPTS: usize = 4;
 
 /// Maximum leaf moves verified incrementally under `.meridian/write.lock`
 /// before releasing the flock and re-warming outside the lock.
 const MAX_DRIFT_FILES: usize = 64;
-
-type ReferrerKey = (String, ReferrerKind, Option<String>);
-type ReferrerCounts = BTreeMap<ReferrerKey, u64>;
 
 /// Pre-computed unlocked inbound-referrer scan for one target path against one
 /// immutable [`WorkspaceEngine`] generation.
@@ -64,8 +69,20 @@ pub(crate) fn serve(
     ws: &Path,
     args: &RemoveArgs,
 ) -> Result<ResponseBody, Box<ErrorBody>> {
+    serve_inner(registry, ws, args, |_, _| {})
+}
+
+fn serve_inner(
+    registry: &Registry,
+    ws: &Path,
+    args: &RemoveArgs,
+    mut before_lock: impl FnMut(usize, &WorkspaceEngine),
+) -> Result<ResponseBody, Box<ErrorBody>> {
     let ws_root = fs::WorkspaceRoot(ws.to_path_buf());
-    for _ in 0..MAX_REMOVE_ATTEMPTS {
+    path_confined(&ws_root, &args.path)?;
+
+    for attempt in 0..MAX_REMOVE_ATTEMPTS {
+        cold_gate_wire(registry, ws)?;
         let (_, engine) = registry
             .warm_generation(ws)
             .map_err(|e| warm_err_to_wire(&e))?;
@@ -75,11 +92,14 @@ pub(crate) fn serve(
             checked: &checked,
             target: &args.path.0,
         };
+        before_lock(attempt, &engine);
 
         let ring = registry.ring(ws);
         let cache = write_door_memo(registry, ws)?;
         let plane = crate::ring::DoorPlane::new(registry, &ws_root, &ring, &cache);
-        let observe = || plane.chain_head();
+        let unvouched = Cell::new(false);
+        let observe = || observe_for_remove(registry, ws, &cache, &plane, &unvouched);
+        let observed_unvouched = || unvouched.get();
         let verify = |root: &fs::WorkspaceRoot,
                       door_cache: &WriteCache,
                       root_before: &Root,
@@ -88,6 +108,10 @@ pub(crate) fn serve(
             let outcome = verify_under_lock(root, door_cache, &ctx, root_before, before_doc);
             phase.stop();
             outcome
+        };
+        let guard = ResidentRemoveGuard {
+            observed_unvouched: &observed_unvouched,
+            verify: &verify,
         };
         match wire_serve::write::remove_with_guard(
             &ws_root,
@@ -99,7 +123,7 @@ pub(crate) fn serve(
                 observe: &observe,
                 sql_world: None,
             }),
-            Some(&verify),
+            Some(&guard),
         )? {
             RemoveGuardOutcome::Done(out) => {
                 return Ok(wire_serve::write::remove_response(args.path.clone(), &out));
@@ -111,14 +135,57 @@ pub(crate) fn serve(
     let mut busy = ErrorBody::new(ErrorCode::WorkspaceBusy);
     busy.message = Some(format!(
         "workspace kept moving across {MAX_REMOVE_ATTEMPTS} resident remove verification \
-         attempts — transient, retry"
+         attempts — transient, retry. Nothing was removed."
     ));
     Err(Box::new(busy))
 }
 
-/// Unlocked pass over `engine`: prune candidates with [`LinkBloom`] and
-/// [`LockFacts::lock_holders`], scan-pin each candidate once, and collect exact
-/// inbound referrers.
+/// Flock-held currency observation for `Op::Remove`:
+/// - On an ordered live feed (`inotify` / FSEvents helper), vouch via
+///   [`Registry::door_observation_vouched`] (cookie barrier + `apply_pending`,
+///   no full-corpus floor walk under `.meridian/write.lock`). If the feed is in
+///   doubt or timed out, mark `unvouched = true` so `remove_with_guard`
+///   releases `.meridian/write.lock` immediately (`DriftRetry`) and the outer
+///   loop re-warms outside the lock.
+/// - Without an ordered live feed, run [`DoorPlane::observe`] so disk state is
+///   still observed rather than spinning forever.
+fn observe_for_remove(
+    registry: &Registry,
+    ws: &Path,
+    cache: &std::sync::Arc<std::sync::Mutex<fs::DomainCache>>,
+    plane: &crate::ring::DoorPlane<'_>,
+    unvouched: &Cell<bool>,
+) -> std::io::Result<model::MerkleRoot> {
+    if registry.has_ordered_live_feed(ws) {
+        if registry
+            .door_observation_vouched(ws, cache, DOOR_COOKIE_TIMEOUT)
+            .is_some()
+        {
+            unvouched.set(false);
+            plane.chain_head()
+        } else {
+            unvouched.set(true);
+            plane.chain_head()
+        }
+    } else {
+        unvouched.set(false);
+        plane.observe()
+    }
+}
+
+fn collect_target_keys(target: &str, aliases: &[String]) -> BTreeSet<String> {
+    let mut keys = BTreeSet::new();
+    keys.insert(model::basename_lc(target));
+    for alias in aliases {
+        keys.insert(alias.clone());
+    }
+    keys
+}
+
+/// Unlocked pass over `engine`: on eager engines scan in-memory docs directly;
+/// on resident engines prune candidates with each slot's inline [`LinkBloom`]
+/// (covering body wikilinks/embeds, keyed frontmatter wikilinks, and ambient
+/// `meridian-lock` pins) and scan-pin each matching candidate once.
 fn scan_resident_referrers(
     engine: &WorkspaceEngine,
     target: &str,
@@ -127,17 +194,7 @@ fn scan_resident_referrers(
     let target_rel = PathBuf::from(target);
     let target_in_engine =
         engine.leaves.contains_key(&target_rel) || engine.unserved.contains_key(target);
-    let Some((target_keys, masks)) = model::catalog::scan(engine, target, |doc| {
-        let mut keys = BTreeSet::new();
-        keys.insert(model::basename_lc(target));
-        for alias in model::doc_aliases(doc) {
-            keys.insert(alias);
-        }
-        let masks = model::catalog::target_bloom_masks(target, doc);
-        (keys, masks)
-    })
-    .map_err(member_fault_to_wire)?
-    else {
+    let Some(aliases) = engine.aliases_of(target) else {
         phase.stop();
         return Ok(CheckedReferrers {
             target_in_engine,
@@ -146,24 +203,25 @@ fn scan_resident_referrers(
         });
     };
 
-    let mut candidates: BTreeSet<&str> = BTreeSet::new();
-    for path in engine.link_candidates(&masks) {
-        if path != target {
-            candidates.insert(path);
-        }
-    }
-    for path in engine.lock_holders() {
-        if path != target {
-            candidates.insert(path);
-        }
-    }
-
+    let target_keys = collect_target_keys(target, &aliases);
     let mut counts = ReferrerCounts::new();
-    for src in candidates {
-        let _ = model::catalog::scan(engine, src, |doc| {
+
+    if let Some(docs) = engine.eager_docs() {
+        for (src, doc) in docs {
             add_doc_referrers(&engine.index, src, doc, target, &mut counts);
-        })
-        .map_err(member_fault_to_wire)?;
+        }
+    } else {
+        let masks =
+            model::catalog::LinkBloom::masks_for_keys(target_keys.iter().map(String::as_str));
+        for src in engine.link_candidates(&masks) {
+            if src == target {
+                continue;
+            }
+            let _ = model::catalog::scan(engine, src, |doc| {
+                add_doc_referrers(&engine.index, src, doc, target, &mut counts);
+            })
+            .map_err(wire_serve::read::member_fault)?;
+        }
     }
 
     phase.stop();
@@ -174,7 +232,26 @@ fn scan_resident_referrers(
     })
 }
 
-/// Flock-held verification against `root_before`.
+fn is_domain_config_rel(rel: &Path) -> bool {
+    rel == Path::new(fs::domain::DOMAIN_CONFIG_PATH)
+        || rel == Path::new(fs::domain::CONFIG_FILE_NAME)
+}
+
+/// Whether a drifted path `rel_str` can alter `CorpusIndex::resolve_linkpath`
+/// for unchanged files targeting any key in `target_keys` — covering both
+/// bare basename collisions and slash-bearing frontmatter aliases whose
+/// qualified path (`area/page.md`, `sub/area/page.md`) shadows or unmasks the
+/// alias.
+fn path_collides_with_keys(rel_str: &str, target_keys: &BTreeSet<String>) -> bool {
+    if target_keys.contains(&model::basename_lc(rel_str)) {
+        return true;
+    }
+    target_keys
+        .iter()
+        .any(|k| model::catalog::path_matches_qualified_key(rel_str, k))
+}
+
+/// Flock-held verification against a vouched `root_before`.
 fn verify_under_lock(
     root: &fs::WorkspaceRoot,
     door_cache: &WriteCache,
@@ -187,13 +264,16 @@ fn verify_under_lock(
         checked,
         target,
     } = *ctx;
+
+    // Authoritative `target_keys` from `before_doc` (guaranteed fresh by
+    // `if_file_rev` CAS).
+    let target_keys = collect_target_keys(target, &model::doc_aliases(before_doc));
+
     if root_before.0 == engine.at_fingerprint.0 {
-        return Ok(ReferrerCheck::Ready(to_referrers(&checked.counts)));
-    }
-    // Target was not parsed in `engine` (e.g., created right after warm):
-    // re-warm outside the lock so `target_keys` and the base scan include it.
-    if !checked.target_in_engine {
-        return Ok(ReferrerCheck::DriftRetry);
+        if checked.target_in_engine && target_keys != checked.target_keys {
+            return Ok(ReferrerCheck::DriftRetry);
+        }
+        return Ok(ReferrerCheck::Ready(into_referrers(checked.counts.clone())));
     }
 
     // Collect the exact movers between `engine.leaves` and `door_cache` at
@@ -210,51 +290,81 @@ fn verify_under_lock(
         memo.leaf_delta(&engine.leaves)
     };
 
-    if moves.len() > MAX_DRIFT_FILES {
+    // Domain-config or scope-only drift can admit new hash-domain members
+    // outside `memo.leaves` (`DomainCache::overlay_membership`), so always
+    // re-warm outside `.meridian/write.lock`.
+    if moves.is_empty() || moves.iter().any(|(rel, _)| is_domain_config_rel(rel)) {
         return Ok(ReferrerCheck::DriftRetry);
     }
 
-    // Build authoritative `target_keys` from `before_doc` (guaranteed fresh by
-    // `if_file_rev` CAS). If `target` itself drifted since `engine` warmed,
-    // fall back to re-warm so `engine.index` reflects its current aliases.
-    let mut target_keys = BTreeSet::new();
-    target_keys.insert(model::basename_lc(target));
-    for alias in model::doc_aliases(before_doc) {
-        target_keys.insert(alias);
+    // Target was absent from `engine`: if it is also absent from `moves` (and
+    // domain config did not change), it is an out-of-domain addressable file
+    // that cannot be indexed in `CorpusIndex` and has no hash-domain referrers.
+    // Otherwise it entered the domain after `engine` warmed -> re-warm.
+    if !checked.target_in_engine {
+        let entered_domain = moves
+            .iter()
+            .any(|(rel, digest)| rel == Path::new(target) && digest.is_some());
+        return Ok(if entered_domain {
+            ReferrerCheck::DriftRetry
+        } else {
+            ReferrerCheck::Ready(Vec::new())
+        });
     }
-    if target_keys != checked.target_keys {
+
+    if moves.len() > MAX_DRIFT_FILES || target_keys != checked.target_keys {
         return Ok(ReferrerCheck::DriftRetry);
     }
 
+    // Pass 1: metadata-only disqualifiers over all movers before any disk I/O
+    // under `.meridian/write.lock`.
+    for (rel, _) in &moves {
+        let Some(rel_str) = rel.to_str() else {
+            continue;
+        };
+        if rel_str == target || path_collides_with_keys(rel_str, &target_keys) {
+            return Ok(ReferrerCheck::DriftRetry);
+        }
+        if engine
+            .aliases_of(rel_str)
+            .is_some_and(|old| old.iter().any(|a| target_keys.contains(a)))
+        {
+            return Ok(ReferrerCheck::DriftRetry);
+        }
+    }
+
+    // Pass 2: bounded `O_NOFOLLOW` read + parse of surviving moved files.
+    apply_drifted_moves(root, engine, checked, target, &target_keys, moves)
+}
+
+fn apply_drifted_moves(
+    root: &fs::WorkspaceRoot,
+    engine: &WorkspaceEngine,
+    checked: &CheckedReferrers,
+    target: &str,
+    target_keys: &BTreeSet<String>,
+    moves: Vec<(PathBuf, Option<[u8; 32]>)>,
+) -> Result<ReferrerCheck, Box<ErrorBody>> {
     let mut moved_paths: BTreeSet<String> = BTreeSet::new();
     let mut updated_docs: Vec<(String, model::Document)> = Vec::new();
     for (rel, digest_opt) in moves {
         let Some(rel_str) = rel.to_str() else {
-            // Non-UTF-8 paths cannot be addressed by wire links or resolved in
-            // `CorpusIndex`.
             continue;
         };
-        if rel_str == target {
-            return Ok(ReferrerCheck::DriftRetry);
-        }
-        // Any drifted file sharing a basename or prior alias with `target`
-        // could alter `CorpusIndex::resolve_linkpath` tie-breaks for unchanged
-        // files -> re-warm outside the lock.
-        if target_keys.contains(&model::basename_lc(rel_str)) {
-            return Ok(ReferrerCheck::DriftRetry);
-        }
-        if let Some(old_aliases) = engine.aliases_of(rel_str)
-            && old_aliases.iter().any(|a| target_keys.contains(a))
-        {
-            return Ok(ReferrerCheck::DriftRetry);
-        }
         moved_paths.insert(rel_str.to_owned());
 
         let Some(expected_digest) = digest_opt else {
             continue;
         };
-        let Ok(bytes) = std::fs::read(root.0.join(&rel)) else {
-            return Ok(ReferrerCheck::DriftRetry);
+        let bytes = match fs::read_member_nofollow(&root.0, &rel) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return Ok(ReferrerCheck::DriftRetry),
+            Err(err) => {
+                let mut body = ErrorBody::new(ErrorCode::IoError);
+                body.path = Some(wire::Path(rel_str.to_owned()));
+                body.cause = Some(err.to_string());
+                return Err(Box::new(body));
+            }
         };
         if model::leaf_digest(&bytes) != expected_digest {
             return Ok(ReferrerCheck::DriftRetry);
@@ -282,59 +392,7 @@ fn verify_under_lock(
     for (src, doc) in &updated_docs {
         add_doc_referrers(&engine.index, src, doc, target, &mut merged);
     }
-    Ok(ReferrerCheck::Ready(to_referrers(&merged)))
-}
-
-fn add_doc_referrers(
-    index: &model::CorpusIndex,
-    src: &str,
-    doc: &model::Document,
-    target: &str,
-    counts: &mut ReferrerCounts,
-) {
-    if src == target {
-        return;
-    }
-    for b in query::backlinks_in_doc(index, src, doc, target) {
-        let kind = match b.kind {
-            query::BacklinkKind::Wikilink => ReferrerKind::Wikilink,
-            query::BacklinkKind::Embed => ReferrerKind::Embed,
-        };
-        *counts.entry((b.path, kind, None)).or_insert(0) += 1;
-    }
-    let pins = query::lock_pin_referrers_in_doc(index, src, doc, target);
-    if pins > 0 {
-        *counts
-            .entry((src.to_owned(), ReferrerKind::Pin, None))
-            .or_insert(0) += u64::try_from(pins).unwrap_or(u64::MAX);
-    }
-    for key in query::frontmatter_referrers_in_doc(index, src, doc, target) {
-        *counts
-            .entry((src.to_owned(), ReferrerKind::Frontmatter, Some(key)))
-            .or_insert(0) += 1;
-    }
-}
-
-fn to_referrers(counts: &ReferrerCounts) -> Vec<Referrer> {
-    counts
-        .iter()
-        .map(|((path, kind, key), &count)| Referrer {
-            path: path.clone(),
-            kind: *kind,
-            key: key.clone(),
-            count,
-        })
-        .collect()
-}
-
-fn member_fault_to_wire(fault: model::catalog::MemberFault) -> Box<ErrorBody> {
-    let mut err = ErrorBody::new(if fault.is_transient() {
-        ErrorCode::WorkspaceBusy
-    } else {
-        ErrorCode::IoError
-    });
-    err.message = Some(fault.to_string());
-    Box::new(err)
+    Ok(ReferrerCheck::Ready(into_referrers(merged)))
 }
 
 #[cfg(test)]
@@ -343,7 +401,7 @@ mod tests {
 
     use super::*;
     use crate::state::StateStore;
-    use wire::{NodeRev, Path as WirePath};
+    use wire::{NodeRev, Path as WirePath, ReferrerKind};
 
     fn write_file(root: &Path, rel: &str, body: &str) {
         let abs = root.join(rel);
@@ -363,19 +421,27 @@ mod tests {
         )
     }
 
-    fn resident_registry(home: &Path) -> Registry {
+    fn resident_registry_with_cap(
+        home: &Path,
+        body_cap: usize,
+    ) -> (Registry, Arc<crate::residency::Host>) {
         let cache_root = home.join("cache");
         std::fs::create_dir_all(&cache_root).unwrap();
         let host = Arc::new(crate::residency::Host::new(
-            crate::residency::controller::Controller::new(64 << 20),
+            crate::residency::controller::Controller::new(body_cap),
             crate::raw_store::RawStore::new(&home.join("backing")).unwrap(),
         ));
-        Registry::new(
+        let registry = Registry::new(
             StateStore::new(home.join("state.json")),
             cache_root,
             Vec::new(),
         )
-        .with_residency(Some(host))
+        .with_residency(Some(Arc::clone(&host)));
+        (registry, host)
+    }
+
+    fn resident_registry(home: &Path) -> Registry {
+        resident_registry_with_cap(home, 64 << 20).0
     }
 
     fn remove_args(path: &str, rev: NodeRev) -> RemoveArgs {
@@ -454,6 +520,210 @@ mod tests {
         let ok = serve(&registry, &ws, &args).expect("unreferenced remove succeeds");
         assert!(matches!(ok, ResponseBody::Remove { .. }));
         assert!(!ws.join("target.md").exists());
+    }
+
+    #[test]
+    fn resident_remove_does_not_hydrate_unrelated_cold_slots_or_lock_holders() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        write_file(&ws, "target.md", "# Target\n");
+        write_file(&ws, "other.md", "# Other\n");
+        let other_raw = "# Other\n";
+        let other_doc = model::build(other_raw.to_owned(), syntax::parse(other_raw));
+        let token = model::fingerprint::fingerprint(&other_doc, &other_doc.root)
+            .expect("other fingerprint")
+            .into_string();
+        let mut l = lock::Lock::new();
+        l.upsert_pin(lock::PinEntry::new(
+            "other",
+            &other_doc.root.node_rev.0,
+            lock::Selector::Path(Vec::new()),
+            &token,
+        ));
+        write_file(
+            &ws,
+            "unrelated_locker.md",
+            &format!("# Locker\n\n{}\n", lock::render(&l)),
+        );
+        for i in 0..8 {
+            write_file(
+                &ws,
+                &format!("cold_{i}.md"),
+                &format!("# Cold {i}\nRefers to [[other]].\n"),
+            );
+        }
+
+        // With a generous body cap, any hydrated body stays counted in
+        // `report.bodies`; zero matching candidates means zero cold bodies
+        // (and zero unrelated lock holders) were hydrated.
+        let (registry, host) = resident_registry_with_cap(dir.path(), 64 << 20);
+        let (_, engine) = registry.warm_generation(&ws).unwrap();
+        let masks = model::catalog::LinkBloom::masks_for_keys(["target"]);
+        assert!(
+            engine.link_candidates(&masks).is_empty(),
+            "unrelated cold slots and lock holders must be pruned by LinkBloom"
+        );
+        let checked = scan_resident_referrers(&engine, "target.md").unwrap();
+        assert!(checked.counts.is_empty());
+        let after = host.controller().report();
+        assert_eq!(
+            after.bodies, 0,
+            "non-referring cold slots and unrelated lock holders must not be hydrated"
+        );
+        assert_eq!(after.pinned, 0, "no cold body should remain pinned");
+    }
+
+    #[test]
+    fn serve_catches_external_disk_write_between_warm_and_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        write_file(&ws, "target.md", "# Target\n");
+        write_file(&ws, "other.md", "# Other\n");
+
+        let registry = resident_registry(dir.path());
+        let args = remove_args("target.md", rev_of(&ws, "target.md"));
+        let injected = Cell::new(false);
+        let err = serve_inner(&registry, &ws, &args, |_, _| {
+            if !injected.replace(true) {
+                // External disk write outside the daemon's write door landing
+                // right after `scan_resident_referrers` and before the flock.
+                write_file(&ws, "other.md", "# Other\nExternal [[target]].\n");
+            }
+        })
+        .expect_err("external disk write adding [[target]] must be caught under flock");
+        assert_eq!(err.code, ErrorCode::RemoveRefused);
+        assert!(ws.join("target.md").exists(), "target must stay on disk");
+    }
+
+    #[test]
+    fn serve_catches_slash_bearing_alias_unmasking_and_masking_during_drift() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        // Case 1: `area/page.md` initially shadows `target.md`'s alias `area/page`.
+        // Deleting `area/page.md` between warm and lock unmasks `[[area/page]]`
+        // in unchanged `src.md`, so `target.md` must NOT be deleted.
+        write_file(
+            &ws,
+            "target.md",
+            "---\naliases: [area/page]\n---\n# Target\n",
+        );
+        write_file(&ws, "area/page.md", "# Shadowing page\n");
+        write_file(&ws, "src.md", "# Src\nLinks [[area/page]].\n");
+
+        let registry = resident_registry(dir.path());
+        let args = remove_args("target.md", rev_of(&ws, "target.md"));
+        let injected = Cell::new(false);
+        let err = serve_inner(&registry, &ws, &args, |_, _| {
+            if !injected.replace(true) {
+                std::fs::remove_file(ws.join("area/page.md")).unwrap();
+            }
+        })
+        .expect_err("deleting area/page.md unmasks alias area/page -> must refuse");
+        assert_eq!(err.code, ErrorCode::RemoveRefused);
+        assert!(ws.join("target.md").exists());
+
+        // Case 2 (inverse): `area/page.md` is absent at warm time (so `src.md`
+        // links `target.md`), then `area/page.md` is created before the lock
+        // (masking the alias) -> DriftRetry re-warms and remove succeeds.
+        let created = Cell::new(false);
+        let ok = serve_inner(&registry, &ws, &args, |_, _| {
+            if !created.replace(true) {
+                write_file(&ws, "area/page.md", "# Restored shadow\n");
+            }
+        })
+        .expect("creating area/page.md masks alias -> DriftRetry must allow remove");
+        assert!(matches!(ok, ResponseBody::Remove { .. }));
+        assert!(!ws.join("target.md").exists());
+    }
+
+    #[test]
+    fn serve_catches_domain_config_widening_during_drift() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        write_file(
+            &ws,
+            fs::domain::DOMAIN_CONFIG_PATH,
+            "---\nignore:\n  - drafts/**\n---\n# Domain\n",
+        );
+        write_file(&ws, "target.md", "# Target\n");
+        write_file(&ws, "drafts/ref.md", "# Draft\nLinks [[target]].\n");
+
+        let registry = resident_registry(dir.path());
+        let args = remove_args("target.md", rev_of(&ws, "target.md"));
+        let widened = Cell::new(false);
+        let err = serve_inner(&registry, &ws, &args, |_, _| {
+            if !widened.replace(true) {
+                // Widen the domain to admit `drafts/ref.md`.
+                write_file(&ws, fs::domain::DOMAIN_CONFIG_PATH, "# Domain\n");
+            }
+        })
+        .expect_err("widening domain config admits drafts/ref.md -> must refuse");
+        assert_eq!(err.code, ErrorCode::RemoveRefused);
+        assert!(ws.join("target.md").exists());
+    }
+
+    #[test]
+    fn serve_retries_and_returns_workspace_busy_when_drift_never_settles() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        write_file(&ws, "target.md", "# Target\n");
+        let registry = resident_registry(dir.path());
+        let args = remove_args("target.md", rev_of(&ws, "target.md"));
+        let err = serve_inner(&registry, &ws, &args, |attempt, _| {
+            // Every attempt sees a resolution-affecting basename collision so
+            // all MAX_REMOVE_ATTEMPTS hit DriftRetry.
+            write_file(
+                &ws,
+                &format!("sub_{attempt}/target.md"),
+                "# Colliding basename\n",
+            );
+        })
+        .expect_err("continuous colliding drift must exhaust retries");
+        assert_eq!(err.code, ErrorCode::WorkspaceBusy);
+        assert!(
+            err.message
+                .as_deref()
+                .is_some_and(|m| m.contains("Nothing was removed.")),
+            "workspace_busy must state non-mutation: {err:?}"
+        );
+        assert!(ws.join("target.md").exists());
+    }
+
+    #[test]
+    fn serve_rejects_bad_path_before_warming_and_handles_out_of_domain_drift() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        write_file(&ws, "other.md", "# Other\n");
+        write_file(&ws, ".hidden/note.md", "# Hidden\n");
+
+        let registry = resident_registry(dir.path());
+        let bad = remove_args("../escape.md", NodeRev("deadbeef".to_owned()));
+        let err = serve(&registry, &ws, &bad).expect_err("escaping path must refuse");
+        assert_eq!(err.code, ErrorCode::BadPath);
+
+        // Out-of-domain `.hidden/note.md` with unrelated in-domain drift must
+        // commit without spinning DriftRetry.
+        let hidden_args = remove_args(".hidden/note.md", rev_of(&ws, ".hidden/note.md"));
+        let bumped = Cell::new(false);
+        let ok = serve_inner(&registry, &ws, &hidden_args, |_, _| {
+            if !bumped.replace(true) {
+                write_file(&ws, "other.md", "# Other updated\n");
+            }
+        })
+        .expect("out-of-domain target under unrelated drift must succeed");
+        assert!(matches!(ok, ResponseBody::Remove { .. }));
+        assert!(!ws.join(".hidden/note.md").exists());
     }
 
     #[test]

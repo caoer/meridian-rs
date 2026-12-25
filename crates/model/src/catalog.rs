@@ -243,11 +243,59 @@ impl LinkBloom {
         self.0 |= Self::mask_for_key(key);
     }
 
+    /// Record one ambient linkpath target (skipping empty and rooted `root:`
+    /// spellings): inserts both the normalized full key (`link_key`) and, when
+    /// distinct, its trailing basename (`base`).
+    pub fn insert_linkpath(&mut self, target: &str) {
+        if target.is_empty() || addr::head_carries_root_separator(target) {
+            return;
+        }
+        let key = crate::link_key(target);
+        let base = key.rsplit('/').next().unwrap_or(key.as_str());
+        self.insert_key(&key);
+        if base != key {
+            self.insert_key(base);
+        }
+    }
+
     /// Whether any probe mask in `masks` may be present in this filter.
     #[must_use]
     pub fn might_contain_any(self, masks: &[u128]) -> bool {
-        self.0 != 0 && masks.iter().any(|&m| (self.0 & m) == m)
+        if self.0 == 0 {
+            return false;
+        }
+        for &m in masks {
+            if (self.0 & m) == m {
+                return true;
+            }
+        }
+        false
     }
+
+    /// Deduplicated probe masks for a set of already-normalized stage-1 keys.
+    #[must_use]
+    pub fn masks_for_keys<'a>(keys: impl IntoIterator<Item = &'a str>) -> Vec<u128> {
+        let mut masks = Vec::new();
+        for key in keys {
+            let mask = Self::mask_for_key(key);
+            if !masks.contains(&mask) {
+                masks.push(mask);
+            }
+        }
+        masks
+    }
+}
+
+/// Whether workspace-relative `rel_path` matches a slash-bearing normalized
+/// link key `key` under [`CorpusIndex::candidates`]'s whole-segment qualified
+/// path rule (e.g., `area/page.md` or `sub/area/page.md` matches `area/page`).
+#[must_use]
+pub fn path_matches_qualified_key(rel_path: &str, key: &str) -> bool {
+    if !key.contains('/') {
+        return false;
+    }
+    let qualified = format!("{key}.md");
+    crate::matches_qualified_path(rel_path, &qualified)
 }
 
 /// Build the inline [`LinkBloom`] for one parsed document, inserting both the
@@ -255,18 +303,9 @@ impl LinkBloom {
 /// body wikilink/embed and keyed frontmatter wikilink.
 #[must_use]
 pub fn ambient_link_bloom(doc: &Document) -> LinkBloom {
-    fn insert_linkpath(bloom: &mut LinkBloom, target: &str) {
-        if target.is_empty() || addr::head_carries_root_separator(target) {
-            return;
-        }
-        let key = crate::link_key(target);
-        let base = key.rsplit('/').next().unwrap_or(key.as_str());
-        bloom.insert_key(&key);
-        bloom.insert_key(base);
-    }
     fn collect(node: &Node, bloom: &mut LinkBloom) {
         if let NodeKind::Wikilink { target, .. } | NodeKind::Embed { target, .. } = &node.kind {
-            insert_linkpath(bloom, target);
+            bloom.insert_linkpath(target);
         }
         for child in &node.children {
             collect(child, bloom);
@@ -276,7 +315,7 @@ pub fn ambient_link_bloom(doc: &Document) -> LinkBloom {
     collect(&doc.root, &mut bloom);
     for link in crate::frontmatter_wikilinks(doc) {
         if link.key.is_some() {
-            insert_linkpath(&mut bloom, &link.target);
+            bloom.insert_linkpath(&link.target);
         }
     }
     bloom
@@ -286,16 +325,11 @@ pub fn ambient_link_bloom(doc: &Document) -> LinkBloom {
 /// (its lowercased basename and every lowercased frontmatter alias).
 #[must_use]
 pub fn target_bloom_masks(target_path: &str, target_doc: &Document) -> Vec<u128> {
-    let mut masks = Vec::new();
     let stem = crate::basename_lc(target_path);
-    masks.push(LinkBloom::mask_for_key(&stem));
-    for alias in crate::doc_aliases(target_doc) {
-        let mask = LinkBloom::mask_for_key(&alias);
-        if !masks.contains(&mask) {
-            masks.push(mask);
-        }
-    }
-    masks
+    let aliases = crate::doc_aliases(target_doc);
+    LinkBloom::masks_for_keys(
+        std::iter::once(stem.as_str()).chain(aliases.iter().map(String::as_str)),
+    )
 }
 
 /// An eager corpus, borrowed or owned, with a lazily built name index. Merely
@@ -477,5 +511,42 @@ impl NameCorpus for RootedCatalog<'_> {
     }
     fn root_fingerprint(&self, root: &MountName) -> Option<&str> {
         self.mounted.get(root).and_then(|c| c.fingerprint())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn link_bloom_covers_bare_qualified_md_case_aliases_and_skips_rooted() {
+        let mut bloom = LinkBloom::default();
+        assert!(!bloom.might_contain_any(&[LinkBloom::mask_for_key("target")]));
+
+        bloom.insert_linkpath("Sub/Target.md");
+        bloom.insert_linkpath("area/page");
+        bloom.insert_linkpath("sessions:ignored/target");
+        bloom.insert_linkpath("");
+
+        // Qualified link matches both full key and basename; case/.md stripped.
+        assert!(bloom.might_contain_any(&LinkBloom::masks_for_keys(["sub/target"])));
+        assert!(bloom.might_contain_any(&LinkBloom::masks_for_keys(["target"])));
+        assert!(bloom.might_contain_any(&LinkBloom::masks_for_keys(["area/page"])));
+        assert!(bloom.might_contain_any(&LinkBloom::masks_for_keys(["page"])));
+
+        // Rooted-only link leaves bloom empty.
+        let mut rooted_only = LinkBloom::default();
+        rooted_only.insert_linkpath("sessions:foo/bar");
+        assert_eq!(rooted_only, LinkBloom::default());
+    }
+
+    #[test]
+    fn path_matches_qualified_key_enforces_whole_segment_suffix() {
+        assert!(path_matches_qualified_key("area/page.md", "area/page"));
+        assert!(path_matches_qualified_key("sub/area/page.md", "area/page"));
+        assert!(path_matches_qualified_key("Sub/Area/Page.MD", "area/page"));
+        assert!(!path_matches_qualified_key("xarea/page.md", "area/page"));
+        assert!(!path_matches_qualified_key("other/page.md", "area/page"));
+        assert!(!path_matches_qualified_key("page.md", "page"));
     }
 }
