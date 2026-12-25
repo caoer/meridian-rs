@@ -428,7 +428,7 @@ fn world_guard_against_an_edit_of_the_target(pinned: bool) {
     let theirs = "# Goals\n\nanother writer's line\n";
     let target = root.0.join("plan.md");
     let edited = target.clone();
-    after_prepare_guards(move || std::fs::write(&edited, theirs).unwrap());
+    after_refresh(move || std::fs::write(&edited, theirs).unwrap());
     let op = wire_serve::decode::decode(request.as_object().unwrap(), Rev::V3).unwrap();
     let result = dispatch_read(&registry, Some(&root.0), &mut None, Some(1), op, true, None);
     assert_eq!(
