@@ -557,11 +557,6 @@ fn a_tree_premise_never_stands_in_for_the_rev_of_an_unhashed_file() {
                     "{path} under {premise:?}: the other writer's commit survives"
                 );
                 let err = result.expect_err("no rev covers this target");
-                if path.starts_with("linked/") && premise.scope == Some(PathBuf::from(path)) {
-                    // Its own scope is compared with the live bytes.
-                    assert_eq!(err.code, ErrorCode::RootMismatch, "{path}: {err:?}");
-                    continue;
-                }
                 assert_eq!(err.code, ErrorCode::GuardRequired, "{path}: {err:?}");
                 let message = err.message.expect("teaching");
                 assert!(message.contains("outside the hash domain"), "{message}");
@@ -577,39 +572,128 @@ fn a_tree_premise_never_stands_in_for_the_rev_of_an_unhashed_file() {
     }
 }
 
-/// Behind a symlinked directory the tree holds no leaf, but the file's own
-/// token is compared with its live bytes: a fresh one admits, a stale one
-/// refuses.
+/// An unhashed target carrying a non-covering premise refuses `guard_required`
+/// directly instead of `scope_does_not_cover` advising a mint that yields
+/// `absent`.
 #[test]
-fn a_file_token_covers_a_target_behind_a_symlinked_directory() {
+fn a_non_covering_premise_on_an_unhashed_target_refuses_guard_required() {
     let (_dir, root) = ws();
-    let path = "linked/page.md";
+    std::fs::create_dir(root.0.join(".notes")).expect("mkdir");
+    let file = root.0.join(".notes/page.md");
+    std::fs::write(&file, DOC).expect("seed");
+    let other = scope_token(&root, None, Some(Path::new("a")))
+        .expect("mint")
+        .expect("a exists");
+    let err = run(
+        &root,
+        &stale_put(
+            ".notes/page.md",
+            PutAt::Content,
+            vec![Premise {
+                scope: Some(PathBuf::from("a")),
+                value: PremiseValue::Token(other),
+            }],
+        ),
+    )
+    .expect_err("unhashed target refuses guard_required directly");
+    assert_eq!(err.code, ErrorCode::GuardRequired, "{err:?}");
+    let message = err.message.expect("teaching");
+    assert!(message.contains("outside the hash domain"), "{message}");
+}
+
+#[test]
+fn a_pruned_directory_is_outside_every_fold() {
+    let (_dir, root) = ws();
+    std::fs::create_dir_all(root.0.join("meridian")).expect("mkdir");
+    std::fs::write(
+        root.0.join("meridian/domain.md"),
+        "---\nversion: 1\nignore:\n  - \"drafts\"\n---\n",
+    )
+    .expect("domain");
+    std::fs::create_dir(root.0.join("drafts")).expect("mkdir");
+    let file = root.0.join("drafts/page.md");
+    std::fs::write(&file, DOC).expect("seed");
+    assert_eq!(
+        scope_token(&root, None, Some(Path::new("drafts"))).expect("mint"),
+        None
+    );
+    let theirs = "# Target\n\nanother writer's line.\n";
+    std::fs::write(&file, theirs).expect("their commit");
+    let p = Premise {
+        scope: Some(PathBuf::from("drafts")),
+        value: PremiseValue::Absent,
+    };
+    let r = run(&root, &stale_put("drafts/page.md", PutAt::Content, vec![p]));
+    assert_eq!(std::fs::read_to_string(&file).expect("read back"), theirs);
+    assert_eq!(r.expect_err("no rev").code, ErrorCode::GuardRequired);
+}
+
+#[test]
+fn the_mint_at_a_linked_file_is_the_value_the_door_checks() {
+    let (_dir, root) = ws();
     std::fs::create_dir(root.0.join(".real")).expect("mkdir");
     std::os::unix::fs::symlink(".real", root.0.join("linked")).expect("symlink");
-    std::fs::write(root.0.join(path), DOC).expect("seed");
-    let own = |value| Premise {
-        scope: Some(PathBuf::from(path)),
-        value,
+    std::fs::write(root.0.join("linked/page.md"), DOC).expect("seed");
+    let scope = PathBuf::from("linked/page.md");
+    let value = match scope_token(&root, None, Some(&scope)).expect("mint") {
+        Some(t) => PremiseValue::Token(t),
+        None => PremiseValue::Absent,
     };
-    let live = run(
-        &root,
-        &stale_put(path, PutAt::Content, vec![own(PremiseValue::Absent)]),
+    let mut a = stale_put(
+        "linked/page.md",
+        PutAt::Content,
+        vec![Premise {
+            scope: Some(scope),
+            value,
+        }],
+    );
+    let doc = fs::load(&root, Path::new("linked/page.md")).expect("load");
+    let sec = model::resolve(
+        &doc,
+        &model::Ref::Hpath(vec![model::HpathSeg {
+            h: "Target".into(),
+            n: None,
+        }]),
     )
-    .expect_err("the file is there")
-    .actual
-    .expect("the live token");
-    let guarded = stale_put(path, PutAt::Content, vec![own(PremiseValue::Token(live.0))]);
-    assert!(
-        run(&root, &guarded)
-            .expect("fresh token")
-            .committed
-            .is_some()
+    .expect("resolve");
+    a.edits[0].if_node_rev = Some(wire::NodeRev(sec.node_rev.0));
+    run(&root, &a).expect("the served premise holds on an unmoved file");
+}
+
+#[test]
+fn the_mint_at_a_pruned_dir_file_is_the_value_the_door_checks() {
+    let (_dir, root) = ws();
+    std::fs::create_dir_all(root.0.join("meridian")).expect("mkdir");
+    std::fs::write(
+        root.0.join("meridian/domain.md"),
+        "---\nversion: 1\nignore:\n  - \"drafts\"\n---\n",
+    )
+    .expect("domain");
+    std::fs::create_dir(root.0.join("drafts")).expect("mkdir");
+    std::fs::write(root.0.join("drafts/page.md"), DOC).expect("seed");
+    let scope = PathBuf::from("drafts/page.md");
+    let value = match scope_token(&root, None, Some(&scope)).expect("mint") {
+        Some(t) => PremiseValue::Token(t),
+        None => PremiseValue::Absent,
+    };
+    assert_eq!(value, PremiseValue::Absent);
+    let mut a = stale_put(
+        "drafts/page.md",
+        PutAt::Content,
+        vec![Premise {
+            scope: Some(scope),
+            value,
+        }],
     );
-    let landed = std::fs::read_to_string(root.0.join(path)).expect("read back");
-    let err = run(&root, &guarded).expect_err("the token is stale now");
-    assert_eq!(err.code, ErrorCode::RootMismatch, "{err:?}");
-    assert_eq!(
-        std::fs::read_to_string(root.0.join(path)).expect("read back"),
-        landed
-    );
+    let doc = fs::load(&root, Path::new("drafts/page.md")).expect("load");
+    let sec = model::resolve(
+        &doc,
+        &model::Ref::Hpath(vec![model::HpathSeg {
+            h: "Target".into(),
+            n: None,
+        }]),
+    )
+    .expect("resolve");
+    a.edits[0].if_node_rev = Some(wire::NodeRev(sec.node_rev.0));
+    run(&root, &a).expect("the served premise holds on an unmoved file");
 }
