@@ -3468,6 +3468,7 @@ fn dispatch_read(
             guards,
             fields,
         } => {
+            let deadline = pin.is_none().then(|| Instant::now() + SPLICE_ADMISSION);
             let (if_root, premises) =
                 wire_serve::guard::lower_premises(if_root, scope, &guards)?;
             let ws_root = fs::WorkspaceRoot(ws.to_path_buf());
@@ -3497,21 +3498,16 @@ fn dispatch_read(
             // write as external between commit and record, and it keeps the
             // watcher baseline at the ring tip (`ring::DoorPlane`).
             let ring = registry.ring(ws);
-            // Same memo the feed patches; at the commit instant the door reads
-            // the chain's head (`DoorPlane::chain_head`) without a whole-tree
-            // observation or cookie barrier (C1 Option 1, SA R2714). Bounded:
-            // a write door owes its own verdict before the caller's deadline
-            // (`write_door_memo`).
-            let entry_timeout = if args.pin.is_none() {
-                SPLICE_ENTRY_TIMEOUT
-            } else {
-                DOOR_COOKIE_TIMEOUT
-            };
+            let entry_timeout = deadline.map_or(DOOR_COOKIE_TIMEOUT, |end| {
+                SPLICE_ENTRY_TIMEOUT.min(end.saturating_duration_since(Instant::now()))
+            });
             let cache = write_door_memo(registry, ws, entry_timeout)?;
-            let plane = crate::ring::DoorPlane::new(registry, &ws_root, &ring, &cache);
+            let plane = crate::ring::DoorPlane::new(registry, &ws_root, &ring, &cache)
+                .prepare_guards(args.if_root.as_ref(), &args.premises, deadline)
+                .map_err(|e| wire_serve::write::door_memo_refusal(&e))?;
             let observe = || plane.chain_head();
             let sql_world = crate::mw_sql::ResidentSql::new(registry, ws, &cache);
-            let out = wire_serve::write::splice(
+            let out = wire_serve::write::splice_until(
                 &ws_root,
                 Some(&plane),
                 &args,
@@ -3521,6 +3517,7 @@ fn dispatch_read(
                     observe: &observe,
                     sql_world: Some(&sql_world),
                 }),
+                deadline,
             )?;
             Ok(out.body)
         }
@@ -3555,7 +3552,9 @@ fn dispatch_read(
             // Sink records inside the flock (`SeqSink::committed`) — see `Op::Splice`.
             let ring = registry.ring(ws);
             let cache = write_door_memo(registry, ws, DOOR_COOKIE_TIMEOUT)?;
-            let plane = crate::ring::DoorPlane::new(registry, &ws_root, &ring, &cache);
+            let plane = crate::ring::DoorPlane::new(registry, &ws_root, &ring, &cache)
+                .prepare_guards(args.if_root.as_ref(), &args.premises, None)
+                .map_err(|e| wire_serve::write::door_memo_refusal(&e))?;
             let observe = || plane.chain_head();
             let out = wire_serve::write::splice_set_with_cache(
                 &ws_root,
@@ -3599,7 +3598,9 @@ fn dispatch_read(
             // inside the flock (`SeqSink::committed`) — see `Op::Splice`.
             let ring = registry.ring(ws);
             let cache = write_door_memo(registry, ws, DOOR_COOKIE_TIMEOUT)?;
-            let plane = crate::ring::DoorPlane::new(registry, &ws_root, &ring, &cache);
+            let plane = crate::ring::DoorPlane::new(registry, &ws_root, &ring, &cache)
+                .prepare_guards(args.if_root.as_ref(), &[], None)
+                .map_err(|e| wire_serve::write::door_memo_refusal(&e))?;
             let observe = || plane.chain_head();
             let sql_world = crate::mw_sql::ResidentSql::new(registry, ws, &cache);
             let out = wire_serve::write::create_with_cache(
@@ -4012,6 +4013,9 @@ fn composed_read_warm(
         })
     })
 }
+
+/// Leave headroom for the commit and reply under the 10 s request timeout.
+const SPLICE_ADMISSION: Duration = Duration::from_secs(8);
 
 /// A put can reach splice while a reader still holds the memo because
 /// `check_write` reads the file directly. Wait before taking the write lock.
@@ -7529,12 +7533,10 @@ mod read_during_batch_apply_tests {
         server.shutdown();
     }
 
-    /// C1 Option 1 (Unit 5): a `splice` on a healthy page commits while the
-    /// feed is untrusted (in-doubt rescan collapse AND sticky failed feed) with
-    /// NO whole-tree observation (`currency.*`, `door.vouched`, `door.floor.*`)
-    /// in its timing ledger and zero additional corpus sweeps.
+    /// A record-only splice tolerates a failed watcher without a sweep.
+    /// A world guard needs a fresh observation even when the watcher fails.
     #[test]
-    fn c1_unit5_splice_commits_on_untrusted_feed_with_no_whole_tree_observation() {
+    fn splice_observation_tracks_guard_scope_on_untrusted_feed() {
         let tmp = tempfile::tempdir().unwrap();
         let ws = write_ws(
             &tmp,
@@ -7624,17 +7626,10 @@ mod read_during_batch_apply_tests {
             "world-guarded splice under failed feed must commit against chain head: {resp2:?}"
         );
         assert!(
-            line2.contains("write.head=")
-                && !line2.contains("currency.")
-                && !line2.contains("door.vouched=")
-                && !line2.contains("door.floor."),
-            "splice under failed feed must take chain head with no whole-tree observation: {line2}"
+            line2.contains("door.floor."),
+            "world guard needs a floor when the feed failed: {line2}"
         );
-        let sweeps_after_2 = reg.write_door_cache(&ws).lock().unwrap().sweeps();
-        assert_eq!(
-            sweeps_after_2, sweeps_before,
-            "no corpus sweep ran during splice under failed feed"
-        );
+        assert!(reg.write_door_cache(&ws).lock().unwrap().sweeps() > sweeps_before);
         assert!(
             std::fs::read_to_string(ws.join("plan.md"))
                 .unwrap()
@@ -8714,6 +8709,146 @@ mod read_during_batch_apply_tests {
                 .unwrap_or("")
                 .contains("@green."),
             "cross-root pin stays undecorated on ambient read: {disk_cross}"
+        );
+        server.shutdown();
+    }
+
+    /// Review round 1 P1 (058255b1): a world-guarded splice (`if_root` or
+    /// root-scoped `guards[]`, no `if_node_rev`) MUST NOT overwrite an
+    /// unabsorbed outside edit on its target record — even when the feed is
+    /// dead and another seat read the moved file via `read.named_disk`.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn world_guarded_splice_after_outside_edit_and_named_read_refuses_instead_of_clobbering() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = write_ws(
+            &tmp,
+            &[
+                ("x.md", "# X\n\nB1 initial\n"),
+                ("y.md", "# Y\n\nY1 initial\n"),
+            ],
+        );
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let reg = server.registry();
+        let sock = server.socket_path().to_path_buf();
+        reg.warm_or_build(&ws).unwrap();
+
+        // Fail the feed so outside edits are guaranteed to stay unabsorbed in
+        // the memo until the write door inspects live bytes under the flock.
+        reg.fail_feed(&ws);
+
+        // Seat A reads x.md -> (B1, R1).
+        let read_a = call(
+            &sock,
+            &ws,
+            &json!({"op": "read", "path": "x.md", "sections": [wire::ReadSel::parse("X")]}),
+        );
+        assert_eq!(read_a["ok"], json!(true), "{read_a}");
+        let r1 = read_a["body"]["fingerprint"].clone();
+
+        // Outside tool writes B3 directly to x.md.
+        std::fs::write(ws.join("x.md"), "# X\n\nB3 outside\n").unwrap();
+
+        // Seat B reads x.md via `read.named_disk`: sees B3, stamped R1.
+        let read_b = call(
+            &sock,
+            &ws,
+            &json!({"op": "read", "path": "x.md", "sections": [wire::ReadSel::parse("X")]}),
+        );
+        assert_eq!(read_b["ok"], json!(true), "{read_b}");
+        assert!(read_b.to_string().contains("B3 outside"), "{read_b}");
+        assert_eq!(read_b["body"]["fingerprint"], r1, "{read_b}");
+
+        // Seat A sends a whole-content splice with ONLY `if_root = R1` (no `if_node_rev`).
+        let clobber = call(
+            &sock,
+            &ws,
+            &json!({
+                "op": "splice",
+                "path": "x.md",
+                "if_root": r1,
+                "edits": [{
+                    "target": {"hpath": [{"h": "X"}]},
+                    "edit": {"put": {"at": "content", "text": "\nA clobber\n"}},
+                }],
+            }),
+        );
+        assert_eq!(
+            clobber["ok"],
+            json!(false),
+            "world-guarded splice must not overwrite unabsorbed outside edit: {clobber}"
+        );
+        assert_eq!(
+            clobber["error"]["code"],
+            json!("fingerprint_mismatch"),
+            "{clobber}"
+        );
+        assert!(
+            std::fs::read_to_string(ws.join("x.md"))
+                .unwrap()
+                .contains("B3 outside"),
+            "outside edit B3 must remain intact on disk"
+        );
+
+        // Re-reading x.md now stamps the absorbed head R2, and a splice with R2 commits.
+        let r2 = clobber["error"]["actual"].clone();
+        assert_ne!(r2, r1);
+        let reread = call(&sock, &ws, &json!({"op": "read", "path": "x.md"}));
+        assert_eq!(reread["ok"], json!(true), "{reread}");
+        assert_eq!(reread["body"]["fingerprint"], r2, "{reread}");
+        let fresh_put = call(
+            &sock,
+            &ws,
+            &json!({
+                "op": "splice",
+                "path": "x.md",
+                "if_root": r2,
+                "edits": [{
+                    "target": {"hpath": [{"h": "X"}]},
+                    "edit": {"match": {"old": "B3 outside", "new": "B4 after resync"}},
+                }],
+            }),
+        );
+        assert_eq!(fresh_put["ok"], json!(true), "{fresh_put}");
+        let r3 = fresh_put["body"]["fingerprint_after"].clone();
+
+        // Same protection for root-scoped `guards[]` and `splice_set`.
+        std::fs::write(ws.join("y.md"), "# Y\n\nY2 outside\n").unwrap();
+        let set_clobber = call(
+            &sock,
+            &ws,
+            &json!({
+                "op": "splice",
+                "guards": [{"fingerprint": r3}],
+                "files": [
+                    {
+                        "path": "x.md",
+                        "edits": [{
+                            "target": {"hpath": [{"h": "X"}]},
+                            "edit": {"put": {"at": "content", "text": "\nX clobber\n"}},
+                        }],
+                    },
+                    {
+                        "path": "y.md",
+                        "edits": [{
+                            "target": {"hpath": [{"h": "Y"}]},
+                            "edit": {"put": {"at": "content", "text": "\nY clobber\n"}},
+                        }],
+                    },
+                ],
+            }),
+        );
+        assert_eq!(set_clobber["ok"], json!(false), "{set_clobber}");
+        assert_eq!(
+            set_clobber["error"]["code"],
+            json!("fingerprint_mismatch"),
+            "{set_clobber}"
+        );
+        assert!(
+            std::fs::read_to_string(ws.join("y.md"))
+                .unwrap()
+                .contains("Y2 outside"),
+            "outside edit Y2 must remain intact on disk"
         );
         server.shutdown();
     }

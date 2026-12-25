@@ -1236,47 +1236,66 @@ impl WorkspaceRing {
         }
     }
 
-    /// The door's follow step, to the root `expected` its commit left on the
-    /// chain, from a baseline at `since`.
-    ///
-    /// The movers are the overlay journal's when it starts at `since` and
-    /// its chain root is `expected` (merkle-spec §6.1): the commit's own
-    /// leaves, O(what it wrote). Leaves a reader or the feed moved since stay
-    /// ahead of the baseline, for the detector to tell. With no such journal
-    /// they are the memo's whole leaf view ([`Self::reconcile_seen`]), and a
-    /// memo moved past `expected` tells nothing and leaves the baseline to
-    /// the detector, as a refused reconcile does: a commit's own files must
-    /// not be told with bytes past its `root_after`.
+    /// Capture the commit's evidence while the caller owns the memo.
+    /// A watcher follows the journal's own leaves even if a reader has
+    /// already moved another leaf past the door's observation.
+    #[cfg_attr(
+        not(test),
+        expect(
+            clippy::unused_self,
+            reason = "the equivalence test reads the ring's follow mode"
+        )
+    )]
+    fn capture_follow(&self, memo: &mut fs::DomainCache) -> Follow {
+        let journal = memo.overlay_moves();
+        #[cfg(test)]
+        let journal = journal.filter(|_| !self.follow_whole.load(Ordering::SeqCst));
+        if let Some(journal) = journal {
+            return Follow::Journal(journal);
+        }
+        Follow::Whole(
+            memo.overlay_root()
+                .and_then(|head| observation_at(memo, Root(head.0)))
+                .map_err(|e| io_error_body(&e)),
+        )
+    }
+
+    /// Follow only evidence that matches this commit. On a gap the next
+    /// detection cycle reconciles from the baseline we leave behind.
     fn reconcile_observed(
         &self,
         ws_root: &fs::WorkspaceRoot,
-        cache: &Arc<Mutex<fs::DomainCache>>,
+        evidence: Follow,
         since: &Root,
         expected: &Root,
     ) -> Result<bool, Box<ErrorBody>> {
-        let journal = cache
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .overlay_moves()
-            .filter(|journal| journal.since.0 == since.0 && journal.root.0 == expected.0)
-            .map(|journal| (string_spelled(journal.moved), journal.scope));
-        #[cfg(test)]
-        let journal = journal.filter(|_| !self.follow_whole.load(Ordering::SeqCst));
-        let Some((moved, scope)) = journal else {
-            let seen = memo_observation(cache)?;
-            if seen.root != *expected {
-                return Ok(false);
+        let journal = match evidence {
+            Follow::Whole(seen) => {
+                let seen = seen?;
+                if seen.root != *expected {
+                    return Ok(false);
+                }
+                return self.reconcile_seen(ws_root, &seen);
             }
-            return self.reconcile_seen(ws_root, &seen);
+            Follow::Journal(journal) => journal,
         };
+        if journal.since.0 != since.0 || journal.root.0 != expected.0 {
+            return Ok(false);
+        }
         #[cfg(test)]
         self.journal_follows.fetch_add(1, Ordering::SeqCst);
+        let moved = string_spelled(journal.moved);
         let mut state = self.state();
         let RingState { ring, watch, .. } = &mut *state;
-        Ok(
-            wire_serve::watch::reconcile_moved(ws_root, ring, watch, &moved, &scope, expected)?
-                .is_some(),
-        )
+        Ok(wire_serve::watch::reconcile_moved(
+            ws_root,
+            ring,
+            watch,
+            &moved,
+            &journal.scope,
+            expected,
+        )?
+        .is_some())
     }
 
     /// The flock-held step: classify the memo's observation `seen` against the
@@ -1338,6 +1357,8 @@ impl WorkspaceRing {
         &self,
         ws_root: &fs::WorkspaceRoot,
         cache: &Arc<Mutex<fs::DomainCache>>,
+        feed: Option<&crate::feed::WorkspaceFeed>,
+        deadline: Option<Instant>,
     ) -> std::io::Result<model::MerkleRoot> {
         let (baseline, already_deferred) = {
             let state = self.state();
@@ -1351,7 +1372,17 @@ impl WorkspaceRing {
             (base, deferred)
         };
         let (head, behind_raw) = {
-            let mut memo = fs::lock_within(cache, Some(crate::registry::DOOR_COOKIE_TIMEOUT))?;
+            let mut memo = fs::lock_within(cache, Some(door_budget(deadline)))?;
+            // A wider premise was refreshed before preparation. Include events
+            // delivered during prep. Loss needs a fresh pass outside the flock.
+            if let Some(feed) = feed {
+                if memo.pending_losses() == 0 {
+                    crate::registry::apply_pending(&ws_root.0, &mut memo, feed);
+                }
+                if memo.pending_losses() > 0 {
+                    return Err(std::io::ErrorKind::WouldBlock.into());
+                }
+            }
             let head = match memo.overlay_root() {
                 Ok(root) => root,
                 Err(_) => memo.root(ws_root)?,
@@ -1392,17 +1423,12 @@ impl WorkspaceRing {
     /// syncs silently. Any other state stays for the detector — a baseline
     /// the door could not settle, or a commit's file rewritten before the
     /// re-read.
-    fn follow(
-        &self,
-        ws_root: &fs::WorkspaceRoot,
-        cache: &Arc<Mutex<fs::DomainCache>>,
-        frame: &DeltaFrame,
-    ) {
+    fn follow(&self, ws_root: &fs::WorkspaceRoot, evidence: Follow, frame: &DeltaFrame) {
         let at_before = self.state().watch.root() == Some(&frame.delta.root_before);
         if at_before
             && let Err(e) = self.reconcile_observed(
                 ws_root,
-                cache,
+                evidence,
                 &frame.delta.root_before,
                 &frame.delta.root_after,
             )
@@ -1410,6 +1436,18 @@ impl WorkspaceRing {
             timing::say!("registry: commit baseline follow: {e:?}");
         }
     }
+}
+
+enum Follow {
+    Journal(fs::OverlayMoves),
+    Whole(Result<wire_serve::watch::Observation, Box<ErrorBody>>),
+}
+
+fn door_budget(deadline: Option<Instant>) -> Duration {
+    let cap = crate::registry::DOOR_COOKIE_TIMEOUT;
+    deadline.map_or(cap, |end| {
+        cap.min(end.saturating_duration_since(Instant::now()))
+    })
 }
 
 /// One write door's hold on its workspace's delta plane: the ring it
@@ -1425,6 +1463,8 @@ pub(crate) struct DoorPlane<'a> {
     ws_root: &'a fs::WorkspaceRoot,
     ring: &'a WorkspaceRing,
     cache: &'a Arc<Mutex<fs::DomainCache>>,
+    guard_feed: Option<Arc<crate::feed::WorkspaceFeed>>,
+    deadline: Option<Instant>,
 }
 
 impl<'a> DoorPlane<'a> {
@@ -1439,7 +1479,43 @@ impl<'a> DoorPlane<'a> {
             ws_root,
             ring,
             cache,
+            guard_feed: None,
+            deadline: None,
         }
+    }
+
+    /// Observe broad guards outside the flock, where a vouch miss can
+    /// safely walk the tree. File premises read live bytes at commit.
+    pub(crate) fn prepare_guards(
+        mut self,
+        world: Option<&Root>,
+        premises: &[wire_serve::guard::Premise],
+        deadline: Option<Instant>,
+    ) -> std::io::Result<Self> {
+        self.deadline = deadline;
+        let broad = world.is_some()
+            || premises.iter().any(|p| {
+                let Some(scope) = &p.scope else { return true };
+                if scope.is_absolute()
+                    || scope
+                        .components()
+                        .any(|c| c == std::path::Component::ParentDir)
+                {
+                    return false; // The premise checker reports scope_unresolved.
+                }
+                std::fs::symlink_metadata(self.ws_root.0.join(scope)).is_ok_and(|m| m.is_dir())
+            });
+        if broad {
+            // Observation has two waits, the cookie and the memo.
+            let timeout = deadline.map_or(crate::registry::DOOR_COOKIE_TIMEOUT, |end| {
+                crate::registry::DOOR_COOKIE_TIMEOUT
+                    .min(end.saturating_duration_since(Instant::now()) / 2)
+            });
+            self.registry
+                .door_observation(&self.ws_root.0, self.cache, timeout)?;
+            self.guard_feed = self.registry.live_feed(&self.ws_root.0);
+        }
+        Ok(self)
     }
 
     /// The run plane's delta-mint bracket opening (`delta_sink`): tries a
@@ -1465,7 +1541,7 @@ impl<'a> DoorPlane<'a> {
         }
         #[cfg(test)]
         park(&self.ring.pause_after_door_observation);
-        self.ring.settle(self.ws_root, self.cache)
+        self.ring.settle(self.ws_root, self.cache, None, None)
     }
 
     /// The write door's commit-instant chain head (C1 Option 1, SA R2714):
@@ -1486,7 +1562,12 @@ impl<'a> DoorPlane<'a> {
         let phase = timing::op::phase("write.head");
         #[cfg(test)]
         park(&self.ring.pause_after_door_observation);
-        let head = self.ring.settle(self.ws_root, self.cache)?;
+        let head = self.ring.settle(
+            self.ws_root,
+            self.cache,
+            self.guard_feed.as_deref(),
+            self.deadline,
+        )?;
         phase.stop();
         Ok(head)
     }
@@ -1506,21 +1587,24 @@ impl wire_serve::seq::SeqSink for DoorPlane<'_> {
     /// overlay, so a commit that moved the scope gets its `rescope` here
     /// (wire-contract § A.9).
     fn committed(&self, frame: &DeltaFrame) {
-        let mut frame = frame.clone();
-        let moved = self
-            .cache
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .overlay_rescope();
-        if let Some(moved) = moved {
-            frame.rescope = wire_serve::watch::door_rescope(&moved, &mut frame.delta.files);
-        }
-        self.ring.advance(frame.clone());
-        self.ring.follow(self.ws_root, self.cache, &frame);
-        self.cache
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .advance_overlay_mark();
+        let mut memo = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        let publish = self.prepare_commit(&mut memo);
+        drop(memo);
+        publish(frame);
+    }
+
+    fn prepare_commit(&self, memo: &mut fs::DomainCache) -> wire_serve::seq::Publish<'_> {
+        let moved = memo.overlay_rescope();
+        let evidence = self.ring.capture_follow(memo);
+        memo.advance_overlay_mark();
+        Box::new(move |frame| {
+            let mut frame = frame.clone();
+            if let Some(moved) = moved {
+                frame.rescope = wire_serve::watch::door_rescope(&moved, &mut frame.delta.files);
+            }
+            self.ring.advance(frame.clone());
+            self.ring.follow(self.ws_root, evidence, &frame);
+        })
     }
 }
 

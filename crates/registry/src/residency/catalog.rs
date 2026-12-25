@@ -277,6 +277,12 @@ impl Slots {
     }
 }
 
+impl FromIterator<(String, Arc<Slot>)> for Slots {
+    fn from_iter<T: IntoIterator<Item = (String, Arc<Slot>)>>(iter: T) -> Self {
+        Self(iter.into_iter().collect())
+    }
+}
+
 impl std::ops::Deref for Slots {
     type Target = model::GenerationMap<String, Arc<Slot>>;
     fn deref(&self) -> &Self::Target {
@@ -289,8 +295,8 @@ impl fs::SlotMap for Slots {
     fn len(&self) -> usize {
         self.0.len()
     }
-    fn contains_key(&self, rel: &str) -> bool {
-        self.0.contains_key(rel)
+    fn get(&self, rel: &str) -> Option<&Self::Slot> {
+        self.0.get(rel)
     }
     fn remove(&mut self, rel: &str) -> Option<Self::Slot> {
         self.0.remove(rel)

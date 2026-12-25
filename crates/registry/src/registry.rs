@@ -1295,7 +1295,7 @@ pub(crate) const DOOR_COOKIE_TIMEOUT: Duration = Duration::from_secs(2);
 /// door-entry observation ([`Registry::door_observation`]) shares. The
 /// caller holds the memo lock; inside it only the feed's state mutex (the
 /// take) is entered. `None`: nothing was pending.
-fn apply_pending(
+pub(crate) fn apply_pending(
     workspace: &Path,
     memo: &mut fs::DomainCache,
     feed: &feed::WorkspaceFeed,
@@ -3332,6 +3332,11 @@ impl Registry {
                 || self.pin_targets_match_engine(canonical, rel, &engine))
         {
             return NamedReadFastPath::Engine { engine, head_root };
+        }
+        // Hint the moved/new/removed path to the live feed without acquiring
+        // the memo lock so the background pass absorbs it promptly.
+        if let Some((_, Some(feed))) = self.published_memo(canonical) {
+            feed.note_dirty([rel]);
         }
         NamedReadFastPath::Disk { engine, head_root }
     }

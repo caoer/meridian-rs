@@ -2661,6 +2661,12 @@ impl DomainCache {
         self.listings
     }
 
+    /// The memo's recorded §12.2 leaf digest for one member, if present.
+    #[must_use]
+    pub fn leaf_digest(&self, rel: &Path) -> Option<[u8; 32]> {
+        self.leaves.get(rel).map(|entry| entry.digest)
+    }
+
     /// The memo's current leaf set — member → §12.2 leaf digest, as of the
     /// last [`root`](Self::root) pass. The incremental rebuild arm's delta
     /// input ([`update_corpus`]): each digest was byte-derived when its
@@ -3448,6 +3454,12 @@ impl DomainCache {
         self.feed.clone()
     }
 
+    /// Feed losses a new full observation still needs to absorb.
+    #[must_use]
+    pub fn pending_losses(&self) -> u64 {
+        self.feed.losses().saturating_sub(self.acked_losses)
+    }
+
     /// Guard currency as this cache can vouch for it (merkle-spec §6.2
     /// row 6): LOUD untrusted on no baseline, unknown capability
     /// (calibration unavailable), or unabsorbed event loss — never silent
@@ -3474,12 +3486,11 @@ impl DomainCache {
                 reason: reason.clone(),
             };
         }
-        let losses = self.feed.losses();
-        if losses > self.acked_losses {
+        let losses = self.pending_losses();
+        if losses > 0 {
             return stable::GuardCurrency::Untrusted {
                 reason: format!(
-                    "event loss reported ({} unabsorbed) — a full observation must re-baseline",
-                    losses - self.acked_losses
+                    "event loss reported ({losses} unabsorbed) — a full observation must re-baseline"
                 ),
             };
         }
@@ -4431,14 +4442,13 @@ fn snapshot_listing(
     let members = read_and_digest_members(root, &rels, PARALLEL_READ_FLOOR)?;
     read.stop();
     let fold = timing::phase("snapshot.fold");
-    let mut files = Vec::with_capacity(rels.len());
-    let mut leaves = model::Leaves::new();
-    for (rel, (bytes, digest)) in rels.iter().zip(members) {
-        leaves.insert(rel.clone(), digest);
-        if let Some(rel_str) = rel.to_str() {
-            files.push((rel_str.to_owned(), bytes));
-        }
-    }
+    let digests = members.iter().map(|(_, digest)| *digest);
+    let leaves: model::Leaves = rels.iter().cloned().zip(digests).collect();
+    let files = rels
+        .iter()
+        .zip(members)
+        .filter_map(|(rel, (bytes, _))| Some((rel.to_str()?.to_owned(), bytes)))
+        .collect();
     let leaf_refs: Vec<(&[u8], [u8; 32])> =
         leaves.iter().map(|(rel, d)| (hash_name(rel), *d)).collect();
     let folded = served_root(&leaf_refs, scope.domain.version());
@@ -5157,11 +5167,15 @@ pub trait SlotMap: Clone {
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
+    /// The slot held at `rel`.
+    fn get(&self, rel: &str) -> Option<&Self::Slot>;
     /// Whether `rel` is held.
-    fn contains_key(&self, rel: &str) -> bool;
+    fn contains_key(&self, rel: &str) -> bool {
+        self.get(rel).is_some()
+    }
     /// Take `rel`'s slot out.
     fn remove(&mut self, rel: &str) -> Option<Self::Slot>;
-    /// Hold `slot` at `rel`.
+    /// Hold `slot` at `rel`, in place of the slot held there.
     fn insert(&mut self, rel: String, slot: Self::Slot);
     /// The aliases `slot`'s document was entered into the name index under
     /// ([`model::doc_aliases`]).
@@ -5178,8 +5192,8 @@ impl SlotMap for model::Docs {
     fn len(&self) -> usize {
         Self::len(self)
     }
-    fn contains_key(&self, rel: &str) -> bool {
-        Self::contains_key(self, rel)
+    fn get(&self, rel: &str) -> Option<&Self::Slot> {
+        Self::get(self, rel)
     }
     fn remove(&mut self, rel: &str) -> Option<Self::Slot> {
         Self::remove(self, rel)
@@ -5367,8 +5381,8 @@ fn update_corpus_at<S: SlotMap>(
     let mut apply = |rel: &PathBuf, mover: LoadedMover| -> io::Result<()> {
         let rel_str = rel.to_str();
         let was = rel_str
-            .and_then(|rel| docs.remove(rel))
-            .map(|slot| S::indexed_aliases(&slot));
+            .and_then(|rel| docs.get(rel))
+            .map(S::indexed_aliases);
         if let Some(rel) = rel_str {
             unserved.remove(rel);
         }
@@ -5400,6 +5414,8 @@ fn update_corpus_at<S: SlotMap>(
         if let Some(doc) = doc {
             let slot = publish(rel_str, doc)?;
             docs.insert(rel_str.to_owned(), slot);
+        } else {
+            docs.remove(rel_str);
         }
         Ok(())
     };

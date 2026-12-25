@@ -28,7 +28,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::io::ErrorKind;
 use std::path::{Path as FsPath, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
 
 // The uniform § A.6.3a refusal sentence — one owner beside the `MultiLineValue`
 // it renders, so this door, `set_property` and the preset birth door cannot
@@ -47,27 +48,10 @@ use crate::{bad_request, load_doc};
 // The resident-tree wrapper seam (merkle-spec §6.1, merged plan §4.1/§6 step 3)
 // ---------------------------------------------------------------------------
 //
-// Every root a write door serves flows through here — never through a
-// flock-held full-corpus read. `root_before` is a LIVE observation through
-// the workspace's resident `fs::DomainCache` (the member set and every
-// member's identity are checked now; only moved members are read).
-// `root_after` is the commit's own overlay: the door replaces exactly the
-// leaves it wrote and refolds — NEVER a second corpus read; a foreign write
-// racing the commit never silently enters the folded baseline
-// (`DomainLeaves::overlay`'s doc law, carried by `DomainCache::overlay_leaf`).
-//
-// Interim served-token law (merged plan §6 step 3): every value minted here
-// stays an OLD-law (law-1, flat-encoding) token — `DomainCache` serves
-// `model::merkle_root_of_leaves` over its current leaves, recomputed only
-// when the tree advances (lane C, 12.1 ms measured). No law-2 value reaches
-// a `Root` before the cutover.
-//
-// Lock discipline: each helper takes its workspace's cache mutex for one
-// short scope. The scopes compose soundly because every door touches the
-// cache only INSIDE the D9 write flock — cooperating writers serialize
-// before their first cache touch, so the tree cannot move between a door's
-// observation and its overlay. (Cache mutex nests inside the flock; nothing
-// outside this seam locks it.)
+// Readers and the feed also take the resident memo outside the write lock.
+// A single-record splice reserves that memo before the first rename and
+// folds its leaves into the chain while it owns the reservation. The sink
+// snapshots the overlay under that guard and publishes after it drops.
 
 /// The `DomainCache` a write door rides. The daemon passes
 /// `Registry::domain_cache` so the write plane and the feed patch one tree.
@@ -105,6 +89,7 @@ pub struct ResidentDoor<'a> {
 /// One door call's cache: either the caller-supplied daemon memo (with its
 /// vouched observation) or the process-local fallback.
 struct WriteCacheHandle<'a> {
+    deadline: Option<Instant>,
     cache: WriteCache,
     /// Present when the caller supplied the registry memo; the door-entry
     /// observation is then the registry's. The fallback has no feed, so it
@@ -112,6 +97,28 @@ struct WriteCacheHandle<'a> {
     observe: Option<&'a dyn Fn() -> std::io::Result<model::MerkleRoot>>,
     /// Resident query-store provider for middleware `ctx.sql`, when supplied.
     sql_world: Option<&'a dyn crate::middleware::ResidentSqlWorld>,
+}
+
+impl WriteCacheHandle<'_> {
+    fn check_deadline(&self) -> Result<(), Box<ErrorBody>> {
+        if self.deadline.is_some_and(|end| Instant::now() >= end) {
+            let mut error = ErrorBody::new(ErrorCode::WorkspaceBusy);
+            error.message =
+                Some("splice deadline elapsed before commit — nothing was committed; retry".into());
+            return Err(Box::new(error));
+        }
+        Ok(())
+    }
+
+    fn reserve_memo(&self) -> Result<MutexGuard<'_, fs::DomainCache>, Box<ErrorBody>> {
+        let left = self
+            .deadline
+            .map(|end| end.saturating_duration_since(Instant::now()));
+        let memo = fs::lock_within(&self.cache, left).map_err(|e| door_memo_refusal(&e))?;
+        // An uncontended lock can succeed even after its time ran out.
+        self.check_deadline()?;
+        Ok(memo)
+    }
 }
 
 /// The workspace's write-plane fallback cache, created on first use.
@@ -127,11 +134,13 @@ fn door_cache<'a>(
 ) -> WriteCacheHandle<'a> {
     match supplied {
         Some(door) => WriteCacheHandle {
+            deadline: None,
             cache: Arc::clone(door.cache),
             observe: Some(door.observe),
             sql_world: door.sql_world,
         },
         None => WriteCacheHandle {
+            deadline: None,
             cache: write_cache(root),
             observe: None,
             sql_world: None,
@@ -390,6 +399,13 @@ fn check_guards_precedence(
 /// As [`overlaid_root`] (an overlay needs an observed baseline).
 pub fn overlay_written(cache: &WriteCache, written: &[(&str, &str)]) -> Result<(), Box<ErrorBody>> {
     let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    overlay_reserved(&mut cache, written)
+}
+
+fn overlay_reserved(
+    cache: &mut fs::DomainCache,
+    written: &[(&str, &str)],
+) -> Result<(), Box<ErrorBody>> {
     let (configs, pages): (Vec<_>, Vec<_>) = written
         .iter()
         .map(|&(rel, text)| {
@@ -539,13 +555,29 @@ pub struct SpliceOutcome {
 /// I/O failure in the commit after that rename lands can leave the marker
 /// behind. It is fingerprint-neutral and idempotently reused by the next pin.
 /// Every refusal rung, including all of the pin's, runs before that rename.
-#[allow(clippy::too_many_lines)]
 pub fn splice(
     root: &fs::WorkspaceRoot,
     seq: Option<&dyn crate::seq::SeqSink>,
     args: &SpliceArgs,
     rulesets: &[policy::CompiledRuleset],
     supplied: Option<ResidentDoor<'_>>,
+) -> Result<SpliceOutcome, Box<ErrorBody>> {
+    splice_until(root, seq, args, rulesets, supplied, None)
+}
+
+/// A splice with a single absolute deadline for admission to commit.
+/// The caller starts the clock before borrowing the resident memo.
+///
+/// # Errors
+/// As for [`splice`], including `workspace_busy` when admission expires.
+#[allow(clippy::too_many_lines)]
+pub fn splice_until(
+    root: &fs::WorkspaceRoot,
+    seq: Option<&dyn crate::seq::SeqSink>,
+    args: &SpliceArgs,
+    rulesets: &[policy::CompiledRuleset],
+    supplied: Option<ResidentDoor<'_>>,
+    deadline: Option<Instant>,
 ) -> Result<SpliceOutcome, Box<ErrorBody>> {
     // Workspace-root confinement: `Path::join` with an absolute path discards
     // the root, so an absolute or `..`-bearing splice path would read and write
@@ -565,7 +597,9 @@ pub fn splice(
     let minting = args.pin.as_ref().filter(|spec| spec.retire != Some(true));
     let git_blob = minting.and_then(|spec| pin_blob(root, spec, args.actor.as_deref(), args.force));
 
-    let door = door_cache(root, supplied);
+    let mut door = door_cache(root, supplied);
+    door.deadline = deadline;
+    door.check_deadline()?;
     let armed_law = crate::armed_disk::resolve_at(root, &args.path.0);
 
     // C1 Option 1 (SA R2714, Units 5 & 6): every non-pin splice — with or
@@ -1187,6 +1221,7 @@ fn splice_commit_only_lock(
     let mut initial_law = Some(initial_armed_law);
 
     for attempt in 0..=MAX_MW_RETRIES {
+        door.check_deadline()?;
         let armed_law = match initial_law.take() {
             Some(law) => law,
             None => crate::armed_disk::resolve_at(root, &args.path.0),
@@ -1457,13 +1492,15 @@ fn splice_commit_only_lock(
 
         // ── Commit instant (tree flock held only from here to return/retry) ──
         let flock = acquire_write_lock(root)?;
+        // Re-read live bytes of the target record under the commit lock.
+        let live_bytes = read_live_bytes(root, &args.path)?;
+        if has_world_guard(args.if_root.as_ref(), &args.premises) {
+            absorb_world_guard_targets(root, door, &[(&args.path, live_bytes.as_deref())])?;
+        }
         let root_before = observed_root(root, door)?;
 
         // §5.1 world guard against the commit-instant chain head.
         world_guard(args.if_root.as_ref(), &root_before)?;
-
-        // Re-read live bytes of the target record under the commit lock.
-        let live_bytes = read_live_bytes(root, &args.path)?;
 
         // Re-check all supplied premises (file scopes against live bytes,
         // folder scopes against the resident tree, root premises against head).
@@ -1602,6 +1639,9 @@ fn splice_commit_only_lock(
             None => None,
         };
 
+        // Reserve the overlay before the first rename. No memo wait can
+        // then turn an already committed splice into a client timeout.
+        let mut memo = door.reserve_memo()?;
         // Atomic rename of pre-staged+fsynced temp file(s): primary target,
         // then secondary members, then secondary births, then receipt LAST.
         if staged_members.is_empty() && staged_births.is_empty() {
@@ -1644,7 +1684,11 @@ fn splice_commit_only_lock(
         if let Some((rp, composed, _)) = &receipt_state {
             written.push((rp, composed));
         }
-        overlay_written(&door.cache, &written)?;
+        overlay_reserved(&mut memo, &written)?;
+        let root_after = Root(memo.chain_root().map_err(|e| io_refusal(e.to_string()))?.0);
+        let publish = seq.map(|sink| sink.prepare_commit(&mut memo));
+        drop(memo);
+
         let mut files: Vec<DeltaFile> = Vec::new();
         if let Some(fd) = model::delta::file_delta(Some(&doc), Some(after_doc.document())) {
             files.push(wire_map::project_file_delta(&args.path.0, &fd));
@@ -1669,8 +1713,6 @@ fn splice_commit_only_lock(
                 files.push(wire_map::project_file_delta(&rp, &fd));
             }
         }
-        let root_after = overlaid_root(&door.cache)?;
-
         let seq_num = crate::seq::allocate(seq, &flock, &root_before, &root_after, &files);
         let frame = assemble_delta(
             seq_num,
@@ -1682,7 +1724,9 @@ fn splice_commit_only_lock(
         );
 
         let receipt_fact = resolve_receipt_fact(root, args.receipt.as_ref())?;
-        crate::seq::committed(seq, &flock, &frame);
+        if let Some(publish) = publish {
+            publish(&frame);
+        }
 
         return Ok(SpliceOutcome {
             body: ResponseBody::Splice {
@@ -2498,6 +2542,16 @@ pub fn splice_set_with_cache(
     // validation, and the commit's read#2 → verify → renames (§3 one bracket).
     let flock = acquire_write_lock(root)?;
     let door = door_cache(root, supplied);
+
+    if has_world_guard(args.if_root.as_ref(), &args.premises) {
+        let mut live_owned: Vec<(&Path, Option<Vec<u8>>)> = Vec::with_capacity(args.files.len());
+        for file in &args.files {
+            live_owned.push((&file.path, read_live_bytes(root, &file.path)?));
+        }
+        let live_refs: Vec<(&Path, Option<&[u8]>)> =
+            live_owned.iter().map(|(p, b)| (*p, b.as_deref())).collect();
+        absorb_world_guard_targets(root, &door, &live_refs)?;
+    }
 
     let root_before = observed_root(root, &door)?;
     // §5.1 order: the world guard first, once — world-grain covers every
@@ -3733,6 +3787,11 @@ pub fn remove_with_guard(
     let flock = acquire_write_lock(root)?;
     let door = door_cache(root, supplied);
 
+    if args.if_root.is_some() {
+        let live_bytes = read_live_bytes(root, &args.path)?;
+        absorb_world_guard_targets(root, &door, &[(&args.path, live_bytes.as_deref())])?;
+    }
+
     // Door-entry observation seeds the cache and answers root_before / the
     // world guard. The referential check is a different read (query
     // instruments over hash-domain bytes), never a second fold.
@@ -4086,6 +4145,10 @@ pub fn lock_write_with_cache(
     // Commit instant: acquire the tree flock, read chain head, verify world
     // guard and pre-image, atomic rename, overlay + fold, emit Delta.
     let flock = acquire_write_lock(root)?;
+    if args.if_root.is_some() {
+        let live_bytes = read_live_bytes(root, &args.path)?;
+        absorb_world_guard_targets(root, &door, &[(&args.path, live_bytes.as_deref())])?;
+    }
     let root_before = observed_root(root, &door)?;
     world_guard(args.if_root.as_ref(), &root_before)?;
 
@@ -6163,6 +6226,80 @@ pub fn relative_respelling(root: &fs::WorkspaceRoot, path: &str) -> Option<Strin
     fs::workspace_relative(root, path)
 }
 
+/// True iff the write request carries a world-grain fingerprint premise
+/// (`if_root` or a root-scoped entry in `guards[]`).
+fn has_world_guard(if_root: Option<&Root>, premises: &[crate::guard::Premise]) -> bool {
+    if_root.is_some() || premises.iter().any(|p| p.scope.is_none())
+}
+
+/// True iff `rel` walks strictly through regular directories under `canonical`
+/// to a regular file (no `..`, no leading root, no symlink component).
+fn regular_file_without_symlinks(canonical: &FsPath, rel: &FsPath) -> bool {
+    let mut cursor = canonical.to_path_buf();
+    let mut components = rel.components().peekable();
+    if components.peek().is_none() {
+        return false;
+    }
+    while let Some(comp) = components.next() {
+        let std::path::Component::Normal(seg) = comp else {
+            return false;
+        };
+        cursor.push(seg);
+        let Ok(meta) = std::fs::symlink_metadata(&cursor) else {
+            return false;
+        };
+        let is_last = components.peek().is_none();
+        if is_last {
+            if !meta.file_type().is_file() {
+                return false;
+            }
+        } else if !meta.file_type().is_dir() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Before checking a world-grain fingerprint guard under the write lock,
+/// compare each target's live on-disk leaf digest against the resident memo
+/// and absorb any unabsorbed outside edit or removal on that target.
+///
+/// Prevents a world-only `if_root` write from overwriting an outside edit on
+/// its own target that the feed has not absorbed yet (for example after a
+/// disk-served named read left the memo head unchanged).
+fn absorb_world_guard_targets(
+    root: &fs::WorkspaceRoot,
+    door: &WriteCacheHandle<'_>,
+    targets: &[(&Path, Option<&[u8]>)],
+) -> Result<(), Box<ErrorBody>> {
+    let mut cache = door.cache.lock().unwrap_or_else(PoisonError::into_inner);
+    if cache.overlay_scope().is_err() {
+        return Ok(());
+    }
+    for (path, live_bytes) in targets {
+        let rel = FsPath::new(&path.0);
+        let live_digest = match live_bytes {
+            Some(bytes) if regular_file_without_symlinks(&root.0, rel) => {
+                Some(model::leaf_digest(bytes))
+            }
+            _ => None,
+        };
+        let recorded = cache.leaf_digest(rel);
+        if live_digest != recorded {
+            match live_digest {
+                Some(digest) => {
+                    let _ = cache.absorb_leaf(rel, digest).map_err(|e| io_to_wire(&e))?;
+                }
+                None if recorded.is_some() => {
+                    let _ = cache.absorb_remove(rel).map_err(|e| io_to_wire(&e))?;
+                }
+                None => {}
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The §5.1 world guard, shared by `create`/`remove`: refuse `root_mismatch` if
 /// a supplied `if_root` no longer matches the ambient root (the plan is stale).
 /// A value that is not a premise token at all refuses `bad_request` first
@@ -6231,7 +6368,7 @@ fn resolve_live_scope_token(
     target_live: Option<(&Path, Option<&[u8]>)>,
 ) -> Result<fs::ScopeToken, Box<ErrorBody>> {
     let cached = {
-        let mut cache = door.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut cache = door.reserve_memo()?;
         cache.scope_token(scope)
     };
     let cached_token = match cached {

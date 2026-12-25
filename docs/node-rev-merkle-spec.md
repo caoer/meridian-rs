@@ -420,10 +420,11 @@ cached 32-byte fold, a dirty bit, a `last_seq` stamp (§6.3).
   premises and the target file's pre-lock loaded bytes (refusing `write_conflict`
   if the file moved, even with no token), atomically renames the pre-staged temp
   file, overlays its written leaves onto the memo, folds `root_after` (~21 µs),
-  allocates `seq`, and emits the Delta and receipt. Because `root_before` is the
-  chain's head rather than a fresh disk walk, a world-guarded put compares
-  against the chain head and commits even while the feed is untrusted; unabsorbed
-  outside edits are picked up by the detector. The run plane's delta-mint bracket
+  allocates `seq`, and emits the Delta and receipt. A root or folder premise also requires a
+  fresh observation before preparation. The feed barrier and any floor run
+  outside the flock. The guarded settle absorbs further pending changes
+  before comparing the premise. A file-only write checks live record bytes
+  without that extra observation. The run plane's delta-mint bracket
   keeps `Registry::door_observation` so bash steps between targets remain
   separated from run frames. In-process callers with no registry fall back to a
   process-local map, still live-observing every door entry. The watcher notes
@@ -1772,7 +1773,7 @@ Two grades, bound to their consumers:
 | warm read pass — read family, `sql`, `script` entry (`Registry::warm_or_build`, cheap half) | engine current now? | current-as-of-the-question | cookie barrier (with its look at any unwatched subtree, §6.4) → take-and-apply → `Trusted` → overlay fold (`Registry::currency_refresh`); floor on a named miss. The barrier makes the stamp current for the ambient premise tokens a read mints (`wire-contract.md` §5.4 and its §2 mint law); it costs one sentinel write plus delivery, bounded by the door cookie budget |
 | `wire-contract.md` § A.11 post-result `live` | did the corpus move past the rows? | current-as-of-the-question | same call, same vouch |
 | `wire-contract.md` §4.7 scoped mint (`fingerprint {scope}`) | the scope's token now? | current-as-of-the-question | **file scope:** computed directly from that record's settled bytes (`model::leaf_digest`) and `Domain::load`'s version (`fs::file_scope_token`), without acquiring the workspace memo lock or running a whole-tree currency pass — byte-identical to `DomainCache::scope_token`. **folder scope** (and bare root mint): same call, same vouch; the scope folds from the memo under its lock (`Registry::currency_refresh_with`). A mint is a premise a write door re-checks at door grade, so it needs no grade above the read family's |
-| wire write door `root_before` (`splice`, `splice_set`, `create`, `remove`) | §6.1 commit-instant chain head | chain head + record bytes | `DoorPlane::chain_head` reads the resident memo's folded head at the commit instant without a cookie barrier or whole-tree walk (seeding once on a cold memo); `if_root` compares against that chain head, file-scoped premises check the file's live bytes on disk, and premise-less writes re-verify their pre-lock loaded bytes under the commit lock (refusing `write_conflict` on drift). `root_after` is the commit's own overlay |
+| wire write door `root_before` (`splice`, `splice_set`, `create`, `remove`) | §6.1 commit-instant chain head | chain head + record bytes | `DoorPlane::chain_head` reads the resident memo's folded head at the commit instant without a cookie barrier or whole-tree walk (seeding once on a cold memo); a root or folder premise first refreshes the memo outside the flock and settles pending changes at commit (`remove` instead makes a vouched or floor observation under the flock on every attempt, §6.8), file-scoped premises check the file's live bytes on disk, and premise-less writes re-verify their pre-lock loaded bytes under the commit lock (refusing `write_conflict` on drift). `root_after` is the commit's own overlay |
 | `script` commit leg and run plane delta-mint bracket `root_before` | the settled chain head after the §6.1 door-entry observation | unlocked premise guard + bounded vouched probe under flock | when `if_root` or a folder/root-scoped premise is carried, `script_op::commit` and `BirthDoor::create` run `Registry::door_observation` UNLOCKED before acquiring `.meridian/write.lock` (so whole-tree premises never false-pass on an unvouched or unordered feed while keeping floor sweeps strictly off the write lock). Under `.meridian/write.lock`, `DoorPlane::observe` runs only the bounded vouched probe (`Registry::door_observation_vouched`, recording `door.vouched` or `door.unvouched`; skipped on unordered streams per §6.4) and settles small deltas inline — never running a full-corpus floor sweep under `.meridian/write.lock`. The bracket's `root_after` is the commit's own overlay |
 | prewarm quiet check | may this sweep be skipped? | latency-only | O(1), no cookie: nothing pending after take-and-apply, memo `Trusted`, cached served fold == the engine's stamp. `domain_stat_signature` walk survives only with no live feed (`FeedSlot::Failed`), under the quiet backoff |
 | `wire-contract.md` §4.7 detect pre-check (`WorkspaceRing::detect`) | root or scope moved since baseline? | latency-only + fallback clock | the same O(1) quiet check through the shared memo, against the baseline's root and its scope: a config can move the scope and no leaf. §6.6's poll survives: even under a quiet vouch the backstop runs once per `DETECT_FLOOR_CADENCE` (30 s) — the push plane's guard against silent capture loss. The backstop is a stat pass that holds no memo lock across its I/O: it snapshots the memo's member keys under the lock (`DomainCache::backstop_snapshot`), walks and stats the domain unlocked, reads bytes only for members the floor would not trust on a key match (`fs::backstop_movers`), and hands every disagreement to the feed as a dirty hint (§6.4 additional-feed door). It re-reads the domain config unlocked first; a config the memo has not observed (including a non-member legacy config, which raises no member event) marks `vouch-failure`, and the observation becomes the full sweep. The cycle's vouched observation then applies the hints at O(dirty). A hint only adds work and never grants trust. Without a live feed there is nothing to hint into, and the backstop is the true floor, as before. A floor held under the shared memo on a 63k-member root parks every reader for the whole sweep |
@@ -1802,7 +1803,13 @@ falling back to `engine.at_fingerprint`; kicking a single-flight background
 warm when a large batch is pending on the live feed and no rebuild is active)
 **before** reading any file bytes from disk. Sampling the head before the
 bytes forbids serving an older body under a newer root, so a guarded `put`
-carrying that root can never overwrite a concurrent write. The read then takes
+carrying that root cannot overwrite a concurrent door write; at commit under
+the write lock, a world-guarded write (`if_fingerprint` / `if_root` or a
+root-scoped `guards[]` entry) also compares each target's live on-disk leaf
+digest against the resident memo and absorbs an unabsorbed outside edit on
+that target before checking the world guard, refusing `fingerprint_mismatch`
+instead of overwriting it. A `read.named_disk` read also hints the named path
+to the live feed as dirty without acquiring the memo lock. The read then takes
 one of two zero-rebuild paths without waiting on the memo, a warm flight, or
 the whole-tree currency pass — even when the feed is in doubt or guard
 currency is not `Trusted`:
