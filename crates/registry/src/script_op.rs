@@ -2464,16 +2464,14 @@ mod tests {
         // Block `.meridian/cookies` so `door_observation_vouched` misses under the flock.
         let blocker = ws.join(crate::feed::COOKIE_DIR);
         let _ = std::fs::remove_dir_all(&blocker);
-        std::fs::create_dir_all(blocker.parent().unwrap()).unwrap();
-        std::fs::write(&blocker, "").unwrap();
+        create_dir_all(blocker.parent().unwrap()).unwrap();
+        write(&blocker, "").unwrap();
 
         let (announced, resume) = ring.pause_next_door_observation();
         let req = request_of(Some(root.clone()));
         let leg = std::thread::scope(|scope| {
             let h = scope.spawn(|| commit(&registry, &ws, &req, &eval, Entry::of(&world), &root.0));
-            announced
-                .recv_timeout(std::time::Duration::from_secs(10))
-                .unwrap();
+            announced.recv_timeout(Duration::from_secs(10)).unwrap();
             // Outside edit lands after unlocked `prepare_guards` and before `settle`.
             write(ws.join("mover.md"), "# Mover\n\noutside edit.\n").unwrap();
             assert!(registry.note_dirty(&ws, &[PathBuf::from("mover.md")]));
