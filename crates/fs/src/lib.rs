@@ -1212,11 +1212,34 @@ impl LeafSnapshot {
             .collect()
     }
 
+    /// Materialize the UTF-8 `String`-keyed leaf map outside the memo lock.
+    #[must_use]
+    pub fn to_string_leaves(&self) -> BTreeMap<String, [u8; 32]> {
+        self.leaves
+            .iter()
+            .filter_map(|(rel, entry)| rel.to_str().map(|s| (s.to_owned(), entry.digest)))
+            .collect()
+    }
+
     /// Full ordered merge against `prior`, run completely off the memo lock.
     #[must_use]
     pub fn leaf_delta(&self, prior: &model::Leaves) -> Vec<LeafMove> {
         leaf_delta(prior, self.iter_digests())
     }
+}
+
+/// Result of [`DomainCache::root_moves_plan`]: either the exact `O(moved)`
+/// paths whose leaf moved in the memo since `since_root` (each with its
+/// current digest, or `None` if removed), or an `O(1)` [`LeafSnapshot`]
+/// fallback for off-lock full diffing when `since_root` is outside the
+/// retained leaf-change log.
+#[derive(Debug)]
+pub enum RootMovesPlan {
+    /// Computed in `O(moved log corpus)` directly from the leaf-change log.
+    Ready(Vec<LeafMove>),
+    /// Prior root absent from the journal or log evicted past it: release the
+    /// mutex and resolve from the persistent snapshot off-lock.
+    Fallback(LeafSnapshot),
 }
 
 /// Result of [`DomainCache::leaf_delta_plan`]: either the exact `O(moved)`
@@ -2859,6 +2882,37 @@ impl DomainCache {
         LeafDeltaPlan::Fallback(self.leaves_snapshot())
     }
 
+    /// Derive every member path whose leaf moved in this memo after
+    /// `since_root` (each paired with its current digest, or `None` if
+    /// removed) in `O(moved log corpus)`, or return an `O(1)`
+    /// [`LeafSnapshot`] fallback when `since_root` is outside the retained
+    /// leaf-change log (merkle-spec §6.8).
+    ///
+    /// A path that moved and reverted back to its digest at `since_root` may
+    /// still appear in [`RootMovesPlan::Ready`] with its current digest; the
+    /// caller filters no-op moves against its own baseline.
+    #[must_use]
+    pub fn root_moves_plan(&self, since_root: &model::MerkleRoot) -> RootMovesPlan {
+        if let Some(&since_seq) = self.root_to_leaf_seq.get(&since_root.0)
+            && since_seq >= self.leaf_log_floor
+        {
+            let mut candidates: std::collections::BTreeSet<&PathBuf> =
+                std::collections::BTreeSet::new();
+            for (seq, rel) in self.leaf_log.iter().rev() {
+                if *seq <= since_seq {
+                    break;
+                }
+                candidates.insert(rel);
+            }
+            let moves = candidates
+                .into_iter()
+                .map(|rel| (rel.clone(), self.leaves.get(rel).map(|s| s.digest)))
+                .collect();
+            return RootMovesPlan::Ready(moves);
+        }
+        RootMovesPlan::Fallback(self.leaves_snapshot())
+    }
+
     /// The directory listings this memo keeps, for a walk of a plane beside it
     /// (`base-projection.md` §7). They are evidence, checked per directory by
     /// the walk that uses them, so they may be taken at any time and are never
@@ -4031,6 +4085,16 @@ pub(crate) fn open_nofollow(root: &Path, rel: &Path) -> io::Result<File> {
 /// # Errors
 /// Propagates non-absence I/O errors (such as `EISDIR`, `EACCES`, or `EIO`).
 pub fn read_member_nofollow(root: &Path, rel: &Path) -> io::Result<Option<Vec<u8>>> {
+    Ok(read_member_keyed(root, rel)?.map(|(_, bytes)| bytes))
+}
+
+/// [`read_member_nofollow`], with the identity of the file the bytes came
+/// from as it stood before the read: the path can name another by the time it
+/// is opened.
+///
+/// # Errors
+/// As [`read_member_nofollow`].
+pub fn read_member_keyed(root: &Path, rel: &Path) -> io::Result<Option<(StatKey, Vec<u8>)>> {
     let mut file = match open_nofollow(root, rel) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -4040,9 +4104,10 @@ pub fn read_member_nofollow(root: &Path, rel: &Path) -> io::Result<Option<Vec<u8
         }
         Err(e) => return Err(e),
     };
+    let key = StatKey::of(&file.metadata()?);
     let mut bytes = Vec::new();
     io::Read::read_to_end(&mut file, &mut bytes)?;
-    Ok(Some(bytes))
+    Ok(Some((key, bytes)))
 }
 
 /// Members below this count take the serial stat loop — thread spawn only
@@ -4274,6 +4339,46 @@ fn try_served_root(leaves: &[(&[u8], [u8; 32])], domain: u32) -> io::Result<mode
     Ok(model::RootVersion::law2(domain).token(fp))
 }
 
+/// True iff `rel` walks strictly through regular directories under `canonical`
+/// to a regular file (no `..`, no leading root, no symlink component).
+#[must_use]
+pub fn regular_file_without_symlinks(canonical: &Path, rel: &Path) -> bool {
+    let mut cursor = canonical.to_path_buf();
+    let mut components = rel.components().peekable();
+    if components.peek().is_none() {
+        return false;
+    }
+    while let Some(comp) = components.next() {
+        let std::path::Component::Normal(seg) = comp else {
+            return false;
+        };
+        cursor.push(seg);
+        let Ok(meta) = fs::symlink_metadata(&cursor) else {
+            return false;
+        };
+        let is_last = components.peek().is_none();
+        if is_last {
+            if !meta.file_type().is_file() {
+                return false;
+            }
+        } else if !meta.file_type().is_dir() {
+            return false;
+        }
+    }
+    true
+}
+
+/// True iff the hash-domain tree holds a leaf at `rel` under `root`: `rel` is
+/// admitted by `domain` (md-only, no dot-segment, no pruned ancestor
+/// directory, not ignored) and walks strictly through real directories to a
+/// regular file (no symlink component).
+///
+/// The one owner for every door asking whether a path enters the merkle tree.
+#[must_use]
+pub fn tree_holds_file(root: &WorkspaceRoot, domain: &domain::Domain, rel: &Path) -> bool {
+    domain.contains(rel) && regular_file_without_symlinks(&root.0, rel)
+}
+
 /// Outcome of probing a normalized relative file scope on disk without
 /// following symlinks.
 enum DiskFileProbe {
@@ -4355,20 +4460,11 @@ pub fn file_scope_token(root: &WorkspaceRoot, scope: &Path) -> io::Result<Option
     };
 
     let domain = domain::Domain::load(root)?;
-    let interior = &segments[..segments.len() - 1];
-    let mut rel_dir = PathBuf::new();
-    let mut ancestor_excluded = false;
-    for seg in interior {
-        rel_dir.push(seg);
-        if domain::dot_segment(&seg.to_string_lossy()) || domain.prunes_dir(&rel_dir) {
-            ancestor_excluded = true;
-            break;
-        }
-    }
+    let in_domain = domain.contains(scope);
 
     match probe {
         DiskFileProbe::Missing => {
-            return Ok((!ancestor_excluded && domain.contains(scope)).then_some(ScopeToken::Absent));
+            return Ok(in_domain.then_some(ScopeToken::Absent));
         }
         DiskFileProbe::Regular => {
             #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -4386,7 +4482,7 @@ pub fn file_scope_token(root: &WorkspaceRoot, scope: &Path) -> io::Result<Option
         }
     }
 
-    if ancestor_excluded || !domain.contains(scope) {
+    if !in_domain {
         return Ok(Some(ScopeToken::Absent));
     }
 
@@ -7440,6 +7536,12 @@ impl Watcher {
             }
         }
         PreparedBaseline(cloned)
+    }
+
+    /// Whether a baseline has been primed into this watcher.
+    #[must_use]
+    pub fn is_primed(&self) -> bool {
+        self.baseline.is_some()
     }
 
     /// The digest of a baseline member's retained body, without reading it.

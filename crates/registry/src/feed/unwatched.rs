@@ -130,7 +130,8 @@ struct Listing {
 #[derive(Debug)]
 struct File {
     key: fs::StatKey,
-    /// An equal key at the next look proves equal bytes.
+    /// An equal key at the next look proves equal bytes: the file is old
+    /// enough, and `leaf` was read from the file `key` names.
     settled: bool,
     /// Neither a symlink nor a special file.
     regular: bool,
@@ -403,13 +404,13 @@ impl Listing {
                         let known = before
                             .and_then(|before| before.files.get(&child))
                             .filter(|old| old.settled && old.key == key);
-                        let leaf = match known {
-                            Some(old) => old.leaf,
-                            None => Leaf::of(workspace, &child, &meta),
+                        let (leaf, of_key) = match known {
+                            Some(old) => (old.leaf, true),
+                            None => Leaf::of(workspace, &child, &meta, key),
                         };
                         let file = File {
                             key,
-                            settled,
+                            settled: settled && of_key,
                             regular: meta.is_file(),
                             leaf,
                         };
@@ -500,15 +501,25 @@ impl Listing {
 }
 
 impl Leaf {
-    fn of(workspace: &Path, rel: &Path, meta: &std::fs::Metadata) -> Leaf {
+    /// The leaf at `rel`, and whether it is the one of the file `key` names. A
+    /// directory above can be renamed between the stat and the read, and back
+    /// after it: the file's own stamps never tell.
+    fn of(
+        workspace: &Path,
+        rel: &Path,
+        meta: &std::fs::Metadata,
+        key: fs::StatKey,
+    ) -> (Leaf, bool) {
         let read = super::member_candidate(rel) || super::is_base_candidate(rel);
         if !meta.is_file() || !read {
-            return Leaf::None;
+            return (Leaf::None, true);
         }
-        match fs::read_member_nofollow(workspace, rel) {
-            Ok(Some(bytes)) => Leaf::Digest(model::leaf_digest(&bytes)),
-            Ok(None) => Leaf::None,
-            Err(_) => Leaf::Unread,
+        #[cfg(test)]
+        tests::between_stat_and_read(rel);
+        match fs::read_member_keyed(workspace, rel) {
+            Ok(Some((read, bytes))) => (Leaf::Digest(model::leaf_digest(&bytes)), read == key),
+            Ok(None) => (Leaf::None, false),
+            Err(_) => (Leaf::Unread, false),
         }
     }
 }
@@ -524,4 +535,70 @@ fn vanished(e: &std::io::Error) -> bool {
         e.kind(),
         std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    type Hook = Box<dyn FnMut(&Path)>;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn between_stat_and_read(rel: &Path) {
+        HOOK.with_borrow_mut(|hook| {
+            if let Some(hook) = hook {
+                hook(rel);
+            }
+        });
+    }
+
+    /// The parent is away, or another stands in its place, for the moment
+    /// between a look's stat and its read, and is back after. No stamp of the
+    /// file tells, so the next look must not take over what this one read.
+    #[test]
+    fn a_look_keeps_no_leaf_of_a_file_it_did_not_stat() {
+        for swapped in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let ws = tmp.path().join("ws");
+            for (dir, body) in [("late/d", "own"), ("other", "other")] {
+                std::fs::create_dir_all(ws.join(dir)).unwrap();
+                std::fs::write(ws.join(dir).join("x.md"), body).unwrap();
+            }
+            let (d, away, other) = (ws.join("late/d"), tmp.path().join("away"), ws.join("other"));
+            let hook = {
+                let (d, away, other) = (d.clone(), away.clone(), other.clone());
+                move |_: &Path| {
+                    std::fs::rename(&d, &away).unwrap();
+                    if swapped {
+                        std::fs::rename(&other, &d).unwrap();
+                    }
+                }
+            };
+            HOOK.set(Some(Box::new(hook)));
+            // Every stamp counts as old.
+            let look = |before: Option<&Listing>| {
+                Listing::of(&ws, Path::new("late"), Some(i128::MAX), before)
+            };
+            let first = look(None);
+            HOOK.set(None);
+            if swapped {
+                std::fs::rename(&d, &other).unwrap();
+            }
+            std::fs::rename(&away, &d).unwrap();
+
+            let rel = Path::new("late/d/x.md");
+            let own = Leaf::Digest(model::leaf_digest(b"own"));
+            assert_ne!(first.files[rel].leaf, own, "swapped {swapped}");
+            let second = look(Some(&first));
+            assert_eq!(second.files[rel].leaf, own, "swapped {swapped}");
+            assert!(
+                second.files[rel].settled,
+                "a leaf of the named file is kept"
+            );
+        }
+    }
 }

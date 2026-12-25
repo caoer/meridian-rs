@@ -669,7 +669,7 @@ fn status_vibe_debt_settles_a_head_pin_without_the_reachable_set() {
     )
     .expect("write effect");
 
-    let cache = ws.join(".git").join("meridian").join("reach-v1.bin");
+    let cache = ws.join(".git").join("meridian").join("reach-v2.bin");
     let paid = stdout(&sb.run(&ws, &["status"]));
     assert!(
         paid.contains("vibe-debt 0 blobs (0 bytes)"),

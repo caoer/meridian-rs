@@ -132,33 +132,7 @@ impl Slot {
 /// foreign burst (sweep merge, git pull) as a batch apply for named reads.
 pub(crate) const BATCH_APPLY_THRESHOLD: usize = 32;
 
-/// True iff `rel` walks strictly through regular directories under `canonical`
-/// to a regular file (no `..`, no leading root, no symlink component).
-pub(crate) fn regular_file_without_symlinks(canonical: &Path, rel: &Path) -> bool {
-    let mut cursor = canonical.to_path_buf();
-    let mut components = rel.components().peekable();
-    if components.peek().is_none() {
-        return false;
-    }
-    while let Some(comp) = components.next() {
-        let std::path::Component::Normal(seg) = comp else {
-            return false;
-        };
-        cursor.push(seg);
-        let Ok(meta) = std::fs::symlink_metadata(&cursor) else {
-            return false;
-        };
-        let is_last = components.peek().is_none();
-        if is_last {
-            if !meta.file_type().is_file() {
-                return false;
-            }
-        } else if !meta.file_type().is_dir() {
-            return false;
-        }
-    }
-    true
-}
+pub(crate) use fs::regular_file_without_symlinks;
 
 /// True iff `rel` is a member of `engine` and its current regular-file bytes
 /// on disk match `engine.leaves[rel]` byte-for-byte.
@@ -5510,8 +5484,8 @@ impl Registry {
                             )
                             .map(Arc::new);
                             patch.stop();
-                            let result = patched.clone().unwrap_or(base);
-                            feed.commit_base_patch(epoch, domain.clone(), patched);
+                            feed.commit_base_patch(epoch, domain.clone(), &base, patched.clone());
+                            let result = patched.unwrap_or(base);
                             guard.finish(epoch, Arc::clone(&result));
                             Ok(Some(result))
                         }
@@ -5547,8 +5521,8 @@ impl Registry {
                     fs::base::patch_base_snapshot(&root, domain, &base, &dirty, &removed_prefixes)
                         .map(Arc::new);
                 patch.stop();
-                let result = patched.clone().unwrap_or(base);
-                feed.commit_base_patch(epoch, domain.clone(), patched);
+                feed.commit_base_patch(epoch, domain.clone(), &base, patched.clone());
+                let result = patched.unwrap_or(base);
                 Ok(Some(result))
             }
             feed::PlanePlan::FullWalk { epoch } => self
@@ -5647,8 +5621,13 @@ impl Registry {
                                 .patch(&root, domain, &dirty, &removed_prefixes)
                                 .map(Arc::new);
                             patch.stop();
-                            let result = patched.clone().unwrap_or(base);
-                            feed.commit_exclusion_patch(epoch, domain.clone(), patched);
+                            feed.commit_exclusion_patch(
+                                epoch,
+                                domain.clone(),
+                                &base,
+                                patched.clone(),
+                            );
+                            let result = patched.unwrap_or(base);
                             guard.finish(epoch, Arc::clone(&result));
                             result
                         }
@@ -5689,9 +5668,8 @@ impl Registry {
                     .patch(&root, domain, &dirty, &removed_prefixes)
                     .map(Arc::new);
                 patch.stop();
-                let result = patched.clone().unwrap_or(base);
-                feed.commit_exclusion_patch(epoch, domain.clone(), patched);
-                result
+                feed.commit_exclusion_patch(epoch, domain.clone(), &base, patched.clone());
+                patched.unwrap_or(base)
             }
             feed::PlanePlan::FullWalk { epoch } => {
                 self.walk_exclusion(workspace, &root, domain, Some(&feed), Some(epoch))

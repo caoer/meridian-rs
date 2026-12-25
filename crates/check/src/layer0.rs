@@ -286,7 +286,7 @@ impl PinPlane {
 /// Read the pin plane over one corpus's lock rows: sort the caller's pin
 /// colours, then ask each object store the corpus pins into — THIS root's for bare objects, and
 /// every MOUNTED root's for the form-3 objects that name it (cross-root
-/// design D-F: one rev-list + cat-file pair per root, only when that root has
+/// design D-F: one reachability question and one cat-file per root, only when that root has
 /// rows).
 ///
 /// `objects` must come from the SAME corpus generation the pin colours came
@@ -481,9 +481,10 @@ fn objects_in(
 /// Ask ONE object store about every entry, in ONE pass, and classify.
 ///
 /// Three git calls at most, never a call per blob: one batched `HEAD:<path>`
-/// lookup ([`git::Repo::anchored_at_head`]), the cached reachable set only for
-/// the pins HEAD does not settle (`docs/status.md` § How "a commit reaches it"
-/// is asked), and one batched `git cat-file --batch-check` for presence. [`ObjectAnchor::classify`] reads the pair — the same
+/// lookup ([`git::Repo::anchored_at_head`]), one question to the cached history
+/// for the pins HEAD does not settle (`docs/status.md` § How "a commit reaches it"
+/// is asked), and one batched `git cat-file --batch-check` for presence.
+/// [`ObjectAnchor::classify`] reads the pair — the same
 /// classifier `mrd status`'s gauge runs. Both facts come from THIS handle in
 /// THIS pass: a fact pair split across two stores is a wrong answer, not a
 /// stale one.
@@ -530,8 +531,8 @@ fn ask_store(store_root: &Path, objects: &[ObjectRef], plane: &mut PinPlane) -> 
     // Hash live files for the remaining unsettled entries FIRST: if a file on
     // disk still hashes to the pinned blob (the normal state of a staged re-pin
     // before commit), committing it anchors it and it can NEVER be an orphan.
-    // Avoiding `reachable_objects()` here prevents a 2.5 GB repo-wide
-    // `rev-list --objects --all` on every staged target edit.
+    // Not asking `reached` for it keeps a staged target edit from walking
+    // history.
     let still_unsettled: Vec<usize> = anchored
         .iter()
         .enumerate()
@@ -549,33 +550,32 @@ fn ask_store(store_root: &Path, objects: &[ObjectRef], plane: &mut PinPlane) -> 
         }
     }
 
-    // Only ask the repository-wide reachable set when an unsettled blob could
-    // actually be an orphan (its live file no longer hashes to it) AND could
-    // still be reachable under another path (present in the local ODB, or in a
-    // partial clone where a reachable blob may be omitted from the local ODB).
-    let need_full_reach = anchored.iter().enumerate().any(|(i, hit)| {
-        if *hit {
-            return false;
+    // History is asked only for an unsettled blob that could actually be an
+    // orphan (its live file no longer hashes to it) AND could still be reachable
+    // under another path (present in the local ODB, or in a partial clone where
+    // a reachable blob may be omitted from the local ODB).
+    let partial = std::cell::LazyCell::new(|| repo.is_partial_clone());
+    let in_question: Vec<usize> = (0..objects.len())
+        .filter(|&i| {
+            let live_matches = live_hashes[i]
+                .as_ref()
+                .and_then(|r| r.as_ref().ok())
+                .is_some_and(|oid| oid.eq_ignore_ascii_case(&objects[i].blob_sha));
+            !anchored[i] && !live_matches && (info[i].is_some() || *partial)
+        })
+        .collect();
+    if !in_question.is_empty() {
+        let blobs: Vec<&str> = in_question.iter().map(|&i| oids[i]).collect();
+        let reached = repo.reached(&blobs).map_err(asked)?;
+        for (i, reached) in in_question.into_iter().zip(reached) {
+            anchored[i] = reached;
         }
-        let live_matches = live_hashes[i]
-            .as_ref()
-            .and_then(|r| r.as_ref().ok())
-            .is_some_and(|oid| oid.eq_ignore_ascii_case(&objects[i].blob_sha));
-        !live_matches && (info[i].is_some() || repo.is_partial_clone())
-    });
-    let reachable = if need_full_reach {
-        Some(repo.reachable_objects().map_err(asked)?)
-    } else {
-        None
-    };
+    }
 
     for (i, ((object, present), hit)) in objects.iter().zip(info).zip(anchored).enumerate() {
         let facts = ObjectAnchorFacts {
             object_present: present.is_some(),
-            reachable_from_commit: hit
-                || reachable
-                    .as_ref()
-                    .is_some_and(|set| set.contains(&object.blob_sha)),
+            reachable_from_commit: hit,
         };
         let state = ObjectAnchor::classify(&facts);
         match state {

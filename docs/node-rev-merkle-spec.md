@@ -406,6 +406,16 @@ cached 32-byte fold, a dirty bit, a `last_seq` stamp (§6.3).
   them. The journal survives a memo the feed replaces (§6.4, a re-baseline): what
   the two memos differ in is what the swap absorbed. The
   cost is O(foreign movers since the mark), zero when there are none.
+- **An overlay never outlives a newer write of the same file.** The run plane
+  renames its bytes in its executor and overlays them afterwards
+  (`delta_sink`). Between the two, another process can write the file and a
+  borrow can absorb that leaf, which consumes its event; the overlay then puts
+  the commit's older leaf over it with nothing left pending. So the hold that
+  overlays folds `root_after` and then reads each member it wrote again
+  (`feed::apply`): the chain and the journal keep the commit's leaf, the memo
+  ends on the file's, and the detector tells the newer write in its own frame.
+  A newer domain config is not folded as a leaf: it notes a loss (§6.7).
+  The cost is one read of the page.
 - **Write doors ride the same `DomainCache` the feed patches.** The daemon
   passes the workspace memo (`Registry::write_door_cache_within`) into each wire
   write door — an argument, not a process-wide hook. Single-record writes
@@ -653,7 +663,8 @@ engine-side.
   it holds there. Either way its count moves past a walk still running, whose
   older answer is then refused. The previous
   look spares bytes only: a file is not read again when its stat is equal and
-  its newest stamp was more than 2 s older than the sentinel's then. A directory that
+  its newest stamp was more than 2 s older than the sentinel's then, and the
+  bytes were read from the file that stat names. A directory that
   leaves the set gets one more look, for what changed before its watch armed.
   A directory inside an unwatched one that newly refuses to be listed is a
   missed-event.
@@ -662,9 +673,14 @@ engine-side.
     exchange of two directories names one of them as arrived first and as
     departed after, and an overflow loses the create behind a removal. So the
     disk decides. A watch that is still the kernel's watch on the directory at
-    the path stays, with the records under it. Any other goes, and a directory
+    the path stays, with the records under it. Where a directory above cannot be
+    searched the disk says nothing: the watch stays and the path is unwatched
+    until it can be read. Any other goes, and a directory
     there now is armed and enumerated as a re-armed one, ahead of the events of
-    the same step.
+    the same step. An unmount is a departure too: the kernel drops every watch
+    on the filesystem that left, and the directory it covered is armed. A mount
+    placed over a watched directory raises nothing, so what it brings is served
+    from the next sweep on, and its edits are not heard.
   - *Cost.* One listing per directory and one `stat` per file under the
     unwatched directories, per barrier, plus the bytes of each file that
     changed since the last look or is younger than 2 s. It
@@ -749,7 +765,11 @@ engine-side.
 
   The watcher never restarts across a rescan; a rebuilt index commits by swap.
   Self-echo dedupe is a cost saving only: overlay idempotence is the
-  correctness.
+  correctness. Closing a taken sweep-rung doubt (or a failed re-baseline)
+  notes a fresh event loss under the memo lock so no sweep that started before
+  the take can absorb it; the first full sweep started after the take observes
+  every edit that arrived while the doubt was open and absorbs both losses in
+  one pass.
 - **Idle re-check — suspicious-only, no timer.** Re-checks run only on a named
   doubt — a cause in the ladder above, a failed spot check (vouch failure), a
   cookie timeout, an outside edit of the domain config (§6.7) — and may ride a guard-path touch. Zero background
@@ -1937,7 +1957,12 @@ member's bytes per external batch — measured ~1/s under foreign writes.
   what the memo holds, as a write door does: outside edits that keep coming
   delay a frame by a round, never for good.
 - A write door's settle step (`WorkspaceRing::settle`) brings the watch root onto
-  the memo before the commit's bytes land. An outside change of at most 16 movers
+  the memo before the commit's bytes land. It classifies movers in `O(moved)`
+  via `DomainCache::root_moves_plan` (`WatchState::step_moved`) without cloning
+  the full leaf map under the memo lock, falling back to an `O(1)`
+  `LeafSnapshot` materialized off the memo lock only when the watch root is
+  outside the leaf-change log or carries blind entries. An outside change of at
+  most 16 movers
   and 512 KiB, by file metadata and held bodies, is told inline. Any other takes
   its place on the ring without its frame (`RootRing::reserve`): its `seq`, its
   two roots, its movers with both leaves, and the handles of the bodies before
