@@ -1669,6 +1669,7 @@ struct RecentPrefixes {
 enum SweepPrefixLoss {
     None,
     ScopeChange,
+    ScopeChangeOutOfScope,
     OverlappedLook,
 }
 
@@ -1741,6 +1742,13 @@ pub struct DomainCache {
     /// directories never force scope-changing sweeps to retry into `WouldBlock`.
     prefix_seq: u64,
     evicted_prefix_seq: u64,
+    /// Monotonic counter of out-of-scope leaf overlays (`set_overlay_leaf` /
+    /// `remove_overlay_leaf` refused under `old_scope`) while any unlocked
+    /// sweep is active. Ignored by same-scope sweeps; a scope-changing sweep
+    /// whose `out_of_scope_seq` advanced commits the new scope whole and notes
+    /// a fresh event loss so one same-scope warm sweep absorbs newly admitted
+    /// creates and removes without retrying into `WouldBlock`.
+    out_of_scope_seq: u64,
     /// Lower bound on `started_order` across all currently active unlocked
     /// sweeps/applies; reset whenever `active_sweeps` transitions from `0` to `1`.
     sweep_window_oldest_order: ObservationOrder,
@@ -2050,6 +2058,7 @@ pub struct RootSweepPrep {
     membership_seq: u64,
     mut_seq: u64,
     prefix_seq: u64,
+    out_of_scope_seq: u64,
     losses_at_start: u64,
     scope: domain::Scope,
     calibration: Option<stable::Calibration>,
@@ -2070,6 +2079,7 @@ pub struct RootSweepOutput {
     membership_seq: u64,
     mut_seq: u64,
     prefix_seq: u64,
+    out_of_scope_seq: u64,
     losses_at_start: u64,
     scope: domain::Scope,
     calibration: Option<stable::Calibration>,
@@ -2239,6 +2249,7 @@ impl RootSweepPrep {
             membership_seq: self.membership_seq,
             mut_seq: self.mut_seq,
             prefix_seq: self.prefix_seq,
+            out_of_scope_seq: self.out_of_scope_seq,
             losses_at_start: self.losses_at_start,
             scope: self.scope,
             calibration: self.calibration,
@@ -2270,6 +2281,7 @@ impl Default for DomainCache {
             evicted_mut_seq: 0,
             prefix_seq: 0,
             evicted_prefix_seq: 0,
+            out_of_scope_seq: 0,
             sweep_window_oldest_order: ObservationOrder::default(),
             active_sweeps: Arc::new(AtomicUsize::new(0)),
             recent_overlays: RecentOverlays::default(),
@@ -2339,6 +2351,7 @@ impl DomainCache {
             evicted_mut_seq: _,
             prefix_seq: _,
             evicted_prefix_seq: _,
+            out_of_scope_seq: _,
             sweep_window_oldest_order: _,
             active_sweeps: _,
             recent_overlays,
@@ -2681,6 +2694,7 @@ impl DomainCache {
             membership_seq: self.membership_seq,
             mut_seq: self.mut_seq,
             prefix_seq: self.prefix_seq,
+            out_of_scope_seq: self.out_of_scope_seq,
             losses_at_start,
             scope,
             calibration,
@@ -2905,6 +2919,10 @@ impl DomainCache {
             SweepPrefixLoss::ScopeChange => {
                 self.feed.note_loss("scope-change-sweep-concurrent-prefix");
             }
+            SweepPrefixLoss::ScopeChangeOutOfScope => {
+                self.feed
+                    .note_loss("scope-change-sweep-concurrent-out-of-scope");
+            }
             SweepPrefixLoss::OverlappedLook => {
                 self.feed.note_loss("unwatched-look-overlapped-sweep");
             }
@@ -3091,11 +3109,11 @@ impl DomainCache {
             existing.finished_at = existing.finished_at.max(finished_at);
             return;
         }
-        self.prefix_seq += 1;
         if self.recent_overlays.prefixes.len() >= RECENT_OVERLAY_CAP {
             self.recent_overlays.prefixes.clear();
             self.evicted_prefix_seq = self.prefix_seq;
         }
+        self.prefix_seq += 1;
         self.recent_overlays.prefixes.insert(
             prefix.to_path_buf(),
             PrefixOverlay {
@@ -3215,10 +3233,14 @@ impl DomainCache {
         &self,
         out: &RootSweepOutput,
     ) -> Option<(Option<Overlaid>, SweepPrefixLoss)> {
-        if self.mut_seq == out.mut_seq && self.prefix_seq == out.prefix_seq {
+        let same_scope = self.scope_seen.as_ref() == Some(&out.scope);
+        if self.mut_seq == out.mut_seq
+            && self.prefix_seq == out.prefix_seq
+            && (same_scope || self.out_of_scope_seq == out.out_of_scope_seq)
+        {
             return Some((None, SweepPrefixLoss::None));
         }
-        if self.scope_seen.as_ref() == Some(&out.scope) {
+        if same_scope {
             return self
                 .recent_overlays_since(out.mut_seq, out.prefix_seq, out.started_order)
                 .map(|(overlaid, overlapped)| {
@@ -3238,12 +3260,16 @@ impl DomainCache {
         if self.mut_seq != out.mut_seq {
             return None;
         }
-        let loss = match self.recent_prefixes_since(out.prefix_seq, out.started_order) {
-            None => SweepPrefixLoss::ScopeChange,
-            Some(recent) if !recent.suppress.is_empty() || !recent.overlapped.is_empty() => {
-                SweepPrefixLoss::ScopeChange
+        let loss = if self.out_of_scope_seq == out.out_of_scope_seq {
+            match self.recent_prefixes_since(out.prefix_seq, out.started_order) {
+                None => SweepPrefixLoss::ScopeChange,
+                Some(recent) if !recent.suppress.is_empty() || !recent.overlapped.is_empty() => {
+                    SweepPrefixLoss::ScopeChange
+                }
+                Some(_) => SweepPrefixLoss::None,
             }
-            Some(_) => SweepPrefixLoss::None,
+        } else {
+            SweepPrefixLoss::ScopeChangeOutOfScope
         };
         Some((None, loss))
     }
@@ -3865,6 +3891,9 @@ impl DomainCache {
     fn set_overlay_leaf(&mut self, rel: &Path, digest: [u8; 32]) -> io::Result<bool> {
         let domain = &self.overlay_scope()?.domain;
         if !domain.contains(rel) {
+            if self.active_sweeps.load(Ordering::Acquire) > 0 {
+                self.out_of_scope_seq += 1;
+            }
             return Ok(false);
         }
         if !self.tree.set_leaf(rel, digest) {
@@ -3912,6 +3941,9 @@ impl DomainCache {
     fn remove_overlay_leaf(&mut self, rel: &Path) -> io::Result<bool> {
         let domain = &self.overlay_scope()?.domain;
         if !domain.contains(rel) {
+            if self.active_sweeps.load(Ordering::Acquire) > 0 {
+                self.out_of_scope_seq += 1;
+            }
             return Ok(false);
         }
         if !self.tree.remove_leaf(rel) {
@@ -7095,6 +7127,20 @@ impl WriteLock {
             })
     }
 
+    /// All workspace roots currently recorded as holding a timed write flock
+    /// inside this process ([`Self::timed`]). Used by daemon shutdown
+    /// (`end_commits`) so in-flight commits on workspaces whose ring was
+    /// evicted or unregistered are waited out alongside `ring_workspaces()`.
+    #[must_use]
+    pub fn held_workspaces() -> Vec<PathBuf> {
+        WRITE_LOCK_HOLDERS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys()
+            .cloned()
+            .collect()
+    }
+
     /// The workspace this lock is held on. A door that needs both a lock and
     /// the workspace being written takes the workspace from HERE instead of
     /// accepting it as a second parameter — two values that must agree become
@@ -8105,6 +8151,7 @@ impl StagedCommit {
                 new_bytes: std::mem::take(&mut replace.new_bytes),
             })
         }));
+        let leading_count = contents.len();
         contents.push(StagedMember {
             file: self.content,
             pre_image: StagedPreImage::Bytes(self.content_expected),
@@ -8126,6 +8173,7 @@ impl StagedCommit {
         }));
         StagedSet {
             contents,
+            leading_count,
             receipt: self.receipt.zip(self.receipt_expected),
         }
     }
@@ -8333,19 +8381,56 @@ fn rename_exclusive(_from: &Path, _to: &Path) -> io::Result<()> {
 #[must_use = "flush deferred directory fsyncs after dropping the memo hold"]
 #[derive(Debug, Default)]
 pub struct PendingDirSyncs {
-    dirs: std::collections::BTreeSet<PathBuf>,
+    dirs: Vec<PathBuf>,
 }
 
 impl PendingDirSyncs {
     fn push_parent(&mut self, dst: &Path) {
         let parent = dst.parent().unwrap_or_else(|| Path::new("."));
-        if !parent.as_os_str().is_empty() {
-            self.dirs.insert(parent.to_path_buf());
+        if !parent.as_os_str().is_empty() && !self.dirs.iter().any(|d| d == parent) {
+            self.dirs.push(parent.to_path_buf());
         }
     }
 
-    /// Flush every recorded unique parent directory once (best-effort
-    /// `fsync(2)`).
+    /// Record `dst`'s parent directory at the tail so every prerequisite
+    /// directory flushes strictly before this dependent directory while
+    /// keeping the list deduplicated.
+    fn push_parent_last(&mut self, dst: &Path) {
+        let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+        if parent.as_os_str().is_empty() {
+            return;
+        }
+        if let Some(pos) = self.dirs.iter().position(|d| d == parent) {
+            self.dirs.remove(pos);
+        }
+        self.dirs.push(parent.to_path_buf());
+    }
+
+    /// Whether any recorded prerequisite directory sits on a different
+    /// filesystem (`st_dev`) than `dst`'s parent directory.
+    #[cfg(unix)]
+    fn has_other_device(&self, dst: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        if self.dirs.is_empty() {
+            return false;
+        }
+        let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+        let Ok(dst_dev) = fs::metadata(parent).map(|m| m.dev()) else {
+            return true;
+        };
+        self.dirs
+            .iter()
+            .any(|dir| !fs::metadata(dir).is_ok_and(|m| m.dev() == dst_dev))
+    }
+
+    #[cfg(not(unix))]
+    fn has_other_device(&self, dst: &Path) -> bool {
+        let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+        self.dirs.iter().any(|dir| dir != parent)
+    }
+
+    /// Flush every recorded unique parent directory once in insertion order
+    /// (best-effort `fsync(2)`).
     pub fn flush(mut self) {
         self.flush_inner();
     }
@@ -8615,6 +8700,10 @@ pub fn apply_set(
 pub struct StagedSet {
     /// The staged members, in member order.
     contents: Vec<StagedMember>,
+    /// Number of leading prerequisite members (e.g. G3 pin anchor promotions)
+    /// whose parent directories must be synced before renaming subsequent
+    /// dependent members.
+    leading_count: usize,
     /// The receipt temp and its stage-time pre-image (absent file ⇒ empty).
     receipt: Option<(StagedFile, Vec<u8>)>,
 }
@@ -8879,7 +8968,11 @@ fn stage_set_inner(
         None => None,
     };
 
-    Ok(StagedSet { contents, receipt })
+    Ok(StagedSet {
+        contents,
+        leading_count: 0,
+        receipt,
+    })
 }
 
 /// One pre-staged member for [`StagedSet::from_staged`], preserving the
@@ -8943,6 +9036,7 @@ impl StagedSet {
             .collect();
         Self {
             contents,
+            leading_count: 0,
             receipt: None,
         }
     }
@@ -8992,9 +9086,14 @@ impl StagedSet {
             self.discard();
             return Err(conflict);
         }
-        let mut syncs = PendingDirSyncs::default();
         let _active_set_commit = ActiveSetCommitGuard::enter();
+        let mut syncs = PendingDirSyncs::default();
         for i in 0..self.contents.len() {
+            if i == self.leading_count && self.leading_count > 0 && !syncs.dirs.is_empty() {
+                // Leading anchor promotion barrier (G3): make promoted target
+                // directories durable before renaming the dependent pinning page.
+                syncs.flush_inner();
+            }
             before_step(i);
             let member = &self.contents[i];
             match member.land_without_dir_sync() {
@@ -9018,13 +9117,16 @@ impl StagedSet {
         // (no resolvable anchor ⇒ the caller cannot mistake it for landed) ┄┄
         before_step(self.contents.len());
         if let Some((staged, _)) = &self.receipt {
+            if syncs.has_other_device(&staged.dst) {
+                syncs.flush_inner();
+            }
             if let Err(e) = self.verify_receipt().and_then(|()| rename_only(staged)) {
                 syncs.dirs.clear();
                 let restore = self.restore_renamed(self.contents.len());
                 self.discard();
                 return Err(rollback_error(&e, &staged.dst, "receipt rename", &restore));
             }
-            syncs.push_parent(&staged.dst);
+            syncs.push_parent_last(&staged.dst);
         }
         self.contents.clear();
         self.receipt = None;
@@ -10447,6 +10549,39 @@ mod tests {
         );
     }
 
+    #[test]
+    fn active_set_commits_tracks_in_flight_staged_set_renames() {
+        use crate::{StagedEntry, StagedSet, active_set_commits};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = WorkspaceRoot(tmp.path().to_path_buf());
+        fs::write(root.0.join("a.md"), b"# A\n\nbefore\n").unwrap();
+        fs::write(root.0.join("b.md"), b"# B\n\nbefore\n").unwrap();
+
+        let a_after = model::candidate_of_body("a.md", "# A\n\nafter\n".to_string());
+        let b_after = model::candidate_of_body("b.md", "# B\n\nafter\n".to_string());
+        let staged_a =
+            stage_replace(&root, Path::new("a.md"), b"# A\n\nbefore\n", &a_after).expect("stage a");
+        let staged_b =
+            stage_replace(&root, Path::new("b.md"), b"# B\n\nbefore\n", &b_after).expect("stage b");
+
+        let mut seen_during_renames = false;
+        StagedSet::from_staged(vec![
+            StagedEntry::Replace(staged_a),
+            StagedEntry::Replace(staged_b),
+        ])
+        .commit_stepped(|step| {
+            if step == 1 {
+                seen_during_renames = active_set_commits() >= 1;
+            }
+        })
+        .expect("commit");
+        assert!(
+            seen_during_renames,
+            "active_set_commits must be > 0 between rename 0 and rename 1"
+        );
+    }
+
     /// Run `body` with `honest_sync_path` failing `fail` calls after letting
     /// `skip` calls pass on this thread, restoring the slot even on panic.
     fn with_failing_dir_sync<T>(skip: usize, fail: usize, body: impl FnOnce() -> T) -> T {
@@ -10640,6 +10775,140 @@ mod tests {
             drop_synced.lock().unwrap().len(),
             1,
             "dropping unflushed PendingDirSyncs must still flush the unique parent dir"
+        );
+    }
+
+    /// PR #651 R3 P1 (receipt ordering): `PendingDirSyncs` must flush every
+    /// content parent directory BEFORE a dependent receipt directory even when
+    /// the receipt directory sorts lexicographically earlier (`a_receipts` <
+    /// `z_notes`) or also held an earlier content member.
+    #[test]
+    fn pending_dir_syncs_flushes_prerequisites_before_dependent_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = WorkspaceRoot(dir.path().to_path_buf());
+        fs::create_dir_all(dir.path().join("a_receipts")).unwrap();
+        fs::create_dir_all(dir.path().join("z_notes")).unwrap();
+        let rels = vec![
+            PathBuf::from("a_receipts/other.md"),
+            PathBuf::from("z_notes/doc.md"),
+        ];
+        for rel in &rels {
+            fs::write(dir.path().join(rel), SET_S0).unwrap();
+        }
+        let owned = set_batches(&rels);
+        let members = set_members(&rels, &owned);
+        let receipt_path = Path::new("a_receipts/log.md");
+        fs::write(dir.path().join(receipt_path), RECEIPT_OLD).unwrap();
+        let append = receipt_append();
+        let staged = stage_set(&root, &members, Some((receipt_path, &append))).unwrap();
+
+        let synced = std::sync::Arc::new(std::sync::Mutex::new(Vec::<PathBuf>::new()));
+        let hook_synced = std::sync::Arc::clone(&synced);
+        super::with_on_fsync_dir(
+            move |p| hook_synced.lock().unwrap().push(p.to_path_buf()),
+            || {
+                let pending = staged.commit_defer_dir_sync().unwrap();
+                assert!(
+                    synced.lock().unwrap().is_empty(),
+                    "same-mount set+receipt dir fsyncs must stay deferred until flush()"
+                );
+                pending.flush();
+            },
+        );
+        let dirs = synced.lock().unwrap();
+        assert_eq!(
+            dirs.as_slice(),
+            &[dir.path().join("z_notes"), dir.path().join("a_receipts")],
+            "prerequisite content dir z_notes must flush strictly before dependent receipt dir a_receipts"
+        );
+    }
+
+    /// PR #651 R3 P1 (leading promotion G3 barrier): `commit_with_leading_defer_dir_sync`
+    /// must flush the leading anchor promotion's parent directory BEFORE
+    /// renaming the dependent pinning page, even when the pinning dir sorts
+    /// lexicographically earlier (`a_pin` < `z_target`).
+    #[test]
+    fn leading_promotion_flushes_target_dir_before_pinning_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = WorkspaceRoot(dir.path().to_path_buf());
+        fs::create_dir_all(dir.path().join("a_pin")).unwrap();
+        fs::create_dir_all(dir.path().join("z_target")).unwrap();
+        fs::write(dir.path().join("a_pin/card.md"), SET_S0).unwrap();
+        fs::write(dir.path().join("z_target/spec.md"), SET_S0).unwrap();
+
+        let pin_batch = set_validated("pinned");
+        let pin_cand = model::candidate_of_batch("a_pin/card.md", &pin_batch);
+        let staged_pin = stage_batch(
+            &root,
+            Path::new("a_pin/card.md"),
+            None,
+            &pin_batch,
+            SET_S0.as_bytes(),
+            &pin_cand,
+        )
+        .unwrap();
+        let promo_cand = model::candidate_of_batch("z_target/spec.md", &set_validated("promoted"));
+        let staged_promo = stage_replace(
+            &root,
+            Path::new("z_target/spec.md"),
+            SET_S0.as_bytes(),
+            &promo_cand,
+        )
+        .unwrap();
+
+        let events =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::<(&'static str, PathBuf)>::new()));
+        let rename_events = std::sync::Arc::clone(&events);
+        let sync_events = std::sync::Arc::clone(&events);
+        super::with_on_fsync_dir(
+            move |p| {
+                sync_events
+                    .lock()
+                    .unwrap()
+                    .push(("fsync_dir", p.to_path_buf()));
+            },
+            || {
+                with_before_rename(
+                    move |p| {
+                        rename_events
+                            .lock()
+                            .unwrap()
+                            .push(("rename", p.to_path_buf()));
+                    },
+                    || {
+                        let pending = staged_pin
+                            .commit_with_leading_defer_dir_sync(
+                                vec![staged_promo],
+                                Vec::new(),
+                                Vec::new(),
+                            )
+                            .unwrap();
+                        pending.flush();
+                    },
+                );
+            },
+        );
+
+        let log = events.lock().unwrap();
+        let target_sync = log
+            .iter()
+            .position(|(kind, p)| *kind == "fsync_dir" && *p == dir.path().join("z_target"))
+            .expect("z_target dir must be fsync'd");
+        let pin_rename = log
+            .iter()
+            .position(|(kind, p)| *kind == "rename" && *p == dir.path().join("a_pin/card.md"))
+            .expect("a_pin/card.md must be renamed");
+        let pin_sync = log
+            .iter()
+            .position(|(kind, p)| *kind == "fsync_dir" && *p == dir.path().join("a_pin"))
+            .expect("a_pin dir must be fsync'd");
+        assert!(
+            target_sync < pin_rename,
+            "leading promotion dir z_target must fsync BEFORE pinning page rename; log={log:?}"
+        );
+        assert!(
+            pin_rename < pin_sync,
+            "pinning page dir a_pin must fsync after its rename; log={log:?}"
         );
     }
 
@@ -14049,6 +14318,50 @@ mod stable_trust_tests {
         drop(hold);
     }
 
+    /// Evicting the prefix map at `RECENT_OVERLAY_CAP` must record the prior
+    /// `prefix_seq` (the highest evicted entry) in `evicted_prefix_seq`, not
+    /// the newly inserted entry's incremented `prefix_seq`. Otherwise a sweep
+    /// prepared right before the overflow entry (`since_prefix == cap`) suffers
+    /// a spurious eviction (`None`).
+    #[test]
+    fn prefix_cap_eviction_does_not_evict_newly_inserted_prefix_seq() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = WorkspaceRoot(dir.path().canonicalize().unwrap());
+        std::fs::write(root.0.join("a.md"), "# A\n").unwrap();
+
+        let mut memo = DomainCache::default();
+        memo.root(&root).unwrap();
+        let hold = memo.prepare_root_sweep(&root, crate::domain::Scope::load(&root).unwrap());
+        for i in 0..crate::RECENT_OVERLAY_CAP {
+            memo.note_concurrent_prefix(Path::new(&format!("p{i}")));
+        }
+        let seq_at_cap = memo.prefix_seq;
+        let sweep_at_cap_order = crate::ObservationOrder::now();
+
+        memo.note_concurrent_prefix(Path::new("p_overflow"));
+
+        assert_eq!(
+            memo.evicted_prefix_seq, seq_at_cap,
+            "evicted_prefix_seq must record the last evicted seq, not the newly inserted seq"
+        );
+        assert_eq!(memo.prefix_seq, seq_at_cap + 1);
+        let recent = memo.recent_prefixes_since(seq_at_cap, sweep_at_cap_order);
+        assert!(
+            recent.is_some(),
+            "a sweep prepared at seq_at_cap must see p_overflow without spurious eviction"
+        );
+        assert!(
+            recent.unwrap().suppress.contains(Path::new("p_overflow")),
+            "p_overflow must still be suppressed for the sweep prepared right before it"
+        );
+        assert!(
+            memo.recent_prefixes_since(seq_at_cap - 1, sweep_at_cap_order)
+                .is_none(),
+            "a sweep prepared before the evicted entries must still see eviction"
+        );
+        drop(hold);
+    }
+
     /// A scope-widening floor sweep that walked an empty newly-admitted
     /// directory before a file arrived there and a concurrent prefix note ran
     /// (without bumping `mut_seq` because `old_scope` filtered the file out)
@@ -14093,6 +14406,100 @@ mod stable_trust_tests {
         assert!(
             memo.pending_losses() > 0,
             "scope-widening sweep that met a noted prefix must stay Untrusted so a same-scope warm sweep absorbs d/new.md"
+        );
+    }
+
+    /// A scope-widening floor sweep that meets a concurrent out-of-scope leaf
+    /// write (`absorb_leaf`) or removal (`absorb_remove`) under `old_scope`
+    /// must still commit `new_scope` on attempt 1 (no livelock) AND leave guard
+    /// currency `Untrusted` (`pending_losses() > 0`), while a same-scope sweep
+    /// ignores out-of-scope leaf calls completely (`Trusted`, zero overlay churn).
+    #[test]
+    fn scope_widening_sweep_stays_untrusted_on_out_of_scope_overlay_and_same_scope_ignores_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = WorkspaceRoot(dir.path().canonicalize().unwrap());
+        std::fs::create_dir_all(root.0.join("d")).unwrap();
+        std::fs::create_dir_all(root.0.join("meridian")).unwrap();
+        std::fs::write(root.0.join("a.md"), "# A\n").unwrap();
+        std::fs::write(
+            root.0.join("meridian/domain.md"),
+            "---\nignore:\n  - \"d/**\"\n---\n",
+        )
+        .unwrap();
+
+        let mut memo = DomainCache::default();
+        memo.root(&root).unwrap();
+
+        // 1. Same-scope sweep ignores out-of-scope absorb_leaf / absorb_remove.
+        let same_scope = crate::domain::Scope::load(&root).unwrap();
+        let out_same = memo
+            .prepare_root_sweep(&root, same_scope)
+            .run(&root)
+            .unwrap();
+        assert!(
+            !memo
+                .absorb_leaf(Path::new("d/ignored.md"), model::leaf_digest(b"# I\n"))
+                .unwrap()
+        );
+        assert!(!memo.absorb_remove(Path::new("d/ignored.md")).unwrap());
+        let committed_same = memo.try_commit_root_sweep(out_same).unwrap();
+        assert!(matches!(committed_same, crate::SweepCommit::Committed(_)));
+        assert_eq!(
+            memo.pending_losses(),
+            0,
+            "same-scope sweep must stay Trusted on out-of-scope leaf calls"
+        );
+
+        // 2. Scope-widening sweep + out-of-scope absorb_leaf (new file).
+        std::fs::write(root.0.join("meridian/domain.md"), "---\nignore: []\n---\n").unwrap();
+        memo.feed_gen().note_loss("domain_config");
+        let wide_scope = crate::domain::Scope::load(&root).unwrap();
+        let out_create = memo
+            .prepare_root_sweep(&root, wide_scope)
+            .run(&root)
+            .unwrap();
+        std::fs::write(root.0.join("d/new.md"), "# New\n").unwrap();
+        assert!(
+            !memo
+                .absorb_leaf(Path::new("d/new.md"), model::leaf_digest(b"# New\n"))
+                .unwrap()
+        );
+        let committed_create = memo.try_commit_root_sweep(out_create).unwrap();
+        assert!(
+            matches!(committed_create, crate::SweepCommit::Committed(_)),
+            "scope-widening sweep must commit new_scope on attempt 1 without Retry"
+        );
+        assert!(
+            memo.pending_losses() > 0,
+            "scope-widening sweep meeting out-of-scope absorb_leaf must stay Untrusted"
+        );
+
+        // 3. Scope-widening sweep + out-of-scope absorb_remove (deleted file).
+        std::fs::write(
+            root.0.join("meridian/domain.md"),
+            "---\nignore:\n  - \"d/**\"\n---\n",
+        )
+        .unwrap();
+        std::fs::write(root.0.join("d/gone.md"), "# Gone\n").unwrap();
+        memo.root(&root).unwrap();
+
+        std::fs::write(root.0.join("meridian/domain.md"), "---\nignore: []\n---\n").unwrap();
+        memo.feed_gen().note_loss("domain_config");
+        let wide_scope2 = crate::domain::Scope::load(&root).unwrap();
+        let out_remove = memo
+            .prepare_root_sweep(&root, wide_scope2)
+            .run(&root)
+            .unwrap();
+        std::fs::remove_file(root.0.join("d/gone.md")).unwrap();
+        assert!(!memo.absorb_remove(Path::new("d/gone.md")).unwrap());
+        let committed_remove = memo.try_commit_root_sweep(out_remove).unwrap();
+        assert!(
+            matches!(committed_remove, crate::SweepCommit::Committed(_)),
+            "scope-widening sweep must commit new_scope on attempt 1 without Retry"
+        );
+        assert!(
+            memo.pending_losses() > 0,
+            "scope-widening sweep meeting out-of-scope absorb_remove must stay Untrusted"
         );
     }
 
@@ -14737,6 +15144,7 @@ mod stable_trust_tests {
                 membership_seq: prep.membership_seq,
                 mut_seq: prep.mut_seq,
                 prefix_seq: prep.prefix_seq,
+                out_of_scope_seq: prep.out_of_scope_seq,
                 losses_at_start: prep.losses_at_start,
                 scope: prep.scope,
                 calibration: prep.calibration,

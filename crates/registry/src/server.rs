@@ -2005,49 +2005,58 @@ impl RunningServer {
         let _ = self.succession.wait_reading_drained(Duration::from_secs(1));
         self.registry.mark_stopping();
         let started_all = Instant::now();
-        let mut pending: Vec<(fs::WorkspaceRoot, Instant)> = self
+        let workspaces: std::collections::BTreeSet<PathBuf> = self
             .registry
             .ring_workspaces()
             .into_iter()
+            .chain(fs::WriteLock::held_workspaces())
+            .collect();
+        let mut pending: Vec<(fs::WorkspaceRoot, Instant, bool)> = workspaces
+            .into_iter()
             .filter(|ws| ws.join(".meridian/write.lock").exists())
-            .map(|ws| (fs::WorkspaceRoot(ws), started_all))
+            .map(|ws| (fs::WorkspaceRoot(ws), started_all, false))
             .collect();
 
         while !pending.is_empty() || fs::active_set_commits() > 0 {
             let tick = Instant::now();
-            pending.retain(|(root, started)| match fs::WriteLock::acquire(root) {
-                Ok(lock) => {
-                    drop(lock);
-                    false
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    let elapsed = tick.saturating_duration_since(*started);
-                    let holder = fs::WriteLock::holder(root).map(|(name, _)| name);
-                    let is_own_commit = matches!(holder, Some("door" | "run"));
-                    let cap = if is_own_commit {
-                        OWN_COMMIT_CAP
-                    } else {
-                        WORKSPACE_BUDGET
-                    };
-                    if elapsed >= cap {
+            pending.retain_mut(
+                |(root, started, saw_own_commit)| match fs::WriteLock::acquire(root) {
+                    Ok(lock) => {
+                        drop(lock);
+                        false
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        let elapsed = tick.saturating_duration_since(*started);
+                        let holder = fs::WriteLock::holder(root).map(|(name, _)| name);
+                        let is_own_commit = matches!(holder, Some("door" | "run"));
+                        if is_own_commit {
+                            *saw_own_commit = true;
+                        }
+                        let cap = if *saw_own_commit {
+                            OWN_COMMIT_CAP
+                        } else {
+                            WORKSPACE_BUDGET
+                        };
+                        if elapsed >= cap {
+                            timing::say!(
+                                "registry: stopping while a write is still in flight on {} (holder={}): {e}",
+                                root.0.display(),
+                                holder.unwrap_or("foreign/untimed")
+                            );
+                            false
+                        } else {
+                            true
+                        }
+                    }
+                    Err(e) => {
                         timing::say!(
-                            "registry: stopping while a write is still in flight on {} (holder={}): {e}",
-                            root.0.display(),
-                            holder.unwrap_or("foreign/untimed")
+                            "registry: stopping while a write is still in flight on {}: {e}",
+                            root.0.display()
                         );
                         false
-                    } else {
-                        true
                     }
-                }
-                Err(e) => {
-                    timing::say!(
-                        "registry: stopping while a write is still in flight on {}: {e}",
-                        root.0.display()
-                    );
-                    false
-                }
-            });
+                },
+            );
 
             if pending.is_empty()
                 && (fs::active_set_commits() == 0

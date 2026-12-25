@@ -534,6 +534,11 @@ pub struct Registry {
     /// (e.g. `cookie_unproven`) coalesce into at most two unlocked sweeps
     /// instead of forming a `memo.wait` mutex convoy.
     floor_flights: WaveFlights<CacheKey, model::MerkleRoot>,
+    /// Wave singleflight for unlocked write-door cold-memo fills
+    /// (`fill_cold_memo_within`) so concurrent cold writers coalesce into one
+    /// sweep without sharing [`Self::floor_flights`] with linearizable
+    /// read-plane `currency_floor_pass` sweeps.
+    cold_fill_flights: WaveFlights<CacheKey, model::MerkleRoot>,
     /// Strictly-linearizable wave singleflight for `.base` walks when the
     /// cookie barrier is unproven or absent.
     base_unproven_flights: WaveFlights<fs::domain::Domain, Arc<fs::base::BaseSnapshot>>,
@@ -1181,7 +1186,18 @@ impl<K: PartialEq + Clone, V: Clone> WaveFlights<K, V> {
     }
 
     fn enter_or_wait(&self, workspace: &Path, key: K, wait_phase: &'static str) -> WaveEntry<K, V> {
-        self.enter(workspace, key, wait_phase, false)
+        self.enter_inner(workspace, key, wait_phase, false, None)
+            .expect("a waiting caller always enters")
+    }
+
+    fn enter_or_wait_within(
+        &self,
+        workspace: &Path,
+        key: K,
+        wait_phase: &'static str,
+        deadline: Option<Instant>,
+    ) -> WaveEntry<K, V> {
+        self.enter_inner(workspace, key, wait_phase, false, deadline)
             .expect("a waiting caller always enters")
     }
 
@@ -1191,6 +1207,59 @@ impl<K: PartialEq + Clone, V: Clone> WaveFlights<K, V> {
         key: K,
         wait_phase: &'static str,
         snapshot: bool,
+    ) -> Option<WaveEntry<K, V>> {
+        self.enter_inner(workspace, key, wait_phase, snapshot, None)
+    }
+
+    fn wait_for_running<'a>(
+        coord: &'a WaveCoord<K, V>,
+        mut s: std::sync::MutexGuard<'a, WaveState<K, V>>,
+        running: &Arc<WaveSlot<K, V>>,
+        deadline: Option<Instant>,
+    ) -> (std::sync::MutexGuard<'a, WaveState<K, V>>, io::Result<()>) {
+        if let Some(end) = deadline {
+            let mut err = Ok(());
+            while s
+                .running
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, running))
+            {
+                if let Err(gone) = fs::caller::check() {
+                    err = Err(gone);
+                    break;
+                }
+                let left = end.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    err = Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "workspace cold memo fill timed out waiting for floor flight",
+                    ));
+                    break;
+                }
+                let step = left.min(Duration::from_millis(50));
+                s = coord
+                    .changed
+                    .wait_timeout(s, step)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+            }
+            (s, err)
+        } else {
+            fs::caller::wait_while(&coord.changed, s, |st| {
+                st.running
+                    .as_ref()
+                    .is_some_and(|cur| Arc::ptr_eq(cur, running))
+            })
+        }
+    }
+
+    fn enter_inner(
+        &self,
+        workspace: &Path,
+        key: K,
+        wait_phase: &'static str,
+        snapshot: bool,
+        deadline: Option<Instant>,
     ) -> Option<WaveEntry<K, V>> {
         let coord = self.coord_for(workspace);
         let mut s = coord.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1217,11 +1286,7 @@ impl<K: PartialEq + Clone, V: Clone> WaveFlights<K, V> {
                 #[cfg(test)]
                 self.waits.fetch_add(1, Ordering::SeqCst);
                 let waiting = timing::op::phase(wait_phase);
-                let (guard, waited) = fs::caller::wait_while(&coord.changed, s, |st| {
-                    st.running
-                        .as_ref()
-                        .is_some_and(|cur| Arc::ptr_eq(cur, &running))
-                });
+                let (guard, waited) = Self::wait_for_running(&coord, s, &running, deadline);
                 s = guard;
                 waiting.stop();
                 if let Err(gone) = waited {
@@ -1241,6 +1306,17 @@ impl<K: PartialEq + Clone, V: Clone> WaveFlights<K, V> {
                     waited_for_mismatch = true;
                 }
                 continue;
+            }
+            if let Some(end) = deadline
+                && end.saturating_duration_since(Instant::now()).is_zero()
+            {
+                return Some(Self::finish_waiter(
+                    s,
+                    WaveEntry::Gone(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "workspace cold memo fill deadline expired before leading flight",
+                    )),
+                ));
             }
             let slot = Arc::new(WaveSlot {
                 key,
@@ -1456,6 +1532,10 @@ type Resident = (
     Arc<Mutex<fs::DomainCache>>,
     Option<Arc<feed::WorkspaceFeed>>,
 );
+
+/// Feeds and memos removed together by `Registry::end_resident` for drop
+/// outside every map lock.
+type EndedResident = (Vec<FeedSlot>, Vec<Arc<Mutex<fs::DomainCache>>>);
 
 /// The leader's hold on its [`ColdEntry`]: however the leader leaves —
 /// published, cancelled, or unwinding — the entry leaves the map if it is
@@ -1863,9 +1943,10 @@ fn apply_paths_unlocked_inner<'a>(
                     } else {
                         let extra = feed.diff_looked_against_memo(&mut memo, &looked);
                         if !extra.is_empty() {
+                            feed.bump_unwatched_epoch();
                             let mut merged: BTreeSet<PathBuf> = paths.into_iter().collect();
                             merged.extend(extra);
-                            if merged.len() > feed::DIRTY_CAP {
+                            if merged.len().saturating_add(kept_prefixes.len()) > feed::DIRTY_CAP {
                                 memo.feed_gen()
                                     .note_loss(feed::RescanCause::Overflow.name());
                                 let outcome = feed::Applied::Sweep(feed::RescanCause::Overflow);
@@ -2639,6 +2720,7 @@ impl Registry {
             exclusion_flights: PlaneFlights::default(),
             snapshot_samples: RwLock::new(HashMap::new()),
             floor_flights: WaveFlights::default(),
+            cold_fill_flights: WaveFlights::default(),
             base_unproven_flights: WaveFlights::default(),
             exclusion_unproven_flights: WaveFlights::default(),
             // Dead on the in-process lane; `new_shared` (the daemon) binds it.
@@ -3621,6 +3703,7 @@ impl Registry {
             feed.clear_secondary_caches();
         }
         self.floor_flights.clear_completed();
+        self.cold_fill_flights.clear_completed();
         self.base_unproven_flights.clear_completed();
         self.exclusion_unproven_flights.clear_completed();
         self.charge_floor();
@@ -5558,6 +5641,7 @@ impl Registry {
             drop(removed);
         }
         self.floor_flights.remove(workspace);
+        self.cold_fill_flights.remove(workspace);
         self.base_unproven_flights.remove(workspace);
         self.exclusion_unproven_flights.remove(workspace);
         self.snapshot_samples
@@ -5651,6 +5735,7 @@ impl Registry {
             drop(removed);
         }
         self.floor_flights.remove(workspace);
+        self.cold_fill_flights.remove(workspace);
         self.base_unproven_flights.remove(workspace);
         self.exclusion_unproven_flights.remove(workspace);
         self.snapshot_samples
@@ -5777,11 +5862,121 @@ impl Registry {
             && caches.get(workspace).is_some_and(|c| Arc::ptr_eq(c, cache))
     }
 
-    /// Whether `cache` is still the published memo for `workspace` and no
-    /// newer ring has replaced `ring` in the registry map. Used by
-    /// `WorkspaceRing::cycle_locked` under `.meridian/write.lock` so an
-    /// eviction overlapping a subscribe never primes from a dropped memo while
-    /// standalone unit-test rings not registered in `self.rings` still match.
+    fn ring_matches_prime(
+        rings: &HashMap<PathBuf, Arc<crate::ring::WorkspaceRing>>,
+        workspace: &Path,
+        ring: &crate::ring::WorkspaceRing,
+    ) -> bool {
+        if ring.is_registered() {
+            rings
+                .get(workspace)
+                .is_some_and(|r| std::ptr::eq(Arc::as_ptr(r), ring))
+        } else {
+            rings
+                .get(workspace)
+                .is_none_or(|r| std::ptr::eq(Arc::as_ptr(r), ring))
+        }
+    }
+
+    /// Borrow or cold-enter `workspace`'s resident memo only while `ring`
+    /// remains the workspace's live ring in `self.rings` (or is a standalone
+    /// unregistered unit-test ring). Atomically checks ring liveness under
+    /// `rings` → `cold_entries` before starting a cold entry and again before
+    /// publishing into `feeds`/`domain_caches` so `Registry::unregister`
+    /// racing `WorkspaceRing::prime` or `detect` never leaks a watcher or memo.
+    pub(crate) fn domain_cache_for_ring(
+        &self,
+        workspace: &Path,
+        ring: &crate::ring::WorkspaceRing,
+    ) -> Option<Arc<Mutex<fs::DomainCache>>> {
+        let _finish = fs::caller::hold();
+        let (cache, feed) = self.resident_memo_for_ring(workspace, ring)?;
+        let live_ring = {
+            let rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
+            if !Self::ring_matches_prime(&rings, workspace, ring) {
+                return None;
+            }
+            rings.get(workspace).cloned()
+        };
+        let cleanup = if let Some(feed) = &feed {
+            let applying = timing::op::phase("memo.apply");
+            let (mut memo, _, cleanup) = self
+                .apply_pending_and_lock(workspace, &cache, feed, None)
+                .unwrap_or_else(|e| {
+                    unreachable!("an unbounded memo acquisition cannot expire: {e}")
+                });
+            applying.stop();
+            Self::bind_memo_stamps(&mut memo, live_ring);
+            drop(memo);
+            cleanup
+        } else {
+            let mut memo = fs::lock_memo(&cache);
+            Self::bind_memo_stamps(&mut memo, live_ring);
+            feed::ApplyCleanup::default()
+        };
+        drop(cleanup);
+        if let Some(feed) = feed.filter(|feed| feed.detect_root_lost()) {
+            self.retire_lost_feed(workspace, &feed, &cache);
+        }
+        Some(cache)
+    }
+
+    fn resident_memo_for_ring(
+        &self,
+        workspace: &Path,
+        ring: &crate::ring::WorkspaceRing,
+    ) -> Option<Resident> {
+        loop {
+            {
+                let rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
+                if !Self::ring_matches_prime(&rings, workspace, ring) {
+                    return None;
+                }
+                if let Some(published) = self.published_memo(workspace) {
+                    return Some(published);
+                }
+            }
+            let running = {
+                let rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
+                if !Self::ring_matches_prime(&rings, workspace, ring) {
+                    return None;
+                }
+                let mut entries = self
+                    .cold_entries
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if let Some(published) = self.published_memo(workspace) {
+                    return Some(published);
+                }
+                if let Some(entry) = entries.get(workspace) {
+                    Arc::clone(entry)
+                } else {
+                    let entry = Arc::new(ColdEntry::default());
+                    entries.insert(workspace.to_path_buf(), Arc::clone(&entry));
+                    drop(entries);
+                    drop(rings);
+                    let (resident, published) = self.enter_cold_inner(
+                        Leading {
+                            registry: self,
+                            workspace,
+                            entry,
+                        },
+                        Some(ring),
+                    );
+                    return published.then_some(resident);
+                }
+            };
+            if running.wait(None).is_err() || running.unregistered() {
+                return None;
+            }
+        }
+    }
+
+    /// Whether `cache` is still the published memo for `workspace` and `ring`
+    /// is still the published ring (or a standalone unregistered test ring).
+    /// Registered production rings require an exact match in `self.rings` so
+    /// `Registry::unregister` during `WorkspaceRing::prime` never primes an
+    /// orphaned ring or leaks a watcher/memo.
     pub(crate) fn is_published_prime_pair(
         &self,
         workspace: &Path,
@@ -5793,44 +5988,67 @@ impl Registry {
             .domain_caches
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        rings
-            .get(workspace)
-            .is_none_or(|r| std::ptr::eq(Arc::as_ptr(r), ring))
+        Self::ring_matches_prime(&rings, workspace, ring)
             && caches.get(workspace).is_some_and(|c| Arc::ptr_eq(c, cache))
     }
 
-    /// Whether `ring` is still the live ring in `self.rings` (or no ring is
-    /// registered for `workspace`, as in standalone unit-test rings).
-    pub(crate) fn is_live_or_unregistered_ring(
+    /// Whether `ring` is still the live ring in `self.rings` (or a standalone
+    /// unregistered unit-test ring).
+    pub(crate) fn is_live_prime_ring(
         &self,
         workspace: &Path,
         ring: &crate::ring::WorkspaceRing,
     ) -> bool {
         let rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
-        rings
-            .get(workspace)
-            .is_none_or(|r| std::ptr::eq(Arc::as_ptr(r), ring))
+        Self::ring_matches_prime(&rings, workspace, ring)
     }
 
-    /// The workspace's currently published `(ring, memo)` pair when both maps
-    /// hold an entry — non-blocking, never leads a cold entry or mints a ring.
-    /// Lock order: `rings` → `domain_caches`.
-    pub(crate) fn published_pair(&self, workspace: &Path) -> Option<DoorPair> {
+    /// Verify under `rings` → `domain_caches` that `(ring, cache)` is still
+    /// published together, and atomically pin `ring` against eviction/reap
+    /// before releasing `rings`.
+    pub(crate) fn pin_published_pair(
+        &self,
+        workspace: &Path,
+        ring: &crate::ring::WorkspaceRing,
+        cache: &Arc<Mutex<fs::DomainCache>>,
+    ) -> bool {
         let rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
         let caches = self
             .domain_caches
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        Some((
-            Arc::clone(rings.get(workspace)?),
-            Arc::clone(caches.get(workspace)?),
-        ))
+        let matched = rings
+            .get(workspace)
+            .is_some_and(|r| std::ptr::eq(Arc::as_ptr(r), ring))
+            && caches.get(workspace).is_some_and(|c| Arc::ptr_eq(c, cache));
+        if matched {
+            ring.pin_door();
+        }
+        matched
+    }
+
+    /// The workspace's currently published `(ring, memo)` pair when both maps
+    /// hold an entry, pinning the ring against eviction under `rings` lock.
+    pub(crate) fn published_pair_pinned(
+        &self,
+        workspace: &Path,
+    ) -> Option<(crate::ring::DoorPin, Arc<Mutex<fs::DomainCache>>)> {
+        let rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
+        let caches = self
+            .domain_caches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let ring = Arc::clone(rings.get(workspace)?);
+        let cache = Arc::clone(caches.get(workspace)?);
+        ring.pin_door();
+        Some((crate::ring::DoorPin::from_pinned(ring), cache))
     }
 
     /// Resolve `(ring, memo)` as ONE published pair before a write door or run
     /// takes `.meridian/write.lock`, and fill a cold (unfilled) memo outside
-    /// the flock so nothing under `write.lock` ever leads a cold entry or
-    /// walks the corpus.
+    /// the flock through `cold_fill_flights` singleflight so concurrent cold
+    /// writers coalesce into one sweep and nothing under `write.lock` ever
+    /// leads a cold entry or walks the corpus.
     ///
     /// # Errors
     /// [`io::ErrorKind::WouldBlock`] when the memo stayed held, the workspace
@@ -5889,15 +6107,19 @@ impl Registry {
             };
             // Bind §6.3 stamps to this exact live ring and fill any cold
             // (empty) memo OUTSIDE `.meridian/write.lock` and without holding
-            // the memo mutex across the filesystem walk.
+            // the memo mutex across the filesystem walk. Passing `Duration::ZERO`
+            // when `deadline` already elapsed still lets an uncontended memo
+            // succeed immediately, but never resurrects an expired deadline to
+            // launch a fresh O(corpus) walk.
+            let lock_wait = deadline.map(|end| end.saturating_duration_since(Instant::now()));
             let unfilled = {
-                let mut memo = fs::lock_within(&cache, rem()?)?;
+                let mut memo = fs::lock_within(&cache, lock_wait)?;
                 Self::bind_memo_stamps(&mut memo, Some(Arc::clone(&ring)));
                 memo.overlay_root().is_err()
             };
             if unfilled {
-                let fill_budget = rem()?.unwrap_or(DOOR_COOKIE_TIMEOUT);
-                self.door_observation_as(workspace, &cache, fill_budget, false)?;
+                let _ = rem()?;
+                self.fill_cold_memo_within(workspace, &cache, deadline)?;
             }
             return Ok((ring, cache));
         }
@@ -5905,36 +6127,125 @@ impl Registry {
     }
 
     /// Fill a cold (unfilled) memo OUTSIDE `.meridian/write.lock` without
-    /// holding `Mutex<DomainCache>` across the corpus walk.
+    /// holding `Mutex<DomainCache>` across the corpus walk, coalescing
+    /// concurrent cold writers through `cold_fill_flights`.
     pub(crate) fn ensure_memo_filled(
         &self,
         workspace: &Path,
         cache: &Arc<Mutex<fs::DomainCache>>,
         budget: Duration,
     ) -> io::Result<()> {
+        let deadline = Instant::now() + budget;
         let unfilled = {
             let mut memo = fs::lock_within(cache, Some(budget))?;
             memo.overlay_root().is_err()
         };
         if unfilled {
-            self.door_observation_as(workspace, cache, budget, false)?;
+            self.fill_cold_memo_within(workspace, cache, Some(deadline))?;
         }
         Ok(())
     }
 
-    /// Lead the workspace's cold entry with no registry-map lock held across
-    /// its work. The watcher is armed first, unless a start already failed
-    /// (sticky). Then the memo is restored from its §6.5 checkpoint or
-    /// created empty. Both report into one feed-generation cell, so the §6.2
-    /// fence and the rescan-loss ledger stay one instrument, and arming first
-    /// makes the restore's pre-serve pass an observation with the feed behind
-    /// it.
-    ///
-    /// The publish takes the entries lock, then both maps. An `unregister` or
-    /// a budget eviction that cancelled the entry meanwhile gets nothing
-    /// published back. The borrower then keeps a private memo with no feed,
-    /// which dies with it (the in-flight holder of [`Self::domain_cache`]),
-    /// and the watcher is released outside every lock.
+    /// Coalesce an unlocked cold-memo fill through `self.cold_fill_flights` so N
+    /// concurrent write doors hitting an unfilled memo run one full-corpus
+    /// sweep instead of N parallel walks that invalidate each other, without
+    /// ever sharing `self.floor_flights` with linearizable `currency_floor_pass`
+    /// readers.
+    fn fill_cold_memo_within(
+        &self,
+        workspace: &Path,
+        cache: &Arc<Mutex<fs::DomainCache>>,
+        deadline: Option<Instant>,
+    ) -> io::Result<()> {
+        let cache_key = CacheKey(Arc::downgrade(cache));
+        let budget_now = || -> io::Result<Duration> {
+            match deadline {
+                None => Ok(DOOR_COOKIE_TIMEOUT),
+                Some(end) => {
+                    let left = end.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        Err(io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            "workspace cold memo fill budget expired",
+                        ))
+                    } else {
+                        Ok(left)
+                    }
+                }
+            }
+        };
+        let lock_wait = || deadline.map(|end| end.saturating_duration_since(Instant::now()));
+        for attempt in 0..2 {
+            match self.cold_fill_flights.enter_or_wait_within(
+                workspace,
+                cache_key.clone(),
+                "door.cold.wait",
+                deadline,
+            ) {
+                WaveEntry::Gone(e) => return Err(e),
+                WaveEntry::Adopted(_) => {
+                    let filled = {
+                        let mut memo = fs::lock_within(cache, lock_wait())?;
+                        memo.overlay_root().is_ok()
+                    };
+                    if filled {
+                        return Ok(());
+                    }
+                    let budget = budget_now()?;
+                    self.door_observation_as(workspace, cache, budget, false)?;
+                    return Ok(());
+                }
+                WaveEntry::RunDirect => {
+                    let filled = {
+                        let mut memo = fs::lock_within(cache, lock_wait())?;
+                        memo.overlay_root().is_ok()
+                    };
+                    if filled {
+                        return Ok(());
+                    }
+                    // Re-enter `cold_fill_flights` once after a failed leader so
+                    // woken waiters elect one new leader instead of fanning out
+                    // N parallel uncoalesced floor sweeps.
+                    if attempt == 0 {
+                        continue;
+                    }
+                    let budget = budget_now()?;
+                    if deadline.is_some() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            "workspace cold memo fill did not complete under consecutive leaders — retry",
+                        ));
+                    }
+                    self.door_observation_as(workspace, cache, budget, false)?;
+                    return Ok(());
+                }
+                WaveEntry::Lead(guard) => {
+                    let _finish = guard.while_waited_on();
+                    let filled = {
+                        let mut memo = fs::lock_within(cache, lock_wait())?;
+                        memo.overlay_root().ok()
+                    };
+                    if let Some(root) = filled {
+                        guard.finish(root);
+                        return Ok(());
+                    }
+                    let budget = budget_now()?;
+                    return match self.door_observation_as(workspace, cache, budget, false) {
+                        Ok(root) => {
+                            guard.finish(root);
+                            Ok(())
+                        }
+                        Err(e) => {
+                            drop(guard);
+                            Err(e)
+                        }
+                    };
+                }
+            }
+        }
+        unreachable!("loop returns on attempt 1")
+    }
+
     fn path_not_found(path: &Path) -> bool {
         matches!(
             std::fs::metadata(path),
@@ -5975,7 +6286,32 @@ impl Registry {
         }
     }
 
+    /// Lead the workspace's cold entry with no registry-map lock held across
+    /// its work. The watcher is armed first, unless a start already failed
+    /// (sticky). Then the memo is restored from its §6.5 checkpoint or
+    /// created empty. Both report into one feed-generation cell, so the §6.2
+    /// fence and the rescan-loss ledger stay one instrument, and arming first
+    /// makes the restore's pre-serve pass an observation with the feed behind
+    /// it.
+    ///
+    /// The publish takes the entries lock, then both maps. An `unregister` or
+    /// a budget eviction that cancelled the entry meanwhile gets nothing
+    /// published back. The borrower then keeps a private memo with no feed,
+    /// which dies with it (the in-flight holder of [`Self::domain_cache`]),
+    /// and the watcher is released outside every lock.
     fn enter_cold(&self, leading: Leading<'_>) -> Resident {
+        self.enter_cold_inner(leading, None).0
+    }
+
+    /// [`Self::enter_cold`], publishing only while `ring_gate` (when given)
+    /// is still the workspace's prime ring under `rings` → `cold_entries`.
+    /// The `bool` is whether this entry published its memo: `false` on a
+    /// cancelled entry, a stale ring, or a workspace found `NotFound`.
+    fn enter_cold_inner(
+        &self,
+        leading: Leading<'_>,
+        ring_gate: Option<&crate::ring::WorkspaceRing>,
+    ) -> (Resident, bool) {
         let workspace = leading.workspace;
         let cell = fs::stable::FeedGen::default();
         // Pre-check before `FeedSlot::start`: if the workspace directory is
@@ -5987,7 +6323,7 @@ impl Registry {
         if Self::path_not_found(workspace) {
             let cache = Arc::new(Mutex::new(fs::DomainCache::with_feed(cell)));
             drop(leading);
-            return (cache, None);
+            return ((cache, None), false);
         }
         let mut slot = match self.start_cold_feed(workspace, &cell) {
             ColdFeedStart::Slot(slot) => Some(slot),
@@ -5995,7 +6331,7 @@ impl Registry {
             ColdFeedStart::NotFound => {
                 let cache = Arc::new(Mutex::new(fs::DomainCache::with_feed(cell)));
                 drop(leading);
-                return (cache, None);
+                return ((cache, None), false);
             }
         };
         // A restore that discards, or finds no file, yields the empty memo
@@ -6021,12 +6357,19 @@ impl Registry {
             !matches!(slot, Some(FeedSlot::Failed(_))) && Self::path_not_found(workspace);
         let mut feed = None;
         let mut replaced = None;
+        let mut published = false;
         {
+            let rings =
+                ring_gate.map(|_| self.rings.lock().unwrap_or_else(PoisonError::into_inner));
             let entries = self
                 .cold_entries
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            if !leading.entry.cancelled() && !skip_publish_missing {
+            let ring_ok = match (ring_gate, rings.as_ref()) {
+                (Some(ring), Some(rings)) => Self::ring_matches_prime(rings, workspace, ring),
+                _ => true,
+            };
+            if !leading.entry.cancelled() && !skip_publish_missing && ring_ok {
                 let mut feeds = self.feeds.lock().unwrap_or_else(PoisonError::into_inner);
                 let mut caches = self
                     .domain_caches
@@ -6053,6 +6396,7 @@ impl Registry {
                 root_ids.insert(workspace.to_path_buf(), (Arc::clone(&cache), root_id));
                 #[cfg(unix)]
                 drop(root_ids);
+                published = true;
                 drop(mirrors);
                 drop(caches);
                 drop(feeds);
@@ -6064,6 +6408,7 @@ impl Registry {
                 }
             }
             drop(entries);
+            drop(rings);
         }
         // Release any watcher the publish did not take, outside every lock
         // as the kernel stream's release always runs, and only then wake the
@@ -6071,7 +6416,7 @@ impl Registry {
         drop(slot);
         drop(replaced);
         drop(leading);
-        (cache, feed)
+        ((cache, feed), published)
     }
 
     /// The workspace's current root at the cheapest lawful grain (merged
@@ -7153,24 +7498,39 @@ impl Registry {
             park_at(&self.pause_in_floor_sweep, &ws_root.0);
             let commit_wait = remaining.max(DOOR_SWEEP_COMMIT_MIN_BUDGET);
             let wait_started = Instant::now();
-            let mut memo = match fs::lock_within(cache, Some(commit_wait)) {
-                Ok(memo) => memo,
-                Err(e) => {
-                    floor_span.stop_as(refused);
-                    return Err(e);
-                }
+            // Hold off caller cancellation across the brief commit lock so a
+            // finished sweep is never discarded when a non-held caller (such as
+            // a non-fire run's `DeltaSink::prepare`) leaves right after the walk.
+            let committed = {
+                let _hold = fs::caller::hold();
+                let mut memo = match fs::lock_within(cache, Some(commit_wait)) {
+                    Ok(memo) => memo,
+                    Err(e) => {
+                        floor_span.stop_as(refused);
+                        return Err(e);
+                    }
+                };
+                let committed = memo.try_commit_root_sweep_deferred(output);
+                drop(memo);
+                committed
             };
             remaining = remaining.saturating_sub(wait_started.elapsed());
-            let committed = memo.try_commit_root_sweep_deferred(output);
-            drop(memo);
             match committed {
                 Ok((fs::SweepCommit::Committed(root), cleanup)) => {
                     drop(cleanup);
+                    if let Err(gone) = fs::caller::check() {
+                        floor_span.stop_as(refused);
+                        return Err(gone);
+                    }
                     floor_span.stop_as(completed);
                     return Ok(root);
                 }
                 Ok((fs::SweepCommit::Retry, cleanup)) if !remaining.is_zero() => {
                     drop(cleanup);
+                    if let Err(gone) = fs::caller::check() {
+                        floor_span.stop_as(refused);
+                        return Err(gone);
+                    }
                 }
                 Ok((fs::SweepCommit::Retry, cleanup)) => {
                     drop(cleanup);
@@ -8164,9 +8524,9 @@ impl Registry {
     /// (merkle-spec §6.4).
     fn new_ring(&self, workspace: &Path) -> Arc<crate::ring::WorkspaceRing> {
         let root = fs::WorkspaceRoot(workspace.to_path_buf());
-        Arc::new(self.residency.as_ref().map_or_else(
-            || crate::ring::WorkspaceRing::new(&root),
-            |host| crate::ring::WorkspaceRing::with_retention(&root, host.retention()),
+        Arc::new(crate::ring::WorkspaceRing::new_registered(
+            &root,
+            self.residency.as_ref().map(|host| host.retention()),
         ))
     }
 
@@ -8513,15 +8873,20 @@ impl Registry {
         // entry in `self.engines` (which `reap` would never visit once
         // `self.inner` dropped the key, and `warm_workspaces` would advertise
         // to a successor).
-        let ring = {
+        // Hold `self.rings` across `end_resident` (lock order `rings` ->
+        // `cold_entries` -> `feeds` -> `domain_caches` -> `served_mirrors`) so
+        // no concurrent `door_pair_within` can borrow the doomed memo, mint a
+        // fresh ring, and pin it between ring removal and memo removal.
+        let (ring, feed, cache) = {
             let mut rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
-            rings.remove(&key)
+            let ring = rings.remove(&key);
+            let (feed, cache) = self.end_resident(std::slice::from_ref(&key), true);
+            (ring, feed, cache)
         };
         let engine = {
             let mut engines = self.engines.write().unwrap_or_else(PoisonError::into_inner);
             engines.remove(&key)
         };
-        let (feed, cache) = self.end_resident(std::slice::from_ref(&key), true);
         for memo in &cache {
             memo.lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -8590,6 +8955,7 @@ impl Registry {
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&key);
         self.floor_flights.remove(&key);
+        self.cold_fill_flights.remove(&key);
         self.base_unproven_flights.remove(&key);
         self.exclusion_unproven_flights.remove(&key);
         // Kernel-stream release (the feed's Drop) and corpus drops run outside
@@ -8671,44 +9037,42 @@ impl Registry {
             }
         }
         let mut demoted: BTreeSet<PathBuf> = BTreeSet::new();
-        let candidates: Vec<PathBuf> = {
+        let (candidates, removed_stale, live_stale) = {
             let map = self.inner.write().unwrap_or_else(PoisonError::into_inner);
             let mut rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
             let candidates: Vec<PathBuf> = map
                 .iter()
                 .filter(|(key, slot)| {
                     slot.last_use() <= cutoff
-                        && !rings.get(*key).is_some_and(|ring| ring.has_subscribers())
+                        && !rings
+                            .get(*key)
+                            .is_some_and(|ring| ring.is_eviction_pinned())
                 })
                 .map(|(key, _)| key.clone())
                 .collect();
+            let mut removed_rings: HashMap<PathBuf, Arc<crate::ring::WorkspaceRing>> =
+                HashMap::new();
             for key in &candidates {
                 // Ring dies inside the same critical section its exemption was
                 // decided in — a later `sub` gets a fresh epoch, never an
                 // orphaned ring a concurrent claim is riding.
-                if rings.remove(key).is_some() {
+                if let Some(ring) = rings.remove(key) {
                     demoted.insert(key.clone());
+                    removed_rings.insert(key.clone(), ring);
                 }
             }
-            candidates
-        };
-        if !candidates.is_empty() {
-            let mut removed_engines = Vec::new();
-            {
-                let mut engines = self.engines.write().unwrap_or_else(PoisonError::into_inner);
-                for key in &candidates {
-                    if let Some(engine) = engines.remove(key) {
-                        demoted.insert(key.clone());
-                        removed_engines.push(engine);
-                    }
-                }
-            }
-            drop(removed_engines);
-            // The resident memo SURVIVES the horizon under a live feed — the
-            // §6.4 point: memo + dirty set make the re-warm O(dirty). With no
-            // live feed there is no gap coverage, so the memo dies here as it
-            // did before the feed existed.
-            let stale: Vec<Arc<Mutex<fs::DomainCache>>> = {
+            // Hold `self.rings` across non-live-feed memo removal (lock order
+            // `rings` -> `feeds` -> `domain_caches` -> `served_mirrors` ->
+            // `memo_root_ids`) so no concurrent `door_pair_within` can mint
+            // and pin a fresh ring onto a doomed memo. The resident memo SURVIVES the horizon under a
+            // live feed (§6.4); for survivors, record the removed ring's
+            // identity so we only unbind stamps still belonging to that ring.
+            let mut removed_stale: Vec<Arc<Mutex<fs::DomainCache>>> = Vec::new();
+            let mut live_stale: Vec<(
+                Arc<crate::ring::WorkspaceRing>,
+                Arc<Mutex<fs::DomainCache>>,
+            )> = Vec::new();
+            if !candidates.is_empty() {
                 let feeds = self.feeds.lock().unwrap_or_else(PoisonError::into_inner);
                 let mut caches = self
                     .domain_caches
@@ -8723,10 +9087,12 @@ impl Registry {
                     .memo_root_ids
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
-                let mut stale = Vec::new();
                 for key in &candidates {
                     if matches!(feeds.get(key), Some(FeedSlot::Live(_))) {
-                        stale.extend(caches.get(key).map(Arc::clone));
+                        if let (Some(ring), Some(cache)) = (removed_rings.get(key), caches.get(key))
+                        {
+                            live_stale.push((Arc::clone(ring), Arc::clone(cache)));
+                        }
                         continue;
                     }
                     if let Some(cache) = caches.remove(key) {
@@ -8734,23 +9100,41 @@ impl Registry {
                         #[cfg(unix)]
                         root_ids.remove(key);
                         demoted.insert(key.clone());
-                        stale.push(cache);
+                        removed_stale.push(cache);
                     }
                 }
-                stale
-            };
-            // Every candidate memo's §6.3 stamp plane names the ring this
-            // sweep just killed, and its clock closure OWNS that ring.
-            // Unbind them all — the survivor in the map, and the removed one
-            // an in-flight holder may still borrow privately — so no stamp
-            // answers across the reap and the dead ring drops with its
-            // closure. Outside the map locks: no path takes a memo lock
-            // while holding one (the patched_cache discipline).
-            for cache in stale {
+            }
+            (candidates, removed_stale, live_stale)
+        };
+        if !candidates.is_empty() {
+            let mut removed_engines = Vec::new();
+            {
+                let mut engines = self.engines.write().unwrap_or_else(PoisonError::into_inner);
+                for key in &candidates {
+                    if let Some(engine) = engines.remove(key) {
+                        demoted.insert(key.clone());
+                        removed_engines.push(engine);
+                    }
+                }
+            }
+            drop(removed_engines);
+            // Every removed memo's §6.3 stamp plane names the ring this sweep
+            // just killed, and no caller can rebind a removed memo. Outside
+            // the map locks: no path takes a memo lock while holding one.
+            for cache in removed_stale {
                 cache
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .unbind_stamps();
+            }
+            // For live-feed survivors, only unbind if stamps still point at
+            // the ring this sweep removed; a concurrent `door_pair_within` may
+            // already have minted and bound a newer ring R2.
+            for (removed_ring, cache) in live_stale {
+                let mut memo = cache.lock().unwrap_or_else(PoisonError::into_inner);
+                if memo.stamp_instance() == Some(removed_ring.instance_str()) {
+                    memo.unbind_stamps();
+                }
             }
             // The sql handle rides the same horizon; the FILE stays (its pin
             // is content-derived, re-warm re-compares before serving).
@@ -8793,7 +9177,10 @@ impl Registry {
                 if left == 0 {
                     break;
                 }
-                if rings.get(&key).is_some_and(|ring| ring.has_subscribers()) {
+                if rings
+                    .get(&key)
+                    .is_some_and(|ring| ring.is_eviction_pinned())
+                {
                     continue;
                 }
                 left = left.saturating_sub(estimated);
@@ -8879,11 +9266,13 @@ impl Registry {
         }
         let mut over = total - max_resident_bytes;
         self.save_eviction_candidates(&resident, over);
-        // Decide + ring removal in ONE critical section, the reap's own
-        // discipline (`inner` EXCLUSIVE, then `rings`): an adopter cannot
-        // stamp `last_use` mid-decision, and a sub claim cannot land
-        // between the exemption check and the ring's death.
-        let victims: Vec<PathBuf> = {
+        // Decide + ring removal + `end_resident` in ONE critical section
+        // (`inner` EXCLUSIVE -> `rings` -> `cold_entries` -> `feeds` ->
+        // `domain_caches` -> `served_mirrors`): an adopter cannot stamp
+        // `last_use` mid-decision, a sub claim or DoorPin cannot land between
+        // the exemption check and the ring's death, and no concurrent
+        // `door_pair_within` can mint and pin a fresh ring onto a doomed memo.
+        let (victims, feeds, caches) = {
             let map = self.inner.write().unwrap_or_else(PoisonError::into_inner);
             let mut rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
             // LRU order. A warm engine with no registration has no clock
@@ -8894,7 +9283,10 @@ impl Registry {
                 if over == 0 {
                     break;
                 }
-                if rings.get(&key).is_some_and(|ring| ring.has_subscribers()) {
+                if rings
+                    .get(&key)
+                    .is_some_and(|ring| ring.is_eviction_pinned())
+                {
                     continue;
                 }
                 rings.remove(&key);
@@ -8908,10 +9300,15 @@ impl Registry {
                      estimated bytes over)"
                 );
             }
-            victims
+            let (feeds, caches) = if victims.is_empty() {
+                (Vec::new(), Vec::new())
+            } else {
+                self.end_resident(&victims, false)
+            };
+            (victims, feeds, caches)
         };
         if !victims.is_empty() {
-            self.evict(&victims, false);
+            self.evict_with_resident(&victims, feeds, caches, false);
         }
         victims
     }
@@ -8938,7 +9335,8 @@ impl Registry {
             if over == 0 {
                 break;
             }
-            let Some(victim) = self.floor_victim(&victims) else {
+            let Some((victim, (feeds, caches))) = self.floor_victim_and_end_resident(&victims)
+            else {
                 timing::say!(
                     "registry: the residency floor ({} bytes) cannot be met — every remaining \
                      warm workspace holds a live sub cursor ({over} bytes over the limit)",
@@ -8946,32 +9344,18 @@ impl Registry {
                 );
                 break;
             };
-            // Test-only: park here when the gate is armed (see the field
-            // docs).
-            #[cfg(test)]
-            {
-                let gate = self
-                    .pause_before_floor_eviction
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .take();
-                if let Some((arrived, release)) = gate {
-                    let _ = arrived.send(());
-                    let _ = release.recv();
-                }
-            }
-            self.evict(std::slice::from_ref(&victim), true);
+            self.evict_with_resident(std::slice::from_ref(&victim), feeds, caches, true);
             victims.push(victim);
         }
         victims
     }
 
-    /// The next workspace [`Self::reap_to_floor`] evicts, its ring already
-    /// removed: the least recently used one holding an engine or a memo,
-    /// with no live sub cursor and not in `done`. Saved first, then decided
-    /// under the budget sweep's own critical section (`inner` exclusive, then
-    /// `rings`), so a sub claim landing in the window keeps its workspace.
-    fn floor_victim(&self, done: &[PathBuf]) -> Option<PathBuf> {
+    /// The next workspace [`Self::reap_to_floor`] evicts, its ring, feed and
+    /// memo already removed atomically under `inner` exclusive -> `rings` ->
+    /// `cold_entries` -> `feeds` -> `domain_caches` -> `served_mirrors`: the
+    /// least recently used one holding an engine or a memo, with no live sub
+    /// cursor or active write-door pin and not in `done`.
+    fn floor_victim_and_end_resident(&self, done: &[PathBuf]) -> Option<(PathBuf, EndedResident)> {
         // Candidates OUTSIDE the map guards, each map locked alone: a
         // workspace that warms meanwhile is the next sweep's.
         let mut warm: Vec<PathBuf> = self
@@ -8997,7 +9381,11 @@ impl Registry {
              rings: &HashMap<PathBuf, Arc<crate::ring::WorkspaceRing>>| {
                 warm.sort_by_key(|key| map.get(key).map_or(0, Slot::last_use));
                 warm.iter()
-                    .find(|key| !rings.get(*key).is_some_and(|ring| ring.has_subscribers()))
+                    .find(|key| {
+                        !rings
+                            .get(*key)
+                            .is_some_and(|ring| ring.is_eviction_pinned())
+                    })
                     .cloned()
             };
         let saved = {
@@ -9011,11 +9399,34 @@ impl Registry {
                 saved.display()
             );
         }
+        // Test-only: park here when the gate is armed (before ring/feed/memo
+        // leave the maps so a concurrent census still sees the victim live).
+        #[cfg(test)]
+        {
+            let gate = self
+                .pause_before_floor_eviction
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some((arrived, release)) = gate {
+                let _ = arrived.send(());
+                let _ = release.recv();
+            }
+        }
         let map = self.inner.write().unwrap_or_else(PoisonError::into_inner);
         let mut rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
         let victim = oldest(&mut warm, &map, &rings)?;
         rings.remove(&victim);
-        Some(victim)
+        let (feeds, caches) = self.end_resident(std::slice::from_ref(&victim), false);
+        drop(rings);
+        drop(map);
+        Some((victim, (feeds, caches)))
+    }
+
+    #[cfg(test)]
+    fn floor_victim(&self, done: &[PathBuf]) -> Option<PathBuf> {
+        self.floor_victim_and_end_resident(done)
+            .map(|(victim, _)| victim)
     }
 
     /// End `workspaces`' feeds and memos — `unregister` (`unregistered`) and
@@ -9023,11 +9434,7 @@ impl Registry {
     /// cancelled under the entries lock its publish takes, so it publishes
     /// nothing back; feed and memo leave together under one hold of both
     /// maps. The caller drops what this returns outside every lock.
-    fn end_resident(
-        &self,
-        workspaces: &[PathBuf],
-        unregistered: bool,
-    ) -> (Vec<FeedSlot>, Vec<Arc<Mutex<fs::DomainCache>>>) {
+    fn end_resident(&self, workspaces: &[PathBuf], unregistered: bool) -> EndedResident {
         let entries = self
             .cold_entries
             .lock()
@@ -9068,11 +9475,24 @@ impl Registry {
         )
     }
 
-    /// The total eviction of `victims`, whose rings the caller removed under
-    /// its decision: engine, feed, memo (stamps unbound), sql handle, module
-    /// cache and pre-warm signature all drop; the registration survives.
-    /// Re-censuses the host floor, alone when `alone` ([`Self::census`]).
+    #[cfg(test)]
     fn evict(&self, victims: &[PathBuf], alone: bool) {
+        let (feeds, caches) = self.end_resident(victims, false);
+        self.evict_with_resident(victims, feeds, caches, alone);
+    }
+
+    /// The total eviction of `victims`, whose rings, feeds, and memos the
+    /// caller already removed atomically under `rings` -> `end_resident`:
+    /// engine, feed, memo (stamps unbound), sql handle, module cache and
+    /// pre-warm signature all drop; the registration survives. Re-censuses
+    /// the host floor, alone when `alone` ([`Self::census`]).
+    fn evict_with_resident(
+        &self,
+        victims: &[PathBuf],
+        feeds: Vec<FeedSlot>,
+        caches: Vec<Arc<Mutex<fs::DomainCache>>>,
+        alone: bool,
+    ) {
         let removed_engines: Vec<_> = {
             let mut engines = self.engines.write().unwrap_or_else(PoisonError::into_inner);
             victims
@@ -9081,11 +9501,11 @@ impl Registry {
                 .collect()
         };
         drop(removed_engines);
-        // Feed and memo leave their maps under the locks and die OUTSIDE
-        // them: the feed's Drop releases a kernel stream, and unbinding a
-        // memo's stamps takes the memo lock — no path takes a memo lock
-        // while holding a map lock (the patched_cache discipline).
-        let (feeds, caches) = self.end_resident(victims, false);
+        // Feed and memo already left their maps under `rings` -> `end_resident`
+        // and die OUTSIDE every map lock: the feed's Drop releases a kernel
+        // stream, and unbinding a memo's stamps takes the memo lock — no path
+        // takes a memo lock while holding a map lock (the patched_cache
+        // discipline).
         for cache in &caches {
             // The stamp plane names the ring this sweep killed, and an
             // in-flight holder may still borrow the memo privately: no
@@ -9139,6 +9559,7 @@ impl Registry {
         }
         for key in victims {
             self.floor_flights.remove(key);
+            self.cold_fill_flights.remove(key);
             self.base_unproven_flights.remove(key);
             self.exclusion_unproven_flights.remove(key);
         }
@@ -16332,6 +16753,168 @@ mod engine_tests {
                 .0,
             disk,
             "next refresh must observe the reverted D bytes"
+        );
+    }
+
+    /// Card `scope-widening-sweep-drops-new-file`: on a fully watched tree
+    /// where `meridian/domain.md` initially ignores `d/**` and `d/` exists,
+    /// widening the scope, parking the sweep after its walk, writing `d/new.md`,
+    /// calling `vouched_quiet` once (which consumes `d/new.md` under `old_scope`),
+    /// and releasing the sweep must NOT vouch a tree missing `d/new.md`.
+    #[test]
+    fn scope_widening_sweep_does_not_drop_new_file_consumed_by_vouched_quiet() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        fs::create_dir_all(ws.join("d")).unwrap();
+        fs::create_dir_all(ws.join("meridian")).unwrap();
+        fs::write(ws.join("a.md"), "# A\n").unwrap();
+        fs::write(
+            ws.join("meridian/domain.md"),
+            "---\nignore:\n  - \"d/**\"\n---\n",
+        )
+        .unwrap();
+
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        let reg = Arc::new(Registry::new(
+            StateStore::new(dir.path().join("state.json")),
+            dir.path().join("cache"),
+            Vec::new(),
+        ));
+        reg.register(&canonical);
+        let ws_root = ::fs::WorkspaceRoot(canonical.clone());
+
+        let (before_root, _) = reg
+            .currency_refresh(&canonical, DOOR_COOKIE_TIMEOUT)
+            .unwrap();
+        let feed = reg.live_feed(&canonical).expect("live feed");
+        assert!(reg.vouched_quiet(&canonical, &before_root));
+
+        // Widen the scope to admit `d/**` and park the floor sweep after its walk.
+        fs::write(
+            canonical.join("meridian/domain.md"),
+            "---\nignore: []\n---\n",
+        )
+        .unwrap();
+        assert_eq!(
+            feed.cookie_barrier(&canonical, DOOR_COOKIE_TIMEOUT),
+            feed::CookieOutcome::Seen
+        );
+
+        let (arrived_tx, arrived) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        *reg.pause_in_floor_sweep.lock().unwrap() =
+            Some((canonical.clone(), arrived_tx, release_rx));
+        let (r, w) = (Arc::clone(&reg), canonical.clone());
+        let sweep =
+            std::thread::spawn(move || r.currency_refresh(&w, DOOR_COOKIE_TIMEOUT).unwrap());
+        arrived
+            .recv_timeout(Duration::from_secs(5))
+            .expect("scope-widening sweep parked after walk");
+
+        // Write `d/new.md` while the sweep is parked, then consume its event
+        // through `vouched_quiet` (which runs `set_overlay_leaf` under old_scope).
+        fs::write(canonical.join("d/new.md"), "# New\n").unwrap();
+        assert_eq!(
+            feed.cookie_barrier(&canonical, DOOR_COOKIE_TIMEOUT),
+            feed::CookieOutcome::Seen
+        );
+        let _ = reg.vouched_quiet(&canonical, &before_root);
+
+        release.send(()).unwrap();
+        let (committed_root, _) = sweep.join().unwrap();
+
+        let disk = ::fs::domain_snapshot(&ws_root).unwrap().1;
+        assert!(
+            !reg.vouched_quiet(&canonical, &committed_root),
+            "scope-widening sweep must not vouch a tree missing d/new.md as Trusted"
+        );
+        assert_eq!(
+            reg.currency_refresh(&canonical, DOOR_COOKIE_TIMEOUT)
+                .unwrap()
+                .0,
+            disk,
+            "next vouched root must equal fresh walk including d/new.md"
+        );
+    }
+
+    /// Delete counterpart of `scope-widening-sweep-drops-new-file`: a file
+    /// under `d/` walked by a scope-widening sweep and deleted while the sweep
+    /// is parked, with its removal consumed by `vouched_quiet` under `old_scope`
+    /// (`remove_overlay_leaf`), must NOT be resurrected as `Trusted`.
+    #[test]
+    fn scope_widening_sweep_does_not_resurrect_deleted_file_consumed_by_vouched_quiet() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        fs::create_dir_all(ws.join("d")).unwrap();
+        fs::create_dir_all(ws.join("meridian")).unwrap();
+        fs::write(ws.join("a.md"), "# A\n").unwrap();
+        fs::write(ws.join("d/gone.md"), "# Gone\n").unwrap();
+        fs::write(
+            ws.join("meridian/domain.md"),
+            "---\nignore:\n  - \"d/**\"\n---\n",
+        )
+        .unwrap();
+
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        let reg = Arc::new(Registry::new(
+            StateStore::new(dir.path().join("state.json")),
+            dir.path().join("cache"),
+            Vec::new(),
+        ));
+        reg.register(&canonical);
+        let ws_root = ::fs::WorkspaceRoot(canonical.clone());
+
+        let (before_root, _) = reg
+            .currency_refresh(&canonical, DOOR_COOKIE_TIMEOUT)
+            .unwrap();
+        let feed = reg.live_feed(&canonical).expect("live feed");
+        assert!(reg.vouched_quiet(&canonical, &before_root));
+
+        // Widen the scope to admit `d/**` and park the sweep after it walked `d/gone.md`.
+        fs::write(
+            canonical.join("meridian/domain.md"),
+            "---\nignore: []\n---\n",
+        )
+        .unwrap();
+        assert_eq!(
+            feed.cookie_barrier(&canonical, DOOR_COOKIE_TIMEOUT),
+            feed::CookieOutcome::Seen
+        );
+
+        let (arrived_tx, arrived) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        *reg.pause_in_floor_sweep.lock().unwrap() =
+            Some((canonical.clone(), arrived_tx, release_rx));
+        let (r, w) = (Arc::clone(&reg), canonical.clone());
+        let sweep =
+            std::thread::spawn(move || r.currency_refresh(&w, DOOR_COOKIE_TIMEOUT).unwrap());
+        arrived
+            .recv_timeout(Duration::from_secs(5))
+            .expect("scope-widening sweep parked after walking d/gone.md");
+
+        // Delete `d/gone.md` while the sweep is parked, then consume its removal
+        // through `vouched_quiet` (`remove_overlay_leaf` under old_scope).
+        fs::remove_file(canonical.join("d/gone.md")).unwrap();
+        assert_eq!(
+            feed.cookie_barrier(&canonical, DOOR_COOKIE_TIMEOUT),
+            feed::CookieOutcome::Seen
+        );
+        let _ = reg.vouched_quiet(&canonical, &before_root);
+
+        release.send(()).unwrap();
+        let (committed_root, _) = sweep.join().unwrap();
+
+        let disk = ::fs::domain_snapshot(&ws_root).unwrap().1;
+        assert!(
+            !reg.vouched_quiet(&canonical, &committed_root),
+            "scope-widening sweep must not vouch a tree resurrecting deleted d/gone.md as Trusted"
+        );
+        assert_eq!(
+            reg.currency_refresh(&canonical, DOOR_COOKIE_TIMEOUT)
+                .unwrap()
+                .0,
+            disk,
+            "next vouched root must equal fresh walk without d/gone.md"
         );
     }
 
