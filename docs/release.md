@@ -330,11 +330,12 @@ The last line is an error raised inside the downloaded `json` extension.
 binary carries a second C++ runtime, and it must not be pinned.
 
 **The darwin SDK tarball.** Apple's SDK is not redistributable, so it never
-enters this repo or the package registry, which anyone can read. The lane reads
-a tarball of the SDK's `.tbd` stubs and libc++ headers from the runner's
-`/ci-cache/macos-sdk/` and checks it against `MACOS_SDK_SHA256` in
-`tag-darwin-arm64.yaml`. To make it, on any mac with Xcode or the Command Line
-Tools:
+enters this repo or the package registry. It lives in the private repo
+`caoer115/macos-sdk-stubs` (no mirror). The lane fetches it with the
+`forgejo_clone_token` secret from `MACOS_SDK_URL`, a file at a pinned commit,
+into the runner's `/ci-cache/macos-sdk/` when absent, and checks it against
+`MACOS_SDK_SHA256` in `tag-darwin-arm64.yaml` on every run. To make it, on any
+mac with Xcode or the Command Line Tools:
 
 ```sh
 sdk="$(cd "$(xcrun --sdk macosx --show-sdk-path)" && pwd -P)"
@@ -346,10 +347,9 @@ cd "$(dirname "$sdk")" && find "$(basename "$sdk")" \
     -s ",^$(basename "$sdk"),MacOSX.sdk," -T - -czf "$HOME/MacOSX${ver}-tbd-cxx.tar.gz"
 ```
 
-Copy it to the runner as `/var/cache/ci/macos-sdk/MacOSX<ver>-tbd-cxx.tar.gz`
-(the host side of `/ci-cache`). A new tarball changes the bytes the lane links
-against, so set `MACOS_SDK_TARBALL` and `MACOS_SDK_SHA256` to it in the same
-commit. Since SDK 26, CoreFoundation's stubs name `arm64e` alone; zig accepts
+Commit it to `caoer115/macos-sdk-stubs`. A new tarball changes the bytes the
+lane links against, so set `MACOS_SDK_TARBALL`, `MACOS_SDK_URL` (its file name
+and that repo's commit) and `MACOS_SDK_SHA256` to it in the same commit. Since SDK 26, CoreFoundation's stubs name `arm64e` alone; zig accepts
 them for an `arm64` link from 0.16, which is the lane's zig floor.
 
 - **No publish before the verdict.** `ci.yaml` runs on `refs/tags/v*`, and every

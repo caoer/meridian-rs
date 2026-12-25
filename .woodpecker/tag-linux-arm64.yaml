@@ -31,8 +31,11 @@ when:
 depends_on:
   - ci
 
+# The bm build pool slots ci.yaml runs on (see its `labels`).
 labels:
-  hostname: workstation-nyc-2
+  pool: bm
+  lane: build
+  cpu: modern
 
 clone:
   - name: git
@@ -53,8 +56,9 @@ steps:
     pull: false
     environment:
       CARGO_HOME: /ci-cache/meridian-rs/cargo
-      # workstation-nyc-2 has 16c / 58.8 GiB (cap=2 -> max 12 cc1plus ~18 GiB).
-      CARGO_BUILD_JOBS: "6"
+      # ci.yaml's build_jobs: a bm pool slot has 11.7-16 GiB, and 4 jobs bound the
+      # cc1plus instances (~1.5 GB each) and the link inside it.
+      CARGO_BUILD_JOBS: "4"
       CARGO_INCREMENTAL: "0"
       CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
       CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
