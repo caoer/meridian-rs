@@ -177,6 +177,20 @@ impl WriteCacheHandle<'_> {
         Ok(())
     }
 
+    /// Refuse a stale `if_root` before preparation, off the flock. The memo's
+    /// last root can be behind the disk, so a mismatch refuses only once the
+    /// memo has been refreshed. The hold is what judges the guard.
+    fn refuse_stale_root(&self, guards: Guards<'_>) -> Result<(), Box<ErrorBody>> {
+        let stale = |door: &Self| {
+            peek_chain_head(door).map_or(Ok(()), |head| world_guard(guards.if_root, &head))
+        };
+        if guards.if_root.is_none() || stale(self).is_ok() {
+            return Ok(());
+        }
+        self.refresh(guards)?;
+        stale(self)
+    }
+
     /// The one memo hold a commit runs in (merkle-spec §6.1): bounded, with
     /// pending events applied, the live bytes of `targets` compared, and
     /// every guard checked. The caller renames and overlays before it lets
@@ -1371,11 +1385,7 @@ fn splice_commit_only_lock(
         // Non-blocking fast-fail for a stale `if_root` on daemon doors
         // (preserves §5.1 order before target resolution without acquiring
         // the tree flock).
-        if let Some(expected) = args.if_root.as_ref()
-            && let Some(head) = peek_chain_head(door)
-        {
-            world_guard(Some(expected), &head)?;
-        }
+        door.refuse_stale_root(guards)?;
 
         let doc = load_doc(root, &args.path).map_err(with_guard_precedence)?;
         preflight_receipt_anchor(root, args.receipt.as_ref()).map_err(with_guard_precedence)?;
@@ -3536,11 +3546,7 @@ pub fn create_with_cache(
     };
 
     // Non-blocking fast-fail for a stale `if_root` on daemon doors before prep.
-    if let Some(expected) = args.if_root.as_ref()
-        && let Some(head) = peek_chain_head(&door)
-    {
-        world_guard(Some(expected), &head)?;
-    }
+    door.refuse_stale_root(guards)?;
 
     // The payload IS the candidate document here, so `strip_fp` over the whole
     // body runs at document grain — the same grammar `strip_fp_candidate`
@@ -3570,11 +3576,7 @@ pub fn create_with_cache(
     for attempt in 0..=MAX_MW_RETRIES {
         let armed_law = crate::armed_disk::resolve_at(root, &args.path.0);
 
-        if let Some(expected) = args.if_root.as_ref()
-            && let Some(head) = peek_chain_head(&door)
-        {
-            world_guard(Some(expected), &head)?;
-        }
+        door.refuse_stale_root(guards)?;
 
         // The middleware door on the birth (armed-plane Part A2): self
         // transforms land IN the born bytes — one receipt, no unstamped birth —
@@ -4017,6 +4019,15 @@ pub fn remove_with_guard(
     }
 
     let mut memo = door.hold(root, guards, &[&args.path])?;
+    // The hold may have waited for the memo, and the flock stops no editor:
+    // the unlink takes only the bytes the checks above were judged on.
+    let live = load_doc(root, &args.path)?;
+    if live.raw != before_doc.raw {
+        return Err(cas_mismatch(
+            if_file_rev,
+            &NodeRev(live.root.node_rev.0.clone()),
+        ));
+    }
     fs::remove_file(root, fs_path).map_err(|e| io_to_wire(&e))?;
     // Death lands through the overlay, never a second observe.
     overlay_unlinked(&mut memo, &args.path.0)?;
@@ -4231,16 +4242,11 @@ pub fn lock_write_with_cache(
     preflight_guard_grammar(args.if_root.as_ref(), &[])?;
 
     let door = door_cache(root, supplied);
-    if let Some(expected) = args.if_root.as_ref()
-        && let Some(head) = peek_chain_head(&door)
-    {
-        world_guard(Some(expected), &head)?;
-    }
-
     let guards = Guards {
         if_root: args.if_root.as_ref(),
         premises: &[],
     };
+    door.refuse_stale_root(guards)?;
     let with_world_precedence = |err: Box<ErrorBody>| -> Box<ErrorBody> {
         if let Err(wider) = check_guards_precedence(root, &door, guards) {
             return wider;
