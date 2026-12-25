@@ -5848,8 +5848,25 @@ pub fn stage_replace(
     expected: &[u8],
     candidate: &model::CandidateDocument,
 ) -> io::Result<StagedReplace> {
-    let dst = root.0.join(rel_path);
-    let staged = stage_file(&dst, candidate.raw().as_bytes())?;
+    stage_replace_bytes(root, rel_path, expected, candidate.raw().as_bytes())
+}
+
+/// [`stage_replace`] for a reference carrier that is not a corpus member (a
+/// `.canvas`): there is no [`model::CandidateDocument`] to seal and no
+/// stored-form guard to run — the caller owns what the bytes mean. It is
+/// deliberately not a general "write any bytes" door: a markdown page written
+/// through here would bypass the guards every markdown write path exists to
+/// run.
+///
+/// # Errors
+/// Any I/O failure at tmp-write or fsync.
+pub fn stage_replace_bytes(
+    root: &WorkspaceRoot,
+    rel_path: &Path,
+    expected: &[u8],
+    bytes: &[u8],
+) -> io::Result<StagedReplace> {
+    let staged = stage_file(&root.0.join(rel_path), bytes)?;
     Ok(StagedReplace {
         file: Some(staged),
         expected: expected.to_vec(),
@@ -5857,6 +5874,15 @@ pub fn stage_replace(
 }
 
 impl StagedReplace {
+    /// Whether the destination still holds the pre-image. [`Self::commit`] asks
+    /// again; a caller landing several files asks for all of them first.
+    #[must_use]
+    pub fn is_current(&self) -> bool {
+        self.file
+            .as_ref()
+            .is_some_and(|staged| fs::read(&staged.dst).is_ok_and(|live| live == self.expected))
+    }
+
     /// Verify the live destination still holds the pre-image loaded before the
     /// commit lock, then atomically rename and fsync the parent directory.
     ///
@@ -5968,16 +5994,12 @@ impl Drop for StagedCreate {
     }
 }
 
-/// Overwrite one existing NON-DOCUMENT file's whole bytes, atomically — the
-/// same tmp+fsync+rename discipline [`replace_file`] takes, for a file that has
-/// no document to gate.
-///
-/// The `.canvas` carrier is the one taker (`move.md` §4 class 5): it is not a
-/// corpus member, so there is no [`model::CandidateDocument`] to seal and no
-/// stored-form guard to run — the caller owns what the bytes mean, and this
-/// only lands them. It is deliberately not a general "write any bytes" door: a
-/// markdown page written through here would bypass the guards every markdown
-/// write path exists to run.
+/// Overwrite one existing file's whole bytes, atomically — the same
+/// tmp+fsync+rename discipline [`replace_file`] takes, for bytes with no
+/// document to gate and no pre-image to compare: a write door putting back,
+/// under its own lock, what it had replaced. It is deliberately not a general
+/// "write any bytes" door: a markdown page written through here would bypass
+/// the guards every markdown write path exists to run.
 ///
 /// # Errors
 /// Any I/O failure at tmp-write, fsync, or rename.

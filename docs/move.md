@@ -259,8 +259,9 @@ After four plans the door refuses `workspace_busy` with nothing moved. A lock
 another writer holds is waited on for at most 5 s, then `workspace_busy`.
 
 A `.canvas` is no cooperating writer's file, so the lock orders nothing about
-one: a canvas created after the plan's walk is not seen, and a rewritten one is
-compared with its planned bytes before anything lands.
+one: a canvas created after the plan's walk is not seen. Every rewritten canvas
+is compared with its planned bytes before anything lands, and again, like a
+page, as it is replaced (§9).
 
 The in-process consequences are stated, not hidden: there is no seq sink, so
 no Delta is minted and `changes_seq` does not move (the fingerprint does —
@@ -281,8 +282,8 @@ some pages rewritten; the re-run rewrites the rest. Multi-file atomicity is
 absent, as `wire §6.5` says of every multi-file write, and a rename-first order
 would have left the origin gone with no command that converges.
 
-Each rewritten page is compared with the bytes its plan indexed immediately
-before it is replaced. A page some writer outside the lock changed in that
+Each rewritten page and canvas is compared with the bytes its plan indexed
+immediately before it is replaced. A file some writer outside the lock changed in that
 moment is not overwritten: when nothing has landed yet the door plans again;
 when some pages have, it refuses, says how many, and the same command run again
 converges as above.

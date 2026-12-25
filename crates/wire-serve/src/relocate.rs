@@ -77,15 +77,23 @@ pub fn relocate(
     root: &fs::WorkspaceRoot,
     args: &RelocateArgs,
 ) -> Result<RelocateOutcome, Box<ErrorBody>> {
-    relocate_inner(root, args, |_| {})
+    relocate_inner(root, args, &mut |_| {})
 }
 
-/// [`relocate`], calling `before_lock` with the attempt's number after its plan
-/// is made and staged and before the write lock is taken.
+/// The moments another writer can land in, which the tests stand at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// A plan is made and staged; the write lock is not taken yet.
+    Planned,
+    /// Under the lock, the plan is current and nothing has landed.
+    Landing,
+}
+
+/// [`relocate`], calling `at` at every [`Step`].
 fn relocate_inner(
     root: &fs::WorkspaceRoot,
     args: &RelocateArgs,
-    mut before_lock: impl FnMut(usize),
+    at: &mut dyn FnMut(Step),
 ) -> Result<RelocateOutcome, Box<ErrorBody>> {
     let ops = Operands::admit(root, args)?;
     let spec = MoveSpec {
@@ -106,7 +114,7 @@ fn relocate_inner(
     }
 
     let mut world = World::new();
-    for attempt in 0..MAX_MOVE_ATTEMPTS {
+    for _ in 0..MAX_MOVE_ATTEMPTS {
         world.settle(root)?;
         let canvases = canvas_carriers(root, &world.cache.kept_listings(root))?;
         let planning = timing::phase("move.plan");
@@ -116,11 +124,11 @@ fn relocate_inner(
         }
         let staged = Staged::of(root, &prepared.plan, &world.at.docs, &canvases)?;
         planning.stop();
-        before_lock(attempt);
+        at(Step::Planned);
 
         let flock = acquire_write_lock_within(root, LOCK_WAIT)?;
         ops.check()?;
-        let landed = land(root, &ops, &spec, &mut world, &mut prepared, staged)?;
+        let landed = land(root, &ops, &spec, &mut world, &mut prepared, staged, at)?;
         drop(flock);
         let Some(landed) = landed else { continue };
 
@@ -360,9 +368,9 @@ impl World {
 /// staged files.
 struct Staged {
     pages: Vec<(String, fs::StagedReplace)>,
-    /// `(path, the bytes planned over, the bytes to land)`. A canvas carries no
-    /// document to seal: its bytes land raw (`move.md` §4 class 5).
-    canvases: Vec<(String, Vec<u8>, String)>,
+    /// A canvas carries no document to seal: its bytes land raw (`move.md` §4
+    /// class 5).
+    canvases: Vec<(String, fs::StagedReplace)>,
 }
 
 impl Staged {
@@ -387,11 +395,14 @@ impl Staged {
                         file.path
                     ))
                 })?;
-            raw.push((
-                file.path.clone(),
-                planned.as_bytes().to_vec(),
-                file.apply(planned),
-            ));
+            let staged = fs::stage_replace_bytes(
+                root,
+                FsPath::new(&file.path),
+                planned.as_bytes(),
+                file.apply(planned).as_bytes(),
+            )
+            .map_err(|e| io_to_wire(&e))?;
+            raw.push((file.path.clone(), staged));
         }
         Ok(Staged {
             pages,
@@ -443,6 +454,7 @@ fn land(
     world: &mut World,
     prepared: &mut planner::Prepared,
     mut staged: Staged,
+    at: &mut dyn FnMut(Step),
 ) -> Result<Option<Landed>, Box<ErrorBody>> {
     let verify = timing::phase("move.verify");
     let (fold, moves) = world.moves(root)?;
@@ -452,8 +464,8 @@ fn land(
     let current = moves.is_empty();
     if !current {
         let was = world.absorb(root, &fold, &moves)?;
-        let at = &world.at;
-        let Some(pages) = prepared.refresh(spec, &was.docs, &at.index, &at.docs, &at.touched)
+        let now = &world.at;
+        let Some(pages) = prepared.refresh(spec, &was.docs, &now.index, &now.docs, &now.touched)
         else {
             return Ok(None);
         };
@@ -462,41 +474,35 @@ fn land(
             if let Some(file) = rewrite {
                 staged
                     .pages
-                    .push((path, stage_page(root, &file, &at.docs)?));
+                    .push((path, stage_page(root, &file, &now.docs)?));
             }
         }
         staged.pages.sort_by(|a, b| a.0.cmp(&b.0));
     }
-    for (path, planned, _) in &staged.canvases {
-        if std::fs::read(root.0.join(path)).ok().as_ref() != Some(planned) {
-            return Ok(None);
-        }
+    // The sweep above saw the pages; it does not see a canvas.
+    if !staged.canvases.iter().all(|(_, file)| file.is_current()) {
+        return Ok(None);
     }
     verify.stop();
+    at(Step::Landing);
 
     let commit = timing::phase("move.commit");
     let total = staged.pages.len() + staged.canvases.len();
-    let mut rewritten = Vec::with_capacity(staged.pages.len());
-    for (path, page) in staged.pages {
-        if let Err(e) = page.commit() {
-            if !fs::is_write_conflict(&e) {
-                return Err(io_to_wire(&e));
-            }
-            if rewritten.is_empty() {
-                return Ok(None);
-            }
-            return Err(io_refusal(format!(
-                "{path} was changed by a writer outside .meridian/write.lock while the move was \
-                 landing: {} of {total} files are rewritten and {} is not renamed. Run the same \
-                 move again to finish it",
-                rewritten.len(),
-                ops.old
-            )));
+    let rewritten: Vec<String> = staged.pages.iter().map(|(path, _)| path.clone()).collect();
+    for (landed, (path, file)) in staged.pages.into_iter().chain(staged.canvases).enumerate() {
+        let Err(e) = file.commit() else { continue };
+        if !fs::is_write_conflict(&e) {
+            return Err(io_to_wire(&e));
         }
-        rewritten.push(path);
-    }
-    for (path, _, bytes) in &staged.canvases {
-        fs::replace_bytes(root, FsPath::new(path), bytes.as_bytes()).map_err(|e| io_to_wire(&e))?;
+        if landed == 0 {
+            return Ok(None);
+        }
+        return Err(io_refusal(format!(
+            "{path} was changed by a writer outside .meridian/write.lock while the move was \
+             landing: {landed} of {total} files are rewritten and {} is not renamed. Run the same \
+             move again to finish it",
+            ops.old
+        )));
     }
 
     // The rename is the last act (`move.md` §9).
@@ -747,7 +753,10 @@ mod tests {
             ("b/still.md", "still [[a/old|kept]]\n"),
         ]);
         let mut plans = 0;
-        let out = relocate_inner(&root, &args("a/old.md", "c/fresh.md"), |_| {
+        let out = relocate_inner(&root, &args("a/old.md", "c/fresh.md"), &mut |step| {
+            if step != Step::Planned {
+                return;
+            }
             plans += 1;
             let lock = fs::WriteLock::acquire(&root).expect("no lock is held while planning");
             write(
@@ -794,7 +803,10 @@ mod tests {
             ("b/ref.md", "first [[a/old]]\n"),
             ("b/gone.md", "also [[a/old]]\n"),
         ]);
-        let out = relocate_inner(&root, &args("a/old.md", "c/fresh.md"), |_| {
+        let out = relocate_inner(&root, &args("a/old.md", "c/fresh.md"), &mut |step| {
+            if step != Step::Planned {
+                return;
+            }
             write(&root, "b/ref.md", "no link now\n");
             std::fs::remove_file(root.0.join("b/gone.md")).unwrap();
         })
@@ -813,7 +825,10 @@ mod tests {
     fn a_twin_born_during_the_plan_refuses_the_move() {
         let (_tmp, root) = corpus(&[("a/old.md", "# Old\n"), ("b/ref.md", "[[old]]\n")]);
         let mut plans = 0;
-        let out = relocate_inner(&root, &args("a/old.md", "c/fresh.md"), |_| {
+        let out = relocate_inner(&root, &args("a/old.md", "c/fresh.md"), &mut |step| {
+            if step != Step::Planned {
+                return;
+            }
             plans += 1;
             write(&root, "z/fresh.md", "# Twin\n");
         })
@@ -830,7 +845,10 @@ mod tests {
     #[test]
     fn a_destination_taken_during_the_plan_refuses() {
         let (_tmp, root) = corpus(&[("a/old.md", "# Old\n"), ("b/ref.md", "[[a/old]]\n")]);
-        let err = relocate_inner(&root, &args("a/old.md", "c/fresh.md"), |_| {
+        let err = relocate_inner(&root, &args("a/old.md", "c/fresh.md"), &mut |step| {
+            if step != Step::Planned {
+                return;
+            }
             write(&root, "c/fresh.md", "# Other\n");
         })
         .unwrap_err();
@@ -846,9 +864,9 @@ mod tests {
     fn a_corpus_that_never_settles_is_workspace_busy() {
         let (_tmp, root) = corpus(&[("a/one.md", "# One\n"), ("b/ref.md", "[[a/one]]\n")]);
         let mut plans = 0;
-        let err = relocate_inner(&root, &args("a", "c"), |attempt| {
+        let err = relocate_inner(&root, &args("a", "c"), &mut |_| {
             plans += 1;
-            write(&root, &format!("a/more{attempt}.md"), "# More\n");
+            write(&root, &format!("a/more{plans}.md"), "# More\n");
         })
         .unwrap_err();
         assert_eq!(plans, MAX_MOVE_ATTEMPTS);
@@ -856,5 +874,69 @@ mod tests {
         assert!(root.0.join("a/one.md").exists());
         assert_eq!(read(&root, "b/ref.md"), "[[a/one]]\n");
         assert_eq!(staged_temps(&root), 0);
+    }
+
+    /// An editor's save, which takes no lock, between the check under the lock
+    /// and the first landing: the page and the canvas keep it, and the move
+    /// still rewrites their links.
+    #[test]
+    fn an_outside_save_under_the_landing_is_kept() {
+        const CANVAS: &str = "{\"nodes\":[{\"type\":\"text\",\"text\":\"[[old]]\"}]}";
+        for saved in ["b/ref.md", "map.canvas"] {
+            let (_tmp, root) = corpus(&[
+                ("a/old.md", "# Old\n"),
+                ("b/ref.md", "[[old]]\n"),
+                ("map.canvas", CANVAS),
+            ]);
+            if saved == "map.canvas" {
+                std::fs::remove_file(root.0.join("b/ref.md")).unwrap();
+            }
+            let mut landings = 0;
+            let out = relocate_inner(&root, &args("a/old.md", "c/fresh.md"), &mut |step| {
+                if step == Step::Landing {
+                    landings += 1;
+                    if landings == 1 {
+                        let abs = root.0.join(saved);
+                        let theirs = std::fs::read_to_string(&abs).unwrap().replace(
+                            "[[old]]",
+                            "[[old]] saved by an editor",
+                        );
+                        std::fs::write(abs, theirs).unwrap();
+                    }
+                }
+            })
+            .unwrap();
+            assert_eq!(landings, 2, "{saved}: the first landing wrote nothing");
+            assert!(out.applied);
+            let now = read(&root, saved);
+            assert!(now.contains("[[fresh]] saved by an editor"), "{saved}: {now}");
+            assert_eq!(staged_temps(&root), 0);
+        }
+    }
+
+    /// The same save after another page has landed: it is kept, OLD is not
+    /// renamed, and the refusal's remedy finishes the move.
+    #[test]
+    fn a_landing_cut_short_is_finished_by_the_same_move() {
+        let (_tmp, root) = corpus(&[
+            ("a/old.md", "# Old\n"),
+            ("b/one.md", "[[a/old]]\n"),
+            ("b/two.md", "[[a/old]]\n"),
+        ]);
+        let err = relocate_inner(&root, &args("a/old.md", "c/old.md"), &mut |step| {
+            if step == Step::Landing {
+                std::fs::write(root.0.join("b/two.md"), "[[a/old]] saved\n").unwrap();
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::IoError);
+        assert!(root.0.join("a/old.md").exists());
+        assert_eq!(read(&root, "b/two.md"), "[[a/old]] saved\n");
+        assert_eq!(staged_temps(&root), 0);
+
+        let out = relocate(&root, &args("a/old.md", "c/old.md")).unwrap();
+        assert!(out.applied);
+        assert_eq!(read(&root, "b/one.md"), "[[c/old]]\n");
+        assert_eq!(read(&root, "b/two.md"), "[[c/old]] saved\n");
     }
 }
