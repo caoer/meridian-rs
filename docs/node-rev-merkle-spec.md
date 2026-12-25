@@ -629,7 +629,10 @@ engine-side.
   counts as unchanged only when the file's newest stamp was more than 2 s
   older than the sentinel's at the previous look; a younger file is entered
   again. The first look has nothing to compare with and enters everything
-  there, with the directory itself as a departed prefix. A directory that
+  there, with the directory itself as a departed prefix. A listing is also
+  compared with what the memo and the two kept planes hold under the
+  directory: a member a write door or a sweep brought in after one look and
+  that is gone before the next is in neither listing. A directory that
   leaves the set gets one more look, for what changed before its watch armed.
   A directory inside an unwatched one that newly refuses to be listed is a
   missed-event.

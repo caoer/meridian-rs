@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::{CookieOutcome, FeedState, RescanCause, WorkspaceFeed, hideable_prefix};
@@ -39,6 +39,9 @@ pub(super) struct Set {
     /// departure from the one a look has covered.
     left: BTreeMap<PathBuf, u64>,
     departures: u64,
+    /// The looks no memo has been compared with yet
+    /// ([`WorkspaceFeed::enter_unlisted`]).
+    looked: BTreeMap<PathBuf, Arc<Listing>>,
 }
 
 impl Set {
@@ -105,7 +108,7 @@ impl Set {
 /// The feed's previous look, and the pace of its requests to the watcher.
 #[derive(Debug, Default)]
 pub(super) struct Looks {
-    last: Mutex<BTreeMap<PathBuf, Listing>>,
+    last: Mutex<BTreeMap<PathBuf, Arc<Listing>>>,
     /// Looks finished. They run one at a time under `last`, so two more than
     /// a barrier found at its entry means one that began after it.
     finished: AtomicU64,
@@ -156,16 +159,17 @@ impl WorkspaceFeed {
                 return CookieOutcome::Unproven;
             }
             let now = std::fs::symlink_metadata(sentinel).ok().map(|m| newest(&m));
-            let seen: BTreeMap<PathBuf, Listing> = owed
+            let seen: BTreeMap<PathBuf, Arc<Listing>> = owed
                 .into_iter()
                 .map(|rel| {
                     let listing = Listing::of(workspace, &rel, now);
-                    (rel, listing)
+                    (rel, Arc::new(listing))
                 })
                 .collect();
             let mut s = self.lock_state();
             for (rel, listing) in &seen {
-                s.enter_look(rel, last.get(rel), listing);
+                s.enter_look(rel, last.get(rel).map(Arc::as_ref), listing);
+                s.unwatched.looked.insert(rel.clone(), Arc::clone(listing));
             }
             s.unwatched
                 .left
@@ -183,6 +187,21 @@ impl WorkspaceFeed {
             return CookieOutcome::Unproven;
         }
         CookieOutcome::Seen
+    }
+
+    /// Enter every member `memo` holds under an unwatched directory that the
+    /// latest look did not find there. A write door or a sweep can bring a
+    /// member in after one look, and it can be gone before the next: no two
+    /// listings differ by it. The caller holds the memo lock and takes next.
+    pub(crate) fn enter_unlisted(&self, memo: &fs::DomainCache) {
+        let mut s = self.lock_state();
+        for (rel, listing) in std::mem::take(&mut s.unwatched.looked) {
+            for member in memo.members_under(&rel) {
+                if !listing.files.contains_key(&member) {
+                    s.insert(&member);
+                }
+            }
+        }
     }
 
     /// Whether the workspace root itself is unwatched: the watch on it was
@@ -245,6 +264,30 @@ impl FeedState {
     /// Enter what one look at the unwatched `rel` found: every file that is
     /// new, gone, or not provably the one the previous look saw.
     fn enter_look(&mut self, rel: &Path, before: Option<&Listing>, now: &Listing) {
+        // What a kept plane holds here and the look did not find, whether or
+        // not an earlier look ever listed it.
+        let gone = |path: &str| {
+            let path = Path::new(path);
+            (path.starts_with(rel) && !now.files.contains_key(path)).then(|| path.to_path_buf())
+        };
+        let kept = self.base.kept.as_ref();
+        let bases: Vec<PathBuf> = kept
+            .iter()
+            .flat_map(|kept| &kept.value.members)
+            .filter_map(|member| gone(&member.path))
+            .collect();
+        let kept = self.exclusion.kept.as_ref();
+        let excluded: Vec<PathBuf> = kept
+            .iter()
+            .flat_map(|kept| kept.value.paths_under(rel))
+            .filter_map(gone)
+            .collect();
+        for path in &bases {
+            self.base.mark_dirty(path);
+        }
+        for path in &excluded {
+            self.exclusion.mark_dirty(path);
+        }
         let Some(before) = before else {
             // The first look has nothing to compare with: everything here is
             // suspect, and so is every member the memo still holds under it.

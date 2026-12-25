@@ -1280,6 +1280,7 @@ fn apply_pending(
     memo: &mut fs::DomainCache,
     feed: &feed::WorkspaceFeed,
 ) -> Option<feed::Applied> {
+    feed.enter_unlisted(memo);
     let pending = feed.take();
     if pending == feed::Pending::Clean {
         return None;

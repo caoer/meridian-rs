@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use super::{Config, RunningServer};
-use crate::feed::WorkspaceFeed;
+use crate::feed::{PlanePlan, WorkspaceFeed};
 
 #[allow(clippy::duration_suboptimal_units)]
 fn test_config(tmp: &TempDir) -> Config {
@@ -177,6 +177,60 @@ fn sql_lists_what_an_unwatched_directory_holds_now() {
     );
     std::fs::remove_file(b.ws.join("late/x.md")).unwrap();
     assert_eq!(b.conn.docs(), json!([["a/one.md"], ["late/new.md"]]));
+    b.server.shutdown();
+}
+
+/// A file a write door made after one look and a tool removed before the next
+/// is in neither look; the memo alone knows it.
+#[test]
+fn a_file_no_look_ever_listed_leaves_with_the_disk() {
+    let mut b = bench();
+    let before = b.conn.world();
+    let made = b.conn.call(&json!({
+        "op": "create", "path": "late/y.md", "body": "# T\n\ny\n",
+    }));
+    assert_eq!(made["ok"], true, "{made}");
+    std::fs::remove_file(b.ws.join("late/y.md")).unwrap();
+    assert_eq!(b.conn.docs(), json!([["a/one.md"], ["late/x.md"]]));
+    assert_eq!(b.conn.world(), before, "the world is the disk's again");
+    b.server.shutdown();
+}
+
+/// The same for the two planes the feed keeps beside the memo: a walk that ran
+/// between two looks holds a file neither listed.
+#[test]
+fn a_kept_plane_drops_a_file_no_look_ever_listed() {
+    let b = bench();
+    let root = fs::WorkspaceRoot(b.ws.clone());
+    let domain = fs::domain::Domain::new();
+    let look = || {
+        let seen = b.feed.cookie_barrier(&b.ws, Duration::from_secs(5));
+        assert_eq!(seen, crate::feed::CookieOutcome::Seen);
+    };
+    look();
+    write(&b.ws, "late/v.base", "views: []\n");
+    write(&b.ws, "late/n.txt", "n\n");
+    let bases = fs::base::base_snapshot_under(&root, &domain).unwrap();
+    let excluded = fs::domain::build_fallback_index(&root, &domain);
+    assert!(bases.members.iter().any(|m| m.path == "late/v.base"));
+    assert!(excluded.contains_path(Path::new("late/n.txt")));
+    b.feed
+        .commit_base_full(b.feed.base_epoch(), domain.clone(), Arc::new(bases));
+    b.feed
+        .commit_exclusion_full(b.feed.exclusion_epoch(), domain.clone(), Arc::new(excluded));
+    std::fs::remove_file(b.ws.join("late/v.base")).unwrap();
+    std::fs::remove_file(b.ws.join("late/n.txt")).unwrap();
+    look();
+    assert!(
+        matches!(b.feed.plan_base_walk(&domain), PlanePlan::Patch { dirty, .. }
+            if dirty.contains(Path::new("late/v.base"))),
+        "the .base plane"
+    );
+    assert!(
+        matches!(b.feed.plan_exclusion_index(&domain), PlanePlan::Patch { dirty, .. }
+            if dirty.contains(Path::new("late/n.txt"))),
+        "the exclusion plane"
+    );
     b.server.shutdown();
 }
 
