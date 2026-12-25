@@ -1155,9 +1155,7 @@ fn assess_scoped(
         .filter(|rel| domain.contains(Path::new(rel)))
         .cloned()
         .collect();
-    let interval = if !staged {
-        Interval::NotAsked
-    } else {
+    let interval = if staged {
         match git_status {
             Some(settled) => settled,
             None if diverged_paths.is_empty() => Interval::Coincides,
@@ -1166,6 +1164,8 @@ fn assess_scoped(
                 files: fs::DomainFiles::default(),
             }),
         }
+    } else {
+        Interval::NotAsked
     };
 
     let mut worktree_docs = worktree_in_domain.clone();

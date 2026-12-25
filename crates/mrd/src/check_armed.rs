@@ -103,6 +103,18 @@ struct Finding {
     detail: String,
 }
 
+/// The row-or-SQL-error answer of one armed rule query.
+type QueryResult = Result<Vec<Finding>, String>;
+
+/// Parsed body of one § A.11 daemon `sql` response.
+enum DaemonSqlBody {
+    Rows {
+        columns: Vec<String>,
+        rows: Vec<Vec<Value>>,
+    },
+    QueryError(String),
+}
+
 /// Whether `path` lies under one of `paths` — all of them when none is given.
 /// A path names itself and everything beneath it; the workspace root (`""`)
 /// covers everything.
@@ -261,8 +273,7 @@ impl PendingQueries {
             .filter_map(|(idx, q)| q.leg.as_ref().ok().map(|leg| (idx, leg.sql().to_owned())))
             .collect();
 
-        let mut results: Vec<Option<Result<Vec<Finding>, String>>> =
-            (0..self.queries.len()).map(|_| None).collect();
+        let mut results: Vec<Option<QueryResult>> = (0..self.queries.len()).map(|_| None).collect();
 
         if sql_jobs.len() <= 1 {
             for (idx, sql) in sql_jobs {
@@ -302,12 +313,12 @@ fn run_daemon_queries_parallel(
     workspace: &Path,
     format: Format,
     sql_jobs: &[(usize, String)],
-    results: &mut [Option<Result<Vec<Finding>, String>>],
+    results: &mut [Option<QueryResult>],
 ) -> Result<(), Fail> {
     let worker_count = sql_jobs.len().min(MAX_DAEMON_SQL_WORKERS);
     let next_job = AtomicUsize::new(0);
     let failed = AtomicBool::new(false);
-    let results_lock: Mutex<&mut [Option<Result<Vec<Finding>, String>>]> = Mutex::new(results);
+    let results_lock = Mutex::new(results);
     let first_fail: Mutex<Option<Fail>> = Mutex::new(None);
     let socket = primary_session.socket.clone();
     let mut primary = Some(primary_session);
@@ -414,7 +425,7 @@ fn parse_daemon_sql_body(
     response: &Value,
     workspace: &Path,
     format: Format,
-) -> Result<Result<(Vec<String>, Vec<Vec<Value>>), String>, Fail> {
+) -> Result<DaemonSqlBody, Fail> {
     if response.get("ok").and_then(Value::as_bool) != Some(true) {
         let Some(error) = response
             .get("error")
@@ -434,20 +445,20 @@ fn parse_daemon_sql_body(
         )));
     };
     if let Some(error) = body.get("error").and_then(Value::as_str) {
-        return Ok(Err(error.to_owned()));
+        return Ok(DaemonSqlBody::QueryError(error.to_owned()));
     }
     // `mrd check` asks for the default entry-current § A.11 answer and must
     // never judge against a lagging snapshot. Only `FRESH_AT_SAMPLE` and
     // `STALE` certify entry currency (`docs/wire-contract.md` § A.11).
     let state = body.get("state").and_then(Value::as_str).unwrap_or("");
     if !matches!(state, "FRESH_AT_SAMPLE" | "STALE") {
-        return Ok(Err(format!(
+        return Ok(DaemonSqlBody::QueryError(format!(
             "the resident daemon answered non-entry-current state `{state}`; check refuses to \
              judge rules against a non-entry-current snapshot"
         )));
     }
     if body.get("base_complete").and_then(Value::as_bool) == Some(false) {
-        return Ok(Err(
+        return Ok(DaemonSqlBody::QueryError(
             "cannot walk the base plane: the resident daemon reported an incomplete base walk"
                 .to_owned(),
         ));
@@ -457,14 +468,14 @@ fn parse_daemon_sql_body(
             "the resident daemon answered `sql` without columns: {response}"
         )));
     };
-    let mut col_names = Vec::with_capacity(col_arr.len());
+    let mut columns = Vec::with_capacity(col_arr.len());
     for col in col_arr {
         let Some(name) = col.get("name").and_then(Value::as_str) else {
             return Err(Fail::tool(format!(
                 "the resident daemon answered `sql` with a malformed column: {col}"
             )));
         };
-        col_names.push(name.to_owned());
+        columns.push(name.to_owned());
     }
     let Some(row_arr) = body.get("rows").and_then(Value::as_array) else {
         return Err(Fail::tool(format!(
@@ -480,7 +491,7 @@ fn parse_daemon_sql_body(
         };
         rows.push(cells.clone());
     }
-    Ok(Ok((col_names, rows)))
+    Ok(DaemonSqlBody::Rows { columns, rows })
 }
 
 /// Probe `_meridian_view.base_fold` through the daemon so a failed base walk
@@ -496,8 +507,8 @@ fn probe_daemon_base_plane(
         json!({ "op": "sql", "query": BASE_FOLD_PROBE_SQL }),
     )?;
     match parse_daemon_sql_body(&response, workspace, format)? {
-        Err(err) => Ok(Err(format!("cannot walk the base plane: {err}"))),
-        Ok((_, rows)) => {
+        DaemonSqlBody::QueryError(err) => Ok(Err(format!("cannot walk the base plane: {err}"))),
+        DaemonSqlBody::Rows { rows, .. } => {
             let has_fold = rows
                 .first()
                 .and_then(|row| row.first())
@@ -522,12 +533,12 @@ fn run_daemon_sql(
     workspace: &Path,
     format: Format,
     sql: &str,
-) -> Result<Result<Vec<Finding>, String>, Fail> {
+) -> Result<QueryResult, Fail> {
     let response = session.call(workspace, json!({ "op": "sql", "query": sql }))?;
     match parse_daemon_sql_body(&response, workspace, format)? {
-        Err(err) => Ok(Err(err)),
-        Ok((col_names, rows)) => {
-            let refs: Vec<&str> = col_names.iter().map(String::as_str).collect();
+        DaemonSqlBody::QueryError(err) => Ok(Err(err)),
+        DaemonSqlBody::Rows { columns, rows } => {
+            let refs: Vec<&str> = columns.iter().map(String::as_str).collect();
             Ok(extract_findings(&refs, rows))
         }
     }
@@ -774,11 +785,13 @@ mod tests {
                     "error": null,
                 }
             });
-            let parsed = parse_daemon_sql_body(&resp, ws, Format::Human)
-                .expect("protocol ok")
-                .expect("entry-current state accepted");
-            assert_eq!(parsed.0, vec!["path"]);
-            assert_eq!(parsed.1, vec![vec![json!("a.md")]]);
+            let DaemonSqlBody::Rows { columns, rows } =
+                parse_daemon_sql_body(&resp, ws, Format::Human).expect("protocol ok")
+            else {
+                panic!("entry-current state `{state}` must be accepted");
+            };
+            assert_eq!(columns, vec!["path"]);
+            assert_eq!(rows, vec![vec![json!("a.md")]]);
         }
 
         for lagging in ["SNAPSHOT", "STALE_SNAPSHOT", "LAGGING", "UNVERIFIED", ""] {
@@ -791,9 +804,11 @@ mod tests {
                     "error": null,
                 }
             });
-            let err = parse_daemon_sql_body(&resp, ws, Format::Human)
-                .expect("protocol ok")
-                .expect_err("non-entry-current state must fail closed");
+            let DaemonSqlBody::QueryError(err) =
+                parse_daemon_sql_body(&resp, ws, Format::Human).expect("protocol ok")
+            else {
+                panic!("non-entry-current state `{lagging}` must fail closed");
+            };
             assert!(err.contains("non-entry-current"), "{lagging}: {err}");
         }
     }
@@ -811,9 +826,11 @@ mod tests {
                 "error": null,
             }
         });
-        let err = parse_daemon_sql_body(&resp, ws, Format::Human)
-            .expect("protocol ok")
-            .expect_err("incomplete base walk must fail closed");
+        let DaemonSqlBody::QueryError(err) =
+            parse_daemon_sql_body(&resp, ws, Format::Human).expect("protocol ok")
+        else {
+            panic!("incomplete base walk must fail closed");
+        };
         assert!(err.contains("cannot walk the base plane"), "{err}");
     }
 }
