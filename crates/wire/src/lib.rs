@@ -860,6 +860,32 @@ pub enum Op {
         #[serde(skip_serializing_if = "Option::is_none")]
         dry: Option<bool>,
     },
+    /// § A.14 replication door (v3-only, cap `replicate`): whole-file bytes a
+    /// peer desk committed, landed verbatim, `meridian-lock` block included.
+    /// Only the process receiving peers' records sends it. No `dry` (no rule runs that could change the
+    /// bytes) and no `force`.
+    Replicate {
+        path: Path,
+        /// The whole file, verbatim.
+        body: String,
+        /// The file rev the writing desk's engine answered: `body` must hash
+        /// to it, so a cut body never lands.
+        rev: NodeRev,
+        /// The rev the writing desk's commit replaced, never one just read from
+        /// the local file. Exactly one of this and `if_absent`; neither refuses
+        /// `guard_required` after decode.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        if_file_rev: Option<NodeRev>,
+        /// `true`: the writing desk's commit was the file's birth.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        if_absent: Option<bool>,
+        /// §9: recorded exactly as given into the Delta.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        actor: Option<String>,
+        /// §9: RFC 3339, format-validated never generated.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        now: Option<String>,
+    },
     /// § A.10 pin-graph context assembly (v3-only, cap `walk`): up (default)
     /// = what `path` draws from, transitively; `down: true` = who pins it —
     /// the dependents listing and blast radius. `depth` bounds the hops
@@ -2113,6 +2139,21 @@ pub enum ResponseBody {
         /// The §11 rules-as-data surface over the death's before-state.
         verdicts: Vec<Verdict>,
     },
+    /// § A.14 `replicate` reply (v3-only): the rev transition the peer's bytes
+    /// made here. It carries no `verdicts`, which `Create` and `Remove`
+    /// require, so in this untagged enum it follows both.
+    Replicate {
+        path: Path,
+        /// Absent on a birth.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file_rev_before: Option<NodeRev>,
+        file_rev_after: NodeRev,
+        root_before: Root,
+        root_after: Root,
+        /// Absent when these bytes already stood here: no Delta was made.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seq: Option<u64>,
+    },
     /// v2 §4.7: the current root at world grain + `seq`, the monotone
     /// per-workspace batch counter (per-daemon-epoch — a restart resets it;
     /// cross-epoch catchup is diff-by-root, §7.1 laws). `tree_instance`
@@ -2398,6 +2439,10 @@ pub struct DeltaFrame {
     /// and counted. v3-additive, skip-on-`None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overflow: Option<Overflow>,
+    /// § A.14: these bytes were committed on another desk and only landed
+    /// here. v3-additive, absent when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replicated: bool,
 }
 
 /// § A.9: one batch's re-scope summary. Membership-only changes collapse

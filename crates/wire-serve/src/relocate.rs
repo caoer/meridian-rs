@@ -131,7 +131,7 @@ fn relocate_inner(
         at(Step::Planned);
 
         let flock = acquire_write_lock_within(root, LOCK_WAIT)?;
-        ops.check()?;
+        ops.check(root)?;
         let plan = (&mut prepared, &canvases);
         let landed = land(root, &ops, &spec, &mut world, plan, staged, at)?;
         drop(flock);
@@ -147,6 +147,7 @@ fn relocate_inner(
         };
         let read_back = landed.read.census(
             &world.at,
+            &ops,
             &plan,
             &canvas_carriers(root, &world.cache.kept_listings().open(root))
                 .map_err(|e| ops.moved_but(&e))?,
@@ -192,6 +193,7 @@ impl Operands {
 
         let old_abs = root.0.join(&old);
         let is_dir = kind_of(&old, &old_abs)?.is_dir();
+        check_old_spelling(root, &old)?;
 
         let new = if into || root.0.join(&new_spelled).is_dir() {
             let base = old.rsplit('/').next().unwrap_or(&old);
@@ -222,7 +224,7 @@ impl Operands {
             old_abs,
             new_abs,
         };
-        ops.check()?;
+        ops.check(root)?;
         for prefix in &args.immutable {
             for (which, path) in [("OLD", &ops.old), ("NEW", &ops.new)] {
                 if planner::under_prefix(prefix, path) {
@@ -240,9 +242,10 @@ impl Operands {
         Ok(ops)
     }
 
-    /// The operand facts another writer can change: OLD is still what it was,
+    /// The operand facts another writer can change: OLD is still what it was
+    /// (and still reached at its on-disk spelling with no symlinked ancestor),
     /// NEW is still free. Asked again under the write lock.
-    fn check(&self) -> Result<(), Box<ErrorBody>> {
+    fn check(&self, root: &fs::WorkspaceRoot) -> Result<(), Box<ErrorBody>> {
         if kind_of(&self.old, &self.old_abs)?.is_dir() != self.is_dir {
             return Err(bad_path(
                 &self.old,
@@ -253,6 +256,7 @@ impl Operands {
                 ),
             ));
         }
+        check_old_spelling(root, &self.old)?;
         match std::fs::symlink_metadata(&self.new_abs) {
             Ok(_) => Err(bad_path(
                 &self.new,
@@ -663,17 +667,35 @@ impl ReadBack {
     }
 
     /// The census of the corpus `at`, the one the lock saw, with every page
-    /// `plan` moved or rewrote replaced by what was read back.
+    /// `plan` moved or rewrote (and every member at or under `ops.old`)
+    /// replaced by what was read back.
     fn census(
         self,
         at: &fs::CorpusUpdate,
+        ops: &Operands,
         plan: &MovePlan,
         canvases: &planner::Canvases,
     ) -> LinkCensus {
         let mut docs = at.docs.clone();
         let mut index = model::CorpusIndex::clone(&at.index);
-        let touched = plan.renames.iter().map(|(old, _)| old);
-        for path in touched.chain(plan.rewrites.iter().map(|f| &f.path)) {
+        let mut under_old: Vec<&String> = Vec::new();
+        if ops.is_dir {
+            let prefix = format!("{}/", ops.old);
+            for path in at.docs.keys() {
+                if path.starts_with(&prefix) {
+                    under_old.push(path);
+                }
+            }
+        } else if at.docs.contains_key(&ops.old) {
+            under_old.push(&ops.old);
+        }
+        let touched = plan
+            .renames
+            .iter()
+            .map(|(old, _)| old)
+            .chain(under_old)
+            .chain(plan.rewrites.iter().map(|f| &f.path));
+        for path in touched {
             if let Some(doc) = docs.remove(path) {
                 index.remove(path, &doc);
             }
@@ -752,6 +774,218 @@ fn kind_of(old: &str, old_abs: &FsPath) -> Result<std::fs::FileType, Box<ErrorBo
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(file_not_found(old)),
         Err(e) => Err(io_to_wire(&e)),
     }
+}
+
+/// How OLD's spelling compares to the path the corpus walk knows it by: no
+/// symlinked ancestor directory and exact on-disk casing on every segment.
+/// The leaf itself is never followed so a symlink leaf moves as a symlink.
+enum OldSpelling {
+    Exact,
+    Respelled { real: String, via_symlink: bool },
+    OutsideRoot,
+}
+
+/// Refuse `bad_path` when OLD crosses a symlinked directory or differs in
+/// letter case from its on-disk directory entries, naming the real path when
+/// it lies inside the root (`move.md` §2).
+fn check_old_spelling(root: &fs::WorkspaceRoot, old: &str) -> Result<(), Box<ErrorBody>> {
+    match inspect_old_spelling(root, old)? {
+        OldSpelling::Exact => Ok(()),
+        OldSpelling::OutsideRoot => Err(bad_path(
+            old,
+            format!(
+                "{old} resolves outside this workspace through a symlinked directory — a move \
+                 stays inside one root. Nothing was moved."
+            ),
+        )),
+        OldSpelling::Respelled {
+            real,
+            via_symlink: true,
+        } => Err(bad_path(
+            old,
+            format!(
+                "{old} is reached through a symlinked directory — the corpus walk follows no \
+                 symlinks and knows it as `{real}`. Respell OLD as `{real}`. Nothing was moved."
+            ),
+        )),
+        OldSpelling::Respelled {
+            real,
+            via_symlink: false,
+        } => Err(bad_path(
+            old,
+            format!(
+                "{old} does not match the on-disk spelling `{real}` — the corpus knows it as \
+                 `{real}`. Respell OLD as `{real}`. Nothing was moved."
+            ),
+        )),
+    }
+}
+
+fn inspect_old_spelling(
+    root: &fs::WorkspaceRoot,
+    old: &str,
+) -> Result<OldSpelling, Box<ErrorBody>> {
+    let segments: Vec<&str> = old.split('/').collect();
+    let mut cursor = root.0.clone();
+    let mut exact = Vec::with_capacity(segments.len());
+
+    for (idx, &seg) in segments.iter().enumerate() {
+        let is_last = idx + 1 == segments.len();
+        let next = cursor.join(seg);
+        let meta = match std::fs::symlink_metadata(&next) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(file_not_found(old)),
+            Err(e) => return Err(io_to_wire(&e)),
+        };
+        if !is_last {
+            if meta.file_type().is_symlink() {
+                return resolve_symlinked_old(root, old, segments[segments.len() - 1]);
+            }
+            if !meta.file_type().is_dir() {
+                return Err(file_not_found(old));
+            }
+        }
+        let on_disk = exact_entry_name(&cursor, seg, &meta).map_err(|e| io_to_wire(&e))?;
+        cursor.push(&on_disk);
+        exact.push(on_disk);
+    }
+
+    let real = exact.join("/");
+    if real == old {
+        Ok(OldSpelling::Exact)
+    } else {
+        Ok(OldSpelling::Respelled {
+            real,
+            via_symlink: false,
+        })
+    }
+}
+
+/// Resolve OLD when an ancestor directory is a symlink: canonicalize the
+/// parent to find the real directory, verify it stays inside `root`, and read
+/// each segment's on-disk spelling without following the leaf itself.
+fn resolve_symlinked_old(
+    root: &fs::WorkspaceRoot,
+    old: &str,
+    leaf: &str,
+) -> Result<OldSpelling, Box<ErrorBody>> {
+    let old_abs = root.0.join(old);
+    let Some(parent) = old_abs.parent() else {
+        return Ok(OldSpelling::OutsideRoot);
+    };
+    let canon_parent = match parent.canonicalize() {
+        Ok(p) => p,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(file_not_found(old)),
+        Err(e) => return Err(io_to_wire(&e)),
+    };
+    let root_canon = root.0.canonicalize().map_err(|e| io_to_wire(&e))?;
+    let Ok(parent_under_root) = canon_parent.strip_prefix(&root_canon) else {
+        return Ok(OldSpelling::OutsideRoot);
+    };
+
+    let mut cur = root_canon;
+    let mut parts = Vec::new();
+    for comp in parent_under_root.components() {
+        let std::path::Component::Normal(seg) = comp else {
+            return Ok(OldSpelling::OutsideRoot);
+        };
+        let Some(seg_str) = seg.to_str() else {
+            return Ok(OldSpelling::OutsideRoot);
+        };
+        let meta = std::fs::symlink_metadata(cur.join(seg_str)).map_err(|e| io_to_wire(&e))?;
+        let on_disk = exact_entry_name(&cur, seg_str, &meta).map_err(|e| io_to_wire(&e))?;
+        cur.push(&on_disk);
+        parts.push(on_disk);
+    }
+
+    let leaf_meta = match std::fs::symlink_metadata(cur.join(leaf)) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(file_not_found(old)),
+        Err(e) => return Err(io_to_wire(&e)),
+    };
+    let leaf_on_disk = exact_entry_name(&cur, leaf, &leaf_meta).map_err(|e| io_to_wire(&e))?;
+    parts.push(leaf_on_disk);
+    Ok(OldSpelling::Respelled {
+        real: parts.join("/"),
+        via_symlink: true,
+    })
+}
+
+/// The exact on-disk directory entry name for `seg` inside `dir`, matching
+/// what `read_dir` yields to the corpus walk. On a case-sensitive directory
+/// for an ASCII name, one flipped-case `lstat` proves `seg` is exact in O(1)
+/// without listing `dir`.
+fn exact_entry_name(dir: &FsPath, seg: &str, meta: &std::fs::Metadata) -> std::io::Result<String> {
+    if seg.is_ascii() {
+        let Some(flipped) = flip_first_ascii_letter(seg) else {
+            return Ok(seg.to_owned());
+        };
+        match std::fs::symlink_metadata(dir.join(&flipped)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(seg.to_owned()),
+            Ok(alt) if !same_inode(meta, &alt) => return Ok(seg.to_owned()),
+            Ok(_) | Err(_) => {}
+        }
+    }
+
+    let mut same_ino_ci: Option<String> = None;
+    let mut same_ino_any: Vec<String> = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name == seg {
+            return Ok(seg.to_owned());
+        }
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let fold_matches = name_str.eq_ignore_ascii_case(seg)
+            || (!seg.is_ascii() && name_str.to_lowercase() == seg.to_lowercase());
+        if (entry_ino_matches(&entry, meta) || fold_matches)
+            && std::fs::symlink_metadata(entry.path()).is_ok_and(|m| same_inode(&m, meta))
+        {
+            if fold_matches {
+                same_ino_ci = Some(name_str.to_owned());
+            } else {
+                same_ino_any.push(name_str.to_owned());
+            }
+        }
+    }
+    if let Some(found) = same_ino_ci {
+        return Ok(found);
+    }
+    if same_ino_any.len() == 1 {
+        return Ok(same_ino_any.remove(0));
+    }
+    Ok(seg.to_owned())
+}
+
+fn flip_first_ascii_letter(s: &str) -> Option<String> {
+    let mut bytes = s.as_bytes().to_vec();
+    let byte = bytes.iter_mut().find(|b| b.is_ascii_alphabetic())?;
+    *byte ^= 0x20;
+    String::from_utf8(bytes).ok()
+}
+
+#[cfg(unix)]
+fn same_inode(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+
+#[cfg(not(unix))]
+fn same_inode(_a: &std::fs::Metadata, _b: &std::fs::Metadata) -> bool {
+    true
+}
+
+#[cfg(unix)]
+fn entry_ino_matches(entry: &std::fs::DirEntry, target: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::{DirEntryExt, MetadataExt};
+    entry.ino() == target.ino()
+}
+
+#[cfg(not(unix))]
+fn entry_ino_matches(_entry: &std::fs::DirEntry, _target: &std::fs::Metadata) -> bool {
+    false
 }
 
 fn file_not_found(path: &str) -> Box<ErrorBody> {
@@ -1158,5 +1392,130 @@ mod tests {
         relocate(&root, &args("a/old.md", "gone/old.md")).unwrap_err();
         assert_eq!(read(&root, "b/ref.md"), "[[a/old]]\n");
         assert_eq!(read(&root, "a/old.md"), "# Old\n");
+    }
+
+    /// OLD spelled through a symlinked directory refuses `bad_path` and names
+    /// the real path the corpus walk knows it by — never moving the real file
+    /// with unrewritten links and a clean read-back. A symlink at the leaf
+    /// itself (with real ancestor directories) still moves as a symlink.
+    #[test]
+    fn a_move_with_old_through_a_symlinked_dir_refuses_naming_real_path() {
+        let (_tmp, root) = corpus(&[
+            ("real/old.md", "# Old\n"),
+            ("real/sub/nested.md", "# Nested\n"),
+            ("b/ref.md", "[[real/old]] [[real/sub/nested]]\n"),
+        ]);
+        std::os::unix::fs::symlink(root.0.join("real"), root.0.join("link")).unwrap();
+
+        let err = relocate(&root, &args("link/old.md", "c/old.md")).unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadPath);
+        let msg = err.message.unwrap();
+        assert!(msg.contains("real/old.md"), "{msg}");
+        assert!(root.0.join("real/old.md").exists());
+        assert!(!root.0.join("c/old.md").exists());
+        assert_eq!(
+            read(&root, "b/ref.md"),
+            "[[real/old]] [[real/sub/nested]]\n"
+        );
+
+        // Directory OLD through a symlinked ancestor refuses too.
+        let err = relocate(&root, &args("link/sub", "c/sub")).unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadPath);
+        let msg = err.message.unwrap();
+        assert!(msg.contains("real/sub"), "{msg}");
+        assert!(root.0.join("real/sub/nested.md").exists());
+        assert!(!root.0.join("c/sub").exists());
+
+        // A symlinked ancestor pointing outside the workspace refuses without
+        // moving the outside file.
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("ext.md"), "# Outside\n").unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.0.join("escape")).unwrap();
+        let err = relocate(&root, &args("escape/ext.md", "c/ext.md")).unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadPath);
+        assert!(outside.path().join("ext.md").exists());
+        assert!(!root.0.join("c/ext.md").exists());
+
+        // Moving a symlink leaf itself (no symlinked ancestor) still moves the
+        // symlink, leaving its target untouched.
+        std::os::unix::fs::symlink(root.0.join("real/old.md"), root.0.join("leaf-link")).unwrap();
+        let out = relocate(&root, &args("leaf-link", "c/leaf-link")).unwrap();
+        assert!(out.applied);
+        assert!(
+            std::fs::symlink_metadata(root.0.join("c/leaf-link"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(root.0.join("real/old.md").exists());
+    }
+
+    /// OLD spelled in another letter case on a case-insensitive filesystem
+    /// refuses `bad_path` and names the on-disk spelling the corpus walk knows
+    /// it by; retrying with that spelling rewrites every link cleanly.
+    /// Compiled everywhere; runs on any case-insensitive filesystem (macOS
+    /// APFS, or Linux ext4/tmpfs with `casefold` + `chattr +F`).
+    #[test]
+    fn a_move_with_old_in_another_letter_case_refuses_naming_real_path() {
+        let (_tmp, root) = corpus(&[
+            ("real/old.md", "# Old\n"),
+            ("real/sub/nested.md", "# Nested\n"),
+            ("b/ref.md", "[[real/old]] [[real/sub/nested]]\n"),
+        ]);
+        let case_insensitive = std::fs::symlink_metadata(root.0.join("REAL/OLD.MD")).is_ok();
+        if !case_insensitive {
+            assert!(
+                std::env::var_os("MRD_REQUIRE_CASEFOLD").is_none(),
+                "MRD_REQUIRE_CASEFOLD is set, but {} is case-sensitive",
+                root.0.display()
+            );
+            return;
+        }
+
+        for (wrong, expected) in [
+            ("REAL/old.md", "real/old.md"),
+            ("real/OLD.MD", "real/old.md"),
+            ("Real/Old.md", "real/old.md"),
+            ("REAL/sub", "real/sub"),
+            ("real/SUB", "real/sub"),
+        ] {
+            let err = relocate(&root, &args(wrong, "c/moved")).unwrap_err();
+            assert_eq!(err.code, ErrorCode::BadPath, "wrong={wrong}");
+            let msg = err.message.unwrap();
+            assert!(msg.contains(expected), "wrong={wrong}: {msg}");
+            assert!(root.0.join("real/old.md").exists(), "wrong={wrong}");
+            assert!(!root.0.join("c/moved").exists(), "wrong={wrong}");
+        }
+        assert_eq!(
+            read(&root, "b/ref.md"),
+            "[[real/old]] [[real/sub/nested]]\n"
+        );
+
+        // Respelled as the real on-disk path, the move succeeds and rewrites links.
+        let out = relocate(&root, &args("real/old.md", "c/old.md")).unwrap();
+        assert!(out.applied);
+        assert_eq!(read(&root, "b/ref.md"), "[[c/old]] [[real/sub/nested]]\n");
+        assert_eq!(out.read_back, Some(out.plan.after));
+        assert_eq!(out.plan.after.dangling, 0);
+    }
+
+    /// An ancestor directory replaced by a symlink between admission and the
+    /// write lock is refused under the lock before anything is rewritten.
+    #[test]
+    fn a_symlinked_ancestor_swapped_during_the_plan_refuses_under_lock() {
+        let (_tmp, root) = corpus(&[("a/old.md", "# Old\n"), ("b/ref.md", "[[a/old]]\n")]);
+        let err = relocate_inner(&root, &args("a/old.md", "c/old.md"), &mut |step| {
+            if step == Step::Planned {
+                std::fs::rename(root.0.join("a"), root.0.join("real")).unwrap();
+                std::os::unix::fs::symlink(root.0.join("real"), root.0.join("a")).unwrap();
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadPath);
+        let msg = err.message.unwrap();
+        assert!(msg.contains("real/old.md"), "{msg}");
+        assert!(root.0.join("real/old.md").exists());
+        assert!(!root.0.join("c/old.md").exists());
+        assert_eq!(read(&root, "b/ref.md"), "[[a/old]]\n");
     }
 }

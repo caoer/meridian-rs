@@ -43,12 +43,15 @@ root refuses `cross_root` with nothing moved. The §1 path law of `addr`
   counted (`moved_outside_domain`), never rewritten toward. One kind of
   non-member is rewritten *from* — a `.canvas` file, §4 class 5.
 
-Refusals, each exit 1 with nothing written: OLD absent (`file_not_found`); NEW
-occupied — a file already there, or the into-form landing on an existing path
-(`bad_path`); NEW below a file (`bad_path`); NEW inside OLD, or equal to it (`bad_path`); OLD or NEW under an
-immutable prefix (§6, `bad_path`); the ambiguity class (§5); the workspace
-write lock still held by another writer at the end of the door's wait for it,
-or a corpus that kept moving under the plan (`workspace_busy`, §8).
+Refusals, each exit 1 with nothing written: OLD absent (`file_not_found`); OLD
+reached through a symlinked directory, or spelled in another letter case than
+the disk holds (`bad_path`, naming the on-disk spelling when it lies inside the
+root); NEW occupied — a file already there, or the into-form landing on an
+existing path (`bad_path`); NEW below a file (`bad_path`); NEW inside OLD, or
+equal to it (`bad_path`); OLD or NEW under an immutable prefix (§6, `bad_path`);
+the ambiguity class (§5); the workspace write lock still held by another writer
+at the end of the door's wait for it, or a corpus that kept moving under the
+plan (`workspace_busy`, §8).
 
 ## §3 The rename
 
@@ -264,6 +267,13 @@ another writer holds is waited on for at most 5 s, then `workspace_busy`.
 A `.canvas` is no cooperating writer's file, so the lock orders nothing about
 one: a canvas written after the lock's comparison is not seen. A rewritten one
 is compared again, like a page, as it is replaced (§9).
+
+OLD never crosses a symlinked directory or differs in letter case from the
+disk: the corpus walk follows no symlinks and indexes the on-disk spelling, so
+admitting another spelling of OLD would move the real file without rewriting
+its links. Any such OLD refuses `bad_path` before anything is written, naming
+the real path when it lies inside the root (§2). A symlink at OLD's leaf
+itself (with real ancestor directories) still moves as a symlink.
 
 NEW may lie in a directory reached through a symlink. The corpus walk follows
 none: it finds the file at its real path, so a link that names NEW dangles, the

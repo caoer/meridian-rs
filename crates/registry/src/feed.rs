@@ -1388,7 +1388,6 @@ impl WorkspaceFeed {
     /// standing doubt or holdoff still answers `Unproven` at once. Collapsing
     /// here would send every write door to the floor for the holdoff's width
     /// whenever a probe's short budget lost a race with delivery.
-    #[cfg(test)]
     pub(crate) fn cookie_probe(&self, workspace: &Path, timeout: Duration) -> CookieOutcome {
         self.counted(
             self.barrier(workspace, Path::new(COOKIE_DIR), timeout, false)
@@ -1779,6 +1778,7 @@ impl WorkspaceFeed {
     /// already hold `Mutex<DomainCache>` (such as `apply_pending`) so they
     /// never invert the `apply_gate -> Mutex<DomainCache>` lock order and
     /// never call `take()` while an unlocked apply holds uncommitted events.
+    #[cfg(test)]
     pub(crate) fn try_lock_apply(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
         match self.apply_gate.try_lock() {
             Ok(guard) => Some(guard),
@@ -2866,8 +2866,11 @@ fn relevant(kind: EventKind) -> bool {
 /// fresh memo from disk and commits it by swap, keeping the old memo (and
 /// noting a fresh loss) when the rebuild fails. An apply-time I/O failure
 /// other than absence climbs the sweep rung: a write door between its chain
-/// head and its overlay still holds the memo's baseline. A memo with no observation baseline yet
-/// applies nothing (the cold first pass reads everything anyway).
+/// head and its overlay still holds the memo's baseline. A memo with no
+/// observation baseline yet applies no member overlays; when an unlocked
+/// sweep is already in flight it notes a fresh event loss so the cold sweep
+/// commits and warms the memo without retrying while staying untrusted for
+/// one follow-up warm sweep.
 pub(crate) fn apply(
     root: &fs::WorkspaceRoot,
     cache: &mut fs::DomainCache,
@@ -2942,6 +2945,17 @@ pub(crate) fn apply(
         }
         cache.note_concurrent_membership();
     }
+    // Cold memo (no observation baseline yet): member overlays cannot land,
+    // and any unlocked first sweep already in flight may have read pre-edit
+    // bytes. Note a fresh event loss instead of bumping membership_seq so the
+    // cold sweep still commits and warms the memo (never exhausting its retry
+    // budget under steady writes) while staying Untrusted for one warm sweep.
+    if cache.overlay_scope().is_err() {
+        if cache.sweep_in_flight() && (!paths.is_empty() || !kept_prefixes.is_empty()) {
+            cache.feed_gen().note_loss("cold-sweep-concurrent-update");
+        }
+        return Applied::Members(0);
+    }
     let mut applied = 0u64;
     let paths = match apply_removed_prefixes(root, cache, paths, &kept_prefixes, &mut applied) {
         Ok(paths) => paths,
@@ -2991,19 +3005,19 @@ pub(crate) fn apply(
 /// they drop AFTER `Mutex<DomainCache>` is released.
 #[derive(Default)]
 pub(crate) struct ApplyCleanup {
-    _dropped_memo: Option<fs::DomainCache>,
+    dropped_memo: Option<fs::DomainCache>,
 }
 
 impl ApplyCleanup {
     pub(crate) const fn is_empty(&self) -> bool {
-        self._dropped_memo.is_none()
+        self.dropped_memo.is_none()
     }
 }
 
 impl std::fmt::Debug for ApplyCleanup {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ApplyCleanup")
-            .field("has_dropped_memo", &self._dropped_memo.is_some())
+            .field("has_dropped_memo", &self.dropped_memo.is_some())
             .finish()
     }
 }
@@ -3053,7 +3067,7 @@ pub(crate) fn commit_rebaseline(
             return (
                 Applied::Sweep(cause),
                 ApplyCleanup {
-                    _dropped_memo: Some(fresh),
+                    dropped_memo: Some(fresh),
                 },
             );
         }
@@ -3063,7 +3077,7 @@ pub(crate) fn commit_rebaseline(
     (
         Applied::Rebaselined(cause),
         ApplyCleanup {
-            _dropped_memo: Some(old),
+            dropped_memo: Some(old),
         },
     )
 }
@@ -3189,6 +3203,19 @@ pub(crate) fn read_paths_off_lock(
         };
     }
 
+    if !has_baseline {
+        return OffLockPathsResult {
+            snap,
+            config_check,
+            overflowed_prefixes: false,
+            unreadable_path: None,
+            direct_removes: Vec::new(),
+            reads: Vec::new(),
+            original_paths,
+            original_prefixes,
+        };
+    }
+
     let Some((direct_removes, expanded_paths)) =
         expand_prefixes_off_lock(root, leaves_snapshot.as_ref(), paths, &kept_prefixes)
     else {
@@ -3204,11 +3231,7 @@ pub(crate) fn read_paths_off_lock(
         };
     };
 
-    let mut reads = Vec::with_capacity(if has_baseline {
-        expanded_paths.len()
-    } else {
-        expanded_paths.len().min(1)
-    });
+    let mut reads = Vec::with_capacity(expanded_paths.len());
     let mut unreadable_path = None;
     for rel in expanded_paths {
         match fs::read_member_nofollow(&root.0, &rel) {
@@ -3225,9 +3248,6 @@ pub(crate) fn read_paths_off_lock(
                 unreadable_path = Some(rel);
                 break;
             }
-        }
-        if !has_baseline {
-            break;
         }
     }
 
@@ -3357,6 +3377,23 @@ pub(crate) fn commit_paths_apply(
             };
         }
     };
+
+    // Cold memo (no observation baseline yet): mirror `apply()` (PR #607) so
+    // member overlays cannot land, and if an unlocked first sweep is in flight
+    // we note a fresh event loss instead of bumping `membership_seq` — the
+    // first sweep still commits and warms the memo while staying `Untrusted`
+    // for one warm follow-up sweep.
+    if cache.overlay_scope().is_err() {
+        if cache.sweep_in_flight()
+            && (!out.original_paths.is_empty() || !out.original_prefixes.is_empty())
+        {
+            cache.feed_gen().note_loss("cold-sweep-concurrent-update");
+        }
+        return CommitPathsOutcome::Done {
+            applied: Applied::Members(0),
+            requeue_dirty: Vec::new(),
+        };
+    }
 
     if out.overflowed_prefixes {
         cache.feed_gen().note_loss(RescanCause::Overflow.name());
@@ -7123,6 +7160,78 @@ mod tests {
         std::fs::remove_dir_all(dir.path().join("meridian")).unwrap();
         assert_eq!(cache.root(&root).unwrap(), baseline);
         assert_eq!(cache.pending_losses(), 0);
+        assert_eq!(cache.guard_currency(), fs::stable::GuardCurrency::Trusted);
+    }
+
+    /// Cold memo (`scope_seen` None): applying member edits, removals, or
+    /// removed prefixes while an unlocked first sweep is in flight notes a
+    /// fresh event loss so the sweep commits and warms the memo as `Untrusted`
+    /// without retrying; with no sweep in flight, no spurious loss is noted.
+    #[test]
+    fn cold_apply_notes_loss_only_when_first_sweep_is_in_flight() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::WorkspaceRoot(dir.path().canonicalize().unwrap());
+        std::fs::create_dir_all(root.0.join("d")).unwrap();
+        std::fs::write(root.0.join("a.md"), "# A v1\n").unwrap();
+        std::fs::write(root.0.join("d/x.md"), "# X\n").unwrap();
+
+        // No sweep in flight: taking dirty updates on a cold memo notes no loss.
+        let mut idle = fs::DomainCache::new();
+        assert_eq!(
+            apply(
+                &root,
+                &mut idle,
+                Pending::Paths(vec![PathBuf::from("a.md")])
+            ),
+            Applied::Members(0)
+        );
+        assert_eq!(idle.feed_gen().losses(), 0);
+
+        // Unlocked first sweep in flight: member edit, removal, and removed
+        // prefix each note a loss while letting the cold sweep commit as
+        // Untrusted (no Retry).
+        let mut cache = fs::DomainCache::new();
+        let scope = fs::domain::Scope::load(&root).unwrap();
+        let prep = cache.prepare_root_sweep(&root, scope);
+        let output = prep.run(&root).unwrap();
+        assert_eq!(cache.feed_gen().losses(), 0);
+
+        std::fs::write(root.0.join("a.md"), "# A v2\n").unwrap();
+        assert_eq!(
+            apply(
+                &root,
+                &mut cache,
+                Pending::Paths(vec![PathBuf::from("a.md")])
+            ),
+            Applied::Members(0)
+        );
+        assert_eq!(cache.feed_gen().losses(), 1);
+
+        std::fs::remove_dir_all(root.0.join("d")).unwrap();
+        assert_eq!(
+            apply(
+                &root,
+                &mut cache,
+                Pending::Updates {
+                    paths: Vec::new(),
+                    removed_prefixes: vec![PathBuf::from("d")],
+                },
+            ),
+            Applied::Members(0)
+        );
+        assert_eq!(cache.feed_gen().losses(), 2);
+
+        let commit = cache.try_commit_root_sweep(output).unwrap();
+        assert!(
+            matches!(commit, fs::SweepCommit::Committed(_)),
+            "cold sweep must still commit to warm the memo"
+        );
+        assert!(matches!(
+            cache.guard_currency(),
+            fs::stable::GuardCurrency::Untrusted { .. }
+        ));
+        let disk = fs::domain_snapshot(&root).unwrap().1;
+        assert_eq!(cache.root(&root).unwrap(), disk);
         assert_eq!(cache.guard_currency(), fs::stable::GuardCurrency::Trusted);
     }
 }
