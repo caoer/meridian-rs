@@ -843,9 +843,23 @@ fn land(
         Some(w) => w.verify_under_lock(),
         None => VerifySignal::Fallback,
     };
+    let verify_sweep = |world: &mut World,
+                        prepared: &mut planner::Prepared,
+                        staged: &mut Staged|
+     -> Result<Option<bool>, Box<ErrorBody>> {
+        let (fold, moves) = if is_last_attempt {
+            world.moves(root)?
+        } else {
+            let Some(found) = world.moves_bounded(root, MAX_DRIFT_FILES)? else {
+                return Ok(None);
+            };
+            found
+        };
+        refresh_staged(root, spec, world, prepared, staged, &fold, &moves)
+    };
     let (current, canvases_verified) = match signal {
         VerifySignal::Clean if world.scope_unchanged(root) => (true, true),
-        VerifySignal::Replan if !is_last_attempt => return Ok(None),
+        VerifySignal::Replan => return Ok(None),
         VerifySignal::DirtyMd(dirty) => {
             if let Some((fold, moves)) = world.apply_dirty_md(root, &dirty) {
                 let Some(current) =
@@ -855,24 +869,14 @@ fn land(
                 };
                 (current, true)
             } else {
-                let Some((fold, moves)) = world.moves_bounded(root, MAX_DRIFT_FILES)? else {
-                    return Ok(None);
-                };
-                let Some(current) =
-                    refresh_staged(root, spec, world, prepared, &mut staged, &fold, &moves)?
-                else {
+                let Some(current) = verify_sweep(world, prepared, &mut staged)? else {
                     return Ok(None);
                 };
                 (current, false)
             }
         }
-        VerifySignal::Clean | VerifySignal::Replan | VerifySignal::Fallback => {
-            let Some((fold, moves)) = world.moves_bounded(root, MAX_DRIFT_FILES)? else {
-                return Ok(None);
-            };
-            let Some(current) =
-                refresh_staged(root, spec, world, prepared, &mut staged, &fold, &moves)?
-            else {
+        VerifySignal::Clean | VerifySignal::Fallback => {
+            let Some(current) = verify_sweep(world, prepared, &mut staged)? else {
                 return Ok(None);
             };
             (current, false)
@@ -2505,8 +2509,11 @@ mod tests {
         assert!(out.applied);
         assert_eq!(read(&root, "b/ref.md"), "[[d/new]]\n");
         assert_eq!(out.read_back, Some(out.plan.after));
-        assert_eq!(obs.sweeps_under_lock, 0);
-        assert_eq!(obs.member_stats_under_lock, 0);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            assert_eq!(obs.sweeps_under_lock, 0);
+            assert_eq!(obs.member_stats_under_lock, 0);
+        }
     }
 
     /// When a single referring page changes between `move.plan` and
@@ -2537,8 +2544,11 @@ mod tests {
         assert_eq!(read(&root, "b/ref.md"), "# Late link\n\n[[d/new]]\n");
         assert_eq!(out.read_back, Some(out.plan.after));
         assert_eq!(out.plan.after.dangling, 0);
-        assert_eq!(obs.sweeps_under_lock, 0);
-        assert_eq!(obs.member_stats_under_lock, 0);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            assert_eq!(obs.sweeps_under_lock, 0);
+            assert_eq!(obs.member_stats_under_lock, 0);
+        }
     }
 
     /// When more than `MAX_DRIFT_FILES` pages change during planning, the
@@ -2581,7 +2591,47 @@ mod tests {
         assert!(out.applied);
         assert_eq!(read(&root, "b/ref.md"), "[[d/new]]\n");
         assert_eq!(out.read_back, Some(out.plan.after));
-        assert_eq!(obs.sweeps_under_lock, 0);
-        assert_eq!(obs.member_stats_under_lock, 0);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            assert_eq!(obs.sweeps_under_lock, 0);
+            assert_eq!(obs.member_stats_under_lock, 0);
+        }
+    }
+
+    /// In fallback mode (e.g. directory doubt or unordered watcher), touching
+    /// more than `MAX_DRIFT_FILES` pages without changing their bytes still
+    /// succeeds on the final attempt instead of failing `workspace_busy`.
+    #[test]
+    fn fallback_with_over_drift_touched_unchanged_files_succeeds() {
+        let mut files: Vec<(String, String)> = vec![
+            ("a/old.md".into(), "# Old\n".into()),
+            ("b/ref.md".into(), "[[a/old]]\n".into()),
+        ];
+        for i in 0..=(MAX_DRIFT_FILES + 2) {
+            files.push((format!("noise/n{i}.md"), format!("# N{i}\n")));
+        }
+        let pairs: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(p, c)| (p.as_str(), c.as_str()))
+            .collect();
+        let (_tmp, root) = corpus(&pairs);
+        let mut attempt = 0usize;
+        let out = relocate_inner(&root, &args("a/old.md", "d/new.md"), &mut |step| {
+            if step == Step::Planned {
+                attempt += 1;
+                // Force WindowStatus::Doubt (directory creation) on every
+                // attempt so `verify_under_lock` takes the stat-sweep
+                // fallback, and rewrite >MAX_DRIFT_FILES files with
+                // identical bytes (new inode/mtime, zero digest moves).
+                std::fs::create_dir_all(root.0.join(format!("doubt/d{attempt}"))).unwrap();
+                for i in 0..=(MAX_DRIFT_FILES + 1) {
+                    write(&root, &format!("noise/n{i}.md"), &format!("# N{i}\n"));
+                }
+            }
+        })
+        .unwrap();
+        assert!(out.applied);
+        assert_eq!(read(&root, "b/ref.md"), "[[d/new]]\n");
+        assert_eq!(out.read_back, Some(out.plan.after));
     }
 }

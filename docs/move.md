@@ -247,24 +247,29 @@ origin has left the disk.
 **What the write flock covers.** No whole-corpus read or parse runs under
 `.meridian/write.lock`; other writers land while the door plans.
 
-1. *Before the lock*: an in-process kernel watcher (`notify`, symlinks and
-   dot-directories skipped) is armed on the root, the corpus is read and
-   parsed, caught up with what other writers landed meanwhile, the move is
-   planned, and every rewritten page is staged to a temp file beside its
-   destination. A page another writer removes or moves while the corpus is
-   being read is one that left, and the read goes on.
+1. *Before the lock*: on ordered kernel watch streams (Linux/Android inotify),
+   an in-process kernel watcher (`notify`, symlinks and dot-directories
+   skipped) is armed on the root; the corpus is read and parsed, caught up with
+   what other writers landed meanwhile, the move is planned, and every
+   rewritten page is staged to a temp file beside its destination. A page
+   another writer removes or moves while the corpus is being read is one that
+   left, and the read goes on.
 2. *Under the lock*: the operands are checked again, and the door proves which
    members changed since the plan. When the watcher is vouched by a cookie
-   barrier (`.meridian/cookies/`) and the domain scope on disk still matches,
-   only the paths the watcher reported are read and checked — zero tree stats
-   on a quiet tree, and an immediate lock release when more than 64 paths or a
-   canvas changed. When the watcher could not arm, saw a directory change,
-   overflowed, or timed out on its barrier, the door falls back to a bounded
-   stat sweep of the hash domain that stops before reading any mover's bytes
-   if more than 64 members moved. Changed pages alone are read, planned and
-   staged again, so a link another writer landed during the move is rewritten
-   like any other. Then the pages land, OLD is renamed (§9), and what the move
-   touched is read back: each rewritten page, and the member set under NEW.
+   barrier (`.meridian/cookies/`, sharing one bounded timeout across its root
+   probe, cookie re-arm, and sighting wait) and the domain scope on disk still
+   matches, only the paths the watcher reported are read and checked — zero
+   tree stats on a quiet tree, and an immediate lock release when more than 64
+   paths or a canvas changed. On unordered backends (such as macOS FSEvents) or
+   when the watcher could not arm, saw a directory change, overflowed, or timed
+   out on its barrier, the door falls back to a stat sweep of the hash domain:
+   bounded before reading any mover's bytes if more than 64 members moved on
+   earlier attempts, and checking actual digests on the final attempt so
+   unchanged touched or racy files do not spuriously fail `workspace_busy`.
+   Changed pages alone are read, planned and staged again, so a link another
+   writer landed during the move is rewritten like any other. Then the pages
+   land, OLD is renamed (§9), and what the move touched is read back: each
+   rewritten page, and the member set under NEW.
 3. *After the lock*: the canvases are read back and the census is computed.
 
 A change since the plan that could alter the answer for a page that did not
