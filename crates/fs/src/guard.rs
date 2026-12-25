@@ -338,38 +338,71 @@ impl StepGuard {
     /// holding the mutex across the guarded filesystem walk, member `lstat`s,
     /// mover reads, or `BTreeMap` copy (prepare/run/commit split).
     ///
+    /// Rebases `pre` onto concurrent governed door overlays (`overlay_leaf` /
+    /// `overlay_remove`) that landed while the walk ran, and retries bounded
+    /// times on transient `NotFound` churn from concurrent daemon removals.
+    ///
     /// # Errors
     /// Exactly [`StepGuard::open_cached`]'s.
     pub fn open_cached_mutex(
         root: &WorkspaceRoot,
         cache: &std::sync::Mutex<crate::DomainCache>,
     ) -> Result<StepGuard, GuardError> {
-        let config = read_config(root)?;
-        let scope = config.parse_scope()?;
-        let prep = {
-            let mut memo = crate::lock_memo(cache);
-            memo.prepare_root_sweep(root, scope.clone())
-        };
-        let crate::GuardedSweepResult {
-            out,
-            rows: pre,
-            offenders: links,
-        } = prep.run_guarded(root).map_err(observe_refusal)?;
-        let cleanup = {
-            let mut memo = crate::lock_memo(cache);
-            memo.try_commit_root_sweep_deferred(out)
-                .ok()
-                .map(|(_, cleanup)| cleanup)
-        };
-        drop(cleanup);
-        refuse_reserved_links(&links)?;
-        Ok(StepGuard {
-            root: root.clone(),
-            scope,
-            config,
-            pre,
-            pre_links: links.into_iter().collect(),
-        })
+        const MAX_ATTEMPTS: usize = 4;
+        for attempt in 0..MAX_ATTEMPTS {
+            let config = read_config(root)?;
+            let scope = config.parse_scope()?;
+            let prep = {
+                let mut memo = crate::lock_memo(cache);
+                memo.prepare_root_sweep(root, scope.clone())
+            };
+            let crate::GuardedSweepResult {
+                out,
+                rows: mut pre,
+                offenders: links,
+            } = match prep.run_guarded(root) {
+                Ok(res) => res,
+                Err(crate::ObserveRefusal::Io(e))
+                    if e.kind() == io::ErrorKind::NotFound
+                        && root.0.exists()
+                        && attempt + 1 < MAX_ATTEMPTS =>
+                {
+                    continue;
+                }
+                Err(crate::ObserveRefusal::ScopeMoved) if attempt + 1 < MAX_ATTEMPTS => {
+                    continue;
+                }
+                Err(refusal) => return Err(observe_refusal(refusal)),
+            };
+            let (governed, cleanup) = {
+                let mut memo = crate::lock_memo(cache);
+                match memo.commit_guarded_sweep_deferred(out) {
+                    Ok((governed, cleanup)) => (governed, Some(cleanup)),
+                    Err(_) => (Vec::new(), None),
+                }
+            };
+            drop(cleanup);
+            for entry in governed {
+                let key = crate::hash_name(&entry.rel).to_vec();
+                match entry.current {
+                    Some(digest) => {
+                        pre.insert(key, digest);
+                    }
+                    None => {
+                        pre.remove(&key);
+                    }
+                }
+            }
+            refuse_reserved_links(&links)?;
+            return Ok(StepGuard {
+                root: root.clone(),
+                scope,
+                config,
+                pre,
+                pre_links: links.into_iter().collect(),
+            });
+        }
+        unreachable!("loop returns on final attempt")
     }
 
     /// The captured config state — the run layer pins step 1's state and
@@ -465,6 +498,12 @@ impl StepGuard {
     /// holding the mutex across the guarded filesystem walk, member `lstat`s,
     /// mover reads, `BTreeMap` copy, or residual compare.
     ///
+    /// Leaves out of the residual any path whose observed bytes equal what a
+    /// concurrent governed write door (`overlay_leaf` / `overlay_remove`) wrote
+    /// after the close walk began (never excusing foreign `absorb_*` moves),
+    /// and retries bounded times on transient `NotFound` churn from concurrent
+    /// daemon removals.
+    ///
     /// # Errors
     /// Exactly [`StepGuard::close_cached`]'s.
     pub fn close_cached_mutex(
@@ -472,26 +511,57 @@ impl StepGuard {
         edits: &[GovernedEdit],
         cache: &std::sync::Mutex<crate::DomainCache>,
     ) -> Result<model::MerkleRoot, GuardError> {
-        if read_config(&self.root)? != self.config {
-            return Err(GuardError::ConfigChanged);
+        const MAX_ATTEMPTS: usize = 4;
+        for attempt in 0..MAX_ATTEMPTS {
+            // Arm `active_sweeps` and capture `mut_seq` BEFORE `read_config`'s
+            // disk I/O so any governed write door landing right as close begins
+            // is recorded in `recent_overlay_paths`.
+            let prep = {
+                let mut memo = crate::lock_memo(cache);
+                memo.prepare_root_sweep(&self.root, self.scope.clone())
+            };
+            if read_config(&self.root)? != self.config {
+                return Err(GuardError::ConfigChanged);
+            }
+            let crate::GuardedSweepResult {
+                out,
+                rows: mut actual,
+                offenders: links,
+            } = match prep.run_guarded(&self.root) {
+                Ok(res) => res,
+                Err(crate::ObserveRefusal::Io(e))
+                    if e.kind() == io::ErrorKind::NotFound
+                        && self.root.0.exists()
+                        && attempt + 1 < MAX_ATTEMPTS =>
+                {
+                    continue;
+                }
+                Err(refusal) => return Err(observe_refusal(refusal)),
+            };
+            let (governed, cleanup) = {
+                let mut memo = crate::lock_memo(cache);
+                match memo.commit_guarded_sweep_deferred(out) {
+                    Ok((governed, cleanup)) => (governed, Some(cleanup)),
+                    Err(_) => (Vec::new(), None),
+                }
+            };
+            drop(cleanup);
+            for entry in governed {
+                let key = crate::hash_name(&entry.rel);
+                if entry.digests.iter().any(|d| d.as_ref() == actual.get(key)) {
+                    match self.pre.get(key) {
+                        Some(&prior) => {
+                            actual.insert(key.to_vec(), prior);
+                        }
+                        None => {
+                            actual.remove(key);
+                        }
+                    }
+                }
+            }
+            return self.verdict(edits, &actual, links);
         }
-        let prep = {
-            let mut memo = crate::lock_memo(cache);
-            memo.prepare_root_sweep(&self.root, self.scope.clone())
-        };
-        let crate::GuardedSweepResult {
-            out,
-            rows: actual,
-            offenders: links,
-        } = prep.run_guarded(&self.root).map_err(observe_refusal)?;
-        let cleanup = {
-            let mut memo = crate::lock_memo(cache);
-            memo.try_commit_root_sweep_deferred(out)
-                .ok()
-                .map(|(_, cleanup)| cleanup)
-        };
-        drop(cleanup);
-        self.verdict(edits, &actual, links)
+        unreachable!("loop returns on final attempt")
     }
 
     /// The close verdict, one owner for both observation sources: refuse any

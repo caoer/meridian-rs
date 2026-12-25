@@ -1098,6 +1098,24 @@ pub struct SweepCleanup {
     _old_dirs: Option<DirMemo>,
 }
 
+/// Per-path concurrent mutation entry tracked while `active_sweeps > 0`.
+#[derive(Debug, Clone)]
+struct RecentOverlay {
+    seq: u64,
+    /// `(mut_seq, digest)` entries recorded ONLY by governed write-door overlays
+    /// (`overlay_leaf` / `overlay_remove`), never by foreign `absorb_*` calls.
+    governed: Vec<(u64, Option<[u8; 32]>)>,
+}
+
+/// Governed write-door overlay(s) observed on one path while an unlocked
+/// guarded sweep was in flight.
+#[derive(Debug)]
+pub(crate) struct GovernedOverlay {
+    pub(crate) rel: PathBuf,
+    pub(crate) current: Option<[u8; 32]>,
+    pub(crate) digests: Vec<Option<[u8; 32]>>,
+}
+
 #[derive(Debug)]
 pub struct DomainCache {
     instance_id: u64,
@@ -1111,7 +1129,7 @@ pub struct DomainCache {
     mut_seq: u64,
     evicted_mut_seq: u64,
     active_sweeps: Arc<AtomicUsize>,
-    recent_overlay_paths: std::collections::HashMap<PathBuf, u64>,
+    recent_overlay_paths: std::collections::HashMap<PathBuf, RecentOverlay>,
     leaves: cow_map::CowMap<PathBuf, LeafSeen>,
     dirs: DirMemo,
     /// Number of leaf paths containing `\n` (`O(1)` gate for `checkpoint::prepare`).
@@ -1513,11 +1531,17 @@ impl RootSweepPrep {
         law: ObserveLaw,
     ) -> Result<(RootSweepOutput, Vec<String>), ObserveRefusal> {
         let trust = trust_context_with(root, &mut self.calibration);
-        let (mut rels, mut offenders, fresh_dirs, listings) =
+        let (mut rels, mut offenders, mut fresh_dirs, listings) =
             DomainCache::walk_tree(&self.dirs, &root.0, &self.scope.domain, law, trust)?;
         offenders.sort();
         rels.sort();
-        let identities = member_identities(&root.0, &rels, PARALLEL_STAT_FLOOR)?;
+        let (identities, vanished_during_stat) =
+            member_identities_unlocked(&root.0, &rels, PARALLEL_STAT_FLOOR)?;
+        if !vanished_during_stat.is_empty() {
+            let strip: std::collections::BTreeSet<PathBuf> =
+                vanished_during_stat.into_iter().collect();
+            DomainCache::strip_overlay_dir_ancestors(&mut fresh_dirs, &strip);
+        }
         let member_stats = identities.len() as u64;
         let (movers, vanished) = Self::diff_identities(&self.leaves, identities, trust);
 
@@ -1631,7 +1655,17 @@ pub fn domain_leaves_cached(
             memo.prepare_root_sweep(root, scope.clone())
         };
         let base_leaves = prep.leaves.clone();
-        let out = prep.run(root)?;
+        let out = match prep.run(root) {
+            Ok(out) => out,
+            Err(e)
+                if e.kind() == io::ErrorKind::NotFound
+                    && root.0.exists()
+                    && attempt + 1 < MAX_ATTEMPTS =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         if !out.scope_held {
             if attempt + 1 < MAX_ATTEMPTS {
                 continue;
@@ -1842,13 +1876,22 @@ impl DomainCache {
         bytes.saturating_add(feed.heap_bytes())
     }
 
-    fn recent_overlay_heap_bytes(paths: &std::collections::HashMap<PathBuf, u64>) -> usize {
+    fn recent_overlay_heap_bytes(
+        paths: &std::collections::HashMap<PathBuf, RecentOverlay>,
+    ) -> usize {
         if paths.capacity() == 0 {
             return 0;
         }
-        let mut bytes = paths.capacity().saturating_mul(size_of::<(PathBuf, u64)>());
-        for path in paths.keys() {
-            bytes = bytes.saturating_add(path.capacity());
+        let mut bytes = paths
+            .capacity()
+            .saturating_mul(size_of::<(PathBuf, RecentOverlay)>());
+        for (path, entry) in paths {
+            bytes = bytes.saturating_add(path.capacity()).saturating_add(
+                entry
+                    .governed
+                    .capacity()
+                    .saturating_mul(size_of::<(u64, Option<[u8; 32]>)>()),
+            );
         }
         bytes
     }
@@ -2238,7 +2281,7 @@ impl DomainCache {
     /// No-op with zero allocation when no unlocked sweep is active.
     pub fn note_concurrent_path(&mut self, rel: &Path) {
         if self.active_sweeps.load(Ordering::Acquire) > 0 {
-            self.record_overlay_path(rel);
+            self.record_overlay_path(rel, None);
         }
     }
 
@@ -2259,24 +2302,42 @@ impl DomainCache {
         }
     }
 
-    fn record_overlay_path(&mut self, rel: &Path) {
+    fn record_overlay_path(&mut self, rel: &Path, governed: Option<Option<[u8; 32]>>) {
+        const MAX_GOVERNED_DIGESTS_PER_PATH: usize = 8;
         self.mut_seq += 1;
         if self.active_sweeps.load(Ordering::Acquire) > 0 {
-            if let Some(seq) = self.recent_overlay_paths.get_mut(rel) {
-                *seq = self.mut_seq;
+            if let Some(entry) = self.recent_overlay_paths.get_mut(rel) {
+                entry.seq = self.mut_seq;
+                if let Some(digest) = governed {
+                    if entry.governed.len() >= MAX_GOVERNED_DIGESTS_PER_PATH {
+                        entry.governed.remove(0);
+                    }
+                    entry.governed.push((self.mut_seq, digest));
+                }
             } else {
                 if self.recent_overlay_paths.len() >= RECENT_OVERLAY_CAP {
                     // Evict the oldest half by sequence number so freshly started
                     // overlapping sweeps keep their full skip set and never suffer
                     // a synchronized cliff invalidation.
-                    let mut seqs: Vec<u64> = self.recent_overlay_paths.values().copied().collect();
+                    let mut seqs: Vec<u64> =
+                        self.recent_overlay_paths.values().map(|e| e.seq).collect();
                     let mid = seqs.len() / 2;
                     let (_, &mut cutoff, _) = seqs.select_nth_unstable(mid);
-                    self.recent_overlay_paths.retain(|_, seq| *seq > cutoff);
+                    self.recent_overlay_paths
+                        .retain(|_, entry| entry.seq > cutoff);
                     self.evicted_mut_seq = self.evicted_mut_seq.max(cutoff);
                 }
-                self.recent_overlay_paths
-                    .insert(rel.to_path_buf(), self.mut_seq);
+                let governed_vec = match governed {
+                    Some(digest) => vec![(self.mut_seq, digest)],
+                    None => Vec::new(),
+                };
+                self.recent_overlay_paths.insert(
+                    rel.to_path_buf(),
+                    RecentOverlay {
+                        seq: self.mut_seq,
+                        governed: governed_vec,
+                    },
+                );
             }
         } else {
             self.clear_idle_overlay_tracking();
@@ -2291,10 +2352,45 @@ impl DomainCache {
         Some(
             self.recent_overlay_paths
                 .iter()
-                .filter(|(_, seq)| **seq > since)
+                .filter(|(_, entry)| entry.seq > since)
                 .map(|(path, _)| path.clone())
                 .collect(),
         )
+    }
+
+    fn recent_governed_overlays_since(&self, since: u64) -> Vec<GovernedOverlay> {
+        let mut out = Vec::new();
+        for (path, entry) in &self.recent_overlay_paths {
+            if entry.seq <= since || entry.governed.is_empty() {
+                continue;
+            }
+            let digests: Vec<Option<[u8; 32]>> = entry
+                .governed
+                .iter()
+                .filter(|(seq, _)| *seq > since)
+                .map(|(_, digest)| *digest)
+                .collect();
+            if !digests.is_empty() {
+                out.push(GovernedOverlay {
+                    rel: path.clone(),
+                    current: self.leaf_digest(path),
+                    digests,
+                });
+            }
+        }
+        out
+    }
+
+    /// Snapshot governed write-door overlays that landed after `out.mut_seq`
+    /// (before `try_commit_root_sweep_deferred` releases `SweepGuard`), then
+    /// commit `out` deferred so superseded `DirMemo` drops off-lock.
+    pub(crate) fn commit_guarded_sweep_deferred(
+        &mut self,
+        out: RootSweepOutput,
+    ) -> io::Result<(Vec<GovernedOverlay>, SweepCleanup)> {
+        let governed = self.recent_governed_overlays_since(out.mut_seq);
+        let (_commit, cleanup) = self.try_commit_root_sweep_deferred(out)?;
+        Ok((governed, cleanup))
     }
 
     /// The served fold of the current resident state (merkle-spec §6.8): the
@@ -2792,7 +2888,7 @@ impl DomainCache {
     /// caller-order defect, refused rather than guessed around.
     pub fn overlay_leaf(&mut self, rel: &Path, digest: [u8; 32]) -> io::Result<bool> {
         self.journal_own_leaf(rel, Some(digest));
-        self.set_overlay_leaf(rel, digest)
+        self.set_overlay_leaf(rel, digest, true)
     }
 
     /// [`Self::overlay_leaf`] for a change no door wrote, read from disk by
@@ -2805,16 +2901,24 @@ impl DomainCache {
         if self.overlay_scope()?.domain.contains(rel) {
             self.journal_foreign_move(rel, Some(digest));
         }
-        self.set_overlay_leaf(rel, digest)
+        self.set_overlay_leaf(rel, digest, false)
     }
 
-    fn set_overlay_leaf(&mut self, rel: &Path, digest: [u8; 32]) -> io::Result<bool> {
+    fn set_overlay_leaf(
+        &mut self,
+        rel: &Path,
+        digest: [u8; 32],
+        governed: bool,
+    ) -> io::Result<bool> {
         let domain = &self.overlay_scope()?.domain;
         if !domain.contains(rel) {
             return Ok(false);
         }
+        let governed_tag = governed.then_some(Some(digest));
         if !self.tree.set_leaf(rel, digest) {
-            self.note_concurrent_path(rel);
+            if self.active_sweeps.load(Ordering::Acquire) > 0 {
+                self.record_overlay_path(rel, governed_tag);
+            }
             return Ok(false);
         }
         self.stamp_advance(rel);
@@ -2828,7 +2932,7 @@ impl DomainCache {
             true,
         );
         self.served = None;
-        self.record_overlay_path(rel);
+        self.record_overlay_path(rel, governed_tag);
         Ok(true)
     }
 
@@ -2842,7 +2946,7 @@ impl DomainCache {
     /// No observation has landed yet (as [`Self::overlay_leaf`]).
     pub fn overlay_remove(&mut self, rel: &Path) -> io::Result<bool> {
         self.journal_own_leaf(rel, None);
-        self.remove_overlay_leaf(rel)
+        self.remove_overlay_leaf(rel, true)
     }
 
     /// [`Self::overlay_remove`] for an unlink no door made (as
@@ -2852,22 +2956,25 @@ impl DomainCache {
     /// As [`Self::overlay_leaf`].
     pub fn absorb_remove(&mut self, rel: &Path) -> io::Result<bool> {
         self.journal_foreign_move(rel, None);
-        self.remove_overlay_leaf(rel)
+        self.remove_overlay_leaf(rel, false)
     }
 
-    fn remove_overlay_leaf(&mut self, rel: &Path) -> io::Result<bool> {
+    fn remove_overlay_leaf(&mut self, rel: &Path, governed: bool) -> io::Result<bool> {
         let domain = &self.overlay_scope()?.domain;
         if !domain.contains(rel) {
             return Ok(false);
         }
+        let governed_tag = governed.then_some(None);
         if !self.tree.remove_leaf(rel) {
-            self.note_concurrent_path(rel);
+            if self.active_sweeps.load(Ordering::Acquire) > 0 {
+                self.record_overlay_path(rel, governed_tag);
+            }
             return Ok(false);
         }
         self.stamp_advance(rel);
         self.remove_leaf_entry(rel, true);
         self.served = None;
-        self.record_overlay_path(rel);
+        self.record_overlay_path(rel, governed_tag);
         Ok(true)
     }
 
@@ -4043,6 +4150,60 @@ fn member_identities(
         out.extend(chunk_rows?);
     }
     Ok(out)
+}
+
+/// Unlocked sweep variant of [`member_identities`]: omits members that
+/// genuinely vanished (`NotFound`) between `walk_tree` and `lstat` (returning
+/// them so the caller strips their parent directories from `fresh_dirs`),
+/// while still surfacing every non-absence stat failure.
+fn member_identities_unlocked(
+    root: &Path,
+    rels: &[PathBuf],
+    floor: usize,
+) -> io::Result<(Vec<(PathBuf, StatKey)>, Vec<PathBuf>)> {
+    let identities_of = |chunk: &[PathBuf]| -> io::Result<(Vec<(PathBuf, StatKey)>, Vec<PathBuf>)> {
+        let mut source = IdentitySource::new(root);
+        let mut found = Vec::with_capacity(chunk.len());
+        let mut vanished = Vec::new();
+        for rel in chunk {
+            let key = source
+                .key(rel)
+                .map_err(|e| corpus_listing_refusal(&e, rel, "cannot be identified"))?;
+            match key {
+                Some(k) => found.push((rel.clone(), k)),
+                None => vanished.push(rel.clone()),
+            }
+        }
+        Ok((found, vanished))
+    };
+    if rels.is_empty() || rels.len() < floor {
+        return identities_of(rels);
+    }
+    let workers =
+        std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, STAT_WORKERS));
+    let chunk = rels.len().div_ceil(workers);
+    let mut rows: Vec<io::Result<(Vec<(PathBuf, StatKey)>, Vec<PathBuf>)>> = Vec::new();
+    std::thread::scope(|scope| {
+        let identities_of = &identities_of;
+        let handles: Vec<_> = rels
+            .chunks(chunk)
+            .map(|c| scope.spawn(move || identities_of(c)))
+            .collect();
+        for handle in handles {
+            match handle.join() {
+                Ok(chunk_rows) => rows.push(chunk_rows),
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        }
+    });
+    let mut found = Vec::with_capacity(rels.len());
+    let mut vanished = Vec::new();
+    for chunk_rows in rows {
+        let (f, v) = chunk_rows?;
+        found.extend(f);
+        vanished.extend(v);
+    }
+    Ok((found, vanished))
 }
 
 /// The domain files of a workspace as `(workspace-relative path, raw bytes)`
@@ -11361,6 +11522,165 @@ mod stable_trust_tests {
         }
     }
 
+    /// Regression for review r2 P1 #2: concurrent daemon create+remove churn
+    /// during unlocked `open_cached_mutex`, `close_cached_mutex`, and
+    /// `domain_leaves_cached` must never fail with "vanished between the domain
+    /// walk and its stat".
+    #[test]
+    fn unlocked_bash_observations_survive_concurrent_door_remove_churn() {
+        use std::sync::{
+            Mutex,
+            atomic::{AtomicBool, Ordering},
+        };
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = WorkspaceRoot(dir.path().canonicalize().unwrap());
+        std::fs::create_dir_all(root.0.join(".meridian")).unwrap();
+        for d in 0..80 {
+            let p = root.0.join(format!("d{d:03}"));
+            std::fs::create_dir_all(&p).unwrap();
+            for f in 0..40 {
+                std::fs::write(p.join(format!("f{f:03}.md")), b"# x\n").unwrap();
+            }
+        }
+        let cache = Mutex::new(DomainCache::new());
+        cache.lock().unwrap().root(&root).unwrap();
+        let stop = AtomicBool::new(false);
+        let digest = model::leaf_digest(b"# born\n");
+
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let mut n = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    let rel = PathBuf::from(format!("d{:03}/born{n}.md", n % 80));
+                    {
+                        let mut m = cache.lock().unwrap();
+                        std::fs::write(root.0.join(&rel), b"# born\n").unwrap();
+                        m.overlay_leaf(&rel, digest).unwrap();
+                    }
+                    std::thread::sleep(Duration::from_micros(200));
+                    {
+                        std::fs::remove_file(root.0.join(&rel)).unwrap();
+                        cache.lock().unwrap().overlay_remove(&rel).unwrap();
+                    }
+                    std::thread::sleep(Duration::from_micros(200));
+                    n += 1;
+                }
+            });
+            for _ in 0..20 {
+                crate::domain_leaves_cached(&root, &cache)
+                    .expect("domain_leaves_cached must survive concurrent door remove churn");
+                let guard = crate::guard::StepGuard::open_cached_mutex(&root, &cache)
+                    .expect("open_cached_mutex must survive concurrent door remove churn");
+                let _ = guard.pre_root();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            stop.store(true, Ordering::Relaxed);
+        });
+    }
+
+    /// Regression for review r2 P1 #1: a governed write door (`overlay_leaf`)
+    /// landing during unlocked `close_cached_mutex` or `open_cached_mutex`
+    /// must never be falsely charged to the bash step.
+    #[test]
+    fn unlocked_close_and_open_do_not_charge_concurrent_governed_door_writes() {
+        use std::sync::{
+            Mutex,
+            atomic::{AtomicBool, Ordering},
+        };
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = WorkspaceRoot(dir.path().canonicalize().unwrap());
+        std::fs::create_dir_all(root.0.join(".meridian")).unwrap();
+        for d in 0..80 {
+            let p = root.0.join(format!("d{d:03}"));
+            std::fs::create_dir_all(&p).unwrap();
+            for f in 0..40 {
+                std::fs::write(p.join(format!("f{f:03}.md")), b"# x\n").unwrap();
+            }
+        }
+        let cache = Mutex::new(DomainCache::new());
+        cache.lock().unwrap().root(&root).unwrap();
+        let rel = Path::new("d079/f039.md");
+        for i in 0..15 {
+            let g = crate::guard::StepGuard::open_cached_mutex(&root, &cache).unwrap();
+            let closing = AtomicBool::new(false);
+            std::thread::scope(|s| {
+                let h = s.spawn(|| {
+                    while !closing.load(Ordering::Acquire) {
+                        std::hint::spin_loop();
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                    let body = format!("# door {i}\n");
+                    let mut m = cache.lock().unwrap();
+                    std::fs::write(root.0.join(rel), &body).unwrap();
+                    m.overlay_leaf(rel, model::leaf_digest(body.as_bytes()))
+                        .unwrap();
+                });
+                closing.store(true, Ordering::Release);
+                let res = g.close_cached_mutex(&[], &cache);
+                h.join().unwrap();
+                assert!(
+                    res.is_ok(),
+                    "governed door write during unlocked close must not fail step (iter {i}: {res:?})"
+                );
+            });
+        }
+    }
+
+    /// Security invariant for the P1 #1 mend: a foreign/out-of-band write
+    /// absorbed through `absorb_leaf` (e.g. a concurrent feed apply of the
+    /// bash step's own write) must NEVER be excused by `close_cached_mutex`.
+    #[test]
+    fn unlocked_close_still_catches_out_of_band_write_even_if_feed_absorbs_it() {
+        use std::sync::{
+            Mutex,
+            atomic::{AtomicBool, Ordering},
+        };
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = WorkspaceRoot(dir.path().canonicalize().unwrap());
+        std::fs::create_dir_all(root.0.join(".meridian")).unwrap();
+        for d in 0..40 {
+            let p = root.0.join(format!("d{d:03}"));
+            std::fs::create_dir_all(&p).unwrap();
+            for f in 0..20 {
+                std::fs::write(p.join(format!("f{f:03}.md")), b"# x\n").unwrap();
+            }
+        }
+        let cache = Mutex::new(DomainCache::new());
+        cache.lock().unwrap().root(&root).unwrap();
+        let rel = Path::new("d039/f019.md");
+        let g = crate::guard::StepGuard::open_cached_mutex(&root, &cache).unwrap();
+
+        // Out-of-band write by bash step during exec window.
+        let oob_body = b"# bash out-of-band write\n";
+        std::fs::write(root.0.join(rel), oob_body).unwrap();
+        let oob_digest = model::leaf_digest(oob_body);
+
+        // Concurrent feed apply absorbs the out-of-band write during close walk.
+        let closing = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let h = s.spawn(|| {
+                while !closing.load(Ordering::Acquire) {
+                    std::hint::spin_loop();
+                }
+                std::thread::sleep(Duration::from_micros(200));
+                cache.lock().unwrap().absorb_leaf(rel, oob_digest).unwrap();
+            });
+            closing.store(true, Ordering::Release);
+            let res = g.close_cached_mutex(&[], &cache);
+            h.join().unwrap();
+            assert!(
+                matches!(res, Err(crate::guard::GuardError::OutOfBand(_))),
+                "absorb_leaf must NEVER excuse an out-of-band write: {res:?}"
+            );
+        });
+    }
+
     #[test]
     #[ignore = "391k-file bash-step DomainCache lock-hold before/after measurement"]
     #[allow(clippy::too_many_lines, clippy::print_stdout)]
@@ -11495,7 +11815,7 @@ mod stable_trust_tests {
             let max_stall = probe.join().unwrap();
 
             // 2. Measure exact mutex hold of each prepare+commit pair
-            let mut measure_pair = |guarded: bool| -> Duration {
+            let measure_pair = |guarded: bool| -> Duration {
                 let tp = Instant::now();
                 let prep = cache
                     .lock()

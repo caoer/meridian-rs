@@ -282,8 +282,18 @@ fn detection_of(closed: Result<MerkleRoot, GuardError>) -> Detection {
         Err(GuardError::OutOfBand(delta)) => Detection::OutOfBand(delta),
         Err(GuardError::ConfigChanged) => Detection::ConfigChanged,
         Err(GuardError::Symlink { count, first }) => Detection::Symlink { count, first },
-        Err(GuardError::Io(e)) => Detection::Failed {
-            reason: e.to_string(),
-        },
+        Err(GuardError::Io(e)) => {
+            let raw = e.to_string();
+            let detail = raw
+                .split_once("nothing you named is wrong")
+                .map_or(raw.as_str(), |(head, _)| {
+                    head.trim_end_matches([' ', '.', ';', ':'])
+                });
+            Detection::Failed {
+                reason: format!(
+                    "the step ran, its effects were not checked, do not re-issue it ({detail})"
+                ),
+            }
+        }
     }
 }
