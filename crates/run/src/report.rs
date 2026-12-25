@@ -377,7 +377,7 @@ fn refused_report(report: &RunReport) -> Option<RefusedReport> {
         return None;
     };
     Some(RefusedReport {
-        error: error.to_string(),
+        error: crate::dispatch_bash::phase2_refusal_message(error),
     })
 }
 

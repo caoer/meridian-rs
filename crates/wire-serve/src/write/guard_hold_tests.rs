@@ -5,12 +5,15 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use wire::{Edit, EditShape, ErrorCode, HpathSeg, Path, PutAt, Root, SecRef, SpliceFile};
+use wire::{
+    Edit, EditShape, ErrorCode, HpathSeg, Path, PutAt, ReceiptAddr, Root, SecRef, SpliceFile,
+};
 
 use super::{
-    CreateArgs, DoorFeed, GUARDED_READS_IN_HOLD, LockWriteArgs, RemoveArgs, ResidentDoor,
-    SpliceArgs, SpliceSetArgs, WriteCache, before_guarded_fallback_read, before_memo_hold,
-    create_with_cache, lock_write_with_cache, remove_with_guard, splice, splice_set_with_cache,
+    CreateArgs, DoorFeed, GUARDED_READS_IN_HOLD, LockWriteArgs, ReferrerCheck, RemoveArgs,
+    RemoveGuardOutcome, ResidentDoor, ResidentRemoveGuard, SpliceArgs, SpliceSetArgs, WriteCache,
+    before_guarded_fallback_read, before_memo_hold, create_with_cache, lock_write_with_cache,
+    remove_with_guard, splice, splice_set_with_cache,
 };
 use crate::guard::{Origin, Premise, PremiseValue};
 
@@ -238,6 +241,124 @@ fn a_remove_keeps_an_edit_saved_while_it_waits_for_the_memo() {
     assert_eq!(text(&root, "area/target.md"), THEIRS);
     let err = result.expect_err("the page moved since the read");
     assert_eq!(err.code, ErrorCode::CasMismatch);
+}
+
+/// Round 3 row 5 (`crates/wire-serve/src/write.rs` `remove_with_guard_until`):
+/// a standalone remove verifies referrers against `root_before`, then waits for
+/// `door.hold`. If another writer adds an inbound link to the target and the
+/// memo absorbs it before the hold is taken (even with `if_root: None`), the
+/// unlink must NOT proceed and strand the link dangling: standalone mode must
+/// re-check disk referrers and refuse `RemoveRefused`, leaving the target on
+/// disk.
+#[test]
+fn a_standalone_remove_refuses_when_memo_moves_with_new_link_before_hold() {
+    let linked = "# Sibling\n\nsee [[target]] now.\n";
+    let (_dir, root, cache) = ws();
+    let path = Path("area/target.md".into());
+    let read = crate::load_doc(&root, &path).expect("load");
+    let sibling = root.0.join("area/sibling.md");
+    let hook_cache = Arc::clone(&cache);
+    before_memo_hold(move || {
+        std::fs::write(&sibling, linked).expect("write sibling link");
+        hook_cache
+            .lock()
+            .unwrap()
+            .absorb_leaf(
+                std::path::Path::new("area/sibling.md"),
+                model::leaf_digest(linked.as_bytes()),
+            )
+            .expect("absorb sibling link");
+    });
+    let observe = || cache.lock().unwrap().overlay_root();
+    let door = ResidentDoor {
+        cache: &cache,
+        observe: &observe,
+        sql_world: None,
+        feed: None,
+    };
+    let death = RemoveArgs {
+        id: None,
+        path,
+        if_file_rev: Some(wire::NodeRev(read.root.node_rev.0.clone())),
+        actor: None,
+        now: None,
+        if_root: None,
+        dry: false,
+    };
+    let err = remove_with_guard(&root, None, &death, &[], Some(door), None)
+        .expect_err("new inbound link absorbed before hold must refuse remove");
+    assert_eq!(
+        err.code,
+        ErrorCode::RemoveRefused,
+        "standalone remove must refuse RemoveRefused on new referrer, got {err:?}"
+    );
+    assert_eq!(
+        text(&root, "area/target.md"),
+        READ,
+        "target must stay on disk"
+    );
+}
+
+/// Round 3 row 5 (`crates/wire-serve/src/write.rs` `remove_with_guard_until`):
+/// resident mode (`check_referrers: Some`) must return `DriftRetry` without
+/// unlinking when the memo moves past `root_before` before `door.hold`, so
+/// `remove_op` re-verifies referrers against the new root.
+#[test]
+fn a_resident_remove_retries_when_memo_moves_with_new_link_before_hold() {
+    let linked = "# Sibling\n\nsee [[target]] now.\n";
+    let (_dir, root, cache) = ws();
+    let path = Path("area/target.md".into());
+    let read = crate::load_doc(&root, &path).expect("load");
+    let sibling = root.0.join("area/sibling.md");
+    let hook_cache = Arc::clone(&cache);
+    before_memo_hold(move || {
+        std::fs::write(&sibling, linked).expect("write sibling link");
+        hook_cache
+            .lock()
+            .unwrap()
+            .absorb_leaf(
+                std::path::Path::new("area/sibling.md"),
+                model::leaf_digest(linked.as_bytes()),
+            )
+            .expect("absorb sibling link");
+    });
+    let observe = || cache.lock().unwrap().overlay_root();
+    let door = ResidentDoor {
+        cache: &cache,
+        observe: &observe,
+        sql_world: None,
+        feed: None,
+    };
+    let observed_unvouched = || false;
+    let verify =
+        |_root: &fs::WorkspaceRoot,
+         _cache: &WriteCache,
+         _root_before: &Root,
+         _before_doc: &model::Document| { Ok(ReferrerCheck::Ready(Vec::new())) };
+    let guard = ResidentRemoveGuard {
+        observed_unvouched: &observed_unvouched,
+        verify: &verify,
+    };
+    let death = RemoveArgs {
+        id: None,
+        path,
+        if_file_rev: Some(wire::NodeRev(read.root.node_rev.0.clone())),
+        actor: None,
+        now: None,
+        if_root: None,
+        dry: false,
+    };
+    let outcome = remove_with_guard(&root, None, &death, &[], Some(door), Some(&guard))
+        .expect("resident remove returns DriftRetry on memo move before hold");
+    assert!(
+        matches!(outcome, RemoveGuardOutcome::DriftRetry),
+        "resident remove must return DriftRetry when memo moved before hold"
+    );
+    assert_eq!(
+        text(&root, "area/target.md"),
+        READ,
+        "target must stay on disk on DriftRetry"
+    );
 }
 
 /// A script names every file it read as a guard. They are read before the
@@ -604,6 +725,201 @@ fn no_door_waits_past_its_budget_for_the_memo() {
             .count();
         assert_eq!(litter, 0, "{door}: a refused write leaves no temp");
     }
+}
+
+/// Assert that `run` performs exactly `expected_dirs` parent-dir fsyncs, all
+/// AFTER `Mutex<DomainCache>` is released and WHILE `.meridian/write.lock` is
+/// still held.
+fn assert_dir_fsyncs_off_memo_under_flock(
+    door: &str,
+    root: &fs::WorkspaceRoot,
+    cache: &WriteCache,
+    expected_dirs: usize,
+    run: impl FnOnce(),
+) {
+    let synced = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
+    let memo_held = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flock_missing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    let synced_h = Arc::clone(&synced);
+    let memo_held_h = Arc::clone(&memo_held);
+    let flock_missing_h = Arc::clone(&flock_missing);
+    let cache_h = Arc::clone(cache);
+    let root_h = root.clone();
+
+    fs::with_on_fsync_dir(
+        move |dir| {
+            synced_h.lock().unwrap().push(dir.to_path_buf());
+            if cache_h.try_lock().is_err() {
+                memo_held_h.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            if !matches!(
+                fs::WriteLock::acquire(&root_h),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+            ) {
+                flock_missing_h.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        },
+        run,
+    );
+
+    let dirs = synced.lock().unwrap();
+    assert!(
+        !memo_held.load(std::sync::atomic::Ordering::SeqCst),
+        "{door}: fsync_dir ran while Mutex<DomainCache> was held (synced {dirs:?})"
+    );
+    assert!(
+        !flock_missing.load(std::sync::atomic::Ordering::SeqCst),
+        "{door}: fsync_dir ran without .meridian/write.lock held (synced {dirs:?})"
+    );
+    assert_eq!(
+        dirs.len(),
+        expected_dirs,
+        "{door}: expected {expected_dirs} deduplicated dir fsync(s), got {dirs:?}"
+    );
+}
+
+/// PR 558 review row 7: `splice_set` must deduplicate parent-dir fsyncs and
+/// run them AFTER `close_hold` releases `Mutex<DomainCache>`, while
+/// `.meridian/write.lock` is still held.
+#[test]
+fn splice_set_defers_and_deduplicates_dir_fsyncs_off_memo() {
+    let (_dir, root, cache) = ws();
+    std::fs::create_dir_all(root.0.join("area2")).expect("mkdir area2");
+    std::fs::write(root.0.join("area2/a.md"), READ).expect("seed a");
+    std::fs::write(root.0.join("area2/b.md"), READ).expect("seed b");
+    std::fs::write(root.0.join("area/receipt.md"), "# Receipts\n").expect("seed receipt");
+    let head = {
+        let mut memo = cache.lock().unwrap();
+        memo.root(&root).expect("seed");
+        memo.overlay_root().expect("root")
+    };
+    let observe = || Ok(head.clone());
+    let resident = Some(ResidentDoor {
+        cache: &cache,
+        observe: &observe,
+        sql_world: None,
+        feed: None,
+    });
+    let forced = |rel: &str| SpliceFile {
+        path: Path(rel.into()),
+        edits: edits(),
+        plan_edits: Vec::new(),
+    };
+    let set = SpliceSetArgs {
+        id: None,
+        files: vec![
+            forced("area/target.md"),
+            forced("area/second.md"),
+            forced("area2/a.md"),
+            forced("area2/b.md"),
+        ],
+        origin: Origin::Wire,
+        actor: None,
+        now: None,
+        receipt: Some(wire::ReceiptAddr {
+            path: Path("area/receipt.md".into()),
+            anchor: "r-000001".into(),
+        }),
+        if_root: None,
+        premises: Vec::new(),
+        dry: false,
+        force: true,
+    };
+    assert_dir_fsyncs_off_memo_under_flock("splice_set", &root, &cache, 2, || {
+        splice_set_with_cache(&root, None, &set, &[], resident).expect("splice_set");
+    });
+}
+
+/// PR 558 review row 7: single-file write doors (`splice`, `create`,
+/// `lock_write`, `remove`) must also defer their parent-dir fsync until after
+/// `close_hold` releases `Mutex<DomainCache>`, still under `.meridian/write.lock`.
+#[test]
+fn single_file_doors_defer_dir_fsyncs_off_memo() {
+    let (_dir, root, cache) = ws();
+    let head = {
+        let mut memo = cache.lock().unwrap();
+        memo.root(&root).expect("seed");
+        memo.overlay_root().expect("root")
+    };
+    let observe = || Ok(head.clone());
+    let resident = || {
+        Some(ResidentDoor {
+            cache: &cache,
+            observe: &observe,
+            sql_world: None,
+            feed: None,
+        })
+    };
+
+    let mut sp = args(Premise {
+        scope: None,
+        value: PremiseValue::Absent,
+    });
+    sp.premises.clear();
+    sp.force = true;
+    assert_dir_fsyncs_off_memo_under_flock("splice", &root, &cache, 1, || {
+        splice(&root, None, &sp, &[], resident()).expect("splice");
+    });
+
+    let birth = CreateArgs {
+        id: None,
+        path: Path("area/born.md".into()),
+        body: "# Born\n".into(),
+        actor: None,
+        now: None,
+        if_root: None,
+        dry: false,
+        fields: BTreeMap::default(),
+        props: BTreeMap::default(),
+    };
+    assert_dir_fsyncs_off_memo_under_flock("create", &root, &cache, 1, || {
+        create_with_cache(&root, None, &birth, &[], resident()).expect("create");
+    });
+
+    let born_path = Path("area/born.md".into());
+    let rev = wire::NodeRev(
+        crate::load_doc(&root, &born_path)
+            .expect("load born")
+            .root
+            .node_rev
+            .0
+            .clone(),
+    );
+    let pins = LockWriteArgs {
+        id: None,
+        path: born_path.clone(),
+        lock: lock::Lock::new(),
+        actor: None,
+        now: None,
+        if_root: None,
+        if_file_rev: rev,
+        dry: false,
+    };
+    assert_dir_fsyncs_off_memo_under_flock("lock_write", &root, &cache, 1, || {
+        lock_write_with_cache(&root, None, &pins, resident()).expect("lock_write");
+    });
+
+    let rev_after = wire::NodeRev(
+        crate::load_doc(&root, &born_path)
+            .expect("load born after lock")
+            .root
+            .node_rev
+            .0
+            .clone(),
+    );
+    let death = RemoveArgs {
+        id: None,
+        path: born_path,
+        if_file_rev: Some(rev_after),
+        actor: None,
+        now: None,
+        if_root: None,
+        dry: false,
+    };
+    assert_dir_fsyncs_off_memo_under_flock("remove", &root, &cache, 1, || {
+        remove_with_guard(&root, None, &death, &[], resident(), None).expect("remove");
+    });
 }
 
 struct RefreshFeed {
@@ -1048,4 +1364,106 @@ fn absorb_live_leaf_eacces_refuses_io_without_dropping_file_from_memo() {
         head0.0,
         "shared DomainCache root must stay unchanged on EACCES"
     );
+}
+
+/// Round 5 row 3 / PR 558 review row 9: a guarded `splice` (`splice_commit_only_lock`)
+/// carrying an in-domain receipt absorbs the receipt file's live bytes inside the
+/// memo hold before judging `if_root` / folder guards, so an unreported outside edit
+/// to the receipt refuses `RootMismatch` instead of landing over a stale guard.
+#[test]
+fn splice_with_in_domain_receipt_absorbs_receipt_in_hold() {
+    let (_dir, root, cache) = ws();
+    let receipt_path = root.0.join("area/receipt.md");
+    std::fs::write(&receipt_path, "# Log\n\n## Entries\n\ninitial\n").expect("seed receipt");
+    let head = {
+        let mut memo = cache.lock().unwrap();
+        Root(memo.root(&root).expect("observe with receipt").0)
+    };
+
+    // Outside writer edits the receipt file without notifying the memo (dead/behind feed).
+    let outside = "# Log\n\n## Entries\n\noutside writer edit\n";
+    std::fs::write(&receipt_path, outside).expect("outside edit receipt");
+
+    let mut splice_args = args(Premise {
+        scope: None,
+        value: PremiseValue::Token(head.0.clone()),
+    });
+    splice_args.premises.clear();
+    splice_args.if_root = Some(head);
+    splice_args.force = true;
+    splice_args.receipt = Some(ReceiptAddr {
+        path: Path("area/receipt.md".into()),
+        anchor: "r-000001".into(),
+    });
+
+    let observe = || cache.lock().unwrap().overlay_root();
+    let door = ResidentDoor {
+        cache: &cache,
+        observe: &observe,
+        sql_world: None,
+        feed: None,
+    };
+    let err = splice(&root, None, &splice_args, &[], Some(door))
+        .expect_err("outside edit to in-domain receipt must refute stale if_root");
+    assert_eq!(err.code, ErrorCode::RootMismatch, "{err:?}");
+    assert_eq!(text(&root, "area/target.md"), READ);
+    assert_eq!(text(&root, "area/receipt.md"), outside);
+}
+
+/// Round 5 row 3 / PR 558 review row 9: a guarded `splice_set` carrying an
+/// in-domain receipt absorbs the receipt file's live bytes inside the memo hold
+/// before judging `if_root` / folder guards.
+#[test]
+fn splice_set_with_in_domain_receipt_absorbs_receipt_in_hold() {
+    let (_dir, root, cache) = ws();
+    let receipt_path = root.0.join("area/receipt.md");
+    std::fs::write(&receipt_path, "# Log\n\n## Entries\n\ninitial\n").expect("seed receipt");
+    let head = {
+        let mut memo = cache.lock().unwrap();
+        Root(memo.root(&root).expect("observe with receipt").0)
+    };
+
+    let outside = "# Log\n\n## Entries\n\noutside writer edit\n";
+    std::fs::write(&receipt_path, outside).expect("outside edit receipt");
+
+    let set = SpliceSetArgs {
+        id: None,
+        files: vec![
+            SpliceFile {
+                path: Path("area/target.md".into()),
+                edits: edits(),
+                plan_edits: Vec::new(),
+            },
+            SpliceFile {
+                path: Path("area/second.md".into()),
+                edits: edits(),
+                plan_edits: Vec::new(),
+            },
+        ],
+        origin: Origin::Wire,
+        actor: Some("agent:test".into()),
+        now: Some("2026-12-25T10:00:00Z".into()),
+        receipt: Some(ReceiptAddr {
+            path: Path("area/receipt.md".into()),
+            anchor: "r-000001".into(),
+        }),
+        if_root: Some(head),
+        premises: Vec::new(),
+        dry: false,
+        force: true,
+    };
+
+    let observe = || cache.lock().unwrap().overlay_root();
+    let door = ResidentDoor {
+        cache: &cache,
+        observe: &observe,
+        sql_world: None,
+        feed: None,
+    };
+    let err = splice_set_with_cache(&root, None, &set, &[], Some(door))
+        .expect_err("outside edit to in-domain receipt must refute stale if_root on set");
+    assert_eq!(err.code, ErrorCode::RootMismatch, "{err:?}");
+    assert_eq!(text(&root, "area/target.md"), READ);
+    assert_eq!(text(&root, "area/second.md"), READ);
+    assert_eq!(text(&root, "area/receipt.md"), outside);
 }

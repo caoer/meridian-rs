@@ -433,7 +433,10 @@ cached 32-byte fold, a dirty bit, a `last_seq` stamp (§6.3).
   if the file moved, even with no token), atomically renames the pre-staged temp
   file, overlays its written leaves onto the memo and folds `root_after`. The
   memo is let go only then, so no reader can move it between check and rename;
-  `seq`, the Delta and the receipt follow under the flock. Every door commits
+  best-effort parent-directory durability `fsync(2)`s (deduplicated per unique
+  parent directory, `docs/laws.md` § Amendment — the fsync class), `seq`, the
+  Delta and the receipt follow under the flock, so disk directory syncs never
+  block readers waiting on the memo. Every door commits
   this way (`splice` with or without a pin or retire, `splice_set`, `create`,
   `remove`, `lock_write`). The wait for the hold is bounded by the splice's
   admission deadline, else by 2 s, and past it the door refuses `workspace_busy`
