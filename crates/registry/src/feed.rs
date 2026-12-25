@@ -418,10 +418,10 @@ impl FeedSync {
                             path.strip_prefix(root)
                                 .is_ok_and(|rel| s.rescan_directory(rel, path))
                         });
-                    if !folded {
-                        self.overflowed(&mut s, event.info().unwrap_or("the watcher's stream"));
-                    } else {
+                    if folded {
                         self.answer_parked(&s);
+                    } else {
+                        self.overflowed(&mut s, event.info().unwrap_or("the watcher's stream"));
                     }
                     return;
                 }
