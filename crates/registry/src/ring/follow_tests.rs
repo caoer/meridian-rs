@@ -32,9 +32,9 @@ enum Absorb {
     Observation,
     /// The feed's re-baseline rung swaps in a fresh memo.
     Rebaseline,
-    /// A pending path that cannot be read resets the memo; a reader then
-    /// observes the corpus from nothing.
-    Reset,
+    /// A borrow applies the change, then a pending path it cannot read; no
+    /// observation lands before the commit.
+    Unreadable,
 }
 
 /// A change behind the engine, made and absorbed into the shared memo while
@@ -159,13 +159,13 @@ impl World {
                 let applied = crate::feed::apply(&self.root, &mut cache.lock().unwrap(), pending);
                 assert!(matches!(applied, crate::feed::Applied::Rebaselined(_)));
             }
-            Absorb::Reset => {
+            Absorb::Unreadable => {
                 std::fs::create_dir(self.root.0.join("folder.md")).unwrap();
-                let pending = crate::feed::Pending::Paths(vec!["folder.md".into()]);
-                let mut memo = cache.lock().unwrap();
-                let applied = crate::feed::apply(&self.root, &mut memo, pending);
-                assert_eq!(applied, crate::feed::Applied::Reset);
-                memo.root(&self.root).unwrap();
+                let pending =
+                    crate::feed::Pending::Paths(vec![change.rel.into(), "folder.md".into()]);
+                let applied = crate::feed::apply(&self.root, &mut cache.lock().unwrap(), pending);
+                let cause = crate::feed::RescanCause::UnreadableMember;
+                assert_eq!(applied, crate::feed::Applied::Sweep(cause));
             }
         }
     }
@@ -434,7 +434,7 @@ fn a_change_absorbed_inside_a_door_is_told_after_the_commit() {
                 Absorb::Feed,
                 Absorb::Observation,
                 Absorb::Rebaseline,
-                Absorb::Reset,
+                Absorb::Unreadable,
             ] {
                 let case = format!("{own} against {rel} {bytes:?} by {absorb:?}");
                 let mut world = World::new(false);

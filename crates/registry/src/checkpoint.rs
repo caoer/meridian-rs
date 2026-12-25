@@ -274,7 +274,7 @@ fn adjudicate(
             reads_before_serve: replayed,
             watermark_rereads_before_serve: 0,
         }),
-        feed::Applied::Reset => {
+        feed::Applied::Sweep(feed::RescanCause::UnreadableMember) => {
             // A member the journal NAMED could not be derived, and absence
             // would be a lie. The rows can no longer be reconciled with disk,
             // so this is the COLD event.
@@ -283,15 +283,17 @@ fn adjudicate(
                  the resident memo is reset and the next pass re-reads the corpus",
                 workspace.display()
             );
+            *cache = fs::DomainCache::with_feed(cache.feed_gen());
             let _ = std::fs::remove_file(file);
             None
         }
-        // The rescan ladder's rungs answer `Pending::All` only, and this call
-        // site builds `Clean`/`Paths` from journal frames — so these are
-        // defensive, not expected. Both leave the memo in a valid state (Sweep
-        // keeps it for the next full stat sweep; Rebaselined already swapped in
-        // a fresh full derivation), so the safe report is the truth: the ladder
-        // re-established currency and this replay claims nothing.
+        // The ladder's other rungs answer `Pending::All` or an outside domain
+        // config, and this call site builds `Clean`/`Paths` from journal
+        // frames — so these are defensive, not expected. Both leave the memo
+        // in a valid state (Sweep keeps it for the next full stat sweep;
+        // Rebaselined already swapped in a fresh full derivation), so the safe
+        // report is the truth: the ladder re-established currency and this
+        // replay claims nothing.
         feed::Applied::Sweep(cause) | feed::Applied::Rebaselined(cause) => {
             timing::say!(
                 "checkpoint: warm re-baseline for {} — the rescan ladder ({}) took over during \

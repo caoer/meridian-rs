@@ -977,7 +977,7 @@ pub fn lock_memo<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T>
 const RECENT_OVERLAY_CAP: usize = 65_536;
 
 /// Monotonic identity assigned to each `DomainCache` instance so an unlocked
-/// floor sweep detects a whole-memo swap (`Applied::Reset` / `Rebaseline`).
+/// floor sweep detects a whole-memo swap (`Applied::Rebaselined`).
 static NEXT_DOMAIN_CACHE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// RAII counter for in-flight unlocked sweeps on a [`DomainCache`].
@@ -2723,9 +2723,8 @@ impl DomainCache {
     }
 
     /// Take over `old`'s journal when this memo replaces it (merkle-spec
-    /// §6.4, the re-baseline swap and the I/O reset): what differs between
-    /// the two is what the swap absorbed. An empty memo differs in every
-    /// leaf, and its first observation puts back all but the real changes.
+    /// §6.4, the re-baseline swap): what differs between the two is what the
+    /// swap absorbed.
     pub fn adopt_overlay_journal(&mut self, old: &mut DomainCache) {
         let Some(mut journal) = old.overlay_journal.take() else {
             return;
