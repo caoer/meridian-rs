@@ -885,8 +885,12 @@ impl<T> PlaneCache<T> {
         }
     }
 
+    /// Give the kept snapshot up. Its commit forgot the paths moved before its
+    /// count, so a walk begun before that count is no base for a patch any more.
     fn take_kept(&mut self) -> Option<KeptPlane<T>> {
-        self.kept.take()
+        let kept = self.kept.take()?;
+        self.rescan_epoch = self.rescan_epoch.max(kept.epoch);
+        Some(kept)
     }
 }
 
@@ -3186,6 +3190,41 @@ mod tests {
                 PlanePlan::FullWalk { .. } => panic!("nothing asked for a walk"),
             }
         }
+    }
+
+    /// A memory trim drops the kept walk while an older one still runs. The
+    /// paths moved between the two are forgotten, so the older one answers no
+    /// caller; one begun at the dropped count is kept.
+    #[test]
+    fn a_walk_older_than_the_one_a_trim_dropped_answers_nobody() {
+        let snapshot = || {
+            Arc::new(fs::base::BaseSnapshot {
+                members: Vec::new(),
+                fold: "bf:0".to_owned(),
+                complete: true,
+            })
+        };
+        let domain = fs::domain::Domain::default();
+        let mut s = FeedState::default();
+        let older = s.base.epoch;
+        s.base.mark_dirty(Path::new("a/v.base"));
+        let newer = s.base.epoch;
+        s.base
+            .commit_full(newer, domain.clone(), snapshot(), true, 0);
+        drop(s.base.take_kept());
+
+        s.base
+            .commit_full(older, domain.clone(), snapshot(), true, 0);
+        assert!(
+            matches!(s.base.plan(&domain), PlanePlan::FullWalk { .. }),
+            "the older walk read a/v.base before it moved"
+        );
+        s.base
+            .commit_full(newer, domain.clone(), snapshot(), true, 0);
+        assert!(
+            matches!(s.base.plan(&domain), PlanePlan::Reuse { .. }),
+            "nothing moved since the newer walk"
+        );
     }
 
     /// A file a sweep read in a new directory, removed before the directory had
