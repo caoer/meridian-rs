@@ -4487,6 +4487,10 @@ fn splice_admission() -> Duration {
 /// With a 10 s client deadline this leaves 2 s for settle and 2 s for work.
 const SPLICE_ENTRY_TIMEOUT: Duration = Duration::from_secs(6);
 
+/// How long a write door waits, before its flock, for the feed to prove that it
+/// delivered every earlier outside edit.
+const DOOR_PROBE_BUDGET: Duration = Duration::from_millis(100);
+
 /// Resolve `(ring, memo)` as one published pair and ensure the memo is filled
 /// before taking `.meridian/write.lock`. A timeout or concurrent eviction here
 /// can report a definite refusal because the door has moved no bytes.
@@ -4495,9 +4499,19 @@ pub(crate) fn write_door_pair(
     ws: &Path,
     timeout: Duration,
 ) -> Result<crate::registry::DoorPair, Box<ErrorBody>> {
-    registry
+    let (ring, cache) = registry
         .door_pair_within(ws, Some(timeout), false)
-        .map_err(|e| wire_serve::write::door_memo_refusal(&e))
+        .map_err(|e| wire_serve::write::door_memo_refusal(&e))?;
+    // What outside hands wrote before this call is told before its commit: one
+    // cookie, no flock held, no floor. A miss costs its budget and nothing
+    // else; the door still compares the files it writes itself.
+    // Beside directories the kernel does not watch the proof is a listing of
+    // them, without a bound: not a write's to pay.
+    let feed = registry.feed_of(ws, &cache);
+    if feed.is_some_and(|feed| feed.incomplete_watch_count() == 0) {
+        let _ = registry.door_observation_vouched(ws, &cache, timeout.min(DOOR_PROBE_BUDGET));
+    }
+    Ok((ring, cache))
 }
 
 /// Bind the memo to the workspace ring before the write lock. A timeout here
@@ -4508,9 +4522,19 @@ pub(crate) fn write_door_memo(
     ws: &Path,
     timeout: Duration,
 ) -> Result<Arc<std::sync::Mutex<fs::DomainCache>>, Box<ErrorBody>> {
-    registry
+    let cache = registry
         .write_door_cache_within(ws, timeout)
-        .map_err(|e| wire_serve::write::door_memo_refusal(&e))
+        .map_err(|e| wire_serve::write::door_memo_refusal(&e))?;
+    // What outside hands wrote before this call is told before its commit: one
+    // cookie, no flock held, no floor. A miss costs its budget and nothing
+    // else; the door still compares the files it writes itself.
+    // Beside directories the kernel does not watch the proof is a listing of
+    // them, without a bound: not a write's to pay.
+    let feed = registry.feed_of(ws, &cache);
+    if feed.is_some_and(|feed| feed.incomplete_watch_count() == 0) {
+        let _ = registry.door_observation_vouched(ws, &cache, timeout.min(DOOR_PROBE_BUDGET));
+    }
+    Ok(cache)
 }
 
 /// Warm for `canonical` (idempotent), then pin its generation and serve through

@@ -186,13 +186,15 @@ pub trait DeltaSink: std::fmt::Debug {
     /// the caller's workspace flock before any byte lands — where the host
     /// also tells an external change still pending against its watcher, ahead
     /// of the batch's own frame. The host observes through its resident memo,
-    /// so the executor folds no corpus for the bracket.
+    /// so the executor folds no corpus for the bracket. `files` are the page
+    /// and the receipt the batch writes: an outside edit of one that the memo
+    /// lacks is taken in and told before the batch replaces it.
     ///
     /// # Errors
     /// The observation's refusal — [`io::ErrorKind::WouldBlock`] when the
     /// host's memo stayed held for its whole budget. Nothing has landed, so
     /// the executor refuses the apply cleanly.
-    fn opening(&self, root: &fs::WorkspaceRoot) -> io::Result<MerkleRoot>;
+    fn opening(&self, root: &fs::WorkspaceRoot, files: &[&str]) -> io::Result<MerkleRoot>;
 
     /// Offer loaded pre-commit bytes of files about to be overwritten by
     /// `fs::apply_batch`, called under the workspace flock after
@@ -1590,7 +1592,9 @@ fn delta_pre_facts(
         Some(addr) => load_receipt_before(root, &addr.path)?,
         None => None,
     };
-    let root_before = sink.opening(root).map_err(|e| {
+    let receipt = req.receipt.as_ref().map(|addr| addr.path.as_str());
+    let files: Vec<&str> = std::iter::once(req.page).chain(receipt).collect();
+    let root_before = sink.opening(root, &files).map_err(|e| {
         if e.kind() == io::ErrorKind::WouldBlock {
             ExecError::CommitBusy {
                 reason: format!("pre-commit root observation: {e}"),

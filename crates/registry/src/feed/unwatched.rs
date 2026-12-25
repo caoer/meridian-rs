@@ -39,6 +39,10 @@ pub(super) struct Set {
     /// departure from the one a look has covered.
     left: BTreeMap<PathBuf, u64>,
     departures: u64,
+    /// Monotonic counter bumped whenever any directory is or leaves unwatched
+    /// or `enter_unlisted` injects synthetic changes from a look, so
+    /// `FeedAgeMark` never mistakes a late discovery for a fresh edit.
+    epochs: u64,
     /// The looks no memo has been compared with yet
     /// ([`WorkspaceFeed::enter_unlisted`]).
     looked: BTreeMap<PathBuf, Arc<Listing>>,
@@ -60,11 +64,16 @@ impl Set {
             .collect();
         let whole = Path::new("");
         let root_left = self.now.contains(whole) && !now.contains(whole);
+        let mut any_gone = false;
         for gone in self.now.difference(&now).filter(|rel| *rel != whole) {
             self.departures += 1;
             self.left.insert(gone.clone(), self.departures);
+            any_gone = true;
         }
         self.now = now;
+        if !self.now.is_empty() || root_left || any_gone {
+            self.epochs += 1;
+        }
         match self.now.first() {
             Some(first) => timing::say!(
                 "feed: {} unwatched director{} under {} (first: {:?}) — each barrier looks there",
@@ -79,6 +88,26 @@ impl Set {
             ),
         }
         root_left
+    }
+
+    /// Whether any unwatched gap or pending departure/unlisted look is active.
+    pub(super) fn has_active_gap(&self) -> bool {
+        !self.now.is_empty() || !self.left.is_empty() || !self.looked.is_empty()
+    }
+
+    /// Monotonic epoch of unwatched gaps and synthetic unlisted insertions.
+    pub(super) const fn epochs(&self) -> u64 {
+        self.epochs
+    }
+
+    /// Record a synthetic unlisted insertion so prior `FeedAgeMark`s fall back.
+    pub(super) const fn bump_epoch(&mut self) {
+        self.epochs += 1;
+    }
+
+    #[cfg(test)]
+    pub(super) fn clear_left_for_test(&mut self) {
+        self.left.clear();
     }
 
     /// Whether every one of `paths`, the ones a watch error names, lies in the
@@ -515,6 +544,7 @@ impl WorkspaceFeed {
         }
         if !differ.is_empty() {
             let mut s = self.lock_state();
+            s.unwatched.bump_epoch();
             for path in &differ {
                 s.insert(path);
             }

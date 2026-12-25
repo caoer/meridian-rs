@@ -10,6 +10,7 @@ use std::path::Path;
 use wire_serve::write::{CreateArgs, RemoveArgs, ResidentDoor, SpliceArgs};
 
 mod order_tests;
+mod outside_first_tests;
 
 const DOMAIN_CONFIG: &str = "---\nignore:\n  - \"drafts/**\"\n---\n# Domain\n";
 
@@ -939,7 +940,7 @@ fn a_change_absorbed_inside_a_run_bracket_is_told_after_the_commit() {
     let (start, _) = ring.prime(&world.root, &world.registry).unwrap();
     let sink = crate::delta_sink::RingSink::new(&world.registry, &world.root.0);
     let flock = fs::WriteLock::acquire(&world.root).unwrap();
-    let opened = sink.opening(&world.root).unwrap();
+    let opened = sink.opening(&world.root, &["a.md"]).unwrap();
     assert_eq!(opened.0, start.0);
     world.land_and_absorb(MidDoor {
         rel: "notes/b.md",
@@ -985,7 +986,7 @@ fn a_change_the_run_bracket_could_not_settle_is_told_by_the_detector() {
             resume.send(()).unwrap();
             saw
         });
-        let opened = sink.opening(&world.root).unwrap();
+        let opened = sink.opening(&world.root, &["a.md"]).unwrap();
         (opened, reader.join().unwrap())
     });
     assert_eq!(
@@ -1032,8 +1033,12 @@ impl run::executor::DeltaSink for BeforeOverlay<'_> {
         self.sink.prepare(root)
     }
 
-    fn opening(&self, root: &fs::WorkspaceRoot) -> std::io::Result<model::MerkleRoot> {
-        self.sink.opening(root)
+    fn opening(
+        &self,
+        root: &fs::WorkspaceRoot,
+        files: &[&str],
+    ) -> std::io::Result<model::MerkleRoot> {
+        self.sink.opening(root, files)
     }
 
     fn committed(&self, root: &fs::WorkspaceRoot, facts: &run::executor::CommitFacts<'_>) {
@@ -1261,7 +1266,7 @@ fn run_commits_config(world: &World, ring: &WorkspaceRing, text: &str, receipt: 
     ring.prime(&world.root, &world.registry).unwrap();
     let sink = crate::delta_sink::RingSink::new(&world.registry, &world.root.0);
     let _flock = fs::WriteLock::acquire(&world.root).unwrap();
-    let opened = sink.opening(&world.root).unwrap();
+    let opened = sink.opening(&world.root, &[config]).unwrap();
     let before = fs::load(&world.root, Path::new(config)).unwrap();
     std::fs::write(world.root.0.join(config), text).unwrap();
     if let Some(receipt) = receipt {
@@ -1445,7 +1450,9 @@ fn settle_after_single_outside_edit_does_not_enumerate_corpus() {
 
         // Write door calls WorkspaceRing::settle under flock.
         let before = ring.settle_leaves_touched.load(Ordering::SeqCst);
-        let settled_root = ring.settle(&root, &cache, None, None).unwrap();
+        let settled_root = ring
+            .settle(&root, &cache, None, None, &Bodies::new())
+            .unwrap();
         let touched = ring.settle_leaves_touched.load(Ordering::SeqCst) - before;
         let frames = ring.frames_after(0);
         let watch_root = ring.state().watch.root().cloned();
@@ -1508,7 +1515,10 @@ fn settle_moved_matches_full_diff_for_adds_edits_removes_echo_and_rescope() {
             )
             .unwrap();
         }
-        world.ring.settle(&world.root, &cache, None, None).unwrap();
+        world
+            .ring
+            .settle(&world.root, &cache, None, None, &Bodies::new())
+            .unwrap();
 
         // 2. Domain config narrowing (drops drafts/*) settled via door.
         let cfg_rel = fs::domain::DOMAIN_CONFIG_PATH;
@@ -1524,7 +1534,10 @@ fn settle_moved_matches_full_diff_for_adds_edits_removes_echo_and_rescope() {
             )
             .unwrap();
         }
-        world.ring.settle(&world.root, &cache, None, None).unwrap();
+        world
+            .ring
+            .settle(&world.root, &cache, None, None, &Bodies::new())
+            .unwrap();
 
         // 3. Door commit after settle.
         world.files.insert("a.md".to_owned(), 99);
@@ -1658,7 +1671,9 @@ fn settle_after_overlapped_commit_chain_root_stays_o_moved_and_matches_full_diff
         //    (compare against force_whole from the exact same chain_root watch state).
         ring.follow_whole.store(force_whole, Ordering::SeqCst);
         let before = ring.settle_leaves_touched.load(Ordering::SeqCst);
-        let settled_root = ring.settle(&root, &cache, None, None).unwrap();
+        let settled_root = ring
+            .settle(&root, &cache, None, None, &Bodies::new())
+            .unwrap();
         let touched = ring.settle_leaves_touched.load(Ordering::SeqCst) - before;
         let frames = ring.frames_after(0);
         let watch_root = ring.state().watch.root().cloned();

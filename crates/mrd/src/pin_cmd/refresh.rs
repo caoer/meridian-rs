@@ -20,7 +20,7 @@ use std::path::Path;
 use serde_json::{Value, json};
 use wire::{ErrorBody, ErrorCode, HpathSeg, Path as WirePath, PinFact, PinSpec, ReadSel};
 
-use super::{pin_request, pinning_workspace};
+use super::{pin_request, pinning_workspace, warn_pin_writes};
 use crate::script::wire_host::SocketDoor;
 use crate::{Fail, Format, engine, write_ipc};
 
@@ -72,13 +72,20 @@ pub(super) fn run(args: &[String]) -> Result<(), Fail> {
     }
     if !run.dry {
         if let Some(fail) = run.pin_pass(&mut door) {
-            return Err(run.stop(fail));
+            let err = run.stop(fail);
+            run.warn_written_desks();
+            return Err(err);
         }
         if let Some(fail) = run.final_blob_pass(&mut door) {
-            return Err(run.stop(fail));
+            let err = run.stop(fail);
+            run.warn_written_desks();
+            return Err(err);
         }
     }
     run.emit(None);
+    if !run.dry {
+        run.warn_written_desks();
+    }
     Ok(())
 }
 
@@ -593,6 +600,31 @@ impl Run<'_> {
             }
         }
         None
+    }
+
+    /// Emit non-refusing writing-desk warnings for the pinning page and every target into which
+    /// a live pass promoted an anchor.
+    fn warn_written_desks(&self) {
+        let landed_any = self
+            .rows
+            .iter()
+            .any(|o| matches!(o.state, State::Ok | State::Accepted | State::RePinned));
+        if !landed_any {
+            return;
+        }
+        let promoted: Vec<&str> = self
+            .rows
+            .iter()
+            .filter(|o| {
+                o.promoted && matches!(o.state, State::Ok | State::Accepted | State::RePinned)
+            })
+            .map(|o| {
+                o.fact
+                    .as_ref()
+                    .map_or(o.row.target.as_str(), |f| f.target.0.as_str())
+            })
+            .collect();
+        warn_pin_writes(self.workspace, self.page, &promoted);
     }
 
     /// The command that resumes this run.

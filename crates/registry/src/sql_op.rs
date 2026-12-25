@@ -309,8 +309,13 @@ pub(crate) fn serve(
             // The append runs to its end (`docs/wire-contract.md` § A.11);
             // the statement after it asks for its caller itself.
             let _finish = fs::caller::hold();
-            let opened =
-                try_with_appender(registry, ws, &engine, snapshot, |append, base_complete| {
+            let opened = try_with_appender(
+                registry,
+                ws,
+                &engine,
+                snapshot,
+                true,
+                |append, base_complete| {
                     sync_and_open_read_checked(
                         registry,
                         ws,
@@ -322,7 +327,8 @@ pub(crate) fn serve(
                         engine.generation_seq(),
                         retry_if_resident_newer,
                     )
-                })?;
+                },
+            )?;
             match opened {
                 None => break committed_read(registry, ws, peer_pid)?,
                 Some(SyncReadOutcome::Ready(pair)) => break *pair,
@@ -332,6 +338,7 @@ pub(crate) fn serve(
                         live: None,
                         base_complete: false,
                         state: "UNVERIFIED".to_owned(),
+                        behind_ms: None,
                         columns: Vec::new(),
                         rows: Vec::new(),
                         row_count: 0,
@@ -414,6 +421,7 @@ fn answer(
     }: HeldRead,
 ) -> Result<ResponseBody, Box<ErrorBody>> {
     let as_of = read.fingerprint().to_owned();
+    let read_sampled_utc_ms = read.sampled_utc_ms();
     let query_span = timing::op::phase("sql.query");
     let result = match read.run_until(query, caller_left) {
         Ok(result) => {
@@ -446,6 +454,7 @@ fn answer(
             live: None,
             base_complete: false,
             state: "UNVERIFIED".to_owned(),
+            behind_ms: None,
             columns: Vec::new(),
             rows: Vec::new(),
             row_count: 0,
@@ -468,10 +477,13 @@ fn answer(
                 })?
                 .0
                 .0;
-            let state = if live == as_of {
-                "FRESH_AT_SAMPLE"
+            let (state, behind_ms) = if live == as_of {
+                ("FRESH_AT_SAMPLE", Some(0))
             } else {
-                "STALE"
+                (
+                    "STALE",
+                    compute_stale_behind_ms(registry, ws, &as_of, read_sampled_utc_ms),
+                )
             };
             let row_count = u64::try_from(rows.len()).unwrap_or(u64::MAX);
             Ok(ResponseBody::Sql {
@@ -479,6 +491,7 @@ fn answer(
                 live: Some(live),
                 base_complete,
                 state: state.to_owned(),
+                behind_ms,
                 columns: columns
                     .into_iter()
                     .map(|c| SqlCol {
@@ -534,9 +547,12 @@ pub(crate) fn warm_and_open_read_for_middleware_until(
                 registry,
                 ws,
                 &engine,
-                false,
-                true,
-                deadline,
+                AppenderOptions {
+                    snapshot: false,
+                    require_base_walk: true,
+                    sample_recording: SampleRecording::Record,
+                    deadline,
+                },
                 |append, complete| {
                     sync_and_open_read_checked_with_wait(
                         registry,
@@ -601,9 +617,12 @@ pub(crate) fn sync_and_open_read_for_middleware_until(
         registry,
         ws,
         engine,
-        false,
-        true,
-        deadline,
+        AppenderOptions {
+            snapshot: false,
+            require_base_walk: true,
+            sample_recording: SampleRecording::Record,
+            deadline,
+        },
         |append, complete| {
             sync_and_open_read_checked_with_wait(
                 registry,
@@ -868,8 +887,36 @@ pub(crate) fn with_appender<T>(
     engine: &crate::engine::WorkspaceEngine,
     body: impl FnOnce(&mut Append<'_>, bool) -> Result<T, Box<ErrorBody>>,
 ) -> Result<T, Box<ErrorBody>> {
-    try_with_appender(registry, ws, engine, false, body)
+    try_with_appender(registry, ws, engine, false, true, body)
         .map(|result| result.expect("entry reads wait for both walks"))
+}
+
+/// Like [`with_appender`], without recording an in-process snapshot sample on
+/// `registry` — used by offline compaction (`sql_compact::build`) so a rebuild
+/// running concurrently with workspace eviction cannot re-insert an evicted
+/// workspace into `snapshot_samples`.
+pub(crate) fn with_appender_for_compact<T>(
+    registry: &Registry,
+    ws: &Path,
+    engine: &crate::engine::WorkspaceEngine,
+    body: impl FnOnce(&mut Append<'_>, bool) -> Result<T, Box<ErrorBody>>,
+) -> Result<T, Box<ErrorBody>> {
+    try_with_appender(registry, ws, engine, false, false, body)
+        .map(|result| result.expect("entry reads wait for both walks"))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SampleRecording {
+    Record,
+    Skip,
+}
+
+#[derive(Clone, Copy)]
+struct AppenderOptions {
+    snapshot: bool,
+    require_base_walk: bool,
+    sample_recording: SampleRecording,
+    deadline: Option<Instant>,
 }
 
 /// Return None only if a snapshot caller declined to wait for a walk.
@@ -879,20 +926,40 @@ fn try_with_appender<T>(
     ws: &Path,
     engine: &crate::engine::WorkspaceEngine,
     snapshot: bool,
+    record_sample: bool,
     body: impl FnOnce(&mut Append<'_>, bool) -> Result<T, Box<ErrorBody>>,
 ) -> Result<Option<T>, Box<ErrorBody>> {
-    try_with_appender_until(registry, ws, engine, snapshot, false, None, body)
+    try_with_appender_until(
+        registry,
+        ws,
+        engine,
+        AppenderOptions {
+            snapshot,
+            require_base_walk: false,
+            sample_recording: if record_sample {
+                SampleRecording::Record
+            } else {
+                SampleRecording::Skip
+            },
+            deadline: None,
+        },
+        body,
+    )
 }
 
 fn try_with_appender_until<T>(
     registry: &Registry,
     ws: &Path,
     engine: &crate::engine::WorkspaceEngine,
-    snapshot: bool,
-    require_base_walk: bool,
-    deadline: Option<Instant>,
+    opts: AppenderOptions,
     body: impl FnOnce(&mut Append<'_>, bool) -> Result<T, Box<ErrorBody>>,
 ) -> Result<Option<T>, Box<ErrorBody>> {
+    let AppenderOptions {
+        snapshot,
+        require_base_walk,
+        sample_recording,
+        deadline,
+    } = opts;
     let root = fs::WorkspaceRoot(ws.to_path_buf());
 
     // An unreadable domain config FAILS the door (decision 0034 — degrading
@@ -1003,16 +1070,61 @@ fn try_with_appender_until<T>(
     });
 
     let mut append = |store: &mut view::store::SqlStore| {
-        store.sync_catalog(
+        let sample = engine.sample_stamp();
+        let res = store.sync_catalog_at(
             generation,
             &corpus,
             Some(mounts.set()),
             Some(&exclusion),
             &engine.at_fingerprint.0,
             base.as_ref(),
-        )
+            sample.sampled_utc_ms,
+        )?;
+        if sample_recording == SampleRecording::Record {
+            registry.record_snapshot_sample(ws, &engine.at_fingerprint.0, sample);
+        }
+        Ok(res)
     };
     body(&mut append, walk.as_ref().is_some_and(|w| w.complete)).map(Some)
+}
+
+/// Compute the upper-bound age in milliseconds for a `STALE` SQL answer
+/// (`sql.snapshot.age`). May overstate, never understate; returns `None`
+/// whenever the engine cannot bound the age (no persisted sample epoch or a
+/// negative UTC difference), and never `Some(0)` on `STALE`.
+fn compute_stale_behind_ms(
+    registry: &Registry,
+    ws: &Path,
+    as_of: &str,
+    persisted_sampled_utc_ms: Option<i64>,
+) -> Option<u64> {
+    if let Some(sample) = registry.snapshot_sample(ws, as_of) {
+        if let Some(mark) = sample.feed_mark {
+            let feed = registry.live_feed(ws).or_else(|| {
+                workspace::canonicalize(ws)
+                    .ok()
+                    .filter(|c| c != ws)
+                    .and_then(|c| registry.live_feed(&c))
+            });
+            if let Some(feed) = feed
+                && let Some(first_change) = feed.first_change_since(mark)
+            {
+                return Some(duration_ms_ceil(first_change.elapsed()).max(1));
+            }
+        }
+        return Some(duration_ms_ceil(sample.sampled_mono.elapsed()).max(1));
+    }
+    let sampled_utc_ms = persisted_sampled_utc_ms?;
+    let now_utc_ms = crate::engine::unix_epoch_ms_now()?;
+    let diff = now_utc_ms.checked_sub(sampled_utc_ms)?;
+    // Both endpoints are millisecond-truncated: adding 1 ms covers sub-ms
+    // truncation error so the bound never understates and never returns 0 on
+    // STALE.
+    u64::try_from(diff).ok().and_then(|ms| ms.checked_add(1))
+}
+
+fn duration_ms_ceil(d: Duration) -> u64 {
+    u64::try_from(d.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX)
 }
 
 pub(crate) fn store_error(context: &str, error: view::ViewError) -> Box<ErrorBody> {
@@ -1121,11 +1233,14 @@ pub(crate) fn io_error(cause: String) -> Box<ErrorBody> {
 
 #[cfg(test)]
 mod tests {
-    use super::{SQL_STORE_WAIT, append_error, lock_store_bounded, store_error};
+    use super::{
+        Registry, SQL_STORE_WAIT, append_error, compute_stale_behind_ms, duration_ms_ceil,
+        lock_store_bounded, serve, store_error, with_appender,
+    };
     use std::path::Path;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
-    use wire::{ErrorCode, Recovery};
+    use wire::{ErrorCode, Recovery, ResponseBody};
 
     const WS: &str = "/tmp/ws-under-test";
 
@@ -1288,6 +1403,318 @@ mod tests {
                 && cause.contains("the first call after it ends can append")
                 && cause.contains("with none running, every sql call on this workspace is refused"),
             "the cause tells a refusal a running query causes from a page too large alone: {cause}"
+        );
+    }
+
+    /// `sql.snapshot.age`: `FRESH_AT_SAMPLE` reports `behind_ms = Some(0)`,
+    /// `UNVERIFIED` omits `behind_ms`, and a cold reopen with a persisted
+    /// sample epoch bounds `STALE` cleanly even after shifting `DuckDB`'s
+    /// timezone / `icu` state (explicit `hist.pin.applied_at` skew is also
+    /// covered by `view::store::column_miss_tests::pin_meta_sampled_utc_ms_survives_reopen_and_applied_at_skew`);
+    /// a negative UTC diff or missing `hist.pin_meta` row omits `behind_ms`
+    /// rather than clamping to `0` or guessing.
+    #[test]
+    fn snapshot_behind_ms_survives_cold_reopen_icu_and_negative_clock() {
+        let home = tempfile::tempdir().unwrap();
+        let cache = home.path().join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let ws_dir = tempfile::tempdir().unwrap();
+        let ws = workspace::canonicalize(ws_dir.path()).unwrap();
+        std::fs::write(ws.join("a.md"), "# v1\n").unwrap();
+
+        let reg1 = Registry::new(
+            crate::state::StateStore::new(home.path().join("state1.json")),
+            cache.clone(),
+            Vec::new(),
+        );
+        let fresh = serve(
+            &reg1,
+            &ws,
+            "SELECT count(*) FROM doc",
+            false,
+            &|| false,
+            None,
+        )
+        .unwrap();
+        let ResponseBody::Sql {
+            state, behind_ms, ..
+        } = fresh
+        else {
+            panic!("expected Sql body");
+        };
+        assert_eq!(state, "FRESH_AT_SAMPLE");
+        assert_eq!(behind_ms, Some(0));
+
+        let bad = serve(
+            &reg1,
+            &ws,
+            "SELECT * FROM no_such_table_xyz",
+            false,
+            &|| false,
+            None,
+        )
+        .unwrap();
+        let ResponseBody::Sql {
+            state, behind_ms, ..
+        } = bad
+        else {
+            panic!("expected Sql body");
+        };
+        assert_eq!(state, "UNVERIFIED");
+        assert_eq!(behind_ms, None);
+
+        // If `icu` is available on this host, load it and shift TimeZone to
+        // +08:00 so naive `hist.pin.applied_at` would skew by 8 hours.
+        let _ = serve(
+            &reg1,
+            &ws,
+            "LOAD icu; SET TimeZone = 'Asia/Shanghai'; SELECT 1",
+            false,
+            &|| false,
+            None,
+        );
+        drop(reg1);
+
+        // Edit while daemon is down, wait briefly, then cold-reopen and query
+        // with `snapshot: true` while holding the store lock so `committed_read`
+        // answers from the persisted generation.
+        std::thread::sleep(Duration::from_millis(80));
+        std::fs::write(ws.join("a.md"), "# v2 after reopen\n").unwrap();
+
+        let reg2 = Registry::new(
+            crate::state::StateStore::new(home.path().join("state2.json")),
+            cache.clone(),
+            Vec::new(),
+        );
+        let store = reg2.sql_store(&ws).unwrap();
+        let hold = store.lock().unwrap();
+        let stale = serve(
+            &reg2,
+            &ws,
+            "SELECT count(*) FROM doc",
+            true,
+            &|| false,
+            None,
+        )
+        .unwrap();
+        drop(hold);
+        let ResponseBody::Sql {
+            state, behind_ms, ..
+        } = stale
+        else {
+            panic!("expected Sql body");
+        };
+        assert_eq!(state, "STALE");
+        let ms = behind_ms.expect("cold reopen must bound behind_ms from hist.pin_meta");
+        assert!(
+            (60..60_000).contains(&ms),
+            "expected realistic ms bound unaffected by timezone/icu, got {ms}"
+        );
+    }
+
+    /// Same-ms UTC diff on `STALE` adds 1 ms (never 0); negative UTC diff or
+    /// missing `hist.pin_meta` omits `behind_ms` rather than clamping to `0`.
+    #[test]
+    fn snapshot_behind_ms_handles_same_ms_negative_and_missing_utc() {
+        let home = tempfile::tempdir().unwrap();
+        let cache = home.path().join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let ws_dir = tempfile::tempdir().unwrap();
+        let ws = workspace::canonicalize(ws_dir.path()).unwrap();
+        let reg = Registry::new(
+            crate::state::StateStore::new(home.path().join("state.json")),
+            cache,
+            Vec::new(),
+        );
+        let now_ms = crate::engine::unix_epoch_ms_now().expect("system clock after UNIX_EPOCH");
+        assert!(
+            compute_stale_behind_ms(&reg, &ws, "b3c:unknown-cold", Some(now_ms))
+                .is_some_and(|v| v >= 1),
+            "same-ms UTC diff on STALE must be >= 1, never 0"
+        );
+        let future_ms = now_ms + 3_600_000;
+        assert_eq!(
+            compute_stale_behind_ms(&reg, &ws, "b3c:unknown-cold", Some(future_ms)),
+            None,
+            "negative UTC diff must omit behind_ms"
+        );
+        assert_eq!(
+            compute_stale_behind_ms(&reg, &ws, "b3c:unknown-cold", None),
+            None,
+            "missing sample epoch must omit behind_ms"
+        );
+    }
+
+    /// A change made AFTER the engine sampled `v1` and BEFORE `v1` commits to
+    /// `sql.duckdb` must be bounded from the sample instant (not commit time),
+    /// so `behind_ms` never understates the age of that unheld change.
+    #[test]
+    fn snapshot_behind_ms_counts_from_sample_not_commit() {
+        let home = tempfile::tempdir().unwrap();
+        let cache = home.path().join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let ws_dir = tempfile::tempdir().unwrap();
+        let ws = workspace::canonicalize(ws_dir.path()).unwrap();
+        std::fs::write(ws.join("a.md"), "# v1\n").unwrap();
+
+        let reg = Registry::new(
+            crate::state::StateStore::new(home.path().join("state.json")),
+            cache,
+            Vec::new(),
+        );
+        // Sample `v1` into `engine`, then mutate `a.md` and sleep BEFORE
+        // committing `v1` to `sql.duckdb`.
+        let (_, engine_v1) = reg.warm_generation(&ws).unwrap();
+        std::thread::sleep(Duration::from_millis(40));
+        std::fs::write(ws.join("a.md"), "# v2 edited before commit\n").unwrap();
+        std::thread::sleep(Duration::from_millis(140));
+
+        // Commit `v1` now (180ms after sample, 140ms after the edit).
+        let store = reg.sql_store(&ws).unwrap();
+        let mut guard = store.lock().unwrap();
+        with_appender(&reg, &ws, &engine_v1, |append, _| {
+            append(&mut guard).unwrap();
+            Ok(())
+        })
+        .unwrap();
+
+        // Keep `guard` held so `snapshot: true` serves `v1` immediately after
+        // commit (`now - commit` is ~0ms, while the edit is >= 140ms old).
+        let stale = serve(&reg, &ws, "SELECT count(*) FROM doc", true, &|| false, None).unwrap();
+        drop(guard);
+        let ResponseBody::Sql {
+            state, behind_ms, ..
+        } = stale
+        else {
+            panic!("expected Sql body");
+        };
+        assert_eq!(state, "STALE");
+        let ms = behind_ms.expect("stale snapshot must report behind_ms");
+        assert!(
+            ms >= 100,
+            "behind_ms must count from sample/change, not commit (got {ms}ms)"
+        );
+    }
+
+    /// With a live feed registered on `ws`, `STALE` `behind_ms` counts from
+    /// when the feed observed the first change after sample (rather than from
+    /// the older sample instant) and never understates.
+    #[test]
+    fn snapshot_behind_ms_with_live_feed_counts_from_first_change() {
+        let home = tempfile::tempdir().unwrap();
+        let cache = home.path().join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let ws_dir = tempfile::tempdir().unwrap();
+        let ws = workspace::canonicalize(ws_dir.path()).unwrap();
+        std::fs::write(ws.join("a.md"), "# v1\n").unwrap();
+
+        let reg = Registry::new(
+            crate::state::StateStore::new(home.path().join("state.json")),
+            cache,
+            Vec::new(),
+        );
+        let _ = reg.register(&ws);
+        std::thread::sleep(Duration::from_millis(100));
+        let fresh = serve(
+            &reg,
+            &ws,
+            "SELECT count(*) FROM doc",
+            false,
+            &|| false,
+            None,
+        )
+        .unwrap();
+        let ResponseBody::Sql {
+            as_of_fingerprint,
+            state,
+            behind_ms,
+            ..
+        } = fresh
+        else {
+            panic!("expected Sql body");
+        };
+        assert_eq!(state, "FRESH_AT_SAMPLE");
+        assert_eq!(behind_ms, Some(0));
+
+        // Let the sample age noticeably before making the first post-sample edit.
+        std::thread::sleep(Duration::from_millis(250));
+        let edit_at = Instant::now();
+        std::fs::write(ws.join("a.md"), "# v2 live edit\n").unwrap();
+        // Wait for the feed to observe the edit so `first_change_since` is populated.
+        let _ = reg.cookie_barrier(&ws, crate::registry::DOOR_COOKIE_TIMEOUT);
+        let sample = reg
+            .snapshot_sample(&ws, &as_of_fingerprint)
+            .expect("in-process sample recorded");
+        let feed = reg.live_feed(&ws).expect("live feed registered");
+        let mark = sample.feed_mark.expect("sample captured feed_mark");
+        let ordered = crate::feed::STREAM_ORDERED || feed.on_helper();
+        if ordered {
+            assert!(
+                feed.first_change_since(mark).is_some(),
+                "live ordered feed must record first change after sample"
+            );
+        } else {
+            assert!(
+                feed.first_change_since(mark).is_none(),
+                "unordered feed must fall back to sampled_mono"
+            );
+        }
+
+        let store = reg.sql_store(&ws).unwrap();
+        let hold = store.lock().unwrap();
+        let stale = serve(&reg, &ws, "SELECT count(*) FROM doc", true, &|| false, None).unwrap();
+        let since_edit_upper = duration_ms_ceil(edit_at.elapsed()).max(1);
+        drop(hold);
+
+        let ResponseBody::Sql {
+            state, behind_ms, ..
+        } = stale
+        else {
+            panic!("expected Sql body");
+        };
+        assert_eq!(state, "STALE");
+        let ms = behind_ms.expect("stale snapshot must report behind_ms");
+        if ordered {
+            assert!(
+                ms <= since_edit_upper,
+                "behind_ms ({ms}ms) must bound from first change (<= {since_edit_upper}ms since edit), not older sample"
+            );
+        } else {
+            assert!(ms >= 1, "stale snapshot behind_ms must be >= 1, got {ms}");
+        }
+    }
+
+    /// Reverting a workspace to a previously seen fingerprint (`v1 -> v2 -> v1`)
+    /// must refresh `snapshot_samples` with the newer sample stamp instead of
+    /// pinning the stale pre-`v2` stamp.
+    #[test]
+    fn snapshot_sample_refreshes_on_fingerprint_revert() {
+        let home = tempfile::tempdir().unwrap();
+        let cache = home.path().join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let ws_dir = tempfile::tempdir().unwrap();
+        let ws = workspace::canonicalize(ws_dir.path()).unwrap();
+
+        let reg = Registry::new(
+            crate::state::StateStore::new(home.path().join("state.json")),
+            cache,
+            Vec::new(),
+        );
+        let s1 = crate::engine::SampleStamp::now(None);
+        reg.record_snapshot_sample(&ws, "b3c:v1", s1);
+        std::thread::sleep(Duration::from_millis(20));
+        let s2 = crate::engine::SampleStamp::now(None);
+        reg.record_snapshot_sample(&ws, "b3c:v2", s2);
+        std::thread::sleep(Duration::from_millis(20));
+        let s3 = crate::engine::SampleStamp::now(None);
+        reg.record_snapshot_sample(&ws, "b3c:v1", s3);
+
+        let got = reg
+            .snapshot_sample(&ws, "b3c:v1")
+            .expect("v1 must remain recorded after revert");
+        assert_eq!(
+            got.sampled_mono, s3.sampled_mono,
+            "reverted v1 must carry the fresh sample stamp, not the pre-v2 stamp"
         );
     }
 }

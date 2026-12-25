@@ -160,6 +160,17 @@ impl Step {
         self.moved.contains_key(path)
     }
 
+    /// Of `bytes`, those of files this step ended at.
+    #[must_use]
+    pub fn own_bytes(&self, bytes: &Bodies) -> Bodies {
+        let own = bytes.iter().filter(|(path, bytes)| {
+            let after = self.moved.get(*path).and_then(|moved| moved.after);
+            after.is_some_and(|leaf| leaf == model::leaf_digest(bytes))
+        });
+        own.map(|(path, bytes)| (path.clone(), bytes.clone()))
+            .collect()
+    }
+
     /// Does `watch` still stand where this step starts?
     #[must_use]
     pub fn starts_at(&self, watch: &WatchState) -> bool {
@@ -986,7 +997,7 @@ pub fn reconcile_delta(
 }
 
 /// Bytes by path.
-type Bodies = BTreeMap<String, Vec<u8>>;
+pub type Bodies = BTreeMap<String, Vec<u8>>;
 
 /// The members of a baseline whose bodies lag, with where theirs belong.
 #[derive(Debug)]
@@ -1119,13 +1130,14 @@ pub struct Late {
 }
 
 impl Late {
-    /// Read `step`, preferring pre-commit `handed` bytes where a write door
-    /// already captured the burst's own leaf before renaming or unlinking
-    /// (Row E / Row D).
+    /// Read `step`. `kept` are the bytes of its files that the door numbering
+    /// it had in hand ([`Step::own_bytes`]); `handed` are pre-commit bytes a
+    /// write door captured before renaming or unlinking (Row E / Row D).
     #[must_use]
     pub fn read(
         ws_root: &fs::WorkspaceRoot,
         step: &Step,
+        kept: &Bodies,
         handed: Option<&fs::PreparedBaseline>,
     ) -> Self {
         let mut late = Late {
@@ -1149,6 +1161,11 @@ impl Late {
                 && let Ok(Some(body)) = handed.pin_bytes(path)
             {
                 late.after.insert(path.clone(), body.bytes().to_vec());
+            } else if let Some(bytes) = kept.get(path) {
+                late.after.insert(path.clone(), bytes.clone());
+                if !matches!(read_verified(ws_root, path, moved.after), Ok(Some(_))) {
+                    late.overtaken = true;
+                }
             } else if let Ok(Some(bytes)) = read_verified(ws_root, path, moved.after) {
                 late.after.insert(path.clone(), bytes);
             } else {
@@ -1158,6 +1175,18 @@ impl Late {
         }
         late.unseen.before = step.lagging(&late.before);
         late
+    }
+
+    /// Take the bytes of missing files from `kept`: a door that replaced one
+    /// since [`Self::read`] left them there before its rename.
+    pub fn recover(&mut self, kept: &Bodies) {
+        for path in std::mem::take(&mut self.unseen.after) {
+            if let Some(bytes) = kept.get(&path) {
+                self.after.insert(path, bytes.clone());
+            } else {
+                self.unseen.after.insert(path);
+            }
+        }
     }
 
     /// Read once more what was not there at [`Self::read`] and nobody told a
@@ -1180,7 +1209,6 @@ impl Late {
     pub fn premature(&self, since: &Since) -> bool {
         !self.unseen.after.is_disjoint(&since.standing)
     }
-
     /// Did another change reach a path of the step before [`Self::read`]? Its
     /// [`Since`] then has to wait out a commit in flight.
     #[must_use]
@@ -2132,7 +2160,7 @@ mod tests {
 
         // Mint Step 1 with its own bytes v1 and fill it.
         let handed = prepare_bodies(&root, None, vec![("a.md".into(), v1.to_vec())]);
-        let late = Late::read(&root, &step1, Some(&handed));
+        let late = Late::read(&root, &step1, &Bodies::new(), Some(&handed));
         let since = watch.since(&step1, &[std::sync::Arc::new(step2.clone())], Some(&handed));
         let minted = late.mint(&root, &step1, &since);
         let new_ver = watch.bump_ver();

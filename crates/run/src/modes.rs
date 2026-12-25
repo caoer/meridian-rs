@@ -1992,7 +1992,11 @@ mod tests {
             }
         }
 
-        fn opening(&self, _root: &fs::WorkspaceRoot) -> std::io::Result<MerkleRoot> {
+        fn opening(
+            &self,
+            _root: &fs::WorkspaceRoot,
+            _files: &[&str],
+        ) -> std::io::Result<MerkleRoot> {
             if self.fail_opening {
                 Err(std::io::Error::new(
                     std::io::ErrorKind::WouldBlock,

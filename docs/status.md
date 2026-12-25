@@ -1202,8 +1202,13 @@ reason on stderr (`MRD_CHECK_TIMEOUT_SECS=0` disables the bound when
 requested). The unscoped commit fence (`mrd check --commit-gate` with no `--
 PATH…`) stays whole-commit and is not bounded by this fast path.
 On the anchoring plane, `HEAD:<path>` (`git ls-tree -r -z HEAD -- <paths>` when
-small) and live-file blob hashing (`git hash-object` / unchanged index oids)
-settle committed and staged-at-live-file blobs before any history is asked. A
+small) and live blob checks settle committed and live-matching blobs before any
+history is asked: worktree passes and mounted foreign roots hash files on disk
+(`git hash-object` / unchanged index oids), while staged passes (`--staged` /
+`--commit-gate`) check ambient targets of indexed holders against their stage-0
+git index oid (`git ls-files --full-name -s -z`), so an unstaged disk edit
+neither refuses a staged target nor passes an unstaged or untracked one, and
+holders absent from the active `GIT_INDEX_FILE` never gate unrelated commits. A
 blob its live file still hashes to is `pending-anchor`, not `anchored`, also
 where an older commit holds it: neither is a finding, and nothing was asked.
 
@@ -1427,14 +1432,22 @@ Debt never enters the findings verdict and never refuses a write; zero renders
   reachability bitmap answers from it; one without (a partial clone cannot
   build one) walks as before.
 - **The orphan check spawns no git per file.** For every pin that is not
-  `anchored`, `mrd check` asks what the file hashes to now. A file the index
-  holds unchanged answers with its index entry: stage 0, neither
+  `anchored`, `mrd check` asks what the target hashes to in the assessed
+  interval. On the worktree interval and for mounted foreign roots, a file the
+  index holds unchanged answers with its index entry: stage 0, neither
   assume-unchanged nor skip-worktree, and not listed by `git diff-files`
-  (`ls-files -s -v` and `diff-files`, one child each). Every other file —
+  (`ls-files -s -v` and `diff-files`, one child each); every other file —
   changed, flagged, untracked — is hashed by one
-  `git hash-object --stdin-paths`, each path through its own filters. A path
+  `git hash-object --stdin-paths`, each path through its own filters, and a path
   that child cannot take (no file there, a newline in the name) is asked alone,
-  so its finding names why.
+  so its finding names why. On the staged interval (`--staged` / `--commit-gate`),
+  ambient targets of holders present in the active `GIT_INDEX_FILE` answer from
+  their stage-0 git index entry (`git ls-files --full-name -s -z`, keeping holder
+  and target membership symmetric), so committing the index anchors a blob if and
+  only if the index carries that blob; when tracked paths coincide on disk but
+  index anchoring diverges (e.g. a staged holder pins an untracked target), the
+  check promotes that reading to the `staged` interval rather than mutating the
+  `worktree` report.
 - **The anchoring questions never fetch.** The `HEAD` lookup reads tree objects
   only, and the presence query runs with `GIT_NO_LAZY_FETCH=1`: in a partial
   clone an absent object answers `missing` from the local object database, and
