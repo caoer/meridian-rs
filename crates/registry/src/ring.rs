@@ -1617,7 +1617,12 @@ impl<'a> DoorPlane<'a> {
             });
             self.registry
                 .door_observation(&self.ws_root.0, self.cache, timeout)?;
-            self.guard_feed = self.registry.live_feed(&self.ws_root.0);
+            // A memo that is not the published one hears of no later change,
+            // so a guard on the whole tree would hold against an old world.
+            if !self.registry.publishes(&self.ws_root.0, self.cache) {
+                return Err(std::io::ErrorKind::WouldBlock.into());
+            }
+            self.guard_feed = self.registry.feed_of(&self.ws_root.0, self.cache);
         }
         Ok(self)
     }
