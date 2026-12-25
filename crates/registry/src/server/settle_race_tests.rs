@@ -327,7 +327,7 @@ fn a_second_pin_keeps_an_edit() {
             if retire {
                 pin["retire"] = json!(true);
             }
-            let request = json!({"op": "splice", "path": "plan.md", "pin": pin});
+            let request = json!({"op": "splice", "path": "plan.md", "pin": pin, "force": retire});
             wire_serve::decode::decode(request.as_object().unwrap(), Rev::V3).unwrap()
         };
         let send = |op| dispatch_read(&registry, Some(&root.0), &mut None, Some(1), op, true, None);
@@ -380,7 +380,7 @@ fn a_retire_keeps_an_edit() {
             if retire {
                 pin["retire"] = json!(true);
             }
-            let request = json!({"op": "splice", "path": "plan.md", "pin": pin});
+            let request = json!({"op": "splice", "path": "plan.md", "pin": pin, "force": retire});
             wire_serve::decode::decode(request.as_object().unwrap(), Rev::V3).unwrap()
         };
         let send = |op| dispatch_read(&registry, Some(&root.0), &mut None, Some(1), op, true, None);
