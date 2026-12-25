@@ -1358,3 +1358,96 @@ fn handover_stay_time_real_workspace() {
     );
     server.shutdown();
 }
+
+/// Stopping a daemon releases every workspace's `.meridian/write.lock` BEFORE
+/// releasing the singleton lock and running `before_exit`, so a replacement
+/// daemon can start and write immediately with zero `workspace_busy` window.
+#[test]
+fn stop_process_releases_write_locks_before_singleton_and_before_exit() {
+    let tmp = TempDir::new().unwrap();
+    let ws = write_ws(&tmp);
+    let old = RunningServer::start(test_config(&tmp, "old")).unwrap();
+    let socket = old.socket_path().to_path_buf();
+
+    // Perform one write so `.meridian/write.lock` exists and the workspace ring
+    // is registered on `old`.
+    let mut c = Conn::open(&socket);
+    c.hello(&ws);
+    c.toc_until_warm();
+    let fp = c.call(&json!({"op": "fingerprint"}))["body"]["fingerprint"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let created = c.call(&json!({
+        "op": "create",
+        "path": "d.md",
+        "body": "# D\n\nhello\n",
+        "if_fingerprint": fp,
+    }));
+    assert_eq!(created["ok"], json!(true), "{created}");
+    drop(c);
+
+    let ws_for_hook = ws.clone();
+    old.stop_process(|| {
+        // Inside `before_exit`, `stop()` has already finished and released the
+        // singleton lock: `.meridian/write.lock` MUST already be free.
+        let lock = ::fs::WriteLock::acquire_within(
+            &::fs::WorkspaceRoot(ws_for_hook.clone()),
+            Duration::from_millis(200),
+        )
+        .expect("stopping daemon must not keep write.lock held into before_exit");
+        drop(lock);
+
+        // A replacement daemon starts immediately and can write without seeing
+        // `workspace_busy`.
+        let replacement = RunningServer::start(test_config(&tmp, "new"))
+            .expect("replacement daemon must win singleton inside before_exit");
+        let mut nc = Conn::open(replacement.socket_path());
+        assert_eq!(nc.hello(&ws_for_hook), "new");
+        nc.toc_until_warm();
+        let fp2 = nc.call(&json!({"op": "fingerprint"}))["body"]["fingerprint"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let created2 = nc.call(&json!({
+            "op": "create",
+            "path": "e.md",
+            "body": "# E\n\nafter stop\n",
+            "if_fingerprint": fp2,
+        }));
+        assert_eq!(created2["ok"], json!(true), "{created2}");
+        drop(nc);
+        replacement.shutdown();
+    });
+}
+
+/// When a stopping resident closed its socket while still holding the
+/// singleton lock, an already-warmed successor retries on `Offer::Absent`
+/// instead of exiting immediately with `AlreadyExists`.
+#[test]
+fn successor_retries_when_stopping_resident_still_holds_singleton() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = test_config(&tmp, "succ");
+    let reg_dir = cfg.state_path.parent().unwrap().to_path_buf();
+    fs::create_dir_all(&reg_dir).unwrap();
+
+    // Hold the singleton lock with no socket bound, simulating a resident
+    // finishing teardown after closing its listener.
+    let lock = cache::DrawerLock::try_acquire(&reg_dir)
+        .unwrap()
+        .expect("singleton free");
+    let releaser = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(300));
+        drop(lock);
+    });
+
+    let server = RunningServer::succeed(cfg)
+        .expect("successor must wait out a stopping resident's singleton lock");
+    releaser.join().unwrap();
+
+    let ws = write_ws(&tmp);
+    let mut c = Conn::open(server.socket_path());
+    assert_eq!(c.hello(&ws), "succ");
+    drop(c);
+    server.shutdown();
+}

@@ -5673,7 +5673,9 @@ fn retire_guard(root: &fs::WorkspaceRoot, args: &SpliceArgs) -> Result<(), Box<E
                 "retiring a pin row in {file} changes existing content with no guard that sees it \
                  change — {file} is outside the hash domain, so no root, folder or `absent` \
                  premise sees another writer's commit, and a wire retire carries no rev slot. {} \
-                 Fix: pass `force` to retire a pin row on a page outside the hash domain.",
+                 Fix: pass `force` on the wire splice, or run \
+                 `mrd pin --retire {file} <target>#<selector>` (which sets `force`; MCP `put` \
+                 carries no `force` field).",
                 crate::NO_PARTIAL_WRITE_CLAUSE
             ));
             Err(Box::new(e))
@@ -5929,7 +5931,16 @@ fn locate_lock(doc: &model::Document) -> Result<Option<std::ops::Range<usize>>, 
 pub(crate) fn acquire_write_lock(
     root: &fs::WorkspaceRoot,
 ) -> Result<fs::WriteLock, Box<ErrorBody>> {
-    fs::WriteLock::acquire(root)
+    acquire_write_lock_within(root, std::time::Duration::ZERO)
+}
+
+/// [`acquire_write_lock`], waiting at most `budget` for the holder to finish:
+/// for the move door, whose plan costs a corpus read (`move.md` §8).
+pub(crate) fn acquire_write_lock_within(
+    root: &fs::WorkspaceRoot,
+    budget: std::time::Duration,
+) -> Result<fs::WriteLock, Box<ErrorBody>> {
+    fs::WriteLock::acquire_within(root, budget)
         .map(|lock| lock.timed("flock.hold.door"))
         .map_err(|e| {
             if e.kind() == ErrorKind::WouldBlock {
