@@ -1316,7 +1316,7 @@ fn scoped_check_resolves_a_target_like_the_whole_check() {
             &|s| rename(s, "docs/zz-target.md"),
             &["notes/a.md"],
             0,
-            1,
+            0, // unstaged rename leaves clean zz-target.md intact in the git index
         ),
         (
             "moved on disk and drifted",
@@ -1326,7 +1326,7 @@ fn scoped_check_resolves_a_target_like_the_whole_check() {
             },
             &["notes/a.md"],
             1,
-            1,
+            0, // worktree drifts, while the git index still holds clean zz-target.md
         ),
         (
             "an untracked page named by its path tail",
@@ -2434,7 +2434,7 @@ fn commit_gate_recolors_against_indexed_corpus_and_purges_removed_excluded_holde
     let s2 = Sandbox::new();
     s2.write(
         "meridian/domain.md",
-        "---\ntype: meridian-domain\nversion: 1\n---\n\n```meridian-ignore\nignored/\n```\n",
+        "---\nversion: 1\nignore:\n  - \"ignored/**\"\n---\n",
     );
     s2.write(
         "ignored/ood-holder.md",
@@ -2487,6 +2487,176 @@ fn commit_gate_recolors_against_indexed_corpus_and_purges_removed_excluded_holde
             out.status.code(),
             Some(0),
             "untracked path decoy must not suppress tracked alias fallback ({verb:?}): {}",
+            text(&out)
+        );
+    }
+}
+
+#[test]
+fn commit_gate_allows_clean_repo_with_more_than_16_same_basename_files() {
+    let s = Sandbox::new();
+    git(&s.ws, &["init", "-q"]);
+    for i in 1..=17 {
+        s.write(
+            &format!("d{i:02}/plan.md"),
+            &format!("# Plan\n\n## Body\n\nplan body {i}\n"),
+        );
+    }
+    s.write("d01/holder.md", "# Holder\n");
+    commit_all(&s.ws, "seed 17 plan.md files");
+
+    let pin = s.run(&["pin", "d01/holder.md", "d01/plan.md#Plan/Body"]);
+    assert_eq!(pin.status.code(), Some(0), "{}", text(&pin));
+    let body = std::fs::read_to_string(s.ws.join("d01/holder.md")).expect("read holder");
+    let bare = body.replace("d01/plan", "plan");
+    assert_ne!(body, bare, "object replacement must apply");
+    s.write("d01/holder.md", &bare);
+    commit_all(&s.ws, "pin bare basename plan");
+
+    common::reap_daemon(&s.home, &s.cache_home);
+    for verb in [
+        &["check", "--commit-gate"][..],
+        &["check", "--commit-gate", "--", "d01/holder.md"],
+    ] {
+        let out = s.run(verb);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "clean repo with 17 tracked same-basename files must pass ({verb:?}): {}",
+            text(&out)
+        );
+    }
+
+    // Also add an 18th untracked same-basename decoy in a sibling dir so
+    // `recolor_indexed_holders_ambient` runs uncapped over >16 indexed targets.
+    s.write("d18/plan.md", "# Plan\n\n## Body\n\nuntracked 18th\n");
+    common::reap_daemon(&s.home, &s.cache_home);
+    for verb in [
+        &["check", "--commit-gate"][..],
+        &["check", "--commit-gate", "--", "d01/holder.md"],
+    ] {
+        let out = s.run(verb);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "untracked 18th decoy over 17 tracked same-basename files must pass ({verb:?}): {}",
+            text(&out)
+        );
+    }
+}
+
+#[test]
+fn commit_gate_allows_staged_target_deleted_unstaged_on_disk() {
+    let s = Sandbox::new();
+    git(&s.ws, &["init", "-q"]);
+    s.write("target.md", "# Target\n\n## Body\n\nv1\n");
+    s.write("holder.md", "# Holder\n");
+    commit_all(&s.ws, "seed target");
+    let pin = s.run(&["pin", "holder.md", "target.md#Target/Body"]);
+    assert_eq!(pin.status.code(), Some(0), "{}", text(&pin));
+    commit_all(&s.ws, "pin target");
+
+    // Delete `target.md` unstaged in the worktree; the git index still holds it.
+    std::fs::remove_file(s.ws.join("target.md")).expect("rm worktree target");
+    common::reap_daemon(&s.home, &s.cache_home);
+
+    let plain = s.run(&["check"]);
+    assert_eq!(
+        plain.status.code(),
+        Some(1),
+        "worktree check must see deleted target: {}",
+        text(&plain)
+    );
+    for verb in [
+        &["check", "--commit-gate"][..],
+        &["check", "--commit-gate", "--", "holder.md"],
+    ] {
+        let out = s.run(verb);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "staged target deleted only unstaged on disk must pass ({verb:?}): {}",
+            text(&out)
+        );
+    }
+}
+
+#[test]
+fn commit_gate_catches_staged_drifted_pin_in_excluded_holder() {
+    let s = Sandbox::new();
+    s.write(
+        "meridian/domain.md",
+        "---\nversion: 1\nignore:\n  - \"ignored/**\"\n---\n",
+    );
+    s.write("target.md", "# Target\n\n## Body\n\nv1\n");
+    s.write("ignored/ood-holder.md", "# Ood Holder\n");
+    git(&s.ws, &["init", "-q"]);
+    commit_all(&s.ws, "seed domain and target");
+
+    let pin = s.run(&["pin", "ignored/ood-holder.md", "target.md#Target/Body"]);
+    assert_eq!(pin.status.code(), Some(0), "{}", text(&pin));
+    commit_all(&s.ws, "seed clean ood holder");
+    let clean_ood =
+        std::fs::read_to_string(s.ws.join("ignored/ood-holder.md")).expect("read clean ood");
+    let fp_start = clean_ood.find("fp1.span2.b3.").expect("fp1 token");
+    let fp_hex_start = fp_start + "fp1.span2.b3.".len();
+    let replacement_char = if &clean_ood[fp_hex_start..=fp_hex_start] == "0" {
+        "1"
+    } else {
+        "0"
+    };
+    let mut drifted_ood = clean_ood.clone();
+    drifted_ood.replace_range(fp_hex_start..=fp_hex_start, replacement_char);
+    assert_ne!(clean_ood, drifted_ood);
+
+    // Case A: staged copy has a drifted pin; worktree copy is clean.
+    s.write("ignored/ood-holder.md", &drifted_ood);
+    git(&s.ws, &["add", "ignored/ood-holder.md"]);
+    s.write("ignored/ood-holder.md", &clean_ood);
+    common::reap_daemon(&s.home, &s.cache_home);
+
+    let plain = s.run(&["check"]);
+    assert_eq!(
+        plain.status.code(),
+        Some(0),
+        "worktree copy is clean: {}",
+        text(&plain)
+    );
+    for verb in [
+        &["check", "--commit-gate"][..],
+        &["check", "--commit-gate", "--", "ignored/ood-holder.md"],
+    ] {
+        let out = s.run(verb);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "staged drifted pin in excluded holder must refuse ({verb:?}): {}",
+            text(&out)
+        );
+    }
+
+    // Case B: staged copy is clean; worktree copy has a drifted pin.
+    s.write("ignored/ood-holder.md", &clean_ood);
+    git(&s.ws, &["add", "ignored/ood-holder.md"]);
+    s.write("ignored/ood-holder.md", &drifted_ood);
+    common::reap_daemon(&s.home, &s.cache_home);
+
+    let plain_b = s.run(&["check"]);
+    assert_eq!(
+        plain_b.status.code(),
+        Some(1),
+        "worktree copy is drifted: {}",
+        text(&plain_b)
+    );
+    for verb in [
+        &["check", "--commit-gate"][..],
+        &["check", "--commit-gate", "--", "ignored/ood-holder.md"],
+    ] {
+        let out = s.run(verb);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "clean staged excluded holder must pass despite drifted worktree ({verb:?}): {}",
             text(&out)
         );
     }

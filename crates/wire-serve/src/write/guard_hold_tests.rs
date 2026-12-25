@@ -817,7 +817,7 @@ fn splice_set_defers_and_deduplicates_dir_fsyncs_off_memo() {
         origin: Origin::Wire,
         actor: None,
         now: None,
-        receipt: Some(wire::ReceiptAddr {
+        receipt: Some(ReceiptAddr {
             path: Path("area/receipt.md".into()),
             anchor: "r-000001".into(),
         }),

@@ -915,21 +915,27 @@ struct StagedBytes {
     paths: Vec<String>,
     files: fs::DomainFiles,
     removed: BTreeSet<String>,
+    excluded_divergence: Vec<git::StagedPath>,
 }
 
 /// Ambient existence view for the staged interval: in-domain paths known absent
 /// from the active `GIT_INDEX_FILE` answer `Some(false)` even while a copy
-/// still sits on disk; all other paths delegate to the worktree root.
+/// still sits on disk; paths present in the staged corpus answer `Some(true)`
+/// even when deleted unstaged on disk; all other paths delegate to the worktree.
 #[derive(Debug)]
 struct StagedAmbientDisk<'a> {
     worktree: &'a fs::WorkspaceRoot,
     absent_in_index: &'a BTreeSet<String>,
+    present_in_index: &'a model::Docs,
 }
 
 impl model::AmbientDisk for StagedAmbientDisk<'_> {
     fn exists(&self, rel: &str) -> Option<bool> {
         if self.absent_in_index.contains(rel) {
             return Some(false);
+        }
+        if self.present_in_index.contains_key(rel) {
+            return Some(true);
         }
         self.worktree.exists(rel)
     }
@@ -1028,21 +1034,42 @@ fn assess_scoped(
     } else {
         model::Docs::new()
     };
+    let mut staged_excluded_holders: model::Docs = if staged {
+        excluded_holders.clone()
+    } else {
+        model::Docs::new()
+    };
     if staged {
         for (rel, opt_bytes) in &div_map {
-            if !is_md_path(rel) || !domain.contains(Path::new(rel)) {
+            if !is_md_path(rel) {
                 continue;
             }
-            match opt_bytes {
-                Some(bytes) => {
-                    parse_scoped_doc(rel, bytes.clone(), &mut staged_in_domain, &mut unserved);
+            if domain.contains(Path::new(rel)) {
+                match opt_bytes {
+                    Some(bytes) => {
+                        parse_scoped_doc(rel, bytes.clone(), &mut staged_in_domain, &mut unserved);
+                    }
+                    None => {
+                        staged_in_domain.remove(rel);
+                    }
                 }
-                None => {
-                    staged_in_domain.remove(rel);
+            } else {
+                match opt_bytes {
+                    Some(bytes) => {
+                        if let Ok(text) = String::from_utf8(bytes.clone()) {
+                            let doc = model::build(text.clone(), syntax::parse(&text));
+                            staged_excluded_holders.insert(rel.clone(), std::sync::Arc::new(doc));
+                        } else {
+                            staged_excluded_holders.remove(rel);
+                        }
+                    }
+                    None => {
+                        staged_excluded_holders.remove(rel);
+                    }
                 }
             }
         }
-        if staged_in_domain.len() > MAX_SCOPED_HOLDERS {
+        if staged_in_domain.len() + staged_excluded_holders.len() > MAX_SCOPED_HOLDERS {
             scoped_phase.stop();
             return Ok(ScopedOutcome::Fallback(format!(
                 "more than {MAX_SCOPED_HOLDERS} staged holders under PATH"
@@ -1057,6 +1084,7 @@ fn assess_scoped(
         .values()
         .chain(staged_in_domain.values())
         .chain(excluded_holders.values())
+        .chain(staged_excluded_holders.values())
     {
         for item in view::read_face::page_lock_items(doc) {
             if item.lock_refusal.is_some() {
@@ -1120,7 +1148,6 @@ fn assess_scoped(
 
     // Exclude holders and in-domain targets absent from the active GIT_INDEX_FILE
     // from the staged interval before unresolved lookup and colouring.
-    let mut staged_excluded_holders = excluded_holders.clone();
     let mut absent_in_index: BTreeSet<String> = div_map
         .iter()
         .filter(|(rel, bytes)| bytes.is_none() && domain.contains(Path::new(rel)))
@@ -1132,17 +1159,6 @@ fn assess_scoped(
         .collect();
     let mut unindexed_diverged: BTreeSet<String> = BTreeSet::new();
     if staged && git_status.is_none() {
-        // Purge out-of-domain holders already known removed from the index via
-        // `div_map` (`git rm --cached`): `index_checked` is pre-seeded from
-        // `div_map`, so they will not appear in `to_check` below.
-        for (rel, bytes) in &div_map {
-            if bytes.is_none()
-                && let Some(doc) = staged_excluded_holders.remove(rel)
-                && !view::read_face::page_lock_items(&doc).is_empty()
-            {
-                unindexed_diverged.insert(rel.clone());
-            }
-        }
         let mut to_check: Vec<String> = staged_in_domain
             .keys()
             .chain(staged_excluded_holders.keys())
@@ -1274,16 +1290,20 @@ fn assess_scoped(
             }
             // If an untracked path-matching decoy suppressed alias lookup in
             // `resolution_candidates` and was just evicted above, run alias
-            // lookup now for any unresolved key with no indexed path match.
+            // lookup now for any unresolved key that lost a path match and has
+            // no indexed path match left.
             if git_status.is_none() {
                 let mut alias_fallback_keys = BTreeSet::new();
                 for rel in &unresolved {
                     let key = model::link_key(rel);
+                    let evicted_path_match = candidates.iter().any(|cand| {
+                        names_page(&key, cand) && index_checked.get(cand.as_str()) == Some(&false)
+                    });
                     let has_indexed_path_match = candidates.iter().any(|cand| {
                         names_page(&key, cand)
                             && index_checked.get(cand.as_str()).copied().unwrap_or(false)
                     });
-                    if !has_indexed_path_match {
+                    if evicted_path_match && !has_indexed_path_match {
                         alias_fallback_keys.insert(key);
                     }
                 }
@@ -1373,7 +1393,15 @@ fn assess_scoped(
 
     let mut diverged_paths: Vec<String> = div_map
         .keys()
-        .filter(|rel| domain.contains(Path::new(rel)))
+        .filter(|rel| {
+            domain.contains(Path::new(rel))
+                || excluded_holders
+                    .get(rel.as_str())
+                    .is_some_and(|d| !view::read_face::page_lock_items(d).is_empty())
+                || staged_excluded_holders
+                    .get(rel.as_str())
+                    .is_some_and(|d| !view::read_face::page_lock_items(d).is_empty())
+        })
         .cloned()
         .chain(unindexed_diverged)
         .collect();
@@ -1387,6 +1415,7 @@ fn assess_scoped(
                 paths: diverged_paths.clone(),
                 files: fs::DomainFiles::default(),
                 removed: BTreeSet::new(),
+                excluded_divergence: Vec::new(),
             }),
         }
     } else {
@@ -1454,6 +1483,7 @@ fn assess_scoped(
             let staged_disk = StagedAmbientDisk {
                 worktree: root,
                 absent_in_index: &absent_in_index,
+                present_in_index: &staged_docs,
             };
             Some(Assessed {
                 paths: diverged_paths,
@@ -1740,6 +1770,37 @@ fn resolution_candidates(
     targets: &[String],
     index: &mut IndexSide<'_>,
 ) -> Result<Result<BTreeSet<String>, String>, Fail> {
+    resolution_candidates_inner(
+        root,
+        domain,
+        targets,
+        index,
+        Some(MAX_CANDIDATES_PER_TARGET),
+    )
+}
+
+/// Uncapped variant of [`resolution_candidates`] for full-corpus staged
+/// reconciliation lanes, which must never turn >16 same-basename tracked pages
+/// into `Interval::CannotAsk`.
+fn resolution_candidates_uncapped(
+    root: &fs::WorkspaceRoot,
+    domain: &fs::domain::Domain,
+    targets: &[String],
+    index: &mut IndexSide<'_>,
+) -> Result<BTreeSet<String>, Fail> {
+    match resolution_candidates_inner(root, domain, targets, index, None)? {
+        Ok(candidates) => Ok(candidates),
+        Err(reason) => unreachable!("uncapped resolution_candidates returned cap error: {reason}"),
+    }
+}
+
+fn resolution_candidates_inner(
+    root: &fs::WorkspaceRoot,
+    domain: &fs::domain::Domain,
+    targets: &[String],
+    index: &mut IndexSide<'_>,
+    max_per_target: Option<usize>,
+) -> Result<Result<BTreeSet<String>, String>, Fail> {
     let resolving = timing::phase("check.resolve");
     let keys: BTreeSet<String> = targets.iter().map(|rel| model::link_key(rel)).collect();
     let mut names = PageNames {
@@ -1773,7 +1834,9 @@ fn resolution_candidates(
             alias_keys.insert(key.clone());
         }
         matching.extend(of_index.into_iter().filter(|path| index.holds(path)));
-        if matching.len() > MAX_CANDIDATES_PER_TARGET {
+        if let Some(limit) = max_per_target
+            && matching.len() > limit
+        {
             return Ok(Err(format!(
                 "ambiguous target `{key}` ({} matching pages)",
                 matching.len()
@@ -1795,7 +1858,9 @@ fn resolution_candidates(
                 aliased.insert(rel.clone());
             }
         }
-        if aliased.len() > MAX_CANDIDATES_PER_TARGET * alias_keys.len() {
+        if let Some(limit) = max_per_target
+            && aliased.len() > limit * alias_keys.len()
+        {
             return Ok(Err(format!(
                 "ambiguous alias ({} matching pages)",
                 aliased.len()
@@ -2074,12 +2139,44 @@ fn assess_in_process(
         _ => None,
     };
 
+    // The pins the workspace DECLARES outside the hash domain. For the staged
+    // interval, overlay staged additions/modifications/removals from the index
+    // so a staged edit on a tracked out-of-domain pin holder is assessed at its
+    // index bytes.
+    let excluded = excluded_holders(root, &outside);
+    let staged_excluded_base = match &interval {
+        Interval::Diverges(bytes) => {
+            let mut docs = excluded.clone();
+            for (rel, opt_bytes) in &bytes.excluded_divergence {
+                match opt_bytes {
+                    Some(raw) => {
+                        if let Ok(text) = String::from_utf8(raw.clone()) {
+                            let doc = model::build(text.clone(), syntax::parse(&text));
+                            docs.insert(rel.clone(), std::sync::Arc::new(doc));
+                        } else {
+                            docs.remove(rel);
+                        }
+                    }
+                    None => {
+                        docs.remove(rel);
+                    }
+                }
+            }
+            docs
+        }
+        _ => model::Docs::new(),
+    };
+
     // The real mount table, through the one loader `mrd walk` uses. The table is whole;
     // only the corpora narrow, to the roots this check's own lock addresses name.
     let mut needed = crate::walk_cmd::lock_addressed_roots(&worktree_docs);
+    needed.append(&mut crate::walk_cmd::lock_addressed_roots(&excluded));
     if let Some(docs) = &staged_docs {
         needed.append(&mut crate::walk_cmd::lock_addressed_roots(docs));
     }
+    needed.append(&mut crate::walk_cmd::lock_addressed_roots(
+        &staged_excluded_base,
+    ));
     let mounts = crate::walk_cmd::load_mounts_for(&needed);
     // D-F: each MOUNTED root's store answers durability for the form-3 rows
     // that name it — the map is the loaded corpora's own (name, bound path)
@@ -2089,17 +2186,6 @@ fn assess_in_process(
         .iter()
         .map(|m| (m.name.clone(), m.root.clone()))
         .collect();
-
-    // The pins the workspace DECLARES outside the hash domain. Read once: the
-    // two intervals differ in which bytes were HASHED, and an excluded page's
-    // bytes are hashed in neither.
-    //
-    // ⚠️ DECLARED BLIND SPOT: these bytes come from the WORKTREE for both
-    // intervals. A holder that is BOTH domain-excluded AND staged-modified is
-    // read at its worktree bytes under `--commit-gate`, so a pin ROW added or
-    // removed in the index alone is not seen. Strictly more than today, where
-    // the row does not exist at either interval; named rather than assumed.
-    let excluded = excluded_holders(root, &outside);
 
     // One interval's rows: coloured through the one computer with the real mount
     // table, under the same domain its snapshot was taken under.
@@ -2131,7 +2217,7 @@ fn assess_in_process(
                 domain,
                 &mounts,
                 docs,
-                &excluded,
+                &staged_excluded_base,
                 paths,
                 &mut bytes.removed,
             ) {
@@ -2144,6 +2230,7 @@ fn assess_in_process(
                     let staged_disk = StagedAmbientDisk {
                         worktree: root,
                         absent_in_index: &bytes.removed,
+                        present_in_index: docs,
                     };
                     Some(Assessed {
                         paths: bytes.paths.clone(),
@@ -2382,9 +2469,10 @@ fn load_indexed_docs_from_blobs(
             ));
         };
         let Ok(text) = String::from_utf8(bytes) else {
-            return Err(format!(
-                "staged target `{rel}` is not valid UTF-8 in the git index"
-            ));
+            // Match `fs::build_corpus` and `parse_scoped_doc`: non-UTF-8
+            // markdown files are omitted from the corpus as unserved rather
+            // than failing the interval closed.
+            continue;
         };
         docs.insert(
             rel.to_owned(),
@@ -2467,12 +2555,35 @@ fn recolor_indexed_holders_ambient(
         }
     }
 
-    // Load exact indexed ambient targets directly from their stage-0 git blobs,
-    // then resolve any remaining spellings (including unindexed exact targets
-    // that might have a tracked fallback, or case-mismatched paths on APFS)
-    // against disk candidates and keep ONLY the indexed ones (also read from
+    // Load exact indexed ambient targets directly from their stage-0 git blobs
+    // (querying any exact in-domain spellings not yet in `index_map`), then
+    // resolve any remaining spellings (including unindexed exact targets that
+    // might have a tracked fallback, or case-mismatched paths on APFS) against
+    // disk candidates uncapped and keep ONLY the indexed ones (also read from
     // their stage-0 git blobs).
     let mut target_docs = holder_in_domain.clone();
+    let unchecked_exact: Vec<String> = ambient_targets
+        .iter()
+        .filter(|rel| {
+            is_corpus_spelling(rel)
+                && is_md_path(rel)
+                && domain.contains(Path::new(rel))
+                && !index_map.contains_key(rel.as_str())
+        })
+        .cloned()
+        .collect();
+    if !unchecked_exact.is_empty() {
+        let refs: Vec<&Path> = unchecked_exact.iter().map(Path::new).collect();
+        let oids = match repo.index_blob_oids(&refs) {
+            Ok(oids) => oids,
+            Err(fail) => {
+                return Ok(Err(format!("the object store could not be asked: {fail}")));
+            }
+        };
+        for (rel, oid) in unchecked_exact.into_iter().zip(oids) {
+            index_map.insert(rel, oid);
+        }
+    }
     let exact_indexed: BTreeSet<String> = ambient_targets
         .iter()
         .filter(|rel| {
@@ -2496,14 +2607,7 @@ fn recolor_indexed_holders_ambient(
         .collect();
     if !need_resolve.is_empty() {
         let candidates =
-            match resolution_candidates(root, domain, &need_resolve, &mut IndexSide::default())? {
-                Ok(candidates) => candidates,
-                Err(reason) => {
-                    return Ok(Err(format!(
-                        "cannot verify staged target index membership: {reason}"
-                    )));
-                }
-            };
+            resolution_candidates_uncapped(root, domain, &need_resolve, &mut IndexSide::default())?;
         let to_check: Vec<String> = candidates
             .iter()
             .filter(|rel| !index_map.contains_key(rel.as_str()))
@@ -2531,14 +2635,18 @@ fn recolor_indexed_holders_ambient(
             }
         }
         // If an untracked path-matching decoy suppressed alias lookup in
-        // `resolution_candidates` and was just evicted above, run alias lookup
-        // for any key that has no indexed path-matching candidate left.
+        // `resolution_candidates_uncapped` and was just evicted above, run
+        // alias lookup for any key that lost a path match and has no indexed
+        // path-matching candidate left.
         let mut alias_fallback_keys = BTreeSet::new();
         for rel in &need_resolve {
             let key = model::link_key(rel);
+            let evicted_path_match = candidates.iter().any(|cand| {
+                names_page(&key, cand) && index_map.get(cand).and_then(Option::as_deref).is_none()
+            });
             let has_indexed_path_match =
                 indexed_candidates.iter().any(|cand| names_page(&key, cand));
-            if !has_indexed_path_match {
+            if evicted_path_match && !has_indexed_path_match {
                 alias_fallback_keys.insert(key);
             }
         }
@@ -2598,6 +2706,7 @@ fn recolor_indexed_holders_ambient(
     let staged_disk = StagedAmbientDisk {
         worktree: root,
         absent_in_index,
+        present_in_index: &target_docs,
     };
     let corpus = model::RootedCorpus::ambient(&target_docs)
         .with_hash_domain(domain)
@@ -2727,20 +2836,12 @@ fn reconcile_coinciding_staged(
 
     let mut resolved_non_exact: BTreeMap<String, Vec<String>> = BTreeMap::new();
     if !non_exact_targets.is_empty() {
-        let candidates = match resolution_candidates(
+        let candidates = resolution_candidates_uncapped(
             root,
             domain,
             &non_exact_targets,
             &mut IndexSide::default(),
-        )? {
-            Ok(candidates) => candidates,
-            Err(reason) => {
-                *interval = Interval::CannotAsk(format!(
-                    "cannot verify staged target index membership: {reason}"
-                ));
-                return Ok(None);
-            }
-        };
+        )?;
         let all_candidates: Vec<String> = candidates.iter().cloned().collect();
         for exact in &non_exact_targets {
             let key = model::link_key(exact);
@@ -2939,6 +3040,7 @@ fn reconcile_coinciding_staged(
         paths: diverged.clone(),
         files: fs::DomainFiles::default(),
         removed: BTreeSet::new(),
+        excluded_divergence: Vec::new(),
     });
     Ok(Some(Assessed {
         paths: diverged,
@@ -3101,6 +3203,28 @@ enum StagedProbe {
     },
 }
 
+fn bytes_mention_lock(bytes: &[u8]) -> bool {
+    bytes
+        .windows(b"meridian-lock".len())
+        .any(|w| w == b"meridian-lock")
+}
+
+/// Whether a diverged path outside the hash domain is a markdown file carrying
+/// a `meridian-lock` block in either its staged bytes or its worktree copy.
+fn is_diverged_excluded_holder(
+    root: &fs::WorkspaceRoot,
+    rel: &str,
+    staged_bytes: Option<&[u8]>,
+) -> bool {
+    if !is_md_path(rel) {
+        return false;
+    }
+    if staged_bytes.is_some_and(bytes_mention_lock) {
+        return true;
+    }
+    std::fs::read(root.0.join(rel)).is_ok_and(|disk| bytes_mention_lock(&disk))
+}
+
 fn probe_staged(root: &fs::WorkspaceRoot, domain: &fs::domain::Domain) -> StagedProbe {
     let repo = git::Repo::at(&root.0);
     let divergence = match repo.staged_divergence() {
@@ -3113,13 +3237,16 @@ fn probe_staged(root: &fs::WorkspaceRoot, domain: &fs::domain::Domain) -> Staged
     };
     let paths = divergence
         .iter()
-        .filter(|(rel, _)| domain.contains(Path::new(rel)))
+        .filter(|(rel, bytes)| {
+            domain.contains(Path::new(rel))
+                || is_diverged_excluded_holder(root, rel, bytes.as_deref())
+        })
         .map(|(rel, _)| rel.clone())
         .collect::<Vec<_>>();
     if paths.is_empty() {
-        // Nothing diverges, or everything that does is outside the hash domain —
-        // code, assets, a lock file — so there is nothing here a second assessment
-        // could say.
+        // Nothing diverges, or everything that does is outside the hash domain
+        // and carries no `meridian-lock` block — code, assets, a lock file — so
+        // there is nothing here a second assessment could say.
         return StagedProbe::Settled(Interval::Coincides);
     }
     StagedProbe::Diverges { divergence, paths }
@@ -3141,11 +3268,17 @@ fn staged_interval(
                 .filter(|(rel, bytes)| bytes.is_none() && domain.contains(Path::new(rel)))
                 .map(|(rel, _)| rel.clone())
                 .collect();
+            let excluded_divergence: Vec<git::StagedPath> = divergence
+                .iter()
+                .filter(|(rel, _)| is_md_path(rel) && !domain.contains(Path::new(rel)))
+                .cloned()
+                .collect();
             let (files, _fold) = fs::overlay_snapshot(worktree_files, &divergence, domain);
             Interval::Diverges(StagedBytes {
                 paths,
                 files,
                 removed,
+                excluded_divergence,
             })
         }
     }
@@ -3965,6 +4098,7 @@ mod tests {
             paths: all.clone(),
             files: fs::DomainFiles::default(),
             removed: BTreeSet::new(),
+            excluded_divergence: Vec::new(),
         }));
         assert!(
             interval.contains(&format!("{} path(s) differ", all.len())),
