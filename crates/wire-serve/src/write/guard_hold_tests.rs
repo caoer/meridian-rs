@@ -290,6 +290,80 @@ fn guarded_files_are_read_before_the_hold_and_again_only_when_they_moved() {
     }
 }
 
+/// Round 5 row 5 (merkle-spec §6.2): a same-tick, same-size in-place edit to a
+/// guarded file between `read_guarded_files` and the memo hold keeps an
+/// identical `StatKey`, so `resolve_live_scope_token` must apply the
+/// calibrated racy-timestamp check and re-read instead of trusting raw
+/// `StatKey` equality.
+#[test]
+fn a_same_tick_same_size_edit_of_a_guarded_file_is_not_trusted_from_stat_alone() {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const SIB_A: &str = "# Sibling A\n";
+    const SIB_B: &str = "# Sibling B\n";
+    assert_eq!(SIB_A.len(), SIB_B.len());
+
+    for attempt in 0..8 {
+        let (_dir, root, cache) = ws();
+        let sibling = root.0.join("area/sibling.md");
+        std::fs::write(&sibling, SIB_A).expect("seed sibling A");
+        let key_before = fs::StatKey::of(&std::fs::symlink_metadata(&sibling).unwrap());
+        let scope = PathBuf::from("area/sibling.md");
+        let target_scope = PathBuf::from("area/target.md");
+        let (target_token, token) = {
+            let mut memo = cache.lock().unwrap();
+            memo.root(&root).expect("re-observe");
+            let fs::ScopeToken::Token(target_tok) =
+                memo.scope_token(&target_scope).expect("mint target")
+            else {
+                panic!("target is there");
+            };
+            let fs::ScopeToken::Token(tok) = memo.scope_token(&scope).expect("mint") else {
+                panic!("the file is there");
+            };
+            (target_tok.0, tok.0)
+        };
+        let mut splice_args = args(Premise {
+            scope: Some(target_scope),
+            value: PremiseValue::Token(target_token),
+        });
+        splice_args.premises.push(Premise {
+            scope: Some(scope),
+            value: PremiseValue::Token(token),
+        });
+        splice_args.if_root = None;
+
+        let same_stat = Arc::new(AtomicBool::new(false));
+        let hook_sibling = sibling.clone();
+        let hook_same = Arc::clone(&same_stat);
+        before_memo_hold(move || {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&hook_sibling)
+                .expect("open in place");
+            file.write_all(SIB_B.as_bytes()).expect("in-place write");
+            let key_after = fs::StatKey::of(&std::fs::symlink_metadata(&hook_sibling).unwrap());
+            hook_same.store(key_after == key_before, Ordering::Release);
+        });
+
+        let observe = || cache.lock().unwrap().overlay_root();
+        let door = ResidentDoor {
+            cache: &cache,
+            observe: &observe,
+            sql_world: None,
+            feed: None,
+        };
+        let result = splice(&root, None, &splice_args, &[], Some(door));
+        let err = result.expect_err("same-tick same-size edit of guarded file must refuse");
+        assert_eq!(err.code, ErrorCode::RootMismatch, "{err:?}");
+        assert_eq!(text(&root, "area/target.md"), READ);
+        if same_stat.load(Ordering::Acquire) || attempt == 7 {
+            return;
+        }
+    }
+}
+
 /// Somebody else keeps the memo: every door gives up within its budget and
 /// has written nothing, so a client never outlives a write it cannot place.
 #[test]
