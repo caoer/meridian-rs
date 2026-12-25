@@ -5689,7 +5689,11 @@ mod tests {
         let mut config = crate::Config::for_cache_root(tmp.join("cache"));
         config.socket_path = dir.join("daemon.sock");
         config.state_path = dir.join("state.json");
-        crate::in_process_registry(&config).expect("in-process registry")
+        let reg = crate::in_process_registry(&config).expect("in-process registry");
+        // Exercise the ordered-stream vouching path on every platform (macOS
+        // without the helper defaults `STREAM_ORDERED` to false).
+        reg.stream_ordered.store(true, Ordering::Relaxed);
+        reg
     }
 
     fn doubt_test_workspace(tmp: &Path, files: &[(&str, &str)]) -> fs::WorkspaceRoot {
@@ -5702,8 +5706,7 @@ mod tests {
         fs::WorkspaceRoot(std::fs::canonicalize(&ws).unwrap())
     }
 
-    /// Regression test (r4 architecture-strategist & performance-oracle):
-    /// a feed doubt whose initial collapse loss was already acknowledged by a
+    /// A feed doubt whose initial collapse loss was already acknowledged by a
     /// sweep that started before `take()` must not be swallowed silently by
     /// `settle` (`DoorPlane::chain_head`), nor leave later observations
     /// vouching the stale root.
@@ -5753,9 +5756,9 @@ mod tests {
         assert_eq!(cache.lock().unwrap().sweeps(), sweeps_after);
     }
 
-    /// Reviewer's exact `DoorPlane::observe` repro (PR 550 wired `guard_feed`
-    /// into `observe`): an already-acked doubt must not be swallowed by
-    /// `observe`'s settle step nor leave later vouches serving the stale root.
+    /// A feed doubt whose initial collapse loss was already acknowledged by an
+    /// earlier sweep must not be swallowed by `DoorPlane::observe`'s settle
+    /// step nor leave later vouches serving the stale root.
     #[test]
     fn a_doubt_a_sweep_already_acked_is_not_swallowed_by_observe() {
         let tmp = tempfile::tempdir().unwrap();
@@ -5938,5 +5941,38 @@ mod tests {
             sweeps_before_currency + 1,
             "the follow-up currency refresh vouches with zero extra sweeps"
         );
+    }
+
+    /// When a re-baseline (`Rung::Rebaseline`) fails to rebuild a fresh memo,
+    /// the old memo is kept and a fresh event loss is noted on its `FeedGen`
+    /// so no earlier sweep can have acknowledged the doubt.
+    #[test]
+    fn a_failed_rebaseline_notes_a_loss_on_the_kept_memo() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+        std::fs::write(dir.path().join("a.md"), "# A\n").unwrap();
+        let mut cache = fs::DomainCache::new();
+        let baseline = cache.root(&root).unwrap();
+        assert_eq!(cache.pending_losses(), 0);
+        assert_eq!(cache.guard_currency(), fs::stable::GuardCurrency::Trusted);
+
+        // Make `Scope::load` fail on the re-baseline (`IsADirectory` on the
+        // domain config path) so `fresh.root` returns `Err`.
+        std::fs::create_dir_all(dir.path().join(fs::domain::DOMAIN_CONFIG_PATH)).unwrap();
+        assert_eq!(
+            apply(&root, &mut cache, Pending::All(RescanCause::InstanceChange)),
+            Applied::Sweep(RescanCause::InstanceChange)
+        );
+        assert_eq!(cache.pending_losses(), 1);
+        assert!(matches!(
+            cache.guard_currency(),
+            fs::stable::GuardCurrency::Untrusted { .. }
+        ));
+        assert_eq!(cache.overlay_root().unwrap(), baseline);
+
+        std::fs::remove_dir_all(dir.path().join("meridian")).unwrap();
+        assert_eq!(cache.root(&root).unwrap(), baseline);
+        assert_eq!(cache.pending_losses(), 0);
+        assert_eq!(cache.guard_currency(), fs::stable::GuardCurrency::Trusted);
     }
 }
