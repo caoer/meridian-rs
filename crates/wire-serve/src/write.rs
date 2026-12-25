@@ -35,7 +35,6 @@ use std::time::{Duration, Instant};
 // The uniform § A.6.3a refusal sentence — one owner beside the `MultiLineValue`
 // it renders, so this door, `set_property` and the preset birth door cannot
 // drift into three dialects of one law.
-use fs::regular_file_without_symlinks;
 use policy::defs::multi_line_value_refusal;
 use wire::{
     Armed, ArmedEdit, Delta, DeltaFile, DeltaFrame, Edit, EditShape, ErrorBody, ErrorCode,
@@ -4610,6 +4609,11 @@ pub fn create_until(
             });
         }
 
+        // Prune abandoned move journals whose OLD vanished before this birth
+        // lands, so recreating an externally deleted OLD cannot inherit a stale
+        // recovery journal (`move.md` §9). O(1) stat no-op when absent.
+        crate::relocate::prune_stale_move_journals(root);
+
         // The if_absent CAS lives at the disk edge: an occupied path is
         // `AlreadyExists`, mapped to `cas_mismatch{expected:absent,
         // actual:occupant-rev}` (row 13, recovery refresh).
@@ -4955,6 +4959,9 @@ pub fn remove_with_guard_until(
         ));
     }
     fs::remove_file(root, fs_path).map_err(|e| io_to_wire(&e))?;
+    // Prune any move journal whose OLD was this unlinked file (`move.md` §9).
+    // O(1) stat no-op when `.meridian/move-journal` does not exist.
+    crate::relocate::prune_stale_move_journals(root);
     // Death lands through the overlay, never a second observe.
     overlay_unlinked(&mut memo, &args.path.0)?;
     let (root_after, publish) = close_hold(memo, seq)?;
@@ -7384,13 +7391,14 @@ fn absorb_live_leaf(
     path: &Path,
 ) -> Result<Option<LiveLeaf>, Box<ErrorBody>> {
     let rel = FsPath::new(&path.0);
-    let live = if regular_file_without_symlinks(&root.0, rel) {
-        read_live_bytes(root, path)?.map(|bytes| {
+    let live = match fs::read_member_nofollow(&root.0, rel) {
+        Ok(Some(bytes)) => {
             let digest = model::leaf_digest(&bytes);
-            LiveLeaf { bytes, digest }
-        })
-    } else {
-        None
+            Some(LiveLeaf { bytes, digest })
+        }
+        Ok(None) => None,
+        Err(e) if e.kind() == ErrorKind::IsADirectory => None,
+        Err(e) => return Err(io_to_wire(&e)),
     };
     let live_digest = live.as_ref().map(|leaf| leaf.digest);
     let recorded = memo.leaf_digest(rel);
