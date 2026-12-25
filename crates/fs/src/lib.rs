@@ -668,7 +668,7 @@ fn walk_domain_dir(
             }
             walk_domain_dir(&entry.path(), &rel, domain, out, excluded.as_deref_mut())?;
         } else if file_type.is_file() {
-            match domain.exclusion(&rel) {
+            match domain.exclusion_in_walked_dir(&rel) {
                 None => out.push(rel),
                 Some(why) => {
                     if let Some(excluded) = excluded.as_deref_mut() {
@@ -3815,7 +3815,7 @@ fn classify(
                 continue;
             }
             offenders.push(display_name(hash_name(&rel)));
-        } else if entry.is_file && domain.contains(&rel) {
+        } else if entry.is_file && domain.contains_in_walked_dir(&rel) {
             files.push(rel);
         }
     }

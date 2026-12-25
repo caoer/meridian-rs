@@ -5470,7 +5470,9 @@ fn retire_guard(root: &fs::WorkspaceRoot, args: &SpliceArgs) -> Result<(), Box<E
                 "retiring a pin row in {file} changes existing content with no guard that sees it \
                  change — {file} is outside the hash domain, so no root, folder or `absent` \
                  premise sees another writer's commit, and a wire retire carries no rev slot. {} \
-                 Fix: pass `force` to retire a pin row on a page outside the hash domain.",
+                 Fix: pass `force` on the wire splice, or run \
+                 `mrd pin --retire {file} <target>#<selector>` (which sets `force`; MCP `put` \
+                 carries no `force` field).",
                 crate::NO_PARTIAL_WRITE_CLAUSE
             ));
             Err(Box::new(e))
