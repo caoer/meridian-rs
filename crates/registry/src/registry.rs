@@ -4339,6 +4339,21 @@ impl Registry {
         }
     }
 
+    /// A workspace on disk whose kernel watcher did not start here, and why.
+    /// Every read of it walks the tree, and its memo is not kept across idle
+    /// reaps. A live watcher that is `Degraded` is not one: a directory nobody
+    /// may read is unwatched in any daemon, and a replaced root is armed again
+    /// at the next borrow.
+    pub(crate) fn unwatched(&self) -> Option<(PathBuf, String)> {
+        let feeds = self.feeds.lock().unwrap_or_else(PoisonError::into_inner);
+        feeds.iter().find_map(|(workspace, slot)| match slot {
+            FeedSlot::Failed(cause) if workspace.is_dir() => {
+                Some((workspace.clone(), cause.clone()))
+            }
+            _ => None,
+        })
+    }
+
     /// Snapshot of every workspace's kernel file watcher state, sorted by
     /// canonical workspace path. Reads only `self.feeds` (O(workspaces) atomic
     /// watch-count loads, never watcher IPC, registry map, engines, or domain
