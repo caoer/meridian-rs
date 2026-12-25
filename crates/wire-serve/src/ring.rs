@@ -465,7 +465,22 @@ impl RootRing {
         if i > j {
             return None; // backwards range: nothing was emitted from→to
         }
-        Some(self.entries.iter().skip(i).take(j - i).cloned().collect())
+        let slice: Vec<DeltaFrame> = self.entries.iter().skip(i).take(j - i).cloned().collect();
+        // Verify strict contiguity across every returned frame: if an unsettled
+        // external bulk burst left a root gap between two ring frames, refuse
+        // (`None` → `root_unknown` full resync) rather than silently omitting
+        // the unchained external files.
+        let mut cursor = from;
+        for frame in &slice {
+            if frame.delta.root_before != *cursor {
+                return None;
+            }
+            cursor = &frame.delta.root_after;
+        }
+        if cursor != to {
+            return None;
+        }
+        Some(slice)
     }
 }
 

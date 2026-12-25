@@ -158,7 +158,7 @@ impl run::executor::BirthDoor for RingSink<'_> {
             .domain_cache_within(&root.0, crate::registry::DOOR_COOKIE_TIMEOUT)
             .map_err(|e| wire_serve::write::door_memo_refusal(&e))?;
         let plane = DoorPlane::new(self.registry, root, &self.ring, &cache);
-        let observe = || plane.chain_head();
+        let observe = || plane.observe();
         let sql_world = crate::mw_sql::ResidentSql::new(self.registry, &root.0, &cache);
         wire_serve::write::create_with_cache(
             root,

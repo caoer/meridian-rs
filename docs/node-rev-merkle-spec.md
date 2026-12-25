@@ -1789,21 +1789,32 @@ The memo takes nothing of a pass that did not stand on one scope.
 frame-parity gated. The alternative — one full corpus snapshot of every
 member's bytes per external batch — measured ~1/s under foreign writes.
 
-- On a moved root or a moved scope the cycle takes the workspace flock, observes through the
-  shared memo again, and hands the classifier that leaf set and root, read
-  from the memo under one lock hold: a reader's observation landing between
-  two separate reads would pair a root with leaves it does not fold. Under the
-  flock any later memo motion is another observation, of a state no door is
-  mid-landing, so the cycle classifies against the pair it read. A write
-  door's settle step does the same before any byte lands: it classifies the
-  memo's own pair, so a change a reader observed before the commit instant is
-  told in the settle frame. Every write door takes `root_before` from the
-  settled chain head, so its frame chains onto the settle frame: the wire write
+- On a moved root or a moved scope the steady-state detect cycle stages the
+  reconcile UNLOCKED before taking the workspace flock: it reads the memo pair
+  under one lock hold, copies only the lightweight baseline entry handles for
+  movers under a brief ring-state lock, and runs verified disk reads, `RawStore`
+  retention, wire classification, and batched armed reaction hook evaluation
+  (`ArmedBatch`, parsing the armed artifact and each firing rule page at most
+  once per batch) off `.meridian/write.lock` and `ring.state`. It then takes the
+  workspace flock, runs a bounded vouched probe (`door_observation_vouched`),
+  verifies the memo still matches `staged.disk_root` (or that only chained
+  internal write-door commits landed on top of `staged.disk_root`), and commits
+  the transition in O(movers) with retired baseline handles dropped after
+  releasing the locks. A write door's settle step (`WorkspaceRing::settle`)
+  bounds inline reconcile under `.meridian/write.lock` (at most 16 movers and
+  512 KiB total planned/read bytes): small external deltas settle inline so the
+  door's frame chains directly onto the settle frame, while bulk bursts defer
+  and record a deferred baseline marker so subsequent write doors skip corpus
+  diffs in O(1) until the detector commits the staged external prefix. Every
+  write door takes `root_before` from the settled chain head: the wire write
   doors (`splice`, `splice_set`, `create`, `remove`, `lock_write`) with no
-  observation of their own (`DoorPlane::chain_head`), the run plane's delta-mint
-  bracket and the script doors after theirs (`DoorPlane::observe`). A settle step
-  that refuses leaves the baseline behind that head, and the detector tells the
-  gap. The door's follow step
+  observation of their own (`DoorPlane::chain_head`), and the run plane's
+  delta-mint bracket and script doors after a bounded vouched probe that never
+  runs a full-corpus floor sweep under `.meridian/write.lock`
+  (`DoorPlane::observe`). A settle step that refuses or defers leaves the
+  baseline behind that head, and the detector tells the gap; `RootRing::batches_between`
+  validates strict frame contiguity and falls back to `root_unknown` across any
+  unsettled gap rather than omitting external files. The door's follow step
   moves the baseline to the commit's `root_after`. It classifies the commit's
   own leaves, as the overlay journal names them (§6.1), when the journal
   starts at the frame's `root_before`, the root the baseline is at; leaves
@@ -1819,12 +1830,14 @@ member's bytes per external batch — measured ~1/s under foreign writes.
   cycle; a skip costs latency only. The probe's own timeout neither collapses
   the memo nor starts the cookie holdoff: it grants no trust, and the events it
   waited for still arrive. The backstop cycle (once per `DETECT_FLOOR_CADENCE`)
-  and the priming cycle make the full §6.1 door-grade observation, floor
-  included, so a dead feed, a sticky `Failed` slot or a sustained `Unproven`
-  delays a frame by at most `DETECT_FLOOR_CADENCE`. On a stream that does not
-  prove order that observation is always the floor (§6.4), so a write an
-  ordinary cycle's sighting ran ahead of is told when its own event arrives,
-  and at the latest by the next backstop cycle.
+  and the priming cycle run the full §6.1 `backstop` + `door_observation` floor
+  UNLOCKED before acquiring `.meridian/write.lock`; under the flock they only
+  run the bounded vouched probe (never a full-corpus floor sweep under the write
+  lock), only call `watch.all_read` when vouched, and anchor `last_floor` to the
+  pre-pass timestamp only once the baseline converges. On a stream that does not
+  prove order the unlocked pass runs the floor (§6.4), so a write an ordinary
+  cycle's sighting ran ahead of is told when its own event arrives, and at the
+  latest by the next backstop cycle.
 - The classifier diffs those digests against the watcher's retained baseline
   (entries carry a leaf digest and the §6.4 byte handle), reads bytes only for
   movers, and mints the same frames. Renames pair by digest (byte-equality's

@@ -442,7 +442,7 @@ impl ArmedLawBatch {
             BatchState::WholeFault(fault) => ResolvedLaw {
                 ever_armed: true,
                 rules: Vec::new(),
-                faults: vec![fault.as_ref()],
+                faults: vec![&**fault],
             },
             BatchState::Artifact(batch) => {
                 let ArtifactBatch {
@@ -467,6 +467,9 @@ impl ArmedLawBatch {
                                         row: row.clone(),
                                         rule,
                                     })),
+                                    Err(fault) if matches!(*fault, ArmedFault::Red(_)) => {
+                                        CachedRow::Red(fault)
+                                    }
                                     Err(fault) => CachedRow::Unloadable(fault),
                                 },
                             };
@@ -483,9 +486,9 @@ impl ArmedLawBatch {
                 for key in &selected_keys {
                     match &cache[key] {
                         CachedRow::Off => {}
-                        CachedRow::Rule(armed) => rules.push(armed.as_ref()),
-                        CachedRow::Red(fault) => red_faults.push(fault.as_ref()),
-                        CachedRow::Unloadable(fault) => load_faults.push(fault.as_ref()),
+                        CachedRow::Rule(armed) => rules.push(&**armed),
+                        CachedRow::Red(fault) => red_faults.push(&**fault),
+                        CachedRow::Unloadable(fault) => load_faults.push(&**fault),
                     }
                 }
                 red_faults.extend(load_faults);
@@ -832,6 +835,7 @@ mod tests {
             "notes/a.md",
             "notes/b.md",
         ];
+        let mut first_reads = None;
         for path in paths {
             let direct = resolve_armed_law(
                 Some(&artifact),
@@ -847,12 +851,33 @@ mod tests {
             assert_eq!(cached_ids, direct_ids, "path={path}");
             let direct_faults: Vec<&ArmedFault> = direct.faults().iter().collect();
             assert_eq!(cached.faults(), direct_faults.as_slice(), "path={path}");
+            if first_reads.is_none() {
+                first_reads = Some(pages.reads.borrow().clone());
+            }
         }
         let reads = pages.reads.borrow();
-        // `hook.md` is read twice on its single first-miss (verify_row + load_row),
-        // then 0 times across the remaining 4 paths (not 10 reads).
-        assert_eq!(reads.get("hook.md").copied(), Some(2), "{reads:?}");
-        // `check.md` reddens in verify_row on its first miss, then 0 times after.
+        let after_first = first_reads.unwrap();
+        assert_eq!(
+            *reads, after_first,
+            "subsequent paths must not re-read cached pages: {reads:?}"
+        );
+        assert!(reads.get("hook.md").copied().unwrap_or(0) <= 2, "{reads:?}");
         assert_eq!(reads.get("check.md").copied(), Some(1), "{reads:?}");
+
+        // Whole-artifact states match resolve_armed_law.
+        for (art, ever) in [(None, false), (None, true), (Some("not an artifact"), true)] {
+            let direct = resolve_armed_law(
+                art,
+                ever,
+                "tasks/1.md",
+                &pages.inner,
+                CheckLimits::default(),
+            );
+            let mut b = ArmedLawBatch::new(art, ever, CheckLimits::default());
+            let cached = b.resolve_at("tasks/1.md", &pages);
+            assert_eq!(cached.never_armed(), direct.never_armed());
+            let direct_faults: Vec<&ArmedFault> = direct.faults().iter().collect();
+            assert_eq!(cached.faults(), direct_faults.as_slice());
+        }
     }
 }

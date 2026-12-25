@@ -491,16 +491,9 @@ pub struct StagePlan {
     silent: bool,
     diff: fs::LeafDiff,
     baseline_handles: fs::PreparedBaseline,
+    retention: Option<std::sync::Arc<dyn model::bytes::ByteRetention>>,
     disk_root: Root,
     scope: fs::domain::Scope,
-}
-
-impl StagePlan {
-    /// Total number of added, changed, and removed movers in this plan.
-    #[must_use]
-    pub fn movers(&self) -> usize {
-        self.diff.added.len() + self.diff.changed.len() + self.diff.removed.len()
-    }
 }
 
 /// Pre-classified external frame payload prepared unlocked in
@@ -556,7 +549,9 @@ pub enum CommitStaged {
         retired: fs::PreparedBaseline,
     },
     /// Watch state or ring chain moved while staging unlocked; nothing committed.
-    Raced,
+    /// Returned so the caller drops `StagedReconcile` (and any retained
+    /// `RawStore` handles) AFTER releasing `ring.state` and `.meridian/write.lock`.
+    Raced(Box<StagedReconcile>),
 }
 
 /// Step 1 of unlocked reconcile staging (under a brief `ring.state` lock, zero
@@ -593,6 +588,7 @@ pub fn plan_reconcile_stage(
         silent,
         diff,
         baseline_handles,
+        retention: watch.watcher.retention().cloned(),
         disk_root: seen.root.clone(),
         scope: seen.scope.clone(),
     })
@@ -617,7 +613,6 @@ pub fn stage_reconcile_unlocked(
     ws_root: &fs::WorkspaceRoot,
     plan: StagePlan,
     leaves: &std::collections::BTreeMap<String, [u8; 32]>,
-    retention: Option<std::sync::Arc<dyn model::bytes::ByteRetention>>,
 ) -> Result<Option<StagedReconcile>, Box<ErrorBody>> {
     let mut changes = fs::WatchChanges::default();
     let mut upserts: Vec<(String, Vec<u8>)> =
@@ -664,7 +659,7 @@ pub fn stage_reconcile_unlocked(
             changes.removed.push((path.clone(), before));
         }
     }
-    let staging_watcher = retention.map_or_else(
+    let staging_watcher = plan.retention.map_or_else(
         || fs::Watcher::new(ws_root.clone()),
         |ret| fs::Watcher::with_retention(ws_root.clone(), ret),
     );
@@ -718,7 +713,7 @@ pub fn commit_staged_reconcile(
         || watch.rescopes != staged.watch_rescopes
         || ring.chains(&staged.watch_root, &staged.disk_root) != staged.silent
     {
-        return CommitStaged::Raced;
+        return CommitStaged::Raced(Box::new(staged));
     }
     let frame = staged.payload.map(|payload| {
         let mut frame = crate::write::assemble_delta(
@@ -786,6 +781,31 @@ fn reconcile_diff_inner(
     let mut changes = fs::WatchChanges::default();
     let mut upserts: Vec<(String, Vec<u8>)> = Vec::new();
     let mut bytes_read: usize = 0;
+    // Pre-check byte budget against disk metadata and baseline entry lengths
+    // before reading any disk file or RawStore segment under `.meridian/write.lock`.
+    if let Some(cap) = max_bytes {
+        let mut planned_bytes: usize = 0;
+        for path in diff.added.iter().chain(diff.changed.iter()) {
+            if let Ok(meta) = std::fs::metadata(ws_root.0.join(path)) {
+                planned_bytes =
+                    planned_bytes.saturating_add(usize::try_from(meta.len()).unwrap_or(usize::MAX));
+                if planned_bytes > cap {
+                    return Ok(BoundedReconcile::Deferred);
+                }
+            }
+        }
+        if !silent {
+            for path in diff.changed.iter().chain(diff.removed.iter()) {
+                if let Some(len) = watch.watcher.entry_len(path) {
+                    planned_bytes =
+                        planned_bytes.saturating_add(usize::try_from(len).unwrap_or(usize::MAX));
+                    if planned_bytes > cap {
+                        return Ok(BoundedReconcile::Deferred);
+                    }
+                }
+            }
+        }
+    }
     for path in &diff.added {
         let Some(bytes) = read_verified(ws_root, path, leaf(path))? else {
             return Ok(BoundedReconcile::Applied(None));
@@ -803,15 +823,18 @@ fn reconcile_diff_inner(
         let before = if silent {
             None
         } else {
-            Some(
-                watch
-                    .watcher
-                    .baseline_bytes(path)
-                    .map_err(|error| backing_error(&error))?
-                    .expect("a changed path is a baseline entry")
-                    .bytes()
-                    .to_vec(),
-            )
+            let bytes = watch
+                .watcher
+                .baseline_bytes(path)
+                .map_err(|error| backing_error(&error))?
+                .expect("a changed path is a baseline entry")
+                .bytes()
+                .to_vec();
+            bytes_read = bytes_read.saturating_add(bytes.len());
+            if max_bytes.is_some_and(|cap| bytes_read > cap) {
+                return Ok(BoundedReconcile::Deferred);
+            }
+            Some(bytes)
         };
         let Some(after) = read_verified(ws_root, path, leaf(path))? else {
             return Ok(BoundedReconcile::Applied(None));
@@ -834,6 +857,10 @@ fn reconcile_diff_inner(
                 .expect("a removed path is a baseline entry")
                 .bytes()
                 .to_vec();
+            bytes_read = bytes_read.saturating_add(before.len());
+            if max_bytes.is_some_and(|cap| bytes_read > cap) {
+                return Ok(BoundedReconcile::Deferred);
+            }
             changes.removed.push((path.clone(), before));
         }
     }
@@ -1205,19 +1232,14 @@ fn external_effects(
     }
     let mut effects = Vec::new();
     for (path, before, after) in &changes.modified {
-        // `candidate_of_body`, not `doc_of`: a hook matches `paths:` globs
-        // against the document's path, which only this mint carries.
-        let (Some(b), Some(a)) = (doc_at(path, before), doc_at(path, after)) else {
-            continue;
-        };
-        // A reaction never fails the world: the edit already landed and the
-        // Delta must still be emitted. Faults ride the frame as `ArmedFault`
-        // findings.
-        effects.extend(crate::reaction::feed_landed_change_with_batch(
+        // Resolve the armed law for `path` BEFORE parsing markdown so workspaces
+        // with no `Mode::Armed` hooks governing `path` skip all document parsing.
+        // A reaction never fails the world: faults ride the frame as `ArmedFault`.
+        effects.extend(crate::reaction::feed_landed_change_with_batch_bytes(
             &mut batch,
-            b.document(),
-            a.document(),
-            &[],
+            path,
+            before,
+            after,
             policy::ChangeOp::Splice,
             None, // §7.1: no caller made this write — never invent one
         ));

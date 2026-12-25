@@ -6893,7 +6893,6 @@ impl Watcher {
     /// Clone only the lightweight baseline entry handles (`Arc` / `SharedBytes`)
     /// for the named paths — zero disk I/O and zero body copies — so a caller
     /// can drop the watcher lock before pinning baseline bytes from disk.
-    #[must_use]
     pub fn clone_entries<'a>(&self, paths: impl Iterator<Item = &'a str>) -> PreparedBaseline {
         let Some(baseline) = self.baseline.as_ref() else {
             return PreparedBaseline::default();
@@ -6905,6 +6904,22 @@ impl Watcher {
             }
         }
         PreparedBaseline(cloned)
+    }
+
+    /// The byte length of a baseline member's retained body, without pinning or
+    /// reading backing bytes from disk.
+    #[must_use]
+    pub fn entry_len(&self, path: &str) -> Option<u64> {
+        self.baseline
+            .as_ref()
+            .and_then(|baseline| baseline.get(path))
+            .map(|entry| entry.identity.len)
+    }
+
+    /// Borrow this watcher's retention provider, if configured.
+    #[must_use]
+    pub fn retention(&self) -> Option<&Arc<dyn model::bytes::ByteRetention>> {
+        self.retention.as_ref()
     }
 
     /// Diff a CURRENT leaf view (the resident memo's, String-spelled) against
