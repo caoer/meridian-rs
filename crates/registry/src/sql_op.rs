@@ -486,12 +486,13 @@ fn answer(
 }
 
 /// Sync the workspace's resident `SqlStore` to `engine`'s generation and open
-/// a held read handle for middleware `ctx.sql` (C1 Unit 6). Reuses the same
-/// incremental O(changed) append and retirement-recovery path as [`serve`].
+/// a held read handle for middleware `ctx.sql` tests. Production middleware
+/// callers route through [`warm_and_open_read`] so superseded snapshots retry.
 ///
 /// # Errors
 /// Store open, append, or lock-timeout failure formatted as a string for the
 /// middleware `ctx.sql` seam.
+#[cfg(test)]
 pub(crate) fn sync_and_open_read_for_middleware(
     registry: &Registry,
     ws: &Path,
@@ -611,6 +612,7 @@ fn sync_and_open_read_checked(
         recover_retired_for_serve(&mut guard)?;
         append_escalating(registry, &mut guard, append)?;
         guard.record_synced_seq(engine_seq);
+        registry.record_sql_synced_seq(ws, engine_seq);
         guard
             .begin_held_read_for(&store, peer_pid)
             .map_err(|e| store_error("cannot open a read on the sql cache", e))

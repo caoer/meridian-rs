@@ -165,6 +165,10 @@ struct Reading {
     over_limit: bool,
     #[cfg(test)]
     hashed_members: usize,
+    #[cfg(test)]
+    patched_base: bool,
+    #[cfg(test)]
+    patched_fallback: bool,
 }
 
 impl Reading {
@@ -231,6 +235,10 @@ impl Reading {
             over_limit,
             #[cfg(test)]
             hashed_members,
+            #[cfg(test)]
+            patched_base: false,
+            #[cfg(test)]
+            patched_fallback: false,
         })
     }
 
@@ -252,6 +260,10 @@ impl Reading {
         let Some(git_ctx) = GitWorktreeContext::probe(ws, worktree) else {
             return Ok(None);
         };
+        #[cfg(test)]
+        if let Some(hook) = tests::take_after_git_probe_hook() {
+            hook();
+        }
         let held_root = fs::WorkspaceRoot(ws.to_path_buf());
         let worktree_root = fs::WorkspaceRoot(worktree.to_path_buf());
         let Ok(held_scope) = fs::domain::Scope::load(&held_root) else {
@@ -271,12 +283,23 @@ impl Reading {
             .warm_generation(ws)
             .map_err(|e| crate::server::warm_err_to_wire(&e))?;
         let barrier_before = registry.cookie_barrier(ws, crate::registry::DOOR_COOKIE_TIMEOUT);
-        let ws_base_before = registry
-            .base_walk_with_barrier(ws, &domain, barrier_before, false)
-            .transpose()
-            .and_then(Result::ok);
-        let ws_fallback_before =
-            registry.exclusion_index_with_barrier(ws, &domain, barrier_before, false);
+        let before_seen = barrier_before == Some(crate::feed::CookieOutcome::Seen);
+        let ws_base_before = if before_seen {
+            registry
+                .base_walk_with_barrier(ws, &domain, barrier_before, false)
+                .transpose()
+                .and_then(Result::ok)
+                .filter(|b| b.complete)
+        } else {
+            None
+        };
+        let ws_fallback_before = if before_seen {
+            registry
+                .exclusion_index_with_barrier(ws, &domain, barrier_before, false)
+                .filter(|fb| fb.complete())
+        } else {
+            None
+        };
 
         // Run git status on both checkouts and HEAD diff in parallel.
         let git_probe = timing::phase("sql.worktree.git_diff");
@@ -303,9 +326,11 @@ impl Reading {
         else {
             return Ok(None);
         };
-        // If `ws`'s HEAD moved while we ran `git status`, fall back so we never
-        // mix one HEAD's diff with another HEAD's status.
-        if git_rev_parse_head(ws).as_deref() != Some(git_ctx.ws_head.as_str()) {
+        // If either checkout's HEAD moved while we ran `git status`, fall back
+        // so we never mix one HEAD's diff with another HEAD's status.
+        if git_rev_parse_head(ws).as_deref() != Some(git_ctx.ws_head.as_str())
+            || git_rev_parse_head(worktree).as_deref() != Some(git_ctx.wt_head.as_str())
+        {
             return Ok(None);
         }
 
@@ -340,16 +365,22 @@ impl Reading {
         let mut member_candidates: BTreeSet<PathBuf> = BTreeSet::new();
         let mut extra_dirs: Vec<PathBuf> = Vec::new();
         for rel in &candidate_files {
-            if let Ok(meta) = std::fs::symlink_metadata(worktree_root.0.join(rel))
-                && meta.file_type().is_dir()
-            {
+            let wt_is_dir = std::fs::symlink_metadata(worktree_root.0.join(rel))
+                .is_ok_and(|meta| meta.file_type().is_dir());
+            let held_is_dir = std::fs::symlink_metadata(held_root.0.join(rel))
+                .is_ok_and(|meta| meta.file_type().is_dir());
+            if wt_is_dir || held_is_dir {
                 extra_dirs.push(rel.clone());
-            } else if domain.contains(rel) || base_engine.leaves.contains_key(rel) {
+            }
+            if (!wt_is_dir && domain.contains(rel)) || base_engine.leaves.contains_key(rel) {
                 member_candidates.insert(rel.clone());
             }
         }
         candidate_dirs.extend(extra_dirs);
         for dir in &candidate_dirs {
+            if base_engine.leaves.contains_key(dir) {
+                member_candidates.insert(dir.clone());
+            }
             if !domain.prunes_dir(dir) {
                 if let Ok(worktree_members) = fs::hash_domain_under(&worktree_root, &domain, dir) {
                     member_candidates.extend(worktree_members);
@@ -416,7 +447,7 @@ impl Reading {
         // BEFORE `held.read` is opened). Verify `ws`'s planes did not move
         // while `git status` ran; fall back to walking `worktree` if absent,
         // incomplete, or moved.
-        let (base, fallback_index) = if over_limit {
+        let (base, fallback_index, patched_base, patched_fallback) = if over_limit {
             (
                 fs::base::BaseSnapshot {
                     members: Vec::new(),
@@ -424,20 +455,36 @@ impl Reading {
                     complete: false,
                 },
                 Arc::new(fs::domain::FallbackIndex::default()),
+                false,
+                false,
             )
         } else {
-            let barrier_after = registry.cookie_barrier(ws, crate::registry::DOOR_COOKIE_TIMEOUT);
-            let ws_base_after = registry
-                .base_walk_with_barrier(ws, &domain, barrier_after, false)
-                .transpose()
-                .and_then(Result::ok);
-            let ws_fallback_after =
-                registry.exclusion_index_with_barrier(ws, &domain, barrier_after, false);
+            let need_after = ws_base_before.is_some() || ws_fallback_before.is_some();
+            let barrier_after = if need_after {
+                registry.cookie_barrier(ws, crate::registry::DOOR_COOKIE_TIMEOUT)
+            } else {
+                None
+            };
+            let after_seen = barrier_after == Some(crate::feed::CookieOutcome::Seen);
+            let ws_base_after = if after_seen && ws_base_before.is_some() {
+                registry
+                    .base_walk_with_barrier(ws, &domain, barrier_after, false)
+                    .transpose()
+                    .and_then(Result::ok)
+            } else {
+                None
+            };
+            let ws_fallback_after = if after_seen && ws_fallback_before.is_some() {
+                registry.exclusion_index_with_barrier(ws, &domain, barrier_after, false)
+            } else {
+                None
+            };
 
             let base_stable = match (&ws_base_before, &ws_base_after) {
                 (Some(a), Some(b)) if Arc::ptr_eq(a, b) && a.complete => Some(a),
                 _ => None,
             };
+            let patched_base = base_stable.is_some();
             let base = if let Some(ws_base) = base_stable {
                 let mut base_dirty: BTreeSet<PathBuf> = BTreeSet::new();
                 let mut base_removed: BTreeSet<PathBuf> = BTreeSet::new();
@@ -470,6 +517,7 @@ impl Reading {
                 (Some(a), Some(b)) if Arc::ptr_eq(a, b) && a.complete() => Some(a),
                 _ => None,
             };
+            let patched_fallback = fallback_stable.is_some();
             let fallback_index = if let Some(ws_fb) = fallback_stable {
                 let mut fb_dirty: BTreeSet<PathBuf> = candidate_files.clone();
                 let mut fb_removed: BTreeSet<PathBuf> = candidate_files.clone();
@@ -485,11 +533,11 @@ impl Reading {
             } else {
                 Arc::new(fs::domain::build_fallback_index(&worktree_root, &domain))
             };
-            (base, fallback_index)
+            (base, fallback_index, patched_base, patched_fallback)
         };
 
         #[cfg(not(test))]
-        let _ = hashed_count;
+        let _ = (hashed_count, patched_base, patched_fallback);
         Ok(Some(Self {
             root: worktree_root,
             domain,
@@ -502,6 +550,10 @@ impl Reading {
             over_limit,
             #[cfg(test)]
             hashed_members: hashed_count,
+            #[cfg(test)]
+            patched_base,
+            #[cfg(test)]
+            patched_fallback,
         }))
     }
 
@@ -728,19 +780,34 @@ fn git_status_paths(dir: &Path, prefix: &str) -> Option<GitStatusPaths> {
         let x = entry[0];
         let y = entry[1];
         let path_str = std::str::from_utf8(&entry[3..]).ok()?;
-        push_status_path(path_str, prefix, &mut files, &mut dirs);
+        if !push_status_path(path_str, prefix, &mut files, &mut dirs) {
+            return None;
+        }
         if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
             let orig = iter.next()?;
             let orig_str = std::str::from_utf8(orig).ok()?;
-            push_status_path(orig_str, prefix, &mut files, &mut dirs);
+            if !push_status_path(orig_str, prefix, &mut files, &mut dirs) {
+                return None;
+            }
         }
     }
     Some(GitStatusPaths { files, dirs })
 }
 
-fn push_status_path(raw: &str, prefix: &str, files: &mut Vec<PathBuf>, dirs: &mut Vec<PathBuf>) {
+/// Returns `false` when an untracked or ignored directory entry equals or
+/// encloses a non-empty workspace `prefix` (so `git status` collapsed changes
+/// inside the workspace and the caller must fall back to a full walk).
+fn push_status_path(
+    raw: &str,
+    prefix: &str,
+    files: &mut Vec<PathBuf>,
+    dirs: &mut Vec<PathBuf>,
+) -> bool {
+    if !prefix.is_empty() && raw.ends_with('/') && prefix.starts_with(raw) {
+        return false;
+    }
     let Some(rel) = strip_repo_prefix(raw, prefix) else {
-        return;
+        return true;
     };
     if let Some(trimmed) = rel.strip_suffix('/') {
         if !trimmed.is_empty() {
@@ -749,6 +816,7 @@ fn push_status_path(raw: &str, prefix: &str, files: &mut Vec<PathBuf>, dirs: &mu
     } else if !rel.is_empty() {
         files.push(PathBuf::from(rel));
     }
+    true
 }
 
 /// The members of `engine` that `leaves` lacks.
@@ -1307,6 +1375,10 @@ mod tests {
     /// dirty held files, gitignored in-domain files, excluded files, and `.base`
     /// changes.
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end linked git worktree parity fixture across all mutation axes"
+    )]
     fn linked_git_worktree_fast_path_matches_full_walk_and_hashes_only_candidates() {
         let home = tempfile::tempdir().unwrap();
         let cache = home.path().join("cache");
@@ -1363,9 +1435,17 @@ mod tests {
         // Mutate the worktree across every axis: edit, add, delete, excluded
         // file add, gitignored-but-in-domain `.md` add, `.base` edit.
         std::fs::write(worktree_dir.join("p1.md"), "# Page 1 edited\n").unwrap();
-        std::fs::write(worktree_dir.join("added.md"), "# Added\n\n[[exc1]] [[exc2]]\n").unwrap();
+        std::fs::write(
+            worktree_dir.join("added.md"),
+            "# Added\n\n[[exc1]] [[exc2]]\n",
+        )
+        .unwrap();
         std::fs::remove_file(worktree_dir.join("p2.md")).unwrap();
-        std::fs::write(worktree_dir.join("gitignored-doc.md"), "# Gitignored in domain\n").unwrap();
+        std::fs::write(
+            worktree_dir.join("gitignored-doc.md"),
+            "# Gitignored in domain\n",
+        )
+        .unwrap();
         std::fs::write(worktree_dir.join("ignored/exc2.md"), "# Exc2\n").unwrap();
         std::fs::write(
             worktree_dir.join("all.base"),
@@ -1416,6 +1496,374 @@ mod tests {
         assert_eq!(
             fast_ans, full_ans,
             "fast path SQL answers must equal full walk"
+        );
+    }
+
+    std::thread_local! {
+        static AFTER_GIT_PROBE_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn take_after_git_probe_hook() -> Option<Box<dyn FnOnce()>> {
+        AFTER_GIT_PROBE_HOOK.with(|cell| cell.borrow_mut().take())
+    }
+
+    /// P1 #1 (`sql_worktree.rs:338`): replacing a tracked hash-domain file in
+    /// `ws` with a directory of the same name in `worktree` (e.g. `replace.md`
+    /// -> `replace.md/child.md`) must remove the old file leaf from delta so
+    /// `worktree_fingerprint`, `differing`, and SQL rows match `take_full`
+    /// without a phantom file row or §4.4 collision.
+    #[test]
+    fn p1_file_replaced_by_dir_in_worktree_matches_full_walk() {
+        let home = tempfile::tempdir().unwrap();
+        let cache = home.path().join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let registry = Registry::new(
+            StateStore::new(home.path().join("state.json")),
+            cache,
+            Vec::new(),
+        );
+        let root_tmp = tempfile::tempdir().unwrap();
+        let held_dir = root_tmp.path().join("ws");
+        let worktree_dir = root_tmp.path().join("wt");
+        std::fs::create_dir_all(&held_dir).unwrap();
+        std::fs::write(held_dir.join("keep.md"), "# Keep\n").unwrap();
+        std::fs::write(held_dir.join("replace.md"), "# Old File\n").unwrap();
+        std::fs::create_dir_all(held_dir.join("dir_to_file.md")).unwrap();
+        std::fs::write(
+            held_dir.join("dir_to_file.md/nested.md"),
+            "# Nested In Dir\n",
+        )
+        .unwrap();
+
+        git_in(&held_dir, &["init", "-q", "-b", "main"]);
+        git_in(&held_dir, &["add", "."]);
+        git_in(&held_dir, &["commit", "-q", "-m", "init"]);
+        git_in(
+            &held_dir,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "wt-branch",
+                worktree_dir.to_str().unwrap(),
+                "HEAD",
+            ],
+        );
+
+        // Replace file `replace.md` with directory `replace.md/child.md` in `wt`,
+        // and replace directory `dir_to_file.md/` with file `dir_to_file.md`.
+        std::fs::remove_file(worktree_dir.join("replace.md")).unwrap();
+        std::fs::create_dir_all(worktree_dir.join("replace.md")).unwrap();
+        std::fs::write(worktree_dir.join("replace.md/child.md"), "# Child\n").unwrap();
+        std::fs::remove_dir_all(worktree_dir.join("dir_to_file.md")).unwrap();
+        std::fs::write(worktree_dir.join("dir_to_file.md"), "# Now A File\n").unwrap();
+
+        let ws = workspace::canonicalize(&held_dir).unwrap();
+        let wt = workspace::canonicalize(&worktree_dir).unwrap();
+        crate::sql_op::serve_warm(&registry, &ws, "SELECT 1").unwrap();
+
+        let fast_reading = Reading::take(&registry, &ws, &wt).unwrap();
+        let full_reading = Reading::take_full(&registry, &ws, &wt).unwrap();
+        assert_eq!(
+            fast_reading.fingerprint, full_reading.fingerprint,
+            "file->dir replacement fingerprint must match full walk"
+        );
+        assert_eq!(
+            fast_reading.differing, full_reading.differing,
+            "file->dir replacement differing count must match full walk"
+        );
+
+        let queries = ["SELECT path FROM doc ORDER BY path".to_owned()];
+        let fast_ans =
+            serve_reading(&registry, &ws, fast_reading, &queries, &|| false, None).unwrap();
+        let full_ans =
+            serve_reading(&registry, &ws, full_reading, &queries, &|| false, None).unwrap();
+        assert_eq!(
+            fast_ans, full_ans,
+            "file->dir replacement SQL rows must match full walk without phantom doc"
+        );
+    }
+
+    /// P1 #2 (`sql_worktree.rs:302`): if `worktree`'s HEAD advances between
+    /// `GitWorktreeContext::probe` and `git_status_paths(worktree)`,
+    /// `take_git_worktree` must detect the moved `worktree` HEAD and fall back
+    /// to `take_full` instead of serving `ws`'s stale docs and fingerprint.
+    #[test]
+    fn p1_worktree_head_advance_during_git_probe_falls_back_to_full_walk() {
+        let home = tempfile::tempdir().unwrap();
+        let cache = home.path().join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let registry = Registry::new(
+            StateStore::new(home.path().join("state.json")),
+            cache,
+            Vec::new(),
+        );
+        let root_tmp = tempfile::tempdir().unwrap();
+        let held_dir = root_tmp.path().join("ws");
+        let worktree_dir = root_tmp.path().join("wt");
+        std::fs::create_dir_all(&held_dir).unwrap();
+        std::fs::write(held_dir.join("a.md"), "# v1\n").unwrap();
+
+        git_in(&held_dir, &["init", "-q", "-b", "main"]);
+        git_in(&held_dir, &["add", "."]);
+        git_in(&held_dir, &["commit", "-q", "-m", "c1"]);
+        git_in(
+            &held_dir,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "wt-branch",
+                worktree_dir.to_str().unwrap(),
+                "HEAD",
+            ],
+        );
+
+        let ws = workspace::canonicalize(&held_dir).unwrap();
+        let wt = workspace::canonicalize(&worktree_dir).unwrap();
+        crate::sql_op::serve_warm(&registry, &ws, "SELECT 1").unwrap();
+
+        let wt_for_hook = wt.clone();
+        AFTER_GIT_PROBE_HOOK.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new(move || {
+                std::fs::write(wt_for_hook.join("a.md"), "# v2 committed mid-probe\n").unwrap();
+                git_in(&wt_for_hook, &["add", "a.md"]);
+                git_in(&wt_for_hook, &["commit", "-q", "-m", "c2"]);
+            }));
+        });
+
+        let reading = Reading::take(&registry, &ws, &wt).unwrap();
+        let full = Reading::take_full(&registry, &ws, &wt).unwrap();
+        assert_eq!(
+            reading.fingerprint, full.fingerprint,
+            "moved worktree HEAD must fall back to full walk"
+        );
+        assert_eq!(reading.differing, 1);
+
+        let queries = ["SELECT heading FROM section WHERE path = 'a.md'".to_owned()];
+        let ans = serve_reading(&registry, &ws, reading, &queries, &|| false, None).unwrap();
+        let ResponseBody::SqlWorktree { answers, .. } = ans else {
+            panic!("not a sql_worktree body: {ans:?}");
+        };
+        assert_eq!(
+            answers[0].rows,
+            [[serde_json::json!("v2 committed mid-probe")]]
+        );
+    }
+
+    /// P1 #3 (`sql_worktree.rs:735`): for a subdirectory workspace with a
+    /// non-empty repo prefix, `git status` collapses an untracked or ignored
+    /// directory equal to (`vault/`) or enclosing (`a/` for `a/vault/`) the
+    /// workspace prefix. `git_status_paths` must fall back to `take_full`
+    /// rather than dropping the entry and missing worktree files.
+    #[test]
+    fn p1_subdir_workspace_enclosing_or_equal_untracked_ignored_dir_falls_back() {
+        for (label, gitignore, subdir) in [
+            ("enclosing_ignored", Some("a/\n"), "a/vault"),
+            ("equal_untracked", None, "vault"),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let cache = home.path().join("cache");
+            std::fs::create_dir_all(&cache).unwrap();
+            let registry = Registry::new(
+                StateStore::new(home.path().join("state.json")),
+                cache,
+                Vec::new(),
+            );
+            let root_tmp = tempfile::tempdir().unwrap();
+            let held_repo = root_tmp.path().join("repo");
+            let wt_repo = root_tmp.path().join("wt_repo");
+            std::fs::create_dir_all(&held_repo).unwrap();
+            std::fs::write(held_repo.join("README.md"), "# Repo\n").unwrap();
+            if let Some(ig) = gitignore {
+                std::fs::write(held_repo.join(".gitignore"), ig).unwrap();
+            }
+
+            git_in(&held_repo, &["init", "-q", "-b", "main"]);
+            git_in(&held_repo, &["add", "."]);
+            git_in(&held_repo, &["commit", "-q", "-m", "init"]);
+            git_in(
+                &held_repo,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    "wt-branch",
+                    wt_repo.to_str().unwrap(),
+                    "HEAD",
+                ],
+            );
+
+            let held_ws = held_repo.join(subdir);
+            let wt_ws = wt_repo.join(subdir);
+            std::fs::create_dir_all(&held_ws).unwrap();
+            std::fs::create_dir_all(&wt_ws).unwrap();
+            std::fs::write(held_ws.join("doc1.md"), "# Doc 1\n").unwrap();
+            std::fs::write(wt_ws.join("doc1.md"), "# Doc 1\n").unwrap();
+            std::fs::write(wt_ws.join("only_wt.md"), "# Only WT\n").unwrap();
+
+            let ws = workspace::canonicalize(&held_ws).unwrap();
+            let wt = workspace::canonicalize(&wt_ws).unwrap();
+            crate::sql_op::serve_warm(&registry, &ws, "SELECT 1").unwrap();
+
+            let reading = Reading::take(&registry, &ws, &wt).unwrap();
+            let full = Reading::take_full(&registry, &ws, &wt).unwrap();
+            assert_eq!(
+                reading.fingerprint, full.fingerprint,
+                "{label}: fingerprint must match full walk"
+            );
+            assert_eq!(
+                reading.differing, full.differing,
+                "{label}: differing count must match full walk"
+            );
+
+            let queries = ["SELECT path FROM doc ORDER BY path".to_owned()];
+            let fast_ans =
+                serve_reading(&registry, &ws, reading, &queries, &|| false, None).unwrap();
+            let full_ans = serve_reading(&registry, &ws, full, &queries, &|| false, None).unwrap();
+            assert_eq!(fast_ans, full_ans, "{label}: SQL rows must match full walk");
+        }
+    }
+
+    /// P2 #2 (`sql_worktree.rs:268`): with a live feed registered on `ws`,
+    /// `take_git_worktree` exercises the cached `.base` and `FallbackIndex`
+    /// plane-patching branches and matches `take_full`.
+    #[test]
+    fn p2_live_feed_exercises_plane_patching_and_matches_full_walk() {
+        let home = tempfile::tempdir().unwrap();
+        let cache = home.path().join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let registry = Registry::new(
+            StateStore::new(home.path().join("state.json")),
+            cache,
+            Vec::new(),
+        );
+        let root_tmp = tempfile::tempdir().unwrap();
+        let held_dir = root_tmp.path().join("ws");
+        let worktree_dir = root_tmp.path().join("wt");
+        std::fs::create_dir_all(&held_dir).unwrap();
+        std::fs::create_dir_all(held_dir.join("meridian")).unwrap();
+        std::fs::write(
+            held_dir.join("meridian/domain.md"),
+            "---\nversion: 2\nignore:\n  - \"ignored/\"\n---\n# Domain\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(held_dir.join("ignored")).unwrap();
+        std::fs::write(held_dir.join("ignored/exc1.md"), "# Exc1\n").unwrap();
+        std::fs::write(
+            held_dir.join("all.base"),
+            "views:\n  - type: table\n    name: base1\n",
+        )
+        .unwrap();
+        std::fs::write(held_dir.join("a.md"), "# A\n\n[[exc1]] [[exc2]]\n").unwrap();
+
+        git_in(&held_dir, &["init", "-q", "-b", "main"]);
+        git_in(&held_dir, &["add", "."]);
+        git_in(&held_dir, &["commit", "-q", "-m", "init"]);
+        git_in(
+            &held_dir,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "wt-branch",
+                worktree_dir.to_str().unwrap(),
+                "HEAD",
+            ],
+        );
+
+        std::fs::write(
+            worktree_dir.join("a.md"),
+            "# A edited\n\n[[exc1]] [[exc2]]\n",
+        )
+        .unwrap();
+        std::fs::write(worktree_dir.join("ignored/exc2.md"), "# Exc2\n").unwrap();
+        std::fs::write(
+            worktree_dir.join("all.base"),
+            "views:\n  - type: table\n    name: base2\n",
+        )
+        .unwrap();
+
+        let ws = workspace::canonicalize(&held_dir).unwrap();
+        let wt = workspace::canonicalize(&worktree_dir).unwrap();
+        // Register `ws` so `enter_cold` starts a live feed and `cookie_barrier`
+        // returns `CookieOutcome::Seen`, warming both cached planes on `ws`.
+        let _ = registry.register(&ws);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        crate::sql_op::serve_warm(&registry, &ws, "SELECT 1").unwrap();
+
+        let fast_reading = Reading::take(&registry, &ws, &wt).unwrap();
+        assert!(
+            fast_reading.patched_base && fast_reading.patched_fallback,
+            "live feed must exercise both plane-patching branches (base={}, fallback={})",
+            fast_reading.patched_base,
+            fast_reading.patched_fallback
+        );
+        let full_reading = Reading::take_full(&registry, &ws, &wt).unwrap();
+        assert_eq!(fast_reading.fingerprint, full_reading.fingerprint);
+        assert_eq!(fast_reading.base.fold, full_reading.base.fold);
+        assert_eq!(
+            fast_reading.fallback_index.first_for_name("exc2.md"),
+            full_reading.fallback_index.first_for_name("exc2.md")
+        );
+
+        let queries = [
+            "SELECT target_raw, exclusion, exclusion_path FROM link WHERE src_path = 'a.md' ORDER BY target_raw".to_owned(),
+            "SELECT name FROM base_view ORDER BY name".to_owned(),
+        ];
+        let fast_ans =
+            serve_reading(&registry, &ws, fast_reading, &queries, &|| false, None).unwrap();
+        let full_ans =
+            serve_reading(&registry, &ws, full_reading, &queries, &|| false, None).unwrap();
+        assert_eq!(fast_ans, full_ans);
+    }
+
+    /// P2 #3 (`view/store.rs:2800`): after `close_idle_sql_stores` closes a
+    /// store that synced generation N+1, reopening it for a late caller holding
+    /// generation N must not roll the on-disk store back to N.
+    #[test]
+    fn p2_idle_close_reopen_never_rolls_store_back() {
+        let home = tempfile::tempdir().unwrap();
+        let cache = home.path().join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let registry = Registry::new(
+            StateStore::new(home.path().join("state.json")),
+            cache,
+            Vec::new(),
+        );
+        let held = tempfile::tempdir().unwrap();
+        let ws = workspace::canonicalize(held.path()).unwrap();
+        std::fs::write(ws.join("a.md"), "# v1\n").unwrap();
+        let (_, engine_v1) = registry.warm_generation(&ws).unwrap();
+
+        // Advance to v2 and sync the SQL store to v2.
+        std::fs::write(ws.join("a.md"), "# v2 newer\n").unwrap();
+        crate::sql_op::serve_warm(&registry, &ws, "SELECT 1").unwrap();
+        let (_, engine_v2) = registry.warm_generation(&ws).unwrap();
+        assert!(engine_v2.generation_seq() > engine_v1.generation_seq());
+
+        // Idle-close the store so the next open starts with a fresh SqlStore.
+        let closed = registry.close_idle_sql_stores();
+        assert!(closed >= 1, "expected idle sql store to close");
+
+        // A late caller attempting to sync v1 onto the reopened store must be
+        // rejected as superseded and must leave the store pinned at v2.
+        let err = crate::sql_op::sync_and_open_read_for_middleware(&registry, &ws, &engine_v1);
+        assert!(
+            err.is_err(),
+            "reopened store must reject rollback to older generation v1"
+        );
+        let store = registry.sql_store(&ws).unwrap();
+        let read = store.lock().unwrap().begin_held_read(&store).unwrap();
+        assert_eq!(
+            read.fingerprint(),
+            engine_v2.at_fingerprint.0,
+            "reopened store must remain at v2"
         );
     }
 }
