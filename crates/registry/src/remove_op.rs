@@ -756,7 +756,7 @@ mod tests {
         assert_eq!(walked, before + 1);
 
         write_file(&ws, "other.md", "# Other\nNow cites [[target]].\n");
-        registry.note_dirty(&ws, &[std::path::PathBuf::from("other.md")]);
+        registry.note_dirty(&ws, &[PathBuf::from("other.md")]);
         let head =
             observe_for_remove(&registry, &ws, &cache, &plane, &Cell::new(false), false).unwrap();
         assert_eq!(sweeps(), walked, "no walk under the flock");
