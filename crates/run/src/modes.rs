@@ -1056,6 +1056,7 @@ fn realize(
 }
 
 /// Whose refusal a failed realization is.
+#[derive(Debug)]
 enum Refusal {
     /// A door judged one descriptor. Its row carries the verdict; the fire
     /// row stays `ok` and keeps its `value`.
