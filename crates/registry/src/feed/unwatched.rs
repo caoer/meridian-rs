@@ -377,7 +377,7 @@ impl FeedState {
         else {
             return;
         };
-        for rel in removed_prefixes.iter() {
+        for rel in &*removed_prefixes {
             let Some(listing) = self.unwatched.listed.get(rel) else {
                 continue;
             };
