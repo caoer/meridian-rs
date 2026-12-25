@@ -6606,18 +6606,21 @@ fn check_scope_token(
     }
 }
 
-/// The guarded files' leaf digests, each with the identity it was read under.
-type GuardedFiles = BTreeMap<PathBuf, (fs::StatKey, [u8; 32])>;
+/// The guarded files' settled pre-hold reads, each carrying its fd-true
+/// identity, leaf digest, and observation watermark (merkle-spec §6.2).
+type GuardedFiles = BTreeMap<PathBuf, fs::GuardedLeafRead>;
 
-/// Read every member file a premise names, before the memo is taken. What
-/// cannot be read here is left out: the hold reads it and gives the refusal,
-/// in its place behind the wider guards.
+/// Read every member file a premise names, before the memo is taken, under the
+/// §6.2 stable-read protocol (`O_NOFOLLOW`, before/after `fstat`, shared
+/// observation watermark). What cannot be read here is left out: the hold
+/// reads it and gives the refusal, in its place behind the wider guards.
 fn read_guarded_files(
     root: &fs::WorkspaceRoot,
     premises: &[crate::guard::Premise],
 ) -> GuardedFiles {
     let mut files = GuardedFiles::new();
     let mut domain = None;
+    let mut watermark = None;
     for scope in premises.iter().filter_map(|p| p.scope.as_deref()) {
         if scope.is_absolute()
             || scope
@@ -6627,20 +6630,19 @@ fn read_guarded_files(
             continue;
         }
         let abs = root.0.join(scope);
-        let Some(meta) = std::fs::symlink_metadata(&abs)
-            .ok()
-            .filter(std::fs::Metadata::is_file)
-        else {
+        if !std::fs::symlink_metadata(&abs).is_ok_and(|meta| meta.is_file()) {
             continue;
-        };
+        }
         let Ok(member) =
             cached_domain(root, &mut domain).map(|dom| fs::tree_holds_file(root, dom, scope))
         else {
             return files;
         };
-        if member && let Ok(bytes) = std::fs::read(&abs) {
-            let seen = (fs::StatKey::of(&meta), model::leaf_digest(&bytes));
-            files.insert(scope.to_path_buf(), seen);
+        if member {
+            let wm = *watermark.get_or_insert_with(|| fs::guarded_watermark(root));
+            if let Ok(read) = fs::read_guarded_leaf(root, scope, wm) {
+                files.insert(scope.to_path_buf(), read);
+            }
         }
     }
     files
@@ -6686,7 +6688,7 @@ fn resolve_live_scope_token(
                 *digest
             } else {
                 match read.get(scope) {
-                    Some((key, digest)) if *key == fs::StatKey::of(&meta) => *digest,
+                    Some(pre) if memo.trusts_guarded_read(root, pre, &meta) => pre.digest(),
                     _ => {
                         #[cfg(test)]
                         GUARDED_READS_IN_HOLD.with(|n| n.set(n.get() + 1));
