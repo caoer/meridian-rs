@@ -1772,6 +1772,9 @@ pub enum ResponseBody {
     /// the engine's message rides verbatim for the face's `SQL:` register).
     Sql {
         as_of_fingerprint: String,
+        /// A complete base walk supplied this query's entry sync.
+        #[serde(default)]
+        base_complete: bool,
         /// The post-result currency fingerprint; absent on UNVERIFIED.
         #[serde(skip_serializing_if = "Option::is_none")]
         live: Option<String>,

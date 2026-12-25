@@ -3522,14 +3522,15 @@ one borrow; per-row `rev` and `revs_read` carry falsifiability.
 ```json
 {"id":13,"op":"sql","query":"SELECT path FROM doc ORDER BY path"}
 {"id":13,"ok":true,"body":{
- "as_of_fingerprint":"b3b:…","live":"b3b:…","state":"FRESH_AT_SAMPLE",
+ "as_of_fingerprint":"b3b:…","live":"b3b:…","state":"FRESH_AT_SAMPLE","base_complete":true,
  "columns":[{"name":"path","type":"VARCHAR"}],
  "rows":[["a.md"],["b.md"]],"row_count":2}}
 ```
 
 | Field | Law |
 |---|---|
-| `as_of_fingerprint` | the projection pin the rows were computed at: the engine's warm corpus fold, verbatim |
+| `as_of_fingerprint` | the ambient fingerprint read from the projection pin in the transaction supplying the rows |
+| `base_complete` | true only for a successful query whose sync listed every directory and read every base member. False for a committed fallback, an incomplete or failed walk, or a query error. This is an entry witness, independent of the ambient post-result sample. Older servers can omit it. |
 | `live` | post-result currency fingerprint; absent exactly on UNVERIFIED |
 | `state` | `FRESH_AT_SAMPLE` \| `STALE` \| `UNVERIFIED`; UNVERIFIED iff `error` is set. `FRESH_AT_SAMPLE` iff `as_of_fingerprint == live`; `STALE` rows may predate entry only with `snapshot:true` |
 | `columns[]` | `{name, type}` as `DuckDB` reports them — the pair the CLI `--json` frame carries |

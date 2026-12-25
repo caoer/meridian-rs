@@ -224,7 +224,7 @@ fn committed_read(
     registry: &Registry,
     ws: &Path,
     peer_pid: Option<u32>,
-) -> Result<HeldReadPair, Box<ErrorBody>> {
+) -> Result<HeldRead, Box<ErrorBody>> {
     let phase = timing::op::phase("sql.snapshot");
     if let Some((store, snapshots)) = registry.sql_reader(ws)
         && let Some(read) = snapshots
@@ -232,7 +232,11 @@ fn committed_read(
             .map_err(|e| store_error("cannot open a committed sql snapshot", e))?
     {
         phase.stop();
-        return Ok((store, read));
+        return Ok(HeldRead {
+            store,
+            read,
+            base_complete: false,
+        });
     }
     phase.stop_as("sql.snapshot.empty");
     let mut error = ErrorBody::new(ErrorCode::WorkspaceBusy);
@@ -250,7 +254,7 @@ pub(crate) fn serve(
     caller_left: &(dyn Fn() -> bool + Sync),
     peer_pid: Option<u32>,
 ) -> Result<ResponseBody, Box<ErrorBody>> {
-    let (store, read) = if snapshot
+    let held = if snapshot
         && registry
             .open_sql_store(ws)
             .is_some_and(|store| matches!(store.try_lock(), Err(TryLockError::WouldBlock)))
@@ -262,13 +266,22 @@ pub(crate) fn serve(
             .warm_for_read(ws, snapshot)
             .map_err(|e| crate::server::warm_err_to_wire(&e))?
         {
-            let Some(pair) = with_appender(registry, ws, &engine, |append| {
-                sync_and_open_read(registry, ws, append, caller_left, peer_pid, snapshot)
+            let Some(pair) = with_appender(registry, ws, &engine, |append, base_complete| {
+                sync_and_open_read(
+                    registry,
+                    ws,
+                    append,
+                    caller_left,
+                    peer_pid,
+                    snapshot,
+                    base_complete,
+                )
             })?
             else {
                 return Ok(ResponseBody::Sql {
                     as_of_fingerprint: engine.at_fingerprint.0.clone(),
                     live: None,
+                    base_complete: false,
                     state: "UNVERIFIED".to_owned(),
                     columns: Vec::new(),
                     rows: Vec::new(),
@@ -281,6 +294,20 @@ pub(crate) fn serve(
             committed_read(registry, ws, peer_pid)?
         }
     };
+    answer(registry, ws, query, caller_left, held)
+}
+
+fn answer(
+    registry: &Registry,
+    ws: &Path,
+    query: &str,
+    caller_left: &(dyn Fn() -> bool + Sync),
+    HeldRead {
+        store,
+        read,
+        base_complete,
+    }: HeldRead,
+) -> Result<ResponseBody, Box<ErrorBody>> {
     let as_of = read.fingerprint().to_owned();
     let query_span = timing::op::phase("sql.query");
     let result = match read.run_until(query, caller_left) {
@@ -312,6 +339,7 @@ pub(crate) fn serve(
         Err(message) => Ok(ResponseBody::Sql {
             as_of_fingerprint: as_of,
             live: None,
+            base_complete: false,
             state: "UNVERIFIED".to_owned(),
             columns: Vec::new(),
             rows: Vec::new(),
@@ -344,6 +372,7 @@ pub(crate) fn serve(
             Ok(ResponseBody::Sql {
                 as_of_fingerprint: as_of,
                 live: Some(live),
+                base_complete,
                 state: state.to_owned(),
                 columns: columns
                     .into_iter()
@@ -372,14 +401,14 @@ pub(crate) fn sync_and_open_read_for_middleware(
     ws: &Path,
     engine: &crate::engine::WorkspaceEngine,
 ) -> Result<view::store::SqlRead, String> {
-    let pair = with_appender(registry, ws, engine, |append| {
-        sync_and_open_read(registry, ws, append, &|| false, None, false)
+    let pair = with_appender(registry, ws, engine, |append, complete| {
+        sync_and_open_read(registry, ws, append, &|| false, None, false, complete)
     })
     .map_err(|e| {
         e.message
             .unwrap_or_else(|| format!("sql store error ({:?})", e.code))
     })?;
-    let Some((_, read)) = pair else {
+    let Some(HeldRead { read, .. }) = pair else {
         return Err("sql store read interrupted".to_owned());
     };
     Ok(read)
@@ -387,10 +416,11 @@ pub(crate) fn sync_and_open_read_for_middleware(
 
 /// Acquire the workspace's `SqlStore` mutex, sync the catalog, and open a held
 /// read handle (`None` when the caller disconnected before the sync ran).
-type HeldReadPair = (
-    std::sync::Arc<Mutex<view::store::SqlStore>>,
-    view::store::SqlRead,
-);
+struct HeldRead {
+    store: std::sync::Arc<Mutex<view::store::SqlStore>>,
+    read: view::store::SqlRead,
+    base_complete: bool,
+}
 
 fn sync_and_open_read(
     registry: &Registry,
@@ -399,7 +429,8 @@ fn sync_and_open_read(
     caller_left: &(dyn Fn() -> bool + Sync),
     peer_pid: Option<u32>,
     snapshot: bool,
-) -> Result<Option<HeldReadPair>, Box<ErrorBody>> {
+    base_complete: bool,
+) -> Result<Option<HeldRead>, Box<ErrorBody>> {
     if caller_left() {
         return Ok(None);
     }
@@ -445,7 +476,11 @@ fn sync_and_open_read(
         Ok(read) => {
             sync_span.stop();
             drop(guard);
-            Ok(Some((store, read)))
+            Ok(Some(HeldRead {
+                store,
+                read,
+                base_complete,
+            }))
         }
         Err(err) => {
             sync_span.stop_as("sql.sync.err");
@@ -531,7 +566,7 @@ pub(crate) fn with_appender<T>(
     registry: &Registry,
     ws: &Path,
     engine: &crate::engine::WorkspaceEngine,
-    body: impl FnOnce(&mut Append<'_>) -> Result<T, Box<ErrorBody>>,
+    body: impl FnOnce(&mut Append<'_>, bool) -> Result<T, Box<ErrorBody>>,
 ) -> Result<T, Box<ErrorBody>> {
     let root = fs::WorkspaceRoot(ws.to_path_buf());
 
@@ -611,7 +646,7 @@ pub(crate) fn with_appender<T>(
             base.as_ref(),
         )
     };
-    body(&mut append)
+    body(&mut append, walk.as_ref().is_some_and(|w| w.complete))
 }
 
 fn store_error(context: &str, error: view::ViewError) -> Box<ErrorBody> {

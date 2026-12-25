@@ -5374,7 +5374,7 @@ impl Registry {
         if open().is_none() {
             return;
         }
-        let _ = crate::sql_op::with_appender(self, workspace, engine, |append| {
+        let _ = crate::sql_op::with_appender(self, workspace, engine, |append, _| {
             let Some(store) = open() else {
                 return Ok(None);
             };
@@ -6549,6 +6549,7 @@ mod engine_tests {
         let query = "SELECT path FROM doc ORDER BY path";
         let wire::ResponseBody::Sql {
             as_of_fingerprint: first,
+            base_complete: true,
             ..
         } = crate::sql_op::serve_warm(&reg, &ws, query).unwrap()
         else {
@@ -6563,6 +6564,7 @@ mod engine_tests {
         drop(holder);
         let wire::ResponseBody::Sql {
             as_of_fingerprint,
+            base_complete: false,
             live,
             state,
             rows,

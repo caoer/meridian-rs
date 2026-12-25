@@ -6173,6 +6173,26 @@ pub(crate) mod tests {
         assert_surface_matches_fresh(&store, &docs);
     }
 
+    #[test]
+    fn snapshot_reader_follows_compaction_and_pins_its_own_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = SqlStore::open(&tmp_store(&dir)).unwrap();
+        let docs = churned(&mut store, 6);
+        let built = rebuilt(&dir, &docs, "b3b:v6");
+        let snapshots = store.snapshot_reader().unwrap();
+        let shared = Arc::new(Mutex::new(store));
+        let mut writer = shared.lock().unwrap();
+        let read = snapshots.begin(&shared, None).unwrap().unwrap();
+        assert_eq!(read.fingerprint(), "b3b:v6");
+        assert_eq!(read.pinned_gen(), 7);
+        assert!(matches!(writer.swap_in(&built), Err(ViewError::Busy(_))));
+        drop(read);
+        writer.swap_in(&built).unwrap();
+        let read = snapshots.begin(&shared, None).unwrap().unwrap();
+        assert_eq!(read.fingerprint(), "b3b:v6");
+        assert_eq!(read.pinned_gen(), 1);
+    }
+
     /// § History compaction: a read open on the old instance holds the swap
     /// off and keeps answering from the old file whole; the swap lands once
     /// it ends.
