@@ -437,7 +437,7 @@ fn a_run_that_outlives_an_eviction_takes_no_event_from_the_new_memo() {
     let ws = workspace(&reg, home.path(), "a");
     let root = fs::WorkspaceRoot(ws.clone());
     let sink = crate::delta_sink::RingSink::new(&reg, &ws);
-    sink.opening(&root).unwrap();
+    sink.opening(&root, &["a.md"]).unwrap();
     reg.rings.lock().unwrap().remove(&ws);
     reg.evict(std::slice::from_ref(&ws), true);
     reg.currency_refresh(&ws, DOOR_COOKIE_TIMEOUT).unwrap();
@@ -446,7 +446,7 @@ fn a_run_that_outlives_an_eviction_takes_no_event_from_the_new_memo() {
     let feed = reg.live_feed(&ws).unwrap();
     let seen = feed.cookie_barrier(&ws, ANSWERS_WITHIN);
     assert_eq!(seen, feed::CookieOutcome::Seen);
-    let opened = sink.opening(&root).unwrap();
+    let opened = sink.opening(&root, &["a.md"]).unwrap();
     let (head, _) = reg.currency_refresh(&ws, DOOR_COOKIE_TIMEOUT).unwrap();
     let disk = fs::domain_snapshot(&root).unwrap().1;
     assert_eq!(head.0, disk.0, "the published memo's root");

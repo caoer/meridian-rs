@@ -274,7 +274,7 @@ fn an_outside_key_is_told_before_a_run_writes_the_page() {
     let blocker = world.root.0.join(crate::feed::COOKIE_DIR);
     let _ = std::fs::remove_dir_all(&blocker);
     std::fs::write(&blocker, "").unwrap();
-    let opened = sink.opening(&world.root, CARD).unwrap();
+    let opened = sink.opening(&world.root, &[CARD]).unwrap();
     outside(&world, CARD, &card("done", "two"));
     let after = fs::load(&world.root, Path::new(CARD)).unwrap();
     sink.committed(
@@ -304,4 +304,531 @@ fn an_outside_key_is_told_before_a_run_writes_the_page() {
         fm_key: key.to_owned(),
     };
     assert_eq!(keys, [(None, key("exit")), (Some("run:t1"), key("note"))]);
+}
+
+/// Row 3: `opening` takes both the page and its receipt; an outside edit on
+/// the receipt with the feed silent is told in its own frame before the run's.
+#[test]
+fn an_outside_key_on_a_run_receipt_is_told_before_the_run_writes_it() {
+    use run::executor::{CommitFacts, DeltaSink as _};
+    let world = world();
+    let ring = world.registry.ring(&world.root.0);
+    ring.prime(&world.root, &world.registry).unwrap();
+    let sink = crate::delta_sink::RingSink::new(&world.registry, &world.root.0);
+    let flock = fs::WriteLock::acquire(&world.root).unwrap();
+    outside(&world, OTHER, &card("done", "one"));
+    let page_before = fs::load(&world.root, Path::new(CARD)).unwrap();
+    let receipt_before = fs::load(&world.root, Path::new(OTHER)).unwrap();
+    let blocker = world.root.0.join(crate::feed::COOKIE_DIR);
+    let _ = std::fs::remove_dir_all(&blocker);
+    std::fs::write(&blocker, "").unwrap();
+    let opened = sink.opening(&world.root, &[CARD, OTHER]).unwrap();
+    outside(&world, CARD, &card("none", "two"));
+    outside(&world, OTHER, &card("done", "two"));
+    let page_after = fs::load(&world.root, Path::new(CARD)).unwrap();
+    sink.committed(
+        &world.root,
+        &CommitFacts {
+            page: CARD,
+            before: &page_before,
+            after: &page_after,
+            receipt_path: Some(OTHER),
+            receipt_before: Some(&receipt_before),
+            root_before: &opened,
+            actor: "run:t1",
+            now: None,
+            fields: &BTreeMap::default(),
+        },
+    );
+    drop(flock);
+    let rows: Vec<_> = ring
+        .frames_after(0)
+        .into_iter()
+        .flat_map(|frame| {
+            let actor = frame.delta.actor;
+            frame.delta.files.into_iter().map(move |file| {
+                let nodes: Vec<_> = file
+                    .nodes
+                    .iter()
+                    .map(|node| match &node.target {
+                        wire::SecRef::FmKey { fm_key } => fm_key.clone(),
+                        wire::SecRef::Hpath { hpath } => hpath.last().unwrap().h.to_string(),
+                        wire::SecRef::Anchor { anchor } => anchor.clone(),
+                    })
+                    .collect();
+                (actor.clone(), file.path.0, file.change, nodes)
+            })
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            row(None, OTHER, FileChange::Modified, &["exit"]),
+            row(Some("run:t1".to_owned()), CARD, FileChange::Modified, &["note"]),
+            row(Some("run:t1".to_owned()), OTHER, FileChange::Modified, &["note"]),
+        ]
+    );
+}
+
+/// A burst holds outside edits of two cards. The first door numbers it, the
+/// second one writes the other card before anything is minted: both cards are
+/// told with their key.
+#[test]
+fn a_second_door_past_a_burst_leaves_the_key_of_its_own_card() {
+    let world = world();
+    for rel in [CARD, OTHER] {
+        outside(&world, rel, &card("done", "one"));
+    }
+    for i in 0..=SETTLE_MAX_MOVERS {
+        outside(&world, &format!("agents/a1/n{i:02}.md"), "# N\n");
+    }
+    let cache = world.registry.domain_cache(&world.root.0);
+    observe(&world.registry, &world.root, &cache);
+    put_note(&world, CARD);
+    put_note(&world, OTHER);
+    let told = told(&world);
+    for rel in [CARD, OTHER] {
+        let of_card: Vec<_> = told.iter().filter(|(_, path, _, _)| path == rel).collect();
+        assert_eq!(
+            of_card,
+            [
+                &row(None, rel, FileChange::Modified, &["exit"]),
+                &row(Some(alice()), rel, FileChange::Modified, &["note"]),
+            ]
+        );
+    }
+}
+
+fn init_git(root: &fs::WorkspaceRoot) {
+    for args in [
+        vec!["init", "-q"],
+        vec!["config", "user.email", "test@example.invalid"],
+        vec!["config", "user.name", "test"],
+    ] {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root.0)
+            .args(&args)
+            .status()
+            .expect("git runs");
+        assert!(status.success(), "git {args:?}");
+    }
+}
+
+/// A folder guard on `splice` and `splice_set`, with the target edited outside
+/// and the feed silent, must refuse instead of overwriting the outside edit.
+#[test]
+fn a_folder_guard_refuses_when_target_edited_outside_with_silent_feed() {
+    use wire_serve::guard::{Premise, PremiseValue};
+    let world = world();
+    let folder = std::path::PathBuf::from("agents/a1");
+    let token = wire_serve::write::scope_token(&world.root, &folder).unwrap();
+    let guard = vec![Premise {
+        scope: Some(folder),
+        value: PremiseValue::Token(token),
+    }];
+    outside(&world, CARD, &card("done", "one"));
+
+    let splice_args = SpliceArgs {
+        premises: guard.clone(),
+        id: None,
+        path: wire::Path(CARD.to_owned()),
+        origin: wire_serve::guard::Origin::Wire,
+        actor: Some(alice()),
+        now: None,
+        receipt: None,
+        if_root: None,
+        dry: false,
+        force: true,
+        edits: Vec::new(),
+        plan_edits: note("two"),
+        pin: None,
+        fields: BTreeMap::default(),
+    };
+    let err = world
+        .door(|plane, supplied| {
+            wire_serve::write::splice(&world.root, Some(plane), &splice_args, &[], Some(supplied))
+        })
+        .unwrap_err();
+    assert_eq!(err.code, wire::ErrorCode::FingerprintMismatch);
+
+    let set_args = SpliceSetArgs {
+        id: None,
+        files: vec![wire::SpliceFile {
+            path: wire::Path(CARD.to_owned()),
+            edits: Vec::new(),
+            plan_edits: note("two"),
+        }],
+        origin: wire_serve::guard::Origin::Wire,
+        actor: Some(alice()),
+        now: None,
+        receipt: None,
+        if_root: None,
+        premises: guard,
+        dry: false,
+        force: true,
+    };
+    let err = world
+        .door(|plane, supplied| {
+            wire_serve::write::splice_set_with_cache(
+                &world.root,
+                Some(plane),
+                &set_args,
+                &[],
+                Some(supplied),
+            )
+        })
+        .unwrap_err();
+    assert_eq!(err.code, wire::ErrorCode::FingerprintMismatch);
+    let disk = std::fs::read_to_string(world.root.0.join(CARD)).unwrap();
+    assert!(disk.contains("exit: done") && disk.contains("note: one"));
+}
+
+/// An `if_root` pin whose target was edited outside with the feed silent must
+/// refuse `root_mismatch` and leave the target unpromoted.
+#[test]
+fn an_if_root_pin_refuses_when_target_edited_outside_with_silent_feed() {
+    let world = world();
+    init_git(&world.root);
+    let before_root = Root(fs::domain_snapshot(&world.root).unwrap().1.0);
+    let edited_target = card("done", "one").replace("seed", "edited outside");
+    outside(&world, OTHER, &edited_target);
+
+    let pin_args = SpliceArgs {
+        premises: Vec::new(),
+        id: None,
+        path: wire::Path(CARD.to_owned()),
+        origin: wire_serve::guard::Origin::InProcess,
+        actor: None,
+        now: None,
+        receipt: None,
+        if_root: Some(before_root),
+        dry: false,
+        force: true,
+        edits: Vec::new(),
+        plan_edits: Vec::new(),
+        pin: Some(wire::PinSpec {
+            target: wire::Path(OTHER.to_owned()),
+            selector: wire::ReadSel::parse("Memo"),
+            vibe: None,
+            fingerprint: None,
+            sec_rev: None,
+            retire: None,
+        }),
+        fields: BTreeMap::default(),
+    };
+    let err = world
+        .door(|plane, supplied| {
+            wire_serve::write::splice(&world.root, Some(plane), &pin_args, &[], Some(supplied))
+        })
+        .unwrap_err();
+    assert_eq!(err.code, wire::ErrorCode::RootMismatch);
+    let target_disk = std::fs::read_to_string(world.root.0.join(OTHER)).unwrap();
+    assert_eq!(target_disk, edited_target, "no anchor promoted on refusal");
+}
+
+/// Row 1: `settled_root` bounds its wait for the memo under the write flock,
+/// both under a tight admission deadline and when no deadline is set.
+#[test]
+fn settled_root_bounds_memo_wait_under_flock() {
+    let world = world();
+    let cache = world.registry.domain_cache(&world.root.0);
+    let args = SpliceArgs {
+        premises: Vec::new(),
+        id: None,
+        path: wire::Path(CARD.to_owned()),
+        origin: wire_serve::guard::Origin::Wire,
+        actor: Some(alice()),
+        now: None,
+        receipt: None,
+        if_root: None,
+        dry: false,
+        force: true,
+        edits: Vec::new(),
+        plan_edits: note("two"),
+        pin: None,
+        fields: BTreeMap::default(),
+    };
+
+    // Tight admission deadline: refuses promptly without hanging.
+    let _held = cache.lock().unwrap();
+    let start = Instant::now();
+    let err = world
+        .door(|plane, supplied| {
+            wire_serve::write::splice_until(
+                &world.root,
+                Some(plane),
+                &args,
+                &[],
+                Some(supplied),
+                Some(Instant::now() + Duration::from_millis(80)),
+            )
+        })
+        .unwrap_err();
+    assert_eq!(err.code, wire::ErrorCode::WorkspaceBusy);
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "bounded by tight deadline, took {:?}",
+        start.elapsed()
+    );
+
+    // No deadline (plain `splice_set_with_cache`): bounded by FLOCKED_MEMO_WAIT (2 s).
+    let set_args = SpliceSetArgs {
+        id: None,
+        files: vec![wire::SpliceFile {
+            path: wire::Path(CARD.to_owned()),
+            edits: Vec::new(),
+            plan_edits: note("two"),
+        }],
+        origin: wire_serve::guard::Origin::Wire,
+        actor: Some(alice()),
+        now: None,
+        receipt: None,
+        if_root: None,
+        premises: Vec::new(),
+        dry: false,
+        force: true,
+    };
+    let start = Instant::now();
+    let err = world
+        .door(|plane, supplied| {
+            wire_serve::write::splice_set_with_cache(
+                &world.root,
+                Some(plane),
+                &set_args,
+                &[],
+                Some(supplied),
+            )
+        })
+        .unwrap_err();
+    assert_eq!(err.code, wire::ErrorCode::WorkspaceBusy);
+    assert!(
+        start.elapsed() >= Duration::from_millis(1800) && start.elapsed() < Duration::from_secs(5),
+        "bounded by FLOCKED_MEMO_WAIT, took {:?}",
+        start.elapsed()
+    );
+}
+
+const PIN_RULE_PAGE: &str = "\
+---
+tags: [type/rule, rules/middleware]
+id: test.pin-side-edit
+paths: [\"agents/a1/*.md\"]
+---
+
+# test.pin-side-edit
+
+```starlark
+def middleware(ctx):
+    set_field(path = \"agents/b2/b2.md\", key = \"last_pin\", value = ctx.after.path)
+```
+";
+
+fn arm_pin_side_rule(world: &mut World) {
+    use policy::armed::{ArmRequest, ArmRoot, Mode};
+    use policy::{PageRef, RuleId, RuleIndex, ScopeLayer, page_rev};
+    let index = RuleIndex::discover([PageRef {
+        layer: ScopeLayer::Workspace,
+        page: "rules/pin-side.md",
+        bytes: PIN_RULE_PAGE,
+    }]);
+    let artifact = policy::armed::arm(
+        &index,
+        &ArmRoot::parse(".").unwrap(),
+        [ArmRequest {
+            id: RuleId::parse("test.pin-side-edit").unwrap(),
+            mode: Mode::Block,
+            attested_rev: page_rev(PIN_RULE_PAGE),
+        }],
+        &BTreeMap::from([("rules/pin-side.md".to_owned(), PIN_RULE_PAGE.to_owned())]),
+        policy::CheckLimits::default(),
+    )
+    .unwrap();
+    for (rel, text) in [
+        ("rules/pin-side.md", PIN_RULE_PAGE),
+        ("pins/target.md", "# Target\n\n## Source\n\nbody\n"),
+        (policy::armed::ARMED_RULES_PATH, &artifact.render()),
+        (fs::domain::ATTESTED_MARKER_PATH, ""),
+    ] {
+        let path = world.root.0.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    init_git(&world.root);
+    world.fresh_ring();
+    world.ring.prime(&world.root, &world.registry).unwrap();
+}
+
+/// Row 4 + P2: a pin whose armed middleware edits a side page tells an outside
+/// edit of that side page in its own frame ahead of the pin commit, even with
+/// the feed silent, and an `if_root` pin refuses before anchor promotion.
+#[test]
+fn a_pins_rule_edited_page_tells_outside_edit_first_and_refuses_stale_if_root() {
+    let mut world = world();
+    arm_pin_side_rule(&mut world);
+    let before_root = Root(fs::domain_snapshot(&world.root).unwrap().1.0);
+    let target_fp = {
+        let dry_probe = SpliceArgs {
+            premises: Vec::new(),
+            id: None,
+            path: wire::Path(CARD.to_owned()),
+            origin: wire_serve::guard::Origin::InProcess,
+            actor: None,
+            now: None,
+            receipt: None,
+            if_root: None,
+            dry: true,
+            force: true,
+            edits: Vec::new(),
+            plan_edits: Vec::new(),
+            pin: Some(wire::PinSpec {
+                target: wire::Path("pins/target.md".to_owned()),
+                selector: wire::ReadSel::parse("Target/Source"),
+                vibe: None,
+                fingerprint: None,
+                sec_rev: None,
+                retire: None,
+            }),
+            fields: BTreeMap::default(),
+        };
+        let out = wire_serve::write::splice(&world.root, None, &dry_probe, &[], None).unwrap();
+        let wire::ResponseBody::Splice { pin, .. } = out.body else {
+            panic!("expected splice body");
+        };
+        pin.expect("pin fact").fingerprint
+    };
+
+    // Outside edit on the side page (`OTHER`), feed silent.
+    outside(&world, OTHER, &card("done", "one"));
+
+    // 1. With `if_root`, the pin refuses `root_mismatch` BEFORE promotion lands.
+    let guarded = SpliceArgs {
+        premises: Vec::new(),
+        id: None,
+        path: wire::Path(CARD.to_owned()),
+        origin: wire_serve::guard::Origin::Wire,
+        actor: Some(alice()),
+        now: None,
+        receipt: None,
+        if_root: Some(before_root),
+        dry: false,
+        force: true,
+        edits: Vec::new(),
+        plan_edits: Vec::new(),
+        pin: Some(wire::PinSpec {
+            target: wire::Path("pins/target.md".to_owned()),
+            selector: wire::ReadSel::parse("Target/Source"),
+            vibe: None,
+            fingerprint: Some(target_fp),
+            sec_rev: None,
+            retire: None,
+        }),
+        fields: BTreeMap::default(),
+    };
+    let err = world
+        .door(|plane, supplied| {
+            wire_serve::write::splice(&world.root, Some(plane), &guarded, &[], Some(supplied))
+        })
+        .unwrap_err();
+    assert_eq!(err.code, wire::ErrorCode::RootMismatch);
+    let target_disk = std::fs::read_to_string(world.root.0.join("pins/target.md")).unwrap();
+    assert!(
+        !target_disk.contains('^'),
+        "anchor must not be promoted on refusal: {target_disk}"
+    );
+
+    // 2. Fresh outside edit on `OTHER` + plain pin: commits on the first try
+    //    and tells `OTHER`'s outside edit BEFORE the pin+rule commit frame.
+    outside(&world, OTHER, &card("done-2", "one"));
+    let plain = SpliceArgs {
+        if_root: None,
+        ..guarded
+    };
+    world
+        .door(|plane, supplied| {
+            wire_serve::write::splice(&world.root, Some(plane), &plain, &[], Some(supplied))
+        })
+        .unwrap();
+    let rows = told(&world);
+    let other_rows: Vec<_> = rows
+        .iter()
+        .filter(|(_, path, _, _)| path == OTHER)
+        .collect();
+    assert!(
+        other_rows.len() >= 2,
+        "expected outside edit + rule edit on {OTHER}, got {other_rows:?}"
+    );
+    let last_two = &other_rows[other_rows.len() - 2..];
+    assert_eq!(
+        last_two,
+        [
+            &row(None, OTHER, FileChange::Modified, &["exit"]),
+            &row(Some(alice()), OTHER, FileChange::Modified, &["last_pin"]),
+        ]
+    );
+}
+
+/// P3: a page replaced by a symlink is removed from the memo by `take_in_live`,
+/// so an `if_root` write refuses `root_mismatch` instead of passing.
+#[cfg(unix)]
+#[test]
+fn take_in_live_removes_a_page_replaced_by_a_symlink_so_if_root_refuses() {
+    let world = world();
+    let before_root = Root(fs::domain_snapshot(&world.root).unwrap().1.0);
+    let card_abs = world.root.0.join(CARD);
+    std::fs::remove_file(&card_abs).unwrap();
+    std::os::unix::fs::symlink(world.root.0.join(OTHER), &card_abs).unwrap();
+
+    let args = SpliceArgs {
+        premises: Vec::new(),
+        id: None,
+        path: wire::Path(CARD.to_owned()),
+        origin: wire_serve::guard::Origin::Wire,
+        actor: Some(alice()),
+        now: None,
+        receipt: None,
+        if_root: Some(before_root),
+        dry: false,
+        force: true,
+        edits: Vec::new(),
+        plan_edits: note("two"),
+        pin: None,
+        fields: BTreeMap::default(),
+    };
+    let err = world
+        .door(|plane, supplied| {
+            wire_serve::write::splice(&world.root, Some(plane), &args, &[], Some(supplied))
+        })
+        .unwrap_err();
+    assert_eq!(err.code, wire::ErrorCode::RootMismatch);
+}
+
+/// P3: `EACCES` on `symlink_metadata` must not be mistaken for a deletion by
+/// `take_in_live`.
+#[cfg(unix)]
+#[test]
+fn take_in_live_does_not_remove_an_unreadable_path_on_eacces() {
+    use std::os::unix::fs::PermissionsExt;
+    if std::env::var("USER").as_deref() == Ok("root") {
+        return;
+    }
+    let world = world();
+    let dir = world.root.0.join("agents/a1");
+    let cache = world.registry.domain_cache(&world.root.0);
+    let had_leaf = cache.lock().unwrap().leaf_digest(Path::new(CARD));
+    assert!(had_leaf.is_some());
+
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let live = BTreeMap::from([(CARD.to_owned(), None)]);
+    let res = {
+        let mut memo = cache.lock().unwrap();
+        wire_serve::write::take_in_live(&world.root, &mut memo, &live)
+    };
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    res.unwrap();
+    assert_eq!(
+        cache.lock().unwrap().leaf_digest(Path::new(CARD)),
+        had_leaf,
+        "EACCES must leave the recorded leaf untouched"
+    );
 }

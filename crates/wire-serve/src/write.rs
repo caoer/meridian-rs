@@ -34,7 +34,6 @@ use std::time::Instant;
 // The uniform § A.6.3a refusal sentence — one owner beside the `MultiLineValue`
 // it renders, so this door, `set_property` and the preset birth door cannot
 // drift into three dialects of one law.
-use fs::regular_file_without_symlinks;
 use policy::defs::multi_line_value_refusal;
 use wire::{
     Armed, ArmedEdit, Delta, DeltaFile, DeltaFrame, Edit, EditShape, ErrorBody, ErrorCode,
@@ -191,6 +190,9 @@ fn observed_root(
     result
 }
 
+/// How long a door that holds the write flock waits for the memo.
+const FLOCKED_MEMO_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// `root_before` of a door about to write `targets`, under its flock: an
 /// outside edit the memo has not taken in yet, on one of those very files, is
 /// taken in first, so the head's settle step tells it in its own frame ahead of
@@ -214,7 +216,14 @@ fn settled_root<'p>(
         .map(|path| Ok((path.0.clone(), read_live_bytes(root, path)?)))
         .collect::<Result<BTreeMap<_, _>, Box<ErrorBody>>>()?;
     {
-        let mut memo = door.reserve_memo()?;
+        // Under the flock: bounded also for a door without a deadline.
+        door.check_deadline()?;
+        let left = door
+            .deadline
+            .map(|end| end.saturating_duration_since(Instant::now()));
+        let bound = left.map_or(FLOCKED_MEMO_WAIT, |left| left.min(FLOCKED_MEMO_WAIT));
+        let mut memo =
+            fs::lock_within(&door.cache, Some(bound)).map_err(|e| door_memo_refusal(&e))?;
         take_in_live(root, &mut memo, &live).map_err(|e| io_to_wire(&e))?;
     }
     if let Some(sink) = seq {
@@ -660,9 +669,11 @@ pub fn splice_until(
 
     let mut doc = load_doc(root, &args.path)?;
     let receipt = args.receipt.as_ref().map(|addr| &addr.path);
-    let pinned = args.pin.as_ref().map(|spec| &spec.target);
-    let targets = std::iter::once(&args.path).chain(receipt).chain(pinned);
-    let root_before = settled_root(root, seq, &door, targets)?;
+    let pinned = minting
+        .map(|spec| &spec.target)
+        .filter(|path| path_confined(root, path).is_ok());
+    let own = || std::iter::once(&args.path).chain(receipt).chain(pinned);
+    let mut root_before = settled_root(root, seq, &door, own())?;
 
     // §5.1 order: the world guard first — so a stale plan refuses before any
     // per-target resolution can answer for it, and before this splice's own
@@ -855,6 +866,39 @@ pub fn splice_until(
         &mut before_facts,
         &door,
     )?;
+
+    // The pages the rules edit or birth are known only after middleware runs.
+    // Take any unabsorbed outside edit on them into the memo and settle the
+    // ring before any promotion or commit lands. Re-check guards against the
+    // moved head (refusing `root_mismatch` / `fingerprint_mismatch` if covered),
+    // refuse `workspace_busy` only if middleware queried `ctx.sql` against the
+    // superseded head, and otherwise advance `root_before` so an unrelated file
+    // or a plain pin's side-page edit is told in order without a false refusal.
+    if !mw.members.is_empty() || !mw.births.is_empty() {
+        let ruled = mw.members.iter().map(|file| &file.path);
+        let ruled = ruled.chain(mw.births.iter().map(|(path, _)| path));
+        let settled = settled_root(root, seq, &door, own().chain(ruled))?;
+        if settled != root_before {
+            world_guard(args.if_root.as_ref(), &settled)?;
+            premise_guard(
+                root,
+                &door,
+                &args.premises,
+                &settled,
+                Some((&args.path, Some(doc.raw.as_bytes()))),
+            )?;
+            if mw.used_sql && mw.sql_head.as_ref() != Some(&settled) {
+                let mut moved = ErrorBody::new(ErrorCode::WorkspaceBusy);
+                moved.message = Some(
+                    "the workspace moved while this write's rules ran ctx.sql; the change is \
+                     taken in and nothing was committed — retry"
+                        .to_owned(),
+                );
+                return Err(Box::new(moved));
+            }
+            root_before = settled;
+        }
+    }
 
     // The `@fp` strip runs over the candidate. It rewrites the batch's payloads
     // (so `commit_batch`'s re-validation lands the same bytes judged here) and
@@ -6329,6 +6373,50 @@ pub fn relative_respelling(root: &fs::WorkspaceRoot, path: &str) -> Option<Strin
     fs::workspace_relative(root, path)
 }
 
+/// Result of probing a workspace-relative path component-by-component without
+/// following symlinks, preserving the distinction between absent/non-domain
+/// entries and unreadable metadata errors (`EACCES`, `EIO`).
+enum LivePath {
+    /// Every ancestor is a real directory and the leaf is a regular file.
+    Regular,
+    /// Absent (`NotFound` / `NotADirectory`) or outside the hash domain
+    /// (symlink or non-regular file/ancestor).
+    AbsentOrExcluded,
+    /// Metadata probe failed with another I/O error (`EACCES`, `EIO`, ...):
+    /// state is unknown, so never emit a false removal.
+    Unprobed,
+}
+
+fn probe_live_path(canonical: &FsPath, rel: &FsPath) -> LivePath {
+    let mut cursor = canonical.to_path_buf();
+    let mut components = rel.components().peekable();
+    if components.peek().is_none() {
+        return LivePath::AbsentOrExcluded;
+    }
+    while let Some(comp) = components.next() {
+        let std::path::Component::Normal(seg) = comp else {
+            return LivePath::AbsentOrExcluded;
+        };
+        cursor.push(seg);
+        let meta = match std::fs::symlink_metadata(&cursor) {
+            Ok(meta) => meta,
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                return LivePath::AbsentOrExcluded;
+            }
+            Err(_) => return LivePath::Unprobed,
+        };
+        let is_last = components.peek().is_none();
+        if is_last {
+            if !meta.file_type().is_file() {
+                return LivePath::AbsentOrExcluded;
+            }
+        } else if !meta.file_type().is_dir() {
+            return LivePath::AbsentOrExcluded;
+        }
+    }
+    LivePath::Regular
+}
+
 /// Compare the live bytes of files a door is about to write with their leaves in
 /// the memo, and take in an outside edit, birth or removal the memo lacks. The
 /// head read next then has it: its settle step tells it, and a world guard
@@ -6353,20 +6441,21 @@ pub fn take_in_live(
         if path == fs::domain::DOMAIN_CONFIG_PATH {
             continue;
         }
-        let bytes = bytes
-            .as_ref()
-            .filter(|_| regular_file_without_symlinks(&root.0, rel));
         match (
-            bytes.map(|bytes| model::leaf_digest(bytes)),
+            probe_live_path(&root.0, rel),
+            bytes.as_deref(),
             memo.leaf_digest(rel),
         ) {
-            (Some(live), known) if known != Some(live) => {
-                memo.absorb_leaf(rel, live)?;
+            (LivePath::Regular, Some(bytes), known) => {
+                let digest = model::leaf_digest(bytes);
+                if known != Some(digest) {
+                    memo.absorb_leaf(rel, digest)?;
+                }
             }
-            (None, Some(_)) => {
+            (LivePath::AbsentOrExcluded, _, Some(_)) => {
                 memo.absorb_remove(rel)?;
             }
-            _ => {}
+            (LivePath::Unprobed | LivePath::Regular | LivePath::AbsentOrExcluded, _, _) => {}
         }
     }
     Ok(())

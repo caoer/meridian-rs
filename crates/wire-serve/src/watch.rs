@@ -900,6 +900,18 @@ impl Late {
         late
     }
 
+    /// Take the bytes of missing files from `kept`: a door that replaced one
+    /// since [`Self::read`] left them there before its rename.
+    pub fn recover(&mut self, kept: &Bodies) {
+        for path in std::mem::take(&mut self.unseen.after) {
+            if let Some(bytes) = kept.get(&path) {
+                self.after.insert(path, bytes.clone());
+            } else {
+                self.unseen.after.insert(path);
+            }
+        }
+    }
+
     /// Did another change reach a path of the step before [`Self::read`]? Its
     /// [`Since`] then has to wait out a commit in flight.
     #[must_use]
