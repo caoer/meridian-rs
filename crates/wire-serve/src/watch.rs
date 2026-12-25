@@ -1448,17 +1448,6 @@ fn degraded_entry(path: &str, change: FileChange) -> DeltaFile {
     }
 }
 
-/// Parse one domain file's bytes AT its path, through the production mint, or
-/// `None` for a non-UTF-8 member (§52: never lossy-decoded, never parsed).
-///
-/// The twin of [`doc_of`] for consumers that need the document's own path — a
-/// HOOK's `paths:` scope is matched against it, so a path-less document silently
-/// matches no rule at all.
-fn doc_at(path: &str, bytes: &[u8]) -> Option<model::CandidateDocument> {
-    let text = std::str::from_utf8(bytes).ok()?;
-    Some(model::candidate_of_body(path, text.to_string()))
-}
-
 /// Parse one domain file's bytes, or `None` for a non-UTF-8 member (§52:
 /// never lossy-decoded, never parsed — the caller degrades per-file).
 fn doc_of(bytes: &[u8]) -> Option<model::Document> {

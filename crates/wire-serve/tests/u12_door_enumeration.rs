@@ -226,14 +226,15 @@ const DOORS: &[DoorPin] = &[
         label: "the move door (wire_serve::relocate::relocate, the rename plus reference rewrite)",
         class: Door::OutsideThisUnit,
     },
-    // ---- wire-serve/watch.rs — the reaction feeder, a mint that is NOT a
-    // door. `external_effects` needs each externally-changed document to carry
-    // its own path (a HOOK matches `paths:` against it); the candidate is read
-    // by `feed_landed_change` and dropped — no `fs` primitive ever sees it.
+    // ---- wire-serve/reaction.rs — the reaction feeder, a mint that is NOT a
+    // door. `feed_landed_change_with_batch_bytes` resolves armed hooks by path
+    // before parsing, then needs each externally-changed document to carry its
+    // own path (a HOOK matches `paths:` against it); the candidates are read by
+    // hook evaluation and dropped — no `fs` primitive ever sees them.
     DoorPin {
-        file: "crates/wire-serve/src/watch.rs",
-        door_fn: "external_effects",
-        mint_fn: "doc_at",
+        file: "crates/wire-serve/src/reaction.rs",
+        door_fn: "feed_landed_change_with_batch_bytes",
+        mint_fn: "feed_landed_change_with_batch_bytes",
         guard_fn: None,
         label: "the reaction feeder's path-carrying read (lands no bytes)",
         class: Door::ReadOnly,

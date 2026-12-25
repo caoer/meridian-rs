@@ -1344,7 +1344,7 @@ impl WorkspaceRing {
             memo.mark_overlay_moves();
             let behind_raw = (!already_deferred
                 && baseline.as_ref().is_some_and(|(root, scope)| {
-                    root.0 != head.0 || memo.overlay_scope().is_ok_and(|seen| *seen != scope)
+                    root.0 != head.0 || memo.overlay_scope().is_ok_and(|seen| *seen != *scope)
                 }))
             .then(|| raw_observation_at(&memo, Root(head.0.clone())))
             .transpose()?;
@@ -1574,7 +1574,7 @@ enum CycleLockedOutcome {
 
 struct RawObservation {
     root: Root,
-    leaves: std::collections::BTreeMap<std::path::PathBuf, [u8; 32]>,
+    leaves: model::Leaves,
     scope: fs::domain::Scope,
 }
 
