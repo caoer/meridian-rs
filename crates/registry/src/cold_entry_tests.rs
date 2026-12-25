@@ -1376,8 +1376,10 @@ fn door_plane_failed_feed_rejects_replaced_root() {
         "precondition: workspace is under FeedSlot::Failed"
     );
 
-    std::fs::remove_dir_all(&ws).unwrap();
+    let old_id = feed::dir_identity(&ws).unwrap();
+    std::fs::rename(&ws, home.path().join("dp-failed-root-old")).unwrap();
     std::fs::create_dir_all(&ws).unwrap();
+    assert_ne!(feed::dir_identity(&ws).unwrap(), old_id);
     std::fs::write(ws.join("a.md"), "# A replaced\n").unwrap();
 
     let plane = crate::ring::DoorPlane::published(&reg, &root, &ring, &cache);
@@ -1430,8 +1432,10 @@ fn door_plane_unguarded_live_feed_rejects_replaced_root() {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     feed.set_drop_root_self(true);
 
-    std::fs::remove_dir_all(&ws).unwrap();
+    let old_id = feed::dir_identity(&ws).unwrap();
+    std::fs::rename(&ws, home.path().join("dp-live-unguarded-old")).unwrap();
     std::fs::create_dir_all(&ws).unwrap();
+    assert_ne!(feed::dir_identity(&ws).unwrap(), old_id);
     std::fs::write(ws.join("a.md"), "# A replaced\n").unwrap();
 
     let plane = crate::ring::DoorPlane::published(&reg, &root, &ring, &cache);
@@ -1481,8 +1485,10 @@ fn ring_sink_opening_rejects_replaced_root_without_mutating_memo() {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     feed.set_drop_root_self(true);
 
-    std::fs::remove_dir_all(&ws).unwrap();
+    let old_id = feed::dir_identity(&ws).unwrap();
+    std::fs::rename(&ws, home.path().join("sink-replaced-old")).unwrap();
     std::fs::create_dir_all(&ws).unwrap();
+    assert_ne!(feed::dir_identity(&ws).unwrap(), old_id);
     std::fs::write(ws.join("a.md"), "# A replaced for ring sink\n").unwrap();
 
     {
@@ -1549,8 +1555,10 @@ fn door_observation_probe_rejects_replaced_root_after_sighting() {
         arrived
             .recv_timeout(ANSWERS_WITHIN)
             .expect("door_observation_probe parked in apply_pending_and_lock after cookie Seen");
-        std::fs::remove_dir_all(&ws).unwrap();
+        let old_id = feed::dir_identity(&ws).unwrap();
+        std::fs::rename(&ws, home.path().join("probe-replaced-old")).unwrap();
         std::fs::create_dir_all(&ws).unwrap();
+        assert_ne!(feed::dir_identity(&ws).unwrap(), old_id);
         std::fs::write(ws.join("a.md"), "# A replaced after cookie\n").unwrap();
         release.now();
         handle.join().unwrap()
