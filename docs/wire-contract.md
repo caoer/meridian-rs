@@ -3281,7 +3281,8 @@ the file now in effect; on a removal, the departed one). Under a `rescope`:
   pairs.
 - a commit that moves the scope carries the `rescope` on its own frame, with its
   actor. `unattested` counts the members its rules dropped, taken from the
-  engine's own leaf set without a disk probe; `attested` is 0, because a commit
+  engine's own leaf set without a disk probe, except those the commit also wrote:
+  these have their row; `attested` is 0, because a commit
   does not read what its rules admit. The next actor-absent frames count those
   files in their own `rescope`, `cause` the config in effect, until a full
   observation has told them all. A path the replaced rules already admitted is

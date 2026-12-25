@@ -68,12 +68,12 @@ pub struct WatchState {
     watcher: fs::Watcher,
     root: Option<Root>,
     scope: Option<fs::domain::Scope>,
-    /// The scopes a silent step replaced since the last full observation the
+    /// The scopes a step replaced since the last full observation the
     /// baseline took in. A door's rules can admit files its commit did not
     /// read: an added path one of these excludes entered the set, it was not
     /// born (§ A.9).
     unread: Vec<fs::domain::Scope>,
-    /// Silent re-scopes so far ([`WatchState::rescopes`]).
+    /// Re-scopes so far ([`WatchState::rescopes`]).
     rescopes: u64,
 }
 
@@ -146,8 +146,9 @@ impl WatchState {
         self.scope.as_ref()
     }
 
-    /// How many silent steps moved the scope. Read before an observation, it
-    /// tells [`Self::all_read`] whether a door re-scoped since.
+    /// How many steps moved the scope. Read before an observation made without
+    /// the write flock, it tells [`Self::all_read`] whether a door re-scoped
+    /// since.
     #[must_use]
     pub fn rescopes(&self) -> u64 {
         self.rescopes
@@ -163,8 +164,9 @@ impl WatchState {
         }
     }
 
-    /// Take `scope` with a step that tells nothing.
-    fn rescope_silently(&mut self, scope: &fs::domain::Scope) {
+    /// Take `scope` with the baseline. The step may stand on a memo that has not
+    /// read what `scope` admits, so the scope it replaces is kept.
+    fn take_scope(&mut self, scope: &fs::domain::Scope) {
         if let Some(before) = self.scope.replace(scope.clone())
             && before != *scope
         {
@@ -175,13 +177,13 @@ impl WatchState {
         }
     }
 
-    /// The config behind added paths that a silent re-scope admitted.
+    /// The config behind added paths that an earlier re-scope admitted.
     fn admitting_config(&self, now: &fs::domain::Scope) -> Option<&'static str> {
         now.config
             .or_else(|| self.unread.iter().rev().find_map(|scope| scope.config))
     }
 
-    /// Does a silent re-scope, not a birth, explain that `path` was added?
+    /// Does an earlier re-scope, not a birth, explain that `path` was added?
     fn admitted(&self, path: &str) -> bool {
         self.unread
             .iter()
@@ -366,7 +368,7 @@ pub fn reconcile_delta(
         return reconcile(ws_root, ring, watch);
     };
     if watch_root == seen.root {
-        watch.rescope_silently(&seen.scope);
+        watch.take_scope(&seen.scope);
         return Ok(None);
     }
     let diff = watch
@@ -410,7 +412,7 @@ pub fn reconcile_moved(
         return Ok(None);
     };
     if watch_root == *disk_root {
-        watch.rescope_silently(scope);
+        watch.take_scope(scope);
         return Ok(None);
     }
     let diff = watch
@@ -500,7 +502,7 @@ fn reconcile_diff(
     if silent {
         let retired = watch.watcher.advance(prepared, &diff.removed);
         watch.root = Some(disk_root.clone());
-        watch.rescope_silently(scope);
+        watch.take_scope(scope);
         drop(retired);
         return Ok(None);
     }
@@ -518,7 +520,7 @@ fn reconcile_diff(
     frame.effects = external_effects(ws_root, &changes);
     let retired = watch.watcher.advance(prepared, &diff.removed);
     watch.root = Some(disk_root.clone());
-    watch.scope = Some(scope.clone());
+    watch.take_scope(scope);
     ring.advance(frame.clone());
     drop(retired);
     Ok(Some(frame))
@@ -728,7 +730,7 @@ pub fn sync_silent(
         return Ok(false);
     };
     if *watch_root == seen.root {
-        watch.rescope_silently(&seen.scope);
+        watch.take_scope(&seen.scope);
         return Ok(true);
     }
     let Some(diff) = watch.watcher.diff_leaves(&seen.leaves) else {
@@ -747,7 +749,7 @@ pub fn sync_silent(
         .map_err(|error| backing_error(&error))?;
     let retired = watch.watcher.advance(prepared, &diff.removed);
     watch.root = Some(seen.root.clone());
-    watch.rescope_silently(&seen.scope);
+    watch.take_scope(&seen.scope);
     drop(retired);
     Ok(true)
 }
@@ -888,21 +890,21 @@ fn classify_to_wire(
     scope: &fs::domain::Scope,
 ) -> Classified {
     /// Rows of one side of the change set, by reference.
-    type Removed<'a> = Vec<&'a (String, Vec<u8>)>;
+    type Rows<'a> = Vec<&'a (String, Vec<u8>)>;
 
     let cause = rescope_cause(watch.scope.as_ref(), scope);
     // Disk truth splits the removed list (§ A.9): a path with anything still
     // at it on disk left the ATTESTED SET; only a path gone from disk was
     // deleted. Probed, never inferred — `symlink_metadata` so a symlink now
     // squatting the path (itself outside the domain) still counts as present.
-    let (gone, still): (Removed<'_>, Removed<'_>) = changes
+    let (gone, still): (Rows<'_>, Rows<'_>) = changes
         .removed
         .iter()
         .partition(|(path, _)| ws_root.0.join(path).symlink_metadata().is_err());
 
     // Every added path but the cause file entered the set under a re-scope;
     // otherwise those a door admitted earlier did.
-    let (entered, mut added): (Removed<'_>, Removed<'_>) =
+    let (entered, mut added): (Rows<'_>, Rows<'_>) =
         changes.added.iter().partition(|(path, _)| match &cause {
             Some(cause) => path != cause,
             None => watch.admitted(path),

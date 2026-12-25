@@ -629,6 +629,7 @@ impl WorkspaceRing {
                 "sync_baseline_silent called on an unprimed ring",
             )));
         }
+        let rescopes = self.state().watch.rescopes();
         let cache = registry.domain_cache(&ws_root.0);
         registry
             .door_observation(&ws_root.0, &cache, budget)
@@ -639,7 +640,13 @@ impl WorkspaceRing {
         }
         let synced = {
             let mut state = self.state();
-            wire_serve::watch::sync_silent(ws_root, &mut state.watch, &seen)?
+            let held = state.watch.rescopes() == rescopes;
+            let synced = wire_serve::watch::sync_silent(ws_root, &mut state.watch, &seen)?;
+            if synced && held {
+                let rescopes = state.watch.rescopes();
+                state.watch.all_read(rescopes);
+            }
+            synced
         };
         if !synced {
             return Ok(SyncOutcome::DiskMoved(seen.root));
@@ -974,8 +981,6 @@ impl WorkspaceRing {
             }
             return Ok(false);
         };
-        // The flock keeps every door out from here on.
-        let rescopes = self.state().watch.rescopes();
         if full {
             registry
                 .door_observation(&ws_root.0, cache, crate::registry::DOOR_COOKIE_TIMEOUT)
@@ -1007,8 +1012,10 @@ impl WorkspaceRing {
         let now = Instant::now();
         let mut state = self.state();
         state.last_detect = Some(now);
-        // A step that raced a writer held the baseline short of `seen`.
+        // A step that raced a writer held the baseline short of `seen`. At
+        // `seen` it has read everything: the flock kept every door out.
         if state.watch.stands_at(&seen.root.0, &seen.scope) {
+            let rescopes = state.watch.rescopes();
             state.watch.all_read(rescopes);
         }
         if full {

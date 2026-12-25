@@ -2604,37 +2604,23 @@ impl DomainCache {
             .cloned()
             .collect();
         for rel in &departed {
-            // A member of the chain, unless only another observer's.
-            let left = self.overlay_journal.as_ref().is_some_and(|journal| {
-                journal
-                    .moved
-                    .get(rel)
-                    .map_or(journal.scope.domain.contains(rel), |leaf| {
-                        journal.chain_leaf(rel, leaf).is_some()
-                    })
-            });
-            self.journal_own_leaf(rel, None);
-            if left
-                && let Some(leaf) = self
-                    .overlay_journal
-                    .as_mut()
-                    .and_then(|journal| journal.moved.get_mut(rel))
-            {
-                leaf.left = true;
-            }
+            // Its leaf at the mark, for the pass below.
+            self.journal_foreign_move(rel, None);
             let _ = self.tree.remove_leaf(rel);
             self.leaves.remove(rel);
             self.stamp_advance(rel);
         }
         if let Some(journal) = &mut self.overlay_journal {
             for (rel, leaf) in &mut journal.moved {
-                // Already gone from the memo by a foreign unlink, it leaves
-                // the chain by this write.
+                // Dropped from the memo above, or gone from it before by a
+                // foreign unlink: it leaves the chain by this write, if it was
+                // on it.
                 if !domain.contains(rel) {
+                    let on_chain = leaf.chain.is_some() && journal.scope.domain.contains(rel);
                     *leaf = JournalLeaf {
                         chain: None,
                         own: true,
-                        left: leaf.left || leaf.chain.is_some(),
+                        left: leaf.left || on_chain,
                     };
                 }
             }
