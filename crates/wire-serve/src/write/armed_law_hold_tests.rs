@@ -282,21 +282,22 @@ fn arm_rules(root: &fs::WorkspaceRoot, rules: &[(&str, &str, &str, Mode)]) {
         write_page(root, path, bytes);
         source.insert((*path).to_string(), (*bytes).to_string());
     }
-    let index = policy::RuleIndex::discover(rules.iter().map(|(path, bytes, _, _)| {
-        policy::PageRef {
+    let index =
+        policy::RuleIndex::discover(rules.iter().map(|(path, bytes, _, _)| policy::PageRef {
             layer: policy::ScopeLayer::Workspace,
             page: path,
             bytes,
-        }
-    }));
+        }));
     let rendered = policy::armed::arm(
         &index,
         &policy::armed::ArmRoot::workspace(),
-        rules.iter().map(|(_, bytes, id, mode)| policy::armed::ArmRequest {
-            id: policy::RuleId::parse(id).expect("legal rule id"),
-            mode: *mode,
-            attested_rev: policy::page_rev(bytes),
-        }),
+        rules
+            .iter()
+            .map(|(_, bytes, id, mode)| policy::armed::ArmRequest {
+                id: policy::RuleId::parse(id).expect("legal rule id"),
+                mode: *mode,
+                attested_rev: policy::page_rev(bytes),
+            }),
         &source,
         policy::CheckLimits::default(),
     )
@@ -382,7 +383,9 @@ fn pin_mw_promotion_target_rechecks_tampered_rule_page_before_commit_lock() {
     .expect("arm docs fixture");
     artifact.merge(docs_artifact).expect("merge artifacts");
     let session = crate::armed_disk::ArmSession::open(&root).expect("open ArmSession");
-    session.commit(&artifact.render()).expect("commit ArmSession");
+    session
+        .commit(&artifact.render())
+        .expect("commit ArmSession");
 
     let hook_root = root.clone();
     before_commit_lock(move || {
@@ -476,10 +479,10 @@ fn mw_set_member_uses_captured_snapshot_against_aba() {
         ],
     );
 
-    let aba_b_root = root.clone();
+    let switch_root = root.clone();
     before_validate_set_member(move || {
         arm_rules(
-            &aba_b_root,
+            &switch_root,
             &[
                 (mw_path, mw_page, "000-touch-member", Mode::Block),
                 (
@@ -492,10 +495,10 @@ fn mw_set_member_uses_captured_snapshot_against_aba() {
         );
     });
 
-    let aba_a_root = root.clone();
+    let restore_root = root.clone();
     before_commit_lock(move || {
         arm_rules(
-            &aba_a_root,
+            &restore_root,
             &[
                 (mw_path, mw_page, "000-touch-member", Mode::Block),
                 (
