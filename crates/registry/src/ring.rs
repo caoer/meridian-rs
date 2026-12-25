@@ -679,18 +679,17 @@ impl WorkspaceRing {
         // disk reads, hashing, or armed-hook evaluation.
         let seen = memo_observation(&cache)?;
         let step = self.state().watch.step(&seen);
-        let staged = match step {
-            None => None,
-            Some(step) => match wire_serve::watch::stage(ws_root, &step)? {
-                Some(minted) => Some((step, minted)),
-                None => {
-                    let mut busy = ErrorBody::new(ErrorCode::WorkspaceBusy);
-                    busy.message = Some(
-                        "dirty workspace moved while staging pre-quiesce subscribe prep".to_owned(),
-                    );
-                    return Err(Box::new(busy));
-                }
-            },
+        let staged = if let Some(step) = step {
+            let Some(minted) = wire_serve::watch::stage(ws_root, &step)? else {
+                let mut busy = ErrorBody::new(ErrorCode::WorkspaceBusy);
+                busy.message = Some(
+                    "dirty workspace moved while staging pre-quiesce subscribe prep".to_owned(),
+                );
+                return Err(Box::new(busy));
+            };
+            Some((step, minted))
+        } else {
+            None
         };
         let write_lock = Self::acquire_handover_write_lock(
             ws_root,

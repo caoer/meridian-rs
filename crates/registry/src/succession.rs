@@ -1655,11 +1655,11 @@ mod tests {
         // raised before refusing the cookie holdoff, `drain` would block for
         // `DRAIN_BOUND` (5 s) and fail with `Requests(1)` instead of refusing
         // immediately with `SubscribeFlush`.
-        let _in_flight = succession.enter().expect("enter in-flight request");
+        let in_flight = succession.enter().expect("enter in-flight request");
         let started = Instant::now();
         let granted = grant(&succession, &registry, &resident, &req, &|_| {}).unwrap();
         let elapsed = started.elapsed();
-        drop(_in_flight);
+        drop(in_flight);
         assert!(matches!(granted, Granted::Kept));
         assert!(
             elapsed < Duration::from_secs(1),
@@ -1967,7 +1967,7 @@ mod tests {
             std::fs::write(sibling.join("a.md"), "# A\n\ninitial\n").unwrap();
             let sibling = workspace::canonicalize(&sibling).unwrap();
 
-            let forever = Duration::from_secs(365 * 24 * 60 * 60);
+            let forever = Duration::from_hours(8760);
             let dir = tmp.path().join("registry");
             let cache_root = std::env::var_os("MRD_BENCH_CACHE")
                 .map_or_else(|| tmp.path().join("cache"), PathBuf::from);
@@ -2098,7 +2098,7 @@ mod tests {
                         }
                         std::thread::sleep(Duration::from_millis(20));
                     }
-                    gaps_ms.sort_by(|a, b| a.total_cmp(b));
+                    gaps_ms.sort_by(f64::total_cmp);
                     let n = gaps_ms.len();
                     let p50 = gaps_ms.get(n / 2).copied().unwrap_or(0.0);
                     let p99 = gaps_ms.get((n * 99) / 100).copied().unwrap_or(0.0);

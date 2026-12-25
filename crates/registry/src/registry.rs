@@ -3174,7 +3174,6 @@ impl Registry {
     ///   from that pre-quiesce memo and ring with no floor walk under `quiesce`.
     /// - A vouched workspace needs no pre-walk and runs strictly bounded
     ///   `flush_detect` under `quiesce`.
-    /// Outcome of [`Self::prepare_subscribed_rings_unquiesced`].
     pub(crate) fn prepare_subscribed_rings_unquiesced(&self) -> Result<PreparedRings, String> {
         let live: Vec<(PathBuf, Arc<crate::ring::WorkspaceRing>)> = {
             let rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
