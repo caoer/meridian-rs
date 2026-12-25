@@ -439,20 +439,36 @@ fn a_replaced_directory_hears_nothing_from_the_old_one() {
 /// the link must not take that directory's watch.
 #[test]
 fn a_link_in_place_of_a_new_directory_takes_no_watch() {
+    real_sub_is_heard_after(|ws| {
+        std::fs::create_dir(ws.join("d")).unwrap();
+        std::fs::remove_dir(ws.join("d")).unwrap();
+        std::os::unix::fs::symlink("real", ws.join("d")).unwrap();
+    });
+}
+
+/// The same with the link above the new directory.
+#[test]
+fn a_link_above_a_new_directory_takes_no_watch() {
+    real_sub_is_heard_after(|ws| {
+        std::fs::create_dir(ws.join("z/sub")).unwrap();
+        std::fs::rename(ws.join("z"), ws.join(".trash/z")).unwrap();
+        std::os::unix::fs::symlink("real", ws.join("z")).unwrap();
+    });
+}
+
+fn real_sub_is_heard_after(unread: impl FnOnce(&Path)) {
     let mut b = bench();
+    std::fs::create_dir(b.ws.join(".trash")).unwrap();
     b.feed.set_fail_adds_max_watches(false);
     b.feed.set_rearm_every(Duration::ZERO);
     std::fs::create_dir_all(b.ws.join("real/sub")).unwrap();
+    std::fs::create_dir(b.ws.join("z")).unwrap();
     write(&b.ws, "real/sub/x.md", "# T\n\nversion one\n");
     until("every directory to be watched", || {
         b.conn.world();
         b.feed.incomplete_watch_count() == 0
     });
-    while_the_watcher_waits(&b, |ws| {
-        std::fs::create_dir(ws.join("d")).unwrap();
-        std::fs::remove_dir(ws.join("d")).unwrap();
-        std::os::unix::fs::symlink("real", ws.join("d")).unwrap();
-    });
+    while_the_watcher_waits(&b, unread);
     b.conn.world();
     for body in ["version two", "version three"] {
         let before = b.conn.world();
