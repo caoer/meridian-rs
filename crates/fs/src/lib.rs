@@ -7126,6 +7126,9 @@ pub fn honest_sync_path(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(test)]
+type BeforeRenameHook = Box<dyn FnMut(&Path)>;
+
+#[cfg(test)]
 thread_local! {
     /// Countdown of upcoming [`honest_sync_path`] calls on this thread:
     /// `Some((skip, fail))` lets `skip` calls pass, then fails `fail` calls
@@ -7135,7 +7138,7 @@ thread_local! {
     /// Test hook run inside `commit_rename` / `commit_rename_new` right before
     /// the OS rename, so birth-race tests exercise the kernel guard without
     /// timing sleeps.
-    static BEFORE_RENAME: std::cell::RefCell<Option<Box<dyn FnMut(&Path)>>> =
+    static BEFORE_RENAME: std::cell::RefCell<Option<BeforeRenameHook>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -8837,10 +8840,10 @@ mod tests {
         let staged = stage_set(&root, &members, None).unwrap();
 
         // Let member 0's dir fsync pass, fail member 1's dir fsync.
-        let res = with_failing_dir_sync(1, 1, || staged.commit());
+        let outcome = with_failing_dir_sync(1, 1, || staged.commit());
         assert!(
-            res.is_ok(),
-            "parent dir fsync after visible rename must not fail or roll back set: {res:?}"
+            outcome.is_ok(),
+            "parent dir fsync after visible rename must not fail or roll back set: {outcome:?}"
         );
         assert_eq!(
             fs::read_to_string(dir.path().join(&rels[0])).unwrap(),
@@ -8975,7 +8978,7 @@ mod tests {
         let staged = stage_set(&root, &members, None).unwrap();
 
         let target_dst = born_dst.clone();
-        let res = with_before_rename(
+        let outcome = with_before_rename(
             move |target| {
                 if target == target_dst {
                     fs::write(target, OUTSIDE).unwrap();
@@ -8984,7 +8987,7 @@ mod tests {
             || staged.commit(),
         );
 
-        let err = res.expect_err("a birth colliding at rename must refuse write_conflict");
+        let err = outcome.expect_err("a birth colliding at rename must refuse write_conflict");
         assert!(is_write_conflict(&err), "typed write_conflict, got {err:?}");
         assert_eq!(
             super::write_conflict_path(&err),
