@@ -165,6 +165,11 @@ impl Step {
         self.moved.contains_key(path)
     }
 
+    /// Every path moved by this step.
+    pub fn moved_paths(&self) -> impl Iterator<Item = &str> {
+        self.moved.keys().map(String::as_str)
+    }
+
     /// Of `bytes`, those of files this step ended at.
     #[must_use]
     pub fn own_bytes(&self, bytes: &Bodies) -> Bodies {
@@ -653,6 +658,12 @@ impl WatchState {
         !self.debt.is_empty()
     }
 
+    /// The lagging leaf digest at `watch.root` for `path`, if `path` is behind.
+    #[must_use]
+    pub fn behind_leaf(&self, path: &str) -> Option<[u8; 32]> {
+        self.behind.get(path).copied()
+    }
+
     /// Clone retained unfed `before` handles for any debt paths named in `paths`.
     #[must_use]
     pub fn debt_handles(&self, paths: &[String]) -> Vec<(String, fs::PreparedBaseline)> {
@@ -1069,6 +1080,12 @@ impl Minted {
     #[must_use]
     pub fn unfed(&self) -> &BTreeSet<String> {
         &self.unfed
+    }
+
+    /// Already-verified `after` bodies prepared for this minted frame.
+    #[must_use]
+    pub fn after_baseline(&self) -> &fs::PreparedBaseline {
+        &self.after
     }
 }
 

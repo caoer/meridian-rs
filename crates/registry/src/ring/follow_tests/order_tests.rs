@@ -1759,3 +1759,309 @@ fn r2_p1_5b_settle_step_does_not_publish_stale_staged_frame_after_debt_settles()
         "settle_step must reject stale staged frame (v0->v2 = 0 intents) and fire v1(todo)->v2(review)"
     );
 }
+
+#[derive(Debug, Default)]
+struct FailPinBacking {
+    fail_pin: Arc<AtomicBool>,
+}
+
+#[derive(Debug)]
+struct FailPinVersion {
+    raw: model::bytes::SharedBytes,
+    fail_pin: Arc<AtomicBool>,
+}
+
+impl model::bytes::RetainedBytes for FailPinVersion {
+    fn identity(&self) -> model::bytes::ByteIdentity {
+        model::bytes::ByteIdentity {
+            digest: model::leaf_digest(self.raw.as_bytes()),
+            len: self.raw.len() as u64,
+        }
+    }
+
+    fn pin(&self) -> std::io::Result<Box<dyn model::bytes::ByteLease>> {
+        if self.fail_pin.load(Ordering::SeqCst) {
+            return Err(std::io::Error::other("injected transient pin_bytes error"));
+        }
+        Ok(Box::new(self.raw.clone()))
+    }
+}
+
+impl model::bytes::ByteRetention for FailPinBacking {
+    fn retain(&self, bytes: Vec<u8>) -> std::io::Result<Arc<dyn model::bytes::RetainedBytes>> {
+        Ok(Arc::new(FailPinVersion {
+            raw: model::bytes::SharedBytes::from(bytes),
+            fail_pin: Arc::clone(&self.fail_pin),
+        }))
+    }
+}
+
+/// PR #657 R3 P1 #1 (3/4): pre-handover flushes (`prepare_unvouchable_unquiesced`,
+/// `flush_detect_prewalked`, `flush_detect`) must refuse `WorkspaceBusy` on
+/// their final convergence returns whenever `watch.has_debt()` or `!holes.is_empty()`
+/// remains true after `drain(..., true)`.
+#[test]
+fn r3_p1_1_pre_handover_flushes_refuse_busy_when_debt_remains_unsettled() {
+    for mode in [
+        "flush_detect",
+        "flush_detect_prewalked",
+        "prepare_unvouchable",
+    ] {
+        let mut world = World::new(false);
+        let backing = Arc::new(FailPinBacking::default());
+        let _ = world.sub.take();
+        world.ring = Arc::new(WorkspaceRing::with_retention(
+            &world.root,
+            backing.clone() as Arc<dyn model::bytes::ByteRetention>,
+        ));
+        world.sub = Some(world.ring.subscribe());
+        arm_hook(&world);
+        let _ = world.ring.prime(&world.root, &world.registry).unwrap();
+        let theirs = world.root.0.join(THEIRS);
+        std::fs::write(&theirs, card("review")).unwrap();
+        let numbered = std::fs::read_to_string(&theirs).unwrap();
+        land_burst(&mut world);
+        world.put_at("notes/b.md", 0).unwrap();
+        std::fs::write(&theirs, "").unwrap();
+        for _ in 0..=LATE_WAITS {
+            world.ring.drain(&world.root, None, false);
+        }
+        assert!(world.ring.has_debt(), "{mode}: debt pending");
+
+        // Restore returning bytes so `watch.root == memo.overlay_root`
+        // (`stands_at` is true), but inject transient `pin_bytes` Err so
+        // `drain(..., true)` cannot settle `watch.debt`.
+        std::fs::write(&theirs, &numbered).unwrap();
+        read(&world);
+        backing.fail_pin.store(true, Ordering::SeqCst);
+
+        let err = match mode {
+            "flush_detect" => world
+                .ring
+                .flush_detect(&world.root, &world.registry, Duration::from_secs(10))
+                .expect_err("flush_detect must refuse WorkspaceBusy when debt remains unsettled"),
+            "flush_detect_prewalked" => world
+                .ring
+                .flush_detect_prewalked(&world.root, &world.registry, Duration::from_secs(10))
+                .expect_err(
+                    "flush_detect_prewalked must refuse WorkspaceBusy when debt remains unsettled",
+                ),
+            "prepare_unvouchable" => world
+                .ring
+                .prepare_unvouchable_unquiesced(&world.root, &world.registry)
+                .expect_err(
+                    "prepare_unvouchable must refuse WorkspaceBusy when debt remains unsettled",
+                ),
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            err.code,
+            ErrorCode::WorkspaceBusy,
+            "{mode}: expected WorkspaceBusy, got {err:?}"
+        );
+        assert!(world.ring.has_debt(), "{mode}: debt preserved for retry");
+    }
+}
+
+/// PR #657 R3 P1 #2 (2/4): when `drain_counted`'s `unfed_flock` retry cap is
+/// reached while a 3rd concurrent door just handed/committed bytes for a still-
+/// unfed path, `drain_counted` must leave the hole open (`break None`) instead
+/// of falling through to `watch::fill` with stale `minted` and dropping that
+/// path's armed hook.
+#[test]
+fn r3_p1_2_drain_unfed_retry_cap_leaves_hole_open_instead_of_dropping_hook() {
+    let mut world = World::new(false);
+    arm_hook(&world);
+    let paths = ["tasks/a.md", "tasks/b.md", "tasks/c.md"];
+    std::fs::create_dir_all(world.root.0.join("tasks")).unwrap();
+    for p in paths {
+        std::fs::write(world.root.0.join(p), card("todo")).unwrap();
+    }
+    world.fresh_ring();
+    let (root, seq) = world.ring.prime(&world.root, &world.registry).unwrap();
+
+    // Outside burst moves all 3 cards `todo -> review`, numbered as Hole 1.
+    let mut numbered = BTreeMap::new();
+    for (i, p) in paths.iter().enumerate() {
+        let body = format!("{}\nCard {i}.\n", card("review"));
+        std::fs::write(world.root.0.join(p), &body).unwrap();
+        numbered.insert(*p, body);
+    }
+    land_burst(&mut world);
+    world.put_at("notes/b.md", 0).unwrap();
+    assert!(world.ring.has_untold(), "Hole 1 open");
+
+    // Clear all 3 on disk and drain LATE_WAITS times so the next drain runs
+    // `Late::mint` with `unfed = {a, b, c}`.
+    for p in paths {
+        std::fs::write(world.root.0.join(p), "").unwrap();
+    }
+    for _ in 0..LATE_WAITS {
+        world.ring.drain(&world.root, None, false);
+    }
+
+    let (a0, r0) = std::sync::mpsc::channel();
+    let (s0, k0) = std::sync::mpsc::channel();
+    *world.ring.pause_before_hole_fill.lock().unwrap() = Some((a0, k0));
+
+    let ring = Arc::clone(&world.ring);
+    let ws_root = world.root.clone();
+    std::thread::scope(|scope| {
+        let drainer = scope.spawn(move || ring.drain(&ws_root, None, false));
+
+        // Initial mint parked: Door 1 commits `cards/a.md` (triggers retry 1).
+        r0.recv_timeout(Duration::from_secs(10)).unwrap();
+        std::fs::write(world.root.0.join(paths[0]), &numbered[paths[0]]).unwrap();
+        set_key(&world, paths[0], "owner", "alice");
+
+        let (a1, r1) = std::sync::mpsc::channel();
+        let (s1, k1) = std::sync::mpsc::channel();
+        *world.ring.pause_before_hole_fill_retry.lock().unwrap() = Some((a1, k1));
+        s0.send(()).unwrap();
+
+        // Retry 1 parked: Door 2 commits `cards/b.md` (triggers retry 2).
+        r1.recv_timeout(Duration::from_secs(10)).unwrap();
+        std::fs::write(world.root.0.join(paths[1]), &numbered[paths[1]]).unwrap();
+        set_key(&world, paths[1], "owner", "alice");
+
+        let (a2, r2) = std::sync::mpsc::channel();
+        let (s2, k2) = std::sync::mpsc::channel();
+        *world.ring.pause_before_hole_fill_retry.lock().unwrap() = Some((a2, k2));
+        s1.send(()).unwrap();
+
+        // Retry 2 parked (unfed_retries == 2): Door 3 commits `cards/c.md`.
+        r2.recv_timeout(Duration::from_secs(10)).unwrap();
+        std::fs::write(world.root.0.join(paths[2]), &numbered[paths[2]]).unwrap();
+        set_key(&world, paths[2], "owner", "alice");
+        s2.send(()).unwrap();
+
+        drainer.join().unwrap();
+    });
+
+    // Next drain finishes the open hole cleanly if retry cap left it open.
+    world.ring.cycle_now(&world.root, &world.registry).unwrap();
+    assert!(!world.ring.has_untold(), "hole drained");
+    assert!(!world.ring.has_debt(), "no stale debt left behind");
+    let frames = receive(&world, "R3 P1 #2 retry cap", &root, seq);
+    assert_eq!(
+        intents(&frames),
+        3,
+        "all 3 concurrent door commits (a, b, c) must fire their armed hooks"
+    );
+}
+
+/// PR #657 R3 P1 #3a (1/4): when a domain-config commit drops an indebted
+/// member (`drafts/x.md`) via rescope (`overlay_membership`), `evaluate_record_debt`
+/// must evaluate its earlier attested edit against its verified disk bytes
+/// instead of pushing it to `clear_without_effects` and dropping the armed hook.
+#[test]
+fn r3_p1_3a_domain_config_rescope_evaluates_debt_on_departing_member() {
+    let mut world = World::new(false);
+    arm_hook(&world);
+    let target = "tasks/x.md";
+    std::fs::write(world.root.0.join(target), card("todo")).unwrap();
+    world.fresh_ring();
+    let (root, seq) = world.ring.prime(&world.root, &world.registry).unwrap();
+
+    // Outside burst moves `tasks/x.md` `todo -> review`, numbered as Hole 1.
+    let review_body = card("review");
+    std::fs::write(world.root.0.join(target), &review_body).unwrap();
+    land_burst(&mut world);
+    world.put_at("notes/b.md", 0).unwrap();
+
+    // Clear `tasks/x.md` and drain past LATE_WAITS -> `tasks/x.md` in `watch.debt`.
+    std::fs::write(world.root.0.join(target), "").unwrap();
+    for _ in 0..=LATE_WAITS {
+        world.ring.drain(&world.root, None, false);
+    }
+    assert!(world.ring.has_debt(), "tasks/x.md in watch.debt");
+
+    // Restore `tasks/x.md` on disk (matching watch.behind), then commit
+    // `meridian/domain.md` ignoring `tasks/x.md` BEFORE any drain runs.
+    std::fs::write(world.root.0.join(target), &review_body).unwrap();
+    let ignore_target = "---\nignore:\n  - \"tasks/x.md\"\n---\n# Domain\n";
+    world
+        .create(fs::domain::DOMAIN_CONFIG_PATH, ignore_target.to_owned())
+        .unwrap();
+
+    assert!(
+        !world.ring.has_debt(),
+        "departing member debt settled and cleared on rescope commit"
+    );
+    let frames = receive(&world, "R3 P1 #3a rescope departing debt", &root, seq);
+    assert_eq!(
+        intents(&frames),
+        1,
+        "rescope commit must fire the armed hook for tasks/x.md's earlier attested edit"
+    );
+}
+
+/// PR #657 R3 P1 #3b (1/4): a transient `before_handle.pin_bytes` `Err` in
+/// `evaluate_record_debt` must preserve `watch.debt` rather than pushing the
+/// path into `clear_without_effects` and silently dropping the hook.
+#[test]
+fn r3_p1_3b_record_debt_preserves_debt_on_transient_pin_bytes_error() {
+    use wire_serve::seq::SeqSink as _;
+
+    let mut world = World::new(false);
+    let backing = Arc::new(FailPinBacking::default());
+    let _ = world.sub.take();
+    world.ring = Arc::new(WorkspaceRing::with_retention(
+        &world.root,
+        backing.clone() as Arc<dyn model::bytes::ByteRetention>,
+    ));
+    world.sub = Some(world.ring.subscribe());
+    arm_hook(&world);
+    let _ = world.ring.prime(&world.root, &world.registry).unwrap();
+
+    let theirs = world.root.0.join(THEIRS);
+    std::fs::write(&theirs, card("review")).unwrap();
+    land_burst(&mut world);
+    world.put_at("notes/b.md", 0).unwrap();
+    std::fs::write(&theirs, "").unwrap();
+    for _ in 0..=LATE_WAITS {
+        world.ring.drain(&world.root, None, false);
+    }
+    assert!(world.ring.has_debt(), "THEIRS in watch.debt");
+
+    let pre_door = format!("{}\nOvertaken.\n", card("review"));
+    let door_body = format!("{}\nDoor edit.\n", card("review"));
+    let cache = world.registry.domain_cache(&world.root.0);
+    let plane = DoorPlane::new(&world.registry, &world.root, &world.ring, &cache);
+    plane.pre_commit(&[(THEIRS, pre_door.as_bytes())]);
+
+    let before_root = world.ring.state().watch.root().unwrap().clone();
+    std::fs::write(&theirs, &door_body).unwrap();
+    let after_root = disk(&world);
+    let commit_seq = plane.allocate(&before_root, &after_root, &[]);
+    let frame = wire_serve::write::assemble_delta(
+        commit_seq,
+        before_root,
+        after_root,
+        Some(alice()),
+        None,
+        vec![wire::DeltaFile {
+            path: wire::Path(THEIRS.to_owned()),
+            change: wire::FileChange::Modified,
+            from_path: None,
+            file_rev_before: None,
+            file_rev_after: Some(wire::NodeRev(rev_on_disk(&world, THEIRS))),
+            nodes: Vec::new(),
+        }],
+    );
+
+    // Inject transient `pin_bytes` error during `record()`.
+    backing.fail_pin.store(true, Ordering::SeqCst);
+    {
+        let mut memo = cache.lock().unwrap();
+        let _ = memo.root(&world.root).unwrap();
+        let publish = plane.prepare_commit_written(&mut memo, &[(THEIRS, &door_body)]);
+        drop(memo);
+        publish(&frame);
+    }
+
+    assert!(
+        world.ring.has_debt(),
+        "transient pin_bytes Err in evaluate_record_debt must preserve watch.debt rather than silently clearing it"
+    );
+}
