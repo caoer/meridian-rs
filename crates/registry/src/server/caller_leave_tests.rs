@@ -1345,6 +1345,7 @@ fn a_door_lock_after_mark_stopping_refuses_before_first_rename() {
         .err()
         .expect("DoorFeed::lock must refuse after mark_stopping");
     assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock, "{err}");
+    drop(plane);
     server.shutdown();
 }
 
