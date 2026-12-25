@@ -89,8 +89,15 @@ pub struct WorkspaceRing {
     /// plane too (§6.7).
     cycle_gate: Mutex<()>,
     retention: Option<Arc<dyn model::bytes::ByteRetention>>,
+    /// True for rings minted by `Registry::new_ring` (production and registered
+    /// test rings); false only for standalone unit-test rings not inserted in
+    /// `Registry::rings`.
+    registered: bool,
     /// Live subscriptions — drives detection and reaper exemption.
     subscribers: AtomicUsize,
+    /// Active published write doors / run commits holding an eviction pin
+    /// acquired under `Registry::rings` lock.
+    active_doors: AtomicUsize,
     /// Per live subscription, the `seq` its stream was served through: 0 until
     /// its push loop starts. What the slowest was not served stays on the ring.
     served: Mutex<BTreeMap<u64, u64>>,
@@ -301,11 +308,34 @@ impl Drop for SubGuard {
     }
 }
 
+/// Eviction-pin guard for a published `(ring, memo)` pair held across a
+/// flock-held commit. Decrements `active_doors` on drop.
+#[derive(Debug)]
+pub(crate) struct DoorPin(Arc<WorkspaceRing>);
+
+impl DoorPin {
+    /// Wrap a ring whose `active_doors` counter was already incremented under
+    /// `Registry::rings`.
+    pub(crate) fn from_pinned(ring: Arc<WorkspaceRing>) -> Self {
+        DoorPin(ring)
+    }
+
+    pub(crate) fn ring(&self) -> &Arc<WorkspaceRing> {
+        &self.0
+    }
+}
+
+impl Drop for DoorPin {
+    fn drop(&mut self) {
+        self.0.unpin_door();
+    }
+}
+
 impl WorkspaceRing {
     /// Fresh epoch for `root`: empty ring, unprimed watcher, no subscribers.
     #[must_use]
     pub fn new(root: &fs::WorkspaceRoot) -> Self {
-        Self::new_with_retention(root, None)
+        Self::new_with_retention(root, None, false)
     }
 
     /// Fresh epoch whose baseline versions use the host's retention provider.
@@ -315,12 +345,21 @@ impl WorkspaceRing {
         root: &fs::WorkspaceRoot,
         retention: Arc<dyn model::bytes::ByteRetention>,
     ) -> Self {
-        Self::new_with_retention(root, Some(retention))
+        Self::new_with_retention(root, Some(retention), false)
+    }
+
+    /// Fresh ring epoch registered inside `Registry::rings`.
+    pub(crate) fn new_registered(
+        root: &fs::WorkspaceRoot,
+        retention: Option<Arc<dyn model::bytes::ByteRetention>>,
+    ) -> Self {
+        Self::new_with_retention(root, retention, true)
     }
 
     fn new_with_retention(
         root: &fs::WorkspaceRoot,
         retention: Option<Arc<dyn model::bytes::ByteRetention>>,
+        registered: bool,
     ) -> Self {
         let watch = retention.as_ref().map_or_else(
             || WatchState::new(root),
@@ -342,7 +381,9 @@ impl WorkspaceRing {
             handover: Mutex::new(HandoverTiming::default()),
             cycle_gate: Mutex::new(()),
             retention,
+            registered,
             subscribers: AtomicUsize::new(0),
+            active_doors: AtomicUsize::new(0),
             served: Mutex::new(BTreeMap::new()),
             next_sub: AtomicU64::new(0),
             max_delivered_seq: AtomicU64::new(0),
@@ -465,6 +506,28 @@ impl WorkspaceRing {
     #[must_use]
     pub fn has_subscribers(&self) -> bool {
         self.subscribers.load(Ordering::SeqCst) > 0
+    }
+
+    /// Whether this ring was minted by `Registry::new_ring` (and must still be
+    /// present in `Registry::rings` to remain live).
+    pub(crate) fn is_registered(&self) -> bool {
+        self.registered
+    }
+
+    /// Whether a live subscriber or an active flock-held commit pins this ring
+    /// against idle reap and budget/floor eviction.
+    pub(crate) fn is_eviction_pinned(&self) -> bool {
+        self.has_subscribers() || self.active_doors.load(Ordering::Acquire) > 0
+    }
+
+    /// Increment the active-door eviction pin (caller holds `Registry::rings`).
+    pub(crate) fn pin_door(&self) {
+        self.active_doors.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Release one active-door eviction pin.
+    pub(crate) fn unpin_door(&self) {
+        self.active_doors.fetch_sub(1, Ordering::Release);
     }
 
     /// Record that a live subscriber has flushed frames through `seq` onto its
@@ -1281,7 +1344,18 @@ impl WorkspaceRing {
         // First what the write doors numbered: it needs no observation.
         let mut waited = None;
         let mut told = !was_unprimed && self.drain_counted(ws_root, None, false, Some(&mut waited));
-        let cache = registry.domain_cache(&ws_root.0);
+        let Some(cache) = registry.domain_cache_for_ring(&ws_root.0, self) else {
+            if was_unprimed {
+                let mut busy = ErrorBody::new(ErrorCode::WorkspaceBusy);
+                busy.message = Some(
+                    "workspace was unregistered or its ring replaced before priming — \
+                     no baseline was observed and nothing was acked; transient, retry"
+                        .to_owned(),
+                );
+                return Err(Box::new(busy));
+            }
+            return Ok(told);
+        };
         // Unlocked pre-observation — quiet cycles stay OFF the flock so
         // writers are never spuriously `workspace_busy` (the module's
         // standing law). Ordinary primed cycles (`!force_floor`) bail early if
@@ -1342,7 +1416,15 @@ impl WorkspaceRing {
                 let cache = if attempt == 0 {
                     Arc::clone(&cache)
                 } else {
-                    let fresh = registry.domain_cache(&ws_root.0);
+                    let Some(fresh) = registry.domain_cache_for_ring(&ws_root.0, self) else {
+                        let mut busy = ErrorBody::new(ErrorCode::WorkspaceBusy);
+                        busy.message = Some(
+                            "workspace was unregistered or its ring replaced while priming — \
+                             no baseline was observed and nothing was acked; transient, retry"
+                                .to_owned(),
+                        );
+                        return Err(Box::new(busy));
+                    };
                     registry
                         .door_observation(&ws_root.0, &fresh, crate::registry::DOOR_COOKIE_TIMEOUT)
                         .map_err(|e| io_error_body(&e))?;
@@ -1370,8 +1452,7 @@ impl WorkspaceRing {
                 )? {
                     Locked::Done { told, .. } => return Ok(told),
                     Locked::StalePair
-                        if attempt == 0
-                            && registry.is_live_or_unregistered_ring(&ws_root.0, self) => {}
+                        if attempt == 0 && registry.is_live_prime_ring(&ws_root.0, self) => {}
                     Locked::StalePair => {
                         let mut busy = ErrorBody::new(ErrorCode::WorkspaceBusy);
                         busy.message = Some(
@@ -2237,6 +2318,15 @@ pub(crate) struct DoorPlane<'a> {
     /// ([`SeqSink::overwriting`](wire_serve::seq::SeqSink::overwriting)).
     replaced: Mutex<Bodies>,
     verify_published: bool,
+    pinned: std::sync::atomic::AtomicBool,
+}
+
+impl Drop for DoorPlane<'_> {
+    fn drop(&mut self) {
+        if self.pinned.swap(false, Ordering::AcqRel) {
+            self.ring.unpin_door();
+        }
+    }
 }
 
 impl<'a> DoorPlane<'a> {
@@ -2256,14 +2346,15 @@ impl<'a> DoorPlane<'a> {
             deadline: None,
             replaced: Mutex::default(),
             verify_published: false,
+            pinned: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
     /// Production door plane for a `(ring, cache)` pair resolved through
-    /// `Registry::door_pair_within` or `Registry::published_pair`: verifies
+    /// `Registry::door_pair_within` or `Registry::published_pair_pinned`: verifies
     /// once under `.meridian/write.lock` that both halves are still published
-    /// together and refuses `WouldBlock` rather than walking an unfilled memo
-    /// under the flock.
+    /// together, pins the ring against eviction until drop, and refuses
+    /// `WouldBlock` rather than walking an unfilled memo under the flock.
     pub(crate) fn published(
         registry: &'a crate::Registry,
         ws_root: &'a fs::WorkspaceRoot,
@@ -2280,12 +2371,13 @@ impl<'a> DoorPlane<'a> {
             deadline: None,
             replaced: Mutex::default(),
             verify_published: true,
+            pinned: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
     /// Check under `.meridian/write.lock` that the daemon is not stopping and
     /// (for published planes) that `(ring, cache)` is still the workspace's
-    /// published pair before any byte lands.
+    /// published pair, acquiring an eviction pin held until this plane drops.
     pub(crate) fn require_published_pair(&self) -> std::io::Result<()> {
         if self.registry.is_stopping() {
             return Err(std::io::Error::new(
@@ -2293,15 +2385,29 @@ impl<'a> DoorPlane<'a> {
                 fs::caller::Gone::Stopping,
             ));
         }
-        if self.verify_published
-            && !self
-                .registry
-                .is_published_pair(&self.ws_root.0, self.ring, self.cache)
-        {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::WouldBlock,
-                "workspace ring or memo replaced before commit",
-            ));
+        if self.verify_published {
+            if self.pinned.load(Ordering::Acquire) {
+                if !self
+                    .registry
+                    .is_published_pair(&self.ws_root.0, self.ring, self.cache)
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "workspace ring or memo replaced before commit",
+                    ));
+                }
+            } else {
+                if !self
+                    .registry
+                    .pin_published_pair(&self.ws_root.0, self.ring, self.cache)
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "workspace ring or memo replaced before commit",
+                    ));
+                }
+                self.pinned.store(true, Ordering::Release);
+            }
         }
         Ok(())
     }
