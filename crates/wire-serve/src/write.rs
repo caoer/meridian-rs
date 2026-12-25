@@ -839,6 +839,7 @@ pub fn splice_until(
     // pinning page: those promoted bytes are the pre-image this batch must be
     // composed against, because they are what disk carries when `commit_batch`
     // reads it back.
+    let loaded = Arc::clone(&doc.raw);
     if let Some(p) = pin.as_ref().and_then(|p| p.promotion.as_ref())
         && same_physical_file(&p.root, &p.target, root, &args.path)
     {
@@ -1154,6 +1155,8 @@ pub fn splice_until(
     // all (D14), and it is asserted in `s2fix_promotion`.
     let mut held = None;
     let mut promotion_row: Option<CommitPromotion> = None;
+    let mut mw_planned_on: Vec<Arc<String>> =
+        mw_entries.iter().map(|e| Arc::clone(&e.doc.raw)).collect();
     if let Some(minted) = pin.as_mut()
         && let Some(p) = minted.promotion.take()
     {
@@ -1167,6 +1170,16 @@ pub fn splice_until(
         // The promotion is this call's first write, so the hold starts here
         // and the batch below lands in the same one.
         let mut memo = door.hold(root, guards, &[&args.path])?;
+        // A page that moved refuses before the marker lands; the commit below
+        // compares the marker's own target.
+        still_as_loaded(root, &args.path, &loaded)?;
+        for (entry, planned_on) in mw_entries.iter().zip(&mut mw_planned_on) {
+            still_as_loaded(root, &entry.path, planned_on)?;
+            if same_physical_file(&p.root, &p.target, root, &entry.path) {
+                // A rule edits the page the marker lands in.
+                *planned_on = Arc::clone(&p.candidate.document().raw);
+            }
+        }
         staged
             .commit()
             .map_err(|e| commit_io_to_wire(&e, &p.target))?;
@@ -1237,6 +1250,7 @@ pub fn splice_until(
             &flock,
             &CommitRequest {
                 content_path: args.path.0.clone(),
+                planned_on: Arc::clone(&doc.raw),
                 batch,
                 receipt: receipt_input,
                 actor: args.actor.clone(),
@@ -1255,11 +1269,15 @@ pub fn splice_until(
         let mut entries: Vec<CommitSetEntry> = Vec::with_capacity(1 + mw_entries.len());
         entries.push(CommitSetEntry::Edit {
             content_path: args.path.0.clone(),
+            planned_on: Arc::clone(&doc.raw),
             batch,
         });
-        entries.extend(mw_entries.iter().map(|e| CommitSetEntry::Edit {
-            content_path: e.path.0.clone(),
-            batch: e.batch.clone(),
+        entries.extend(mw_entries.iter().zip(mw_planned_on).map(|(e, planned_on)| {
+            CommitSetEntry::Edit {
+                content_path: e.path.0.clone(),
+                planned_on,
+                batch: e.batch.clone(),
+            }
         }));
         entries.extend(mw.births.iter().map(|(p, c)| CommitSetEntry::Birth {
             content_path: p.0.clone(),
@@ -1921,6 +1939,19 @@ fn read_live_bytes(
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(commit_io_to_wire(&e, path)),
     }
+}
+
+/// Refuse `write_conflict` when the page at `path` is no longer `loaded`.
+fn still_as_loaded(
+    root: &fs::WorkspaceRoot,
+    path: &Path,
+    loaded: &str,
+) -> Result<(), Box<ErrorBody>> {
+    if read_live_bytes(root, path)?.as_deref() == Some(loaded.as_bytes()) {
+        return Ok(());
+    }
+    let conflict = fs::write_conflict(FsPath::new(&path.0));
+    Err(commit_io_to_wire(&conflict, path))
 }
 
 /// Commit a pre-staged primary target plus secondary middleware member edits
@@ -2763,6 +2794,7 @@ pub fn splice_set_with_cache(
         .iter()
         .map(|e| CommitSetEntry::Edit {
             content_path: e.path.0.clone(),
+            planned_on: Arc::clone(&e.doc.raw),
             batch: e.batch.clone(),
         })
         .collect();
@@ -3057,6 +3089,9 @@ pub enum CommitSetEntry {
     /// Splice this member's sealed batch over its read#2 pre-image.
     Edit {
         content_path: String,
+        /// The page's text the batch was planned on. An engine edit is a byte
+        /// span of it, so any other text refuses `write_conflict`.
+        planned_on: Arc<String>,
         batch: model::SpliceRequest,
     },
     /// Birth this member — the destination must be absent at commit.
@@ -3127,10 +3162,11 @@ fn validate_set_entries(
         let (before, sealed, candidate) = match entry {
             CommitSetEntry::Edit {
                 content_path,
+                planned_on,
                 batch,
             } => {
                 let before =
-                    fs::load(root, FsPath::new(content_path)).map_err(CommitSetError::Io)?;
+                    load_planned(root, content_path, planned_on).map_err(CommitSetError::Io)?;
                 let sealed = match model::validate_batch(
                     &before,
                     Some(&model::MerkleRoot(root_before.0.clone())),
@@ -8536,6 +8572,9 @@ fn verdict_to_wire(
 #[derive(Debug, Clone)]
 pub struct CommitRequest {
     pub content_path: String,
+    /// The page's text the batch was planned on. An engine edit is a byte span
+    /// of it, so any other text refuses `write_conflict`.
+    pub planned_on: Arc<String>,
     pub batch: model::SpliceRequest,
     pub receipt: Option<(String, model::ReceiptAppend)>,
     pub actor: Option<String>,
@@ -8578,6 +8617,22 @@ pub enum CommitError {
     Io(std::io::Error),
 }
 
+/// Load the page a batch is about to land on, if it is still the text the
+/// batch was planned on.
+fn load_planned(
+    root: &fs::WorkspaceRoot,
+    path: &str,
+    planned_on: &str,
+) -> std::io::Result<model::Document> {
+    let path = FsPath::new(path);
+    let live = fs::load(root, path)?;
+    if live.raw.as_str() == planned_on {
+        Ok(live)
+    } else {
+        Err(fs::write_conflict(path))
+    }
+}
+
 /// Commit one batch and return its Delta (§7.1: one Delta = one batch = one
 /// root advance). The frame's `seq` comes from the [`crate::seq::SeqSink`],
 /// allocated here — after `root_after` is folded and while the caller's write
@@ -8607,7 +8662,8 @@ fn commit_batch<'s>(
     // to disagree with.
     let root = flock.root();
     // Pre-state: the documents the batch validates against.
-    let before_content = fs::load(root, FsPath::new(&req.content_path)).map_err(CommitError::Io)?;
+    let before_content =
+        load_planned(root, &req.content_path, &req.planned_on).map_err(CommitError::Io)?;
     let before_receipt = match &req.receipt {
         Some((rp, _)) => load_optional(root, rp)?,
         None => None,
