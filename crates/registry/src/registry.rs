@@ -6905,6 +6905,44 @@ mod engine_tests {
         );
     }
 
+    /// A write that lands while a rebuild runs moves the fold past that
+    /// rebuild's key. The snapshot caller still reads the committed
+    /// generation and leaves the rebuild to its owner. A plain caller builds
+    /// its own entry generation.
+    #[test]
+    fn snapshot_leads_no_rebuild_beside_one_at_an_older_fingerprint() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = Arc::new(registry_in(home.path()));
+        let ws = write_ws(home.path(), &[("a.md", "# A\n")]);
+        let ws = workspace::canonicalize(&ws).unwrap();
+        let query = "SELECT path FROM doc ORDER BY path";
+        crate::sql_op::serve_warm(&reg, &ws, query).unwrap();
+        let committed = reg.engine_snapshot(&ws).unwrap();
+        fs::write(ws.join("b.md"), "# B\n").unwrap();
+        let (release, leader) = a_rebuild_parked_before_its_insert(&reg, &ws);
+        fs::write(ws.join("c.md"), "# C\n").unwrap();
+
+        let snapshot = crate::sql_op::serve(&reg, &ws, query, true, &|| false, None);
+        let resident = reg.engine_snapshot(&ws).unwrap();
+        let plain = crate::sql_op::serve(&reg, &ws, query, false, &|| false, None);
+        release.send(()).unwrap();
+        leader.recv_timeout(ANSWERS).unwrap().unwrap();
+
+        let wire::ResponseBody::Sql { rows, state, .. } = snapshot.unwrap() else {
+            panic!()
+        };
+        assert_eq!(rows, vec![vec![serde_json::json!("a.md")]]);
+        assert_eq!(state, "STALE");
+        assert!(
+            Arc::ptr_eq(&committed, &resident),
+            "the snapshot call published a rebuild of its own"
+        );
+        let wire::ResponseBody::Sql { rows, .. } = plain.unwrap() else {
+            panic!()
+        };
+        assert_eq!(rows.len(), 3, "a plain call answers at entry: {rows:?}");
+    }
+
     #[test]
     fn second_warm_at_same_fingerprint_parses_nothing() {
         let home = tempfile::tempdir().unwrap();
