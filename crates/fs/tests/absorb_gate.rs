@@ -272,14 +272,17 @@ fn leaf_delta_names_exactly_the_movers() {
 }
 
 // Compare addresses of the slots themselves. Cloning every Arc into fresh
-// pages would keep the document pointers but move every slot.
-fn shares_page<K: Ord, V>(
+// pages would keep the document pointers but move every slot. One mover
+// detaches its leaf page and at most one sibling, 64 rows each.
+fn shares_pages<K: Ord, V>(
     prior: &model::GenerationMap<K, V>,
     next: &model::GenerationMap<K, V>,
 ) -> bool {
-    prior
+    let moved = next
         .iter()
-        .any(|(key, slot)| next.get(key).is_some_and(|new| std::ptr::eq(slot, new)))
+        .filter(|(key, slot)| !prior.get(key).is_some_and(|old| std::ptr::eq(old, *slot)))
+        .count();
+    moved <= 2 * 64
 }
 
 /// The incremental pass costs the change in the name index too: a content
@@ -346,8 +349,8 @@ fn the_name_index_is_patched_for_movers_only() {
             update.indexed, indexed,
             "{rel}: documents entered the index"
         );
-        assert!(shares_page(&docs, &update.docs), "{rel}: doc pages");
-        assert!(shares_page(&leaves, &update.leaves), "{rel}: leaf pages");
+        assert!(shares_pages(&docs, &update.docs), "{rel}: doc pages");
+        assert!(shares_pages(&leaves, &update.leaves), "{rel}: leaf pages");
         if indexed == 0 && bytes.is_some() {
             assert!(
                 Arc::ptr_eq(&update.index, &index),

@@ -103,24 +103,23 @@ pub(crate) fn adopt(
     fresh: &model::Leaves,
     host: &crate::residency::Host,
 ) -> Option<Adopted> {
-    use fs::SlotMap as _;
     use parse_cache::snapshot::Object;
 
     let (dir, file) = open(cache_root, workspace)?;
     // A non-UTF-8 name is integrity-covered but never parsed or served: its
     // leaf alone is the whole member.
-    let mut leaves = model::Leaves::new();
+    let mut leaves = Vec::with_capacity(fresh.len());
     let mut paths: BTreeMap<[u8; 32], Vec<&str>> = BTreeMap::new();
     for (path, digest) in fresh {
         match path.to_str() {
             Some(name) => paths.entry(*digest).or_default().push(name),
             None => {
-                leaves.insert(path.clone(), *digest);
+                leaves.push((path.clone(), *digest));
             }
         }
     }
     let wanted = paths.keys().copied().collect();
-    let mut slots = Slots::default();
+    let mut slots = Vec::with_capacity(fresh.len());
     let mut unserved = BTreeMap::new();
     let mut index = model::CorpusIndex::new();
     let scanned = parse_cache::snapshot::scan(
@@ -133,13 +132,13 @@ pub(crate) fn adopt(
                     Object::Doc(doc) => {
                         let slot = Slot::publish(doc, &host.controller, &host.store)?;
                         index.insert_ordered(name, doc);
-                        slots.insert((*name).to_owned(), Arc::new(slot));
+                        slots.push(((*name).to_owned(), Arc::new(slot)));
                     }
                     Object::Unserved(why) => {
                         unserved.insert((*name).to_owned(), why.clone());
                     }
                 }
-                leaves.insert(PathBuf::from(*name), *digest);
+                leaves.push((PathBuf::from(*name), *digest));
             }
             Ok(())
         },
@@ -153,10 +152,14 @@ pub(crate) fn adopt(
                 slots.len(),
                 scanned.complete
             );
+            // The snapshot lists its records by digest. Sorted rows build
+            // the ordered maps in one pass (merkle-spec §6.8).
+            slots.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+            leaves.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
             Some(Adopted {
-                slots,
+                slots: slots.into_iter().collect(),
                 unserved,
-                leaves,
+                leaves: leaves.into_iter().collect(),
                 index: Arc::new(index),
                 fingerprint: scanned.fingerprint,
                 complete: scanned.complete,
