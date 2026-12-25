@@ -986,6 +986,42 @@ fn commit_premises(
     Ok((if_root, premises))
 }
 
+/// When a script commit carries `if_root` or any non-file (root/folder/absent-folder)
+/// premise, refresh whole-tree currency UNLOCKED before acquiring `.meridian/write.lock`
+/// so those premises never false-pass on an unvouched or unordered feed while keeping
+/// full-corpus floor sweeps off `.meridian/write.lock`.
+fn refresh_whole_tree_premises(
+    registry: &Registry,
+    ws: &Path,
+    cache: &std::sync::Arc<std::sync::Mutex<fs::DomainCache>>,
+    if_root: Option<&wire::Root>,
+    premises: &[wire_serve::guard::Premise],
+) -> Result<(), CommitLeg> {
+    let needs_whole_tree_currency = if_root.is_some()
+        || premises.iter().any(|p| match &p.scope {
+            None => true,
+            Some(rel) => match std::fs::symlink_metadata(ws.join(rel)) {
+                Ok(meta) => !meta.is_file(),
+                Err(e) => {
+                    e.kind() != std::io::ErrorKind::NotFound
+                        || rel.extension().is_none_or(|ext| ext != "md")
+                }
+            },
+        });
+    if needs_whole_tree_currency
+        && let Err(e) = registry.door_observation(ws, cache, crate::registry::DOOR_COOKIE_TIMEOUT)
+    {
+        return Err(CommitLeg::Refused(Refusal::minted(
+            Recovery::Retry,
+            format!(
+                "whole-tree premise currency pass failed before acquiring write.lock ({e}); \
+                 no bytes landed — retry"
+            ),
+        )));
+    }
+    Ok(())
+}
+
 /// The one guarded splice, issued daemon-side through the same choke-point
 /// every wire splice takes — `Origin::Wire`, the ring advanced on a real
 /// commit (this lane mints Deltas; the CLI put lane's row-12 gap does not
@@ -1036,27 +1072,9 @@ fn commit(
              nothing landed, no fingerprint advanced. retry: re-run the entry",
         ));
     };
-    let needs_whole_tree_currency = if_root.is_some()
-        || premises.iter().any(|p| match &p.scope {
-            None => true,
-            Some(rel) => match std::fs::symlink_metadata(ws.join(rel)) {
-                Ok(meta) => !meta.is_file(),
-                Err(e) => {
-                    e.kind() != std::io::ErrorKind::NotFound
-                        || rel.extension().is_none_or(|ext| ext != "md")
-                }
-            },
-        });
-    if needs_whole_tree_currency
-        && let Err(e) = registry.door_observation(ws, &cache, crate::registry::DOOR_COOKIE_TIMEOUT)
+    if let Err(leg) = refresh_whole_tree_premises(registry, ws, &cache, if_root.as_ref(), &premises)
     {
-        return CommitLeg::Refused(Refusal::minted(
-            Recovery::Retry,
-            format!(
-                "whole-tree premise currency pass failed before acquiring write.lock ({e}); \
-                 no bytes landed — retry"
-            ),
-        ));
+        return leg;
     }
     let plane = crate::ring::DoorPlane::new(registry, &ws_root, &ring, &cache);
     let observe = || plane.observe();
