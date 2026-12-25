@@ -802,7 +802,15 @@ engine-side.
   notes a fresh event loss under the memo lock so no sweep that started before
   the take can absorb it; the first full sweep started after the take observes
   every edit that arrived while the doubt was open and absorbs both losses in
-  one pass.
+  one pass. Likewise, when a cold memo (no observation baseline yet) takes
+  dirty paths, removed prefixes, or an unwatched look while its first unlocked
+  sweep is in flight, it notes a fresh event loss rather than forcing the cold
+  sweep to retry: the first sweep still commits and warms the memo, but guard
+  currency stays untrusted so the next pass runs one warm sweep and absorbs
+  every concurrent change. On a warm memo, comparing an unwatched directory
+  look (`enter_unlisted`) notes that directory as a concurrent prefix for any
+  in-flight unlocked sweep, so a file read by that sweep and deleted before
+  the look is never committed back as trusted.
 - **Idle re-check — suspicious-only, no timer.** Re-checks run only on a named
   doubt — a cause in the ladder above, a failed spot check (vouch failure), a
   cookie timeout, an outside edit of the domain config (§6.7) — and may ride a guard-path touch. Zero background

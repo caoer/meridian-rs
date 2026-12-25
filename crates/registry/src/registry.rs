@@ -13041,4 +13041,232 @@ mod engine_tests {
             .unwrap();
         assert_eq!(lease.document().unwrap().raw.as_str(), "# X D1\n");
     }
+
+    #[test]
+    fn an_edit_taken_while_the_first_sweep_runs_is_not_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("a.md"), "# A v1\n").unwrap();
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        let reg = Arc::new(Registry::new(
+            StateStore::new(dir.path().join("state.json")),
+            dir.path().join("cache"),
+            Vec::new(),
+        ));
+        reg.register(&canonical);
+
+        let (arrived_tx, arrived) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        *reg.pause_in_floor_sweep.lock().unwrap() =
+            Some((canonical.clone(), arrived_tx, release_rx));
+        let (r, w) = (Arc::clone(&reg), canonical.clone());
+        let first =
+            std::thread::spawn(move || r.currency_refresh(&w, DOOR_COOKIE_TIMEOUT).unwrap());
+        arrived.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        fs::write(canonical.join("a.md"), "# A version two\n").unwrap();
+        let feed = reg.live_feed(&canonical).unwrap();
+        assert_eq!(
+            feed.cookie_barrier(&canonical, DOOR_COOKIE_TIMEOUT),
+            feed::CookieOutcome::Seen
+        );
+        drop(reg.domain_cache(&canonical));
+
+        // Multiple concurrent edits during the cold first sweep must not force
+        // the sweep to retry or exhaust MAX_UNLOCKED_SWEEP_ATTEMPTS.
+        for i in 3..=12 {
+            fs::write(canonical.join("a.md"), format!("# A version {i}\n")).unwrap();
+            assert_eq!(
+                feed.cookie_barrier(&canonical, DOOR_COOKIE_TIMEOUT),
+                feed::CookieOutcome::Seen
+            );
+            drop(reg.domain_cache(&canonical));
+        }
+
+        release.send(()).unwrap();
+        let (first_root, _) = first.join().unwrap();
+
+        let disk = ::fs::domain_snapshot(&::fs::WorkspaceRoot(canonical.clone()))
+            .unwrap()
+            .1;
+        assert!(
+            !reg.vouched_quiet(&canonical, &first_root),
+            "a first sweep whose concurrent edit was taken must not vouch its pre-edit root"
+        );
+        let (second_root, vouched_second) = reg
+            .currency_refresh(&canonical, DOOR_COOKIE_TIMEOUT)
+            .unwrap();
+        assert!(
+            !vouched_second,
+            "untrusted cold commit requires one warm sweep"
+        );
+        assert_eq!(
+            second_root, disk,
+            "after the first sweep, the next refresh must serve the new bytes"
+        );
+        let (third_root, vouched_third) = reg
+            .currency_refresh(&canonical, DOOR_COOKIE_TIMEOUT)
+            .unwrap();
+        assert!(
+            vouched_third,
+            "after the single warm sweep, guard currency is trusted"
+        );
+        assert_eq!(third_root, disk);
+    }
+
+    #[test]
+    fn a_directory_moved_out_during_a_sweep_stays_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("a.md"), "# A\n").unwrap();
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        let reg = Arc::new(Registry::new(
+            StateStore::new(dir.path().join("state.json")),
+            dir.path().join("cache"),
+            Vec::new(),
+        ));
+        reg.register(&canonical);
+        reg.currency_refresh(&canonical, DOOR_COOKIE_TIMEOUT)
+            .unwrap();
+        let feed = reg.live_feed(&canonical).unwrap();
+        let seen = || {
+            assert_eq!(
+                feed.cookie_barrier(&canonical, DOOR_COOKIE_TIMEOUT),
+                feed::CookieOutcome::Seen
+            );
+        };
+
+        fs::create_dir(canonical.join("d")).unwrap();
+        fs::write(canonical.join("d/x.md"), "# X\n").unwrap();
+        seen();
+        feed.rescan(feed::RescanCause::MissedEvent);
+
+        let (arrived_tx, arrived) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        *reg.pause_in_floor_sweep.lock().unwrap() =
+            Some((canonical.clone(), arrived_tx, release_rx));
+        let (r, w) = (Arc::clone(&reg), canonical.clone());
+        let sweep =
+            std::thread::spawn(move || r.currency_refresh(&w, DOOR_COOKIE_TIMEOUT).unwrap());
+        arrived.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        fs::rename(canonical.join("d"), dir.path().join("away")).unwrap();
+        seen();
+        drop(reg.domain_cache(&canonical));
+
+        release.send(()).unwrap();
+        sweep.join().unwrap();
+
+        let disk = ::fs::domain_snapshot(&::fs::WorkspaceRoot(canonical.clone()))
+            .unwrap()
+            .1;
+        assert_eq!(
+            reg.currency_refresh(&canonical, DOOR_COOKIE_TIMEOUT)
+                .unwrap()
+                .0,
+            disk,
+            "a directory moved out during an unlocked sweep must not return as trusted"
+        );
+    }
+
+    /// PR 600 retained-leaf round-trip (`D -> D2 -> D`): a leaf retained from
+    /// an aborted first sweep (`scope_seen` still `None`), edited to `D2`
+    /// before the second first sweep reads it, and reverted back to `D` while
+    /// that second first sweep is paused must not commit `D2` as trusted once
+    /// another borrower takes the revert event.
+    #[test]
+    fn a_retained_leaf_round_trip_during_second_first_sweep_is_not_vouched_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        for i in 0..80 {
+            fs::write(ws.join(format!("f{i:03}.md")), format!("# File {i} D\n")).unwrap();
+        }
+        // Settle stamps past a ms-class filesystem granule so retained reads
+        // clear `stable::racy`.
+        std::thread::sleep(Duration::from_millis(30));
+
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        let reg = Arc::new(Registry::new(
+            StateStore::new(dir.path().join("state.json")),
+            dir.path().join("cache"),
+            Vec::new(),
+        ));
+        reg.register(&canonical);
+
+        // Enter cold: live feed armed, no observation baseline yet.
+        let cache = reg.domain_cache(&canonical);
+        let feed = reg.live_feed(&canonical).expect("live feed");
+        let ws_root = ::fs::WorkspaceRoot(canonical.clone());
+        let scope = ::fs::domain::Scope::load(&ws_root).unwrap();
+        let prep = cache.lock().unwrap().prepare_root_sweep(&ws_root, scope);
+
+        // Abort the first sweep mid-way so a settled subset of leaves is
+        // retained without publishing a baseline.
+        let looks = std::sync::atomic::AtomicUsize::new(0);
+        let partial = {
+            let _watch = ::fs::caller::watch_every(Duration::ZERO, move || {
+                (looks.fetch_add(1, Ordering::Relaxed) >= 110).then_some(::fs::caller::Gone::Left)
+            });
+            prep.run_retaining(&ws_root)
+                .unwrap_err()
+                .1
+                .expect("first sweep read members before caller left")
+        };
+        cache.lock().unwrap().retain_unobserved_reads(partial);
+        let retained = cache.lock().unwrap().members_under(Path::new(""));
+        assert!(
+            !retained.is_empty() && retained.len() < 80,
+            "expected partial retained leaves, got {}",
+            retained.len()
+        );
+        let target = retained[0].clone();
+        let orig = fs::read_to_string(canonical.join(&target)).unwrap();
+
+        // Edit the retained leaf `D -> D2` and flush the event before the
+        // second first sweep starts.
+        fs::write(canonical.join(&target), "# Edited D2\n").unwrap();
+        assert_eq!(
+            feed.cookie_barrier(&canonical, DOOR_COOKIE_TIMEOUT),
+            feed::CookieOutcome::Seen
+        );
+        drop(reg.domain_cache(&canonical));
+
+        // Second first sweep reads `D2` and parks before commit.
+        let (arrived_tx, arrived) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        *reg.pause_in_floor_sweep.lock().unwrap() =
+            Some((canonical.clone(), arrived_tx, release_rx));
+        let (r, w) = (Arc::clone(&reg), canonical.clone());
+        let second =
+            std::thread::spawn(move || r.currency_refresh(&w, DOOR_COOKIE_TIMEOUT).unwrap());
+        arrived.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // Revert `D2 -> D` while the sweep is paused and let another borrower
+        // take the event on the cold memo.
+        fs::write(canonical.join(&target), &orig).unwrap();
+        assert_eq!(
+            feed.cookie_barrier(&canonical, DOOR_COOKIE_TIMEOUT),
+            feed::CookieOutcome::Seen
+        );
+        drop(reg.domain_cache(&canonical));
+
+        release.send(()).unwrap();
+        let (committed_root, _) = second.join().unwrap();
+
+        let disk = ::fs::domain_snapshot(&ws_root).unwrap().1;
+        assert!(
+            !reg.vouched_quiet(&canonical, &committed_root),
+            "a second first sweep must not vouch stale D2 after D2 -> D was taken"
+        );
+        assert_eq!(
+            reg.currency_refresh(&canonical, DOOR_COOKIE_TIMEOUT)
+                .unwrap()
+                .0,
+            disk,
+            "next refresh must observe the reverted D bytes"
+        );
+    }
 }
