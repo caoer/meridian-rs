@@ -1212,11 +1212,34 @@ impl LeafSnapshot {
             .collect()
     }
 
+    /// Materialize the UTF-8 `String`-keyed leaf map outside the memo lock.
+    #[must_use]
+    pub fn to_string_leaves(&self) -> BTreeMap<String, [u8; 32]> {
+        self.leaves
+            .iter()
+            .filter_map(|(rel, entry)| rel.to_str().map(|s| (s.to_owned(), entry.digest)))
+            .collect()
+    }
+
     /// Full ordered merge against `prior`, run completely off the memo lock.
     #[must_use]
     pub fn leaf_delta(&self, prior: &model::Leaves) -> Vec<LeafMove> {
         leaf_delta(prior, self.iter_digests())
     }
+}
+
+/// Result of [`DomainCache::root_moves_plan`]: either the exact `O(moved)`
+/// paths whose leaf moved in the memo since `since_root` (each with its
+/// current digest, or `None` if removed), or an `O(1)` [`LeafSnapshot`]
+/// fallback for off-lock full diffing when `since_root` is outside the
+/// retained leaf-change log.
+#[derive(Debug)]
+pub enum RootMovesPlan {
+    /// Computed in `O(moved log corpus)` directly from the leaf-change log.
+    Ready(Vec<LeafMove>),
+    /// Prior root absent from the journal or log evicted past it: release the
+    /// mutex and resolve from the persistent snapshot off-lock.
+    Fallback(LeafSnapshot),
 }
 
 /// Result of [`DomainCache::leaf_delta_plan`]: either the exact `O(moved)`
@@ -2857,6 +2880,37 @@ impl DomainCache {
             return LeafDeltaPlan::Ready(moves);
         }
         LeafDeltaPlan::Fallback(self.leaves_snapshot())
+    }
+
+    /// Derive every member path whose leaf moved in this memo after
+    /// `since_root` (each paired with its current digest, or `None` if
+    /// removed) in `O(moved log corpus)`, or return an `O(1)`
+    /// [`LeafSnapshot`] fallback when `since_root` is outside the retained
+    /// leaf-change log (merkle-spec §6.8).
+    ///
+    /// A path that moved and reverted back to its digest at `since_root` may
+    /// still appear in [`RootMovesPlan::Ready`] with its current digest; the
+    /// caller filters no-op moves against its own baseline.
+    #[must_use]
+    pub fn root_moves_plan(&self, since_root: &model::MerkleRoot) -> RootMovesPlan {
+        if let Some(&since_seq) = self.root_to_leaf_seq.get(&since_root.0)
+            && since_seq >= self.leaf_log_floor
+        {
+            let mut candidates: std::collections::BTreeSet<&PathBuf> =
+                std::collections::BTreeSet::new();
+            for (seq, rel) in self.leaf_log.iter().rev() {
+                if *seq <= since_seq {
+                    break;
+                }
+                candidates.insert(rel);
+            }
+            let moves = candidates
+                .into_iter()
+                .map(|rel| (rel.clone(), self.leaves.get(rel).map(|s| s.digest)))
+                .collect();
+            return RootMovesPlan::Ready(moves);
+        }
+        RootMovesPlan::Fallback(self.leaves_snapshot())
     }
 
     /// The directory listings this memo keeps, for a walk of a plane beside it
@@ -7443,6 +7497,12 @@ impl Watcher {
             }
         }
         PreparedBaseline(cloned)
+    }
+
+    /// Whether a baseline has been primed into this watcher.
+    #[must_use]
+    pub fn is_primed(&self) -> bool {
+        self.baseline.is_some()
     }
 
     /// The digest of a baseline member's retained body, without reading it.
