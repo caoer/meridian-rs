@@ -1462,7 +1462,14 @@ it is `mrd daemon`.
   only while draining its active reads up to `DRAIN_BOUND` so overlapping SQL
   queries cannot livelock, and running `CHECKPOINT` under the SQL memory
   escalation policy without holding non-SQL callers or other workspaces' SQL
-  queries), and then closes currently idle clean sql caches. It then raises
+  queries), and then closes currently idle clean sql caches. If a pre-quiesce
+  `CHECKPOINT` fails (for example under a tight memory limit or full disk),
+  `DuckDB` invalidates the attached database; the resident retires and reopens
+  the cache (replaying the intact WAL so live `sql` calls keep serving if the
+  handover is abandoned and escalated checkpoint retries run on a live
+  attachment) and marks it to close with `PRAGMA disable_checkpoint_on_shutdown`, so a
+  failed checkpoint never refuses the handover and leaves the intact WAL for the
+  successor to replay. It then raises
   `quiesce`: stops accepting and stops reading new request lines; each
   connection parks when its request in flight is answered. A caller in that
   span is held, never refused: a connect waits in the listener's queue and a
@@ -1474,9 +1481,10 @@ it is `mrd daemon`.
   floor walk finish so handover still lands), and push flush; past 5 s the
   resident abandons the try and serves on. Closing open sql caches under
   `quiesce` (`close_clean_sql_stores`) runs only when every open cache is idle
-  and known clean (live, no uncheckpointed writes, empty or absent WAL), so no
-  `DuckDB` checkpoint runs while callers are held. If a cache is still in use
-  or became dirty between preparation and `quiesce`, the resident refuses
+  and either known clean (live, no uncheckpointed writes, empty or absent WAL)
+  or marked checkpoint-failed (closed with `checkpoint_on_shutdown = false`),
+  so no `DuckDB` checkpoint runs while callers are held. If a cache is still in
+  use or became dirty between preparation and `quiesce`, the resident refuses
   (`busy: "a sql cache in use"`), resumes parked callers immediately,
   checkpoints the dirty cache(s) outside `quiesce`, and lets the successor ask
   again.
