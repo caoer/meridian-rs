@@ -100,6 +100,9 @@ pub(crate) use helper::fake;
 /// the correct full re-read instead of holding an unbounded set.
 const DIRTY_CAP: usize = 4096;
 
+/// [`DIRTY_CAP`] as an overflow's source in the log.
+const DIRTY_CAP_SOURCE: &str = "more dirty paths than the set holds";
+
 /// The §6.4 currency-cookie sentinels' directory, workspace-relative: each
 /// barrier writes its own sentinel `<token>-<serial>` here. Dot-prefixed BY
 /// LAW (the standing `wire-contract.md` §12.1 floor): outside the hash
@@ -406,7 +409,20 @@ impl FeedSync {
         match event {
             Ok(event) => {
                 if event.need_rescan() {
-                    self.overflowed(&mut s);
+                    // `vendor/notify` puts a text on a rescan whose events
+                    // were dropped. One without it folded the events under
+                    // its path into itself (macOS alone names a path).
+                    let folded = event.info().is_none()
+                        && !event.paths.is_empty()
+                        && event.paths.iter().all(|path| {
+                            path.strip_prefix(root)
+                                .is_ok_and(|rel| s.rescan_directory(rel, path))
+                        });
+                    if !folded {
+                        self.overflowed(&mut s, event.info().unwrap_or("the watcher's stream"));
+                    } else if s.doubt.is_some() {
+                        self.cookie.notify_all();
+                    }
                     return;
                 }
                 if !relevant(event.kind) {
@@ -558,10 +574,10 @@ impl FeedSync {
     /// The lost events may have carried the cookie directory's or the root's
     /// own removal, so the next barrier re-arms the cookie watch, and the
     /// re-arm asks the kernel whether the root is still watched.
-    fn overflowed(&self, s: &mut FeedState) {
+    fn overflowed(&self, s: &mut FeedState, source: &str) {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         self.cookie_watch_lost.store(true, Ordering::Release);
-        s.collapse(RescanCause::Overflow);
+        s.collapse_from(RescanCause::Overflow, source);
         self.cookie.notify_all();
     }
 
@@ -623,6 +639,9 @@ impl std::fmt::Debug for WorkspaceFeed {
 struct PlaneCache<T> {
     /// Full-tree walks paid over the feed's life.
     walks: u64,
+    /// Directories those walks listed from disk; a walk takes the listing of
+    /// one that has not moved from the md memo (`base-projection.md` §7).
+    listed: u64,
     /// Incremental patches applied over the feed's life (patches that produced
     /// a new snapshot).
     patches: u64,
@@ -645,6 +664,7 @@ impl<T> Default for PlaneCache<T> {
     fn default() -> Self {
         Self {
             walks: 0,
+            listed: 0,
             patches: 0,
             epoch: 0,
             rescan_epoch: 0,
@@ -772,8 +792,10 @@ impl<T> PlaneCache<T> {
         domain: fs::domain::Domain,
         value: Arc<T>,
         complete: bool,
+        listed: u64,
     ) -> Option<KeptPlane<T>> {
         self.walks += 1;
+        self.listed += listed;
         if complete && self.kept.as_ref().is_none_or(|kept| kept.epoch <= epoch) {
             self.dirty.retain(|_, e| *e > epoch);
             self.removed_prefixes.retain(|_, e| *e > epoch);
@@ -866,6 +888,9 @@ struct FeedState {
     /// The out-of-domain link fallback index's kept snapshot, incremental dirty
     /// queue, and counters (`base-projection.md` §7).
     exclusion: PlaneCache<fs::domain::FallbackIndex>,
+    /// The listings of custom-ignored directories from the last exclusion
+    /// walk: the next one's evidence, beside the md memo's own.
+    ignored_listings: Arc<fs::IgnoredListings>,
     /// Doubt collapses over the feed's life (rescan flags, errors, cap,
     /// explicit triggers). Equal to [`Self::rescans_total`] by construction —
     /// asserted apart in the chaos gate so an anonymous doubt path cannot
@@ -926,6 +951,9 @@ pub struct FeedStats {
     pub exclusion_walks: u64,
     /// Incremental exclusion fallback index patches applied (`base-projection.md` §7).
     pub exclusion_patches: u64,
+    /// Directories both planes' full walks listed from disk, as against
+    /// reused after one `stat` (`base-projection.md` §7).
+    pub plane_listings: u64,
 }
 
 /// What a take found pending.
@@ -1681,6 +1709,7 @@ impl WorkspaceFeed {
             base_patches: s.base.patches,
             exclusion_walks: s.exclusion.walks,
             exclusion_patches: s.exclusion.patches,
+            plane_listings: s.base.listed + s.exclusion.listed,
         }
     }
 
@@ -1717,6 +1746,7 @@ impl WorkspaceFeed {
         epoch: u64,
         domain: fs::domain::Domain,
         walk: Arc<fs::base::BaseSnapshot>,
+        listed: u64,
     ) {
         let complete = walk.complete;
         let displaced = self
@@ -1725,7 +1755,7 @@ impl WorkspaceFeed {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .base
-            .commit_full(epoch, domain, walk, complete);
+            .commit_full(epoch, domain, walk, complete, listed);
         drop(displaced);
     }
 
@@ -1784,16 +1814,36 @@ impl WorkspaceFeed {
         epoch: u64,
         domain: fs::domain::Domain,
         index: Arc<fs::domain::FallbackIndex>,
+        ignored: fs::IgnoredListings,
+        listed: u64,
     ) {
         let complete = index.complete();
-        let displaced = self
-            .sync
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .exclusion
-            .commit_full(epoch, domain, index, complete);
+        let ignored = Arc::new(ignored);
+        let displaced = {
+            let mut s = self
+                .sync
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            (
+                s.exclusion
+                    .commit_full(epoch, domain, index, complete, listed),
+                std::mem::replace(&mut s.ignored_listings, ignored),
+            )
+        };
         drop(displaced);
+    }
+
+    /// The custom-ignored directories' listings from the last exclusion walk.
+    pub(crate) fn ignored_listings(&self) -> Arc<fs::IgnoredListings> {
+        Arc::clone(
+            &self
+                .sync
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .ignored_listings,
+        )
     }
 
     /// Record an incremental exclusion fallback patch up to `epoch` under
@@ -1823,16 +1873,19 @@ impl WorkspaceFeed {
     /// them outside the feed lock) so an explicit memory trim releases their
     /// heap bytes.
     pub(crate) fn clear_secondary_caches(&self) {
-        let (old_base, old_exclusion) = {
+        let displaced = {
             let mut s = self
                 .sync
                 .state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            (s.base.take_kept(), s.exclusion.take_kept())
+            (
+                s.base.take_kept(),
+                s.exclusion.take_kept(),
+                std::mem::take(&mut s.ignored_listings),
+            )
         };
-        drop(old_base);
-        drop(old_exclusion);
+        drop(displaced);
     }
 }
 
@@ -1932,20 +1985,7 @@ impl FeedState {
                     {
                         self.exclusion.mark_dirty(rel);
                     }
-                    for child in &entries.md {
-                        self.insert(child);
-                        self.exclusion.mark_dirty(child);
-                    }
-                    for child in &entries.other_files {
-                        if child == Path::new(fs::domain::CONFIG_FILE_NAME) {
-                            self.collapse(RescanCause::DomainConfig);
-                            return;
-                        }
-                        if is_base_candidate(child) {
-                            self.base.mark_dirty(child);
-                        }
-                        self.exclusion.mark_dirty(child);
-                    }
+                    self.admit_enumerated(&entries);
                     return;
                 }
                 Err(detail) => {
@@ -1973,6 +2013,45 @@ impl FeedState {
             );
             self.collapse(RescanCause::MissedEvent);
         }
+    }
+
+    /// Every file an enumeration named, dirty on each plane it can move.
+    fn admit_enumerated(&mut self, entries: &NewDirEntries) {
+        for child in &entries.md {
+            self.insert(child);
+            self.exclusion.mark_dirty(child);
+        }
+        for child in &entries.other_files {
+            if child == Path::new(fs::domain::CONFIG_FILE_NAME) {
+                self.collapse(RescanCause::DomainConfig);
+                return;
+            }
+            if is_base_candidate(child) {
+                self.base.mark_dirty(child);
+            }
+            self.exclusion.mark_dirty(child);
+        }
+    }
+
+    /// Anything under the directory `rel` may have moved, and nothing outside
+    /// it (merkle-spec §6.4 ladder): its cached members are re-verified as a
+    /// departed prefix's are, and its entries enumerated as a new
+    /// directory's. `false`: that does not cover it, and the caller collapses.
+    fn rescan_directory(&mut self, rel: &Path, abs: &Path) -> bool {
+        if rel.as_os_str().is_empty() {
+            return false;
+        }
+        if !hideable_prefix(rel) {
+            return true; // no member can lie under it
+        }
+        let Ok(entries) = enumerate_new_directory(rel, abs) else {
+            return false;
+        };
+        self.insert_removed_prefix(rel);
+        self.base.mark_removed_prefix(rel);
+        self.exclusion.mark_removed_prefix(rel);
+        self.admit_enumerated(&entries);
+        true
     }
 
     fn admit_non_dir_planes(&mut self, rel: &Path, kind: EventKind, disk: DiskState) {
@@ -2070,7 +2149,7 @@ impl FeedState {
         }
         self.dirty.insert(rel.to_path_buf());
         if self.dirty.len() + self.removed_prefixes.len() > DIRTY_CAP {
-            self.collapse(RescanCause::Overflow);
+            self.collapse_from(RescanCause::Overflow, DIRTY_CAP_SOURCE);
         }
     }
 
@@ -2087,7 +2166,7 @@ impl FeedState {
         }
         self.removed_prefixes.insert(rel.to_path_buf());
         if self.dirty.len() + self.removed_prefixes.len() > DIRTY_CAP {
-            self.collapse(RescanCause::Overflow);
+            self.collapse_from(RescanCause::Overflow, DIRTY_CAP_SOURCE);
         }
     }
 
@@ -2096,6 +2175,12 @@ impl FeedState {
     /// is untrusted until a full observation re-baselines — merkle-spec
     /// §6.2 row 6). A cause landing on an open doubt keeps the higher rung.
     fn collapse(&mut self, cause: RescanCause) {
+        self.collapse_from(cause, "");
+    }
+
+    /// [`Self::collapse`], the log line also naming what lost the events:
+    /// one cause can have several sources.
+    fn collapse_from(&mut self, cause: RescanCause, source: &str) {
         self.doubt = Some(match self.doubt {
             Some(open) if open.rung() >= cause.rung() => open,
             _ => cause,
@@ -2110,7 +2195,11 @@ impl FeedState {
             self.rescans.remove(0);
         }
         self.rescans.push(cause);
-        self.feed.note_loss(cause.name());
+        if source.is_empty() {
+            self.feed.note_loss(cause.name());
+        } else {
+            self.feed.note_loss(&format!("{}: {source}", cause.name()));
+        }
     }
 }
 
@@ -2888,7 +2977,7 @@ mod tests {
         let mut s = FeedState::default();
 
         s.base
-            .commit_full(0, domain.clone(), snapshot(false), false);
+            .commit_full(0, domain.clone(), snapshot(false), false, 0);
         assert!(
             s.base.kept_exact(&domain).is_none(),
             "an incomplete walk is never kept: its gaps may be transient"
@@ -2896,7 +2985,7 @@ mod tests {
 
         let complete = snapshot(true);
         s.base
-            .commit_full(0, domain.clone(), Arc::clone(&complete), true);
+            .commit_full(0, domain.clone(), Arc::clone(&complete), true, 0);
         let kept = s.base.kept_exact(&domain).expect("a complete walk is kept");
         assert!(Arc::ptr_eq(&kept, &complete));
         assert_eq!(s.base.walks, 2, "both walks were paid");
@@ -2915,8 +3004,9 @@ mod tests {
         let newer = snapshot(true);
         let epoch = s.base.epoch;
         s.base
-            .commit_full(epoch, domain.clone(), Arc::clone(&newer), true);
-        s.base.commit_full(0, domain.clone(), snapshot(true), true);
+            .commit_full(epoch, domain.clone(), Arc::clone(&newer), true, 0);
+        s.base
+            .commit_full(0, domain.clone(), snapshot(true), true, 0);
         let kept = s
             .base
             .kept_exact(&domain)
@@ -3871,7 +3961,7 @@ mod tests {
 
         {
             let mut s = feed.sync.state.lock().unwrap();
-            feed.sync.overflowed(&mut s);
+            feed.sync.overflowed(&mut s, "test");
         }
         assert_eq!(feed.take(), Pending::All(RescanCause::Overflow));
         assert_eq!(
@@ -3884,6 +3974,63 @@ mod tests {
             feed.rescan_record(),
             vec![RescanCause::Overflow, RescanCause::MissedEvent]
         );
+    }
+
+    /// Merkle-spec §6.4 ladder: a rescan that names a directory re-verifies
+    /// that directory's members on every plane and leaves the rest trusted; a
+    /// rescan of the root, one above it, and one whose events were dropped
+    /// are the overflow.
+    #[test]
+    fn a_rescan_that_names_a_directory_touches_only_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("a/deep")).unwrap();
+        for file in ["a/deep/m.md", "a/deep/v.base", "top.md"] {
+            std::fs::write(root.join(file), "x\n").unwrap();
+        }
+        let rescan = |path: PathBuf, info: Option<&str>| {
+            // A state of its own, so no kernel event is beside the rescan.
+            let feed = WorkspaceFeed::start(&root, fs::stable::FeedGen::default()).unwrap();
+            *feed.sync.state.lock().unwrap() = FeedState::default();
+            let mut event = notify::Event::new(EventKind::Other)
+                .set_flag(notify::event::Flag::Rescan)
+                .add_path(path);
+            if let Some(info) = info {
+                event = event.set_info(info);
+            }
+            feed.sync.handle_notify_event(&root, "none-", Ok(event));
+            let planes = {
+                let s = feed.sync.state.lock().unwrap();
+                (
+                    s.base.dirty.contains_key(Path::new("a/deep/v.base")),
+                    s.exclusion.removed_prefixes.contains_key(Path::new("a")),
+                    s.base.rescan_epoch,
+                )
+            };
+            (feed.take(), planes)
+        };
+        assert_eq!(
+            rescan(root.join("a"), None),
+            (
+                Pending::Updates {
+                    paths: vec![PathBuf::from("a/deep/m.md")],
+                    removed_prefixes: vec![PathBuf::from("a")],
+                },
+                (true, true, 0)
+            )
+        );
+        assert_eq!(rescan(root.join(".git/x"), None).0, Pending::Clean);
+        for (path, info) in [
+            (root.clone(), None),
+            (PathBuf::from("/"), None),
+            (root.join("a"), Some("rescan: kernel dropped")),
+        ] {
+            assert_eq!(
+                rescan(path, info).0,
+                Pending::All(RescanCause::Overflow),
+                "{info:?}"
+            );
+        }
     }
 
     /// A root replaced after its watch arms and before the cookie watch does
