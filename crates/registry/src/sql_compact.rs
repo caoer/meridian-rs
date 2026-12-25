@@ -964,7 +964,8 @@ pub(crate) fn compact(registry: &Registry, ws: &Path) -> Result<Compacted, Stopp
         .map_err(|e| Stopped::Failed(format!("cannot make {}: {e}", dir.display())))?;
     let file = dir.join(view::store::SQL_CACHE_FILENAME);
     let started = Instant::now();
-    let swapped = build(registry, ws, &file).and_then(|()| swap(registry, ws, &file));
+    let swapped =
+        build(registry, ws, &file).and_then(|built_sample| swap(registry, ws, &file, built_sample));
     let _ = std::fs::remove_dir_all(&dir);
     crate::trim_allocator_throttled();
     let swap_took = swapped?;
@@ -989,7 +990,11 @@ fn still_served(registry: &Registry, ws: &Path) -> Result<Arc<WorkspaceEngine>, 
 }
 
 /// Cold-build `file` at the newest generation, then catch up, then close it.
-fn build(registry: &Registry, ws: &Path, file: &Path) -> Result<(), Stopped> {
+fn build(
+    registry: &Registry,
+    ws: &Path,
+    file: &Path,
+) -> Result<Option<(String, crate::engine::SampleStamp)>, Stopped> {
     let steady_limit = registry.sql_cache_limit();
     let build_limit = compact_memory_limit(steady_limit);
     let build_cap = compact_append_cap(steady_limit, build_limit);
@@ -1000,17 +1005,17 @@ fn build(registry: &Registry, ws: &Path, file: &Path) -> Result<(), Stopped> {
     if let Some(hook) = ON_COMPACT_STORE_OPEN.take() {
         hook(&built);
     }
-    let mut at = None;
+    let mut at: Option<(String, crate::engine::SampleStamp)> = None;
     for _ in 0..=CATCH_UP {
         let engine = still_served(registry, ws)?;
-        if at.as_deref() == Some(engine.at_fingerprint.0.as_str()) {
+        if at.as_ref().map(|(fp, _)| fp.as_str()) == Some(engine.at_fingerprint.0.as_str()) {
             break;
         }
         crate::sql_op::with_appender_for_compact(registry, ws, &engine, |append, _| {
             crate::sql_op::append_escalating_capped(registry, &mut built, build_cap, append)
         })
         .map_err(|e| Stopped::Failed(format!("the rebuild's append failed: {}", describe(&e))))?;
-        at = Some(engine.at_fingerprint.0.clone());
+        at = Some((engine.at_fingerprint.0.clone(), engine.sample_stamp()));
         #[cfg(test)]
         if let Some(hook) = AFTER_COLD_BUILD.take() {
             hook().map_err(Stopped::Failed)?;
@@ -1034,7 +1039,7 @@ fn build(registry: &Registry, ws: &Path, file: &Path) -> Result<(), Stopped> {
     let pinned = built
         .pin()
         .map_err(|e| Stopped::Failed(format!("cannot verify the rebuild's pin: {e}")))?;
-    if pinned.as_ref().map(|p| p.fingerprint.as_str()) != at.as_deref() {
+    if pinned.as_ref().map(|p| p.fingerprint.as_str()) != at.as_ref().map(|(fp, _)| fp.as_str()) {
         return Err(Stopped::Failed(
             "the rebuild file lost its pin before swap".to_owned(),
         ));
@@ -1045,7 +1050,7 @@ fn build(registry: &Registry, ws: &Path, file: &Path) -> Result<(), Stopped> {
             "the rebuild file did not close cleanly".to_owned(),
         ));
     }
-    Ok(())
+    Ok(at)
 }
 
 /// Swap `file` in for the handle open now, opening the cache if a
@@ -1055,7 +1060,12 @@ fn build(registry: &Registry, ws: &Path, file: &Path) -> Result<(), Stopped> {
 /// rename and reopen run under the handle map's lock as well, so the handle
 /// cannot be replaced, nor the file opened a second time, in between. Returns
 /// how long the swap itself took.
-fn swap(registry: &Registry, ws: &Path, file: &Path) -> Result<Duration, Stopped> {
+fn swap(
+    registry: &Registry,
+    ws: &Path,
+    file: &Path,
+    built_sample: Option<(String, crate::engine::SampleStamp)>,
+) -> Result<Duration, Stopped> {
     let give_up = Instant::now() + SWAP_GIVE_UP;
     loop {
         still_served(registry, ws)?;
@@ -1065,7 +1075,13 @@ fn swap(registry: &Registry, ws: &Path, file: &Path) -> Result<Duration, Stopped
         let mut store = live.lock().unwrap_or_else(PoisonError::into_inner);
         if store.wait_for_reads(SWAP_WAIT) {
             let started = Instant::now();
-            return match registry.while_open_sql_store(ws, &live, || store.swap_in(file)) {
+            return match registry.while_open_sql_store(ws, &live, || {
+                store.swap_in(file)?;
+                if let Some((fp, sample)) = &built_sample {
+                    registry.record_snapshot_sample_under_sql_stores_lock(ws, fp, *sample);
+                }
+                Ok::<(), view::ViewError>(())
+            }) {
                 None => Err(Stopped::Gone("the sql cache closed as the swap began")),
                 Some(Err(e)) => Err(Stopped::Failed(format!("the swap failed: {e}"))),
                 Some(Ok(())) => Ok(started.elapsed()),
