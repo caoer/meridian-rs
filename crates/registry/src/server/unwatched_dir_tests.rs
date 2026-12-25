@@ -337,26 +337,60 @@ fn in_a_queue_overflow(b: &Bench, lost: impl FnOnce(&Path)) {
         .trim()
         .parse()
         .unwrap();
-    // Hold the watcher on one sighting while the queue fills behind it.
+    while_the_watcher_waits(b, |ws| {
+        // Two files in turn, so the kernel merges no two events.
+        let mut files =
+            ["a/f.txt", "a/g.txt"].map(|rel| std::fs::File::create(ws.join(rel)).unwrap());
+        for n in 0..=slots {
+            files[n % 2].write_all(b"x").unwrap();
+        }
+        lost(ws);
+    });
+    until("the overflow", || {
+        let marked = b.feed.rescan_record();
+        marked.contains(&crate::feed::RescanCause::Overflow)
+    });
+}
+
+/// Hold the watcher on one sighting while `unread` runs, so its events wait
+/// in the kernel's queue together.
+fn while_the_watcher_waits(b: &Bench, unread: impl FnOnce(&Path)) {
     let (sighted, resume) = b.feed.park_after_sightings();
     let feed = Arc::clone(&b.feed);
     let ws = b.ws.clone();
     let parked = std::thread::spawn(move || feed.cookie_barrier(&ws, Duration::from_secs(60)));
     sighted.recv().unwrap();
-    // Two files in turn, so the kernel merges no two events.
-    let mut files =
-        ["a/f.txt", "a/g.txt"].map(|rel| std::fs::File::create(b.ws.join(rel)).unwrap());
-    for n in 0..=slots {
-        files[n % 2].write_all(b"x").unwrap();
-    }
-    lost(&b.ws);
+    unread(&b.ws);
     drop(resume);
     drop(sighted);
     parked.join().unwrap();
-    until("the overflow", || {
-        let marked = b.feed.rescan_record();
-        marked.contains(&crate::feed::RescanCause::Overflow)
+}
+
+/// A directory replaced by a link to a watched one before its create is read:
+/// the link must not take that directory's watch.
+#[test]
+fn a_link_in_place_of_a_new_directory_takes_no_watch() {
+    let mut b = bench();
+    b.feed.set_fail_adds_max_watches(false);
+    b.feed.set_rearm_every(Duration::ZERO);
+    std::fs::create_dir_all(b.ws.join("real/sub")).unwrap();
+    write(&b.ws, "real/sub/x.md", "# T\n\nversion one\n");
+    until("every directory to be watched", || {
+        b.conn.world();
+        b.feed.incomplete_watch_count() == 0
     });
+    while_the_watcher_waits(&b, |ws| {
+        std::fs::create_dir(ws.join("d")).unwrap();
+        std::fs::remove_dir(ws.join("d")).unwrap();
+        std::os::unix::fs::symlink("real", ws.join("d")).unwrap();
+    });
+    b.conn.world();
+    for body in ["version two", "version three"] {
+        let before = b.conn.world();
+        write(&b.ws, "real/sub/x.md", &format!("# T\n\n{body}\n"));
+        assert_ne!(b.conn.world(), before, "{body} moves the world");
+    }
+    b.server.shutdown();
 }
 
 /// The queue overflows and loses `lost`, and the walk that follows meets the

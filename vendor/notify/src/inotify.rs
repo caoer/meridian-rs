@@ -893,6 +893,16 @@ impl EventLoop {
     where
         F: FnMut(&Path, usize),
     {
+        // meridian-rs patch: a directory an event named can be a symlink by
+        // now. Its target is watched under its own path, and a second arm
+        // through the link would take that watch's descriptor and report its
+        // events under the link.
+        let through_links = watch_self || self.follow_links;
+        if !through_links
+            && std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink())
+        {
+            return Ok(());
+        }
         let root_is_dir = match metadata(&path) {
             Ok(meta) => meta.is_dir(),
             Err(e) => {
@@ -934,6 +944,7 @@ impl EventLoop {
         let first_arm = watch_self;
         let mut walk = WalkDir::new(path)
             .follow_links(self.follow_links)
+            .follow_root_links(through_links)
             .into_iter()
             .filter_entry(move |e| {
                 !skip_dot_dirs
@@ -1165,6 +1176,11 @@ impl EventLoop {
             | WatchMask::MODIFY
             | WatchMask::MOVED_FROM
             | WatchMask::MOVED_TO;
+
+        // meridian-rs patch: see `through_links` in `add_watch_entries`.
+        if !watch_self && !self.follow_links {
+            watchmask.insert(WatchMask::DONT_FOLLOW);
+        }
 
         if watch_self {
             watchmask.insert(WatchMask::DELETE_SELF);
