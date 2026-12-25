@@ -591,16 +591,19 @@ fn parse_sql_compaction(raw: &std::ffi::OsStr) -> io::Result<Option<u64>> {
 /// no host, whatever [`MAX_RESIDENT_BYTES_ENV`] says.
 pub const RESIDENCY_HOST_BYTES_ENV: &str = "MRD_RESIDENCY_HOST_BYTES";
 
+/// The ceiling of [`default_residency_host_bytes`] (merkle-spec §6.4).
+const DEFAULT_RESIDENCY_HOST_MAX: u64 = 16 << 30;
+
 /// The residency host budget of a daemon whose [`RESIDENCY_HOST_BYTES_ENV`]
-/// is unset (merkle-spec §6.4): the machine's physical memory, the same B the
-/// SQL policy takes without a host, so the default body cap bounds cached
-/// bodies instead of the eager engine keeping every member's parse resident.
+/// is unset (merkle-spec §6.4): the machine's physical memory, at most
+/// 16 GiB. The default body cap and the SQL pool are
+/// fractions of it, so the ceiling bounds both on a large machine.
 /// `0` (no host) where physical memory cannot be read.
 #[must_use]
 pub fn default_residency_host_bytes() -> u64 {
     crate::residency::physical_memory()
         .and_then(|bytes| u64::try_from(bytes).ok())
-        .unwrap_or(0)
+        .map_or(0, |bytes| bytes.min(DEFAULT_RESIDENCY_HOST_MAX))
 }
 
 /// The environment variable that overrides [`Config::residency_body_cap_bytes`]:
@@ -657,7 +660,7 @@ fn parse_residency_host_bytes(raw: &std::ffi::OsStr) -> io::Result<u64> {
                 io::ErrorKind::InvalidInput,
                 format!(
                     "{RESIDENCY_HOST_BYTES_ENV} must be a whole number of allocated bytes \
-                     (0 installs no residency host; unset sizes it to physical memory), \
+                     (0 installs no residency host; unset sizes it to physical memory, at most 16 GiB), \
                      got {raw:?}"
                 ),
             )
