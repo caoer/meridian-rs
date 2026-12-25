@@ -215,9 +215,14 @@ fn a_kept_plane_drops_a_file_no_look_ever_listed() {
     assert!(bases.members.iter().any(|m| m.path == "late/v.base"));
     assert!(excluded.contains_path(Path::new("late/n.txt")));
     b.feed
-        .commit_base_full(b.feed.base_epoch(), domain.clone(), Arc::new(bases));
-    b.feed
-        .commit_exclusion_full(b.feed.exclusion_epoch(), domain.clone(), Arc::new(excluded));
+        .commit_base_full(b.feed.base_epoch(), domain.clone(), Arc::new(bases), 0);
+    b.feed.commit_exclusion_full(
+        b.feed.exclusion_epoch(),
+        domain.clone(),
+        Arc::new(excluded),
+        fs::IgnoredListings::default(),
+        0,
+    );
     std::fs::remove_file(b.ws.join("late/v.base")).unwrap();
     std::fs::remove_file(b.ws.join("late/n.txt")).unwrap();
     look();
