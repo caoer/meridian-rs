@@ -5,7 +5,7 @@
 //!
 //! The old shape — sink allocates inside the flock, the caller advances the
 //! ring after the choke-point returns — left a window in which the detector
-//! takes the flock, finds `ring.tip_root() != disk_root`, and emits an
+//! takes the flock, finds the disk past the root last told, and emits an
 //! EXTERNAL frame (`actor`/`now` absent, §7.1) for the same disk movement:
 //! one change delivered twice, the second telling actor-absent. The run
 //! plane never had the window (`delta_sink.rs` advances inside the
@@ -42,8 +42,8 @@ fn workspace(tmp: &std::path::Path, files: &[(&str, &str)]) -> std::path::PathBu
 /// The worst-case interleaving of the old race, simulated at its exact seam:
 /// the detector runs a full cycle at the first instant the flock is free
 /// after a splice. Under the fixed shape the frame already landed inside the
-/// flock, so the cycle finds `tip_root == disk_root` and syncs silently (the
-/// internal-commit arm). Under the old shape the writer's frame was still in
+/// flock and moved the root last told with it, so the cycle finds nothing to
+/// tell. Under the old shape the writer's frame was still in
 /// the caller's hands at that instant, and the cycle re-told the change as
 /// external.
 #[test]
@@ -101,7 +101,7 @@ fn a_detect_cycle_racing_a_splice_re_tells_nothing() {
     assert_eq!(on_ring[0].delta.seq, frame.delta.seq);
 
     // The racing detector: a full cycle now (`prime` runs the same cycle as
-    // `detect`, cadence ignored). tip_root == disk_root ⇒ silent sync.
+    // `detect`, cadence ignored). The disk is at the root last told ⇒ quiet.
     ring.prime(&ws_root, &reg).expect("racing cycle");
     let drained = ring.frames_after(0);
     assert_eq!(
