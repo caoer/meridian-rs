@@ -26,6 +26,7 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use wire::{ErrorBody, ErrorCode, ResponseBody, Root};
 use wire_serve::write::{
@@ -34,10 +35,10 @@ use wire_serve::write::{
 };
 
 use crate::engine::WorkspaceEngine;
-use crate::registry::{DOOR_COOKIE_TIMEOUT, Registry};
+use crate::registry::{COLD_BUILD_WAIT, DOOR_COOKIE_TIMEOUT, Registry};
 #[cfg(test)]
 use crate::server::write_door_memo;
-use crate::server::{cold_gate_wire, warm_err_to_wire, write_door_pair};
+use crate::server::{warm_err_to_wire, write_door_pair};
 
 /// Bounded outer warm-and-verify attempts when concurrent writers continuously
 /// trigger resolution-affecting, domain-config, unvouched-feed, or bulk
@@ -74,27 +75,96 @@ struct VerifyCtx<'a> {
 
 /// Serve wire `Op::Remove` through the resident daemon without holding
 /// `.meridian/write.lock` across a full-corpus read or parse.
+#[cfg(test)]
 pub(crate) fn serve(
     registry: &Registry,
     ws: &Path,
     args: &RemoveArgs,
 ) -> Result<ResponseBody, Box<ErrorBody>> {
-    serve_inner(registry, ws, args, |_, _| {})
+    serve_until(registry, ws, args, None)
 }
 
+/// As [`serve`], bounding the entire admission (cold gate, warm, memo borrow,
+/// observation, and in-hold check before unlink) to `deadline`.
+pub(crate) fn serve_until(
+    registry: &Registry,
+    ws: &Path,
+    args: &RemoveArgs,
+    deadline: Option<Instant>,
+) -> Result<ResponseBody, Box<ErrorBody>> {
+    serve_inner_until(registry, ws, args, deadline, |_, _| {})
+}
+
+fn remove_deadline_refusal() -> Box<ErrorBody> {
+    let mut busy = ErrorBody::new(ErrorCode::WorkspaceBusy);
+    busy.message =
+        Some("remove deadline elapsed before commit — nothing was removed; retry".to_owned());
+    Box::new(busy)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn serve_inner(
     registry: &Registry,
     ws: &Path,
     args: &RemoveArgs,
+    before_lock: impl FnMut(usize, &WorkspaceEngine),
+) -> Result<ResponseBody, Box<ErrorBody>> {
+    serve_inner_until(registry, ws, args, None, before_lock)
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn serve_inner_until(
+    registry: &Registry,
+    ws: &Path,
+    args: &RemoveArgs,
+    deadline: Option<Instant>,
     mut before_lock: impl FnMut(usize, &WorkspaceEngine),
 ) -> Result<ResponseBody, Box<ErrorBody>> {
     let ws_root = fs::WorkspaceRoot(ws.to_path_buf());
     path_confined(&ws_root, &args.path)?;
 
+    let mut look_timed_out = false;
     for attempt in 0..MAX_REMOVE_ATTEMPTS {
-        cold_gate_wire(registry, ws)?;
+        let remaining = || -> Result<Option<Duration>, Box<ErrorBody>> {
+            let Some(end) = deadline else {
+                return Ok(None);
+            };
+            let rem = end.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(remove_deadline_refusal());
+            }
+            Ok(Some(rem))
+        };
+        let cold_wait = remaining()?.map_or(COLD_BUILD_WAIT, |r| COLD_BUILD_WAIT.min(r));
+        match registry
+            .cold_gate_within(ws, cold_wait)
+            .map_err(|e| warm_err_to_wire(&e))?
+        {
+            crate::registry::ColdGate::Serve => {}
+            crate::registry::ColdGate::Warming => {
+                let mut e = ErrorBody::new(ErrorCode::CorpusWarming);
+                e.message = Some(
+                    "the drawer is still warming: this workspace has no resident corpus engine \
+                     yet (cold start), and the whole-corpus rebuild is running in the \
+                     background — transient; the same request serves once the rebuild lands. \
+                     `hello`/`mounts` staying green is config health, not corpus readiness."
+                        .to_owned(),
+                );
+                return Err(Box::new(e));
+            }
+            crate::registry::ColdGate::Failed(cause) => {
+                let mut e = ErrorBody::new(ErrorCode::IoError);
+                e.cause = Some(cause);
+                e.message = Some(
+                    "the background drawer rebuild failed — fix the cause; the next corpus \
+                     read kicks a fresh rebuild"
+                        .to_owned(),
+                );
+                return Err(Box::new(e));
+            }
+        }
         let (_, engine) = registry
-            .warm_generation(ws)
+            .warm_generation_until(ws, deadline)
             .map_err(|e| warm_err_to_wire(&e))?;
         let checked = scan_resident_referrers(&engine, &args.path.0)?;
         let ctx = VerifyCtx {
@@ -104,22 +174,24 @@ fn serve_inner(
         };
         before_lock(attempt, &engine);
 
-        let (ring, cache) = write_door_pair(registry, ws, DOOR_COOKIE_TIMEOUT)?;
+        let entry_wait = remaining()?.map_or(DOOR_COOKIE_TIMEOUT, |r| DOOR_COOKIE_TIMEOUT.min(r));
+        let (ring, cache) = write_door_pair(registry, ws, entry_wait)?;
         let final_attempt = attempt + 1 == MAX_REMOVE_ATTEMPTS;
-        let vouching = !final_attempt && registry.has_ordered_live_feed(ws);
-        let plane = crate::ring::DoorPlane::published(registry, &ws_root, &ring, &cache);
+        let ordered_non_final = !final_attempt && registry.has_ordered_live_feed(ws);
+        let vouching = ordered_non_final && !look_timed_out;
+        let plane =
+            crate::ring::DoorPlane::published(registry, &ws_root, &ring, &cache).until(deadline);
         if vouching {
-            if args.if_root.is_some() {
-                plane
-                    .follow_feed()
-                    .map_err(|e| wire_serve::write::door_memo_refusal(&e))?;
-            }
+            plane
+                .follow_feed()
+                .map_err(|e| wire_serve::write::door_memo_refusal(&e))?;
         } else {
             plane
                 .refreshed()
                 .map_err(|e| wire_serve::write::door_memo_refusal(&e))?;
         }
         let unvouched = Cell::new(false);
+        let saw_look_timeout = Cell::new(false);
         let observe = || {
             observe_for_remove(
                 registry,
@@ -127,8 +199,11 @@ fn serve_inner(
                 &cache,
                 &plane,
                 &unvouched,
+                &saw_look_timeout,
+                ordered_non_final,
                 vouching,
                 final_attempt,
+                deadline,
             )
         };
         let observed_unvouched = || unvouched.get();
@@ -145,7 +220,7 @@ fn serve_inner(
             observed_unvouched: &observed_unvouched,
             verify: &verify,
         };
-        match wire_serve::write::remove_with_guard(
+        match wire_serve::write::remove_with_guard_until(
             &ws_root,
             Some(&plane),
             args,
@@ -157,11 +232,16 @@ fn serve_inner(
                 feed: Some(&plane),
             }),
             Some(&guard),
+            deadline,
         )? {
             RemoveGuardOutcome::Done(out) => {
                 return Ok(wire_serve::write::remove_response(args.path.clone(), &out));
             }
-            RemoveGuardOutcome::DriftRetry => {}
+            RemoveGuardOutcome::DriftRetry => {
+                if saw_look_timeout.get() {
+                    look_timed_out = true;
+                }
+            }
         }
     }
 
@@ -174,49 +254,98 @@ fn serve_inner(
 }
 
 /// Flock-held currency observation for `Op::Remove`:
-/// - Always runs a bounded [`Registry::door_observation_vouched`] capped at
-///   [`crate::ring::DETECT_CADENCE`] under `.meridian/write.lock` (cookie
-///   barrier + `apply_pending`, never a full-corpus floor walk under the lock).
-/// - When `vouching` (ordered live feed, non-final attempt): if the vouch
-///   misses, mark `unvouched = true` and return immediately WITHOUT calling
-///   `plane.chain_head()` so `remove_with_guard` drops `.meridian/write.lock`
-///   at once (`DriftRetry`) and re-warms outside it.
-/// - When `!vouching` (unordered/failed feed, or `final_attempt` so standing
-///   unvouchable states like `COOKIE_HOLDOFF`, `Calibration::Unavailable`, or
-///   blocked `.meridian/cookies` never brick `Op::Remove`): the whole tree was
-///   observed before the flock ([`DoorPlane::refreshed`]). Under the flock,
-///   `door_observation_vouched` still keeps the bounded cookie barrier on
-///   `final_attempt` of a healthy ordered feed, and [`DoorPlane::chain_head`]
-///   settles what the feed delivered since (never walking under the lock). On
-///   non-final `!vouching` attempts, a `WouldBlock` feed-loss refusal maps to
-///   `DriftRetry` rather than aborting attempt 0 as `WorkspaceBusy`. Degraded
-///   window: on `FeedSlot::Failed` or unordered streams where no in-flock
-///   cookie barrier exists, an external link written outside the daemon
-///   between `DoorPlane::refreshed` and lock acquisition is not re-walked
-///   under `.meridian/write.lock`.
+/// - Always runs a bounded [`Registry::door_observation_probe`] capped at
+///   [`crate::ring::DETECT_CADENCE`] (and the remaining remove `deadline`)
+///   under `.meridian/write.lock` (cookie barrier + `apply_pending`, never a
+///   full-corpus floor walk under the lock).
+/// - When `vouching` (ordered live feed, non-final attempt, no prior
+///   `LookTimedOut`): any non-`Vouched` probe (`Unproven` or `LookTimedOut`)
+///   marks `unvouched = true` (and records `saw_look_timeout` on
+///   `LookTimedOut`) and returns immediately WITHOUT calling
+///   `plane.chain_head()` so `remove_with_guard_until` drops
+///   `.meridian/write.lock` at once (`DriftRetry`) and re-warms outside it
+///   (the retry after `LookTimedOut` takes the `!vouching` off-lock
+///   `DoorPlane::refreshed` path instead of repeating another 250 ms vouch).
+/// - When `!vouching` (unordered/failed feed, after a prior `LookTimedOut`, or
+///   `final_attempt` so standing unvouchable states like `COOKIE_HOLDOFF`,
+///   `Calibration::Unavailable`, or blocked `.meridian/cookies` never brick
+///   `Op::Remove`): the whole tree was observed before the flock
+///   ([`DoorPlane::refreshed`], which also binds `guard_feed` via
+///   `follow_feed`). Under the flock, `door_observation_probe` still keeps the
+///   bounded cookie barrier on a healthy ordered feed, and
+///   [`DoorPlane::chain_head`] settles what the feed delivered since via
+///   non-swallowed `apply_pending_if_no_losses_and_lock_memo` (never walking
+///   under the lock). On non-final `!vouching` attempts (with deadline
+///   remaining), a `WouldBlock` feed-loss refusal maps to `DriftRetry` rather
+///   than aborting attempt 0 as `WorkspaceBusy`. Degraded window: on
+///   `FeedSlot::Failed` or unordered streams where no in-flock cookie barrier
+///   exists, an external link written outside the daemon between
+///   `DoorPlane::refreshed` and lock acquisition is not re-walked under
+///   `.meridian/write.lock`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal remove observation seam carrying lock-plane state and admission deadline"
+)]
 fn observe_for_remove(
     registry: &Registry,
     ws: &Path,
     cache: &std::sync::Arc<std::sync::Mutex<fs::DomainCache>>,
     plane: &crate::ring::DoorPlane<'_>,
     unvouched: &Cell<bool>,
+    saw_look_timeout: &Cell<bool>,
+    ordered_non_final: bool,
     vouching: bool,
     final_attempt: bool,
+    deadline: Option<Instant>,
 ) -> std::io::Result<model::MerkleRoot> {
     plane.require_published_pair()?;
-    let vouched = registry
-        .door_observation_vouched(ws, cache, crate::ring::DETECT_CADENCE)
-        .is_some();
-    if vouching && !vouched {
-        unvouched.set(true);
-        return Ok(model::MerkleRoot(String::new()));
+    if deadline.is_some_and(|end| Instant::now() >= end) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "remove deadline elapsed before commit — nothing was removed; retry",
+        ));
+    }
+    let budget = deadline.map_or(crate::ring::DETECT_CADENCE, |end| {
+        crate::ring::DETECT_CADENCE.min(end.saturating_duration_since(Instant::now()))
+    });
+    match registry.door_observation_probe(ws, cache, budget) {
+        crate::registry::VouchedProbe::Vouched(_) => {}
+        crate::registry::VouchedProbe::LookTimedOut => {
+            saw_look_timeout.set(true);
+            if deadline.is_some_and(|end| Instant::now() >= end) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "remove deadline elapsed before commit — nothing was removed; retry",
+                ));
+            }
+            if vouching {
+                unvouched.set(true);
+                return Ok(model::MerkleRoot(String::new()));
+            }
+        }
+        crate::registry::VouchedProbe::Unproven => {
+            if deadline.is_some_and(|end| Instant::now() >= end) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "remove deadline elapsed before commit — nothing was removed; retry",
+                ));
+            }
+            if ordered_non_final {
+                unvouched.set(true);
+                return Ok(model::MerkleRoot(String::new()));
+            }
+        }
     }
     match plane.chain_head() {
         Ok(head) => {
             unvouched.set(false);
             Ok(head)
         }
-        Err(e) if !final_attempt && e.kind() == std::io::ErrorKind::WouldBlock => {
+        Err(e)
+            if !final_attempt
+                && e.kind() == std::io::ErrorKind::WouldBlock
+                && deadline.is_none_or(|end| Instant::now() < end) =>
+        {
             unvouched.set(true);
             Ok(model::MerkleRoot(String::new()))
         }
@@ -794,8 +923,11 @@ mod tests {
             &cache,
             &plane,
             &Cell::new(false),
+            &Cell::new(false),
+            false,
             false,
             true,
+            None,
         )
         .unwrap();
         assert_eq!(sweeps(), walked, "no walk under the flock");
@@ -832,8 +964,19 @@ mod tests {
 
         write_file(&ws, "other.md", "# Other\nNow cites [[target]].\n");
         let unvouched = Cell::new(false);
-        let head =
-            observe_for_remove(&registry, &ws, &cache, &plane, &unvouched, false, true).unwrap();
+        let head = observe_for_remove(
+            &registry,
+            &ws,
+            &cache,
+            &plane,
+            &unvouched,
+            &Cell::new(false),
+            false,
+            false,
+            true,
+            None,
+        )
+        .unwrap();
         assert!(!unvouched.get());
         assert!(
             feed.cookie_written() > cookies_before,
@@ -845,6 +988,53 @@ mod tests {
             "no full-tree walk under the flock"
         );
         assert_eq!(head.0, fs::domain_snapshot(&ws_root).unwrap().1.0);
+    }
+
+    /// PR #576 R5 P1 (`remove_op.rs:180,:323`): on a non-final attempt of an
+    /// ordered live feed after a prior `LookTimedOut` (`vouching = false`,
+    /// `final_attempt = false`), `VouchedProbe::Unproven` must still signal
+    /// `DriftRetry` (`unvouched = true`, empty head) rather than falling
+    /// through to `plane.chain_head()`.
+    #[test]
+    fn non_final_post_look_timeout_unproven_returns_drift_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws_raw = dir.path().join("ws");
+        std::fs::create_dir_all(&ws_raw).unwrap();
+        let ws = workspace::canonicalize(&ws_raw).unwrap();
+        write_file(&ws, "target.md", "# Target\n");
+        write_file(&ws, "other.md", "# Other\n");
+        let registry = resident_registry(&dir.path().join("home"));
+        registry.warm_generation(&ws).unwrap();
+        assert!(registry.has_ordered_live_feed(&ws));
+
+        let ws_root = fs::WorkspaceRoot(ws.clone());
+        let (ring, cache) = write_door_pair(&registry, &ws, DOOR_COOKIE_TIMEOUT).unwrap();
+        let plane = crate::ring::DoorPlane::published(&registry, &ws_root, &ring, &cache);
+        plane.refreshed().unwrap();
+
+        // Force `door_observation_probe` to return `VouchedProbe::Unproven`
+        // with zero pending feed losses (blocking the sentinel directory).
+        let _ = std::fs::remove_dir_all(ws.join(crate::feed::COOKIE_DIR));
+        write_file(&ws, crate::feed::COOKIE_DIR, "");
+
+        let unvouched = Cell::new(false);
+        let head = observe_for_remove(
+            &registry,
+            &ws,
+            &cache,
+            &plane,
+            &unvouched,
+            &Cell::new(false),
+            true,
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(
+            unvouched.get() && head.0.is_empty(),
+            "non-final ordered-feed Unproven after LookTimedOut must DriftRetry, got head={head:?}"
+        );
     }
 
     #[test]

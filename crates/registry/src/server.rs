@@ -3807,10 +3807,11 @@ fn dispatch_read(
             guards,
             fields,
         } => {
-            let deadline = pin.is_none().then(|| Instant::now() + SPLICE_ADMISSION);
+            let deadline = Some(Instant::now() + splice_admission());
             let (if_root, premises) =
                 wire_serve::guard::lower_premises(if_root, scope, &guards)?;
             let ws_root = fs::WorkspaceRoot(ws.to_path_buf());
+            let is_pin = pin.is_some();
             let args = wire_serve::write::SpliceArgs {
                 premises,
                 id,
@@ -3836,14 +3837,20 @@ fn dispatch_read(
             // (`SeqSink::committed`), so no detect cycle can re-tell this
             // write as external between commit and record, and it keeps the
             // watcher baseline at the ring tip (`ring::DoorPlane`).
-            let entry_timeout = deadline.map_or(DOOR_COOKIE_TIMEOUT, |end| {
-                SPLICE_ENTRY_TIMEOUT.min(end.saturating_duration_since(Instant::now()))
+            let entry_cap = if is_pin {
+                DOOR_COOKIE_TIMEOUT
+            } else {
+                SPLICE_ENTRY_TIMEOUT
+            };
+            let entry_timeout = deadline.map_or(entry_cap, |end| {
+                entry_cap.min(end.saturating_duration_since(Instant::now()))
             });
             let (ring, cache) = write_door_pair(registry, ws, entry_timeout)?;
             let plane = crate::ring::DoorPlane::published(registry, &ws_root, &ring, &cache)
                 .until(deadline);
             let observe = || plane.chain_head();
-            let sql_world = crate::mw_sql::ResidentSql::new(registry, ws, &cache);
+            let sql_world =
+                crate::mw_sql::ResidentSql::new(registry, ws, &cache).with_deadline(deadline);
             let out = wire_serve::write::splice_until(
                 &ws_root,
                 Some(&plane),
@@ -3872,6 +3879,7 @@ fn dispatch_read(
             scope,
             guards,
         } if v3 => {
+            let deadline = Some(Instant::now() + splice_admission());
             let (if_root, premises) =
                 wire_serve::guard::lower_premises(if_root, scope, &guards)?;
             let ws_root = fs::WorkspaceRoot(ws.to_path_buf());
@@ -3888,10 +3896,14 @@ fn dispatch_read(
                 force: force.unwrap_or(false),
             };
             // Sink records inside the flock (`SeqSink::committed`) — see `Op::Splice`.
-            let (ring, cache) = write_door_pair(registry, ws, DOOR_COOKIE_TIMEOUT)?;
-            let plane = crate::ring::DoorPlane::published(registry, &ws_root, &ring, &cache);
+            let entry_timeout = deadline.map_or(DOOR_COOKIE_TIMEOUT, |end| {
+                DOOR_COOKIE_TIMEOUT.min(end.saturating_duration_since(Instant::now()))
+            });
+            let (ring, cache) = write_door_pair(registry, ws, entry_timeout)?;
+            let plane = crate::ring::DoorPlane::published(registry, &ws_root, &ring, &cache)
+                .until(deadline);
             let observe = || plane.chain_head();
-            let out = wire_serve::write::splice_set_with_cache(
+            let out = wire_serve::write::splice_set_until(
                 &ws_root,
                 Some(&plane),
                 &args,
@@ -3902,6 +3914,7 @@ fn dispatch_read(
                     sql_world: None,
                     feed: Some(&plane),
                 }),
+                deadline,
             )?;
             Ok(out.body)
         }
@@ -3916,6 +3929,7 @@ fn dispatch_read(
             dry,
             fields,
         } if v3 => {
+            let deadline = Some(Instant::now() + splice_admission());
             let ws_root = fs::WorkspaceRoot(ws.to_path_buf());
             let args = wire_serve::write::CreateArgs {
                 id,
@@ -3932,11 +3946,16 @@ fn dispatch_read(
             };
             // Birth is a root advance — owes the chain a seq. Sink records
             // inside the flock (`SeqSink::committed`) — see `Op::Splice`.
-            let (ring, cache) = write_door_pair(registry, ws, DOOR_COOKIE_TIMEOUT)?;
-            let plane = crate::ring::DoorPlane::published(registry, &ws_root, &ring, &cache);
+            let entry_timeout = deadline.map_or(DOOR_COOKIE_TIMEOUT, |end| {
+                DOOR_COOKIE_TIMEOUT.min(end.saturating_duration_since(Instant::now()))
+            });
+            let (ring, cache) = write_door_pair(registry, ws, entry_timeout)?;
+            let plane = crate::ring::DoorPlane::published(registry, &ws_root, &ring, &cache)
+                .until(deadline);
             let observe = || plane.chain_head();
-            let sql_world = crate::mw_sql::ResidentSql::new(registry, ws, &cache);
-            let out = wire_serve::write::create_with_cache(
+            let sql_world =
+                crate::mw_sql::ResidentSql::new(registry, ws, &cache).with_deadline(deadline);
+            let out = wire_serve::write::create_until(
                 &ws_root,
                 Some(&plane),
                 &args,
@@ -3947,6 +3966,7 @@ fn dispatch_read(
                     sql_world: Some(&sql_world),
                     feed: Some(&plane),
                 }),
+                deadline,
             )?;
             Ok(wire_serve::write::create_response(path, &out))
         }
@@ -3961,6 +3981,7 @@ fn dispatch_read(
             if_root,
             dry,
         } if v3 => {
+            let deadline = Some(Instant::now() + splice_admission());
             let args = wire_serve::write::RemoveArgs {
                 id,
                 path: path.clone(),
@@ -3970,7 +3991,7 @@ fn dispatch_read(
                 if_root,
                 dry: dry.unwrap_or(false),
             };
-            crate::remove_op::serve(registry, ws, &args)
+            crate::remove_op::serve_until(registry, ws, &args, deadline)
         }
         // § A.14 a peer desk's committed bytes, v3-only; numbered on the same
         // ring as `splice`.
@@ -4404,6 +4425,20 @@ fn composed_read_warm(
 /// Leave headroom for the commit and reply under the 10 s request timeout.
 const SPLICE_ADMISSION: Duration = Duration::from_secs(8);
 
+#[cfg(test)]
+thread_local! {
+    static SPLICE_ADMISSION_OVERRIDE: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn splice_admission() -> Duration {
+    #[cfg(test)]
+    if let Some(d) = SPLICE_ADMISSION_OVERRIDE.with(std::cell::Cell::get) {
+        return d;
+    }
+    SPLICE_ADMISSION
+}
+
 /// A put can reach splice while a reader still holds the memo because
 /// `check_write` reads the file directly. Wait before taking the write lock.
 /// With a 10 s client deadline this leaves 2 s for settle and 2 s for work.
@@ -4802,6 +4837,9 @@ mod settle_race_tests;
 
 #[cfg(test)]
 mod caller_leave_tests;
+
+#[cfg(test)]
+mod ctx_sql_busy_deadline_tests;
 
 #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
 mod unwatched_dir_tests;
