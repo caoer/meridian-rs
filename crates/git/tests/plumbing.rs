@@ -1374,12 +1374,41 @@ fn index_blob_oids_reads_staged_oids_and_none_for_untracked_or_removed() {
     git_in(dir.path(), &["rm", "--cached", "-q", "ws/notes/removed.md"]);
 
     let repo = Repo::at(dir.path().join("ws"));
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("a.md", dir.path().join("ws/notes/link.md")).expect("symlink");
+        git_in(dir.path(), &["add", "ws/notes/link.md"]);
+    }
     let got = repo
         .index_blob_oids(&[
             Path::new("notes/a.md"),
+            Path::new("./notes/a.md"),
             Path::new("notes/untracked.md"),
             Path::new("notes/removed.md"),
         ])
         .expect("index_blob_oids");
-    assert_eq!(got, vec![Some(staged_oid), None, None]);
+    assert_eq!(
+        got,
+        vec![Some(staged_oid.clone()), Some(staged_oid), None, None]
+    );
+    #[cfg(unix)]
+    assert_eq!(
+        repo.index_blob_oids(&[Path::new("notes/link.md")])
+            .expect("symlink index_blob_oids"),
+        vec![None]
+    );
+
+    // Past the 64-path narrow threshold: falls back to a single unfiltered
+    // `ls-files --full-name -s -z` and still filters to requested paths.
+    let mut bulk = Vec::new();
+    for i in 0..70 {
+        let rel = format!("notes/bulk-{i:02}.md");
+        write(dir.path(), &format!("ws/{rel}"), &format!("bulk {i}\n"));
+        bulk.push(std::path::PathBuf::from(rel));
+    }
+    git_in(dir.path(), &["add", "ws/notes"]);
+    let refs: Vec<&Path> = bulk.iter().map(std::path::PathBuf::as_path).collect();
+    let bulk_oids = repo.index_blob_oids(&refs).expect("bulk index_blob_oids");
+    assert_eq!(bulk_oids.len(), 70);
+    assert!(bulk_oids.iter().all(Option::is_some));
 }

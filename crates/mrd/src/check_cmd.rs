@@ -210,20 +210,30 @@ pub(crate) fn dispatch(args: &[String]) -> Result<(), Fail> {
         // pin plane (§ A.13) and — when armed queries fire — for the armed queries on
         // the default entry-current `sql` door (§ A.11).
         match (probe, prepared_armed) {
-            (StagedProbe::Settled(interval), None) => {
+            (StagedProbe::Settled(mut interval), None) => {
                 match crate::pins_lane::DaemonSession::connect_if_held(&canonical, &[])? {
                     crate::pins_lane::HeldDaemon::Held(mut session) => {
                         let plane = session.pins(&canonical, parsed.format)?;
                         crate::voice_excluded_note(&plane.excluded);
+                        let stores = mounted_stores(&plane.rows);
                         let worktree = assess_rows(
                             &root,
                             &domain,
                             &plane.rows,
-                            &mounted_stores(&plane.rows),
+                            &stores,
                             &paths,
-                            worktree_live_source(&interval),
+                            check::LiveSource::Worktree,
                         )?;
-                        (interval, worktree, None, None)
+                        let staged = promote_index_orphans(
+                            &root,
+                            &domain,
+                            &plane.rows,
+                            &stores,
+                            &paths,
+                            &mut interval,
+                            &worktree,
+                        )?;
+                        (interval, worktree, staged, None)
                     }
                     held @ (crate::pins_lane::HeldDaemon::NotHeld(_)
                     | crate::pins_lane::HeldDaemon::Unavailable) => {
@@ -242,21 +252,31 @@ pub(crate) fn dispatch(args: &[String]) -> Result<(), Fail> {
                 }
             }
             (
-                StagedProbe::Settled(interval),
+                StagedProbe::Settled(mut interval),
                 Some(crate::check_armed::Prepared::Settled(armed)),
             ) => match crate::pins_lane::DaemonSession::connect_if_held(&canonical, &[])? {
                 crate::pins_lane::HeldDaemon::Held(mut session) => {
                     let plane = session.pins(&canonical, parsed.format)?;
                     crate::voice_excluded_note(&plane.excluded);
+                    let stores = mounted_stores(&plane.rows);
                     let worktree = assess_rows(
                         &root,
                         &domain,
                         &plane.rows,
-                        &mounted_stores(&plane.rows),
+                        &stores,
                         &paths,
-                        worktree_live_source(&interval),
+                        check::LiveSource::Worktree,
                     )?;
-                    (interval, worktree, None, Some(armed))
+                    let staged = promote_index_orphans(
+                        &root,
+                        &domain,
+                        &plane.rows,
+                        &stores,
+                        &paths,
+                        &mut interval,
+                        &worktree,
+                    )?;
+                    (interval, worktree, staged, Some(armed))
                 }
                 held @ (crate::pins_lane::HeldDaemon::NotHeld(_)
                 | crate::pins_lane::HeldDaemon::Unavailable) => {
@@ -274,22 +294,32 @@ pub(crate) fn dispatch(args: &[String]) -> Result<(), Fail> {
                 }
             },
             (
-                StagedProbe::Settled(interval),
+                StagedProbe::Settled(mut interval),
                 Some(crate::check_armed::Prepared::NeedsQueries(pending)),
             ) => match crate::pins_lane::DaemonSession::connect_if_held(&canonical, &["sql"])? {
                 crate::pins_lane::HeldDaemon::Held(mut session) => {
                     let plane = session.pins(&canonical, parsed.format)?;
                     let armed = pending.eval_via_session(session, &canonical, parsed.format)?;
                     crate::voice_excluded_note(&plane.excluded);
+                    let stores = mounted_stores(&plane.rows);
                     let worktree = assess_rows(
                         &root,
                         &domain,
                         &plane.rows,
-                        &mounted_stores(&plane.rows),
+                        &stores,
                         &paths,
-                        worktree_live_source(&interval),
+                        check::LiveSource::Worktree,
                     )?;
-                    (interval, worktree, None, Some(armed))
+                    let staged = promote_index_orphans(
+                        &root,
+                        &domain,
+                        &plane.rows,
+                        &stores,
+                        &paths,
+                        &mut interval,
+                        &worktree,
+                    )?;
+                    (interval, worktree, staged, Some(armed))
                 }
                 held @ (crate::pins_lane::HeldDaemon::NotHeld(_)
                 | crate::pins_lane::HeldDaemon::Unavailable) => {
@@ -1111,7 +1141,7 @@ fn assess_scoped(
         .filter(|rel| domain.contains(Path::new(rel)))
         .cloned()
         .collect();
-    let interval = if staged {
+    let mut interval = if staged {
         match git_status {
             Some(settled) => settled,
             None if diverged_paths.is_empty() => Interval::Coincides,
@@ -1166,13 +1196,14 @@ fn assess_scoped(
         crate::pins_lane::rows(colors)
     };
 
+    let worktree_rows = rows_for(&worktree_docs, &worktree_in_domain);
     let worktree = assess_rows(
         root,
         domain,
-        &rows_for(&worktree_docs, &worktree_in_domain),
+        &worktree_rows,
         &mounted_stores,
         paths,
-        worktree_live_source(&interval),
+        check::LiveSource::Worktree,
     )?;
     let staged = match &interval {
         Interval::Diverges(_) => Some(Assessed {
@@ -1187,6 +1218,15 @@ fn assess_scoped(
             )?
             .report,
         }),
+        Interval::Coincides => promote_index_orphans(
+            root,
+            domain,
+            &worktree_rows,
+            &mounted_stores,
+            paths,
+            &mut interval,
+            &worktree,
+        )?,
         _ => None,
     };
     scoped_phase.stop();
@@ -1760,7 +1800,7 @@ fn assess_in_process(
     // below and the out-of-domain pin holders both read that one list.
     let (worktree_files, worktree_fold, outside) = fs::domain_snapshot_with_excluded(root)
         .map_err(|e| Fail::tool(format!("cannot read the corpus: {e}")))?;
-    let interval = staged_interval(probe, domain, &worktree_files);
+    let mut interval = staged_interval(probe, domain, &worktree_files);
 
     // The corpora are built before the mount table, because they say which roots the
     // table must build; each interval's corpus is built exactly once.
@@ -1813,13 +1853,14 @@ fn assess_in_process(
         colouring.stop();
         crate::pins_lane::rows(colors)
     };
+    let worktree_rows = rows_of(&worktree_docs);
     let worktree = assess_rows(
         root,
         domain,
-        &rows_of(&worktree_docs),
+        &worktree_rows,
         &mounted,
         paths,
-        worktree_live_source(&interval),
+        check::LiveSource::Worktree,
     )?;
     let staged = match (&interval, &staged_docs) {
         (Interval::Diverges(bytes), Some(docs)) => Some(Assessed {
@@ -1834,6 +1875,15 @@ fn assess_in_process(
             )?
             .report,
         }),
+        (Interval::Coincides, _) => promote_index_orphans(
+            root,
+            domain,
+            &worktree_rows,
+            &mounted,
+            paths,
+            &mut interval,
+            &worktree,
+        )?,
         _ => None,
     };
     // The armed plane over the worktree snapshot.
@@ -1851,17 +1901,62 @@ fn assess_in_process(
     })
 }
 
-/// Live-blob source for the `worktree` pass: when `--staged` / `--commit-gate`
-/// saw no tracked divergence (`Interval::Coincides`), the single pass also
-/// answers for the staged interval, so ambient targets must still be verified
-/// against the git index (catching untracked targets that disk hashing would
-/// pass). Otherwise the worktree pass reads disk.
-fn worktree_live_source(interval: &Interval) -> check::LiveSource {
-    if matches!(interval, Interval::Coincides) {
-        check::LiveSource::Index
-    } else {
-        check::LiveSource::Worktree
+/// When `--staged` / `--commit-gate` observed `Interval::Coincides` (no tracked
+/// path diverged) and the worktree holds non-`HEAD` pinned blobs, check those
+/// blobs against the git index. If index anchoring disagrees with worktree
+/// anchoring (for example, a staged holder pins an untracked target, or an
+/// untracked WIP holder has an orphan on disk that the commit will not carry),
+/// promote `interval` to `Interval::Diverges` and return the index-assessed
+/// report as `staged`, keeping `worktree` truthful to disk and naming `staged`
+/// on the gate.
+fn promote_index_orphans(
+    root: &fs::WorkspaceRoot,
+    domain: &fs::domain::Domain,
+    rows: &[wire::PinRow],
+    mounted: &BTreeMap<addr::MountName, PathBuf>,
+    paths: &[String],
+    interval: &mut Interval,
+    worktree: &Assessed,
+) -> Result<Option<Assessed>, Fail> {
+    if !matches!(interval, Interval::Coincides) {
+        return Ok(None);
     }
+    if worktree.report.pins.pending == 0 && worktree.report.pins.never == 0 {
+        return Ok(None);
+    }
+    let staged = assess_rows(root, domain, rows, mounted, paths, check::LiveSource::Index)?;
+    if staged.report.pins.orphaned == worktree.report.pins.orphaned
+        && staged.report.pins.cannot_ask == worktree.report.pins.cannot_ask
+    {
+        return Ok(None);
+    }
+    let mut diverged: Vec<String> = staged
+        .report
+        .pins
+        .orphaned
+        .iter()
+        .filter(|o| !worktree.report.pins.orphaned.contains(o))
+        .map(|o| format!("{}.md", o.key))
+        .chain(
+            worktree
+                .report
+                .pins
+                .orphaned
+                .iter()
+                .filter(|o| !staged.report.pins.orphaned.contains(o))
+                .map(|o| o.src_path.clone()),
+        )
+        .collect();
+    diverged.sort();
+    diverged.dedup();
+    *interval = Interval::Diverges(StagedBytes {
+        paths: diverged.clone(),
+        files: fs::DomainFiles::default(),
+    });
+    Ok(Some(Assessed {
+        paths: diverged,
+        report: staged.report,
+    }))
 }
 
 /// Assess one interval off its pin rows — the resident daemon's

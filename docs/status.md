@@ -1205,9 +1205,10 @@ On the anchoring plane, `HEAD:<path>` (`git ls-tree -r -z HEAD -- <paths>` when
 small) and live blob checks settle committed and live-matching blobs before any
 history is asked: worktree passes and mounted foreign roots hash files on disk
 (`git hash-object` / unchanged index oids), while staged passes (`--staged` /
-`--commit-gate`, including when tracked paths coincide) check ambient targets
-against their stage-0 git index oid (`git ls-files -s`), so an unstaged disk
-edit neither refuses a staged target nor passes an unstaged or untracked one. A
+`--commit-gate`) check ambient targets of indexed holders against their stage-0
+git index oid (`git ls-files --full-name -s -z`), so an unstaged disk edit
+neither refuses a staged target nor passes an unstaged or untracked one, and
+holders absent from the active `GIT_INDEX_FILE` never gate unrelated commits. A
 blob its live file still hashes to is `pending-anchor`, not `anchored`, also
 where an older commit holds it: neither is a finding, and nothing was asked.
 
@@ -1439,10 +1440,14 @@ Debt never enters the findings verdict and never refuses a write; zero renders
   changed, flagged, untracked — is hashed by one
   `git hash-object --stdin-paths`, each path through its own filters, and a path
   that child cannot take (no file there, a newline in the name) is asked alone,
-  so its finding names why. On the staged interval (`--staged` / `--commit-gate`,
-  including when tracked paths coincide), ambient targets answer from their
-  stage-0 git index entry (`git ls-files --full-name -s -z`), so committing the
-  index anchors a blob if and only if the index carries that blob.
+  so its finding names why. On the staged interval (`--staged` / `--commit-gate`),
+  ambient targets of holders present in the active `GIT_INDEX_FILE` answer from
+  their stage-0 git index entry (`git ls-files --full-name -s -z`, keeping holder
+  and target membership symmetric), so committing the index anchors a blob if and
+  only if the index carries that blob; when tracked paths coincide on disk but
+  index anchoring diverges (e.g. a staged holder pins an untracked target), the
+  check promotes that reading to the `staged` interval rather than mutating the
+  `worktree` report.
 - **The anchoring questions never fetch.** The `HEAD` lookup reads tree objects
   only, and the presence query runs with `GIT_NO_LAZY_FETCH=1`: in a partial
   clone an absent object answers `missing` from the local object database, and

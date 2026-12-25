@@ -1954,8 +1954,8 @@ fn commit_gate_refuses_untracked_target_when_index_coincides() {
         text(&plain)
     );
     for verb in [
-        &["check", "--commit-gate"][..],
-        &["check", "--commit-gate", "--", "notes/a.md"],
+        &["check", "--commit-gate", "--json"][..],
+        &["check", "--commit-gate", "--json", "--", "notes/a.md"],
     ] {
         let out = s.run(verb);
         assert_eq!(
@@ -1963,6 +1963,27 @@ fn commit_gate_refuses_untracked_target_when_index_coincides() {
             Some(1),
             "E3: untracked target must refuse under --commit-gate ({verb:?}): {}",
             text(&out)
+        );
+        let json: Value = serde_json::from_slice(&out.stdout).expect("check --json");
+        assert_eq!(
+            json["pins"]["anchoring"]["orphaned"],
+            serde_json::json!([]),
+            "E3: worktree report stays clean ({verb:?}): {json}"
+        );
+        assert_eq!(
+            json["interval"]["state"], "diverges",
+            "E3: untracked target promotes staged divergence ({verb:?}): {json}"
+        );
+        assert_eq!(
+            json["commit_gate"]["gated_interval"], "staged",
+            "E3: gate names staged interval ({verb:?}): {json}"
+        );
+        assert_eq!(
+            json["interval"]["staged"]["pins"]["anchoring"]["orphaned"]
+                .as_array()
+                .map(Vec::len),
+            Some(1),
+            "E3: orphan belongs to staged report ({verb:?}): {json}"
         );
     }
 
@@ -1980,4 +2001,59 @@ fn commit_gate_refuses_untracked_target_when_index_coincides() {
             text(&out)
         );
     }
+}
+
+#[test]
+fn commit_gate_ignores_untracked_or_omitted_wip_holders() {
+    let s = Sandbox::new();
+    git(&s.ws, &["init", "-q"]);
+    s.write("notes/b.md", "---\ntags: [note]\n---\n\n# b\n");
+    commit_all(&s.ws, "seed");
+
+    // Untracked WIP holder pinning an untracked target must not block an
+    // unrelated commit — neither under Interval::Coincides nor Interval::Diverges.
+    s.write("wip-target.md", "# Target\n\n## Rule\n\nbody\n");
+    s.write("notes/wip.md", "---\ntags: [note]\n---\n\n# wip\n");
+    let pin = s.run(&["pin", "notes/wip.md", "wip-target.md#Target/Rule"]);
+    assert_eq!(pin.status.code(), Some(0), "{}", text(&pin));
+
+    s.write("notes/a.md", "---\ntags: [note]\n---\n\n# a\n\nupdated\n");
+    git(&s.ws, &["add", "notes/a.md"]);
+    common::reap_daemon(&s.home, &s.cache_home);
+
+    let coincides = s.run(&["check", "--commit-gate"]);
+    assert_eq!(
+        coincides.status.code(),
+        Some(0),
+        "untracked WIP holder must not block unrelated commit (coincides): {}",
+        text(&coincides)
+    );
+
+    s.write("notes/b.md", "---\ntags: [note]\n---\n\n# b\n\nunstaged\n");
+    let diverges = s.run(&["check", "--commit-gate"]);
+    assert_eq!(
+        diverges.status.code(),
+        Some(0),
+        "untracked WIP holder must not block unrelated commit (diverges): {}",
+        text(&diverges)
+    );
+
+    // Partial pathspec commit: `notes/wip.md` and `wip-target.md` are staged in
+    // the real index, but a temporary GIT_INDEX_FILE for `git commit -- notes/a.md`
+    // omits both. The gate reading that temporary index must pass.
+    let tmp_idx = s.ws.join(".git/next-index-partial.lock");
+    std::fs::copy(s.ws.join(".git/index"), &tmp_idx).expect("copy index before staging wip");
+    git(&s.ws, &["add", "notes/wip.md", "wip-target.md"]);
+    common::reap_daemon(&s.home, &s.cache_home);
+
+    let partial = s.run_with(
+        &["check", "--commit-gate"],
+        &[("GIT_INDEX_FILE", tmp_idx.to_str().expect("utf-8"))],
+    );
+    assert_eq!(
+        partial.status.code(),
+        Some(0),
+        "partial commit temp index omitting new holder+target must pass: {}",
+        text(&partial)
+    );
 }

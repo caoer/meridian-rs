@@ -46,7 +46,7 @@
 //! # }
 //! ```
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
@@ -913,9 +913,10 @@ impl Repo {
 
     /// The stage-0 index blob oid for each of `paths` (relative to
     /// [`Repo::root`]), or `None` where the index carries no regular blob entry
-    /// (untracked, removed from the index, unmerged, or a gitlink submodule).
-    /// Batched through [`Repo::index_entries`] so a workspace below the
-    /// repository top still resolves its repo-relative index entries.
+    /// (untracked, removed from the index, unmerged, symlink, or a gitlink
+    /// submodule). Batched through [`Repo::index_entries`] so a workspace below
+    /// the repository top still resolves its repo-relative index entries in one
+    /// `git ls-files` call.
     ///
     /// # Errors
     /// As [`Repo::staged_divergence`].
@@ -927,7 +928,7 @@ impl Repo {
         let prefix = self.rev_parse("--show-prefix")?;
         let full: Vec<String> = paths
             .iter()
-            .map(|path| format!("{prefix}{}", self.relative(path).to_string_lossy()))
+            .map(|path| format!("{prefix}{}", normalize_rel_str(self.relative(path))))
             .collect();
         let staged = self.index_entries(&full)?;
         Ok(full
@@ -935,7 +936,7 @@ impl Repo {
             .map(|path| {
                 staged
                     .get(path)
-                    .filter(|entry| !entry.is_repository)
+                    .filter(|entry| entry.is_regular_file)
                     .map(|entry| entry.oid.clone())
             })
             .collect())
@@ -1052,53 +1053,71 @@ impl Repo {
         Ok(out.status.success())
     }
 
-    /// The stage-0 index entries among `paths`, by repo-relative path.
-    /// `:(top,literal)` makes each pathspec repo-root-relative and literal,
-    /// `--full-name` prints repo-relative paths even from a nested root, and
-    /// [`Repo::command`] clears inherited global pathspec variables so
+    /// The stage-0 index entries among `paths`, by repo-relative path, in ONE
+    /// `git ls-files` call. Deduplicates `paths`, narrows by `:(top,literal)`
+    /// pathspecs for small batches (<= 64 unique paths), and runs one
+    /// unfiltered `ls-files --full-name -s -z` filtered in memory for larger
+    /// sets. `--full-name` prints repo-relative paths even from a nested root,
+    /// and [`Repo::command`] clears inherited global pathspec variables so
     /// `:(top,literal)` stays active under `git --literal-pathspecs commit`,
     /// `--glob-pathspecs`, `--noglob-pathspecs`, or `--icase-pathspecs`.
     fn index_entries(&self, paths: &[String]) -> Result<BTreeMap<String, IndexEntry>, GitFail> {
-        let mut out = BTreeMap::new();
-        for chunk in paths.chunks(256) {
-            let mut cmd = self.command();
-            cmd.args(["ls-files", "--full-name", "-s", "-z", "--"]);
-            for path in chunk {
+        let mut wanted: HashSet<&str> = HashSet::new();
+        let mut unique: Vec<&str> = Vec::new();
+        for path in paths {
+            if wanted.insert(path.as_str()) {
+                unique.push(path.as_str());
+            }
+        }
+        if unique.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let narrow = unique.len() <= 64;
+        let mut cmd = self.command();
+        cmd.args(["ls-files", "--full-name", "-s", "-z"]);
+        if narrow {
+            cmd.arg("--");
+            for path in &unique {
                 cmd.arg(format!(":(top,literal){path}"));
             }
-            let stdout = self.run(cmd, "ls-files -s")?;
-            for record in stdout.split(|b| *b == 0) {
-                if record.is_empty() {
-                    continue;
-                }
-                let text = String::from_utf8_lossy(record);
-                // `<mode> SP <oid> SP <stage> TAB <path>`
-                let Some((meta, path)) = text.split_once('\t') else {
-                    continue;
-                };
-                let mut fields = meta.split(' ');
-                let (Some(mode), Some(oid), Some(stage)) =
-                    (fields.next(), fields.next(), fields.next())
-                else {
-                    continue;
-                };
-                if stage != "0" {
-                    continue; // unmerged — see the doc comment on `staged_divergence`
-                }
-                if !is_oid(oid) {
-                    return Err(GitFail::Unexpected {
-                        what: "ls-files -s".to_owned(),
-                        detail: format!("index entry oid is not an object id: {oid:?}"),
-                    });
-                }
-                out.insert(
-                    path.to_owned(),
-                    IndexEntry {
-                        oid: oid.to_ascii_lowercase(),
-                        is_repository: mode == "160000",
-                    },
-                );
+        }
+        let stdout = self.run(cmd, "ls-files -s")?;
+        let mut out = BTreeMap::new();
+        for record in stdout.split(|b| *b == 0) {
+            if record.is_empty() {
+                continue;
             }
+            let text = String::from_utf8_lossy(record);
+            // `<mode> SP <oid> SP <stage> TAB <path>`
+            let Some((meta, path)) = text.split_once('\t') else {
+                continue;
+            };
+            if !narrow && !wanted.contains(path) {
+                continue;
+            }
+            let mut fields = meta.split(' ');
+            let (Some(mode), Some(oid), Some(stage)) =
+                (fields.next(), fields.next(), fields.next())
+            else {
+                continue;
+            };
+            if stage != "0" {
+                continue; // unmerged — see the doc comment on `staged_divergence`
+            }
+            if !is_oid(oid) {
+                return Err(GitFail::Unexpected {
+                    what: "ls-files -s".to_owned(),
+                    detail: format!("index entry oid is not an object id: {oid:?}"),
+                });
+            }
+            out.insert(
+                path.to_owned(),
+                IndexEntry {
+                    oid: oid.to_ascii_lowercase(),
+                    is_repository: mode == "160000",
+                    is_regular_file: mode == "100644" || mode == "100755",
+                },
+            );
         }
         Ok(out)
     }
@@ -1957,6 +1976,8 @@ struct IndexEntry {
     /// Mode `160000`: a submodule or nested checkout. The oid is a commit of
     /// that repository, which this one's object store does not hold.
     is_repository: bool,
+    /// Mode `100644` or `100755`: a regular file blob (not a symlink or gitlink).
+    is_regular_file: bool,
 }
 
 /// State of one path in the git index for the no-op `filter=annex` check.
@@ -1972,6 +1993,13 @@ fn normalize_rel_bytes(rel: &Path) -> &[u8] {
         .unwrap_or(rel)
         .as_os_str()
         .as_encoded_bytes()
+}
+
+fn normalize_rel_str(mut rel: &Path) -> std::borrow::Cow<'_, str> {
+    while let Ok(stripped) = rel.strip_prefix(".") {
+        rel = stripped;
+    }
+    rel.to_string_lossy()
 }
 
 /// Parse `git config --get-regexp` output for the annex bypass gate: returns

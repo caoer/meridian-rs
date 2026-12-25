@@ -572,10 +572,22 @@ fn ask_store(
                 }
             }
             LiveSource::Index => {
-                let indexed = repo.index_blob_oids(&live_files).map_err(asked)?;
-                for (&i, live) in unsettled.iter().zip(indexed) {
-                    live_hashes[i] = Some(match live {
-                        Some(oid) => LiveReading::Oid(oid),
+                // Keep holder and target membership symmetric in the active
+                // GIT_INDEX_FILE in ONE batched `index_blob_oids` call: an
+                // untracked WIP holder (or a newly staged holder omitted from a
+                // `git commit -- <pathspec>` temporary index) is not part of
+                // this commit and must not gate unrelated commits.
+                let mut query_paths: Vec<&Path> = Vec::with_capacity(unsettled.len() * 2);
+                query_paths.extend(&live_files);
+                query_paths.extend(unsettled.iter().map(|&i| Path::new(&objects[i].src_path)));
+                let indexed = repo.index_blob_oids(&query_paths).map_err(asked)?;
+                let (target_oids, holder_oids) = indexed.split_at(unsettled.len());
+                for ((&i, target), holder) in unsettled.iter().zip(target_oids).zip(holder_oids) {
+                    if holder.is_none() {
+                        continue;
+                    }
+                    live_hashes[i] = Some(match target {
+                        Some(oid) => LiveReading::Oid(oid.clone()),
                         None => LiveReading::AbsentFromIndex,
                     });
                 }
@@ -591,11 +603,12 @@ fn ask_store(
     let in_question: Vec<usize> = unsettled
         .into_iter()
         .filter(|&i| {
-            let live_matches = matches!(
-                &live_hashes[i],
-                Some(LiveReading::Oid(oid)) if oid.eq_ignore_ascii_case(&objects[i].blob_sha)
-            );
-            !live_matches && (info[i].is_some() || *partial)
+            let settled_by_live = match &live_hashes[i] {
+                None => true,
+                Some(LiveReading::Oid(oid)) => oid.eq_ignore_ascii_case(&objects[i].blob_sha),
+                Some(LiveReading::AbsentFromIndex | LiveReading::Unhashable(_)) => false,
+            };
+            !settled_by_live && (info[i].is_some() || *partial)
         })
         .collect();
     if !in_question.is_empty() {
