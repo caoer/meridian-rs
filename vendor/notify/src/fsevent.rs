@@ -29,6 +29,14 @@ use std::ptr::{self, NonNull};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+/// Info tag attached to an `ITEM_RENAMED` event when `IS_DIR` is set.
+pub const FSEVENT_DIR_INFO: &str = "fsevent-dir";
+
+/// Info tag attached to an `ITEM_RENAMED` event when `IS_FILE` is set and
+/// `IS_DIR` is not, so callers know a plain file left without spending a
+/// directory-prefix slot.
+pub const FSEVENT_FILE_INFO: &str = "fsevent-file";
+
 bitflags::bitflags! {
   #[repr(C)]
   #[derive(Debug)]
@@ -190,11 +198,17 @@ fn translate_flags(flags: StreamFlags, precise: bool) -> Vec<Event> {
     }
 
     // FSEvents provides no mechanism to associate the old and new sides of a
-    // rename event.
+    // rename event. Carry `IS_DIR` ahead of `IS_FILE` so a coalesced dir+file
+    // event stays directory-shaped while a plain-file rename skips prefix slots.
     if flags.contains(StreamFlags::ITEM_RENAMED) {
-        evs.push(Event::new(EventKind::Modify(ModifyKind::Name(
-            RenameMode::Any,
-        ))));
+        let e = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Any)));
+        evs.push(if flags.contains(StreamFlags::IS_DIR) {
+            e.set_info(FSEVENT_DIR_INFO)
+        } else if flags.contains(StreamFlags::IS_FILE) {
+            e.set_info(FSEVENT_FILE_INFO)
+        } else {
+            e
+        });
     }
 
     // This is only described as "metadata changed", but it may be that it's
@@ -1085,5 +1099,27 @@ mod tests {
         }
         let result = paths.commit();
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn translate_flags_tags_rename_node_kind() {
+        let file_ev = translate_flags(StreamFlags::ITEM_RENAMED | StreamFlags::IS_FILE, true);
+        assert_eq!(file_ev.len(), 1);
+        assert_eq!(file_ev[0].info(), Some(FSEVENT_FILE_INFO));
+
+        let dir_ev = translate_flags(StreamFlags::ITEM_RENAMED | StreamFlags::IS_DIR, true);
+        assert_eq!(dir_ev.len(), 1);
+        assert_eq!(dir_ev[0].info(), Some(FSEVENT_DIR_INFO));
+
+        let both_ev = translate_flags(
+            StreamFlags::ITEM_RENAMED | StreamFlags::IS_DIR | StreamFlags::IS_FILE,
+            true,
+        );
+        assert_eq!(both_ev.len(), 1);
+        assert_eq!(both_ev[0].info(), Some(FSEVENT_DIR_INFO));
+
+        let bare_ev = translate_flags(StreamFlags::ITEM_RENAMED, true);
+        assert_eq!(bare_ev.len(), 1);
+        assert_eq!(bare_ev[0].info(), None);
     }
 }

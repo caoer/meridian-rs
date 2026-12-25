@@ -5637,8 +5637,10 @@ impl Registry {
         self.stream_ordered(Some(&feed)) && !feed.in_cookie_holdoff()
     }
 
-    /// The write door's §6.1 door-entry observation, made inside the door's
-    /// flock on the DOOR'S OWN memo handle (card
+    /// The write door's §6.1 door-entry observation. Its floor walks the
+    /// tree, so every caller makes it before the write flock and takes
+    /// [`Self::door_observation_vouched`] under it. Made on the DOOR'S OWN
+    /// memo handle (card
     /// bug-trusted-overlay-unvouched): §6.4 cookie barrier first,
     /// take-and-apply second, and the overlay serves as `root_before` only
     /// on `Seen` + no doubt collapse + `Trusted` — the same vouch
@@ -5657,8 +5659,8 @@ impl Registry {
     /// **Which arm ran is emitted** on the `MRD_TIMING` lane, as
     /// `phase=door.vouched` / `phase=door.floor.*` — the WRITE plane's own
     /// pair, named apart from `currency.*` because this is a different
-    /// population: one observation per write, inside the D9 flock, against the
-    /// read plane's one per currency pass. Summing the two pairs would answer
+    /// population: one observation per guarded write, against the read plane's
+    /// one per currency pass. Summing the two pairs would answer
     /// no question either of them asks (`docs/run-plane.md` § Timing phases).
     /// The floor names carry their [`FloorTrigger`] and count entries, exactly
     /// as on the read plane.
@@ -5706,9 +5708,7 @@ impl Registry {
         // `Seen` proves every event before the sentinel is delivered, so the
         // apply that follows folds in everything this door must guard
         // against. The wait parks on the feed handle, outside every registry
-        // lock — the caller holds the write flock, which serializes
-        // cooperating writers only; the watcher thread it waits on never
-        // takes that flock.
+        // lock.
         //
         // Kept UNCOLLAPSED, as on the read plane: `None` is a cold start,
         // `Unproven` is a timeout under contention, and they are opposite
@@ -5744,10 +5744,6 @@ impl Registry {
         // is released across the filesystem walk, stat, and mover-read phase
         // and re-acquired under the remaining lock budget so concurrent
         // readers, reconciles, and write doors are never starved behind it.
-        //
-        // Unlike the arm's entry wait, this one runs INSIDE the D9 write
-        // flock, so an unbounded park here also holds the workspace's one
-        // write token against every other writer.
         let lock_wait_started = Instant::now();
         let (mut memo, applied, cleanup) = if let Some(feed) = &feed {
             match self.apply_pending_and_lock(workspace, cache, feed, Some(timeout)) {

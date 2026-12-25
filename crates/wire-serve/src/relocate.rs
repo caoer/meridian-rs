@@ -18,6 +18,7 @@ use std::time::Duration;
 use query::relocate::{self as planner, FileRewrite, LinkCensus, MovePlan, MoveSpec, RefKind};
 use wire::{ErrorBody, ErrorCode, Path};
 
+use crate::relocate_watch::{MoveWatch, VerifySignal};
 use crate::write::{
     acquire_write_lock_within, io_refusal, io_to_wire, path_confined, referential_files,
     stored_form_guard_lazy,
@@ -429,16 +430,28 @@ fn relocate_inner(
     args: &RelocateArgs,
     at: &mut dyn FnMut(Step),
 ) -> Result<RelocateOutcome, Box<ErrorBody>> {
+    relocate_inner_observed(root, args, at, None)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Default)]
+struct VerifyObservation {
+    sweeps_under_lock: u64,
+    member_stats_under_lock: u64,
+}
+
+fn relocate_inner_observed(
+    root: &fs::WorkspaceRoot,
+    args: &RelocateArgs,
+    at: &mut dyn FnMut(Step),
+    mut obs: Option<&mut VerifyObservation>,
+) -> Result<RelocateOutcome, Box<ErrorBody>> {
     let ops = Operands::admit(root, args)?;
     let mut spec = MoveSpec {
         old: ops.old.clone(),
         new: ops.new.clone(),
         is_dir: ops.is_dir,
-        immutable: args
-            .immutable
-            .iter()
-            .map(|p| p.trim_end_matches('/').to_owned())
-            .collect(),
+        immutable: ops.immutable.clone(),
         root_names: args.root_names.clone(),
         resuming_paths: read_move_journal(root, &ops.old, &ops.new, &ops.old_abs)?.resuming,
     };
@@ -448,11 +461,15 @@ fn relocate_inner(
         return ops.unapplied(planner::plan(&index, &docs, &canvases, &spec), true);
     }
 
+    let watch_phase = timing::phase("move.watch");
+    let mut watch = MoveWatch::start(root, MAX_DRIFT_FILES);
+    watch_phase.stop();
+
     let mut world = World::new();
-    for _ in 0..MAX_MOVE_ATTEMPTS {
+    for attempt in 0..MAX_MOVE_ATTEMPTS {
         let prior_journal = read_move_journal(root, &ops.old, &ops.new, &ops.old_abs)?;
         spec.resuming_paths.clone_from(&prior_journal.resuming);
-        world.settle(root)?;
+        world.settle(root, watch.as_mut())?;
         let canvases = world.canvases(root)?;
         let planning = timing::phase("move.plan");
         let mut prepared = planner::prepare(&world.at.index, &world.at.docs, &canvases, &spec);
@@ -464,19 +481,28 @@ fn relocate_inner(
         at(Step::Planned);
 
         let flock = acquire_write_lock_within(root, LOCK_WAIT)?;
+        let sweeps_before = world.cache.sweeps();
+        let stats_before = world.cache.member_stats();
         let case_only = ops.check(root)?;
         let plan = (&mut prepared, &canvases);
+        let is_last_attempt = attempt + 1 == MAX_MOVE_ATTEMPTS;
         let landed = land(
             root,
             &ops,
             &spec,
             &prior_journal,
             &mut world,
+            watch.as_mut(),
+            is_last_attempt,
             plan,
             staged,
             case_only,
             at,
         )?;
+        if let Some(o) = obs.as_deref_mut() {
+            o.sweeps_under_lock += world.cache.sweeps().saturating_sub(sweeps_before);
+            o.member_stats_under_lock += world.cache.member_stats().saturating_sub(stats_before);
+        }
         drop(flock);
         let Some(landed) = landed else { continue };
 
@@ -523,6 +549,7 @@ struct Operands {
     is_dir: bool,
     old_abs: PathBuf,
     new_abs: PathBuf,
+    immutable: Vec<String>,
 }
 
 impl Operands {
@@ -566,15 +593,20 @@ impl Operands {
             ));
         }
         let new_abs = root.0.join(&new);
+        let immutable: Vec<String> = args
+            .immutable
+            .iter()
+            .map(|p| p.trim_end_matches('/').to_owned())
+            .collect();
         let ops = Operands {
             old,
             new,
             is_dir,
             old_abs,
             new_abs,
+            immutable,
         };
-        let _ = ops.check(root)?;
-        for prefix in &args.immutable {
+        for prefix in &ops.immutable {
             for (which, path) in [("OLD", &ops.old), ("NEW", &ops.new)] {
                 if planner::under_prefix(prefix, path) {
                     return Err(bad_path(
@@ -588,6 +620,7 @@ impl Operands {
                 }
             }
         }
+        let _ = ops.check(root)?;
         Ok(ops)
     }
 
@@ -638,17 +671,24 @@ impl Operands {
             }
             Err(e) => return Err(io_to_wire(&e)),
         };
-        self.check_rename_target(&old_meta)?;
+        self.check_rename_target(root, &old_meta)?;
         Ok(case_only)
     }
 
-    /// Refuse a rename that can never succeed before any page is written: NEW
-    /// inside canonical OLD through a symlinked directory (`EINVAL`), a broken
-    /// symlink parent, or NEW's parent on another filesystem (`EXDEV`).
-    fn check_rename_target(&self, old_meta: &std::fs::Metadata) -> Result<(), Box<ErrorBody>> {
+    /// Refuse a rename that can never succeed or would escape confinement
+    /// before any page is written: NEW resolving outside the workspace root,
+    /// into an engine machinery directory or an `--immutable` prefix, inside
+    /// canonical OLD through a symlinked directory (`EINVAL`), below a broken
+    /// symlink parent, or on another filesystem (`EXDEV`).
+    fn check_rename_target(
+        &self,
+        root: &fs::WorkspaceRoot,
+        old_meta: &std::fs::Metadata,
+    ) -> Result<(), Box<ErrorBody>> {
         let Some(mut cur) = self.new_abs.parent().map(FsPath::to_path_buf) else {
             return Ok(());
         };
+        let mut missing_tail = Vec::new();
         let canon_dest = loop {
             match std::fs::symlink_metadata(&cur) {
                 Ok(_) => match cur.canonicalize() {
@@ -666,6 +706,9 @@ impl Operands {
                     Err(e) => return Err(io_to_wire(&e)),
                 },
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if let Some(seg) = cur.file_name() {
+                        missing_tail.push(seg.to_os_string());
+                    }
                     let Some(parent) = cur.parent() else {
                         return Ok(());
                     };
@@ -684,6 +727,7 @@ impl Operands {
                 Err(e) => return Err(io_to_wire(&e)),
             }
         };
+        self.check_canonical_destination(root, &canon_dest, &missing_tail)?;
         if self.is_dir {
             let canon_old = self.old_abs.canonicalize().map_err(|e| io_to_wire(&e))?;
             let inside_by_path = canon_dest.starts_with(&canon_old);
@@ -706,6 +750,65 @@ impl Operands {
             }
         }
         check_same_device(&self.old, &self.new, &self.old_abs, old_meta, &canon_dest)
+    }
+
+    /// Enforce root confinement, the machinery floor, and `--immutable`
+    /// prefixes on the canonical destination of NEW (after symlinked parents
+    /// are resolved and missing trailing segments + leaf are re-attached).
+    fn check_canonical_destination(
+        &self,
+        root: &fs::WorkspaceRoot,
+        canon_dest: &FsPath,
+        missing_tail: &[std::ffi::OsString],
+    ) -> Result<(), Box<ErrorBody>> {
+        let root_canon = root.0.canonicalize().map_err(|e| io_to_wire(&e))?;
+        let Ok(rel_parent) = canon_dest.strip_prefix(&root_canon) else {
+            return Err(bad_path(
+                &self.new,
+                format!(
+                    "{} resolves outside this workspace — a move must stay inside one root. \
+                     Nothing was moved.",
+                    self.new
+                ),
+            ));
+        };
+        let mut segments = Vec::new();
+        let non_utf8 = || {
+            bad_path(
+                &self.new,
+                format!(
+                    "{} resolves to a non-UTF-8 path. Nothing was moved.",
+                    self.new
+                ),
+            )
+        };
+        for comp in rel_parent.components() {
+            if let std::path::Component::Normal(seg) = comp {
+                segments.push(seg.to_str().ok_or_else(non_utf8)?);
+            }
+        }
+        for seg in missing_tail.iter().rev() {
+            segments.push(seg.to_str().ok_or_else(non_utf8)?);
+        }
+        if let Some(leaf) = self.new_abs.file_name() {
+            segments.push(leaf.to_str().ok_or_else(non_utf8)?);
+        }
+        let canon_new = segments.join("/");
+        check_machinery_floor("NEW", &canon_new)?;
+        for prefix in &self.immutable {
+            if planner::under_prefix(prefix, &canon_new) {
+                return Err(bad_path(
+                    &self.new,
+                    format!(
+                        "NEW {} (resolves to {canon_new}) lies under the immutable prefix \
+                         {prefix} — a move into, out of, or across a frozen tree is a write to \
+                         it. Nothing was moved.",
+                        self.new
+                    ),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// NEW was free when the landing began and is not at the rename: a writer
@@ -843,6 +946,89 @@ impl World {
         Ok((fold, moves))
     }
 
+    /// Bounded [`Self::moves`] for the fallback path under `write.lock`:
+    /// returns `Ok(None)` before reading or hashing any mover's bytes if more
+    /// than `max_movers` members changed or vanished.
+    fn moves_bounded(
+        &mut self,
+        root: &fs::WorkspaceRoot,
+        max_movers: usize,
+    ) -> Result<Option<(model::MerkleRoot, Vec<fs::LeafMove>)>, Box<ErrorBody>> {
+        let Some(fold) = self
+            .cache
+            .moving_root_bounded(root, max_movers)
+            .map_err(|e| io_refusal(e.to_string()))?
+        else {
+            return Ok(None);
+        };
+        let moves = self
+            .cache
+            .leaf_delta_plan(Some(&self.at.root), &self.at.leaves)
+            .into_moves(&self.at.leaves);
+        Ok(Some((fold, moves)))
+    }
+
+    /// True when the hash-domain scope on disk still matches the scope this
+    /// world's cache observed.
+    fn scope_unchanged(&self, root: &fs::WorkspaceRoot) -> bool {
+        let Ok(live_scope) = fs::domain::Scope::load(root) else {
+            return false;
+        };
+        self.cache.overlay_scope().ok() == Some(&live_scope)
+    }
+
+    /// Apply a small vouched dirty set (`<= MAX_DRIFT_FILES`) directly into
+    /// `self.cache` without stat'ing the rest of the tree. Returns `None`
+    /// when the domain scope moved or a dirty path needs a full sweep fallback.
+    fn apply_dirty_md(
+        &mut self,
+        root: &fs::WorkspaceRoot,
+        dirty: &[PathBuf],
+    ) -> Option<(model::MerkleRoot, Vec<fs::LeafMove>)> {
+        let live_scope = fs::domain::Scope::load(root).ok()?;
+        let seen_scope = self.cache.overlay_scope().ok()?;
+        if *seen_scope != live_scope {
+            return None;
+        }
+        let domain = live_scope.domain;
+        for rel in dirty {
+            if !domain.contains(rel) {
+                continue;
+            }
+            let abs = root.0.join(rel);
+            match std::fs::symlink_metadata(&abs) {
+                Ok(meta) if meta.file_type().is_file() => {
+                    match fs::read_member_nofollow(&root.0, rel) {
+                        Ok(Some(bytes)) => {
+                            let digest = model::leaf_digest(&bytes);
+                            self.cache.absorb_leaf(rel, digest).ok()?;
+                        }
+                        Ok(None) => {
+                            self.cache.absorb_remove(rel).ok()?;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            self.cache.absorb_remove(rel).ok()?;
+                        }
+                        Err(_) => return None,
+                    }
+                }
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    self.cache.absorb_remove(rel).ok()?;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    self.cache.absorb_remove(rel).ok()?;
+                }
+                Ok(_) | Err(_) => return None,
+            }
+        }
+        let fold = self.cache.overlay_root().ok()?;
+        let moves = self
+            .cache
+            .leaf_delta_plan(Some(&self.at.root), &self.at.leaves)
+            .into_moves(&self.at.leaves);
+        Some((fold, moves))
+    }
+
     /// The canvas carriers of the tree the last [`Self::moves`] walked, read
     /// now.
     fn canvases(&self, root: &fs::WorkspaceRoot) -> Result<planner::Canvases, Box<ErrorBody>> {
@@ -871,11 +1057,18 @@ impl World {
         Ok(std::mem::replace(&mut self.at, next))
     }
 
-    /// Catch up until a pass finds few members moved, so the sweep under the
+    /// Catch up until a pass finds few members moved, so the check under the
     /// lock has as little as possible left to read. A corpus that never settles
     /// is planned as it stands; the lock's own bound answers for it.
-    fn settle(&mut self, root: &fs::WorkspaceRoot) -> Result<(), Box<ErrorBody>> {
+    fn settle(
+        &mut self,
+        root: &fs::WorkspaceRoot,
+        mut watch: Option<&mut MoveWatch>,
+    ) -> Result<(), Box<ErrorBody>> {
         for _ in 0..MAX_MOVE_ATTEMPTS {
+            if let Some(w) = watch.as_deref() {
+                w.begin_window();
+            }
             let phase = timing::phase("move.world");
             let (fold, moves) = self.moves(root)?;
             if !moves.is_empty() {
@@ -883,6 +1076,15 @@ impl World {
             }
             phase.stop();
             if moves.len() <= MAX_DRIFT_FILES {
+                break;
+            }
+            // Cold pass read many files; if the watcher is already armed on
+            // `.meridian/cookies` and proves nothing changed while that pass
+            // ran, the corpus is already settled without a second tree sweep.
+            if watch
+                .as_deref_mut()
+                .is_some_and(MoveWatch::is_clean_without_creating_dirs)
+            {
                 break;
             }
         }
@@ -998,6 +1200,42 @@ fn stage_page(
     })
 }
 
+/// Absorb `moves` into `world`, refresh the prepared plan, and re-stage only
+/// the pages whose rewrites changed. Returns `Ok(None)` if the move must
+/// replan off the lock; `Ok(Some(current))` otherwise (`true` when `moves` was
+/// empty).
+fn refresh_staged(
+    root: &fs::WorkspaceRoot,
+    spec: &MoveSpec,
+    world: &mut World,
+    prepared: &mut planner::Prepared,
+    staged: &mut Staged,
+    fold: &model::MerkleRoot,
+    moves: &[fs::LeafMove],
+) -> Result<Option<bool>, Box<ErrorBody>> {
+    if moves.len() > MAX_DRIFT_FILES {
+        return Ok(None);
+    }
+    if moves.is_empty() {
+        return Ok(Some(true));
+    }
+    let was = world.absorb(root, fold, moves)?;
+    let now = &world.at;
+    let Some(pages) = prepared.refresh(spec, &was.docs, &now.index, &now.docs, &now.touched) else {
+        return Ok(None);
+    };
+    for (path, rewrite) in pages {
+        staged.pages.retain(|item| item.path != path);
+        if let Some(file) = rewrite {
+            staged
+                .pages
+                .push(stage_page(root, &file, &now.docs, &staged.dest_keys)?);
+        }
+    }
+    staged.pages.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(Some(false))
+}
+
 /// What the lock's hold leaves for the receipt.
 struct Landed {
     /// No member moved after the plan was made.
@@ -1017,6 +1255,8 @@ fn land(
     spec: &MoveSpec,
     prior_journal: &MoveJournal,
     world: &mut World,
+    watch: Option<&mut MoveWatch>,
+    is_last_attempt: bool,
     (prepared, canvases): (&mut planner::Prepared, &planner::Canvases),
     mut staged: Staged,
     case_only: bool,
@@ -1028,31 +1268,52 @@ fn land(
     if read_move_journal(root, &ops.old, &ops.new, &ops.old_abs)?.resuming != spec.resuming_paths {
         return Ok(None);
     }
-    let (fold, moves) = world.moves(root)?;
-    if moves.len() > MAX_DRIFT_FILES {
-        return Ok(None);
-    }
-    let current = moves.is_empty();
-    if !current {
-        let was = world.absorb(root, &fold, &moves)?;
-        let now = &world.at;
-        let Some(pages) = prepared.refresh(spec, &was.docs, &now.index, &now.docs, &now.touched)
-        else {
-            return Ok(None);
+    let signal = match watch {
+        Some(w) => w.verify_under_lock(),
+        None => VerifySignal::Fallback,
+    };
+    let verify_sweep = |world: &mut World,
+                        prepared: &mut planner::Prepared,
+                        staged: &mut Staged|
+     -> Result<Option<bool>, Box<ErrorBody>> {
+        let (fold, moves) = if is_last_attempt {
+            world.moves(root)?
+        } else {
+            let Some(found) = world.moves_bounded(root, MAX_DRIFT_FILES)? else {
+                return Ok(None);
+            };
+            found
         };
-        for (path, rewrite) in pages {
-            staged.pages.retain(|item| item.path != path);
-            if let Some(file) = rewrite {
-                staged
-                    .pages
-                    .push(stage_page(root, &file, &now.docs, &staged.dest_keys)?);
+        refresh_staged(root, spec, world, prepared, staged, &fold, &moves)
+    };
+    let (current, canvases_verified) = match signal {
+        VerifySignal::Clean if world.scope_unchanged(root) => (true, true),
+        VerifySignal::Replan => return Ok(None),
+        VerifySignal::DirtyMd(dirty) => {
+            if let Some((fold, moves)) = world.apply_dirty_md(root, &dirty) {
+                let Some(current) =
+                    refresh_staged(root, spec, world, prepared, &mut staged, &fold, &moves)?
+                else {
+                    return Ok(None);
+                };
+                (current, true)
+            } else {
+                let Some(current) = verify_sweep(world, prepared, &mut staged)? else {
+                    return Ok(None);
+                };
+                (current, false)
             }
         }
-        staged.pages.sort_by(|a, b| a.path.cmp(&b.path));
-    }
-    // The sweep above compared the pages. A canvas is no corpus member: one
-    // written, added or removed since the plan is a carrier it did not see.
-    if world.canvases(root)? != *canvases {
+        VerifySignal::Clean | VerifySignal::Fallback => {
+            let Some(current) = verify_sweep(world, prepared, &mut staged)? else {
+                return Ok(None);
+            };
+            (current, false)
+        }
+    };
+    // When verification used the bounded stat sweep, compare canvases too: a
+    // canvas is no corpus member, so the sweep did not read its bytes.
+    if !canvases_verified && world.canvases(root)? != *canvases {
         return Ok(None);
     }
     verify.stop();
@@ -1064,7 +1325,7 @@ fn land(
         None => CreatedDirs::default(),
     };
     let old_meta = metadata_of(&ops.old, &ops.old_abs)?;
-    ops.check_rename_target(&old_meta)?;
+    ops.check_rename_target(root, &old_meta)?;
     let total = staged.pages.len() + staged.canvases.len();
     if total > 0 {
         probe_rename_possible(&ops.old_abs, &ops.new_abs).map_err(|e| io_to_wire(&e))?;
@@ -3245,5 +3506,236 @@ mod tests {
         assert_eq!(err.code, ErrorCode::IoError);
         assert!(root.0.join("a/old.md").exists());
         assert_eq!(read(&root, "b/one.md"), "[[c/old]]\n");
+    }
+
+    /// On a quiet tree, `move.verify` under `write.lock` uses the vouched
+    /// watcher barrier and runs zero whole-tree sweeps or member stats.
+    #[test]
+    fn move_verify_runs_zero_tree_stats_under_lock_on_quiet_tree() {
+        let (_tmp, root) = corpus(&[
+            ("a/old.md", "# Old\n"),
+            ("b/ref.md", "[[a/old]]\n"),
+            ("c/other.md", "# Other\n"),
+        ]);
+        let mut obs = VerifyObservation::default();
+        let out = relocate_inner_observed(
+            &root,
+            &args("a/old.md", "d/new.md"),
+            &mut |_| {},
+            Some(&mut obs),
+        )
+        .unwrap();
+        assert!(out.applied);
+        assert_eq!(read(&root, "b/ref.md"), "[[d/new]]\n");
+        assert_eq!(out.read_back, Some(out.plan.after));
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            assert_eq!(obs.sweeps_under_lock, 0);
+            assert_eq!(obs.member_stats_under_lock, 0);
+        }
+    }
+
+    /// When a single referring page changes between `move.plan` and
+    /// `write.lock`, `move.verify` refreshes only that dirty path from the
+    /// watcher without running a whole-tree stat sweep under the lock.
+    #[test]
+    fn move_verify_runs_zero_tree_stats_under_lock_on_single_concurrent_edit() {
+        let (_tmp, root) = corpus(&[
+            ("a/old.md", "# Old\n"),
+            ("b/ref.md", "# No link yet\n"),
+            ("c/other.md", "# Other\n"),
+        ]);
+        let mut fired = false;
+        let mut obs = VerifyObservation::default();
+        let out = relocate_inner_observed(
+            &root,
+            &args("a/old.md", "d/new.md"),
+            &mut |step| {
+                if step == Step::Planned && !fired {
+                    fired = true;
+                    write(&root, "b/ref.md", "# Late link\n\n[[a/old]]\n");
+                }
+            },
+            Some(&mut obs),
+        )
+        .unwrap();
+        assert!(out.applied);
+        assert_eq!(read(&root, "b/ref.md"), "# Late link\n\n[[d/new]]\n");
+        assert_eq!(out.read_back, Some(out.plan.after));
+        assert_eq!(out.plan.after.dangling, 0);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            assert_eq!(obs.sweeps_under_lock, 0);
+            assert_eq!(obs.member_stats_under_lock, 0);
+        }
+    }
+
+    /// When more than `MAX_DRIFT_FILES` pages change during planning, the
+    /// watcher signals an immediate replan without running a stat sweep under
+    /// `write.lock`, and the next attempt succeeds with zero sweeps under lock.
+    #[test]
+    fn move_verify_replans_without_stat_sweep_when_over_drift_limit() {
+        let mut files: Vec<(String, String)> = vec![
+            ("a/old.md".into(), "# Old\n".into()),
+            ("b/ref.md".into(), "[[a/old]]\n".into()),
+        ];
+        for i in 0..=(MAX_DRIFT_FILES + 2) {
+            files.push((format!("noise/n{i}.md"), format!("# N{i}\n")));
+        }
+        let pairs: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(p, c)| (p.as_str(), c.as_str()))
+            .collect();
+        let (_tmp, root) = corpus(&pairs);
+        let mut fired = false;
+        let mut obs = VerifyObservation::default();
+        let out = relocate_inner_observed(
+            &root,
+            &args("a/old.md", "d/new.md"),
+            &mut |step| {
+                if step == Step::Planned && !fired {
+                    fired = true;
+                    for i in 0..=(MAX_DRIFT_FILES + 1) {
+                        write(
+                            &root,
+                            &format!("noise/n{i}.md"),
+                            &format!("# Updated {i}\n"),
+                        );
+                    }
+                }
+            },
+            Some(&mut obs),
+        )
+        .unwrap();
+        assert!(out.applied);
+        assert_eq!(read(&root, "b/ref.md"), "[[d/new]]\n");
+        assert_eq!(out.read_back, Some(out.plan.after));
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            assert_eq!(obs.sweeps_under_lock, 0);
+            assert_eq!(obs.member_stats_under_lock, 0);
+        }
+    }
+
+    /// In fallback mode (e.g. directory doubt or unordered watcher), touching
+    /// more than `MAX_DRIFT_FILES` pages without changing their bytes still
+    /// succeeds on the final attempt instead of failing `workspace_busy`.
+    #[test]
+    fn fallback_with_over_drift_touched_unchanged_files_succeeds() {
+        let mut files: Vec<(String, String)> = vec![
+            ("a/old.md".into(), "# Old\n".into()),
+            ("b/ref.md".into(), "[[a/old]]\n".into()),
+        ];
+        for i in 0..=(MAX_DRIFT_FILES + 2) {
+            files.push((format!("noise/n{i}.md"), format!("# N{i}\n")));
+        }
+        let pairs: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(p, c)| (p.as_str(), c.as_str()))
+            .collect();
+        let (_tmp, root) = corpus(&pairs);
+        let mut attempt = 0usize;
+        let out = relocate_inner(&root, &args("a/old.md", "d/new.md"), &mut |step| {
+            if step == Step::Planned {
+                attempt += 1;
+                // Force WindowStatus::Doubt (directory creation) on every
+                // attempt so `verify_under_lock` takes the stat-sweep
+                // fallback, and rewrite >MAX_DRIFT_FILES files with
+                // identical bytes (new inode/mtime, zero digest moves).
+                std::fs::create_dir_all(root.0.join(format!("doubt/d{attempt}"))).unwrap();
+                for i in 0..=(MAX_DRIFT_FILES + 1) {
+                    write(&root, &format!("noise/n{i}.md"), &format!("# N{i}\n"));
+                }
+            }
+        })
+        .unwrap();
+        assert!(out.applied);
+        assert_eq!(read(&root, "b/ref.md"), "[[d/new]]\n");
+        assert_eq!(out.read_back, Some(out.plan.after));
+    }
+
+    /// Review Round 4 P1 (`relocate.rs:305`, `move.md` §1/§2/§6): a symlinked
+    /// NEW parent must never escape the workspace root, land inside an engine
+    /// machinery directory (`.git`, `.meridian`, `meridian`), or enter an
+    /// `--immutable` prefix — neither at admission, via missing nested
+    /// subdirectories, via into-form, nor after a TOCTOU swap before
+    /// `write.lock`.
+    #[cfg(unix)]
+    #[test]
+    fn new_through_symlink_cannot_escape_root_or_enter_machinery_or_immutable() {
+        let (_tmp, root) = corpus(&[
+            ("a/old.md", "# Old\n"),
+            ("b/ref.md", "[[a/old]]\n"),
+            ("frozen/keep.md", "# Frozen\n"),
+        ]);
+        std::fs::create_dir_all(root.0.join(".git")).unwrap();
+        std::fs::create_dir_all(root.0.join(".meridian")).unwrap();
+        std::fs::create_dir_all(root.0.join("meridian")).unwrap();
+
+        let outside = tempfile::tempdir_in(root.0.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.0.join("escape")).unwrap();
+        std::os::unix::fs::symlink(root.0.join(".git"), root.0.join("to_git")).unwrap();
+        std::os::unix::fs::symlink(root.0.join(".meridian"), root.0.join("to_dot_meridian"))
+            .unwrap();
+        std::os::unix::fs::symlink(root.0.join("meridian"), root.0.join("to_meridian")).unwrap();
+        std::os::unix::fs::symlink(root.0.join("frozen"), root.0.join("to_frozen")).unwrap();
+        std::os::unix::fs::symlink(&root.0, root.0.join("to_root")).unwrap();
+
+        // 1. Escape workspace root (direct and with missing subdir).
+        for dst in ["escape/old.md", "escape/sub/old.md", "escape"] {
+            let err = relocate(&root, &args("a/old.md", dst)).unwrap_err();
+            assert_eq!(err.code, ErrorCode::BadPath, "dst={dst}: {err:?}");
+            assert!(root.0.join("a/old.md").exists());
+            assert!(!outside.path().join("old.md").exists());
+            assert!(!outside.path().join("sub").exists());
+            assert_eq!(read(&root, "b/ref.md"), "[[a/old]]\n");
+        }
+
+        // 2. Enter machinery directories via symlink (direct, into-form, and
+        //    through a symlink to workspace root).
+        for dst in [
+            "to_git/old.md",
+            "to_git",
+            "to_dot_meridian/old.md",
+            "to_meridian/old.md",
+            "to_root/meridian/old.md",
+            "to_root/.git/sub/old.md",
+        ] {
+            let err = relocate(&root, &args("a/old.md", dst)).unwrap_err();
+            assert_eq!(err.code, ErrorCode::BadPath, "dst={dst}: {err:?}");
+            assert!(root.0.join("a/old.md").exists());
+            assert!(!root.0.join(".git/old.md").exists());
+            assert!(!root.0.join(".meridian/old.md").exists());
+            assert!(!root.0.join("meridian/old.md").exists());
+            assert_eq!(read(&root, "b/ref.md"), "[[a/old]]\n");
+        }
+
+        // 3. Bypass --immutable via symlink (direct, into-form, and via root
+        //    symlink).
+        for dst in ["to_frozen/old.md", "to_frozen", "to_root/frozen/sub/old.md"] {
+            let mut a = args("a/old.md", dst);
+            a.immutable = vec!["frozen".to_owned()];
+            let err = relocate(&root, &a).unwrap_err();
+            assert_eq!(err.code, ErrorCode::BadPath, "dst={dst}: {err:?}");
+            assert!(root.0.join("a/old.md").exists());
+            assert!(!root.0.join("frozen/old.md").exists());
+            assert!(!root.0.join("frozen/sub").exists());
+            assert_eq!(read(&root, "b/ref.md"), "[[a/old]]\n");
+        }
+
+        // 4. TOCTOU: legitimate parent swapped for an escape symlink between
+        //    planning and write.lock is refused before any referrer lands.
+        std::fs::create_dir_all(root.0.join("swap")).unwrap();
+        let err = relocate_inner(&root, &args("a/old.md", "swap/old.md"), &mut |step| {
+            if step == Step::Planned {
+                std::fs::remove_dir(root.0.join("swap")).unwrap();
+                std::os::unix::fs::symlink(outside.path(), root.0.join("swap")).unwrap();
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadPath, "TOCTOU escape: {err:?}");
+        assert!(root.0.join("a/old.md").exists());
+        assert!(!outside.path().join("old.md").exists());
+        assert_eq!(read(&root, "b/ref.md"), "[[a/old]]\n");
     }
 }

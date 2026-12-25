@@ -71,6 +71,11 @@ serde_json = { workspace = true }
 # 95f7c248…): no std wrapper exists for any of the three. Already a graph
 # dependency (fs/cache/run declare it the same way); no new crate enters.
 libc = "0.2"
+# In-process kernel watcher for `relocate` (`move.md` §8): arms off `write.lock`
+# so `move.verify` under the lock checks only changed paths behind a cookie
+# barrier instead of stat'ing the whole corpus. Already vendored in the
+# workspace (used by `registry`); no new external crate enters.
+notify = { workspace = true }
 
 [dev-dependencies]
 # canonical reaction receipt assertion
