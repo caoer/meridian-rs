@@ -855,6 +855,18 @@ engine-side.
   noting a fresh event loss (`scope-change-sweep-concurrent-prefix`) whenever
   any noted prefix does (or prefix tracking evicted), so one same-scope warm
   sweep settles any newly admitted files.
+- **Out-of-scope leaf overlays during a scope-changing sweep.** When
+  `set_overlay_leaf` or `remove_overlay_leaf` refuses a path outside the
+  memo's current `old_scope` while any unlocked sweep is active, it increments
+  a dedicated monotonic `out_of_scope_seq` counter rather than leaving no
+  trace or crowding `recent_overlays.paths`. Same-scope sweeps ignore
+  `out_of_scope_seq` completely (zero churn on ignored files), while a
+  scope-changing sweep (`scope_seen != out.scope`) whose `out_of_scope_seq`
+  advanced still commits the new scope whole on attempt 1 (no `Retry` /
+  `WouldBlock` livelock) and notes a fresh event loss
+  (`scope-change-sweep-concurrent-out-of-scope`) so one same-scope warm sweep
+  absorbs newly admitted creates and removes before any caller vouches the
+  tree as `Trusted`.
 - **Take-and-apply lock grain.** Taking the feed's pending set and committing
   its result into the resident memo stay atomic to every §6.7 voucher through
   a per-feed apply gate (`WorkspaceFeed::apply_gate`), never by holding

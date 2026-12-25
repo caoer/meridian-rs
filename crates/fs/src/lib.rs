@@ -1554,6 +1554,7 @@ struct RecentPrefixes {
 enum SweepPrefixLoss {
     None,
     ScopeChange,
+    ScopeChangeOutOfScope,
     OverlappedLook,
 }
 
@@ -1626,6 +1627,13 @@ pub struct DomainCache {
     /// directories never force scope-changing sweeps to retry into `WouldBlock`.
     prefix_seq: u64,
     evicted_prefix_seq: u64,
+    /// Monotonic counter of out-of-scope leaf overlays (`set_overlay_leaf` /
+    /// `remove_overlay_leaf` refused under `old_scope`) while any unlocked
+    /// sweep is active. Ignored by same-scope sweeps; a scope-changing sweep
+    /// whose `out_of_scope_seq` advanced commits the new scope whole and notes
+    /// a fresh event loss so one same-scope warm sweep absorbs newly admitted
+    /// creates and removes without retrying into `WouldBlock`.
+    out_of_scope_seq: u64,
     /// Lower bound on `started_order` across all currently active unlocked
     /// sweeps/applies; reset whenever `active_sweeps` transitions from `0` to `1`.
     sweep_window_oldest_order: ObservationOrder,
@@ -1935,6 +1943,7 @@ pub struct RootSweepPrep {
     membership_seq: u64,
     mut_seq: u64,
     prefix_seq: u64,
+    out_of_scope_seq: u64,
     losses_at_start: u64,
     scope: domain::Scope,
     calibration: Option<stable::Calibration>,
@@ -1955,6 +1964,7 @@ pub struct RootSweepOutput {
     membership_seq: u64,
     mut_seq: u64,
     prefix_seq: u64,
+    out_of_scope_seq: u64,
     losses_at_start: u64,
     scope: domain::Scope,
     calibration: Option<stable::Calibration>,
@@ -2124,6 +2134,7 @@ impl RootSweepPrep {
             membership_seq: self.membership_seq,
             mut_seq: self.mut_seq,
             prefix_seq: self.prefix_seq,
+            out_of_scope_seq: self.out_of_scope_seq,
             losses_at_start: self.losses_at_start,
             scope: self.scope,
             calibration: self.calibration,
@@ -2155,6 +2166,7 @@ impl Default for DomainCache {
             evicted_mut_seq: 0,
             prefix_seq: 0,
             evicted_prefix_seq: 0,
+            out_of_scope_seq: 0,
             sweep_window_oldest_order: ObservationOrder::default(),
             active_sweeps: Arc::new(AtomicUsize::new(0)),
             recent_overlays: RecentOverlays::default(),
@@ -2223,6 +2235,7 @@ impl DomainCache {
             evicted_mut_seq: _,
             prefix_seq: _,
             evicted_prefix_seq: _,
+            out_of_scope_seq: _,
             sweep_window_oldest_order: _,
             active_sweeps: _,
             recent_overlays,
@@ -2565,6 +2578,7 @@ impl DomainCache {
             membership_seq: self.membership_seq,
             mut_seq: self.mut_seq,
             prefix_seq: self.prefix_seq,
+            out_of_scope_seq: self.out_of_scope_seq,
             losses_at_start,
             scope,
             calibration,
@@ -2788,6 +2802,10 @@ impl DomainCache {
             SweepPrefixLoss::None => {}
             SweepPrefixLoss::ScopeChange => {
                 self.feed.note_loss("scope-change-sweep-concurrent-prefix");
+            }
+            SweepPrefixLoss::ScopeChangeOutOfScope => {
+                self.feed
+                    .note_loss("scope-change-sweep-concurrent-out-of-scope");
             }
             SweepPrefixLoss::OverlappedLook => {
                 self.feed.note_loss("unwatched-look-overlapped-sweep");
@@ -3099,10 +3117,14 @@ impl DomainCache {
         &self,
         out: &RootSweepOutput,
     ) -> Option<(Option<Overlaid>, SweepPrefixLoss)> {
-        if self.mut_seq == out.mut_seq && self.prefix_seq == out.prefix_seq {
+        let same_scope = self.scope_seen.as_ref() == Some(&out.scope);
+        if self.mut_seq == out.mut_seq
+            && self.prefix_seq == out.prefix_seq
+            && (same_scope || self.out_of_scope_seq == out.out_of_scope_seq)
+        {
             return Some((None, SweepPrefixLoss::None));
         }
-        if self.scope_seen.as_ref() == Some(&out.scope) {
+        if same_scope {
             return self
                 .recent_overlays_since(out.mut_seq, out.prefix_seq, out.started_order)
                 .map(|(overlaid, overlapped)| {
@@ -3122,12 +3144,16 @@ impl DomainCache {
         if self.mut_seq != out.mut_seq {
             return None;
         }
-        let loss = match self.recent_prefixes_since(out.prefix_seq, out.started_order) {
-            None => SweepPrefixLoss::ScopeChange,
-            Some(recent) if !recent.suppress.is_empty() || !recent.overlapped.is_empty() => {
-                SweepPrefixLoss::ScopeChange
+        let loss = if self.out_of_scope_seq == out.out_of_scope_seq {
+            match self.recent_prefixes_since(out.prefix_seq, out.started_order) {
+                None => SweepPrefixLoss::ScopeChange,
+                Some(recent) if !recent.suppress.is_empty() || !recent.overlapped.is_empty() => {
+                    SweepPrefixLoss::ScopeChange
+                }
+                Some(_) => SweepPrefixLoss::None,
             }
-            Some(_) => SweepPrefixLoss::None,
+        } else {
+            SweepPrefixLoss::ScopeChangeOutOfScope
         };
         Some((None, loss))
     }
@@ -3749,6 +3775,9 @@ impl DomainCache {
     fn set_overlay_leaf(&mut self, rel: &Path, digest: [u8; 32]) -> io::Result<bool> {
         let domain = &self.overlay_scope()?.domain;
         if !domain.contains(rel) {
+            if self.active_sweeps.load(Ordering::Acquire) > 0 {
+                self.out_of_scope_seq += 1;
+            }
             return Ok(false);
         }
         if !self.tree.set_leaf(rel, digest) {
@@ -3796,6 +3825,9 @@ impl DomainCache {
     fn remove_overlay_leaf(&mut self, rel: &Path) -> io::Result<bool> {
         let domain = &self.overlay_scope()?.domain;
         if !domain.contains(rel) {
+            if self.active_sweeps.load(Ordering::Acquire) > 0 {
+                self.out_of_scope_seq += 1;
+            }
             return Ok(false);
         }
         if !self.tree.remove_leaf(rel) {
@@ -13598,6 +13630,100 @@ mod stable_trust_tests {
         );
     }
 
+    /// A scope-widening floor sweep that meets a concurrent out-of-scope leaf
+    /// write (`absorb_leaf`) or removal (`absorb_remove`) under `old_scope`
+    /// must still commit `new_scope` on attempt 1 (no livelock) AND leave guard
+    /// currency `Untrusted` (`pending_losses() > 0`), while a same-scope sweep
+    /// ignores out-of-scope leaf calls completely (`Trusted`, zero overlay churn).
+    #[test]
+    fn scope_widening_sweep_stays_untrusted_on_out_of_scope_overlay_and_same_scope_ignores_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = WorkspaceRoot(dir.path().canonicalize().unwrap());
+        std::fs::create_dir_all(root.0.join("d")).unwrap();
+        std::fs::create_dir_all(root.0.join("meridian")).unwrap();
+        std::fs::write(root.0.join("a.md"), "# A\n").unwrap();
+        std::fs::write(
+            root.0.join("meridian/domain.md"),
+            "---\nignore:\n  - \"d/**\"\n---\n",
+        )
+        .unwrap();
+
+        let mut memo = DomainCache::default();
+        memo.root(&root).unwrap();
+
+        // 1. Same-scope sweep ignores out-of-scope absorb_leaf / absorb_remove.
+        let same_scope = crate::domain::Scope::load(&root).unwrap();
+        let out_same = memo
+            .prepare_root_sweep(&root, same_scope)
+            .run(&root)
+            .unwrap();
+        assert!(
+            !memo
+                .absorb_leaf(Path::new("d/ignored.md"), model::leaf_digest(b"# I\n"))
+                .unwrap()
+        );
+        assert!(!memo.absorb_remove(Path::new("d/ignored.md")).unwrap());
+        let committed_same = memo.try_commit_root_sweep(out_same).unwrap();
+        assert!(matches!(committed_same, crate::SweepCommit::Committed(_)));
+        assert_eq!(
+            memo.pending_losses(),
+            0,
+            "same-scope sweep must stay Trusted on out-of-scope leaf calls"
+        );
+
+        // 2. Scope-widening sweep + out-of-scope absorb_leaf (new file).
+        std::fs::write(root.0.join("meridian/domain.md"), "---\nignore: []\n---\n").unwrap();
+        memo.feed_gen().note_loss("domain_config");
+        let wide_scope = crate::domain::Scope::load(&root).unwrap();
+        let out_create = memo
+            .prepare_root_sweep(&root, wide_scope)
+            .run(&root)
+            .unwrap();
+        std::fs::write(root.0.join("d/new.md"), "# New\n").unwrap();
+        assert!(
+            !memo
+                .absorb_leaf(Path::new("d/new.md"), model::leaf_digest(b"# New\n"))
+                .unwrap()
+        );
+        let committed_create = memo.try_commit_root_sweep(out_create).unwrap();
+        assert!(
+            matches!(committed_create, crate::SweepCommit::Committed(_)),
+            "scope-widening sweep must commit new_scope on attempt 1 without Retry"
+        );
+        assert!(
+            memo.pending_losses() > 0,
+            "scope-widening sweep meeting out-of-scope absorb_leaf must stay Untrusted"
+        );
+
+        // 3. Scope-widening sweep + out-of-scope absorb_remove (deleted file).
+        std::fs::write(
+            root.0.join("meridian/domain.md"),
+            "---\nignore:\n  - \"d/**\"\n---\n",
+        )
+        .unwrap();
+        std::fs::write(root.0.join("d/gone.md"), "# Gone\n").unwrap();
+        memo.root(&root).unwrap();
+
+        std::fs::write(root.0.join("meridian/domain.md"), "---\nignore: []\n---\n").unwrap();
+        memo.feed_gen().note_loss("domain_config");
+        let wide_scope2 = crate::domain::Scope::load(&root).unwrap();
+        let out_remove = memo
+            .prepare_root_sweep(&root, wide_scope2)
+            .run(&root)
+            .unwrap();
+        std::fs::remove_file(root.0.join("d/gone.md")).unwrap();
+        assert!(!memo.absorb_remove(Path::new("d/gone.md")).unwrap());
+        let committed_remove = memo.try_commit_root_sweep(out_remove).unwrap();
+        assert!(
+            matches!(committed_remove, crate::SweepCommit::Committed(_)),
+            "scope-widening sweep must commit new_scope on attempt 1 without Retry"
+        );
+        assert!(
+            memo.pending_losses() > 0,
+            "scope-widening sweep meeting out-of-scope absorb_remove must stay Untrusted"
+        );
+    }
+
     #[test]
     fn unlocked_root_sweep_preserves_concurrent_overlay_and_newer_observation() {
         let dir = tempfile::tempdir().unwrap();
@@ -14239,6 +14365,7 @@ mod stable_trust_tests {
                 membership_seq: prep.membership_seq,
                 mut_seq: prep.mut_seq,
                 prefix_seq: prep.prefix_seq,
+                out_of_scope_seq: prep.out_of_scope_seq,
                 losses_at_start: prep.losses_at_start,
                 scope: prep.scope,
                 calibration: prep.calibration,
