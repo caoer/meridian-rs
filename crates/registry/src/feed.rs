@@ -1466,7 +1466,7 @@ impl WorkspaceFeed {
         waiting.stop();
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let outcome = match outcome {
-            CookieOutcome::Seen => self.look_at_unwatched(workspace, &sentinel),
+            CookieOutcome::Seen => self.look_at_unwatched(workspace, &sentinel, deadline),
             other => other,
         };
         // The sighting reads the path, never the bytes, so removing the
@@ -1639,6 +1639,19 @@ impl WorkspaceFeed {
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     #[allow(clippy::unused_self)]
     pub(crate) const fn enter_unlisted(&self, _memo: &mut fs::DomainCache) {}
+
+    /// Whether a background detect cycle should probe unwatched directories
+    /// instead of treating the workspace as quiet on `vouched_quiet_under`.
+    pub(crate) fn unwatched_probe_due(&self) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            self.unwatched_probe_due_inotify()
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            false
+        }
+    }
 
     /// Take whatever is pending, leaving the set clean.
     ///

@@ -4696,13 +4696,24 @@ impl Registry {
 
     /// [`Self::vouched_quiet`] for the detect pre-check: a config can move
     /// the scope and no leaf, so the memo must also stand on the scope the
-    /// watch's baseline was taken under.
+    /// watch's baseline was taken under, and an unwatched subtree whose probe
+    /// is due never skips the cycle.
     pub(crate) fn vouched_quiet_under(
         &self,
         workspace: &Path,
         at: &model::MerkleRoot,
         scope: &fs::domain::Scope,
     ) -> bool {
+        let feed = {
+            let feeds = self.feeds.lock().unwrap_or_else(PoisonError::into_inner);
+            match feeds.get(workspace) {
+                Some(FeedSlot::Live(feed)) => Arc::clone(feed),
+                _ => return false,
+            }
+        };
+        if feed.unwatched_probe_due() {
+            return false;
+        }
         self.vouched_where(workspace, |memo| {
             memo.served_cached() == Some(at) && memo.overlay_scope().is_ok_and(|seen| seen == scope)
         })

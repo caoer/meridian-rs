@@ -15,8 +15,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::{CookieOutcome, FeedState, RescanCause, WorkspaceFeed, hideable_prefix};
@@ -109,17 +108,112 @@ impl Set {
     }
 }
 
+/// Serialization and cache state for [`Looks`]. Never held across disk I/O so
+/// waiters on [`Looks::done`] always observe their own deadline.
+#[derive(Debug, Default)]
+struct LookGate {
+    in_flight: bool,
+    last: BTreeMap<PathBuf, Arc<Listing>>,
+    /// Looks finished. They run one at a time, so two more than a barrier
+    /// found at its entry means one that began after it.
+    finished: u64,
+    /// Wall time and end instant of the most recent look (complete or timed
+    /// out), used to pace background detect probes.
+    last_cost: Duration,
+    last_ended: Option<Instant>,
+}
+
 /// The feed's previous look, which spares the next one the bytes of every file
 /// that did not change, and the pace of its requests to the watcher.
 #[derive(Debug, Default)]
 pub(super) struct Looks {
-    last: Mutex<BTreeMap<PathBuf, Arc<Listing>>>,
-    /// Looks finished. They run one at a time under `last`, so two more than
-    /// a barrier found at its entry means one that began after it.
-    finished: AtomicU64,
+    gate: Mutex<LookGate>,
+    done: Condvar,
     asked: Mutex<Option<Instant>>,
     #[cfg(test)]
     rearm_every: Mutex<Option<Duration>>,
+    #[cfg(test)]
+    dir_delay: Mutex<Option<Duration>>,
+}
+
+/// Releases [`LookGate::in_flight`] if a look returns early or unwinds.
+struct InFlightGuard<'a> {
+    looks: &'a Looks,
+    active: bool,
+}
+
+impl<'a> InFlightGuard<'a> {
+    const fn new(looks: &'a Looks) -> Self {
+        Self {
+            looks,
+            active: true,
+        }
+    }
+
+    fn finish(mut self, update: impl FnOnce(&mut LookGate)) {
+        let mut g = self
+            .looks
+            .gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        update(&mut g);
+        g.in_flight = false;
+        self.active = false;
+        self.looks.done.notify_all();
+    }
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let mut g = self
+                .looks
+                .gate
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            g.in_flight = false;
+            self.looks.done.notify_all();
+        }
+    }
+}
+
+enum LookSlot {
+    /// This barrier owns the in-flight slot and holds the previous look's map.
+    Run(BTreeMap<PathBuf, Arc<Listing>>),
+    /// A look that began after this barrier entered has already finished.
+    Covered,
+    /// `deadline` elapsed while waiting for an in-flight look to finish.
+    TimedOut,
+}
+
+impl Looks {
+    fn acquire(&self, entered: u64, deadline: Instant) -> LookSlot {
+        let mut g = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        while g.in_flight {
+            if g.finished >= entered + 2 {
+                return LookSlot::Covered;
+            }
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return LookSlot::TimedOut;
+            };
+            if rem.is_zero() {
+                return LookSlot::TimedOut;
+            }
+            let (guard, wait) = self
+                .done
+                .wait_timeout(g, rem)
+                .unwrap_or_else(PoisonError::into_inner);
+            g = guard;
+            if wait.timed_out() && g.in_flight && g.finished < entered + 2 {
+                return LookSlot::TimedOut;
+            }
+        }
+        if g.finished >= entered + 2 {
+            return LookSlot::Covered;
+        }
+        g.in_flight = true;
+        LookSlot::Run(g.last.clone())
+    }
 }
 
 /// What one unwatched directory held.
@@ -155,59 +249,149 @@ impl WorkspaceFeed {
     /// The second half of a barrier whose cookie came back: look at every
     /// directory no watch covers and enter what changed there into the dirty
     /// set, so `Seen` holds for the whole workspace. `sentinel` gives the
-    /// filesystem's own time of this barrier.
+    /// filesystem's own time of this barrier; `deadline` bounds both waiting
+    /// for an in-flight look and walking the unwatched directories.
     ///
     /// The cost is one listing per directory and one stat per file there. When
-    /// the root itself is one of them the look would be the floor's sweep, and
-    /// the barrier answers `Unproven`.
-    pub(super) fn look_at_unwatched(&self, workspace: &Path, sentinel: &Path) -> CookieOutcome {
-        let entered = self.unwatched.finished.load(Ordering::Acquire);
+    /// the root itself is one of them, or `deadline` expires before the look
+    /// finishes, the barrier answers `Unproven` without opening a doubt.
+    pub(super) fn look_at_unwatched(
+        &self,
+        workspace: &Path,
+        sentinel: &Path,
+        deadline: Instant,
+    ) -> CookieOutcome {
+        let entered = self
+            .unwatched
+            .gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .finished;
         if self.lock_state().unwatched.owed().0.is_empty() {
             return CookieOutcome::Seen;
         }
         let looking = timing::op::phase("feed.unwatched");
-        let mut last = self
-            .unwatched
-            .last
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if self.unwatched.finished.load(Ordering::Acquire) < entered + 2 {
-            let (owed, departures) = self.lock_state().unwatched.owed();
-            if owed.first().is_some_and(|rel| rel.as_os_str().is_empty()) {
-                drop(last);
+        let prev = match self.unwatched.acquire(entered, deadline) {
+            LookSlot::Run(prev) => prev,
+            LookSlot::Covered => {
+                looking.stop();
+                self.ask_for_watches();
+                return if self.lock_state().doubt.is_some() {
+                    CookieOutcome::Unproven
+                } else {
+                    CookieOutcome::Seen
+                };
+            }
+            LookSlot::TimedOut => {
+                looking.stop();
                 self.ask_for_watches();
                 return CookieOutcome::Unproven;
             }
-            let now = std::fs::symlink_metadata(sentinel).ok().map(|m| newest(&m));
-            let seen: BTreeMap<PathBuf, Arc<Listing>> = owed
-                .into_iter()
-                .map(|rel| {
-                    let before = last.get(&rel).map(Arc::as_ref);
-                    let listing = Listing::of(workspace, &rel, now, before);
-                    (rel, Arc::new(listing))
-                })
-                .collect();
+        };
+        let flight = InFlightGuard::new(&self.unwatched);
+        let started = Instant::now();
+        let (owed, departures) = self.lock_state().unwatched.owed();
+        if owed.first().is_some_and(|rel| rel.as_os_str().is_empty()) {
+            drop(flight);
+            looking.stop();
+            self.ask_for_watches();
+            return CookieOutcome::Unproven;
+        }
+        let now = std::fs::symlink_metadata(sentinel).ok().map(|m| newest(&m));
+        #[cfg(test)]
+        let dir_delay = *self
+            .unwatched
+            .dir_delay
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut seen: BTreeMap<PathBuf, Arc<Listing>> = BTreeMap::new();
+        for rel in owed {
+            if Instant::now() >= deadline {
+                flight.finish(|g| {
+                    g.last_cost = started.elapsed();
+                    g.last_ended = Some(Instant::now());
+                });
+                looking.stop();
+                self.ask_for_watches();
+                return CookieOutcome::Unproven;
+            }
+            let before = prev.get(&rel).map(Arc::as_ref);
+            #[cfg(test)]
+            let listing = Listing::of(workspace, &rel, now, before, Some(deadline), dir_delay);
+            #[cfg(not(test))]
+            let listing = Listing::of(workspace, &rel, now, before, Some(deadline));
+            let Some(listing) = listing else {
+                flight.finish(|g| {
+                    g.last_cost = started.elapsed();
+                    g.last_ended = Some(Instant::now());
+                });
+                looking.stop();
+                self.ask_for_watches();
+                return CookieOutcome::Unproven;
+            };
+            seen.insert(rel, Arc::new(listing));
+        }
+        let keep_keys: BTreeSet<PathBuf> = {
             let mut s = self.lock_state();
             for (rel, listing) in &seen {
-                s.enter_look(rel, last.get(rel).map(Arc::as_ref), listing);
+                s.enter_look(rel, prev.get(rel).map(Arc::as_ref), listing);
                 s.unwatched.looked.insert(rel.clone(), Arc::clone(listing));
             }
             s.unwatched
                 .left
                 .retain(|rel, serial| departures.get(rel) != Some(serial));
-            let state = &s.unwatched;
-            *last = seen;
-            last.retain(|rel, _| state.now.contains(rel) || state.left.contains_key(rel));
-            drop(s);
-            self.unwatched.finished.fetch_add(1, Ordering::Release);
-        }
-        drop(last);
+            s.unwatched
+                .now
+                .iter()
+                .chain(s.unwatched.left.keys())
+                .cloned()
+                .collect()
+        };
+        seen.retain(|rel, _| keep_keys.contains(rel));
+        flight.finish(|g| {
+            g.last = seen;
+            g.finished += 1;
+            g.last_cost = started.elapsed();
+            g.last_ended = Some(Instant::now());
+        });
         looking.stop();
         self.ask_for_watches();
         if self.lock_state().doubt.is_some() {
             return CookieOutcome::Unproven;
         }
         CookieOutcome::Seen
+    }
+
+    /// Whether a background detect cycle should probe unwatched directories now
+    /// instead of short-circuiting on `vouched_quiet_under`.
+    ///
+    /// Paced to at most one-tenth of one core (`last_cost * 10`) so small
+    /// unwatched subtrees deliver subscriber frames at `DETECT_CADENCE` while
+    /// large ones back off without pegging a core. An unwatched root always
+    /// probes so its re-arm request fires without waiting for the backstop.
+    pub(super) fn unwatched_probe_due_inotify(&self) -> bool {
+        const PACE_MULTIPLIER: u32 = 10;
+        let (owed, _) = self.lock_state().unwatched.owed();
+        if owed.is_empty() {
+            return false;
+        }
+        if owed.first().is_some_and(|rel| rel.as_os_str().is_empty()) {
+            return true;
+        }
+        let g = self
+            .unwatched
+            .gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if g.in_flight {
+            return false;
+        }
+        if let Some(ended) = g.last_ended
+            && ended.elapsed() < g.last_cost.saturating_mul(PACE_MULTIPLIER)
+        {
+            return false;
+        }
+        true
     }
 
     /// Compare the latest looks with `memo` and enter every member that
@@ -313,6 +497,17 @@ impl WorkspaceFeed {
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(every);
     }
+
+    /// Test seam: pause once per directory during `Listing::of` to simulate a
+    /// large unwatched subtree in fast unit tests.
+    #[cfg(test)]
+    pub(crate) fn set_look_dir_delay(&self, delay: Option<Duration>) {
+        *self
+            .unwatched
+            .dir_delay
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = delay;
+    }
 }
 
 impl FeedState {
@@ -406,11 +601,30 @@ impl FeedState {
 
 impl Listing {
     /// Everything under `rel` that could matter to a plane, symlinks not
-    /// followed. A path that is gone holds nothing.
-    fn of(workspace: &Path, rel: &Path, now: Option<i128>, before: Option<&Listing>) -> Listing {
+    /// followed. A path that is gone holds nothing. Returns `None` if
+    /// `deadline` elapses before the walk finishes.
+    #[allow(clippy::too_many_arguments)]
+    fn of(
+        workspace: &Path,
+        rel: &Path,
+        now: Option<i128>,
+        before: Option<&Listing>,
+        deadline: Option<Instant>,
+        #[cfg(test)] dir_delay: Option<Duration>,
+    ) -> Option<Listing> {
         let mut listing = Listing::default();
         let mut stack = vec![rel.to_path_buf()];
         while let Some(dir) = stack.pop() {
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return None;
+            }
+            #[cfg(test)]
+            if let Some(delay) = dir_delay {
+                std::thread::sleep(delay);
+                if deadline.is_some_and(|d| Instant::now() >= d) {
+                    return None;
+                }
+            }
             let entries = match std::fs::read_dir(workspace.join(&dir)) {
                 Ok(entries) => entries,
                 Err(e) if vanished(&e) => continue,
@@ -419,7 +633,10 @@ impl Listing {
                     continue;
                 }
             };
-            for entry in entries {
+            for (idx, entry) in entries.enumerate() {
+                if idx.trailing_zeros() >= 5 && deadline.is_some_and(|d| Instant::now() >= d) {
+                    return None;
+                }
                 let Ok(entry) = entry else {
                     listing.shut.insert(dir.clone());
                     break;
@@ -455,7 +672,7 @@ impl Listing {
                 }
             }
         }
-        listing
+        Some(listing)
     }
 
     /// Whether two looks show the planes beside the memo the same directory:
@@ -614,7 +831,7 @@ mod tests {
             HOOK.set(Some(Box::new(hook)));
             // Every stamp counts as old.
             let look = |before: Option<&Listing>| {
-                Listing::of(&ws, Path::new("late"), Some(i128::MAX), before)
+                Listing::of(&ws, Path::new("late"), Some(i128::MAX), before, None, None).unwrap()
             };
             let first = look(None);
             HOOK.set(None);
@@ -650,7 +867,7 @@ mod tests {
             write();
             let look = |before: Option<&Arc<Listing>>| {
                 let before = before.map(Arc::as_ref);
-                Arc::new(Listing::of(tmp.path(), late, None, before))
+                Arc::new(Listing::of(tmp.path(), late, None, before, None, None).unwrap())
             };
             let mut s = FeedState::default();
             let index = Arc::new(fs::domain::build_fallback_index(&root, &old));
