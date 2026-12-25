@@ -587,7 +587,7 @@ usage:
   mrd cache ls             list registered drawers.
 ! mrd cache clean [--all]  reap stale / orphaned / retired drawers (--all:
                            every drawer).
-  mrd sql [--fresh] [--json] [--rebuild] [--cwd PATH | --root NAME] [--] <query>
+  mrd sql [--fresh | --snapshot] [--json] [--rebuild] [--cwd PATH | --root NAME] [--] <query>
                            -- ends the flags: the next argument is the
                            query even when it opens with a -- comment.
                            SQL over the corpus projection (honest-tense
@@ -770,10 +770,11 @@ options:
   --spec PAGE              (test --history) workspace-relative SPEC page whose
                            ```golden fence declares exceptions; its rule: must
                            resolve to --rule's PAGE. Omitted: nothing declared.
-  --fresh                  (sql) require rows current at entry. Without this
-                           flag, a busy daemon can serve an earlier snapshot.
-                           With a resident daemon: its one answer, and
-                           a STALE one reports FRESH_AT_ENTRY (the rows are the
+  --snapshot               (sql) allow a busy daemon to serve an earlier
+                           committed snapshot. Plain sql requires rows current
+                           at entry. Mutually exclusive with --fresh.
+  --fresh                  (sql) with a resident daemon, report a STALE
+                           answer as FRESH_AT_ENTRY (the rows are the
                            corpus as folded when the daemon accepted the call).
                            With no daemon: one bounded retry of a STALE build,
                            and RACED when the corpus moved under the retry too.

@@ -831,6 +831,24 @@ fn sql_routes_through_a_resident_daemon() {
         "one cold build, warm since"
     );
 
+    // Seat lifecycle scripts act on the rows without checking the state.
+    // Publish a card while the prior sync still holds the store.
+    let holder = server
+        .registry()
+        .hold_sql_writer_until_borrowed(&ws.canonicalize().unwrap());
+    std::fs::write(ws.join("open-card.md"), "---\nstatus: open\n---\n# Work\n").unwrap();
+    let out = sb.run(
+        &ws,
+        &[
+            "sql",
+            "--json",
+            "SELECT path FROM doc WHERE path = 'open-card.md'",
+        ],
+    );
+    holder.join().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(json(&out)["rows"], serde_json::json!([["open-card.md"]]));
+
     server.shutdown();
 }
 
@@ -913,7 +931,12 @@ fn sql_retry_refusal_never_projects_locally() {
 fn fresh_takes_a_resident_stale_answer_as_fresh_at_entry_in_one_call() {
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixListener;
-    for (fresh, advertised) in [(true, true), (false, true), (false, false)] {
+    for (flag, advertised) in [
+        (None, true),
+        (Some("--fresh"), true),
+        (Some("--snapshot"), true),
+        (Some("--snapshot"), false),
+    ] {
         let sb = sandbox();
         let ws = write_bare_ws(&sb, "fresh-busy", &[("a.md", "# A\n")]);
         let socket = common::child_socket_path(&sb.home, &sb.cache_home);
@@ -941,7 +964,7 @@ fn fresh_takes_a_resident_stale_answer_as_fresh_at_entry_in_one_call() {
                 } else {
                     assert_eq!(
                         request.get("snapshot"),
-                        (advertised && !fresh).then_some(&Value::Bool(true))
+                        (advertised && flag == Some("--snapshot")).then_some(&Value::Bool(true))
                     );
                     queries += 1;
                     serde_json::json!({"ok":true,"body":{
@@ -954,20 +977,24 @@ fn fresh_takes_a_resident_stale_answer_as_fresh_at_entry_in_one_call() {
             queries
         });
         let mut args = vec!["sql", "--json"];
-        if fresh {
-            args.push("--fresh");
+        if let Some(flag) = flag {
+            args.push(flag);
         }
         args.push("SELECT path FROM doc");
         let out = sb.run(&ws, &args);
         assert_eq!(
             server.join().unwrap(),
             1,
-            "--fresh={fresh}: one sql request, no re-ask"
+            "{flag:?}: one sql request, no re-ask"
         );
         assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
         let doc = json(&out);
-        let want = if fresh { "FRESH_AT_ENTRY" } else { "STALE" };
-        assert_eq!(doc["state"], want, "--fresh={fresh}: {doc}");
+        let want = if flag == Some("--fresh") {
+            "FRESH_AT_ENTRY"
+        } else {
+            "STALE"
+        };
+        assert_eq!(doc["state"], want, "{flag:?}: {doc}");
         assert_eq!(doc["as_of_fingerprint"], "b3c:entry", "{doc}");
         assert_eq!(doc["stale"], true, "the corpus did move past as_of: {doc}");
         assert_eq!(doc["rows"], serde_json::json!([["a.md"]]), "{doc}");

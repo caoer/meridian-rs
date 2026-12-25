@@ -3417,7 +3417,11 @@ one borrow; per-row `rev` and `revs_read` carry falsifiability.
   spill-bounded, nothing locked or disabled.
 - **Caps**: workspace-bound; v3-only at dispatch, cap `sql` at op grain; v2 →
   `unknown_op`, frozen caps byte-identical.
-- **Committed snapshot**. Ordinary `mrd sql` sends `snapshot:true` when advertised.
+- **Committed snapshot**. Plain `mrd sql` and `mrd sql --fresh` omit the
+  snapshot field and require entry currency. Only `mrd sql --snapshot` sends
+  `snapshot:true`, and only when the daemon advertises `sql.snapshot`.
+  Without that cap the CLI uses the entry path. The CLI rejects combining
+  `--fresh` and `--snapshot`.
   This permits the daemon to skip warming and appending when another caller
   is rebuilding the workspace or holds its store. The read takes the latest
   committed positive generation and its fingerprint together from `hist.pin`
@@ -3426,8 +3430,8 @@ one borrow; per-row `rev` and `revs_read` carry falsifiability.
   so changes to mounts and the base plane can lag even when fingerprints agree.
   A first caller builds an empty projection inline. A competing snapshot caller
   with no committed generation gets retryable `workspace_busy`.
-  `--fresh`, requests omitting the field or sending false, and middleware
-  reads require entry currency. Middleware overlays its own pending changes.
+  Requests omitting the field or sending false and all middleware reads
+  require entry currency. Middleware overlays its own pending changes.
 - **Entry path**: warm engine snapshot (the mounted roots its
   wikilinks name: their resident engines, § A.10) → the `.base` walk, reused
   while the event feed vouches that the base plane did not move
