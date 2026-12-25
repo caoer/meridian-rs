@@ -1029,11 +1029,10 @@ pub struct DomainCache {
     /// fresher config read from disk; a config write applies the commit's
     /// own bytes through `overlay_membership`.
     domain_seen: Option<domain::Domain>,
-    /// The own-write overlay's journal (merkle-spec §6.1): the served root at
-    /// the last [`mark_overlay_moves`](Self::mark_overlay_moves) and every
-    /// path the overlay has moved since. `None` when no mark stands — none
-    /// was made, or an observation moved a leaf after it.
-    overlay_journal: Option<(model::MerkleRoot, std::collections::BTreeSet<PathBuf>)>,
+    /// The own-write overlay's journal (merkle-spec §6.1), from the last
+    /// [`mark_overlay_moves`](Self::mark_overlay_moves). `None` when no mark
+    /// was made.
+    overlay_journal: Option<OverlayJournal>,
     /// The §6.2 timestamp-granularity calibration, probed lazily at the
     /// first observation (the cache's workspace open). `None` = not yet
     /// probed.
@@ -1071,14 +1070,60 @@ pub struct DomainCache {
     member_stats: u64,
 }
 
+/// The journal [`DomainCache::mark_overlay_moves`] starts (merkle-spec §6.1):
+/// the leaf set at the mark, held as what has moved since.
+#[derive(Debug)]
+struct OverlayJournal {
+    /// The served root at the mark.
+    since: model::MerkleRoot,
+    /// The domain the chain folds under: the memo's at the mark, or the one
+    /// the own-write overlay imposed since.
+    domain: domain::Domain,
+    moved: BTreeMap<PathBuf, JournalLeaf>,
+}
+
+/// One path that moved since the mark.
+#[derive(Debug)]
+struct JournalLeaf {
+    /// Its leaf on the chain, `None` for a non-member: the leaf at the mark,
+    /// until the own-write overlay gives it one.
+    chain: Option<[u8; 32]>,
+    /// The own-write overlay wrote it; otherwise only the feed or an
+    /// observation moved it.
+    own: bool,
+}
+
+impl OverlayJournal {
+    /// The leaf `rel` has on the chain, under the chain's domain.
+    fn chain_leaf(&self, rel: &Path, leaf: &JournalLeaf) -> Option<[u8; 32]> {
+        leaf.chain.filter(|_| self.domain.contains(rel))
+    }
+
+    fn heap_bytes(&self) -> usize {
+        let OverlayJournal {
+            since,
+            domain,
+            moved,
+        } = self;
+        let nodes = model::allocation::btree_bytes::<PathBuf, JournalLeaf>(moved.len());
+        moved
+            .keys()
+            .fold(nodes, |bytes, rel| bytes.saturating_add(rel.capacity()))
+            .saturating_add(since.0.capacity())
+            .saturating_add(domain.heap_bytes())
+    }
+}
+
 /// The own-write overlay's journal as read ([`DomainCache::overlay_moves`],
 /// merkle-spec §6.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OverlayMoves {
     /// The served root when the journal started.
     pub since: model::MerkleRoot,
-    /// Every path the overlay moved since, with its leaf now; `None` is a
-    /// path that is no longer a member.
+    /// The chain root now ([`DomainCache::chain_root`]).
+    pub root: model::MerkleRoot,
+    /// Every path the overlay wrote since, with the leaf it wrote; `None` is
+    /// a path that is no longer a member.
     pub moved: BTreeMap<PathBuf, Option<[u8; 32]>>,
 }
 
@@ -1478,13 +1523,8 @@ impl DomainCache {
         if let Some(domain) = domain_seen {
             bytes = bytes.saturating_add(domain.heap_bytes());
         }
-        if let Some((since, moved)) = overlay_journal {
-            bytes = bytes
-                .saturating_add(since.0.capacity())
-                .saturating_add(model::allocation::btree_bytes::<PathBuf, ()>(moved.len()));
-            for path in moved {
-                bytes = bytes.saturating_add(path.capacity());
-            }
+        if let Some(journal) = overlay_journal {
+            bytes = bytes.saturating_add(journal.heap_bytes());
         }
         bytes = bytes
             .saturating_add(model::allocation::arc_bytes::<AtomicUsize>())
@@ -1678,6 +1718,7 @@ impl DomainCache {
             if skip.as_ref().is_some_and(|s| s.contains(rel)) {
                 continue;
             }
+            self.journal_foreign_move(rel, None);
             let removed = self.tree.remove_leaf(rel);
             if removed && let Some(seq) = stamp_seq {
                 self.tree.stamp_chain(rel, seq);
@@ -1689,6 +1730,7 @@ impl DomainCache {
             if skip.as_ref().is_some_and(|s| s.contains(&rel)) {
                 continue;
             }
+            self.journal_foreign_move(&rel, Some(entry.digest));
             let set = self.tree.set_leaf(&rel, entry.digest);
             if set && let Some(seq) = stamp_seq {
                 self.tree.stamp_chain(&rel, seq);
@@ -1698,7 +1740,6 @@ impl DomainCache {
         }
         if advanced {
             self.served = None;
-            self.overlay_journal = None;
         }
         self.dirs = out.fresh_dirs;
         let version = out.domain.version();
@@ -1972,6 +2013,7 @@ impl DomainCache {
         let mut advanced = false;
         let stamp_seq = self.stamps.as_ref().map(|s| (s.clock)() + 1);
         for rel in &vanished {
+            self.journal_foreign_move(rel, None);
             let removed = self.tree.remove_leaf(rel);
             if removed && let Some(seq) = stamp_seq {
                 self.tree.stamp_chain(rel, seq);
@@ -1980,6 +2022,7 @@ impl DomainCache {
             self.leaves.remove(rel);
         }
         for (rel, entry) in moved {
+            self.journal_foreign_move(&rel, Some(entry.digest));
             let set = self.tree.set_leaf(&rel, entry.digest);
             if set && let Some(seq) = stamp_seq {
                 self.tree.stamp_chain(&rel, seq);
@@ -1989,9 +2032,6 @@ impl DomainCache {
         }
         if advanced {
             self.served = None;
-            // A leaf moved that no overlay wrote: the journal no longer
-            // names every mover since its mark.
-            self.overlay_journal = None;
         }
         self.domain_seen = Some(domain.clone());
         self.acked_losses = self.acked_losses.max(losses_at_start);
@@ -2354,6 +2394,22 @@ impl DomainCache {
     /// No observation has landed yet — an overlay without a baseline is a
     /// caller-order defect, refused rather than guessed around.
     pub fn overlay_leaf(&mut self, rel: &Path, digest: [u8; 32]) -> io::Result<bool> {
+        self.journal_own_leaf(rel, Some(digest));
+        self.set_overlay_leaf(rel, digest)
+    }
+
+    /// [`Self::overlay_leaf`] for a change no door wrote, read from disk by
+    /// the event feed (merkle-spec §6.4): the same leaf move, which the
+    /// journal keeps off the chain ([`Self::chain_root`]).
+    ///
+    /// # Errors
+    /// As [`Self::overlay_leaf`].
+    pub fn absorb_leaf(&mut self, rel: &Path, digest: [u8; 32]) -> io::Result<bool> {
+        self.journal_foreign_move(rel, Some(digest));
+        self.set_overlay_leaf(rel, digest)
+    }
+
+    fn set_overlay_leaf(&mut self, rel: &Path, digest: [u8; 32]) -> io::Result<bool> {
         let domain = self.overlay_domain()?;
         if !domain.contains(rel) {
             return Ok(false);
@@ -2363,7 +2419,6 @@ impl DomainCache {
             return Ok(false);
         }
         self.stamp_advance(rel);
-        self.journal_overlay_move(rel);
         self.leaves.insert(
             rel.to_path_buf(),
             LeafSeen {
@@ -2386,6 +2441,21 @@ impl DomainCache {
     /// # Errors
     /// No observation has landed yet (as [`Self::overlay_leaf`]).
     pub fn overlay_remove(&mut self, rel: &Path) -> io::Result<bool> {
+        self.journal_own_leaf(rel, None);
+        self.remove_overlay_leaf(rel)
+    }
+
+    /// [`Self::overlay_remove`] for an unlink no door made (as
+    /// [`Self::absorb_leaf`]).
+    ///
+    /// # Errors
+    /// As [`Self::overlay_leaf`].
+    pub fn absorb_remove(&mut self, rel: &Path) -> io::Result<bool> {
+        self.journal_foreign_move(rel, None);
+        self.remove_overlay_leaf(rel)
+    }
+
+    fn remove_overlay_leaf(&mut self, rel: &Path) -> io::Result<bool> {
         let domain = self.overlay_domain()?;
         if !domain.contains(rel) {
             return Ok(false);
@@ -2395,7 +2465,6 @@ impl DomainCache {
             return Ok(false);
         }
         self.stamp_advance(rel);
-        self.journal_overlay_move(rel);
         self.leaves.remove(rel);
         self.served = None;
         self.record_overlay_path(rel);
@@ -2460,10 +2529,13 @@ impl DomainCache {
             .cloned()
             .collect();
         for rel in &departed {
+            self.journal_own_leaf(rel, None);
             let _ = self.tree.remove_leaf(rel);
             self.leaves.remove(rel);
             self.stamp_advance(rel);
-            self.journal_overlay_move(rel);
+        }
+        if let Some(journal) = &mut self.overlay_journal {
+            journal.domain = domain.clone();
         }
         let changed = self.domain_seen.as_ref() != Some(&domain) || !departed.is_empty();
         self.domain_seen = Some(domain);
@@ -2482,35 +2554,164 @@ impl DomainCache {
     /// any observation has landed there is no root to start from and no
     /// journal stands.
     pub fn mark_overlay_moves(&mut self) {
-        self.overlay_journal = self
-            .overlay_root()
-            .ok()
-            .map(|since| (since, std::collections::BTreeSet::new()));
+        self.overlay_journal =
+            self.overlay_root()
+                .ok()
+                .zip(self.domain_seen.clone())
+                .map(|(since, domain)| OverlayJournal {
+                    since,
+                    domain,
+                    moved: BTreeMap::new(),
+                });
     }
 
-    /// What the own-write overlay moved since the last
-    /// [`mark_overlay_moves`](Self::mark_overlay_moves), each path with its
-    /// leaf now: this memo's leaf set differs from its leaf set at
-    /// [`OverlayMoves::since`] on those paths alone. A named path may hold
-    /// the leaf it held at the mark. `None` when no journal stands; the
-    /// leaf sets themselves ([`Self::leaf_digests`]) then say what moved.
-    /// O(paths named).
+    /// Restart the journal at the chain root ([`Self::chain_root`]), after
+    /// the frame that carries the overlay's moves is recorded: the leaves
+    /// other observers moved stay off the chain. With no journal this is
+    /// [`Self::mark_overlay_moves`].
+    pub fn advance_overlay_mark(&mut self) {
+        let Ok(since) = self.chain_root() else {
+            return;
+        };
+        let Some(journal) = &mut self.overlay_journal else {
+            self.mark_overlay_moves();
+            return;
+        };
+        let moved = std::mem::take(&mut journal.moved);
+        for (rel, leaf) in moved {
+            let chain = journal.chain_leaf(&rel, &leaf);
+            if self.leaves.get(&rel).map(|seen| seen.digest) != chain {
+                journal.moved.insert(rel, JournalLeaf { chain, own: false });
+            }
+        }
+        journal.since = since;
+    }
+
+    /// What the own-write overlay wrote since the last mark, each path with
+    /// the leaf it wrote: the leaf set at [`OverlayMoves::since`] with those
+    /// paths replaced folds to [`OverlayMoves::root`]. A named path may hold
+    /// the leaf it held at the mark. `None` when no journal stands; the leaf
+    /// sets themselves ([`Self::leaf_digests`]) then say what moved.
+    /// O(paths moved).
     #[must_use]
-    pub fn overlay_moves(&self) -> Option<OverlayMoves> {
-        let (since, moved) = self.overlay_journal.as_ref()?;
+    pub fn overlay_moves(&mut self) -> Option<OverlayMoves> {
+        let root = self.chain_root().ok()?;
+        let journal = self.overlay_journal.as_ref()?;
         Some(OverlayMoves {
-            since: since.clone(),
-            moved: moved
+            since: journal.since.clone(),
+            root,
+            moved: journal
+                .moved
                 .iter()
-                .map(|rel| (rel.clone(), self.leaves.get(rel).map(|seen| seen.digest)))
+                .filter(|(_, leaf)| leaf.own)
+                .map(|(rel, leaf)| (rel.clone(), journal.chain_leaf(rel, leaf)))
                 .collect(),
         })
     }
 
-    fn journal_overlay_move(&mut self, rel: &Path) {
-        if let Some((_, moved)) = &mut self.overlay_journal {
-            moved.insert(rel.to_path_buf());
+    /// The root a commit through this memo leaves on the chain (merkle-spec
+    /// §6.1): the leaf set at the last mark with the own-write overlay's
+    /// leaves replaced. Leaves the feed or an observation moved since are
+    /// folded as they stood at the mark; the memo itself keeps them. With no
+    /// journal, or with no such leaf, this is [`Self::overlay_root`].
+    ///
+    /// # Errors
+    /// No observation has landed yet (as [`Self::overlay_leaf`]).
+    pub fn chain_root(&mut self) -> io::Result<model::MerkleRoot> {
+        let served = self.overlay_root()?;
+        let Some(journal) = &self.overlay_journal else {
+            return Ok(served);
+        };
+        let version = journal.domain.version();
+        // Path, leaf on the chain, leaf in the memo.
+        let ahead: Vec<_> = journal
+            .moved
+            .iter()
+            .filter_map(|(rel, leaf)| {
+                let chain = journal.chain_leaf(rel, leaf);
+                let memo = self.leaves.get(rel).map(|seen| seen.digest);
+                (chain != memo).then(|| (rel.clone(), chain, memo))
+            })
+            .collect();
+        if ahead.is_empty() {
+            return Ok(model::RootVersion::law2(version).token(self.tree.fingerprint()));
         }
+        self.replace_tree_leaves(ahead.iter().map(|(rel, chain, _)| (rel, *chain)));
+        let folded = model::RootVersion::law2(version).token(self.tree.fingerprint());
+        self.replace_tree_leaves(ahead.iter().map(|(rel, _, memo)| (rel, *memo)));
+        // A directory only the memo's leaves hold was pruned and composed
+        // again without its §6.3 stamp.
+        for (rel, _, _) in &ahead {
+            self.stamp_advance(rel);
+        }
+        Ok(folded)
+    }
+
+    /// Set the resident tree's leaves at `leaves`, removals first so a name
+    /// that changes kind never composes a transient §4.4 collision. The leaf
+    /// memo is not touched.
+    fn replace_tree_leaves<'a>(
+        &mut self,
+        leaves: impl Iterator<Item = (&'a PathBuf, Option<[u8; 32]>)> + Clone,
+    ) {
+        for (rel, _) in leaves.clone().filter(|(_, leaf)| leaf.is_none()) {
+            self.tree.remove_leaf(rel);
+        }
+        for (rel, leaf) in leaves {
+            if let Some(digest) = leaf {
+                self.tree.set_leaf(rel, digest);
+            }
+        }
+    }
+
+    /// Journal a leaf the own-write overlay gives `rel`, before it lands.
+    /// Recorded even when the memo already holds it: the feed can deliver a
+    /// commit's bytes before the commit overlays them.
+    fn journal_own_leaf(&mut self, rel: &Path, own: Option<[u8; 32]>) {
+        let memo = self.leaves.get(rel).map(|seen| seen.digest);
+        let Some(journal) = &mut self.overlay_journal else {
+            return;
+        };
+        if journal.moved.contains_key(rel) || memo != own && journal.domain.contains(rel) {
+            journal.moved.insert(
+                rel.to_path_buf(),
+                JournalLeaf {
+                    chain: own,
+                    own: true,
+                },
+            );
+        }
+    }
+
+    /// Journal `rel` before the feed or an observation moves its leaf to
+    /// `to`.
+    fn journal_foreign_move(&mut self, rel: &Path, to: Option<[u8; 32]>) {
+        let Some(journal) = &mut self.overlay_journal else {
+            return;
+        };
+        let chain = self.leaves.get(rel).map(|seen| seen.digest);
+        if chain != to && !journal.moved.contains_key(rel) {
+            journal
+                .moved
+                .insert(rel.to_path_buf(), JournalLeaf { chain, own: false });
+        }
+    }
+
+    /// Take over `old`'s journal when this memo replaces it (merkle-spec
+    /// §6.4, the re-baseline swap): what differs between the two is what the
+    /// swap absorbed.
+    pub fn adopt_overlay_journal(&mut self, old: &mut DomainCache) {
+        let Some(mut journal) = old.overlay_journal.take() else {
+            return;
+        };
+        for (rel, _) in self.leaf_delta(&old.leaf_digests()) {
+            let chain = old.leaves.get(&rel).map(|seen| seen.digest);
+            journal
+                .moved
+                .entry(rel)
+                .or_insert(JournalLeaf { chain, own: false });
+        }
+        self.overlay_journal = Some(journal);
     }
 
     /// The served root over the current overlay state — the resident tree's
@@ -8301,12 +8502,115 @@ mod domain_cache_tests {
         assert_eq!(restarted.since, cache.overlay_root().unwrap());
         assert!(restarted.moved.is_empty());
 
-        // An observation that moves a leaf ends it.
+        // An observation that moves a leaf is not the overlay's move.
         fs::write(root.0.join("notes/b.md"), b"# B, by someone else\n").unwrap();
+        assert_ne!(cache.root(&root).unwrap(), restarted.since);
+        assert_eq!(cache.overlay_moves(), Some(restarted));
+    }
+
+    /// The chain root ([`DomainCache::chain_root`]) is the fold of a tree
+    /// that holds the leaves at the mark and the overlay's own writes, and
+    /// nothing the feed or an observation moved since — a workspace holding
+    /// exactly those files is the oracle.
+    #[test]
+    fn the_chain_root_folds_the_overlay_own_leaves_alone() {
+        use std::path::Path;
+        let leaf = |bytes: &[u8]| model::leaf_digest(bytes);
+        let oracle = |files: &[(&str, &[u8])]| {
+            let (_tmp, root) = workspace(files);
+            DomainCache::new().root(&root).unwrap()
+        };
+        let (_tmp, root) = workspace(&[
+            ("a.md", b"# A\n".as_slice()),
+            ("gone/x.md", b"# X\n".as_slice()),
+            ("notes/b.md", b"# B\n".as_slice()),
+            ("notes/c.md", b"# C\n".as_slice()),
+        ]);
+        let mut cache = DomainCache::new();
         cache.root(&root).unwrap();
-        assert!(
-            cache.overlay_moves().is_none(),
-            "a leaf moved that no overlay wrote"
+        cache.mark_overlay_moves();
+
+        // The feed: an edit, a birth in a new directory, a directory's last
+        // member unlinked. None of it is on the chain.
+        cache
+            .absorb_leaf(Path::new("notes/b.md"), leaf(b"# B, outside\n"))
+            .unwrap();
+        cache
+            .absorb_leaf(Path::new("new/n.md"), leaf(b"# N, outside\n"))
+            .unwrap();
+        cache.absorb_remove(Path::new("gone/x.md")).unwrap();
+        let at_mark = cache.overlay_moves().unwrap();
+        assert_eq!(at_mark.root, at_mark.since);
+        assert!(at_mark.moved.is_empty());
+
+        // The commit: `a.md`, whose bytes the feed delivered before the
+        // overlay, and a remove. A later outside rewrite of `a.md` is not
+        // the commit's leaf.
+        cache
+            .absorb_leaf(Path::new("a.md"), leaf(b"# A2\n"))
+            .unwrap();
+        cache
+            .overlay_leaf(Path::new("a.md"), leaf(b"# A2\n"))
+            .unwrap();
+        cache.overlay_remove(Path::new("notes/c.md")).unwrap();
+        cache
+            .absorb_leaf(Path::new("a.md"), leaf(b"# A3, outside\n"))
+            .unwrap();
+        let memo = cache.overlay_root().unwrap();
+        let leaves = cache.leaf_digests();
+        let committed = oracle(&[
+            ("a.md", b"# A2\n"),
+            ("gone/x.md", b"# X\n"),
+            ("notes/b.md", b"# B\n"),
+        ]);
+        assert_eq!(cache.chain_root().unwrap(), committed);
+        let moves = cache.overlay_moves().unwrap();
+        assert_eq!(
+            (moves.since, moves.root),
+            (at_mark.since, committed.clone())
+        );
+        assert_eq!(
+            moves.moved.into_iter().collect::<Vec<_>>(),
+            [
+                ("a.md".into(), Some(leaf(b"# A2\n"))),
+                ("notes/c.md".into(), None)
+            ]
+        );
+        // Reading the chain leaves the memo and its fold as they were.
+        assert_eq!(cache.leaf_digests(), leaves);
+        assert_eq!(
+            model::RootVersion::law2(cache.domain_seen.as_ref().unwrap().version())
+                .token(cache.law2_fingerprint()),
+            memo
+        );
+
+        // The next commit under the same hold chains onto the first, past
+        // the same outside changes and an observation's. Its config write
+        // drops `drafts/` from the chain and the memo alike.
+        cache.advance_overlay_mark();
+        let next = cache.overlay_moves().unwrap();
+        assert_eq!((next.since, next.root), (committed.clone(), committed));
+        assert!(next.moved.is_empty());
+        fs::create_dir_all(root.0.join("drafts")).unwrap();
+        fs::write(root.0.join("drafts/d.md"), b"# D, outside\n").unwrap();
+        cache.root(&root).unwrap();
+        let config = b"---\nignore:\n  - \"drafts/**\"\n---\n# Domain\n";
+        cache
+            .overlay_leaf(Path::new("meridian/domain.md"), leaf(config))
+            .unwrap();
+        cache
+            .overlay_membership(super::domain::Domain::from_markdown(
+                std::str::from_utf8(config).unwrap(),
+            ))
+            .unwrap();
+        assert_eq!(
+            cache.chain_root().unwrap(),
+            oracle(&[
+                ("a.md", b"# A2\n"),
+                ("gone/x.md", b"# X\n"),
+                ("meridian/domain.md", config),
+                ("notes/b.md", b"# B\n"),
+            ])
         );
     }
 }

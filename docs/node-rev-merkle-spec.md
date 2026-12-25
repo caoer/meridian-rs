@@ -380,15 +380,24 @@ cached 32-byte fold, a dirty bit, a `last_seq` stamp (§6.3).
   the write path. The splice response keeps its `wire-contract.md` §4.4
   transition fields.
 - **The overlay names what it moved.** From a mark
-  (`DomainCache::mark_overlay_moves`) the memo journals every path its
-  own-write overlay moves: a leaf set, a remove, each member a membership
-  overlay drops. While the journal stands, the memo's leaf set differs from
-  its leaf set at the mark's root on those paths alone
-  (`DomainCache::overlay_moves`). An observation that moves a leaf ends the
-  journal: what moved is then known only by comparing leaf sets. A write
-  door marks after its entry observation and after each frame it records,
-  so a commit's follow step (§6.7) costs what the commit wrote, never the
-  corpus.
+  (`DomainCache::mark_overlay_moves`) the memo journals every path whose leaf
+  moves, with its leaf at the mark, and for the paths the own-write overlay
+  wrote — a leaf set, a remove, each member a membership overlay drops — the
+  leaf it wrote (`DomainCache::overlay_moves`). A write door marks at its
+  settled entry root, and after each frame it records the journal restarts at
+  that frame's `root_after` (`DomainCache::advance_overlay_mark`), so a
+  commit's follow step (§6.7) costs what the commit wrote, never the corpus.
+- **A commit's roots fold its own leaves alone.** The memo is shared: between
+  a door's mark and its fold a borrow may apply the feed's pending set or a
+  reader may observe, and either moves leaves the commit did not write.
+  `root_after` is the leaf set at the mark with the commit's own leaves
+  replaced (`DomainCache::chain_root`), under the domain at the mark or the
+  one the commit wrote. The other movers stay in the memo, so the memo's root
+  is then past the chain's, and the detector tells them in their own frame. A
+  fold that included them would put a root on the ring that no frame's files
+  explain, and the detector, finding disk at the ring's tip, would never tell
+  them. The cost is O(foreign movers since the mark), zero when there are
+  none.
 - **Write doors ride the same `DomainCache` the feed patches.** The daemon
   passes the workspace memo (`Registry::write_door_cache_within`) into each wire
   write door — an argument, not a process-wide hook. Single-record writes
@@ -1757,13 +1766,15 @@ member's bytes per external batch — measured ~1/s under foreign writes.
   run plane's delta-mint bracket starts its frame at its door observation; when
   a reader moved the memo before the settle step, its frame breaks the chain and
   the detector re-names its file (`wire-contract.md` §7.1 degrade). The door's follow step
-  expects the commit's `root_after`; a memo that has moved past it skips the
-  step and leaves the baseline to the detector, as a refused reconcile does:
-  a commit's own files are never told with bytes past its `root_after`.
-  The step classifies the paths the overlay journal names (§6.1) when the
-  journal starts at the frame's `root_before`, the root the baseline is at,
-  and the memo's whole leaf set when it does not. Both name the same movers:
-  a baseline at that root holds the leaf set the journal started from.
+  moves the baseline to the commit's `root_after`. It classifies the commit's
+  own leaves, as the overlay journal names them (§6.1), when the journal
+  starts at the frame's `root_before`, the root the baseline is at; leaves
+  other observers moved stay ahead of the baseline, and the detector tells
+  them in a frame that chains onto the commit's. With no such journal it
+  classifies the memo's whole leaf set, and a memo that has moved past
+  `root_after` skips the step. A commit's file whose bytes on disk are past
+  its leaf also leaves the baseline to the detector, as a refused reconcile
+  does: a commit's own files are never told with bytes past its `root_after`.
 - An ordinary cycle observes vouched-only under the flock
   (`Registry::door_observation_vouched`): cookie probe, take-and-apply, vouch,
   all inside one `DETECT_CADENCE`. Any miss releases the flock and skips the
