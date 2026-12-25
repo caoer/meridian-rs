@@ -1127,8 +1127,29 @@ pub struct SweepCleanup {
     _old_dirs: Option<DirMemo>,
 }
 
-/// What the memo took from the disk itself while a sweep ran: the sweep's
-/// commit leaves it alone.
+/// What the memo took from the disk itself while sweeps ran, each with the
+/// `mut_seq` it was taken at.
+#[derive(Debug, Default)]
+struct RecentOverlays {
+    paths: std::collections::HashMap<PathBuf, u64>,
+    /// Directories whose whole content was checked against the disk
+    /// ([`DomainCache::note_concurrent_prefix`]).
+    prefixes: std::collections::HashMap<PathBuf, u64>,
+}
+
+impl RecentOverlays {
+    fn heap_bytes(&self) -> usize {
+        [&self.paths, &self.prefixes]
+            .into_iter()
+            .fold(0, |bytes, seen| {
+                bytes
+                    .saturating_add(seen.capacity().saturating_mul(size_of::<(PathBuf, u64)>()))
+                    .saturating_add(seen.keys().map(PathBuf::capacity).sum())
+            })
+    }
+}
+
+/// What a sweep's commit leaves alone: [`RecentOverlays`] since it started.
 struct Overlaid {
     paths: std::collections::BTreeSet<PathBuf>,
     prefixes: std::collections::BTreeSet<PathBuf>,
@@ -1154,10 +1175,7 @@ pub struct DomainCache {
     mut_seq: u64,
     evicted_mut_seq: u64,
     active_sweeps: Arc<AtomicUsize>,
-    recent_overlay_paths: std::collections::HashMap<PathBuf, u64>,
-    /// Directories whose whole content was checked against the disk while a
-    /// sweep ran ([`Self::note_concurrent_prefix`]), beside the single paths.
-    recent_overlay_prefixes: std::collections::HashMap<PathBuf, u64>,
+    recent_overlays: RecentOverlays,
     leaves: cow_map::CowMap<PathBuf, LeafSeen>,
     dirs: DirMemo,
     /// Number of leaf paths containing `\n` (`O(1)` gate for `checkpoint::prepare`).
@@ -1609,8 +1627,7 @@ impl Default for DomainCache {
             mut_seq: 0,
             evicted_mut_seq: 0,
             active_sweeps: Arc::new(AtomicUsize::new(0)),
-            recent_overlay_paths: std::collections::HashMap::new(),
-            recent_overlay_prefixes: std::collections::HashMap::new(),
+            recent_overlays: RecentOverlays::default(),
             leaves: cow_map::CowMap::new(),
             dirs: DirMemo::new(),
             newline_paths: 0,
@@ -1675,8 +1692,7 @@ impl DomainCache {
             mut_seq: _,
             evicted_mut_seq: _,
             active_sweeps: _,
-            recent_overlay_paths,
-            recent_overlay_prefixes,
+            recent_overlays,
             leaves,
             dirs,
             newline_paths: _,
@@ -1764,20 +1780,8 @@ impl DomainCache {
         }
         bytes = bytes
             .saturating_add(model::allocation::arc_bytes::<AtomicUsize>())
-            .saturating_add(Self::recent_overlay_heap_bytes(recent_overlay_paths))
-            .saturating_add(Self::recent_overlay_heap_bytes(recent_overlay_prefixes));
+            .saturating_add(recent_overlays.heap_bytes());
         bytes.saturating_add(feed.heap_bytes())
-    }
-
-    fn recent_overlay_heap_bytes(paths: &std::collections::HashMap<PathBuf, u64>) -> usize {
-        if paths.capacity() == 0 {
-            return 0;
-        }
-        let mut bytes = paths.capacity().saturating_mul(size_of::<(PathBuf, u64)>());
-        for path in paths.keys() {
-            bytes = bytes.saturating_add(path.capacity());
-        }
-        bytes
     }
 
     /// An empty memo — the first [`root`](Self::root) reads every member.
@@ -2174,23 +2178,31 @@ impl DomainCache {
         }
     }
 
-    /// Record that everything under `prefix` is being checked against the disk
+    /// Whether an unlocked floor sweep is running against this memo.
+    #[must_use]
+    pub fn sweep_in_flight(&self) -> bool {
+        self.active_sweeps.load(Ordering::Acquire) > 0
+    }
+
+    /// Record that everything under `prefix` has been checked against the disk
     /// while an unlocked floor sweep is in flight: the members held there are
-    /// verified and the files listed there absorbed, each by its own path. A
+    /// verified and the files on disk there absorbed, each by its own path. A
     /// file that sweep read there and the disk no longer has is named by
     /// neither, so the sweep's commit leaves the whole directory to this
-    /// check. No-op when no unlocked sweep is active, and on a memo with no
+    /// check. Called in the same hold as that check, once all of it is
+    /// applied. No-op when no unlocked sweep is active, and on a memo with no
     /// observation, which absorbs nothing.
     pub fn note_concurrent_prefix(&mut self, prefix: &Path) {
-        if self.active_sweeps.load(Ordering::Acquire) == 0 || self.scope_seen.is_none() {
+        if !self.sweep_in_flight() || self.scope_seen.is_none() {
             return;
         }
         self.mut_seq += 1;
-        if self.recent_overlay_prefixes.len() >= RECENT_OVERLAY_CAP {
-            self.recent_overlay_prefixes.clear();
+        if self.recent_overlays.prefixes.len() >= RECENT_OVERLAY_CAP {
+            self.recent_overlays.prefixes.clear();
             self.evicted_mut_seq = self.mut_seq;
         }
-        self.recent_overlay_prefixes
+        self.recent_overlays
+            .prefixes
             .insert(prefix.to_path_buf(), self.mut_seq);
     }
 
@@ -2205,9 +2217,8 @@ impl DomainCache {
     }
 
     fn clear_idle_overlay_tracking(&mut self) {
-        if self.recent_overlay_paths.capacity() + self.recent_overlay_prefixes.capacity() > 0 {
-            self.recent_overlay_paths = std::collections::HashMap::new();
-            self.recent_overlay_prefixes = std::collections::HashMap::new();
+        if self.recent_overlays.heap_bytes() > 0 {
+            self.recent_overlays = RecentOverlays::default();
             self.evicted_mut_seq = self.mut_seq;
         }
     }
@@ -2215,20 +2226,21 @@ impl DomainCache {
     fn record_overlay_path(&mut self, rel: &Path) {
         self.mut_seq += 1;
         if self.active_sweeps.load(Ordering::Acquire) > 0 {
-            if let Some(seq) = self.recent_overlay_paths.get_mut(rel) {
+            if let Some(seq) = self.recent_overlays.paths.get_mut(rel) {
                 *seq = self.mut_seq;
             } else {
-                if self.recent_overlay_paths.len() >= RECENT_OVERLAY_CAP {
+                if self.recent_overlays.paths.len() >= RECENT_OVERLAY_CAP {
                     // Evict the oldest half by sequence number so freshly started
                     // overlapping sweeps keep their full skip set and never suffer
                     // a synchronized cliff invalidation.
-                    let mut seqs: Vec<u64> = self.recent_overlay_paths.values().copied().collect();
+                    let mut seqs: Vec<u64> = self.recent_overlays.paths.values().copied().collect();
                     let mid = seqs.len() / 2;
                     let (_, &mut cutoff, _) = seqs.select_nth_unstable(mid);
-                    self.recent_overlay_paths.retain(|_, seq| *seq > cutoff);
+                    self.recent_overlays.paths.retain(|_, seq| *seq > cutoff);
                     self.evicted_mut_seq = self.evicted_mut_seq.max(cutoff);
                 }
-                self.recent_overlay_paths
+                self.recent_overlays
+                    .paths
                     .insert(rel.to_path_buf(), self.mut_seq);
             }
         } else {
@@ -2248,8 +2260,8 @@ impl DomainCache {
                 .collect()
         };
         Some(Overlaid {
-            paths: after(&self.recent_overlay_paths),
-            prefixes: after(&self.recent_overlay_prefixes),
+            paths: after(&self.recent_overlays.paths),
+            prefixes: after(&self.recent_overlays.prefixes),
         })
     }
 
@@ -10567,6 +10579,26 @@ mod stable_trust_tests {
             super::file_scope_token(&root, Path::new("a.md")).is_err(),
             "dual domain config must refuse"
         );
+    }
+
+    /// The listings a sweep commits keep nothing at or under a directory that
+    /// was checked beside it: they may name a file that is gone.
+    #[test]
+    fn a_sweep_keeps_no_listing_of_a_directory_checked_beside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = WorkspaceRoot(dir.path().canonicalize().unwrap());
+        for rel in ["d/sub", "da", "e"] {
+            std::fs::create_dir_all(root.0.join(rel)).unwrap();
+        }
+        let mut memo = DomainCache::default();
+        memo.root(&root).unwrap();
+        let scope = domain::Scope::load(&root).unwrap();
+        let sweep = memo.prepare_root_sweep(&root, scope).run(&root).unwrap();
+        memo.note_concurrent_prefix(Path::new("d"));
+        memo.try_commit_root_sweep(sweep).unwrap();
+        for (rel, kept) in [("d", false), ("d/sub", false), ("da", true), ("e", true)] {
+            assert_eq!(memo.dirs.get(Path::new(rel)).is_some(), kept, "{rel}");
+        }
     }
 
     #[test]
