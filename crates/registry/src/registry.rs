@@ -2715,9 +2715,9 @@ impl Registry {
     /// ([`fs::update_corpus`]): one ordered merge of the engine's recorded
     /// leaf set against the memo's names the members whose §12.2 leaf digest
     /// moved, and the pass re-reads, re-parses and re-indexes exactly those —
-    /// O(delta) in bytes, parses and index rows; the structural copy of the
-    /// docs and leaf maps is its one O(corpus) term (merkle-spec §6.8). Cold (no resident
-    /// engine) builds from scratch ([`fs::domain_snapshot_with_leaves`] +
+    /// O(delta) in bytes, parses and index rows. The maps share unchanged
+    /// pages across generations (merkle-spec §6.8). A cold engine builds
+    /// from scratch ([`fs::domain_snapshot_with_leaves`] +
     /// [`fs::build_corpus`]) — the only whole-corpus parse site.
     ///
     /// **Stamp law (amended with the incremental arm).** A built engine's

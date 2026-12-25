@@ -285,14 +285,26 @@ fn the_name_index_is_patched_for_movers_only() {
             format!("# N{i}\n").as_bytes(),
         );
     }
-    write(&root.0, "x/dup.md", b"---\naliases: [one]\n---\n# Dup\n");
+    write(
+        &root.0,
+        "x/dup.md",
+        b"---\naliases: [one, kept, kept]\n---\n# Dup\n",
+    );
     let (files, mut leaves, _) = fs::domain_snapshot_with_leaves(&root).expect("cold");
     let (index, mut docs, mut unserved) = fs::build_corpus(files);
     let mut index = Arc::new(index);
     let steps: [(&str, Option<&[u8]>, usize); 5] = [
         ("n00.md", Some(b"# N0 edited\n"), 0),
-        ("y/dup.md", Some(b"# Dup two\n"), 1),
-        ("x/dup.md", Some(b"---\naliases: [two]\n---\n# Dup\n"), 1),
+        (
+            "y/dup.md",
+            Some(b"---\naliases: [kept]\n---\n# Dup two\n"),
+            1,
+        ),
+        (
+            "x/dup.md",
+            Some(b"---\naliases: [kept, two]\n---\n# Dup\n"),
+            1,
+        ),
         ("n01.md", None, 0),
         (
             "n01.md",

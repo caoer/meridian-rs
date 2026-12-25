@@ -2863,6 +2863,21 @@ impl CorpusIndex {
         }
     }
 
+    /// Update a member's aliases in a path-sorted index. Keep its basename
+    /// bucket and any unchanged alias buckets shared, even on a collision.
+    pub fn replace_aliases(&mut self, path: &str, prior: &[String], current: Vec<String>) {
+        use std::collections::BTreeSet;
+        let mut added: BTreeSet<_> = current.into_iter().collect();
+        for alias in prior.iter().collect::<BTreeSet<_>>() {
+            if !added.remove(alias) {
+                remove_from(&mut self.by_alias, alias, path);
+            }
+        }
+        for alias in added {
+            add_to(&mut self.by_alias, alias, path, insert_sorted);
+        }
+    }
+
     /// Drop `path` from the buckets `doc` indexed it under — its basename and
     /// every alias `doc` declares — and drop a bucket it leaves empty, as a
     /// from-scratch build over the remaining documents would never mint it.

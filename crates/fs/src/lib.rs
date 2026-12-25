@@ -5146,24 +5146,24 @@ fn patch_index(
     was: Option<&[String]>,
     now: Option<&model::Document>,
 ) -> usize {
-    if let (Some(was), Some(now)) = (was, now)
-        && was == model::doc_aliases(now).as_slice()
-    {
-        return 0;
-    }
-    if was.is_none() && now.is_none() {
-        return 0;
-    }
-    let index = Arc::make_mut(index);
-    if let Some(was) = was {
-        index.remove_aliases(rel, was);
-    }
-    match now {
-        Some(now) => {
-            index.insert_ordered(rel, now);
+    match (was, now) {
+        (Some(was), Some(now)) => {
+            let aliases = model::doc_aliases(now);
+            if was == aliases {
+                return 0;
+            }
+            Arc::make_mut(index).replace_aliases(rel, was, aliases);
             1
         }
-        None => 0,
+        (None, Some(now)) => {
+            Arc::make_mut(index).insert_ordered(rel, now);
+            1
+        }
+        (Some(was), None) => {
+            Arc::make_mut(index).remove_aliases(rel, was);
+            0
+        }
+        (None, None) => 0,
     }
 }
 
