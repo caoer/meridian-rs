@@ -89,6 +89,9 @@ pub(super) struct Ledger {
     pub(super) reclaimable_bytes: u128,
     pub(super) reclaimable_raws: usize,
     pub(super) retiring: usize,
+    /// Test-only: the time [`Ledger::now`] reads while a test holds it still.
+    #[cfg(test)]
+    pub(super) clock: Option<Instant>,
 }
 
 impl Ledger {
@@ -122,7 +125,19 @@ impl Ledger {
             reclaimable_bytes: 0,
             reclaimable_raws: 0,
             retiring: 0,
+            #[cfg(test)]
+            clock: None,
         }
+    }
+
+    /// The time the waiting and owed records are made and read at.
+    #[cfg_attr(not(test), allow(clippy::unused_self))]
+    pub(super) fn now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(now) = self.clock {
+            return now;
+        }
+        Instant::now()
     }
 
     // Upper bound: raw is counted only when this row is its sole managed

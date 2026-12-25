@@ -394,6 +394,11 @@ pub struct Registry {
     /// last write is the newest state — which is what lets `persist` run with
     /// no `inner` guard held instead of writing disk under the map lock.
     persist_gate: Mutex<()>,
+    /// Sticky: the registry directory this registry's daemon serves is gone
+    /// or replaced ([`Registry::retire`]). Every state, sentinel, parsed and
+    /// checkpoint write refuses from then on — each would recreate a deleted
+    /// root or land in another daemon's drawer.
+    retired: AtomicBool,
     cache_root: PathBuf,
     /// The residency host every engine generation of this registry is built
     /// through (merkle-spec §6.8); `None` builds generations that own their
@@ -1235,16 +1240,9 @@ fn apply_pending(
                 workspace.display()
             );
         }
-        feed::Applied::Reset => {
-            timing::say!(
-                "feed: apply-time I/O failure for {} — resident memo reset, next \
-                 pass re-reads the corpus",
-                workspace.display()
-            );
-        }
         feed::Applied::Sweep(cause) => {
-            // Apply-born sweeps (§6.7 domain-config, or removed-prefix DIRTY_CAP
-            // overflow) get their probe-surface record here — a taken
+            // Apply-born sweeps (§6.7 domain-config, an unreadable member, or
+            // removed-prefix DIRTY_CAP overflow) get their probe-surface record here — a taken
             // `Pending::All` was already recorded by its own collapse.
             if !was_pending_all {
                 feed.note_rescan(*cause);
@@ -1312,7 +1310,7 @@ pub(crate) enum FloorTrigger {
     /// The cookie was refused by construction
     /// ([`feed::CookieOutcome::Refused`]): the rel would enter the hash domain.
     CookieRefused,
-    /// The applied set collapsed doubt (`Reset` / `Sweep` / `Rebaselined`).
+    /// The applied set collapsed doubt (`Sweep` / `Rebaselined`).
     Collapse,
     /// The §6.2 close does not hold the memo trusted.
     Untrusted,
@@ -1814,14 +1812,22 @@ fn resident_update(
         let minted = memo.overlay_root().ok();
         (memo.leaf_delta(previous.leaves), minted)
     };
-    crate::residency::catalog::update(
+    // A generation with no resident prior is the cold build, the host's
+    // `corpus.build` (`docs/status.md` § The timing mode).
+    let building = prior.is_none().then(|| timing::phase("corpus.build"));
+    let generation = crate::residency::catalog::update(
         root,
         &previous,
         &moves,
         fresh_root.as_ref(),
         &host.controller,
         &host.store,
-    )
+    );
+    // A failed build completed no phase.
+    if let (Some(building), Ok(_)) = (building, &generation) {
+        building.stop();
+    }
+    generation
 }
 
 impl Registry {
@@ -1891,6 +1897,7 @@ impl Registry {
             myself: Weak::new(),
             state,
             persist_gate: Mutex::new(()),
+            retired: AtomicBool::new(false),
             cache_root,
             residency: None,
             floor_over: AtomicBool::new(false),
@@ -2174,7 +2181,9 @@ impl Registry {
         // takes. Still written BEFORE the insert, so a sentinel failure leaves
         // no dangling registry entry — one entry iff one sentinel.
         let drawer = cache::drawer_dir(&self.cache_root, &canonical);
-        if let Err(e) = cache::register(&drawer, &canonical) {
+        if !self.retired()
+            && let Err(e) = cache::register(&drawer, &canonical)
+        {
             return RegisterOutcome::Error(format!(
                 "drawer sentinel write failed for {} ({e})",
                 canonical.display()
@@ -2430,8 +2439,8 @@ impl Registry {
     }
 
     /// Close this daemon's residency store against further writes and remove
-    /// its backing directory immediately (used when a successor aborts before
-    /// taking over).
+    /// its backing directory immediately: a successor that aborts before taking
+    /// over, and a resident that handed over, as it exits.
     pub(crate) fn abort_residency_store(&self) {
         if let Some(host) = &self.residency {
             host.store.abort();
@@ -3549,7 +3558,7 @@ impl Registry {
     /// [`Self::domain_cache`] plus the borrow's feed outcome (`None`:
     /// nothing was pending). The currency fast path
     /// ([`Self::currency_refresh`]) needs the distinction — a doubt collapse
-    /// (`Applied::Reset` / `Sweep` / `Rebaselined`) inside the borrow means
+    /// (`Applied::Sweep` / `Rebaselined`) inside the borrow means
     /// the memo just lost its vouched baseline, so no cookie may vouch for
     /// it this pass.
     ///
@@ -4019,8 +4028,8 @@ impl Registry {
         for _ in 0..Self::MAX_UNLOCKED_SWEEP_ATTEMPTS {
             let prep = {
                 let mut memo = fs::lock_memo(cache);
-                let domain = fs::domain::Domain::load(ws_root)?;
-                memo.prepare_root_sweep(ws_root, domain)
+                let scope = fs::domain::Scope::load(ws_root)?;
+                memo.prepare_root_sweep(ws_root, scope)
             };
             let output = prep.run(ws_root)?;
             #[cfg(test)]
@@ -4093,12 +4102,7 @@ impl Registry {
                 None
             };
             Self::bind_memo_stamps(&mut memo, ring);
-            let collapse = matches!(
-                applied,
-                Some(
-                    feed::Applied::Reset | feed::Applied::Sweep(_) | feed::Applied::Rebaselined(_)
-                )
-            );
+            let collapse = applied.as_ref().is_some_and(feed::Applied::collapses_doubt);
             match vouch(cookie, collapse, &mut memo) {
                 Ok(root) => {
                     vouched_span.stop();
@@ -4455,10 +4459,7 @@ impl Registry {
         let applied = feed
             .as_ref()
             .and_then(|feed| apply_pending(workspace, &mut memo, feed));
-        let collapse = matches!(
-            applied,
-            Some(feed::Applied::Reset | feed::Applied::Sweep(_) | feed::Applied::Rebaselined(_))
-        );
+        let collapse = applied.as_ref().is_some_and(feed::Applied::collapses_doubt);
         let trigger = if feed.is_some() && !ordered {
             FloorTrigger::StreamUnordered
         } else {
@@ -4496,15 +4497,15 @@ impl Registry {
         let ws_root = fs::WorkspaceRoot(workspace.to_path_buf());
         let mut remaining = commit_budget;
         for _ in 0..Self::MAX_UNLOCKED_SWEEP_ATTEMPTS {
-            let domain = match fs::domain::Domain::load(&ws_root) {
-                Ok(domain) => domain,
+            let scope = match fs::domain::Scope::load(&ws_root) {
+                Ok(scope) => scope,
                 Err(e) => {
                     drop(memo);
                     floor_span.stop_as(refused);
                     return Err(e);
                 }
             };
-            let prep = memo.prepare_root_sweep(&ws_root, domain);
+            let prep = memo.prepare_root_sweep(&ws_root, scope);
             drop(memo);
             let output = match prep.run(&ws_root) {
                 Ok(output) => output,
@@ -4576,10 +4577,7 @@ impl Registry {
         let mut memo =
             fs::lock_within(cache, Some(budget.saturating_sub(started.elapsed()))).ok()?;
         let applied = apply_pending(workspace, &mut memo, &feed);
-        let collapse = matches!(
-            applied,
-            Some(feed::Applied::Reset | feed::Applied::Sweep(_) | feed::Applied::Rebaselined(_))
-        );
+        let collapse = applied.as_ref().is_some_and(feed::Applied::collapses_doubt);
         vouch(Some(cookie), collapse, &mut memo).ok()
     }
 
@@ -4654,6 +4652,9 @@ impl Registry {
     /// One saver, no request locks over I/O, and no queued engine references.
     /// A busy memo or failed write costs future recovery work, never service.
     fn persist_workspace(&self, workspace: &Path, parsed: bool) -> bool {
+        if self.retired() {
+            return true; // the drawer is no longer this daemon's to write
+        }
         let Ok(_save) = self.persistence_gate.try_lock() else {
             return false;
         };
@@ -4785,6 +4786,9 @@ impl Registry {
     /// The small observation checkpoint is eligible for periodic coalescing.
     /// Parsed corpora are NOT rewritten by this timer.
     pub(crate) fn save_observation_checkpoints(&self) {
+        if self.retired() {
+            return;
+        }
         self.save_resident(false);
         let workspaces: Vec<_> = self
             .engines
@@ -6086,6 +6090,9 @@ impl Registry {
             .persist_gate
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        if self.retired() {
+            return;
+        }
         let entries: Vec<WorkspaceEntry> = {
             let map = self.inner.read().unwrap_or_else(PoisonError::into_inner);
             map.values().map(Slot::snapshot).collect()
@@ -6093,6 +6100,23 @@ impl Registry {
         if let Err(e) = self.state.save(&entries) {
             timing::say!("registry: state save failed ({e}); warm set may not survive restart");
         }
+    }
+
+    /// Retire this registry's disk: its daemon's registry directory is gone
+    /// or replaced, so no state, sentinel, parsed or checkpoint write happens
+    /// from here on, on any path. Taken under the state-file gate, so a state
+    /// save already running finishes before this returns and none starts
+    /// after.
+    pub(crate) fn retire(&self) {
+        let _gate = self
+            .persist_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.retired.store(true, Ordering::SeqCst);
+    }
+
+    fn retired(&self) -> bool {
+        self.retired.load(Ordering::SeqCst)
     }
 
     /// Persist the current map to the state file (used at graceful shutdown to

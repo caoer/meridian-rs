@@ -832,7 +832,7 @@ Laws:
 - File `change ∈ {created, modified, deleted, renamed, unattested}`. `renamed` carries `from_path`; `unattested` (§ A.9's re-scope word) means the file left the attested set — the §12 hash domain — while its bytes remain on disk — v3-only, demoted to `deleted` for a frozen v2 session.
 - Node `change ∈ {added, edited, removed, anchored}`. `anchored` means the node moved solely by gaining an anchor id — a byte verdict, never an intent; content change plus a new anchor stays `edited`. v3-only, demoted to `edited` for a frozen v2 session.
 - Node entries name the **deepest section containing each changed byte range**; ancestor section revs change implicitly (rev = span hash), are re-readable via `toc`, never duplicated into the delta.
-- External changes (a human editing in Obsidian) produce deltas with `actor`/`now` **absent** — the engine never invents identity or time. `seq` is assigned at detection. Wire write doors hold the workspace tree lock for the commit instant only (loading, validating, checking record-scoped tokens against live file bytes, and staging + fsyncing temp files outside the lock for single-record writes) and take `root_before` from the chain's settled head (`DoorPlane::chain_head`) rather than running a whole-tree disk observation. A world-guarded put compares `if_root` against that chain head (so an unabsorbed outside edit is left to the detector rather than observed inside the write door), while file-scoped premises check the target file's live bytes on disk and premise-less writes re-check their pre-lock loaded bytes at the commit instant (refusing `write_conflict` on drift). An already-observed change sitting in the memo ahead of a primed watcher baseline is told first by the door's settle step in its own actor-absent Delta, and the commit's Delta chains onto that settled head. A change the door's settle step does not tell before the commit — one still mid-write at that step, or a step whose reconcile refuses — is committed past: the detector tells it from the baseline the door left, and that Delta may re-name the commit's files. At a run-plane bracket whose Delta starts at its own observation, a change a reader observes between that observation and the step is told by the step while the commit's Delta starts at the observation, breaking the chain so the detector re-names the commit's files. In both forms a file may be told twice, never not at all. A change a reader observes after the settle step, while the door still holds the workspace, can be lost: the commit's Delta can span it without naming it. The detector observes states, not writes: external writes inside one detect cycle are one change, and bytes returned to their previous value inside one cycle are no change.
+- External changes (a human editing in Obsidian) produce deltas with `actor`/`now` **absent** — the engine never invents identity or time. `seq` is assigned at detection. Wire write doors hold the workspace tree lock for the commit instant only (loading, validating, checking record-scoped tokens against live file bytes, and staging + fsyncing temp files outside the lock for single-record writes) and take `root_before` from the chain's settled head (`DoorPlane::chain_head`) rather than running a whole-tree disk observation. A world-guarded put compares `if_root` against that chain head (so an unabsorbed outside edit is left to the detector rather than observed inside the write door), while file-scoped premises check the target file's live bytes on disk and premise-less writes re-check their pre-lock loaded bytes at the commit instant (refusing `write_conflict` on drift). An already-observed change sitting in the memo ahead of a primed watcher baseline is told first by the door's settle step in its own actor-absent Delta, and the commit's Delta chains onto that settled head. The commit's `root_after` folds that head with the commit's own leaves alone: a change the shared memo absorbs between the head and the fold is never folded into it, and the detector tells it after the commit in its own Delta. A change the door's settle step does not tell before the commit — one still mid-write at that step, or a step whose reconcile refuses — is committed past: the detector tells it from the baseline the door left, and that Delta may re-name the commit's files. A file may then be told twice, never not at all. A change a reader observes after the settle step, while the door still holds the workspace, is told by the detector after the commit. An outside edit to the very file the commit writes is not told apart: the commit's row compares the bytes the door loaded with the bytes it wrote, so nodes the outside edit moved before that load are not named. The detector observes states, not writes: external writes inside one detect cycle are one change, and bytes returned to their previous value inside one cycle are no change.
 
 ### §7.2 Node-grain at birth
 
@@ -1415,15 +1415,18 @@ it is `mrd daemon`.
     resident) is skipped rather than failing succession, and still named in the
     successor's `warm` list on the next ask so an older resident grants the
     handover without a cold restart.
-  - `grant:false, reason:"busy"` — a request, a background save or a cache
-    compaction was still running 5 s after the resident stopped reading new
-    requests. The resident has resumed; the successor asks again after 2 s,
+  - `grant:false, reason:"busy"` — a sql cache rebuild (§ A.11) was running
+    when the ask came, refused at once with no caller held; or a request, a
+    background save or a cache rebuild was still running 5 s after the
+    resident stopped reading new requests. The resident serves on; the successor asks again after 2 s,
     then after twice as long each time up to 60 s, and exits at the twelfth
     `busy`. The line carries `busy`, what was still running: `"<n> request(s)
     in flight"` (connections that had not reached a request boundary — in
     dispatch, mid-line, or writing an answer its client does not read),
-    `"background work in a pass"` or `"a sql cache in use"`. The resident's
-    log line (`handover abandoned (busy: …)`) and the successor's (`the
+    `"background work in a pass"`, `"a sql cache in use"`, `"a sql cache
+    rebuild running"` or `"flushing subscribed workspace changes"`. The resident's
+    log line (`handover abandoned (busy: …)`, or `handover refused (busy: …)`
+    for the ask refused at once) and the successor's (`the
     serving daemon answered busy (…)`, with the try's number and the wait
     before the next) carry the same words. A caller that bounds the
     successor's start waits out warm-beside plus this schedule — up to 60 s
@@ -1442,7 +1445,12 @@ it is `mrd daemon`.
   its sql caches. Past 5 s it abandons the try and serves on.
 - **The commit.** The successor answers `{"adopted":true}`; the resident
   answers `{"released":true}` and exits 0 without saving and without removing
-  the socket, pidfile or pointer. No `adopted` within 5 s → the resident
+  the socket, pidfile or pointer. It ends the process without freeing its
+  corpus state: freeing an engine whose heap the kernel swapped out pages
+  all of it back in first (an eager engine with gigabytes in swap held its
+  desk in D-state for minutes). When it has a residency host it removes its
+  own backing store by path first, the one on-disk state the successor does
+  not take over, and ends with `_exit`, running no exit-time destructor under its live threads. No `adopted` within 5 s → the resident
   answers `{"aborted":true}` and serves on with its own copies of every
   descriptor. The successor serves on `released`, or on a connection closed
   with neither word after its `adopted` (the resident died holding the
@@ -1455,9 +1463,8 @@ it is `mrd daemon`.
   exits with an error before writing `{"adopted":true}` stops warming and
   waiting promptly, closes and removes its own residency backing store under
   `<cache-root>/registry/backing/`, and leaves the serving daemon and its
-  backing store untouched. Dead-process, unlocked `raw-<pid>-*` directories
-  left by a `SIGKILL`ed or crashed successor are swept both when a subsequent
-  successor starts and on the serving daemon's reap pass.
+  backing store untouched. A `SIGKILL`ed or crashed successor's
+  store is swept as merkle §6.4 states.
 - **Why nothing is refused.** Neither the listening socket nor the lock is
   ever closed, re-bound or released: an flock belongs to the open file
   description, so the passed descriptor IS the held lock and no third daemon
@@ -1914,6 +1921,36 @@ guarded put):**
   concurrent corpus reader can see a path vanish mid-read and refuses whole
   (no-partial-load) — vanished-path reader behavior is priced on the run-plane
   lane, not changed here.
+
+**The document target and the heading line — `match`, `append`, `create`:**
+
+- **`match` with `hpath: []`** searches the document's body: every byte after the
+  frontmatter block, text above the first heading and the headings themselves
+  included. A document with no headings has no other target. One occurrence is
+  replaced; none, or more than one, refuses `bad_request`. Frontmatter is the
+  property edits' and is never searched. `rev` is the document's token
+  (`file_rev`). `all: true` refuses: a whole-document sweep has no section to
+  hold it.
+- **`append` with `hpath: []`** lands at the end of a document that has no
+  headings. Where headings exist it refuses: the end of the file belongs to the
+  last section, so the caller names that section or creates one.
+- **A `match` whose `old` takes in its own section's heading line** renames the
+  heading. The heading line is the parent's content, so the edit lowers onto the
+  parent (the document for a top-level heading) under the parent's rev, once the
+  caller's `rev` has matched the section's own; the armed fact names the parent.
+  It applies when `old` occurs nowhere in the section's content and once in the
+  section as a whole; text that is in the content once is replaced there.
+- **A rename keeps the sections below it.** A replace that touches a heading
+  line and leaves a heading of the same level in its place lowers to
+  `put{at:"content"}` on its target, so the sections whose address carries the
+  old name are inside the edited region and `containment_lost` does not judge
+  them. A replace that removes the heading or changes its level is judged as any
+  other edit.
+- **`create` drops a first body line that repeats the title** (a heading of any
+  level, same text): the caller repeating the address, as in `replace_section`.
+- **A table row appended to a trailing table joins it flush**, as a list item
+  joins a trailing list. A payload that opens a table of its own (its second
+  line is a delimiter row) keeps the blank line.
 
 **The `replace_section` containment law:**
 
@@ -3161,10 +3198,11 @@ here mint Deltas like every other daemon-side write:
   Because the detector reconciles under the same flock, no detect cycle sees a
   half-landed commit or an un-advanced ring.
 - The frame's roots come from the write doors' two steps, never a corpus
-  read: `root_before` is the §6.1 door-entry observation through the
-  workspace's resident memo, made under that flock before any byte lands (a
-  refused observation refuses the apply with nothing written); `root_after`
-  is the commit's own overlay of the page and receipt bytes onto that memo. A
+  read: `root_before` is the settled chain head (§7.1), taken after the
+  `merkle §6.1` door-entry observation through the workspace's resident memo, both made
+  under that flock before any byte lands (a refused observation refuses the
+  apply with nothing written); `root_after` is that head with the page's and
+  receipt's own leaves replaced (`DomainCache::chain_root`). A
   receipt outside the hash domain leaves the overlay unchanged.
 - A committed batch that advances the fingerprint mints one Delta (§7.1), the
   content page and the receipt file as two entries of one frame's `files`. A

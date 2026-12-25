@@ -636,11 +636,18 @@ fn rows_moved(
 }
 
 /// Core per-doc and per-base revision + alias state at the pinned generation.
+///
+/// `revs` and `base_revs` track live (non-tombstoned) paths only, whereas
+/// `latest_gen` and `base_latest_gen` intentionally retain tombstoned paths so
+/// that a subsequent re-add supersedes the tombstone generation in
+/// `hist.doc_superseded` / `hist.base_superseded`.
 #[derive(Default)]
 pub(crate) struct DocManifest {
     pub(crate) revs: HashMap<String, String>,
+    pub(crate) latest_gen: HashMap<String, i64>,
     pub(crate) aliases: HashMap<String, BTreeSet<String>>,
     pub(crate) base_revs: BTreeMap<String, Option<String>>,
+    pub(crate) base_latest_gen: HashMap<String, i64>,
 }
 
 impl DocManifest {
@@ -653,11 +660,19 @@ impl DocManifest {
         });
 
         let mut revs = HashMap::new();
+        let mut latest_gen = HashMap::new();
         {
-            let mut stmt = conn.prepare("SELECT path, file_rev FROM doc")?;
+            let mut stmt =
+                conn.prepare("SELECT path, gen, tombstone, file_rev FROM hist.doc_latest")?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
-                revs.insert(row.get::<_, String>(0)?, row.get::<_, String>(1)?);
+                let path: String = row.get(0)?;
+                let generation: i64 = row.get(1)?;
+                let tombstone: bool = row.get(2)?;
+                if !tombstone {
+                    revs.insert(path.clone(), row.get::<_, String>(3)?);
+                }
+                latest_gen.insert(path, generation);
             }
         }
 
@@ -677,18 +692,29 @@ impl DocManifest {
         }
 
         let mut base_revs = BTreeMap::new();
+        let mut base_latest_gen = HashMap::new();
         {
-            let mut stmt = conn.prepare("SELECT path, file_rev FROM base")?;
+            let mut stmt = conn.prepare(
+                "SELECT path, gen, COALESCE(tombstone, false), file_rev FROM hist.base_latest",
+            )?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
-                base_revs.insert(row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?);
+                let path: String = row.get(0)?;
+                let generation: i64 = row.get(1)?;
+                let tombstone: bool = row.get(2)?;
+                if !tombstone {
+                    base_revs.insert(path.clone(), row.get::<_, Option<String>>(3)?);
+                }
+                base_latest_gen.insert(path, generation);
             }
         }
 
         Ok(Self {
             revs,
+            latest_gen,
             aliases,
             base_revs,
+            base_latest_gen,
         })
     }
 }

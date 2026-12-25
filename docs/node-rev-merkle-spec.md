@@ -375,20 +375,30 @@ cached 32-byte fold, a dirty bit, a `last_seq` stamp (§6.3).
   `DomainCache::overlay_membership`: the new `Domain` from the commit's own
   config bytes replaces membership on the overlay's leaves — departed members
   drop, version and ignore rules update, no disk walk, no new member read.
-  A remove calls `overlay_remove`, then `overlay_root`. No config or remove
+  A remove calls `overlay_remove`, then `chain_root`. No config or remove
   exception re-observes; both exclusion-held `ambient_root` corpus reads leave
   the write path. The splice response keeps its `wire-contract.md` §4.4
   transition fields.
 - **The overlay names what it moved.** From a mark
-  (`DomainCache::mark_overlay_moves`) the memo journals every path its
-  own-write overlay moves: a leaf set, a remove, each member a membership
-  overlay drops. While the journal stands, the memo's leaf set differs from
-  its leaf set at the mark's root on those paths alone
-  (`DomainCache::overlay_moves`). An observation that moves a leaf ends the
-  journal: what moved is then known only by comparing leaf sets. A write
-  door marks after its entry observation and after each frame it records,
-  so a commit's follow step (§6.7) costs what the commit wrote, never the
-  corpus.
+  (`DomainCache::mark_overlay_moves`) the memo journals every path whose leaf
+  differs from the mark's, with its leaf at the mark, and for the paths the own-write overlay
+  wrote — a leaf set, a remove, each member a membership overlay drops — the
+  leaf it wrote (`DomainCache::overlay_moves`). A write door marks at its
+  settled entry root, and after each frame it records the journal restarts at
+  that frame's `root_after` (`DomainCache::advance_overlay_mark`), so a
+  commit's follow step (§6.7) costs what the commit wrote, never the corpus.
+- **A commit's roots fold its own leaves alone.** The memo is shared: between
+  a door's mark and its fold a borrow may apply the feed's pending set or a
+  reader may observe, and either moves leaves the commit did not write.
+  `root_after` is the leaf set at the mark with the commit's own leaves
+  replaced (`DomainCache::chain_root`), under the domain at the mark or the
+  one the commit wrote. The other movers stay in the memo, so the memo's root
+  is then past the chain's, and the detector tells them in their own frame. A
+  fold that included them would put a root on the ring that no frame's files
+  explain, and the detector, finding disk at the ring's tip, would never tell
+  them. The journal survives a memo the feed replaces (§6.4, a re-baseline): what
+  the two memos differ in is what the swap absorbed. The
+  cost is O(foreign movers since the mark), zero when there are none.
 - **Write doors ride the same `DomainCache` the feed patches.** The daemon
   passes the workspace memo (`Registry::write_door_cache_within`) into each wire
   write door — an argument, not a process-wide hook. Single-record writes
@@ -653,15 +663,15 @@ engine-side.
 |---|---|
 | kernel event overflow | mark-all-dirty; the next pass is the full stat sweep (160 ms warm, measured) |
 | a new directory (or other hideable non-member) | a directory create is enumerated (capped): its member candidates enter the dirty set as hints, which also covers a tree that arrived whole (a clone) with no child events, and later children raise their own. The enumeration is complete only if every child lands either before it runs or after the watch covers the directory. FSEvents watches one path-prefix stream with no per-directory arm, so that holds by construction. inotify arms per directory, and upstream notify arms a new directory only after delivering the batch that carries its create, so a child landing between the enumeration and the arm would raise nothing; `vendor/notify` therefore arms a created, moved-in (`MOVED_TO\|ISDIR`), or permission-restored (`IN_ATTRIB\|ISDIR` on an unwatched or incomplete directory, tagged `INOTIFY_REARMED_INFO`) directory's whole subtree before it delivers that batch, continuing across healthy sibling subtrees on per-subdirectory errors and delivering any arm failure on a still-existing directory as a watcher error, which is a missed-event. On inotify, `MOVED_TO\|ISDIR` and re-armed `IN_ATTRIB\|ISDIR` enumerate the destination subtree up to the cap; a walkable `IN_ATTRIB\|ISDIR` on an already-watched directory passes without collapsing (an unwalkable `chmod 000` or `r--` still collapses and records the directory incomplete); and a directory removal (`Remove(Folder)`) or rename-away (`MOVED_FROM\|ISDIR`, tagged `INOTIFY_DIR_INFO`) records the departed prefix (`removed_prefixes`) so `feed::apply` drops cached members under `DomainCache::members_under(prefix)` without a full sweep (capped at `DIRTY_CAP`, checking `meridian/domain.md` and reading no symlinks). On FSEvents, a directory renamed into the tree still collapses (children carry no events), and a metadata change collapses only when the walk cannot pass through the directory (not listable or not searchable). Any create, rename-in, or re-arm that cannot be listed/searched, contains a hideable symlink, or exceeds the cap collapses too. Every other hideable path marks all dirty under missed-event, and the next pass is the full stat sweep |
+| a dirty path that cannot be read and is not absent | no digest can be derived; the memo keeps its baseline, so a write door that already took its chain head can still commit, and the next pass is the full stat sweep, which reads the path or refuses naming it |
 | watcher instance change | one labeled re-baseline (1.45 s cold / 160 ms warm, measured) |
 
   The watcher never restarts across a rescan; a rebuilt index commits by swap.
   Self-echo dedupe is a cost saving only: overlay idempotence is the
   correctness.
 - **Idle re-check — suspicious-only, no timer.** Re-checks run only on a named
-  doubt — a missed event (including a path that can hide members and was not
-  enumerated), watcher overflow, an instance change, a failed spot check (vouch
-  failure), a cookie timeout — and may ride a guard-path touch. Zero background
+  doubt — a cause in the ladder above, a failed spot check (vouch failure), a
+  cookie timeout, an outside edit of the domain config (§6.7) — and may ride a guard-path touch. Zero background
   work when healthy (requirement 6, "no waste anywhere"). The periodic idle
   sweep is declined at a price: silent event-stream loss with no named trigger
   waits for a guard.
@@ -680,13 +690,22 @@ cannot change a fingerprint, name resolution, a scan's coverage, or a node rev.
 
 `MRD_RESIDENCY_HOST_BYTES` is the residency host's budget: a process-wide
 budget in allocated bytes of registry-managed corpus and subscription state,
-shared across roots. Unset or `0` installs no host: the daemon keeps the
-eager engine, and `MRD_MAX_RESIDENT_BYTES` keeps its own meaning there, the
-estimated budget of whole-workspace eviction. A positive value installs one
-host, one controller with that limit and one raw store, and every engine
-generation and watcher baseline is built through it; the budget sweep then
-runs on the floor and does not read `MRD_MAX_RESIDENT_BYTES`. A value that is
-not a whole number of bytes refuses at start.
+shared across roots. A positive value installs one host, one controller
+with that limit and one raw store, and every engine generation and watcher
+baseline is built through it; the budget sweep then runs on the floor and
+does not read `MRD_MAX_RESIDENT_BYTES`. Unset installs the same host with B
+set to the machine's physical memory (`sysconf(_SC_PHYS_PAGES)` pages, the
+SQL policy's no-host B below), so a daemon nobody configured still bounds
+its cached bodies by the default body cap: the eager engine keeps every
+parsed tree and body of every member resident, 6.1 GiB live on a
+384,000-page sessions root, where a 32 GiB host's floor read 0.96 GiB.
+With B this large the floor sweep evicts nothing short of the machine's
+memory, and `MRD_MAX_RESIDENT_BYTES` bounds nothing; an operator who wants a
+floor bound sets B. `0`, or an
+unset value where physical memory cannot be read, installs no host: the
+daemon keeps the eager engine, and `MRD_MAX_RESIDENT_BYTES` keeps its own
+meaning there, the estimated budget of whole-workspace eviction. A value
+that is not a whole number of bytes refuses at start.
 
 A residency host also carries a separate cap on reclaimable cached bodies
 (unpinned parsed bodies plus their sole-owned raw buffers), configured by
@@ -760,9 +779,14 @@ caches, while clean/compacted caches with groups ≤ 32 MiB stay at
 measured after pin and schema validation from `pragma_storage_info('hist.body_text')`
 cumulative physical row-group row counts (`start` is row-group-relative) joined
 by range to `hist.body_text.rowid` and `hist.body` spans without decompressing
-`text` (corrupt or missing-schema cache tables recreate empty; memory refusals
-and transient IO/unknown probe errors keep the file intact and clamp
-conservatively to T = 1 gated), set with L before the restore baseline, and
+`text` (corrupt or missing-schema cache tables recreate empty; v17 caches
+upgrade atomically in place to v18 by backfilling `hist.doc_superseded` /
+`hist.base_superseded`, replacing views, and stamping a zero-delta `gen + 1`
+v18 pin row, falling back to recreate on corruption or memory-limit refusal;
+fresh v18 files stamp an atomic `gen = 0` schema sentinel in `hist.pin` so
+pre-v18 binaries safely recreate on downgrade; memory refusals and transient
+IO/unknown probe errors during row-group measurement keep the file intact and
+clamp conservatively to T = 1 gated), set with L before the restore baseline, and
 updated on append commit across both aligned and transaction-local row-group
 boundaries so misaligned bulk appends after a partial tail do not
 under-estimate; tightening patches only `threads` and `worker_threads` in the
@@ -800,8 +824,14 @@ L is a steady limit, not a bound on what an append needs. The append that
 brings a cache to the generation a call answers from runs before the
 caller's statement, and it reads the whole store: the manifest over every
 `doc`, the link union over every link, frontmatter-link and lock row, the
-aliases over all frontmatter and the base links, each latest view a window
-over all of `hist.doc`. Its appended rows stay in the same pool until
+aliases over all frontmatter and the base links, each latest view resolving
+current rows against `hist.doc_superseded` / `hist.base_superseded` via
+`ANTI JOIN`. Separately, `main.record` pre-aggregates `main.frontmatter`
+filtered to `key IN ('type', 'status', 'owner', 'session')` before joining to
+`main.doc`, and gen-1 cold builds (including background compaction rebuilds)
+run a post-commit best-effort `(key, path, ord)` clustering of
+`hist.frontmatter` so `DuckDB` row-group zonemaps prune key-filtered queries.
+Its appended rows stay in the same pool until
 `DuckDB` checkpoints them. What one append holds at once therefore grows
 with the store and with `DuckDB`'s thread count, and not with the delta it
 carries; by the latest views' definition rather than by measurement, it
@@ -1458,14 +1488,14 @@ be read and checked. Keep a segment while any serving descriptor, baseline or
 operation references it; reclaim obsolete segments, compacting live records
 in bounded chunks without invalidating live handles. The daemon's host keeps its store under `<cache-root>/registry/backing/` as a
 process-scoped directory (`raw-<pid>-<time>-<serial>`) held under an exclusive
-advisory directory lock (`DrawerLock`); holding the singleton lock at start, it
-removes every store directory an earlier process left there before it creates
-its own. A successor warming beside a serving daemon does not hold the
-singleton lock: at start it sweeps only `raw-<pid>-*` directories whose owning
-process is confirmed dead (`ESRCH`) and unlocked, leaving any live process's
-store (including an older resident without a per-store lock) untouched; if
-interrupted or failed before handover commit it closes its store against
-further writes and removes its own directory immediately. The serving daemon's
+advisory directory lock (`DrawerLock`). A daemon that holds the singleton lock at its start, with a host or
+without, removes every `raw-<pid>-*` directory whose lock is unheld, whoever
+holds that pid number now; a successor still warming holds its store's lock.
+A successor at its start, holding no singleton lock, removes only those whose
+owning process is also confirmed dead (`ESRCH`). A
+successor that is interrupted or fails before handover commit closes its store against
+further writes and removes its own directory immediately. A resident that
+handed over removes its own as it exits. The serving daemon's
 reaper sweeps dead-process, unlocked `raw-<pid>-*` directories on each reap
 pass so `SIGKILL` or crash debris is reclaimed without restarting the resident.
 
@@ -1573,6 +1603,9 @@ outside the hash domain (git-index class): the checkpoint.
   FSEvents fails (2) and (4) by Apple's own guide, btrfs/ZFS fail portability
   and enumeration. An instrument qualifies by meeting these four conditions,
   never by being called a journal.
+- **A replay the rescan ladder ends covers nothing.** A journaled edit of the
+  domain config stops the replay before any path is applied, so the rows are the
+  old config's. They stay untrusted, and the pre-serve pass below runs.
 - **Where no qualifying journal covers the gap** (today, every process death) a
   sound checkpoint restores every row **untrusted**: no row serves, and no
   answer derives from one, until one §6.2-governed pass has covered the full
@@ -1670,7 +1703,7 @@ Two grades, bound to their consumers:
 | `wire-contract.md` § A.11 post-result `live` | did the corpus move past the rows? | current-as-of-the-question | same call, same vouch |
 | `wire-contract.md` §4.7 scoped mint (`fingerprint {scope}`) | the scope's token now? | current-as-of-the-question | **file scope:** computed directly from that record's settled bytes (`model::leaf_digest`) and `Domain::load`'s version (`fs::file_scope_token`), without acquiring the workspace memo lock or running a whole-tree currency pass — byte-identical to `DomainCache::scope_token`. **folder scope** (and bare root mint): same call, same vouch; the scope folds from the memo under its lock (`Registry::currency_refresh_with`). A mint is a premise a write door re-checks at door grade, so it needs no grade above the read family's |
 | wire write door `root_before` (`splice`, `splice_set`, `create`, `remove`) | §6.1 commit-instant chain head | chain head + record bytes | `DoorPlane::chain_head` reads the resident memo's folded head at the commit instant without a cookie barrier or whole-tree walk (seeding once on a cold memo); `if_root` compares against that chain head, file-scoped premises check the file's live bytes on disk, and premise-less writes re-verify their pre-lock loaded bytes under the commit lock (refusing `write_conflict` on drift). `root_after` is the commit's own overlay |
-| `script` commit leg and run plane delta-mint bracket `root_before` | §6.1 door-entry observation | guard | `Registry::door_observation`: barrier, take-and-apply, vouch, floor on a named miss. On a feed whose source does not prove order (the FSEvents stream; §6.4) it asks no barrier and takes the floor (`door.floor.stream_unordered`). The bracket's `root_after` is the commit's own overlay |
+| `script` commit leg and run plane delta-mint bracket `root_before` | the settled chain head after the §6.1 door-entry observation | guard | `Registry::door_observation`: barrier, take-and-apply, vouch, floor on a named miss. On a feed whose source does not prove order (the FSEvents stream; §6.4) it asks no barrier and takes the floor (`door.floor.stream_unordered`). The bracket's `root_after` is the commit's own overlay |
 | prewarm quiet check | may this sweep be skipped? | latency-only | O(1), no cookie: nothing pending after take-and-apply, memo `Trusted`, cached served fold == the engine's stamp. `domain_stat_signature` walk survives only with no live feed (`FeedSlot::Failed`), under the quiet backoff |
 | `wire-contract.md` §4.7 detect pre-check (`WorkspaceRing::detect`) | root moved since baseline? | latency-only + fallback clock | the same O(1) quiet check through the shared memo; the private fold memo serves `prime` and the miss path only. §6.6's poll survives: even under a quiet vouch the backstop runs once per `DETECT_FLOOR_CADENCE` (30 s) — the push plane's guard against silent capture loss. The backstop is a stat pass that holds no memo lock across its I/O: it snapshots the memo's member keys under the lock (`DomainCache::backstop_snapshot`), walks and stats the domain unlocked, reads bytes only for members the floor would not trust on a key match (`fs::backstop_movers`), and hands every disagreement to the feed as a dirty hint (§6.4 additional-feed door). It re-reads the domain config unlocked first; a config the memo has not observed (including a non-member legacy config, which raises no member event) marks `vouch-failure`, and the observation becomes the full sweep. The cycle's vouched observation then applies the hints at O(dirty). A hint only adds work and never grants trust. Without a live feed there is nothing to hint into, and the backstop is the true floor, as before. A floor held under the shared memo on a 63k-member root parks every reader for the whole sweep |
 
@@ -1742,19 +1775,22 @@ member's bytes per external batch — measured ~1/s under foreign writes.
   mid-landing, so the cycle classifies against the pair it read. A write
   door's settle step does the same before any byte lands: it classifies the
   memo's own pair, so a change a reader observed before the commit instant is
-  told in the settle frame. Wire write doors (`splice`, `splice_set`, `create`,
-  `remove`, `lock_write`) take `root_before` from the settled chain head
-  (`DoorPlane::chain_head`), so their frame chains onto the settle frame. The
-  run plane's delta-mint bracket starts its frame at its door observation; when
-  a reader moved the memo before the settle step, its frame breaks the chain and
-  the detector re-names its file (`wire-contract.md` §7.1 degrade). The door's follow step
-  expects the commit's `root_after`; a memo that has moved past it skips the
-  step and leaves the baseline to the detector, as a refused reconcile does:
-  a commit's own files are never told with bytes past its `root_after`.
-  The step classifies the paths the overlay journal names (§6.1) when the
-  journal starts at the frame's `root_before`, the root the baseline is at,
-  and the memo's whole leaf set when it does not. Both name the same movers:
-  a baseline at that root holds the leaf set the journal started from.
+  told in the settle frame. Every write door takes `root_before` from the
+  settled chain head, so its frame chains onto the settle frame: the wire write
+  doors (`splice`, `splice_set`, `create`, `remove`, `lock_write`) with no
+  observation of their own (`DoorPlane::chain_head`), the run plane's delta-mint
+  bracket and the script doors after theirs (`DoorPlane::observe`). A settle step
+  that refuses leaves the baseline behind that head, and the detector tells the
+  gap. The door's follow step
+  moves the baseline to the commit's `root_after`. It classifies the commit's
+  own leaves, as the overlay journal names them (§6.1), when the journal
+  starts at the frame's `root_before`, the root the baseline is at; leaves
+  other observers moved stay ahead of the baseline, and the detector tells
+  them in a frame that chains onto the commit's. With no such journal it
+  classifies the memo's whole leaf set, and a memo that has moved past
+  `root_after` skips the step. A commit's file whose bytes on disk are past
+  its leaf also leaves the baseline to the detector, as a refused reconcile
+  does: a commit's own files are never told with bytes past its `root_after`.
 - An ordinary cycle observes vouched-only under the flock
   (`Registry::door_observation_vouched`): cookie probe, take-and-apply, vouch,
   all inside one `DETECT_CADENCE`. Any miss releases the flock and skips the
@@ -1775,7 +1811,14 @@ member's bytes per external batch — measured ~1/s under foreign writes.
 - A transition already chained by the ring is a silent internal-commit sync.
   It reads and retains only the new mover bytes, never the unused before
   bodies. Required replacement backing must still succeed before the baseline
-  advances; a fault in unused old backing cannot refuse the silent sync.
+  advances; a fault in unused old backing cannot refuse the silent sync. 
+- The baseline's scope, the config file in effect and its rules, moves with its
+  leaves, primed, told or silent: it is the scope the memo holds with the leaves
+  it folds (for a follow step, the journal's), never read from disk for the
+  step. An observation whose root is the baseline's own still brings its scope:
+  a config that is no member can change the rules and no leaf. An edit of the
+  config still on disk alone is claimed by no earlier frame, and the frame that
+  tells it carries its `rescope` (`wire-contract.md` § A.9).
 - A mover whose re-read digest disagrees with the observed leaf is a mid-cycle
   race: the cycle emits nothing and holds its baseline; the racing write's event
   re-fires detection.
@@ -2005,7 +2048,9 @@ at a time (§6.9, Restore under a host and Saving under a host).
 bytes: its bodies are the controller's, which sheds them to its own limit as
 their pins release, and its metadata is in the host floor, which the sweep
 evicts whole workspaces to meet (§6.4, the reaper under a host). `mrd daemon`
-configures no host.
+installs a host of `MRD_RESIDENCY_HOST_BYTES`, of physical memory when the
+variable is unset, and none under `0` or unset where physical memory cannot
+be read (§6.4).
 
 **Cold access and consumers.** `Document` remains immutable and pure;
 `model` owns membership/access contracts, not I/O or a registry. Replace the

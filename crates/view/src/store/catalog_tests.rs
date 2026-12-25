@@ -229,18 +229,37 @@ fn catalog_fault_on_the_fingerprint_domain_arm_then_retry_builds_the_whole_gener
             store.pin().unwrap().is_none(),
             "{fault:?}: the recreated cache is unpinned"
         );
-        for table in ["doc", "body", "pin", "body_text"] {
+        for (table, clause) in [
+            ("doc", ""),
+            ("body", ""),
+            ("pin", " WHERE gen > 0"),
+            ("body_text", ""),
+        ] {
             let count: i64 = store
                 .connection()
-                .query_row(&format!("SELECT count(*) FROM hist.{table}"), [], |row| {
-                    row.get(0)
-                })
+                .query_row(
+                    &format!("SELECT count(*) FROM hist.{table}{clause}"),
+                    [],
+                    |row| row.get(0),
+                )
                 .unwrap();
             assert_eq!(
                 count, 0,
                 "{fault:?}: the retired domain's {table} rows survived"
             );
         }
+        let sentinel_rows: i64 = store
+            .connection()
+            .query_row(
+                "SELECT count(*) FROM hist.pin WHERE gen = 0 AND fingerprint = '' AND cache_schema_version = ?",
+                [super::CACHE_SCHEMA_VERSION],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            sentinel_rows, 1,
+            "{fault:?}: recreated unpinned cache retains its gen-0 schema sentinel"
+        );
         source.fault.set(Fault::None);
         source.target_calls.set(0);
         let counts = store
