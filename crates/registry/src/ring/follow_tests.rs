@@ -1647,7 +1647,9 @@ fn settle_after_overlapped_commit_chain_root_stays_o_moved_and_matches_full_diff
         //    (compare against force_whole from the exact same chain_root watch state).
         ring.follow_whole.store(force_whole, Ordering::SeqCst);
         let before = ring.settle_leaves_touched.load(Ordering::SeqCst);
-        let settled_root = ring.settle(&root, &cache, None, None, true).unwrap();
+        let settled_root = ring
+            .settle(&root, &cache, None, None, &Bodies::new(), true)
+            .unwrap();
         let touched = ring.settle_leaves_touched.load(Ordering::SeqCst) - before;
         let frames = ring.frames_after(0);
         let watch_root = ring.state().watch.root().cloned();
