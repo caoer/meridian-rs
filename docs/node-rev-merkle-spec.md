@@ -433,7 +433,10 @@ cached 32-byte fold, a dirty bit, a `last_seq` stamp (§6.3).
   if the file moved, even with no token), atomically renames the pre-staged temp
   file, overlays its written leaves onto the memo and folds `root_after`. The
   memo is let go only then, so no reader can move it between check and rename;
-  `seq`, the Delta and the receipt follow under the flock. Every door commits
+  best-effort parent-directory durability `fsync(2)`s (deduplicated per unique
+  parent directory, `docs/laws.md` § Amendment — the fsync class), `seq`, the
+  Delta and the receipt follow under the flock, so disk directory syncs never
+  block readers waiting on the memo. Every door commits
   this way (`splice` with or without a pin or retire, `splice_set`, `create`,
   `remove`, `lock_write`). The wait for the hold is bounded by the splice's
   admission deadline, else by 2 s, and past it the door refuses `workspace_busy`
@@ -838,16 +841,25 @@ engine-side.
   a newer look) on `WouldBlock`, caller departure, or `skip_on_pending_loss`,
   and `CommitPathsOutcome::Retry` (when an older sweep committed while
   off-lock) re-compares them against the post-sweep memo under the same lock
-  hold and merges any newly-differing paths into the retry batch (escalating to
-  `Overflow` past `DIRTY_CAP`), while open doubt, cap overflow, unreadable
-  member, or domain-config escalations still never note the prefix. Against an
-  in-flight unlocked sweep prepared at `S.started_order`: `S < L.started_at`
-  suppresses the prefix so the older sweep cannot resurrect deleted files or
-  revert edits; `S >= L.finished_at` ignores the prefix so the newer sweep
-  keeps every fresher read as `Trusted`; and an overlapping window
-  `L.started_at <= S < L.finished_at` keeps the sweep's reads while noting
-  `unwatched-look-overlapped-sweep` so guard currency stays `Untrusted`. Prefix
-  notes track their own sequence separate from path overlays, so a
+  hold, advances the unwatched epoch (`bump_epoch`), and merges any
+  newly-differing paths into the retry batch (escalating to `Overflow` past
+  `DIRTY_CAP` counting both paths and `kept_prefixes`), while open doubt, cap
+  overflow, unreadable member, or domain-config escalations still never note
+  the prefix. An incomplete unwatched listing whose `shut` set is non-empty
+  (e.g. `EACCES`/`EMFILE` while walking a directory) never suppresses an
+  in-flight sweep via `note_concurrent_prefix_window`; instead it always notes
+  a fresh event loss (`unwatched-look-shut`) so an in-flight sweep keeps its
+  complete reads under the prefix while guard currency stays `Untrusted` (and a
+  quiet memo with no sweep in flight never vouches an incomplete listing as
+  `Trusted`). Against an in-flight unlocked sweep prepared at
+  `S.started_order`: `S < L.started_at` suppresses the prefix so the older
+  sweep cannot resurrect deleted files or revert edits; `S >= L.finished_at`
+  ignores the prefix so the newer sweep keeps every fresher read as `Trusted`;
+  and an overlapping window `L.started_at <= S < L.finished_at` keeps the
+  sweep's reads while noting `unwatched-look-overlapped-sweep` so guard
+  currency stays `Untrusted`. Prefix notes track their own sequence separate
+  from path overlays (recording `evicted_prefix_seq` before incrementing
+  `prefix_seq` for the newly inserted entry on cap eviction), so a
   scope-changing sweep (`scope_seen != out.scope`) with no concurrent path or
   membership mutations never retries into `WouldBlock` on quiet or empty
   unwatched looks: it commits the new scope whole on attempt 1, staying
@@ -2013,6 +2025,38 @@ for or learn of an unrelated moved or unreadable file elsewhere in the tree;
 whole-tree requests (`root`, `diff`, `links`, `walk`, `pins`, `sql`, and
 folder-scope or bare `fingerprint`) run the full currency pass and surface Law
 A-3c corpus refusals.
+
+**File-scoped premise verification off the write flock.** A write door carrying
+multiple premises (notably `script` touch-set commits, which mint one premise
+per glob-matched member) pre-verifies file premises UNLOCKED during
+`WriteCacheHandle::refresh` before acquiring `.meridian/write.lock`: it sorts
+premises widest-first, validates premise grammar, captures a filesystem
+watermark plus an `O(1)` `DomainCache::backstop_snapshot` (`instance_id`,
+`leaf_seq`, `pending_losses`, `overlay_scope`, and calibration), and verifies
+each file against live disk (`BackstopSnapshot::trusted_guarded_read` when its
+`StatKey` matches outside the §6.2 racy window, otherwise
+`fs::read_guarded_leaf` + `fs::tree_holds_file`). Only files whose live digest
+equals `BackstopSnapshot::leaf_digest` (settled) and match their premise are
+omitted from `always_check`. Under `.meridian/write.lock`, inside
+`WriteCacheHandle::hold`:
+
+- When `DoorFeed::vouch_for_premises` completes a fresh hold-instant ordered,
+  non-degraded cookie probe right before locking the memo, and `instance_id`,
+  `pending_losses`, `overlay_scope`, and the domain-config `StatKey`s are
+  unchanged, `GuardCurrency::Trusted`, `collisions` is empty, and
+  `DomainCache::changed_paths_since(pre_leaf_seq)` returns the exact changed
+  paths, the door re-verifies only those changed paths (plus `always_check`
+  and `absorbed` targets) — keeping `flock.hold.door` independent of the glob
+  match count with no shared cross-thread vouch state.
+- Otherwise (failed watcher, unwatched directory, unordered FSEvents stream,
+  cookie miss, bare in-process door, or evicted change log), the door
+  re-reads any moved, racy, or uncalibrated files into `GuardedFiles` BEFORE
+  acquiring `Mutex<DomainCache>`, then inside the memo hold verifies
+  `fs::tree_holds_file`, collisions, and `DomainCache::trusts_guarded_read`
+  (re-reading live bytes only on a concurrent race). Unreported edits and
+  parent-directory symlink swaps are still refused under a failed watcher with
+  zero corpus byte reads under `Mutex<DomainCache>` for settled unchanged
+  files.
 
 **Standalone write pre-flight.** `check_write` mints no fingerprint. It loads
 the named file directly from disk as `splice` does and resolves the candidate's

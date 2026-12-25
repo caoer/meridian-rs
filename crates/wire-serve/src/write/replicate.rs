@@ -226,10 +226,18 @@ pub fn replicate(
     no_symlink_in_path(root, &args.path)?;
     refuse_armed_page(root, &args.path)?;
     let root_before = settled_root(root, seq, &door, [&args.path])?;
+    if matches!(staged, Staged::Birth(_)) {
+        // Prune stale move journals under write.lock BEFORE door.hold and
+        // BEFORE fs::create_file (which creates parent dirs), so recreating an
+        // externally deleted OLD dir cannot inherit a stale journal and daemon
+        // readers are not held (`move.md` §9).
+        crate::relocate::prune_stale_move_journals(root);
+    }
     let guards = Guards {
         if_root: None,
         premises: &[],
     };
+    let pending_syncs;
     let mut memo = door.hold(root, guards, &[&args.path])?;
     if let Some(doc) = &before {
         still_at_premise(root, &args.path, doc)?;
@@ -237,7 +245,7 @@ pub fn replicate(
         crate::seq::pre_commit(seq, &flock, pre);
     }
     let land_phase = timing::op::phase("replicate.land");
-    commit_staged(root, fs_path, &args.path, staged, &after_doc)?;
+    pending_syncs = commit_staged(root, fs_path, &args.path, staged, &after_doc)?;
     land_phase.stop();
     let overlay_phase = timing::op::phase("replicate.overlay");
     let written = [(&args.path.0 as &str, after_doc.raw())];
@@ -245,6 +253,7 @@ pub fn replicate(
     let (root_after, publish) = close_hold(memo, seq, &written)?;
     overlay_phase.stop();
     hold_phase.stop();
+    pending_syncs.flush();
 
     let files: Vec<wire::DeltaFile> =
         model::delta::file_delta(before.as_ref(), Some(after_doc.document()))
@@ -407,10 +416,18 @@ pub fn replicate_batch(
     }
     refuse_armed_pages(root, &path_refs)?;
     let root_before = settled_root(root, seq, &door, path_refs.iter().copied())?;
+    if staged_slots.iter().any(|s| matches!(s, Staged::Birth(_))) {
+        // Prune stale move journals under write.lock BEFORE door.hold and
+        // BEFORE fs::stage_create (which runs create_dir_all(parent)), so
+        // recreating an externally deleted OLD dir cannot inherit a stale
+        // journal and daemon readers are not held (`move.md` §9).
+        crate::relocate::prune_stale_move_journals(root);
+    }
     let guards = Guards {
         if_root: None,
         premises: &[],
     };
+    let pending_syncs;
     let mut memo = door.hold(root, guards, &path_refs)?;
     verify_batch_premises_under_lock(root, &prepared)?;
 
@@ -439,13 +456,15 @@ pub fn replicate_batch(
             })
             .collect()
     });
-    fs::StagedSet::from_staged(entries).commit().map_err(|e| {
-        let moved = fs::write_conflict_path(&e)
-            .and_then(|p| p.strip_prefix(&root.0).ok())
-            .map(|p| Path(p.to_string_lossy().into_owned()));
-        let fallback = moved.as_ref().unwrap_or(&args.files[0].path);
-        with_path(commit_io_to_wire_in_root(root, &e, fallback), fallback)
-    })?;
+    pending_syncs = fs::StagedSet::from_staged(entries)
+        .commit_defer_dir_sync()
+        .map_err(|e| {
+            let moved = fs::write_conflict_path(&e)
+                .and_then(|p| p.strip_prefix(&root.0).ok())
+                .map(|p| Path(p.to_string_lossy().into_owned()));
+            let fallback = moved.as_ref().unwrap_or(&args.files[0].path);
+            with_path(commit_io_to_wire_in_root(root, &e, fallback), fallback)
+        })?;
     land_phase.stop();
 
     let overlay_phase = timing::op::phase("replicate.overlay");
@@ -462,6 +481,7 @@ pub fn replicate_batch(
     let (root_after, publish) = close_hold(memo, seq, &written)?;
     overlay_phase.stop();
     hold_phase.stop();
+    pending_syncs.flush();
 
     let delta_files: Vec<wire::DeltaFile> = prepared
         .iter()
@@ -733,29 +753,29 @@ fn commit_staged(
     path: &Path,
     staged: Staged,
     after_doc: &model::CandidateDocument,
-) -> Result<(), Box<ErrorBody>> {
+) -> Result<fs::PendingDirSyncs, Box<ErrorBody>> {
     match staged {
         Staged::Replace(staged) => staged
-            .commit()
+            .commit_defer_dir_sync()
             .map_err(|e| with_path(commit_io_to_wire_in_root(root, &e, path), path)),
         Staged::Birth(staged) => {
             let landed = match staged {
-                Some(staged) => staged.commit(),
-                None => fs::create_file(root, fs_path, after_doc),
+                Some(staged) => staged.commit_defer_dir_sync(),
+                None => fs::create_file_defer_dir_sync(root, fs_path, after_doc),
             };
-            if let Err(e) = landed {
-                return Err(match e.kind() {
+            match landed {
+                Ok(syncs) => Ok(syncs),
+                Err(e) => Err(match e.kind() {
                     std::io::ErrorKind::AlreadyExists => cas_mismatch_at(
                         path,
                         &absent_rev(),
                         &occupant_rev(root, path)?.unwrap_or_else(absent_rev),
                     ),
                     _ => with_path(io_to_wire(&e), path),
-                });
+                }),
             }
-            Ok(())
         }
-        Staged::Unchanged => Ok(()),
+        Staged::Unchanged => Ok(fs::PendingDirSyncs::default()),
     }
 }
 

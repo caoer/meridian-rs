@@ -614,6 +614,9 @@ pub fn hash_domain_under(
     };
     let mut out = Vec::new();
     if kind.is_dir() {
+        if dir_excluded(domain, rel) {
+            return Ok(out);
+        }
         walk_domain_dir(&abs, rel, domain, &mut out, None)?;
         // The walk prunes from `rel` down; a rule on an ancestor is the
         // member's own answer.
@@ -623,6 +626,85 @@ pub fn hash_domain_under(
         out.push(rel.to_path_buf());
     }
     Ok(out)
+}
+
+fn dir_excluded(domain: &domain::Domain, rel: &Path) -> bool {
+    let mut prefix = PathBuf::new();
+    for comp in rel.components() {
+        let std::path::Component::Normal(seg) = comp else {
+            continue;
+        };
+        prefix.push(seg);
+        if domain::dot_segment(&seg.to_string_lossy()) || domain.prunes_dir(&prefix) {
+            return true;
+        }
+    }
+    false
+}
+
+/// [`hash_domain_under`]'s `.canvas` carrier analogue: every `.canvas` file at
+/// or under `rel` that sits inside `domain` (dot-segment and custom-ignore
+/// applied, no symlinks followed), sorted. Empty when `rel` does not exist or
+/// is excluded.
+///
+/// # Errors
+/// I/O failure probing `rel` or traversing it.
+pub fn canvas_domain_under(
+    root: &WorkspaceRoot,
+    domain: &domain::Domain,
+    rel: &Path,
+) -> io::Result<Vec<PathBuf>> {
+    let abs = root.0.join(rel);
+    let kind = match fs::symlink_metadata(&abs) {
+        Ok(meta) => meta.file_type(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut out = Vec::new();
+    if kind.is_dir() {
+        if dir_excluded(domain, rel) {
+            return Ok(out);
+        }
+        walk_extension_dir(&abs, rel, domain, "canvas", &mut out)?;
+        out.retain(|member| domain.path_exclusion(member).is_none());
+        out.sort();
+    } else if kind.is_file()
+        && rel.extension().is_some_and(|e| e == "canvas")
+        && domain.path_exclusion(rel).is_none()
+    {
+        out.push(rel.to_path_buf());
+    }
+    Ok(out)
+}
+
+fn walk_extension_dir(
+    abs_dir: &Path,
+    rel_dir: &Path,
+    domain: &domain::Domain,
+    ext: &str,
+    out: &mut Vec<PathBuf>,
+) -> io::Result<()> {
+    caller::check()?;
+    for entry in list_dir(abs_dir, rel_dir)? {
+        let entry = entry.map_err(|e| corpus_listing_refusal(&e, rel_dir, "cannot be listed"))?;
+        let name = entry.file_name();
+        let rel = rel_dir.join(&name);
+        let file_type = entry
+            .file_type()
+            .map_err(|e| corpus_listing_refusal(&e, &rel, "cannot be identified"))?;
+        if file_type.is_dir() {
+            if domain::dot_segment(&name.to_string_lossy()) || domain.prunes_dir(&rel) {
+                continue;
+            }
+            walk_extension_dir(&entry.path(), &rel, domain, ext, out)?;
+        } else if file_type.is_file()
+            && rel.extension().is_some_and(|e| e == ext)
+            && domain.path_exclusion(&rel).is_none()
+        {
+            out.push(rel);
+        }
+    }
+    Ok(())
 }
 
 /// [`DomainCache::backstop_snapshot`]'s answer: the observed scope, an `O(1)`
@@ -641,6 +723,42 @@ impl BackstopSnapshot {
     #[must_use]
     pub fn scope(&self) -> &domain::Scope {
         &self.scope
+    }
+
+    /// The §6.2 timestamp-granularity calibration captured with this snapshot.
+    #[must_use]
+    pub fn calibration(&self) -> Option<&stable::Calibration> {
+        self.calibration.as_ref()
+    }
+
+    /// The recorded §12.2 leaf digest for `rel`, if present in this snapshot.
+    #[must_use]
+    pub fn leaf_digest(&self, rel: &Path) -> Option<[u8; 32]> {
+        self.leaves.get(rel).map(|seen| seen.digest)
+    }
+
+    /// Return a settled [`GuardedLeafRead`] from this snapshot when `on_disk`
+    /// matches the memo's recorded [`StatKey`] and stands strictly outside the
+    /// §6.2 racy window. Returns `None` when absent, moved, uncalibrated, or
+    /// racy — the caller must read live bytes from disk.
+    #[must_use]
+    pub fn trusted_guarded_read(&self, rel: &Path, on_disk: &StatKey) -> Option<GuardedLeafRead> {
+        let seen = self.leaves.get(rel)?;
+        if seen.key != *on_disk {
+            return None;
+        }
+        match (&self.calibration, seen.seen) {
+            (Some(stable::Calibration::Measured { granule_ns }), Some(at))
+                if !stable::racy(on_disk, at, *granule_ns) =>
+            {
+                Some(GuardedLeafRead {
+                    key: seen.key,
+                    digest: seen.digest,
+                    seen: Some(at),
+                })
+            }
+            _ => None,
+        }
     }
 }
 
@@ -864,10 +982,7 @@ fn extension_member(entry: &DirEntryKind, rel: &Path, domain: &domain::Domain, e
 /// custom-ignore — are asked exactly as the hash domain asks them. Asking
 /// through the domain's own `exclusion` keeps ONE rule surface.
 pub(crate) fn in_extension_domain(domain: &domain::Domain, rel: &Path) -> bool {
-    !matches!(
-        domain.exclusion(rel),
-        Some(domain::ExclusionReason::DotSegment | domain::ExclusionReason::CustomIgnore)
-    )
+    domain.path_exclusion(rel).is_none()
 }
 
 /// A cheap, stat-only fingerprint of the hash domain: the same walk
@@ -2211,6 +2326,7 @@ impl DomainCache {
     /// binding); what it captures is its owner's. A quiescent census: the
     /// caller holds the memo's lock.
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn heap_bytes(&self) -> usize {
         let DomainCache {
             instance_id: _,
@@ -2975,11 +3091,11 @@ impl DomainCache {
             existing.finished_at = existing.finished_at.max(finished_at);
             return;
         }
-        self.prefix_seq += 1;
         if self.recent_overlays.prefixes.len() >= RECENT_OVERLAY_CAP {
             self.recent_overlays.prefixes.clear();
             self.evicted_prefix_seq = self.prefix_seq;
         }
+        self.prefix_seq += 1;
         self.recent_overlays.prefixes.insert(
             prefix.to_path_buf(),
             PrefixOverlay {
@@ -4310,11 +4426,48 @@ impl DomainCache {
         self.tree.fingerprint()
     }
 
+    /// Monotonic identity of this `DomainCache` instance.
+    #[must_use]
+    pub fn instance_id(&self) -> u64 {
+        self.instance_id
+    }
+
+    /// Current monotonic leaf-change sequence number.
+    #[must_use]
+    pub fn leaf_seq(&self) -> u64 {
+        self.leaf_seq
+    }
+
+    /// Paths whose leaf digest was inserted, modified, or removed since
+    /// `since_seq`, or `None` if the leaf-change log was reset or evicted past
+    /// `since_seq`.
+    #[must_use]
+    pub fn changed_paths_since(&self, since_seq: u64) -> Option<Vec<PathBuf>> {
+        if since_seq < self.leaf_log_floor {
+            return None;
+        }
+        let mut out = Vec::new();
+        for (seq, rel) in self.leaf_log.iter().rev() {
+            if *seq <= since_seq {
+                break;
+            }
+            out.push(rel.clone());
+        }
+        Some(out)
+    }
+
     /// Live §4.4 collision keys, display-spelled — the loud lint's
     /// queryable face.
     #[must_use]
     pub fn collision_paths(&self) -> Vec<String> {
         self.tree.collision_paths()
+    }
+
+    /// Whether `dir` (empty path for the workspace root) is currently a
+    /// directory node in the resident tree.
+    #[must_use]
+    pub fn has_dir_node(&self, dir: &Path) -> bool {
+        self.tree.has_dir_node(dir)
     }
 
     /// Resident-tree instrument totals (probe surface).
@@ -5243,6 +5396,18 @@ impl GuardedLeafRead {
     #[must_use]
     pub fn digest(&self) -> [u8; 32] {
         self.digest
+    }
+
+    /// The fd-true [`StatKey`] observed when the leaf was read.
+    #[must_use]
+    pub fn key(&self) -> StatKey {
+        self.key
+    }
+
+    /// Whether the read settled with a valid observation watermark.
+    #[must_use]
+    pub fn is_settled(&self) -> bool {
+        self.seen.is_some()
     }
 }
 
@@ -7063,6 +7228,21 @@ pub fn create_file(
     rel_path: &Path,
     candidate: &model::CandidateDocument,
 ) -> io::Result<()> {
+    create_file_defer_dir_sync(root, rel_path, candidate)?.flush();
+    Ok(())
+}
+
+/// [`create_file`], deferring the parent directory's best-effort `fsync(2)`
+/// into [`PendingDirSyncs`] so a write door can flush it after releasing the
+/// shared memo hold while still holding `.meridian/write.lock`.
+///
+/// # Errors
+/// As [`create_file`].
+pub fn create_file_defer_dir_sync(
+    root: &WorkspaceRoot,
+    rel_path: &Path,
+    candidate: &model::CandidateDocument,
+) -> io::Result<PendingDirSyncs> {
     let dst = root.0.join(rel_path);
     if fs::symlink_metadata(&dst).is_ok() {
         return Err(io::Error::new(
@@ -7074,11 +7254,13 @@ pub fn create_file(
         fs::create_dir_all(parent)?;
     }
     let staged = stage_file(&dst, candidate.raw().as_bytes())?;
-    if let Err(e) = commit_rename_new(&staged) {
+    if let Err(e) = rename_new_only(&staged) {
         let _ = fs::remove_file(&staged.tmp);
         return Err(e);
     }
-    Ok(())
+    let mut syncs = PendingDirSyncs::default();
+    syncs.push_parent(&staged.dst);
+    Ok(syncs)
 }
 
 /// Death of one file: remove `rel_path`, then best-effort fsync its parent
@@ -7091,11 +7273,26 @@ pub fn create_file(
 /// [`io::ErrorKind::NotFound`] when the path is already gone; any other I/O
 /// failure at unlink.
 pub fn remove_file(root: &WorkspaceRoot, rel_path: &Path) -> io::Result<()> {
+    remove_file_defer_dir_sync(root, rel_path)?.flush();
+    Ok(())
+}
+
+/// [`remove_file`], deferring the parent directory's best-effort `fsync(2)`
+/// into [`PendingDirSyncs`] so a write door can flush it after releasing the
+/// shared memo hold while still holding `.meridian/write.lock`.
+///
+/// # Errors
+/// As [`remove_file`].
+pub fn remove_file_defer_dir_sync(
+    root: &WorkspaceRoot,
+    rel_path: &Path,
+) -> io::Result<PendingDirSyncs> {
     let dst = root.0.join(rel_path);
     caller::landed();
     fs::remove_file(&dst)?;
-    fsync_dir(dst.parent().unwrap_or_else(|| Path::new(".")));
-    Ok(())
+    let mut syncs = PendingDirSyncs::default();
+    syncs.push_parent(&dst);
+    Ok(syncs)
 }
 
 /// Overwrite one existing file's whole bytes with the sealed `candidate`'s,
@@ -7117,8 +7314,30 @@ pub fn replace_file(
     rel_path: &Path,
     candidate: &model::CandidateDocument,
 ) -> io::Result<()> {
+    replace_file_defer_dir_sync(root, rel_path, candidate)?.flush();
+    Ok(())
+}
+
+/// [`replace_file`], deferring the parent directory's best-effort `fsync(2)`
+/// into [`PendingDirSyncs`] so a write door can flush it after releasing the
+/// shared memo hold while still holding `.meridian/write.lock`.
+///
+/// # Errors
+/// As [`replace_file`].
+pub fn replace_file_defer_dir_sync(
+    root: &WorkspaceRoot,
+    rel_path: &Path,
+    candidate: &model::CandidateDocument,
+) -> io::Result<PendingDirSyncs> {
     let dst = root.0.join(rel_path);
-    commit_rename(&stage_file(&dst, candidate.raw().as_bytes())?)
+    let staged = stage_file(&dst, candidate.raw().as_bytes())?;
+    if let Err(e) = rename_only(&staged) {
+        let _ = fs::remove_file(&staged.tmp);
+        return Err(e);
+    }
+    let mut syncs = PendingDirSyncs::default();
+    syncs.push_parent(&staged.dst);
+    Ok(syncs)
 }
 
 /// One existing file staged to a fsync'd temp beside its destination, awaiting
@@ -7302,7 +7521,18 @@ impl StagedReplace {
     /// # Errors
     /// [`write_conflict`] when the destination moved or vanished; any I/O
     /// failure reading the destination or renaming.
-    pub fn commit(mut self) -> io::Result<()> {
+    pub fn commit(self) -> io::Result<()> {
+        self.commit_defer_dir_sync()?.flush();
+        Ok(())
+    }
+
+    /// [`Self::commit`], deferring the parent directory's best-effort
+    /// `fsync(2)` into [`PendingDirSyncs`] so a write door can flush it after
+    /// releasing the shared memo hold while still holding `.meridian/write.lock`.
+    ///
+    /// # Errors
+    /// As [`Self::commit`].
+    pub fn commit_defer_dir_sync(mut self) -> io::Result<PendingDirSyncs> {
         let Some(staged) = self.file.take() else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -7324,11 +7554,13 @@ impl StagedReplace {
             let _ = fs::remove_file(&staged.tmp);
             return Err(write_conflict(&staged.dst));
         }
-        if let Err(e) = commit_rename(&staged) {
+        if let Err(e) = rename_only(&staged) {
             let _ = fs::remove_file(&staged.tmp);
             return Err(e);
         }
-        Ok(())
+        let mut syncs = PendingDirSyncs::default();
+        syncs.push_parent(&staged.dst);
+        Ok(syncs)
     }
 
     /// Verify the live destination still holds the pre-image loaded before the
@@ -7461,7 +7693,18 @@ impl StagedCreate {
     /// # Errors
     /// [`io::ErrorKind::AlreadyExists`] when the destination is occupied; any
     /// I/O failure at rename.
-    pub fn commit(mut self) -> io::Result<()> {
+    pub fn commit(self) -> io::Result<()> {
+        self.commit_defer_dir_sync()?.flush();
+        Ok(())
+    }
+
+    /// [`Self::commit`], deferring the parent directory's best-effort
+    /// `fsync(2)` into [`PendingDirSyncs`] so a write door can flush it after
+    /// releasing the shared memo hold while still holding `.meridian/write.lock`.
+    ///
+    /// # Errors
+    /// As [`Self::commit`].
+    pub fn commit_defer_dir_sync(mut self) -> io::Result<PendingDirSyncs> {
         let Some(staged) = self.file.take() else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -7475,11 +7718,13 @@ impl StagedCreate {
                 "create refused: the path is already occupied (if_absent)",
             ));
         }
-        if let Err(e) = commit_rename_new(&staged) {
+        if let Err(e) = rename_new_only(&staged) {
             let _ = fs::remove_file(&staged.tmp);
             return Err(e);
         }
-        Ok(())
+        let mut syncs = PendingDirSyncs::default();
+        syncs.push_parent(&staged.dst);
+        Ok(syncs)
     }
 }
 
@@ -7795,6 +8040,21 @@ impl StagedCommit {
         self.into_set(replaces, creates).commit()
     }
 
+    /// [`Self::commit_with`], deferring deduplicated parent-directory
+    /// `fsync(2)`s into [`PendingDirSyncs`] so a write door can flush them
+    /// after releasing the shared memo hold while still holding
+    /// `.meridian/write.lock`.
+    ///
+    /// # Errors
+    /// As [`StagedSet::commit`].
+    pub fn commit_with_defer_dir_sync(
+        self,
+        replaces: Vec<StagedReplace>,
+        creates: Vec<StagedCreate>,
+    ) -> io::Result<PendingDirSyncs> {
+        self.into_set(replaces, creates).commit_defer_dir_sync()
+    }
+
     /// [`Self::commit_with`] with `leading` replacements placed BEFORE the
     /// primary content file in rename order (e.g. a pin anchor promotion that
     /// must land before the pinning page's `meridian-lock` block references
@@ -7810,6 +8070,21 @@ impl StagedCommit {
     ) -> io::Result<()> {
         self.into_set_with_leading(leading, replaces, creates)
             .commit()
+    }
+
+    /// [`Self::commit_with_leading`], deferring deduplicated parent-directory
+    /// `fsync(2)`s into [`PendingDirSyncs`].
+    ///
+    /// # Errors
+    /// As [`StagedSet::commit`].
+    pub fn commit_with_leading_defer_dir_sync(
+        self,
+        leading: Vec<StagedReplace>,
+        replaces: Vec<StagedReplace>,
+        creates: Vec<StagedCreate>,
+    ) -> io::Result<PendingDirSyncs> {
+        self.into_set_with_leading(leading, replaces, creates)
+            .commit_defer_dir_sync()
     }
 
     fn into_set(self, replaces: Vec<StagedReplace>, creates: Vec<StagedCreate>) -> StagedSet {
@@ -7830,6 +8105,7 @@ impl StagedCommit {
                 new_bytes: std::mem::take(&mut replace.new_bytes),
             })
         }));
+        let leading_count = contents.len();
         contents.push(StagedMember {
             file: self.content,
             pre_image: StagedPreImage::Bytes(self.content_expected),
@@ -7851,6 +8127,7 @@ impl StagedCommit {
         }));
         StagedSet {
             contents,
+            leading_count,
             receipt: self.receipt.zip(self.receipt_expected),
         }
     }
@@ -8047,25 +8324,107 @@ fn rename_exclusive(_from: &Path, _to: &Path) -> io::Result<()> {
     Err(io::Error::from_raw_os_error(libc::ENOSYS))
 }
 
-/// Rename a staged temp onto its destination (a POSIX-atomic replace) and
-/// best-effort fsync the parent directory so the rename survives a crash.
-fn commit_rename(staged: &StagedFile) -> io::Result<()> {
+/// Parent directories whose entries were renamed or unlinked and still need
+/// their best-effort durability `fsync(2)` (`docs/laws.md` § Amendment — the
+/// fsync class). Unique parent directories are deduplicated on insertion, and
+/// write doors flush this handle after `close_hold` releases
+/// `Mutex<DomainCache>` while still holding `.meridian/write.lock`.
+///
+/// Dropping an unflushed handle still flushes its recorded directories so an
+/// early error return after a visible rename never skips durability.
+#[must_use = "flush deferred directory fsyncs after dropping the memo hold"]
+#[derive(Debug, Default)]
+pub struct PendingDirSyncs {
+    dirs: Vec<PathBuf>,
+}
+
+impl PendingDirSyncs {
+    fn push_parent(&mut self, dst: &Path) {
+        let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+        if !parent.as_os_str().is_empty() && !self.dirs.iter().any(|d| d == parent) {
+            self.dirs.push(parent.to_path_buf());
+        }
+    }
+
+    /// Record `dst`'s parent directory at the tail so every prerequisite
+    /// directory flushes strictly before this dependent directory while
+    /// keeping the list deduplicated.
+    fn push_parent_last(&mut self, dst: &Path) {
+        let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+        if parent.as_os_str().is_empty() {
+            return;
+        }
+        if let Some(pos) = self.dirs.iter().position(|d| d == parent) {
+            self.dirs.remove(pos);
+        }
+        self.dirs.push(parent.to_path_buf());
+    }
+
+    /// Whether any recorded prerequisite directory sits on a different
+    /// filesystem (`st_dev`) than `dst`'s parent directory.
+    #[cfg(unix)]
+    fn has_other_device(&self, dst: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        if self.dirs.is_empty() {
+            return false;
+        }
+        let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+        let Ok(dst_dev) = fs::metadata(parent).map(|m| m.dev()) else {
+            return true;
+        };
+        self.dirs
+            .iter()
+            .any(|dir| !fs::metadata(dir).is_ok_and(|m| m.dev() == dst_dev))
+    }
+
+    #[cfg(not(unix))]
+    fn has_other_device(&self, dst: &Path) -> bool {
+        let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+        self.dirs.iter().any(|dir| dir != parent)
+    }
+
+    /// Flush every recorded unique parent directory once in insertion order
+    /// (best-effort `fsync(2)`).
+    pub fn flush(mut self) {
+        self.flush_inner();
+    }
+
+    fn flush_inner(&mut self) {
+        for dir in std::mem::take(&mut self.dirs) {
+            fsync_dir(&dir);
+        }
+    }
+}
+
+impl Drop for PendingDirSyncs {
+    fn drop(&mut self) {
+        self.flush_inner();
+    }
+}
+
+/// Rename a staged temp onto its destination (a POSIX-atomic replace) without
+/// syncing the parent directory yet.
+fn rename_only(staged: &StagedFile) -> io::Result<()> {
     caller::landed();
     #[cfg(test)]
     run_before_rename(&staged.dst);
-    fs::rename(&staged.tmp, &staged.dst)?;
-    fsync_dir(staged.dst.parent().unwrap_or_else(|| Path::new(".")));
-    Ok(())
+    fs::rename(&staged.tmp, &staged.dst)
 }
 
 /// Rename a staged temp onto an absent destination atomically ([`rename_new`],
 /// refusing [`io::ErrorKind::AlreadyExists`] in the kernel when anything is
-/// already there), then best-effort fsync the parent directory.
-fn commit_rename_new(staged: &StagedFile) -> io::Result<()> {
+/// already there) without syncing the parent directory yet.
+fn rename_new_only(staged: &StagedFile) -> io::Result<()> {
     caller::landed();
     #[cfg(test)]
     run_before_rename(&staged.dst);
-    rename_new(&staged.tmp, &staged.dst)?;
+    rename_new(&staged.tmp, &staged.dst)
+}
+
+/// Rename a staged temp onto its destination (a POSIX-atomic replace) and
+/// best-effort fsync the parent directory so the rename survives a crash.
+fn commit_rename(staged: &StagedFile) -> io::Result<()> {
+    rename_only(staged)?;
     fsync_dir(staged.dst.parent().unwrap_or_else(|| Path::new(".")));
     Ok(())
 }
@@ -8081,6 +8440,8 @@ fn fsync_dir(dir: &Path) {
     if dir.as_os_str().is_empty() {
         return;
     }
+    #[cfg(any(test, feature = "test-hooks"))]
+    run_on_fsync_dir(dir);
     if let Err(e) = honest_sync_path(dir) {
         timing::say!("fs: dir sync failed after commit on {}: {e}", dir.display());
     }
@@ -8122,6 +8483,40 @@ pub fn honest_sync_path(path: &Path) -> io::Result<()> {
         return Err(err);
     }
     honest_sync(&File::open(path)?)
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+type DirFsyncHook = Box<dyn FnMut(&Path)>;
+
+#[cfg(any(test, feature = "test-hooks"))]
+thread_local! {
+    static ON_FSYNC_DIR: std::cell::RefCell<Option<DirFsyncHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+fn run_on_fsync_dir(dir: &Path) {
+    ON_FSYNC_DIR.with(|cell| {
+        if let Some(hook) = cell.borrow_mut().as_mut() {
+            hook(dir);
+        }
+    });
+}
+
+/// Run `body` with `hook` invoked on each parent-directory `fsync_dir` call on
+/// this thread, clearing the slot even on panic. Available only under `test`
+/// or the opt-in `test-hooks` dev-dependency feature.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn with_on_fsync_dir<T>(hook: impl FnMut(&Path) + 'static, body: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            ON_FSYNC_DIR.with(|cell| *cell.borrow_mut() = None);
+        }
+    }
+    let _reset = Reset;
+    ON_FSYNC_DIR.with(|cell| *cell.borrow_mut() = Some(Box::new(hook)));
+    body()
 }
 
 #[cfg(test)]
@@ -8259,6 +8654,10 @@ pub fn apply_set(
 pub struct StagedSet {
     /// The staged members, in member order.
     contents: Vec<StagedMember>,
+    /// Number of leading prerequisite members (e.g. G3 pin anchor promotions)
+    /// whose parent directories must be synced before renaming subsequent
+    /// dependent members.
+    leading_count: usize,
     /// The receipt temp and its stage-time pre-image (absent file ⇒ empty).
     receipt: Option<(StagedFile, Vec<u8>)>,
 }
@@ -8297,22 +8696,27 @@ impl StagedMember {
         matches!(&self.pre_image, StagedPreImage::Bytes(bytes) if *bytes == self.new_bytes)
     }
 
-    /// Verify the destination, then rename the staged bytes onto it.
-    fn land(&self) -> io::Result<()> {
+    /// Verify the destination, then rename the staged bytes onto it without
+    /// syncing the parent directory yet. Returns `Some(dst)` when a rename
+    /// landed (so the caller records its parent for deferred deduplicated
+    /// `fsync_dir`) and `None` when the member was unchanged.
+    fn land_without_dir_sync(&self) -> io::Result<Option<&Path>> {
         self.verify_pre_image()?;
         if self.unchanged() {
-            return fs::remove_file(&self.file.tmp);
+            fs::remove_file(&self.file.tmp)?;
+            return Ok(None);
         }
         match &self.pre_image {
-            StagedPreImage::Bytes(_) => commit_rename(&self.file),
-            StagedPreImage::Absent => commit_rename_new(&self.file).map_err(|e| {
+            StagedPreImage::Bytes(_) => rename_only(&self.file)?,
+            StagedPreImage::Absent => rename_new_only(&self.file).map_err(|e| {
                 if e.kind() == io::ErrorKind::AlreadyExists {
                     write_conflict(&self.file.dst)
                 } else {
                     e
                 }
-            }),
+            })?,
         }
+        Ok(Some(&self.file.dst))
     }
 
     /// Put the pre-image back. `Ok(false)` leaves the destination alone: it no
@@ -8518,7 +8922,11 @@ fn stage_set_inner(
         None => None,
     };
 
-    Ok(StagedSet { contents, receipt })
+    Ok(StagedSet {
+        contents,
+        leading_count: 0,
+        receipt,
+    })
 }
 
 /// One pre-staged member for [`StagedSet::from_staged`], preserving the
@@ -8582,6 +8990,7 @@ impl StagedSet {
             .collect();
         Self {
             contents,
+            leading_count: 0,
             receipt: None,
         }
     }
@@ -8589,57 +8998,93 @@ impl StagedSet {
     /// Commit the set: verify every live destination still equals its
     /// pre-image (refuse [`write_conflict`] with nothing landed), then rename
     /// member order, receipt last, each compared once more right before its
-    /// own rename — the renames before it fsync a directory each, time enough
-    /// for another writer's save. A conflict or a rename failure there
-    /// restores every member already renamed from its held pre-image
-    /// (in-memory rollback — no journal, ruling 2026-08-14), except one that
-    /// another writer has saved since; a crash mid-sequence is the stated set
-    /// window (see [`apply_set`]).
+    /// own rename, and finally best-effort fsync each unique parent directory
+    /// once. A conflict or a rename failure restores every member already
+    /// renamed from its held pre-image (in-memory rollback — no journal,
+    /// ruling 2026-08-14), except one that another writer has saved since; a
+    /// crash mid-sequence is the stated set window (see [`apply_set`]).
     ///
     /// # Errors
     /// [`write_conflict`] when a destination drifted, or the rename failure
     /// with its restore outcome named.
     pub fn commit(self) -> io::Result<()> {
-        self.commit_stepped(|_| {})
+        self.commit_defer_dir_sync()?.flush();
+        Ok(())
+    }
+
+    /// [`Self::commit`], deferring deduplicated parent-directory `fsync(2)`s
+    /// into [`PendingDirSyncs`] so a write door can run all renames inside the
+    /// memo hold and flush unique parent directories immediately after
+    /// releasing `Mutex<DomainCache>` (still under `.meridian/write.lock`).
+    ///
+    /// # Errors
+    /// As [`Self::commit`].
+    pub fn commit_defer_dir_sync(self) -> io::Result<PendingDirSyncs> {
+        self.commit_stepped_defer_dir_sync(|_| {})
     }
 
     /// [`Self::commit`] with `before_step` called ahead of each step: step `i`
     /// renames member `i`, the step after the last member renames the receipt.
     /// The tests put another writer's save between two renames through it.
-    fn commit_stepped(mut self, mut before_step: impl FnMut(usize)) -> io::Result<()> {
+    #[cfg(test)]
+    fn commit_stepped(self, before_step: impl FnMut(usize)) -> io::Result<()> {
+        self.commit_stepped_defer_dir_sync(before_step)?.flush();
+        Ok(())
+    }
+
+    fn commit_stepped_defer_dir_sync(
+        mut self,
+        mut before_step: impl FnMut(usize),
+    ) -> io::Result<PendingDirSyncs> {
         if let Err(conflict) = self.verify_pre_images() {
             self.discard();
             return Err(conflict);
         }
         let _active_set_commit = ActiveSetCommitGuard::enter();
+        let mut syncs = PendingDirSyncs::default();
         for i in 0..self.contents.len() {
+            if i == self.leading_count && self.leading_count > 0 && !syncs.dirs.is_empty() {
+                // Leading anchor promotion barrier (G3): make promoted target
+                // directories durable before renaming the dependent pinning page.
+                syncs.flush_inner();
+            }
             before_step(i);
             let member = &self.contents[i];
-            if let Err(e) = member.land() {
-                let restore = self.restore_renamed(i);
-                self.discard();
-                return Err(rollback_error(
-                    &e,
-                    &member.file.dst,
-                    "content rename",
-                    &restore,
-                ));
+            match member.land_without_dir_sync() {
+                Ok(Some(dst)) => syncs.push_parent(dst),
+                Ok(None) => {}
+                Err(e) => {
+                    syncs.dirs.clear();
+                    let restore = self.restore_renamed(i);
+                    self.discard();
+                    return Err(rollback_error(
+                        &e,
+                        &member.file.dst,
+                        "content rename",
+                        &restore,
+                    ));
+                }
             }
         }
         // ┄┄ stated set window: a crash between here and the receipt rename
         // lands content-without-receipt for the whole set — §6.6 stays honest
         // (no resolvable anchor ⇒ the caller cannot mistake it for landed) ┄┄
         before_step(self.contents.len());
-        if let Some((staged, _)) = &self.receipt
-            && let Err(e) = self.verify_receipt().and_then(|()| commit_rename(staged))
-        {
-            let restore = self.restore_renamed(self.contents.len());
-            self.discard();
-            return Err(rollback_error(&e, &staged.dst, "receipt rename", &restore));
+        if let Some((staged, _)) = &self.receipt {
+            if syncs.has_other_device(&staged.dst) {
+                syncs.flush_inner();
+            }
+            if let Err(e) = self.verify_receipt().and_then(|()| rename_only(staged)) {
+                syncs.dirs.clear();
+                let restore = self.restore_renamed(self.contents.len());
+                self.discard();
+                return Err(rollback_error(&e, &staged.dst, "receipt rename", &restore));
+            }
+            syncs.push_parent_last(&staged.dst);
         }
         self.contents.clear();
         self.receipt = None;
-        Ok(())
+        Ok(syncs)
     }
 
     /// The pre-rename verify, whole set: every content destination must still
@@ -9070,6 +9515,7 @@ impl Watcher {
     /// here; a retained body's handle allocation is, its bytes are its
     /// provider's. The provider itself is shared and not counted.
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn heap_bytes(&self) -> usize {
         let Watcher {
             _root: root,
@@ -10112,8 +10558,8 @@ mod tests {
         let want1 = owned[1].1.raw().to_owned();
         let staged = stage_set(&root, &members, None).unwrap();
 
-        // Let member 0's dir fsync pass, fail member 1's dir fsync.
-        let outcome = with_failing_dir_sync(1, 1, || staged.commit());
+        // Fail the deduplicated parent-dir fsync after both members rename.
+        let outcome = with_failing_dir_sync(0, 1, || staged.commit());
         assert!(
             outcome.is_ok(),
             "parent dir fsync after visible rename must not fail or roll back set: {outcome:?}"
@@ -10143,6 +10589,248 @@ mod tests {
             "parent dir fsync after visible unlink must not fail remove_file: {res:?}"
         );
         assert!(!dir.path().join(content_rel()).exists());
+    }
+
+    /// PR 558 review row 7: `StagedSet::commit` must deduplicate parent
+    /// directory fsyncs across all renamed members and the receipt instead of
+    /// issuing one `fsync_dir` per member.
+    #[test]
+    fn staged_set_commit_deduplicates_parent_dir_fsyncs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = WorkspaceRoot(dir.path().to_path_buf());
+        fs::create_dir_all(dir.path().join("notes")).unwrap();
+        fs::create_dir_all(dir.path().join("other")).unwrap();
+
+        let mut rels = Vec::new();
+        for i in 0..4 {
+            let rel = PathBuf::from(format!("notes/m{i}.md"));
+            fs::write(dir.path().join(&rel), SET_S0).unwrap();
+            rels.push(rel);
+        }
+        for i in 0..2 {
+            let rel = PathBuf::from(format!("other/m{i}.md"));
+            fs::write(dir.path().join(&rel), SET_S0).unwrap();
+            rels.push(rel);
+        }
+        let receipt_rel = PathBuf::from("notes/receipt.md");
+        fs::write(dir.path().join(&receipt_rel), "# Log\n").unwrap();
+
+        let owned = set_batches(&rels);
+        let members = set_members(&rels, &owned);
+        let append = model::ReceiptAppend {
+            span: model::ByteSpan { start: 6, end: 6 },
+            text: "- ok\n".into(),
+        };
+        let staged = stage_set(&root, &members, Some((&receipt_rel, &append))).unwrap();
+
+        let synced = std::sync::Arc::new(std::sync::Mutex::new(Vec::<PathBuf>::new()));
+        let synced_hook = std::sync::Arc::clone(&synced);
+        super::with_on_fsync_dir(
+            move |p| synced_hook.lock().unwrap().push(p.to_path_buf()),
+            || staged.commit(),
+        )
+        .unwrap();
+
+        let dirs = synced.lock().unwrap();
+        assert_eq!(
+            dirs.len(),
+            2,
+            "6 members + 1 receipt across 2 dirs must fsync each unique parent dir once, got {dirs:?}"
+        );
+    }
+
+    /// PR 558 review row 7: `commit_defer_dir_sync` issues zero parent-dir
+    /// fsyncs while renaming and flushes each unique parent dir once on
+    /// `.flush()` (and on `Drop` if dropped unflushed).
+    #[test]
+    fn pending_dir_syncs_defers_until_flush_and_flushes_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = WorkspaceRoot(dir.path().to_path_buf());
+        fs::create_dir_all(dir.path().join("notes")).unwrap();
+        let rels = vec![PathBuf::from("notes/a.md"), PathBuf::from("notes/b.md")];
+        for rel in &rels {
+            fs::write(dir.path().join(rel), SET_S0).unwrap();
+        }
+        let owned = set_batches(&rels);
+        let members = set_members(&rels, &owned);
+        let staged = stage_set(&root, &members, None).unwrap();
+
+        let synced = std::sync::Arc::new(std::sync::Mutex::new(Vec::<PathBuf>::new()));
+        let synced_hook = std::sync::Arc::clone(&synced);
+        super::with_on_fsync_dir(
+            move |p| synced_hook.lock().unwrap().push(p.to_path_buf()),
+            || {
+                let pending = staged.commit_defer_dir_sync().unwrap();
+                assert!(
+                    synced.lock().unwrap().is_empty(),
+                    "commit_defer_dir_sync must issue zero dir fsyncs before flush"
+                );
+                pending.flush();
+                assert_eq!(
+                    synced.lock().unwrap().len(),
+                    1,
+                    "flush must fsync the deduplicated parent dir once"
+                );
+            },
+        );
+
+        // Also verify dropping an unflushed PendingDirSyncs still flushes once.
+        let rels2 = vec![PathBuf::from("notes/c.md"), PathBuf::from("notes/d.md")];
+        for rel in &rels2 {
+            fs::write(dir.path().join(rel), SET_S0).unwrap();
+        }
+        let owned2 = set_batches(&rels2);
+        let members2 = set_members(&rels2, &owned2);
+        let staged2 = stage_set(&root, &members2, None).unwrap();
+        let drop_synced = std::sync::Arc::new(std::sync::Mutex::new(Vec::<PathBuf>::new()));
+        let drop_hook = std::sync::Arc::clone(&drop_synced);
+        super::with_on_fsync_dir(
+            move |p| drop_hook.lock().unwrap().push(p.to_path_buf()),
+            || {
+                let pending = staged2.commit_defer_dir_sync().unwrap();
+                assert!(drop_synced.lock().unwrap().is_empty());
+                drop(pending);
+            },
+        );
+        assert_eq!(
+            drop_synced.lock().unwrap().len(),
+            1,
+            "dropping unflushed PendingDirSyncs must still flush the unique parent dir"
+        );
+    }
+
+    /// PR #651 R3 P1 (receipt ordering): `PendingDirSyncs` must flush every
+    /// content parent directory BEFORE a dependent receipt directory even when
+    /// the receipt directory sorts lexicographically earlier (`a_receipts` <
+    /// `z_notes`) or also held an earlier content member.
+    #[test]
+    fn pending_dir_syncs_flushes_prerequisites_before_dependent_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = WorkspaceRoot(dir.path().to_path_buf());
+        fs::create_dir_all(dir.path().join("a_receipts")).unwrap();
+        fs::create_dir_all(dir.path().join("z_notes")).unwrap();
+        let rels = vec![
+            PathBuf::from("a_receipts/other.md"),
+            PathBuf::from("z_notes/doc.md"),
+        ];
+        for rel in &rels {
+            fs::write(dir.path().join(rel), SET_S0).unwrap();
+        }
+        let owned = set_batches(&rels);
+        let members = set_members(&rels, &owned);
+        let receipt_path = Path::new("a_receipts/log.md");
+        fs::write(dir.path().join(receipt_path), RECEIPT_OLD).unwrap();
+        let append = receipt_append();
+        let staged = stage_set(&root, &members, Some((receipt_path, &append))).unwrap();
+
+        let synced = std::sync::Arc::new(std::sync::Mutex::new(Vec::<PathBuf>::new()));
+        let hook_synced = std::sync::Arc::clone(&synced);
+        super::with_on_fsync_dir(
+            move |p| hook_synced.lock().unwrap().push(p.to_path_buf()),
+            || {
+                let pending = staged.commit_defer_dir_sync().unwrap();
+                assert!(
+                    synced.lock().unwrap().is_empty(),
+                    "same-mount set+receipt dir fsyncs must stay deferred until flush()"
+                );
+                pending.flush();
+            },
+        );
+        let dirs = synced.lock().unwrap();
+        assert_eq!(
+            dirs.as_slice(),
+            &[dir.path().join("z_notes"), dir.path().join("a_receipts")],
+            "prerequisite content dir z_notes must flush strictly before dependent receipt dir a_receipts"
+        );
+    }
+
+    /// PR #651 R3 P1 (leading promotion G3 barrier): `commit_with_leading_defer_dir_sync`
+    /// must flush the leading anchor promotion's parent directory BEFORE
+    /// renaming the dependent pinning page, even when the pinning dir sorts
+    /// lexicographically earlier (`a_pin` < `z_target`).
+    #[test]
+    fn leading_promotion_flushes_target_dir_before_pinning_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = WorkspaceRoot(dir.path().to_path_buf());
+        fs::create_dir_all(dir.path().join("a_pin")).unwrap();
+        fs::create_dir_all(dir.path().join("z_target")).unwrap();
+        fs::write(dir.path().join("a_pin/card.md"), SET_S0).unwrap();
+        fs::write(dir.path().join("z_target/spec.md"), SET_S0).unwrap();
+
+        let pin_batch = set_validated("pinned");
+        let pin_cand = model::candidate_of_batch("a_pin/card.md", &pin_batch);
+        let staged_pin = stage_batch(
+            &root,
+            Path::new("a_pin/card.md"),
+            None,
+            &pin_batch,
+            SET_S0.as_bytes(),
+            &pin_cand,
+        )
+        .unwrap();
+        let promo_cand = model::candidate_of_batch("z_target/spec.md", &set_validated("promoted"));
+        let staged_promo = stage_replace(
+            &root,
+            Path::new("z_target/spec.md"),
+            SET_S0.as_bytes(),
+            &promo_cand,
+        )
+        .unwrap();
+
+        let events =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::<(&'static str, PathBuf)>::new()));
+        let rename_events = std::sync::Arc::clone(&events);
+        let sync_events = std::sync::Arc::clone(&events);
+        super::with_on_fsync_dir(
+            move |p| {
+                sync_events
+                    .lock()
+                    .unwrap()
+                    .push(("fsync_dir", p.to_path_buf()));
+            },
+            || {
+                with_before_rename(
+                    move |p| {
+                        rename_events
+                            .lock()
+                            .unwrap()
+                            .push(("rename", p.to_path_buf()));
+                    },
+                    || {
+                        let pending = staged_pin
+                            .commit_with_leading_defer_dir_sync(
+                                vec![staged_promo],
+                                Vec::new(),
+                                Vec::new(),
+                            )
+                            .unwrap();
+                        pending.flush();
+                    },
+                );
+            },
+        );
+
+        let log = events.lock().unwrap();
+        let target_sync = log
+            .iter()
+            .position(|(kind, p)| *kind == "fsync_dir" && *p == dir.path().join("z_target"))
+            .expect("z_target dir must be fsync'd");
+        let pin_rename = log
+            .iter()
+            .position(|(kind, p)| *kind == "rename" && *p == dir.path().join("a_pin/card.md"))
+            .expect("a_pin/card.md must be renamed");
+        let pin_sync = log
+            .iter()
+            .position(|(kind, p)| *kind == "fsync_dir" && *p == dir.path().join("a_pin"))
+            .expect("a_pin dir must be fsync'd");
+        assert!(
+            target_sync < pin_rename,
+            "leading promotion dir z_target must fsync BEFORE pinning page rename; log={log:?}"
+        );
+        assert!(
+            pin_rename < pin_sync,
+            "pinning page dir a_pin must fsync after its rename; log={log:?}"
+        );
     }
 
     /// Run `body` with `hook` invoked right before each OS rename on this
@@ -13547,6 +14235,50 @@ mod stable_trust_tests {
         assert_eq!(
             memo.evicted_prefix_seq, evicted_before,
             "in-place prefix update at cap must not clear the map"
+        );
+        drop(hold);
+    }
+
+    /// Evicting the prefix map at `RECENT_OVERLAY_CAP` must record the prior
+    /// `prefix_seq` (the highest evicted entry) in `evicted_prefix_seq`, not
+    /// the newly inserted entry's incremented `prefix_seq`. Otherwise a sweep
+    /// prepared right before the overflow entry (`since_prefix == cap`) suffers
+    /// a spurious eviction (`None`).
+    #[test]
+    fn prefix_cap_eviction_does_not_evict_newly_inserted_prefix_seq() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = WorkspaceRoot(dir.path().canonicalize().unwrap());
+        std::fs::write(root.0.join("a.md"), "# A\n").unwrap();
+
+        let mut memo = DomainCache::default();
+        memo.root(&root).unwrap();
+        let hold = memo.prepare_root_sweep(&root, crate::domain::Scope::load(&root).unwrap());
+        for i in 0..crate::RECENT_OVERLAY_CAP {
+            memo.note_concurrent_prefix(Path::new(&format!("p{i}")));
+        }
+        let seq_at_cap = memo.prefix_seq;
+        let sweep_at_cap_order = crate::ObservationOrder::now();
+
+        memo.note_concurrent_prefix(Path::new("p_overflow"));
+
+        assert_eq!(
+            memo.evicted_prefix_seq, seq_at_cap,
+            "evicted_prefix_seq must record the last evicted seq, not the newly inserted seq"
+        );
+        assert_eq!(memo.prefix_seq, seq_at_cap + 1);
+        let recent = memo.recent_prefixes_since(seq_at_cap, sweep_at_cap_order);
+        assert!(
+            recent.is_some(),
+            "a sweep prepared at seq_at_cap must see p_overflow without spurious eviction"
+        );
+        assert!(
+            recent.unwrap().suppress.contains(Path::new("p_overflow")),
+            "p_overflow must still be suppressed for the sweep prepared right before it"
+        );
+        assert!(
+            memo.recent_prefixes_since(seq_at_cap - 1, sweep_at_cap_order)
+                .is_none(),
+            "a sweep prepared before the evicted entries must still see eviction"
         );
         drop(hold);
     }

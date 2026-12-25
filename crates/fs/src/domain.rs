@@ -887,11 +887,24 @@ impl Domain {
         self.exclusion_in_walked_dir(rel).is_none()
     }
 
+    /// Whether `rel` is excluded by the domain's path and ignore rules
+    /// (dot-segment or custom-ignore), ignoring the `.md` extension floor.
+    /// Used for non-`.md` carriers (such as `.canvas`) that share the hash
+    /// domain's directory and ignore rules.
+    #[must_use]
+    pub fn path_exclusion(&self, rel: &Path) -> Option<ExclusionReason> {
+        self.path_exclusion_inner(rel, true)
+    }
+
     fn exclusion_inner(&self, rel: &Path, check_ancestors: bool) -> Option<ExclusionReason> {
         // 1. md-only floor.
         if !is_markdown(rel) {
             return Some(ExclusionReason::NonMarkdown);
         }
+        self.path_exclusion_inner(rel, check_ancestors)
+    }
+
+    fn path_exclusion_inner(&self, rel: &Path, check_ancestors: bool) -> Option<ExclusionReason> {
         let segments: Vec<&str> = rel
             .components()
             .filter_map(|c| match c {

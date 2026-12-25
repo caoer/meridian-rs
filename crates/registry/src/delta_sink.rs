@@ -75,25 +75,43 @@ impl<'a> RingSink<'a> {
     /// BEFORE `.meridian/write.lock` is taken, so [`DeltaSink::opening`] under
     /// the flock never leads a cold entry or walks the corpus.
     fn prepare_pair(&self, root: &fs::WorkspaceRoot) -> std::io::Result<()> {
+        if self.registry.is_stopping() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                fs::caller::Gone::Stopping,
+            ));
+        }
         let held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(cache) = &held.cache
             && self.registry.is_published_pair(&root.0, &held.ring, cache)
         {
             let cache = Arc::clone(cache);
             drop(held);
-            self.registry.ensure_memo_filled(
-                &root.0,
-                &cache,
-                crate::registry::DOOR_COOKIE_TIMEOUT,
-            )?;
+            self.registry
+                .ensure_memo_filled(&root.0, &cache, crate::registry::DOOR_COOKIE_TIMEOUT)
+                .map_err(|e| {
+                    if self.registry.is_stopping() {
+                        std::io::Error::new(
+                            std::io::ErrorKind::WouldBlock,
+                            fs::caller::Gone::Stopping,
+                        )
+                    } else {
+                        e
+                    }
+                })?;
             return Ok(());
         }
         drop(held);
-        let (ring, cache) = self.registry.door_pair_within(
-            &root.0,
-            Some(crate::registry::DOOR_COOKIE_TIMEOUT),
-            false,
-        )?;
+        let (ring, cache) = self
+            .registry
+            .door_pair_within(&root.0, Some(crate::registry::DOOR_COOKIE_TIMEOUT), false)
+            .map_err(|e| {
+                if self.registry.is_stopping() {
+                    std::io::Error::new(std::io::ErrorKind::WouldBlock, fs::caller::Gone::Stopping)
+                } else {
+                    e
+                }
+            })?;
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
         held.ring = ring;
         held.cache = Some(cache);
@@ -107,6 +125,12 @@ impl<'a> RingSink<'a> {
         &self,
         root: &fs::WorkspaceRoot,
     ) -> std::io::Result<crate::registry::DoorPair> {
+        if self.registry.is_stopping() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                fs::caller::Gone::Stopping,
+            ));
+        }
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(cache) = &held.cache
             && self.registry.is_published_pair(&root.0, &held.ring, cache)
@@ -301,14 +325,27 @@ impl DeltaSink for RingSink<'_> {
         publish(&frame);
         commit.stop();
     }
+
+    fn is_stopping(&self) -> bool {
+        self.registry.is_stopping()
+    }
 }
 
 impl run::executor::BirthDoor for RingSink<'_> {
+    fn is_stopping(&self) -> bool {
+        self.registry.is_stopping()
+    }
+
     fn create(
         &self,
         root: &fs::WorkspaceRoot,
         args: &wire_serve::write::CreateArgs,
     ) -> Result<wire_serve::write::CreateOutcome, Box<wire::ErrorBody>> {
+        if self.registry.is_stopping() {
+            let mut err = wire::ErrorBody::new(wire::ErrorCode::WorkspaceBusy);
+            err.message = Some("the engine is stopping — birth was not committed".to_owned());
+            return Err(Box::new(err));
+        }
         let (ring, cache) = self
             .registry
             .door_pair_within(&root.0, Some(crate::registry::DOOR_COOKIE_TIMEOUT), true)

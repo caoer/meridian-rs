@@ -206,6 +206,14 @@ pub trait DeltaSink: std::fmt::Debug {
     /// a mint failure is the host's to degrade (its detector will still
     /// reconcile), never a reason to misreport a landed commit.
     fn committed(&self, root: &fs::WorkspaceRoot, facts: &CommitFacts<'_>);
+
+    /// Whether the resident engine backing this sink is stopping. Consulted in
+    /// `acquire_write_flock`'s `WouldBlock` loop because `fs::caller::check()`
+    /// stays `Ok(())` once `fs::caller::landed()` has fired (bash phase 1 or
+    /// an earlier `md.create` birth).
+    fn is_stopping(&self) -> bool {
+        false
+    }
 }
 
 /// The host seam for run-plane `md.create` births: the daemon supplies one
@@ -224,6 +232,13 @@ pub trait BirthDoor: std::fmt::Debug {
         root: &fs::WorkspaceRoot,
         args: &wire_serve::write::CreateArgs,
     ) -> Result<wire_serve::write::CreateOutcome, Box<wire::ErrorBody>>;
+
+    /// Whether the resident engine backing this birth door is stopping.
+    /// Consulted by `create_waiting_out_busy` so a post-landed birth does not
+    /// spin the busy-wait budget after `mark_stopping`.
+    fn is_stopping(&self) -> bool {
+        false
+    }
 }
 
 /// What one committed batch changed — the before tense held in memory by the
@@ -576,6 +591,13 @@ pub enum ExecError {
     /// or `DeltaSink::opening`) refused `WouldBlock`. Every `md.create` in the
     /// batch already landed on disk; no page splice ran.
     CommitBusy { reason: String },
+    /// The resident engine is stopping (`fs::caller::Gone::Stopping` at the
+    /// delta-mint prepare, write-lock wait, or opening) and refused to record
+    /// this commit. Distinct from [`Self::WorkspaceBusy`] and
+    /// [`Self::CommitBusy`] so callers never read a stop refusal as a lock
+    /// contention retry — a bash step that already ran renders this as
+    /// step-ran / outcome-unrecorded.
+    EngineStopping,
     /// Any other typed validation refusal (CAS, no-match, would-corrupt,
     /// overlap, …) — carried as the verdict's debug shape.
     Refused { verdict: String },
@@ -856,6 +878,9 @@ impl std::fmt::Display for ExecError {
                 f,
                 "workspace busy at commit: {reason} — retry when the holder exits"
             ),
+            ExecError::EngineStopping => {
+                write!(f, "the engine is stopping — this commit was not recorded")
+            }
             ExecError::Refused { verdict } => write!(f, "batch refused: {verdict}"),
             ExecError::Page { path, reason } => write!(f, "page {path}: {reason}"),
             ExecError::Io { reason } => write!(f, "io: {reason}"),
@@ -1219,7 +1244,8 @@ fn create_waiting_out_busy(
             Err(e)
                 if e.code == wire::ErrorCode::WorkspaceBusy
                     && Instant::now() < deadline
-                    && fs::caller::check().is_ok() =>
+                    && fs::caller::check().is_ok()
+                    && !birth_door.is_some_and(BirthDoor::is_stopping) =>
             {
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -1437,7 +1463,7 @@ pub fn apply_under(
     // kill. The pre-commit facts are taken under the same flock; nothing has
     // landed yet, so a failure here refuses cleanly.
     let _delta_bracket = match req.delta {
-        Some(_) => Some(acquire_write_flock(root)?),
+        Some(sink) => Some(acquire_write_flock(root, sink)?),
         None => None,
     };
     let delta_pre = delta_pre_facts(root, req)?;
@@ -1528,7 +1554,10 @@ fn busy_wait_budget() -> Duration {
 /// cycle, so the retry converts the NB acquire into a bounded wait; past the
 /// deadline the apply refuses the plane's own typed busy word. Lock order is
 /// run.lock → write.lock on this path and no path takes them the other way.
-fn acquire_write_flock(root: &fs::WorkspaceRoot) -> Result<fs::WriteLock, ExecError> {
+fn acquire_write_flock(
+    root: &fs::WorkspaceRoot,
+    delta: &dyn DeltaSink,
+) -> Result<fs::WriteLock, ExecError> {
     // The slow-op ledger's `flock.wait` (run-plane § The slow-op line); the
     // hold that follows is `flock.hold.run`.
     let wait = timing::op::phase("flock.wait");
@@ -1540,7 +1569,21 @@ fn acquire_write_flock(root: &fs::WorkspaceRoot) -> Result<fs::WriteLock, ExecEr
                 return Ok(lock.timed("flock.hold.run"));
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                if Instant::now() >= deadline || fs::caller::check().is_err() {
+                if delta.is_stopping() {
+                    wait.stop();
+                    return Err(ExecError::EngineStopping);
+                }
+                if let Err(gone) = fs::caller::check() {
+                    wait.stop();
+                    return Err(if is_engine_stopping(&gone) {
+                        ExecError::EngineStopping
+                    } else {
+                        ExecError::CommitBusy {
+                            reason: format!("write flock for the delta mint: {gone}"),
+                        }
+                    });
+                }
+                if Instant::now() >= deadline {
                     wait.stop();
                     return Err(ExecError::CommitBusy {
                         reason: format!("write flock for the delta mint: {e}"),
@@ -1565,7 +1608,9 @@ fn prepare_delta_sink(root: &fs::WorkspaceRoot, req: &ApplyRequest<'_>) -> Resul
         return Ok(());
     };
     sink.prepare(root).map_err(|e| {
-        if e.kind() == io::ErrorKind::WouldBlock {
+        if is_engine_stopping(&e) {
+            ExecError::EngineStopping
+        } else if e.kind() == io::ErrorKind::WouldBlock {
             ExecError::CommitBusy {
                 reason: format!("pre-commit sink prepare: {e}"),
             }
@@ -1595,7 +1640,9 @@ fn delta_pre_facts(
     let receipt = req.receipt.as_ref().map(|addr| addr.path.as_str());
     let files: Vec<&str> = std::iter::once(req.page).chain(receipt).collect();
     let root_before = sink.opening(root, &files).map_err(|e| {
-        if e.kind() == io::ErrorKind::WouldBlock {
+        if is_engine_stopping(&e) {
+            ExecError::EngineStopping
+        } else if e.kind() == io::ErrorKind::WouldBlock {
             ExecError::CommitBusy {
                 reason: format!("pre-commit root observation: {e}"),
             }
@@ -1624,6 +1671,14 @@ fn offer_pre_commit(
         files.push((addr.path.as_str(), receipt.raw.as_bytes()));
     }
     sink.pre_commit(root, &files);
+}
+
+/// Whether `e` carries the engine's typed stopping sentinel
+/// ([`fs::caller::Gone::Stopping`]).
+fn is_engine_stopping(e: &io::Error) -> bool {
+    e.get_ref()
+        .and_then(|inner| inner.downcast_ref::<fs::caller::Gone>())
+        == Some(&fs::caller::Gone::Stopping)
 }
 
 /// Step 8b: hand the committed batch's facts to the armed sink, actor

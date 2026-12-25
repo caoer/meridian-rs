@@ -342,39 +342,45 @@ OLD is the last act. A crash before the last act leaves rewritten links naming
 a NEW that does not exist yet: visible as dangling, repaired by running the
 same command again, whose plan finds nothing left to rewrite and performs the
 rename. A crash mid-rewrite leaves some pages rewritten; the re-run rewrites
-the rest. Before committing any referrer that mints a NEW ambient link path (markdown
-wikilink/embed/frontmatter or `.canvas` text-node wikilink — excluding rooted
-spellings, lock rows, and `.canvas` `file` nodes) under `write.lock`, the
-door durably records `(OLD, NEW)` and each such referring path alongside
-the BLAKE3 digests of its pre-image and post-image in a per-move entry under
-`.meridian/move-journal/` (written via temp file + `fsync` + atomic `rename` +
-directory sync, syncing newly created parent directories, read non-blocking
-without following symlinks and propagating non-absence I/O errors on the
-journal file, aborting before any write if the journal cannot be persisted);
-disambiguation-only rewrites commit ahead of rewrites that mint NEW. Recovery
-never depends on OLD's POSIX inode, so atomic edits (`mrd put`, editor saves,
-or OLD self-rewrites) between interruption and retry never invalidate an active
-journal, nor does an intruder occupying NEW (`taken_while_landing` or an
-intruder-stranded case-only rename). The entry is removed only after OLD is
-renamed and its parent directories are synced (or on a failure rolling back
-with zero admitted prior entries surviving, never wiping a prior interrupted
-run's admitted entries or another move's entry), and stale entries whose OLD
-vanished on disk (with no stranded case-only rename temp) are ignored and
-pruned under `write.lock` by `mrd move`, `mrd remove`, and `mrd create`. When
-a retry of the same `(OLD, NEW)` matches that entry (verified again under
-`write.lock`, including the live digest of each outside-edited entry), a
+the rest. Before committing any referrer that rewrites an ambient link targeting a moved
+page (markdown wikilink/embed/frontmatter or `.canvas` text-node wikilink —
+across full paths, shortest unique suffixes, and bare-name renames, excluding
+disambiguation rewrites to unmoved twins, rooted spellings, lock rows, and
+`.canvas` `file` nodes) under `write.lock`, the door durably records `(OLD, NEW)`
+and each such referring path alongside the BLAKE3 digests of its pre-image and
+post-image plus its minted `(link_key -> destination)` map in a per-move entry
+under `.meridian/move-journal/` (written via temp file + `fsync` + atomic
+`rename` + directory sync, syncing newly created parent directories, read
+non-blocking without following symlinks and propagating non-absence I/O errors
+on the journal file, aborting before any write if the journal cannot be
+persisted); disambiguation-only rewrites commit ahead of rewrites that mint
+links to moved pages. Recovery never depends on OLD's POSIX inode, so atomic
+edits (`mrd put`, editor saves, or OLD self-rewrites) between interruption and
+retry never invalidate an active journal, nor does an intruder occupying NEW
+(`taken_while_landing` or an intruder-stranded case-only rename). The entry is
+removed only after OLD is renamed and its parent directories are synced (or on a
+failure rolling back with zero admitted prior entries surviving, never wiping a
+prior interrupted run's admitted entries or another move's entry), and stale
+entries whose OLD vanished on disk (including `ENOTDIR`, with no stranded
+case-only rename temp) are ignored and pruned under `write.lock` by `mrd move`,
+`mrd remove`, `mrd create`, middleware births in `mrd put`, and replication
+births. When a retry of the same `(OLD, NEW)` matches that entry (verified again
+under `write.lock`, including the live digest of each outside-edited entry), a
 recorded path is treated as resuming when its live bytes match its recorded
 post-image digest (or, after an outside edit away from both pre-image and
-post-image, when it carries no remaining ambient link to a moved page that
-would be rewritten or refused under the post-move index — intentionally kept
-links such as aliases, bare names, or unique suffixes never disqualify an
-already-committed file); in those paths, a path-bearing link whose spelling is
-already the full NEW path of a page this move carries (and resolves to that
-page after the move) is kept untouched — even when another page whose path ends
-in NEW's (`x/<NEW>`) currently matches it by suffix before NEW exists — while
-uncommitted files (including outside-edited uncommitted mixed files),
-unrecorded files, and fresh moves still protect legitimate partial-path links
-to `x/<NEW>` under §4. Multi-file atomicity is absent, as `wire §6.5` says of
+post-image, when it carries no remaining unrewritten ambient link — excluding
+links matching its recorded minted pairs and intentionally kept `Decision::Keep`
+links — and no unrewritten rooted wikilink, `frontmatter_rooted` string,
+`meridian-lock` row, or `.canvas` `file` node targeting a moved page); in
+those paths, an ambient link matching a recorded minted `(link_key -> dest)`
+pair is kept untouched iff it still resolves cleanly to `dest` under the
+post-move index (via `resolve_linkpath` for path-bearing spellings and unique
+`linkpath_candidates` for bare names) and otherwise upgrades to a longer unique
+suffix / full path (or refuses `AmbiguousRef` if bare) without falling back to
+the pre-move index — even when another page or alias currently matches it before NEW
+exists — while uncommitted files (including outside-edited uncommitted mixed
+files), unrecorded files, and fresh moves still protect legitimate links under
+§4–§5. Multi-file atomicity is absent, as `wire §6.5` says of
 every multi-file write, and a rename-first order would have left the origin
 gone with no command that converges.
 
