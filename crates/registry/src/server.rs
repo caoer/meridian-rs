@@ -8500,7 +8500,12 @@ mod read_during_batch_apply_tests {
 
         // (f) Modified file with a cross-root pin stays on `read.named_disk`
         // without forcing a warm rebuild.
-        let cross_root_doc = holder_bytes.replace("object: guide.md", "object: other-root:guide");
+        let cross_root_doc =
+            holder_bytes.replace("object: \"[[guide]]\"", "object: \"[[other-root:guide]]\"");
+        assert_ne!(
+            cross_root_doc, holder_bytes,
+            "lock block must have rewritten object to cross-root form: {holder_bytes}"
+        );
         std::fs::write(ws.join("holder.md"), &cross_root_doc).unwrap();
         let (disk_cross, line_cross) = run_read_traced("holder.md", "Holder");
         assert!(
