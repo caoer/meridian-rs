@@ -749,10 +749,11 @@ The md rendering is a shipped default template any consumer replaces freely; the
 
 The batch writes two files via tmp+fsync+rename each; a crash between the renames can land content without its receipt. Recovery is re-derive (cold rebuild → correct fingerprint, never wrong data), and the lint finds the missing receipt (§13.6).
 
-**A set commit (§4.4 set form) widens the sequence and keeps the posture — in-memory rollback, no journal.** It stages every file, verifies every pre-image, then renames in member order with the receipt **last**. A rename failure mid-sequence (process alive) restores every already-renamed member from its held pre-image bytes, and the error names what failed and what was restored. Two limits:
+**A set commit (§4.4 set form) widens the sequence and keeps the posture — in-memory rollback, no journal.** It stages every file, verifies every pre-image, then renames in member order with the receipt **last**, comparing each file with its pre-image once more right before its own rename. A rename failure mid-sequence (process alive), or a file another writer saved after the first verify, restores every already-renamed member from its held pre-image bytes, and the error names what failed and what was restored. A moved file refuses `write_conflict`, and the other writer's save stands. Three limits:
 
 - a crash mid-sequence can land a prefix of the set (each file still fully old or fully new, since atomic renames never tear; cold rebuild yields the correct fingerprint of whatever landed);
-- the restore can itself fail; the error then lists which files hold the new bytes, so recovery is a statement, never a guess.
+- the restore can itself fail; the error then lists which files hold the new bytes, so recovery is a statement, never a guess. That answer is `io_error`, also when a moved file began the rollback;
+- a member another writer saves after its rename and before the rollback is left as saved, and the error names it: that text may hold the set's edit too.
 
 Because the receipt renames last, a resolvable receipt anchor implies the whole set landed, so the §6.6 collision door is the lost-answer probe for the whole set. This is the multi-file atomic commit.
 
