@@ -246,7 +246,7 @@ impl PendingQueries {
                 .eval_via_session(session, workspace, format)
                 .map(DaemonEval::Served),
             HeldDaemon::NotHeld(held) => {
-                match DaemonSession::connect_to_checkout_of(workspace, &held, &["sql_worktree"])? {
+                match DaemonSession::connect_to_checkout_of(workspace, &held, &["sql_worktree"]) {
                     Some((session, checkout)) => {
                         self.eval_over_checkout(session, &checkout, workspace, format)
                     }

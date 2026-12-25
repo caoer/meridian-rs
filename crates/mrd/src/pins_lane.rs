@@ -132,10 +132,10 @@ impl DaemonSession {
         workspace: &Path,
         held: &[PathBuf],
         required_caps: &[&str],
-    ) -> Result<Option<(Self, PathBuf)>, Fail> {
+    ) -> Option<(Self, PathBuf)> {
         let repo = git::Repo::at(workspace);
         let (Ok(top), Ok(worktrees)) = (repo.top_level(), repo.worktrees()) else {
-            return Ok(None);
+            return None;
         };
         let canonical = |path: &Path| workspace::canonicalize(path).ok();
         // The workspace may sit below the top level of its checkout; its
@@ -143,21 +143,21 @@ impl DaemonSession {
         let Some(below) =
             canonical(&top).and_then(|top| workspace.strip_prefix(top).ok().map(Path::to_path_buf))
         else {
-            return Ok(None);
+            return None;
         };
         let Some(checkout) = worktrees
             .iter()
             .filter_map(|worktree| canonical(&worktree.join(&below)))
             .find(|path| path != workspace && held.contains(path))
         else {
-            return Ok(None);
+            return None;
         };
         let Ok(client) = Client::from_default() else {
-            return Ok(None);
+            return None;
         };
         let socket = client.socket_path();
-        Ok(Self::connect_additional(socket, &checkout, required_caps)
-            .map(|session| (session, checkout)))
+        Self::connect_additional(socket, &checkout, required_caps)
+            .map(|session| (session, checkout))
     }
 
     /// Open a secondary connection to an already-verified daemon socket for
