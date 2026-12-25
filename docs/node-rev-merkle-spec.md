@@ -690,13 +690,22 @@ cannot change a fingerprint, name resolution, a scan's coverage, or a node rev.
 
 `MRD_RESIDENCY_HOST_BYTES` is the residency host's budget: a process-wide
 budget in allocated bytes of registry-managed corpus and subscription state,
-shared across roots. Unset or `0` installs no host: the daemon keeps the
-eager engine, and `MRD_MAX_RESIDENT_BYTES` keeps its own meaning there, the
-estimated budget of whole-workspace eviction. A positive value installs one
-host, one controller with that limit and one raw store, and every engine
-generation and watcher baseline is built through it; the budget sweep then
-runs on the floor and does not read `MRD_MAX_RESIDENT_BYTES`. A value that is
-not a whole number of bytes refuses at start.
+shared across roots. A positive value installs one host, one controller
+with that limit and one raw store, and every engine generation and watcher
+baseline is built through it; the budget sweep then runs on the floor and
+does not read `MRD_MAX_RESIDENT_BYTES`. Unset installs the same host with B
+set to the machine's physical memory (`sysconf(_SC_PHYS_PAGES)` pages, the
+SQL policy's no-host B below), so a daemon nobody configured still bounds
+its cached bodies by the default body cap: the eager engine keeps every
+parsed tree and body of every member resident, 6.1 GiB live on a
+384,000-page sessions root, where a 32 GiB host's floor read 0.96 GiB.
+With B this large the floor sweep evicts nothing short of the machine's
+memory, and `MRD_MAX_RESIDENT_BYTES` bounds nothing; an operator who wants a
+floor bound sets B. `0`, or an
+unset value where physical memory cannot be read, installs no host: the
+daemon keeps the eager engine, and `MRD_MAX_RESIDENT_BYTES` keeps its own
+meaning there, the estimated budget of whole-workspace eviction. A value
+that is not a whole number of bytes refuses at start.
 
 A residency host also carries a separate cap on reclaimable cached bodies
 (unpinned parsed bodies plus their sole-owned raw buffers), configured by
@@ -2017,7 +2026,8 @@ at a time (§6.9, Restore under a host and Saving under a host).
 bytes: its bodies are the controller's, which sheds them to its own limit as
 their pins release, and its metadata is in the host floor, which the sweep
 evicts whole workspaces to meet (§6.4, the reaper under a host). `mrd daemon`
-configures no host.
+installs a host of `MRD_RESIDENCY_HOST_BYTES`, of physical memory when the
+variable is unset, and none under `0` (§6.4).
 
 **Cold access and consumers.** `Document` remains immutable and pure;
 `model` owns membership/access contracts, not I/O or a registry. Replace the

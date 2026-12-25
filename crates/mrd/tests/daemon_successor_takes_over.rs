@@ -272,6 +272,44 @@ fn a_successor_says_serving_and_the_daemon_it_replaced_exits_zero() {
     assert_eq!(rest, "", "stdout carries nothing after `serving`");
 }
 
+/// The residency controller report the running daemon answers
+/// (`mrd status --residency --json`): `null` for a daemon with no host.
+fn residency_report(sb: &Sandbox) -> Value {
+    let out = common::mrd_command(&sb.home, &sb.cache_home)
+        .args(["status", "--residency", "--json"])
+        .output()
+        .expect("mrd status runs");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: Value = serde_json::from_slice(&out.stdout).expect("status json");
+    doc["residency"]["report"].clone()
+}
+
+/// `MRD_RESIDENCY_HOST_BYTES` unset installs a residency host whose limit is
+/// the machine's physical memory, so cached bodies are bounded by the default
+/// body cap; `0` keeps the eager engine (merkle-spec §6.4).
+#[test]
+fn an_unset_residency_budget_installs_a_host_of_physical_memory() {
+    let physical = registry::default_residency_host_bytes();
+    assert!(physical > 0, "this machine reports its physical memory");
+    for (budget, host) in [(None, true), (Some(0), false)] {
+        let sb = Sandbox::new();
+        let mut daemon = sb.daemon_with_residency(false, budget);
+        wait_bound(&sb.socket());
+        let report = residency_report(&sb);
+        if host {
+            assert_eq!(report["limit"], json!(physical), "{report}");
+        } else {
+            assert_eq!(report, Value::Null, "`0` installs no host: {report}");
+        }
+        let (status, _) = daemon.stop();
+        assert_eq!(status.code(), Some(0), "{status}");
+    }
+}
+
 #[test]
 fn a_successor_with_no_daemon_serving_starts_as_the_daemon() {
     let sb = Sandbox::new();

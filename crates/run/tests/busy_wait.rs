@@ -105,18 +105,19 @@ fn the_birth_lane_waits_out_a_transient_holder_and_still_refuses_past_the_bound(
         let lock = fs::WriteLock::acquire(&holder_root).expect("the holder takes the flock");
         locked_tx.send(()).expect("announce the hold");
         std::thread::sleep(hold);
+        let released = Instant::now();
         drop(lock);
+        released
     });
     locked_rx
         .recv()
         .expect("the holder holds before the birth starts");
 
     let observed = current_root(&root);
-    let start = Instant::now();
     let applied = executor::apply(&root, &request(&effects, &authority, &observed))
         .expect("the birth waits the holder out instead of refusing");
-    let waited = start.elapsed();
-    holder.join().expect("holder thread");
+    let landed = Instant::now();
+    let released = holder.join().expect("holder thread");
 
     assert_eq!(applied.applied, 1, "the birth landed");
     assert!(
@@ -124,8 +125,8 @@ fn the_birth_lane_waits_out_a_transient_holder_and_still_refuses_past_the_bound(
         "the born file is on disk"
     );
     assert!(
-        waited >= hold,
-        "the birth must have WAITED for the holder, not raced it: {waited:?} < {hold:?}"
+        landed >= released,
+        "the birth must have WAITED for the holder, not raced it"
     );
 
     // ── Leg 2: the bound still surfaces the typed refusal. ──────────────────
