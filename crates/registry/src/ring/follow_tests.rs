@@ -1006,6 +1006,10 @@ impl std::fmt::Debug for BeforeOverlay<'_> {
 }
 
 impl run::executor::DeltaSink for BeforeOverlay<'_> {
+    fn prepare(&self, root: &fs::WorkspaceRoot) -> std::io::Result<()> {
+        self.sink.prepare(root)
+    }
+
     fn opening(&self, root: &fs::WorkspaceRoot) -> std::io::Result<model::MerkleRoot> {
         self.sink.opening(root)
     }

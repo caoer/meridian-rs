@@ -689,9 +689,11 @@ impl ScriptHost for LiveHost<'_> {
             pin: None,
             fields: std::collections::BTreeMap::default(),
         };
-        let ring = self.registry.ring(&self.ws_path);
-        let cache = self.registry.domain_cache(&self.ws_path);
-        let plane = crate::ring::DoorPlane::new(self.registry, &self.ws, &ring, &cache);
+        let (ring, cache) = self
+            .registry
+            .door_pair_within(&self.ws_path, None, true)
+            .map_err(|e| refuse(format!("put: {e}")))?;
+        let plane = crate::ring::DoorPlane::published(self.registry, &self.ws, &ring, &cache);
         let observe = || plane.observe();
         let sql_world = crate::mw_sql::ResidentSql::new(self.registry, &self.ws_path, &cache);
         let outcome = wire_serve::write::splice(
@@ -997,12 +999,18 @@ fn commit_premises(
     Ok((if_root, premises))
 }
 
-fn borrow_script_memo(
+fn borrow_script_pair(
     registry: &Registry,
     ws: &Path,
-) -> Result<std::sync::Arc<std::sync::Mutex<fs::DomainCache>>, CommitLeg> {
+) -> Result<
+    (
+        std::sync::Arc<crate::ring::WorkspaceRing>,
+        std::sync::Arc<std::sync::Mutex<fs::DomainCache>>,
+    ),
+    CommitLeg,
+> {
     registry
-        .domain_cache_within(ws, crate::registry::DOOR_COOKIE_TIMEOUT)
+        .door_pair_within(ws, Some(crate::registry::DOOR_COOKIE_TIMEOUT), true)
         .map_err(|_| {
             CommitLeg::Refused(Refusal::minted(
                 Recovery::Retry,
@@ -1021,7 +1029,7 @@ fn prepare_script_plane<'a>(
     if_root: Option<&wire::Root>,
     premises: &[wire_serve::guard::Premise],
 ) -> Result<crate::ring::DoorPlane<'a>, CommitLeg> {
-    crate::ring::DoorPlane::new(registry, ws_root, ring, cache)
+    crate::ring::DoorPlane::published(registry, ws_root, ring, cache)
         .prepare_guards(if_root, premises, None)
         .map_err(|e| {
             CommitLeg::Refused(Refusal::minted(
@@ -1057,9 +1065,6 @@ fn commit(
         Ok(pair) => pair,
         Err(leg) => return leg,
     };
-    // H1 order: the ring handle is taken outside any engine borrow (none is
-    // held here — the entry world is an Arc, not a lock).
-    let ring = registry.ring(ws);
     let ws_root = fs::WorkspaceRoot(ws.to_path_buf());
     // The splice is a function call here, so a lost answer cannot happen —
     // except as a panic mid-splice, which is the same indeterminacy: caught,
@@ -1076,8 +1081,8 @@ fn commit(
     // program is free. The live-effects seam is a different decision — its
     // `run()` effects have already fired and cannot be re-run — and is carded
     // separately, not bounded here.
-    let cache = match borrow_script_memo(registry, ws) {
-        Ok(cache) => cache,
+    let (ring, cache) = match borrow_script_pair(registry, ws) {
+        Ok(pair) => pair,
         Err(leg) => return leg,
     };
     let plane = match prepare_script_plane(

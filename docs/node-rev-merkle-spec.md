@@ -563,13 +563,19 @@ engine-side.
   memo; after an eviction the registration survives and it enters afresh,
   except a write door, which refuses rather than lead the arm it waited on.
   A sticky failed start arms nothing on a later entry.
-- **A memo from before an eviction.** A run, a door or a detect cycle that
-  borrowed the memo before an eviction keeps it privately, and the next cold
-  entry publishes another memo with a feed of its own. A feed hands its events
-  over once, so they go to the memo it reports to and to no other: an
-  observation on a private memo has no feed and walks the disk, and a guard on
-  the whole tree is refused `workspace_busy` there. A run takes the published
-  memo and its ring at its next commit (`RingSink::open`).
+- **A memo from before an eviction.** A reader or detect cycle that borrowed a
+  memo before an eviction keeps it privately, and the next cold entry publishes
+  another memo with a feed of its own. A feed hands its events over once, so
+  they go to the memo it reports to and to no other: a guard-grade
+  `door_observation` on a private memo has no feed and walks the disk, and a
+  guard on the whole tree is refused `workspace_busy` there. Every write door
+  and run resolves `(ring, memo)` as one published pair and fills a cold memo
+  before `.meridian/write.lock`, and checks once under the flock that the pair
+  is still published (`is_published_pair`), refusing `workspace_busy` with no
+  cold entry and no corpus walk under the flock if an eviction or idle reap
+  replaced either half meanwhile; `WorkspaceRing::prime` checks the same pair
+  under the flock so a subscribe overlapping an eviction never primes from a
+  dropped memo.
 - **The currency barrier (the cookie).** A guard-grade currency question writes
   its own sentinel, `.meridian/cookies/<token>-<serial>`, and waits for it to
   return through the ordered event stream. `Seen` — ordered delivery of all
