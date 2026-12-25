@@ -7578,27 +7578,21 @@ fn absorb_live_leaf(
     path: &Path,
 ) -> Result<Option<LiveLeaf>, Box<ErrorBody>> {
     let rel = FsPath::new(&path.0);
-    let kind = probe_live_path(&root.0, rel);
-    let live = match kind {
-        LivePath::Regular => read_live_bytes(root, path)?.map(|bytes| {
+    let live = match fs::read_member_nofollow(&root.0, rel) {
+        Ok(Some(bytes)) => {
             let digest = model::leaf_digest(&bytes);
-            LiveLeaf { bytes, digest }
-        }),
-        LivePath::AbsentOrExcluded | LivePath::Unprobed => None,
+            Some(LiveLeaf { bytes, digest })
+        }
+        Ok(None) => None,
+        Err(e) if e.kind() == ErrorKind::IsADirectory => None,
+        Err(e) => return Err(io_to_wire(&e)),
     };
-    if memo.overlay_scope().is_ok() {
-        match (
-            kind,
-            live.as_ref().map(|leaf| leaf.digest),
-            memo.leaf_digest(rel),
-        ) {
-            (LivePath::Regular, Some(digest), known) if known != Some(digest) => {
-                memo.absorb_leaf(rel, digest).map_err(|e| io_to_wire(&e))?;
-            }
-            (LivePath::AbsentOrExcluded, _, Some(_)) => {
-                memo.absorb_remove(rel).map_err(|e| io_to_wire(&e))?;
-            }
-            _ => {}
+    let live_digest = live.as_ref().map(|leaf| leaf.digest);
+    let recorded = memo.leaf_digest(rel);
+    if live_digest != recorded && memo.overlay_scope().is_ok() {
+        match live_digest {
+            Some(digest) => memo.absorb_leaf(rel, digest).map_err(|e| io_to_wire(&e))?,
+            None => memo.absorb_remove(rel).map_err(|e| io_to_wire(&e))?,
         }
     }
     Ok(live)
