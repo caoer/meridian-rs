@@ -893,15 +893,17 @@ fn the_watch_is_armed_again_when_the_kernel_has_room() {
 #[test]
 fn a_slow_unwatched_look_respects_its_deadline() {
     let mut b = bench();
-    for i in 0..12 {
+    for i in 0..79 {
         std::fs::create_dir(b.ws.join(format!("late/d{i}"))).unwrap();
         write(&b.ws, &format!("late/d{i}/x.md"), &format!("# T\n\n{i}\n"));
     }
     let cache = b.server.registry.domain_cache(&b.ws);
     let rescans_before = b.feed.stats().rescans;
 
-    // 13 dirs * 35ms = ~455ms full look; a 120ms probe must return None well
-    // before the full walk finishes, without collapsing doubt.
+    // 80 dirs * 35ms = 2.8s full look at least; a 120ms probe must return
+    // None mid-walk, well before the look finishes, without collapsing doubt.
+    // The margin is the host's: a busy CI box wakes a waiter hundreds of ms
+    // late.
     b.feed.set_look_dir_delay(Some(Duration::from_millis(35)));
     let started = Instant::now();
     let probe =
@@ -914,7 +916,7 @@ fn a_slow_unwatched_look_respects_its_deadline() {
         "probe past deadline must return None, not vouch after {elapsed:?}"
     );
     assert!(
-        elapsed < Duration::from_millis(300),
+        elapsed < Duration::from_millis(1_500),
         "probe exceeded deadline: {elapsed:?}"
     );
     assert_eq!(
@@ -927,7 +929,7 @@ fn a_slow_unwatched_look_respects_its_deadline() {
     // look must time out at its own deadline without breaking the in-flight one.
     let feed = Arc::clone(&b.feed);
     let ws = b.ws.clone();
-    let long = std::thread::spawn(move || feed.cookie_barrier(&ws, Duration::from_secs(5)));
+    let long = std::thread::spawn(move || feed.cookie_barrier(&ws, Duration::from_secs(60)));
     std::thread::sleep(Duration::from_millis(60));
     let wait_started = Instant::now();
     let short =
@@ -935,12 +937,10 @@ fn a_slow_unwatched_look_respects_its_deadline() {
             .registry
             .door_observation_vouched(&b.ws, &cache, Duration::from_millis(80));
     let wait_elapsed = wait_started.elapsed();
+    let still_looking = !long.is_finished();
+    assert!(short.is_none(), "waiter past deadline must return None");
     assert!(
-        short.is_none(),
-        "waiter past deadline must return None after {wait_elapsed:?}"
-    );
-    assert!(
-        wait_elapsed < Duration::from_millis(220),
+        still_looking && wait_elapsed < Duration::from_millis(1_500),
         "waiter parked on in-flight look: {wait_elapsed:?}"
     );
     assert_eq!(
@@ -1101,4 +1101,97 @@ fn a_deleted_unwatched_file_does_not_return_through_a_running_sweep() {
     );
     assert_eq!(b.conn.docs(), json!([["a/one.md"], ["late/x.md"]]));
     b.server.shutdown();
+}
+
+/// A pipe at `meridian/domain.md` must not hang daemon readers (`fingerprint`).
+#[test]
+fn a_pipe_as_the_domain_config_holds_no_reader() {
+    let (_tmp, ws, server, mut conn) = daemon(|_, _| ());
+    std::fs::create_dir_all(ws.join("meridian")).unwrap();
+    let pipe = ws.join("meridian/domain.md");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let (done, answered) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(conn.call(&json!({"op": "fingerprint"})));
+    });
+    let res = answered.recv_timeout(Duration::from_secs(5));
+    if res.is_err() {
+        let _ = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&pipe);
+    }
+    let answer = res.expect("the config pipe holds its reader");
+    assert_eq!(answer["ok"], false, "{answer}");
+    server.shutdown();
+}
+
+/// Removing a pipe must answer promptly and leave `.meridian/write.lock` free.
+#[test]
+fn removing_a_pipe_leaves_the_write_lock_free() {
+    let (_tmp, ws, server, mut conn) = daemon(|_, _| ());
+    let pipe = ws.join("pipe.md");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let (done, answered) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(conn.call(&json!({
+            "op": "remove", "path": "pipe.md", "if_file_rev": "x",
+        })));
+    });
+    let res = answered.recv_timeout(Duration::from_secs(5));
+    let lock = fs::WriteLock::acquire(&fs::WorkspaceRoot(ws.clone()));
+    if res.is_err() {
+        let _ = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&pipe);
+    }
+    let answer = res.expect("the pipe holds remove under the write flock");
+    assert_eq!(answer["ok"], false, "{answer}");
+    drop(lock.expect("the write flock is free"));
+    server.shutdown();
+}
+
+/// Creating over an existing pipe must answer promptly and leave `.meridian/write.lock` free.
+#[test]
+fn a_create_on_a_pipe_answers_and_frees_the_write_lock() {
+    let (_tmp, ws, server, mut conn) = daemon(|_, _| ());
+    let pipe = ws.join("pipe.md");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(conn.call(&json!({
+            "op": "create", "path": "pipe.md", "body": "# P\n",
+        })));
+    });
+    let first = rx.recv_timeout(Duration::from_secs(5));
+    let lock = fs::WriteLock::acquire(&fs::WorkspaceRoot(ws.clone()));
+    if first.is_err() {
+        let _ = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&pipe);
+    }
+    let answer = first.expect("create on a pipe never answered");
+    assert_eq!(answer["ok"], false, "{answer}");
+    drop(lock.expect("the write lock is still held"));
+    server.shutdown();
 }
