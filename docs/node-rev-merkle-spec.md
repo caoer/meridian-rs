@@ -721,6 +721,23 @@ engine-side.
   The watcher never restarts across a rescan; a rebuilt index commits by swap.
   Self-echo dedupe is a cost saving only: overlay idempotence is the
   correctness.
+- **Take-and-apply lock grain.** Taking the feed's pending set and committing
+  its result into the resident memo stay atomic to every §6.7 voucher through
+  a per-feed apply gate (`WorkspaceFeed::apply_gate`), never by holding
+  `Mutex<DomainCache>` across disk I/O. Lock order is strictly
+  `(optional write flock) -> apply_gate -> Mutex<DomainCache> -> feed.state`,
+  and write-door callers bound both waits under one door budget. Between
+  prepare and commit, `Mutex<DomainCache>` stays free across member reads,
+  `lstat`s, leaf hashing, domain-config echo checks, and `Rung::Rebaseline`'s
+  `fresh.root` rebuild; any write door that lands concurrently updates the
+  memo without blocking on the apply gate. Before dropping `Mutex<DomainCache>`,
+  prepare arms the memo's concurrent-overlay tracker (`active_sweeps` /
+  `recent_overlay_paths`) and records the memo's identity and sequence numbers;
+  commit skips any path concurrently overlaid by a write door (preserving the
+  newer overlay and re-queuing the path for verification on the next pass),
+  retries on a concurrent floor sweep or membership change, and rolls any
+  uncommitted taken pending set back into the feed before releasing the apply
+  gate if a bounded commit lock expires.
 - **Idle re-check — suspicious-only, no timer.** Re-checks run only on a named
   doubt — a cause in the ladder above, a failed spot check (vouch failure), a
   cookie timeout, an outside edit of the domain config (§6.7) — and may ride a guard-path touch. Zero background

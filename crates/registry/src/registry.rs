@@ -537,6 +537,11 @@ pub struct Registry {
     /// running the unlocked disk walk.
     #[cfg(test)]
     pub(crate) pause_in_floor_sweep: WorkspaceGate,
+    /// Test-only gate: the named workspace's unlocked `feed::apply` parks
+    /// between its off-lock disk read (or rebaseline rebuild) and its commit
+    /// lock, while holding `feed.apply_gate` and with `Mutex<DomainCache>` free.
+    #[cfg(test)]
+    pub(crate) pause_in_feed_apply: WorkspaceGate,
     /// Test-only: what [`Self::stream_ordered`] answers. It starts at the
     /// platform's [`feed::STREAM_ORDERED`].
     #[cfg(test)]
@@ -1290,11 +1295,10 @@ impl Drop for Leading<'_> {
 /// watcher adds to a write while staying far above delivery latency.
 pub(crate) const DOOR_COOKIE_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Take-and-apply the feed's pending set into `memo` — the atomic §6.4
-/// apply every cache borrow ([`Registry::domain_cache`]) and every
-/// door-entry observation ([`Registry::door_observation`]) shares. The
-/// caller holds the memo lock; inside it only the feed's state mutex (the
-/// take) is entered. `None`: nothing was pending.
+/// Take-and-apply the feed's pending set into `memo` when the caller already
+/// holds `Mutex<DomainCache>` (used by `ring.rs` settle). Prefer
+/// [`Registry::apply_pending_and_lock`] on new call sites so disk I/O runs off
+/// `Mutex<DomainCache>`.
 pub(crate) fn apply_pending(
     workspace: &Path,
     memo: &mut fs::DomainCache,
@@ -1308,7 +1312,18 @@ pub(crate) fn apply_pending(
     let root = fs::WorkspaceRoot(workspace.to_path_buf());
     let was_pending_all = matches!(pending, feed::Pending::All(_));
     let outcome = feed::apply(&root, memo, pending);
-    match &outcome {
+    record_apply_outcome(workspace, feed, &outcome, was_pending_all);
+    Some(outcome)
+}
+
+/// Record probe-surface counters and logs for a completed `feed::apply`.
+fn record_apply_outcome(
+    workspace: &Path,
+    feed: &feed::WorkspaceFeed,
+    outcome: &feed::Applied,
+    was_pending_all: bool,
+) {
+    match outcome {
         feed::Applied::Members(0) => {}
         feed::Applied::Members(n) => {
             feed.note_applied(*n);
@@ -1319,8 +1334,8 @@ pub(crate) fn apply_pending(
         }
         feed::Applied::Sweep(cause) => {
             // Apply-born sweeps (§6.7 domain-config, an unreadable member, or
-            // removed-prefix DIRTY_CAP overflow) get their probe-surface record here — a taken
-            // `Pending::All` was already recorded by its own collapse.
+            // removed-prefix DIRTY_CAP overflow) get their probe-surface record
+            // here — a taken `Pending::All` was already recorded by its own collapse.
             if !was_pending_all {
                 feed.note_rescan(*cause);
             }
@@ -1339,7 +1354,21 @@ pub(crate) fn apply_pending(
             );
         }
     }
-    Some(outcome)
+}
+
+/// Restores an uncommitted taken [`feed::Pending`] back into `feed` before
+/// `apply_gate` is dropped whenever a bounded lock wait expires or unwinds.
+struct PendingRollback<'a> {
+    feed: &'a feed::WorkspaceFeed,
+    pending: Option<feed::Pending>,
+}
+
+impl Drop for PendingRollback<'_> {
+    fn drop(&mut self) {
+        if let Some(pending) = self.pending.take() {
+            self.feed.requeue_pending(pending);
+        }
+    }
 }
 
 /// The WRITE plane's one pre-arm refusal: the door's memo lock stayed held for
@@ -2007,6 +2036,8 @@ impl Registry {
             pause_in_exclusion_walk: Mutex::new(None),
             #[cfg(test)]
             pause_in_floor_sweep: Mutex::new(None),
+            #[cfg(test)]
+            pause_in_feed_apply: Mutex::new(None),
             #[cfg(test)]
             stream_ordered: AtomicBool::new(feed::STREAM_ORDERED),
             #[cfg(any(test, feature = "test-support"))]
@@ -3842,6 +3873,211 @@ impl Registry {
         stamps.stop();
     }
 
+    const MAX_UNLOCKED_APPLY_ATTEMPTS: usize = 4;
+
+    /// Take-and-apply the feed's pending set into `cache` serialized by
+    /// `feed.apply_gate` with all disk I/O off `Mutex<DomainCache>`, returning
+    /// the post-commit locked `MutexGuard<DomainCache>` plus any deferred
+    /// cleanup to drop after releasing the mutex.
+    ///
+    /// Strict lock order: `(optional write flock) -> feed.apply_gate -> Mutex<DomainCache> -> feed.state`.
+    fn apply_pending_and_lock<'a>(
+        &self,
+        workspace: &Path,
+        cache: &'a Arc<Mutex<fs::DomainCache>>,
+        feed: &feed::WorkspaceFeed,
+        budget: Option<Duration>,
+    ) -> io::Result<(
+        std::sync::MutexGuard<'a, fs::DomainCache>,
+        Option<feed::Applied>,
+        feed::ApplyCleanup,
+    )> {
+        let started = Instant::now();
+        let left = || budget.map(|b| b.saturating_sub(started.elapsed()));
+        // `_apply_guard` stays live through take, off-lock disk I/O, and
+        // commit so no concurrent voucher sees `Pending::Clean` and vouches an
+        // older root before this apply commits.
+        let _apply_guard = feed.lock_apply(left())?;
+        if feed.has_unwatched_looked() {
+            let memo = fs::lock_within(cache, left())?;
+            feed.enter_unlisted(&memo);
+        }
+        let pending = feed.take();
+        if pending == feed::Pending::Clean {
+            let memo = fs::lock_within(cache, left())?;
+            return Ok((memo, None, feed::ApplyCleanup::default()));
+        }
+        let was_pending_all = matches!(pending, feed::Pending::All(_));
+        let root = fs::WorkspaceRoot(workspace.to_path_buf());
+        match pending {
+            feed::Pending::Clean => unreachable!("handled above"),
+            feed::Pending::All(cause) => match cause.rung() {
+                feed::Rung::Sweep => {
+                    let mut rollback = PendingRollback {
+                        feed,
+                        pending: Some(feed::Pending::All(cause)),
+                    };
+                    let memo = fs::lock_within(cache, left())?;
+                    rollback.pending = None;
+                    let outcome = feed::Applied::Sweep(cause);
+                    record_apply_outcome(workspace, feed, &outcome, was_pending_all);
+                    Ok((memo, Some(outcome), feed::ApplyCleanup::default()))
+                }
+                feed::Rung::Rebaseline => self.apply_rebaseline_unlocked(
+                    workspace,
+                    &root,
+                    cache,
+                    feed,
+                    cause,
+                    was_pending_all,
+                    &left,
+                ),
+            },
+            feed::Pending::Paths(paths) => self.apply_paths_unlocked(
+                workspace,
+                &root,
+                cache,
+                feed,
+                paths,
+                Vec::new(),
+                was_pending_all,
+                &left,
+            ),
+            feed::Pending::Updates {
+                paths,
+                removed_prefixes,
+            } => self.apply_paths_unlocked(
+                workspace,
+                &root,
+                cache,
+                feed,
+                paths,
+                feed::dedup_sorted_prefixes(removed_prefixes),
+                was_pending_all,
+                &left,
+            ),
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal unlocked rebaseline leg"
+    )]
+    fn apply_rebaseline_unlocked<'a>(
+        &self,
+        workspace: &Path,
+        root: &fs::WorkspaceRoot,
+        cache: &'a Arc<Mutex<fs::DomainCache>>,
+        feed: &feed::WorkspaceFeed,
+        cause: feed::RescanCause,
+        was_pending_all: bool,
+        left: &dyn Fn() -> Option<Duration>,
+    ) -> io::Result<(
+        std::sync::MutexGuard<'a, fs::DomainCache>,
+        Option<feed::Applied>,
+        feed::ApplyCleanup,
+    )> {
+        let mut rollback = PendingRollback {
+            feed,
+            pending: Some(feed::Pending::All(cause)),
+        };
+        let prep = {
+            let mut memo = fs::lock_within(cache, left())?;
+            feed::prepare_rebaseline(&mut memo)
+        };
+        let rebuilt = feed::run_rebaseline_off_lock(root, prep.feed_gen);
+        #[cfg(test)]
+        park_at(&self.pause_in_feed_apply, workspace);
+        let mut memo = fs::lock_within(cache, left())?;
+        rollback.pending = None;
+        let (outcome, cleanup) = match rebuilt {
+            Ok(fresh) => feed::commit_rebaseline(&mut memo, prep.snap, fresh, cause),
+            Err(e) => {
+                feed::abort_rebaseline(&mut memo, prep.snap);
+                timing::say!(
+                    "feed: re-baseline for {} failed ({e}) — old memo kept, guard \
+                     currency stays untrusted until a full observation lands",
+                    root.0.display()
+                );
+                (feed::Applied::Sweep(cause), feed::ApplyCleanup::default())
+            }
+        };
+        record_apply_outcome(workspace, feed, &outcome, was_pending_all);
+        Ok((memo, Some(outcome), cleanup))
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal unlocked paths apply leg"
+    )]
+    fn apply_paths_unlocked<'a>(
+        &self,
+        workspace: &Path,
+        root: &fs::WorkspaceRoot,
+        cache: &'a Arc<Mutex<fs::DomainCache>>,
+        feed: &feed::WorkspaceFeed,
+        mut cur_paths: Vec<PathBuf>,
+        mut cur_prefixes: Vec<PathBuf>,
+        was_pending_all: bool,
+        left: &dyn Fn() -> Option<Duration>,
+    ) -> io::Result<(
+        std::sync::MutexGuard<'a, fs::DomainCache>,
+        Option<feed::Applied>,
+        feed::ApplyCleanup,
+    )> {
+        for attempt in 0..Self::MAX_UNLOCKED_APPLY_ATTEMPTS {
+            let mut rollback = PendingRollback {
+                feed,
+                pending: Some(feed::Pending::Updates {
+                    paths: cur_paths.clone(),
+                    removed_prefixes: cur_prefixes.clone(),
+                }),
+            };
+            let prep = {
+                let mut memo = fs::lock_within(cache, left())?;
+                feed::prepare_paths_apply(&mut memo, cur_paths, cur_prefixes)
+            };
+            let out = feed::read_paths_off_lock(root, prep);
+            #[cfg(test)]
+            park_at(&self.pause_in_feed_apply, workspace);
+            let mut memo = fs::lock_within(cache, left())?;
+            rollback.pending = None;
+            match feed::commit_paths_apply(&mut memo, out) {
+                feed::CommitPathsOutcome::Done {
+                    applied,
+                    requeue_dirty,
+                } => {
+                    feed.requeue_dirty(requeue_dirty);
+                    record_apply_outcome(workspace, feed, &applied, was_pending_all);
+                    return Ok((memo, Some(applied), feed::ApplyCleanup::default()));
+                }
+                feed::CommitPathsOutcome::Retry {
+                    paths,
+                    kept_prefixes,
+                } if attempt + 1 < Self::MAX_UNLOCKED_APPLY_ATTEMPTS => {
+                    cur_paths = paths;
+                    cur_prefixes = kept_prefixes;
+                    drop(memo);
+                }
+                feed::CommitPathsOutcome::Retry {
+                    paths,
+                    kept_prefixes,
+                } => {
+                    feed.requeue_pending(feed::Pending::Updates {
+                        paths,
+                        removed_prefixes: kept_prefixes,
+                    });
+                    memo.feed_gen()
+                        .note_loss(feed::RescanCause::MissedEvent.name());
+                    let outcome = feed::Applied::Sweep(feed::RescanCause::MissedEvent);
+                    record_apply_outcome(workspace, feed, &outcome, was_pending_all);
+                    return Ok((memo, Some(outcome), feed::ApplyCleanup::default()));
+                }
+            }
+        }
+        unreachable!("loop returns on final attempt")
+    }
+
     fn cache_within(
         &self,
         workspace: &Path,
@@ -3853,22 +4089,24 @@ impl Registry {
         let started = Instant::now();
         let left = || budget.map(|b| b.saturating_sub(started.elapsed()));
         let ((cache, feed), ring) = self.resolve_memo_and_ring(workspace, &left)?;
-        // Take-and-apply is ATOMIC under the memo lock: a take that could
-        // sit un-applied while another borrower serves would let a §6.4
-        // vouched answer miss events its cookie vouches for. Every map lock
-        // above is released first; inside the memo lock only the feed's
-        // state mutex (take) and lock-free ring epoch reads (instance / seq)
-        // are touched.
-        let mut applied = None;
-        {
-            let mut memo = fs::lock_within(&cache, left())?;
-            if apply_feed && let Some(feed) = &feed {
-                let applying = timing::op::phase("memo.apply");
-                applied = apply_pending(workspace, &mut memo, feed);
-                applying.stop();
-            }
+        // Take-and-apply is ATOMIC to concurrent vouchers via `feed.apply_gate`
+        // while keeping `Mutex<DomainCache>` free across all off-lock disk I/O.
+        // Every map lock above is released first; lock order is strictly
+        // `(optional write flock) -> feed.apply_gate -> Mutex<DomainCache> -> feed.state`.
+        let (applied, cleanup) = if apply_feed && let Some(feed) = &feed {
+            let applying = timing::op::phase("memo.apply");
+            let (mut memo, applied, cleanup) =
+                self.apply_pending_and_lock(workspace, &cache, feed, left())?;
+            applying.stop();
             Self::bind_memo_stamps(&mut memo, ring);
-        }
+            drop(memo);
+            (applied, cleanup)
+        } else {
+            let mut memo = fs::lock_within(&cache, left())?;
+            Self::bind_memo_stamps(&mut memo, ring);
+            (None, feed::ApplyCleanup::default())
+        };
+        drop(cleanup);
         if let Some(feed) = feed.filter(|feed| feed.root_lost()) {
             self.retire_lost_feed(workspace, &feed, &cache);
         }
@@ -4283,14 +4521,15 @@ impl Registry {
             _ => Some(feed::CookieOutcome::Unproven),
         };
         let trigger = {
-            let mut memo = fs::lock_memo(&cache);
-            let applied = if let Some(feed) = &cache_feed {
+            let (mut memo, applied, cleanup) = if let Some(feed) = &cache_feed {
                 let applying = timing::op::phase("memo.apply");
-                let applied = apply_pending(workspace, &mut memo, feed);
+                let res = self
+                    .apply_pending_and_lock(workspace, &cache, feed, None)
+                    .unwrap_or_else(|e| unreachable!("an unbounded memo apply cannot expire: {e}"));
                 applying.stop();
-                applied
+                res
             } else {
-                None
+                (fs::lock_memo(&cache), None, feed::ApplyCleanup::default())
             };
             Self::bind_memo_stamps(&mut memo, ring);
             let collapse = applied.as_ref().is_some_and(feed::Applied::collapses_doubt);
@@ -4300,6 +4539,7 @@ impl Registry {
                     let answer = then(&mut memo);
                     let observation = self.observations.fetch_add(1, Ordering::SeqCst) + 1;
                     drop(memo);
+                    drop(cleanup);
                     if let Some(feed) = cache_feed.filter(|feed| feed.root_lost()) {
                         self.retire_lost_feed(workspace, &feed, &cache);
                     }
@@ -4311,7 +4551,11 @@ impl Registry {
                         observation,
                     });
                 }
-                Err(trigger) => trigger,
+                Err(trigger) => {
+                    drop(memo);
+                    drop(cleanup);
+                    trigger
+                }
             }
         };
         if let Some(feed) = cache_feed.filter(|feed| feed.root_lost()) {
@@ -4770,31 +5014,38 @@ impl Registry {
         // flock, so an unbounded park here also holds the workspace's one
         // write token against every other writer.
         let lock_wait_started = Instant::now();
-        let mut memo = match fs::lock_within(cache, Some(timeout)) {
-            Ok(memo) => memo,
-            // Refused BEFORE either arm was chosen: the memo lock stayed held
-            // for its whole budget, which is a CONTENTION outcome and nothing
-            // else. Silence here would take the observation out of both halves
-            // of the pair — and the pair is the measurement, so a denominator
-            // that shrinks under load is the same defect as a numerator that
-            // does. It reports under its own name instead, with its cause,
-            // like every other name in this grammar.
-            //
-            // The read plane has no counterpart and that ABSENCE is a fact,
-            // not an oversight: it reaches this same `lock_within` through
-            // `patched_cache` with a budget of `None`, which returns `Ok`
-            // before the wait loop is ever entered (guarded there by an
-            // `unreachable!`). Same callee, same signature, different
-            // REACHABLE ERROR SET — decided by one argument at the call site.
-            Err(e) => {
-                floor_span.stop_as(DOOR_LOCK_CONTENDED);
-                return Err(e);
+        let (mut memo, applied, cleanup) = if let Some(feed) = &feed {
+            match self.apply_pending_and_lock(workspace, cache, feed, Some(timeout)) {
+                Ok(res) => res,
+                Err(e) => {
+                    floor_span.stop_as(DOOR_LOCK_CONTENDED);
+                    return Err(e);
+                }
+            }
+        } else {
+            match fs::lock_within(cache, Some(timeout)) {
+                Ok(memo) => (memo, None, feed::ApplyCleanup::default()),
+                // Refused BEFORE either arm was chosen: the memo lock stayed held
+                // for its whole budget, which is a CONTENTION outcome and nothing
+                // else. Silence here would take the observation out of both halves
+                // of the pair — and the pair is the measurement, so a denominator
+                // that shrinks under load is the same defect as a numerator that
+                // does. It reports under its own name instead, with its cause,
+                // like every other name in this grammar.
+                //
+                // The read plane has no counterpart and that ABSENCE is a fact,
+                // not an oversight: it reaches this same `lock_within` through
+                // `patched_cache` with a budget of `None`, which returns `Ok`
+                // before the wait loop is ever entered (guarded there by an
+                // `unreachable!`). Same callee, same signature, different
+                // REACHABLE ERROR SET — decided by one argument at the call site.
+                Err(e) => {
+                    floor_span.stop_as(DOOR_LOCK_CONTENDED);
+                    return Err(e);
+                }
             }
         };
         let lock_wait_elapsed = lock_wait_started.elapsed();
-        let applied = feed
-            .as_ref()
-            .and_then(|feed| apply_pending(workspace, &mut memo, feed));
         let collapse = applied.as_ref().is_some_and(feed::Applied::collapses_doubt);
         let trigger = if feed.is_some() && !ordered {
             FloorTrigger::StreamUnordered
@@ -4802,29 +5053,31 @@ impl Registry {
             match vouch(cookie, collapse, &mut memo) {
                 Ok(root) => {
                     vouched_span.stop();
+                    drop(memo);
+                    drop(cleanup);
                     return Ok(root);
                 }
                 Err(trigger) => trigger,
             }
         };
-        // The FALLBACK, on the write plane. Prepare under the already-held
-        // memo lock, release the mutex across the filesystem walk, stat pass,
-        // and mover reads, then re-acquire within the remaining single lock
-        // budget to commit.
+        drop(memo);
+        drop(cleanup);
+        // The FALLBACK, on the write plane. Prepare under a brief memo lock,
+        // release the mutex across the filesystem walk, stat pass, and mover
+        // reads, then re-acquire within the remaining single lock budget to
+        // commit.
         Self::door_floor_sweep(
             workspace,
             cache,
-            memo,
             timeout.saturating_sub(lock_wait_elapsed),
             trigger,
             floor_span,
         )
     }
 
-    fn door_floor_sweep<'a>(
+    fn door_floor_sweep(
         workspace: &Path,
-        cache: &'a Arc<Mutex<fs::DomainCache>>,
-        memo: std::sync::MutexGuard<'a, fs::DomainCache>,
+        cache: &Arc<Mutex<fs::DomainCache>>,
         commit_budget: Duration,
         trigger: FloorTrigger,
         floor_span: timing::Phase,
@@ -4832,9 +5085,7 @@ impl Registry {
         let (completed, refused) = trigger.door();
         let ws_root = fs::WorkspaceRoot(workspace.to_path_buf());
         let mut remaining = commit_budget;
-        let mut held = Some(memo);
         for _ in 0..Self::MAX_UNLOCKED_SWEEP_ATTEMPTS {
-            drop(held.take());
             let scope = match fs::domain::Scope::load(&ws_root) {
                 Ok(scope) => scope,
                 Err(e) => {
@@ -4890,7 +5141,6 @@ impl Registry {
                 }
             }
         }
-        drop(held);
         floor_span.stop_as(refused);
         Err(io::Error::new(
             io::ErrorKind::WouldBlock,
@@ -4928,11 +5178,15 @@ impl Registry {
         if cookie != feed::CookieOutcome::Seen {
             return None;
         }
-        let mut memo =
-            fs::lock_within(cache, Some(budget.saturating_sub(started.elapsed()))).ok()?;
-        let applied = apply_pending(workspace, &mut memo, &feed);
+        let remaining = budget.saturating_sub(started.elapsed());
+        let (mut memo, applied, cleanup) = self
+            .apply_pending_and_lock(workspace, cache, &feed, Some(remaining))
+            .ok()?;
         let collapse = applied.as_ref().is_some_and(feed::Applied::collapses_doubt);
-        vouch(Some(cookie), collapse, &mut memo).ok()
+        let root = vouch(Some(cookie), collapse, &mut memo).ok();
+        drop(memo);
+        drop(cleanup);
+        root
     }
 
     /// Restore this workspace's §6.5 checkpoint, adjudicating its journal
@@ -12461,5 +12715,503 @@ mod engine_tests {
             .unwrap()
             .unwrap();
         assert_eq!(lease.document().unwrap().raw.as_str(), "# X D1\n");
+    }
+
+    /// Plan-review adversarial S1 (Form 1) + deadlock budget gate:
+    /// Park `feed::apply` between `take` and `commit` (while `apply_gate` is
+    /// held and `Mutex<DomainCache>` is free). Verify:
+    /// 1. `Mutex<DomainCache>` is NOT held while off-lock disk I/O runs.
+    /// 2. A second `currency_refresh` blocks on `apply_gate` and NEVER returns
+    ///    `vouched: true` with the old root `R1`.
+    /// 3. A bounded `door_observation` times out cleanly with `WouldBlock`
+    ///    within its budget (no deadlock, never vouches `R1`).
+    /// 4. A concurrent `sql` query waits and returns the new row after commit.
+    /// 5. A `splice` with the stale `if_root = R1` refuses after commit.
+    #[test]
+    fn feed_apply_unlocked_s1_atomicity_blocks_second_vouch_sql_and_stale_if_root() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = Arc::new(registry_in(home.path()));
+        let ws = write_ws(
+            home.path(),
+            &[
+                ("x.md", &plan_page("body D1")),
+                ("y.md", &plan_page("still")),
+            ],
+        );
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        reg.warm_or_build(&canonical).unwrap();
+        let (r1, vouched1) = reg
+            .currency_refresh(&canonical, Duration::from_secs(10))
+            .unwrap();
+        assert!(vouched1, "initial workspace should vouch cleanly");
+        let query = "SELECT path, file_rev FROM doc WHERE path = 'x.md'";
+        let wire::ResponseBody::Sql {
+            rows: rows1,
+            error: err1,
+            ..
+        } = crate::sql_op::serve_warm(&reg, &canonical, query).unwrap()
+        else {
+            panic!("expected Sql response");
+        };
+        assert!(err1.is_none(), "sql query failed: {err1:?}");
+        assert_eq!(rows1.len(), 1);
+        let rev1 = rows1[0][1].clone();
+
+        let cache = reg.domain_cache(&canonical);
+        let feed = reg.live_feed(&canonical).expect("live feed");
+
+        // Foreign edit changes x.md from D1 -> D2 and marks it dirty.
+        fs::write(canonical.join("x.md"), plan_page("body D2")).unwrap();
+        feed.note_dirty([Path::new("x.md")]);
+
+        // Arm the pause gate between off-lock read and commit.
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *reg.pause_in_feed_apply.lock().unwrap() =
+            Some((canonical.clone(), arrived_tx, release_rx));
+
+        // Caller A enters currency_refresh, takes {x.md}, reads D2 off-lock, and parks.
+        let r_a = Arc::clone(&reg);
+        let c_a = canonical.clone();
+        let caller_a =
+            std::thread::spawn(move || r_a.currency_refresh(&c_a, Duration::from_secs(10)));
+        arrived_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("caller A parked between take and commit");
+
+        // 1. Mutex<DomainCache> is FREE while Caller A is parked mid-apply.
+        {
+            let guard = cache
+                .try_lock()
+                .expect("Mutex<DomainCache> must stay free across off-lock feed::apply");
+            assert_eq!(
+                guard.served_cached(),
+                Some(&r1),
+                "memo still holds R1 prior to commit"
+            );
+        }
+
+        // 2. Caller B (second currency_refresh) must NOT return vouched:true with R1.
+        let (b_done_tx, b_done_rx) = std::sync::mpsc::channel();
+        let r_b = Arc::clone(&reg);
+        let c_b = canonical.clone();
+        let caller_b = std::thread::spawn(move || {
+            let res = r_b.currency_refresh(&c_b, Duration::from_secs(10)).unwrap();
+            let _ = b_done_tx.send(res.clone());
+            res
+        });
+        assert!(
+            b_done_rx.recv_timeout(Duration::from_millis(80)).is_err(),
+            "second currency_refresh must wait behind apply_gate, never vouch old root R1"
+        );
+
+        // 3. Bounded door_observation refuses cleanly with WouldBlock within budget.
+        let door_start = Instant::now();
+        let door_err = reg
+            .door_observation(&canonical, &cache, Duration::from_millis(60))
+            .expect_err("bounded door_observation must time out on held apply_gate");
+        assert_eq!(door_err.kind(), io::ErrorKind::WouldBlock);
+        assert!(
+            door_start.elapsed() < Duration::from_secs(2),
+            "bounded door_observation must honor its budget without deadlock"
+        );
+
+        // 4. Concurrent sql query waits behind apply_gate.
+        let r_sql = Arc::clone(&reg);
+        let c_sql = canonical.clone();
+        let sql_thread =
+            std::thread::spawn(move || crate::sql_op::serve_warm(&r_sql, &c_sql, query).unwrap());
+
+        // Release Caller A so commit lands.
+        let _ = release_tx.send(());
+        let (r2_a, vouched_a) = caller_a.join().unwrap().unwrap();
+        let (r2_b, vouched_b) = caller_b.join().unwrap();
+        assert!(vouched_a);
+        assert!(vouched_b);
+        assert_ne!(r2_a, r1, "foreign edit must advance the root");
+        assert_eq!(
+            r2_b, r2_a,
+            "second currency_refresh must observe R2, not R1"
+        );
+
+        // Verify sql saw the new row from D2.
+        let wire::ResponseBody::Sql {
+            rows: rows2,
+            as_of_fingerprint,
+            error: err2,
+            ..
+        } = sql_thread.join().unwrap()
+        else {
+            panic!("expected Sql response");
+        };
+        assert!(err2.is_none(), "sql query failed: {err2:?}");
+        assert_eq!(as_of_fingerprint, r2_a.0);
+        assert_eq!(rows2.len(), 1);
+        assert_eq!(rows2[0][0], serde_json::json!("x.md"));
+        assert_ne!(
+            rows2[0][1], rev1,
+            "sql must return the new file_rev from D2, not stale D1"
+        );
+
+        // 5. A splice carrying stale if_root = R1 must refuse.
+        let fs_root = ::fs::WorkspaceRoot(canonical.clone());
+        let observe = || reg.door_observation(&canonical, &cache, Duration::from_secs(10));
+        let mut stale_args = splice_args("y.md", "still", "changed");
+        stale_args.if_root = Some(wire::Root(r1.0.clone()));
+        let splice_err = wire_serve::write::splice(
+            &fs_root,
+            None,
+            &stale_args,
+            &[],
+            Some(wire_serve::write::ResidentDoor {
+                cache: &cache,
+                observe: &observe,
+                sql_world: None,
+            }),
+        )
+        .expect_err("splice with stale if_root R1 must refuse after D2 commits");
+        assert_eq!(splice_err.code, wire::ErrorCode::RootMismatch);
+    }
+
+    /// Plan-review adversarial S1 (Form 2, regression guard):
+    /// Park `feed::apply` AFTER its off-lock read of `x.md` = B1, commit a
+    /// concurrent `splice` writing `x.md` = B2 through the shared `DomainCache`
+    /// while `feed::apply` is parked, then release `feed::apply`. The memo leaf
+    /// for `x.md` must stay at `B2` (no regression to `B1`).
+    #[test]
+    fn feed_apply_unlocked_s1_concurrent_splice_never_regresses_memo_leaf() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = Arc::new(registry_in(home.path()));
+        let ws = write_ws(home.path(), &[("x.md", &plan_page("initial B0"))]);
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        reg.warm_or_build(&canonical).unwrap();
+        let (_, vouched0) = reg
+            .currency_refresh(&canonical, Duration::from_secs(10))
+            .unwrap();
+        assert!(vouched0);
+        let cache = reg.domain_cache(&canonical);
+        let feed = reg.live_feed(&canonical).expect("live feed");
+
+        // Foreign edit writes B1; feed marks x.md dirty.
+        let b1 = plan_page("foreign B1");
+        fs::write(canonical.join("x.md"), &b1).unwrap();
+        feed.note_dirty([Path::new("x.md")]);
+
+        // Park Caller A AFTER its off-lock read of B1, BEFORE commit.
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *reg.pause_in_feed_apply.lock().unwrap() =
+            Some((canonical.clone(), arrived_tx, release_rx));
+
+        let r_a = Arc::clone(&reg);
+        let c_a = canonical.clone();
+        let caller_a =
+            std::thread::spawn(move || r_a.currency_refresh(&c_a, Duration::from_secs(10)));
+        arrived_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("caller A parked after reading B1 off-lock");
+
+        // While Caller A is parked holding apply_gate, a wire write door
+        // commits B2 to x.md using write_door_cache_within (no apply_gate wait).
+        let door_cache = reg
+            .write_door_cache_within(&canonical, Duration::from_secs(2))
+            .expect("write door must not block on apply_gate");
+        assert!(Arc::ptr_eq(&cache, &door_cache));
+        let fs_root = ::fs::WorkspaceRoot(canonical.clone());
+        let chain_head = || {
+            let mut memo = door_cache.lock().unwrap();
+            memo.overlay_root()
+        };
+        let out = wire_serve::write::splice(
+            &fs_root,
+            None,
+            &splice_args("x.md", "foreign B1", "splice B2"),
+            &[],
+            Some(wire_serve::write::ResidentDoor {
+                cache: &door_cache,
+                observe: &chain_head,
+                sql_world: None,
+            }),
+        )
+        .expect("concurrent splice commits B2 while feed::apply is parked");
+        let b2_bytes = fs::read(canonical.join("x.md")).unwrap();
+        let b2_digest = model::leaf_digest(&b2_bytes);
+        let b2_root = out.committed.expect("real splice").delta.root_after.0;
+
+        // Release Caller A: commit must detect x.md in recent_overlays_since
+        // and drop stale B1 rather than regressing B2.
+        let _ = release_tx.send(());
+        let (after_a_root, vouched_a) = caller_a.join().unwrap().unwrap();
+        assert!(vouched_a);
+        assert_eq!(
+            after_a_root.0, b2_root,
+            "memo root must remain at splice B2 after stale off-lock apply resumes"
+        );
+        {
+            let mut memo = cache.lock().unwrap();
+            assert_eq!(
+                memo.fold_at(Path::new("x.md")),
+                Ok(::fs::resident::ScopeFold::Value(b2_digest)),
+                "memo leaf must equal splice B2 bytes (no regression to B1)"
+            );
+        }
+
+        // Next currency_refresh drains the re-queued x.md as an echo of B2.
+        let (final_root, vouched_final) = reg
+            .currency_refresh(&canonical, Duration::from_secs(10))
+            .unwrap();
+        assert!(vouched_final);
+        assert_eq!(final_root.0, b2_root);
+    }
+
+    /// Unlocked `Rung::Rebaseline` runs `fresh.root(root)` with `Mutex<DomainCache>`
+    /// free and preserves any concurrent write-door leaf overlay on swap.
+    #[test]
+    fn feed_apply_unlocked_rebaseline_runs_off_lock_and_preserves_concurrent_overlay() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = Arc::new(registry_in(home.path()));
+        let ws = write_ws(home.path(), &[("a.md", "# A v1\n"), ("b.md", "# B v1\n")]);
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        let _ = reg
+            .currency_refresh(&canonical, Duration::from_secs(10))
+            .unwrap();
+        let cache = reg.domain_cache(&canonical);
+        assert!(reg.rescan(&canonical, crate::RescanCause::InstanceChange));
+
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *reg.pause_in_feed_apply.lock().unwrap() =
+            Some((canonical.clone(), arrived_tx, release_rx));
+
+        let r_a = Arc::clone(&reg);
+        let c_a = canonical.clone();
+        let caller = std::thread::spawn(move || r_a.domain_cache(&c_a));
+        arrived_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("rebaseline parked after fresh.root off-lock");
+
+        // Mutex<DomainCache> is free while rebaseline runs; simulate a
+        // concurrent write door overlaying a newer leaf on a.md.
+        let b2 = b"# A concurrent v2\n";
+        fs::write(canonical.join("a.md"), b2).unwrap();
+        let b2_digest = model::leaf_digest(b2);
+        {
+            let mut memo = cache
+                .try_lock()
+                .expect("Mutex<DomainCache> must be free during off-lock rebaseline");
+            memo.overlay_leaf(Path::new("a.md"), b2_digest).unwrap();
+        }
+
+        let _ = release_tx.send(());
+        let _ = caller.join().unwrap();
+
+        let mut memo = cache.lock().unwrap();
+        assert_eq!(
+            memo.fold_at(Path::new("a.md")),
+            Ok(::fs::resident::ScopeFold::Value(b2_digest)),
+            "rebaseline swap must preserve concurrent write-door overlay on a.md"
+        );
+    }
+
+    /// PendingRollback restores a taken dirty set into the feed before
+    /// releasing `apply_gate` if a bounded commit lock expires, so no event
+    /// is ever lost.
+    #[test]
+    fn feed_apply_unlocked_rollback_requeues_pending_on_commit_lock_timeout() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = Arc::new(registry_in(home.path()));
+        let ws = write_ws(home.path(), &[("x.md", "# X v1\n")]);
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        reg.warm_or_build(&canonical).unwrap();
+        let (r1, vouched1) = reg
+            .currency_refresh(&canonical, Duration::from_secs(10))
+            .unwrap();
+        assert!(vouched1);
+        let cache = reg.domain_cache(&canonical);
+        let feed = reg.live_feed(&canonical).expect("live feed");
+
+        fs::write(canonical.join("x.md"), "# X v2\n").unwrap();
+        feed.note_dirty([Path::new("x.md")]);
+
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *reg.pause_in_feed_apply.lock().unwrap() =
+            Some((canonical.clone(), arrived_tx, release_rx));
+
+        let r_a = Arc::clone(&reg);
+        let c_a = canonical.clone();
+        let cache_a = Arc::clone(&cache);
+        let caller = std::thread::spawn(move || {
+            r_a.door_observation(&c_a, &cache_a, Duration::from_millis(80))
+        });
+        arrived_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("door_observation parked before commit lock");
+
+        // Hold Mutex<DomainCache> past the door's remaining budget so commit
+        // lock times out and triggers PendingRollback.
+        let held = cache.lock().unwrap();
+        let _ = release_tx.send(());
+        let err = caller
+            .join()
+            .unwrap()
+            .expect_err("commit lock timeout must return WouldBlock");
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        drop(held);
+
+        // Next currency_refresh must still observe x.md = v2 (not lost!).
+        let (r2, vouched2) = reg
+            .currency_refresh(&canonical, Duration::from_secs(10))
+            .unwrap();
+        assert!(vouched2);
+        assert_ne!(
+            r2, r1,
+            "rolled-back dirty path must be applied on next pass"
+        );
+        assert_eq!(
+            cache.lock().unwrap().fold_at(Path::new("x.md")),
+            Ok(::fs::resident::ScopeFold::Value(model::leaf_digest(
+                b"# X v2\n"
+            )))
+        );
+    }
+
+    /// Release-mode measurement of `Mutex<DomainCache>` hold time for
+    /// `feed::apply` BEFORE (all I/O under lock) vs AFTER (prepare + off-lock
+    /// read + commit) across 1, 10, 100, and 1,000 dirty 4 KiB files (changed
+    /// and echo). Run with:
+    /// `heavy env CARGO_BUILD_JOBS=16 cargo test --release -j 16 -p meridian-registry measure_feed_apply_lock_hold_unlocked -- --ignored --nocapture`
+    #[test]
+    #[ignore = "release-mode benchmark; run explicitly on heavy"]
+    fn measure_feed_apply_lock_hold_unlocked() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_path = dir.path().join("ws");
+        fs::create_dir_all(&root_path).unwrap();
+        let max_n = 1_000usize;
+        let pad_v1 = "a".repeat(4000);
+        let pad_v2 = "b".repeat(4000);
+        let pad_v3 = "c".repeat(4000);
+        let mut all_rels = Vec::with_capacity(max_n);
+        for i in 0..max_n {
+            let rel = PathBuf::from(format!("dir{:02}/file_{i:04}.md", i / 100));
+            let abs = root_path.join(&rel);
+            fs::create_dir_all(abs.parent().unwrap()).unwrap();
+            fs::write(&abs, format!("# File {i}\n\n{pad_v1}\n")).unwrap();
+            all_rels.push(rel);
+        }
+        let ws_root = ::fs::WorkspaceRoot(root_path.clone());
+
+        println!(
+            "\n{:>6} | {:>8} | {:>13} | {:>12} | {:>12} | {:>13} | {:>13}",
+            "dirty",
+            "kind",
+            "before_lock",
+            "after_prep",
+            "after_commit",
+            "after_lock",
+            "off_lock_io"
+        );
+        for &n in &[1usize, 10, 100, 1_000] {
+            let subset: Vec<PathBuf> = all_rels[..n].to_vec();
+
+            // ── Changed files ──
+            let mut cache_before = ::fs::DomainCache::default();
+            cache_before.root(&ws_root).unwrap();
+            let mut cache_after = ::fs::DomainCache::default();
+            cache_after.root(&ws_root).unwrap();
+            for (idx, rel) in subset.iter().enumerate() {
+                fs::write(
+                    root_path.join(rel),
+                    format!("# File {idx} v2\n\n{pad_v2}\n"),
+                )
+                .unwrap();
+            }
+
+            let t0 = Instant::now();
+            let applied_before = feed::apply(
+                &ws_root,
+                &mut cache_before,
+                feed::Pending::Paths(subset.clone()),
+            );
+            let before_changed = t0.elapsed();
+            assert_eq!(applied_before, feed::Applied::Members(n as u64));
+
+            let tp = Instant::now();
+            let prep = feed::prepare_paths_apply(&mut cache_after, subset.clone(), Vec::new());
+            let prep_changed = tp.elapsed();
+            let tio = Instant::now();
+            let out = feed::read_paths_off_lock(&ws_root, prep);
+            let io_changed = tio.elapsed();
+            let tc = Instant::now();
+            let commit_res = feed::commit_paths_apply(&mut cache_after, out);
+            let commit_changed = tc.elapsed();
+            assert!(matches!(
+                commit_res,
+                feed::CommitPathsOutcome::Done {
+                    applied: feed::Applied::Members(m),
+                    ..
+                } if m == n as u64
+            ));
+            assert_eq!(
+                cache_before.overlay_root().unwrap(),
+                cache_after.overlay_root().unwrap()
+            );
+            println!(
+                "{:>6} | {:>8} | {:>10.2?} | {:>9.2?} | {:>9.2?} | {:>10.2?} | {:>10.2?}",
+                n,
+                "changed",
+                before_changed,
+                prep_changed,
+                commit_changed,
+                prep_changed + commit_changed,
+                io_changed
+            );
+
+            // ── Echo files (unchanged on disk) ──
+            let t0 = Instant::now();
+            let applied_before_echo = feed::apply(
+                &ws_root,
+                &mut cache_before,
+                feed::Pending::Paths(subset.clone()),
+            );
+            let before_echo = t0.elapsed();
+            assert_eq!(applied_before_echo, feed::Applied::Members(0));
+
+            let tp = Instant::now();
+            let prep = feed::prepare_paths_apply(&mut cache_after, subset.clone(), Vec::new());
+            let prep_echo = tp.elapsed();
+            let tio = Instant::now();
+            let out = feed::read_paths_off_lock(&ws_root, prep);
+            let io_echo = tio.elapsed();
+            let tc = Instant::now();
+            let commit_res = feed::commit_paths_apply(&mut cache_after, out);
+            let commit_echo = tc.elapsed();
+            assert!(matches!(
+                commit_res,
+                feed::CommitPathsOutcome::Done {
+                    applied: feed::Applied::Members(0),
+                    ..
+                }
+            ));
+            println!(
+                "{:>6} | {:>8} | {:>10.2?} | {:>9.2?} | {:>9.2?} | {:>10.2?} | {:>10.2?}",
+                n,
+                "echo",
+                before_echo,
+                prep_echo,
+                commit_echo,
+                prep_echo + commit_echo,
+                io_echo
+            );
+
+            // Reset files to v3 for next batch size so caches start fresh.
+            for (idx, rel) in subset.iter().enumerate() {
+                fs::write(
+                    root_path.join(rel),
+                    format!("# File {idx} v3\n\n{pad_v3}\n"),
+                )
+                .unwrap();
+            }
+        }
     }
 }

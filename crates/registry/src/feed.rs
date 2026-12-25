@@ -211,7 +211,7 @@ pub enum RescanCause {
 
 /// Which rung of the ladder a cause climbs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Rung {
+pub(crate) enum Rung {
     /// Memo kept; the next observation is the full stat sweep.
     Sweep,
     /// Memo re-derived from disk, committed by swap.
@@ -235,7 +235,7 @@ impl RescanCause {
 
     /// Only a broken stream continuity re-baselines; every other doubt is
     /// covered by the stat sweep the next observation already is.
-    const fn rung(self) -> Rung {
+    pub(crate) const fn rung(self) -> Rung {
         match self {
             Self::InstanceChange => Rung::Rebaseline,
             Self::MissedEvent
@@ -287,6 +287,13 @@ pub(crate) struct WorkspaceFeed {
     helper: std::sync::OnceLock<Arc<helper::HelperLink>>,
     /// [`TAKE_MARK`]'s path in this feed's workspace.
     take_mark: PathBuf,
+    /// Serializes take-and-apply across concurrent callers so a taken pending
+    /// set stays visible to every §6.7 voucher until commit lands in
+    /// `Mutex<DomainCache>`, while `Mutex<DomainCache>` stays free across all
+    /// off-lock disk I/O.
+    ///
+    /// Strict lock order: `(optional write flock) -> apply_gate -> Mutex<DomainCache> -> sync.state`.
+    apply_gate: Mutex<()>,
     /// Test seam: the serial of the last sentinel write that landed.
     #[cfg(test)]
     cookie_written: AtomicU64,
@@ -1112,6 +1119,7 @@ impl WorkspaceFeed {
             cookie_token: token,
             helper: std::sync::OnceLock::new(),
             take_mark: workspace.join(COOKIE_DIR).join(TAKE_MARK),
+            apply_gate: Mutex::new(()),
             #[cfg(test)]
             cookie_written: AtomicU64::new(0),
         };
@@ -1592,6 +1600,97 @@ impl WorkspaceFeed {
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     #[allow(clippy::unused_self)]
     pub(crate) const fn enter_unlisted(&self, _memo: &fs::DomainCache) {}
+
+    /// Whether any unwatched-directory look is queued for [`Self::enter_unlisted`].
+    pub(crate) fn has_unwatched_looked(&self) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            !self
+                .sync
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .unwatched
+                .looked
+                .is_empty()
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            false
+        }
+    }
+
+    /// Acquire this feed's take-and-apply gate, bounded by `budget` when set.
+    ///
+    /// Never called while holding `Mutex<DomainCache>`, `ring.state`, or any
+    /// registry map lock. Strict lock order:
+    /// `(optional write flock) -> apply_gate -> Mutex<DomainCache> -> sync.state`.
+    ///
+    /// # Errors
+    /// [`std::io::ErrorKind::WouldBlock`] when `budget` elapsed with another
+    /// caller's take-and-apply still in flight.
+    pub(crate) fn lock_apply(
+        &self,
+        budget: Option<Duration>,
+    ) -> std::io::Result<std::sync::MutexGuard<'_, ()>> {
+        let Some(budget) = budget else {
+            return Ok(self
+                .apply_gate
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner));
+        };
+        let deadline = Instant::now() + budget;
+        loop {
+            match self.apply_gate.try_lock() {
+                Ok(guard) => return Ok(guard),
+                Err(std::sync::TryLockError::Poisoned(e)) => return Ok(e.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::WouldBlock,
+                            format!("feed apply gate stayed held for the whole {budget:?} budget"),
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(1).min(left));
+                }
+            }
+        }
+    }
+
+    /// Put an uncommitted taken [`Pending`] back into the feed state before
+    /// releasing `apply_gate` (e.g. when a bounded commit lock expired) so no
+    /// taken event is ever lost and stats are not double-counted.
+    pub(crate) fn requeue_pending(&self, pending: Pending) {
+        let mut s = self
+            .sync
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match pending {
+            Pending::Clean => {}
+            Pending::All(cause) => s.restore_doubt(cause),
+            Pending::Paths(paths) => s.requeue_paths(paths, Vec::new()),
+            Pending::Updates {
+                paths,
+                removed_prefixes,
+            } => s.requeue_paths(paths, removed_prefixes),
+        }
+    }
+
+    /// Re-queue paths skipped at commit due to concurrent write-door overlays
+    /// so the next pass verifies them against disk without inflating `events`.
+    pub(crate) fn requeue_dirty(&self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        let mut s = self
+            .sync
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        s.requeue_paths(paths, Vec::new());
+    }
 
     /// Take whatever is pending, leaving the set clean.
     ///
@@ -2201,6 +2300,34 @@ impl FeedState {
             self.feed.note_loss(&format!("{}: {source}", cause.name()));
         }
     }
+
+    /// Restore an uncommitted doubt collapse without double-counting
+    /// `overflows`/`rescans_total` (already recorded when originally collapsed).
+    fn restore_doubt(&mut self, cause: RescanCause) {
+        self.doubt = Some(match self.doubt {
+            Some(open) if open.rung() >= cause.rung() => open,
+            _ => cause,
+        });
+        self.dirty.clear();
+        self.removed_prefixes.clear();
+    }
+
+    /// Put uncommitted or conflict-skipped paths and prefixes back into the
+    /// pending sets without incrementing `events`.
+    fn requeue_paths(&mut self, paths: Vec<PathBuf>, removed_prefixes: Vec<PathBuf>) {
+        if self.doubt.is_some() {
+            return;
+        }
+        for path in paths {
+            self.dirty.insert(path);
+        }
+        for prefix in removed_prefixes {
+            self.removed_prefixes.insert(prefix);
+        }
+        if self.dirty.len() + self.removed_prefixes.len() > DIRTY_CAP {
+            self.collapse(RescanCause::Overflow);
+        }
+    }
 }
 
 /// Could `rel` ever carry a member digest? The two §12.1 STRUCTURAL floors —
@@ -2656,9 +2783,492 @@ pub(crate) fn apply(
     Applied::Members(applied)
 }
 
+/// Heavy objects superseded during an unlocked `feed::apply` commit (e.g. a
+/// replaced `DomainCache` on `Rung::Rebaseline`), returned to the caller so
+/// they drop AFTER `Mutex<DomainCache>` is released.
+#[derive(Default)]
+pub(crate) struct ApplyCleanup {
+    _dropped_memo: Option<fs::DomainCache>,
+}
+
+/// Snapshot captured under `Mutex<DomainCache>` before an unlocked
+/// `Rung::Rebaseline` runs `fresh.root(root)` off-lock.
+pub(crate) struct PreparedRebaseline {
+    pub(crate) snap: fs::UnlockedApplySnap,
+    pub(crate) feed_gen: fs::stable::FeedGen,
+}
+
+/// Capture rebaseline inputs under `Mutex<DomainCache>` in `O(1)`.
+pub(crate) fn prepare_rebaseline(cache: &mut fs::DomainCache) -> PreparedRebaseline {
+    PreparedRebaseline {
+        snap: cache.begin_unlocked_apply(),
+        feed_gen: cache.feed_gen(),
+    }
+}
+
+/// Rebuild a fresh `DomainCache` from disk completely off `Mutex<DomainCache>`.
+pub(crate) fn run_rebaseline_off_lock(
+    root: &fs::WorkspaceRoot,
+    feed_gen: fs::stable::FeedGen,
+) -> std::io::Result<fs::DomainCache> {
+    let mut fresh = fs::DomainCache::with_feed(feed_gen);
+    fresh.root(root)?;
+    Ok(fresh)
+}
+
+/// Commit an unlocked `Rung::Rebaseline` under `Mutex<DomainCache>`, preserving
+/// any concurrent write-door overlays and returning the old memo to drop
+/// off-lock.
+pub(crate) fn commit_rebaseline(
+    cache: &mut fs::DomainCache,
+    snap: fs::UnlockedApplySnap,
+    mut fresh: fs::DomainCache,
+    cause: RescanCause,
+) -> (Applied, ApplyCleanup) {
+    match cache.finish_unlocked_apply(snap) {
+        fs::UnlockedApplyDiff::Clean => {}
+        fs::UnlockedApplyDiff::ConcurrentPaths(paths) => {
+            for rel in paths {
+                fresh.preserve_concurrent_leaf(&rel, cache.leaf_digest(&rel));
+            }
+        }
+        fs::UnlockedApplyDiff::Invalidated { .. } => {
+            return (
+                Applied::Sweep(cause),
+                ApplyCleanup {
+                    _dropped_memo: Some(fresh),
+                },
+            );
+        }
+    }
+    fresh.adopt_overlay_journal(cache);
+    let old = std::mem::replace(cache, fresh);
+    (
+        Applied::Rebaselined(cause),
+        ApplyCleanup {
+            _dropped_memo: Some(old),
+        },
+    )
+}
+
+/// Release the unlocked-apply guard under `Mutex<DomainCache>` when an
+/// unlocked rebaseline failed on disk.
+pub(crate) fn abort_rebaseline(cache: &mut fs::DomainCache, snap: fs::UnlockedApplySnap) {
+    let _ = cache.finish_unlocked_apply(snap);
+}
+
+/// Snapshot captured under `Mutex<DomainCache>` in `O(1)` before an unlocked
+/// `Pending::Paths` / `Pending::Updates` disk-read phase.
+pub(crate) struct PreparedPathsApply {
+    snap: fs::UnlockedApplySnap,
+    has_baseline: bool,
+    config_touched: bool,
+    config_scope: Option<fs::domain::Scope>,
+    config_fold: Option<[u8; 32]>,
+    leaves_snapshot: Option<fs::LeafSnapshot>,
+    paths: Vec<PathBuf>,
+    kept_prefixes: Vec<PathBuf>,
+}
+
+/// Prepare a paths/prefixes batch under `Mutex<DomainCache>` in `O(1)` (zero
+/// disk I/O, zero map iteration).
+pub(crate) fn prepare_paths_apply(
+    cache: &mut fs::DomainCache,
+    paths: Vec<PathBuf>,
+    kept_prefixes: Vec<PathBuf>,
+) -> PreparedPathsApply {
+    let config_rel = Path::new(fs::domain::DOMAIN_CONFIG_PATH);
+    let config_touched = paths.iter().any(|rel| rel == config_rel)
+        || kept_prefixes.iter().any(|p| config_rel.starts_with(p));
+    let snap = cache.begin_unlocked_apply();
+    let has_baseline = cache.overlay_scope().is_ok();
+    let (config_scope, config_fold) = if config_touched {
+        let scope = cache.overlay_scope().ok().cloned();
+        let fold = match cache.fold_at(config_rel) {
+            Ok(fs::resident::ScopeFold::Value(d)) => Some(d),
+            _ => None,
+        };
+        (scope, fold)
+    } else {
+        (None, None)
+    };
+    let leaves_snapshot = if has_baseline && (!kept_prefixes.is_empty() || !paths.is_empty()) {
+        Some(cache.leaves_snapshot())
+    } else {
+        None
+    };
+    PreparedPathsApply {
+        snap,
+        has_baseline,
+        config_touched,
+        config_scope,
+        config_fold,
+        leaves_snapshot,
+        paths,
+        kept_prefixes,
+    }
+}
+
+enum OffLockConfigCheck {
+    NotTouched,
+    Echo {
+        digest: [u8; 32],
+        scope: fs::domain::Scope,
+    },
+    Mismatch,
+}
+
+enum OffLockMemberRead {
+    Present([u8; 32]),
+    Echo([u8; 32]),
+    Absent,
+}
+
+/// Off-lock disk-read output ready to commit under `Mutex<DomainCache>`.
+pub(crate) struct OffLockPathsResult {
+    snap: fs::UnlockedApplySnap,
+    config_check: OffLockConfigCheck,
+    overflowed_prefixes: bool,
+    unreadable_path: Option<PathBuf>,
+    direct_removes: Vec<PathBuf>,
+    reads: Vec<(PathBuf, OffLockMemberRead)>,
+    original_paths: Vec<PathBuf>,
+    original_prefixes: Vec<PathBuf>,
+}
+
+/// Execute all disk I/O (`read_member_nofollow`, `symlink_metadata`, `blake3`
+/// hashing, domain-config echo check, and removed-prefix expansion) completely
+/// off `Mutex<DomainCache>`.
+pub(crate) fn read_paths_off_lock(
+    root: &fs::WorkspaceRoot,
+    prep: PreparedPathsApply,
+) -> OffLockPathsResult {
+    let PreparedPathsApply {
+        snap,
+        has_baseline,
+        config_touched,
+        config_scope,
+        config_fold,
+        leaves_snapshot,
+        paths,
+        kept_prefixes,
+    } = prep;
+
+    let original_paths = paths.clone();
+    let original_prefixes = kept_prefixes.clone();
+
+    let config_rel = Path::new(fs::domain::DOMAIN_CONFIG_PATH);
+    let config_check = if config_touched {
+        let echo = fs::read_member_nofollow(&root.0, config_rel)
+            .ok()
+            .flatten()
+            .and_then(|bytes| {
+                let digest = model::leaf_digest(&bytes);
+                if config_fold != Some(digest) {
+                    return None;
+                }
+                let text = std::str::from_utf8(&bytes).ok()?;
+                let parsed = fs::domain::Scope::markdown(text);
+                if config_scope.as_ref() == Some(&parsed) {
+                    Some((digest, parsed))
+                } else {
+                    None
+                }
+            });
+        match echo {
+            Some((digest, scope)) => OffLockConfigCheck::Echo { digest, scope },
+            None => {
+                return OffLockPathsResult {
+                    snap,
+                    config_check: OffLockConfigCheck::Mismatch,
+                    overflowed_prefixes: false,
+                    unreadable_path: None,
+                    direct_removes: Vec::new(),
+                    reads: Vec::new(),
+                    original_paths,
+                    original_prefixes,
+                };
+            }
+        }
+    } else {
+        OffLockConfigCheck::NotTouched
+    };
+
+    let mut direct_removes: Vec<PathBuf> = Vec::new();
+    let expanded_paths = if kept_prefixes.is_empty() {
+        paths
+    } else {
+        let mut expanded_total = paths.len();
+        let mut surviving: Vec<PathBuf> = Vec::new();
+        if let Some(leaves) = &leaves_snapshot {
+            for prefix in &kept_prefixes {
+                let remaining = DIRTY_CAP.saturating_sub(expanded_total);
+                let Some(members) = leaves.members_under_capped(prefix, remaining) else {
+                    return OffLockPathsResult {
+                        snap,
+                        config_check,
+                        overflowed_prefixes: true,
+                        unreadable_path: None,
+                        direct_removes: Vec::new(),
+                        reads: Vec::new(),
+                        original_paths,
+                        original_prefixes,
+                    };
+                };
+                expanded_total = expanded_total.saturating_add(members.len());
+                let absent = matches!(
+                    std::fs::symlink_metadata(root.0.join(prefix)),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound
+                );
+                if absent {
+                    direct_removes.extend(members);
+                } else {
+                    surviving.extend(members);
+                }
+            }
+        }
+        if surviving.is_empty() {
+            paths
+        } else {
+            let mut merged: BTreeSet<PathBuf> = paths.into_iter().collect();
+            merged.extend(surviving);
+            merged.into_iter().collect()
+        }
+    };
+
+    let mut reads = Vec::with_capacity(if has_baseline {
+        expanded_paths.len()
+    } else {
+        expanded_paths.len().min(1)
+    });
+    let mut unreadable_path = None;
+    for rel in expanded_paths {
+        match fs::read_member_nofollow(&root.0, &rel) {
+            Ok(Some(bytes)) => {
+                let digest = model::leaf_digest(&bytes);
+                if leaves_snapshot.as_ref().and_then(|s| s.digest_of(&rel)) == Some(digest) {
+                    reads.push((rel, OffLockMemberRead::Echo(digest)));
+                } else {
+                    reads.push((rel, OffLockMemberRead::Present(digest)));
+                }
+            }
+            Ok(None) => reads.push((rel, OffLockMemberRead::Absent)),
+            Err(_) => {
+                unreadable_path = Some(rel);
+                break;
+            }
+        }
+        if !has_baseline {
+            break;
+        }
+    }
+
+    OffLockPathsResult {
+        snap,
+        config_check,
+        overflowed_prefixes: false,
+        unreadable_path,
+        direct_removes,
+        reads,
+        original_paths,
+        original_prefixes,
+    }
+}
+
+/// Outcome of committing an [`OffLockPathsResult`] under `Mutex<DomainCache>`.
+pub(crate) enum CommitPathsOutcome {
+    /// Commit completed (or escalated to a sweep). Any `requeue_dirty` paths
+    /// were concurrently overlaid by a write door and must be re-queued into
+    /// the feed before releasing `apply_gate`.
+    Done {
+        applied: Applied,
+        requeue_dirty: Vec<PathBuf>,
+    },
+    /// A concurrent floor sweep, membership change, memo swap, or overlay
+    /// tracker overflow invalidated the prepare baseline; retry unlocked.
+    Retry {
+        paths: Vec<PathBuf>,
+        kept_prefixes: Vec<PathBuf>,
+    },
+}
+
+/// Commit off-lock read results under `Mutex<DomainCache>` (zero disk I/O).
+pub(crate) fn commit_paths_apply(
+    cache: &mut fs::DomainCache,
+    out: OffLockPathsResult,
+) -> CommitPathsOutcome {
+    let config_rel = Path::new(fs::domain::DOMAIN_CONFIG_PATH);
+    let diff = cache.finish_unlocked_apply(out.snap);
+
+    if let Some(early) = verify_commit_config(
+        cache,
+        config_rel,
+        &out.config_check,
+        &diff,
+        &out.original_paths,
+        &out.original_prefixes,
+    ) {
+        return early;
+    }
+
+    let skip = match diff {
+        fs::UnlockedApplyDiff::Clean => None,
+        fs::UnlockedApplyDiff::ConcurrentPaths(paths) => Some(paths),
+        fs::UnlockedApplyDiff::Invalidated { .. } => {
+            return CommitPathsOutcome::Retry {
+                paths: out.original_paths,
+                kept_prefixes: out.original_prefixes,
+            };
+        }
+    };
+
+    if out.overflowed_prefixes {
+        cache.feed_gen().note_loss(RescanCause::Overflow.name());
+        return CommitPathsOutcome::Done {
+            applied: Applied::Sweep(RescanCause::Overflow),
+            requeue_dirty: Vec::new(),
+        };
+    }
+
+    let mut applied = 0u64;
+    let mut requeue_dirty = Vec::new();
+
+    for rel in out.direct_removes {
+        if skip.as_ref().is_some_and(|s| s.contains(&rel)) {
+            requeue_dirty.push(rel);
+            continue;
+        }
+        match cache.absorb_remove(&rel) {
+            Ok(_) => applied += 1,
+            Err(_) => {
+                return CommitPathsOutcome::Done {
+                    applied: Applied::Members(applied),
+                    requeue_dirty,
+                };
+            }
+        }
+    }
+
+    let fast_echo_skip = skip.is_none()
+        && !cache.has_active_unlocked_ops()
+        && !cache.has_collisions()
+        && cache.overlay_scope().is_ok();
+
+    for (rel, read) in out.reads {
+        if skip.as_ref().is_some_and(|s| s.contains(&rel)) {
+            requeue_dirty.push(rel);
+            continue;
+        }
+        match read {
+            OffLockMemberRead::Echo(digest) if fast_echo_skip => {
+                let _ = digest;
+            }
+            OffLockMemberRead::Echo(digest) | OffLockMemberRead::Present(digest) => {
+                if cache.fold_at(&rel) == Ok(fs::resident::ScopeFold::Value(digest)) {
+                    cache.note_concurrent_path(&rel);
+                    continue;
+                }
+                match cache.absorb_leaf(&rel, digest) {
+                    Ok(_) => applied += 1,
+                    Err(_) => {
+                        return CommitPathsOutcome::Done {
+                            applied: Applied::Members(applied),
+                            requeue_dirty,
+                        };
+                    }
+                }
+            }
+            OffLockMemberRead::Absent => match cache.absorb_remove(&rel) {
+                Ok(_) => applied += 1,
+                Err(_) => {
+                    return CommitPathsOutcome::Done {
+                        applied: Applied::Members(applied),
+                        requeue_dirty,
+                    };
+                }
+            },
+        }
+    }
+
+    if let Some(unreadable) = out.unreadable_path {
+        if skip.as_ref().is_some_and(|s| s.contains(&unreadable)) {
+            requeue_dirty.push(unreadable);
+        } else {
+            cache
+                .feed_gen()
+                .note_loss(RescanCause::UnreadableMember.name());
+            return CommitPathsOutcome::Done {
+                applied: Applied::Sweep(RescanCause::UnreadableMember),
+                requeue_dirty,
+            };
+        }
+    }
+
+    CommitPathsOutcome::Done {
+        applied: Applied::Members(applied),
+        requeue_dirty,
+    }
+}
+
+fn verify_commit_config(
+    cache: &mut fs::DomainCache,
+    config_rel: &Path,
+    config_check: &OffLockConfigCheck,
+    diff: &fs::UnlockedApplyDiff,
+    original_paths: &[PathBuf],
+    original_prefixes: &[PathBuf],
+) -> Option<CommitPathsOutcome> {
+    match config_check {
+        OffLockConfigCheck::NotTouched => None,
+        OffLockConfigCheck::Echo { digest, scope } => {
+            let still_echo = cache.fold_at(config_rel)
+                == Ok(fs::resident::ScopeFold::Value(*digest))
+                && cache.overlay_scope().ok() == Some(scope);
+            if !still_echo {
+                if matches!(
+                    diff,
+                    fs::UnlockedApplyDiff::Invalidated {
+                        membership_changed: true
+                    }
+                ) {
+                    return Some(CommitPathsOutcome::Retry {
+                        paths: original_paths.to_vec(),
+                        kept_prefixes: original_prefixes.to_vec(),
+                    });
+                }
+                cache.feed_gen().note_loss(RescanCause::DomainConfig.name());
+                return Some(CommitPathsOutcome::Done {
+                    applied: Applied::Sweep(RescanCause::DomainConfig),
+                    requeue_dirty: Vec::new(),
+                });
+            }
+            cache.note_concurrent_membership();
+            None
+        }
+        OffLockConfigCheck::Mismatch => {
+            if matches!(
+                diff,
+                fs::UnlockedApplyDiff::Invalidated {
+                    membership_changed: true
+                }
+            ) {
+                return Some(CommitPathsOutcome::Retry {
+                    paths: original_paths.to_vec(),
+                    kept_prefixes: original_prefixes.to_vec(),
+                });
+            }
+            cache.feed_gen().note_loss(RescanCause::DomainConfig.name());
+            Some(CommitPathsOutcome::Done {
+                applied: Applied::Sweep(RescanCause::DomainConfig),
+                requeue_dirty: Vec::new(),
+            })
+        }
+    }
+}
+
 /// Drop child prefixes subsumed by an ancestor prefix (input is sorted by
 /// `BTreeSet` iteration order).
-fn dedup_sorted_prefixes(removed_prefixes: Vec<PathBuf>) -> Vec<PathBuf> {
+pub(crate) fn dedup_sorted_prefixes(removed_prefixes: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut kept: Vec<PathBuf> = Vec::with_capacity(removed_prefixes.len());
     for prefix in removed_prefixes {
         if kept.last().is_some_and(|last| prefix.starts_with(last)) {
