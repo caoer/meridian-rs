@@ -890,6 +890,15 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         snapshot: bool,
     },
+    /// § A.11.1 (v3-only, cap `sql_worktree`): the same SQL answered over
+    /// another checkout of the workspace, which the daemon reads and holds
+    /// nothing of.
+    SqlWorktree {
+        /// The checkout's absolute path on this machine.
+        worktree: String,
+        /// The statements, answered in order over one reading of the checkout.
+        queries: Vec<String>,
+    },
     /// v2 §4.7 integrity read: the current workspace root cursor + `seq`.
     /// Bare (both scope fields absent) is the world mint, byte-identical to
     /// v2. Under the `scoped-guards` cap the same tag takes optional `scope`
@@ -1621,6 +1630,18 @@ pub struct SqlCol {
     pub ty: String,
 }
 
+/// One statement's answer in a `sql_worktree` reply (§ A.11.1): § A.11's
+/// cells and error words.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SqlAnswer {
+    pub columns: Vec<SqlCol>,
+    pub rows: Vec<Vec<serde_json::Value>>,
+    pub row_count: u64,
+    /// The engine's SQL error, verbatim. `None` = the rows are the answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// free-text `detail` — the same projection the CLI's `--json` face renders
 /// (`view::walk::color_tone` / `color_reason` / `color_detail`), ONE spelling
 /// across the human line, `--json`, and this wire.
@@ -1786,6 +1807,19 @@ pub enum ResponseBody {
         /// view-DML refusals). `None` = the rows are the answer.
         #[serde(skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+    },
+    /// § A.11.1 the answers over another checkout. Shape-unique in this
+    /// untagged enum: no other body carries `worktree_fingerprint`.
+    SqlWorktree {
+        /// The checkout's fold under its own domain.
+        worktree_fingerprint: String,
+        /// Members added, changed or absent against the workspace's generation.
+        differing: u64,
+        /// The difference passes the op's bound; `answers` is then empty.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        over_limit: bool,
+        /// One per query, in request order.
+        answers: Vec<SqlAnswer>,
     },
     /// § A.13 the lock plane. Shape-unique in this untagged enum: no other
     /// body carries a `pins` key.

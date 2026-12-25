@@ -56,6 +56,7 @@ mod script_op;
 mod server;
 mod sql_compact;
 mod sql_op;
+mod sql_worktree;
 mod state;
 mod succession;
 // Fixture support, never on the production surface: `test-support` is enabled

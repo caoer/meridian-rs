@@ -406,6 +406,16 @@ cached 32-byte fold, a dirty bit, a `last_seq` stamp (§6.3).
   them. The journal survives a memo the feed replaces (§6.4, a re-baseline): what
   the two memos differ in is what the swap absorbed. The
   cost is O(foreign movers since the mark), zero when there are none.
+- **An overlay never outlives a newer write of the same file.** The run plane
+  renames its bytes in its executor and overlays them afterwards
+  (`delta_sink`). Between the two, another process can write the file and a
+  borrow can absorb that leaf, which consumes its event; the overlay then puts
+  the commit's older leaf over it with nothing left pending. So the hold that
+  overlays folds `root_after` and then reads each member it wrote again
+  (`feed::apply`): the chain and the journal keep the commit's leaf, the memo
+  ends on the file's, and the detector tells the newer write in its own frame.
+  A newer domain config is not folded as a leaf: it notes a loss (§6.7).
+  The cost is one read of the page.
 - **Write doors ride the same `DomainCache` the feed patches.** The daemon
   passes the workspace memo (`Registry::write_door_cache_within`) into each wire
   write door — an argument, not a process-wide hook. Single-record writes
@@ -581,9 +591,13 @@ engine-side.
   event on it is no sighting. A non-member-candidate
   path that can hide members and is not enumerated (the new-directory row of
   the rescan ladder below) is a missed-event: `Seen` is then illegal, and the
-  barrier answers unproven at once, without spending the cookie timeout. An
-  enumerated directory create opens no doubt: its children are hints in the
-  dirty set, and the watch covered the directory before the enumeration ran.
+  barrier answers unproven at once, without spending the cookie timeout. So
+  does a barrier already waiting when the feed collapses, whichever caller
+  takes the doubt first: the feed counts its collapses, a take clears the
+  doubt and not the count, and a barrier compares the count it read before it
+  wrote its sentinel. An enumerated directory create opens no doubt: its
+  children are hints in the dirty set, and the watch covered the directory
+  before the enumeration ran.
   On inotify the recursive walk prunes dot-prefixed directories, so
   `.meridian/cookies/` carries its own direct watch, re-armed by the next
   barrier when that directory is removed, renamed or recreated, and after a
@@ -636,7 +650,8 @@ engine-side.
   it holds there. Either way its count moves past a walk still running, whose
   older answer is then refused. The previous
   look spares bytes only: a file is not read again when its stat is equal and
-  its newest stamp was more than 2 s older than the sentinel's then. A directory that
+  its newest stamp was more than 2 s older than the sentinel's then, and the
+  bytes were read from the file that stat names. A directory that
   leaves the set gets one more look, for what changed before its watch armed.
   A directory inside an unwatched one that newly refuses to be listed is a
   missed-event.
@@ -645,9 +660,14 @@ engine-side.
     exchange of two directories names one of them as arrived first and as
     departed after, and an overflow loses the create behind a removal. So the
     disk decides. A watch that is still the kernel's watch on the directory at
-    the path stays, with the records under it. Any other goes, and a directory
+    the path stays, with the records under it. Where a directory above cannot be
+    searched the disk says nothing: the watch stays and the path is unwatched
+    until it can be read. Any other goes, and a directory
     there now is armed and enumerated as a re-armed one, ahead of the events of
-    the same step.
+    the same step. An unmount is a departure too: the kernel drops every watch
+    on the filesystem that left, and the directory it covered is armed. A mount
+    placed over a watched directory raises nothing, so what it brings is served
+    from the next sweep on, and its edits are not heard.
   - *Cost.* One listing per directory and one `stat` per file under the
     unwatched directories, per barrier, plus the bytes of each file that
     changed since the last look or is younger than 2 s. It
@@ -726,13 +746,17 @@ engine-side.
 |---|---|
 | kernel event overflow | mark-all-dirty; the next pass is the full stat sweep (160 ms warm, measured). Losses that arrive before that pass share it. The planes beside the md memo re-check the directories the memo already lists (`base-projection.md` §7). The log line names the source: the kernel's own queue, the helper's loss record, or the dirty set's cap. On inotify the root is then unwatched until it is walked and armed again (the unwatched subtree, above) |
 | an FSEvents event that asks for a scan of one directory (`MustScanSubDirs`, with no dropped flag) | events under it were folded into it, and nothing outside it is in doubt: the directory is a departed prefix and a new one at once, so its cached members are re-verified and its entries enumerated, under the cap and the refusals of the row below. The root itself, a directory above it, or a refusal is the overflow row, and so is the cookie directory or `.meridian` above it: a sentinel's event may be among the folded, and a barrier waiting for it is answered `Unproven` at once instead of at its deadline. A dropped flag is the overflow row whatever the path |
-| a new directory (or other hideable non-member) | a directory create is enumerated (capped): its member candidates enter the dirty set as hints, which also covers a tree that arrived whole (a clone) with no child events, and later children raise their own. The enumeration is complete only if every child lands either before it runs or after the watch covers the directory. FSEvents watches one path-prefix stream with no per-directory arm, so that holds by construction. inotify arms per directory, and upstream notify arms a new directory only after delivering the batch that carries its create, so a child landing between the enumeration and the arm would raise nothing; `vendor/notify` therefore arms a created, moved-in (`MOVED_TO\|ISDIR`), or permission-restored (`IN_ATTRIB\|ISDIR` on an unwatched or incomplete directory, tagged `INOTIFY_REARMED_INFO`) directory's whole subtree before it delivers that batch, continuing across healthy sibling subtrees on per-subdirectory errors and delivering any arm failure on a still-existing directory as a watcher error, which is a missed-event, except a watch refused at the limit: that directory is in the unwatched set (the unwatched subtree, above). On inotify, `MOVED_TO\|ISDIR` and re-armed `IN_ATTRIB\|ISDIR` enumerate the destination subtree up to the cap; a walkable `IN_ATTRIB\|ISDIR` on an already-watched directory passes without collapsing (an unwalkable `chmod 000` or `r--` still collapses and records the directory incomplete); and a directory removal (`Remove(Folder)`) or rename-away (`MOVED_FROM\|ISDIR`, tagged `INOTIFY_DIR_INFO`) records the departed prefix (`removed_prefixes`) so `feed::apply` drops cached members under `DomainCache::members_under(prefix)` without a full sweep (capped at `DIRTY_CAP`, checking `meridian/domain.md` and reading no symlinks). On FSEvents, a directory renamed into the tree still collapses (children carry no events), and a metadata change collapses only when the walk cannot pass through the directory (not listable or not searchable). Any create, rename-in, or re-arm that cannot be listed/searched, contains a hideable symlink, or exceeds the cap collapses too. Every other hideable path marks all dirty under missed-event, and the next pass is the full stat sweep |
+| a new directory (or other hideable non-member) | a directory create is enumerated (capped): its member candidates enter the dirty set as hints, which also covers a tree that arrived whole (a clone) with no child events, and later children raise their own. What the memo and the planes already hold under it is verified again: a sweep or a write door can have read a file there that left before the watch, and nothing told of it. The enumeration is complete only if every child lands either before it runs or after the watch covers the directory. FSEvents watches one path-prefix stream with no per-directory arm, so that holds by construction. inotify arms per directory, and upstream notify arms a new directory only after delivering the batch that carries its create, so a child landing between the enumeration and the arm would raise nothing; `vendor/notify` therefore arms a created, moved-in (`MOVED_TO\|ISDIR`), or permission-restored (`IN_ATTRIB\|ISDIR` on an unwatched or incomplete directory, tagged `INOTIFY_REARMED_INFO`) directory's whole subtree before it delivers that batch, continuing across healthy sibling subtrees on per-subdirectory errors and delivering any arm failure on a still-existing directory as a watcher error, which is a missed-event, except a watch refused at the limit: that directory is in the unwatched set (the unwatched subtree, above). On inotify, `MOVED_TO\|ISDIR` and re-armed `IN_ATTRIB\|ISDIR` enumerate the destination subtree up to the cap; a walkable `IN_ATTRIB\|ISDIR` on an already-watched directory passes without collapsing (an unwalkable `chmod 000` or `r--` still collapses and records the directory incomplete); and a directory removal (`Remove(Folder)`) or rename-away (`MOVED_FROM\|ISDIR`, tagged `INOTIFY_DIR_INFO`) records the departed prefix (`removed_prefixes`) so `feed::apply` drops cached members under `DomainCache::members_under(prefix)` without a full sweep (capped at `DIRTY_CAP`, checking `meridian/domain.md` and reading no symlinks). On FSEvents, a directory renamed into the tree still collapses (children carry no events), and a metadata change collapses only when the walk cannot pass through the directory (not listable or not searchable). Any create, rename-in, or re-arm that cannot be listed/searched, contains a hideable symlink, or exceeds the cap collapses too. Every other hideable path marks all dirty under missed-event, and the next pass is the full stat sweep |
 | a dirty path that cannot be read and is not absent | no digest can be derived; the memo keeps its baseline, so a write door that already took its chain head can still commit, and the next pass is the full stat sweep, which reads the path or refuses naming it |
 | watcher instance change | one labeled re-baseline (1.45 s cold / 160 ms warm, measured) |
 
   The watcher never restarts across a rescan; a rebuilt index commits by swap.
   Self-echo dedupe is a cost saving only: overlay idempotence is the
-  correctness.
+  correctness. Closing a taken sweep-rung doubt (or a failed re-baseline)
+  notes a fresh event loss under the memo lock so no sweep that started before
+  the take can absorb it; the first full sweep started after the take observes
+  every edit that arrived while the doubt was open and absorbs both losses in
+  one pass.
 - **Idle re-check — suspicious-only, no timer.** Re-checks run only on a named
   doubt — a cause in the ladder above, a failed spot check (vouch failure), a
   cookie timeout, an outside edit of the domain config (§6.7) — and may ride a guard-path touch. Zero background
@@ -1921,19 +1945,35 @@ member's bytes per external batch — measured ~1/s under foreign writes.
   what the memo holds, as a write door does: outside edits that keep coming
   delay a frame by a round, never for good.
 - A write door's settle step (`WorkspaceRing::settle`) brings the watch root onto
-  the memo before the commit's bytes land. An outside change of at most 16 movers
+  the memo before the commit's bytes land. It classifies movers in `O(moved)`
+  via `DomainCache::root_moves_plan` (`WatchState::step_moved`) without cloning
+  the full leaf map under the memo lock, falling back to an `O(1)`
+  `LeafSnapshot` materialized off the memo lock only when the watch root is
+  outside the leaf-change log or carries blind entries. An outside change of at
+  most 16 movers
   and 512 KiB, by file metadata and held bodies, is told inline. Any other takes
   its place on the ring without its frame (`RootRing::reserve`): its `seq`, its
   two roots, its movers with both leaves, and the handles of the bodies before
   it. So does one behind a place still open, and one with a file mid-write. The
   watch root is then at the door's head, and the next door compares two roots.
   The next cycle, prime or handover flush mints the open places in order with no
-  lock held (`WorkspaceRing::drain`); a mover whose bytes are gone from disk by
-  then is told without rev or nodes. When the cycle had staged the same change
+  lock held (`WorkspaceRing::drain`; one question below takes a brief flock). A
+  mover whose bytes are gone from disk by then is told without rev or nodes. When the cycle had staged the same change
   before the door numbered it, that frame, its bytes read before the commit,
   goes in. `RootRing::frames_after` serves nothing from an open place on, and
   `RootRing::batches_between` answers `root_unknown` across one. An open place
-  past the ring's 256 is dropped with its history.
+  a subscriber waits for stays past the ring's 256, with what is behind it, up to
+  `OPEN_BOUND`; with nobody waiting it goes with its history. A live subscription
+  behind an evicted place is closed (`WorkspaceRing::frames_for`), and the client
+  resyncs.
+- The armed hooks take each outside change once, also when its frame is minted
+  late. The step's own bytes come first. Where a commit took them, the hooks take
+  the body that commit left, which the watch holds or the next numbered step
+  does, never the disk. Where only an outside hand took them, the step that tells
+  the taking still holds the older body and compares with that. Which of the two
+  it was is asked after the read and under the workspace flock, so no commit is
+  between its rename and its record; that is the one thing the late mint asks
+  for under it, and only when a file was overtaken.
 - Every write door takes `root_before` from the settled chain head: the wire
   write doors (`splice`, `splice_set`, `create`, `remove`, `lock_write`) with no
   observation of their own (`DoorPlane::chain_head`), and the run plane's
