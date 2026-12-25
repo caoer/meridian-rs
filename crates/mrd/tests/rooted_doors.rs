@@ -635,6 +635,59 @@ fn put_writes_into_the_named_root_never_the_decoy() {
     assert_eq!(decoy, DECOY, "the ambient decoy is byte-untouched");
 }
 
+/// § 4.6: the runtime cwd is not a factor for a rooted ref, so the write doors
+/// answer from a folder that lies in no workspace, a refusal included.
+#[test]
+fn the_write_doors_serve_a_named_root_from_outside_any_workspace() {
+    let sb = sandbox();
+    let out_there = sb.home.join("elsewhere");
+    std::fs::create_dir_all(&out_there).expect("mkdir");
+    std::fs::write(sb.sessions.join("old.md"), "# Old\n").expect("old");
+    let ok = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&sb.sessions)
+        .status()
+        .expect("git")
+        .success();
+    assert!(ok, "a pin needs the target's blob id");
+    let edits =
+        r#"[{"target":{"fm_key":"verdict"},"edit":{"put":{"at":"upsert","text":"approve"}}}]"#;
+
+    let ambient = sb.run_warm_stdin(&out_there, &["put", "notes.md", "--force"], edits);
+    let put = sb.run_warm_stdin(&out_there, &["put", "sessions:notes.md", "--force"], edits);
+    let pin = sb.run_warm(
+        &out_there,
+        &["pin", "sessions:only-there.md", "notes.md#Notes/Design"],
+    );
+    let moved = sb.run_warm(&out_there, &["move", "sessions:old.md", "sessions:new.md"]);
+    let script = sb.run_warm_stdin(
+        &out_there,
+        &["script", "--files", "sessions:notes.md"],
+        "x = 1\n",
+    );
+    let gone = sb.run_warm(
+        &out_there,
+        &["rm", "sessions:ghost.md", "--rev", "0000000000000000"],
+    );
+    let unbound = sb.run_warm_stdin(&out_there, &["put", "sessionz:notes.md", "--force"], edits);
+    sb.reap_daemon();
+
+    assert_eq!(code(&ambient), 2, "a bare path has no workspace to land in");
+    assert_eq!(code(&put), 0, "put: {}", stderr(&put));
+    assert_eq!(code(&pin), 0, "pin: {}", stderr(&pin));
+    assert_eq!(code(&moved), 0, "move: {}", stderr(&moved));
+    assert!(sb.sessions.join("new.md").is_file(), "the page moved");
+    for (door, out) in [("script", &script), ("rm", &gone)] {
+        assert!(
+            !stderr(out).contains("cannot resolve workspace"),
+            "{door} answers for the named root: {}",
+            stderr(out)
+        );
+    }
+    assert_eq!(code(&unbound), 1, "an unbound root is an address refusal");
+    assert_unbound_refusal(&unbound, "put");
+}
+
 #[test]
 fn put_unbound_root_refuses_and_writes_nothing() {
     let sb = sandbox();

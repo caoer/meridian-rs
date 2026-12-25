@@ -263,8 +263,8 @@ fn the_human_face_prints_one_line_per_middleware_intent() {
 }
 
 /// **The card's gate, control half.** A workspace with no armed hooks prints
-/// exactly what it always did: the commit line and the fingerprint, no fired
-/// line, nothing else.
+/// the commit line, the fingerprint and the note on what that token covers: no
+/// fired line, nothing else.
 #[test]
 fn a_no_hook_workspace_output_is_unchanged() {
     let s = sandbox();
@@ -272,12 +272,17 @@ fn a_no_hook_workspace_output_is_unchanged() {
     let lines: Vec<&str> = stdout.lines().collect();
     assert_eq!(
         lines.len(),
-        2,
-        "the unarmed face is exactly two lines: {stdout}"
+        3,
+        "the unarmed face is exactly three lines: {stdout}"
     );
     assert_eq!(lines[0], "committed tasks/card.md (1 edit(s))");
     assert!(
         lines[1].starts_with("  fingerprint: "),
         "the fingerprint line is unchanged: {stdout}"
+    );
+    assert!(
+        lines[2].contains("without --scope")
+            && lines[2].contains("`mrd fingerprint tasks/card.md`"),
+        "the note says what the token covers: {stdout}"
     );
 }

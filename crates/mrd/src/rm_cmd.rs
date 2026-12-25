@@ -36,12 +36,6 @@ use crate::{Fail, Format, current_dir, engine, write_ipc};
 pub(crate) fn dispatch(args: &[String]) -> Result<(), Fail> {
     let mut parsed = Rm::parse(args)?;
     let cwd = current_dir()?;
-    let resolved = crate::resolve::resolve_runtime(workspace::Base::Cwd(&cwd)).map_err(|e| {
-        Fail::tool(format!(
-            "cannot resolve workspace for {}: {e}",
-            cwd.display()
-        ))
-    })?;
     // The rooted lane on the REMOVE TARGET (§4.1 colon law, 2026-08-18
     // rooted-refs-everywhere): a head-colon PAGE names a page of the NAMED
     // root, so the remove dials the daemon with THAT workspace at the hello
@@ -59,13 +53,13 @@ pub(crate) fn dispatch(args: &[String]) -> Result<(), Fail> {
             parsed.path = rel;
             rooted.workspace
         }
-        Ok(None) => resolved.workspace,
+        Ok(None) => crate::ambient_workspace(&cwd)?,
         // The refusal frames with the workspace the caller stands in — no
         // target workspace exists to name.
         Err(error) => {
             return Err(engine::json_refusal(
                 parsed.format,
-                &resolved.workspace,
+                &crate::ambient_or(&cwd),
                 &error,
             ));
         }

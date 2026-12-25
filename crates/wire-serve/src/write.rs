@@ -4731,6 +4731,14 @@ fn decide_anchor(
         model::resolve(target_doc, &model::Ref::Anchor(slug.clone())),
         Err(model::ResolveError::NotFound)
     ) {
+        if detached_anchor(target_doc, slot).as_deref() == Some(slug.as_str()) {
+            return Err(bad_request(format!(
+                "\"{selector}\" in {file} has its ^{slug} line after a blank line, so the id \
+                 marks no heading and the pin cannot use it. Nothing was written. Fix: delete \
+                 the blank line between the heading and ^{slug}, then pin again.",
+                file = target.0
+            )));
+        }
         return Err(bad_request(format!(
             "the slug id ^{slug} this pin would mint for \"{selector}\" is already \
              taken by another node in {file}, so the mint cannot give this section \
@@ -5027,6 +5035,19 @@ fn anchor_on_line(doc: &model::Document, line_start: usize) -> Option<String> {
     let rest = line.strip_prefix('^')?;
     (!rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
         .then(|| rest.to_string())
+}
+
+/// The id of an own-line anchor that blank lines separate from the heading above
+/// `slot`: written for that heading, attached to none.
+fn detached_anchor(doc: &model::Document, slot: usize) -> Option<String> {
+    let mut at = slot;
+    for line in doc.raw.get(slot..)?.split_inclusive('\n') {
+        if !line.trim().is_empty() {
+            return (at > slot).then(|| anchor_on_line(doc, at)).flatten();
+        }
+        at += line.len();
+    }
+    None
 }
 
 /// The D15 slug: a deterministic block id derived from the target's own heading
@@ -7688,12 +7709,21 @@ fn simulate_armed_edits(
             // The teaching rides the wire, not one face: this refusal has a
             // `message`, and every face prefers it, so a remedy written into
             // the CLI alone would never reach the host doors.
+            let fix = if let SecRef::FmKey { fm_key } = &edit.target {
+                format!(
+                    "Fix: a key's span is its whole line, so the text here is \
+                     `{fm_key}: <value>`; `at:\"upsert\"` takes the value alone, and \
+                     `{{\"remove\":{{}}}}` drops the key."
+                )
+            } else {
+                "Fix: re-supply the identity the slot overwrites — a section heading for \
+                 `at:\"all\"`, a line-final block id for `at:\"end\"` on an anchor; to RETIRE an \
+                 identity, write through the parent's content slot instead of its own."
+                    .to_owned()
+            };
             e.message = Some(format!(
                 "target identity does not survive the edit — \"{}\" does not resolve after this \
-                 batch, so its armed facts are unrepresentable. {} Fix: re-supply the identity \
-                 the slot overwrites — a section heading for `at:\"all\"`, a line-final block id \
-                 for `at:\"end\"` on an anchor; to RETIRE an identity, write through the parent's \
-                 content slot instead of its own.",
+                 batch, so its armed facts are unrepresentable. {} {fix}",
                 target_display(&edit.target),
                 crate::NO_PARTIAL_WRITE_CLAUSE
             ));

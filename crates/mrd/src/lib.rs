@@ -871,6 +871,25 @@ pub(crate) fn current_dir() -> Result<PathBuf, Fail> {
         .map_err(|e| Fail::tool(format!("cannot read the current directory: {e}")))
 }
 
+/// The workspace `cwd` lies in, per the settled resolution ladder: what a door
+/// serves when the caller names no root.
+pub(crate) fn ambient_workspace(cwd: &std::path::Path) -> Result<PathBuf, Fail> {
+    resolve::resolve_runtime(workspace::Base::Cwd(cwd))
+        .map(|resolved| resolved.workspace)
+        .map_err(|e| {
+            Fail::tool(format!(
+                "cannot resolve workspace for {}: {e}",
+                cwd.display()
+            ))
+        })
+}
+
+/// The workspace a refused rooted ref is framed with: the one the caller stands
+/// in, or the bare `cwd` when that is in none.
+pub(crate) fn ambient_or(cwd: &std::path::Path) -> PathBuf {
+    ambient_workspace(cwd).unwrap_or_else(|_| cwd.to_path_buf())
+}
+
 /// The whole help text: the header and its legend, a blank line, then the listing.
 fn usage() -> String {
     format!("{HEADER}\n{LISTING}")
