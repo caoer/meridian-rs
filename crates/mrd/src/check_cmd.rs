@@ -954,11 +954,9 @@ fn assess_scoped(
         };
         if excluded.is_none() {
             parse_scoped_doc(rel, bytes, &mut worktree_in_domain, &mut unserved);
-        } else {
-            if let Ok(text) = String::from_utf8(bytes) {
-                let doc = model::build(text.clone(), syntax::parse(&text));
-                excluded_holders.insert(rel.clone(), std::sync::Arc::new(doc));
-            }
+        } else if let Ok(text) = String::from_utf8(bytes) {
+            let doc = model::build(text.clone(), syntax::parse(&text));
+            excluded_holders.insert(rel.clone(), std::sync::Arc::new(doc));
         }
     }
 
@@ -1055,7 +1053,8 @@ fn assess_scoped(
     let unresolved: Vec<String> = ambient_targets
         .iter()
         .filter(|rel| {
-            !worktree_docs.contains_key(rel) || (staged && !staged_docs.contains_key(rel))
+            !worktree_docs.contains_key(rel.as_str())
+                || (staged && !staged_docs.contains_key(rel.as_str()))
         })
         .cloned()
         .collect();
@@ -1144,7 +1143,7 @@ fn assess_scoped(
         )?;
         let unresolved: Vec<String> = targets
             .iter()
-            .filter(|rel| !docs.contains_key(rel))
+            .filter(|rel| !docs.contains_key(rel.as_str()))
             .cloned()
             .collect();
         if !unresolved.is_empty() {
@@ -1316,33 +1315,33 @@ fn resolution_candidates(
     for target in targets {
         let key = model::link_key(target);
         let qualified = format!("{key}.md");
-        let names = |path: &str| {
+        let answers = |path: &str| {
             if key.contains('/') {
                 model::matches_qualified_path(path, &qualified)
             } else {
                 model::basename_lc(path) == key
             }
         };
-        let on_disk: BTreeSet<&String> = walked.iter().filter(|path| names(path)).collect();
+        let on_disk: BTreeSet<&String> = walked.iter().filter(|path| answers(path)).collect();
         let in_index: BTreeSet<&String> = on_disk
             .iter()
             .copied()
             .filter(|path| !divergence.contains_key(*path))
-            .chain(staged.iter().map(|(path, _)| *path).filter(|p| names(p)))
+            .chain(staged.iter().map(|(path, _)| *path).filter(|p| answers(p)))
             .collect();
         // An alias answers only where no path does, and the two intervals may
         // differ on that.
         if on_disk.is_empty() || in_index.is_empty() {
             alias_keys.insert(key);
         }
-        let named: BTreeSet<String> = on_disk.union(&in_index).copied().cloned().collect();
-        if named.len() > MAX_CANDIDATES_PER_TARGET {
+        let matching: BTreeSet<String> = on_disk.union(&in_index).copied().cloned().collect();
+        if matching.len() > MAX_CANDIDATES_PER_TARGET {
             return Ok(Err(format!(
                 "ambiguous target `{target}` ({} matching pages)",
-                named.len()
+                matching.len()
             )));
         }
-        candidates.extend(named);
+        candidates.extend(matching);
     }
     if !alias_keys.is_empty() {
         let mut aliased = pages_with_alias(&root.0, &walked, &alias_keys)
@@ -1389,10 +1388,11 @@ fn pages_with_alias(
         .map_or(1, usize::from)
         .min(MAX_READERS);
     let part = rels.len().div_ceil(readers).max(1);
+    let scan = &scan;
     std::thread::scope(|scope| {
         let workers: Vec<_> = rels
             .chunks(part)
-            .map(|part| scope.spawn(|| scan(part)))
+            .map(|part| scope.spawn(move || scan(part)))
             .collect();
         let mut found = Vec::new();
         for worker in workers {
@@ -2338,20 +2338,6 @@ mod tests {
             true,
             &["agents/x/x.md".to_string(), String::new()]
         ));
-    }
-
-    #[test]
-    fn icase_tail_matches_whole_segments_only() {
-        assert!(matches_icase_tail("Root.md", "root.md"));
-        assert!(matches_icase_tail(
-            "deep/nested/Target.md",
-            "nested/target.md"
-        ));
-        assert!(!matches_icase_tail(
-            "deep/xnested/Target.md",
-            "nested/target.md"
-        ));
-        assert!(!matches_icase_tail("short.md", "nested/short.md"));
     }
 
     #[test]

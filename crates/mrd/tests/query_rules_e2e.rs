@@ -807,7 +807,11 @@ fn scoped_check_skips_unreadable_paths_outside_the_hash_domain() {
 /// resolves the spelling as the whole check does: over the pages on disk and in
 /// the index, tracked or not, by path and by alias.
 #[test]
+#[allow(clippy::too_many_lines)] // one table of cases, each a whole change
 fn scoped_check_resolves_a_target_like_the_whole_check() {
+    // The case, what happens after the pin is committed, the paths named, and
+    // the exit of the plain check and of the commit gate.
+    type Case<'a> = (&'a str, &'a dyn Fn(&Sandbox), &'a [&'a str], i32, i32);
     const TARGET: &str = "# Target\n\n## Rule\n\nv1\n";
     let rename = |s: &Sandbox, to: &str| {
         let to = s.ws.join(to);
@@ -820,9 +824,6 @@ fn scoped_check_resolves_a_target_like_the_whole_check() {
         assert_ne!(page, respelled, "the lock names zz-target");
         s.write("notes/a.md", &respelled);
     };
-    // The case, what happens after the pin is committed, the paths named, and
-    // the exit of the plain check and of the commit gate.
-    type Case<'a> = (&'a str, &'a dyn Fn(&Sandbox), &'a [&'a str], i32, i32);
     let cases: &[Case<'_>] = &[
         (
             "moved in the index",
