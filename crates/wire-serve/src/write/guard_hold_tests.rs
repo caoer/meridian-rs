@@ -8,9 +8,10 @@ use std::sync::{Arc, Mutex};
 use wire::{Edit, EditShape, ErrorCode, HpathSeg, Path, PutAt, Root, SecRef, SpliceFile};
 
 use super::{
-    CreateArgs, DoorFeed, GUARDED_READS_IN_HOLD, LockWriteArgs, RemoveArgs, ResidentDoor,
-    SpliceArgs, SpliceSetArgs, WriteCache, before_guarded_fallback_read, before_memo_hold,
-    create_with_cache, lock_write_with_cache, remove_with_guard, splice, splice_set_with_cache,
+    CreateArgs, DoorFeed, GUARDED_READS_IN_HOLD, LockWriteArgs, ReferrerCheck, RemoveArgs,
+    RemoveGuardOutcome, ResidentDoor, ResidentRemoveGuard, SpliceArgs, SpliceSetArgs, WriteCache,
+    before_guarded_fallback_read, before_memo_hold, create_with_cache, lock_write_with_cache,
+    remove_with_guard, splice, splice_set_with_cache,
 };
 use crate::guard::{Origin, Premise, PremiseValue};
 
@@ -238,6 +239,124 @@ fn a_remove_keeps_an_edit_saved_while_it_waits_for_the_memo() {
     assert_eq!(text(&root, "area/target.md"), THEIRS);
     let err = result.expect_err("the page moved since the read");
     assert_eq!(err.code, ErrorCode::CasMismatch);
+}
+
+/// Round 3 row 5 (`crates/wire-serve/src/write.rs` `remove_with_guard_until`):
+/// a remove verifies referrers against `root_before`, then waits for
+/// `door.hold`. If another writer adds an inbound link to the target and the
+/// memo absorbs it before the hold is taken (even with `if_root: None`), the
+/// unlink must NOT proceed and strand the link dangling: standalone mode must
+/// refuse `RemoveRefused` and resident mode must return `DriftRetry`, leaving
+/// the target file untouched on disk.
+#[test]
+fn a_remove_does_not_unlink_when_memo_moves_with_new_link_before_hold() {
+    let linked = "# Sibling\n\nsee [[target]] now.\n";
+
+    // 1. Standalone (`check_referrers: None`): re-checks disk referrers and refuses RemoveRefused.
+    {
+        let (_dir, root, cache) = ws();
+        let path = Path("area/target.md".into());
+        let read = crate::load_doc(&root, &path).expect("load");
+        let sibling = root.0.join("area/sibling.md");
+        let hook_cache = Arc::clone(&cache);
+        before_memo_hold(move || {
+            std::fs::write(&sibling, linked).expect("write sibling link");
+            hook_cache
+                .lock()
+                .unwrap()
+                .absorb_leaf(
+                    std::path::Path::new("area/sibling.md"),
+                    model::leaf_digest(linked.as_bytes()),
+                )
+                .expect("absorb sibling link");
+        });
+        let observe = || cache.lock().unwrap().overlay_root();
+        let door = ResidentDoor {
+            cache: &cache,
+            observe: &observe,
+            sql_world: None,
+            feed: None,
+        };
+        let death = RemoveArgs {
+            id: None,
+            path,
+            if_file_rev: Some(wire::NodeRev(read.root.node_rev.0.clone())),
+            actor: None,
+            now: None,
+            if_root: None,
+            dry: false,
+        };
+        let err = remove_with_guard(&root, None, &death, &[], Some(door), None)
+            .expect_err("new inbound link absorbed before hold must refuse remove");
+        assert_eq!(
+            err.code,
+            ErrorCode::RemoveRefused,
+            "standalone remove must refuse RemoveRefused on new referrer, got {err:?}"
+        );
+        assert_eq!(
+            text(&root, "area/target.md"),
+            READ,
+            "target must stay on disk"
+        );
+    }
+
+    // 2. Resident (`check_referrers: Some`): returns DriftRetry without unlinking so remove_op re-checks.
+    {
+        let (_dir, root, cache) = ws();
+        let path = Path("area/target.md".into());
+        let read = crate::load_doc(&root, &path).expect("load");
+        let sibling = root.0.join("area/sibling.md");
+        let hook_cache = Arc::clone(&cache);
+        before_memo_hold(move || {
+            std::fs::write(&sibling, linked).expect("write sibling link");
+            hook_cache
+                .lock()
+                .unwrap()
+                .absorb_leaf(
+                    std::path::Path::new("area/sibling.md"),
+                    model::leaf_digest(linked.as_bytes()),
+                )
+                .expect("absorb sibling link");
+        });
+        let observe = || cache.lock().unwrap().overlay_root();
+        let door = ResidentDoor {
+            cache: &cache,
+            observe: &observe,
+            sql_world: None,
+            feed: None,
+        };
+        let observed_unvouched = || false;
+        let verify = |_root: &fs::WorkspaceRoot,
+                      _cache: &WriteCache,
+                      _root_before: &Root,
+                      _before_doc: &model::Document| {
+            Ok(ReferrerCheck::Ready(Vec::new()))
+        };
+        let guard = ResidentRemoveGuard {
+            observed_unvouched: &observed_unvouched,
+            verify: &verify,
+        };
+        let death = RemoveArgs {
+            id: None,
+            path,
+            if_file_rev: Some(wire::NodeRev(read.root.node_rev.0.clone())),
+            actor: None,
+            now: None,
+            if_root: None,
+            dry: false,
+        };
+        let outcome = remove_with_guard(&root, None, &death, &[], Some(door), Some(&guard))
+            .expect("resident remove returns DriftRetry on memo move before hold");
+        assert!(
+            matches!(outcome, RemoveGuardOutcome::DriftRetry),
+            "resident remove must return DriftRetry when memo moved before hold"
+        );
+        assert_eq!(
+            text(&root, "area/target.md"),
+            READ,
+            "target must stay on disk on DriftRetry"
+        );
+    }
 }
 
 /// A script names every file it read as a guard. They are read before the
