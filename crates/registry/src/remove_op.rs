@@ -807,7 +807,7 @@ mod tests {
         let before_doc = model::build(target_raw.clone(), syntax::parse(&target_raw));
         let check = verify_under_lock(&ws_root, &cache, &ctx, &root_before, &before_doc).unwrap();
         match check {
-            ReferrerCheck::Ready(refs) => assert!(refs.is_empty()),
+            ReferrerCheck::Ready(refs) => assert_eq!(refs, [] as [wire::Referrer; 0]),
             ReferrerCheck::DriftRetry => panic!("unrelated 1-file drift must verify incrementally"),
         }
 
@@ -945,60 +945,60 @@ mod tests {
         assert!(matches!(ok, ResponseBody::Remove { .. }));
 
         // 2. Unordered fallback (`stream_ordered = false`) catches external write.
-        let dir_u = tempfile::tempdir().unwrap();
-        let ws_u_raw = dir_u.path().join("ws");
-        std::fs::create_dir_all(&ws_u_raw).unwrap();
-        let ws_u = workspace::canonicalize(&ws_u_raw).unwrap();
-        write_file(&ws_u, "target.md", "# Target\n");
-        write_file(&ws_u, "other.md", "# Other\n");
-        let reg_u = resident_registry(&dir_u.path().join("home"));
-        reg_u
+        let unordered_dir = tempfile::tempdir().unwrap();
+        let unordered_ws_raw = unordered_dir.path().join("ws");
+        std::fs::create_dir_all(&unordered_ws_raw).unwrap();
+        let unordered_ws = workspace::canonicalize(&unordered_ws_raw).unwrap();
+        write_file(&unordered_ws, "target.md", "# Target\n");
+        write_file(&unordered_ws, "other.md", "# Other\n");
+        let unordered_reg = resident_registry(&unordered_dir.path().join("home"));
+        unordered_reg
             .stream_ordered
             .store(false, std::sync::atomic::Ordering::Relaxed);
-        assert!(!reg_u.has_ordered_live_feed(&ws_u));
+        assert!(!unordered_reg.has_ordered_live_feed(&unordered_ws));
         let injected = Cell::new(false);
-        let err_u = serve_inner(
-            &reg_u,
-            &ws_u,
-            &remove_args("target.md", rev_of(&ws_u, "target.md")),
+        let unordered_err = serve_inner(
+            &unordered_reg,
+            &unordered_ws,
+            &remove_args("target.md", rev_of(&unordered_ws, "target.md")),
             |_, _| {
                 if !injected.replace(true) {
-                    write_file(&ws_u, "other.md", "# Other\n[[target]]\n");
+                    write_file(&unordered_ws, "other.md", "# Other\n[[target]]\n");
                 }
             },
         )
         .expect_err("unordered fallback must catch external write");
-        assert_eq!(err_u.code, ErrorCode::RemoveRefused);
+        assert_eq!(unordered_err.code, ErrorCode::RemoveRefused);
 
         // 3. Ordered live feed whose cookie/vouch keeps collapsing falls back
         //    to `plane.observe()` on the final attempt instead of returning
         //    permanent `WorkspaceBusy` on an idle workspace.
-        let dir_o = tempfile::tempdir().unwrap();
-        let ws_o_raw = dir_o.path().join("ws");
-        std::fs::create_dir_all(&ws_o_raw).unwrap();
-        let ws_o = workspace::canonicalize(&ws_o_raw).unwrap();
-        write_file(&ws_o, "target.md", "# Target\n");
-        let reg_o = resident_registry(&dir_o.path().join("home"));
-        reg_o
+        let ordered_dir = tempfile::tempdir().unwrap();
+        let ordered_ws_raw = ordered_dir.path().join("ws");
+        std::fs::create_dir_all(&ordered_ws_raw).unwrap();
+        let ordered_ws = workspace::canonicalize(&ordered_ws_raw).unwrap();
+        write_file(&ordered_ws, "target.md", "# Target\n");
+        let ordered_reg = resident_registry(&ordered_dir.path().join("home"));
+        ordered_reg
             .stream_ordered
             .store(true, std::sync::atomic::Ordering::Relaxed);
-        reg_o.warm_generation(&ws_o).unwrap();
+        ordered_reg.warm_generation(&ordered_ws).unwrap();
         let attempts_seen = Cell::new(0usize);
-        let ok_o = serve_inner(
-            &reg_o,
-            &ws_o,
-            &remove_args("target.md", rev_of(&ws_o, "target.md")),
+        let ordered_ok = serve_inner(
+            &ordered_reg,
+            &ordered_ws,
+            &remove_args("target.md", rev_of(&ordered_ws, "target.md")),
             |attempt, _| {
                 attempts_seen.set(attempt + 1);
-                if let Some(feed) = reg_o.live_feed(&ws_o) {
+                if let Some(feed) = ordered_reg.live_feed(&ordered_ws) {
                     feed.rescan(crate::feed::RescanCause::Overflow);
                 }
             },
         )
         .expect("final-attempt fallback must succeed when feed stays unvouched");
-        assert!(matches!(ok_o, ResponseBody::Remove { .. }));
-        assert!(!ws_o.join("target.md").exists());
-        if reg_o.has_ordered_live_feed(&ws_o) {
+        assert!(matches!(ordered_ok, ResponseBody::Remove { .. }));
+        assert!(!ordered_ws.join("target.md").exists());
+        if ordered_reg.has_ordered_live_feed(&ordered_ws) {
             assert_eq!(
                 attempts_seen.get(),
                 MAX_REMOVE_ATTEMPTS,
