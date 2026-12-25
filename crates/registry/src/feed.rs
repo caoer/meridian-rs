@@ -1681,6 +1681,18 @@ impl WorkspaceFeed {
         s.rescans.push(cause);
     }
 
+    /// Whether the §6.7 cookie holdoff is currently active (recent barrier
+    /// timeout — barriers answer `Unproven` immediately and fall to the floor).
+    pub(crate) fn in_cookie_holdoff(&self) -> bool {
+        let s = self
+            .sync
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        s.cookie_timeout_at
+            .is_some_and(|at| at.elapsed() < s.cookie_holdoff)
+    }
+
     /// Test seam: rewrite the §6.7 cookie holdoff width.
     #[cfg(test)]
     fn set_cookie_holdoff(&self, width: Duration) {

@@ -496,6 +496,13 @@ impl WorkspaceRing {
         self.state().watch.root().cloned()
     }
 
+    #[cfg(test)]
+    pub(crate) fn lock_cycle_gate_for_test(&self) -> MutexGuard<'_, ()> {
+        self.cycle_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Force a synchronous detection pass before handover commit
     /// (`docs/wire-contract.md` §A.3).
     ///
@@ -516,14 +523,52 @@ impl WorkspaceRing {
         budget: Duration,
     ) -> Result<bool, Box<ErrorBody>> {
         let deadline = Instant::now() + budget;
-        let _flight = self
-            .cycle_gate
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let _flight = loop {
+            match self.cycle_gate.try_lock() {
+                Ok(guard) => break guard,
+                Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if Instant::now() >= deadline {
+                        let mut busy = ErrorBody::new(ErrorCode::WorkspaceBusy);
+                        busy.message = Some(
+                            "watch detect cycle stayed in flight past pre-handover flush deadline"
+                                .to_owned(),
+                        );
+                        return Err(Box::new(busy));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        };
         if self.state().watch.root().is_none() {
             return Ok(false);
         }
         let mut told = self.drain(ws_root, None, false);
+        // When a live ordered feed can vouch (the normal case), bound any
+        // unexpected floor sweep inside `door_observation` to `deadline` so a
+        // handover flush cannot outrun `DRAIN_BOUND` while callers are held.
+        // When the feed cannot vouch (failed watcher, unordered stream, or
+        // cookie holdoff), a floor walk is unavoidable: cutting it at 5 s
+        // would make every retry fail, so let that single walk finish.
+        let strict_deadline = registry.feed_can_vouch_now(&ws_root.0);
+        let _watch = strict_deadline.then(|| {
+            fs::caller::watch(move || {
+                (Instant::now() >= deadline).then_some(fs::caller::Gone::Stopping)
+            })
+        });
+        let map_obs_err = |e: std::io::Error| {
+            if strict_deadline
+                && (e.kind() == std::io::ErrorKind::ConnectionAborted || Instant::now() >= deadline)
+            {
+                let mut busy = ErrorBody::new(ErrorCode::WorkspaceBusy);
+                busy.message = Some(format!(
+                    "pre-handover flush observation exceeded deadline: {e}"
+                ));
+                Box::new(busy)
+            } else {
+                io_error_body(&e)
+            }
+        };
         let cache = registry.domain_cache(&ws_root.0);
         let rem = || {
             deadline
@@ -532,7 +577,12 @@ impl WorkspaceRing {
         };
         registry
             .door_observation(&ws_root.0, &cache, rem())
-            .map_err(|e| io_error_body(&e))?;
+            .map_err(map_obs_err)?;
+        if strict_deadline && Instant::now() >= deadline {
+            let mut busy = ErrorBody::new(ErrorCode::WorkspaceBusy);
+            busy.message = Some("pre-handover flush exceeded deadline".to_owned());
+            return Err(Box::new(busy));
+        }
         if !self.has_untold() && self.baseline_at_memo(&cache)? {
             self.state().last_detect = Some(Instant::now());
             return Ok(told);
@@ -553,9 +603,12 @@ impl WorkspaceRing {
         // A door may have numbered another change before this flock hold.
         told |= self.drain(ws_root, None, true);
         for _ in 0..3 {
+            if strict_deadline && Instant::now() >= deadline {
+                break;
+            }
             registry
                 .door_observation(&ws_root.0, &cache, rem())
-                .map_err(|e| io_error_body(&e))?;
+                .map_err(map_obs_err)?;
             let seen = memo_observation(&cache)?;
             told |= self.reconcile_seen(ws_root, &seen)?;
             if self.state().watch.root() == Some(&seen.root) {
@@ -563,6 +616,9 @@ impl WorkspaceRing {
                 let mut state = self.state();
                 state.last_detect = Some(now);
                 state.last_floor = Some(now);
+                if strict_deadline && now >= deadline {
+                    break;
+                }
                 return Ok(told);
             }
             if Instant::now() >= deadline {
@@ -1760,6 +1816,12 @@ impl<'a> DoorPlane<'a> {
     /// # Errors
     /// [`WorkspaceRing::settle`]'s refusal.
     pub(crate) fn observe(&self) -> std::io::Result<model::MerkleRoot> {
+        if self.registry.is_stopping() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "registry daemon is stopping",
+            ));
+        }
         let probe = timing::op::phase("door.vouched");
         if self
             .registry
@@ -1795,6 +1857,12 @@ impl<'a> DoorPlane<'a> {
     /// `WouldBlock` when the memo lock stayed held for the door's budget, or
     /// an I/O failure seeding a cold baseline.
     pub(crate) fn chain_head(&self) -> std::io::Result<model::MerkleRoot> {
+        if self.registry.is_stopping() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "registry daemon is stopping",
+            ));
+        }
         let phase = timing::op::phase("write.head");
         #[cfg(test)]
         park(&self.ring.pause_after_door_observation);
