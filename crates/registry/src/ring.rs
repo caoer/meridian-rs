@@ -30,9 +30,7 @@
 //! cycles off the flock so writers are not spuriously `workspace_busy`.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-#[cfg(test)]
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
