@@ -1571,7 +1571,7 @@ fn settle_after_overlapped_commit_chain_root_stays_o_moved_and_matches_full_diff
         let registry = crate::in_process_registry(&config).unwrap();
         registry.register(&root.0);
 
-        let ring = WorkspaceRing::new(&root);
+        let ring = Arc::new(WorkspaceRing::new(&root));
         let _sub = ring.subscribe();
         let _ = ring.prime(&root, &registry).unwrap();
         let cache = registry.write_door_cache(&root.0);
@@ -1599,6 +1599,7 @@ fn settle_after_overlapped_commit_chain_root_stays_o_moved_and_matches_full_diff
             cache: &cache,
             observe: &observe,
             sql_world: None,
+            feed: None,
         };
         wire_serve::write::splice(
             &root,
