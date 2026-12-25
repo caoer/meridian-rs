@@ -175,8 +175,8 @@ pedantic = { level = "warn", priority = -1 }
 # cells as events (merkle-spec §6.4); fork-only, no upstream PR.
 pulldown-cmark = { git = "https://github.com/caoer/pulldown-cmark", rev = "164b2da10fed73f18e97910bb0f3477c50a92f50" }
 # notify 8.2.2 as published on crates.io (upstream 603674a8), vendored with
-# nine changes to its inotify backend, each marked by a `meridian-rs patch`
-# comment.
+# the changes below to its inotify and FSEvents backends, each marked by a
+# `meridian-rs patch` comment.
 # 1. It no longer arms IN_OPEN (`add_single_watch`). Upstream arms it on every
 #    directory watch and has no mask knob, so every file read and directory
 #    listing in a workspace took a kernel queue slot the feed then discarded,
@@ -251,8 +251,14 @@ pulldown-cmark = { git = "https://github.com/caoer/pulldown-cmark", rev = "164b2
 #    descriptor.
 # 12. A `MOVED_FROM`/`DELETE` drops the path's watch only when the disk no
 #    longer holds the directory that watch is on (`rewatch_departed`); a
-#    directory there without one is armed again (merkle-spec §6.4, the
-#    unwatched subtree).
+#    directory there without one is armed again. An `IN_UNMOUNT`, which
+#    upstream drops, goes the same way (merkle-spec §6.4, the unwatched
+#    subtree).
+# 13. Its FSEvents backend delivers a rescan reported on a directory above a
+#    watched path (`fsevent_filter::reaches`, called by `callback_impl`).
+#    Upstream drops it with every other event outside the watch, so a loss the
+#    kernel folds onto an ancestor was never told (merkle-spec §6.4, the
+#    `MustScanSubDirs` row).
 # `diff -r` against the crates.io source shows these hunks alone.
 notify = { path = "vendor/notify" }
 # Tag `meridian-v1.20000.1-1`: duckdb-rs v1.20000.1 (upstream db918f65) plus one

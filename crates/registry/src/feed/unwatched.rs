@@ -43,6 +43,9 @@ pub(super) struct Set {
     /// The looks no memo has been compared with yet
     /// ([`WorkspaceFeed::enter_unlisted`]).
     looked: BTreeMap<PathBuf, Arc<Listing>>,
+    /// The look behind each prefix the exclusion plane still owes a check
+    /// ([`FeedState::add_listed`]).
+    listed: BTreeMap<PathBuf, Arc<Listing>>,
 }
 
 impl Set {
@@ -130,7 +133,8 @@ struct Listing {
 #[derive(Debug)]
 struct File {
     key: fs::StatKey,
-    /// An equal key at the next look proves equal bytes.
+    /// An equal key at the next look proves equal bytes: the file is old
+    /// enough, and `leaf` was read from the file `key` names.
     settled: bool,
     /// Neither a symlink nor a special file.
     regular: bool,
@@ -321,7 +325,7 @@ impl FeedState {
     /// which also moves its count past a walk still running: that walk may
     /// have read the directory before this look. The memo is compared by
     /// [`WorkspaceFeed::enter_unlisted`].
-    fn enter_look(&mut self, rel: &Path, before: Option<&Listing>, now: &Listing) {
+    fn enter_look(&mut self, rel: &Path, before: Option<&Listing>, now: &Arc<Listing>) {
         let quiet = before.is_some_and(|before| before.same_for_planes(now));
         if !(quiet
             && self
@@ -343,20 +347,49 @@ impl FeedState {
                 .confirm(|domain, held| now.is_held_by_index(rel, domain, held)))
         {
             self.exclusion.mark_removed_prefix(rel);
-            for file in now.files.keys() {
-                let known = self.exclusion.kept.as_ref().is_some_and(|kept| {
-                    kept.value.contains_path(file) || kept.domain.exclusion(file).is_none()
-                });
-                if !known {
-                    self.exclusion.mark_dirty(file);
-                }
-            }
+            let listed = &mut self.unwatched.listed;
+            listed.insert(rel.to_owned(), Arc::clone(now));
         }
         let shut = now.shut.iter();
         self.enter_shut(
             rel,
             shut.filter(|dir| before.is_none_or(|before| !before.shut.contains(*dir))),
         );
+    }
+
+    /// A patch of the exclusion index checks under a removed prefix what the
+    /// index holds there. What a look listed and the index lacks is added here,
+    /// against the index the patch starts from: a walk or a patch that ran
+    /// during the look may have replaced the one kept then.
+    pub(super) fn add_listed(
+        &mut self,
+        domain: &fs::domain::Domain,
+        plan: &mut super::PlanePlan<fs::domain::FallbackIndex>,
+    ) {
+        let owed = &self.exclusion.removed_prefixes;
+        self.unwatched
+            .listed
+            .retain(|rel, _| owed.contains_key(rel));
+        let super::PlanePlan::Patch {
+            base,
+            dirty,
+            removed_prefixes,
+            ..
+        } = plan
+        else {
+            return;
+        };
+        for rel in &*removed_prefixes {
+            let Some(listing) = self.unwatched.listed.get(rel) else {
+                continue;
+            };
+            let files = listing.regular().map(|(file, _)| file);
+            dirty.extend(
+                files
+                    .filter(|file| !base.contains_path(file) && domain.exclusion(file).is_some())
+                    .cloned(),
+            );
+        }
     }
 
     /// A directory inside `rel` that newly refuses to be listed is a doubt
@@ -405,13 +438,13 @@ impl Listing {
                         let known = before
                             .and_then(|before| before.files.get(&child))
                             .filter(|old| old.settled && old.key == key);
-                        let leaf = match known {
-                            Some(old) => old.leaf,
-                            None => Leaf::of(workspace, &child, &meta),
+                        let (leaf, of_key) = match known {
+                            Some(old) => (old.leaf, true),
+                            None => Leaf::of(workspace, &child, &meta, key),
                         };
                         let file = File {
                             key,
-                            settled,
+                            settled: settled && of_key,
                             regular: meta.is_file(),
                             leaf,
                         };
@@ -502,15 +535,25 @@ impl Listing {
 }
 
 impl Leaf {
-    fn of(workspace: &Path, rel: &Path, meta: &std::fs::Metadata) -> Leaf {
+    /// The leaf at `rel`, and whether it is the one of the file `key` names. A
+    /// directory above can be renamed between the stat and the read, and back
+    /// after it: the file's own stamps never tell.
+    fn of(
+        workspace: &Path,
+        rel: &Path,
+        meta: &std::fs::Metadata,
+        key: fs::StatKey,
+    ) -> (Leaf, bool) {
         let read = super::member_candidate(rel) || super::is_base_candidate(rel);
         if !meta.is_file() || !read {
-            return Leaf::None;
+            return (Leaf::None, true);
         }
-        match fs::read_member_nofollow(workspace, rel) {
-            Ok(Some(bytes)) => Leaf::Digest(model::leaf_digest(&bytes)),
-            Ok(None) => Leaf::None,
-            Err(_) => Leaf::Unread,
+        #[cfg(test)]
+        tests::between_stat_and_read(rel);
+        match fs::read_member_keyed(workspace, rel) {
+            Ok(Some((read, bytes))) => (Leaf::Digest(model::leaf_digest(&bytes)), read == key),
+            Ok(None) => (Leaf::None, false),
+            Err(_) => (Leaf::Unread, false),
         }
     }
 }
@@ -526,4 +569,121 @@ fn vanished(e: &std::io::Error) -> bool {
         e.kind(),
         std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::PlanePlan;
+    use super::*;
+    use std::cell::RefCell;
+
+    type Hook = Box<dyn FnMut(&Path)>;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn between_stat_and_read(rel: &Path) {
+        HOOK.with_borrow_mut(|hook| {
+            if let Some(hook) = hook {
+                hook(rel);
+            }
+        });
+    }
+
+    /// The parent is away, or another stands in its place, for the moment
+    /// between a look's stat and its read, and is back after. No stamp of the
+    /// file tells, so the next look must not take over what this one read.
+    #[test]
+    fn a_look_keeps_no_leaf_of_a_file_it_did_not_stat() {
+        for swapped in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let ws = tmp.path().join("ws");
+            for (dir, body) in [("late/d", "own"), ("other", "other")] {
+                std::fs::create_dir_all(ws.join(dir)).unwrap();
+                std::fs::write(ws.join(dir).join("x.md"), body).unwrap();
+            }
+            let (d, away, other) = (ws.join("late/d"), tmp.path().join("away"), ws.join("other"));
+            let hook = {
+                let (d, away, other) = (d.clone(), away.clone(), other.clone());
+                move |_: &Path| {
+                    std::fs::rename(&d, &away).unwrap();
+                    if swapped {
+                        std::fs::rename(&other, &d).unwrap();
+                    }
+                }
+            };
+            HOOK.set(Some(Box::new(hook)));
+            // Every stamp counts as old.
+            let look = |before: Option<&Listing>| {
+                Listing::of(&ws, Path::new("late"), Some(i128::MAX), before)
+            };
+            let first = look(None);
+            HOOK.set(None);
+            if swapped {
+                std::fs::rename(&d, &other).unwrap();
+            }
+            std::fs::rename(&away, &d).unwrap();
+
+            let rel = Path::new("late/d/x.md");
+            let own = Leaf::Digest(model::leaf_digest(b"own"));
+            assert_ne!(first.files[rel].leaf, own, "swapped {swapped}");
+            let second = look(Some(&first));
+            assert_eq!(second.files[rel].leaf, own, "swapped {swapped}");
+            assert!(
+                second.files[rel].settled,
+                "a leaf of the named file is kept"
+            );
+        }
+    }
+
+    /// A walk or a patch that began before a look replaces the index kept at
+    /// the look, and lacks a file the look listed: the next plan names it.
+    #[test]
+    fn a_listed_file_is_checked_against_the_index_that_is_patched() {
+        let old = fs::domain::Domain::default();
+        let new = fs::domain::Domain::from_config("ignore:\n  - \"late/**\"\n");
+        for (name, rules) in [("f.txt", &old), ("f.md", &new)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = fs::WorkspaceRoot(tmp.path().to_owned());
+            let (late, file) = (Path::new("late"), Path::new("late").join(name));
+            let write = || std::fs::write(tmp.path().join(&file), "f").unwrap();
+            std::fs::create_dir(tmp.path().join(late)).unwrap();
+            write();
+            let look = |before: Option<&Arc<Listing>>| {
+                let before = before.map(Arc::as_ref);
+                Arc::new(Listing::of(tmp.path(), late, None, before))
+            };
+            let mut s = FeedState::default();
+            let index = Arc::new(fs::domain::build_fallback_index(&root, &old));
+            s.exclusion.commit_full(0, old.clone(), index, true, 0);
+            let there = look(None);
+
+            // The file is away while one caller patches or walks.
+            std::fs::remove_file(tmp.path().join(&file)).unwrap();
+            let away = look(Some(&there));
+            s.enter_look(late, Some(&there), &away);
+            let plan = s.plan_exclusion(rules);
+            let without = Arc::new(fs::domain::build_fallback_index(&root, rules));
+            write();
+            s.enter_look(late, Some(&away), &look(Some(&away)));
+            match plan {
+                PlanePlan::Patch { epoch, base, .. } => {
+                    let patched = Some((without, true));
+                    s.exclusion
+                        .commit_patch(epoch, rules.clone(), &base, patched);
+                }
+                PlanePlan::FullWalk { epoch } => {
+                    s.exclusion
+                        .commit_full(epoch, rules.clone(), without, true, 0);
+                }
+                PlanePlan::Reuse { .. } => panic!("{name}: a file left"),
+            }
+
+            let PlanePlan::Patch { dirty, .. } = s.plan_exclusion(rules) else {
+                panic!("{name}: the look came after the index");
+            };
+            assert!(dirty.contains(&file), "{name} is on disk: {dirty:?}");
+        }
+    }
 }

@@ -619,6 +619,12 @@ impl EventLoop {
                             );
                             depart_by_event(&path, &event, &self.watches, &mut departed);
                         }
+                        // meridian-rs patch: the filesystem mounted here is
+                        // gone with every watch on it, and nothing else tells:
+                        // the directory it covered is armed (`rewatch`).
+                        if event.mask.contains(EventMask::UNMOUNT) {
+                            depart_by_event(&path, &event, &self.watches, &mut departed);
+                        }
                         if event.mask.contains(EventMask::DELETE_SELF) {
                             let remove_kind = match self.watches.get(&path) {
                                 Some(&(_, _, _, true)) => RemoveKind::Folder,
@@ -808,6 +814,15 @@ impl EventLoop {
     // stays, for no later event would bring it back. Any other goes. Returns
     // whether a directory is there without one.
     fn rewatch_departed(&mut self, path: &Path) -> bool {
+        // Behind a directory that cannot be searched the disk says nothing:
+        // the watch stays, and the path counts as unwatched until it is read.
+        if std::fs::symlink_metadata(path).is_err() && !is_vanished(path) {
+            if armed_by_parent(path, &self.watches, self.skip_dot_dirs) {
+                self.incomplete_watches.insert(path.to_owned());
+                self.sync_incomplete_watch_count();
+            }
+            return false;
+        }
         let there = path.is_dir()
             && (self.follow_links || !Self::reached_through_link(&self.watches, path));
         let owned = self
