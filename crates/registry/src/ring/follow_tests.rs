@@ -1427,7 +1427,7 @@ fn settle_after_single_outside_edit_does_not_enumerate_corpus() {
         // Write door calls WorkspaceRing::settle under flock.
         let before = ring.settle_leaves_touched.load(Ordering::SeqCst);
         let settled_root = ring
-            .settle(&root, &cache, None, None, &Bodies::new(), true)
+            .settle(&root, &cache, None, None, &Bodies::new())
             .unwrap();
         let touched = ring.settle_leaves_touched.load(Ordering::SeqCst) - before;
         let frames = ring.frames_after(0);
@@ -1493,7 +1493,7 @@ fn settle_moved_matches_full_diff_for_adds_edits_removes_echo_and_rescope() {
         }
         world
             .ring
-            .settle(&world.root, &cache, None, None, &Bodies::new(), true)
+            .settle(&world.root, &cache, None, None, &Bodies::new())
             .unwrap();
 
         // 2. Domain config narrowing (drops drafts/*) settled via door.
@@ -1512,7 +1512,7 @@ fn settle_moved_matches_full_diff_for_adds_edits_removes_echo_and_rescope() {
         }
         world
             .ring
-            .settle(&world.root, &cache, None, None, &Bodies::new(), true)
+            .settle(&world.root, &cache, None, None, &Bodies::new())
             .unwrap();
 
         // 3. Door commit after settle.
@@ -1648,7 +1648,7 @@ fn settle_after_overlapped_commit_chain_root_stays_o_moved_and_matches_full_diff
         ring.follow_whole.store(force_whole, Ordering::SeqCst);
         let before = ring.settle_leaves_touched.load(Ordering::SeqCst);
         let settled_root = ring
-            .settle(&root, &cache, None, None, &Bodies::new(), true)
+            .settle(&root, &cache, None, None, &Bodies::new())
             .unwrap();
         let touched = ring.settle_leaves_touched.load(Ordering::SeqCst) - before;
         let frames = ring.frames_after(0);

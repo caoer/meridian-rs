@@ -7,12 +7,16 @@
 //! slot's inline [`model::catalog::LinkBloom`] so non-referring cold bodies
 //! (including non-referring lock holders) are never hydrated.
 //!
-//! Inside `.meridian/write.lock`, vouches live disk currency via the feed's
-//! cookie barrier (`door_observation_vouched` on ordered feeds — releasing the
-//! lock to re-warm outside it if the feed is in doubt or timed out — or
-//! `door_observation` when no ordered feed is present), then verifies that
-//! `root_before` matches `engine.at_fingerprint`. If a small non-domain-config
-//! drift (`<= MAX_DRIFT_FILES`) landed between the unlocked scan and lock
+//! Before `.meridian/write.lock`, resolves the published `(ring, memo)` pair
+//! (seeding a cold memo unlocked via `write_door_pair`). On an unordered feed
+//! or on the final attempt, runs the full tree observation unlocked
+//! (`DoorPlane::refreshed`) ahead of the lock. Inside `.meridian/write.lock`,
+//! runs only a bounded vouched observation (`door_observation_vouched`, never
+//! a whole-tree walk) — on non-final attempts releasing the lock to re-warm
+//! outside it (`DriftRetry`) if the vouch misses on an ordered feed or a feed
+//! loss lands before the lock — then verifies that `root_before` matches
+//! `engine.at_fingerprint`. If a small non-domain-config drift
+//! (`<= MAX_DRIFT_FILES`) landed between the unlocked scan and lock
 //! acquisition and no drifted file collides with the target's basename or
 //! aliases (including slash-bearing qualified aliases), incrementally checks
 //! only the drifted files under the lock. Otherwise releases
@@ -101,16 +105,32 @@ fn serve_inner(
         before_lock(attempt, &engine);
 
         let (ring, cache) = write_door_pair(registry, ws, DOOR_COOKIE_TIMEOUT)?;
+        let final_attempt = attempt + 1 == MAX_REMOVE_ATTEMPTS;
+        let vouching = !final_attempt && registry.has_ordered_live_feed(ws);
         let plane = crate::ring::DoorPlane::published(registry, &ws_root, &ring, &cache);
-        if args.if_root.is_some() {
+        if vouching {
+            if args.if_root.is_some() {
+                plane
+                    .follow_feed()
+                    .map_err(|e| wire_serve::write::door_memo_refusal(&e))?;
+            }
+        } else {
             plane
-                .follow_feed()
+                .refreshed()
                 .map_err(|e| wire_serve::write::door_memo_refusal(&e))?;
         }
         let unvouched = Cell::new(false);
-        let final_attempt = attempt + 1 == MAX_REMOVE_ATTEMPTS;
-        let observe =
-            || observe_for_remove(registry, ws, &cache, &plane, &unvouched, final_attempt);
+        let observe = || {
+            observe_for_remove(
+                registry,
+                ws,
+                &cache,
+                &plane,
+                &unvouched,
+                vouching,
+                final_attempt,
+            )
+        };
         let observed_unvouched = || unvouched.get();
         let verify = |root: &fs::WorkspaceRoot,
                       door_cache: &WriteCache,
@@ -154,43 +174,53 @@ fn serve_inner(
 }
 
 /// Flock-held currency observation for `Op::Remove`:
-/// - On an ordered live feed (`inotify` / `FSEvents` helper) on non-final
-///   attempts, vouch via [`Registry::door_observation_vouched`] capped at
-///   [`crate::ring::DETECT_CADENCE`] (cookie barrier + `apply_pending`, no
-///   full-corpus floor walk under `.meridian/write.lock`). If the feed is in
-///   doubt or timed out, mark `unvouched = true` and return immediately
-///   WITHOUT calling `plane.chain_head()` so `remove_with_guard` drops
-///   `.meridian/write.lock` at once (`DriftRetry`) and re-warms outside it.
-/// - Without an ordered live feed — or on `final_attempt` so standing
-///   unvouchable states (`COOKIE_HOLDOFF`, `Calibration::Unavailable`, blocked
-///   `.meridian/cookies`) never brick `Op::Remove` — run [`Registry::door_observation`]
-///   and then [`DoorPlane::chain_head`] so unordered streams still catch external
-///   links before deletion.
+/// - Always runs a bounded [`Registry::door_observation_vouched`] capped at
+///   [`crate::ring::DETECT_CADENCE`] under `.meridian/write.lock` (cookie
+///   barrier + `apply_pending`, never a full-corpus floor walk under the lock).
+/// - When `vouching` (ordered live feed, non-final attempt): if the vouch
+///   misses, mark `unvouched = true` and return immediately WITHOUT calling
+///   `plane.chain_head()` so `remove_with_guard` drops `.meridian/write.lock`
+///   at once (`DriftRetry`) and re-warms outside it.
+/// - When `!vouching` (unordered/failed feed, or `final_attempt` so standing
+///   unvouchable states like `COOKIE_HOLDOFF`, `Calibration::Unavailable`, or
+///   blocked `.meridian/cookies` never brick `Op::Remove`): the whole tree was
+///   observed before the flock ([`DoorPlane::refreshed`]). Under the flock,
+///   `door_observation_vouched` still keeps the bounded cookie barrier on
+///   `final_attempt` of a healthy ordered feed, and [`DoorPlane::chain_head`]
+///   settles what the feed delivered since (never walking under the lock). On
+///   non-final `!vouching` attempts, a `WouldBlock` feed-loss refusal maps to
+///   `DriftRetry` rather than aborting attempt 0 as `WorkspaceBusy`. Degraded
+///   window: on `FeedSlot::Failed` or unordered streams where no in-flock
+///   cookie barrier exists, an external link written outside the daemon
+///   between `DoorPlane::refreshed` and lock acquisition is not re-walked
+///   under `.meridian/write.lock`.
 fn observe_for_remove(
     registry: &Registry,
     ws: &Path,
     cache: &std::sync::Arc<std::sync::Mutex<fs::DomainCache>>,
     plane: &crate::ring::DoorPlane<'_>,
     unvouched: &Cell<bool>,
+    vouching: bool,
     final_attempt: bool,
 ) -> std::io::Result<model::MerkleRoot> {
     plane.require_published_pair()?;
-    let use_vouched = !final_attempt && registry.has_ordered_live_feed(ws);
-    if use_vouched {
-        if registry
-            .door_observation_vouched(ws, cache, crate::ring::DETECT_CADENCE)
-            .is_some()
-        {
+    let vouched = registry
+        .door_observation_vouched(ws, cache, crate::ring::DETECT_CADENCE)
+        .is_some();
+    if vouching && !vouched {
+        unvouched.set(true);
+        return Ok(model::MerkleRoot(String::new()));
+    }
+    match plane.chain_head() {
+        Ok(head) => {
             unvouched.set(false);
-            plane.chain_head()
-        } else {
+            Ok(head)
+        }
+        Err(e) if !final_attempt && e.kind() == std::io::ErrorKind::WouldBlock => {
             unvouched.set(true);
             Ok(model::MerkleRoot(String::new()))
         }
-    } else {
-        unvouched.set(false);
-        registry.door_observation(ws, cache, DOOR_COOKIE_TIMEOUT)?;
-        plane.chain_head()
+        Err(e) => Err(e),
     }
 }
 
@@ -727,6 +757,94 @@ mod tests {
         .expect_err("widening domain config admits drafts/ref.md -> must refuse");
         assert_eq!(err.code, ErrorCode::RemoveRefused);
         assert!(ws.join("target.md").exists());
+    }
+
+    /// Merkle-spec §6.8: without a vouch the tree is walked before the flock,
+    /// and the step under it only settles what the feed delivered since. A
+    /// link that lands in between is still in the head it answers.
+    #[test]
+    fn an_unvouched_remove_walks_the_tree_before_the_flock_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws_raw = dir.path().join("ws");
+        std::fs::create_dir_all(&ws_raw).unwrap();
+        let ws = workspace::canonicalize(&ws_raw).unwrap();
+        write_file(&ws, "target.md", "# Target\n");
+        write_file(&ws, "other.md", "# Other\n");
+        let registry = resident_registry(&dir.path().join("home"));
+        registry.warm_generation(&ws).unwrap();
+        // No barrier can vouch: the sentinels' directory is a file.
+        let _ = std::fs::remove_dir_all(ws.join(crate::feed::COOKIE_DIR));
+        write_file(&ws, crate::feed::COOKIE_DIR, "");
+
+        let ws_root = fs::WorkspaceRoot(ws.clone());
+        let ring = registry.ring(&ws);
+        let cache = write_door_memo(&registry, &ws, DOOR_COOKIE_TIMEOUT).unwrap();
+        let sweeps = || cache.lock().unwrap().sweeps();
+        let before = sweeps();
+        let plane = crate::ring::DoorPlane::new(&registry, &ws_root, &ring, &cache);
+        plane.refreshed().unwrap();
+        let walked = sweeps();
+        assert_eq!(walked, before + 1);
+
+        write_file(&ws, "other.md", "# Other\nNow cites [[target]].\n");
+        registry.note_dirty(&ws, &[PathBuf::from("other.md")]);
+        let head = observe_for_remove(
+            &registry,
+            &ws,
+            &cache,
+            &plane,
+            &Cell::new(false),
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(sweeps(), walked, "no walk under the flock");
+        assert_eq!(head.0, fs::domain_snapshot(&ws_root).unwrap().1.0);
+
+        let args = remove_args("target.md", rev_of(&ws, "target.md"));
+        let err = serve(&registry, &ws, &args).expect_err("the new link holds the target");
+        assert_eq!(err.code, ErrorCode::RemoveRefused);
+    }
+
+    /// On `final_attempt` (`vouching = false`) of a healthy ordered feed,
+    /// `observe_for_remove` still runs the bounded in-flock cookie barrier
+    /// (`door_observation_vouched`) without walking the tree, catching an
+    /// external link added after `plane.refreshed()` without manual `note_dirty`.
+    #[test]
+    fn final_attempt_on_ordered_feed_still_runs_vouched_barrier_under_flock() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws_raw = dir.path().join("ws");
+        std::fs::create_dir_all(&ws_raw).unwrap();
+        let ws = workspace::canonicalize(&ws_raw).unwrap();
+        write_file(&ws, "target.md", "# Target\n");
+        write_file(&ws, "other.md", "# Other\n");
+        let registry = resident_registry(&dir.path().join("home"));
+        registry.warm_generation(&ws).unwrap();
+        assert!(registry.has_ordered_live_feed(&ws));
+
+        let ws_root = fs::WorkspaceRoot(ws.clone());
+        let (ring, cache) = write_door_pair(&registry, &ws, DOOR_COOKIE_TIMEOUT).unwrap();
+        let plane = crate::ring::DoorPlane::published(&registry, &ws_root, &ring, &cache);
+        plane.refreshed().unwrap();
+        let feed = registry.live_feed(&ws).unwrap();
+        let cookies_before = feed.cookie_written();
+        let sweeps_before = cache.lock().unwrap().sweeps();
+
+        write_file(&ws, "other.md", "# Other\nNow cites [[target]].\n");
+        let unvouched = Cell::new(false);
+        let head =
+            observe_for_remove(&registry, &ws, &cache, &plane, &unvouched, false, true).unwrap();
+        assert!(!unvouched.get());
+        assert!(
+            feed.cookie_written() > cookies_before,
+            "final_attempt on an ordered feed must still run a bounded cookie barrier under the flock"
+        );
+        assert_eq!(
+            cache.lock().unwrap().sweeps(),
+            sweeps_before,
+            "no full-tree walk under the flock"
+        );
+        assert_eq!(head.0, fs::domain_snapshot(&ws_root).unwrap().1.0);
     }
 
     #[test]
