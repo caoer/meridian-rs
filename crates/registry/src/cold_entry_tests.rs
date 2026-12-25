@@ -417,7 +417,7 @@ fn a_failed_start_arms_nothing_on_a_later_entry() {
     });
     assert!(arrived.try_recv().is_err(), "no watcher arm was attempted");
     assert!(
-        matches!(reg.feeds.lock().unwrap().get(a), Some(FeedSlot::Failed)),
+        matches!(reg.feeds.lock().unwrap().get(a), Some(FeedSlot::Failed(_))),
         "the failed slot stays sticky"
     );
     assert!(

@@ -3742,16 +3742,24 @@ second copy of a corpus the daemon already holds. Workspace-bound, as § A.10
   a pinned target landing in the same timestamp quantum as the daemon's last
   observation turns its row red on the next `pins` call, on either arm.
 - **The CLI rides this door.** `mrd status` (its lock planes) and `mrd check`
-  — every reading but the two below, `--commit-gate` included — dial the
-  resident daemon and follow the § A.10 ladder: the in-process build serves a workspace no daemon serves
-  and is voiced on stderr; a daemon that accepted the connection is waited on
-  or refuses, and no corpus is built beside it. Two readings stay in-process,
-  because the resident corpus cannot answer them: a staged interval whose
+  — every reading but the ones below, `--commit-gate` and armed query checks
+  included — dial the resident daemon and follow the § A.10 ladder: the
+  in-process build serves a workspace no daemon serves and is voiced on stderr;
+  a daemon that accepted the connection is waited on or refuses, and no corpus
+  is built beside it. When armed queries fire, `mrd check` runs them through
+  the resident daemon's § A.11 `sql` door on its default entry-current lane
+  (refusing any non-entry-current state word, a missing `_meridian_view.base_fold`
+  witness, or an explicit `base_complete: false` reading) when the daemon
+  advertises `sql`. Path-scoped `mrd check [--staged] [--commit-gate] -- PATH…`
+  assesses the named paths' pins in bounded scope without requesting the whole
+  corpus's pin plane, and rides the § A.11 `sql` door for any firing armed
+  queries. Readings that stay in-process: an unscoped staged interval whose
   index bytes diverge from the worktree (the daemon holds worktree bytes), and
-  a `check` in which an armed query fires. Both are decided before any corpus
-  is read: the first from git, the second from the armed artifact and its
-  pages. `mrd status` reads the rows of the holders the hash domain carries;
-  `mrd check` colours every row and asks git about those same holders' blobs.
+  any check on a workspace no daemon serves (or whose daemon lacks the `sql`
+  cap when armed queries fire). Both are decided before any corpus is read: the
+  first from git, the second from the armed artifact and its pages. `mrd status`
+  reads the rows of the holders the hash domain carries; `mrd check` colours
+  every row and asks git about those same holders' blobs.
 
 ```json
 {"id":14,"op":"pins"}
