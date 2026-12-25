@@ -1670,7 +1670,11 @@ impl WorkspaceRing {
         #[cfg(not(test))]
         let force_whole = false;
         let (head, behind) = {
-            let (mut memo, cleanup) = lock_current(ws_root, cache, feed, door_budget(deadline))?;
+            // Declare `_cleanup` before `memo` so even on `?` early return or
+            // unwind, `memo` releases `Mutex<DomainCache>` before `_cleanup` drops.
+            let _cleanup;
+            let mut memo;
+            (memo, _cleanup) = lock_current(ws_root, cache, feed, door_budget(deadline))?;
             let overlay = timing::op::phase("write.head.root");
             let overlay_root = memo.overlay_root();
             overlay.stop();
@@ -1685,7 +1689,7 @@ impl WorkspaceRing {
             memo.mark_overlay_moves();
             let behind = settle_behind(&memo, &head, baseline, force_whole)?;
             drop(memo);
-            drop(cleanup);
+            drop(_cleanup);
             (head, behind)
         };
         match behind {

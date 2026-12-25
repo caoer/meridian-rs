@@ -3064,6 +3064,7 @@ pub(crate) fn commit_rebaseline(
             }
         }
         fs::UnlockedApplyDiff::Invalidated { .. } => {
+            cache.feed_gen().note_loss(cause.name());
             return (
                 Applied::Sweep(cause),
                 ApplyCleanup {
@@ -3093,6 +3094,7 @@ pub(crate) fn abort_rebaseline(cache: &mut fs::DomainCache, snap: fs::UnlockedAp
 pub(crate) struct PreparedPathsApply {
     snap: fs::UnlockedApplySnap,
     has_baseline: bool,
+    sweep_in_flight: bool,
     config_touched: bool,
     config_scope: Option<fs::domain::Scope>,
     config_fold: Option<[u8; 32]>,
@@ -3113,6 +3115,7 @@ pub(crate) fn prepare_paths_apply(
         || kept_prefixes.iter().any(|p| config_rel.starts_with(p));
     let snap = cache.begin_unlocked_apply();
     let has_baseline = cache.overlay_scope().is_ok();
+    let sweep_in_flight = cache.sweep_in_flight();
     let (config_scope, config_fold) = if config_touched {
         let scope = cache.overlay_scope().ok().cloned();
         let fold = match cache.fold_at(config_rel) {
@@ -3131,6 +3134,7 @@ pub(crate) fn prepare_paths_apply(
     PreparedPathsApply {
         snap,
         has_baseline,
+        sweep_in_flight,
         config_touched,
         config_scope,
         config_fold,
@@ -3159,7 +3163,8 @@ enum OffLockMemberRead {
 pub(crate) struct OffLockPathsResult {
     snap: fs::UnlockedApplySnap,
     config_check: OffLockConfigCheck,
-    overflowed_prefixes: bool,
+    prefix_escalation: Option<RescanCause>,
+    enumerated_surviving: bool,
     unreadable_path: Option<PathBuf>,
     direct_removes: Vec<PathBuf>,
     reads: Vec<(PathBuf, OffLockMemberRead)>,
@@ -3177,6 +3182,7 @@ pub(crate) fn read_paths_off_lock(
     let PreparedPathsApply {
         snap,
         has_baseline,
+        sweep_in_flight,
         config_touched,
         config_scope,
         config_fold,
@@ -3194,7 +3200,8 @@ pub(crate) fn read_paths_off_lock(
         return OffLockPathsResult {
             snap,
             config_check,
-            overflowed_prefixes: false,
+            prefix_escalation: None,
+            enumerated_surviving: true,
             unreadable_path: None,
             direct_removes: Vec::new(),
             reads: Vec::new(),
@@ -3207,7 +3214,8 @@ pub(crate) fn read_paths_off_lock(
         return OffLockPathsResult {
             snap,
             config_check,
-            overflowed_prefixes: false,
+            prefix_escalation: None,
+            enumerated_surviving: true,
             unreadable_path: None,
             direct_removes: Vec::new(),
             reads: Vec::new(),
@@ -3216,19 +3224,27 @@ pub(crate) fn read_paths_off_lock(
         };
     }
 
-    let Some((direct_removes, expanded_paths)) =
-        expand_prefixes_off_lock(root, leaves_snapshot.as_ref(), paths, &kept_prefixes)
-    else {
-        return OffLockPathsResult {
-            snap,
-            config_check,
-            overflowed_prefixes: true,
-            unreadable_path: None,
-            direct_removes: Vec::new(),
-            reads: Vec::new(),
-            original_paths,
-            original_prefixes,
-        };
+    let (direct_removes, expanded_paths, enumerated_surviving) = match expand_prefixes_off_lock(
+        root,
+        leaves_snapshot.as_ref(),
+        paths,
+        &kept_prefixes,
+        sweep_in_flight,
+    ) {
+        Ok(expanded) => expanded,
+        Err(cause) => {
+            return OffLockPathsResult {
+                snap,
+                config_check,
+                prefix_escalation: Some(cause),
+                enumerated_surviving: true,
+                unreadable_path: None,
+                direct_removes: Vec::new(),
+                reads: Vec::new(),
+                original_paths,
+                original_prefixes,
+            };
+        }
     };
 
     let mut reads = Vec::with_capacity(expanded_paths.len());
@@ -3254,7 +3270,8 @@ pub(crate) fn read_paths_off_lock(
     OffLockPathsResult {
         snap,
         config_check,
-        overflowed_prefixes: false,
+        prefix_escalation: None,
+        enumerated_surviving,
         unreadable_path,
         direct_removes,
         reads,
@@ -3300,22 +3317,40 @@ fn expand_prefixes_off_lock(
     leaves_snapshot: Option<&fs::LeafSnapshot>,
     paths: Vec<PathBuf>,
     kept_prefixes: &[PathBuf],
-) -> Option<(Vec<PathBuf>, Vec<PathBuf>)> {
+    sweep_in_flight: bool,
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>, bool), RescanCause> {
     if kept_prefixes.is_empty() {
-        return Some((Vec::new(), paths));
+        return Ok((Vec::new(), paths, true));
     }
     let mut direct_removes = Vec::new();
     let mut expanded_total = paths.len();
     let mut surviving = Vec::new();
+    let mut enumerated_surviving = true;
     if let Some(leaves) = leaves_snapshot {
         for prefix in kept_prefixes {
             let remaining = DIRTY_CAP.saturating_sub(expanded_total);
-            let members = leaves.members_under_capped(prefix, remaining)?;
+            let members = leaves
+                .members_under_capped(prefix, remaining)
+                .ok_or(RescanCause::Overflow)?;
             expanded_total = expanded_total.saturating_add(members.len());
-            let absent = matches!(
-                std::fs::symlink_metadata(root.0.join(prefix)),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound
-            );
+            let abs = root.0.join(prefix);
+            let found = std::fs::symlink_metadata(&abs);
+            // A sweep that runs now leaves this directory to this check, so
+            // the check names every file there, those the memo never held too.
+            if found.as_ref().is_ok_and(std::fs::Metadata::is_dir) {
+                if sweep_in_flight {
+                    let entries =
+                        enumerate_new_directory(prefix, &abs).map_err(|_| RescanCause::MissedEvent)?;
+                    expanded_total = expanded_total.saturating_add(entries.md.len());
+                    if expanded_total > DIRTY_CAP {
+                        return Err(RescanCause::Overflow);
+                    }
+                    surviving.extend(entries.md);
+                } else {
+                    enumerated_surviving = false;
+                }
+            }
+            let absent = found.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
             if absent {
                 direct_removes.extend(members);
             } else {
@@ -3324,11 +3359,11 @@ fn expand_prefixes_off_lock(
         }
     }
     if surviving.is_empty() {
-        return Some((direct_removes, paths));
+        return Ok((direct_removes, paths, enumerated_surviving));
     }
     let mut merged: BTreeSet<PathBuf> = paths.into_iter().collect();
     merged.extend(surviving);
-    Some((direct_removes, merged.into_iter().collect()))
+    Ok((direct_removes, merged.into_iter().collect(), enumerated_surviving))
 }
 
 /// Outcome of committing an [`OffLockPathsResult`] under `Mutex<DomainCache>`.
@@ -3395,11 +3430,20 @@ pub(crate) fn commit_paths_apply(
         };
     }
 
-    if out.overflowed_prefixes {
-        cache.feed_gen().note_loss(RescanCause::Overflow.name());
+    if let Some(cause) = out.prefix_escalation {
+        cache.feed_gen().note_loss(cause.name());
         return CommitPathsOutcome::Done {
-            applied: Applied::Sweep(RescanCause::Overflow),
+            applied: Applied::Sweep(cause),
             requeue_dirty: Vec::new(),
+        };
+    }
+
+    // A floor sweep started after prepare while a surviving removed prefix was
+    // present; retry so the off-lock phase enumerates every file in that dir.
+    if !out.enumerated_surviving && cache.sweep_in_flight() {
+        return CommitPathsOutcome::Retry {
+            paths: out.original_paths,
+            kept_prefixes: out.original_prefixes,
         };
     }
 
@@ -3431,6 +3475,12 @@ pub(crate) fn commit_paths_apply(
                 requeue_dirty,
             };
         }
+    }
+
+    // Only a take applied whole speaks for a directory: on every return above,
+    // a sweep that runs now keeps what it read there.
+    for prefix in &out.original_prefixes {
+        cache.note_concurrent_prefix(prefix);
     }
 
     CommitPathsOutcome::Done {
