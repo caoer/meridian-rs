@@ -39,6 +39,9 @@ use crate::ring::{DoorPlane, WorkspaceRing};
 pub(crate) struct RingSink<'a> {
     registry: &'a Registry,
     held: Mutex<Held>,
+    /// Eviction-pin guard held from [`DeltaSink::opening`] under
+    /// `.meridian/write.lock` through [`DeltaSink::committed`] (or drop).
+    pin: Mutex<Option<crate::ring::DoorPin>>,
 }
 
 /// The ring and the memo a run's commits go through.
@@ -60,6 +63,7 @@ impl<'a> RingSink<'a> {
                 ring: registry.ring(ws),
                 cache: None,
             }),
+            pin: Mutex::new(None),
         }
     }
 
@@ -108,16 +112,22 @@ impl<'a> RingSink<'a> {
     ) -> std::io::Result<crate::registry::DoorPair> {
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(cache) = &held.cache
-            && self.registry.is_published_pair(&root.0, &held.ring, cache)
+            && self
+                .registry
+                .pin_published_pair(&root.0, &held.ring, cache)
         {
+            *self.pin.lock().unwrap_or_else(PoisonError::into_inner) =
+                Some(crate::ring::DoorPin::from_pinned(Arc::clone(&held.ring)));
             return Ok((Arc::clone(&held.ring), Arc::clone(cache)));
         }
-        let Some((ring, cache)) = self.registry.published_pair(&root.0) else {
+        let Some((pin, cache)) = self.registry.published_pair_pinned(&root.0) else {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::WouldBlock,
                 "workspace has no published ring/memo pair under write.lock",
             ));
         };
+        let ring = Arc::clone(pin.ring());
+        *self.pin.lock().unwrap_or_else(PoisonError::into_inner) = Some(pin);
         held.ring = Arc::clone(&ring);
         held.cache = Some(Arc::clone(&cache));
         Ok((ring, cache))
@@ -188,6 +198,7 @@ impl DeltaSink for RingSink<'_> {
     }
 
     fn committed(&self, root: &fs::WorkspaceRoot, facts: &CommitFacts<'_>) {
+        let _pin = self.pin.lock().unwrap_or_else(PoisonError::into_inner).take();
         let Held {
             ring,
             cache: Some(cache),
