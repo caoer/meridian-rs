@@ -176,7 +176,6 @@ pub fn project_response(frame: &mut Value) {
                 // Corpus SQL at op grain (§ A.11, the same precedent — no
                 // dotted sql.<field> at birth).
                 caps.push(Value::String("sql".to_string()));
-                caps.push(Value::String("sql.snapshot".to_string()));
                 // The identity edit shape (§ A.6.6), dotted per §3.2's
                 // field-amendment convention. DISCOVERY only — there is no
                 // un-negotiated-use trap to gate against: an engine without
@@ -470,10 +469,15 @@ mod tests {
                 "walk",
                 "pins",
                 "sql",
-                "sql.snapshot",
                 "splice.remove",
                 "scoped-guards"
             ])
+        );
+        assert!(
+            !frame["body"]["caps"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("sql.snapshot"))
         );
     }
 
