@@ -46,19 +46,9 @@ pub(crate) fn serve(
         .warm_generation(ws)
         .map_err(|e| crate::server::warm_err_to_wire(&e))?;
 
-    let root = fs::WorkspaceRoot(worktree.to_path_buf());
-    let reading = timing::op::phase("sql.worktree.read");
-    let difference = Difference::read(&root, &engine, DIFFERENCE_LIMIT)?;
-    reading.stop();
-    if difference.over_limit {
-        return Ok(ResponseBody::SqlWorktree {
-            worktree_fingerprint: difference.fingerprint,
-            differing: difference.differing,
-            over_limit: true,
-            answers: Vec::new(),
-        });
-    }
-
+    // Before the worktree is read, which takes as long as the tree is large: a
+    // sync to `engine` after that would put back a generation another caller
+    // has published since.
     let held = {
         // The append is everyone's and runs to its end, as `sql`'s does.
         let _finish = fs::caller::hold();
@@ -74,33 +64,43 @@ pub(crate) fn serve(
             )
         })?
     };
-    let answers = match held {
-        // The caller is gone, and so is whoever would read the answers.
-        None => Vec::new(),
-        Some(held) => {
-            let projecting = timing::op::phase("sql.worktree.project");
-            let base = fs::base::base_snapshot_under(&root, &difference.domain)
-                .map_err(|e| io_error(format!("cannot walk the base plane: {e}")))?;
-            let mut overlay = difference.lay_over(registry, &engine, &held.read, &root, &base)?;
-            projecting.stop();
-            let querying = timing::op::phase("sql.query");
-            let mut answers = Vec::with_capacity(queries.len());
-            for query in queries {
-                // A statement that moved state past its rollback spends the
-                // overlay; the next one gets a fresh one over the same reading.
-                if overlay.spent() {
-                    overlay = difference.lay_over(registry, &engine, &held.read, &root, &base)?;
-                }
-                answers.push(answer(
-                    overlay
-                        .run_until(query, caller_left)
-                        .map_err(|e| store_error("cannot query the sql cache", e))?,
-                ));
-            }
-            querying.stop();
-            answers
-        }
+    let Some(held) = held else {
+        return Err(io_error("the caller left before the sync".to_owned()));
     };
+
+    let root = fs::WorkspaceRoot(worktree.to_path_buf());
+    let reading = timing::op::phase("sql.worktree.read");
+    let difference = Difference::read(&root, &engine, DIFFERENCE_LIMIT)?;
+    reading.stop();
+    if difference.over_limit {
+        return Ok(ResponseBody::SqlWorktree {
+            worktree_fingerprint: difference.fingerprint,
+            differing: difference.differing,
+            over_limit: true,
+            answers: Vec::new(),
+        });
+    }
+
+    let projecting = timing::op::phase("sql.worktree.project");
+    let base = fs::base::base_snapshot_under(&root, &difference.domain)
+        .map_err(|e| io_error(format!("cannot walk the base plane: {e}")))?;
+    let mut overlay = difference.lay_over(registry, &engine, &held.read, &root, &base)?;
+    projecting.stop();
+    let querying = timing::op::phase("sql.query");
+    let mut answers = Vec::with_capacity(queries.len());
+    for query in queries {
+        // A statement that moved state past its rollback spends the
+        // overlay; the next one gets a fresh one over the same reading.
+        if overlay.spent() {
+            overlay = difference.lay_over(registry, &engine, &held.read, &root, &base)?;
+        }
+        answers.push(answer(
+            overlay
+                .run_until(query, caller_left)
+                .map_err(|e| store_error("cannot query the sql cache", e))?,
+        ));
+    }
+    querying.stop();
     Ok(ResponseBody::SqlWorktree {
         worktree_fingerprint: difference.fingerprint,
         differing: difference.differing,

@@ -1,7 +1,7 @@
 //! Query rules in `mrd check` and `mrd arm --remove` (`docs/armed-plane.md`
 //! § Part A3), driven through the real binary.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use serde_json::Value;
@@ -693,6 +693,21 @@ fn verdicts(answer: &Value) -> Value {
     rules
 }
 
+/// `mrd check --json -- PATHS` in the worktree `wt` of `s`.
+fn worktree_check(s: &Sandbox, wt: &Path, paths: &[&str], daemon_bin: PathBuf) -> Output {
+    common::mrd_command(&s.home, &s.cache_home)
+        .args(["check", "--json", "--"])
+        .args(paths)
+        .current_dir(wt)
+        .env_remove("MERIDIAN_CONFIG")
+        .env_remove("MERIDIAN_WORKSPACE")
+        .env("MERIDIAN_DAEMON_BIN", daemon_bin)
+        .env("MRD_TIMING", "1")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run mrd in the worktree")
+}
+
 /// `mrd check -- PATH…` in a git worktree the daemon does not hold is answered
 /// through the daemon's held checkout (`docs/wire-contract.md` § A.11.1) with
 /// exactly the rows of the in-process build, and the daemon holds nothing more
@@ -700,18 +715,7 @@ fn verdicts(answer: &Value) -> Value {
 #[test]
 fn a_worktree_check_over_the_held_checkout_answers_as_the_in_process_build() {
     let (s, wt) = checkout_and_worktree();
-    let check = |daemon_bin: PathBuf| -> Output {
-        common::mrd_command(&s.home, &s.cache_home)
-            .args(["check", "--json", "--", "notes", "other", "bases"])
-            .current_dir(&wt)
-            .env_remove("MERIDIAN_CONFIG")
-            .env_remove("MERIDIAN_WORKSPACE")
-            .env("MERIDIAN_DAEMON_BIN", daemon_bin)
-            .env("MRD_TIMING", "1")
-            .stdin(std::process::Stdio::null())
-            .output()
-            .expect("run mrd in the worktree")
-    };
+    let check = |daemon_bin| worktree_check(&s, &wt, &["notes", "other", "bases"], daemon_bin);
     let workspaces = || -> Vec<PathBuf> {
         registry::Client::new(common::child_socket_path(&s.home, &s.cache_home))
             .list()
@@ -756,6 +760,79 @@ fn a_worktree_check_over_the_held_checkout_answers_as_the_in_process_build() {
         "rows only the daemon's answer has: {odd:#?}"
     );
     assert_eq!(served_rows, built_rows);
+    assert_eq!(verdicts(&served), verdicts(&built));
+}
+
+/// The stderr line of a worktree check the held checkout did not answer.
+const BUILT_HERE: &str = "its corpus is built in this process";
+
+/// A page of the held checkout that cannot be read is that checkout's fault: the
+/// worktree's check says so in one line and answers from its own files.
+#[cfg(unix)]
+#[test]
+fn a_fault_of_the_held_checkout_does_not_fail_a_worktree_check() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (s, wt) = checkout_and_worktree();
+    let warm = s.run(&["links", "MERIDIAN.md"]);
+    assert_eq!(warm.status.code(), Some(0), "warm: {}", text(&warm));
+    s.write("notes/locked.md", "# locked\n");
+    let locked = s.ws.join("notes/locked.md");
+    let mode = |bits| std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(bits));
+    mode(0o000).expect("chmod 000");
+    let served = worktree_check(&s, &wt, &["notes", "other"], mrd_bin());
+    mode(0o644).expect("chmod 644");
+    common::reap_daemon(&s.home, &s.cache_home);
+    let built = worktree_check(&s, &wt, &["notes", "other"], s.tmp.path().join("none"));
+
+    let stderr = String::from_utf8_lossy(&served.stderr).into_owned();
+    assert_eq!(stderr.matches(BUILT_HERE).count(), 1, "{stderr}");
+    assert_eq!(served.status.code(), built.status.code(), "{stderr}");
+    let json = |out: &Output| serde_json::from_slice::<Value>(&out.stdout).expect("json");
+    assert_eq!(verdicts(&json(&served)), verdicts(&json(&built)));
+}
+
+/// Two pages of the held checkout link one ignored file, one projected before
+/// the file came and one after, so their stored `exclusion` differs. The
+/// worktree has the file, and both of its rows say so.
+#[test]
+fn a_worktree_check_corrects_every_stored_exclusion_of_a_target() {
+    let s = Sandbox::new();
+    git(&s.ws, &["init", "-q"]);
+    git(&s.ws, &["config", "user.email", "test@example.invalid"]);
+    git(&s.ws, &["config", "user.name", "test"]);
+    s.write(".gitignore", "*.csv\n");
+    s.write("notes/first.md", "# first\n\n[[data.csv]]\n");
+    s.query(
+        "exclusions",
+        "SELECT src_path AS path, coalesce(exclusion, 'none') AS detail FROM link \
+         WHERE target_raw = 'data.csv' ORDER BY ALL",
+        "block",
+    );
+    let project = || {
+        let out = s.run(&["sql", "SELECT count(*) FROM link"]);
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    };
+    project();
+    s.write("notes/data.csv", "ignored\n");
+    s.write("notes/second.md", "# second\n\n[[data.csv]]\n");
+    project();
+    git(&s.ws, &["add", "-A"]);
+    git(&s.ws, &["commit", "-q", "-m", "seed"]);
+    let wt = s.tmp.path().join("wt");
+    let wt_arg = wt.to_str().expect("utf8");
+    git(
+        &s.ws,
+        &["worktree", "add", "--quiet", "--detach", wt_arg, "HEAD"],
+    );
+    std::fs::write(wt.join("notes/data.csv"), "ignored\n").expect("write");
+
+    let served = worktree_check(&s, &wt, &["notes"], mrd_bin());
+    common::reap_daemon(&s.home, &s.cache_home);
+    let built = worktree_check(&s, &wt, &["notes"], s.tmp.path().join("none"));
+    assert!(!text(&served).contains(BUILT_HERE), "{}", text(&served));
+    let json = |out: &Output| serde_json::from_slice::<Value>(&out.stdout).expect("json");
+    let (served, built) = (json(&served), json(&built));
+    assert!(!built.to_string().contains("none"), "{built}");
     assert_eq!(verdicts(&served), verdicts(&built));
 }
 

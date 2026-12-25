@@ -3781,7 +3781,9 @@ projection, with only the pages that differ projected again. It exists for
   watch, no engine, no cache. The overlay lives in connection-private temp
   tables and goes with the call; `sql.duckdb` is not written for the worktree.
 - **What it reads**: the bound workspace's entry path (§ A.11) supplies a
-  pinned generation. Then the worktree is walked under its own
+  generation, and the store is synced to it and the read opened on it at once,
+  as `sql` does: a generation another caller publishes while the worktree is
+  read is never put back. Then the worktree is walked under its own
   `meridian/domain.md`, every member is read and hashed, and the leaves are
   compared with the generation's. No stat is trusted.
 - **What it projects again**: every member whose bytes differ or that the
@@ -3815,7 +3817,9 @@ projection, with only the pages that differ projected again. It exists for
 
 A `worktree` that is not an absolute directory path → `bad_path`; an unreadable
 domain or member → `io_error`; the entry path's refusals are § A.11's. A caller
-that leaves ends its statement, as in § A.11.
+that leaves ends its statement, as in § A.11. None of these is a verdict on the
+worktree: the bound workspace's own fault refuses here too, so a caller that can
+build the worktree itself does that on any refusal and sends the op once.
 
 ### A.12 Rooted refs at every page-taking door
 
