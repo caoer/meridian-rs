@@ -1,4 +1,4 @@
-//! Non-refusing writing-desk warning for direct CLI writes (`put`, `new`, `rm`, `move`).
+//! Non-refusing writing-desk warning for direct CLI writes (`put`, `new`, `rm`, `move`, `pin`).
 //!
 //! A workspace may declare an optional writing-desk resolver in its `<workspace>/MERIDIAN.md`
 //! frontmatter:
