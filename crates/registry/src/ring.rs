@@ -2568,6 +2568,7 @@ impl WorkspaceRing {
     /// when the memo holds no observation. No byte has landed.
     fn settle(
         &self,
+        registry: &crate::Registry,
         ws_root: &fs::WorkspaceRoot,
         cache: &Arc<Mutex<fs::DomainCache>>,
         feed: Option<&crate::feed::WorkspaceFeed>,
@@ -2590,7 +2591,8 @@ impl WorkspaceRing {
             // unwind, `memo` releases `Mutex<DomainCache>` before `cleanup` drops.
             let cleanup;
             let mut memo;
-            (memo, cleanup) = lock_current(ws_root, cache, feed, door_budget(deadline))?;
+            (memo, cleanup) =
+                lock_current(registry, ws_root, cache, cache, feed, door_budget(deadline))?;
             // Seeding a memo that holds no observation walks and hashes the
             // tree: [`DoorPlane::seed`] / `door_pair_within` does it before the
             // flock, never here.
@@ -2733,7 +2735,9 @@ enum Follow {
 /// flock, so it refuses. Callers drop the returned [`crate::feed::ApplyCleanup`]
 /// after releasing the [`fs::MemoGuard`].
 fn lock_current<'c>(
+    registry: &crate::Registry,
     ws_root: &fs::WorkspaceRoot,
+    published_cache: &Arc<Mutex<fs::DomainCache>>,
     cache: &'c Mutex<fs::DomainCache>,
     feed: Option<&crate::feed::WorkspaceFeed>,
     budget: Duration,
@@ -2741,8 +2745,28 @@ fn lock_current<'c>(
     fs::MemoGuard<'c, fs::DomainCache>,
     Option<crate::feed::ApplyCleanup>,
 )> {
+    let expected_root_id = registry
+        .check_published_cache_root(&ws_root.0, published_cache)
+        .map_err(|()| {
+            std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "workspace root replaced before memo lock",
+            )
+        })?;
     let Some(feed) = feed else {
         let memo = fs::lock_within(cache, Some(budget))?;
+        #[cfg(unix)]
+        if let Some(expected) = expected_root_id
+            && crate::feed::dir_identity(&ws_root.0).ok() != Some(expected)
+        {
+            drop(memo);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "workspace root replaced while waiting for memo lock",
+            ));
+        }
+        #[cfg(not(unix))]
+        let _ = expected_root_id;
         return Ok((memo, None));
     };
     if feed.detect_root_lost() {
@@ -2757,10 +2781,21 @@ fn lock_current<'c>(
     );
     apply.stop();
     let (memo, _applied, cleanup) = res?;
-    if memo.pending_losses() > 0 {
+    if feed.detect_root_lost() || memo.pending_losses() > 0 {
         drop(memo);
         drop(cleanup);
         return Err(std::io::ErrorKind::WouldBlock.into());
+    }
+    #[cfg(unix)]
+    if let Some(expected) = expected_root_id
+        && crate::feed::dir_identity(&ws_root.0).ok() != Some(expected)
+    {
+        drop(memo);
+        drop(cleanup);
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "workspace root replaced while applying feed",
+        ));
     }
     let deferred = (!cleanup.is_empty()).then_some(cleanup);
     Ok((memo, deferred))
@@ -2899,6 +2934,16 @@ impl<'a> DoorPlane<'a> {
                 self.pinned.store(true, Ordering::Release);
             }
         }
+        if self
+            .registry
+            .check_published_cache_root(&self.ws_root.0, self.cache)
+            .is_err()
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "workspace root replaced before commit",
+            ));
+        }
         Ok(())
     }
 
@@ -2921,7 +2966,11 @@ impl<'a> DoorPlane<'a> {
             Some((published, feed)) if Arc::ptr_eq(&published, self.cache) => feed,
             _ => return Err(std::io::ErrorKind::WouldBlock.into()),
         };
-        if feed.as_ref().is_some_and(|feed| feed.detect_root_lost()) {
+        if self
+            .registry
+            .check_published_cache_root(&self.ws_root.0, self.cache)
+            .is_err()
+        {
             return Err(std::io::ErrorKind::WouldBlock.into());
         }
         *self
@@ -3010,6 +3059,7 @@ impl<'a> DoorPlane<'a> {
         park(&self.ring.pause_after_door_observation);
         let head = timing::op::phase("write.head");
         let settled = self.ring.settle(
+            self.registry,
             self.ws_root,
             self.cache,
             self.followed().as_deref(),
@@ -3040,6 +3090,7 @@ impl<'a> DoorPlane<'a> {
         #[cfg(test)]
         park(&self.ring.pause_after_door_observation);
         let head = self.ring.settle(
+            self.registry,
             self.ws_root,
             self.cache,
             self.followed().as_deref(),
@@ -3102,8 +3153,14 @@ impl wire_serve::write::DoorFeed for DoorPlane<'_> {
         budget: Duration,
     ) -> std::io::Result<fs::MemoGuard<'c, fs::DomainCache>> {
         self.require_published_pair()?;
-        let (memo, cleanup) =
-            lock_current(self.ws_root, cache, self.followed().as_deref(), budget)?;
+        let (memo, cleanup) = lock_current(
+            self.registry,
+            self.ws_root,
+            self.cache,
+            cache,
+            self.followed().as_deref(),
+            budget,
+        )?;
         if let Some(cleanup) = cleanup {
             self.deferred_cleanup
                 .lock()

@@ -589,10 +589,14 @@ engine-side.
   `door_observation` on a private memo has no feed and walks the disk, and a
   guard on the whole tree is refused `workspace_busy` there. Every write door
   and run resolves `(ring, memo)` as one published pair and fills a cold memo
-  before `.meridian/write.lock`, and checks once under the flock that the pair
-  is still published (`is_published_pair`), refusing `workspace_busy` with no
-  cold entry and no corpus walk under the flock if an eviction or idle reap
-  replaced either half meanwhile; `WorkspaceRing::prime` checks the same pair
+  before `.meridian/write.lock`, and checks under the flock that the pair is
+  still published (`is_published_pair`) and that the workspace root `(dev, ino)`
+  has not been replaced on disk (whether under a live feed — guarded or
+  unguarded — or under a failed feed), refusing `workspace_busy` with no cold
+  entry, no memo mutation, and no corpus walk under the flock if an eviction,
+  idle reap, or outside root replacement invalidated either half meanwhile;
+  `RingSink::prepare_pair` falls through to a fresh pair outside the flock on
+  the same condition, and `WorkspaceRing::prime` checks the published pair
   under the flock so a subscribe overlapping an eviction never primes from a
   dropped memo.
 - **The currency barrier (the cookie).** A guard-grade currency question writes
@@ -645,7 +649,12 @@ engine-side.
   a descriptor cannot). A root replaced between arming the root watch and
   arming the cookie watch is caught the same way when the feed starts. The
   feed then collapses as a missed-event once, and every later barrier on it,
-  a waiting one included, answers unproven at once and re-arms nothing. A
+  a waiting one included, answers unproven at once and re-arms nothing. Every
+  vouched observation (`door_observation_as`, `door_observation_probe` /
+  `door_observation_vouched`, and `door_observation_vouched_strict`) checks
+  `detect_root_lost()` after applying pending events and before vouching, so a
+  root replacement whose `DELETE_SELF` was dropped or that landed after a
+  cookie sighting never vouches the dead root. A
   cookie armed inside the replaced root would return through the stream and
   vouch a root whose member events nothing captures. The registry retires
   that feed at the next borrow, with the workspace's memo and checkpoint (the
