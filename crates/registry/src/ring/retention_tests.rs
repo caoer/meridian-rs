@@ -413,8 +413,9 @@ fn a_door_step_on_a_memo_moved_past_its_observation_tells_nothing() {
     let reader_saw = observe(&registry, &root, &cache);
     assert_ne!(door_saw, reader_saw);
 
+    let evidence = ring.capture_follow(&mut cache.lock().unwrap());
     let told = ring
-        .reconcile_observed(&root, &cache, &baseline, &door_saw)
+        .reconcile_observed(&root, evidence, &baseline, &door_saw)
         .unwrap();
     assert!(
         !told && ring.frames_after(0).is_empty(),
