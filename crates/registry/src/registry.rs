@@ -4574,7 +4574,9 @@ impl Registry {
     /// guard currency is trusted, and the memo's cached served fold equals
     /// `at` — all O(1): no cookie, no walk, no stat, no fold. `true` licenses
     /// SKIPPING work that is pure latency (the G11 prewarm sweep; the §4.7
-    /// detect pre-check asks [`Self::vouched_quiet_under`]); it is never what a served answer is stamped with.
+    /// detect pre-check asks [`Self::vouched_quiet_under`]); alone it is never what a served answer is
+    /// stamped with. After a cookie barrier that answered `Seen` on the same
+    /// feed it is the vouched currency pass without the fold (`mw_sql`).
     /// `false` is not a fact about the corpus — it only means "do the real
     /// pass".
     pub(crate) fn vouched_quiet(&self, workspace: &Path, at: &model::MerkleRoot) -> bool {
@@ -6989,6 +6991,28 @@ mod engine_tests {
         fs::write(ws.join("new.base"), "views: []\n").unwrap();
         let rows = crate::test_support::resident_query(&reg, &ws, query).unwrap();
         assert_eq!(rows[0][0].1, policy::SqlValue::Text("new.base".into()));
+    }
+
+    /// The head, the engine and the pin all stand at the fold from before the
+    /// edit until something applies the feed. A rule must not be judged on
+    /// that row.
+    #[test]
+    fn middleware_observes_an_outside_edit_nothing_has_applied() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = registry_in(home.path());
+        let ws = write_ws(home.path(), &[("a.md", "---\nstatus: old\n---\n# A\n")]);
+        let ws = workspace::canonicalize(&ws).unwrap();
+        let query = "SELECT value FROM frontmatter WHERE key = 'status'";
+        crate::sql_op::serve_warm(&reg, &ws, query).unwrap();
+        for status in ["new", "newer"] {
+            fs::write(
+                ws.join("a.md"),
+                format!("---\nstatus: {status}\n---\n# A\n"),
+            )
+            .unwrap();
+            let rows = crate::test_support::resident_query(&reg, &ws, query).unwrap();
+            assert_eq!(rows[0][0].1, policy::SqlValue::Text(status.into()));
+        }
     }
 
     #[test]
