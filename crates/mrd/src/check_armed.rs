@@ -298,7 +298,10 @@ impl PendingQueries {
                 Err(error) => error_rule(row, error),
                 Ok(leg) => {
                     let answer = answers.next().ok_or_else(|| {
-                        Fail::tool("the resident daemon answered fewer queries than it was asked")
+                        Fail::tool(
+                            "the resident daemon answered fewer queries than it was asked"
+                                .to_owned(),
+                        )
                     })?;
                     let result = match parse_sql_rows(answer)? {
                         DaemonSqlBody::QueryError(error) => Err(error),
