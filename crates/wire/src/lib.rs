@@ -886,6 +886,9 @@ pub enum Op {
         /// input silently drops all result sets but the last, so faces
         /// refuse it before the wire.
         query: String,
+        /// Allow committed rows to predate entry during contention.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        snapshot: bool,
     },
     /// v2 §4.7 integrity read: the current workspace root cursor + `seq`.
     /// Bare (both scope fields absent) is the world mint, byte-identical to

@@ -215,7 +215,7 @@ A connection opens with `hello`: the client names the proto it speaks and itself
   "fingerprint":"b3:74162a12ff0b323b52be37359cf5144fcc254ecf8801958402514a763829b5e9"}}
 ```
 
-`caps` is the complete set; no version sniffing. **v2** and **v3** name two served cap sets, never two constitutions: a frozen v2 session keeps its caps byte-identical, and a negotiated v3 session is pushed the additions this document marks v3-only. Shown: the sixteen-cap core; the daemon's base set (`crates/registry/src/server.rs` `CAPS`) adds `splice.fields`, `run.fields`, `run.ambient` — nineteen (v2 spelling identical minus the fingerprint renames). A negotiated v3 session is pushed twenty-five more: `read`, `check_write`, `splice.plan_edits`, `splice.pin`, `pin-cross-root`, `splice.pin.proof`, `splice.pin.retire`, `splice.set`, `splice.fields`, `splice.create_rev`, `create`, `remove`, `mounts`, `mounts.primary`, `mounts.alias`, `hello.identity`, `script`, `run`, `run.mode`, `run.input`, `walk`, `sql`, `pins`, `splice.remove`, `scoped-guards` (§A.3/§A.5/§A.6.6/§A.7/§A.8/§A.10/§A.11/§A.13/§5.4). `wire-serve/src/rev.rs` is the authority; a count here that disagrees is this sentence's defect.
+`caps` is the complete set; no version sniffing. **v2** and **v3** name two served cap sets, never two constitutions: a frozen v2 session keeps its caps byte-identical, and a negotiated v3 session is pushed the additions this document marks v3-only. Shown: the sixteen-cap core; the daemon's base set (`crates/registry/src/server.rs` `CAPS`) adds `splice.fields`, `run.fields`, `run.ambient` — nineteen (v2 spelling identical minus the fingerprint renames). A negotiated v3 session is pushed twenty-six more: `read`, `check_write`, `splice.plan_edits`, `splice.pin`, `pin-cross-root`, `splice.pin.proof`, `splice.pin.retire`, `splice.set`, `splice.fields`, `splice.create_rev`, `create`, `remove`, `mounts`, `mounts.primary`, `mounts.alias`, `hello.identity`, `script`, `run`, `run.mode`, `run.input`, `walk`, `sql`, `sql.snapshot`, `pins`, `splice.remove`, `scoped-guards` (§A.3/§A.5/§A.6.6/§A.7/§A.8/§A.10/§A.11/§A.13/§5.4). `wire-serve/src/rev.rs` is the authority; a count here that disagrees is this sentence's defect.
 
 Field-only amendments are dotted `op.field` strings: `mounts.primary`/`mounts.alias` (the mounts row's primary designation and root alias, §A.5), `splice.fields` (the §A.2.1 middleware passthrough). `pin-cross-root` is a behavior cap on the existing `splice.pin` field (§A.3). `scoped-guards` (a behavior cap, same pattern) covers the whole scoped-premise family: `guards[]` entries' `scope`/`scope_bytes` pairs, the singular `scope` on `splice` (single and set form) and `script`, and the `fingerprint` op's mint arm with its own pair (§4.7, §5.4–§5.7). It is never pushed to a frozen v2 session, and un-negotiated use of any guard-family field refuses `bad_request` at the strict wall. Hello-body `fingerprint` is optional; when present it is the first ambient fingerprint.
 
@@ -3397,13 +3397,24 @@ one borrow; per-row `rev` and `revs_read` carry falsifiability.
   over the view organ.
 - **§10.4 holds**: the daemon alone owns and appends to the cache file; the
   wire carries **results, never a file path**.
-- **Request** `{query}` only (strict field wall): cwd and row bounds are host
+- **Request** `{query, snapshot?: bool}` (strict field wall, v3 cap `sql.snapshot` for the optional field): cwd and row bounds are host
   concerns; faces bound results (the MCP face's `max_rows` + output-file law).
 - **Execution**: one path, no profile split — as the CLI lane runs it,
   spill-bounded, nothing locked or disabled.
 - **Caps**: workspace-bound; v3-only at dispatch, cap `sql` at op grain; v2 →
   `unknown_op`, frozen caps byte-identical.
-- **Serve shape per call**: warm engine snapshot (the mounted roots its
+- **Committed snapshot**. Ordinary `mrd sql` sends `snapshot:true` when advertised.
+  This permits the daemon to skip warming and appending when another caller
+  is rebuilding the workspace or holds its store. The read takes the latest
+  committed positive generation and its fingerprint together from `hist.pin`
+  inside the transaction that supplies the rows. It still samples the ambient
+  corpus after the query. That comparison covers only the ambient fingerprint,
+  so changes to mounts and the base plane can lag even when fingerprints agree.
+  A first caller builds an empty projection inline. A competing snapshot caller
+  with no committed generation gets retryable `workspace_busy`.
+  `--fresh`, requests omitting the field or sending false, and middleware
+  reads require entry currency. Middleware overlays its own pending changes.
+- **Entry path**: warm engine snapshot (the mounted roots its
   wikilinks name: their resident engines, § A.10) → the `.base` walk, reused
   while the event feed vouches that the base plane did not move
   (`base-projection.md` §7) → pin check + delta append
@@ -3412,6 +3423,15 @@ one borrow; per-row `rev` and `revs_read` carry falsifiability.
   the resident memo at the vouched grade (`node-rev-merkle-spec.md` §6.7; the
   leaf-memo stat sweep is the floor on a named miss), so `state` post-dates
   the rows (§10.1).
+- **The prewarm appends too**: when the prewarm sweep rebuilds a workspace
+  whose cache is open, it runs the same delta append from the generation it
+  just built, so the next call's pin check finds the cache current and appends
+  nothing. It opens no cache, and it takes the store mutex only when no call
+  holds it: a call already appending that generation does the work instead.
+  Under the mutex it appends only while its generation is still the
+  registry's current one — a call may already have appended a newer one, and
+  an older append would move the pin back. Latency only — the per-call pin
+  check stays the correctness path.
 - **Projection concurrency**: caller read snapshots can overlap an append.
   The writer checks its required configuration before BEGIN and refuses a
   retired instance; temporary caller setting changes during overlap are the
@@ -3486,7 +3506,7 @@ one borrow; per-row `rev` and `revs_read` carry falsifiability.
   append protocol do not change.
 - **CLI recovery**: a retry-class refusal produces `NO_VIEW` directly, without
   a local full-corpus projection or an automatic retry budget.
-- **Entry currency**: every answered call folds the corpus after the daemon
+- **Entry currency**: every call on the entry path folds the corpus after the daemon
   accepted it and computes its rows at a generation that stands on that fold
   — the one the call's own warm validated or built, held by the call, never
   one read back from shared state afterwards. A mounted root its links
@@ -3511,7 +3531,7 @@ one borrow; per-row `rev` and `revs_read` carry falsifiability.
 |---|---|
 | `as_of_fingerprint` | the projection pin the rows were computed at: the engine's warm corpus fold, verbatim |
 | `live` | post-result currency fingerprint; absent exactly on UNVERIFIED |
-| `state` | `FRESH_AT_SAMPLE` \| `STALE` \| `UNVERIFIED`; UNVERIFIED iff `error` is set. `FRESH_AT_SAMPLE` iff `as_of_fingerprint == live`; `STALE` rows are still current at the call's entry (entry currency, above) |
+| `state` | `FRESH_AT_SAMPLE` \| `STALE` \| `UNVERIFIED`; UNVERIFIED iff `error` is set. `FRESH_AT_SAMPLE` iff `as_of_fingerprint == live`; `STALE` rows may predate entry only with `snapshot:true` |
 | `columns[]` | `{name, type}` as `DuckDB` reports them — the pair the CLI `--json` frame carries |
 | `rows[]` | row-major JSON cells; list cells are real arrays per row, never column dumps. Booleans and numerics are JSON bools/numbers; every other scalar family — timestamp (tz-aware columns marked `+00`), date, time, interval, decimal, enum, struct, map — is a string in `DuckDB`'s `::VARCHAR`, never a `Debug` repr; a union cell is its member's cell |
 | `error` | a caller's failing SQL is a success body with the engine's words verbatim plus the arms below. Never a wire error: `ok:false` frames are door faults (`workspace_busy`, `lock_timeout`, `io_error`, `bad_request`, `unknown_op`) |

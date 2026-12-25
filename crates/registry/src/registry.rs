@@ -219,6 +219,7 @@ pub(crate) enum NamedReadPins {
 /// One workspace's open SQL cache and the tick of its last use.
 #[derive(Debug)]
 struct SqlHandle {
+    snapshots: view::store::SnapshotReader,
     store: Arc<Mutex<view::store::SqlStore>>,
     used: u64,
 }
@@ -581,6 +582,8 @@ enum WarmFlight<'a> {
     /// The rebuild this caller waited on ended with another fingerprint
     /// resident, or none: take a new currency fold.
     Retry,
+    /// A snapshot caller can answer without joining this rebuild.
+    Busy,
 }
 
 /// Holds one key in `Registry::warm_flights`. Dropping it — at publication,
@@ -2768,14 +2771,25 @@ impl Registry {
     ///
     /// # Errors
     /// As [`Self::warm_or_build`].
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one loop whose arms share the witness, the prior and the flight; splitting it hides the lock order"
-    )]
     pub(crate) fn warm_generation(
         &self,
         workspace: &Path,
     ) -> io::Result<(WarmOutcome, Arc<WorkspaceEngine>)> {
+        self.warm_for_read(workspace, false)
+            .map(|generation| generation.expect("a waiting warm always returns a generation"))
+    }
+
+    /// A snapshot caller can decline a flight under the same lock that
+    /// chooses its leader. A separate preflight check would race a new build.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one loop whose arms share the witness, the prior and the flight; splitting it hides the lock order"
+    )]
+    pub(crate) fn warm_for_read(
+        &self,
+        workspace: &Path,
+        allow_snapshot: bool,
+    ) -> io::Result<Option<(WarmOutcome, Arc<WorkspaceEngine>)>> {
         let canonical = workspace::canonicalize(workspace)
             .map_err(|e| io::Error::new(io::ErrorKind::NotFound, e))?;
         let root = fs::WorkspaceRoot(canonical.clone());
@@ -2845,7 +2859,7 @@ impl Registry {
                         None => WarmOutcome::Reused,
                         Some(docs) => WarmOutcome::Built { docs },
                     };
-                    return Ok((outcome, Arc::clone(engine)));
+                    return Ok(Some((outcome, Arc::clone(engine))));
                 }
             }
 
@@ -2858,12 +2872,13 @@ impl Registry {
             let flight = if waited_at.contains(&fingerprint) {
                 None
             } else {
-                match self.enter_warm_flight(&canonical, &fingerprint) {
+                match self.enter_warm_flight(&canonical, &fingerprint, allow_snapshot) {
+                    WarmFlight::Busy => return Ok(None),
                     WarmFlight::Build(guard) => Some(guard),
                     WarmFlight::Adopted(engine) => {
                         let outcome =
                             parsed.map_or(WarmOutcome::Reused, |docs| WarmOutcome::Built { docs });
-                        return Ok((outcome, engine));
+                        return Ok(Some((outcome, engine)));
                     }
                     WarmFlight::Retry => {
                         waited_at.push(fingerprint);
@@ -2884,7 +2899,7 @@ impl Registry {
                             None => WarmOutcome::Reused,
                             Some(docs) => WarmOutcome::Built { docs },
                         };
-                        return Ok((outcome, Arc::clone(engine)));
+                        return Ok(Some((outcome, Arc::clone(engine))));
                     }
                     Some(engine) => (
                         Some(engine.at_fingerprint.clone()),
@@ -2975,7 +2990,10 @@ impl Registry {
                 {
                     // A concurrent rebuild already installed this exact corpus
                     // state — keeping it IS this build, delivered.
-                    return Ok((WarmOutcome::Built { docs: docs_parsed }, Arc::clone(same)));
+                    return Ok(Some((
+                        WarmOutcome::Built { docs: docs_parsed },
+                        Arc::clone(same),
+                    )));
                 }
                 if resident == witness && self.validate(&canonical, observation) {
                     let engine = Arc::new(engine);
@@ -3000,7 +3018,7 @@ impl Registry {
                     if cold {
                         self.queue_parsed_save(&canonical);
                     }
-                    return Ok((WarmOutcome::Built { docs: docs_parsed }, engine));
+                    return Ok(Some((WarmOutcome::Built { docs: docs_parsed }, engine)));
                 }
             }
             // The resident engine moved while this pass was off the lock — a
@@ -3043,6 +3061,7 @@ impl Registry {
         &self,
         canonical: &Path,
         fingerprint: &model::MerkleRoot,
+        allow_snapshot: bool,
     ) -> WarmFlight<'_> {
         let key = (canonical.to_path_buf(), fingerprint.0.clone());
         let mut flights = self
@@ -3051,6 +3070,9 @@ impl Registry {
             .unwrap_or_else(PoisonError::into_inner);
         let held = flights.live.get(&key).copied();
         let lead = if let Some(held) = held {
+            if allow_snapshot {
+                return WarmFlight::Busy;
+            }
             #[cfg(test)]
             self.warm_flight_waits.fetch_add(1, Ordering::SeqCst);
             let waiting = timing::op::phase("warm.flight.wait");
@@ -3388,15 +3410,35 @@ impl Registry {
             &drawer.join(view::store::SQL_CACHE_FILENAME),
             budget.map(|budget| budget.cache_limit),
         )?;
+        let snapshots = store.snapshot_reader()?;
         let store = Arc::new(Mutex::new(store));
         stores.insert(
             workspace.to_path_buf(),
             SqlHandle {
+                snapshots,
                 store: Arc::clone(&store),
                 used: tick,
             },
         );
         Ok(store)
+    }
+
+    /// Clone the reader and its owning handle together, so eviction cannot
+    /// close the instance while a committed snapshot is being opened.
+    pub(crate) fn sql_reader(
+        &self,
+        ws: &Path,
+    ) -> Option<(
+        Arc<Mutex<view::store::SqlStore>>,
+        view::store::SnapshotReader,
+    )> {
+        let mut stores = self
+            .sql_stores
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let handle = stores.get_mut(ws)?;
+        handle.used = self.sql_clock.fetch_add(1, Ordering::Relaxed);
+        Some((Arc::clone(&handle.store), handle.snapshots.clone()))
     }
 
     /// The workspaces with an open sql cache: what a history compaction looks
@@ -5308,10 +5350,45 @@ impl Registry {
             }
             // Only `Built` counts; `Reused`/`Err` are best-effort no-ops.
             if let Ok(WarmOutcome::Built { .. }) = self.warm_or_build(&workspace) {
+                if let Some(engine) = self.engine_snapshot(&workspace) {
+                    self.prewarm_sql(&workspace, &engine);
+                }
                 rebuilt.push(workspace);
             }
         }
         rebuilt
+    }
+
+    /// Append `engine`'s generation to `workspace`'s open sql cache
+    /// (`wire-contract.md` § A.11, the prewarm appends too), so the next `sql`
+    /// call's pin check finds it current instead of paying `sql.sync` while
+    /// the calls behind it wait in `sql.store.wait`. Opens no cache. The
+    /// handle is taken after the append's setup, as a call takes it. Skips a
+    /// store a call holds (that call appends itself), one awaiting recovery,
+    /// and an `engine` the registry has already replaced: a call may have
+    /// appended the newer generation, and an older append would move the pin
+    /// back. Latency only: a skipped or failed append leaves the cache where
+    /// it was, and the next call's pin check appends as before.
+    fn prewarm_sql(&self, workspace: &Path, engine: &Arc<WorkspaceEngine>) {
+        let open = || self.open_sql_store(workspace);
+        if open().is_none() {
+            return;
+        }
+        let _ = crate::sql_op::with_appender(self, workspace, engine, |append| {
+            let Some(store) = open() else {
+                return Ok(None);
+            };
+            let Ok(mut guard) = store.try_lock() else {
+                return Ok(None);
+            };
+            let current = self
+                .engine_snapshot(workspace)
+                .is_some_and(|now| Arc::ptr_eq(&now, engine));
+            if !current || guard.is_retired() {
+                return Ok(None);
+            }
+            crate::sql_op::append_escalating(self, &mut guard, append)
+        });
     }
 
     /// G11: has `workspace` looked untouched since the last sweep? Records the
@@ -6461,6 +6538,99 @@ mod engine_tests {
             fs::write(path, content).unwrap();
         }
         ws
+    }
+
+    #[test]
+    fn sql_behind_a_held_sync_reads_the_committed_pin() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = registry_in(home.path());
+        let ws = write_ws(home.path(), &[("a.md", "# A\n")]);
+        let ws = workspace::canonicalize(&ws).unwrap();
+        let query = "SELECT path FROM doc ORDER BY path";
+        let wire::ResponseBody::Sql {
+            as_of_fingerprint: first,
+            ..
+        } = crate::sql_op::serve_warm(&reg, &ws, query).unwrap()
+        else {
+            panic!()
+        };
+        fs::write(ws.join("b.md"), "# B\n").unwrap();
+        let store = reg.sql_store(&ws).unwrap();
+        let holder = store.lock().unwrap();
+        let start = Instant::now();
+        let reply = crate::sql_op::serve(&reg, &ws, query, true, &|| false, None);
+        eprintln!("held sync: {:?} {reply:?}", start.elapsed());
+        drop(holder);
+        let wire::ResponseBody::Sql {
+            as_of_fingerprint,
+            live,
+            state,
+            rows,
+            ..
+        } = reply.unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(as_of_fingerprint, first);
+        assert_ne!(live.unwrap(), first);
+        assert_eq!(state, "STALE");
+        assert_eq!(rows, vec![vec![serde_json::json!("a.md")]]);
+    }
+
+    #[test]
+    fn snapshot_during_first_sync_never_serves_the_schema_sentinel() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = registry_in(home.path());
+        let ws = write_ws(home.path(), &[("a.md", "# A\n")]);
+        let ws = workspace::canonicalize(&ws).unwrap();
+        let store = reg.sql_store(&ws).unwrap();
+        let _holder = store.lock().unwrap();
+        let err = crate::sql_op::serve(&reg, &ws, "SELECT * FROM doc", true, &|| false, None)
+            .unwrap_err();
+        assert_eq!(err.code, wire::ErrorCode::WorkspaceBusy);
+    }
+
+    #[test]
+    fn snapshot_skips_a_parked_rebuild_and_middleware_reads_the_new_generation() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = Arc::new(registry_in(home.path()));
+        let ws = write_ws(home.path(), &[("a.md", "# A\n")]);
+        let ws = workspace::canonicalize(&ws).unwrap();
+        let query = "SELECT path FROM doc ORDER BY path";
+        crate::sql_op::serve_warm(&reg, &ws, query).unwrap();
+        fs::write(ws.join("b.md"), "# B\n").unwrap();
+        let (release, leader) = a_rebuild_parked_before_its_insert(&reg, &ws);
+        let (send, recv) = std::sync::mpsc::channel();
+        let reader = Arc::clone(&reg);
+        let path = ws.clone();
+        std::thread::spawn(move || {
+            let _ = send.send(crate::sql_op::serve(
+                &reader,
+                &path,
+                query,
+                true,
+                &|| false,
+                None,
+            ));
+        });
+        let result = recv.recv_timeout(ANSWERS);
+        release.send(()).unwrap();
+        let (_, engine) = leader.recv_timeout(ANSWERS).unwrap().unwrap();
+        let wire::ResponseBody::Sql { rows, state, .. } = result.unwrap().unwrap() else {
+            panic!()
+        };
+        assert_eq!(rows, vec![vec![serde_json::json!("a.md")]]);
+        assert_eq!(state, "STALE");
+        let read = crate::sql_op::sync_and_open_read_for_middleware(&reg, &ws, &engine).unwrap();
+        assert_eq!(read.fingerprint(), engine.at_fingerprint.0);
+        let (_, rows) = read.run(query).unwrap().unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                vec![serde_json::json!("a.md")],
+                vec![serde_json::json!("b.md")]
+            ]
+        );
     }
 
     #[test]
@@ -8876,6 +9046,78 @@ mod engine_tests {
             reg.warm_or_build(&ws).unwrap(),
             WarmOutcome::Reused,
             "the query after a pre-warm parses nothing — latency moved to the watch event"
+        );
+    }
+
+    /// The prewarm also appends an open sql cache: the next `sql` call's pin
+    /// check finds it at the rebuilt generation and appends nothing.
+    #[test]
+    fn prewarm_appends_the_open_sql_cache_so_the_next_query_appends_nothing() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = registry_in(home.path());
+        let ws = write_ws(
+            home.path(),
+            &[("a.md", "# A\n\nsee [[b]]\n"), ("b.md", "# B\n")],
+        );
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        crate::sql_op::serve_warm(&reg, &canonical, "SELECT 1").expect("a query opens the cache");
+
+        fs::write(ws.join("a.md"), "# A changed\n\nnew body\n").unwrap();
+        reg.currency_refresh(&canonical, Duration::from_secs(2))
+            .expect("the registry can observe its own workspace");
+        assert_eq!(reg.prewarm(), vec![canonical.clone()]);
+
+        let engine = reg
+            .engine_snapshot(&canonical)
+            .expect("the prewarm left a warm engine");
+        let store = reg.sql_store(&canonical).unwrap();
+        let pin = store
+            .lock()
+            .unwrap()
+            .pin()
+            .unwrap()
+            .expect("the cache has a pin");
+        assert_eq!(
+            pin.fingerprint, engine.at_fingerprint.0,
+            "the open cache is at the generation the prewarm built"
+        );
+    }
+
+    /// A prewarm append built from a generation the registry has since
+    /// replaced never lands: a call already appended the newer one, and the
+    /// older append would move the pin back.
+    #[test]
+    fn a_prewarm_append_from_a_replaced_generation_leaves_the_newer_pin() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = registry_in(home.path());
+        let ws = write_ws(home.path(), &[("a.md", "# A\n"), ("b.md", "# B\n")]);
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        crate::sql_op::serve_warm(&reg, &canonical, "SELECT 1").expect("a query opens the cache");
+        let stale = reg
+            .engine_snapshot(&canonical)
+            .expect("the query left a warm engine");
+
+        fs::write(ws.join("a.md"), "# A changed\n").unwrap();
+        reg.currency_refresh(&canonical, Duration::from_secs(2))
+            .expect("the registry can observe its own workspace");
+        crate::sql_op::serve_warm(&reg, &canonical, "SELECT 1").expect("a query appends the edit");
+        let newer = reg
+            .engine_snapshot(&canonical)
+            .expect("the query left a warm engine");
+        assert_ne!(stale.at_fingerprint, newer.at_fingerprint);
+
+        reg.prewarm_sql(&canonical, &stale);
+
+        let store = reg.sql_store(&canonical).unwrap();
+        let pin = store
+            .lock()
+            .unwrap()
+            .pin()
+            .unwrap()
+            .expect("the cache has a pin");
+        assert_eq!(
+            pin.fingerprint, newer.at_fingerprint.0,
+            "the replaced generation's append did not move the pin back"
         );
     }
 

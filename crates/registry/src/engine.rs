@@ -29,7 +29,7 @@ enum Bodies {
 
 /// Maximum number of generation transitions retained on a [`WorkspaceEngine`]
 /// for [`DocumentCatalog::changed_paths_since`].
-const MAX_DELTA_CHAIN_STEPS: usize = 32;
+const MAX_DELTA_CHAIN_STEPS: usize = 512;
 
 /// Maximum total path entries across a [`WorkspaceEngine`]'s retained delta
 /// chain. Transitions past this bound drop the oldest steps (or reset the
@@ -769,6 +769,38 @@ mod tests {
             names(&carried),
             [("a".to_owned(), 2), ("d".to_owned(), 1)],
             "b and c have no member left"
+        );
+    }
+
+    #[test]
+    fn delta_chain_bridges_long_sql_gaps_with_bounded_storage() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+        let (files, leaves, first) = fs::domain_snapshot_with_leaves(&root).unwrap();
+        let (index, docs, unserved) = fs::build_corpus(files);
+        let mut engine =
+            super::WorkspaceEngine::eager(Arc::new(index), docs, unserved, first.clone(), leaves);
+        for step in 1..=super::MAX_DELTA_CHAIN_STEPS {
+            engine.delta_chain =
+                super::extend_delta_chain(&engine, &[format!("agents/{step}/card.md")]);
+            engine.at_fingerprint.0 = format!("generation-{step}");
+            if step == 32 || step == super::MAX_DELTA_CHAIN_STEPS {
+                eprintln!(
+                    "delta steps={step} bytes={}",
+                    engine.delta_chain.heap_bytes()
+                );
+            }
+        }
+        let paths = engine.delta_chain.changed_paths_since(&first.0).unwrap();
+        assert_eq!(paths.len(), super::MAX_DELTA_CHAIN_STEPS);
+        assert!(paths.contains(&"agents/33/card.md"));
+        engine.delta_chain = super::extend_delta_chain(&engine, &["last.md".to_owned()]);
+        assert!(engine.delta_chain.changed_paths_since(&first.0).is_none());
+        assert!(
+            engine
+                .delta_chain
+                .changed_paths_since("generation-1")
+                .is_some()
         );
     }
 
