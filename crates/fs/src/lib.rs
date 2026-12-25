@@ -57,16 +57,77 @@ pub use listing::{IgnoredListings, Listings};
 #[derive(Debug, Clone)]
 pub struct WorkspaceRoot(pub PathBuf);
 
+/// Read a regular file without ever waiting on a FIFO, socket, or device.
+///
+/// Follows symlinks (matching [`std::fs::read`]), so a symlink to a regular
+/// file is read normally, while a pipe (FIFO), socket, or device — whether
+/// named directly or reached through a symlink — is refused immediately with
+/// `ENXIO` instead of blocking in `open(2)`. Directories return `EISDIR`
+/// (matching [`std::fs::read`]).
+///
+/// # Errors
+/// I/O failure opening or reading the file, `EISDIR` on a directory, or
+/// `ENXIO` on any non-regular file (FIFO, socket, device).
+#[cfg(unix)]
+pub fn read_regular_nonblock(path: &Path) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)?;
+    let meta = file.metadata()?;
+    let kind = meta.file_type();
+    if kind.is_dir() {
+        return Err(io::Error::from_raw_os_error(libc::EISDIR));
+    }
+    if !kind.is_file() {
+        return Err(io::Error::from_raw_os_error(libc::ENXIO));
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Off unix there is no `O_NONBLOCK` FIFO open; read the path directly.
+///
+/// # Errors
+/// I/O failure opening or reading the file.
+#[cfg(not(unix))]
+pub fn read_regular_nonblock(path: &Path) -> io::Result<Vec<u8>> {
+    fs::read(path)
+}
+
+/// Whether `err` is the non-regular-file refusal (`ENXIO`) returned by
+/// [`read_regular_nonblock`] or [`open_nofollow`] for a pipe, socket, or
+/// device.
+#[must_use]
+pub fn is_non_regular_error(err: &io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        err.raw_os_error() == Some(libc::ENXIO)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = err;
+        false
+    }
+}
+
 /// Read one workspace file into a parsed document (via `syntax` + `model`).
 /// Non-UTF-8 files are refused, never lossy-decoded (wire-contract §8 row 1) —
 /// the refusal is `ErrorKind::InvalidData`, distinguishable from a missing
 /// file (`NotFound`) so the dispatch boundary can split `invalid_utf8` from
 /// `file_not_found`.
 ///
+/// Follows symlinks to regular files; a pipe, socket, or device is refused
+/// without waiting (`ENXIO`).
+///
 /// # Errors
 /// I/O failure reading the file, or non-UTF-8 content (refused).
 pub fn load(root: &WorkspaceRoot, rel_path: &Path) -> io::Result<model::Document> {
-    let bytes = fs::read(root.0.join(rel_path))?;
+    let bytes = read_regular_nonblock(&root.0.join(rel_path))?;
     let raw = String::from_utf8(bytes).map_err(|e| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -6558,7 +6619,7 @@ impl StagedReplace {
                 "staged replace already consumed",
             ));
         };
-        let live = match fs::read(&staged.dst) {
+        let live = match read_regular_nonblock(&staged.dst) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 let _ = fs::remove_file(&staged.tmp);
@@ -6863,7 +6924,7 @@ fn stage_receipt(
 /// Read a file's bytes, treating a missing file as empty — the receipt file may
 /// not exist before its first entry, and the append then creates it.
 fn read_or_empty(path: &Path) -> io::Result<Vec<u8>> {
-    match fs::read(path) {
+    match read_regular_nonblock(path) {
         Ok(bytes) => Ok(bytes),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(e) => Err(e),
@@ -7400,7 +7461,7 @@ impl StagedMember {
 
 /// Does the file at `path` hold exactly `bytes`? A missing file does not.
 fn holds(path: &Path, bytes: &[u8]) -> io::Result<bool> {
-    match fs::read(path) {
+    match read_regular_nonblock(path) {
         Ok(live) => Ok(live == bytes),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),
@@ -12506,6 +12567,78 @@ mod stable_trust_tests {
             .recv_timeout(std::time::Duration::from_secs(10))
             .expect("the pipe holds its reader");
         assert_eq!(read.unwrap(), None);
+    }
+
+    /// A pipe under a caller-named path holds no `fs::load` (merkle-spec §6.2),
+    /// while a symlink to a regular file still loads and a symlink to a pipe
+    /// is refused without waiting.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_holds_no_named_load() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().canonicalize().unwrap();
+        let pipe_path = ws.join("pipe.md");
+        let pipe = std::ffi::CString::new(pipe_path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `pipe` is a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o644) }, 0);
+
+        let ws_direct = ws.clone();
+        let (done, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(super::load(&WorkspaceRoot(ws_direct), Path::new("pipe.md")));
+        });
+        let res = rx.recv_timeout(std::time::Duration::from_secs(3));
+        if res.is_err() {
+            // Unblock a held blocking open so a red run finishes cleanly.
+            let _ = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&pipe_path);
+        }
+        let err = res
+            .expect("the pipe holds fs::load")
+            .expect_err("a pipe must not load as a record");
+        assert_eq!(
+            err.raw_os_error(),
+            Some(libc::ENXIO),
+            "unexpected error: {err}"
+        );
+
+        // Named loads keep following symlinks to regular files.
+        std::fs::write(ws.join("target.md"), "# Target\n\nbody\n").unwrap();
+        symlink(ws.join("target.md"), ws.join("link.md")).unwrap();
+        let doc = super::load(&WorkspaceRoot(ws.clone()), Path::new("link.md"))
+            .expect("symlink to regular file still loads");
+        assert!(doc.raw.contains("body"));
+
+        // A symlink pointing at a pipe still refuses without waiting.
+        symlink(&pipe_path, ws.join("pipe_link.md")).unwrap();
+        let ws_link = ws.clone();
+        let (done_link, rx_link) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done_link.send(super::load(
+                &WorkspaceRoot(ws_link),
+                Path::new("pipe_link.md"),
+            ));
+        });
+        let link_res = rx_link.recv_timeout(std::time::Duration::from_secs(3));
+        if link_res.is_err() {
+            let _ = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&pipe_path);
+        }
+        let link_err = link_res
+            .expect("a symlink to a pipe holds fs::load")
+            .expect_err("a symlink to a pipe must not load");
+        assert_eq!(
+            link_err.raw_os_error(),
+            Some(libc::ENXIO),
+            "unexpected error: {link_err}"
+        );
     }
 
     #[test]

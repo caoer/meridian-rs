@@ -476,7 +476,10 @@ in-place edit still refuses.
    no-follow walk is a directory-fd `openat(O_NOFOLLOW)` per component **from
    the workspace root down**: every component below the root refuses a symlink.
    The open never waits: a pipe, a socket or a device under a member's name is
-   no member, and is refused.
+   no member, and is refused — both on the no-follow walk (`open_nofollow`) and
+   on named, domain-config, and write-lock reads (`read_regular_nonblock`,
+   which keeps following symlinks to regular files while refusing any
+   non-regular target with `ENXIO`).
    The root — trust anchor, not member — opens as the caller named it, symlinks
    in its own prefix followed; production roots are canonical at bind
    (`workspace::canonicalize`).
