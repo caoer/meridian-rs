@@ -43,6 +43,35 @@ use tempfile::TempDir;
 
 use crate::server::{Config, RunningServer};
 
+impl crate::Registry {
+    /// Hold the sync mutex until another caller borrows this open store.
+    /// The registry and this holder are the only owners at rest.
+    ///
+    /// # Panics
+    /// The workspace has no idle open store or the holder fails to start.
+    #[must_use = "join the holder after the caller has borrowed the store"]
+    pub fn hold_sql_writer_until_borrowed(&self, ws: &Path) -> std::thread::JoinHandle<()> {
+        use std::sync::Arc;
+        let store = self.open_sql_store(ws).expect("open SQL store");
+        let (ready, held) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _guard = store.lock().unwrap();
+            assert_eq!(Arc::strong_count(&store), 2);
+            ready.send(()).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while Arc::strong_count(&store) == 2 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "caller never borrowed the store"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        });
+        held.recv().unwrap();
+        holder
+    }
+}
+
 /// A daemon and the temporary tree it serves, torn down in the one right order.
 ///
 /// Construct it eagerly with [`TestServer::start`], or empty with

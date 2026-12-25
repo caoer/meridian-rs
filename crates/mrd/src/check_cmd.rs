@@ -162,6 +162,21 @@ pub(crate) fn dispatch(args: &[String]) -> Result<(), Fail> {
                         pin_built.staged,
                         Some(armed),
                     ),
+                    crate::check_armed::DaemonEval::NotHeld(pending) => {
+                        let probe = if parsed.staged {
+                            probe_staged(&root, &domain)
+                        } else {
+                            StagedProbe::Settled(Interval::NotAsked)
+                        };
+                        let built = assess_in_process(
+                            &root,
+                            &domain,
+                            probe,
+                            &paths,
+                            Some(crate::check_armed::Prepared::NeedsQueries(pending)),
+                        )?;
+                        (built.interval, built.worktree, built.staged, built.armed)
+                    }
                     crate::check_armed::DaemonEval::Unavailable(pending) => {
                         crate::engine::voice_degrade(&crate::engine::EngineSource::Ephemeral);
                         let probe = if parsed.staged {
@@ -191,37 +206,46 @@ pub(crate) fn dispatch(args: &[String]) -> Result<(), Fail> {
         };
 
         // Whenever the staged interval does not diverge from the worktree, ask the
-        // resident daemon for the pin plane (§ A.13) and — when armed queries fire —
-        // for the armed queries on the default entry-current `sql` door (§ A.11).
+        // resident daemon ONLY when it already holds this workspace (`list`), for the
+        // pin plane (§ A.13) and — when armed queries fire — for the armed queries on
+        // the default entry-current `sql` door (§ A.11).
         match (probe, prepared_armed) {
             (StagedProbe::Settled(interval), None) => {
-                if let Some(plane) = crate::pins_lane::from_daemon(&canonical, parsed.format)? {
-                    crate::voice_excluded_note(&plane.excluded);
-                    let worktree = assess_rows(
-                        &root,
-                        &domain,
-                        &plane.rows,
-                        &mounted_stores(&plane.rows),
-                        &paths,
-                    )?;
-                    (interval, worktree, None, None)
-                } else {
-                    crate::engine::voice_degrade(&crate::engine::EngineSource::Ephemeral);
-                    let built = assess_in_process(
-                        &root,
-                        &domain,
-                        StagedProbe::Settled(interval),
-                        &paths,
-                        None,
-                    )?;
-                    (built.interval, built.worktree, built.staged, built.armed)
+                match crate::pins_lane::DaemonSession::connect_if_held(&canonical, &[])? {
+                    crate::pins_lane::HeldDaemon::Held(mut session) => {
+                        let plane = session.pins(&canonical, parsed.format)?;
+                        crate::voice_excluded_note(&plane.excluded);
+                        let worktree = assess_rows(
+                            &root,
+                            &domain,
+                            &plane.rows,
+                            &mounted_stores(&plane.rows),
+                            &paths,
+                        )?;
+                        (interval, worktree, None, None)
+                    }
+                    held @ (crate::pins_lane::HeldDaemon::NotHeld
+                    | crate::pins_lane::HeldDaemon::Unavailable) => {
+                        if matches!(held, crate::pins_lane::HeldDaemon::Unavailable) {
+                            crate::engine::voice_degrade(&crate::engine::EngineSource::Ephemeral);
+                        }
+                        let built = assess_in_process(
+                            &root,
+                            &domain,
+                            StagedProbe::Settled(interval),
+                            &paths,
+                            None,
+                        )?;
+                        (built.interval, built.worktree, built.staged, built.armed)
+                    }
                 }
             }
             (
                 StagedProbe::Settled(interval),
                 Some(crate::check_armed::Prepared::Settled(armed)),
-            ) => {
-                if let Some(plane) = crate::pins_lane::from_daemon(&canonical, parsed.format)? {
+            ) => match crate::pins_lane::DaemonSession::connect_if_held(&canonical, &[])? {
+                crate::pins_lane::HeldDaemon::Held(mut session) => {
+                    let plane = session.pins(&canonical, parsed.format)?;
                     crate::voice_excluded_note(&plane.excluded);
                     let worktree = assess_rows(
                         &root,
@@ -231,8 +255,12 @@ pub(crate) fn dispatch(args: &[String]) -> Result<(), Fail> {
                         &paths,
                     )?;
                     (interval, worktree, None, Some(armed))
-                } else {
-                    crate::engine::voice_degrade(&crate::engine::EngineSource::Ephemeral);
+                }
+                held @ (crate::pins_lane::HeldDaemon::NotHeld
+                | crate::pins_lane::HeldDaemon::Unavailable) => {
+                    if matches!(held, crate::pins_lane::HeldDaemon::Unavailable) {
+                        crate::engine::voice_degrade(&crate::engine::EngineSource::Ephemeral);
+                    }
                     let built = assess_in_process(
                         &root,
                         &domain,
@@ -242,14 +270,12 @@ pub(crate) fn dispatch(args: &[String]) -> Result<(), Fail> {
                     )?;
                     (built.interval, built.worktree, built.staged, built.armed)
                 }
-            }
+            },
             (
                 StagedProbe::Settled(interval),
                 Some(crate::check_armed::Prepared::NeedsQueries(pending)),
-            ) => {
-                if let Some(mut session) =
-                    crate::pins_lane::DaemonSession::connect(&canonical, &["sql"])?
-                {
+            ) => match crate::pins_lane::DaemonSession::connect_if_held(&canonical, &["sql"])? {
+                crate::pins_lane::HeldDaemon::Held(mut session) => {
                     let plane = session.pins(&canonical, parsed.format)?;
                     let armed = pending.eval_via_session(session, &canonical, parsed.format)?;
                     crate::voice_excluded_note(&plane.excluded);
@@ -261,8 +287,12 @@ pub(crate) fn dispatch(args: &[String]) -> Result<(), Fail> {
                         &paths,
                     )?;
                     (interval, worktree, None, Some(armed))
-                } else {
-                    crate::engine::voice_degrade(&crate::engine::EngineSource::Ephemeral);
+                }
+                held @ (crate::pins_lane::HeldDaemon::NotHeld
+                | crate::pins_lane::HeldDaemon::Unavailable) => {
+                    if matches!(held, crate::pins_lane::HeldDaemon::Unavailable) {
+                        crate::engine::voice_degrade(&crate::engine::EngineSource::Ephemeral);
+                    }
                     let built = assess_in_process(
                         &root,
                         &domain,
@@ -272,7 +302,7 @@ pub(crate) fn dispatch(args: &[String]) -> Result<(), Fail> {
                     )?;
                     (built.interval, built.worktree, built.staged, built.armed)
                 }
-            }
+            },
             (probe, prepared_armed) => {
                 let built = assess_in_process(&root, &domain, probe, &paths, prepared_armed)?;
                 (built.interval, built.worktree, built.staged, built.armed)
@@ -881,7 +911,7 @@ fn assess_scoped(
     let scoped_phase = timing::phase("check.scoped");
     let mut worktree_holder_paths = BTreeSet::new();
     for rel in paths {
-        collect_md_under(&root.0, rel, &mut worktree_holder_paths);
+        collect_md_under(&root.0, rel, &mut worktree_holder_paths)?;
         if worktree_holder_paths.len() > MAX_SCOPED_HOLDERS {
             scoped_phase.stop();
             return Ok(ScopedOutcome::Fallback(format!(
@@ -910,8 +940,13 @@ fn assess_scoped(
     let mut excluded_holders = model::Docs::new();
     let mut declined_holders: Vec<String> = Vec::new();
     for rel in &worktree_holder_paths {
-        let Ok(bytes) = std::fs::read(root.0.join(rel)) else {
-            continue;
+        let bytes = match std::fs::read(root.0.join(rel)) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                scoped_phase.stop();
+                return Err(Fail::tool(format!("cannot read `{rel}`: {e}")));
+            }
         };
         if domain.contains(Path::new(rel)) {
             parse_scoped_doc(rel, bytes, &mut worktree_in_domain, &mut unserved);
@@ -1174,10 +1209,15 @@ fn assess_scoped(
             continue;
         }
         let full = root.0.join(rel);
-        if full.is_file()
-            && let Ok(bytes) = std::fs::read(&full)
-        {
-            parse_scoped_doc(rel, bytes, &mut worktree_docs, &mut unserved);
+        if full.is_file() {
+            match std::fs::read(&full) {
+                Ok(bytes) => parse_scoped_doc(rel, bytes, &mut worktree_docs, &mut unserved),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    scoped_phase.stop();
+                    return Err(Fail::tool(format!("cannot read `{rel}`: {e}")));
+                }
+            }
         }
     }
     crate::voice_excluded_note(&declined_holders);
@@ -1224,10 +1264,15 @@ fn assess_scoped(
                 continue;
             }
             let full = mount_root.join(rel);
-            if full.is_file()
-                && let Ok(bytes) = std::fs::read(&full)
-            {
-                parse_scoped_doc(rel, bytes, &mut docs, &mut mount_unserved);
+            if full.is_file() {
+                match std::fs::read(&full) {
+                    Ok(bytes) => parse_scoped_doc(rel, bytes, &mut docs, &mut mount_unserved),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        scoped_phase.stop();
+                        return Err(Fail::tool(format!("cannot read `{name}:{rel}`: {e}")));
+                    }
+                }
             }
         }
         crate::voice_unserved(&mount_unserved);
@@ -1306,32 +1351,38 @@ fn matches_icase_tail(candidate: &str, rel: &str) -> bool {
         && candidate[split..].eq_ignore_ascii_case(rel)
 }
 
-fn collect_md_under(root: &Path, rel: &str, out: &mut BTreeSet<String>) {
+fn collect_md_under(root: &Path, rel: &str, out: &mut BTreeSet<String>) -> Result<(), Fail> {
     let full = root.join(rel);
-    let Ok(meta) = std::fs::symlink_metadata(&full) else {
-        return;
+    let meta = match std::fs::symlink_metadata(&full) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(Fail::tool(format!("cannot inspect `{rel}`: {e}")));
+        }
     };
     if meta.file_type().is_symlink() {
-        return;
+        return Ok(());
     }
     if meta.is_file() {
         if is_md_path(rel) {
             out.insert(rel.to_owned());
         }
-        return;
+        return Ok(());
     }
     if !meta.is_dir() {
-        return;
+        return Ok(());
     }
     let mut stack = vec![full];
     while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
+        let entries = std::fs::read_dir(&dir)
+            .map_err(|e| Fail::tool(format!("cannot read directory {}: {e}", dir.display())))?;
+        for entry in entries {
+            let entry = entry
+                .map_err(|e| Fail::tool(format!("cannot read directory {}: {e}", dir.display())))?;
+            let path = entry.path();
+            let ft = entry
+                .file_type()
+                .map_err(|e| Fail::tool(format!("cannot inspect {}: {e}", path.display())))?;
             if ft.is_symlink() {
                 continue;
             }
@@ -1339,12 +1390,7 @@ fn collect_md_under(root: &Path, rel: &str, out: &mut BTreeSet<String>) {
             if name == ".git" {
                 continue;
             }
-            let path = entry.path();
             if ft.is_dir() {
-                // Skip nested git checkouts / submodules under a directory PATH.
-                if path.join(".git").exists() {
-                    continue;
-                }
                 stack.push(path);
             } else if ft.is_file()
                 && let Ok(stripped) = path.strip_prefix(root)
@@ -1355,6 +1401,7 @@ fn collect_md_under(root: &Path, rel: &str, out: &mut BTreeSet<String>) {
             }
         }
     }
+    Ok(())
 }
 
 fn parse_scoped_doc(

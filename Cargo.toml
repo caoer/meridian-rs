@@ -231,10 +231,13 @@ pulldown-cmark = { git = "https://github.com/caoer/pulldown-cmark", rev = "164b2
 #    `INOTIFY_DIR_INFO` so `WorkspaceFeed` can distinguish directory renames
 #    (prefix invalidation / subtree enumeration) from regular file renames
 #    without collapsing to a full sweep (merkle-spec §6.4).
-# 9. It mirrors `EventLoop::watches.len()` into a lock-free `Arc<AtomicUsize>`
-#    exposed via `INotifyWatcher::watch_count()` so daemon status/probes can
-#    report held kernel watches without blocking on the event loop thread
-#    (merkle-spec §6.4, the report's door).
+# 9. It mirrors `EventLoop::watches.len()` and `EventLoop::incomplete_watches.len()`
+#    into lock-free `Arc<AtomicUsize>` counters exposed via
+#    `INotifyWatcher::watch_count()` and `incomplete_watch_count()` so daemon
+#    status/probes report held kernel watches and post-start unwatched
+#    directories without blocking on the event loop thread (merkle-spec §6.4,
+#    the report's door). Behind `test-hooks`, `set_fail_adds_max_watches` lets
+#    tests simulate post-start `MaxFilesWatch` deterministically.
 # `diff -r` against the crates.io source shows these hunks alone.
 notify = { path = "vendor/notify" }
 # Tag `meridian-v1.20000.1-1`: duckdb-rs v1.20000.1 (upstream db918f65) plus one

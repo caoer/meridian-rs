@@ -420,17 +420,18 @@ misses: a multi-file script, a move, a file a tool writes to disk.
   finding. `off` rows are inert here as at the door.
 - **The queries.** Each firing row whose page is a query runs its SQL against
   the resident daemon's `sql` door (`wire-contract.md` § A.11, default
-  entry-current lane) when a daemon serves the workspace and advertises `sql`
-  — verifying the projection's `_meridian_view.base_fold` witness is present
-  (failing closed when the base walk did not run or when the daemon reports
-  `base_complete: false`) and refusing any non-entry-current state word — or
-  against one `:memory:` projection built from the check's own snapshot when no
-  daemon serves, the daemon lacks `sql`, or an unscoped `--staged` interval
-  diverges from the worktree. Both lanes run the rule's SQL verbatim over the
-  same corpus projection (mounts, link-target exclusion, base plane) and apply
-  the same row rules. The result must carry a column named `path`; `detail` is
-  optional. A result row is the rule's finding only where that row's arm root
-  governs its path (`ArmedArtifact::select_at`).
+  entry-current lane) when a running daemon already holds the workspace and
+  advertises `sql` — verifying the projection's `_meridian_view.base_fold`
+  witness is present (failing closed when the base walk did not run or when
+  the daemon reports `base_complete: false`) and refusing any non-entry-current
+  state word — or against one `:memory:` projection built from the check's own
+  snapshot when the workspace is not held by the daemon (e.g. a throwaway git
+  worktree), no daemon serves, the daemon lacks `sql`, or an unscoped
+  `--staged` interval diverges from the worktree. Both lanes run the rule's
+  SQL verbatim over the same corpus projection (mounts, link-target exclusion,
+  base plane) and apply the same row rules. The result must carry a column
+  named `path`; `detail` is optional. A result row is the rule's finding only
+  where that row's arm root governs its path (`ArmedArtifact::select_at`).
 - **The control.** The path `control:` names is expected among the rows: it
   is never a finding, and its absence is one.
 

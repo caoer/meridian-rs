@@ -4275,12 +4275,23 @@ impl Registry {
             feeds
                 .iter()
                 .map(|(workspace, slot)| match slot {
-                    FeedSlot::Live(feed) => crate::protocol::WatcherStatus {
-                        workspace: workspace.clone(),
-                        state: crate::protocol::WatcherState::Running,
-                        watches: feed.watch_count(),
-                        cause: None,
-                    },
+                    FeedSlot::Live(feed) => {
+                        if let Some(cause) = feed.degraded_cause() {
+                            crate::protocol::WatcherStatus {
+                                workspace: workspace.clone(),
+                                state: crate::protocol::WatcherState::Degraded,
+                                watches: feed.watch_count(),
+                                cause: Some(cause),
+                            }
+                        } else {
+                            crate::protocol::WatcherStatus {
+                                workspace: workspace.clone(),
+                                state: crate::protocol::WatcherState::Running,
+                                watches: feed.watch_count(),
+                                cause: None,
+                            }
+                        }
+                    }
                     FeedSlot::Failed(cause) => crate::protocol::WatcherStatus {
                         workspace: workspace.clone(),
                         state: crate::protocol::WatcherState::Degraded,
@@ -4469,6 +4480,20 @@ impl Registry {
         #[cfg(not(test))]
         let platform = feed::STREAM_ORDERED;
         platform || feed.is_some_and(feed::WorkspaceFeed::on_helper)
+    }
+
+    /// Whether `workspace` currently has a live event feed whose delivery
+    /// stream is ordered (`inotify` or `FSEvents` helper), so
+    /// [`Self::door_observation_vouched`] can vouch without a disk sweep.
+    pub(crate) fn has_ordered_live_feed(&self, workspace: &Path) -> bool {
+        let feed = {
+            let feeds = self.feeds.lock().unwrap_or_else(PoisonError::into_inner);
+            match feeds.get(workspace) {
+                Some(FeedSlot::Live(feed)) => Some(Arc::clone(feed)),
+                _ => None,
+            }
+        };
+        feed.is_some() && self.stream_ordered(feed.as_deref())
     }
 
     /// The write door's §6.1 door-entry observation, made inside the door's

@@ -120,15 +120,7 @@ pub(crate) const SLOW_OP_LOG: Duration = Duration::from_secs(5);
 pub(crate) struct SlowOpMeta<'a> {
     pub(crate) peer_pid: Option<u32>,
     pub(crate) query_hash: Option<&'a str>,
-}
-
-pub(crate) fn log_slow_op(
-    op: &str,
-    elapsed: Duration,
-    attached: Option<&Path>,
-    ledger: &timing::op::Ledger,
-) {
-    log_slow_op_with_meta(op, elapsed, attached, ledger, SlowOpMeta::default());
+    pub(crate) actor: Option<&'a str>,
 }
 
 pub(crate) fn log_slow_op_with_meta(
@@ -195,6 +187,16 @@ fn slow_op_line(
     }
     if let Some(hash) = meta.query_hash {
         let _ = write!(attrs, " query_hash={hash}");
+    }
+    if let Some(actor) = meta.actor {
+        attrs.push_str(" actor=");
+        for c in actor.chars() {
+            if c.is_ascii_graphic() {
+                attrs.push(c);
+            } else {
+                let _ = write!(attrs, "\\u{{{:x}}}", c as u32);
+            }
+        }
     }
     Some(format!(
         "registry: slow op {op} duration_us={duration_us} started_unix_ms={started_unix_ms} \
@@ -591,16 +593,19 @@ fn parse_sql_compaction(raw: &std::ffi::OsStr) -> io::Result<Option<u64>> {
 /// no host, whatever [`MAX_RESIDENT_BYTES_ENV`] says.
 pub const RESIDENCY_HOST_BYTES_ENV: &str = "MRD_RESIDENCY_HOST_BYTES";
 
+/// The ceiling of [`default_residency_host_bytes`] (merkle-spec §6.4).
+const DEFAULT_RESIDENCY_HOST_MAX: u64 = 16 << 30;
+
 /// The residency host budget of a daemon whose [`RESIDENCY_HOST_BYTES_ENV`]
-/// is unset (merkle-spec §6.4): the machine's physical memory, the same B the
-/// SQL policy takes without a host, so the default body cap bounds cached
-/// bodies instead of the eager engine keeping every member's parse resident.
+/// is unset (merkle-spec §6.4): the machine's physical memory, at most
+/// 16 GiB. The default body cap and the SQL pool are
+/// fractions of it, so the ceiling bounds both on a large machine.
 /// `0` (no host) where physical memory cannot be read.
 #[must_use]
 pub fn default_residency_host_bytes() -> u64 {
     crate::residency::physical_memory()
         .and_then(|bytes| u64::try_from(bytes).ok())
-        .unwrap_or(0)
+        .map_or(0, |bytes| bytes.min(DEFAULT_RESIDENCY_HOST_MAX))
 }
 
 /// The environment variable that overrides [`Config::residency_body_cap_bytes`]:
@@ -657,7 +662,7 @@ fn parse_residency_host_bytes(raw: &std::ffi::OsStr) -> io::Result<u64> {
                 io::ErrorKind::InvalidInput,
                 format!(
                     "{RESIDENCY_HOST_BYTES_ENV} must be a whole number of allocated bytes \
-                     (0 installs no residency host; unset sizes it to physical memory), \
+                     (0 installs no residency host; unset sizes it to physical memory, at most 16 GiB), \
                      got {raw:?}"
                 ),
             )
@@ -3000,7 +3005,13 @@ fn handle_line(
             if *rev == Rev::V3 {
                 wire_serve::rev::rename_request(&mut obj);
             }
-            crate::script_op::serve_line(registry, attached.as_deref(), &obj, *rev)
+            crate::script_op::serve_line_with_peer(
+                registry,
+                attached.as_deref(),
+                &obj,
+                *rev,
+                peer.and_then(peer_pid),
+            )
         }
         // § A.8 page-task execution: routed here for the same reason as
         // `script` — its SUCCESS body embeds the run plane's own report
@@ -3009,7 +3020,13 @@ fn handle_line(
             if *rev == Rev::V3 {
                 wire_serve::rev::rename_request(&mut obj);
             }
-            crate::run_op::serve_line(registry, attached.as_deref(), &obj, *rev)
+            crate::run_op::serve_line_with_peer(
+                registry,
+                attached.as_deref(),
+                &obj,
+                *rev,
+                peer.and_then(peer_pid),
+            )
         }
         _ => {
             // v3: re-key to v2 form for the strict decoder. v2 spelling / v2
@@ -3294,6 +3311,10 @@ fn serve_wire(
                 _ => None,
             };
             let client_pid = peer.and_then(peer_pid);
+            let actor = obj
+                .get("actor")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
             let ledger = timing::op::begin();
             let started = Instant::now();
             let body = dispatch_read(registry, attached, armed, id, op, rev == Rev::V3, peer);
@@ -3307,6 +3328,7 @@ fn serve_wire(
                 SlowOpMeta {
                     peer_pid: client_pid,
                     query_hash: sql_hash.as_deref(),
+                    actor,
                 },
             );
             (body, Some(duration_us))
@@ -3614,7 +3636,6 @@ fn dispatch_read(
             if_root,
             dry,
         } if v3 => {
-            let ws_root = fs::WorkspaceRoot(ws.to_path_buf());
             let args = wire_serve::write::RemoveArgs {
                 id,
                 path: path.clone(),
@@ -3624,24 +3645,7 @@ fn dispatch_read(
                 if_root,
                 dry: dry.unwrap_or(false),
             };
-            // Death is a root advance — owes the chain a seq. Sink records
-            // inside the flock (`SeqSink::committed`) — see `Op::Splice`.
-            let ring = registry.ring(ws);
-            let cache = write_door_memo(registry, ws, DOOR_COOKIE_TIMEOUT)?;
-            let plane = crate::ring::DoorPlane::new(registry, &ws_root, &ring, &cache);
-            let observe = || plane.chain_head();
-            let out = wire_serve::write::remove_with_cache(
-                &ws_root,
-                Some(&plane),
-                &args,
-                &[],
-                Some(wire_serve::write::ResidentDoor {
-                    cache: &cache,
-                    observe: &observe,
-                    sql_world: None,
-                }),
-            )?;
-            Ok(wire_serve::write::remove_response(path, &out))
+            crate::remove_op::serve(registry, ws, &args)
         }
         // I4 pre-flight mints no root. Use the same live pre-image loader
         // as splice. The verdict discovers definition layers from target.
@@ -3872,7 +3876,7 @@ const SPLICE_ENTRY_TIMEOUT: Duration = Duration::from_secs(6);
 
 /// Bind the memo to the workspace ring before the write lock. A timeout here
 /// can report a definite refusal because the door has moved no bytes.
-fn write_door_memo(
+pub(crate) fn write_door_memo(
     registry: &Registry,
     ws: &Path,
     timeout: Duration,
@@ -6183,6 +6187,138 @@ mod residency_activation_tests {
         server.shutdown();
     }
 
+    /// Post-start inotify limit hit: a live feed that once started hits
+    /// `MaxFilesWatch` when arming a newly created subdirectory. `rewatch`
+    /// records the directory in `incomplete_watches` and delivers the error;
+    /// the `residency` door must surface `Degraded` (with the unwatched count
+    /// and cause) rather than `Running`, and return to `Running` once the
+    /// unwatched directory is removed.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn post_start_max_files_watch_surfaces_degraded_on_residency_door() {
+        use crate::protocol::WatcherState;
+        use std::time::{Duration, Instant};
+
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("live-limit");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.md"), "# A\n\nhi\n").unwrap();
+        let ws = workspace::canonicalize(&ws).unwrap();
+
+        let server = RunningServer::start(config(&tmp)).unwrap();
+        let client = crate::Client::new(server.socket_path().to_path_buf());
+        client.register(&ws).unwrap();
+        server.registry.warm_or_build(&ws).unwrap();
+
+        let initial = client.residency().unwrap().watchers.unwrap();
+        assert_eq!(initial.len(), 1);
+        assert_eq!(initial[0].state, WatcherState::Running);
+        assert_eq!(initial[0].cause, None);
+        assert!(initial[0].watches.is_some_and(|n| n >= 2));
+
+        // Flip dynamic adds to fail with MaxFilesWatch and create a new dir.
+        let feed = server.registry.live_feed(&ws).expect("live feed");
+        feed.set_fail_adds_max_watches(true);
+        let unwatched = ws.join("new-sub");
+        std::fs::create_dir(&unwatched).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let degraded = loop {
+            let rows = client.residency().unwrap().watchers.unwrap();
+            if rows[0].state == WatcherState::Degraded
+                && rows[0]
+                    .cause
+                    .as_deref()
+                    .is_some_and(|c| c.contains("OS file watch limit reached"))
+            {
+                break rows.into_iter().next().unwrap();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "post-start MaxFilesWatch must turn the residency row degraded: {rows:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(degraded.state, WatcherState::Degraded);
+        assert!(
+            degraded.watches.is_some_and(|n| n >= 2),
+            "existing watches remain reported: {degraded:?}"
+        );
+        let cause = degraded.cause.as_deref().unwrap_or("");
+        assert!(
+            cause.contains("1 unwatched directory")
+                && cause.contains("OS file watch limit reached"),
+            "degraded cause names unwatched count and error: {cause:?}"
+        );
+
+        // Removing the unwatched directory clears incomplete_watches -> Running.
+        feed.set_fail_adds_max_watches(false);
+        std::fs::remove_dir(&unwatched).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let rows = client.residency().unwrap().watchers.unwrap();
+            if rows[0].state == WatcherState::Running && rows[0].cause.is_none() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "removing the unwatched directory must restore Running: {rows:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        server.shutdown();
+    }
+
+    /// A workspace root replaced under its live inotify watch (`root_lost`)
+    /// must surface `Degraded` on the `residency` door immediately, before the
+    /// next borrow retires the feed.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn replaced_root_surfaces_degraded_before_next_borrow_on_residency_door() {
+        use crate::protocol::WatcherState;
+        use std::time::{Duration, Instant};
+
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("replaced-root");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.md"), "# A\n\nhi\n").unwrap();
+        let ws = workspace::canonicalize(&ws).unwrap();
+
+        let server = RunningServer::start(config(&tmp)).unwrap();
+        let client = crate::Client::new(server.socket_path().to_path_buf());
+        client.register(&ws).unwrap();
+        server.registry.warm_or_build(&ws).unwrap();
+
+        assert_eq!(
+            client.residency().unwrap().watchers.unwrap()[0].state,
+            WatcherState::Running
+        );
+
+        let moved = tmp.path().join("moved-aside");
+        std::fs::rename(&ws, &moved).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let degraded = loop {
+            let rows = client.residency().unwrap().watchers.unwrap();
+            if rows[0].state == WatcherState::Degraded {
+                break rows.into_iter().next().unwrap();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "replaced root must turn the residency row degraded before next borrow: {rows:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(
+            degraded.cause.as_deref(),
+            Some("workspace root was replaced under its watch")
+        );
+
+        server.shutdown();
+    }
+
     /// `Request::Trim` sheds unpinned residency bodies even when under the
     /// controller limit and closes idle SQL cache handles without dropping
     /// registrations (merkle-spec §6.4).
@@ -7753,5 +7889,63 @@ mod read_during_batch_apply_tests {
             "folder-scope mint must still run the whole-tree currency pass: {line}"
         );
         server.shutdown();
+    }
+
+    #[test]
+    fn slow_op_line_includes_actor_and_escapes_non_graphic_chars() {
+        use super::{SLOW_OP_LOG, SlowOpMeta, slow_op_line};
+        use std::time::UNIX_EPOCH;
+
+        let ledger = timing::op::begin();
+        let line_with_actor = slow_op_line(
+            "remove",
+            SLOW_OP_LOG,
+            Some(Path::new("/ws")),
+            &ledger,
+            SlowOpMeta {
+                peer_pid: Some(42),
+                query_hash: None,
+                actor: Some("agent:76b25662"),
+            },
+            UNIX_EPOCH + Duration::from_secs(100),
+        )
+        .expect("at threshold prints slow-op line");
+        assert!(
+            line_with_actor.contains(" peer_pid=42 actor=agent:76b25662 phases_us["),
+            "expected actor attribution in slow-op line: {line_with_actor}"
+        );
+
+        let line_without_actor = slow_op_line(
+            "read",
+            SLOW_OP_LOG,
+            Some(Path::new("/ws")),
+            &ledger,
+            SlowOpMeta::default(),
+            UNIX_EPOCH + Duration::from_secs(100),
+        )
+        .expect("at threshold prints slow-op line");
+        assert!(
+            !line_without_actor.contains(" actor="),
+            "absent actor must omit actor= field: {line_without_actor}"
+        );
+
+        let line_escaped = slow_op_line(
+            "splice",
+            SLOW_OP_LOG,
+            Some(Path::new("/ws")),
+            &ledger,
+            SlowOpMeta {
+                peer_pid: None,
+                query_hash: None,
+                actor: Some("a b\nc"),
+            },
+            UNIX_EPOCH + Duration::from_secs(100),
+        )
+        .expect("at threshold prints slow-op line");
+        assert!(
+            line_escaped.contains(" actor=a\\u{20}b\\u{a}c phases_us[")
+                && !line_escaped.contains('\n'),
+            "non-graphic actor chars must be escaped onto one line: {line_escaped}"
+        );
     }
 }

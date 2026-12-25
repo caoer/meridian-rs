@@ -294,19 +294,20 @@ fn residency_report(sb: &Sandbox) -> Value {
 }
 
 /// `MRD_RESIDENCY_HOST_BYTES` unset installs a residency host whose limit is
-/// the machine's physical memory, so cached bodies are bounded by the default
-/// body cap; `0` keeps the eager engine (merkle-spec §6.4).
+/// the machine's physical memory, at most 16 GiB, so cached bodies are bounded
+/// by the default body cap; `0` keeps the eager engine (merkle-spec §6.4).
 #[test]
-fn an_unset_residency_budget_installs_a_host_of_physical_memory() {
-    let physical = registry::default_residency_host_bytes();
-    assert!(physical > 0, "this machine reports its physical memory");
+fn an_unset_residency_budget_installs_a_host_of_at_most_16_gib() {
+    let default = registry::default_residency_host_bytes();
+    assert!(default > 0, "this machine reports its physical memory");
+    assert!(default <= 16 << 30, "the default is capped: {default}");
     for (budget, host) in [(None, true), (Some(0), false)] {
         let sb = Sandbox::new();
         let mut daemon = sb.daemon_with_residency(false, budget);
         wait_bound(&sb.socket());
         let report = residency_report(&sb);
         if host {
-            assert_eq!(report["limit"], json!(physical), "{report}");
+            assert_eq!(report["limit"], json!(default), "{report}");
         } else {
             assert_eq!(report, Value::Null, "`0` installs no host: {report}");
         }

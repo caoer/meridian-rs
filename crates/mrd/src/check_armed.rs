@@ -21,7 +21,7 @@ use policy::armed::{ArmedArtifact, ArmedRow, Mode, PageSource, parse_artifact};
 use policy::{ArmedFault, PageRef, ScopeLayer};
 use serde_json::{Value, json};
 
-use crate::pins_lane::DaemonSession;
+use crate::pins_lane::{DaemonSession, HeldDaemon};
 use crate::{Fail, Format};
 
 /// The interval the armed plane reads: the artifact, the rule pages and the
@@ -61,10 +61,15 @@ pub(crate) enum Prepared {
 
 /// Outcome of trying to evaluate [`PendingQueries`] through the resident daemon.
 pub(crate) enum DaemonEval {
-    /// The daemon served every query on the entry-current `sql` door.
+    /// The daemon already held the workspace and served every query on the
+    /// entry-current `sql` door.
     Served(ArmedPlane),
+    /// A daemon is running, but does not hold this workspace (e.g. a throwaway
+    /// git worktree): stay in-process without registering it in the daemon.
+    NotHeld(PendingQueries),
     /// No daemon serves this workspace, or the daemon lacks the `sql` cap;
-    /// caller falls back to the in-process `:memory:` projection.
+    /// caller falls back to the in-process `:memory:` projection and voices
+    /// the degrade note.
     Unavailable(PendingQueries),
 }
 
@@ -221,22 +226,27 @@ impl PendingQueries {
         self.plane
     }
 
-    /// Dial the resident daemon (`hello` + `"sql"` cap) and evaluate every
-    /// firing query through § A.11 on its default entry-current lane.
+    /// Probe the running resident daemon (`list` → `hello` + `"sql"` cap) and
+    /// evaluate every firing query through § A.11 on its default entry-current
+    /// lane when the daemon already holds `workspace`.
     ///
-    /// Returns [`DaemonEval::Unavailable`] when no daemon serves `workspace`
-    /// or the daemon lacks the `sql` cap, and `Err` when a daemon accepted the
-    /// connection and then refused or failed the exchange (CLI ladder § A.10).
+    /// Returns [`DaemonEval::NotHeld`] when a running daemon does not hold
+    /// `workspace` (never registering a throwaway worktree),
+    /// [`DaemonEval::Unavailable`] when no daemon runs or it lacks the `sql`
+    /// cap, and `Err` when a daemon accepted the connection and then refused
+    /// or failed the exchange (CLI ladder § A.10).
     pub(crate) fn eval_via_daemon(
         self,
         workspace: &Path,
         format: Format,
     ) -> Result<DaemonEval, Fail> {
-        let Some(session) = DaemonSession::connect(workspace, &["sql"])? else {
-            return Ok(DaemonEval::Unavailable(self));
-        };
-        self.eval_via_session(session, workspace, format)
-            .map(DaemonEval::Served)
+        match DaemonSession::connect_if_held(workspace, &["sql"])? {
+            HeldDaemon::Held(session) => self
+                .eval_via_session(session, workspace, format)
+                .map(DaemonEval::Served),
+            HeldDaemon::NotHeld => Ok(DaemonEval::NotHeld(self)),
+            HeldDaemon::Unavailable => Ok(DaemonEval::Unavailable(self)),
+        }
     }
 
     /// Evaluate every firing query over an already-greeted [`DaemonSession`]

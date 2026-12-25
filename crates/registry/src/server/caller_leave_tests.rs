@@ -277,6 +277,7 @@ fn slow_op_line_carries_peer_pid_and_query_hash() {
         super::SlowOpMeta {
             peer_pid: Some(12345),
             query_hash: Some(&hash),
+            actor: None,
         },
         std::time::SystemTime::now(),
     )
