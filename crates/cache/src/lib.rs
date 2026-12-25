@@ -39,7 +39,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub use layout::{
-    cache_root, checkpoint_drawer_dir, drawer_dir, drawer_key, parsed_drawer_dir, sock_key,
+    cache_root, checkpoint_drawer_dir, drawer_dir, drawer_key, is_live_root, parsed_drawer_dir,
+    sock_key,
 };
 pub use locking::DrawerLock;
 pub use sentinel::{
