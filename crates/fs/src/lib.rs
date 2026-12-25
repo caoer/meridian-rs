@@ -8019,6 +8019,7 @@ impl StagedCommit {
                 new_bytes: std::mem::take(&mut replace.new_bytes),
             })
         }));
+        let leading_count = contents.len();
         contents.push(StagedMember {
             file: self.content,
             pre_image: StagedPreImage::Bytes(self.content_expected),
@@ -8040,6 +8041,7 @@ impl StagedCommit {
         }));
         StagedSet {
             contents,
+            leading_count,
             receipt: self.receipt.zip(self.receipt_expected),
         }
     }
@@ -8247,19 +8249,56 @@ fn rename_exclusive(_from: &Path, _to: &Path) -> io::Result<()> {
 #[must_use = "flush deferred directory fsyncs after dropping the memo hold"]
 #[derive(Debug, Default)]
 pub struct PendingDirSyncs {
-    dirs: std::collections::BTreeSet<PathBuf>,
+    dirs: Vec<PathBuf>,
 }
 
 impl PendingDirSyncs {
     fn push_parent(&mut self, dst: &Path) {
         let parent = dst.parent().unwrap_or_else(|| Path::new("."));
-        if !parent.as_os_str().is_empty() {
-            self.dirs.insert(parent.to_path_buf());
+        if !parent.as_os_str().is_empty() && !self.dirs.iter().any(|d| d == parent) {
+            self.dirs.push(parent.to_path_buf());
         }
     }
 
-    /// Flush every recorded unique parent directory once (best-effort
-    /// `fsync(2)`).
+    /// Record `dst`'s parent directory at the tail so every prerequisite
+    /// directory flushes strictly before this dependent directory while
+    /// keeping the list deduplicated.
+    fn push_parent_last(&mut self, dst: &Path) {
+        let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+        if parent.as_os_str().is_empty() {
+            return;
+        }
+        if let Some(pos) = self.dirs.iter().position(|d| d == parent) {
+            self.dirs.remove(pos);
+        }
+        self.dirs.push(parent.to_path_buf());
+    }
+
+    /// Whether any recorded prerequisite directory sits on a different
+    /// filesystem (`st_dev`) than `dst`'s parent directory.
+    #[cfg(unix)]
+    fn has_other_device(&self, dst: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        if self.dirs.is_empty() {
+            return false;
+        }
+        let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+        let Ok(dst_dev) = fs::metadata(parent).map(|m| m.dev()) else {
+            return true;
+        };
+        self.dirs
+            .iter()
+            .any(|dir| !fs::metadata(dir).is_ok_and(|m| m.dev() == dst_dev))
+    }
+
+    #[cfg(not(unix))]
+    fn has_other_device(&self, dst: &Path) -> bool {
+        let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+        self.dirs.iter().any(|dir| dir != parent)
+    }
+
+    /// Flush every recorded unique parent directory once in insertion order
+    /// (best-effort `fsync(2)`).
     pub fn flush(mut self) {
         self.flush_inner();
     }
@@ -8529,6 +8568,10 @@ pub fn apply_set(
 pub struct StagedSet {
     /// The staged members, in member order.
     contents: Vec<StagedMember>,
+    /// Number of leading prerequisite members (e.g. G3 pin anchor promotions)
+    /// whose parent directories must be synced before renaming subsequent
+    /// dependent members.
+    leading_count: usize,
     /// The receipt temp and its stage-time pre-image (absent file ⇒ empty).
     receipt: Option<(StagedFile, Vec<u8>)>,
 }
@@ -8793,7 +8836,11 @@ fn stage_set_inner(
         None => None,
     };
 
-    Ok(StagedSet { contents, receipt })
+    Ok(StagedSet {
+        contents,
+        leading_count: 0,
+        receipt,
+    })
 }
 
 /// One pre-staged member for [`StagedSet::from_staged`], preserving the
@@ -8857,6 +8904,7 @@ impl StagedSet {
             .collect();
         Self {
             contents,
+            leading_count: 0,
             receipt: None,
         }
     }
@@ -8906,9 +8954,14 @@ impl StagedSet {
             self.discard();
             return Err(conflict);
         }
-        let mut syncs = PendingDirSyncs::default();
         let _active_set_commit = ActiveSetCommitGuard::enter();
+        let mut syncs = PendingDirSyncs::default();
         for i in 0..self.contents.len() {
+            if i == self.leading_count && self.leading_count > 0 && !syncs.dirs.is_empty() {
+                // Leading anchor promotion barrier (G3): make promoted target
+                // directories durable before renaming the dependent pinning page.
+                syncs.flush_inner();
+            }
             before_step(i);
             let member = &self.contents[i];
             match member.land_without_dir_sync() {
@@ -8932,13 +8985,16 @@ impl StagedSet {
         // (no resolvable anchor ⇒ the caller cannot mistake it for landed) ┄┄
         before_step(self.contents.len());
         if let Some((staged, _)) = &self.receipt {
+            if syncs.has_other_device(&staged.dst) {
+                syncs.flush_inner();
+            }
             if let Err(e) = self.verify_receipt().and_then(|()| rename_only(staged)) {
                 syncs.dirs.clear();
                 let restore = self.restore_renamed(self.contents.len());
                 self.discard();
                 return Err(rollback_error(&e, &staged.dst, "receipt rename", &restore));
             }
-            syncs.push_parent(&staged.dst);
+            syncs.push_parent_last(&staged.dst);
         }
         self.contents.clear();
         self.receipt = None;

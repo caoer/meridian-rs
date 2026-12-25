@@ -230,12 +230,13 @@ pub fn replicate(
         if_root: None,
         premises: &[],
     };
+    let pending_syncs;
     let mut memo = door.hold(root, guards, &[&args.path])?;
     if let Some(doc) = &before {
         still_at_premise(root, &args.path, doc)?;
     }
     let land_phase = timing::op::phase("replicate.land");
-    let pending_syncs = commit_staged(root, fs_path, &args.path, staged, &after_doc)?;
+    pending_syncs = commit_staged(root, fs_path, &args.path, staged, &after_doc)?;
     land_phase.stop();
     let overlay_phase = timing::op::phase("replicate.overlay");
     overlay_reserved(&mut memo, &[(&args.path.0, after_doc.raw())])?;
@@ -409,6 +410,7 @@ pub fn replicate_batch(
         if_root: None,
         premises: &[],
     };
+    let pending_syncs;
     let mut memo = door.hold(root, guards, &path_refs)?;
     verify_batch_premises_under_lock(root, &prepared)?;
 
@@ -427,7 +429,7 @@ pub fn replicate_batch(
         }
     }
 
-    let pending_syncs = fs::StagedSet::from_staged(entries)
+    pending_syncs = fs::StagedSet::from_staged(entries)
         .commit_defer_dir_sync()
         .map_err(|e| {
             let moved = fs::write_conflict_path(&e)
