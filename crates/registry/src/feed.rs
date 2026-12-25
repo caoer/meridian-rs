@@ -1037,6 +1037,7 @@ impl FeedAgeMark {
         self.feed_id
     }
 }
+
 /// Published feed counters (the card's "counter published" receipt, probe
 /// surface class): what arrived, what collapsed, what applied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
