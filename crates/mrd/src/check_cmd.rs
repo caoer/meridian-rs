@@ -885,9 +885,8 @@ struct Built {
 enum ScopedOutcome {
     /// Answered within bounded scope.
     Built(Box<Built>),
-    /// Could not settle within bounded scope (e.g. an unresolved bare spelling
-    /// that may be a frontmatter alias, or `PATH…` expanding past the
-    /// small-batch threshold); fall back to the standard daemon-or-in-process
+    /// Could not settle within bounded scope (`PATH…` expanding past the
+    /// small-batch threshold, or a spelling too many pages answer); fall back to the standard daemon-or-in-process
     /// lane while keeping the scoped wall-clock bound armed.
     Fallback(String),
 }
@@ -906,12 +905,11 @@ fn assess_scoped(
     staged: bool,
 ) -> Result<ScopedOutcome, Fail> {
     const MAX_SCOPED_HOLDERS: usize = 64;
-    const MAX_INDEX_MATCHES_PER_TARGET: usize = 16;
 
     let scoped_phase = timing::phase("check.scoped");
     let mut worktree_holder_paths = BTreeSet::new();
     for rel in paths {
-        collect_md_under(&root.0, rel, &mut worktree_holder_paths)?;
+        collect_md_under(&root.0, domain, rel, &mut worktree_holder_paths)?;
         if worktree_holder_paths.len() > MAX_SCOPED_HOLDERS {
             scoped_phase.stop();
             return Ok(ScopedOutcome::Fallback(format!(
@@ -940,20 +938,23 @@ fn assess_scoped(
     let mut excluded_holders = model::Docs::new();
     let mut declined_holders: Vec<String> = Vec::new();
     for rel in &worktree_holder_paths {
+        let excluded = domain.exclusion(Path::new(rel));
+        if excluded == Some(fs::domain::ExclusionReason::CustomIgnore) {
+            declined_holders.push(rel.clone());
+        }
         let bytes = match std::fs::read(root.0.join(rel)) {
             Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            // An unreadable page outside the hash domain is skipped, as
+            // `excluded_holders` skips it in the whole check.
+            Err(e) if is_absent(&e) || excluded.is_some() => continue,
             Err(e) => {
                 scoped_phase.stop();
                 return Err(Fail::tool(format!("cannot read `{rel}`: {e}")));
             }
         };
-        if domain.contains(Path::new(rel)) {
+        if excluded.is_none() {
             parse_scoped_doc(rel, bytes, &mut worktree_in_domain, &mut unserved);
         } else {
-            if domain.exclusion(Path::new(rel)) == Some(fs::domain::ExclusionReason::CustomIgnore) {
-                declined_holders.push(rel.clone());
-            }
             if let Ok(text) = String::from_utf8(bytes) {
                 let doc = model::build(text.clone(), syntax::parse(&text));
                 excluded_holders.insert(rel.clone(), std::sync::Arc::new(doc));
@@ -1031,158 +1032,70 @@ fn assess_scoped(
         }
     }
 
-    // Resolve non-exact ambient targets cheaply (`.md` doubling + git index
-    // case-insensitive exact/whole-segment tail lookup) before ever falling
-    // back to the full corpus:
-    // - subdir-qualified tails and case-folded spellings load directly in
-    //   bounded scope;
-    // - deleted path-qualified targets (`rel.contains('/')` with zero index
-    //   matches) stay in the bounded lane and color `red target-missing`
-    //   instead of triggering a whole-corpus build;
-    // - only unresolved bare spellings (which could name a frontmatter
-    //   `aliases:` entry), out-of-domain bare spellings, >16 matches, or
-    //   non-git workspaces fall back (still under the scoped wall-clock bound).
-    let mut missing_ambient: Vec<String> = Vec::new();
-    let mut extra_ambient: BTreeSet<String> = BTreeSet::new();
-    for rel in &ambient_targets {
-        let on_disk = root.0.join(rel).is_file();
-        let in_staged = div_map.contains_key(rel);
-        if on_disk && !domain.contains(Path::new(rel)) && !rel.contains('/') {
-            scoped_phase.stop();
-            return Ok(ScopedOutcome::Fallback(format!(
-                "out-of-domain bare target `{rel}`"
-            )));
-        }
-        if !on_disk && !in_staged {
-            let double_md = format!("{rel}.md");
-            if root.0.join(&double_md).is_file() {
-                extra_ambient.insert(double_md);
-            } else {
-                missing_ambient.push(rel.clone());
-            }
-        }
-    }
-    if !missing_ambient.is_empty() {
-        if staged && git_status.is_some() {
-            scoped_phase.stop();
-            return Ok(ScopedOutcome::Fallback(format!(
-                "unresolved target `{}` without git index",
-                missing_ambient[0]
-            )));
-        }
-        let matches = match repo.find_icase_tail_paths(&missing_ambient) {
-            Ok(matches) => matches,
-            Err(e) => {
-                scoped_phase.stop();
-                return Ok(ScopedOutcome::Fallback(format!(
-                    "git index lookup failed for unresolved target: {e}"
-                )));
-            }
-        };
-        for rel in &missing_ambient {
-            let hits: Vec<&String> = matches
-                .iter()
-                .filter(|cand| matches_icase_tail(cand, rel))
-                .collect();
-            if hits.len() > MAX_INDEX_MATCHES_PER_TARGET {
-                scoped_phase.stop();
-                return Ok(ScopedOutcome::Fallback(format!(
-                    "ambiguous target `{rel}` ({} index matches)",
-                    hits.len()
-                )));
-            }
-            if !hits.is_empty() {
-                for hit in hits {
-                    extra_ambient.insert(hit.clone());
-                }
-            } else if !rel.contains('/') {
-                scoped_phase.stop();
-                return Ok(ScopedOutcome::Fallback(format!(
-                    "unresolved bare target `{rel}` (may be an alias)"
-                )));
-            }
-            // Path-qualified target with zero disk/index/tail matches: genuinely
-            // deleted/missing — stay in the bounded lane so it colors red
-            // `target-missing` without walking the corpus.
-        }
-    }
-    if !extra_ambient.is_empty() {
-        let extra_list: Vec<String> = extra_ambient.iter().cloned().collect();
+    // One interval's documents: the holders, then the pages the pins name
+    // exactly. A target neither interval settles that way goes through the
+    // resolver's other rules, over the pages that could answer them.
+    let mut worktree_docs = worktree_in_domain.clone();
+    load_targets(
+        root,
+        domain,
+        "",
+        &ambient_targets,
+        &mut worktree_docs,
+        &mut unserved,
+    )?;
+    let mut staged_docs = staged_in_domain.clone();
+    overlay_targets(
+        domain,
+        &ambient_targets,
+        &div_map,
+        &worktree_docs,
+        &mut staged_docs,
+    );
+    let unresolved: Vec<String> = ambient_targets
+        .iter()
+        .filter(|rel| {
+            !worktree_docs.contains_key(rel) || (staged && !staged_docs.contains_key(rel))
+        })
+        .cloned()
+        .collect();
+    if !unresolved.is_empty() {
+        // The index names pages the worktree walk cannot meet, and drops pages
+        // it can, so its whole divergence takes part in the lookup.
+        let mut divergence: BTreeMap<String, Option<Vec<u8>>> = BTreeMap::new();
         if staged && git_status.is_none() {
-            match repo.staged_divergence_paths(&extra_list) {
-                Ok(entries) => {
-                    for (rel, bytes) in entries {
-                        div_map.entry(rel).or_insert(bytes);
-                    }
-                }
+            match repo.staged_divergence() {
+                Ok(entries) => divergence.extend(entries),
                 Err(other) => git_status = Some(Interval::CannotAsk(other.to_string())),
             }
         }
-        ambient_targets.extend(extra_ambient);
-    }
-
-    for (name, targets) in &mut mounted_targets {
-        let mount_root = &bound_roots[name];
-        let mount_ws = fs::WorkspaceRoot(mount_root.clone());
-        let Ok(mount_domain) = fs::domain::Domain::load(&mount_ws) else {
-            scoped_phase.stop();
-            return Ok(ScopedOutcome::Fallback(format!(
-                "cannot read domain for mounted root `{name}`"
-            )));
+        let candidates = match resolution_candidates(root, domain, &unresolved, &divergence)? {
+            Ok(candidates) => candidates,
+            Err(reason) => {
+                scoped_phase.stop();
+                return Ok(ScopedOutcome::Fallback(reason));
+            }
         };
-        let mut missing_mounted: Vec<String> = Vec::new();
-        let mut extra_mounted: BTreeSet<String> = BTreeSet::new();
-        for rel in targets.iter() {
-            let on_disk = mount_root.join(rel).is_file();
-            if on_disk && !mount_domain.contains(Path::new(rel)) && !rel.contains('/') {
-                scoped_phase.stop();
-                return Ok(ScopedOutcome::Fallback(format!(
-                    "out-of-domain bare mounted target `{name}:{rel}`"
-                )));
-            }
-            if !on_disk {
-                let double_md = format!("{rel}.md");
-                if mount_root.join(&double_md).is_file() {
-                    extra_mounted.insert(double_md);
-                } else {
-                    missing_mounted.push(rel.clone());
-                }
+        for rel in &candidates {
+            if let Some(bytes) = divergence.remove(rel) {
+                div_map.entry(rel.clone()).or_insert(bytes);
             }
         }
-        if !missing_mounted.is_empty() {
-            let mount_repo = git::Repo::at(mount_root);
-            let Ok(matches) = mount_repo.find_icase_tail_paths(&missing_mounted) else {
-                scoped_phase.stop();
-                return Ok(ScopedOutcome::Fallback(format!(
-                    "unresolved mounted target `{name}:{}`",
-                    missing_mounted[0]
-                )));
-            };
-            for rel in &missing_mounted {
-                let hits: Vec<&String> = matches
-                    .iter()
-                    .filter(|cand| matches_icase_tail(cand, rel))
-                    .collect();
-                if hits.len() > MAX_INDEX_MATCHES_PER_TARGET {
-                    scoped_phase.stop();
-                    return Ok(ScopedOutcome::Fallback(format!(
-                        "ambiguous mounted target `{name}:{rel}` ({} index matches)",
-                        hits.len()
-                    )));
-                }
-                if !hits.is_empty() {
-                    for hit in hits {
-                        extra_mounted.insert(hit.clone());
-                    }
-                } else if !rel.contains('/') {
-                    scoped_phase.stop();
-                    return Ok(ScopedOutcome::Fallback(format!(
-                        "unresolved bare mounted target `{name}:{rel}` (may be an alias)"
-                    )));
-                }
-            }
-        }
-        targets.extend(extra_mounted);
+        load_targets(
+            root,
+            domain,
+            "",
+            &candidates,
+            &mut worktree_docs,
+            &mut unserved,
+        )?;
+        overlay_targets(
+            domain,
+            &candidates,
+            &div_map,
+            &worktree_docs,
+            &mut staged_docs,
+        );
     }
 
     let diverged_paths: Vec<String> = div_map
@@ -1203,50 +1116,8 @@ fn assess_scoped(
         Interval::NotAsked
     };
 
-    let mut worktree_docs = worktree_in_domain.clone();
-    for rel in &ambient_targets {
-        if worktree_docs.contains_key(rel) || !domain.contains(Path::new(rel)) {
-            continue;
-        }
-        let full = root.0.join(rel);
-        if full.is_file() {
-            match std::fs::read(&full) {
-                Ok(bytes) => parse_scoped_doc(rel, bytes, &mut worktree_docs, &mut unserved),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => {
-                    scoped_phase.stop();
-                    return Err(Fail::tool(format!("cannot read `{rel}`: {e}")));
-                }
-            }
-        }
-    }
     crate::voice_excluded_note(&declined_holders);
     crate::voice_unserved(&unserved);
-
-    let staged_docs = matches!(interval, Interval::Diverges(_)).then(|| {
-        let mut docs = staged_in_domain.clone();
-        for rel in &ambient_targets {
-            if !domain.contains(Path::new(rel)) {
-                continue;
-            }
-            if let Some(opt_bytes) = div_map.get(rel) {
-                match opt_bytes {
-                    Some(bytes) => {
-                        let mut staged_unserved = BTreeMap::new();
-                        parse_scoped_doc(rel, bytes.clone(), &mut docs, &mut staged_unserved);
-                    }
-                    None => {
-                        docs.remove(rel);
-                    }
-                }
-            } else if let Some(doc) = worktree_docs.get(rel)
-                && !docs.contains_key(rel)
-            {
-                docs.insert(rel.clone(), std::sync::Arc::clone(doc));
-            }
-        }
-        docs
-    });
 
     let mut mounted_docs: BTreeMap<addr::MountName, model::Docs> = BTreeMap::new();
     let mut mounted_stores: BTreeMap<addr::MountName, PathBuf> = BTreeMap::new();
@@ -1255,25 +1126,45 @@ fn assess_scoped(
         mounted_stores.insert(name.clone(), mount_root.clone());
         let mount_ws = fs::WorkspaceRoot(mount_root.clone());
         let Ok(mount_domain) = fs::domain::Domain::load(&mount_ws) else {
-            continue;
+            scoped_phase.stop();
+            return Ok(ScopedOutcome::Fallback(format!(
+                "cannot read domain for mounted root `{name}`"
+            )));
         };
+        let label = format!("{name}:");
         let mut docs = model::Docs::new();
         let mut mount_unserved = BTreeMap::new();
-        for rel in targets {
-            if !mount_domain.contains(Path::new(rel)) {
-                continue;
-            }
-            let full = mount_root.join(rel);
-            if full.is_file() {
-                match std::fs::read(&full) {
-                    Ok(bytes) => parse_scoped_doc(rel, bytes, &mut docs, &mut mount_unserved),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => {
-                        scoped_phase.stop();
-                        return Err(Fail::tool(format!("cannot read `{name}:{rel}`: {e}")));
-                    }
+        load_targets(
+            &mount_ws,
+            &mount_domain,
+            &label,
+            targets,
+            &mut docs,
+            &mut mount_unserved,
+        )?;
+        let unresolved: Vec<String> = targets
+            .iter()
+            .filter(|rel| !docs.contains_key(rel))
+            .cloned()
+            .collect();
+        if !unresolved.is_empty() {
+            let found =
+                resolution_candidates(&mount_ws, &mount_domain, &unresolved, &BTreeMap::new())?;
+            let candidates = match found {
+                Ok(candidates) => candidates,
+                Err(reason) => {
+                    scoped_phase.stop();
+                    return Ok(ScopedOutcome::Fallback(format!("{label} {reason}")));
                 }
-            }
+            };
+            load_targets(
+                &mount_ws,
+                &mount_domain,
+                &label,
+                &candidates,
+                &mut docs,
+                &mut mount_unserved,
+            )?;
         }
         crate::voice_unserved(&mount_unserved);
         mounted_docs.insert(name.clone(), docs);
@@ -1306,13 +1197,13 @@ fn assess_scoped(
         &mounted_stores,
         paths,
     )?;
-    let staged = match (&interval, &staged_docs) {
-        (Interval::Diverges(_), Some(docs)) => Some(Assessed {
+    let staged = match &interval {
+        Interval::Diverges(_) => Some(Assessed {
             paths: diverged_paths,
             report: assess_rows(
                 root,
                 domain,
-                &rows_for(docs, &staged_in_domain),
+                &rows_for(&staged_docs, &staged_in_domain),
                 &mounted_stores,
                 paths,
             )?
@@ -1335,27 +1226,261 @@ fn is_md_path(rel: &str) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
 }
 
-/// Case-insensitive whole-segment tail match: `candidate` equals `rel` or ends
-/// with `/{rel}` (ASCII case-insensitive), matching `model::matches_qualified_path`.
-fn matches_icase_tail(candidate: &str, rel: &str) -> bool {
-    let rel = rel.trim_start_matches('/');
-    if candidate.eq_ignore_ascii_case(rel) {
-        return true;
+/// Most pages one unresolved spelling may name before the bounded lane gives way.
+const MAX_CANDIDATES_PER_TARGET: usize = 16;
+
+/// Load into `docs` each of `targets` the corpus of `root` serves. `label`
+/// prefixes a refusal's path (`root:` for a mounted root).
+fn load_targets(
+    root: &fs::WorkspaceRoot,
+    domain: &fs::domain::Domain,
+    label: &str,
+    targets: &BTreeSet<String>,
+    docs: &mut model::Docs,
+    unserved: &mut BTreeMap<String, String>,
+) -> Result<(), Fail> {
+    for rel in targets {
+        if docs.contains_key(rel)
+            || !domain.contains(Path::new(rel))
+            || !is_walked_file(&root.0, rel)
+        {
+            continue;
+        }
+        match std::fs::read(root.0.join(rel)) {
+            Ok(bytes) => parse_scoped_doc(rel, bytes, docs, unserved),
+            Err(e) if is_absent(&e) => {}
+            Err(e) => return Err(Fail::tool(format!("cannot read `{label}{rel}`: {e}"))),
+        }
     }
-    if candidate.len() <= rel.len() {
-        return false;
-    }
-    let split = candidate.len() - rel.len();
-    candidate.is_char_boundary(split)
-        && candidate.as_bytes()[split - 1] == b'/'
-        && candidate[split..].eq_ignore_ascii_case(rel)
+    Ok(())
 }
 
-fn collect_md_under(root: &Path, rel: &str, out: &mut BTreeSet<String>) -> Result<(), Fail> {
+/// Lay `targets` into the staged interval's `docs`: the index's bytes where it
+/// diverges, the worktree's page where it does not.
+fn overlay_targets(
+    domain: &fs::domain::Domain,
+    targets: &BTreeSet<String>,
+    divergence: &BTreeMap<String, Option<Vec<u8>>>,
+    worktree_docs: &model::Docs,
+    docs: &mut model::Docs,
+) {
+    for rel in targets {
+        if !domain.contains(Path::new(rel)) {
+            continue;
+        }
+        match divergence.get(rel) {
+            Some(Some(bytes)) => {
+                parse_scoped_doc(rel, bytes.clone(), docs, &mut BTreeMap::new());
+            }
+            Some(None) => {
+                docs.remove(rel);
+            }
+            None => {
+                if let Some(doc) = worktree_docs.get(rel)
+                    && !docs.contains_key(rel)
+                {
+                    docs.insert(rel.clone(), std::sync::Arc::clone(doc));
+                }
+            }
+        }
+    }
+}
+
+/// Every page of `root`, on disk or in the index's `divergence`, that
+/// [`model::CorpusIndex`] could answer one of `targets` with: by basename, by
+/// path tail, or by a frontmatter alias when no path matches. Over the holders
+/// and these pages the resolver picks what it picks over the whole corpus. The
+/// lookup walks names and reads frontmatter; it parses no body.
+///
+/// The inner error is the reason to leave the bounded lane.
+fn resolution_candidates(
+    root: &fs::WorkspaceRoot,
+    domain: &fs::domain::Domain,
+    targets: &[String],
+    divergence: &BTreeMap<String, Option<Vec<u8>>>,
+) -> Result<Result<BTreeSet<String>, String>, Fail> {
+    let resolving = timing::phase("check.resolve");
+    let walked: Vec<String> = fs::hash_domain(root, domain)
+        .map_err(|e| Fail::tool(format!("cannot read the corpus: {e}")))?
+        .into_iter()
+        .filter_map(|rel| rel.into_os_string().into_string().ok())
+        .collect();
+    let staged: Vec<(&String, &Vec<u8>)> = divergence
+        .iter()
+        .filter(|(rel, _)| domain.contains(Path::new(rel)))
+        .filter_map(|(rel, bytes)| Some((rel, bytes.as_ref()?)))
+        .collect();
+
+    let mut candidates = BTreeSet::new();
+    let mut alias_keys = BTreeSet::new();
+    for target in targets {
+        let key = model::link_key(target);
+        let qualified = format!("{key}.md");
+        let names = |path: &str| {
+            if key.contains('/') {
+                model::matches_qualified_path(path, &qualified)
+            } else {
+                model::basename_lc(path) == key
+            }
+        };
+        let on_disk: BTreeSet<&String> = walked.iter().filter(|path| names(path)).collect();
+        let in_index: BTreeSet<&String> = on_disk
+            .iter()
+            .copied()
+            .filter(|path| !divergence.contains_key(*path))
+            .chain(staged.iter().map(|(path, _)| *path).filter(|p| names(p)))
+            .collect();
+        // An alias answers only where no path does, and the two intervals may
+        // differ on that.
+        if on_disk.is_empty() || in_index.is_empty() {
+            alias_keys.insert(key);
+        }
+        let named: BTreeSet<String> = on_disk.union(&in_index).copied().cloned().collect();
+        if named.len() > MAX_CANDIDATES_PER_TARGET {
+            return Ok(Err(format!(
+                "ambiguous target `{target}` ({} matching pages)",
+                named.len()
+            )));
+        }
+        candidates.extend(named);
+    }
+    if !alias_keys.is_empty() {
+        let mut aliased = pages_with_alias(&root.0, &walked, &alias_keys)
+            .map_err(|e| Fail::tool(format!("cannot read the corpus: {e}")))?;
+        for (rel, bytes) in staged {
+            if declares_alias(bytes.as_slice(), &alias_keys).unwrap_or(false) {
+                aliased.push(rel.clone());
+            }
+        }
+        if aliased.len() > MAX_CANDIDATES_PER_TARGET * alias_keys.len() {
+            return Ok(Err(format!(
+                "ambiguous alias ({} matching pages)",
+                aliased.len()
+            )));
+        }
+        candidates.extend(aliased);
+    }
+    resolving.stop();
+    Ok(Ok(candidates))
+}
+
+/// The pages of `rels` whose frontmatter declares an alias in `keys`.
+fn pages_with_alias(
+    root: &Path,
+    rels: &[String],
+    keys: &BTreeSet<String>,
+) -> std::io::Result<Vec<String>> {
+    const MAX_READERS: usize = 8;
+    let scan = |part: &[String]| -> std::io::Result<Vec<String>> {
+        let mut found = Vec::new();
+        for rel in part {
+            let declares = std::fs::File::open(root.join(rel))
+                .and_then(|file| declares_alias(std::io::BufReader::new(file), keys));
+            match declares {
+                Ok(true) => found.push(rel.clone()),
+                Ok(false) => {}
+                Err(e) if is_absent(&e) => {}
+                Err(e) => return Err(std::io::Error::new(e.kind(), format!("`{rel}`: {e}"))),
+            }
+        }
+        Ok(found)
+    };
+    let readers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(MAX_READERS);
+    let part = rels.len().div_ceil(readers).max(1);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = rels
+            .chunks(part)
+            .map(|part| scope.spawn(|| scan(part)))
+            .collect();
+        let mut found = Vec::new();
+        for worker in workers {
+            found.extend(worker.join().expect("the alias scan does not panic")?);
+        }
+        Ok(found)
+    })
+}
+
+/// Whether the page's frontmatter declares an alias in `keys`. Reads no
+/// further than the closing fence; [`model::doc_aliases`] reads the block.
+fn declares_alias(
+    mut page: impl std::io::BufRead,
+    keys: &BTreeSet<String>,
+) -> std::io::Result<bool> {
+    let mut head = Vec::new();
+    let mut names_alias = false;
+    loop {
+        let start = head.len();
+        if page.read_until(b'\n', &mut head)? == 0 {
+            break;
+        }
+        let line = &head[start..];
+        if start == 0 {
+            if !line.starts_with(b"---") {
+                return Ok(false);
+            }
+        } else if line.trim_ascii_end() == b"---" {
+            break;
+        }
+        names_alias |= line.windows(5).any(|w| w == b"alias");
+    }
+    if !names_alias {
+        return Ok(false);
+    }
+    let Ok(text) = String::from_utf8(head) else {
+        return Ok(false);
+    };
+    let doc = model::build(text.clone(), syntax::parse(&text));
+    Ok(model::doc_aliases(&doc)
+        .iter()
+        .any(|alias| keys.contains(alias)))
+}
+
+/// The path names nothing: it is gone, or one of its directories is now a file.
+fn is_absent(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    )
+}
+
+/// Whether any component of `rel` below `root` is a symlink. The corpus walk
+/// enters none, so a file reached through one is not a member.
+fn through_symlink(root: &Path, rel: &str) -> bool {
+    let mut at = root.to_path_buf();
+    Path::new(rel).components().any(|component| {
+        at.push(component);
+        std::fs::symlink_metadata(&at).is_ok_and(|meta| meta.file_type().is_symlink())
+    })
+}
+
+/// Whether the corpus walk of `root` would meet a file at `rel`.
+fn is_walked_file(root: &Path, rel: &str) -> bool {
+    root.join(rel).is_file() && !through_symlink(root, rel)
+}
+
+/// Whether the hash-domain walk leaves out `rel` and everything beneath it: a
+/// dot segment, or a directory the ignore list prunes. The whole check skips
+/// what it cannot read there and refuses anywhere else.
+fn outside_domain_walk(domain: &fs::domain::Domain, rel: &Path) -> bool {
+    rel.ancestors().any(|at| {
+        at.file_name()
+            .is_some_and(|name| fs::domain::dot_segment(&name.to_string_lossy()))
+            || domain.prunes_dir(at)
+    })
+}
+
+fn collect_md_under(
+    root: &Path,
+    domain: &fs::domain::Domain,
+    rel: &str,
+    out: &mut BTreeSet<String>,
+) -> Result<(), Fail> {
     let full = root.join(rel);
     let meta = match std::fs::symlink_metadata(&full) {
         Ok(meta) => meta,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if is_absent(&e) || outside_domain_walk(domain, Path::new(rel)) => return Ok(()),
         Err(e) => {
             return Err(Fail::tool(format!("cannot inspect `{rel}`: {e}")));
         }
@@ -1374,15 +1499,31 @@ fn collect_md_under(root: &Path, rel: &str, out: &mut BTreeSet<String>) -> Resul
     }
     let mut stack = vec![full];
     while let Some(dir) = stack.pop() {
-        let entries = std::fs::read_dir(&dir)
-            .map_err(|e| Fail::tool(format!("cannot read directory {}: {e}", dir.display())))?;
+        let skips_unreadable = dir
+            .strip_prefix(root)
+            .is_ok_and(|rel| outside_domain_walk(domain, rel));
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(_) if skips_unreadable => continue,
+            Err(e) => {
+                return Err(Fail::tool(format!(
+                    "cannot read directory {}: {e}",
+                    dir.display()
+                )));
+            }
+        };
         for entry in entries {
-            let entry = entry
-                .map_err(|e| Fail::tool(format!("cannot read directory {}: {e}", dir.display())))?;
+            let (entry, ft) = match entry.and_then(|e| e.file_type().map(|ft| (e, ft))) {
+                Ok(read) => read,
+                Err(_) if skips_unreadable => continue,
+                Err(e) => {
+                    return Err(Fail::tool(format!(
+                        "cannot read directory {}: {e}",
+                        dir.display()
+                    )));
+                }
+            };
             let path = entry.path();
-            let ft = entry
-                .file_type()
-                .map_err(|e| Fail::tool(format!("cannot inspect {}: {e}", path.display())))?;
             if ft.is_symlink() {
                 continue;
             }
@@ -1416,6 +1557,7 @@ fn parse_scoped_doc(
             docs.insert(rel.to_owned(), std::sync::Arc::new(doc));
         }
         Err(_) => {
+            docs.remove(rel);
             unserved.insert(rel.to_owned(), "is not valid UTF-8".to_owned());
         }
     }

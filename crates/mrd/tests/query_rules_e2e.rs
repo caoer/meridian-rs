@@ -667,3 +667,250 @@ fn scoped_check_walks_nested_git_checkout_matching_whole_check() {
         text(&scoped_gate)
     );
 }
+
+/// Commit `repo` as it stands.
+fn commit_all(repo: &std::path::Path, message: &str) {
+    git(repo, &["config", "user.email", "test@example.invalid"]);
+    git(repo, &["config", "user.name", "test"]);
+    git(repo, &["add", "-A"]);
+    git(repo, &["commit", "-q", "-m", message]);
+}
+
+/// The corpus walk leaves symlinks out, so a pin whose target is now reached
+/// through one is red in the whole check; the scoped lanes say the same, for a
+/// linked page, a linked directory and a page of a mounted root.
+#[cfg(unix)]
+#[test]
+fn scoped_check_refuses_a_target_behind_a_symlink_like_the_whole_check() {
+    for (target, linked) in [
+        ("source.md", "source.md"),
+        ("spec/source.md", "spec"),
+        ("ext:spec/source.md", "spec"),
+    ] {
+        let s = Sandbox::new();
+        let ext = s.tmp.path().join("ext");
+        std::fs::create_dir_all(ext.join("spec")).expect("ext");
+        std::fs::write(
+            ext.join("MERIDIAN.md"),
+            "---\ntype: meridian-root\nversion: 1\nname: ext\n---\n\n# Ext\n",
+        )
+        .expect("ext anchor");
+        std::fs::write(
+            s.home.join("MERIDIAN.md"),
+            format!(
+                "---\ntype: meridian-config\nversion: 1\n---\n# mounts\n\n```meridian-mount\n\
+                 name: ext\npath: {}\n```\n",
+                ext.display()
+            ),
+        )
+        .expect("home anchor");
+        git(&s.ws, &["init", "-q"]);
+        let (root, rel) = match target.split_once(':') {
+            Some((_, rel)) => (&ext, rel),
+            None => (&s.ws, target),
+        };
+        let page = root.join(rel);
+        std::fs::create_dir_all(page.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&page, "# Source\n\n## Rule\n\nv1\n").expect("source");
+        git(&ext, &["init", "-q"]);
+        commit_all(&ext, "seed");
+        commit_all(&s.ws, "seed");
+
+        let pin = s.run(&["pin", "notes/a.md", &format!("{target}#Source/Rule")]);
+        assert_eq!(pin.status.code(), Some(0), "pin {target}: {}", text(&pin));
+        commit_all(&s.ws, "pin");
+        let green = s.run(&["check", "--commit-gate", "--", "notes/a.md"]);
+        assert_eq!(green.status.code(), Some(0), "{target}: {}", text(&green));
+
+        std::fs::rename(root.join(linked), root.join("moved")).expect("move");
+        std::os::unix::fs::symlink("moved", root.join(linked)).expect("symlink");
+        commit_all(root, "link");
+
+        for args in [
+            &["check"][..],
+            &["check", "--", "notes/a.md"],
+            &["check", "--commit-gate", "--", "notes/a.md"],
+        ] {
+            let out = s.run(args);
+            assert_eq!(
+                out.status.code(),
+                Some(1),
+                "{target} {args:?}: {}",
+                text(&out)
+            );
+        }
+    }
+}
+
+/// A commit that replaces a directory with a file names the pages it deleted;
+/// their parent is no longer a directory, and they are absent, not unreadable.
+#[test]
+fn scoped_check_passes_a_deleted_page_whose_directory_became_a_file() {
+    let s = Sandbox::new();
+    git(&s.ws, &["init", "-q"]);
+    commit_all(&s.ws, "seed");
+    std::fs::remove_dir_all(s.ws.join("notes")).expect("rm notes");
+    s.write("notes", "now a file\n");
+    git(&s.ws, &["add", "-A"]);
+
+    for args in [
+        &["check", "--", "notes/a.md"][..],
+        &["check", "--commit-gate", "--", "notes/a.md"],
+    ] {
+        let out = s.run(args);
+        assert_eq!(out.status.code(), Some(0), "{args:?}: {}", text(&out));
+    }
+}
+
+/// The whole check skips what it cannot read outside the hash domain; naming
+/// that page or directory does not refuse either.
+#[cfg(unix)]
+#[test]
+fn scoped_check_skips_unreadable_paths_outside_the_hash_domain() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let s = Sandbox::new();
+    git(&s.ws, &["init", "-q"]);
+    s.write(
+        "meridian/domain.md",
+        "---\nversion: 1\nignore:\n  - \"ignored/**\"\n---\n",
+    );
+    s.write("ignored/page.md", "# Page\n");
+    commit_all(&s.ws, "seed");
+    s.write("ignored/dir/page.md", "# Page\n");
+    s.write(".private/page.md", "# Page\n");
+
+    let locked = ["ignored/page.md", "ignored/dir", ".private"];
+    let chmod = |mode_of: fn(bool) -> u32| {
+        for rel in locked {
+            let path = s.ws.join(rel);
+            let mode = mode_of(path.is_dir());
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+        }
+    };
+    chmod(|_| 0o000);
+    let whole = s.run(&["check"]);
+    let mut scoped = Vec::new();
+    for rel in locked.into_iter().chain([".private/page.md"]) {
+        scoped.push((rel, s.run(&["check", "--", rel])));
+        scoped.push((rel, s.run(&["check", "--commit-gate", "--", rel])));
+    }
+    // Restore permissions before assertions so tempdir cleanup always succeeds.
+    chmod(|is_dir| if is_dir { 0o755 } else { 0o644 });
+
+    assert_eq!(whole.status.code(), Some(0), "whole: {}", text(&whole));
+    for (rel, out) in scoped {
+        assert_eq!(out.status.code(), Some(0), "{rel}: {}", text(&out));
+    }
+}
+
+/// Where a pin's target moved, changed name or changed bytes, the scoped check
+/// resolves the spelling as the whole check does: over the pages on disk and in
+/// the index, tracked or not, by path and by alias.
+#[test]
+fn scoped_check_resolves_a_target_like_the_whole_check() {
+    const TARGET: &str = "# Target\n\n## Rule\n\nv1\n";
+    let rename = |s: &Sandbox, to: &str| {
+        let to = s.ws.join(to);
+        std::fs::create_dir_all(to.parent().expect("parent")).expect("mkdir");
+        std::fs::rename(s.ws.join("zz-target.md"), to).expect("rename");
+    };
+    let respell = |s: &Sandbox, spelling: &str| {
+        let page = std::fs::read_to_string(s.ws.join("notes/a.md")).expect("holder");
+        let respelled = page.replace("zz-target", spelling);
+        assert_ne!(page, respelled, "the lock names zz-target");
+        s.write("notes/a.md", &respelled);
+    };
+    // The case, what happens after the pin is committed, the paths named, and
+    // the exit of the plain check and of the commit gate.
+    type Case<'a> = (&'a str, &'a dyn Fn(&Sandbox), &'a [&'a str], i32, i32);
+    let cases: &[Case<'_>] = &[
+        (
+            "moved in the index",
+            &|s| {
+                rename(s, "docs/zz-target.md");
+                git(&s.ws, &["add", "-A"]);
+            },
+            &["notes/a.md"],
+            0,
+            0,
+        ),
+        (
+            "moved on disk only",
+            &|s| rename(s, "docs/zz-target.md"),
+            &["notes/a.md"],
+            0,
+            1,
+        ),
+        (
+            "moved on disk and drifted",
+            &|s| {
+                rename(s, "docs/zz-target.md");
+                s.write("docs/zz-target.md", "# Target\n\n## Rule\n\nv2\n");
+            },
+            &["notes/a.md"],
+            1,
+            1,
+        ),
+        (
+            "an untracked page named by its path tail",
+            &|s| {
+                respell(s, "nested/zz-target");
+                commit_all(&s.ws, "respell");
+                rename(s, "deep/nested/zz-target.md");
+            },
+            &["notes/a.md"],
+            0,
+            1,
+        ),
+        (
+            "an alias with a slash",
+            &|s| {
+                respell(s, "team/short");
+                s.write(
+                    "zz-target.md",
+                    &format!("---\naliases: [team/short]\n---\n{TARGET}"),
+                );
+                commit_all(&s.ws, "alias");
+            },
+            &["notes/a.md"],
+            0,
+            0,
+        ),
+        (
+            "a page staged as non-UTF-8 beside a good worktree copy",
+            &|s| {
+                std::fs::write(s.ws.join("zz-target.md"), [0xff, 0xfe, b'\n']).expect("bad bytes");
+                git(&s.ws, &["add", "-A"]);
+                s.write("zz-target.md", TARGET);
+            },
+            &["notes/a.md", "zz-target.md"],
+            0,
+            1,
+        ),
+    ];
+    for (case, change, paths, plain, gate) in cases {
+        let s = Sandbox::new();
+        git(&s.ws, &["init", "-q"]);
+        s.write("zz-target.md", TARGET);
+        commit_all(&s.ws, "seed");
+        let pin = s.run(&["pin", "notes/a.md", "zz-target.md#Target/Rule"]);
+        assert_eq!(pin.status.code(), Some(0), "{case}: {}", text(&pin));
+        commit_all(&s.ws, "pin");
+        change(&s);
+
+        for (verb, expected) in [
+            (&["check"][..], *plain),
+            (&["check", "--commit-gate"], *gate),
+        ] {
+            let whole = s.run(verb);
+            let scoped = s.run(&[verb, &["--"], paths].concat());
+            assert_eq!(
+                (whole.status.code(), scoped.status.code()),
+                (Some(expected), Some(expected)),
+                "{case}, {verb:?}:\nwhole: {}\nscoped: {}",
+                text(&whole),
+                text(&scoped)
+            );
+        }
+    }
+}
