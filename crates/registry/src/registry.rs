@@ -1568,7 +1568,8 @@ fn apply_rebaseline_unlocked_inner<'a>(
     if let Some(gate) = pause_gate {
         park_at(gate, workspace);
     }
-    let mut memo = fs::lock_within(cache, left())?;
+    let commit_wait = left().map(|rem| rem.max(DOOR_SWEEP_COMMIT_MIN_BUDGET));
+    let mut memo = fs::lock_within(cache, commit_wait)?;
     rollback.pending = None;
     let (outcome, cleanup) = match rebuilt {
         Ok(fresh) => feed::commit_rebaseline(&mut memo, prep.snap, fresh, cause),
@@ -2460,6 +2461,20 @@ impl Registry {
         self
     }
 
+    /// Explicit steady cache limit and escalation cap for tests exercising
+    /// tight-memory `CHECKPOINT` failure and recovery.
+    #[cfg(test)]
+    pub(crate) fn with_sql_budget(mut self, cache_limit: u64, append_cap: u64) -> Self {
+        let budget = crate::residency::SqlBudget {
+            open_caches: 8,
+            cache_limit,
+            append_cap,
+        };
+        self.sql_budget = Some(budget);
+        self.sql_escalation = Some(crate::residency::SqlEscalation::new(None, append_cap));
+        self
+    }
+
     /// The controller this registry's generations are built through, when it
     /// has a residency host.
     pub(crate) fn residency_controller(&self) -> Option<&crate::residency::controller::Controller> {
@@ -3000,9 +3015,11 @@ impl Registry {
 
     /// Quiesced SQL close for succession (`docs/wire-contract.md` §A.3):
     /// close open sql caches ONLY when every open cache is idle
-    /// (`strong_count == 1`) AND known clean (`is_clean_for_close`), so
-    /// closing under `quiesce` never triggers a blocking `DuckDB` checkpoint.
-    /// Closes nothing on `Err`.
+    /// (`strong_count == 1`) AND either known clean (`is_clean_for_close`) or
+    /// marked checkpoint-failed (`checkpoint_failed`, closed with
+    /// `PRAGMA disable_checkpoint_on_shutdown` so the intact WAL is left for
+    /// the successor), so closing under `quiesce` never triggers a blocking
+    /// `DuckDB` checkpoint. Closes nothing on `Err`.
     pub(crate) fn close_clean_sql_stores(&self) -> Result<(), SqlCloseRefused> {
         let mut stores = self
             .sql_stores
@@ -3015,8 +3032,16 @@ impl Registry {
             let Ok(guard) = handle.store.try_lock() else {
                 return Err(SqlCloseRefused::InUse);
             };
-            if !guard.is_clean_for_close() {
+            if !guard.is_clean_for_close() && !guard.checkpoint_failed() {
                 return Err(SqlCloseRefused::Dirty);
+            }
+        }
+        for handle in stores.values() {
+            if let Ok(mut guard) = handle.store.try_lock()
+                && !guard.is_clean_for_close()
+                && guard.checkpoint_failed()
+            {
+                guard.prepare_close_without_checkpoint();
             }
         }
         stores.clear();
@@ -3030,8 +3055,11 @@ impl Registry {
     /// workspaces' SQL queries. For each dirty store, locks that store alone
     /// (up to `wait`), pauses its `SnapshotReader` while draining active reads
     /// up to `wait` so overlapping SQL queries cannot livelock handover, and
-    /// runs `CHECKPOINT` under the SQL memory escalation policy. Returns `true`
-    /// when every open store reached a clean state.
+    /// runs `CHECKPOINT` under the SQL memory escalation policy. When
+    /// `CHECKPOINT` fails, reopens the invalidated attachment (replaying the
+    /// intact WAL) and marks the store `checkpoint_failed` so handover closes
+    /// it without a checkpoint instead of refusing. Returns `true` when every
+    /// open store is ready for handover close (clean or checkpoint-failed).
     pub(crate) fn checkpoint_dirty_sql_stores_unquiesced(&self, wait: Duration) -> bool {
         let open: Vec<(PathBuf, Arc<Mutex<view::store::SqlStore>>)> = self
             .sql_stores
@@ -3051,7 +3079,7 @@ impl Registry {
                 all_clean = false;
                 continue;
             };
-            if guard.is_clean_for_close() {
+            if guard.is_clean_for_close() || guard.checkpoint_failed() {
                 continue;
             }
             if guard.is_retired() {
@@ -3074,7 +3102,7 @@ impl Registry {
                     continue;
                 }
             }
-            if guard.is_clean_for_close() {
+            if guard.is_clean_for_close() || guard.checkpoint_failed() {
                 continue;
             }
             let _pause = guard.pause_snapshot_reader();
@@ -3103,11 +3131,22 @@ impl Registry {
                 }
                 Err(err) => {
                     timing::say!(
-                        "registry: pre-handover sql checkpoint failed on {}: {}",
+                        "registry: pre-handover sql checkpoint failed on {}: {}; reopening cache \
+                         and allowing handover close without checkpoint (WAL left for successor)",
                         ws.display(),
-                        err.message.as_deref().unwrap_or("unknown error")
+                        err.message
+                            .as_deref()
+                            .or(err.cause.as_deref())
+                            .unwrap_or("unknown error")
                     );
-                    all_clean = false;
+                    if let Err(reopen_err) = guard.recover_retired() {
+                        timing::say!(
+                            "registry: pre-handover sql reopen after failed checkpoint failed on \
+                             {}: {reopen_err}; allowing handover close without checkpoint",
+                            ws.display()
+                        );
+                    }
+                    guard.mark_checkpoint_failed();
                 }
             }
         }
@@ -3115,32 +3154,40 @@ impl Registry {
     }
 
     /// Pre-quiesce SQL close for succession (`docs/wire-contract.md` §A.3):
-    /// close every currently idle AND clean sql cache while holding
+    /// close every currently idle AND clean (or checkpoint-failed, with
+    /// `checkpoint_on_shutdown = false`) sql cache while holding
     /// `self.sql_stores` (so concurrent `sql` calls cannot open a duplicate
-    /// `DuckDB` instance against a file still closing, while only clean stores
-    /// drop under `self.sql_stores` so no checkpoint runs under the map lock).
-    /// Active stores (`strong_count > 1`) stay open for the quiesced drain so
-    /// overlapping read-only `sql` queries never starve handover. Returns how
-    /// many idle clean stores were closed.
+    /// `DuckDB` instance against a file still closing, while no checkpoint
+    /// runs under the map lock). Active stores (`strong_count > 1`) stay open
+    /// for the quiesced drain so overlapping read-only `sql` queries never
+    /// starve handover. Returns how many idle stores were closed.
     pub(crate) fn close_idle_clean_sql_stores_locked(&self) -> usize {
         let mut stores = self
             .sql_stores
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let idle_clean: Vec<PathBuf> = stores
+        let idle_closable: Vec<PathBuf> = stores
             .iter()
             .filter(|(_, handle)| {
                 Arc::strong_count(&handle.store) == 1
                     && handle
                         .store
                         .try_lock()
-                        .is_ok_and(|guard| guard.is_clean_for_close())
+                        .is_ok_and(|guard| guard.is_clean_for_close() || guard.checkpoint_failed())
             })
             .map(|(key, _)| key.clone())
             .collect();
-        let closed = idle_clean.len();
-        for key in idle_clean {
-            drop(stores.remove(&key));
+        let closed = idle_closable.len();
+        for key in idle_closable {
+            if let Some(handle) = stores.remove(&key) {
+                if let Ok(mut guard) = handle.store.try_lock()
+                    && !guard.is_clean_for_close()
+                    && guard.checkpoint_failed()
+                {
+                    guard.prepare_close_without_checkpoint();
+                }
+                drop(handle);
+            }
         }
         closed
     }
@@ -13996,6 +14043,76 @@ mod engine_tests {
             Ok(::fs::resident::ScopeFold::Value(b2_digest)),
             "rebaseline swap must preserve concurrent write-door overlay on a.md"
         );
+    }
+
+    /// Review R3 P2 regression guard (red on `9b64a6b4`):
+    /// A finished O(corpus) off-lock rebaseline in `apply_rebaseline_unlocked_inner`
+    /// must not be discarded and rolled back merely because the caller's budget
+    /// elapsed during `run_rebaseline_off_lock` and another thread briefly holds
+    /// `Mutex<DomainCache>` at commit time (`DOOR_SWEEP_COMMIT_MIN_BUDGET`).
+    #[test]
+    fn apply_rebaseline_unlocked_commits_finished_rebuild_even_with_zero_leftover_budget() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = Arc::new(registry_in(home.path()));
+        let ws = write_ws(home.path(), &[("a.md", "# A v1\n"), ("b.md", "# B v1\n")]);
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        let _ = reg
+            .currency_refresh(&canonical, Duration::from_secs(10))
+            .unwrap();
+        let cache = reg.domain_cache(&canonical);
+        let feed = reg.live_feed(&canonical).expect("live feed");
+
+        let v2 = b"# A v2\n";
+        fs::write(canonical.join("a.md"), v2).unwrap();
+        assert!(reg.rescan(&canonical, crate::RescanCause::InstanceChange));
+
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *reg.pause_in_feed_apply.lock().unwrap() =
+            Some((canonical.clone(), arrived_tx, release_rx));
+
+        std::thread::scope(|scope| {
+            let rebaseline = scope.spawn(|| {
+                let (mut memo, applied, cleanup) = apply_pending_and_lock_inner(
+                    &canonical,
+                    &cache,
+                    &feed,
+                    Some(Duration::from_millis(20)),
+                    false,
+                    Some(&reg.pause_in_feed_apply),
+                )?;
+                let fold = memo.fold_at(Path::new("a.md"));
+                drop(memo);
+                drop(cleanup);
+                Ok::<_, io::Error>((applied, fold))
+            });
+            arrived_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("rebaseline parked after run_rebaseline_off_lock");
+            // Let the 20 ms caller budget elapse while parked so `left()` is
+            // `Some(Duration::ZERO)` at the commit lock.
+            std::thread::sleep(Duration::from_millis(30));
+            let held = cache.lock().unwrap();
+            let _ = release_tx.send(());
+            // Brief contention (25 ms, well under DOOR_SWEEP_COMMIT_MIN_BUDGET = 250 ms).
+            std::thread::sleep(Duration::from_millis(25));
+            drop(held);
+
+            let (applied, fold) = rebaseline
+                .join()
+                .unwrap()
+                .expect("finished rebaseline must commit within DOOR_SWEEP_COMMIT_MIN_BUDGET");
+            assert_eq!(
+                applied,
+                Some(feed::Applied::Rebaselined(
+                    crate::RescanCause::InstanceChange
+                ))
+            );
+            assert_eq!(
+                fold,
+                Ok(::fs::resident::ScopeFold::Value(model::leaf_digest(v2)))
+            );
+        });
     }
 
     /// `PendingRollback` restores a taken dirty set into the feed before
