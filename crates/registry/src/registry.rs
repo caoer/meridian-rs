@@ -1568,7 +1568,8 @@ fn apply_rebaseline_unlocked_inner<'a>(
     if let Some(gate) = pause_gate {
         park_at(gate, workspace);
     }
-    let mut memo = fs::lock_within(cache, left())?;
+    let commit_wait = left().map(|rem| rem.max(DOOR_SWEEP_COMMIT_MIN_BUDGET));
+    let mut memo = fs::lock_within(cache, commit_wait)?;
     rollback.pending = None;
     let (outcome, cleanup) = match rebuilt {
         Ok(fresh) => feed::commit_rebaseline(&mut memo, prep.snap, fresh, cause),
@@ -14042,6 +14043,76 @@ mod engine_tests {
             Ok(::fs::resident::ScopeFold::Value(b2_digest)),
             "rebaseline swap must preserve concurrent write-door overlay on a.md"
         );
+    }
+
+    /// Review R3 P2 regression guard (red on `9b64a6b4`):
+    /// A finished O(corpus) off-lock rebaseline in `apply_rebaseline_unlocked_inner`
+    /// must not be discarded and rolled back merely because the caller's budget
+    /// elapsed during `run_rebaseline_off_lock` and another thread briefly holds
+    /// `Mutex<DomainCache>` at commit time (`DOOR_SWEEP_COMMIT_MIN_BUDGET`).
+    #[test]
+    fn apply_rebaseline_unlocked_commits_finished_rebuild_even_with_zero_leftover_budget() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = Arc::new(registry_in(home.path()));
+        let ws = write_ws(home.path(), &[("a.md", "# A v1\n"), ("b.md", "# B v1\n")]);
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        let _ = reg
+            .currency_refresh(&canonical, Duration::from_secs(10))
+            .unwrap();
+        let cache = reg.domain_cache(&canonical);
+        let feed = reg.live_feed(&canonical).expect("live feed");
+
+        let v2 = b"# A v2\n";
+        fs::write(canonical.join("a.md"), v2).unwrap();
+        assert!(reg.rescan(&canonical, crate::RescanCause::InstanceChange));
+
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *reg.pause_in_feed_apply.lock().unwrap() =
+            Some((canonical.clone(), arrived_tx, release_rx));
+
+        std::thread::scope(|scope| {
+            let rebaseline = scope.spawn(|| {
+                let (mut memo, applied, cleanup) = apply_pending_and_lock_inner(
+                    &canonical,
+                    &cache,
+                    &feed,
+                    Some(Duration::from_millis(20)),
+                    false,
+                    Some(&reg.pause_in_feed_apply),
+                )?;
+                let fold = memo.fold_at(Path::new("a.md"));
+                drop(memo);
+                drop(cleanup);
+                Ok::<_, io::Error>((applied, fold))
+            });
+            arrived_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("rebaseline parked after run_rebaseline_off_lock");
+            // Let the 20 ms caller budget elapse while parked so `left()` is
+            // `Some(Duration::ZERO)` at the commit lock.
+            std::thread::sleep(Duration::from_millis(30));
+            let held = cache.lock().unwrap();
+            let _ = release_tx.send(());
+            // Brief contention (25 ms, well under DOOR_SWEEP_COMMIT_MIN_BUDGET = 250 ms).
+            std::thread::sleep(Duration::from_millis(25));
+            drop(held);
+
+            let (applied, fold) = rebaseline
+                .join()
+                .unwrap()
+                .expect("finished rebaseline must commit within DOOR_SWEEP_COMMIT_MIN_BUDGET");
+            assert_eq!(
+                applied,
+                Some(feed::Applied::Rebaselined(
+                    crate::RescanCause::InstanceChange
+                ))
+            );
+            assert_eq!(
+                fold,
+                Ok(::fs::resident::ScopeFold::Value(model::leaf_digest(v2)))
+            );
+        });
     }
 
     /// `PendingRollback` restores a taken dirty set into the feed before
