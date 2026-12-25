@@ -148,10 +148,9 @@ fn relocate_inner_observed(
             world.absorb(root, &fold, &moves)?;
         }
         let canvases = world.canvases(root)?;
-        return ops.unapplied(
-            planner::plan(&world.at.index, &world.at.docs, &canvases, &spec),
-            true,
-        );
+        let plan = planner::plan(&world.at.index, &world.at.docs, &canvases, &spec);
+        check_renames_in_domain(root, &plan.renames)?;
+        return ops.unapplied(plan, true);
     }
 
     let staging_dir = root.0.join(STAGING_DIR);
@@ -170,6 +169,7 @@ fn relocate_inner_observed(
         let canvases = world.canvases(root)?;
         let planning = timing::phase("move.plan");
         let mut prepared = planner::prepare(&world.at.index, &world.at.docs, &canvases, &spec);
+        check_renames_in_domain(root, &prepared.plan.renames)?;
         if !prepared.plan.ambiguous.is_empty() {
             return ops.unapplied(prepared.plan, false);
         }
@@ -366,6 +366,7 @@ impl Operands {
             ));
         }
         check_old_spelling(root, &self.old)?;
+        check_new_ancestor_casing(root, &self.new)?;
         let case_only = match std::fs::symlink_metadata(&self.new_abs) {
             Ok(new_meta)
                 if is_case_only_rename(&self.old_abs, &self.new_abs, &old_meta, &new_meta) =>
@@ -1049,6 +1050,7 @@ fn land(
     };
     let old_meta = metadata_of(&ops.old, &ops.old_abs)?;
     ops.check_rename_target(&old_meta)?;
+    check_renames_in_domain(root, &prepared.plan.renames)?;
     let total = staged.pages.len() + staged.canvases.len();
     if total > 0 {
         probe_rename_possible(&ops.old_abs, &ops.new_abs).map_err(|e| io_to_wire(&e))?;
@@ -1075,7 +1077,6 @@ fn land(
             }
             Err(e) => {
                 if !fs::is_write_conflict(&e) {
-                    committed.push((item.path.clone(), item.pre_image, item.post_image));
                     let kept = rollback_committed(root, &committed);
                     if kept == 0 {
                         return Err(io_to_wire(&e));
@@ -1412,6 +1413,17 @@ fn is_case_only_rename(
     if old_name == new_name || !same_inode(old_meta, new_meta) {
         return false;
     }
+    // Require case-folding equality of the leaf names so a sibling hard link
+    // with another name (`a/Bar.md` linked to `a/Foo.md`) is never mistaken
+    // for a case-only rename of `a/Foo.md`.
+    let (Some(old_str), Some(new_str)) = (old_name.to_str(), new_name.to_str()) else {
+        return false;
+    };
+    let fold_matches = old_str.eq_ignore_ascii_case(new_str)
+        || (!old_str.is_ascii() && old_str.to_lowercase() == new_str.to_lowercase());
+    if !fold_matches {
+        return false;
+    }
     // On a case-sensitive disk, a hard link at `new_name` appears verbatim in
     // `read_dir(parent)`. On a case-insensitive disk, only `old_name` appears.
     let Ok(entries) = std::fs::read_dir(old_parent) else {
@@ -1515,18 +1527,15 @@ fn probe_rename_possible(old_abs: &FsPath, new_abs: &FsPath) -> std::io::Result<
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let name = format!(".mrd-move-probe.{pid}.{nanos}.tmp");
-    let src = old_parent.join(&name);
-    let dst = new_parent.join(&name);
+    // Distinct src and dst names so aliasing parents (via symlink or letter
+    // case) still test rename permission without self-colliding with EEXIST.
+    let src = old_parent.join(format!(".mrd-move-probe-src.{pid}.{nanos}.tmp"));
+    let dst = new_parent.join(format!(".mrd-move-probe-dst.{pid}.{nanos}.tmp"));
     std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&src)?;
-    let res = if old_parent == new_parent {
-        Ok(())
-    } else {
-        fs::rename_new(&src, &dst)
-    };
+    let res = fs::rename_new(&src, &dst);
     let _ = std::fs::remove_file(&dst);
     let _ = std::fs::remove_file(&src);
     res
@@ -1616,6 +1625,82 @@ enum OldSpelling {
     Exact,
     Respelled { real: String, via_symlink: bool },
     OutsideRoot,
+}
+
+/// Refuse `bad_path` if any corpus member under OLD maps to a NEW destination
+/// outside the workspace hash domain (`move.md` §2): moving a corpus member
+/// into a dot-prefixed folder, a custom-ignored folder, or a non-`.md` name
+/// would rewrite links to a path the engine cannot resolve.
+fn check_renames_in_domain(
+    root: &fs::WorkspaceRoot,
+    renames: &[(String, String)],
+) -> Result<(), Box<ErrorBody>> {
+    if renames.is_empty() {
+        return Ok(());
+    }
+    let domain = fs::domain::Domain::load(root).map_err(|e| io_refusal(e.to_string()))?;
+    for (old_path, new_path) in renames {
+        if let Some(reason) = domain.exclusion(FsPath::new(new_path)) {
+            return Err(bad_path(
+                new_path,
+                format!(
+                    "moving corpus member {old_path} to {new_path} would place it outside the \
+                     hash domain ({reason}) — links to it could no longer resolve. Use a plain \
+                     filesystem `mv` to remove it from the corpus. Nothing was moved."
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Refuse `bad_path` when any existing ancestor directory of NEW differs in
+/// letter case from its on-disk directory entry (`move.md` §2), naming the
+/// on-disk spelling so `--immutable` and rewritten links match the corpus.
+fn check_new_ancestor_casing(root: &fs::WorkspaceRoot, new: &str) -> Result<(), Box<ErrorBody>> {
+    let segments: Vec<&str> = new.split('/').collect();
+    if segments.len() <= 1 {
+        return Ok(());
+    }
+    let mut cursor = root.0.clone();
+    let mut exact: Vec<String> = Vec::with_capacity(segments.len());
+    let mut mismatched = false;
+
+    for (idx, &seg) in segments[..segments.len() - 1].iter().enumerate() {
+        let next = cursor.join(seg);
+        let meta = match std::fs::symlink_metadata(&next) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                exact.extend(segments[idx..].iter().map(|s| (*s).to_owned()));
+                break;
+            }
+            Err(_) => return Ok(()),
+        };
+        let on_disk = exact_entry_name(&cursor, seg, &meta).map_err(|e| io_to_wire(&e))?;
+        if on_disk != seg {
+            mismatched = true;
+        }
+        cursor.push(&on_disk);
+        exact.push(on_disk);
+        if !meta.file_type().is_dir() {
+            exact.extend(segments[idx + 1..].iter().map(|s| (*s).to_owned()));
+            break;
+        }
+    }
+    if exact.len() < segments.len() {
+        exact.push(segments[segments.len() - 1].to_owned());
+    }
+    if mismatched {
+        let real = exact.join("/");
+        return Err(bad_path(
+            new,
+            format!(
+                "{new} has an existing ancestor whose letter case differs from disk — spell NEW \
+                 as `{real}` so links and --immutable match the corpus. Nothing was moved."
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Refuse `bad_path` when OLD crosses a symlinked directory or differs in
@@ -2998,5 +3083,126 @@ mod tests {
         assert!(out.applied);
         assert!(!dead.exists(), "dead-PID staged temp should be swept");
         assert_eq!(staged_temps(&root), 0);
+    }
+
+    /// Review Round 4 P1 (`relocate.rs:1111`): `probe_rename_possible` must not
+    /// self-collide with `EEXIST` when OLD's parent and NEW's parent alias the
+    /// same directory through a symlink or letter case.
+    #[cfg(unix)]
+    #[test]
+    fn probe_rename_possible_allows_aliased_old_and_new_parents() {
+        let (_tmp, root) = corpus(&[("a/old.md", "# Old\n"), ("b/ref.md", "[[a/old]]\n")]);
+        std::os::unix::fs::symlink(root.0.join("a"), root.0.join("link")).unwrap();
+        probe_rename_possible(&root.0.join("a/old.md"), &root.0.join("link/new.md"))
+            .expect("probe_rename_possible must not self-collide on aliased parent");
+    }
+
+    /// Review Round 4 P1 (`relocate.rs:990-1010`): `is_case_only_rename` must
+    /// require case-folding equality of leaf names so a sibling hard link with
+    /// another name (`a/Bar.md` linked to `a/Foo.md`) is refused as occupied.
+    #[test]
+    fn is_case_only_rename_rejects_sibling_hard_link_with_different_name() {
+        let (_tmp, root) = corpus(&[("a/Foo.md", "# Foo\n"), ("b/ref.md", "[[a/Foo]]\n")]);
+        std::fs::hard_link(root.0.join("a/Foo.md"), root.0.join("a/Bar.md")).unwrap();
+        let old_abs = root.0.join("a/Foo.md");
+        let bar_meta = std::fs::symlink_metadata(root.0.join("a/Bar.md")).unwrap();
+        let old_meta = std::fs::symlink_metadata(&old_abs).unwrap();
+        // Directly assert `is_case_only_rename` returns false when `new_abs`
+        // has a different leaf name (`bar.md` vs `Foo.md`), even though
+        // `bar.md` does not appear verbatim in `read_dir` and shares the inode.
+        assert!(!is_case_only_rename(
+            &old_abs,
+            &root.0.join("a/bar.md"),
+            &old_meta,
+            &bar_meta,
+        ));
+        // On a case-insensitive filesystem, also verify the full door refuses.
+        if std::fs::symlink_metadata(root.0.join("a/foo.md")).is_ok() {
+            let err = relocate(&root, &args("a/Foo.md", "a/bar.md")).unwrap_err();
+            assert_eq!(err.code, ErrorCode::BadPath);
+            assert_eq!(read(&root, "b/ref.md"), "[[a/Foo]]\n");
+        }
+    }
+
+    /// Review Round 4 P1 (`relocate.rs:718`): when the very first referrer
+    /// fails to commit with a non-conflict I/O error (e.g. replaced by a FIFO
+    /// before commit), `land()` must NOT count that unlanded item as committed
+    /// or claim `"already name NEW"`.
+    #[cfg(unix)]
+    #[test]
+    fn unlanded_commit_failure_does_not_claim_files_name_new() {
+        let (_tmp, root) = corpus(&[("a/old.md", "# Old\n"), ("b/ref.md", "[[a/old]]\n")]);
+        let err = relocate_inner(&root, &args("a/old.md", "c/new.md"), &mut |step| {
+            if step == Step::Landing {
+                let p = root.0.join("b/ref.md");
+                std::fs::remove_file(&p).unwrap();
+                let c = std::ffi::CString::new(p.as_os_str().as_encoded_bytes()).unwrap();
+                assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::IoError);
+        let msg = err.message.unwrap_or_default();
+        assert!(
+            !msg.contains("already name"),
+            "zero files landed, yet error claimed files already name NEW: {msg}"
+        );
+        assert!(root.0.join("a/old.md").exists());
+    }
+
+    /// Card Row 13 (`move.md` §2): moving a corpus member to a NEW path
+    /// outside the hash domain (dot-segment `.archive/`, non-`.md`, or
+    /// `meridian/domain.md` custom-ignore) must refuse `bad_path` before
+    /// writing anything — identically on `--dry` and real runs — while moving
+    /// a non-member asset (`.png`) still succeeds.
+    #[test]
+    fn move_corpus_member_outside_hash_domain_refuses_before_writing() {
+        let (_tmp, root) = corpus(&[
+            ("notes/old.md", "# Old\n"),
+            ("b/ref.md", "[[notes/old]]\n"),
+            ("meridian/domain.md", "---\nignore:\n  - ignored/**\n---\n"),
+        ]);
+        write(&root, "img/pic.png", "PNGDATA");
+
+        for dst in [".archive/old.md", "notes/old.txt", "ignored/old.md"] {
+            let mut dry = args("notes/old.md", dst);
+            dry.dry = true;
+            let err_dry = relocate(&root, &dry).unwrap_err();
+            assert_eq!(
+                err_dry.code,
+                ErrorCode::BadPath,
+                "dry dst={dst}: {err_dry:?}"
+            );
+
+            let err = relocate(&root, &args("notes/old.md", dst)).unwrap_err();
+            assert_eq!(err.code, ErrorCode::BadPath, "real dst={dst}: {err:?}");
+            assert!(root.0.join("notes/old.md").exists());
+            assert_eq!(read(&root, "b/ref.md"), "[[notes/old]]\n");
+        }
+
+        // Moving a non-member asset (not in the hash domain) still succeeds.
+        let out = relocate(&root, &args("img/pic.png", "img/moved.png")).unwrap();
+        assert!(out.applied);
+        assert!(root.0.join("img/moved.png").exists());
+    }
+
+    /// Review Round 4 P1 (`relocate.rs:257`): an existing ancestor of NEW
+    /// spelled in another letter case on a case-insensitive filesystem refuses
+    /// `bad_path` naming the on-disk spelling (protecting `--immutable` and
+    /// canvas/lock paths).
+    #[test]
+    fn new_ancestor_wrong_case_refuses_naming_real_path() {
+        let (_tmp, root) = corpus(&[("a/keep.md", "# Keep\n"), ("b/note.md", "# Note\n")]);
+        if std::fs::symlink_metadata(root.0.join("A")).is_err() {
+            return; // case-insensitive filesystem required
+        }
+        let mut imm = args("b/note.md", "A/note.md");
+        imm.immutable = vec!["a".to_owned()];
+        let err = relocate(&root, &imm).unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadPath);
+        let msg = err.message.unwrap_or_default();
+        assert!(msg.contains("a/note.md"), "{msg}");
+        assert!(root.0.join("b/note.md").exists());
+        assert!(!root.0.join("a/note.md").exists());
     }
 }

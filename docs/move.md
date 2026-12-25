@@ -49,7 +49,11 @@ root refuses `cross_root` with nothing moved. The §1 path law of `addr`
 Refusals, each exit 1 with nothing written: OLD absent (`file_not_found`); OLD
 reached through a symlinked directory, or spelled in another letter case than
 the disk holds (`bad_path`, naming the on-disk spelling when it lies inside the
-root); OLD or NEW touching an engine machinery directory (`.git` or `.meridian`
+root); an existing ancestor directory of NEW spelled in another letter case
+than the disk holds (`bad_path`, naming the on-disk spelling); any corpus
+member under OLD whose destination lies outside the hash domain (dot-segment,
+non-markdown, or custom ignore in `meridian/domain.md`, `bad_path`); OLD or NEW
+touching an engine machinery directory (`.git` or `.meridian`
 at any depth, or `meridian` at the root, case-insensitively, `bad_path`); NEW
 occupied — a file already there, or the into-form landing on an existing path
 (`bad_path`); NEW below a file or broken symlink (`bad_path`); NEW inside OLD
