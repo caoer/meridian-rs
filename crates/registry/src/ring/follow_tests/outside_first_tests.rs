@@ -932,15 +932,13 @@ fn a_guarded_put_on_another_folder_tells_targets_outside_edit_first_before_hold(
     );
 }
 
-/// Write-door round-5 row 3: an in-domain receipt edited outside with a silent
-/// feed must refuse a stale `if_root` or folder guard covering that receipt on
-/// both single-file `splice` and `splice_set`, and a non-pin splice's
-/// `mw_entries` edited outside must refuse too.
+/// Write-door round-5 row 3 (receipts): an in-domain receipt edited outside
+/// with a silent feed must refuse a stale `if_root` or folder guard covering
+/// that receipt on both single-file `splice` and `splice_set`.
 #[test]
-fn stale_guards_refuse_when_in_domain_receipt_or_mw_member_edited_outside() {
+fn stale_guards_refuse_when_in_domain_receipt_edited_outside() {
     use wire_serve::guard::{Premise, PremiseValue};
     let mut world = world();
-    arm_pin_side_rule(&mut world);
     let receipt_rel = "receipts/r1.md";
     std::fs::create_dir_all(world.root.0.join("receipts")).unwrap();
     outside(&world, receipt_rel, "# Receipt\n\n## Log\n\nseed\n");
@@ -953,8 +951,6 @@ fn stale_guards_refuse_when_in_domain_receipt_or_mw_member_edited_outside() {
         .unwrap()
         .expect("receipts folder token");
 
-    // 1. Outside edit on the in-domain receipt, feed silent -> folder-guarded
-    //    `splice` and `if_root` `splice_set` both refuse.
     outside(&world, receipt_rel, "# Receipt\n\n## Log\n\noutside\n");
     let receipt_addr = wire::ReceiptAddr {
         path: wire::Path(receipt_rel.to_owned()),
@@ -1021,10 +1017,16 @@ fn stale_guards_refuse_when_in_domain_receipt_or_mw_member_edited_outside() {
         })
         .unwrap_err();
     assert_eq!(err, ErrorCode::RootMismatch);
+}
 
-    // 2. Non-pin `splice` whose armed middleware edits `OTHER`: outside edit on
-    //    `OTHER` with silent feed -> folder guard on `agents/b2` refuses.
-    world.ring.cycle_now(&world.root, &world.registry).unwrap();
+/// Write-door round-5 row 3 (middleware members): a non-pin `splice` whose
+/// armed middleware edits a side page must refuse a stale folder guard covering
+/// that side page when edited outside with a silent feed.
+#[test]
+fn stale_folder_guard_refuses_when_non_pin_mw_member_edited_outside() {
+    use wire_serve::guard::{Premise, PremiseValue};
+    let mut world = world();
+    arm_pin_side_rule(&mut world);
     let other_dir = std::path::PathBuf::from("agents/b2");
     let other_tok = wire_serve::write::scope_token(&world.root, None, Some(&other_dir))
         .unwrap()
