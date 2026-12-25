@@ -91,11 +91,11 @@ pub struct RadixChildMap {
 
 impl RadixChildMap {
     /// Requested heap this map owns: every vertex box, its extension and
-    /// child list. The inline struct is its owner's.
+    /// child list. The inline struct is its owner's. O(1).
     #[must_use]
     pub fn heap_bytes(&self) -> usize {
         let Self { root, ops: _ } = self;
-        root.as_deref().map_or(0, vertex_heap)
+        root.as_deref().map_or(0, |v| v.subtree_heap)
     }
 
     /// The empty child map (`C = ∅`).
@@ -312,16 +312,18 @@ struct Vertex {
     terminal: Terminal,
     children: Vec<(u8, Box<Vertex>)>,
     vhash: [u8; 32],
+    subtree_heap: usize,
 }
 
 /// Heap one vertex box owns, with its extension, child list and every
-/// child's box below it.
-fn vertex_heap(vertex: &Vertex) -> usize {
+/// child's cached subtree heap below it.
+fn vertex_heap_local(vertex: &Vertex) -> usize {
     let Vertex {
         ext,
         terminal: _,
         children,
         vhash: _,
+        subtree_heap: _,
     } = vertex;
     children.iter().fold(
         size_of::<Vertex>()
@@ -331,7 +333,7 @@ fn vertex_heap(vertex: &Vertex) -> usize {
                     .capacity()
                     .saturating_mul(size_of::<(u8, Box<Vertex>)>()),
             ),
-        |bytes, (_, child)| bytes.saturating_add(vertex_heap(child)),
+        |bytes, (_, child)| bytes.saturating_add(child.subtree_heap),
     )
 }
 
@@ -342,6 +344,7 @@ fn new_leaf(ext: Vec<u8>, kind: ChildKind, hash: [u8; 32], ops: &mut Counters) -
         terminal: Terminal::One(kind, hash),
         children: Vec::new(),
         vhash: [0; 32],
+        subtree_heap: 0,
     });
     rehash(&mut v, ops);
     v
@@ -376,10 +379,11 @@ fn vertex_preimage(v: &Vertex) -> Vec<u8> {
     pre
 }
 
-/// Recompute and store `v`'s hash; count the work.
+/// Recompute and store `v`'s hash and subtree heap bytes; count the work.
 fn rehash(v: &mut Vertex, ops: &mut Counters) {
     let pre = vertex_preimage(v);
     v.vhash = *blake3::hash(&pre).as_bytes();
+    v.subtree_heap = vertex_heap_local(v);
     ops.vertex_hashes += 1;
     ops.hashed_bytes += u64::try_from(pre.len()).unwrap_or(u64::MAX);
 }
@@ -413,6 +417,7 @@ fn set_rec(
             terminal: mem::replace(&mut v.terminal, Terminal::None),
             children: mem::take(&mut v.children),
             vhash: [0; 32],
+            subtree_heap: 0,
         });
         rehash(&mut moved, ops);
         v.ext.truncate(k);

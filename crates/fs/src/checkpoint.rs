@@ -187,50 +187,30 @@ pub struct Snapshot {
     identity: SaveIdentity,
     domain_version: u32,
     tree_root: [u8; 32],
-    leaves: std::collections::BTreeMap<PathBuf, LeafSeen>,
+    granule: Option<u64>,
+    leaves: crate::cow_map::CowMap<PathBuf, LeafSeen>,
 }
 
-/// Capture a consistent checkpoint, applying the watermark smudge at capture.
+/// Capture a consistent checkpoint in `O(1)` under the memo lock; the
+/// watermark smudge and serialization run unlocked in [`Snapshot::encode`].
 /// The caller captures its journal cursor BEFORE entering this function.
 #[must_use]
 pub fn prepare(cache: &mut DomainCache, identity: &SaveIdentity) -> Option<Snapshot> {
+    if cache.newline_paths > 0 {
+        return None;
+    }
     let domain_version = cache.scope_seen.as_ref()?.domain.version();
-    // The §6.2 smudge (a format consequence of the stat floor). `StatKey`
-    // alone can miss a same-instant, same-size, in-place write, so a row that
-    // is RACILY CLEAN at save — its recorded stamps inside one calibrated
-    // granularity unit of its own observation watermark — must never be
-    // trusted on a stat-match after restore.
-    //
-    // Of the two mechanisms the law allows, this format takes the SMUDGE
-    // (git's): such rows serialize with their watermark spoiled, so the
-    // restored memo re-reads them whatever the restoring process measures.
-    // The alternative — persisting the watermark plus the granularity unit —
-    // would leave the decision to a granule measured by a different process;
-    // spoiling decides it here, with the evidence that produced the row.
-    //
-    // No calibration means no granule to judge racy-ness with, so every row
-    // spoils: the §6.2 floor is never silent trust.
     let granule = match &cache.calibration {
         Some(stable::Calibration::Measured { granule_ns }) => Some(*granule_ns),
         _ => None,
     };
     let tree_root = cache.law2_fingerprint();
-    let mut leaves = cache.leaves.clone();
-    for (rel, entry) in &mut leaves {
-        if rel.as_os_str().as_bytes().contains(&b'\n') {
-            return None;
-        }
-        if entry
-            .seen
-            .is_none_or(|stamp| granule.is_none_or(|g| stable::racy(&entry.key, stamp, g)))
-        {
-            entry.seen = None;
-        }
-    }
+    let leaves = cache.leaves.clone();
     Some(Snapshot {
         identity: identity.clone(),
         domain_version,
         tree_root,
+        granule,
         leaves,
     })
 }
@@ -242,6 +222,7 @@ impl Snapshot {
         let identity = &self.identity;
         let domain_version = self.domain_version;
         let tree_root = self.tree_root;
+        let granule = self.granule;
         let mut payload: Vec<u8> = Vec::with_capacity(256 + self.leaves.len() * 128);
         payload.extend_from_slice(b"workspace ");
         payload.extend_from_slice(identity.workspace.as_os_str().as_bytes());
@@ -258,16 +239,19 @@ impl Snapshot {
         );
         payload.extend_from_slice(format!("tree-root {}\n", hex(&tree_root)).as_bytes());
         payload.extend_from_slice(format!("leaves {}\n", self.leaves.len()).as_bytes());
-        for (rel, entry) in &self.leaves {
+        for (rel, entry) in self.leaves.iter() {
             let bytes = rel.as_os_str().as_bytes();
             let (dev, ino, size, mtime, ctime) = entry.key.raw_parts();
-            // Spoil on save when the row is racily clean, or when nothing
-            // calibrated says otherwise (see the smudge note above).
-            let seen = match entry.seen {
-                Some(stamp) => {
-                    format!("{}.{}", stamp.0, stamp.1)
-                }
-                _ => "-".to_owned(),
+            // The §6.2 smudge (a format consequence of the stat floor): spoil
+            // on save when the row is racily clean, or when nothing calibrated
+            // says otherwise, so the restored memo re-reads it whatever the
+            // restoring process measures.
+            let seen_smudged = entry
+                .seen
+                .filter(|stamp| granule.is_some_and(|g| !stable::racy(&entry.key, *stamp, g)));
+            let seen = match seen_smudged {
+                Some(stamp) => format!("{}.{}", stamp.0, stamp.1),
+                None => "-".to_owned(),
             };
             payload.extend_from_slice(
                 format!(
@@ -361,7 +345,7 @@ pub fn restore(
         lines = rest;
         let (rel, entry) = parse_row(line).ok_or(Discard::Format("unparseable row"))?;
         cache.tree.set_leaf(&rel, entry.digest);
-        cache.leaves.insert(rel, entry);
+        cache.insert_leaf_entry(rel, entry, false);
         rows += 1;
     }
     if rows != count {

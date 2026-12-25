@@ -2042,17 +2042,34 @@ on a 72.5k-member sessions root a pass that received the memo's whole leaf
 set searched every member in two maps and rebuilt the leaf map, the docs map
 and the name index for every change, on the 1 s prewarm and again on every
 reader holding a stale stamp — 40–110 % daemon CPU at under one change a
-second.
+second. On a 325k-member sessions root, walking both leaf maps under
+`Mutex<DomainCache>` still held the mutex for ~150 ms per build, while
+`backstop_snapshot`, `prepare_root_sweep`, `checkpoint::prepare`,
+`leaf_digests`, and `heap_bytes` held the mutex for 180–775 ms each.
 
-> **The law.** The movers are ONE ordered merge of the prior build's leaf set
-> against the memo's, taken with the snapshot root under the memo lock: no
-> per-member search and no copy of either set. The pass starts from the prior
-> build's maps and applies the movers alone; reads, parses and name-index
-> work are O(movers). The name index is the prior build's own, shared by
-> reference, until a mover adds, removes or re-aliases a document; then that
-> mover's rows move to the positions a from-scratch build over the final docs
-> map gives them. A prior with no index (the §6.9 restore) builds it from
-> the final docs.
+> **The law.** `DomainCache` keeps its leaf and directory maps in persistent
+> copy-on-write trees (`O(1)` snapshot clone, `O(1)` incremental heap-bytes
+> accounting) and maintains a bounded monotonic leaf-change journal keyed by
+> each served `MerkleRoot`. For an incremental pass whose prior generation's
+> exact `at_fingerprint` stands inside the retained journal window, the memo
+> derives the movers in `O(movers log corpus)` under the memo lock — returning
+> the exact same sorted `Vec<LeafMove>` as a full ordered merge. When the prior
+> root is absent (cold start, a diverged build whose own fold differs from any
+> served memo root, a restored parse-cache snapshot, a re-baselined memo, or a
+> history window overflow), the memo returns an `O(1)` persistent snapshot of
+> its leaves and releases the mutex so the full ordered merge (`leaf_delta`)
+> runs completely off the lock. On the backstop cadence, an off-lock full
+> `leaf_delta` audit compares the resident engine against the memo and loudly
+> evicts the resident engine on any mismatch. Likewise, `backstop_snapshot`,
+> `prepare_root_sweep`, `checkpoint::prepare`, and `DomainCache::heap_bytes`
+> take `O(1)` snapshots or tracked counts under the mutex and run
+> serialization, watermark probes, and disk walks outside the lock. The pass
+> starts from the prior build's maps and applies the movers alone; reads,
+> parses and name-index work are O(movers). The name index is the prior build's
+> own, shared by reference, until a mover adds, removes or re-aliases a
+> document; then that mover's rows move to the positions a from-scratch build
+> over the final docs map gives them. A prior with no index (the §6.9 restore)
+> builds it from the final docs.
 
 The eager document map, resident slots, leaf digests and both name tables
 are ordered, copy-on-write trees. A generation shares the root until its
