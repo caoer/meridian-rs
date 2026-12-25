@@ -889,7 +889,7 @@ A caller that gives up closes its connection, and that close is the signal: its 
 - **Which requests:** `run` and every op that writes nothing in the workspace (`toc`, `cat`, `extract`, `read`, `resolve`, `links`, `root`, `diff`, `walk`, `pins`, `check_write`, `sql`). `splice`, `create`, `remove` and `script` run to their own verdict, whoever still waits for it. So does a `run` with a `fire` target, except at a stop: some fires are notices nobody sends again, and the engine cannot tell them from the others. A sender that fires again after no answer may so run a hook twice.
 - **Where it ends:** waiting for the resident memo, for the workspace's cold entry, for another call's floor sweep or rebuild, for `write.lock`; between two files or folders of a floor sweep; between two targets of a `run`.
 - **Where it never ends:** from the first byte a `run` target moves, or the child it starts, to the end of that target. Its batch, receipt and frame are whole, and the targets after it do not start. A dropped target leaves what a refused one leaves: nothing in the corpus. A complete `run` carrying a `fire` target already pipelined behind an earlier request on the same connection is still read and executed when the peer closes (while the daemon stays up), while non-fire pipelined requests behind a closed peer are skipped. A generation being rebuilt is finished, and so are a workspace's cold entry (the checkpoint restore and its sweep) and a floor sweep another call waits for: they serve everyone. A departure is never evidence about the corpus: nothing is deleted or re-read because of one.
-- **A daemon that is stopping** answers nobody, so the same requests end at the same points for every caller, a floor sweep others wait for included. Their connections close without an answer (§8.1). Before it releases its lock the daemon takes each served workspace's `write.lock`, for at most 5 s in all, so a batch in its commit is whole when the process ends.
+- **A daemon that is stopping** answers nobody, so the same requests end at the same points for every caller, a floor sweep others wait for included. Their connections close without an answer (§8.1). Before it removes its socket and releases its singleton lock, the daemon drains in-flight commits by taking and releasing each served workspace's `write.lock` (at most 5 s in all), so a batch in its commit is whole before the process exits and no write lock is held past singleton release.
 - **Partial first sweeps and cut steps:** a dropped first sweep may keep the settled, fence-clean member reads it already completed so the next caller makes forward progress without re-reading from zero (without publishing a baseline). On a daemon stop, a `run` target already past its first effect that outlasts the 5 s stop bound — for example, a bash step whose child is still running after its `p-<invocation>-tN` pre-exec receipt landed — may still be cut by the process exit; after a lost `run` answer, a `p-<invocation>-tN` receipt without a matching `r-<invocation>-tN` means the step started and its outcome is unknown, never "did not run".
 - The engine log carries one line per dropped request (`run-plane.md` § The slow-op line).
 
@@ -1452,12 +1452,26 @@ it is `mrd daemon`.
     "rev":"v2"|"v3"}` — a client connection between two requests with the two
     words its `hello` negotiated. Descriptors past the first message's ride
     one-byte continuation messages.
-- **The drain.** Before it grants, the resident stops accepting and stops
+- **The drain.** Before raising `quiesce` (while callers keep being served
+  and the listener keeps accepting), the resident takes its background-pass
+  lock, waits out any `sql_compaction` look, refreshes subscribed observations
+  unlocked (without taking `.meridian/write.lock`), and then closes currently
+  idle sql caches (so DuckDB checkpointing and buffer-pool release run without
+  holding callers, with no observation warm left to reopen them before
+  `quiesce`; active stores proceed to `quiesce` so overlapping queries never
+  livelock handover). It then raises `quiesce`: stops accepting and stops
   reading new request lines; each connection parks when its request in flight
   is answered. A caller in that span is held, never refused: a connect waits
-  in the listener's queue and a request line waits in its socket buffer. The
-  resident then stops its background work, flushes its state file and closes
-  its sql caches. Past 5 s it abandons the try and serves on.
+  in the listener's queue and a request line waits in its socket buffer. Under
+  `quiesce`, the 5 s bound (`DRAIN_BOUND`) covers waiting for in-flight
+  requests, the subscribed-ring flush (bounded `cycle_gate` wait and, when a
+  live ordered feed can vouch, deadline-checked observation; a workspace whose
+  feed cannot vouch — failed watcher, unordered stream, or cookie holdoff —
+  lets its single unavoidable floor walk finish so handover still lands), and
+  push flush; past 5 s the resident abandons
+  the try and serves on. Closing any sql cache that stayed open past
+  preparation (`close_sql_stores`) runs synchronously before the grant without
+  a wall-clock cut.
 - **The commit.** The successor answers `{"adopted":true}`; the resident
   answers `{"released":true}` and exits 0 without saving and without removing
   the socket, pidfile or pointer. It ends the process without freeing its
@@ -1473,7 +1487,9 @@ it is `mrd daemon`.
   accepts. A resident that ends the exchange any earlier — it died, or it
   gave the try up — passed nothing the successor keeps: the successor closes
   what it received, which unlocks nothing, and asks again; once nothing
-  accepts on the socket it starts as `mrd daemon`, already warm.
+  accepts on the socket it starts as `mrd daemon`, already warm (if a stopping
+  resident still holds the singleton lock when the socket closes, the successor
+  retries on the `busy` schedule instead of exiting).
 - **Aborting before commit.** A successor that receives `SIGINT`/`SIGTERM` or
   exits with an error before writing `{"adopted":true}` stops warming and
   waiting promptly, closes and removes its own residency backing store under

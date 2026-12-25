@@ -2,7 +2,7 @@
 //! The codec knows no paths on disk; registry owns scheduling and save ordering.
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{self, BufReader};
+use std::io::{self, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -175,6 +175,23 @@ pub(crate) fn adopt(
     }
 }
 
+/// Wraps a writer so a long snapshot save checks [`fs::caller::check`]
+/// (internally throttled to every 50 ms) and aborts cleanly on daemon stop
+/// instead of holding the singleton lock across a multi-gigabyte rewrite.
+struct CancelWriter<'a, W>(&'a mut W);
+
+impl<W: Write> Write for CancelWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        fs::caller::check()?;
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        fs::caller::check()?;
+        self.0.flush()
+    }
+}
+
 /// Called under the registry's single persistence gate, outside every request
 /// mutex. One active engine pin, one encoded document buffer, one atomic file.
 /// A generation that owns its documents encodes each of them; one built under
@@ -200,9 +217,10 @@ pub(crate) fn save(
         return Err(io::Error::other("parsed drawer workspace mismatch"));
     }
     let result = crate::cache_io::write(&dir, FILE, |output| {
+        let mut output = CancelWriter(output);
         if let Some(docs) = engine.eager_docs() {
             return parse_cache::snapshot::write(
-                output,
+                &mut output,
                 workspace,
                 &engine.at_fingerprint.0,
                 docs,
@@ -212,7 +230,7 @@ pub(crate) fn save(
         }
         let prior = File::open(dir.join(FILE)).ok().map(BufReader::new);
         let written = parse_cache::snapshot::rewrite(
-            output,
+            &mut output,
             workspace,
             &engine.at_fingerprint.0,
             &engine.unserved,

@@ -437,6 +437,10 @@ pub struct Registry {
     /// checkpoint write refuses from then on — each would recreate a deleted
     /// root or land in another daemon's drawer.
     retired: AtomicBool,
+    /// Set by `RunningServer::end_commits` before probing write locks: any
+    /// detached write door that enters `DoorPlane::observe` after this flag
+    /// flips refuses with `WouldBlock` (`workspace_busy`) before touching disk.
+    stopping: AtomicBool,
     cache_root: PathBuf,
     /// The residency host every engine generation of this registry is built
     /// through (merkle-spec §6.8); `None` builds generations that own their
@@ -2011,6 +2015,7 @@ impl Registry {
             state,
             persist_gate: Mutex::new(()),
             retired: AtomicBool::new(false),
+            stopping: AtomicBool::new(false),
             cache_root,
             residency: None,
             floor_over: AtomicBool::new(false),
@@ -2616,6 +2621,53 @@ impl Registry {
         }
         stores.clear();
         true
+    }
+
+    /// Pre-quiesce SQL close for succession (`docs/wire-contract.md` §A.3):
+    /// close every currently idle sql cache while holding `self.sql_stores`
+    /// (so concurrent `sql` calls cannot open a duplicate `DuckDB` instance
+    /// against a file still closing, while `quiesce` is still false so non-SQL
+    /// traffic serves uninterrupted). Active stores (`strong_count > 1`) are
+    /// left for the quiesced drain so overlapping short `sql` queries never
+    /// starve handover. Returns how many idle stores were closed.
+    pub(crate) fn close_idle_sql_stores_locked(&self) -> usize {
+        let mut stores = self
+            .sql_stores
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let idle: Vec<PathBuf> = stores
+            .iter()
+            .filter(|(_, handle)| Arc::strong_count(&handle.store) == 1)
+            .map(|(key, _)| key.clone())
+            .collect();
+        let closed = idle.len();
+        for key in idle {
+            // Drop under `self.sql_stores` (same invariant as LRU eviction in
+            // `sql_store`): `DuckDB`'s implicit checkpoint and buffer-pool
+            // free finish before any new `sql` call can reopen the file.
+            drop(stores.remove(&key));
+        }
+        closed
+    }
+
+    /// Pre-quiesce observation warm for subscribed workspaces: run unlocked
+    /// `door_observation` outside `quiesce` (never taking `.meridian/write.lock`)
+    /// so an unordered or untrusted feed pays any slow floor sweep while
+    /// callers keep serving, letting the subsequent quiesced `flush_detect`
+    /// complete within `DRAIN_BOUND`.
+    pub(crate) fn warm_subscribed_observations(&self) {
+        let live: Vec<PathBuf> = {
+            let rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
+            rings
+                .iter()
+                .filter(|(ws, ring)| ring.needs_handover() && ws.is_dir())
+                .map(|(ws, _)| ws.clone())
+                .collect()
+        };
+        for ws in live {
+            let cache = self.domain_cache(&ws);
+            let _ = self.door_observation(&ws, &cache, DOOR_COOKIE_TIMEOUT);
+        }
     }
 
     /// Close every open sql cache that no query or compaction currently holds,
@@ -4766,6 +4818,23 @@ impl Registry {
         feed.is_some() && self.stream_ordered(feed.as_deref())
     }
 
+    /// Whether `workspace` currently has a live ordered feed that is not in
+    /// §6.7 cookie holdoff, so `door_observation` can vouch without a full
+    /// floor sweep.
+    pub(crate) fn feed_can_vouch_now(&self, workspace: &Path) -> bool {
+        let feed = {
+            let feeds = self.feeds.lock().unwrap_or_else(PoisonError::into_inner);
+            match feeds.get(workspace) {
+                Some(FeedSlot::Live(feed)) => Some(Arc::clone(feed)),
+                _ => None,
+            }
+        };
+        let Some(feed) = feed else {
+            return false;
+        };
+        self.stream_ordered(Some(&feed)) && !feed.in_cookie_holdoff()
+    }
+
     /// The write door's §6.1 door-entry observation, made inside the door's
     /// flock on the DOOR'S OWN memo handle (card
     /// bug-trusted-overlay-unvouched): §6.4 cookie barrier first,
@@ -5091,7 +5160,25 @@ impl Registry {
     /// The journal cursor is captured BEFORE the memo snapshot: under-claiming
     /// only re-replays (the overlay is idempotent), over-claiming would skip a
     /// change.
+    #[cfg(test)]
     pub(crate) fn save_checkpoints(&self) {
+        self.save_resident(true);
+    }
+
+    /// Persist every resident memo as a §6.5 observation checkpoint, then
+    /// persist §6.9 parsed snapshots within `parsed_budget` so small corpora
+    /// flush cleanly at shutdown while a multi-gigabyte `corpus.v1` rewrite
+    /// aborts via [`crate::parsed_cache`]'s `CancelWriter` instead of holding
+    /// the singleton lock past SIGTERM grace.
+    pub(crate) fn save_checkpoints_bounded(&self, parsed_budget: Duration) {
+        self.save_resident(false);
+        let parsed_deadline = Instant::now() + parsed_budget;
+        let _watch = fs::caller::watch(move || {
+            (Instant::now() >= parsed_deadline).then_some(fs::caller::Gone::Stopping)
+        });
+        if fs::caller::check().is_err() {
+            return;
+        }
         self.save_resident(true);
     }
 
@@ -5104,6 +5191,9 @@ impl Registry {
             .cloned()
             .collect();
         for workspace in workspaces {
+            if parsed && fs::caller::check().is_err() {
+                break;
+            }
             self.persist_workspace(&workspace, parsed);
         }
     }
@@ -5829,6 +5919,9 @@ impl Registry {
             }
             // Only `Built` counts; `Reused`/`Err` are best-effort no-ops.
             if let Ok(WarmOutcome::Built { .. }) = self.warm_or_build(&workspace) {
+                if fs::caller::check().is_err() {
+                    break;
+                }
                 if let Some(engine) = self.engine_snapshot(&workspace) {
                     self.prewarm_sql(&workspace, &engine);
                 }
@@ -5849,11 +5942,17 @@ impl Registry {
     /// back. Latency only: a skipped or failed append leaves the cache where
     /// it was, and the next call's pin check appends as before.
     fn prewarm_sql(&self, workspace: &Path, engine: &Arc<WorkspaceEngine>) {
+        if fs::caller::check().is_err() {
+            return;
+        }
         let open = || self.open_sql_store(workspace);
         if open().is_none() {
             return;
         }
         let _ = crate::sql_op::with_appender(self, workspace, engine, |append, _| {
+            if fs::caller::check().is_err() {
+                return Ok(None);
+            }
             let Some(store) = open() else {
                 return Ok(None);
             };
@@ -5988,20 +6087,28 @@ impl Registry {
     /// or un-redialed handover workspace so dirty external edits are classified
     /// and recorded (with `effects` / hook intents) before the handover commits.
     pub(crate) fn flush_subscribed_rings(&self, deadline: Instant) -> Result<(), String> {
-        let live: Vec<(PathBuf, Arc<crate::ring::WorkspaceRing>)> = {
+        let mut live: Vec<(bool, PathBuf, Arc<crate::ring::WorkspaceRing>)> = {
             let rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
             rings
                 .iter()
                 .filter(|(ws, ring)| ring.needs_handover() && ws.is_dir())
-                .map(|(ws, ring)| (ws.clone(), Arc::clone(ring)))
+                .map(|(ws, ring)| (self.feed_can_vouch_now(ws), ws.clone(), Arc::clone(ring)))
                 .collect()
         };
-        for (ws, ring) in live {
+        // Flush healthy/vouchable workspaces FIRST so an unvouchable
+        // workspace's unavoidable floor walk (> DRAIN_BOUND) cannot starve a
+        // healthy workspace's remaining deadline.
+        live.sort_by_key(|(strict, _, _)| !*strict);
+        for (strict_deadline, ws, ring) in live {
             let rem = deadline.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
+            if strict_deadline && rem.is_zero() {
                 return Err("flushing subscribed workspace changes".to_owned());
             }
-            if let Err(e) = ring.flush_detect(&fs::WorkspaceRoot(ws.clone()), self, rem) {
+            if let Err(e) = ring.flush_detect(
+                &fs::WorkspaceRoot(ws.clone()),
+                self,
+                rem.max(Duration::from_millis(1)),
+            ) {
                 if e.code == wire::ErrorCode::WorkspaceBusy {
                     return Err(format!(
                         "flushing subscribed workspace {}: {e:?}",
@@ -6012,6 +6119,12 @@ impl Registry {
                     "registry: pre-handover flush failed for {} ({e:?}); continuing without flush (may LOSS)",
                     ws.display()
                 );
+            }
+            if strict_deadline && Instant::now() >= deadline {
+                return Err(format!(
+                    "flushing subscribed workspace {} exceeded drain deadline",
+                    ws.display()
+                ));
             }
         }
         Ok(())
@@ -6695,6 +6808,17 @@ impl Registry {
 
     fn retired(&self) -> bool {
         self.retired.load(Ordering::SeqCst)
+    }
+
+    /// Reject any further write-door commits on this daemon after `end_commits`
+    /// begins draining in-flight batches.
+    pub(crate) fn mark_stopping(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether this daemon is in its final stop commit drain.
+    pub(crate) fn is_stopping(&self) -> bool {
+        self.stopping.load(Ordering::SeqCst)
     }
 
     /// Persist the current map to the state file (used at graceful shutdown to
