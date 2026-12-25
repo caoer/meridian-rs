@@ -1415,15 +1415,18 @@ it is `mrd daemon`.
     resident) is skipped rather than failing succession, and still named in the
     successor's `warm` list on the next ask so an older resident grants the
     handover without a cold restart.
-  - `grant:false, reason:"busy"` — a request, a background save or a cache
-    compaction was still running 5 s after the resident stopped reading new
-    requests. The resident has resumed; the successor asks again after 2 s,
+  - `grant:false, reason:"busy"` — a sql cache rebuild (§ A.11) was running
+    when the ask came, refused at once with no caller held; or a request, a
+    background save or a cache rebuild was still running 5 s after the
+    resident stopped reading new requests. The resident serves on; the successor asks again after 2 s,
     then after twice as long each time up to 60 s, and exits at the twelfth
     `busy`. The line carries `busy`, what was still running: `"<n> request(s)
     in flight"` (connections that had not reached a request boundary — in
     dispatch, mid-line, or writing an answer its client does not read),
-    `"background work in a pass"` or `"a sql cache in use"`. The resident's
-    log line (`handover abandoned (busy: …)`) and the successor's (`the
+    `"background work in a pass"`, `"a sql cache in use"`, `"a sql cache
+    rebuild running"` or `"flushing subscribed workspace changes"`. The resident's
+    log line (`handover abandoned (busy: …)`, or `handover refused (busy: …)`
+    for the ask refused at once) and the successor's (`the
     serving daemon answered busy (…)`, with the try's number and the wait
     before the next) carry the same words. A caller that bounds the
     successor's start waits out warm-beside plus this schedule — up to 60 s
@@ -1445,9 +1448,9 @@ it is `mrd daemon`.
   the socket, pidfile or pointer. It ends the process without freeing its
   corpus state: freeing an engine whose heap the kernel swapped out pages
   all of it back in first (an eager engine with gigabytes in swap held its
-  desk in D-state for minutes). It removes its own residency backing store
-  by path first, the one thing that drop released that is still its own, and
-  ends with `_exit`, running no exit-time destructor under its live threads. No `adopted` within 5 s → the resident
+  desk in D-state for minutes). When it has a residency host it removes its
+  own backing store by path first, the one on-disk state the successor does
+  not take over, and ends with `_exit`, running no exit-time destructor under its live threads. No `adopted` within 5 s → the resident
   answers `{"aborted":true}` and serves on with its own copies of every
   descriptor. The successor serves on `released`, or on a connection closed
   with neither word after its `adopted` (the resident died holding the
@@ -1460,9 +1463,8 @@ it is `mrd daemon`.
   exits with an error before writing `{"adopted":true}` stops warming and
   waiting promptly, closes and removes its own residency backing store under
   `<cache-root>/registry/backing/`, and leaves the serving daemon and its
-  backing store untouched. Dead-process, unlocked `raw-<pid>-*` directories
-  left by a `SIGKILL`ed or crashed successor are swept both when a subsequent
-  successor starts and on the serving daemon's reap pass.
+  backing store untouched. A `SIGKILL`ed or crashed successor's
+  store is swept as merkle §6.4 states.
 - **Why nothing is refused.** Neither the listening socket nor the lock is
   ever closed, re-bound or released: an flock belongs to the open file
   description, so the passed descriptor IS the held lock and no third daemon
@@ -3167,7 +3169,7 @@ here mint Deltas like every other daemon-side write:
   half-landed commit or an un-advanced ring.
 - The frame's roots come from the write doors' two steps, never a corpus
   read: `root_before` is the settled chain head (§7.1), taken after the
-  merkle-spec §6.1 door-entry observation through the workspace's resident memo, both made
+  `merkle §6.1` door-entry observation through the workspace's resident memo, both made
   under that flock before any byte lands (a refused observation refuses the
   apply with nothing written); `root_after` is that head with the page's and
   receipt's own leaves replaced (`DomainCache::chain_root`). A

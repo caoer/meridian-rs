@@ -572,6 +572,114 @@ fn a_committed_config_claims_no_later_frame() {
     }
 }
 
+/// A config whose rules move no leaf (it ignores only itself) still moves the
+/// baseline's scope with the commit that lands it and the one that removes it:
+/// the next outside birth is told by name and carries no `rescope`.
+#[test]
+fn a_committed_config_that_moves_no_leaf_claims_no_later_frame() {
+    let ignores_only_itself = "---\nignore:\n  - \"meridian/**\"\n---\n# Domain\n";
+    let config = fs::domain::DOMAIN_CONFIG_PATH;
+    let mut world = World::new(false);
+    let late = |world: &World, rel: &str| {
+        let seen = world.ring.frames_after(0).len();
+        std::fs::write(world.root.0.join(rel), "# Born behind the engine\n").unwrap();
+        world.ring.cycle_now(&world.root, &world.registry).unwrap();
+        let frames = world.ring.frames_after(0);
+        assert_eq!(frames.len(), seen + 1, "{rel}: {frames:#?}");
+        assert_eq!(frames[seen].rescope, None, "{rel}");
+        assert_eq!(told_on(&world.ring)[seen], (None, vec![rel.to_owned()]));
+    };
+    world
+        .create(config, ignores_only_itself.to_owned())
+        .unwrap();
+    late(&world, "late.md");
+    world.remove(config).unwrap();
+    late(&world, "later.md");
+}
+
+/// A legacy config is no member, so an outside birth of one can move the scope
+/// and no leaf. The feed does not name it; once a full observation has it, the
+/// next detect cycle takes the scope, and the next outside birth is told by
+/// name and carries no `rescope`.
+#[test]
+fn a_legacy_config_that_moves_no_leaf_claims_no_later_frame() {
+    let world = World::new(false);
+    let config = world.root.0.join(fs::domain::CONFIG_FILE_NAME);
+    std::fs::write(config, "ignore:\n  - \"nowhere/**\"\n").unwrap();
+    let cache = world.registry.domain_cache(&world.root.0);
+    cache.lock().unwrap().root(&world.root).unwrap();
+    world.ring.cycle_now(&world.root, &world.registry).unwrap();
+    assert_eq!(told_on(&world.ring), []);
+    std::fs::write(world.root.0.join("late.md"), "# Born behind the engine\n").unwrap();
+    world.ring.cycle_now(&world.root, &world.registry).unwrap();
+    assert_eq!(told_on(&world.ring), [(None, vec!["late.md".to_owned()])]);
+    assert_eq!(world.ring.frames_after(0)[0].rescope, None);
+}
+
+/// A legacy config a reader observed and someone deleted before a door's
+/// settle step tells it: the frame names it as the cause, though no config is
+/// on disk, and so does the frame that tells its removal.
+#[test]
+fn a_config_observed_and_then_deleted_is_told_with_its_rescope() {
+    let mut world = World::new(false);
+    let config = world.root.0.join(fs::domain::CONFIG_FILE_NAME);
+    std::fs::write(&config, "ignore:\n  - \"drafts/**\"\n").unwrap();
+    let cache = world.registry.domain_cache(&world.root.0);
+    cache.lock().unwrap().root(&world.root).unwrap();
+    std::fs::remove_file(config).unwrap();
+    world.put("a.md").unwrap();
+    cache.lock().unwrap().root(&world.root).unwrap();
+    world.ring.cycle_now(&world.root, &world.registry).unwrap();
+
+    let frames = world.ring.frames_after(0);
+    let rescopes: Vec<_> = frames
+        .iter()
+        .map(|frame| {
+            frame.rescope.as_ref().map(|rescope| {
+                (
+                    rescope.cause.0.as_str(),
+                    rescope.unattested,
+                    rescope.attested,
+                )
+            })
+        })
+        .collect();
+    let cause = fs::domain::CONFIG_FILE_NAME;
+    assert_eq!(
+        rescopes,
+        [Some((cause, 2, 0)), None, Some((cause, 0, 2))],
+        "{frames:#?}"
+    );
+}
+
+/// A config edit between the memo's observation and the baseline a prime
+/// builds from it: the baseline keeps the observation's scope, so the frame
+/// that tells the edit carries its `rescope`.
+#[test]
+fn a_config_edit_while_priming_is_told_with_its_rescope() {
+    let mut world = World::new(false);
+    world.fresh_ring();
+    std::fs::create_dir_all(world.root.0.join("meridian")).unwrap();
+    let (announce, announced) = std::sync::mpsc::channel();
+    let (resume, resumed) = std::sync::mpsc::channel();
+    *world.ring.pause_after_memo_observation.lock().unwrap() = Some((announce, resumed));
+    let config = fs::domain::DOMAIN_CONFIG_PATH;
+    let (ring, root, registry) = (&world.ring, &world.root, &world.registry);
+    std::thread::scope(|scope| {
+        let prime = scope.spawn(|| ring.prime(root, registry).map(|_| ()));
+        announced.recv_timeout(Duration::from_secs(10)).unwrap();
+        std::fs::write(root.0.join(config), DOMAIN_CONFIG).unwrap();
+        resume.send(()).unwrap();
+        prime.join().unwrap().unwrap();
+    });
+    ring.cycle_now(root, registry).unwrap();
+
+    let frames = ring.frames_after(0);
+    assert_eq!(frames.len(), 1, "{frames:#?}");
+    let rescope = frames[0].rescope.as_ref().expect("the edit's rescope");
+    assert_eq!((rescope.cause.0.as_str(), rescope.unattested), (config, 2));
+}
+
 /// Commit `a.md` through an opened run bracket.
 fn commit_run(world: &World, sink: &crate::delta_sink::RingSink<'_>, opened: &model::MerkleRoot) {
     use run::executor::{CommitFacts, DeltaSink as _};

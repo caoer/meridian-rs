@@ -147,15 +147,16 @@ fn migration_required_before_fault_never_falls_back_to_live_source() {
     );
 }
 
-fn observed(root: &fs::WorkspaceRoot) -> (std::collections::BTreeMap<String, [u8; 32]>, Root) {
-    let (_, leaves, folded) = fs::domain_snapshot_with_leaves(root).unwrap();
-    (
-        leaves
-            .into_iter()
-            .map(|(path, digest)| (path.to_str().unwrap().to_owned(), digest))
+fn observed(root: &fs::WorkspaceRoot) -> Observation {
+    let (files, folded, scope) = fs::domain_snapshot_scoped(root).unwrap();
+    Observation {
+        root: Root(folded.0),
+        leaves: files
+            .iter()
+            .map(|(path, bytes)| (path.clone(), model::leaf_digest(bytes)))
             .collect(),
-        Root(folded.0),
-    )
+        scope,
+    }
 }
 
 #[test]
@@ -172,32 +173,15 @@ fn retained_delta_faults_keep_the_same_transition_retryable() {
         }
         std::fs::write(root.0.join("a.md"), b"# A new\n").unwrap();
         std::fs::write(root.0.join("b.md"), b"# B new\n").unwrap();
-        let (leaves, disk) = observed(&root);
-        assert!(
-            reconcile_delta(
-                &root,
-                &mut ring,
-                &mut watch,
-                &leaves,
-                &fs::domain::Domain::new(),
-                &disk
-            )
-            .is_err()
-        );
+        let seen = observed(&root);
+        assert!(reconcile_delta(&root, &mut ring, &mut watch, &seen).is_err());
         assert_eq!(watch.root().cloned(), before);
         assert_eq!(ring.seq(), 0);
         backing.fail_read.store(false, Ordering::SeqCst);
         backing.fail_retain.store(0, Ordering::SeqCst);
-        let frame = reconcile_delta(
-            &root,
-            &mut ring,
-            &mut watch,
-            &leaves,
-            &fs::domain::Domain::new(),
-            &disk,
-        )
-        .unwrap()
-        .unwrap();
+        let frame = reconcile_delta(&root, &mut ring, &mut watch, &seen)
+            .unwrap()
+            .unwrap();
         assert_eq!(frame.delta.seq, 1);
         assert_eq!(frame.delta.files.len(), 2);
     }
@@ -207,7 +191,7 @@ fn retained_delta_faults_keep_the_same_transition_retryable() {
 fn retained_prime_failure_does_not_create_a_partial_baseline() {
     let (_dir, root, backing, _, _) = fixture();
     let mut watch = WatchState::with_retention(&root, backing.clone());
-    let (leaves, disk) = observed(&root);
+    let seen = observed(&root);
     backing
         .fail_retain
         .store(backing.retains.load(Ordering::SeqCst) + 2, Ordering::SeqCst);
@@ -216,8 +200,7 @@ fn retained_prime_failure_does_not_create_a_partial_baseline() {
             &root,
             &mut watch,
             PrimeSnapshot::take(&root).unwrap(),
-            &leaves,
-            &disk
+            &seen
         )
         .is_err()
     );
@@ -228,12 +211,11 @@ fn retained_prime_failure_does_not_create_a_partial_baseline() {
             &root,
             &mut watch,
             PrimeSnapshot::take(&root).unwrap(),
-            &leaves,
-            &disk
+            &seen
         )
         .unwrap()
     );
-    assert_eq!(watch.root(), Some(&disk));
+    assert_eq!(watch.root(), Some(&seen.root));
 }
 
 #[test]
@@ -278,13 +260,13 @@ fn retained_bytes_are_verified_before_classification() {
 fn retired_baseline_destructors_run_after_the_whole_publication() {
     let (_dir, root, backing, mut watch, mut ring) = fixture();
     std::fs::write(root.0.join("a.md"), b"# Published\n").unwrap();
-    let (_, disk) = observed(&root);
+    let seen = observed(&root);
     backing.panic_drop.store(true, Ordering::SeqCst);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         reconcile(&root, &mut ring, &mut watch)
     }));
     assert!(result.is_err());
-    assert_eq!(watch.root(), Some(&disk));
+    assert_eq!(watch.root(), Some(&seen.root));
     assert_eq!(ring.seq(), 1);
     assert!(reconcile(&root, &mut ring, &mut watch).unwrap().is_none());
 }
@@ -309,28 +291,21 @@ fn driver_silent_commit_ignores_unneeded_before_backing_faults() {
     std::fs::write(root.0.join("a.md"), b"# Committed\n").unwrap();
     std::fs::remove_file(root.0.join("b.md")).unwrap();
     std::fs::write(root.0.join("c.md"), b"# Created\n").unwrap();
-    let (leaves, disk) = observed(&root);
+    let seen = observed(&root);
     ring.advance(crate::write::assemble_delta(
         ring.allocate_seq(),
         watch.root().unwrap().clone(),
-        disk.clone(),
+        seen.root.clone(),
         None,
         None,
         Vec::new(),
     ));
     backing.fail_read.store(true, Ordering::SeqCst);
-    let result = reconcile_delta(
-        &root,
-        &mut ring,
-        &mut watch,
-        &leaves,
-        &fs::domain::Domain::new(),
-        &disk,
-    );
+    let result = reconcile_delta(&root, &mut ring, &mut watch, &seen);
     assert!(result.is_ok(), "silent sync read unused before backing");
     assert!(result.unwrap().is_none());
     assert_eq!(backing.pins.load(Ordering::SeqCst), 0);
-    assert_eq!(watch.root(), Some(&disk));
+    assert_eq!(watch.root(), Some(&seen.root));
     assert_eq!(ring.seq(), 1);
 }
 
@@ -338,17 +313,10 @@ fn driver_silent_commit_ignores_unneeded_before_backing_faults() {
 fn driver_delta_retired_destructor_runs_after_frame_publication() {
     let (_dir, root, backing, mut watch, mut ring) = fixture();
     std::fs::write(root.0.join("a.md"), b"# Delta published\n").unwrap();
-    let (leaves, disk) = observed(&root);
+    let seen = observed(&root);
     backing.panic_drop.store(true, Ordering::SeqCst);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        reconcile_delta(
-            &root,
-            &mut ring,
-            &mut watch,
-            &leaves,
-            &fs::domain::Domain::new(),
-            &disk,
-        )
+        reconcile_delta(&root, &mut ring, &mut watch, &seen)
     }));
     assert!(result.is_err());
     assert_eq!(
@@ -358,19 +326,12 @@ fn driver_delta_retired_destructor_runs_after_frame_publication() {
     );
     let frames = ring.frames_after(0);
     assert_eq!(frames.len(), 1);
-    assert_eq!(frames[0].delta.root_after, disk);
-    assert_eq!(watch.root(), Some(&disk));
+    assert_eq!(frames[0].delta.root_after, seen.root);
+    assert_eq!(watch.root(), Some(&seen.root));
     assert!(
-        reconcile_delta(
-            &root,
-            &mut ring,
-            &mut watch,
-            &leaves,
-            &fs::domain::Domain::new(),
-            &disk
-        )
-        .unwrap()
-        .is_none()
+        reconcile_delta(&root, &mut ring, &mut watch, &seen)
+            .unwrap()
+            .is_none()
     );
 }
 
@@ -379,11 +340,11 @@ fn silent_commit_still_requires_replacement_backing_before_baseline_advance() {
     let (_dir, root, backing, mut watch, mut ring) = fixture();
     let before = watch.root().cloned();
     std::fs::write(root.0.join("a.md"), b"# Internal\n").unwrap();
-    let (leaves, disk) = observed(&root);
+    let seen = observed(&root);
     ring.advance(crate::write::assemble_delta(
         ring.allocate_seq(),
         before.clone().unwrap(),
-        disk.clone(),
+        seen.root.clone(),
         None,
         None,
         Vec::new(),
@@ -392,33 +353,18 @@ fn silent_commit_still_requires_replacement_backing_before_baseline_advance() {
     backing
         .fail_retain
         .store(backing.retains.load(Ordering::SeqCst) + 1, Ordering::SeqCst);
-    let error = reconcile_delta(
-        &root,
-        &mut ring,
-        &mut watch,
-        &leaves,
-        &fs::domain::Domain::new(),
-        &disk,
-    )
-    .unwrap_err();
+    let error = reconcile_delta(&root, &mut ring, &mut watch, &seen).unwrap_err();
     assert!(error.cause.unwrap().contains("late retain fault"));
     assert_eq!(watch.root().cloned(), before);
     assert_eq!(ring.seq(), 1);
     assert_eq!(backing.pins.load(Ordering::SeqCst), 0);
     backing.fail_retain.store(0, Ordering::SeqCst);
     assert!(
-        reconcile_delta(
-            &root,
-            &mut ring,
-            &mut watch,
-            &leaves,
-            &fs::domain::Domain::new(),
-            &disk
-        )
-        .unwrap()
-        .is_none()
+        reconcile_delta(&root, &mut ring, &mut watch, &seen)
+            .unwrap()
+            .is_none()
     );
-    assert_eq!(watch.root(), Some(&disk));
+    assert_eq!(watch.root(), Some(&seen.root));
     assert_eq!(ring.seq(), 1);
 }
 
@@ -428,13 +374,13 @@ fn a_matching_prepared_snapshot_needs_no_body_reads_or_retains_under_flock() {
     let snapshot = PrimeSnapshot::take_with_retention(&root, backing.clone()).unwrap();
     let prepared = backing.retains.load(Ordering::SeqCst);
     let mut watch = WatchState::with_retention(&root, backing.clone());
-    let (leaves, disk) = observed(&root);
+    let seen = observed(&root);
     backing.fail_read.store(true, Ordering::SeqCst);
     backing.fail_retain.store(prepared + 1, Ordering::SeqCst);
-    assert!(prime(&root, &mut watch, snapshot, &leaves, &disk).unwrap());
+    assert!(prime(&root, &mut watch, snapshot, &seen).unwrap());
     assert_eq!(backing.retains.load(Ordering::SeqCst), prepared);
     assert_eq!(backing.pins.load(Ordering::SeqCst), 0);
-    assert_eq!(watch.root(), Some(&disk));
+    assert_eq!(watch.root(), Some(&seen.root));
 }
 
 #[test]
@@ -444,11 +390,11 @@ fn rebinding_discards_unselected_candidates_without_reading_them() {
     std::fs::remove_file(root.0.join("a.md")).unwrap();
     std::fs::remove_file(root.0.join("b.md")).unwrap();
     std::fs::write(root.0.join("c.md"), b"# New member\n").unwrap();
-    let (leaves, disk) = observed(&root);
+    let seen = observed(&root);
     old_backing.fail_read.store(true, Ordering::SeqCst);
     let backing = Arc::new(Backing::default());
     let mut watch = WatchState::with_retention(&root, backing.clone());
-    assert!(prime(&root, &mut watch, snapshot, &leaves, &disk).unwrap());
+    assert!(prime(&root, &mut watch, snapshot, &seen).unwrap());
     assert_eq!(old_backing.pins.load(Ordering::SeqCst), 0);
     assert_eq!(backing.retains.load(Ordering::SeqCst), 1);
 }
@@ -457,25 +403,19 @@ fn rebinding_discards_unselected_candidates_without_reading_them() {
 fn rebinding_uses_selected_snapshot_bytes_even_after_a_live_source_change() {
     let (_dir, root, old_backing, _, _) = fixture();
     let snapshot = PrimeSnapshot::take_with_retention(&root, old_backing.clone()).unwrap();
-    let (leaves, selected) = observed(&root);
+    let seen = observed(&root);
+    let selected = seen.root.clone();
     std::fs::write(root.0.join("a.md"), b"# After observation\n").unwrap();
     let backing = Arc::new(Backing::default());
     let mut watch = WatchState::with_retention(&root, backing.clone());
-    assert!(prime(&root, &mut watch, snapshot, &leaves, &selected).unwrap());
+    assert!(prime(&root, &mut watch, snapshot, &seen).unwrap());
     assert_eq!(backing.retains.load(Ordering::SeqCst), 2);
     assert_eq!(old_backing.pins.load(Ordering::SeqCst), 2);
-    let (leaves, disk) = observed(&root);
+    let seen = observed(&root);
     let mut ring = RootRing::new();
-    let frame = reconcile_delta(
-        &root,
-        &mut ring,
-        &mut watch,
-        &leaves,
-        &fs::domain::Domain::new(),
-        &disk,
-    )
-    .unwrap()
-    .unwrap();
+    let frame = reconcile_delta(&root, &mut ring, &mut watch, &seen)
+        .unwrap()
+        .unwrap();
     assert_eq!(frame.delta.root_before, selected);
     assert_eq!(frame.delta.files.len(), 1);
     assert_eq!(frame.delta.files[0].change, FileChange::Modified);

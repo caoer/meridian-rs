@@ -1198,6 +1198,57 @@ fn drain_flushes_push_frames_onto_wire_before_commit() {
     old.shutdown();
 }
 
+/// A stop that begins while a grant waits for `adopted` ends no subscriber
+/// before the handover settles, and still counts as handed over.
+#[test]
+fn a_stop_during_a_grant_waits_for_the_handover_to_settle() {
+    let tmp = TempDir::new().unwrap();
+    let ws = write_armed_hook_ws(&tmp);
+    let old = RunningServer::start(test_config(&tmp, "old")).unwrap();
+    let socket = old.socket_path().to_path_buf();
+    let mut sub = Conn::open(&socket);
+    assert_eq!(sub.hello(&ws), "old");
+    assert_eq!(sub.sub()["ok"], json!(true));
+
+    let told = Conn::open(&socket).call(&json!({"op": "handover", "warm": [], "primed": []}));
+    let primed: Vec<Value> = told["subscribed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["workspace"].clone())
+        .collect();
+    let mut asking = Conn::open(&socket);
+    let granted = asking.call(&json!({
+        "op": "handover",
+        "warm": told["warm"],
+        "primed": primed,
+    }));
+    assert_eq!(granted["grant"], json!(true), "{granted}");
+
+    let stopping = thread::spawn(move || old.shutdown());
+    sub.reader
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    let mut line = String::new();
+    let quiet = sub.reader.read_line(&mut line);
+    assert!(
+        matches!(&quiet, Err(e) if matches!(
+            e.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        )),
+        "the subscriber stays open while the grant is unsettled: {quiet:?} {line:?}"
+    );
+
+    let released = asking.call(&json!({"adopted": true}));
+    assert_eq!(released["released"], json!(true), "{released}");
+    stopping.join().unwrap();
+    assert!(
+        socket.exists(),
+        "the socket is the successor's: a handed-over stop leaves it"
+    );
+}
+
 /// P3-2 manual benchmark: measure handover stay and parked-caller latency on a
 /// real-size workspace (`MRD_REAL_WS`, e.g. a scratch copy of `home-wiki-sessions`)
 /// alongside 2 extra subscribed workspaces (3 total), for both quiet and

@@ -1503,14 +1503,14 @@ be read and checked. Keep a segment while any serving descriptor, baseline or
 operation references it; reclaim obsolete segments, compacting live records
 in bounded chunks without invalidating live handles. The daemon's host keeps its store under `<cache-root>/registry/backing/` as a
 process-scoped directory (`raw-<pid>-<time>-<serial>`) held under an exclusive
-advisory directory lock (`DrawerLock`); holding the singleton lock at start, it
-removes every store directory an earlier process left there before it creates
-its own. A successor warming beside a serving daemon does not hold the
-singleton lock: at start it sweeps only `raw-<pid>-*` directories whose owning
-process is confirmed dead (`ESRCH`) and unlocked, leaving any live process's
-store (including an older resident without a per-store lock) untouched; if
-interrupted or failed before handover commit it closes its store against
-further writes and removes its own directory immediately. The serving daemon's
+advisory directory lock (`DrawerLock`). A daemon that holds the singleton lock at its start, with a host or
+without, removes every `raw-<pid>-*` directory whose lock is unheld, whoever
+holds that pid number now; a successor still warming holds its store's lock.
+A successor at its start, holding no singleton lock, removes only those whose
+owning process is also confirmed dead (`ESRCH`). A
+successor that is interrupted or fails before handover commit closes its store against
+further writes and removes its own directory immediately. A resident that
+handed over removes its own as it exits. The serving daemon's
 reaper sweeps dead-process, unlocked `raw-<pid>-*` directories on each reap
 pass so `SIGKILL` or crash debris is reclaimed without restarting the resident.
 
@@ -1618,6 +1618,9 @@ outside the hash domain (git-index class): the checkpoint.
   FSEvents fails (2) and (4) by Apple's own guide, btrfs/ZFS fail portability
   and enumeration. An instrument qualifies by meeting these four conditions,
   never by being called a journal.
+- **A replay the rescan ladder ends covers nothing.** A journaled edit of the
+  domain config stops the replay before any path is applied, so the rows are the
+  old config's. They stay untrusted, and the pre-serve pass below runs.
 - **Where no qualifying journal covers the gap** (today, every process death) a
   sound checkpoint restores every row **untrusted**: no row serves, and no
   answer derives from one, until one §6.2-governed pass has covered the full
@@ -1827,11 +1830,13 @@ member's bytes per external batch — measured ~1/s under foreign writes.
   It reads and retains only the new mover bytes, never the unused before
   bodies. Required replacement backing must still succeed before the baseline
   advances; a fault in unused old backing cannot refuse the silent sync. 
-- The baseline's scope moves with its leaves, told or silent: it is the domain
-  the memo holds with the leaves it folds (for a follow step, the journal's),
-  never the config on disk, which names only the config file in effect. An edit
-  of the config still on disk alone is claimed by no earlier frame, and the
-  frame that tells it carries its `rescope` (`wire-contract.md` § A.9).
+- The baseline's scope, the config file in effect and its rules, moves with its
+  leaves, primed, told or silent: it is the scope the memo holds with the leaves
+  it folds (for a follow step, the journal's), never read from disk for the
+  step. An observation whose root is the baseline's own still brings its scope:
+  a config that is no member can change the rules and no leaf. An edit of the
+  config still on disk alone is claimed by no earlier frame, and the frame that
+  tells it carries its `rescope` (`wire-contract.md` § A.9).
 - A mover whose re-read digest disagrees with the observed leaf is a mid-cycle
   race: the cycle emits nothing and holds its baseline; the racing write's event
   re-fires detection.
@@ -2062,7 +2067,8 @@ bytes: its bodies are the controller's, which sheds them to its own limit as
 their pins release, and its metadata is in the host floor, which the sweep
 evicts whole workspaces to meet (§6.4, the reaper under a host). `mrd daemon`
 installs a host of `MRD_RESIDENCY_HOST_BYTES`, of physical memory when the
-variable is unset, and none under `0` (§6.4).
+variable is unset, and none under `0` or unset where physical memory cannot
+be read (§6.4).
 
 **Cold access and consumers.** `Document` remains immutable and pure;
 `model` owns membership/access contracts, not I/O or a registry. Replace the

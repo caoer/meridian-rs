@@ -49,7 +49,8 @@ pub(crate) const BUSY_RETRY: Duration = Duration::from_secs(2);
 pub(crate) const BUSY_RETRY_MAX: Duration = Duration::from_secs(60);
 
 /// How many `busy` answers the successor takes before it gives up. Each one
-/// held every caller of the resident for up to [`DRAIN_BOUND`].
+/// that reached the drain held every caller of the resident for up to
+/// [`DRAIN_BOUND`].
 pub(crate) const BUSY_TRIES: u32 = 12;
 
 /// How long the successor waits before it asks again when the resident
@@ -502,8 +503,11 @@ enum Undrained {
     Requests(usize),
     /// A background pass (reaper, pre-warm, saver) outlasted the drain bound.
     Background,
-    /// A query or a compaction holds a sql cache open.
+    /// A query holds a sql cache open.
     SqlCache,
+    /// A sql cache rebuild is running: its swap would replace a file the
+    /// successor owns.
+    SqlRebuild,
     /// Pre-handover flush of subscribed workspace rings did not settle in time.
     SubscribeFlush,
 }
@@ -517,6 +521,7 @@ impl Undrained {
             | Undrained::Requests(_)
             | Undrained::Background
             | Undrained::SqlCache
+            | Undrained::SqlRebuild
             | Undrained::SubscribeFlush => "busy",
         }
     }
@@ -528,6 +533,7 @@ impl Undrained {
             Undrained::Requests(n) => Some(format!("{n} request(s) in flight")),
             Undrained::Background => Some("background work in a pass".to_owned()),
             Undrained::SqlCache => Some("a sql cache in use".to_owned()),
+            Undrained::SqlRebuild => Some("a sql cache rebuild running".to_owned()),
             Undrained::SubscribeFlush => Some("flushing subscribed workspace changes".to_owned()),
         }
     }
@@ -664,6 +670,15 @@ fn drain<'a>(
             Err(_) => return Err(Undrained::Background),
         }
     };
+    // A rebuild runs on its own thread, outside every background pass, and
+    // holds no open cache while it builds; the reaper, held out by
+    // `background`, starts no other.
+    while registry.sql_compaction().is_running() {
+        if Instant::now() >= deadline {
+            return Err(Undrained::SqlRebuild);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
     // A request served during the drain may have warmed or subscribed something new.
     if !covers(registry, claimed, primed) {
         return Err(Undrained::Warm);
@@ -736,6 +751,13 @@ pub(crate) fn grant(
     let claimed: Ask = serde_json::from_str(request).map_err(io::Error::other)?;
     if !covers(registry, &claimed.warm, claimed.primed.as_deref()) {
         return refuse(stream, registry, Undrained::Warm);
+    }
+    // A rebuild runs for minutes on a large root: no caller is held for a
+    // drain that would only refuse. The drain asks again, for one that starts
+    // in between, and waits out a look that rebuilds nothing.
+    if registry.sql_compaction().is_rebuilding() {
+        timing::say!("registry: handover refused ({})", Undrained::SqlRebuild);
+        return refuse(stream, registry, Undrained::SqlRebuild);
     }
     // One handover at a time.
     if succession.quiesce.swap(true, Ordering::SeqCst) {
@@ -1087,6 +1109,63 @@ mod tests {
         let mut byte = [0u8; 1];
         (&kept).read_exact(&mut byte).unwrap();
         assert_eq!(&byte, b"x");
+    }
+
+    /// A resident's succession state and registry under `dir`.
+    fn resident_in(dir: &Path) -> (Arc<Succession>, Registry) {
+        let listener = UnixListener::bind(dir.join("daemon.sock")).unwrap();
+        let lock = DrawerLock::try_acquire(dir).unwrap().unwrap();
+        let registry = Registry::new(
+            crate::state::StateStore::new(dir.join("state.json")),
+            dir.to_path_buf(),
+            Vec::new(),
+        );
+        (Arc::new(Succession::new(listener, lock)), registry)
+    }
+
+    /// An ask that finds a sql rebuild running is refused before the resident
+    /// stops reading: no caller is held for it.
+    #[test]
+    fn a_running_sql_rebuild_refuses_the_ask_without_holding_a_caller() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (succession, registry) = resident_in(tmp.path());
+        let (resident, successor) = UnixStream::pair().unwrap();
+        registry.sql_compaction().set_running(true, true);
+
+        let started = Instant::now();
+        let request = r#"{"op":"handover","warm":[]}"#;
+        let granted = grant(&succession, &registry, &resident, request, &|_| {}).unwrap();
+
+        assert!(matches!(granted, Granted::Kept));
+        assert!(started.elapsed() < DRAIN_BOUND / 2, "the ask waited");
+        assert!(!succession.quiescing());
+        let mut answer = String::new();
+        BufReader::new(&successor).read_line(&mut answer).unwrap();
+        assert!(answer.contains("a sql cache rebuild running"), "{answer}");
+    }
+
+    /// A rebuild that started since the ask: the drain waits for it to end,
+    /// and refuses one still running at its bound.
+    #[test]
+    fn the_drain_waits_for_a_sql_rebuild_up_to_its_bound() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (succession, registry) = resident_in(tmp.path());
+
+        registry.sql_compaction().set_running(true, false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(200));
+                registry.sql_compaction().set_running(false, false);
+            });
+            assert!(drain(&succession, &registry, &[], None).is_ok());
+            assert!(!registry.sql_compaction().is_running(), "it waited");
+        });
+
+        registry.sql_compaction().set_running(true, true);
+        assert!(matches!(
+            drain(&succession, &registry, &[], None),
+            Err(Undrained::SqlRebuild)
+        ));
     }
 
     /// Accept the successor's connection and read its request line.

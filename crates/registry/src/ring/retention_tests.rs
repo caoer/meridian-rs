@@ -530,13 +530,13 @@ fn a_detect_cycle_classifies_the_memo_a_reader_moved_after_its_observation() {
     );
 }
 
-/// `memo_pair` holds the memo across its root read and its leaves read, so
+/// `memo_observation` holds the memo across its root read and its leaves read, so
 /// no reader can move the memo between them: parked between the two reads,
 /// the memo is still locked. A reader observes the write first, so the
 /// cycle finds the memo past its baseline
-/// and reaches `memo_pair` whatever its own barrier vouches.
+/// and reaches `memo_observation` whatever its own barrier vouches.
 #[test]
-fn memo_pair_holds_the_memo_across_both_reads() {
+fn memo_observation_holds_the_memo_across_both_reads() {
     let (_dir, root, registry) = setup();
     let ring = WorkspaceRing::new(&root);
     let (baseline, _) = ring.prime(&root, &registry).unwrap();
@@ -561,7 +561,7 @@ fn memo_pair_holds_the_memo_across_both_reads() {
     });
     assert!(
         !free,
-        "the memo was free between memo_pair's root read and its leaves read"
+        "the memo was free between memo_observation's root read and its leaves read"
     );
 }
 
@@ -673,4 +673,47 @@ fn committed_bounds_wait_when_memo_is_held_by_a_sweep() {
         Some(&baseline),
         "baseline left for the detector on bounded follow timeout"
     );
+}
+
+#[test]
+fn slow_detect_cycle_logs_flock_hold_dirty_count_and_phases() {
+    use crate::server::slow_op_test;
+
+    let (_dir, root, registry) = setup();
+    let ring = WorkspaceRing::new(&root);
+    ring.prime(&root, &registry).unwrap();
+
+    std::fs::write(root.0.join("a.md"), b"# Changed external\n").unwrap();
+    std::fs::write(root.0.join("b.md"), b"# Added external\n").unwrap();
+
+    slow_op_test::THRESHOLD.with(|t| t.set(Some(Duration::ZERO)));
+    slow_op_test::LINES.with(|l| l.borrow_mut().clear());
+    let outcome = ring.cycle_now(&root, &registry);
+    slow_op_test::THRESHOLD.with(|t| t.set(None));
+    let lines = slow_op_test::LINES.with(|l| std::mem::take(&mut *l.borrow_mut()));
+
+    assert!(outcome.unwrap(), "external edits emit a frame");
+    let line = lines
+        .iter()
+        .find(|l| l.starts_with("registry: slow detect_cycle "))
+        .unwrap_or_else(|| panic!("expected slow detect_cycle line: {lines:#?}"));
+    for needle in [
+        "holder=flock.hold.backstop",
+        "duration_us=",
+        "started_unix_ms=",
+        "dirty=2",
+        "flock.hold.backstop=",
+        "detect.observe=",
+        "detect.memo=",
+        "detect.reconcile=",
+        "reconcile.diff=",
+        "reconcile.read=",
+        "reconcile.prepare=",
+        "reconcile.classify=",
+    ] {
+        assert!(
+            line.contains(needle),
+            "slow detect_cycle line missing {needle}: {line}"
+        );
+    }
 }

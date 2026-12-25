@@ -231,6 +231,29 @@ pub(crate) fn reap_daemon(home: &Path, cache_home: &Path) -> Option<i32> {
     Some(pid)
 }
 
+/// How long [`stop_daemon`] waits for a stopping daemon: past any stop a loaded
+/// host was seen to need, and only a wedged daemon spends it.
+const STOP_WAIT: Duration = Duration::from_secs(60);
+
+/// Stop the daemon at `pid` and return once the process is gone, for a test
+/// that next runs `mrd` with no daemon to reach.
+///
+/// The exit is the precondition of that run: while a stopping daemon still
+/// lives, its socket is closed and `mrd` refuses with exit 2 instead of
+/// building the corpus beside it (`engine::resident_stopping`). A wait that
+/// gives up in silence turns a slow host into that exit 2.
+///
+/// # Panics
+///
+/// The daemon outlives [`STOP_WAIT`].
+pub(crate) fn stop_daemon(pid: i32) {
+    signal_pid(pid, libc::SIGTERM);
+    assert!(
+        wait_dead(pid, STOP_WAIT),
+        "the daemon (pid {pid}) still runs {STOP_WAIT:?} after SIGTERM"
+    );
+}
+
 /// Holds a sandbox's daemon lifetime for tests that keep `home`/`cache_home`
 /// as loose locals instead of a `Sandbox` struct: reaps on `Drop`.
 pub(crate) struct DaemonReaper {

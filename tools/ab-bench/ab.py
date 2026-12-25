@@ -478,11 +478,11 @@ class OwnDaemon:
 def s_cache(ctx):
     """restart on a 50k-file vault whose parse cache is on disk: time to the
     first answer, to the re-saved cache, and the daemon's CPU for the cycle.
-    Default mode and residency-host mode (the mode that carries records)."""
+    Eager mode and residency-host mode (the default, which carries records)."""
     S = "cache"
     src = gen_vault(ctx, 50000)
     arms = ctx.arms(S)
-    modes = (("default", {}), ("residency_host", {"MRD_RESIDENCY_HOST_BYTES": str(16 << 30)}))
+    modes = (("eager", {"MRD_RESIDENCY_HOST_BYTES": "0"}), ("residency_host", {"MRD_RESIDENCY_HOST_BYTES": str(16 << 30)}))
     for a in arms:
         home_config(a)
         for mode, env in modes:

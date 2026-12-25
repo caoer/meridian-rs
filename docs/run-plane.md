@@ -2019,8 +2019,8 @@ grep -o 'phase=currency\.floor\.[a-z_]*' "$L" | sort | uniq -c   # by cause
 `snapshot.*` comes from `fs`, not this plane: **every** caller of
 `domain_snapshot*` lights it up, so **a `phase=snapshot` line does not imply a
 run.** Callers that fold and report it under their own `cmd=`: `mrd sql`,
-`mrd check`, `mrd walk`, `mrd repair`, `mrd retire`, `mrd links`, the daemon's
-resident rebuild, its watch loop. On the in-process lanes it also repeats per
+`mrd check`, `mrd walk`, `mrd repair`, `mrd retire`, `mrd links`, the resident
+rebuild of a daemon without a residency host, the daemon's watch loop. On the in-process lanes it also repeats per
 mount corpus (`load_mounts_for` → `mount_corpus::build_in_process`, calling
 `fs::domain_snapshot`): once for the workspace corpus, once per mounted root
 addressed — lock-addressed on `walk`/`check`/`status`, link-addressed on
@@ -2061,8 +2061,9 @@ build splits it.
 
 `corpus.build` is the same class, from `fs::build_corpus`: its callers are
 `mrd sql`, `mrd check`, `mrd walk`, `mrd repair`, `mrd retire`, `mrd links`,
-the daemon's resident rebuild and the write-door referrer scan
-(`wire_serve::write::inbound_referrers`), so **a `phase=corpus.build` line does
+the resident rebuild of a daemon without a residency host and the write-door
+referrer scan (`wire_serve::write::inbound_referrers`). Under a host, the
+default, `registry::resident_update` emits it for the cold generation. So **a `phase=corpus.build` line does
 not imply a links call** — read `cmd=` first. It repeats per mount corpus as
 `snapshot` does; neither name distinguishes workspace from mount, so count the
 lines.
@@ -2119,6 +2120,14 @@ registry: slow op run duration_us=10310944 started_unix_ms=1792405850330 on /ws 
 | `warm.flight.wait` | `Registry::enter_warm_flight` | waiting for another caller's rebuild of the same `(workspace, fingerprint)` (the prewarm sweep's, after a batch moved the root) instead of running a second one |
 | `warm.build` | `Registry::warm_generation` | rebuilding the resident engine generation for a moved fingerprint (`resident_pass`, `fs::update_corpus`, or cold `fs::build_corpus`) |
 | `write.head` | `DoorPlane::chain_head` | reading and settling the workspace's chain head under the write flock before any byte lands (single bounded `DOOR_SETTLE_LOCK_BUDGET` memo hold) |
+| `detect.observe` | `WorkspaceRing::cycle_locked` | flock-held `door_observation` / `door_observation_vouched` inside a slow detect cycle (logged on `registry: slow detect_cycle` when `.meridian/write.lock` hold ≥ 1 s, together with `holder=` and `dirty=<movers>`) |
+| `detect.memo` | `WorkspaceRing::cycle_locked` | bounded `memo_observation_within` read under `.meridian/write.lock` |
+| `detect.prime` | `WorkspaceRing::cycle_locked` | priming `WatchState` under `.meridian/write.lock` from a pre-taken `PrimeSnapshot` |
+| `detect.reconcile` | `WorkspaceRing::cycle_locked` | flock-held `reconcile_delta_counted` step; contains `ring.state.wait`, `reconcile.diff`, `reconcile.read`, `reconcile.prepare`, and `reconcile.classify` |
+| `reconcile.diff` | `wire_serve::watch::reconcile_delta_counted` | diffing the observed leaf map against the watcher's baseline |
+| `reconcile.read` | `wire_serve::watch::reconcile_diff` | reading added/changed/removed mover bytes from disk and baseline |
+| `reconcile.prepare` | `wire_serve::watch::reconcile_diff` | preparing the watcher's next baseline snapshot for mover upserts |
+| `reconcile.classify` | `wire_serve::watch::reconcile_diff` | classifying external changes into wire delta rows and effects |
 | `warm.release` | `Registry::warm_generation`, `warm-release` worker | releasing the replaced engine generation and charging the residency host floor after publishing the new generation: synchronous `charge_floor` on cold first publish (O(1) cached size for steady sibling workspaces), and offloaded replaced-generation drop + coalesced `charge_floor` on the single-flight `warm-release` background worker (tracked by `cold_builds_idle` and `drain_cold_builds`) on incremental publishes in daemon mode |
 | `read.last_vouched` | `server::warm_engine_read_named` | serving an untouched named-document read (`toc`, `cat`, `extract`, `read`) from the last vouched resident engine while a batch apply or corpus rebuild is active |
 | `read.serve` | `server::warm_engine_read`, `server::warm_engine_read_named` | hydrating and projecting the response from the selected engine generation |

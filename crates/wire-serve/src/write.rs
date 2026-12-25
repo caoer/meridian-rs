@@ -407,9 +407,9 @@ fn apply_written_overlays(
         cache
             .overlay_leaf(FsPath::new(rel), model::leaf_digest(raw.as_bytes()))
             .map_err(|e| io_refusal(e.to_string()))?;
-        if let Some(domain) = domain_from_own_bytes(rel, raw) {
+        if let Some(scope) = scope_from_own_bytes(rel, raw) {
             cache
-                .overlay_membership(domain)
+                .overlay_membership(scope)
                 .map_err(|e| io_refusal(e.to_string()))?;
         }
     }
@@ -424,13 +424,13 @@ fn touches_domain_config(rel: &str) -> bool {
     rel == fs::domain::DOMAIN_CONFIG_PATH || rel == fs::domain::CONFIG_FILE_NAME
 }
 
-/// Parse the Domain the commit just wrote. `None` when `rel` is not a
+/// The scope the commit just wrote. `None` when `rel` is not a
 /// domain-config surface.
-fn domain_from_own_bytes(rel: &str, bytes: &str) -> Option<fs::domain::Domain> {
+fn scope_from_own_bytes(rel: &str, bytes: &str) -> Option<fs::domain::Scope> {
     if rel == fs::domain::DOMAIN_CONFIG_PATH {
-        Some(fs::domain::Domain::from_markdown(bytes))
+        Some(fs::domain::Scope::markdown(bytes))
     } else if rel == fs::domain::CONFIG_FILE_NAME {
-        Some(fs::domain::Domain::from_config(bytes))
+        Some(fs::domain::Scope::legacy(bytes))
     } else {
         None
     }
@@ -443,7 +443,7 @@ fn apply_removed_overlay(cache: &WriteCache, rel: &str) -> Result<Root, Box<Erro
     let mut cache = fs::lock_memo(cache);
     if touches_domain_config(rel) {
         cache
-            .overlay_membership(fs::domain::Domain::new())
+            .overlay_membership(fs::domain::Scope::builtin())
             .map_err(|e| io_refusal(e.to_string()))?;
     }
     cache

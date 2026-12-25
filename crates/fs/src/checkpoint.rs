@@ -78,7 +78,7 @@ use std::fmt;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 
-use crate::domain::Domain;
+use crate::domain::Scope;
 use crate::stable::{self, FsStamp};
 use crate::{DomainCache, LeafSeen, StatKey};
 
@@ -194,7 +194,7 @@ pub struct Snapshot {
 /// The caller captures its journal cursor BEFORE entering this function.
 #[must_use]
 pub fn prepare(cache: &mut DomainCache, identity: &SaveIdentity) -> Option<Snapshot> {
-    let domain_version = cache.domain_seen.as_ref()?.version();
+    let domain_version = cache.scope_seen.as_ref()?.domain.version();
     // The §6.2 smudge (a format consequence of the stat floor). `StatKey`
     // alone can miss a same-instant, same-size, in-place write, so a row that
     // is RACILY CLEAN at save — its recorded stamps inside one calibrated
@@ -296,7 +296,7 @@ impl Snapshot {
 /// `workspace` as the caller serves it now, `domain`
 /// freshly loaded (its `version()` is the current domain dimension; the
 /// current hash law is the resident encoding's constant). On success the
-/// rebuilt tree is verified against the stored `tree_root` and `domain` is
+/// rebuilt tree is verified against the stored `tree_root` and `scope` is
 /// installed as the observed generation, so the overlay doors are open for
 /// the caller's journal replay. The memo reports into `feed`, so a watcher
 /// armed before the restore fences the restore's own reads.
@@ -311,7 +311,7 @@ impl Snapshot {
 pub fn restore(
     bytes: &[u8],
     workspace: &Path,
-    domain: &Domain,
+    scope: &Scope,
     feed: stable::FeedGen,
 ) -> Result<Restored, Discard> {
     let rest = bytes
@@ -343,7 +343,7 @@ pub fn restore(
     }
     let (stored_domain, stored_law) =
         parse_version(version_line).ok_or(Discard::Format("bad version pair"))?;
-    let current = (domain.version(), model::HASH_LAW_RADIX);
+    let current = (scope.domain.version(), model::HASH_LAW_RADIX);
     if (stored_domain, stored_law) != current {
         return Err(Discard::Version {
             stored: (stored_domain, stored_law),
@@ -370,10 +370,10 @@ pub fn restore(
     if cache.law2_fingerprint() != tree_root {
         return Err(Discard::TreeRoot);
     }
-    cache.domain_seen = Some(domain.clone());
+    cache.scope_seen = Some(scope.clone());
     // The rows are a previous process's evidence: guard-grade currency stays
     // UNTRUSTED until a live observation re-verifies every member (§6.5's
-    // "cannot serve stale by construction"). `domain_seen` is set because the
+    // "cannot serve stale by construction"). `scope_seen` is set because the
     // overlay doors compose against the observed generation — it must not be
     // mistaken for an observation having landed.
     cache.restored_unobserved = true;
@@ -520,7 +520,7 @@ mod tests {
     }
 
     fn restore_here(bytes: &[u8], dir: &Path) -> Result<Restored, Discard> {
-        let domain = Domain::load(&WorkspaceRoot(dir.to_path_buf())).unwrap();
+        let domain = Scope::load(&WorkspaceRoot(dir.to_path_buf())).unwrap();
         restore(bytes, dir, &domain, stable::FeedGen::default())
     }
 
@@ -581,7 +581,7 @@ mod tests {
     fn each_soundness_field_discards() {
         let tmp = tempfile::tempdir().unwrap();
         let (_, bytes) = observed(tmp.path());
-        let domain = Domain::load(&WorkspaceRoot(tmp.path().to_path_buf())).unwrap();
+        let domain = Scope::load(&WorkspaceRoot(tmp.path().to_path_buf())).unwrap();
         assert!(matches!(
             restore(
                 &bytes,
@@ -599,8 +599,8 @@ mod tests {
             "---\nversion: 2\n---\n",
         )
         .unwrap();
-        let bumped = Domain::load(&WorkspaceRoot(tmp.path().to_path_buf())).unwrap();
-        assert_eq!(bumped.version(), 2);
+        let bumped = Scope::load(&WorkspaceRoot(tmp.path().to_path_buf())).unwrap();
+        assert_eq!(bumped.domain.version(), 2);
         assert!(matches!(
             restore(&bytes, tmp.path(), &bumped, stable::FeedGen::default()),
             Err(Discard::Version {
