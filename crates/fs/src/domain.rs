@@ -203,21 +203,6 @@ impl FallbackIndex {
         normalized_non_dot_rel(rel).is_some_and(|s| self.paths.contains(s.as_str()))
     }
 
-    /// The indexed paths under the directory `prefix`.
-    pub fn paths_under(&self, prefix: &Path) -> impl Iterator<Item = &str> {
-        // `'0'` follows `'/'`, as in [`Self::patch`].
-        let prefix = normalized_non_dot_rel(prefix);
-        let bounds = prefix.map(|p| (format!("{p}/"), format!("{p}0")));
-        bounds.into_iter().flat_map(move |(start, end)| {
-            self.paths
-                .range::<str, _>((
-                    Bound::Included(start.as_str()),
-                    Bound::Excluded(end.as_str()),
-                ))
-                .map(AsRef::as_ref)
-        })
-    }
-
     /// The tie-break-winning path for an exact basename, if any.
     #[must_use]
     pub fn first_for_name(&self, name: &str) -> Option<&str> {

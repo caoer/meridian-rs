@@ -636,21 +636,23 @@ engine-side.
   (`INOTIFY_UNWATCHED_INFO`) whenever it changed, ahead of the events and
   errors of the same step, so a barrier that sights its cookie knows every
   gap older than the cookie. It then looks at each of them before it answers
-  `Seen`: it lists and stats the files under it, compares with its previous
-  look, and enters each file that is new, gone or changed into the dirty set
-  and the `.base` and exclusion planes, as an event would have. An equal stat
-  counts as unchanged only when the file's newest stamp was more than 2 s
-  older than the sentinel's at the previous look; a younger file is entered
-  again. The first look has nothing to compare with and enters everything
-  there, with the directory itself as a departed prefix. A listing is also
-  compared with what the memo and the two kept planes hold under the
-  directory: a member a write door or a sweep brought in after one look and
-  that is gone before the next is in neither listing. A directory that
+  `Seen`: it lists and stats the files under it and compares them with what
+  the memo and the `.base` and exclusion planes hold there now. Never with an
+  earlier look alone: a write door, a sweep or a plane's walk can move those
+  between two looks, and a directory moved away and back leaves two looks
+  equal. For the memo, each member's leaf digest is compared under the memo
+  lock before the take, and a member listed with other bytes, listed and not
+  held, or held and not listed enters the dirty set, as an event would have
+  entered it. The planes verify what they hold under the directory at every
+  look, which also moves their count past a walk still running. The previous
+  look spares bytes only: a file is not read again when its stat is equal and
+  its newest stamp was more than 2 s older than the sentinel's then. A directory that
   leaves the set gets one more look, for what changed before its watch armed.
   A directory inside an unwatched one that newly refuses to be listed is a
   missed-event.
   - *Cost.* One listing per directory and one `stat` per file under the
-    unwatched directories, per barrier, plus the bytes of what differs. It
+    unwatched directories, per barrier, plus the bytes of each file that
+    changed since the last look or is younger than 2 s. It
     grows with the unwatched part of the tree, not with the workspace. A
     watch refused at the limit opens no doubt of its own, so it sends no
     answer to the floor. Where the workspace root itself is in the set, a look
