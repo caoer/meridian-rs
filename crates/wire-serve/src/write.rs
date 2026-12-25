@@ -430,6 +430,8 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     static AFTER_SET_GUARD_HOLD: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    static BEFORE_STAGE_RECEIPT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
     /// Guarded files read while the memo was held.
     static GUARDED_READS_IN_HOLD: Cell<usize> = const { Cell::new(0) };
 }
@@ -502,6 +504,22 @@ pub fn before_commit_lock(hook: impl FnOnce() + 'static) {
 #[cfg(test)]
 fn run_before_commit_lock() {
     let hook = BEFORE_COMMIT_LOCK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// Install a one-shot hook that runs immediately before receipt staging
+/// (`attach_receipt` / `stage_batch` / `stage_set`) after `before_receipt`
+/// has been loaded. Production has no hook.
+#[cfg(test)]
+fn before_stage_receipt(hook: impl FnOnce() + 'static) {
+    BEFORE_STAGE_RECEIPT.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[cfg(test)]
+fn run_before_stage_receipt() {
+    let hook = BEFORE_STAGE_RECEIPT.with(|slot| slot.borrow_mut().take());
     if let Some(hook) = hook {
         hook();
     }
@@ -794,11 +812,10 @@ pub struct SpliceOutcome {
 /// # Errors
 /// A typed validation refusal (§5.2 failure split) mapped to its wire frame, an
 /// ambient-root/domain failure, or an I/O error — in every error case no Delta
-/// exists and nothing was committed, with one exception that is a disk fault
-/// rather than a refusal: a pin's anchor promotion is a second rename, so an
-/// I/O failure in the commit after that rename lands can leave the marker
-/// behind. It is fingerprint-neutral and idempotently reused by the next pin.
-/// Every refusal rung, including all of the pin's, runs before that rename.
+/// exists and nothing was committed (any pin anchor promotion rides the same
+/// commit seam with rollback and overlays the memo only after commit succeeds;
+/// only a crash mid-sequence or a failed restore after a rename can leave a
+/// prefix on disk, named in the error).
 pub fn splice(
     root: &fs::WorkspaceRoot,
     seq: Option<&dyn crate::seq::SeqSink>,
@@ -915,20 +932,23 @@ pub fn splice_until(
         .as_mut()
         .map(|p| std::mem::take(&mut p.gate))
         .unwrap_or_default();
-    // The promotion lands far below, after the last rung that can refuse: it is
-    // the one write that does not ride the batch (two inodes are two renames),
-    // so ordering it last is what makes a refused pin leave every file
-    // byte-unchanged.
+    // The promotion rides the commit seam below after the last rung that can
+    // refuse, so any refusal leaves every file and the resident memo unchanged.
     //
     // Nothing has moved on disk yet, so `root_before` and the pinning page's
     // pre-image both still stand — except when the promotion's target IS the
-    // pinning page: those promoted bytes are the pre-image this batch must be
-    // composed against, because they are what disk carries when `commit_batch`
-    // reads it back.
-    if let Some(p) = pin.as_ref().and_then(|p| p.promotion.as_ref())
-        && same_physical_file(&p.root, &p.target, root, &args.path)
-    {
-        doc = build_doc(&args.path, p.candidate.raw());
+    // pinning page (compose this batch against the promoted bytes) or IS the
+    // receipt file (re-check the §6.6 receipt anchor against the promoted doc
+    // so an anchor equal to the newly minted slug refuses before commit).
+    if let Some(p) = pin.as_ref().and_then(|p| p.promotion.as_ref()) {
+        if same_physical_file(&p.root, &p.target, root, &args.path) {
+            doc = build_doc(&args.path, p.candidate.raw());
+        }
+        if let Some(addr) = args.receipt.as_ref()
+            && same_physical_file(&p.root, &p.target, root, &addr.path)
+        {
+            preflight_receipt_anchor_doc(addr, p.candidate.document())?;
+        }
     }
     // The lock block is composed against the post-promotion pinning page and
     // rides the batch as the one engine-minted span edit (`model::EngineEdit`):
@@ -1784,17 +1804,22 @@ fn splice_commit_only_lock(
                     addr,
                 )?;
                 let before_receipt = load_optional(root, &rp).map_err(|e| match e {
-                    CommitError::Io(io) => commit_io_to_wire(&io, &args.path),
+                    CommitError::Io(io) => commit_io_to_wire_in_root(root, &io, &args.path),
                     CommitError::Env(err) => err,
                     CommitError::Refused(v) => {
                         verdict_to_wire(&v, &effective_edits, &doc, &args.path)
                     }
                 })?;
+                let expected_receipt = before_receipt
+                    .as_ref()
+                    .map_or(&[][..], |d| d.raw.as_bytes());
+                #[cfg(test)]
+                run_before_stage_receipt();
                 guard
                     .as_mut()
                     .expect("staged commit present")
-                    .attach_receipt(root, FsPath::new(&rp), &append)
-                    .map_err(|e| commit_io_to_wire(&e, &args.path))?;
+                    .attach_receipt_expected(root, FsPath::new(&rp), &append, expected_receipt)
+                    .map_err(|e| commit_io_to_wire_in_root(root, &e, &args.path))?;
                 Ok(Some((rp, append, before_receipt)))
             })(),
             _ => Ok(None),
@@ -1912,19 +1937,14 @@ fn splice_commit_only_lock(
             births.push(match staged_birth {
                 Some(staged_birth) => staged_birth,
                 None => fs::stage_create(root, FsPath::new(&path.0), candidate)
-                    .map_err(|e| commit_io_to_wire(&e, path))?,
+                    .map_err(|e| commit_io_to_wire_in_root(root, &e, path))?,
             });
         }
         guard
             .take()
             .expect("staged commit present")
             .commit_with(staged_members, births)
-            .map_err(|e| {
-                let moved = fs::write_conflict_path(&e)
-                    .and_then(|p| p.strip_prefix(&root.0).ok())
-                    .map(|p| Path(p.to_string_lossy().into_owned()));
-                commit_io_to_wire(&e, moved.as_ref().unwrap_or(&args.path))
-            })?;
+            .map_err(|e| commit_io_to_wire_in_root(root, &e, &args.path))?;
 
         // Overlay written leaf(s) and fold `root_after` (~21 µs), assembling
         // one ordered Delta frame matching `commit_set`'s exact order:
@@ -3324,7 +3344,14 @@ fn commit_set<'s>(
             },
         )
         .collect();
-    let mut staged = fs::stage_set(
+    #[cfg(test)]
+    if req.receipt.is_some() {
+        run_before_stage_receipt();
+    }
+    let expected_receipt = before_receipt
+        .as_ref()
+        .map_or(&[][..], |d| d.raw.as_bytes());
+    let mut staged = fs::stage_set_expected(
         root,
         &members,
         if receipt_promo {
@@ -3332,7 +3359,7 @@ fn commit_set<'s>(
         } else {
             req.receipt
                 .as_ref()
-                .map(|(rp, append)| (FsPath::new(rp.as_str()), append))
+                .map(|(rp, append)| (FsPath::new(rp.as_str()), append, expected_receipt))
         },
     )
     .map_err(CommitSetError::Io)?;
@@ -5191,9 +5218,8 @@ pub(crate) fn occurrence_slug(title: &str, n: Option<u32>) -> Result<String, Box
 /// owes, without writing it: the promoted document, its exact bytes, and the
 /// armed gate's pass (whose verdicts and forced skips the caller merges).
 ///
-/// The promotion is the one write in a pin that does not ride `commit_batch`, so
-/// both rungs live here rather than at the write site, while a refusal still
-/// costs nothing:
+/// Both rungs live here so a refusal fires at mint time — before dry returns
+/// and before any file stages at the commit seam:
 ///
 /// - **the artifact guard**: a marker line must be lock-neutral, or this door
 ///   reaches the attestation bytes the batch door refuses to.
@@ -7145,26 +7171,23 @@ fn write_conflict_wire_path(
     err: &std::io::Error,
     fallback: &Path,
 ) -> Path {
-    let Some(conflict) = err
-        .get_ref()
-        .and_then(|inner| inner.downcast_ref::<fs::WriteConflict>())
-    else {
+    let Some(conflict_path) = fs::write_conflict_path(err) else {
         return fallback.clone();
     };
     if let Some(root) = root {
-        if let Ok(rel) = conflict.path.strip_prefix(&root.0)
+        if let Ok(rel) = conflict_path.strip_prefix(&root.0)
             && !rel.as_os_str().is_empty()
         {
             return Path(rel.to_string_lossy().into_owned());
         }
-        if conflict.path.is_absolute()
-            && let Some(rel) = fs::workspace_relative(root, &conflict.path.to_string_lossy())
+        if conflict_path.is_absolute()
+            && let Some(rel) = fs::workspace_relative(root, &conflict_path.to_string_lossy())
         {
             return Path(rel);
         }
     }
-    if !conflict.path.is_absolute() && !conflict.path.as_os_str().is_empty() {
-        return Path(conflict.path.to_string_lossy().into_owned());
+    if !conflict_path.is_absolute() && !conflict_path.as_os_str().is_empty() {
+        return Path(conflict_path.to_string_lossy().into_owned());
     }
     fallback.clone()
 }
@@ -7305,7 +7328,30 @@ fn preflight_receipt_anchor(
         return Ok(());
     }
     let receipt_doc = load_doc(root, &addr.path)?;
-    let standing = match model::resolve(&receipt_doc, &target) {
+    preflight_receipt_anchor_resolved(addr, &receipt_doc, &target)
+}
+
+fn preflight_receipt_anchor_doc(
+    addr: &ReceiptAddr,
+    receipt_doc: &model::Document,
+) -> Result<(), Box<ErrorBody>> {
+    let target = model::Ref::anchor(addr.anchor.clone()).map_err(|_| {
+        bad_request(format!(
+            "receipt anchor ^{} is outside the block-id charset ([A-Za-z0-9-], §2.4), so no \
+             door could address the receipt it would mint. No edit was applied; the batch is \
+             refused whole. Fix: re-send with an anchor in that charset.",
+            addr.anchor
+        ))
+    })?;
+    preflight_receipt_anchor_resolved(addr, receipt_doc, &target)
+}
+
+fn preflight_receipt_anchor_resolved(
+    addr: &ReceiptAddr,
+    receipt_doc: &model::Document,
+    target: &model::Ref,
+) -> Result<(), Box<ErrorBody>> {
+    let standing = match model::resolve(receipt_doc, target) {
         Err(model::ResolveError::NotFound) => return Ok(()),
         Ok(_) => 1,
         Err(model::ResolveError::Ambiguous(hits)) => hits.len(),
@@ -9001,7 +9047,13 @@ fn commit_batch<'s>(
         &Path(req.content_path.clone()),
     )
     .map_err(CommitError::Env)?;
-
+    #[cfg(test)]
+    if req.receipt.is_some() {
+        run_before_stage_receipt();
+    }
+    let expected_receipt = before_receipt
+        .as_ref()
+        .map_or(&[][..], |d| d.raw.as_bytes());
     let mut staged = if self_promo {
         let mut commit = fs::stage_replace(
             root,
@@ -9013,7 +9065,12 @@ fn commit_batch<'s>(
         .into_commit()
         .map_err(CommitError::Io)?;
         if let Some((rp, append)) = &req.receipt
-            && let Err(e) = commit.attach_receipt(root, FsPath::new(rp.as_str()), append)
+            && let Err(e) = commit.attach_receipt_expected(
+                root,
+                FsPath::new(rp.as_str()),
+                append,
+                expected_receipt,
+            )
         {
             commit.discard();
             return Err(CommitError::Io(e));
@@ -9049,12 +9106,13 @@ fn commit_batch<'s>(
         StagedCommitGuard::new(commit)
     } else {
         StagedCommitGuard::new(
-            fs::stage_batch(
+            fs::stage_batch_expected(
                 root,
                 FsPath::new(&req.content_path),
                 req.receipt.as_ref().map(|(rp, _)| FsPath::new(rp.as_str())),
                 &sealed,
                 before_content.raw.as_bytes(),
+                req.receipt.as_ref().map(|_| expected_receipt),
                 &candidate,
             )
             .map_err(CommitError::Io)?,
@@ -12463,5 +12521,202 @@ mod c1_unit6_rule_before_lock_tests {
             .expect("the pipe holds read_live_bytes")
             .expect_err("a pipe must not return live bytes");
         assert_eq!(err.code, ErrorCode::IoError, "{err:?}");
+    }
+
+    /// Round 5 Row 6: a same-length outside edit to the receipt file between
+    /// `load_optional` and `attach_receipt` must refuse `write_conflict`
+    /// naming the receipt path instead of landing `(R2 + append)` on disk
+    /// while overlaying `(R1 + append)` into the resident memo.
+    #[test]
+    fn same_length_receipt_edit_between_load_and_stage_refuses_instead_of_diverging_memo() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+        let plan_before = "---\nstatus: open\n---\n# Plan\n";
+        let receipt_r1 = "# Receipts\n\n- entry-AAAA\n";
+        let receipt_r2 = "# Receipts\n\n- entry-BBBB\n";
+        assert_eq!(receipt_r1.len(), receipt_r2.len());
+        write_page(&root, "notes/plan.md", plan_before);
+        write_page(&root, "notes/receipts.md", receipt_r1);
+
+        let (cache, _) = seed_cache(&root);
+        let receipt_abs = dir.path().join("notes/receipts.md");
+        super::before_stage_receipt(move || {
+            std::fs::write(&receipt_abs, receipt_r2).unwrap();
+        });
+
+        let mut args = status_splice("notes/plan.md", "closed");
+        args.receipt = Some(wire::ReceiptAddr {
+            path: Path("notes/receipts.md".into()),
+            anchor: "r-same-len".into(),
+        });
+        let observe = || cache.lock().unwrap().overlay_root();
+        let err = splice(
+            &root,
+            None,
+            &args,
+            &[],
+            Some(ResidentDoor {
+                cache: &cache,
+                observe: &observe,
+                sql_world: None,
+                feed: None,
+            }),
+        )
+        .expect_err("same-length receipt drift must refuse instead of diverging memo from disk");
+        assert_eq!(err.code, ErrorCode::WriteConflict, "{err:?}");
+        assert_eq!(
+            err.path,
+            Some(Path("notes/receipts.md".into())),
+            "receipt drift must name receipt path: {err:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("notes/plan.md")).unwrap(),
+            plan_before
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("notes/receipts.md")).unwrap(),
+            receipt_r2
+        );
+        assert_no_tmp_litter(dir.path());
+    }
+
+    /// Round 5 Row 6 on `splice_set` / `commit_set`: a same-length outside
+    /// edit to the receipt between `load_optional_set` and `stage_set` must
+    /// refuse `write_conflict` naming the receipt path.
+    #[test]
+    fn same_length_receipt_edit_in_splice_set_refuses_instead_of_diverging_memo() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+        let a_before = "---\nstatus: open\n---\n# A\n";
+        let b_before = "---\nstatus: open\n---\n# B\n";
+        let receipt_r1 = "# Receipts\n\n- entry-AAAA\n";
+        let receipt_r2 = "# Receipts\n\n- entry-BBBB\n";
+        assert_eq!(receipt_r1.len(), receipt_r2.len());
+        write_page(&root, "notes/a.md", a_before);
+        write_page(&root, "notes/b.md", b_before);
+        write_page(&root, "notes/receipts.md", receipt_r1);
+
+        let (cache, _) = seed_cache(&root);
+        let receipt_abs = dir.path().join("notes/receipts.md");
+        super::before_stage_receipt(move || {
+            std::fs::write(&receipt_abs, receipt_r2).unwrap();
+        });
+
+        let args = super::SpliceSetArgs {
+            id: None,
+            origin: crate::guard::Origin::InProcess,
+            files: vec![
+                wire::SpliceFile {
+                    path: Path("notes/a.md".into()),
+                    edits: vec![Edit {
+                        target: SecRef::FmKey {
+                            fm_key: "status".into(),
+                        },
+                        edit: EditShape::Put {
+                            at: PutAt::Upsert,
+                            text: "closed".into(),
+                        },
+                        if_node_rev: None,
+                    }],
+                    plan_edits: Vec::new(),
+                },
+                wire::SpliceFile {
+                    path: Path("notes/b.md".into()),
+                    edits: vec![Edit {
+                        target: SecRef::FmKey {
+                            fm_key: "status".into(),
+                        },
+                        edit: EditShape::Put {
+                            at: PutAt::Upsert,
+                            text: "closed".into(),
+                        },
+                        if_node_rev: None,
+                    }],
+                    plan_edits: Vec::new(),
+                },
+            ],
+            actor: Some("agent:r6".into()),
+            now: None,
+            receipt: Some(wire::ReceiptAddr {
+                path: Path("notes/receipts.md".into()),
+                anchor: "r-set-same-len".into(),
+            }),
+            if_root: None,
+            premises: Vec::new(),
+            dry: false,
+            force: false,
+        };
+        let observe = || cache.lock().unwrap().overlay_root();
+        let err = super::splice_set_with_cache(
+            &root,
+            None,
+            &args,
+            &[],
+            Some(ResidentDoor {
+                cache: &cache,
+                observe: &observe,
+                sql_world: None,
+                feed: None,
+            }),
+        )
+        .expect_err("same-length receipt drift in splice_set must refuse");
+        assert_eq!(err.code, ErrorCode::WriteConflict, "{err:?}");
+        assert_eq!(
+            err.path,
+            Some(Path("notes/receipts.md".into())),
+            "receipt drift must name receipt path: {err:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("notes/a.md")).unwrap(),
+            a_before
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("notes/receipts.md")).unwrap(),
+            receipt_r2
+        );
+        assert_no_tmp_litter(dir.path());
+    }
+
+    /// Round 5 Row 8: an `attach_receipt` conflict in `splice_commit_only_lock`
+    /// must report the drifted receipt path, not the unchanged content path.
+    #[test]
+    fn attach_receipt_conflict_in_commit_only_lock_names_receipt_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+        write_page(&root, "notes/plan.md", "---\nstatus: open\n---\n# Plan\n");
+        write_page(&root, "receipts/2026-07-18.md", "# Receipts\n");
+
+        let (cache, _) = seed_cache(&root);
+        let receipt_abs = dir.path().join("receipts/2026-07-18.md");
+        super::before_stage_receipt(move || {
+            std::fs::write(&receipt_abs, "# Receipts\n- outside append\n").unwrap();
+        });
+
+        let mut args = status_splice("notes/plan.md", "closed");
+        args.receipt = Some(wire::ReceiptAddr {
+            path: Path("receipts/2026-07-18.md".into()),
+            anchor: "r-drift".into(),
+        });
+        let observe = || cache.lock().unwrap().overlay_root();
+        let err = splice(
+            &root,
+            None,
+            &args,
+            &[],
+            Some(ResidentDoor {
+                cache: &cache,
+                observe: &observe,
+                sql_world: None,
+                feed: None,
+            }),
+        )
+        .expect_err("receipt drift must refuse");
+        assert_eq!(err.code, ErrorCode::WriteConflict, "{err:?}");
+        assert_eq!(
+            err.path,
+            Some(Path("receipts/2026-07-18.md".into())),
+            "attach_receipt conflict must name receipt path, not notes/plan.md: {err:?}"
+        );
+        assert_no_tmp_litter(dir.path());
     }
 }

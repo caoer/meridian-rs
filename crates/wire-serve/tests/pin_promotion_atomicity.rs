@@ -521,3 +521,67 @@ fn promoting_pin_targeting_receipt_file_commits_atomically() {
     assert_eq!(memo_after.0, disk_root.0);
     assert_no_tmp_litter(dir.path());
 }
+
+/// Older P2 (PR #625 review, `write.rs:869`): when a promoting pin targets the
+/// same file as `args.receipt` and the caller's receipt anchor equals the
+/// auto-slugged anchor `mint_pin` just minted (`^rule`), preflight must refuse
+/// BEFORE committing — leaving both files and the resident memo unchanged
+/// instead of committing duplicate anchors and failing post-commit in
+/// `resolve_receipt_fact`.
+#[test]
+fn promoting_pin_targeting_receipt_colliding_with_minted_anchor_refuses_before_commit() {
+    let (dir, root) = workspace();
+    let (cache, root_before) = seed_cache(&root);
+    let proof = proof_read(&root, "spec.md", "Spec/Rule");
+    let mut args = pin_args("plan.md", "spec.md", "Spec/Rule", &proof);
+    args.receipt = Some(ReceiptAddr {
+        path: WPath("spec.md".into()),
+        anchor: "rule".into(),
+    });
+
+    let observe = || cache.lock().expect("lock").overlay_root();
+    let door = ResidentDoor {
+        cache: &cache,
+        observe: &observe,
+        sql_world: None,
+        feed: None,
+    };
+    let err = splice(&root, None, &args, &[], Some(door))
+        .expect_err("colliding receipt anchor must refuse pre-commit");
+    assert_eq!(err.code, ErrorCode::BadRequest, "{err:?}");
+    assert_eq!(
+        err.path,
+        Some(WPath("spec.md".into())),
+        "preflight refusal must name the receipt path: {err:?}"
+    );
+    assert!(
+        err.message
+            .as_deref()
+            .is_some_and(|c| c.contains("already stands in spec.md")),
+        "expected preflight collision refusal, not post-commit corruption: {err:?}"
+    );
+
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("plan.md")).expect("plan"),
+        PINNER,
+        "pinning page must remain byte-unchanged on preflight refusal"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("spec.md")).expect("spec"),
+        TARGET,
+        "target/receipt page must remain byte-unchanged on preflight refusal"
+    );
+    let memo_after = Root(
+        cache
+            .lock()
+            .expect("lock")
+            .overlay_root()
+            .expect("overlay")
+            .0,
+    );
+    assert_eq!(
+        memo_after, root_before,
+        "resident memo must stay at root_before on preflight refusal"
+    );
+    assert_no_tmp_litter(dir.path());
+}
