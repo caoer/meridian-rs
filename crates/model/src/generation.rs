@@ -161,6 +161,7 @@ impl<K, V> GenerationMap<K, V> {
         self.get(key).is_some()
     }
 
+    #[must_use]
     pub fn iter(&self) -> Iter<'_, K, V> {
         Iter {
             pages: vec![&self.root],

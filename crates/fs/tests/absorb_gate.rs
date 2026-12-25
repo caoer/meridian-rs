@@ -351,7 +351,7 @@ fn the_name_index_is_patched_for_movers_only() {
         );
         if rel == "x/dup.md" {
             assert_eq!(index.linkpath_candidates("one"), ["x/dup.md"]);
-            assert!(index.linkpath_candidates("two").is_empty());
+            assert_eq!(index.linkpath_candidates("two"), [] as [String; 0]);
         }
         assert_eq!(
             *update.index, scratch,

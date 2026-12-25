@@ -3,7 +3,7 @@
 //! verified entries; the footer distinguishes a complete save from a prefix.
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use model::Docs;

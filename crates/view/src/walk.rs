@@ -666,7 +666,7 @@ pub fn lock_pin_colors_rooted(
     corpus: &model::RootedCorpus<'_>,
     mounts: &addr::MountSet,
 ) -> Vec<PinColor> {
-    lock_pin_colors_rooted_with_sources(corpus, mounts, &BTreeMap::new())
+    lock_pin_colors_rooted_with_sources(corpus, mounts, &model::Docs::new())
 }
 
 /// [`lock_pin_colors_rooted`] over ADDITIONAL pin SOURCES — pages that hold

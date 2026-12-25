@@ -29,7 +29,7 @@ fn one_mover_generation() {
         docs.insert(path, Arc::clone(&doc));
     }
     let index = Arc::new(index);
-    let unserved = Default::default();
+    let unserved = std::collections::BTreeMap::new();
     let rel = PathBuf::from("agents/00123456/memos/member-00123456.md");
     std::fs::create_dir_all(root.0.join(rel.parent().unwrap())).unwrap();
     let stamp = model::MerkleRoot("prepared snapshot".into());
