@@ -3087,6 +3087,11 @@ impl Registry {
     /// `fingerprint`: the warm-hit condition of [`Self::warm_generation`],
     /// read once more. A caller that took the rebuild and finds that engine
     /// gives the rebuild back.
+    ///
+    /// With `allow_snapshot`, a rebuild of `canonical` at any fingerprint
+    /// answers [`WarmFlight::Busy`]. Under steady writes the caller's own fold
+    /// is usually newer than the running rebuild's, and keying on it would
+    /// make the caller run a second rebuild beside the first.
     fn enter_warm_flight(
         &self,
         canonical: &Path,
@@ -3098,11 +3103,11 @@ impl Registry {
             .warm_flights
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        if allow_snapshot && flights.live.keys().any(|(ws, _)| ws == canonical) {
+            return WarmFlight::Busy;
+        }
         let held = flights.live.get(&key).copied();
         let lead = if let Some(held) = held {
-            if allow_snapshot {
-                return WarmFlight::Busy;
-            }
             #[cfg(test)]
             self.warm_flight_waits.fetch_add(1, Ordering::SeqCst);
             let waiting = timing::op::phase("warm.flight.wait");
