@@ -1108,7 +1108,8 @@ fn a_frame_written_inside_the_horizon_resets_it() {
         let got = sub.frames(1).len();
         let answered = started.elapsed();
         // An edit the feed counts no event for was missed; one it counts,
-        // with its frame past the horizon, was late.
+        // with its frame past the horizon, was late. `unproven` counts the
+        // detect cycles that skipped because their cookie was not sighted.
         writeln!(
             rounds,
             "round {round}: edit at {at:?}, written {wrote:?}, {got} frame(s) by {answered:?}, {:?}",
