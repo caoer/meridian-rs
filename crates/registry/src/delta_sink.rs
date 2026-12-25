@@ -66,24 +66,23 @@ impl<'a> RingSink<'a> {
     }
 }
 
-/// `root_after` from the commit's own overlay: the page's committed bytes,
-/// and the receipt's when it lies in the hash domain (the overlay ignores a
-/// path outside it). No walk, no stat, no corpus read — the write door's
-/// `overlaid_root`.
+/// `root_after` from the commit's own overlay, the write doors' own
+/// ([`wire_serve::write::overlay_written`]): the page's committed bytes and
+/// the receipt's, a domain config first with the rules it states. No walk, no
+/// stat, no corpus read.
 fn overlaid_root(
-    cache: &Mutex<fs::DomainCache>,
+    cache: &Arc<Mutex<fs::DomainCache>>,
     facts: &CommitFacts<'_>,
     receipt_after: Option<&model::Document>,
-) -> std::io::Result<Root> {
-    let mut memo = cache.lock().unwrap_or_else(PoisonError::into_inner);
-    memo.overlay_leaf(
-        Path::new(facts.page),
-        model::leaf_digest(facts.after.raw.as_bytes()),
-    )?;
+) -> Result<Root, String> {
+    let mut written = vec![(facts.page, facts.after.raw.as_str())];
     if let (Some(rp), Some(doc)) = (facts.receipt_path, receipt_after) {
-        memo.overlay_leaf(Path::new(rp), model::leaf_digest(doc.raw.as_bytes()))?;
+        written.push((rp, doc.raw.as_str()));
     }
-    Ok(Root(memo.chain_root()?.0))
+    wire_serve::write::overlay_written(cache, &written).map_err(|e| format!("{e:?}"))?;
+    let mut memo = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    let root = memo.chain_root().map_err(|e| e.to_string())?;
+    Ok(Root(root.0))
 }
 
 impl DeltaSink for RingSink<'_> {

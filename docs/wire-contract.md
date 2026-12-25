@@ -3260,7 +3260,7 @@ path is never claimed by the `renamed` pairing, and a frozen v2 session gets
 such a row demoted to `deleted`, keeping v2's birth vocabulary.
 
 **2. The `rescope` batch summary.** When the effective domain configuration
-changed between the detector's baselines — compared as parsed scope rules
+changed between the detector's baselines, or by a commit — compared as parsed scope rules
 (config identity + `Domain` semantics), so a prose-only edit to
 `meridian/domain.md` re-scopes nothing — the frame carries a root-level
 sibling of `delta`:
@@ -3279,6 +3279,13 @@ the file now in effect; on a removal, the departed one). Under a `rescope`:
 - disk-true and content rows still ride: the cause file's row **first in the
   batch** (law), genuine `deleted`, `modified` in full node grain, `renamed`
   pairs.
+- a commit that moves the scope carries the `rescope` on its own frame, with its
+  actor. `unattested` counts the members its rules dropped, taken from the
+  engine's own leaf set without a disk probe; `attested` is 0, because a commit
+  does not read what its rules admit. The next actor-absent frames count those
+  files in their own `rescope`, `cause` the config in effect, until a full
+  observation has told them all. A path the replaced rules already admitted is
+  a birth and keeps its row.
 - disposition is `resync` (§8): re-derive what you watch, then continue from
   the cursor. Replay ≡ live holds — the ring stores the collapsed frame,
   `diff` replays it byte-identical (§7.3).

@@ -1837,6 +1837,13 @@ member's bytes per external batch — measured ~1/s under foreign writes.
   a config that is no member can change the rules and no leaf. An edit of the
   config still on disk alone is claimed by no earlier frame, and the frame that
   tells it carries its `rescope` (`wire-contract.md` § A.9).
+- A commit that moves the scope is told with its `rescope` on its own frame: the
+  overlay journal keeps the scope at the mark and the members the new rules
+  dropped (`DomainCache::overlay_rescope`), and the door's sink stamps the frame
+  before it is recorded. The files the rules admit are unread then. The baseline
+  keeps each scope a silent step replaced until it has taken in a full
+  observation made after that step; an added path one of those scopes excludes
+  is counted as `attested`, any other is a birth.
 - A mover whose re-read digest disagrees with the observed leaf is a mid-cycle
   race: the cycle emits nothing and holds its baseline; the racing write's event
   re-fires detection.

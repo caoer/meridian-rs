@@ -1079,6 +1079,8 @@ struct OverlayJournal {
     /// The scope the chain folds under: the memo's at the mark, or the one
     /// the own-write overlay imposed since.
     scope: domain::Scope,
+    /// The chain's scope at the mark.
+    scope_since: domain::Scope,
     moved: BTreeMap<PathBuf, JournalLeaf>,
 }
 
@@ -1091,6 +1093,8 @@ struct JournalLeaf {
     /// The own-write overlay wrote it; otherwise only the feed or an
     /// observation moved it.
     own: bool,
+    /// On the chain until the rules the own-write overlay imposed dropped it.
+    left: bool,
 }
 
 impl OverlayJournal {
@@ -1103,6 +1107,11 @@ impl OverlayJournal {
         let OverlayJournal {
             since,
             scope: domain::Scope { config: _, domain },
+            scope_since:
+                domain::Scope {
+                    config: _,
+                    domain: domain_since,
+                },
             moved,
         } = self;
         let nodes = model::allocation::btree_bytes::<PathBuf, JournalLeaf>(moved.len());
@@ -1111,7 +1120,21 @@ impl OverlayJournal {
             .fold(nodes, |bytes, rel| bytes.saturating_add(rel.capacity()))
             .saturating_add(since.0.capacity())
             .saturating_add(domain.heap_bytes())
+            .saturating_add(domain_since.heap_bytes())
     }
+}
+
+/// A scope the own-write overlay moved since the mark
+/// ([`DomainCache::overlay_rescope`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverlayRescope {
+    /// The chain's scope at the mark.
+    pub before: domain::Scope,
+    /// The scope the overlay imposed.
+    pub now: domain::Scope,
+    /// The members the new rules dropped. What they admit is not known: the
+    /// overlay reads no file.
+    pub left: Vec<PathBuf>,
 }
 
 /// The own-write overlay's journal as read ([`DomainCache::overlay_moves`],
@@ -2581,7 +2604,24 @@ impl DomainCache {
             .cloned()
             .collect();
         for rel in &departed {
+            // A member of the chain, unless only another observer's.
+            let left = self.overlay_journal.as_ref().is_some_and(|journal| {
+                journal
+                    .moved
+                    .get(rel)
+                    .map_or(journal.scope.domain.contains(rel), |leaf| {
+                        journal.chain_leaf(rel, leaf).is_some()
+                    })
+            });
             self.journal_own_leaf(rel, None);
+            if left
+                && let Some(leaf) = self
+                    .overlay_journal
+                    .as_mut()
+                    .and_then(|journal| journal.moved.get_mut(rel))
+            {
+                leaf.left = true;
+            }
             let _ = self.tree.remove_leaf(rel);
             self.leaves.remove(rel);
             self.stamp_advance(rel);
@@ -2594,6 +2634,7 @@ impl DomainCache {
                     *leaf = JournalLeaf {
                         chain: None,
                         own: true,
+                        left: leaf.left || leaf.chain.is_some(),
                     };
                 }
             }
@@ -2652,6 +2693,7 @@ impl DomainCache {
                 .zip(self.scope_seen.clone())
                 .map(|(since, scope)| OverlayJournal {
                     since,
+                    scope_since: scope.clone(),
                     scope,
                     moved: BTreeMap::new(),
                 });
@@ -2673,10 +2715,34 @@ impl DomainCache {
         for (rel, leaf) in moved {
             let chain = journal.chain_leaf(&rel, &leaf);
             if self.leaves.get(&rel).map(|seen| seen.digest) != chain {
-                journal.moved.insert(rel, JournalLeaf { chain, own: false });
+                let leaf = JournalLeaf {
+                    chain,
+                    own: false,
+                    left: false,
+                };
+                journal.moved.insert(rel, leaf);
             }
         }
         journal.since = since;
+        journal.scope_since = journal.scope.clone();
+    }
+
+    /// The scope the own-write overlay moved since the last mark, with the
+    /// members its rules dropped. `None` when the chain's scope is the mark's,
+    /// or no journal stands.
+    #[must_use]
+    pub fn overlay_rescope(&self) -> Option<OverlayRescope> {
+        let journal = self.overlay_journal.as_ref()?;
+        (journal.scope != journal.scope_since).then(|| OverlayRescope {
+            before: journal.scope_since.clone(),
+            now: journal.scope.clone(),
+            left: journal
+                .moved
+                .iter()
+                .filter(|(_, leaf)| leaf.left)
+                .map(|(rel, _)| rel.clone())
+                .collect(),
+        })
     }
 
     /// What the own-write overlay wrote since the last mark, each path with
@@ -2780,6 +2846,7 @@ impl DomainCache {
                 JournalLeaf {
                     chain: own,
                     own: true,
+                    left: false,
                 },
             );
         }
@@ -2800,9 +2867,12 @@ impl DomainCache {
         }
         let chain = self.leaves.get(rel).map(|seen| seen.digest);
         if chain != to {
-            journal
-                .moved
-                .insert(rel.to_path_buf(), JournalLeaf { chain, own: false });
+            let leaf = JournalLeaf {
+                chain,
+                own: false,
+                left: false,
+            };
+            journal.moved.insert(rel.to_path_buf(), leaf);
         }
     }
 
@@ -2815,10 +2885,11 @@ impl DomainCache {
         };
         for (rel, _) in self.leaf_delta(&old.leaf_digests()) {
             let chain = old.leaves.get(&rel).map(|seen| seen.digest);
-            journal
-                .moved
-                .entry(rel)
-                .or_insert(JournalLeaf { chain, own: false });
+            journal.moved.entry(rel).or_insert(JournalLeaf {
+                chain,
+                own: false,
+                left: false,
+            });
         }
         self.overlay_journal = Some(journal);
     }
