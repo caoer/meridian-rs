@@ -288,6 +288,12 @@ moment is not overwritten: when nothing has landed yet the door plans again;
 when some pages have, it refuses, says how many, and the same command run again
 converges as above.
 
+The rename never replaces what is at NEW: a file a writer outside the lock put
+there after the check stays, and the door refuses `bad_path`, says how many
+files already name NEW, and finishes on a second run once NEW is free. A
+failure after the rename — a directory sync, the read-back — is an error that
+says OLD was moved: the move stands and is not to be run again.
+
 ## §10 Jurisdiction and stated limits
 
 - **One root.** References held by other roots — a rooted string in another
