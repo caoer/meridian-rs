@@ -5220,6 +5220,12 @@ mod tests {
         };
         sighted.recv().unwrap();
         std::fs::create_dir(ws.join("p")).unwrap();
+        // The create and the rename must come in separate reads (1,024 bytes
+        // each): the arm of `p` then finds `a` in it before the old name is
+        // read. In one read the old name goes first.
+        for n in 0..200 {
+            std::fs::write(ws.join(["f.txt", "g.txt"][n % 2]), "x").unwrap();
+        }
         std::fs::rename(ws.join("a"), ws.join("p/a")).unwrap();
         drop(resume);
         drop(sighted);
