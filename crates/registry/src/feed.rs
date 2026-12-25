@@ -2109,6 +2109,11 @@ impl WorkspaceFeed {
     /// Off inotify no directory is unwatched.
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     #[allow(clippy::unused_self)]
+    pub(crate) const fn bump_unwatched_epoch(&self) {}
+
+    /// Off inotify no directory is unwatched.
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[allow(clippy::unused_self)]
     pub(crate) fn restore_unwatched_looked(&self, _looked: UnwatchedLooked) {}
 
     /// Whether any unwatched-directory look is queued for [`Self::enter_unlisted`].
