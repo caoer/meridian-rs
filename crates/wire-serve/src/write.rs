@@ -13590,4 +13590,226 @@ mod c1_unit6_rule_before_lock_tests {
         );
         assert_no_tmp_litter(dir.path());
     }
+
+    /// Models `DoorPlane`'s `guard_feed` contract (`crates/registry/src/ring.rs`):
+    /// `refresh` arms `guard_feed` ONLY when a wide guard is supplied
+    /// (`if_root.is_some()` or a non-file premise), and `lock` drains queued
+    /// `WorkspaceFeed` events into the memo ONLY when `guard_feed` was armed.
+    struct GuardFeedGatedFeed {
+        root: fs::WorkspaceRoot,
+        guard_feed_armed: std::sync::atomic::AtomicBool,
+        queued_change: Mutex<Option<(std::path::PathBuf, [u8; 32])>>,
+    }
+
+    impl super::DoorFeed for GuardFeedGatedFeed {
+        fn refresh(
+            &self,
+            if_root: Option<&Root>,
+            premises: &[crate::guard::Premise],
+        ) -> std::io::Result<bool> {
+            let wide = if_root.is_some()
+                || premises.iter().any(|p| {
+                    let Some(scope) = &p.scope else {
+                        return true;
+                    };
+                    match std::fs::symlink_metadata(self.root.0.join(scope)) {
+                        Ok(meta) => !meta.is_file(),
+                        Err(e) => {
+                            e.kind() != std::io::ErrorKind::NotFound
+                                || scope.extension().is_none_or(|ext| ext != "md")
+                        }
+                    }
+                });
+            if wide {
+                self.guard_feed_armed.store(true, Ordering::SeqCst);
+            }
+            Ok(wide)
+        }
+
+        fn lock<'c>(
+            &self,
+            cache: &'c super::WriteCache,
+            budget: std::time::Duration,
+        ) -> std::io::Result<fs::MemoGuard<'c, fs::DomainCache>> {
+            let mut memo = fs::lock_within(cache, Some(budget))?;
+            if self.guard_feed_armed.load(Ordering::SeqCst)
+                && let Some((rel, digest)) = self.queued_change.lock().unwrap().take()
+            {
+                memo.absorb_leaf(&rel, digest)?;
+            }
+            Ok(memo)
+        }
+    }
+
+    /// PR #655 review P1: `splice_commit_only_lock` with `mw.used_sql == true`
+    /// and `if_root: None` (empty or file-only caller premises) must still
+    /// request a wide `door.refresh` so `DoorPlane` arms `guard_feed` and
+    /// drains queued `WorkspaceFeed` events during `door.hold`, retrying
+    /// middleware instead of admitting a stale `ctx.sql` commit (and without
+    /// turning the caller's guardless write into `RootMismatch`).
+    #[test]
+    fn ctx_sql_splice_arms_wide_feed_refresh_without_wide_caller_guards() {
+        for with_file_premise in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+            write_page(&root, "tasks/a.md", "---\nstatus: open\n---\n# A\n");
+            write_page(&root, "tasks/b.md", "---\nstatus: open\n---\n# B\n");
+            write_page(&root, "tasks/c.md", "---\nstatus: open\n---\n# C\n");
+            arm_mw(
+                &root,
+                "000-pr655-p1-splice",
+                "tasks/a.md",
+                "def middleware(ctx):\n    rows = ctx.sql(\"SELECT 1 AS n\")\n    set_field(path = ctx.after.path, key = \"seen\", value = str(rows[0][\"n\"]))\n",
+            );
+
+            let (cache, head0) = seed_cache(&root);
+            let c_tok = match cache
+                .lock()
+                .unwrap()
+                .scope_token(std::path::Path::new("tasks/c.md"))
+                .expect("c token")
+            {
+                fs::ScopeToken::Token(tok) => tok.0,
+                fs::ScopeToken::Absent => panic!("tasks/c.md token missing"),
+            };
+
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let world = HookSqlWorld {
+                cache: Arc::clone(&cache),
+                attempts: Arc::clone(&attempts),
+                on_query: Arc::new(|attempt, _head| i64::try_from(attempt).unwrap_or(0)),
+            };
+
+            let moved = "---\nstatus: queued-event\n---\n# B\n";
+            std::fs::write(root.0.join("tasks/b.md"), moved).expect("write moved b");
+            let feed = GuardFeedGatedFeed {
+                root: root.clone(),
+                guard_feed_armed: std::sync::atomic::AtomicBool::new(false),
+                queued_change: Mutex::new(Some((
+                    std::path::PathBuf::from("tasks/b.md"),
+                    model::leaf_digest(moved.as_bytes()),
+                ))),
+            };
+
+            let mut splice_args = status_splice("tasks/a.md", "review");
+            if with_file_premise {
+                splice_args.premises.push(crate::guard::Premise {
+                    scope: Some(std::path::PathBuf::from("tasks/c.md")),
+                    value: crate::guard::PremiseValue::Token(c_tok),
+                });
+            }
+
+            let observe = || cache.lock().unwrap().overlay_root();
+            let out = splice(
+                &root,
+                None,
+                &splice_args,
+                &[],
+                Some(ResidentDoor {
+                    cache: &cache,
+                    observe: &observe,
+                    sql_world: Some(&world),
+                    feed: Some(&feed),
+                }),
+            )
+            .expect("splice with ctx.sql must retry on drained feed event, not fail");
+
+            assert!(
+                feed.guard_feed_armed.load(Ordering::SeqCst),
+                "with_file_premise={with_file_premise}: ctx.sql must arm wide feed refresh"
+            );
+            assert_eq!(
+                attempts.load(Ordering::SeqCst),
+                2,
+                "with_file_premise={with_file_premise}: must re-evaluate ctx.sql after hold drained queued event"
+            );
+            let delta = out.committed.expect("delta").delta;
+            assert_ne!(delta.root_before, head0, "must commit on post-drain head");
+            let a_bytes = std::fs::read_to_string(dir.path().join("tasks/a.md")).unwrap();
+            assert!(
+                a_bytes.contains("seen: \"1\"") || a_bytes.contains("seen: 1"),
+                "must land retry attempt's ctx.sql output: {a_bytes}"
+            );
+            assert_no_tmp_litter(dir.path());
+        }
+    }
+
+    /// PR #655 review P1: `create_with_cache` with `birth_mw.used_sql == true`
+    /// and `if_root: None` must likewise request a wide `door.refresh` so
+    /// `DoorPlane` arms `guard_feed` and drains queued events during `door.hold`.
+    #[test]
+    fn ctx_sql_create_arms_wide_feed_refresh_without_wide_caller_guards() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+        write_page(&root, "tasks/b.md", "---\nstatus: open\n---\n# B\n");
+        arm_mw(
+            &root,
+            "000-pr655-p1-create",
+            "tasks/born.md",
+            "def middleware(ctx):\n    rows = ctx.sql(\"SELECT 1 AS n\")\n    set_field(path = ctx.after.path, key = \"seen\", value = str(rows[0][\"n\"]))\n",
+        );
+
+        let (cache, head0) = seed_cache(&root);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let world = HookSqlWorld {
+            cache: Arc::clone(&cache),
+            attempts: Arc::clone(&attempts),
+            on_query: Arc::new(|attempt, _head| i64::try_from(attempt).unwrap_or(0)),
+        };
+
+        let moved = "---\nstatus: queued-event\n---\n# B\n";
+        std::fs::write(root.0.join("tasks/b.md"), moved).expect("write moved b");
+        let feed = GuardFeedGatedFeed {
+            root: root.clone(),
+            guard_feed_armed: std::sync::atomic::AtomicBool::new(false),
+            queued_change: Mutex::new(Some((
+                std::path::PathBuf::from("tasks/b.md"),
+                model::leaf_digest(moved.as_bytes()),
+            ))),
+        };
+
+        let observe = || cache.lock().unwrap().overlay_root();
+        let birth = super::CreateArgs {
+            id: None,
+            path: Path("tasks/born.md".into()),
+            body: "---\nstatus: open\n---\n# Born\n".into(),
+            actor: Some("agent:test".into()),
+            now: Some("2026-12-25T10:00:00Z".into()),
+            if_root: None,
+            dry: false,
+            fields: BTreeMap::default(),
+            props: BTreeMap::default(),
+        };
+        let out = super::create_with_cache(
+            &root,
+            None,
+            &birth,
+            &[],
+            Some(ResidentDoor {
+                cache: &cache,
+                observe: &observe,
+                sql_world: Some(&world),
+                feed: Some(&feed),
+            }),
+        )
+        .expect("create with ctx.sql must retry on drained feed event");
+
+        assert!(
+            feed.guard_feed_armed.load(Ordering::SeqCst),
+            "birth ctx.sql must arm wide feed refresh"
+        );
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            2,
+            "birth middleware must re-evaluate after hold drained queued event"
+        );
+        let delta = out.committed.expect("delta").delta;
+        assert_ne!(delta.root_before, head0, "must commit on post-drain head");
+        let born_bytes = std::fs::read_to_string(dir.path().join("tasks/born.md")).unwrap();
+        assert!(
+            born_bytes.contains("seen: \"1\"") || born_bytes.contains("seen: 1"),
+            "must land retry attempt's ctx.sql output: {born_bytes}"
+        );
+        assert_no_tmp_litter(dir.path());
+    }
 }
