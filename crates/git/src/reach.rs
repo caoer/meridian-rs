@@ -277,7 +277,7 @@ impl Repo {
         }
         // The cache is what the base reaches. One that followed another branch, or
         // this one before it was rewritten, holds more than that.
-        if !self.covers(&[base.to_owned()], &held.tips) {
+        if !held.tips.is_empty() && !self.covers(&[base.to_owned()], &held.tips) {
             held = Cached::default();
         }
         // A failed write leaves the old file or none; the answer stands.
@@ -798,24 +798,33 @@ mod tests {
     }
 
     /// A blob its own page once was is answered from that page's history, and no
-    /// cache is built for it; past the time limit the cache is.
+    /// cache is built for it; where git does not say in time, the cache is.
+    #[cfg(unix)]
     #[test]
     fn the_history_of_the_page_comes_before_a_cache_that_has_to_move() {
+        const HANGING_LOG: &str = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/git-hanging-log.sh"
+        );
         let dir = history();
         let repo = Repo::at(dir.path());
         let a = blob(&repo, "a");
         fs::write(dir.path().join("a"), "later").expect("write");
         git(dir.path(), &["commit", "-qam", "later"]);
-        let ask = |pieces| repo.reached_in(pieces, &[(&a, Path::new("a"))]);
+        let asks = [(a.as_str(), Path::new("a"))];
         let file = dir.path().join(".git/meridian").join(FILE);
 
-        assert_eq!(ask(EACH_COMMIT).expect("answer"), [true]);
+        let answer = repo.reached_in(EACH_COMMIT, &asks);
+        assert_eq!(answer.expect("answer"), [true]);
         assert!(!file.exists(), "nothing was walked");
-        let no_time = Pieces {
-            page_history: Duration::ZERO,
+
+        let hanging = Repo::at_with_program(dir.path(), HANGING_LOG);
+        let short = Pieces {
+            page_history: Duration::from_millis(100),
             ..EACH_COMMIT
         };
-        assert_eq!(ask(no_time).expect("answer"), [true]);
+        let answer = hanging.reached_in(short, &asks);
+        assert_eq!(answer.expect("answer"), [true]);
         assert!(file.exists());
     }
 
@@ -887,12 +896,12 @@ mod tests {
                 .expect("answer"),
             [true]
         );
-        // `main` has six commits. Before the lock and after it, one walk each
-        // sees that the refs still reach the three pieces.
+        // `main` has six commits. Three walks see that the refs still reach the
+        // three pieces, before the lock and after it, and that `main` does.
         let walks = fs::read_to_string(&log).expect("log").lines().count();
         assert_eq!(
             walks,
-            2 + 3,
+            3 + 3,
             "the three written pieces are not walked again"
         );
         assert_eq!(cache(&dir).tips.len(), 1);
