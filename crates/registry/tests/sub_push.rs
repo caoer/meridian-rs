@@ -1081,46 +1081,91 @@ fn an_armed_sub_with_zero_frames_written_is_dropped_after_the_idle_horizon() {
 /// — this subscriber dies mid-stream despite being drained continuously.
 #[test]
 fn a_frame_written_inside_the_horizon_resets_it() {
-    let tmp = TempDir::new().unwrap();
-    let ws = write_ws(&tmp.path().join("ws"), &[("plan.md", PLAN)]);
-    let mut config = test_config(&tmp);
-    config.sub_idle_write_timeout = SUB_IDLE_WRITE_TIMEOUT;
-    let server = RunningServer::start(config).unwrap();
-
-    let mut sub = Conn::open(server.socket_path());
-    assert_eq!(sub.hello(&ws)["ok"], json!(true));
-    assert_eq!(sub.sub()["ok"], json!(true));
-
-    let canonical = workspace::canonicalize(&ws).unwrap();
-    let ring = server.registry().ring(&canonical);
-
-    // Edits spaced well inside the horizon, spanning several horizons in total.
-    // Each delivered frame must push the deadline out.
-    let started = Instant::now();
-    let mut delivered = 0;
-    for round in 0..10 {
-        external_edit(&ws, "plan.md", &format!("# Goals\n\nrevision {round}\n"));
-        delivered += sub.frames(1).len();
-        std::thread::sleep(Duration::from_millis(500));
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static STOP: AtomicBool = AtomicBool::new(false);
+    let t0 = Instant::now();
+    let budget = Duration::from_secs(300);
+    let mut log: Vec<String> = Vec::new();
+    // Stalls of the machine, seen without the engine.
+    let cpu = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        while !STOP.load(Ordering::Relaxed) {
+            let at = Instant::now();
+            std::thread::sleep(Duration::from_millis(10));
+            let ms = at.elapsed().as_millis();
+            if ms > 200 {
+                out.push(format!("PROBE cpu-stall at={:?} ms={ms}", at.duration_since(t0)));
+            }
+        }
+        out
+    });
+    let disk = std::thread::spawn(move || {
+        let dir = TempDir::new().unwrap();
+        let mut out = Vec::new();
+        while !STOP.load(Ordering::Relaxed) {
+            let at = Instant::now();
+            let f = dir.path().join("x");
+            fs::write(&f, "x").unwrap();
+            let wrote = at.elapsed().as_millis();
+            let _ = fs::remove_file(&f);
+            let ms = at.elapsed().as_millis();
+            if ms > 200 {
+                out.push(format!("PROBE disk-stall at={:?} write_ms={wrote} with_unlink_ms={ms}", at.duration_since(t0)));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        out
+    });
+    let workers: Vec<_> = (0..6)
+        .map(|t| {
+            std::thread::spawn(move || {
+                let mut out = Vec::new();
+                let (mut edits, mut max) = (0u32, 0u128);
+                while t0.elapsed() < budget {
+                    let tmp = TempDir::new().unwrap();
+                    let ws = write_ws(&tmp.path().join("ws"), &[("plan.md", PLAN)]);
+                    let server = RunningServer::start(test_config(&tmp)).unwrap();
+                    let mut ops = Conn::open(server.socket_path());
+                    ops.hello(&ws);
+                    let mut sub = Conn::open(server.socket_path());
+                    assert_eq!(sub.hello(&ws)["ok"], json!(true));
+                    assert_eq!(sub.sub()["ok"], json!(true));
+                    sub.reader.get_ref().set_read_timeout(Some(Duration::from_secs(45))).unwrap();
+                    for round in 0..10 {
+                        let at = Instant::now();
+                        external_edit(&ws, "plan.md", &format!("# Goals\n\nrevision {round}\n"));
+                        let edit = at.elapsed().as_millis();
+                        let frame = sub.next_frame();
+                        let total = at.elapsed().as_millis();
+                        edits += 1;
+                        max = max.max(total);
+                        if total > 400 || frame.is_none() {
+                            let served = ops.call(&json!({"op": "toc", "path": "plan.md"}));
+                            out.push(format!(
+                                "PROBE slow t{t} round={round} at={:?} edit_ms={edit} edit_to_frame_ms={total} frame={} disk={:?} feed={:?} served={served}",
+                                at.duration_since(t0), frame.is_some(),
+                                fs::read_to_string(ws.join("plan.md")).unwrap(),
+                                server.registry().feed_stats(&workspace::canonicalize(&ws).unwrap()),
+                            ));
+                        }
+                        std::thread::sleep(Duration::from_millis(500));
+                    }
+                    drop(sub);
+                    drop(ops);
+                    server.shutdown();
+                }
+                out.push(format!("PROBE t{t} edits={edits} max_ms={max}"));
+                out
+            })
+        })
+        .collect();
+    for worker in workers {
+        log.extend(worker.join().unwrap());
     }
-    let spanned = started.elapsed();
-    assert!(
-        spanned > SUB_IDLE_WRITE_TIMEOUT * 2,
-        "control: the run must span more than one horizon or it proves nothing \
-         ({spanned:?} vs {SUB_IDLE_WRITE_TIMEOUT:?})"
-    );
-    assert!(
-        delivered >= 4,
-        "control: frames really were written, so the reset had something to \
-         reset ({delivered} delivered)"
-    );
-    assert!(
-        ring.has_subscribers(),
-        "a subscriber that is being written to must survive the idle-write \
-         horizon — the timer bounds silence, not lifetime"
-    );
-    drop(sub);
-    server.shutdown();
+    STOP.store(true, Ordering::Relaxed);
+    log.extend(cpu.join().unwrap());
+    log.extend(disk.join().unwrap());
+    panic!("PROBE report\n{}", log.join("\n"));
 }
 
 /// Control for the reap pin: exemption is for subscriptions, not "never reap".
