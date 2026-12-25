@@ -319,9 +319,7 @@ impl UnwatchedLooked {
     pub(crate) fn note_prefixes(&self, memo: &mut fs::DomainCache) {
         for (rel, listing) in &self.0 {
             if !listing.shut.is_empty() {
-                if memo.sweep_in_flight() {
-                    memo.feed_gen().note_loss("unwatched-look-shut");
-                }
+                memo.feed_gen().note_loss("unwatched-look-shut");
                 continue;
             }
             memo.note_concurrent_prefix_window(rel, listing.started_at, listing.finished_at);

@@ -2056,3 +2056,63 @@ fn r2_p1_shut_unwatched_look_does_not_suppress_in_flight_floor_sweep() {
     assert_eq!(b.conn.docs(), json!([["a/one.md"], ["late/sub/secret.md"]]));
     b.server.shutdown();
 }
+
+/// PR #675 R1 P1 #2 (`unwatched.rs:321-325`): with NO sweep in flight, a
+/// repeated shut listing on an empty subdir (`late/closed`, so `differ` is
+/// empty and `before.shut` skips `enter_shut`) must still note
+/// `unwatched-look-shut` and leave guard currency `Untrusted`.
+#[cfg(unix)]
+#[test]
+fn r2_p1_shut_unwatched_look_marks_untrusted_without_in_flight_sweep() {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct RestoreMode(PathBuf);
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    let b = bench();
+    let closed_dir = b.ws.join("late/closed");
+    std::fs::create_dir_all(&closed_dir).unwrap();
+    let restore = RestoreMode(closed_dir.clone());
+    std::fs::set_permissions(&closed_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read_dir(&closed_dir).is_ok() {
+        drop(restore);
+        b.server.shutdown();
+        return;
+    }
+    let _ = b
+        .feed
+        .cookie_barrier(&b.ws, crate::registry::DOOR_COOKIE_TIMEOUT);
+    // Briefly open `late/closed` so `currency_refresh` absorbs pending losses
+    // without running another unwatched look (leaving `before.shut` primed).
+    std::fs::set_permissions(&closed_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let _ = b
+        .server
+        .registry
+        .currency_refresh(&b.ws, crate::registry::DOOR_COOKIE_TIMEOUT)
+        .unwrap();
+    {
+        let cache = b.server.registry.domain_cache(&b.ws);
+        let memo = cache.lock().unwrap();
+        assert_eq!(memo.pending_losses(), 0);
+    }
+    std::fs::set_permissions(&closed_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+    assert_eq!(
+        b.feed
+            .cookie_barrier(&b.ws, crate::registry::DOOR_COOKIE_TIMEOUT),
+        crate::feed::CookieOutcome::Seen
+    );
+    {
+        let cache = b.server.registry.domain_cache(&b.ws);
+        let memo = cache.lock().unwrap();
+        assert!(
+            memo.pending_losses() > 0,
+            "shut unwatched look without an in-flight sweep must still mark guard currency Untrusted"
+        );
+    }
+    drop(restore);
+    b.server.shutdown();
+}

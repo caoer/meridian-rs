@@ -844,10 +844,11 @@ engine-side.
   overflow, unreadable member, or domain-config escalations still never note
   the prefix. An incomplete unwatched listing whose `shut` set is non-empty
   (e.g. `EACCES`/`EMFILE` while walking a directory) never suppresses an
-  in-flight sweep via `note_concurrent_prefix_window`; while a sweep is in
-  flight it instead notes a fresh event loss (`unwatched-look-shut`) so the
-  sweep keeps its complete reads under the prefix while guard currency stays
-  `Untrusted`. Against an in-flight unlocked sweep prepared at
+  in-flight sweep via `note_concurrent_prefix_window`; instead it always notes
+  a fresh event loss (`unwatched-look-shut`) so an in-flight sweep keeps its
+  complete reads under the prefix while guard currency stays `Untrusted` (and a
+  quiet memo with no sweep in flight never vouches an incomplete listing as
+  `Trusted`). Against an in-flight unlocked sweep prepared at
   `S.started_order`: `S < L.started_at` suppresses the prefix so the older
   sweep cannot resurrect deleted files or revert edits; `S >= L.finished_at`
   ignores the prefix so the newer sweep keeps every fresher read as `Trusted`;
