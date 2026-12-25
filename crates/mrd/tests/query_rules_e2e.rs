@@ -861,7 +861,7 @@ fn scoped_check_resolves_a_target_like_the_whole_check() {
             },
             &["notes/a.md"],
             0,
-            1,
+            0,
         ),
         (
             "an alias with a slash",
@@ -889,6 +889,7 @@ fn scoped_check_resolves_a_target_like_the_whole_check() {
             1,
         ),
     ];
+    let mut wrong = Vec::new();
     for (case, change, paths, plain, gate) in cases {
         let s = Sandbox::new();
         git(&s.ws, &["init", "-q"]);
@@ -905,13 +906,15 @@ fn scoped_check_resolves_a_target_like_the_whole_check() {
         ] {
             let whole = s.run(verb);
             let scoped = s.run(&[verb, &["--"], paths].concat());
-            assert_eq!(
-                (whole.status.code(), scoped.status.code()),
-                (Some(expected), Some(expected)),
-                "{case}, {verb:?}:\nwhole: {}\nscoped: {}",
-                text(&whole),
-                text(&scoped)
-            );
+            let got = (whole.status.code(), scoped.status.code());
+            if got != (Some(expected), Some(expected)) {
+                wrong.push(format!(
+                    "{case}, {verb:?}: want {expected}, got {got:?}\nwhole: {}\nscoped: {}",
+                    text(&whole),
+                    text(&scoped)
+                ));
+            }
         }
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

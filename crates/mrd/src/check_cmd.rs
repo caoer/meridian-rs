@@ -1551,15 +1551,12 @@ fn parse_scoped_doc(
     docs: &mut model::Docs,
     unserved: &mut BTreeMap<String, String>,
 ) {
-    match String::from_utf8(bytes) {
-        Ok(text) => {
-            let doc = model::build(text.clone(), syntax::parse(&text));
-            docs.insert(rel.to_owned(), std::sync::Arc::new(doc));
-        }
-        Err(_) => {
-            docs.remove(rel);
-            unserved.insert(rel.to_owned(), "is not valid UTF-8".to_owned());
-        }
+    if let Ok(text) = String::from_utf8(bytes) {
+        let doc = model::build(text.clone(), syntax::parse(&text));
+        docs.insert(rel.to_owned(), std::sync::Arc::new(doc));
+    } else {
+        docs.remove(rel);
+        unserved.insert(rel.to_owned(), "is not valid UTF-8".to_owned());
     }
 }
 
