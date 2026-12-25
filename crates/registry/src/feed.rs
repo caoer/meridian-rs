@@ -1854,8 +1854,7 @@ impl WorkspaceFeed {
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .exclusion
-            .plan(domain)
+            .plan_exclusion(domain)
     }
 
     /// Record a full-tree exclusion fallback walk begun at `epoch` under
@@ -1943,6 +1942,22 @@ impl WorkspaceFeed {
 }
 
 impl FeedState {
+    /// The exclusion plane's plan, with the files the looks listed that the
+    /// index to patch does not hold.
+    fn plan_exclusion(
+        &mut self,
+        domain: &fs::domain::Domain,
+    ) -> PlanePlan<fs::domain::FallbackIndex> {
+        #[cfg_attr(
+            not(any(target_os = "linux", target_os = "android")),
+            expect(unused_mut, reason = "only a look adds to the plan")
+        )]
+        let mut plan = self.exclusion.plan(domain);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        self.add_listed(domain, &mut plan);
+        plan
+    }
+
     /// Take whatever is pending, leaving the set clean.
     fn take(&mut self) -> Pending {
         if let Some(cause) = self.doubt.take() {
