@@ -9368,4 +9368,138 @@ mod read_during_batch_apply_tests {
         );
         server.shutdown();
     }
+
+    /// Regression for `first-read-stale-after-folder-rewrite`: when a warm
+    /// workspace root is deleted and rewritten from outside (`rm -rf ws &&
+    /// mkdir ws && write ...`), the very first named read (`read` / `toc`)
+    /// must fall through to the full pass and return the new root's current
+    /// `corpus_fingerprint` — both after `root_lost` arrives and immediately
+    /// before inotify delivers `DELETE_SELF` — so a guarded `splice` using
+    /// that read's `corpus_fingerprint` as `if_root` succeeds on the first
+    /// try, and a direct `splice` after a root rewrite folds onto the new
+    /// corpus rather than the retired one.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn first_read_after_outside_folder_rewrite_serves_current_corpus_fingerprint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("rewritten-ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("old.md"), "# Old\n\nold body\n").unwrap();
+        let ws = workspace::canonicalize(&ws).unwrap();
+
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let sock = server.socket_path().to_path_buf();
+
+        // Warm the workspace (populates both `domain_caches`, `feeds`, and `engines`).
+        let warm_read = call(
+            &sock,
+            &ws,
+            &json!({"op": "read", "path": "old.md", "sections": [wire::ReadSel::parse("Old")]}),
+        );
+        assert_eq!(warm_read["ok"], json!(true), "{warm_read}");
+        let old_fp = warm_read["body"]["fingerprint"].as_str().unwrap().to_owned();
+
+        // Case 1: Delete and rewrite the folder from outside, wait for inotify
+        // `root_lost` on Linux, then send a named `read` as the very first op.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let lost_feed = server.registry().live_feed(&ws).expect("live feed");
+        std::fs::remove_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(ws.join("graph")).unwrap();
+        std::fs::write(
+            ws.join("graph/source.md"),
+            "# Source\n\n## Q3\n\nship by August\n",
+        )
+        .unwrap();
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !lost_feed.root_lost() {
+                assert!(
+                    Instant::now() < deadline,
+                    "DELETE_SELF must mark the old feed root_lost"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        let (_, _, expected_fp1) =
+            fs::domain_snapshot_with_leaves(&fs::WorkspaceRoot(ws.clone())).unwrap();
+        assert_ne!(old_fp, expected_fp1.0);
+
+        let first_read = call(
+            &sock,
+            &ws,
+            &json!({"op": "read", "path": "graph/source.md", "sections": [wire::ReadSel::parse("Source/Q3")]}),
+        );
+        assert_eq!(first_read["ok"], json!(true), "{first_read}");
+        assert_eq!(
+            first_read["body"]["fingerprint"].as_str(),
+            Some(expected_fp1.0.as_str()),
+            "first read after outside folder rewrite must return current corpus_fingerprint, not old {old_fp}: {first_read}"
+        );
+
+        // A guarded splice using the token from that first read must succeed on the first try.
+        let guarded_put = call(
+            &sock,
+            &ws,
+            &json!({
+                "op": "splice",
+                "path": "graph/source.md",
+                "if_root": expected_fp1.0,
+                "edits": [{
+                    "target": {"hpath": [{"h": "Source"}, {"h": "Q3"}]},
+                    "edit": {"match": {"old": "ship by August", "new": "shipped"}},
+                }],
+            }),
+        );
+        assert_eq!(guarded_put["ok"], json!(true), "{guarded_put}");
+
+        // Case 2: Immediate delete-and-rewrite WITHOUT waiting for inotify,
+        // followed by a named `toc` — must also return the new root's fingerprint.
+        std::fs::remove_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(ws.join("tasks")).unwrap();
+        std::fs::write(ws.join("tasks/card.md"), "---\nstatus: todo\n---\n\n# Card\n\nbody\n")
+            .unwrap();
+        let (_, _, expected_fp2) =
+            fs::domain_snapshot_with_leaves(&fs::WorkspaceRoot(ws.clone())).unwrap();
+        let first_toc = call(&sock, &ws, &json!({"op": "toc", "path": "tasks/card.md"}));
+        assert_eq!(first_toc["ok"], json!(true), "{first_toc}");
+        assert_eq!(
+            first_toc["body"]["fingerprint"].as_str(),
+            Some(expected_fp2.0.as_str()),
+            "immediate toc after outside folder rewrite must return current corpus_fingerprint: {first_toc}"
+        );
+
+        // Case 3: Delete-and-rewrite back to the exact same bytes as Case 1
+        // followed immediately by a direct unguarded `splice` (no prior read).
+        std::fs::remove_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(ws.join("graph")).unwrap();
+        std::fs::write(
+            ws.join("graph/source.md"),
+            "# Source\n\n## Q3\n\nship by August\n",
+        )
+        .unwrap();
+        let direct_put = call(
+            &sock,
+            &ws,
+            &json!({
+                "op": "splice",
+                "path": "graph/source.md",
+                "force": true,
+                "edits": [{
+                    "target": {"hpath": [{"h": "Source"}, {"h": "Q3"}]},
+                    "edit": {"match": {"old": "ship by August", "new": "shipped directly"}},
+                }],
+            }),
+        );
+        assert_eq!(direct_put["ok"], json!(true), "{direct_put}");
+        let (_, _, expected_fp3_after) =
+            fs::domain_snapshot_with_leaves(&fs::WorkspaceRoot(ws.clone())).unwrap();
+        assert_eq!(
+            direct_put["body"]["fingerprint_after"].as_str(),
+            Some(expected_fp3_after.0.as_str()),
+            "direct splice after folder rewrite must fold onto the new root: {direct_put}"
+        );
+
+        server.shutdown();
+    }
 }
