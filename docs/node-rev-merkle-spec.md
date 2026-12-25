@@ -372,10 +372,17 @@ cached 32-byte fold, a dirty bit, a `last_seq` stamp (§6.3).
   that overlay, never from a second corpus read (`DomainLeaves::overlay`'s own
   doc law); the overlay includes the receipt append the engine composed, with
   no post-apply reload. A domain-config write applies
-  `DomainCache::overlay_membership`: the new `Domain` from the commit's own
+  `DomainCache::overlay_config`: the new `Scope` from the commit's own
   config bytes replaces membership on the overlay's leaves — departed members
-  drop, version and ignore rules update, no disk walk, no new member read.
-  A remove calls `overlay_remove`, then `chain_root`. No config or remove
+  drop, version and ignore rules update, no disk walk, no new member read —
+  and then the config's own leaf lands under those rules, in the same memo
+  hold: the rules say whether the config is a member. New rules can admit
+  files the commit did not read, so they note a loss (§6.2), and the next
+  borrower's full observation reads them before anything is vouched. Of a
+  commit that writes several files the config is applied first, whatever its
+  place among them, so the others are members or not by the rules it wrote.
+  Removing the config is the same act with the built-in scope and no leaf.
+  Any other remove calls `overlay_remove`. Both end in `chain_root`. No config or remove
   exception re-observes; both exclusion-held `ambient_root` corpus reads leave
   the write path. The splice response keeps its `wire-contract.md` §4.4
   transition fields.
@@ -1634,7 +1641,9 @@ outside the hash domain (git-index class): the checkpoint.
   never by being called a journal.
 - **A replay the rescan ladder ends covers nothing.** A journaled edit of the
   domain config stops the replay before any path is applied, so the rows are the
-  old config's. They stay untrusted, and the pre-serve pass below runs.
+  old config's. A frame with a `rescope` or an `overflow` names less than moved
+  (`wire-contract.md` § A.9), so requirement 1 fails and it ends the replay the
+  same way. The rows stay untrusted, and the pre-serve pass below runs.
 - **Where no qualifying journal covers the gap** (today, every process death) a
   sound checkpoint restores every row **untrusted**: no row serves, and no
   answer derives from one, until one §6.2-governed pass has covered the full
@@ -1734,7 +1743,7 @@ Two grades, bound to their consumers:
 | wire write door `root_before` (`splice`, `splice_set`, `create`, `remove`) | §6.1 commit-instant chain head | chain head + record bytes | `DoorPlane::chain_head` reads the resident memo's folded head at the commit instant without a cookie barrier or whole-tree walk (seeding once on a cold memo); `if_root` compares against that chain head, file-scoped premises check the file's live bytes on disk, and premise-less writes re-verify their pre-lock loaded bytes under the commit lock (refusing `write_conflict` on drift). `root_after` is the commit's own overlay |
 | `script` commit leg and run plane delta-mint bracket `root_before` | the settled chain head after the §6.1 door-entry observation | guard | `Registry::door_observation`: barrier, take-and-apply, vouch, floor on a named miss. On a feed whose source does not prove order (the FSEvents stream; §6.4) it asks no barrier and takes the floor (`door.floor.stream_unordered`). The bracket's `root_after` is the commit's own overlay |
 | prewarm quiet check | may this sweep be skipped? | latency-only | O(1), no cookie: nothing pending after take-and-apply, memo `Trusted`, cached served fold == the engine's stamp. `domain_stat_signature` walk survives only with no live feed (`FeedSlot::Failed`), under the quiet backoff |
-| `wire-contract.md` §4.7 detect pre-check (`WorkspaceRing::detect`) | root moved since baseline? | latency-only + fallback clock | the same O(1) quiet check through the shared memo; the private fold memo serves `prime` and the miss path only. §6.6's poll survives: even under a quiet vouch the backstop runs once per `DETECT_FLOOR_CADENCE` (30 s) — the push plane's guard against silent capture loss. The backstop is a stat pass that holds no memo lock across its I/O: it snapshots the memo's member keys under the lock (`DomainCache::backstop_snapshot`), walks and stats the domain unlocked, reads bytes only for members the floor would not trust on a key match (`fs::backstop_movers`), and hands every disagreement to the feed as a dirty hint (§6.4 additional-feed door). It re-reads the domain config unlocked first; a config the memo has not observed (including a non-member legacy config, which raises no member event) marks `vouch-failure`, and the observation becomes the full sweep. The cycle's vouched observation then applies the hints at O(dirty). A hint only adds work and never grants trust. Without a live feed there is nothing to hint into, and the backstop is the true floor, as before. A floor held under the shared memo on a 63k-member root parks every reader for the whole sweep |
+| `wire-contract.md` §4.7 detect pre-check (`WorkspaceRing::detect`) | root or scope moved since baseline? | latency-only + fallback clock | the same O(1) quiet check through the shared memo, against the baseline's root and its scope: a config can move the scope and no leaf. §6.6's poll survives: even under a quiet vouch the backstop runs once per `DETECT_FLOOR_CADENCE` (30 s) — the push plane's guard against silent capture loss. The backstop is a stat pass that holds no memo lock across its I/O: it snapshots the memo's member keys under the lock (`DomainCache::backstop_snapshot`), walks and stats the domain unlocked, reads bytes only for members the floor would not trust on a key match (`fs::backstop_movers`), and hands every disagreement to the feed as a dirty hint (§6.4 additional-feed door). It re-reads the domain config unlocked first; a config the memo has not observed (including a non-member legacy config, which raises no member event) marks `vouch-failure`, and the observation becomes the full sweep. The cycle's vouched observation then applies the hints at O(dirty). A hint only adds work and never grants trust. Without a live feed there is nothing to hint into, and the backstop is the true floor, as before. A floor held under the shared memo on a 63k-member root parks every reader for the whole sweep |
 
 **The named document.** On a feed whose source does not prove order (§6.4), a
 named-document read (`toc`, `cat`, `extract`, `read`) or scoped mint that
@@ -1786,17 +1795,26 @@ most one timeout per window per workspace.
 
 **Foreign domain-config edits collapse the vouch.** `meridian/domain.md`
 governs membership and version, and the overlay fold serves both from the last
-observation (`domain_seen`). The feed apply therefore escalates a dirty path
+observation (`scope_seen`). The feed apply therefore escalates a dirty path
 equal to `fs::domain::DOMAIN_CONFIG_PATH` to the Sweep
 rung (§6.4 ladder: memo kept, loss noted, next observation the full walk under
-the fresh config). The governed write path never pays it: its own-config
-commit imposes `overlay_membership` synchronously (§6.1).
+the fresh config), unless the memo already holds both the file's leaf and the
+rules it states: the echo of a governed write, which imposed them in one act
+(§6.1). A matching leaf alone is no echo.
+
+**An observation stands on one scope.** It loads the scope and then reads the
+members, so an edit of the config between the two would leave the new config's
+leaf under the old rules. After its reads a pass compares the scope on disk
+with the one it ran under. When they differ, an unlocked sweep does not commit
+and a locked pass runs again; after a fixed number of passes either refuses
+`WouldBlock`, transient. A guard bracket refuses it as the config change it is.
+The memo takes nothing of a pass that did not stand on one scope.
 
 **The watch plane classifies off the resident memo** — the §6.6 direction,
 frame-parity gated. The alternative — one full corpus snapshot of every
 member's bytes per external batch — measured ~1/s under foreign writes.
 
-- On a moved root the cycle takes the workspace flock, observes through the
+- On a moved root or a moved scope the cycle takes the workspace flock, observes through the
   shared memo again, and hands the classifier that leaf set and root, read
   from the memo under one lock hold (directly via `DomainCache::iter_leaf_digests`,
   avoiding an intermediate `PathBuf` map copy, and bounded under the flock by
@@ -2151,6 +2169,17 @@ document the call holds, entered into a copy of the generation's name index.
 A member the generation knows and cannot pin, or whose parsed revision
 disagrees with its descriptor, is an `io_error` naming that member (a mounted
 root's as `root:path`): never a grey or red row and never a missing edge.
+
+The `remove` door (wire § A.3) uses the same resident generation outside
+`.meridian/write.lock` so a removal never reads or parses the full corpus while
+holding the workspace write flock. Each residency `Slot` carries an inline
+128-bit ambient referrer Bloom filter (`model::catalog::LinkBloom`, zero heap
+allocations) populated once at `Slot::publish` via `query::ambient_referrer_bloom`
+from every ambient body wikilink/embed, keyed frontmatter wikilink, and ambient
+`meridian-lock` pin target's normalized key and basename; only slots matching
+the target's basename or aliases are scan-pinned to compute exact inbound
+referrers, which are then verified against a vouched `root_before` under
+`.meridian/write.lock`.
 The eager lanes (`mrd walk`, `check`, `status`) run the same walk and the
 same colour computer over a document map, whose lends cannot fault.
 

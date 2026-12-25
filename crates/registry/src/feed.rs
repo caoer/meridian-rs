@@ -93,8 +93,8 @@ mod helper;
 pub(crate) use helper::fake;
 
 /// The dirty set's size floor for the all-dirty collapse. Sized well above
-/// any plausible cold-gap edit burst (the delta plane bounds one frame at
-/// 128 rows) and well below corpus scale, so a runaway producer degrades to
+/// any plausible cold-gap edit burst (above the delta plane's bound for one
+/// frame, `wire_serve::watch::MAX_DELTA_FILES`) and well below corpus scale, so a runaway producer degrades to
 /// the correct full re-read instead of holding an unbounded set.
 const DIRTY_CAP: usize = 4096;
 
@@ -1804,6 +1804,10 @@ impl FeedState {
                         self.exclusion.mark_dirty(child);
                     }
                     for child in &entries.other_files {
+                        if child == Path::new(fs::domain::CONFIG_FILE_NAME) {
+                            self.collapse(RescanCause::DomainConfig);
+                            return;
+                        }
                         if is_base_candidate(child) {
                             self.base.mark_dirty(child);
                         }
@@ -1823,6 +1827,10 @@ impl FeedState {
         }
 
         self.admit_non_dir_planes(rel, kind, disk);
+        if rel == Path::new(fs::domain::CONFIG_FILE_NAME) {
+            self.collapse(RescanCause::DomainConfig);
+            return;
+        }
         if member_candidate(rel) {
             self.insert(rel);
         } else if matches!(disk, DiskState::Unreadable) && !matches!(kind, EventKind::Remove(_)) {
@@ -2361,8 +2369,10 @@ pub(crate) fn apply(
     // edit or directory removal covering it cannot be folded as an ordinary
     // leaf — the overlay would serve the new config's leaf (or retain deleted
     // ignore rules) under the superseded membership, a root no true corpus
-    // state ever had. The governed write's own echo (digest already imposed
-    // through `overlay_membership`) passes; anything else escalates to the
+    // state ever had. The governed write's own echo (leaf and rules already
+    // imposed through `overlay_config`) passes: a leaf that matches alone does
+    // not, for a read that raced the edit can hold the new leaf under the old
+    // rules. Anything else escalates to the
     // Sweep rung, loss noted HERE so the very next borrower reads untrusted
     // until a full observation absorbs it. The dropped dirty paths are covered
     // by that same observation.
@@ -2373,6 +2383,11 @@ pub(crate) fn apply(
             .is_some_and(|bytes| {
                 cache.fold_at(config_rel)
                     == Ok(fs::resident::ScopeFold::Value(model::leaf_digest(&bytes)))
+                    && std::str::from_utf8(&bytes).is_ok_and(|text| {
+                        cache
+                            .overlay_scope()
+                            .is_ok_and(|seen| *seen == fs::domain::Scope::markdown(text))
+                    })
             });
         if !echo {
             cache.feed_gen().note_loss(RescanCause::DomainConfig.name());
@@ -4243,6 +4258,32 @@ mod tests {
         let after = cache.root(&root).unwrap();
         let fresh = fs::DomainCache::new().root(&root).unwrap();
         assert_eq!(after, fresh);
+    }
+
+    /// The memo can hold the new config's leaf under the old rules (a read
+    /// that raced the edit). The edit's event is no echo then: the leaf
+    /// matches and the rules do not.
+    #[test]
+    fn a_config_whose_leaf_landed_without_its_rules_is_no_echo() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+        let config_rel = PathBuf::from(fs::domain::DOMAIN_CONFIG_PATH);
+        let config_abs = dir.path().join(&config_rel);
+        std::fs::create_dir_all(config_abs.parent().unwrap()).unwrap();
+        std::fs::write(&config_abs, "# No rules\n").unwrap();
+        std::fs::write(dir.path().join("a.md"), "# A\n").unwrap();
+        let mut cache = fs::DomainCache::new();
+        cache.root(&root).unwrap();
+
+        let ignores_a = "---\nignore:\n  - \"a.md\"\n---\n";
+        std::fs::write(&config_abs, ignores_a).unwrap();
+        cache
+            .absorb_leaf(&config_rel, model::leaf_digest(ignores_a.as_bytes()))
+            .unwrap();
+        assert_eq!(
+            apply(&root, &mut cache, Pending::Paths(vec![config_rel])),
+            Applied::Sweep(RescanCause::DomainConfig)
+        );
     }
 
     /// The detect cycle's probe: its timeout is no doubt. A probe that runs

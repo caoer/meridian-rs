@@ -392,26 +392,31 @@ fn check_guards_precedence(
     Ok(())
 }
 
-/// Apply all landed writes of one commit to the resident tree (own-write leaf
-/// overlay + domain-config membership overlay) and fold `root_after` under a
-/// SINGLE memo lock hold (`fs::lock_memo`, instrumented as `memo.wait`).
+/// Apply a commit's landed files (own-write overlay, insert half), each its
+/// path and the exact text written, under one memo hold. A domain config goes
+/// first, with its membership ([`fs::DomainCache::overlay_config`]): the rules
+/// the commit wrote say which of its other files are members, whatever their
+/// order. A path outside the domain is a no-op. Returns the chain's root after
+/// them, folded in the same hold.
 ///
 /// # Errors
-/// Wire `io_error` on a caller-order defect (overlay before any observation).
-fn apply_written_overlays(
-    cache: &WriteCache,
-    written: &[(&str, &str)],
-) -> Result<Root, Box<ErrorBody>> {
+/// As [`overlaid_root_within`] with no budget (an overlay needs an observed
+/// baseline).
+fn overlay_written(cache: &WriteCache, written: &[(&str, &str)]) -> Result<Root, Box<ErrorBody>> {
     let mut cache = fs::lock_memo(cache);
-    for &(rel, raw) in written {
-        cache
-            .overlay_leaf(FsPath::new(rel), model::leaf_digest(raw.as_bytes()))
-            .map_err(|e| io_refusal(e.to_string()))?;
-        if let Some(scope) = scope_from_own_bytes(rel, raw) {
-            cache
-                .overlay_membership(scope)
-                .map_err(|e| io_refusal(e.to_string()))?;
+    let (configs, pages): (Vec<_>, Vec<_>) = written
+        .iter()
+        .map(|&(rel, text)| {
+            let digest = model::leaf_digest(text.as_bytes());
+            (FsPath::new(rel), digest, scope_after(rel, Some(text)))
+        })
+        .partition(|(_, _, scope)| scope.is_some());
+    for (rel, digest, scope) in configs.into_iter().chain(pages) {
+        match scope {
+            Some(scope) => cache.overlay_config(rel, Some(digest), scope),
+            None => cache.overlay_leaf(rel, digest),
         }
+        .map_err(|e| io_refusal(e.to_string()))?;
     }
     cache
         .chain_root()
@@ -419,36 +424,29 @@ fn apply_written_overlays(
         .map_err(|e| io_refusal(e.to_string()))
 }
 
-/// Does a write at `rel` move the DOMAIN itself?
-fn touches_domain_config(rel: &str) -> bool {
-    rel == fs::domain::DOMAIN_CONFIG_PATH || rel == fs::domain::CONFIG_FILE_NAME
-}
-
-/// The scope the commit just wrote. `None` when `rel` is not a
-/// domain-config surface.
-fn scope_from_own_bytes(rel: &str, bytes: &str) -> Option<fs::domain::Scope> {
-    if rel == fs::domain::DOMAIN_CONFIG_PATH {
-        Some(fs::domain::Scope::markdown(bytes))
+/// The scope in effect once `rel` holds `text`, `None` for a file the commit
+/// unlinked: removing the domain config reverts to the built-in scope. `None`
+/// when `rel` is not a domain-config surface.
+fn scope_after(rel: &str, text: Option<&str>) -> Option<fs::domain::Scope> {
+    let stated: fn(&str) -> fs::domain::Scope = if rel == fs::domain::DOMAIN_CONFIG_PATH {
+        fs::domain::Scope::markdown
     } else if rel == fs::domain::CONFIG_FILE_NAME {
-        Some(fs::domain::Scope::legacy(bytes))
+        fs::domain::Scope::legacy
     } else {
-        None
-    }
+        return None;
+    };
+    Some(text.map_or_else(fs::domain::Scope::builtin, stated))
 }
 
-/// Apply one landed removal to the resident tree (reverting domain membership
-/// when removing a domain-config surface, then `overlay_remove` + `chain_root`)
-/// under a SINGLE memo lock hold (`fs::lock_memo`).
-fn apply_removed_overlay(cache: &WriteCache, rel: &str) -> Result<Root, Box<ErrorBody>> {
+/// Own-write overlay, removal half: the chain's root after it, under one hold.
+fn overlay_unlinked(cache: &WriteCache, rel: &str) -> Result<Root, Box<ErrorBody>> {
+    let path = FsPath::new(rel);
     let mut cache = fs::lock_memo(cache);
-    if touches_domain_config(rel) {
-        cache
-            .overlay_membership(fs::domain::Scope::builtin())
-            .map_err(|e| io_refusal(e.to_string()))?;
+    match scope_after(rel, None) {
+        Some(scope) => cache.overlay_config(path, None, scope),
+        None => cache.overlay_remove(path),
     }
-    cache
-        .overlay_remove(FsPath::new(rel))
-        .map_err(|e| io_refusal(e.to_string()))?;
+    .map_err(|e| io_refusal(e.to_string()))?;
     cache
         .chain_root()
         .map(|folded| Root(folded.0))
@@ -1013,7 +1011,7 @@ pub fn splice(
             // than a second live observe.
             let frame_path = promotion_frame_path(root, &p);
             let advanced = match frame_path.as_deref() {
-                Some(rel) => apply_written_overlays(&door.cache, &[(rel, p.candidate.raw())])?,
+                Some(rel) => overlay_written(&door.cache, &[(rel, p.candidate.raw())])?,
                 None => overlaid_root_within(&door.cache, None)?,
             };
             if advanced != root_before
@@ -1642,26 +1640,33 @@ fn splice_commit_only_lock(
             )?;
         }
 
-        // Overlay written leaf(s) and fold `root_after` under ONE memo lock
-        // hold (~21 µs), assembling one ordered Delta frame matching
-        // `commit_set`'s exact order: primary target, secondary members,
-        // secondary births, receipt.
-        let mut files: Vec<DeltaFile> = Vec::new();
-        let composed_receipt = receipt_state.as_ref().map(|(rp, append, before_receipt)| {
-            (
-                rp.as_str(),
-                compose_receipt(before_receipt.as_ref(), append),
-            )
+        // Overlay written leaf(s) and fold `root_after` (~21 µs), assembling
+        // one ordered Delta frame matching `commit_set`'s exact order:
+        // primary target, secondary members, secondary births, receipt.
+        let receipt_state = receipt_state.map(|(rp, append, before)| {
+            let composed = compose_receipt(before.as_ref(), &append);
+            (rp, composed, before)
         });
-        let mut written_overlays: Vec<(&str, &str)> = Vec::with_capacity(
-            1 + mw_entries.len() + mw.births.len() + usize::from(composed_receipt.is_some()),
+        let mut written = vec![(args.path.0.as_str(), after_doc.raw())];
+        written.extend(
+            mw_entries
+                .iter()
+                .map(|entry| (entry.path.0.as_str(), entry.after_doc.raw())),
         );
-        written_overlays.push((&args.path.0, after_doc.raw()));
+        written.extend(
+            mw.births
+                .iter()
+                .map(|(path, candidate)| (path.0.as_str(), candidate.raw())),
+        );
+        if let Some((rp, composed, _)) = &receipt_state {
+            written.push((rp, composed));
+        }
+        let root_after = overlay_written(&door.cache, &written)?;
+        let mut files: Vec<DeltaFile> = Vec::new();
         if let Some(fd) = model::delta::file_delta(Some(&doc), Some(after_doc.document())) {
             files.push(wire_map::project_file_delta(&args.path.0, &fd));
         }
         for entry in &mw_entries {
-            written_overlays.push((&entry.path.0, entry.after_doc.raw()));
             if let Some(fd) =
                 model::delta::file_delta(Some(&entry.doc), Some(entry.after_doc.document()))
             {
@@ -1669,23 +1674,18 @@ fn splice_commit_only_lock(
             }
         }
         for (birth_path, candidate) in &mw.births {
-            written_overlays.push((&birth_path.0, candidate.raw()));
             if let Some(fd) = model::delta::file_delta(None, Some(candidate.document())) {
                 files.push(wire_map::project_file_delta(&birth_path.0, &fd));
             }
         }
-        if let (Some((rp, _, before_receipt)), Some((_, composed))) =
-            (&receipt_state, &composed_receipt)
-        {
-            written_overlays.push((rp.as_str(), composed.as_str()));
-            let after_receipt = build_doc(&Path(rp.clone()), composed);
+        if let Some((rp, composed, before_receipt)) = receipt_state {
+            let after_receipt = build_doc(&Path(rp.clone()), &composed);
             if let Some(fd) =
                 model::delta::file_delta(before_receipt.as_ref(), Some(&after_receipt))
             {
-                files.push(wire_map::project_file_delta(rp, &fd));
+                files.push(wire_map::project_file_delta(&rp, &fd));
             }
         }
-        let root_after = apply_written_overlays(&door.cache, &written_overlays)?;
 
         let seq_num = crate::seq::allocate(seq, &flock, &root_before, &root_after, &files);
         let frame = assemble_delta(
@@ -3036,26 +3036,29 @@ pub fn commit_set(
     // The set's own overlay (§6.1): every member's landed leaf is its
     // candidate's own bytes; the receipt leaf is the engine-composed
     // append, never a reload. Membership overlay when a member is a
-    // domain-config surface. One memo hold and one advanced root serve the
-    // whole set.
+    // domain-config surface. One advanced root serves the whole set.
+    let receipt_state = req
+        .receipt
+        .as_ref()
+        .map(|(rp, append)| (rp, compose_receipt(before_receipt.as_ref(), append)));
+    let mut written: Vec<(&str, &str)> = req
+        .entries
+        .iter()
+        .zip(&owned)
+        .map(|(entry, (_, candidate))| (entry.content_path(), candidate.raw()))
+        .collect();
+    if let Some((rp, composed)) = &receipt_state {
+        written.push((rp, composed));
+    }
+    let root_after = overlay_written(cache, &written).map_err(CommitSetError::Env)?;
     let mut files: Vec<DeltaFile> = Vec::new();
-    let composed_receipt = req.receipt.as_ref().map(|(rp, append)| {
-        (
-            rp.as_str(),
-            compose_receipt(before_receipt.as_ref(), append),
-        )
-    });
-    let mut written_overlays: Vec<(&str, &str)> =
-        Vec::with_capacity(req.entries.len() + usize::from(composed_receipt.is_some()));
     for (entry, (before, (_, candidate))) in req.entries.iter().zip(befores.iter().zip(&owned)) {
-        written_overlays.push((entry.content_path(), candidate.raw()));
         if let Some(fd) = model::delta::file_delta(before.as_ref(), Some(candidate.document())) {
             files.push(wire_map::project_file_delta(entry.content_path(), &fd));
         }
     }
-    if let Some((rp, composed)) = &composed_receipt {
-        written_overlays.push((rp, composed.as_str()));
-        let after_receipt = build_doc(&Path((*rp).to_owned()), composed);
+    if let Some((rp, composed)) = &receipt_state {
+        let after_receipt = build_doc(&Path((*rp).clone()), composed);
         if let Some(fd) = model::delta::file_delta(before_receipt.as_ref(), Some(&after_receipt)) {
             files.push(wire_map::project_file_delta(rp, &fd));
         }
@@ -3070,8 +3073,6 @@ pub fn commit_set(
     {
         files.push(wire_map::project_file_delta(&p.path, &fd));
     }
-    let root_after =
-        apply_written_overlays(cache, &written_overlays).map_err(CommitSetError::Env)?;
     let root_before = req
         .promotion
         .as_ref()
@@ -3545,9 +3546,8 @@ pub fn create_with_cache(
             });
         }
         // The birth is this commit's own write: overlay the born leaf, and if
-        // it is a domain config, impose that membership on current leaves —
-        // all under one memo hold.
-        let root_after = apply_written_overlays(&door.cache, &[(&args.path.0, after_doc.raw())])?;
+        // it is a domain config, impose that membership on current leaves.
+        let root_after = overlay_written(&door.cache, &[(&args.path.0, after_doc.raw())])?;
 
         let committed = birth_death_delta(
             seq,
@@ -3609,12 +3609,110 @@ pub fn remove(
     remove_with_cache(root, seq, args, rulesets, None)
 }
 
+/// Outcome of a caller-supplied resident inbound-referrer check inside
+/// [`remove_with_guard`]'s write flock.
+#[derive(Debug)]
+pub enum ReferrerCheck {
+    /// Complete, verified inbound referrers for `root_before`.
+    Ready(Vec<Referrer>),
+    /// The workspace moved in a way the caller cannot verify cheaply under the
+    /// write flock: release `.meridian/write.lock`, re-warm outside the lock,
+    /// and retry.
+    DriftRetry,
+}
+
+/// Outcome of [`remove_with_guard`]: either a completed removal (or dry run),
+/// or a request to retry after releasing `.meridian/write.lock`.
+#[derive(Debug)]
+pub enum RemoveGuardOutcome {
+    Done(RemoveOutcome),
+    DriftRetry,
+}
+
+/// Per-edge inbound referrer tally keyed by `(source_path, kind,
+/// frontmatter_key)`. Shared by standalone [`inbound_referrers`] and the
+/// daemon's resident `remove` door so three-plane aggregation and row ordering
+/// have one owner (`docs/laws.md` Law 3).
+pub type ReferrerCounts = BTreeMap<(String, ReferrerKind, Option<String>), u64>;
+
+/// Accumulate every inbound reference from `doc` at `src` targeting `target`
+/// across all three wire-contract § A.3 planes (wikilinks/embeds, ambient
+/// `meridian-lock` pins, and keyed frontmatter wikilinks). Self-edges
+/// (`src == target`) are excluded.
+pub fn add_doc_referrers(
+    index: &model::CorpusIndex,
+    src: &str,
+    doc: &model::Document,
+    target: &str,
+    counts: &mut ReferrerCounts,
+) {
+    if src == target {
+        return;
+    }
+    for b in query::backlinks_in_doc(index, src, doc, target) {
+        let kind = match b.kind {
+            query::BacklinkKind::Wikilink => ReferrerKind::Wikilink,
+            query::BacklinkKind::Embed => ReferrerKind::Embed,
+        };
+        *counts.entry((b.path, kind, None)).or_insert(0) += 1;
+    }
+    let pins = query::lock_pin_referrers_in_doc(index, src, doc, target);
+    if pins > 0 {
+        *counts
+            .entry((src.to_owned(), ReferrerKind::Pin, None))
+            .or_insert(0) += u64::try_from(pins).unwrap_or(u64::MAX);
+    }
+    for key in query::frontmatter_referrers_in_doc(index, src, doc, target) {
+        *counts
+            .entry((src.to_owned(), ReferrerKind::Frontmatter, Some(key)))
+            .or_insert(0) += 1;
+    }
+}
+
+/// Project a [`ReferrerCounts`] tally into wire [`Referrer`] rows in canonical
+/// `(path, kind, key)` order.
+#[must_use]
+pub fn into_referrers(counts: ReferrerCounts) -> Vec<Referrer> {
+    counts
+        .into_iter()
+        .map(|((path, kind, key), count)| Referrer {
+            path,
+            kind,
+            key,
+            count,
+        })
+        .collect()
+}
+
+/// Resident inbound-referrer guard supplied to [`remove_with_guard`].
+pub struct ResidentRemoveGuard<'a> {
+    /// Checked immediately after `observed_root` and before `world_guard`: when
+    /// `true`, the flock-held observation could not vouch without a full-corpus
+    /// floor walk, so [`remove_with_guard`] releases `.meridian/write.lock` via
+    /// [`RemoveGuardOutcome::DriftRetry`] and lets the caller re-warm outside
+    /// the lock.
+    pub observed_unvouched: &'a dyn Fn() -> bool,
+    /// Verifies pre-computed inbound referrers against `root_before` inside the
+    /// write flock after `world_guard`, `load_doc`, and `if_file_rev` CAS pass.
+    pub verify: &'a ResidentReferrerCheck<'a>,
+}
+
+/// Resident inbound-referrer verifier invoked inside [`remove_with_guard`]'s
+/// write flock after `root_before`, `world_guard`, `load_doc`, and
+/// `if_file_rev` CAS pass.
+pub type ResidentReferrerCheck<'a> = dyn Fn(
+        &fs::WorkspaceRoot,
+        &WriteCache,
+        &Root,
+        &model::Document,
+    ) -> Result<ReferrerCheck, Box<ErrorBody>>
+    + 'a;
+
 /// [`remove`] riding a caller-supplied [`ResidentDoor`] (the daemon's
 /// `Registry::domain_cache` plus its vouched observation).
 ///
 /// # Errors
 /// As [`remove`].
-#[allow(clippy::too_many_lines)]
 pub fn remove_with_cache(
     root: &fs::WorkspaceRoot,
     seq: Option<&dyn crate::seq::SeqSink>,
@@ -3622,6 +3720,28 @@ pub fn remove_with_cache(
     rulesets: &[policy::CompiledRuleset],
     supplied: Option<ResidentDoor<'_>>,
 ) -> Result<RemoveOutcome, Box<ErrorBody>> {
+    match remove_with_guard(root, seq, args, rulesets, supplied, None)? {
+        RemoveGuardOutcome::Done(outcome) => Ok(outcome),
+        RemoveGuardOutcome::DriftRetry => unreachable!("no resident guard: never retries"),
+    }
+}
+
+/// [`remove_with_cache`] with an optional resident inbound-referrer verifier
+/// (`check_referrers`) that computed candidate referrers outside
+/// `.meridian/write.lock` and verifies them against `root_before` inside the
+/// lock without reading or parsing the whole corpus under the write flock.
+///
+/// # Errors
+/// As [`remove`].
+#[allow(clippy::too_many_lines)]
+pub fn remove_with_guard(
+    root: &fs::WorkspaceRoot,
+    seq: Option<&dyn crate::seq::SeqSink>,
+    args: &RemoveArgs,
+    rulesets: &[policy::CompiledRuleset],
+    supplied: Option<ResidentDoor<'_>>,
+    check_referrers: Option<&ResidentRemoveGuard<'_>>,
+) -> Result<RemoveGuardOutcome, Box<ErrorBody>> {
     let fs_path = FsPath::new(&args.path.0);
     path_confined(root, &args.path)?;
 
@@ -3635,6 +3755,9 @@ pub fn remove_with_cache(
     // world guard. The referential check is a different read (query
     // instruments over hash-domain bytes), never a second fold.
     let root_before = observed_root(root, &door)?;
+    if check_referrers.is_some_and(|guard| (guard.observed_unvouched)()) {
+        return Ok(RemoveGuardOutcome::DriftRetry);
+    }
     world_guard(args.if_root.as_ref(), &root_before)?;
 
     // Load what is there — you cannot remove nothing (`file_not_found`, env).
@@ -3655,13 +3778,17 @@ pub fn remove_with_cache(
         return Err(cas_mismatch(if_file_rev, &current));
     }
 
-    // The referential check, inside the same critical section as the unlink
-    // (§ A.3: checking outside the lock is a TOCTOU hole — a link landed
-    // between check and unlink would be stranded by a door that just
-    // certified nothing pointed at the file). Existing instruments:
-    // query::backlinks and query::lock_pin_referrers. Their input is
-    // hash-domain bytes, not a domain_snapshot fold.
-    let referrers = inbound_referrers(&args.path.0, referential_files(root)?);
+    // The referential check, verified inside the same critical section as the
+    // unlink (§ A.3: no TOCTOU hole). When the resident daemon supplies a
+    // pre-computed resident-index check, verify it against `root_before` here;
+    // standalone callers fall back to parsing hash-domain bytes directly.
+    let referrers = match check_referrers {
+        Some(guard) => match (guard.verify)(root, &door.cache, &root_before, &before_doc)? {
+            ReferrerCheck::Ready(referrers) => referrers,
+            ReferrerCheck::DriftRetry => return Ok(RemoveGuardOutcome::DriftRetry),
+        },
+        None => inbound_referrers(&args.path.0, referential_files(root)?),
+    };
     if !referrers.is_empty() {
         return Err(remove_refused(&args.path, referrers));
     }
@@ -3688,21 +3815,19 @@ pub fn remove_with_cache(
     );
 
     if args.dry {
-        return Ok(RemoveOutcome {
+        return Ok(RemoveGuardOutcome::Done(RemoveOutcome {
             root_before,
             root_after: None,
             file_rev_before: current,
             committed: None,
             verdicts,
             dry: true,
-        });
+        }));
     }
 
     fs::remove_file(root, fs_path).map_err(|e| io_to_wire(&e))?;
-    // Death lands through overlay_remove, never a second observe. Removing
-    // the domain config reverts membership to the default Domain against
-    // current leaves — all under one memo hold.
-    let root_after = apply_removed_overlay(&door.cache, &args.path.0)?;
+    // Death lands through the overlay, never a second observe.
+    let root_after = overlay_unlinked(&door.cache, &args.path.0)?;
 
     let committed = birth_death_delta(
         seq,
@@ -3716,14 +3841,14 @@ pub fn remove_with_cache(
     );
     // Under the flock, after the last fallible step — see `splice`.
     crate::seq::committed(seq, &flock, &committed);
-    Ok(RemoveOutcome {
+    Ok(RemoveGuardOutcome::Done(RemoveOutcome {
         root_before,
         root_after: Some(root_after),
         file_rev_before: current,
         committed: Some(committed),
         verdicts,
         dry: false,
-    })
+    }))
 }
 
 /// Hash-domain file bytes for the referential check — list via
@@ -3761,44 +3886,11 @@ pub(crate) fn referential_files(
 /// per key). Self-edges are excluded: a record cannot hold itself alive.
 fn inbound_referrers(target: &str, files: fs::DomainFiles) -> Vec<Referrer> {
     let (index, docs, _unserved) = fs::build_corpus(files);
-    let mut counts: BTreeMap<(String, ReferrerKind, Option<String>), u64> = BTreeMap::new();
-
-    for b in query::backlinks(&index, &docs, target) {
-        if b.path == target {
-            continue;
-        }
-        let kind = match b.kind {
-            query::BacklinkKind::Wikilink => ReferrerKind::Wikilink,
-            query::BacklinkKind::Embed => ReferrerKind::Embed,
-        };
-        *counts.entry((b.path, kind, None)).or_insert(0) += 1;
+    let mut counts = ReferrerCounts::new();
+    for (src, doc) in &docs {
+        add_doc_referrers(&index, src, doc, target, &mut counts);
     }
-
-    for src in query::lock_pin_referrers(&index, &docs, target) {
-        if src == target {
-            continue;
-        }
-        *counts.entry((src, ReferrerKind::Pin, None)).or_insert(0) += 1;
-    }
-
-    for (src, key) in query::frontmatter_referrers(&index, &docs, target) {
-        if src == target {
-            continue;
-        }
-        *counts
-            .entry((src, ReferrerKind::Frontmatter, Some(key)))
-            .or_insert(0) += 1;
-    }
-
-    counts
-        .into_iter()
-        .map(|((path, kind, key), count)| Referrer {
-            path,
-            kind,
-            key,
-            count,
-        })
-        .collect()
+    into_referrers(counts)
 }
 
 /// The `remove_refused` refusal (§ A.3): the record still has inbound
@@ -4038,7 +4130,7 @@ pub fn lock_write_with_cache(
     } else {
         fs::replace_file(root, fs_path, &after_doc).map_err(|e| io_to_wire(&e))?;
     }
-    let root_after = apply_written_overlays(&door.cache, &[(&args.path.0, after_doc.raw())])?;
+    let root_after = overlay_written(&door.cache, &[(&args.path.0, after_doc.raw())])?;
 
     let files = model::delta::file_delta(Some(&before_doc), Some(after_doc.document()))
         .map(|fd| vec![wire_map::project_file_delta(&args.path.0, &fd)])
@@ -5572,7 +5664,7 @@ pub(crate) fn acquire_write_lock(
 /// WHICH tree a path is joined onto: a `root:`-bearing spelling at a write door
 /// is an address, never a corpus path, and is refused rather than creating a
 /// document no address can name (§4.2, D11).
-pub(crate) fn path_confined(root: &fs::WorkspaceRoot, path: &Path) -> Result<(), Box<ErrorBody>> {
+pub fn path_confined(root: &fs::WorkspaceRoot, path: &Path) -> Result<(), Box<ErrorBody>> {
     if !addr::confined(&path.0) {
         let mut e = ErrorBody::new(ErrorCode::BadPath);
         e.path = Some(path.clone());
@@ -8210,22 +8302,17 @@ pub fn commit_batch(
     )
     .map_err(CommitError::Io)?;
 
-    // Overlay from the engine's own bytes — never a post-apply reload — in one
-    // memo lock hold.
-    let composed_receipt = req.receipt.as_ref().map(|(rp, append)| {
-        (
-            rp.as_str(),
-            compose_receipt(before_receipt.as_ref(), append),
-        )
-    });
-    let mut written_overlays: Vec<(&str, &str)> =
-        Vec::with_capacity(1 + usize::from(composed_receipt.is_some()));
-    written_overlays.push((req.content_path.as_str(), candidate.raw()));
-    let after_receipt = composed_receipt.as_ref().map(|(rp, composed)| {
-        written_overlays.push((rp, composed.as_str()));
-        build_doc(&Path((*rp).to_owned()), composed)
-    });
-    let root_after = apply_written_overlays(cache, &written_overlays).map_err(CommitError::Env)?;
+    // Overlay from the engine's own bytes — never a post-apply reload.
+    let receipt_state = req
+        .receipt
+        .as_ref()
+        .map(|(rp, append)| (rp, compose_receipt(before_receipt.as_ref(), append)));
+    let mut written = vec![(req.content_path.as_str(), candidate.raw())];
+    if let Some((rp, composed)) = &receipt_state {
+        written.push((rp, composed));
+    }
+    let root_after = overlay_written(cache, &written).map_err(CommitError::Env)?;
+    let after_receipt = receipt_state.map(|(rp, composed)| build_doc(&Path(rp.clone()), &composed));
 
     // Change facts → wire projection, in §7.1 print order: content file first,
     // then the receipt file, then a promotion's own row.

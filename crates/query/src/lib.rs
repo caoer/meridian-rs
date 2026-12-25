@@ -202,6 +202,47 @@ pub fn file_links(
     entry
 }
 
+/// Ambient `meridian-lock` pin edges in one document `doc` at `src` resolving
+/// to `target`. Shared by [`lock_pin_referrers`] and the daemon's resident
+/// `remove` door so corpus-wide and per-candidate checks cannot diverge.
+#[must_use]
+pub fn lock_pin_referrers_in_doc(
+    index: &CorpusIndex,
+    src: &str,
+    doc: &Document,
+    target: &str,
+) -> usize {
+    let Ok(Some(found)) = lock::find(doc) else {
+        return 0;
+    };
+    let mut count = 0;
+    for pin in &found.lock.pins {
+        let declared = format!("{}.md", pin.object);
+        if index.resolve_linkpath(&declared, src).as_deref() == Some(target) {
+            count += 1;
+        }
+    }
+    count
+}
+
+/// Inline ambient referrer Bloom filter for one document: combines
+/// [`model::catalog::ambient_link_bloom`] (body wikilinks/embeds and keyed
+/// frontmatter wikilinks) with every ambient `meridian-lock` pin target
+/// (`<object>.md`) parsed by [`lock::find`], so resident `remove` candidate
+/// filtering covers all four referrer planes with 0% false negatives and no
+/// unconditional `lock_holders()` body hydration.
+#[must_use]
+pub fn ambient_referrer_bloom(doc: &Document) -> model::catalog::LinkBloom {
+    let mut bloom = model::catalog::ambient_link_bloom(doc);
+    if let Ok(Some(found)) = lock::find(doc) {
+        for pin in &found.lock.pins {
+            let declared = format!("{}.md", pin.object);
+            bloom.insert_linkpath(&declared);
+        }
+    }
+    bloom
+}
+
 /// Every ambient `meridian-lock` pin edge in the corpus landing on `target`
 /// (a corpus path): one row per edge, the pinning file's path, in path order —
 /// the walk plane's Down predicate at corpus grain, homed here because
@@ -217,20 +258,33 @@ pub fn file_links(
 /// is the consumer's semantics.
 #[must_use]
 pub fn lock_pin_referrers(index: &CorpusIndex, docs: &model::Docs, target: &str) -> Vec<String> {
-    let corpus = RootedCorpus::ambient(docs);
     let mut out = Vec::new();
     for (src, doc) in docs {
-        let Ok(Some(found)) = lock::find(doc) else {
+        for _ in 0..lock_pin_referrers_in_doc(index, src, doc, target) {
+            out.push(src.clone());
+        }
+    }
+    out
+}
+
+/// Frontmatter wikilink keys in one document `doc` at `src` resolving to
+/// `target`. Shared by [`frontmatter_referrers`] and the daemon's resident
+/// `remove` door.
+#[must_use]
+pub fn frontmatter_referrers_in_doc(
+    index: &CorpusIndex,
+    src: &str,
+    doc: &Document,
+    target: &str,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for link in model::frontmatter_wikilinks(doc) {
+        let Some(key) = link.key else { continue };
+        if addr::head_carries_root_separator(&link.target) {
             continue;
-        };
-        for pin in &found.lock.pins {
-            let declared = format!("{}.md", pin.object);
-            if matches!(
-                resolve_edge(index, src, &declared, &corpus, None),
-                RefResolution::Ambient(dest) if dest == target
-            ) {
-                out.push(src.clone());
-            }
+        }
+        if index.resolve_linkpath(&link.target, src).as_deref() == Some(target) {
+            out.push(key);
         }
     }
     out
@@ -250,17 +304,38 @@ pub fn frontmatter_referrers(
 ) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for (src, doc) in docs {
-        for link in model::frontmatter_wikilinks(doc) {
-            let Some(key) = link.key else { continue };
-            if addr::head_carries_root_separator(&link.target) {
-                continue;
-            }
-            if index.resolve_linkpath(&link.target, src).as_deref() == Some(target) {
-                out.push((src.clone(), key));
-            }
+        for key in frontmatter_referrers_in_doc(index, src, doc, target) {
+            out.push((src.clone(), key));
         }
     }
     out
+}
+
+/// Ambient wikilink/embed backlinks in one document `doc` at `source` resolving
+/// to `target`, in span order. Shared with [`backlinks`].
+#[must_use]
+pub fn backlinks_in_doc(
+    index: &CorpusIndex,
+    source: &str,
+    doc: &Document,
+    target: &str,
+) -> Vec<Backlink> {
+    link_nodes(doc)
+        .into_iter()
+        .filter(|(linkpath, _, _)| {
+            let dest = if linkpath.is_empty() {
+                Some(source.to_owned())
+            } else {
+                index.resolve_linkpath(linkpath, source)
+            };
+            dest.as_deref() == Some(target)
+        })
+        .map(|(_, span, kind)| Backlink {
+            path: source.to_owned(),
+            span,
+            kind,
+        })
+        .collect()
 }
 
 /// Find-references: every wikilink/embed in the corpus resolving to `target`
@@ -814,6 +889,63 @@ mod tests {
         assert!(
             !backlink_news.iter().any(|n| n.contains("^abc")),
             "the ^block-id link is never a rename edit: {backlink_news:?}"
+        );
+    }
+
+    #[test]
+    fn ambient_referrer_bloom_indexes_wikilinks_frontmatter_and_ambient_lock_pins() {
+        let mut l = lock::Lock::new();
+        l.upsert_pin(lock::PinEntry::new(
+            "area/target-note",
+            "rev1",
+            lock::Selector::Path(Vec::new()),
+            "b3:0000",
+        ));
+        l.upsert_pin(lock::PinEntry::new(
+            "sessions:remote-only",
+            "rev2",
+            lock::Selector::Path(Vec::new()),
+            "b3:0000",
+        ));
+        let raw = format!(
+            "---\nowner: \"[[FmTarget]]\"\n---\n# Page\nSee [[BodyLink]] and ![[Sub/EmbedNote]].\n\n{}\n",
+            lock::render(&l)
+        );
+        let doc = model::build(raw.clone(), syntax::parse(&raw));
+        let bloom = ambient_referrer_bloom(&doc);
+        for key in [
+            "fmtarget",
+            "bodylink",
+            "sub/embednote",
+            "embednote",
+            "area/target-note",
+            "target-note",
+        ] {
+            let masks = model::catalog::LinkBloom::masks_for_keys([key]);
+            assert!(
+                bloom.might_contain_any(&masks),
+                "ambient_referrer_bloom must match key {key}"
+            );
+        }
+        // Rooted `sessions:remote-only` pin is cross-root and skipped.
+        let rooted_only = format!(
+            "# Rooted\n\n{}\n",
+            lock::render(&{
+                let mut rl = lock::Lock::new();
+                rl.upsert_pin(lock::PinEntry::new(
+                    "sessions:remote-only",
+                    "rev2",
+                    lock::Selector::Path(Vec::new()),
+                    "b3:0000",
+                ));
+                rl
+            })
+        );
+        let rooted_doc = model::build(rooted_only.clone(), syntax::parse(&rooted_only));
+        assert_eq!(
+            ambient_referrer_bloom(&rooted_doc),
+            model::catalog::LinkBloom::default(),
+            "cross-root pins must not enter ambient bloom"
         );
     }
 }

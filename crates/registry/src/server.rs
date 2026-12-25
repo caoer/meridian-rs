@@ -120,15 +120,7 @@ pub(crate) const SLOW_OP_LOG: Duration = Duration::from_secs(5);
 pub(crate) struct SlowOpMeta<'a> {
     pub(crate) peer_pid: Option<u32>,
     pub(crate) query_hash: Option<&'a str>,
-}
-
-pub(crate) fn log_slow_op(
-    op: &str,
-    elapsed: Duration,
-    attached: Option<&Path>,
-    ledger: &timing::op::Ledger,
-) {
-    log_slow_op_with_meta(op, elapsed, attached, ledger, SlowOpMeta::default());
+    pub(crate) actor: Option<&'a str>,
 }
 
 pub(crate) fn log_slow_op_with_meta(
@@ -195,6 +187,16 @@ fn slow_op_line(
     }
     if let Some(hash) = meta.query_hash {
         let _ = write!(attrs, " query_hash={hash}");
+    }
+    if let Some(actor) = meta.actor {
+        attrs.push_str(" actor=");
+        for c in actor.chars() {
+            if c.is_ascii_graphic() {
+                attrs.push(c);
+            } else {
+                let _ = write!(attrs, "\\u{{{:x}}}", c as u32);
+            }
+        }
     }
     Some(format!(
         "registry: slow op {op} duration_us={duration_us} started_unix_ms={started_unix_ms} \
@@ -2998,7 +3000,13 @@ fn handle_line(
             if *rev == Rev::V3 {
                 wire_serve::rev::rename_request(&mut obj);
             }
-            crate::script_op::serve_line(registry, attached.as_deref(), &obj, *rev)
+            crate::script_op::serve_line_with_peer(
+                registry,
+                attached.as_deref(),
+                &obj,
+                *rev,
+                peer.and_then(peer_pid),
+            )
         }
         // § A.8 page-task execution: routed here for the same reason as
         // `script` — its SUCCESS body embeds the run plane's own report
@@ -3007,7 +3015,13 @@ fn handle_line(
             if *rev == Rev::V3 {
                 wire_serve::rev::rename_request(&mut obj);
             }
-            crate::run_op::serve_line(registry, attached.as_deref(), &obj, *rev)
+            crate::run_op::serve_line_with_peer(
+                registry,
+                attached.as_deref(),
+                &obj,
+                *rev,
+                peer.and_then(peer_pid),
+            )
         }
         _ => {
             // v3: re-key to v2 form for the strict decoder. v2 spelling / v2
@@ -3291,6 +3305,10 @@ fn serve_wire(
                 _ => None,
             };
             let client_pid = peer.and_then(peer_pid);
+            let actor = obj
+                .get("actor")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
             let ledger = timing::op::begin();
             let started = Instant::now();
             let body = dispatch_read(registry, attached, armed, id, op, rev == Rev::V3, peer);
@@ -3304,6 +3322,7 @@ fn serve_wire(
                 SlowOpMeta {
                     peer_pid: client_pid,
                     query_hash: sql_hash.as_deref(),
+                    actor,
                 },
             );
             (body, Some(duration_us))
@@ -3606,7 +3625,6 @@ fn dispatch_read(
             if_root,
             dry,
         } if v3 => {
-            let ws_root = fs::WorkspaceRoot(ws.to_path_buf());
             let args = wire_serve::write::RemoveArgs {
                 id,
                 path: path.clone(),
@@ -3616,24 +3634,7 @@ fn dispatch_read(
                 if_root,
                 dry: dry.unwrap_or(false),
             };
-            // Death is a root advance — owes the chain a seq. Sink records
-            // inside the flock (`SeqSink::committed`) — see `Op::Splice`.
-            let ring = registry.ring(ws);
-            let cache = write_door_memo(registry, ws)?;
-            let plane = crate::ring::DoorPlane::new(registry, &ws_root, &ring, &cache);
-            let observe = || plane.chain_head();
-            let out = wire_serve::write::remove_with_cache(
-                &ws_root,
-                Some(&plane),
-                &args,
-                &[],
-                Some(wire_serve::write::ResidentDoor {
-                    cache: &cache,
-                    observe: &observe,
-                    sql_world: None,
-                }),
-            )?;
-            Ok(wire_serve::write::remove_response(path, &out))
+            crate::remove_op::serve(registry, ws, &args)
         }
         // I4 def-conformance — v3-only, warm-engine doc, read-only.
         Op::CheckWrite {
@@ -3882,7 +3883,7 @@ fn composed_read_warm(
 ///
 /// Reads keep the unbounded borrow. A read that parks costs latency only —
 /// nothing was committed either way, so there is no ambiguity to remove.
-fn write_door_memo(
+pub(crate) fn write_door_memo(
     registry: &Registry,
     ws: &Path,
 ) -> Result<Arc<std::sync::Mutex<fs::DomainCache>>, Box<ErrorBody>> {
@@ -4131,7 +4132,7 @@ pub(crate) fn cold_gate_wire(registry: &Registry, ws: &Path) -> Result<(), Box<E
     }
 }
 
-fn warm_err_to_wire(e: &io::Error) -> Box<ErrorBody> {
+pub(crate) fn warm_err_to_wire(e: &io::Error) -> Box<ErrorBody> {
     if e.kind() == io::ErrorKind::WouldBlock {
         let mut err = ErrorBody::new(ErrorCode::WorkspaceBusy);
         err.message = Some(e.to_string());
@@ -7521,5 +7522,63 @@ mod read_during_batch_apply_tests {
             "folder-scope mint must still run the whole-tree currency pass: {line}"
         );
         server.shutdown();
+    }
+
+    #[test]
+    fn slow_op_line_includes_actor_and_escapes_non_graphic_chars() {
+        use super::{SLOW_OP_LOG, SlowOpMeta, slow_op_line};
+        use std::time::UNIX_EPOCH;
+
+        let ledger = timing::op::begin();
+        let line_with_actor = slow_op_line(
+            "remove",
+            SLOW_OP_LOG,
+            Some(Path::new("/ws")),
+            &ledger,
+            SlowOpMeta {
+                peer_pid: Some(42),
+                query_hash: None,
+                actor: Some("agent:76b25662"),
+            },
+            UNIX_EPOCH + Duration::from_secs(100),
+        )
+        .expect("at threshold prints slow-op line");
+        assert!(
+            line_with_actor.contains(" peer_pid=42 actor=agent:76b25662 phases_us["),
+            "expected actor attribution in slow-op line: {line_with_actor}"
+        );
+
+        let line_without_actor = slow_op_line(
+            "read",
+            SLOW_OP_LOG,
+            Some(Path::new("/ws")),
+            &ledger,
+            SlowOpMeta::default(),
+            UNIX_EPOCH + Duration::from_secs(100),
+        )
+        .expect("at threshold prints slow-op line");
+        assert!(
+            !line_without_actor.contains(" actor="),
+            "absent actor must omit actor= field: {line_without_actor}"
+        );
+
+        let line_escaped = slow_op_line(
+            "splice",
+            SLOW_OP_LOG,
+            Some(Path::new("/ws")),
+            &ledger,
+            SlowOpMeta {
+                peer_pid: None,
+                query_hash: None,
+                actor: Some("a b\nc"),
+            },
+            UNIX_EPOCH + Duration::from_secs(100),
+        )
+        .expect("at threshold prints slow-op line");
+        assert!(
+            line_escaped.contains(" actor=a\\u{20}b\\u{a}c phases_us[")
+                && !line_escaped.contains('\n'),
+            "non-graphic actor chars must be escaped onto one line: {line_escaped}"
+        );
     }
 }

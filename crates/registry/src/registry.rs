@@ -4556,7 +4556,7 @@ impl Registry {
         let Some(snapshot) = snapshot else {
             return Ok(0);
         };
-        if !fs::domain::Domain::load(&root).is_ok_and(|d| &d == snapshot.domain()) {
+        if !fs::domain::Scope::load(&root).is_ok_and(|scope| scope == *snapshot.scope()) {
             feed.rescan(feed::RescanCause::VouchFailure);
             return Ok(0);
         }
@@ -4571,11 +4571,33 @@ impl Registry {
     /// live and reports nothing pending after take-and-apply, the memo's
     /// guard currency is trusted, and the memo's cached served fold equals
     /// `at` — all O(1): no cookie, no walk, no stat, no fold. `true` licenses
-    /// SKIPPING work that is pure latency (the G11 prewarm sweep, the §4.7
-    /// detect pre-check); it is never what a served answer is stamped with.
+    /// SKIPPING work that is pure latency (the G11 prewarm sweep; the §4.7
+    /// detect pre-check asks [`Self::vouched_quiet_under`]); it is never what a served answer is stamped with.
     /// `false` is not a fact about the corpus — it only means "do the real
     /// pass".
     pub(crate) fn vouched_quiet(&self, workspace: &Path, at: &model::MerkleRoot) -> bool {
+        self.vouched_where(workspace, |memo| memo.served_cached() == Some(at))
+    }
+
+    /// [`Self::vouched_quiet`] for the detect pre-check: a config can move
+    /// the scope and no leaf, so the memo must also stand on the scope the
+    /// watch's baseline was taken under.
+    pub(crate) fn vouched_quiet_under(
+        &self,
+        workspace: &Path,
+        at: &model::MerkleRoot,
+        scope: &fs::domain::Scope,
+    ) -> bool {
+        self.vouched_where(workspace, |memo| {
+            memo.served_cached() == Some(at) && memo.overlay_scope().is_ok_and(|seen| seen == scope)
+        })
+    }
+
+    fn vouched_where(
+        &self,
+        workspace: &Path,
+        stands: impl FnOnce(&fs::DomainCache) -> bool,
+    ) -> bool {
         {
             let feeds = self.feeds.lock().unwrap_or_else(PoisonError::into_inner);
             if !matches!(feeds.get(workspace), Some(FeedSlot::Live(_))) {
@@ -4586,7 +4608,7 @@ impl Registry {
         let memo = fs::lock_memo(&cache);
         matches!(applied, None | Some(feed::Applied::Members(0)))
             && matches!(memo.guard_currency(), fs::stable::GuardCurrency::Trusted)
-            && memo.served_cached() == Some(at)
+            && stands(&memo)
     }
 
     /// The read plane's named-document check (merkle-spec §6.7): where the
@@ -4631,6 +4653,20 @@ impl Registry {
         #[cfg(not(test))]
         let platform = feed::STREAM_ORDERED;
         platform || feed.is_some_and(feed::WorkspaceFeed::on_helper)
+    }
+
+    /// Whether `workspace` currently has a live event feed whose delivery
+    /// stream is ordered (`inotify` or FSEvents helper), so
+    /// [`Self::door_observation_vouched`] can vouch without a disk sweep.
+    pub(crate) fn has_ordered_live_feed(&self, workspace: &Path) -> bool {
+        let feed = {
+            let feeds = self.feeds.lock().unwrap_or_else(PoisonError::into_inner);
+            match feeds.get(workspace) {
+                Some(FeedSlot::Live(feed)) => Some(Arc::clone(feed)),
+                _ => None,
+            }
+        };
+        feed.is_some() && self.stream_ordered(feed.as_deref())
     }
 
     /// The write door's §6.1 door-entry observation, made inside the door's
