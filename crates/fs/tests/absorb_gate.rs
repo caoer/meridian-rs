@@ -206,8 +206,7 @@ fn rebuild_stamp_rides_input_equality() {
     assert_eq!(update.root, survivor_snapshot, "None: the flat fold serves");
 }
 
-/// Carry by reference: the incremental pass clones pointers for unmoved
-/// members and allocates only movers — `Arc::ptr_eq` is the no-clone proof.
+/// An unmoved member retains its document, even on a detached page.
 #[test]
 fn rebuild_carries_unmoved_documents_by_pointer() {
     let (_dir, root) = workspace();
@@ -270,6 +269,17 @@ fn leaf_delta_names_exactly_the_movers() {
         fresh.len(),
         "everything is added against an empty prior"
     );
+}
+
+// Compare addresses of the slots themselves. Cloning every Arc into fresh
+// pages would keep the document pointers but move every slot.
+fn shares_page<K: Ord, V>(
+    prior: &model::GenerationMap<K, V>,
+    next: &model::GenerationMap<K, V>,
+) -> bool {
+    prior
+        .iter()
+        .any(|(key, slot)| next.get(key).is_some_and(|new| std::ptr::eq(slot, new)))
 }
 
 /// The incremental pass costs the change in the name index too: a content
@@ -336,6 +346,8 @@ fn the_name_index_is_patched_for_movers_only() {
             update.indexed, indexed,
             "{rel}: documents entered the index"
         );
+        assert!(shares_page(&docs, &update.docs), "{rel}: doc pages");
+        assert!(shares_page(&leaves, &update.leaves), "{rel}: leaf pages");
         if indexed == 0 && bytes.is_some() {
             assert!(
                 Arc::ptr_eq(&update.index, &index),

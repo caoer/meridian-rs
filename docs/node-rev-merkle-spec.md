@@ -1296,7 +1296,7 @@ learns again.
 **The report's door.** The controller's report leaves the process through
 the daemon's `residency` admin request, beside `ping` and `list` on the same
 socket: `{"op":"residency"}` answers
-`{"status":"residency","report":R,"sql_escalations":S}`. `R`
+`{"status":"residency","report":R,"sql_escalations":S,"watchers":W}`. `R`
 is `null` for a daemon with no host, else the report's fields as whole
 numbers of bytes or counts — `limit`, `body_cap` (`0` when disabled; omitted
 by older daemons, read as `0`), `floor`, `raw`, `bodies`, `reserved`,
@@ -1306,10 +1306,22 @@ boolean `transient`. `S` is the SQL appends' escalation counters since
 the daemon started (the SQL memory policy above), with a host or without
 one, `null` where the policy does not apply: `steps`, `largest` (bytes),
 `last_unix_secs` (`null` before the first step) and `refused`; a client
-reads an answer without the key as `null`. It reads the controller and
-those counters alone, never the registry map, so it answers beside a build
-or a sweep. `mrd status --residency` prints it, `S` with or without a
-report (`docs/status.md`, the residency line).
+reads an answer without the key as `null`. `W` is the per-workspace kernel
+file watcher table (sorted by canonical `workspace` path; `[]` before any
+workspace has entered cold; a client reads an answer without the key as
+`null`): each entry carries `workspace` (canonical path), `state`
+(`"running"` when the workspace holds a live event feed, or `"degraded"`
+when watcher start failed and the workspace is serving on the no-feed floor
+with its memo dropped on idle reap), `watches` (live kernel watch descriptor
+count on Linux/Android inotify when `"running"`, read lock-free via an
+atomic counter; `null` off inotify or when `"degraded"`), and `cause` (the
+formatted start error when `"degraded"`, else `null`). A `"degraded"` slot
+is sticky until the workspace is unregistered, evicted by budget, or the
+daemon is replaced (`mrd daemon --successor` or restart). The request reads
+the controller, the escalation counters, and the feeds map (with no watcher
+IPC and never the registry map, engines, or domain caches), so it answers
+beside a build or a sweep. `mrd status --residency` prints `R`, `S` (with
+or without a report), and `W` (`docs/status.md`, the residency line).
 
 The ledger retains a selected body's full charge throughout retirement,
 including the interval where the local slot already appears cold. Only after
@@ -2018,8 +2030,16 @@ including its key order and old candidate lists.
 Releasing a superseded generation frees only pages and members with no
 remaining owner. The host census (§6.4) visits each shared page once,
 including the capacity of its row or child vector and the owned keys.
+The separate map of unserved members (non-UTF-8 contents) is copied in
+full when the pass starts.
 
-The one-member measurement (`fs/tests/warm_generation.rs`) starts with
+Collecting a sorted stream of digests builds leaf pages in order, then
+packs their parents from the bottom up. Each level distributes its final
+short page across the last two siblings so future edits see the same
+occupancy bounds as incremental builds. Collection takes linear work on
+the memo's ordered input. Equal keys retain the first key and last value.
+
+The one-member measurement (`crates/fs/tests/warm_generation.rs`) starts with
 325,609 members and a prepared mover and root. It measures the incremental
 pass and release separately, for a content edit and a change of alias.
 The memo's search for movers and the host's heap census are outside this

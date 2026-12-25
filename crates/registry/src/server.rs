@@ -382,7 +382,7 @@ impl Config {
         if let Some(raw) = std::env::var_os(IDLE_EXIT_ENV) {
             config.idle_exit = cap_idle_exit(
                 parse_idle_exit(&raw)?,
-                is_default_cache_root(&config.cache_root),
+                cache::is_live_root(&config.cache_root),
             );
         }
         if let Some(raw) = std::env::var_os(MAX_RESIDENT_BYTES_ENV) {
@@ -506,9 +506,9 @@ fn parse_drain_cold_builds(raw: &std::ffi::OsStr) -> io::Result<Duration> {
 /// exit-and-respawn cycle costs far more than the residency it reclaims.
 /// Such a manager raises the horizon and owns the daemon's death itself.
 ///
-/// The raised horizon belongs to the DEFAULT cache root alone
-/// (`$HOME/.cache/meridian`) — the managed fleet daemon's. Under any other
-/// cache root (a test lane's or a fixture's private `XDG_CACHE_HOME`) nobody
+/// The raised horizon belongs to the account's live cache root alone
+/// ([`cache::is_live_root`]) — the managed fleet daemon's. Under any other
+/// cache root (a private `XDG_CACHE_HOME`, a moved `HOME`) nobody
 /// manages the daemon, and an inherited long horizon kept such daemons on a
 /// host for days at GiB RSS; there a value above [`DEFAULT_IDLE_EXIT`], `0`
 /// included, is capped at the default, and a shorter one still wins
@@ -526,19 +526,6 @@ fn cap_idle_exit(parsed: Option<Duration>, default_root: bool) -> Option<Duratio
         Some(horizon) if horizon <= DEFAULT_IDLE_EXIT => Some(horizon),
         _ => Some(DEFAULT_IDLE_EXIT),
     }
-}
-
-/// Whether `cache_root` is the default cache root, `$HOME/.cache/meridian`
-/// ([`cache::cache_root`] with `XDG_CACHE_HOME` unset), compared by canonical
-/// path so a symlinked home or an explicit `XDG_CACHE_HOME=$HOME/.cache`
-/// reads as the default. No `HOME` means no default root.
-fn is_default_cache_root(cache_root: &Path) -> bool {
-    let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) else {
-        return false;
-    };
-    let default = PathBuf::from(home).join(".cache").join("meridian");
-    let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    canonical(cache_root) == canonical(&default)
 }
 
 /// Parse [`IDLE_EXIT_ENV`]'s value as whole seconds; `0` is the documented
@@ -1783,6 +1770,13 @@ impl RunningServer {
             drain_cold_builds: config.drain_cold_builds,
             succession,
         })
+    }
+
+    /// Test-only: force the next cold-entry watcher start for `workspace` to
+    /// fail with `cause`.
+    #[cfg(feature = "test-support")]
+    pub fn fail_next_watcher_start(&self, workspace: &Path, cause: impl Into<String>) {
+        self.registry.fail_next_watcher_start(workspace, cause);
     }
 
     /// The bound socket path.
@@ -3097,6 +3091,7 @@ fn dispatch_admin(registry: &Registry, request: Request) -> Response {
             sql_escalations: registry
                 .sql_escalation()
                 .map(crate::residency::SqlEscalation::counters),
+            watchers: Some(registry.watcher_statuses()),
         },
         Request::Trim => Response::Trimmed {
             report: registry.trim_memory(),
@@ -5446,23 +5441,6 @@ mod socket_placement_tests {
         assert_eq!(cap_idle_exit(shorter, false), shorter);
     }
 
-    /// The default cache root is `$HOME/.cache/meridian` by canonical path; a
-    /// private `XDG_CACHE_HOME` root is not.
-    #[test]
-    fn the_default_cache_root_is_home_cache_meridian() {
-        use super::is_default_cache_root;
-
-        let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) else {
-            return;
-        };
-        let default = std::path::PathBuf::from(home)
-            .join(".cache")
-            .join("meridian");
-        assert!(is_default_cache_root(&default));
-        let private = tempfile::tempdir().unwrap();
-        assert!(!is_default_cache_root(&private.path().join("meridian")));
-    }
-
     /// The resident-budget knob: `0` is the documented unbounded spelling,
     /// a whole number of estimated resident bytes is the budget, and
     /// anything else REFUSES — never falls back to the default it was set
@@ -5889,8 +5867,7 @@ mod residency_activation_tests {
         cfg.residency_host_bytes = 32 << 30;
         let server = RunningServer::start(cfg).unwrap();
         let client = crate::Client::new(server.socket_path().to_path_buf());
-        let (report, _) = client.residency().unwrap();
-        let report = report.expect("host report");
+        let report = client.residency().unwrap().report.expect("host report");
         assert_eq!(report.limit, 32 << 30);
         assert_eq!(report.body_cap, 2 << 30);
         server.shutdown();
@@ -5902,8 +5879,7 @@ mod residency_activation_tests {
         cfg.residency_body_cap_bytes = Some(512 << 20);
         let server = RunningServer::start(cfg).unwrap();
         let client = crate::Client::new(server.socket_path().to_path_buf());
-        let (report, _) = client.residency().unwrap();
-        let report = report.expect("host report");
+        let report = client.residency().unwrap().report.expect("host report");
         assert_eq!(report.limit, 32 << 30);
         assert_eq!(report.body_cap, 512 << 20);
         server.shutdown();
@@ -5915,8 +5891,7 @@ mod residency_activation_tests {
         cfg.residency_body_cap_bytes = Some(0);
         let server = RunningServer::start(cfg).unwrap();
         let client = crate::Client::new(server.socket_path().to_path_buf());
-        let (report, _) = client.residency().unwrap();
-        let report = report.expect("host report");
+        let report = client.residency().unwrap().report.expect("host report");
         assert_eq!(report.limit, 32 << 30);
         assert_eq!(report.body_cap, 0);
         server.shutdown();
@@ -5964,15 +5939,15 @@ mod residency_activation_tests {
         let member = controller.retain(Arc::new(store.retain(raw.as_bytes()).unwrap()));
         drop(member.pin(Access::Read, 1).unwrap());
 
-        let (report, escalations) = client.residency().unwrap();
-        let report = report.expect("a host's report");
+        let reading = client.residency().unwrap();
+        let report = reading.report.expect("a host's report");
         assert_eq!(
             report.peak_overruns, 1,
             "the door answers the host's report: {report:?}"
         );
         assert_eq!(report, controller.report());
         assert_eq!(
-            escalations, None,
+            reading.sql_escalations, None,
             "a host that enforces no limit escalates nothing"
         );
         server.shutdown();
@@ -5995,10 +5970,10 @@ mod residency_activation_tests {
         )));
         let server = RunningServer::start(config).unwrap();
         let client = crate::Client::new(server.socket_path().to_path_buf());
-        let (report, escalations) = client.residency().unwrap();
-        assert!(report.is_some(), "a host's report");
+        let reading = client.residency().unwrap();
+        assert!(reading.report.is_some(), "a host's report");
         assert_eq!(
-            escalations,
+            reading.sql_escalations,
             Some(SqlEscalations::default()),
             "the counters of a host with a limit, none taken yet"
         );
@@ -6010,23 +5985,143 @@ mod residency_activation_tests {
     /// memory (merkle-spec §6.4, rv-m380).
     #[test]
     fn the_residency_door_answers_the_escalation_counters_without_a_host() {
-        use crate::residency::SqlEscalations;
+        use crate::residency::{Reading, SqlEscalations};
 
         let tmp = TempDir::new().unwrap();
         let server = RunningServer::start(config(&tmp)).unwrap();
         let client = crate::Client::new(server.socket_path().to_path_buf());
         assert_eq!(
             client.residency().unwrap(),
-            (None, Some(SqlEscalations::default()))
+            Reading {
+                report: None,
+                sql_escalations: Some(SqlEscalations::default()),
+                watchers: Some(Vec::new()),
+            }
         );
         let line = serde_json::to_string(&crate::Response::Residency {
             report: None,
             sql_escalations: None,
+            watchers: None,
         })
         .unwrap();
         assert_eq!(
             line,
-            r#"{"status":"residency","report":null,"sql_escalations":null}"#
+            r#"{"status":"residency","report":null,"sql_escalations":null,"watchers":null}"#
+        );
+        server.shutdown();
+    }
+
+    /// The `residency` admin door reports every warmed workspace's kernel
+    /// watcher state: `running` with its live watch count on Linux/Android
+    /// inotify, and `degraded` with its formatted start error when watcher
+    /// start fails.
+    #[test]
+    fn the_residency_door_reports_running_and_degraded_watchers() {
+        use crate::protocol::{WatcherState, WatcherStatus};
+
+        let tmp = TempDir::new().unwrap();
+        let healthy = tmp.path().join("healthy");
+        std::fs::create_dir_all(healthy.join("notes/sub")).unwrap();
+        std::fs::write(healthy.join("notes/sub/a.md"), "# A\n\nhello\n").unwrap();
+        let healthy = workspace::canonicalize(&healthy).unwrap();
+
+        let degraded = tmp.path().join("degraded");
+        std::fs::create_dir_all(&degraded).unwrap();
+        std::fs::write(degraded.join("b.md"), "# B\n\nworld\n").unwrap();
+        let degraded = workspace::canonicalize(&degraded).unwrap();
+
+        let server = RunningServer::start(config(&tmp)).unwrap();
+        let client = crate::Client::new(server.socket_path().to_path_buf());
+
+        // Before any workspace enters cold, watchers is an empty list.
+        assert_eq!(client.residency().unwrap().watchers, Some(Vec::new()));
+
+        // Warm the healthy workspace: watcher runs and reports its watch count.
+        client.register(&healthy).unwrap();
+        server.registry.warm_or_build(&healthy).unwrap();
+
+        // Force watcher start to fail on the second workspace (inotify limit shape).
+        client.register(&degraded).unwrap();
+        server
+            .registry
+            .fail_next_watcher_start(&degraded, "OS file watch limit reached.");
+        server.registry.warm_or_build(&degraded).unwrap();
+
+        let watchers = client
+            .residency()
+            .unwrap()
+            .watchers
+            .expect("daemon reports watcher table");
+        assert_eq!(watchers.len(), 2, "both workspaces reported: {watchers:?}");
+
+        let deg = watchers
+            .iter()
+            .find(|w| w.workspace == degraded)
+            .expect("degraded workspace row");
+        assert_eq!(
+            *deg,
+            WatcherStatus {
+                workspace: degraded.clone(),
+                state: WatcherState::Degraded,
+                watches: None,
+                cause: Some("OS file watch limit reached.".to_owned()),
+            }
+        );
+
+        let ok = watchers
+            .iter()
+            .find(|w| w.workspace == healthy)
+            .expect("healthy workspace row");
+        assert_eq!(ok.state, WatcherState::Running);
+        assert_eq!(ok.cause, None);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        assert!(
+            ok.watches.is_some_and(|n| n >= 3),
+            "inotify watches root + notes + notes/sub (+ cookies): {ok:?}"
+        );
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        assert_eq!(ok.watches, None);
+
+        // Unregistering the degraded workspace drops its sticky Failed slot so
+        // it leaves the table (and a later re-register can arm afresh).
+        assert!(client.unregister(&degraded).unwrap());
+        let after = client.residency().unwrap().watchers.unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].workspace, healthy);
+
+        server.shutdown();
+    }
+
+    /// A genuine OS-level `WorkspaceFeed::start` failure (a path whose parent
+    /// is a regular file, so neither `cookie_dir_ready` nor `notify::Watcher`
+    /// can create or watch it) lands in `FeedSlot::Failed(cause)` and surfaces
+    /// through the `residency` admin door without any test seam.
+    #[test]
+    fn real_watcher_start_failure_surfaces_cause_on_residency_door() {
+        use crate::protocol::WatcherState;
+
+        let tmp = TempDir::new().unwrap();
+        let blocker = tmp.path().join("not-a-dir");
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        let unwatchable = blocker.join("ws");
+
+        let server = RunningServer::start(config(&tmp)).unwrap();
+        let client = crate::Client::new(server.socket_path().to_path_buf());
+        let _ = server.registry.domain_cache(&unwatchable);
+
+        let watchers = client
+            .residency()
+            .unwrap()
+            .watchers
+            .expect("daemon reports watcher table");
+        assert_eq!(watchers.len(), 1, "{watchers:?}");
+        assert_eq!(watchers[0].workspace, unwatchable);
+        assert_eq!(watchers[0].state, WatcherState::Degraded);
+        assert_eq!(watchers[0].watches, None);
+        assert!(
+            watchers[0].cause.as_deref().is_some_and(|c| !c.is_empty()),
+            "real start error cause must be populated: {:?}",
+            watchers[0]
         );
         server.shutdown();
     }
@@ -6065,7 +6160,7 @@ mod residency_activation_tests {
         // Open an idle SQL store handle and release our local Arc.
         drop(server.registry.sql_store(&ws).unwrap());
         assert_eq!(server.registry.open_sql_workspaces().len(), 1);
-        let (before, _) = client.residency().unwrap();
+        let before = client.residency().unwrap().report;
         assert!(before.unwrap().bodies > 0, "body should be hot before trim");
 
         let report = client.trim().unwrap();
@@ -6075,7 +6170,7 @@ mod residency_activation_tests {
             server.registry.open_sql_workspaces().is_empty(),
             "idle sql store should no longer be open"
         );
-        let (after, _) = client.residency().unwrap();
+        let after = client.residency().unwrap().report;
         assert_eq!(after.unwrap().bodies, 0, "bodies must drop to 0 after trim");
 
         // Second trim is a no-op on bodies and SQL stores; registration remains.

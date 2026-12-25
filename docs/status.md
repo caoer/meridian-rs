@@ -467,9 +467,10 @@ mrd status [--cwd PATH] [--json]
  the lock planes ride the resident daemon,
  wire-contract § A.13)
 mrd status --residency [--json]
- only a running daemon's residency controller report:
- one request, never a spawn, no workspace resolved or
- built (see § The residency line)
+ only a running daemon's residency controller report
+ and kernel file watcher state: one request, never a
+ spawn, no workspace resolved or built (see § The
+ residency line)
 mrd sql [--fresh] [--rebuild] [--cwd PATH | --root NAME] [--json] [--] <QUERY>
  **operator face** — SQL over an in-process projection
  of the corpus, served from the drawer's `sql.duckdb`
@@ -1117,42 +1118,54 @@ CURRENT tree. `check` answers at-rest truth, writing nothing and minting no
 receipt. `status = freshness, check = validity`: this verb answers "what
 lies?".
 
-**Where the pin plane is read.** A `check` whose staged interval does not
-diverge from the worktree and in which no armed query fires — `--commit-gate`
-included — takes its pin rows from the resident daemon's `pins` door
-(`wire-contract.md` § A.13) and builds no corpus; the daemon re-observes the
-root on disk before it answers, so the rows are the current tree's. The gate
-may ride it because that observation never trusts a stat alone: a file whose
-mtime or ctime sits inside the racy window of the daemon's last look is
-re-read by bytes (`wire-contract.md` § A.13, Freshness). The
-anchoring questions are still asked of git by the CLI. A `check` in which an
-armed query fires, or whose staged interval diverges from the worktree,
-builds the corpus in its own process, as does any `check` on a workspace no
-daemon serves.
+**Where the pin and armed planes are read.** An unscoped `check` whose staged
+interval does not diverge from the worktree — `--commit-gate` and armed query
+checks included — takes its pin rows from the resident daemon's `pins` door
+(`wire-contract.md` § A.13) and runs any firing armed queries through the
+resident daemon's `sql` door (`wire-contract.md` § A.11, default entry-current
+lane), building no corpus in its own process; the daemon re-observes the root
+on disk before it answers, so both planes describe the current tree. The gate
+may ride `pins` because that observation never trusts a stat alone: a file
+whose mtime or ctime sits inside the racy window of the daemon's last look is
+re-read by bytes (`wire-contract.md` § A.13, Freshness). On the `sql` door,
+`check` verifies `_meridian_view.base_fold` is present (and fails closed if
+absent or if the daemon reports `base_complete: false`) and refuses any
+non-entry-current state word, so a failed base walk or lagging snapshot cannot
+produce a false pass. The anchoring questions are still asked of git by the
+CLI. An unscoped `check` whose staged interval diverges from the worktree, or
+any `check` on a workspace no daemon serves (or whose daemon lacks `sql` when
+armed queries fire), builds the corpus in its own process.
 
-**Path-scoped `--commit-gate -- PATH…` stays bounded.** When `--commit-gate`
-names one or more non-root workspace paths (`-- PATH…`), `check` never reads,
-parses, or walks the whole corpus or mounted corpora, and never enters the
-`.build` gate — whether a daemon is warm, warming, or absent. It reads only
-the holder markdown file(s) under `PATH…`, checks staged divergence only for
+**Path-scoped `mrd check [--staged] [--commit-gate] -- PATH…` stays bounded.**
+When `check` names one or more non-root workspace paths (`-- PATH…`), the pin
+plane never reads, parses, or walks the whole corpus or mounted corpora, and
+never enters the `.build` gate — whether a daemon is warm, warming, or absent.
+It reads only the holder markdown file(s) under `PATH…`, checks staged
+divergence only when `--staged` (or `--commit-gate`) is asked and only for
 those holders and their direct pin targets, parses only those holders and the
 direct target pages they pin (ambient and bound mounted roots), voices the
 enumerator-clause note for any declined out-of-domain holders under `PATH…`,
 and scopes both the pin findings and the git blob-anchoring questions to
 holders under `PATH…` (matching how `-- PATH…` scopes pin rows across every
-lane). When a holder's pin target is not at its exact workspace or mount path,
-`assess_scoped` checks `<rel>.md` and queries the git index
+lane). Without `--commit-gate`, any firing armed queries run through the
+resident daemon's `sql` door (§ A.11, entry-current) so whole-corpus rules and
+controls are judged truthfully without building a corpus in the CLI process;
+when no daemon serves the workspace (or it lacks `sql`), the check falls back
+to the in-process corpus build so corpus-wide rules never answer falsely from a
+partial tree. When a holder's pin target is not at its exact workspace or mount
+path, `assess_scoped` checks `<rel>.md` and queries the git index
 (`git ls-files -z` case-insensitive exact / whole-segment suffix) before
 falling back: subdir-qualified tails and case-folded targets load directly in
 bounded scope, and deleted path-qualified targets stay in the bounded lane and
 refuse `red target-missing` without walking the corpus. Only an unresolved bare
 spelling (which may name a frontmatter `aliases:` entry), an ambiguous match
 (>16 candidates), a non-git root, or `PATH…` expanding to more than 64 holders
-falls back to the standard daemon-or-in-process lane — and that fallback keeps
-the 60 s scoped wall-clock bound armed (never relaxing to unbounded) and names
-the fallback reason on stderr (`MRD_CHECK_TIMEOUT_SECS=0` disables the bound
-when requested). The unscoped commit fence (`mrd check --commit-gate` with no
-`-- PATH…`) stays whole-commit and is not bounded by this fast path.
+falls back to the standard daemon-or-in-process lane — and under
+`--commit-gate -- PATH…` that fallback keeps the 60 s scoped wall-clock bound
+armed (never relaxing to unbounded) and names the fallback reason on stderr
+(`MRD_CHECK_TIMEOUT_SECS=0` disables the bound when requested). The unscoped
+commit fence (`mrd check --commit-gate` with no `-- PATH…`) stays whole-commit
+and is not bounded by this fast path.
 On the anchoring plane, `HEAD:<path>` (`git ls-tree -r -z HEAD -- <paths>` when
 small), the path's own history across anchoring refs (`git log --all` minus
 annex refs, `--raw --no-abbrev -z -- <paths>`), and live-file blob hashing
@@ -1377,8 +1390,8 @@ Bare `status` sends the resident daemon one request, `pins`
 serves the workspace; the git questions those planes ask stay in the CLI.
 Resolving an unanchored tree may also ask a running daemon for a registered
 ancestor (§ The resolution ladder), as every verb does. `mrd status --residency` is a separate reading: it resolves
-no workspace, builds no corpus and prints only one line, the running daemon's
-residency controller report (`node-rev-merkle-spec.md` §6.4, the report's
+no workspace, builds no corpus and prints the running daemon's residency
+controller report and kernel file watcher state (`node-rev-merkle-spec.md` §6.4, the report's
 door), in bytes. The report is machine-wide, and the summary's corpus build and
 object scan take minutes on a large root (a sessions root of 130k pages), which
 the reading would otherwise wait behind; `--cwd` with `--residency` is a bad
@@ -1392,6 +1405,7 @@ prints
 
 ```
   residency: floor 388972 / limit 2147483648 · bodies 1048576 / cap 268435456 · pinned 0 · reserved 0 · overage 0 · floor-overage 0 · peak-overruns 0 (shortfall 0) · sql-escalations 2 (largest 268435456, last 2026-10-08T05:12:03Z) · sql-refused 0
+  watcher: running (2 workspaces, 225000 watches)
 ```
 
 When `body_cap` is `0` (disabled, or omitted by an older daemon), `/ cap <bytes>` is omitted from the `bodies` segment. The last two fields are the SQL caches' append escalations
@@ -1407,6 +1421,14 @@ Both count since the daemon started, with a host or without one. A daemon
 that answers the request without them (a build before escalation, or one
 that cannot read the machine's memory) leaves both fields off the line.
 
+The `watcher:` line follows `residency:` whenever the daemon reports its
+watcher table (with a host or without one; omitted when no daemon answers or
+when an older daemon leaves `watchers` off the response):
+
+- Healthy with live watchers: `  watcher: running (<N> workspaces, <M> watches)` (singular `1 workspace`, `1 watch`; `, <M> watches` omitted on backends without per-directory watch counts, such as macOS FSEvents).
+- No workspaces warmed yet: `  watcher: idle (0 workspaces)`.
+- Any workspace whose watcher start failed: `  watcher: DEGRADED (<D> degraded[, <R> running[, <M> watches]]) · <workspace>: <cause>` (multiple degraded workspaces joined with `; `).
+
 It asks with one `residency` admin request under the liveness probe's cap —
 about two seconds once the daemon accepts the connection, up to four when it
 accepts and answers nothing; the connect itself has no cap, as for every
@@ -1415,10 +1437,11 @@ and never starts a daemon. When no daemon answers in time the line is
 `residency: no daemon answers`; when the daemon has no residency host
 (`MRD_RESIDENCY_HOST_BYTES=0`, or unset where physical memory cannot be read) it is `residency: the daemon has no
 residency host`, followed by the two escalation fields when the daemon
-answers them:
+answers them (and the `watcher:` line when reported):
 
 ```
   residency: the daemon has no residency host · sql-escalations 0 · sql-refused 0
+  watcher: running (1 workspace, 42 watches)
 ```
 
 When the daemon answers `unknown_op` (an older build, the
@@ -1426,10 +1449,16 @@ window after an upgrade while the old daemon still runs), the line is `residency
 daemon does not know the residency request (older build)`. Under `--json` the
 document is one key, `residency`: `{"state": "report" | "no-host" |
 "older-daemon" | "no-daemon", "report": <the report object> | null,
-"sql_escalations": {"steps", "largest", "last_unix_secs", "refused"} | null}`,
-`last_unix_secs` `null` before the first step and `sql_escalations` `null`
-where the line leaves the two fields off; bare `status --json` has no such key. The report is a
-reading: `status --residency` exits 0 whatever it reads.
+"sql_escalations": {"steps", "largest", "last_unix_secs", "refused"} | null,
+"watchers": {"state": "running" | "degraded" | "idle", "running": <n>,
+"degraded": <n>, "watches": <total | null>, "workspaces": [{"workspace",
+"state", "watches", "cause"}]} | null}`,
+`last_unix_secs` `null` before the first step, `sql_escalations` `null`
+where the line leaves the two fields off, and `watchers` `null` when no
+daemon answers or an older daemon omits the table; bare `status --json` has no such key. The report is a
+reading: `status --residency` exits 0 whatever it reads. A patrol runs
+`mrd status --residency` (or `mrd status --residency --json` checking
+`.residency.watchers.state`) without parsing the registry log.
 
 #### The exit reads the ARMED PLANE ONLY — every other axis is a reading (R12)
 
@@ -1812,8 +1841,8 @@ than spawning a second daemon that could only lose the singleton flock.
 client's session, not from its cgroup: on Linux a daemon a client spawns lives
 in the client's systemd unit, and a unit stop with `KillMode=control-group`
 ends it with the unit. So on Linux, for the live drawer — the cache root is
-`$HOME/.cache/meridian`, `XDG_CACHE_HOME` unset or naming `$HOME/.cache` — the
-client, once its daemon answers, moves it into a transient user scope of its
+`.cache/meridian` under the home in the account's passwd entry, whatever `HOME`
+says — the client, once its daemon answers, moves it into a transient user scope of its
 own, `mrd-engine-<socket-stem>-<pid>.scope` in `app.slice`: one
 `busctl StartTransientUnit` on the account's bus `/run/user/<uid>/bus` with a
 2 s bound, `CollectMode=inactive-or-failed`, and the `memory.min` and
@@ -1823,8 +1852,12 @@ pidfile names it) is moved; a flock loser has exited. No account bus: nothing
 is attempted. A call that fails leaves the daemon serving where it is and
 says so in one line, on stderr and in the daemon's `<socket-stem>.log`; it
 never fails the spawn. Any other cache root (a
-test sandbox, a fixture) keeps its daemon in the caller's cgroup, so the
+test sandbox, a fixture, a script that moves `HOME`) keeps its daemon in the caller's cgroup, so the
 caller's teardown still reaps it. Not Linux: unchanged.
+
+**A reader that closes stdout early.** `mrd sql … | head` ends quietly with exit
+141, the status a shell gives a program ended by `SIGPIPE`, on every verb. A verb
+that writes prints after its write, so the write stands.
 
 #### The daemon's own lane — `<socket-stem>.log`
 

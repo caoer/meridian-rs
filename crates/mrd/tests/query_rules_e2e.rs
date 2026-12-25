@@ -362,3 +362,133 @@ fn remove_deletes_an_off_row_and_refuses_an_armed_absent_or_last_row() {
     let out = s.run(&["arm", "keep", "--remove", "--mode", "off"]);
     assert_eq!(out.status.code(), Some(2), "{}", text(&out));
 }
+
+/// Daemon-backed `mrd check` (both scoped `-- PATH…` and unscoped) must match
+/// the in-process lane byte-for-byte on stdout and exit code across a mix of a
+/// passing rule, a failing `block` rule with a `control:`, and a `warn` rule,
+/// while proving the warm run used the daemon (no degrade voice) and the cold
+/// run used the in-process lane (degrade voice present).
+#[test]
+fn scoped_check_via_daemon_matches_in_process_verdicts() {
+    const DEGRADE_VOICE: &str = "mrd: source: ephemeral";
+    let s = Sandbox::new();
+    git(&s.ws, &["init", "-q"]);
+    git(&s.ws, &["config", "user.email", "test@example.invalid"]);
+    git(&s.ws, &["config", "user.name", "test"]);
+    s.write("source.md", "# Source\n\n## Rule\n\nbody v1\n");
+    s.write("rules/controls/notes-control.md", "# control\n");
+    s.armed(
+        "passing-rule",
+        "rules/query",
+        "",
+        "```sql\nSELECT path, 'never' AS detail FROM doc WHERE path LIKE 'absent/%'\n```\n",
+        "block",
+    );
+    s.armed(
+        "no-notes",
+        "rules/query",
+        "control: rules/controls/notes-control.md\n",
+        "```sql\nSELECT path, 'a note' AS detail FROM doc WHERE path LIKE 'notes/%' OR path = 'rules/controls/notes-control.md'\n```\n",
+        "block",
+    );
+    s.armed(
+        "warn-other",
+        "rules/query",
+        "",
+        "```sql\nSELECT path, 'advisory' AS detail FROM doc WHERE path LIKE 'other/%'\n```\n",
+        "warn",
+    );
+    git(&s.ws, &["add", "-A"]);
+    git(&s.ws, &["commit", "-q", "-m", "seed"]);
+
+    let pin = s.run(&["pin", "other/b.md", "source.md#Source/Rule"]);
+    assert_eq!(pin.status.code(), Some(0), "pin: {}", text(&pin));
+    git(&s.ws, &["add", "-A"]);
+    git(&s.ws, &["commit", "-q", "-m", "pin"]);
+
+    let run_cold = |args: &[&str]| -> Output {
+        let mut child = common::mrd_command(&s.home, &s.cache_home)
+            .args(args)
+            .current_dir(&s.ws)
+            .env_remove("MERIDIAN_CONFIG")
+            .env_remove("MERIDIAN_WORKSPACE")
+            .env("MERIDIAN_DAEMON_BIN", s.tmp.path().join("no-such-daemon"))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn cold mrd");
+        common::feed_stdin(&mut child, b"");
+        child.wait_with_output().expect("wait cold mrd")
+    };
+
+    let cases: [(&[&str], i32); 6] = [
+        (&["check", "--", "other/b.md"], 0),
+        (&["check", "--json", "--", "other/b.md"], 0),
+        (&["check", "--", "notes/a.md"], 1),
+        (&["check", "--json", "--", "notes/a.md"], 1),
+        (&["check"], 1),
+        (&["check", "--json"], 1),
+    ];
+
+    let mut warm_outputs = Vec::new();
+    for (args, expected_code) in cases {
+        let warm = s.run(args);
+        let warm_err = String::from_utf8_lossy(&warm.stderr);
+        assert_eq!(
+            warm.status.code(),
+            Some(expected_code),
+            "warm {args:?}: {}",
+            text(&warm)
+        );
+        assert!(
+            !warm_err.contains(DEGRADE_VOICE),
+            "warm {args:?} must ride the daemon without degrading: {warm_err}"
+        );
+        warm_outputs.push(warm);
+    }
+
+    // Reap the daemon so the cold runs take the in-process lane.
+    common::reap_daemon(&s.home, &s.cache_home);
+    for ((args, expected_code), warm) in cases.iter().zip(warm_outputs) {
+        let cold = run_cold(args);
+        let cold_err = String::from_utf8_lossy(&cold.stderr);
+        assert_eq!(
+            cold.status.code(),
+            Some(*expected_code),
+            "cold {args:?}: {}",
+            text(&cold)
+        );
+        assert!(
+            cold_err.contains(DEGRADE_VOICE),
+            "cold {args:?} must degrade to the in-process lane: {cold_err}"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&warm.stdout),
+            String::from_utf8_lossy(&cold.stdout),
+            "{args:?}: daemon and in-process lanes must print one answer"
+        );
+    }
+}
+
+/// Scoped `mrd check -- PATH` riding the daemon must reflect an edit written
+/// right before the check (entry-current § A.11, never a stale snapshot).
+#[test]
+fn scoped_check_via_daemon_catches_immediate_breach_after_clean_run() {
+    let s = Sandbox::new();
+    std::fs::remove_file(s.ws.join("notes/a.md")).expect("rm");
+    s.query("no-notes", NOTES, "block");
+
+    let clean = s.run(&["check", "--", "notes/fresh.md"]);
+    assert_eq!(clean.status.code(), Some(0), "clean: {}", text(&clean));
+
+    s.write("notes/fresh.md", "# fresh breach\n");
+    let red = s.run(&["check", "--", "notes/fresh.md"]);
+    let said = text(&red);
+    assert_eq!(red.status.code(), Some(1), "breach must fail: {said}");
+    assert!(said.contains("notes/fresh.md — a note"), "{said}");
+    assert!(
+        !String::from_utf8_lossy(&red.stderr).contains("mrd: source: ephemeral"),
+        "must serve through the daemon: {said}"
+    );
+}

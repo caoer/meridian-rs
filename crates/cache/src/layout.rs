@@ -1,7 +1,8 @@
 //! Drawer addressing: cache root resolution and the hashed-drawer path.
 
+use std::ffi::{CStr, OsStr, OsString};
 use std::io;
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
@@ -31,6 +32,57 @@ pub fn cache_root() -> io::Result<PathBuf> {
         io::ErrorKind::NotFound,
         "neither XDG_CACHE_HOME nor HOME is set; no cache root",
     ))
+}
+
+/// Whether `root` is the account's live cache root: `.cache/meridian` under the account's own
+/// home, compared by canonical path, so a symlinked home or an explicit
+/// `XDG_CACHE_HOME=$HOME/.cache` reads as live.
+///
+/// The home is the passwd entry's, not `$HOME`: a test script that moves `HOME` moves
+/// [`cache_root`] with it, and its sandbox must not read as the live root. An account without
+/// a passwd entry (a bare container) is judged by `$HOME`; with neither, no root is live.
+#[must_use]
+pub fn is_live_root(root: &Path) -> bool {
+    account_home()
+        .or_else(|| std::env::var_os("HOME").filter(|h| !h.is_empty()))
+        .is_some_and(|home| is_live_root_of(root, &home))
+}
+
+fn is_live_root_of(root: &Path, home: &OsStr) -> bool {
+    let live = Path::new(home).join(".cache").join("meridian");
+    let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    real(root) == real(&live)
+}
+
+/// The home directory in the account's passwd entry.
+fn account_home() -> Option<OsString> {
+    let mut buf = vec![0; 16 * 1024];
+    let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut found = std::ptr::null_mut();
+    // SAFETY: every pointer is valid for the call and `buf.len()` is the buffer's true size;
+    // getuid(2) cannot fail.
+    let rc = unsafe {
+        libc::getpwuid_r(
+            libc::getuid(),
+            entry.as_mut_ptr(),
+            buf.as_mut_ptr(),
+            buf.len(),
+            &raw mut found,
+        )
+    };
+    if rc != 0 || found.is_null() {
+        return None;
+    }
+    // SAFETY: rc 0 with a non-null result means `entry` is filled and `pw_dir`, when set, is a
+    // NUL-terminated string inside `buf`, which outlives this read.
+    let dir = unsafe {
+        let dir = (*found).pw_dir;
+        if dir.is_null() {
+            return None;
+        }
+        CStr::from_ptr(dir).to_bytes().to_vec()
+    };
+    (!dir.is_empty()).then(|| OsString::from_vec(dir))
 }
 
 fn non_empty_env(key: &str) -> Option<String> {
@@ -195,6 +247,21 @@ mod tests {
         assert_eq!(xdg, Path::new("/x/cache/meridian"));
         let home = PathBuf::from("/h").join(".cache").join("meridian");
         assert_eq!(home, Path::new("/h/.cache/meridian"));
+    }
+
+    #[test]
+    fn only_the_homes_own_cache_root_is_live() {
+        let home = OsStr::new("/home/someone");
+        assert!(is_live_root_of(
+            Path::new("/home/someone/.cache/meridian"),
+            home
+        ));
+        assert!(!is_live_root_of(Path::new("/tmp/sandbox/meridian"), home));
+        // A script that moves only HOME: its root is under the moved home, the account's is not.
+        assert!(!is_live_root_of(
+            Path::new("/tmp/tmp.x/mrd-home/.cache/meridian"),
+            home
+        ));
     }
 
     /// The checkpoint drawer sits in the workspace's bucket but never under

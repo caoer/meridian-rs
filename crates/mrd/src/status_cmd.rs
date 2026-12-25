@@ -72,6 +72,7 @@ use policy::page_rev;
 use receipt::anchor::{AnchorFacts, AnchorState, ObjectAnchor, ObjectAnchorFacts, TipPosition};
 use registry::residency::SqlEscalations;
 use registry::residency::controller::Report as ResidencyReport;
+use registry::{WatcherState, WatcherStatus};
 use serde_json::json;
 use view::walk::{color_label, color_tone};
 use wire::PinRow;
@@ -107,7 +108,12 @@ pub(crate) fn run(tail: &[String]) -> Result<(), Fail> {
                     serde_json::to_string_pretty(&doc).unwrap_or_else(|_| doc.to_string())
                 );
             }
-            Format::Human => println!("  residency: {}", residency.render()),
+            Format::Human => {
+                println!("  residency: {}", residency.render());
+                if let Some(watcher) = residency.render_watcher() {
+                    println!("  watcher: {watcher}");
+                }
+            }
         }
         return Ok(());
     }
@@ -188,11 +194,15 @@ fn parse(tail: &[String]) -> Result<(Format, Option<PathBuf>, bool), Fail> {
 /// report's door).
 enum Residency {
     /// The daemon's residency controller report, with its SQL escalation
-    /// counters when the daemon reports them.
-    Report(ResidencyReport, Option<SqlEscalations>),
+    /// counters and per-workspace watcher table when the daemon reports them.
+    Report(
+        ResidencyReport,
+        Option<SqlEscalations>,
+        Option<Vec<WatcherStatus>>,
+    ),
     /// A daemon answered and has no residency host, with its SQL escalation
-    /// counters when the daemon reports them.
-    NoHost(Option<SqlEscalations>),
+    /// counters and per-workspace watcher table when the daemon reports them.
+    NoHost(Option<SqlEscalations>, Option<Vec<WatcherStatus>>),
     /// A daemon answered `unknown_op`: an older build without the request.
     OlderDaemon,
     /// No daemon answered within the probe's cap.
@@ -204,16 +214,25 @@ impl Residency {
     /// starts a daemon.
     fn ask() -> Self {
         match registry::Client::from_default().and_then(|client| client.residency()) {
-            Ok((Some(report), escalations)) => Self::Report(report, escalations),
-            Ok((None, escalations)) => Self::NoHost(escalations),
+            Ok(reading) => match reading.report {
+                Some(report) => Self::Report(report, reading.sql_escalations, reading.watchers),
+                None => Self::NoHost(reading.sql_escalations, reading.watchers),
+            },
             Err(err) if err.kind() == std::io::ErrorKind::Unsupported => Self::OlderDaemon,
             Err(_) => Self::NoDaemon,
         }
     }
 
+    fn watchers(&self) -> Option<&[WatcherStatus]> {
+        match self {
+            Self::Report(_, _, watchers) | Self::NoHost(_, watchers) => watchers.as_deref(),
+            Self::OlderDaemon | Self::NoDaemon => None,
+        }
+    }
+
     fn render(&self) -> String {
         match self {
-            Self::Report(r, escalations) => {
+            Self::Report(r, escalations, _) => {
                 use std::fmt::Write as _;
                 let mut line = format!(
                     "floor {} / limit {} · bodies {}",
@@ -236,7 +255,7 @@ impl Residency {
                 push_escalations(&mut line, escalations.as_ref());
                 line
             }
-            Self::NoHost(escalations) => {
+            Self::NoHost(escalations, _) => {
                 let mut line = "the daemon has no residency host".to_owned();
                 push_escalations(&mut line, escalations.as_ref());
                 line
@@ -248,26 +267,122 @@ impl Residency {
         }
     }
 
+    fn render_watcher(&self) -> Option<String> {
+        Some(render_watchers(self.watchers()?))
+    }
+
     fn json(&self) -> serde_json::Value {
         match self {
-            Self::Report(report, escalations) => json!({
+            Self::Report(report, escalations, watchers) => json!({
                 "state": "report",
                 "report": report,
                 "sql_escalations": escalations,
+                "watchers": watchers_json(watchers.as_deref()),
             }),
-            Self::NoHost(escalations) => json!({
+            Self::NoHost(escalations, watchers) => json!({
                 "state": "no-host",
                 "report": null,
                 "sql_escalations": escalations,
+                "watchers": watchers_json(watchers.as_deref()),
             }),
-            Self::OlderDaemon => {
-                json!({"state": "older-daemon", "report": null, "sql_escalations": null})
-            }
-            Self::NoDaemon => {
-                json!({"state": "no-daemon", "report": null, "sql_escalations": null})
-            }
+            Self::OlderDaemon => json!({
+                "state": "older-daemon",
+                "report": null,
+                "sql_escalations": null,
+                "watchers": null,
+            }),
+            Self::NoDaemon => json!({
+                "state": "no-daemon",
+                "report": null,
+                "sql_escalations": null,
+                "watchers": null,
+            }),
         }
     }
+}
+
+/// Roll up the per-workspace watcher rows into `(state_word, running_count,
+/// degraded_count, total_watches)`. `total_watches` is `None` when no running
+/// workspace reports a per-directory watch count (macOS `FSEvents`, idle, or
+/// all degraded) rather than fabricating `0`.
+fn summarize_watchers(rows: &[WatcherStatus]) -> (&'static str, usize, usize, Option<usize>) {
+    let mut running = 0usize;
+    let mut degraded = 0usize;
+    let mut watches_sum = 0usize;
+    let mut any_watches = false;
+    for row in rows {
+        match row.state {
+            WatcherState::Running => {
+                running += 1;
+                if let Some(n) = row.watches {
+                    watches_sum += n;
+                    any_watches = true;
+                }
+            }
+            WatcherState::Degraded => degraded += 1,
+        }
+    }
+    let state = if degraded > 0 {
+        "degraded"
+    } else if rows.is_empty() {
+        "idle"
+    } else {
+        "running"
+    };
+    (state, running, degraded, any_watches.then_some(watches_sum))
+}
+
+fn render_watchers(rows: &[WatcherStatus]) -> String {
+    let (state, running, degraded, watches) = summarize_watchers(rows);
+    let watch_word = |n: usize| if n == 1 { "watch" } else { "watches" };
+    let ws_word = |n: usize| if n == 1 { "workspace" } else { "workspaces" };
+    match state {
+        "idle" => "idle (0 workspaces)".to_owned(),
+        "running" => match watches {
+            Some(total) => format!(
+                "running ({running} {}, {total} {})",
+                ws_word(running),
+                watch_word(total)
+            ),
+            None => format!("running ({running} {})", ws_word(running)),
+        },
+        _ => {
+            let mut summary = format!("{degraded} degraded");
+            if running > 0 {
+                use std::fmt::Write as _;
+                let _ = write!(summary, ", {running} running");
+                if let Some(total) = watches {
+                    let _ = write!(summary, ", {total} {}", watch_word(total));
+                }
+            }
+            let details: Vec<String> = rows
+                .iter()
+                .filter(|w| w.state == WatcherState::Degraded)
+                .map(|w| {
+                    format!(
+                        "{}: {}",
+                        w.workspace.display(),
+                        w.cause.as_deref().unwrap_or("unknown cause")
+                    )
+                })
+                .collect();
+            format!("DEGRADED ({summary}) · {}", details.join("; "))
+        }
+    }
+}
+
+fn watchers_json(rows: Option<&[WatcherStatus]>) -> serde_json::Value {
+    let Some(rows) = rows else {
+        return serde_json::Value::Null;
+    };
+    let (state, running, degraded, watches) = summarize_watchers(rows);
+    json!({
+        "state": state,
+        "running": running,
+        "degraded": degraded,
+        "watches": watches,
+        "workspaces": rows,
+    })
 }
 
 /// Append the SQL appends' escalation counters to a residency line, when

@@ -239,7 +239,12 @@ impl Client {
             Ok(Response::Residency {
                 report,
                 sql_escalations,
-            }) => Ok((report.map(|report| *report), sql_escalations)),
+                watchers,
+            }) => Ok(crate::residency::Reading {
+                report: report.map(|report| *report),
+                sql_escalations,
+                watchers,
+            }),
             Ok(other) => Err(unexpected("residency", &other)),
             Err(_) if unknown_op(&line) => Err(io::Error::new(
                 io::ErrorKind::Unsupported,

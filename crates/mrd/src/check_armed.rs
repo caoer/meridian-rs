@@ -4,19 +4,38 @@
 //!
 //! The rows are verified through [`policy::armed::ArmedArtifact::verify`] —
 //! the `verify_rows` law the door applies — so `off` rows are inert here as
-//! there. Each firing row whose page carries a query leg runs its SQL against
-//! ONE `:memory:` projection, the build `mrd sql`'s memory lane makes
-//! ([`crate::sql::memory_projection`]), so a query answers the same rows on
-//! both verbs. A result row is the rule's only where that armed row governs
-//! its path ([`policy::armed::ArmedArtifact::select_at`]).
+//! there. Each firing row whose page carries a query leg runs its SQL through
+//! the resident daemon's § A.11 `sql` door (default entry-current lane,
+//! verifying the base-plane witness `_meridian_view.base_fold` and refusing any
+//! non-entry-current state word) when a daemon serves the workspace and
+//! advertises `sql`, or against ONE `:memory:` projection
+//! ([`crate::sql::memory_projection`]) when no daemon serves. Both lanes run
+//! the rule's SQL verbatim and feed the same row-extraction and governance rules
+//! (`ArmedArtifact::select_at`), so a query answers the same rows on every lane.
+
+use std::path::Path;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use policy::armed::{ArmedArtifact, ArmedRow, Mode, PageSource, parse_artifact};
 use policy::{ArmedFault, PageRef, ScopeLayer};
 use serde_json::{Value, json};
 
+use crate::pins_lane::DaemonSession;
+use crate::{Fail, Format};
+
 /// The interval the armed plane reads: the artifact, the rule pages and the
 /// query projection all come from disk, under `--staged` too.
 const INTERVAL: &str = "worktree";
+
+/// Maximum concurrent daemon connections used to fan out independent read-only
+/// `rules/query` statements after the first sync has settled the SQL cache.
+const MAX_DAEMON_SQL_WORKERS: usize = 4;
+
+/// Metadata probe sent on the primary daemon connection before fanning out
+/// rule queries: warms and syncs `sql.duckdb` once and verifies that the
+/// daemon's base-plane walk populated `_meridian_view.base_fold`.
+const BASE_FOLD_PROBE_SQL: &str = "SELECT base_fold FROM _meridian_view";
 
 /// What the armed plane found, before any path narrowing.
 pub(crate) struct ArmedPlane {
@@ -29,6 +48,40 @@ pub(crate) struct ArmedPlane {
     faults: Vec<String>,
     /// One entry per firing query row.
     rules: Vec<QueryRule>,
+}
+
+/// Armed-plane preparation off disk before any corpus or daemon work runs.
+pub(crate) enum Prepared {
+    /// No armed query fires (never-armed, artifact fault, or zero query rows):
+    /// the plane is complete without a corpus or daemon `sql`.
+    Settled(ArmedPlane),
+    /// At least one firing armed row carries a `rules/query` leg.
+    NeedsQueries(PendingQueries),
+}
+
+/// Outcome of trying to evaluate [`PendingQueries`] through the resident daemon.
+pub(crate) enum DaemonEval {
+    /// The daemon served every query on the entry-current `sql` door.
+    Served(ArmedPlane),
+    /// No daemon serves this workspace, or the daemon lacks the `sql` cap;
+    /// caller falls back to the in-process `:memory:` projection.
+    Unavailable(PendingQueries),
+}
+
+/// One firing query row waiting for a SQL backend (daemon `sql` or in-process
+/// `:memory:` projection).
+struct PendingQuery {
+    /// Index of the firing row inside `PendingQueries::artifact.rows()`.
+    row_index: usize,
+    leg: Result<policy::QueryLeg, String>,
+}
+
+/// Verified armed artifact and its firing query legs, ready to evaluate on
+/// either the resident daemon's `sql` door or an in-process snapshot.
+pub(crate) struct PendingQueries {
+    plane: ArmedPlane,
+    artifact: ArmedArtifact,
+    queries: Vec<PendingQuery>,
 }
 
 /// One armed query's answer.
@@ -50,6 +103,18 @@ struct Finding {
     detail: String,
 }
 
+/// The row-or-SQL-error answer of one armed rule query.
+type QueryResult = Result<Vec<Finding>, String>;
+
+/// Parsed body of one § A.11 daemon `sql` response.
+enum DaemonSqlBody {
+    Rows {
+        columns: Vec<String>,
+        rows: Vec<Vec<Value>>,
+    },
+    QueryError(String),
+}
+
 /// Whether `path` lies under one of `paths` — all of them when none is given.
 /// A path names itself and everything beneath it; the workspace root (`""`)
 /// covers everything.
@@ -60,28 +125,11 @@ pub(crate) fn under(paths: &[String], path: &str) -> bool {
         })
 }
 
-/// Assess the armed plane of `root` over `docs`, the check's snapshot.
-pub(crate) fn assess(
-    root: &fs::WorkspaceRoot,
-    docs: &model::Docs,
-    domain: &fs::domain::Domain,
-    fold: &str,
-) -> ArmedPlane {
-    assess_with(root, Some((docs, domain, fold))).expect("a snapshot answers every query")
-}
-
-/// The armed plane of `root` when it is settled without a corpus: no armed
-/// query fires, so every reading comes from the artifact and its pages on
-/// disk. `None` when a query fires and [`assess`] must run over a snapshot.
-pub(crate) fn settled_without_corpus(root: &fs::WorkspaceRoot) -> Option<ArmedPlane> {
-    assess_with(root, None)
-}
-
-/// [`assess`], or `None` when a query fires and no snapshot was given.
-fn assess_with(
-    root: &fs::WorkspaceRoot,
-    corpus: Option<(&model::Docs, &fs::domain::Domain, &str)>,
-) -> Option<ArmedPlane> {
+/// Verify the armed artifact and rule pages on disk without reading the corpus.
+/// Returns [`Prepared::Settled`] when no query fires, or
+/// [`Prepared::NeedsQueries`] with the verified query legs ready for either
+/// the daemon `sql` door or an in-process projection.
+pub(crate) fn prepare(root: &fs::WorkspaceRoot) -> Prepared {
     let mut plane = ArmedPlane {
         never_armed: false,
         rows: 0,
@@ -90,14 +138,14 @@ fn assess_with(
     };
     if !wire_serve::armed_disk::once_armed(root) {
         plane.never_armed = true;
-        return Some(plane);
+        return Prepared::Settled(plane);
     }
     let path = || policy::armed::ARMED_RULES_PATH.to_owned();
     let Some(page) = wire_serve::armed_disk::read_artifact(root) else {
         plane
             .faults
             .push(ArmedFault::Missing { path: path() }.to_string());
-        return Some(plane);
+        return Prepared::Settled(plane);
     };
     let artifact = match parse_artifact(&page) {
         Ok(artifact) => artifact,
@@ -107,7 +155,7 @@ fn assess_with(
                 detail: corrupt.detail,
             };
             plane.faults.push(fault.to_string());
-            return Some(plane);
+            return Prepared::Settled(plane);
         }
     };
     plane.rows = artifact.rows().len();
@@ -115,7 +163,7 @@ fn assess_with(
         plane
             .faults
             .push(ArmedFault::Disarmed { path: path() }.to_string());
-        return Some(plane);
+        return Prepared::Settled(plane);
     }
 
     let pages = wire_serve::armed_disk::DiskPages::new(root);
@@ -124,50 +172,376 @@ fn assess_with(
         .faults
         .extend(verdict.red().iter().map(ToString::to_string));
 
-    let queries: Vec<(&ArmedRow, Result<policy::QueryLeg, String>)> = verdict
+    let all_rows = artifact.rows();
+    let queries: Vec<PendingQuery> = verdict
         .firing()
         .iter()
-        .filter_map(|row| query_leg(row, &pages).map(|leg| (row, leg)))
+        .filter_map(|row| {
+            let leg = query_leg(row, &pages)?;
+            let row_index = all_rows
+                .iter()
+                .position(|candidate| candidate == row)
+                .expect("firing row comes from artifact.rows()");
+            Some(PendingQuery { row_index, leg })
+        })
         .collect();
     if queries.is_empty() {
-        return Some(plane);
+        return Prepared::Settled(plane);
+    }
+    Prepared::NeedsQueries(PendingQueries {
+        plane,
+        artifact,
+        queries,
+    })
+}
+
+impl PendingQueries {
+    /// Evaluate every firing query against one in-process `:memory:` projection.
+    pub(crate) fn eval_in_process(
+        mut self,
+        root: &fs::WorkspaceRoot,
+        docs: &model::Docs,
+        domain: &fs::domain::Domain,
+        fold: &str,
+    ) -> ArmedPlane {
+        let projection = project(root, docs, domain, fold);
+        let rows = self.artifact.rows();
+        for pending in self.queries {
+            let row = &rows[pending.row_index];
+            let rule = match (&projection, pending.leg) {
+                (_, Err(error)) => error_rule(row, error),
+                (Err(error), _) => error_rule(row, error.clone()),
+                (Ok(conn), Ok(leg)) => {
+                    let result = run(conn, leg.sql());
+                    apply_query_result(&self.artifact, row, &leg, result)
+                }
+            };
+            self.plane.rules.push(rule);
+        }
+        self.plane
     }
 
-    let (docs, domain, fold) = corpus?;
-    let projection = project(root, docs, domain, fold);
-    for (row, leg) in queries {
-        let mut rule = QueryRule {
-            id: row.id().to_string(),
-            page: row.page().to_owned(),
-            mode: row.mode(),
-            rows: Vec::new(),
-            control: None,
-            error: None,
+    /// Dial the resident daemon (`hello` + `"sql"` cap) and evaluate every
+    /// firing query through § A.11 on its default entry-current lane.
+    ///
+    /// Returns [`DaemonEval::Unavailable`] when no daemon serves `workspace`
+    /// or the daemon lacks the `sql` cap, and `Err` when a daemon accepted the
+    /// connection and then refused or failed the exchange (CLI ladder § A.10).
+    pub(crate) fn eval_via_daemon(
+        self,
+        workspace: &Path,
+        format: Format,
+    ) -> Result<DaemonEval, Fail> {
+        let Some(session) = DaemonSession::connect(workspace, &["sql"])? else {
+            return Ok(DaemonEval::Unavailable(self));
         };
-        match (&projection, leg) {
-            (_, Err(error)) => rule.error = Some(error),
-            (Err(error), _) => rule.error = Some(error.clone()),
-            (Ok(conn), Ok(leg)) => {
-                rule.control = leg.control().map(|c| (c.to_owned(), false));
-                match run(conn, leg.sql()) {
-                    Err(error) => rule.error = Some(error),
-                    Ok(found) => {
-                        for finding in found {
-                            if let Some((control, fired)) = &mut rule.control
-                                && *control == finding.path
-                            {
-                                *fired = true;
-                            } else if governs(&artifact, row, &finding.path) {
-                                rule.rows.push(finding);
+        self.eval_via_session(session, workspace, format)
+            .map(DaemonEval::Served)
+    }
+
+    /// Evaluate every firing query over an already-greeted [`DaemonSession`]
+    /// whose `hello` advertised the `sql` cap.
+    pub(crate) fn eval_via_session(
+        mut self,
+        mut session: DaemonSession,
+        workspace: &Path,
+        format: Format,
+    ) -> Result<ArmedPlane, Fail> {
+        let phase = timing::phase("check.armed.daemon_sql");
+        // Probe `_meridian_view.base_fold` first: this warms/syncs the daemon's
+        // `SqlStore` once (so concurrent queries below hit a settled store) and
+        // fails closed when the daemon could not walk the `.base` plane.
+        let base_check = probe_daemon_base_plane(&mut session, workspace, format)?;
+        if let Err(base_error) = base_check {
+            let rows = self.artifact.rows();
+            for pending in self.queries {
+                let row = &rows[pending.row_index];
+                let error = match pending.leg {
+                    Err(load_err) => load_err,
+                    Ok(_) => base_error.clone(),
+                };
+                self.plane.rules.push(error_rule(row, error));
+            }
+            phase.stop();
+            return Ok(self.plane);
+        }
+
+        let sql_jobs: Vec<(usize, String)> = self
+            .queries
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, q)| q.leg.as_ref().ok().map(|leg| (idx, leg.sql().to_owned())))
+            .collect();
+
+        let mut results: Vec<Option<QueryResult>> = (0..self.queries.len()).map(|_| None).collect();
+
+        if sql_jobs.len() <= 1 {
+            for (idx, sql) in sql_jobs {
+                results[idx] = Some(run_daemon_sql(&mut session, workspace, format, &sql)?);
+            }
+        } else if let Err(err) =
+            run_daemon_queries_parallel(session, workspace, format, &sql_jobs, &mut results)
+        {
+            phase.stop();
+            return Err(err);
+        }
+
+        let rows = self.artifact.rows();
+        for (idx, pending) in self.queries.into_iter().enumerate() {
+            let row = &rows[pending.row_index];
+            let rule = match pending.leg {
+                Err(error) => error_rule(row, error),
+                Ok(leg) => {
+                    let result = results[idx].take().unwrap_or_else(|| {
+                        Err("daemon query worker produced no result".to_owned())
+                    });
+                    apply_query_result(&self.artifact, row, &leg, result)
+                }
+            };
+            self.plane.rules.push(rule);
+        }
+        phase.stop();
+        Ok(self.plane)
+    }
+}
+
+/// Fan out independent read-only armed `sql` queries across up to
+/// [`MAX_DAEMON_SQL_WORKERS`] daemon connections after the initial
+/// `_meridian_view.base_fold` probe has synced `sql.duckdb`.
+fn run_daemon_queries_parallel(
+    primary_session: DaemonSession,
+    workspace: &Path,
+    format: Format,
+    sql_jobs: &[(usize, String)],
+    results: &mut [Option<QueryResult>],
+) -> Result<(), Fail> {
+    let worker_count = sql_jobs.len().min(MAX_DAEMON_SQL_WORKERS);
+    let next_job = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let results_lock = Mutex::new(results);
+    let first_fail: Mutex<Option<Fail>> = Mutex::new(None);
+    let socket = primary_session.socket.clone();
+    let mut primary = Some(primary_session);
+
+    std::thread::scope(|scope| {
+        for worker in 0..worker_count {
+            let mut worker_session = if worker == 0 {
+                primary.take()
+            } else {
+                DaemonSession::connect_additional(&socket, workspace, &["sql"])
+            };
+            let Some(mut sess) = worker_session.take() else {
+                continue;
+            };
+            let next_ref = &next_job;
+            let failed_ref = &failed;
+            let results_ref = &results_lock;
+            let fail_ref = &first_fail;
+            scope.spawn(move || {
+                loop {
+                    if failed_ref.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let job_idx = next_ref.fetch_add(1, Ordering::AcqRel);
+                    let Some((rule_idx, sql)) = sql_jobs.get(job_idx) else {
+                        break;
+                    };
+                    match run_daemon_sql(&mut sess, workspace, format, sql) {
+                        Ok(answer) => {
+                            if let Ok(mut guard) = results_ref.lock() {
+                                guard[*rule_idx] = Some(answer);
                             }
+                        }
+                        Err(err) => {
+                            failed_ref.store(true, Ordering::Release);
+                            if let Ok(mut slot) = fail_ref.lock()
+                                && slot.is_none()
+                            {
+                                *slot = Some(err);
+                            }
+                            break;
                         }
                     }
                 }
+            });
+        }
+    });
+
+    if let Some(err) = first_fail.into_inner().ok().flatten() {
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Build an error-carrying [`QueryRule`] for a row whose page or backend failed.
+fn error_rule(row: &ArmedRow, error: String) -> QueryRule {
+    QueryRule {
+        id: row.id().to_string(),
+        page: row.page().to_owned(),
+        mode: row.mode(),
+        rows: Vec::new(),
+        control: None,
+        error: Some(error),
+    }
+}
+
+/// Apply one query's rows/error to the rule's control check and governance
+/// filter — shared identically by both the daemon `sql` lane and the in-process
+/// `:memory:` lane.
+fn apply_query_result(
+    artifact: &ArmedArtifact,
+    row: &ArmedRow,
+    leg: &policy::QueryLeg,
+    result: Result<Vec<Finding>, String>,
+) -> QueryRule {
+    let mut rule = QueryRule {
+        id: row.id().to_string(),
+        page: row.page().to_owned(),
+        mode: row.mode(),
+        rows: Vec::new(),
+        control: leg.control().map(|c| (c.to_owned(), false)),
+        error: None,
+    };
+    match result {
+        Err(error) => rule.error = Some(error),
+        Ok(found) => {
+            for finding in found {
+                if let Some((control, fired)) = &mut rule.control
+                    && *control == finding.path
+                {
+                    *fired = true;
+                } else if governs(artifact, row, &finding.path) {
+                    rule.rows.push(finding);
+                }
             }
         }
-        plane.rules.push(rule);
     }
-    Some(plane)
+    rule
+}
+
+/// Parse a daemon § A.11 `sql` response body, enforcing entry-current state
+/// and optional `base_complete` honesty.
+fn parse_daemon_sql_body(
+    response: &Value,
+    workspace: &Path,
+    format: Format,
+) -> Result<DaemonSqlBody, Fail> {
+    if response.get("ok").and_then(Value::as_bool) != Some(true) {
+        let Some(error) = response
+            .get("error")
+            .and_then(|e| serde_json::from_value::<wire::ErrorBody>(e.clone()).ok())
+        else {
+            return Err(Fail::tool(format!(
+                "the resident daemon refused `sql` with a frame that is not the §8 envelope: \
+                 {response}"
+            )));
+        };
+        crate::engine::json_error_frame(format, workspace, &error);
+        return Err(Fail::tool(crate::engine::refusal_text(&error)));
+    }
+    let Some(body) = response.get("body") else {
+        return Err(Fail::tool(format!(
+            "the resident daemon answered `sql` with no body: {response}"
+        )));
+    };
+    if let Some(error) = body.get("error").and_then(Value::as_str) {
+        return Ok(DaemonSqlBody::QueryError(error.to_owned()));
+    }
+    // `mrd check` asks for the default entry-current § A.11 answer and must
+    // never judge against a lagging snapshot. Only `FRESH_AT_SAMPLE` and
+    // `STALE` certify entry currency (`docs/wire-contract.md` § A.11).
+    let state = body.get("state").and_then(Value::as_str).unwrap_or("");
+    if !matches!(state, "FRESH_AT_SAMPLE" | "STALE") {
+        return Ok(DaemonSqlBody::QueryError(format!(
+            "the resident daemon answered non-entry-current state `{state}`; check refuses to \
+             judge rules against a non-entry-current snapshot"
+        )));
+    }
+    if body.get("base_complete").and_then(Value::as_bool) == Some(false) {
+        return Ok(DaemonSqlBody::QueryError(
+            "cannot walk the base plane: the resident daemon reported an incomplete base walk"
+                .to_owned(),
+        ));
+    }
+    let Some(col_arr) = body.get("columns").and_then(Value::as_array) else {
+        return Err(Fail::tool(format!(
+            "the resident daemon answered `sql` without columns: {response}"
+        )));
+    };
+    let mut columns = Vec::with_capacity(col_arr.len());
+    for col in col_arr {
+        let Some(name) = col.get("name").and_then(Value::as_str) else {
+            return Err(Fail::tool(format!(
+                "the resident daemon answered `sql` with a malformed column: {col}"
+            )));
+        };
+        columns.push(name.to_owned());
+    }
+    let Some(row_arr) = body.get("rows").and_then(Value::as_array) else {
+        return Err(Fail::tool(format!(
+            "the resident daemon answered `sql` without rows: {response}"
+        )));
+    };
+    let mut rows = Vec::with_capacity(row_arr.len());
+    for row in row_arr {
+        let Some(cells) = row.as_array() else {
+            return Err(Fail::tool(format!(
+                "the resident daemon answered `sql` with a malformed row: {row}"
+            )));
+        };
+        rows.push(cells.clone());
+    }
+    Ok(DaemonSqlBody::Rows { columns, rows })
+}
+
+/// Probe `_meridian_view.base_fold` through the daemon so a failed base walk
+/// (`base_fold IS NULL` or `base_complete: false`) fails closed on every rule,
+/// matching the in-process projection's guarantee.
+fn probe_daemon_base_plane(
+    session: &mut DaemonSession,
+    workspace: &Path,
+    format: Format,
+) -> Result<Result<(), String>, Fail> {
+    let response = session.call(
+        workspace,
+        json!({ "op": "sql", "query": BASE_FOLD_PROBE_SQL }),
+    )?;
+    match parse_daemon_sql_body(&response, workspace, format)? {
+        DaemonSqlBody::QueryError(err) => Ok(Err(format!("cannot walk the base plane: {err}"))),
+        DaemonSqlBody::Rows { rows, .. } => {
+            let has_fold = rows
+                .first()
+                .and_then(|row| row.first())
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty());
+            if has_fold {
+                Ok(Ok(()))
+            } else {
+                Ok(Err(
+                    "cannot walk the base plane: daemon projection carries no base_fold witness"
+                        .to_owned(),
+                ))
+            }
+        }
+    }
+}
+
+/// Execute one armed rule's SQL verbatim through the daemon's § A.11 `sql`
+/// door and project its rows onto [`Finding`].
+fn run_daemon_sql(
+    session: &mut DaemonSession,
+    workspace: &Path,
+    format: Format,
+    sql: &str,
+) -> Result<QueryResult, Fail> {
+    let response = session.call(workspace, json!({ "op": "sql", "query": sql }))?;
+    match parse_daemon_sql_body(&response, workspace, format)? {
+        DaemonSqlBody::QueryError(err) => Ok(Err(err)),
+        DaemonSqlBody::Rows { columns, rows } => {
+            let refs: Vec<&str> = columns.iter().map(String::as_str).collect();
+            Ok(extract_findings(&refs, rows))
+        }
+    }
 }
 
 /// The query leg of a firing row's page, or `None` when the page has none. The
@@ -199,7 +573,8 @@ fn query_leg(row: &ArmedRow, pages: &dyn PageSource) -> Option<Result<policy::Qu
     )
 }
 
-/// The one projection every query of this check runs against.
+/// The one projection every query of this check runs against when no daemon
+/// serves the workspace.
 fn project(
     root: &fs::WorkspaceRoot,
     docs: &model::Docs,
@@ -218,13 +593,19 @@ fn project(
 /// Run one query and read its `path` / `detail` columns by name.
 fn run(conn: &duckdb::Connection, sql: &str) -> Result<Vec<Finding>, String> {
     let (columns, rows) = view::store::run_query(conn, sql)?;
-    let index = |name: &str| columns.iter().position(|c| c.name == name);
+    let col_names: Vec<&str> = columns.iter().map(|c| c.name.as_str()).collect();
+    extract_findings(&col_names, rows)
+}
+
+/// Project `(columns, rows)` from either SQL backend onto [`Finding`] by
+/// reading `path` (required, non-null) and `detail` (optional) by column name.
+fn extract_findings(columns: &[&str], rows: Vec<Vec<Value>>) -> Result<Vec<Finding>, String> {
+    let index = |name: &str| columns.iter().position(|c| *c == name);
     let Some(path_at) = index("path") else {
-        let names: Vec<&str> = columns.iter().map(|c| c.name.as_str()).collect();
         return Err(format!(
             "the query returns no `path` column (columns: {}) — a query rule names the page \
              breaking it in a column called `path`",
-            names.join(", ")
+            columns.join(", ")
         ));
     };
     let detail_at = index("detail");
@@ -385,4 +766,71 @@ impl ArmedPlane {
 /// A finding on one line: the refusal list numbers one finding per line.
 fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_daemon_sql_body_accepts_entry_current_and_refuses_lagging_states() {
+        let ws = Path::new("/tmp/ws");
+        for state in ["FRESH_AT_SAMPLE", "STALE"] {
+            let resp = json!({
+                "ok": true,
+                "body": {
+                    "state": state,
+                    "columns": [{"name": "path", "type": "VARCHAR"}],
+                    "rows": [["a.md"]],
+                    "error": null,
+                }
+            });
+            let DaemonSqlBody::Rows { columns, rows } =
+                parse_daemon_sql_body(&resp, ws, Format::Human).expect("protocol ok")
+            else {
+                panic!("entry-current state `{state}` must be accepted");
+            };
+            assert_eq!(columns, vec!["path"]);
+            assert_eq!(rows, vec![vec![json!("a.md")]]);
+        }
+
+        for lagging in ["SNAPSHOT", "STALE_SNAPSHOT", "LAGGING", "UNVERIFIED", ""] {
+            let resp = json!({
+                "ok": true,
+                "body": {
+                    "state": lagging,
+                    "columns": [{"name": "path", "type": "VARCHAR"}],
+                    "rows": [],
+                    "error": null,
+                }
+            });
+            let DaemonSqlBody::QueryError(err) =
+                parse_daemon_sql_body(&resp, ws, Format::Human).expect("protocol ok")
+            else {
+                panic!("non-entry-current state `{lagging}` must fail closed");
+            };
+            assert!(err.contains("non-entry-current"), "{lagging}: {err}");
+        }
+    }
+
+    #[test]
+    fn parse_daemon_sql_body_fails_closed_on_incomplete_base_walk() {
+        let ws = Path::new("/tmp/ws");
+        let resp = json!({
+            "ok": true,
+            "body": {
+                "state": "FRESH_AT_SAMPLE",
+                "base_complete": false,
+                "columns": [{"name": "path", "type": "VARCHAR"}],
+                "rows": [],
+                "error": null,
+            }
+        });
+        let DaemonSqlBody::QueryError(err) =
+            parse_daemon_sql_body(&resp, ws, Format::Human).expect("protocol ok")
+        else {
+            panic!("incomplete base walk must fail closed");
+        };
+        assert!(err.contains("cannot walk the base plane"), "{err}");
+    }
 }

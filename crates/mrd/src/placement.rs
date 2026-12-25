@@ -11,22 +11,14 @@
 use std::path::Path;
 
 /// Place the daemon this call spawned (`pid`), serving `socket`, in its own scope — when it
-/// won the flock, the drawer is the live one, and the account has a user bus. A call that
-/// fails is said on stderr; the daemon keeps serving where it is.
+/// won the flock, the drawer is the live one ([`cache::is_live_root`]; any other root is a
+/// sandbox whose daemon stays where its caller's teardown can reap it), and the account has a
+/// user bus. A call that fails is said on stderr; the daemon keeps serving where it is.
 pub(crate) fn place_spawned(socket: &Path, pid: u32) {
     #[cfg(target_os = "linux")]
     linux::place(socket, pid);
     #[cfg(not(target_os = "linux"))]
     let _ = (socket, pid);
-}
-
-/// The live drawer: the cache root is `$HOME/.cache/meridian`. Any other root is a sandbox
-/// whose daemon stays where its caller's teardown can reap it.
-fn is_live_drawer(cache_root: &Path, home: Option<&Path>) -> bool {
-    let Some(home) = home else { return false };
-    let live = home.join(".cache").join("meridian");
-    let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
-    real(cache_root) == real(&live)
 }
 
 /// The transient unit the daemon is placed in: the socket stem says which daemon it is, the
@@ -97,16 +89,13 @@ mod linux {
     use std::process::{Command, Stdio};
     use std::time::Instant;
 
-    use super::{SLICE, TIMEOUT, is_live_drawer, scope_call, scope_name};
+    use super::{SLICE, TIMEOUT, scope_call, scope_name};
 
     pub(super) fn place(socket: &Path, pid: u32) {
-        let home = std::env::var_os("HOME")
-            .filter(|h| !h.is_empty())
-            .map(PathBuf::from);
         let Ok(root) = cache::cache_root() else {
             return;
         };
-        if !is_live_drawer(&root, home.as_deref()) || !won_flock(socket, pid) {
+        if !cache::is_live_root(&root) || !won_flock(socket, pid) {
             return;
         }
         // SAFETY: getuid(2) cannot fail and touches no memory.
@@ -233,24 +222,7 @@ mod linux {
 mod tests {
     use std::path::Path;
 
-    use super::{is_live_drawer, scope_call, scope_name};
-
-    #[test]
-    fn only_the_home_cache_root_is_the_live_drawer() {
-        let home = Path::new("/home/someone");
-        assert!(is_live_drawer(
-            Path::new("/home/someone/.cache/meridian"),
-            Some(home)
-        ));
-        assert!(!is_live_drawer(
-            Path::new("/tmp/sandbox/meridian"),
-            Some(home)
-        ));
-        assert!(!is_live_drawer(
-            Path::new("/home/someone/.cache/meridian"),
-            None
-        ));
-    }
+    use super::{scope_call, scope_name};
 
     #[test]
     fn the_scope_call_carries_the_pid_slice_floor_and_collect_mode() {
