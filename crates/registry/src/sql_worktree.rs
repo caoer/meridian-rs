@@ -398,7 +398,9 @@ impl Reading {
             {
                 member_candidates.insert(leaf.clone());
             }
-            if !domain.prunes_dir(dir) {
+            let hashable = worktree_dir_is_hashable(&worktree_root.0, &domain, dir)
+                .map_err(|e| io_error(format!("cannot read the worktree: {e}")))?;
+            if hashable {
                 let worktree_members = fs::hash_domain_under(&worktree_root, &domain, dir)
                     .map_err(|e| io_error(format!("cannot read the worktree: {e}")))?;
                 member_candidates.extend(worktree_members);
@@ -763,6 +765,51 @@ fn git_diff_names(dir: &Path, from: &str, to: &str, prefix: &str) -> Option<Vec<
         }
     }
     Some(paths)
+}
+
+/// True iff every component of `rel` is a normal, non-dot, non-pruned
+/// directory under `worktree_root` without following any symlink.
+///
+/// Returns `Ok(false)` for dot-segments, `domain.prunes_dir` ancestors,
+/// missing components (`NotFound`), or non-directory/symlink components
+/// (`NotADirectory`, regular files, symlinks, symlink loops) so
+/// `fs::hash_domain_under` never walks outside the hash domain, follows a
+/// symlink, or fails on an ancestor that changed type. Propagates real I/O
+/// errors (`EACCES`, `EIO`) on in-domain ancestors.
+fn worktree_dir_is_hashable(
+    worktree_root: &Path,
+    domain: &fs::domain::Domain,
+    rel: &Path,
+) -> std::io::Result<bool> {
+    let mut rel_prefix = PathBuf::new();
+    let mut abs_cursor = worktree_root.to_path_buf();
+    for comp in rel.components() {
+        let std::path::Component::Normal(seg) = comp else {
+            return Ok(false);
+        };
+        if fs::domain::dot_segment(&seg.to_string_lossy()) {
+            return Ok(false);
+        }
+        rel_prefix.push(seg);
+        if domain.prunes_dir(&rel_prefix) {
+            return Ok(false);
+        }
+        abs_cursor.push(seg);
+        match std::fs::symlink_metadata(&abs_cursor) {
+            Ok(meta) if meta.file_type().is_dir() => {}
+            Ok(_) => return Ok(false),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(false);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(true)
 }
 
 fn git_status_paths(dir: &Path, prefix: &str) -> Option<GitStatusPaths> {
@@ -1995,9 +2042,10 @@ mod tests {
 
         // Late caller holding v2 with `retry_if_resident_newer = false` must
         // be rejected as superseded and must not roll the store back from v3.
-        let err = crate::sql_op::sync_and_open_read_for_middleware(&registry, &ws, &engine_v2)
-            .err()
-            .expect("late v2 caller must be rejected as superseded after prewarm_sql");
+        let Err(err) = crate::sql_op::sync_and_open_read_for_middleware(&registry, &ws, &engine_v2)
+        else {
+            panic!("late v2 caller must be rejected as superseded after prewarm_sql");
+        };
         assert!(
             err.contains("newer generation"),
             "expected superseded rejection, got: {err}"
@@ -2073,6 +2121,185 @@ mod tests {
             err.code,
             wire::ErrorCode::IoError,
             "expected IoError for unreadable worktree candidate dir, got {err:?}"
+        );
+    }
+
+    /// PR #659 R1 P1 (`sql_worktree.rs:400-404`): dot-segment directories
+    /// (e.g. `.cache/locked` mode 0000) and subdirs under a `mdfs_config.yaml`-
+    /// pruned ancestor (e.g. `ignored_dir/sub/locked` mode 0000) are outside
+    /// the hash domain and must be skipped without walking or returning
+    /// `IoError`.
+    #[cfg(unix)]
+    #[test]
+    fn p1_worktree_dot_segment_and_pruned_ancestor_candidate_dirs_skipped() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = tempfile::tempdir().unwrap();
+        let cache = home.path().join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let registry = Registry::new(
+            StateStore::new(home.path().join("state.json")),
+            cache,
+            Vec::new(),
+        );
+        let root_tmp = tempfile::tempdir().unwrap();
+        let held_dir = root_tmp.path().join("ws");
+        let worktree_dir = root_tmp.path().join("wt");
+        std::fs::create_dir_all(held_dir.join("ignored_dir")).unwrap();
+        std::fs::write(
+            held_dir.join("mdfs_config.yaml"),
+            "version: 1\nignore:\n  - \"ignored_dir/\"\n",
+        )
+        .unwrap();
+        std::fs::write(held_dir.join("ignored_dir/tracked.txt"), "x\n").unwrap();
+        std::fs::write(held_dir.join("keep.md"), "# Keep\n").unwrap();
+
+        git_in(&held_dir, &["init", "-q", "-b", "main"]);
+        git_in(&held_dir, &["add", "."]);
+        git_in(&held_dir, &["commit", "-q", "-m", "init"]);
+        git_in(
+            &held_dir,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "wt-branch",
+                worktree_dir.to_str().unwrap(),
+                "HEAD",
+            ],
+        );
+
+        // Dot-segment dir with a readable sibling so `git status` reports `.cache/`,
+        // plus an unreadable subdir `.cache/locked`.
+        let dot_locked = worktree_dir.join(".cache/locked");
+        std::fs::create_dir_all(&dot_locked).unwrap();
+        std::fs::write(worktree_dir.join(".cache/visible.md"), "# Dot\n").unwrap();
+        std::fs::write(dot_locked.join("x.md"), "# Dot Locked\n").unwrap();
+
+        // Pruned-ancestor subdir `ignored_dir/sub/` reported by `git status`
+        // (because `ignored_dir/tracked.txt` is tracked), holding a readable
+        // sibling plus an unreadable subdir `ignored_dir/sub/locked`.
+        let ignored_locked = worktree_dir.join("ignored_dir/sub/locked");
+        std::fs::create_dir_all(&ignored_locked).unwrap();
+        std::fs::write(worktree_dir.join("ignored_dir/sub/visible.md"), "# Ign\n").unwrap();
+        std::fs::write(ignored_locked.join("y.md"), "# Ign Locked\n").unwrap();
+
+        std::fs::set_permissions(&dot_locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        std::fs::set_permissions(&ignored_locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        if std::fs::read_dir(&dot_locked).is_ok() {
+            std::fs::set_permissions(&dot_locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(&ignored_locked, std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            return;
+        }
+
+        let ws = workspace::canonicalize(&held_dir).unwrap();
+        let wt = workspace::canonicalize(&worktree_dir).unwrap();
+        crate::sql_op::serve_warm(&registry, &ws, "SELECT 1").unwrap();
+
+        let fast_res = Reading::take(&registry, &ws, &wt);
+        let full_res = Reading::take_full(&registry, &ws, &wt);
+        std::fs::set_permissions(&dot_locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&ignored_locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fast_reading =
+            fast_res.expect("dot-segment and pruned-ancestor dirs must not fail closed");
+        let full_reading = full_res.expect("full walk skips dot-segment and pruned-ancestor dirs");
+        assert_eq!(fast_reading.fingerprint, full_reading.fingerprint);
+        let queries = ["SELECT path FROM doc ORDER BY path".to_owned()];
+        let fast_ans =
+            serve_reading(&registry, &ws, fast_reading, &queries, &|| false, None).unwrap();
+        let full_ans =
+            serve_reading(&registry, &ws, full_reading, &queries, &|| false, None).unwrap();
+        assert_eq!(fast_ans, full_ans);
+    }
+
+    /// PR #659 R1 P1 (`sql_worktree.rs:400-404`): nested `candidate_dirs`
+    /// (`a/b`, `c/d`, `e/f` from `held_status.dirs`) whose ancestor in
+    /// `worktree` became a regular file (`ENOTDIR`), a symlink loop (`ELOOP`),
+    /// or a symlink to an outside directory must be skipped without `IoError`
+    /// or symlink escape, matching `take_full`.
+    #[cfg(unix)]
+    #[test]
+    fn p1_worktree_nested_dir_with_file_or_symlink_ancestor_matches_full_walk() {
+        use std::os::unix::fs::symlink;
+
+        let home = tempfile::tempdir().unwrap();
+        let cache = home.path().join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let registry = Registry::new(
+            StateStore::new(home.path().join("state.json")),
+            cache,
+            Vec::new(),
+        );
+        let root_tmp = tempfile::tempdir().unwrap();
+        let held_dir = root_tmp.path().join("ws");
+        let worktree_dir = root_tmp.path().join("wt");
+        let outside_dir = root_tmp.path().join("outside");
+        std::fs::create_dir_all(outside_dir.join("f")).unwrap();
+        std::fs::write(outside_dir.join("f/escape.md"), "# Escape\n").unwrap();
+
+        for p in ["a", "c", "e"] {
+            std::fs::create_dir_all(held_dir.join(p)).unwrap();
+            std::fs::write(held_dir.join(p).join("tracked.txt"), "x\n").unwrap();
+        }
+        std::fs::write(held_dir.join("keep.md"), "# Keep\n").unwrap();
+
+        git_in(&held_dir, &["init", "-q", "-b", "main"]);
+        git_in(&held_dir, &["add", "."]);
+        git_in(&held_dir, &["commit", "-q", "-m", "init"]);
+        git_in(
+            &held_dir,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "wt-branch",
+                worktree_dir.to_str().unwrap(),
+                "HEAD",
+            ],
+        );
+
+        // Untracked nested dirs in `held` populate `held_status.dirs` with `a/b`, `c/d`, `e/f`.
+        for (p, sub) in [("a", "b"), ("c", "d"), ("e", "f")] {
+            let d = held_dir.join(p).join(sub);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("note.md"), "# Held\n").unwrap();
+        }
+
+        // In `worktree`: `a` becomes a regular file, `c` becomes a symlink loop,
+        // `e` becomes a symlink pointing outside the worktree.
+        std::fs::remove_dir_all(worktree_dir.join("a")).unwrap();
+        std::fs::write(worktree_dir.join("a"), "not a dir\n").unwrap();
+
+        std::fs::remove_dir_all(worktree_dir.join("c")).unwrap();
+        symlink("c", worktree_dir.join("c")).unwrap();
+
+        std::fs::remove_dir_all(worktree_dir.join("e")).unwrap();
+        symlink(&outside_dir, worktree_dir.join("e")).unwrap();
+
+        let ws = workspace::canonicalize(&held_dir).unwrap();
+        let wt = workspace::canonicalize(&worktree_dir).unwrap();
+        crate::sql_op::serve_warm(&registry, &ws, "SELECT 1").unwrap();
+
+        let fast_reading = Reading::take(&registry, &ws, &wt)
+            .expect("file/symlink ancestor in worktree must not fail with ENOTDIR/ELOOP");
+        let full_reading = Reading::take_full(&registry, &ws, &wt).unwrap();
+        assert_eq!(
+            fast_reading.fingerprint, full_reading.fingerprint,
+            "symlink escape must not inject outside files and file/loop ancestors must match full walk"
+        );
+        let queries = ["SELECT path FROM doc ORDER BY path".to_owned()];
+        let fast_ans =
+            serve_reading(&registry, &ws, fast_reading, &queries, &|| false, None).unwrap();
+        let full_ans =
+            serve_reading(&registry, &ws, full_reading, &queries, &|| false, None).unwrap();
+        assert_eq!(
+            fast_ans, full_ans,
+            "SQL rows with file/symlink ancestors must match full walk"
         );
     }
 }
