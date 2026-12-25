@@ -344,7 +344,7 @@ fn observed_root(
 }
 
 /// How long a door that holds the write flock waits for the memo.
-const FLOCKED_MEMO_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+const FLOCKED_MEMO_WAIT: Duration = Duration::from_secs(2);
 
 /// `root_before` of a door about to write `targets`, under its flock: an
 /// outside edit the memo has not taken in yet, on one of those very files, is
