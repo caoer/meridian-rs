@@ -634,6 +634,8 @@ enum WarmFlight<'a> {
     Retry,
     /// A snapshot caller can answer without joining this rebuild.
     Busy,
+    /// Nobody waits for this caller's work any more: it left the wait.
+    Gone(io::Error),
 }
 
 /// Holds one key in `Registry::warm_flights`. Dropping it — at publication,
@@ -909,12 +911,34 @@ enum WaveEntry<K: PartialEq + Clone, V: Clone> {
     Lead(WaveGuard<K, V>),
     Adopted(V),
     RunDirect,
+    /// Nobody waits for this caller's work any more: it left the wait.
+    Gone(io::Error),
 }
 
 struct WaveGuard<K: PartialEq + Clone, V: Clone> {
     coord: Arc<WaveCoord<K, V>>,
     slot: Arc<WaveSlot<K, V>>,
     finished: bool,
+}
+
+impl<K, V> WaveGuard<K, V>
+where
+    K: PartialEq + Clone + Send + Sync + 'static,
+    V: Clone + Send + Sync + 'static,
+{
+    /// Finish the wave for its waiters even once the leader's own caller left:
+    /// a wave dropped under them would leave each to run the pass alone.
+    fn while_waited_on(&self) -> fs::caller::WhileWanted {
+        let coord = Arc::clone(&self.coord);
+        fs::caller::while_wanted(move || {
+            coord
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .waiters
+                > 0
+        })
+    }
 }
 
 impl<K: PartialEq + Clone, V: Clone> WaveGuard<K, V> {
@@ -1039,15 +1063,16 @@ impl<K: PartialEq + Clone, V: Clone> WaveFlights<K, V> {
                 #[cfg(test)]
                 self.waits.fetch_add(1, Ordering::SeqCst);
                 let waiting = timing::op::phase(wait_phase);
-                s = coord
-                    .changed
-                    .wait_while(s, |st| {
-                        st.running
-                            .as_ref()
-                            .is_some_and(|cur| Arc::ptr_eq(cur, &running))
-                    })
-                    .unwrap_or_else(PoisonError::into_inner);
+                let (guard, waited) = fs::caller::wait_while(&coord.changed, s, |st| {
+                    st.running
+                        .as_ref()
+                        .is_some_and(|cur| Arc::ptr_eq(cur, &running))
+                });
+                s = guard;
                 waiting.stop();
+                if let Err(gone) = waited {
+                    return Some(Self::finish_waiter(s, WaveEntry::Gone(gone)));
+                }
                 if covers_me {
                     let entry = match running.outcome.get().and_then(Option::as_ref) {
                         Some(value) => WaveEntry::Adopted(value.clone()),
@@ -1216,16 +1241,19 @@ impl ColdEntry {
     ///
     /// # Errors
     /// [`io::ErrorKind::WouldBlock`] when the entry is still running once
-    /// `budget` has elapsed — the write door's `workspace_busy`.
+    /// `budget` has elapsed — the write door's `workspace_busy`. Without a
+    /// budget, the error of [`fs::caller::check`] when nobody waits for this
+    /// borrower's work any more.
     fn wait(&self, budget: Option<Duration>) -> io::Result<()> {
         let deadline = budget.map(|budget| Instant::now() + budget);
         let mut done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
         while !*done {
             done = match deadline {
-                None => self
-                    .landed
-                    .wait(done)
-                    .unwrap_or_else(PoisonError::into_inner),
+                None => {
+                    let (done, waited) = fs::caller::wait_while(&self.landed, done, |done| !*done);
+                    waited?;
+                    done
+                }
                 Some(deadline) => {
                     let left = deadline.saturating_duration_since(Instant::now());
                     if left.is_zero() {
@@ -1354,10 +1382,8 @@ pub(crate) fn apply_pending(
 ///
 /// **The read plane has no counterpart, and that absence is a fact about the
 /// call site rather than an omission here.** Both planes reach the same
-/// [`fs::lock_within`]; the read plane passes a budget of `None`, for which it
-/// returns `Ok` before entering the wait loop, so `WouldBlock` is unreachable
-/// there — [`Registry::patched_cache`] asserts exactly that with an
-/// `unreachable!`. Same callee, same signature, different reachable error set,
+/// [`fs::lock_within`]; the read plane passes a budget of `None`, which cannot
+/// elapse, so `WouldBlock` is unreachable there. Same callee, same signature, different reachable error set,
 /// decided by one argument at the call site.
 pub(crate) const DOOR_LOCK_CONTENDED: &str = "door.refused.lock_contended";
 
@@ -2891,7 +2917,7 @@ impl Registry {
         // flooring as `no_feed` over a memo the restore already proved. When
         // already published, skip the redundant memo lock.
         if self.published_memo(&canonical).is_none() {
-            drop(self.domain_cache(&canonical));
+            drop(self.domain_cache_for_caller(&canonical)?);
         }
         loop {
             // Cheap half (no parse, and no re-read of anything that did not
@@ -2957,6 +2983,7 @@ impl Registry {
             } else {
                 match self.enter_warm_flight(&canonical, &fingerprint, allow_snapshot) {
                     WarmFlight::Busy => return Ok(None),
+                    WarmFlight::Gone(gone) => return Err(gone),
                     WarmFlight::Build(guard) => Some(guard),
                     WarmFlight::Adopted(engine) => {
                         let outcome =
@@ -2969,6 +2996,11 @@ impl Registry {
                     }
                 }
             };
+
+            // The rebuild is finished whoever waits for it: the generation it
+            // publishes serves every caller, and a flight dropped under its
+            // waiters would leave each to rebuild alone.
+            let _finish = fs::caller::hold();
 
             // Only the caller running the rebuild pins the resident engine as
             // its incremental prior and records its fingerprint as the WITNESS
@@ -3166,12 +3198,15 @@ impl Registry {
             #[cfg(test)]
             self.warm_flight_waits.fetch_add(1, Ordering::SeqCst);
             let waiting = timing::op::phase("warm.flight.wait");
-            drop(
-                self.warm_flights_done
-                    .wait_while(flights, |flights| flights.live.get(&key) == Some(&held))
-                    .unwrap_or_else(PoisonError::into_inner),
-            );
+            let (flights, waited) =
+                fs::caller::wait_while(&self.warm_flights_done, flights, |flights| {
+                    flights.live.get(&key) == Some(&held)
+                });
+            drop(flights);
             waiting.stop();
+            if let Err(gone) = waited {
+                return WarmFlight::Gone(gone);
+            }
             None
         } else {
             flights.last += 1;
@@ -3685,6 +3720,18 @@ impl Registry {
         self.patched_cache(workspace).0
     }
 
+    /// [`Self::domain_cache`] for as long as someone waits for this thread's
+    /// work.
+    ///
+    /// # Errors
+    /// The error of [`fs::caller::check`].
+    pub(crate) fn domain_cache_for_caller(
+        &self,
+        workspace: &Path,
+    ) -> io::Result<Arc<Mutex<fs::DomainCache>>> {
+        Ok(self.patched_cache_within(workspace, None)?.0)
+    }
+
     /// [`Self::domain_cache`] bounded by `budget` — the WRITE door's entry.
     ///
     /// Borrowing this memo applies the feed's pending set under its lock, so
@@ -3728,6 +3775,7 @@ impl Registry {
     /// live writes and tests that do not carry a per-op memo budget.
     #[must_use]
     pub fn write_door_cache(&self, workspace: &Path) -> Arc<Mutex<fs::DomainCache>> {
+        let _finish = fs::caller::hold();
         self.cache_within(workspace, None, false)
             .unwrap_or_else(|e| unreachable!("an unbounded memo acquisition cannot expire: {e}"))
             .0
@@ -3766,9 +3814,9 @@ impl Registry {
         &self,
         workspace: &Path,
     ) -> (Arc<Mutex<fs::DomainCache>>, Option<feed::Applied>) {
-        // `None` is the unbounded acquisition this function always made, and
-        // `fs::lock_within` returns `Ok` unconditionally for it — the read
-        // plane's behaviour is unchanged, and the error arm is unreachable.
+        // `None` with a hold is the unbounded acquisition: no budget expires
+        // and no caller is asked for, so the error arm is unreachable.
+        let _finish = fs::caller::hold();
         self.patched_cache_within(workspace, None)
             .unwrap_or_else(|e| unreachable!("an unbounded memo acquisition cannot expire: {e}"))
     }
@@ -3785,13 +3833,15 @@ impl Registry {
     /// at this point in the door nothing has been written, so the verdict can
     /// state that.
     ///
-    /// `None` restores the unbounded wait (reads, prewarm, the feed).
+    /// `None` waits as long as someone waits for this thread's work (reads,
+    /// prewarm, the feed).
     ///
     /// # Errors
     /// [`io::ErrorKind::WouldBlock`] when `budget` elapsed with the memo still
     /// held, or with the workspace's cold entry still running — mapped at the
     /// wire edge to the same `workspace_busy` refusal a contended flock
-    /// already produces.
+    /// already produces. The error of [`fs::caller::check`] when nobody waits
+    /// any more.
     fn patched_cache_within(
         &self,
         workspace: &Path,
@@ -4215,13 +4265,13 @@ impl Registry {
         for _ in 0..Self::MAX_UNLOCKED_SWEEP_ATTEMPTS {
             let scope = fs::domain::Scope::load(ws_root)?;
             let prep = {
-                let mut memo = fs::lock_memo(cache);
+                let mut memo = fs::lock_memo_for_caller(cache)?;
                 memo.prepare_root_sweep(ws_root, scope)
             };
             let output = prep.run(ws_root)?;
             #[cfg(test)]
             park_at(&self.pause_in_floor_sweep, &ws_root.0);
-            let mut memo = fs::lock_memo(cache);
+            let mut memo = fs::lock_memo_for_caller(cache)?;
             let (commit, cleanup) = memo.try_commit_root_sweep_deferred(output)?;
             if let fs::SweepCommit::Committed(root) = commit {
                 let answer = then(&mut memo);
@@ -4271,9 +4321,7 @@ impl Registry {
         let cookie = feed
             .as_ref()
             .map(|feed| feed.cookie_barrier(workspace, timeout));
-        let ((cache, cache_feed), ring) = self
-            .resolve_memo_and_ring(workspace, &|| None)
-            .unwrap_or_else(|e| unreachable!("an unbounded memo entry cannot expire: {e}"));
+        let ((cache, cache_feed), ring) = self.resolve_memo_and_ring(workspace, &|| None)?;
         // Never vouch a newly-entered feed with a `Seen` from a replaced feed,
         // while preserving `None` (`FloorTrigger::NoFeed`) on cold starts where
         // no barrier ran.
@@ -4283,7 +4331,7 @@ impl Registry {
             _ => Some(feed::CookieOutcome::Unproven),
         };
         let trigger = {
-            let mut memo = fs::lock_memo(&cache);
+            let mut memo = fs::lock_memo_for_caller(&cache)?;
             let applied = if let Some(feed) = &cache_feed {
                 let applying = timing::op::phase("memo.apply");
                 let applied = apply_pending(workspace, &mut memo, feed);
@@ -4340,8 +4388,8 @@ impl Registry {
                 .floor_flights
                 .enter_or_wait(workspace, cache_key, "currency.floor.wait")
             {
-                WaveEntry::Adopted(_) => {
-                    let mut memo = fs::lock_memo(&cache);
+                WaveEntry::Gone(gone) => Err(gone),
+                WaveEntry::Adopted(_) => fs::lock_memo_for_caller(&cache).and_then(|mut memo| {
                     if let Ok(root) = memo.overlay_root() {
                         let answer = then(&mut memo);
                         let observation = self.observations.fetch_add(1, Ordering::SeqCst) + 1;
@@ -4351,8 +4399,9 @@ impl Registry {
                         drop(memo);
                         self.run_unlocked_floor_sweep(&ws_root, &cache, then)
                     }
-                }
+                }),
                 WaveEntry::Lead(guard) => {
+                    let _finish = guard.while_waited_on();
                     match self.run_unlocked_floor_sweep(&ws_root, &cache, then) {
                         Ok(res) => {
                             guard.finish(res.0.clone());
@@ -4382,6 +4431,17 @@ impl Registry {
                 Err(e)
             }
         }
+    }
+
+    /// The workspaces with a live ring: every one a write door of this daemon
+    /// has served since the last idle reap.
+    pub(crate) fn ring_workspaces(&self) -> Vec<PathBuf> {
+        self.rings
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys()
+            .cloned()
+            .collect()
     }
 
     /// A workspace on disk whose kernel watcher did not start here, and why.
@@ -4784,9 +4844,8 @@ impl Registry {
             //
             // The read plane has no counterpart and that ABSENCE is a fact,
             // not an oversight: it reaches this same `lock_within` through
-            // `patched_cache` with a budget of `None`, which returns `Ok`
-            // before the wait loop is ever entered (guarded there by an
-            // `unreachable!`). Same callee, same signature, different
+            // `patched_cache_within` with a budget of `None`, which cannot
+            // elapse. Same callee, same signature, different
             // REACHABLE ERROR SET — decided by one argument at the call site.
             Err(e) => {
                 floor_span.stop_as(DOOR_LOCK_CONTENDED);
@@ -5320,6 +5379,7 @@ impl Registry {
         };
         match entry {
             WaveEntry::Adopted(walk) => Ok(Some(walk)),
+            WaveEntry::Gone(gone) => Err(gone),
             WaveEntry::Lead(guard) => {
                 #[cfg(test)]
                 park_at(&self.pause_in_base_walk, workspace);
@@ -5443,6 +5503,8 @@ impl Registry {
         feed: Option<&Arc<feed::WorkspaceFeed>>,
         snapshot: bool,
     ) -> Option<Arc<fs::domain::FallbackIndex>> {
+        // No error to end with, so this wait is not left.
+        let _finish = fs::caller::hold();
         Some(
             match self.exclusion_unproven_flights.enter(
                 workspace,
@@ -5458,7 +5520,9 @@ impl Registry {
                     guard.finish(Arc::clone(&index));
                     index
                 }
-                WaveEntry::RunDirect => self.walk_exclusion(workspace, root, domain, feed, None),
+                WaveEntry::RunDirect | WaveEntry::Gone(_) => {
+                    self.walk_exclusion(workspace, root, domain, feed, None)
+                }
             },
         )
     }
@@ -12271,6 +12335,7 @@ mod engine_tests {
             }
             WaveEntry::Adopted(_) => "adopted",
             WaveEntry::RunDirect => "direct",
+            WaveEntry::Gone(_) => "gone",
         });
         let deadline = Instant::now() + Duration::from_secs(5);
         while flights.waits.load(Ordering::SeqCst) < 1 {
@@ -12279,6 +12344,72 @@ mod engine_tests {
         }
         drop(g_fail);
         assert_eq!(waiter.join().unwrap(), "led");
+    }
+
+    /// A floor sweep whose leader's caller left (`docs/wire-contract.md`
+    /// §8.1.1): with nobody else waiting it ends; with another call behind it
+    /// the leader finishes.
+    #[test]
+    fn a_floor_sweep_outlives_its_leaders_caller_only_for_another_waiter() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        fs::create_dir_all(ws.join("notes")).unwrap();
+        fs::write(ws.join("notes/a.md"), "# A\n").unwrap();
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        let reg = Registry::new(
+            StateStore::new(dir.path().join("state.json")),
+            dir.path().join("cache"),
+            Vec::new(),
+        );
+        reg.register(&canonical);
+        // No live watcher: every currency pass is the floor's.
+        reg.fail_next_watcher_start(&canonical, "test: no watcher");
+        drop(reg.domain_cache(&canonical));
+
+        let gone = || ::fs::caller::watch(|| Some(::fs::caller::Gone::Left));
+        {
+            let _watch = gone();
+            let ended = reg.currency_refresh(&canonical, DOOR_COOKIE_TIMEOUT);
+            assert_eq!(ended.unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
+        }
+        assert_eq!(
+            reg.observations.load(Ordering::SeqCst),
+            0,
+            "no pass finished"
+        );
+
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *reg.pause_in_floor_sweep.lock().unwrap() =
+            Some((canonical.clone(), arrived_tx, release_rx));
+        let left = AtomicBool::new(false);
+        let left: &'static AtomicBool = Box::leak(Box::new(left));
+        std::thread::scope(|scope| {
+            let leader = scope.spawn(|| {
+                let _watch = ::fs::caller::watch(|| {
+                    left.load(Ordering::SeqCst)
+                        .then_some(::fs::caller::Gone::Left)
+                });
+                reg.currency_refresh(&canonical, DOOR_COOKIE_TIMEOUT)
+            });
+            arrived_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let rider = scope.spawn(|| reg.currency_refresh(&canonical, DOOR_COOKIE_TIMEOUT));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while reg.floor_flights.waits.load(Ordering::SeqCst) < 1 {
+                assert!(Instant::now() < deadline, "the rider did not wait");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            left.store(true, Ordering::SeqCst);
+            // The leader's next look at its caller falls inside the commit's
+            // wait for the memo.
+            let cache = reg.domain_cache(&canonical);
+            let held = cache.lock().unwrap();
+            release_tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+            drop(held);
+            assert!(leader.join().unwrap().is_ok(), "finished for the rider");
+            assert!(rider.join().unwrap().is_ok());
+        });
     }
 
     #[test]

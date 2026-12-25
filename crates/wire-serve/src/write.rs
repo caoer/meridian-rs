@@ -871,6 +871,7 @@ pub fn splice_until(
         &effective_edits,
         &args.premises,
         args.if_root.is_some(),
+        || in_hash_domain(root, &args.path),
     )?;
     if !args.premises.is_empty() {
         drop(door.hold(root, guards, &[&args.path])?);
@@ -1396,6 +1397,7 @@ fn splice_commit_only_lock(
             &effective_edits,
             &args.premises,
             args.if_root.is_some(),
+            || in_hash_domain(root, &args.path),
         )
         .map_err(with_guard_precedence)?;
 
@@ -2846,6 +2848,7 @@ fn validate_set_member(
         &effective_edits,
         &args.premises,
         args.if_root.is_some(),
+        || in_hash_domain(root, &file.path),
     )?;
     let bypassed =
         crate::guard::validity_gate(args.force, &file.path, demands, &mut effective_edits)?;
@@ -6456,6 +6459,15 @@ fn cached_domain<'a>(
     }
     let loaded = fs::domain::Domain::load(root).map_err(|e| io_refusal(e.to_string()))?;
     Ok(slot.insert(loaded))
+}
+
+/// Whether the bytes at `path` move the workspace fingerprint (§12.1): a
+/// member of the hash domain, reached through real directories. The tree
+/// holds no leaf at a path that runs through a symlink.
+fn in_hash_domain(root: &fs::WorkspaceRoot, path: &Path) -> Result<bool, Box<ErrorBody>> {
+    let rel = FsPath::new(&path.0);
+    let domain = fs::domain::Domain::load(root).map_err(|e| io_refusal(e.to_string()))?;
+    Ok(domain.contains(rel) && regular_file_without_symlinks(&root.0, rel))
 }
 
 /// Compare one resolved [`fs::ScopeToken`] against a caller's [`PremiseValue`].
