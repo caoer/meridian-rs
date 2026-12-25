@@ -308,7 +308,6 @@ pub fn lower(
     plan_edits: &[wire::PlanEdit],
 ) -> Result<Lowered, Box<ErrorBody>> {
     let idx = PlanIndex::new(doc);
-    let raw = doc.raw.as_bytes();
 
     // Properties first (host order); last value per key wins; keys sorted.
     let mut props: std::collections::BTreeMap<&str, &str> = std::collections::BTreeMap::new();
@@ -373,7 +372,7 @@ pub fn lower(
             } => {
                 edits.push(lower_match(
                     &idx,
-                    raw,
+                    doc,
                     hpath,
                     old,
                     new,
@@ -442,6 +441,21 @@ fn offset_inside_fence(node: &model::Node, off: usize) -> bool {
         return true;
     }
     node.children.iter().any(|c| offset_inside_fence(c, off))
+}
+
+/// Whether a line is a table row: its first ink is `|`.
+fn is_table_row(line: &str) -> bool {
+    line.trim_start().starts_with('|')
+}
+
+/// Whether the payload continues a table: its first line is a row, and its
+/// second is not the delimiter row that would make it a table of its own.
+fn continues_table(payload: &str) -> bool {
+    let mut lines = payload.lines();
+    lines.next().is_some_and(is_table_row)
+        && !lines.next().is_some_and(|l| {
+            is_table_row(l) && l.contains('-') && l.chars().all(|c| "|-: \t".contains(c))
+        })
 }
 
 /// Whether the payload's first non-blank line opens a list item — bullet
@@ -529,8 +543,9 @@ fn compose_at_subtree_end(
                 out.push('\n');
             }
             let tail_line_start = content[..i].rfind('\n').map_or(0, |p| p + 1);
-            let flush = opens_list_item(payload)
-                && opens_list_item(&content[tail_line_start..ink_end])
+            let tail = &content[tail_line_start..ink_end];
+            let flush = ((opens_list_item(payload) && opens_list_item(tail))
+                || (continues_table(payload) && is_table_row(tail)))
                 && !offset_inside_fence(&doc.root, cs + i);
             if !flush {
                 out.push('\n');
@@ -572,18 +587,29 @@ fn lower_append(
             policy::defs::go_quote(&crate::display_hpath(hpath))
         )));
     }
-    let node = idx.get(hpath).map_err(|m| section_miss(hpath, &m))?;
-    let payload = normalize_payload(body);
-    let (at, text) = if payload.is_empty() {
-        (PutAt::End, String::new())
+    // The document's end is the last section's end wherever a heading exists.
+    if hpath.is_empty() && !idx.headings.is_empty() {
+        return Err(bad_request(
+            "append without a section works only on a document that has no headings — here the \
+             end of the file belongs to the last section. Name the section to append to, or use \
+             create_section for a new one.",
+        ));
+    }
+    let (content_span, target) = if hpath.is_empty() {
+        ((0, doc.raw.len()), Vec::new())
     } else {
-        let (at, text, _) = compose_at_subtree_end(doc, content_span_of(node), &payload);
+        let node = idx.get(hpath).map_err(|m| section_miss(hpath, &m))?;
+        (content_span_of(node), node.raw_hpath.clone())
+    };
+    let payload = normalize_payload(body);
+    let (at, text) = if payload.is_empty() || doc.raw.is_empty() {
+        (PutAt::End, payload)
+    } else {
+        let (at, text, _) = compose_at_subtree_end(doc, content_span, &payload);
         (at, text)
     };
     Ok(Edit {
-        target: SecRef::Hpath {
-            hpath: node.raw_hpath.clone(),
-        },
+        target: SecRef::Hpath { hpath: target },
         edit: EditShape::Put { at, text },
         if_node_rev: rev
             .filter(|r| !r.is_empty())
@@ -600,6 +626,233 @@ fn content_span_of(node: &HeadingFacts) -> (usize, usize) {
     }
 }
 
+/// The offsets in `hay` at which `needle` occurs, overlapping ones included.
+fn occurrences(hay: &str, needle: &str) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(i) = hay[from..].find(needle) {
+        let at = from + i;
+        out.push(at);
+        from = at + needle.chars().next().map_or(1, char::len_utf8);
+        if needle.is_empty() || from > hay.len() {
+            break;
+        }
+    }
+    out
+}
+
+/// A `Match` replacing exactly `raw[at..at + old.len()]`, on a target whose
+/// span is `within` and whose writable bytes start at `floor`: `old` grows by
+/// whole lines, `new` with it, until the text occurs once in the target, so the
+/// kernel's own search picks this occurrence and no other.
+fn pinned_match(
+    raw: &str,
+    within: (usize, usize),
+    floor: usize,
+    at: usize,
+    old: &str,
+    new: &str,
+) -> EditShape {
+    let hay = &raw[within.0..within.1];
+    let (mut s, mut e) = (at, at + old.len());
+    while occurrences(hay, &raw[s..e]).len() > 1 && (s > floor || e < within.1) {
+        if e < within.1 {
+            e = raw[e..within.1]
+                .find('\n')
+                .map_or(within.1, |nl| e + nl + 1);
+        } else {
+            s = raw[floor..s - 1]
+                .rfind('\n')
+                .map_or(floor, |nl| floor + nl + 1);
+        }
+    }
+    EditShape::Match {
+        old: raw[s..e].to_string(),
+        new: format!("{}{new}{}", &raw[s..at], &raw[at + old.len()..e]),
+    }
+}
+
+/// Whether replacing `old` at `at` renames a heading and nothing else about the
+/// tree: the edit touches a heading line, and after it a heading of the same
+/// level opens at the same place. Its descendants keep their nesting under the
+/// new name.
+fn renames_heading(
+    idx: &PlanIndex,
+    doc: &model::Document,
+    at: usize,
+    old: &str,
+    new: &str,
+) -> bool {
+    let end = at + old.len();
+    let Some(h) = idx
+        .headings
+        .iter()
+        .find(|h| h.span.0 <= at && at < content_span_of(h).0)
+    else {
+        return false;
+    };
+    let after = format!("{}{new}{}", &doc.raw[..at], &doc.raw[end..]);
+    syntax::parse(&after).into_iter().any(|n| {
+        n.span.start == h.span.0
+            && matches!(n.kind, syntax::DialectKind::Heading { level, .. }
+                if u32::from(level) == h.level)
+    })
+}
+
+/// The edit that replaces exactly `raw[at..at + old.len()]` inside `target`,
+/// whose span is `within` and whose content starts at `floor`.
+///
+/// A renamed heading moves the published address of every section under it, and
+/// the kernel's containment guard reads an address that is gone as a section
+/// lost. The rename therefore rewrites the target's content slot, which holds
+/// those sections, and says nothing about bytes outside the replaced text.
+/// Everything else is a `Match` the guard judges as it stands.
+#[allow(clippy::too_many_arguments)]
+fn replace_at(
+    idx: &PlanIndex,
+    doc: &model::Document,
+    target: Vec<HpathSeg>,
+    within: (usize, usize),
+    floor: usize,
+    at: usize,
+    old: &str,
+    new: &str,
+    if_node_rev: Option<NodeRev>,
+) -> Edit {
+    let raw = doc.raw.as_str();
+    let edit = if renames_heading(idx, doc, at, old, new) {
+        let from = if target.is_empty() { 0 } else { floor };
+        EditShape::Put {
+            at: PutAt::Content,
+            text: format!("{}{new}{}", &raw[from..at], &raw[at + old.len()..within.1]),
+        }
+    } else {
+        pinned_match(raw, within, floor, at, old, new)
+    };
+    Edit {
+        target: SecRef::Hpath { hpath: target },
+        edit,
+        if_node_rev,
+    }
+}
+
+/// The offset at which the document's body begins: past the frontmatter block,
+/// 0 without one.
+fn body_start(doc: &model::Document) -> usize {
+    doc.root
+        .children
+        .iter()
+        .find(|n| matches!(n.kind, model::NodeKind::Frontmatter { .. }))
+        .map_or(0, |n| n.span.end)
+}
+
+/// `match` on the document (`hpath: []`): the one occurrence of `old` in the
+/// body, wherever it stands — above the first heading, in a heading line, or in
+/// a document with no headings at all.
+fn lower_match_document(
+    idx: &PlanIndex,
+    doc: &model::Document,
+    old: &str,
+    new: &str,
+    all: bool,
+    if_node_rev: Option<NodeRev>,
+) -> Result<Edit, Box<ErrorBody>> {
+    if all {
+        return Err(bad_request(
+            "an all-occurrence replace needs a section — a replace without one changes exactly \
+             one occurrence in the document",
+        ));
+    }
+    let raw = doc.raw.as_str();
+    let start = body_start(doc);
+    let hits = if old.is_empty() {
+        Vec::new()
+    } else {
+        occurrences(&raw[start..], old)
+    };
+    let at = match hits.as_slice() {
+        [only] => start + only,
+        [] => {
+            return Err(bad_request(format!(
+                "replace anchor {} not found in the document's body. A replace without a section \
+                 searches everything after the frontmatter; a frontmatter key is changed with \
+                 properties.",
+                policy::defs::go_quote(old)
+            )));
+        }
+        many => {
+            return Err(bad_request(format!(
+                "replace anchor {} occurs {} times in the document — widen it to text that \
+                 appears once, or name the section it is in",
+                policy::defs::go_quote(old),
+                many.len()
+            )));
+        }
+    };
+    let whole = (0, raw.len());
+    Ok(replace_at(
+        idx,
+        doc,
+        Vec::new(),
+        whole,
+        start,
+        at,
+        old,
+        new,
+        if_node_rev,
+    ))
+}
+
+/// A `match` that takes in its own section's heading line: the heading is the
+/// parent's content, so the edit lands on the parent under the parent's rev.
+/// `None` when `old` is ordinary content, or when the caller's rev is not the
+/// section's own — the native guard then answers `cas_mismatch`.
+fn lower_heading_rename(
+    idx: &PlanIndex,
+    doc: &model::Document,
+    node: &HeadingFacts,
+    old: &str,
+    new: &str,
+    rev: Option<&str>,
+) -> Option<Edit> {
+    let raw = doc.raw.as_str();
+    let (content_start, _) = content_span_of(node);
+    let (s, e) = node.span;
+    if old.is_empty() || content_start <= s || raw[content_start..e].contains(old) {
+        return None;
+    }
+    let hits = occurrences(&raw[s..e], old);
+    let [only] = hits.as_slice() else {
+        return None;
+    };
+    if rev.is_some_and(|r| !r.is_empty() && r != node.sec_rev) {
+        return None;
+    }
+    let parent_path = &node.raw_hpath[..node.raw_hpath.len() - 1];
+    let (within, floor, parent_rev) = if parent_path.is_empty() {
+        let root = model::resolve(doc, &model::Ref::Hpath(Vec::new())).ok()?;
+        ((0, raw.len()), body_start(doc), root.node_rev.0.clone())
+    } else {
+        let parent = idx.get(parent_path).ok()?;
+        (
+            parent.span,
+            content_span_of(parent).0,
+            parent.sec_rev.clone(),
+        )
+    };
+    Some(replace_at(
+        idx,
+        doc,
+        parent_path.to_vec(),
+        within,
+        floor,
+        s + only,
+        old,
+        new,
+        Some(NodeRev(parent_rev)),
+    ))
+}
+
 /// Replace arm: unique-anchor Match, or all:true RMW over heading-excluded
 /// content written back as `Put{content}`. At a `^id` block target the same
 /// two shapes land on the block-leaf bytes (W-2): all:false as a native
@@ -608,13 +861,14 @@ fn content_span_of(node: &HeadingFacts) -> (usize, usize) {
 /// identity gates judge what the replacement did to the marker.
 fn lower_match(
     idx: &PlanIndex,
-    raw: &[u8],
+    doc: &model::Document,
     hpath: &[HpathSeg],
     old: &str,
     new: &str,
     all: bool,
     rev: Option<&str>,
 ) -> Result<Edit, Box<ErrorBody>> {
+    let raw = doc.raw.as_bytes();
     // Peel `@fp` from `old` (needle in stored bytes) before search; `new` is payload.
     let peeled = &*syntax::strip_fp(old);
     let if_node_rev = rev
@@ -650,8 +904,33 @@ fn lower_match(
             if_node_rev,
         });
     }
+    if hpath.is_empty() {
+        return lower_match_document(idx, doc, peeled, new, all, if_node_rev);
+    }
     let node = idx.get(hpath).map_err(|m| section_miss(hpath, &m))?;
     let old = peeled;
+    if !all && let Some(edit) = lower_heading_rename(idx, doc, node, old, new, rev) {
+        return Ok(edit);
+    }
+    let (cs, ce) = content_span_of(node);
+    if !all
+        && !old.is_empty()
+        && let [only] = occurrences(&doc.raw[cs..ce], old).as_slice()
+    {
+        // Once in the content: that occurrence, though the heading line above
+        // may hold the same text.
+        return Ok(replace_at(
+            idx,
+            doc,
+            node.raw_hpath.clone(),
+            node.span,
+            cs,
+            cs + only,
+            old,
+            new,
+            if_node_rev,
+        ));
+    }
     if all {
         // Go stripHeading: content-span offset; defensive full-span fallbacks.
         let (s, e) = node.span;
@@ -927,6 +1206,21 @@ fn lower_replace_block(
     })
 }
 
+/// A create body without a first line that repeats the title as a heading: the
+/// caller repeating the address, at whatever level.
+fn strip_title_echo<'b>(title: &str, body: &'b str) -> &'b str {
+    let trimmed = body.trim_start_matches(['\n', '\r']);
+    let echo = syntax::parse(trimmed).into_iter().any(|n| {
+        n.span.start == 0
+            && matches!(&n.kind, syntax::DialectKind::Heading { text, .. } if text.trim() == title.trim())
+    });
+    if echo {
+        trimmed.split_once('\n').map_or("", |(_, rest)| rest)
+    } else {
+        body
+    }
+}
+
 /// Create: parent-append with § A.3 hygiene boundaries (one blank line before
 /// the born heading, one between it and its body, one before whatever
 /// follows). An empty `parent_hpath` births a level-1 heading at document
@@ -975,7 +1269,7 @@ fn lower_create(
             (parent.level + 1) as usize,
         )
     };
-    let body = normalize_payload(body);
+    let body = normalize_payload(strip_title_echo(title, body));
     let payload = if body.is_empty() {
         format!("{} {title}\n", "#".repeat(level))
     } else {
