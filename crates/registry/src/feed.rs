@@ -377,9 +377,9 @@ struct EventHints {
     /// unwatched or incompletely watched and was just re-armed before delivery.
     rearmed: bool,
     /// Backend directory hint (`IN_ISDIR` on inotify, `FSEVENT_DIR_INFO` on
-    /// FSEvents, `wire::Node::Dir` on the macOS helper).
+    /// `FSEvents`, `wire::Node::Dir` on the macOS helper).
     is_dir: bool,
-    /// Backend plain-file hint (`FSEVENT_FILE_INFO` on FSEvents,
+    /// Backend plain-file hint (`FSEVENT_FILE_INFO` on `FSEvents`,
     /// `wire::Node::File` on the macOS helper), suppressing directory-prefix
     /// slots on file renames.
     known_file: bool,
@@ -2864,7 +2864,8 @@ fn enumerate_sweep_prefix_md(
                 .map_err(|_| SweepPrefixEnumError::Missed("dir-unreadable"))?;
             if file_type.is_symlink() {
                 continue;
-            } else if file_type.is_dir() {
+            }
+            if file_type.is_dir() {
                 if hideable_prefix(&child) {
                     stack.push((entry.path(), child));
                 }
@@ -3774,7 +3775,7 @@ mod tests {
         }
     }
 
-    /// Plain-file renames carrying `known_file` (FSEvents `IS_FILE` without
+    /// Plain-file renames carrying `known_file` (`FSEvents` `IS_FILE` without
     /// `IS_DIR`, helper `wire::Node::File`) do not spend prefix slots or trip
     /// `DIRTY_CAP` on bursts of atomic saves.
     #[test]
