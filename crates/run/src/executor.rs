@@ -199,6 +199,11 @@ pub trait DeltaSink: std::fmt::Debug {
     /// a mint failure is the host's to degrade (its detector will still
     /// reconcile), never a reason to misreport a landed commit.
     fn committed(&self, root: &fs::WorkspaceRoot, facts: &CommitFacts<'_>);
+
+    /// Release any per-commit host state acquired during [`Self::opening`] when
+    /// `fs::apply_batch` refuses before [`Self::committed`] runs. Default is a
+    /// no-op for sinks with no open-commit guard.
+    fn aborted(&self, _root: &fs::WorkspaceRoot) {}
 }
 
 /// The host seam for run-plane `md.create` births: the daemon supplies one
@@ -1438,7 +1443,7 @@ pub fn apply_under(
     // 8. THE commit — the only write, atomic, two files (§6.5 crash window
     // accepted: content-without-receipt recovers by re-derive + lint).
     let land = timing::op::phase("run.land");
-    fs::apply_batch(
+    if let Err(e) = fs::apply_batch(
         root,
         Path::new(req.page),
         receipt
@@ -1452,10 +1457,14 @@ pub fn apply_under(
         // U31: the SAME candidate the strip, the artifact guard and the armed
         // gate above all read — `fs` refuses any other.
         &after_doc,
-    )
-    .map_err(|e| ExecError::Io {
-        reason: e.to_string(),
-    })?;
+    ) {
+        if let Some(sink) = req.delta {
+            sink.aborted(root);
+        }
+        return Err(ExecError::Io {
+            reason: e.to_string(),
+        });
+    }
     land.stop();
 
     // 8b. Offer the committed batch to the host's frame mint — still under

@@ -782,7 +782,7 @@ fn a_subscribe_overlapping_unregister_refuses_and_leaks_no_resident() {
 }
 
 /// Concurrent write doors hitting a published unfilled memo coalesce their
-/// unlocked cold fill through `floor_flights` so only one full-corpus sweep
+/// unlocked cold fill through `cold_fill_flights` so only one full-corpus sweep
 /// runs instead of N parallel sweeps racing each other.
 #[test]
 fn concurrent_cold_door_pair_within_coalesces_into_one_sweep() {
@@ -816,7 +816,7 @@ fn concurrent_cold_door_pair_within_coalesces_into_one_sweep() {
             .collect();
 
         let deadline = Instant::now() + Duration::from_secs(2);
-        while reg.floor_flights.waits.load(Ordering::SeqCst) < 3 && Instant::now() < deadline {
+        while reg.cold_fill_flights.waits.load(Ordering::SeqCst) < 3 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
         release.now();
@@ -828,8 +828,8 @@ fn concurrent_cold_door_pair_within_coalesces_into_one_sweep() {
     });
 
     assert!(
-        reg.floor_flights.waits.load(Ordering::SeqCst) >= 3,
-        "concurrent cold door_pair_within callers must coalesce via floor_flights"
+        reg.cold_fill_flights.waits.load(Ordering::SeqCst) >= 3,
+        "concurrent cold door_pair_within callers must coalesce via cold_fill_flights"
     );
     assert_eq!(
         cache.lock().unwrap().sweeps(),
@@ -857,7 +857,7 @@ fn door_floor_sweep_commits_finished_walk_when_caller_leaves_at_commit_lock() {
         let reg_ref = &reg;
         let ws_ref = &ws;
         let caller = s.spawn(move || {
-            let _watch = fs::caller::watch(move || {
+            let _watch = fs::caller::watch_every(Duration::ZERO, move || {
                 gone_bg
                     .load(Ordering::SeqCst)
                     .then_some(fs::caller::Gone::Left)
@@ -968,7 +968,12 @@ fn cold_fill_wave_never_hands_stale_root_to_concurrent_currency_reader() {
             let expected = fs::domain_snapshot(&root).unwrap().1;
 
             // Reader enters after R1 is on disk; linearizability requires R1.
-            let reader = s.spawn(move || reg_ref.currency_refresh(ws_ref, DOOR_COOKIE_TIMEOUT).unwrap().0);
+            let reader = s.spawn(move || {
+                reg_ref
+                    .currency_refresh(ws_ref, DOOR_COOKIE_TIMEOUT)
+                    .unwrap()
+                    .0
+            });
             std::thread::sleep(Duration::from_millis(25));
 
             release.now();
@@ -1011,4 +1016,74 @@ fn ring_sink_opening_error_releases_eviction_pin() {
         Some(ws.clone()),
         "failed RingSink::opening must release its DoorPin immediately"
     );
+}
+
+/// If `fs::apply_batch` aborts after `RingSink::opening` succeeded,
+/// `DeltaSink::aborted` releases the `DoorPin` so the workspace stays
+/// evictable for subsequent targets in a multi-target run RPC.
+#[test]
+fn ring_sink_aborted_releases_eviction_pin() {
+    use run::executor::DeltaSink as _;
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry_in(home.path());
+    let ws = workspace(&reg, home.path(), "a");
+    let root = fs::WorkspaceRoot(ws.clone());
+    let _ = reg
+        .door_pair_within(&ws, Some(ANSWERS_WITHIN), false)
+        .unwrap();
+
+    let sink = crate::delta_sink::RingSink::new(&reg, &ws);
+    sink.opening(&root).unwrap();
+    assert!(
+        reg.floor_victim(&[]).is_none(),
+        "successful RingSink::opening pins the workspace until commit or abort"
+    );
+    sink.aborted(&root);
+    assert_eq!(
+        reg.floor_victim(&[]),
+        Some(ws.clone()),
+        "DeltaSink::aborted must release the DoorPin immediately"
+    );
+}
+
+/// Even when `Registry::unregister` races a cold `WorkspaceRing::prime` during
+/// `enter_cold` (before `feeds`/`domain_caches` publish), `domain_cache_for_ring`
+/// refuses to publish and leaves no leaked watcher or memo behind.
+#[test]
+fn unregister_during_cold_prime_entry_leaks_no_watcher_or_memo() {
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry_in(home.path());
+    let ws = workspace(&reg, home.path(), "a");
+    let root = fs::WorkspaceRoot(ws.clone());
+    let sub = reg.subscribe(&ws);
+    assert!(!reg.domain_caches.lock().unwrap().contains_key(&ws));
+
+    let (arrived, mut release) = arm(&reg.pause_in_feed_start, &ws);
+    let result = std::thread::scope(|s| {
+        let ring_ref = sub.ring();
+        let (root_ref, reg_ref) = (&root, &reg);
+        let priming = s.spawn(move || ring_ref.prime(root_ref, reg_ref));
+        arrived.recv_timeout(ANSWERS_WITHIN).unwrap();
+
+        assert!(reg.unregister(&ws));
+        release.now();
+        priming.join().unwrap()
+    });
+
+    let err = result.expect_err("unregister during cold prime entry must refuse WorkspaceBusy");
+    assert_eq!(err.code, wire::ErrorCode::WorkspaceBusy);
+    assert!(
+        !reg.domain_caches.lock().unwrap().contains_key(&ws),
+        "must not leak a memo into domain_caches"
+    );
+    assert!(
+        !reg.feeds.lock().unwrap().contains_key(&ws),
+        "must not leak a watcher into feeds"
+    );
+    assert!(
+        reg.domain_cache_for_ring(&ws, sub.ring()).is_none(),
+        "post-unregister domain_cache_for_ring must refuse without starting cold entry"
+    );
+    assert!(!reg.domain_caches.lock().unwrap().contains_key(&ws));
+    assert!(!reg.feeds.lock().unwrap().contains_key(&ws));
 }

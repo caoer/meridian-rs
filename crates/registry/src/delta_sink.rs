@@ -74,6 +74,14 @@ impl<'a> RingSink<'a> {
             .clone()
     }
 
+    fn unpin(&self) {
+        let _ = self
+            .pin
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+    }
+
     /// Resolve `(ring, memo)` as one published pair and fill a cold memo
     /// BEFORE `.meridian/write.lock` is taken, so [`DeltaSink::opening`] under
     /// the flock never leads a cold entry or walks the corpus.
@@ -112,9 +120,7 @@ impl<'a> RingSink<'a> {
     ) -> std::io::Result<crate::registry::DoorPair> {
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(cache) = &held.cache
-            && self
-                .registry
-                .pin_published_pair(&root.0, &held.ring, cache)
+            && self.registry.pin_published_pair(&root.0, &held.ring, cache)
         {
             *self.pin.lock().unwrap_or_else(PoisonError::into_inner) =
                 Some(crate::ring::DoorPin::from_pinned(Arc::clone(&held.ring)));
@@ -194,11 +200,23 @@ impl DeltaSink for RingSink<'_> {
 
     fn opening(&self, root: &fs::WorkspaceRoot) -> std::io::Result<model::MerkleRoot> {
         let (ring, cache) = self.open_under_flock(root)?;
-        DoorPlane::published(self.registry, root, &ring, &cache).observe()
+        let res = DoorPlane::published(self.registry, root, &ring, &cache).observe();
+        if res.is_err() {
+            self.unpin();
+        }
+        res
+    }
+
+    fn aborted(&self, _root: &fs::WorkspaceRoot) {
+        self.unpin();
     }
 
     fn committed(&self, root: &fs::WorkspaceRoot, facts: &CommitFacts<'_>) {
-        let _pin = self.pin.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let _pin = self
+            .pin
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
         let Held {
             ring,
             cache: Some(cache),

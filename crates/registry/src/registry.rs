@@ -401,6 +401,11 @@ pub struct Registry {
     /// (e.g. `cookie_unproven`) coalesce into at most two unlocked sweeps
     /// instead of forming a `memo.wait` mutex convoy.
     floor_flights: WaveFlights<CacheKey, model::MerkleRoot>,
+    /// Wave singleflight for unlocked write-door cold-memo fills
+    /// (`fill_cold_memo_within`) so concurrent cold writers coalesce into one
+    /// sweep without sharing [`Self::floor_flights`] with linearizable
+    /// read-plane `currency_floor_pass` sweeps.
+    cold_fill_flights: WaveFlights<CacheKey, model::MerkleRoot>,
     /// Strictly-linearizable wave singleflight for `.base` walks when the
     /// cookie barrier is unproven or absent.
     base_unproven_flights: WaveFlights<fs::domain::Domain, Arc<fs::base::BaseSnapshot>>,
@@ -2441,6 +2446,7 @@ impl Registry {
             base_flights: PlaneFlights::default(),
             exclusion_flights: PlaneFlights::default(),
             floor_flights: WaveFlights::default(),
+            cold_fill_flights: WaveFlights::default(),
             base_unproven_flights: WaveFlights::default(),
             exclusion_unproven_flights: WaveFlights::default(),
             // Dead on the in-process lane; `new_shared` (the daemon) binds it.
@@ -3320,6 +3326,7 @@ impl Registry {
             feed.clear_secondary_caches();
         }
         self.floor_flights.clear_completed();
+        self.cold_fill_flights.clear_completed();
         self.base_unproven_flights.clear_completed();
         self.exclusion_unproven_flights.clear_completed();
         self.charge_floor();
@@ -4755,6 +4762,7 @@ impl Registry {
         drop(memo);
         drop(slot);
         self.floor_flights.remove(workspace);
+        self.cold_fill_flights.remove(workspace);
         self.base_unproven_flights.remove(workspace);
         self.exclusion_unproven_flights.remove(workspace);
     }
@@ -4877,6 +4885,116 @@ impl Registry {
             && caches.get(workspace).is_some_and(|c| Arc::ptr_eq(c, cache))
     }
 
+    fn ring_matches_prime(
+        rings: &HashMap<PathBuf, Arc<crate::ring::WorkspaceRing>>,
+        workspace: &Path,
+        ring: &crate::ring::WorkspaceRing,
+    ) -> bool {
+        if ring.is_registered() {
+            rings
+                .get(workspace)
+                .is_some_and(|r| std::ptr::eq(Arc::as_ptr(r), ring))
+        } else {
+            rings
+                .get(workspace)
+                .is_none_or(|r| std::ptr::eq(Arc::as_ptr(r), ring))
+        }
+    }
+
+    /// Borrow or cold-enter `workspace`'s resident memo only while `ring`
+    /// remains the workspace's live ring in `self.rings` (or is a standalone
+    /// unregistered unit-test ring). Atomically checks ring liveness under
+    /// `rings` → `cold_entries` before starting a cold entry and again before
+    /// publishing into `feeds`/`domain_caches` so `Registry::unregister`
+    /// racing `WorkspaceRing::prime` or `detect` never leaks a watcher or memo.
+    pub(crate) fn domain_cache_for_ring(
+        &self,
+        workspace: &Path,
+        ring: &crate::ring::WorkspaceRing,
+    ) -> Option<Arc<Mutex<fs::DomainCache>>> {
+        let _finish = fs::caller::hold();
+        let (cache, feed) = self.resident_memo_for_ring(workspace, ring)?;
+        let live_ring = {
+            let rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
+            if !Self::ring_matches_prime(&rings, workspace, ring) {
+                return None;
+            }
+            rings.get(workspace).cloned()
+        };
+        let cleanup = if let Some(feed) = &feed {
+            let applying = timing::op::phase("memo.apply");
+            let (mut memo, _, cleanup) = self
+                .apply_pending_and_lock(workspace, &cache, feed, None)
+                .unwrap_or_else(|e| {
+                    unreachable!("an unbounded memo acquisition cannot expire: {e}")
+                });
+            applying.stop();
+            Self::bind_memo_stamps(&mut memo, live_ring);
+            drop(memo);
+            cleanup
+        } else {
+            let mut memo = fs::lock_memo(&cache);
+            Self::bind_memo_stamps(&mut memo, live_ring);
+            feed::ApplyCleanup::default()
+        };
+        drop(cleanup);
+        if let Some(feed) = feed.filter(|feed| feed.root_lost()) {
+            self.retire_lost_feed(workspace, &feed, &cache);
+        }
+        Some(cache)
+    }
+
+    fn resident_memo_for_ring(
+        &self,
+        workspace: &Path,
+        ring: &crate::ring::WorkspaceRing,
+    ) -> Option<Resident> {
+        loop {
+            {
+                let rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
+                if !Self::ring_matches_prime(&rings, workspace, ring) {
+                    return None;
+                }
+                if let Some(published) = self.published_memo(workspace) {
+                    return Some(published);
+                }
+            }
+            let running = {
+                let rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
+                if !Self::ring_matches_prime(&rings, workspace, ring) {
+                    return None;
+                }
+                let mut entries = self
+                    .cold_entries
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if let Some(published) = self.published_memo(workspace) {
+                    return Some(published);
+                }
+                if let Some(entry) = entries.get(workspace) {
+                    Arc::clone(entry)
+                } else {
+                    let entry = Arc::new(ColdEntry::default());
+                    entries.insert(workspace.to_path_buf(), Arc::clone(&entry));
+                    drop(entries);
+                    drop(rings);
+                    let (resident, published) = self.enter_cold_inner(
+                        Leading {
+                            registry: self,
+                            workspace,
+                            entry,
+                        },
+                        Some(ring),
+                    );
+                    return published.then_some(resident);
+                }
+            };
+            if running.wait(None).is_err() || running.unregistered() {
+                return None;
+            }
+        }
+    }
+
     /// Whether `cache` is still the published memo for `workspace` and `ring`
     /// is still the published ring (or a standalone unregistered test ring).
     /// Registered production rings require an exact match in `self.rings` so
@@ -4893,16 +5011,8 @@ impl Registry {
             .domain_caches
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let ring_ok = if ring.is_registered() {
-            rings
-                .get(workspace)
-                .is_some_and(|r| std::ptr::eq(Arc::as_ptr(r), ring))
-        } else {
-            rings
-                .get(workspace)
-                .is_none_or(|r| std::ptr::eq(Arc::as_ptr(r), ring))
-        };
-        ring_ok && caches.get(workspace).is_some_and(|c| Arc::ptr_eq(c, cache))
+        Self::ring_matches_prime(&rings, workspace, ring)
+            && caches.get(workspace).is_some_and(|c| Arc::ptr_eq(c, cache))
     }
 
     /// Whether `ring` is still the live ring in `self.rings` (or a standalone
@@ -4913,15 +5023,7 @@ impl Registry {
         ring: &crate::ring::WorkspaceRing,
     ) -> bool {
         let rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
-        if ring.is_registered() {
-            rings
-                .get(workspace)
-                .is_some_and(|r| std::ptr::eq(Arc::as_ptr(r), ring))
-        } else {
-            rings
-                .get(workspace)
-                .is_none_or(|r| std::ptr::eq(Arc::as_ptr(r), ring))
-        }
+        Self::ring_matches_prime(&rings, workspace, ring)
     }
 
     /// Verify under `rings` → `domain_caches` that `(ring, cache)` is still
@@ -4967,7 +5069,7 @@ impl Registry {
 
     /// Resolve `(ring, memo)` as ONE published pair before a write door or run
     /// takes `.meridian/write.lock`, and fill a cold (unfilled) memo outside
-    /// the flock through `floor_flights` singleflight so concurrent cold
+    /// the flock through `cold_fill_flights` singleflight so concurrent cold
     /// writers coalesce into one sweep and nothing under `write.lock` ever
     /// leads a cold entry or walks the corpus.
     ///
@@ -5038,8 +5140,8 @@ impl Registry {
                 memo.overlay_root().is_err()
             };
             if unfilled {
-                let fill_deadline = deadline
-                    .map(|end| end.max(Instant::now() + DOOR_SWEEP_COMMIT_MIN_BUDGET));
+                let fill_deadline =
+                    deadline.map(|end| end.max(Instant::now() + DOOR_SWEEP_COMMIT_MIN_BUDGET));
                 self.fill_cold_memo_within(workspace, &cache, fill_deadline)?;
             }
             return Ok((ring, cache));
@@ -5049,7 +5151,7 @@ impl Registry {
 
     /// Fill a cold (unfilled) memo OUTSIDE `.meridian/write.lock` without
     /// holding `Mutex<DomainCache>` across the corpus walk, coalescing
-    /// concurrent cold writers through `floor_flights`.
+    /// concurrent cold writers through `cold_fill_flights`.
     pub(crate) fn ensure_memo_filled(
         &self,
         workspace: &Path,
@@ -5067,9 +5169,11 @@ impl Registry {
         Ok(())
     }
 
-    /// Coalesce an unlocked cold-memo fill through `self.floor_flights` so N
+    /// Coalesce an unlocked cold-memo fill through `self.cold_fill_flights` so N
     /// concurrent write doors hitting an unfilled memo run one full-corpus
-    /// sweep instead of N parallel walks that invalidate each other.
+    /// sweep instead of N parallel walks that invalidate each other, without
+    /// ever sharing `self.floor_flights` with linearizable `currency_floor_pass`
+    /// readers.
     fn fill_cold_memo_within(
         &self,
         workspace: &Path,
@@ -5083,18 +5187,17 @@ impl Registry {
                     .max(DOOR_SWEEP_COMMIT_MIN_BUDGET)
             })
         };
-        match self.floor_flights.enter_or_wait_within(
+        let lock_wait = || deadline.map(|end| end.saturating_duration_since(Instant::now()));
+        match self.cold_fill_flights.enter_or_wait_within(
             workspace,
             cache_key,
             "door.cold.wait",
             deadline,
         ) {
             WaveEntry::Gone(e) => Err(e),
-            WaveEntry::Adopted(_) => {
-                let lock_wait =
-                    deadline.map(|end| end.saturating_duration_since(Instant::now()));
+            WaveEntry::Adopted(_) | WaveEntry::RunDirect => {
                 let filled = {
-                    let mut memo = fs::lock_within(cache, lock_wait)?;
+                    let mut memo = fs::lock_within(cache, lock_wait())?;
                     memo.overlay_root().is_ok()
                 };
                 if filled {
@@ -5106,9 +5209,7 @@ impl Registry {
             }
             WaveEntry::Lead(guard) => {
                 let _finish = guard.while_waited_on();
-                let lock_wait =
-                    deadline.map(|end| end.saturating_duration_since(Instant::now()));
-                if let Ok(mut memo) = fs::lock_within(cache, lock_wait)
+                if let Ok(mut memo) = fs::lock_within(cache, lock_wait())
                     && let Ok(root) = memo.overlay_root()
                 {
                     drop(memo);
@@ -5125,10 +5226,6 @@ impl Registry {
                         Err(e)
                     }
                 }
-            }
-            WaveEntry::RunDirect => {
-                self.door_observation_as(workspace, cache, budget_now(), false)?;
-                Ok(())
             }
         }
     }
@@ -5147,6 +5244,14 @@ impl Registry {
     /// which dies with it (the in-flight holder of [`Self::domain_cache`]),
     /// and the watcher is released outside every lock.
     fn enter_cold(&self, leading: Leading<'_>) -> Resident {
+        self.enter_cold_inner(leading, None).0
+    }
+
+    fn enter_cold_inner(
+        &self,
+        leading: Leading<'_>,
+        ring_gate: Option<&crate::ring::WorkspaceRing>,
+    ) -> (Resident, bool) {
         let workspace = leading.workspace;
         let failed = matches!(
             self.feeds
@@ -5185,12 +5290,19 @@ impl Registry {
         let cache = Arc::new(Mutex::new(memo));
         let mut feed = None;
         let mut replaced = None;
+        let mut published = false;
         {
+            let rings =
+                ring_gate.map(|_| self.rings.lock().unwrap_or_else(PoisonError::into_inner));
             let entries = self
                 .cold_entries
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            if !leading.entry.cancelled() {
+            let ring_ok = match (ring_gate, rings.as_ref()) {
+                (Some(ring), Some(rings)) => Self::ring_matches_prime(rings, workspace, ring),
+                _ => true,
+            };
+            if !leading.entry.cancelled() && ring_ok {
                 let mut feeds = self.feeds.lock().unwrap_or_else(PoisonError::into_inner);
                 let mut caches = self
                     .domain_caches
@@ -5208,6 +5320,7 @@ impl Registry {
                 }
                 caches.insert(workspace.to_path_buf(), Arc::clone(&cache));
                 mirrors.insert(workspace.to_path_buf(), mirror);
+                published = true;
                 drop(mirrors);
                 drop(caches);
                 drop(feeds);
@@ -5219,6 +5332,7 @@ impl Registry {
                 }
             }
             drop(entries);
+            drop(rings);
         }
         // Release any watcher the publish did not take, outside every lock
         // as the kernel stream's release always runs, and only then wake the
@@ -5226,7 +5340,7 @@ impl Registry {
         drop(slot);
         drop(replaced);
         drop(leading);
-        (cache, feed)
+        ((cache, feed), published)
     }
 
     /// The workspace's current root at the cheapest lawful grain (merged
@@ -7333,6 +7447,7 @@ impl Registry {
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&key);
         self.floor_flights.remove(&key);
+        self.cold_fill_flights.remove(&key);
         self.base_unproven_flights.remove(&key);
         self.exclusion_unproven_flights.remove(&key);
         // Kernel-stream release (the feed's Drop) and corpus drops run outside
@@ -7856,6 +7971,7 @@ impl Registry {
         }
         for key in victims {
             self.floor_flights.remove(key);
+            self.cold_fill_flights.remove(key);
             self.base_unproven_flights.remove(key);
             self.exclusion_unproven_flights.remove(key);
         }

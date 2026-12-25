@@ -1121,16 +1121,18 @@ impl WorkspaceRing {
         // First what the write doors numbered: it needs no observation.
         let mut waited = None;
         let mut told = !was_unprimed && self.drain_counted(ws_root, None, false, Some(&mut waited));
-        if was_unprimed && !registry.is_live_prime_ring(&ws_root.0, self) {
-            let mut busy = ErrorBody::new(ErrorCode::WorkspaceBusy);
-            busy.message = Some(
-                "workspace was unregistered or its ring replaced before priming — \
-                 no baseline was observed and nothing was acked; transient, retry"
-                    .to_owned(),
-            );
-            return Err(Box::new(busy));
-        }
-        let cache = registry.domain_cache(&ws_root.0);
+        let Some(cache) = registry.domain_cache_for_ring(&ws_root.0, self) else {
+            if was_unprimed {
+                let mut busy = ErrorBody::new(ErrorCode::WorkspaceBusy);
+                busy.message = Some(
+                    "workspace was unregistered or its ring replaced before priming — \
+                     no baseline was observed and nothing was acked; transient, retry"
+                        .to_owned(),
+                );
+                return Err(Box::new(busy));
+            }
+            return Ok(told);
+        };
         // Unlocked pre-observation — quiet cycles stay OFF the flock so
         // writers are never spuriously `workspace_busy` (the module's
         // standing law). Ordinary primed cycles (`!force_floor`) bail early if
@@ -1191,7 +1193,15 @@ impl WorkspaceRing {
                 let cache = if attempt == 0 {
                     Arc::clone(&cache)
                 } else {
-                    let fresh = registry.domain_cache(&ws_root.0);
+                    let Some(fresh) = registry.domain_cache_for_ring(&ws_root.0, self) else {
+                        let mut busy = ErrorBody::new(ErrorCode::WorkspaceBusy);
+                        busy.message = Some(
+                            "workspace was unregistered or its ring replaced while priming — \
+                             no baseline was observed and nothing was acked; transient, retry"
+                                .to_owned(),
+                        );
+                        return Err(Box::new(busy));
+                    };
                     registry
                         .door_observation(&ws_root.0, &fresh, crate::registry::DOOR_COOKIE_TIMEOUT)
                         .map_err(|e| io_error_body(&e))?;
