@@ -105,8 +105,14 @@ fn splice_rechecks_rule_armed_before_commit_lock() {
         );
     });
 
-    let err = splice(&root, None, &splice_args("tasks/item.md", "updated.\n"), &[], None)
-        .expect_err("blocking rule armed before commit lock must refuse splice");
+    let err = splice(
+        &root,
+        None,
+        &splice_args("tasks/item.md", "updated.\n"),
+        &[],
+        None,
+    )
+    .expect_err("blocking rule armed before commit lock must refuse splice");
     assert_eq!(
         err.code,
         ErrorCode::ConventionFault,
@@ -248,12 +254,18 @@ fn splice_rechecks_tampered_pinned_rule_page_before_commit_lock() {
         );
     });
 
-    let err = splice(&root, None, &splice_args("tasks/item.md", "updated.\n"), &[], None)
-        .expect_err("tampered pinned rule page before commit lock must refuse splice");
+    let err = splice(
+        &root,
+        None,
+        &splice_args("tasks/item.md", "updated.\n"),
+        &[],
+        None,
+    )
+    .expect_err("tampered pinned rule page before commit lock must refuse splice");
     assert_eq!(
         err.code,
-        ErrorCode::ConventionFault,
-        "expected ConventionFault on tampered pinned rule page, got {err:?}"
+        ErrorCode::ArmedDrift,
+        "expected ArmedDrift on tampered pinned rule page, got {err:?}"
     );
     assert_eq!(
         std::fs::read_to_string(root.0.join("tasks/item.md")).expect("read item"),
