@@ -582,6 +582,36 @@ impl WorkspaceEngine {
             }),
         }
     }
+
+    /// Candidate source paths whose ambient wikilinks, embeds, or frontmatter
+    /// wikilinks may resolve to a target described by `masks` (using the
+    /// residency slot's inline [`model::catalog::LinkBloom`] without hydrating
+    /// cold bodies; eager generations check each in-memory document).
+    #[must_use]
+    pub(crate) fn link_candidates(&self, masks: &[u128]) -> Vec<&str> {
+        match &self.bodies {
+            Bodies::Resident(catalog, _) => catalog.link_candidates(masks),
+            Bodies::Eager(docs, _) => docs
+                .iter()
+                .filter(|(_, doc)| model::catalog::ambient_link_bloom(doc).might_contain_any(masks))
+                .map(|(path, _)| path.as_str())
+                .collect(),
+        }
+    }
+
+    /// Lowercased frontmatter aliases recorded for `path`, without hydrating a
+    /// cold body.
+    #[must_use]
+    pub(crate) fn aliases_of(&self, path: &str) -> Option<std::borrow::Cow<'_, [String]>> {
+        match &self.bodies {
+            Bodies::Resident(catalog, _) => {
+                catalog.aliases_of(path).map(std::borrow::Cow::Borrowed)
+            }
+            Bodies::Eager(docs, _) => docs
+                .get(path)
+                .map(|doc| std::borrow::Cow::Owned(model::doc_aliases(doc))),
+        }
+    }
 }
 
 /// A §6.9 restored snapshot as an incremental pass's prior: no name index,

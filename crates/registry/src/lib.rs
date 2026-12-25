@@ -47,6 +47,7 @@ mod pins_op;
 mod protocol;
 pub mod raw_store;
 mod registry;
+mod remove_op;
 pub mod residency;
 pub mod ring;
 mod run_modules;

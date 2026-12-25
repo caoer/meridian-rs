@@ -207,6 +207,97 @@ pub fn link_roots(doc: &Document) -> BTreeSet<MountName> {
     roots
 }
 
+/// Inline 128-bit Bloom filter over a document's ambient link keys (body
+/// wikilinks/embeds and keyed frontmatter wikilinks). Zero heap allocations;
+/// 0% false negatives against [`crate::CorpusIndex::resolve_linkpath`], used
+/// by the `remove` door to prune non-referring slots without hydrating cold
+/// bodies.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LinkBloom(u128);
+
+impl LinkBloom {
+    /// Three-bit probe mask for one normalized stage-1 key (lowercased stem or
+    /// alias).
+    #[must_use]
+    pub fn mask_for_key(key: &str) -> u128 {
+        // FNV-1a 64-bit mixed through splitmix64 to derive three independent
+        // 7-bit positions across 128 bits.
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in key.as_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        let mix = |mut x: u64| -> u32 {
+            x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            u32::try_from((x ^ (x >> 31)) & 0x7f).unwrap_or(0)
+        };
+        let b1 = mix(h);
+        let b2 = mix(h.wrapping_add(0x9e37_79b9_7f4a_7c15));
+        let b3 = mix(h.wrapping_add(0x3c6e_f372_fe94_f82a));
+        (1u128 << b1) | (1u128 << b2) | (1u128 << b3)
+    }
+
+    /// Record one normalized stage-1 key in this filter.
+    pub fn insert_key(&mut self, key: &str) {
+        self.0 |= Self::mask_for_key(key);
+    }
+
+    /// Whether any probe mask in `masks` may be present in this filter.
+    #[must_use]
+    pub fn might_contain_any(self, masks: &[u128]) -> bool {
+        self.0 != 0 && masks.iter().any(|&m| (self.0 & m) == m)
+    }
+}
+
+/// Build the inline [`LinkBloom`] for one parsed document, inserting both the
+/// normalized full key (`link_key`) and basename (`base`) of every ambient
+/// body wikilink/embed and keyed frontmatter wikilink.
+#[must_use]
+pub fn ambient_link_bloom(doc: &Document) -> LinkBloom {
+    fn insert_linkpath(bloom: &mut LinkBloom, target: &str) {
+        if target.is_empty() || addr::head_carries_root_separator(target) {
+            return;
+        }
+        let key = crate::link_key(target);
+        let base = key.rsplit('/').next().unwrap_or(key.as_str());
+        bloom.insert_key(&key);
+        bloom.insert_key(base);
+    }
+    fn collect(node: &Node, bloom: &mut LinkBloom) {
+        if let NodeKind::Wikilink { target, .. } | NodeKind::Embed { target, .. } = &node.kind {
+            insert_linkpath(bloom, target);
+        }
+        for child in &node.children {
+            collect(child, bloom);
+        }
+    }
+    let mut bloom = LinkBloom::default();
+    collect(&doc.root, &mut bloom);
+    for link in crate::frontmatter_wikilinks(doc) {
+        if link.key.is_some() {
+            insert_linkpath(&mut bloom, &link.target);
+        }
+    }
+    bloom
+}
+
+/// Probe masks for every stage-1 key that could resolve to `target_path`
+/// (its lowercased basename and every lowercased frontmatter alias).
+#[must_use]
+pub fn target_bloom_masks(target_path: &str, target_doc: &Document) -> Vec<u128> {
+    let mut masks = Vec::new();
+    let stem = crate::basename_lc(target_path);
+    masks.push(LinkBloom::mask_for_key(&stem));
+    for alias in crate::doc_aliases(target_doc) {
+        let mask = LinkBloom::mask_for_key(&alias);
+        if !masks.contains(&mask) {
+            masks.push(mask);
+        }
+    }
+    masks
+}
+
 /// An eager corpus, borrowed or owned, with a lazily built name index. Merely
 /// testing the SQL pin does not walk/clone the corpus or build its index.
 #[derive(Debug)]

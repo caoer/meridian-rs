@@ -3497,7 +3497,6 @@ fn dispatch_read(
             if_root,
             dry,
         } if v3 => {
-            let ws_root = fs::WorkspaceRoot(ws.to_path_buf());
             let args = wire_serve::write::RemoveArgs {
                 id,
                 path: path.clone(),
@@ -3507,24 +3506,7 @@ fn dispatch_read(
                 if_root,
                 dry: dry.unwrap_or(false),
             };
-            // Death is a root advance — owes the chain a seq. Sink records
-            // inside the flock (`SeqSink::committed`) — see `Op::Splice`.
-            let ring = registry.ring(ws);
-            let cache = write_door_memo(registry, ws)?;
-            let plane = crate::ring::DoorPlane::new(registry, &ws_root, &ring, &cache);
-            let observe = || plane.chain_head();
-            let out = wire_serve::write::remove_with_cache(
-                &ws_root,
-                Some(&plane),
-                &args,
-                &[],
-                Some(wire_serve::write::ResidentDoor {
-                    cache: &cache,
-                    observe: &observe,
-                    sql_world: None,
-                }),
-            )?;
-            Ok(wire_serve::write::remove_response(path, &out))
+            crate::remove_op::serve(registry, ws, &args)
         }
         // I4 def-conformance — v3-only, warm-engine doc, read-only.
         Op::CheckWrite {
@@ -3773,7 +3755,7 @@ fn composed_read_warm(
 ///
 /// Reads keep the unbounded borrow. A read that parks costs latency only —
 /// nothing was committed either way, so there is no ambiguity to remove.
-fn write_door_memo(
+pub(crate) fn write_door_memo(
     registry: &Registry,
     ws: &Path,
 ) -> Result<Arc<std::sync::Mutex<fs::DomainCache>>, Box<ErrorBody>> {
@@ -4022,7 +4004,7 @@ pub(crate) fn cold_gate_wire(registry: &Registry, ws: &Path) -> Result<(), Box<E
     }
 }
 
-fn warm_err_to_wire(e: &io::Error) -> Box<ErrorBody> {
+pub(crate) fn warm_err_to_wire(e: &io::Error) -> Box<ErrorBody> {
     if e.kind() == io::ErrorKind::WouldBlock {
         let mut err = ErrorBody::new(ErrorCode::WorkspaceBusy);
         err.message = Some(e.to_string());

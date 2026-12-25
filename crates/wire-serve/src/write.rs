@@ -3578,12 +3578,42 @@ pub fn remove(
     remove_with_cache(root, seq, args, rulesets, None)
 }
 
+/// Outcome of a caller-supplied resident inbound-referrer check inside
+/// [`remove_with_guard`]'s write flock.
+#[derive(Debug)]
+pub enum ReferrerCheck {
+    /// Complete, verified inbound referrers for `root_before`.
+    Ready(Vec<Referrer>),
+    /// The workspace moved in a way the caller cannot verify cheaply under the
+    /// write flock: release `.meridian/write.lock`, re-warm outside the lock,
+    /// and retry.
+    DriftRetry,
+}
+
+/// Outcome of [`remove_with_guard`]: either a completed removal (or dry run),
+/// or a request to retry after releasing `.meridian/write.lock`.
+#[derive(Debug)]
+pub enum RemoveGuardOutcome {
+    Done(RemoveOutcome),
+    DriftRetry,
+}
+
+/// Resident inbound-referrer verifier invoked inside [`remove_with_guard`]'s
+/// write flock after `root_before`, `world_guard`, `load_doc`, and
+/// `if_file_rev` CAS pass.
+pub type ResidentReferrerCheck<'a> = dyn Fn(
+        &fs::WorkspaceRoot,
+        &WriteCache,
+        &Root,
+        &model::Document,
+    ) -> Result<ReferrerCheck, Box<ErrorBody>>
+    + 'a;
+
 /// [`remove`] riding a caller-supplied [`ResidentDoor`] (the daemon's
 /// `Registry::domain_cache` plus its vouched observation).
 ///
 /// # Errors
 /// As [`remove`].
-#[allow(clippy::too_many_lines)]
 pub fn remove_with_cache(
     root: &fs::WorkspaceRoot,
     seq: Option<&dyn crate::seq::SeqSink>,
@@ -3591,6 +3621,28 @@ pub fn remove_with_cache(
     rulesets: &[policy::CompiledRuleset],
     supplied: Option<ResidentDoor<'_>>,
 ) -> Result<RemoveOutcome, Box<ErrorBody>> {
+    match remove_with_guard(root, seq, args, rulesets, supplied, None)? {
+        RemoveGuardOutcome::Done(outcome) => Ok(outcome),
+        RemoveGuardOutcome::DriftRetry => unreachable!("no resident guard: never retries"),
+    }
+}
+
+/// [`remove_with_cache`] with an optional resident inbound-referrer verifier
+/// (`check_referrers`) that computed candidate referrers outside
+/// `.meridian/write.lock` and verifies them against `root_before` inside the
+/// lock without reading or parsing the whole corpus under the write flock.
+///
+/// # Errors
+/// As [`remove`].
+#[allow(clippy::too_many_lines)]
+pub fn remove_with_guard(
+    root: &fs::WorkspaceRoot,
+    seq: Option<&dyn crate::seq::SeqSink>,
+    args: &RemoveArgs,
+    rulesets: &[policy::CompiledRuleset],
+    supplied: Option<ResidentDoor<'_>>,
+    check_referrers: Option<&ResidentReferrerCheck<'_>>,
+) -> Result<RemoveGuardOutcome, Box<ErrorBody>> {
     let fs_path = FsPath::new(&args.path.0);
     path_confined(root, &args.path)?;
 
@@ -3624,13 +3676,17 @@ pub fn remove_with_cache(
         return Err(cas_mismatch(if_file_rev, &current));
     }
 
-    // The referential check, inside the same critical section as the unlink
-    // (§ A.3: checking outside the lock is a TOCTOU hole — a link landed
-    // between check and unlink would be stranded by a door that just
-    // certified nothing pointed at the file). Existing instruments:
-    // query::backlinks and query::lock_pin_referrers. Their input is
-    // hash-domain bytes, not a domain_snapshot fold.
-    let referrers = inbound_referrers(&args.path.0, referential_files(root)?);
+    // The referential check, verified inside the same critical section as the
+    // unlink (§ A.3: no TOCTOU hole). When the resident daemon supplies a
+    // pre-computed resident-index check, verify it against `root_before` here;
+    // standalone callers fall back to parsing hash-domain bytes directly.
+    let referrers = match check_referrers {
+        Some(check) => match check(root, &door.cache, &root_before, &before_doc)? {
+            ReferrerCheck::Ready(referrers) => referrers,
+            ReferrerCheck::DriftRetry => return Ok(RemoveGuardOutcome::DriftRetry),
+        },
+        None => inbound_referrers(&args.path.0, referential_files(root)?),
+    };
     if !referrers.is_empty() {
         return Err(remove_refused(&args.path, referrers));
     }
@@ -3657,14 +3713,14 @@ pub fn remove_with_cache(
     );
 
     if args.dry {
-        return Ok(RemoveOutcome {
+        return Ok(RemoveGuardOutcome::Done(RemoveOutcome {
             root_before,
             root_after: None,
             file_rev_before: current,
             committed: None,
             verdicts,
             dry: true,
-        });
+        }));
     }
 
     fs::remove_file(root, fs_path).map_err(|e| io_to_wire(&e))?;
@@ -3692,14 +3748,14 @@ pub fn remove_with_cache(
     );
     // Under the flock, after the last fallible step — see `splice`.
     crate::seq::committed(seq, &flock, &committed);
-    Ok(RemoveOutcome {
+    Ok(RemoveGuardOutcome::Done(RemoveOutcome {
         root_before,
         root_after: Some(root_after),
         file_rev_before: current,
         committed: Some(committed),
         verdicts,
         dry: false,
-    })
+    }))
 }
 
 /// Hash-domain file bytes for the referential check — list via

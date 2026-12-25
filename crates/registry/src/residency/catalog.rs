@@ -196,6 +196,9 @@ pub struct Slot {
     /// The aliases this version was entered into the name index under, so a
     /// later generation removes its rows without loading it.
     aliases: Box<[String]>,
+    /// Inline 128-bit Bloom filter over this version's ambient body and
+    /// frontmatter wikilink keys (`model::catalog::LinkBloom`, 0 heap bytes).
+    link_bloom: model::catalog::LinkBloom,
 }
 
 impl Slot {
@@ -216,6 +219,7 @@ impl Slot {
             link_roots,
             lock_roots,
             aliases,
+            link_bloom: _,
         } = self;
         let names = |names: &[addr::MountName]| {
             names.iter().fold(size_of_val(names), |bytes, name| {
@@ -248,6 +252,7 @@ impl Slot {
             link_roots: model::catalog::link_roots(doc).into_iter().collect(),
             lock_roots: view::walk::lock_fact(doc).map(|roots| roots.into_iter().collect()),
             aliases: model::doc_aliases(doc).into(),
+            link_bloom: model::catalog::ambient_link_bloom(doc),
         })
     }
 }
@@ -407,6 +412,25 @@ impl Catalog {
     #[must_use]
     pub fn slots(&self) -> &Slots {
         &self.entries
+    }
+
+    /// Workspace-relative paths whose ambient link Bloom filter matches at
+    /// least one probe mask in `masks` (0% false negatives for body
+    /// wikilinks/embeds and keyed frontmatter wikilinks).
+    #[must_use]
+    pub(crate) fn link_candidates(&self, masks: &[u128]) -> Vec<&str> {
+        self.entries
+            .iter()
+            .filter(|(_, slot)| slot.link_bloom.might_contain_any(masks))
+            .map(|(path, _)| path.as_str())
+            .collect()
+    }
+
+    /// Lowercased frontmatter aliases recorded for `path`, without hydrating
+    /// its body.
+    #[must_use]
+    pub(crate) fn aliases_of(&self, path: &str) -> Option<&[String]> {
+        self.entries.get(path).map(|slot| slot.aliases.as_ref())
     }
 }
 impl Catalog {

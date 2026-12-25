@@ -215,22 +215,63 @@ pub fn file_links(
 /// hits only — a rooted or unresolvable spelling is a different corpus (the
 /// wire-contract § A.3 stated limit). Self-edges are returned; excluding them
 /// is the consumer's semantics.
+/// Ambient `meridian-lock` pin edges in one document `doc` at `src` resolving
+/// to `target`. Shared by [`lock_pin_referrers`] and the daemon's resident
+/// `remove` door so corpus-wide and per-candidate checks cannot diverge.
+#[must_use]
+pub fn lock_pin_referrers_in_doc(
+    index: &CorpusIndex,
+    src: &str,
+    doc: &Document,
+    target: &str,
+) -> usize {
+    let Ok(Some(found)) = lock::find(doc) else {
+        return 0;
+    };
+    let mut count = 0;
+    for pin in &found.lock.pins {
+        let declared = format!("{}.md", pin.object);
+        let dest = if declared.is_empty() {
+            Some(src.to_owned())
+        } else {
+            index.resolve_linkpath(&declared, src)
+        };
+        if dest.as_deref() == Some(target) {
+            count += 1;
+        }
+    }
+    count
+}
+
 #[must_use]
 pub fn lock_pin_referrers(index: &CorpusIndex, docs: &model::Docs, target: &str) -> Vec<String> {
-    let corpus = RootedCorpus::ambient(docs);
     let mut out = Vec::new();
     for (src, doc) in docs {
-        let Ok(Some(found)) = lock::find(doc) else {
+        for _ in 0..lock_pin_referrers_in_doc(index, src, doc, target) {
+            out.push(src.clone());
+        }
+    }
+    out
+}
+
+/// Frontmatter wikilink keys in one document `doc` at `src` resolving to
+/// `target`. Shared by [`frontmatter_referrers`] and the daemon's resident
+/// `remove` door.
+#[must_use]
+pub fn frontmatter_referrers_in_doc(
+    index: &CorpusIndex,
+    src: &str,
+    doc: &Document,
+    target: &str,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for link in model::frontmatter_wikilinks(doc) {
+        let Some(key) = link.key else { continue };
+        if addr::head_carries_root_separator(&link.target) {
             continue;
-        };
-        for pin in &found.lock.pins {
-            let declared = format!("{}.md", pin.object);
-            if matches!(
-                resolve_edge(index, src, &declared, &corpus, None),
-                RefResolution::Ambient(dest) if dest == target
-            ) {
-                out.push(src.clone());
-            }
+        }
+        if index.resolve_linkpath(&link.target, src).as_deref() == Some(target) {
+            out.push(key);
         }
     }
     out
@@ -250,17 +291,38 @@ pub fn frontmatter_referrers(
 ) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for (src, doc) in docs {
-        for link in model::frontmatter_wikilinks(doc) {
-            let Some(key) = link.key else { continue };
-            if addr::head_carries_root_separator(&link.target) {
-                continue;
-            }
-            if index.resolve_linkpath(&link.target, src).as_deref() == Some(target) {
-                out.push((src.clone(), key));
-            }
+        for key in frontmatter_referrers_in_doc(index, src, doc, target) {
+            out.push((src.clone(), key));
         }
     }
     out
+}
+
+/// Ambient wikilink/embed backlinks in one document `doc` at `source` resolving
+/// to `target`, in span order. Shared with [`backlinks`].
+#[must_use]
+pub fn backlinks_in_doc(
+    index: &CorpusIndex,
+    source: &str,
+    doc: &Document,
+    target: &str,
+) -> Vec<Backlink> {
+    link_nodes(doc)
+        .into_iter()
+        .filter(|(linkpath, _, _)| {
+            let dest = if linkpath.is_empty() {
+                Some(source.to_owned())
+            } else {
+                index.resolve_linkpath(linkpath, source)
+            };
+            dest.as_deref() == Some(target)
+        })
+        .map(|(_, span, kind)| Backlink {
+            path: source.to_owned(),
+            span,
+            kind,
+        })
+        .collect()
 }
 
 /// Find-references: every wikilink/embed in the corpus resolving to `target`
