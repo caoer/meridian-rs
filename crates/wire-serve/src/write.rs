@@ -926,7 +926,7 @@ pub fn splice_until(
     let mut door = door_cache(root, supplied);
     door.deadline = deadline;
     door.check_deadline()?;
-    let armed_law = crate::armed_disk::resolve_at(root, &args.path.0);
+    let armed_snapshot = crate::armed_disk::ArmedLawSnapshot::resolve_at(root, &args.path.0);
 
     // C1 Option 1 (SA R2714, Units 5 & 6): every non-pin splice — with or
     // without armed middleware — runs load, validation, guards, middleware
@@ -937,16 +937,16 @@ pub fn splice_until(
     // auxiliary file moved), atomic rename, overlay + fold `root_after`,
     // allocate `seq`, emit Delta and receipt.
     if args.pin.is_none() {
-        return splice_commit_only_lock(root, seq, args, rulesets, &door, armed_law);
+        return splice_commit_only_lock(root, seq, args, rulesets, &door, armed_snapshot);
     }
-    if !middleware_rows_of(&armed_law, &args.path.0).is_empty() {
+    if !middleware_rows_of(&armed_snapshot.law, &args.path.0).is_empty() {
         return splice_pin_commit_only_lock(
             root,
             seq,
             args,
             rulesets,
             &door,
-            armed_law,
+            armed_snapshot,
             git_blob.as_ref(),
         );
     }
@@ -955,8 +955,32 @@ pub fn splice_until(
         if_root: args.if_root.as_ref(),
         premises: &args.premises,
     };
+    #[cfg(test)]
+    run_before_commit_lock();
     door.refresh(guards)?;
     let flock = acquire_write_lock(root)?;
+    // Round 3 row 6: re-verify the pre-flock armed-law snapshot under
+    // `.meridian/write.lock` so a rule armed (or pinned page edited) between
+    // entry resolution and flock still judges this pin splice. If middleware
+    // was armed meanwhile, drop the flock and route through the pin+mw path.
+    let armed_law = if armed_snapshot.matches_disk(root) {
+        armed_snapshot.law
+    } else {
+        let fresh = crate::armed_disk::ArmedLawSnapshot::resolve_at(root, &args.path.0);
+        if !middleware_rows_of(&fresh.law, &args.path.0).is_empty() {
+            drop(flock);
+            return splice_pin_commit_only_lock(
+                root,
+                seq,
+                args,
+                rulesets,
+                &door,
+                fresh,
+                git_blob.as_ref(),
+            );
+        }
+        fresh.law
+    };
 
     let mut doc = load_doc(root, &args.path)?;
     let receipt = args.receipt.as_ref().map(|addr| &addr.path);
@@ -1604,7 +1628,7 @@ fn splice_commit_only_lock(
     args: &SpliceArgs,
     rulesets: &[policy::CompiledRuleset],
     door: &WriteCacheHandle<'_>,
-    initial_armed_law: policy::ArmedLaw,
+    initial_armed_law: crate::armed_disk::ArmedLawSnapshot,
 ) -> Result<SpliceOutcome, Box<ErrorBody>> {
     // Pure-CPU grammar check on guards before touching disk.
     preflight_guard_grammar(args.if_root.as_ref(), &args.premises)?;
@@ -1633,9 +1657,9 @@ fn splice_commit_only_lock(
 
     for attempt in 0..=MAX_MW_RETRIES {
         door.check_deadline()?;
-        let armed_law = match initial_law.take() {
+        let mut armed_snapshot = match initial_law.take() {
             Some(law) => law,
-            None => crate::armed_disk::resolve_at(root, &args.path.0),
+            None => crate::armed_disk::ArmedLawSnapshot::resolve_at(root, &args.path.0),
         };
 
         // Non-blocking fast-fail for a stale `if_root` on daemon doors
@@ -1711,7 +1735,7 @@ fn splice_commit_only_lock(
         // `ctx.sql`'s chain head nor any read/emitted file moved.
         let mw = run_door_middleware(
             root,
-            &armed_law,
+            &armed_snapshot.law,
             &args.path,
             args.actor.as_deref(),
             args.force,
@@ -1779,7 +1803,7 @@ fn splice_commit_only_lock(
 
         let mut verdicts = evaluate_verdicts(rulesets, after_doc.document());
         let gate_pass = crate::gate::gate_write_with_law(
-            &armed_law,
+            &armed_snapshot.law,
             &doc,
             after_doc.document(),
             &batch.edits,
@@ -1809,6 +1833,9 @@ fn splice_commit_only_lock(
                 force: false,
             };
             for file in &member_args.files {
+                let member_snap =
+                    crate::armed_disk::ArmedLawSnapshot::resolve_at(root, &file.path.0);
+                armed_snapshot.absorb_inputs(&member_snap);
                 let entry = validate_set_member(
                     root,
                     &member_args,
@@ -1823,9 +1850,10 @@ fn splice_commit_only_lock(
             }
         }
         for (path, candidate) in &mw.births {
+            let birth_snap = crate::armed_disk::ArmedLawSnapshot::resolve_at(root, &path.0);
             verdicts.extend(
-                crate::gate::gate_write(
-                    root,
+                crate::gate::gate_write_with_law(
+                    &birth_snap.law,
                     &crate::gate::absent_doc(path),
                     candidate.document(),
                     &[],
@@ -1837,6 +1865,7 @@ fn splice_commit_only_lock(
                 .map_err(|e| with_guard_precedence(mw_member_refusal(path, e)))?
                 .verdicts,
             );
+            armed_snapshot.absorb_inputs(&birth_snap);
         }
 
         // Same §6.5 receipt-collision floor as `fs::apply_set`: a receipt
@@ -1980,7 +2009,10 @@ fn splice_commit_only_lock(
         // On drift, drop the flock and staged temps, then re-evaluate outside
         // the lock up to `MAX_MW_RETRIES` times.
         let mut drift_path: Option<Path> = None;
-        if mw.used_sql {
+        if !armed_snapshot.matches_disk(root) {
+            drift_path = Some(Path(fs::domain::ARMED_RULES_PATH.to_owned()));
+        }
+        if drift_path.is_none() && mw.used_sql {
             let live_head = Root(
                 memo.overlay_root()
                     .map_err(|e| io_refusal(e.to_string()))?
@@ -2807,7 +2839,7 @@ fn splice_pin_commit_only_lock(
     args: &SpliceArgs,
     rulesets: &[policy::CompiledRuleset],
     door: &WriteCacheHandle<'_>,
-    initial_armed_law: policy::ArmedLaw,
+    initial_armed_law: crate::armed_disk::ArmedLawSnapshot,
     git_blob: Option<&PinBlob>,
 ) -> Result<SpliceOutcome, Box<ErrorBody>> {
     preflight_guard_grammar(args.if_root.as_ref(), &args.premises)?;
@@ -2831,9 +2863,9 @@ fn splice_pin_commit_only_lock(
 
     for attempt in 0..=MAX_MW_RETRIES {
         door.check_deadline()?;
-        let armed_law = match initial_law.take() {
+        let mut armed_snapshot = match initial_law.take() {
             Some(law) => law,
-            None => crate::armed_disk::resolve_at(root, &args.path.0),
+            None => crate::armed_disk::ArmedLawSnapshot::resolve_at(root, &args.path.0),
         };
         door.refuse_stale_root(guards)?;
 
@@ -2933,7 +2965,7 @@ fn splice_pin_commit_only_lock(
 
         let mw = run_door_middleware(
             root,
-            &armed_law,
+            &armed_snapshot.law,
             &args.path,
             args.actor.as_deref(),
             args.force,
@@ -2998,7 +3030,7 @@ fn splice_pin_commit_only_lock(
 
         let mut verdicts = evaluate_verdicts(rulesets, after_doc.document());
         let gate_pass = crate::gate::gate_write_with_law(
-            &armed_law,
+            &armed_snapshot.law,
             &doc,
             after_doc.document(),
             &batch.edits,
@@ -3027,6 +3059,9 @@ fn splice_pin_commit_only_lock(
                 force: false,
             };
             for file in &member_args.files {
+                let member_snap =
+                    crate::armed_disk::ArmedLawSnapshot::resolve_at(root, &file.path.0);
+                armed_snapshot.absorb_inputs(&member_snap);
                 let preloaded = pin
                     .as_ref()
                     .and_then(|m| m.promotion.as_ref())
@@ -3046,9 +3081,10 @@ fn splice_pin_commit_only_lock(
             }
         }
         for (path, candidate) in &mw.births {
+            let birth_snap = crate::armed_disk::ArmedLawSnapshot::resolve_at(root, &path.0);
             verdicts.extend(
-                crate::gate::gate_write(
-                    root,
+                crate::gate::gate_write_with_law(
+                    &birth_snap.law,
                     &crate::gate::absent_doc(path),
                     candidate.document(),
                     &[],
@@ -3060,6 +3096,7 @@ fn splice_pin_commit_only_lock(
                 .map_err(|e| with_guard_precedence(mw_member_refusal(path, e)))?
                 .verdicts,
             );
+            armed_snapshot.absorb_inputs(&birth_snap);
         }
 
         door.check_deadline()?;
@@ -3140,7 +3177,10 @@ fn splice_pin_commit_only_lock(
         }
 
         let mut drift_path: Option<Path> = None;
-        if mw.used_sql && mw.sql_head.as_ref() != Some(&root_before) {
+        if !armed_snapshot.matches_disk(root) {
+            drift_path = Some(Path(fs::domain::ARMED_RULES_PATH.to_owned()));
+        }
+        if drift_path.is_none() && mw.used_sql && mw.sql_head.as_ref() != Some(&root_before) {
             drift_path = Some(args.path.clone());
         }
         if drift_path.is_none() {
@@ -4570,7 +4610,7 @@ pub fn create_until(
     // to `MAX_MW_RETRIES` outside the lock if they moved.
     for attempt in 0..=MAX_MW_RETRIES {
         door.check_deadline()?;
-        let armed_law = crate::armed_disk::resolve_at(root, &args.path.0);
+        let armed_snapshot = crate::armed_disk::ArmedLawSnapshot::resolve_at(root, &args.path.0);
 
         door.refuse_stale_root(guards)?;
 
@@ -4580,7 +4620,7 @@ pub fn create_until(
         // candidate, so a middleware cannot smuggle bytes past them.
         let birth_mw = run_birth_middleware(
             root,
-            &armed_law,
+            &armed_snapshot.law,
             &args.path,
             args.actor.as_deref(),
             &args.fields,
@@ -4629,7 +4669,7 @@ pub fn create_until(
         // field.
         verdicts.extend(
             crate::gate::gate_write_with_law(
-                &armed_law,
+                &armed_snapshot.law,
                 &crate::gate::absent_doc(&args.path),
                 after_doc.document(),
                 &[],
@@ -4652,6 +4692,8 @@ pub fn create_until(
                 .map_err(|e| io_to_wire(&e))?
         };
 
+        #[cfg(test)]
+        run_before_commit_lock();
         door.refresh_with_sql(guards, birth_mw.used_sql)?;
         // ── Commit instant (tree flock held only from here to return/retry) ──
         let flock = acquire_write_lock(root)?;
@@ -4661,7 +4703,10 @@ pub fn create_until(
         let mut memo = door.hold(root, guards, &[&args.path])?;
 
         let mut drift_path: Option<Path> = None;
-        if birth_mw.used_sql {
+        if !armed_snapshot.matches_disk(root) {
+            drift_path = Some(Path(fs::domain::ARMED_RULES_PATH.to_owned()));
+        }
+        if drift_path.is_none() && birth_mw.used_sql {
             let live_head = Root(
                 memo.overlay_root()
                     .map_err(|e| io_refusal(e.to_string()))?
@@ -5069,6 +5114,50 @@ pub fn remove_with_guard_until(
             if_file_rev,
             &NodeRev(live.root.node_rev.0.clone()),
         ));
+    }
+    // Round 3 row 5: `door.hold` may have waited for the memo and applied
+    // queued feed events (such as a new inbound link to `args.path`). The
+    // referrer check above was verified against `root_before`; if the memo
+    // moved past `root_before`, do not unlink without re-checking referrers.
+    let hold_root = Root(
+        memo.overlay_root()
+            .map_err(|e| io_refusal(e.to_string()))?
+            .0,
+    );
+    if hold_root != root_before {
+        if check_referrers.is_some() {
+            return Ok(RemoveGuardOutcome::DriftRetry);
+        }
+        drop(memo);
+        let fresh_referrers = inbound_referrers(&args.path.0, referential_files(root)?);
+        if !fresh_referrers.is_empty() {
+            return Err(remove_refused(&args.path, fresh_referrers));
+        }
+        // No inbound referrer appeared in the absorbed change: re-take the
+        // memo hold and verify neither the target nor the memo moved again
+        // during the disk scan before unlinking (merkle-spec §6.1, §6.7).
+        memo = door.hold(root, guards, &[&args.path])?;
+        let live_after = load_doc(root, &args.path)?;
+        if live_after.raw != before_doc.raw {
+            return Err(cas_mismatch(
+                if_file_rev,
+                &NodeRev(live_after.root.node_rev.0.clone()),
+            ));
+        }
+        let rehold_root = Root(
+            memo.overlay_root()
+                .map_err(|e| io_refusal(e.to_string()))?
+                .0,
+        );
+        if rehold_root != hold_root {
+            let mut busy = ErrorBody::new(ErrorCode::WorkspaceBusy);
+            busy.message = Some(
+                "workspace kept moving while remove re-checked referrers — nothing was removed; \
+                 transient, retry"
+                    .to_owned(),
+            );
+            return Err(Box::new(busy));
+        }
     }
     pending_syncs = fs::remove_file_defer_dir_sync(root, fs_path).map_err(|e| io_to_wire(&e))?;
     // Death lands through the overlay, never a second observe.
@@ -7793,7 +7882,7 @@ fn resolve_live_scope_token(
             ))
         }
         Ok(meta) if meta.is_dir() => {
-            if wide {
+            if wide && memo.leaf_digest(scope).is_none() {
                 Ok(cached_token)
             } else {
                 let mut busy = ErrorBody::new(ErrorCode::WorkspaceBusy);
@@ -13008,6 +13097,9 @@ mod c1_unit5_commit_only_lock_tests {
 
 #[cfg(test)]
 mod guard_hold_tests;
+
+#[cfg(test)]
+mod armed_law_hold_tests;
 
 #[cfg(test)]
 mod deadline_tests;

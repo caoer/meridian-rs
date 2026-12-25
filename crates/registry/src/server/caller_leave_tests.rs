@@ -1025,3 +1025,122 @@ fn save_checkpoints_bounded_with_zero_budget_saves_observation_and_skips_parsed(
     );
     server.shutdown();
 }
+
+/// Review round 2 row 5 (PR 573): `end_commits` must not let a foreign holder
+/// of workspace A's `write.lock` spend the wait for our own commit in workspace
+/// B, nor end the process between two renames of our own multi-file set commit
+/// that runs past the 5 s budget.
+#[test]
+fn a_foreign_holder_and_long_set_commit_are_not_cut_at_stop() {
+    let tmp = TempDir::new().unwrap();
+    let server = RunningServer::start(test_config(&tmp)).unwrap();
+    for name in ["ws_a", "ws_b"] {
+        let ws = tmp.path().join(name);
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.md"), "# A before\n").unwrap();
+        std::fs::write(ws.join("b.md"), "# B before\n").unwrap();
+        let ws = std::fs::canonicalize(&ws).unwrap();
+        server.registry().ring(&ws);
+        drop(fs::WriteLock::acquire(&fs::WorkspaceRoot(ws)).unwrap());
+    }
+    let order = server.registry().ring_workspaces();
+    assert_eq!(order.len(), 2);
+    let first = order[0].clone();
+    let second = order[1].clone();
+
+    // Foreign holder on workspace 1 (untimed: not in this daemon's
+    // WRITE_LOCK_HOLDERS, identical to another process holding flock) held past
+    // the 5 s budget until after `end_commits` returns.
+    let foreign = fs::WriteLock::acquire(&fs::WorkspaceRoot(first)).unwrap();
+
+    // Our own in-process multi-file commit on workspace 2: acquires our timed
+    // door lock, lands the first rename, pauses past the 5 s budget (6 s),
+    // then lands the second rename and releases the lock.
+    let ours = fs::WriteLock::acquire(&fs::WorkspaceRoot(second.clone()))
+        .unwrap()
+        .timed("flock.hold.door");
+    let both_renames_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done_flag = std::sync::Arc::clone(&both_renames_done);
+    let ws2 = second.clone();
+    let commit = std::thread::spawn(move || {
+        // Rename 1 of the 2-file set.
+        let tmp_a = ws2.join(".a.md.tmp");
+        std::fs::write(&tmp_a, "# A after\n").unwrap();
+        std::fs::rename(&tmp_a, ws2.join("a.md")).unwrap();
+        // Hold between rename 1 and rename 2 past the 5 s budget.
+        std::thread::sleep(Duration::from_secs(6));
+        // Rename 2 of the 2-file set.
+        let tmp_b = ws2.join(".b.md.tmp");
+        std::fs::write(&tmp_b, "# B after\n").unwrap();
+        std::fs::rename(&tmp_b, ws2.join("b.md")).unwrap();
+        done_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        drop(ours);
+    });
+
+    server.end_commits();
+
+    let finished = both_renames_done.load(std::sync::atomic::Ordering::SeqCst);
+    let a_at_return = std::fs::read_to_string(second.join("a.md")).unwrap();
+    let b_at_return = std::fs::read_to_string(second.join("b.md")).unwrap();
+    commit.join().unwrap();
+    drop(foreign);
+    server.shutdown();
+
+    assert!(
+        finished,
+        "end_commits returned while our own commit on workspace 2 was still between renames \
+         (a.md={a_at_return:?}, b.md={b_at_return:?})"
+    );
+    assert_eq!(a_at_return, "# A after\n");
+    assert_eq!(b_at_return, "# B after\n");
+}
+
+/// A write door that already passed `chain_head` and is staging a set refuses
+/// whole at `DoorFeed::lock` once `mark_stopping` fires, before its first
+/// rename.
+#[test]
+fn a_door_lock_after_mark_stopping_refuses_before_first_rename() {
+    let tmp = TempDir::new().unwrap();
+    let ws = workspace(&tmp);
+    let canonical = std::fs::canonicalize(&ws).unwrap();
+    let server = RunningServer::start(test_config(&tmp)).unwrap();
+    let (mut stream, mut reader) = bound(server.socket_path(), &ws);
+    send(&mut stream, &json!({"id": 2, "op": "toc", "path": "a.md"}));
+    let _ = receive(&mut reader);
+    drop((stream, reader));
+
+    let ring = server.registry().ring(&canonical);
+    let cache = server.registry().domain_cache(&canonical);
+    let root = fs::WorkspaceRoot(canonical);
+    let plane = crate::ring::DoorPlane::published(server.registry(), &root, &ring, &cache);
+    server.registry().mark_stopping();
+    let err = wire_serve::write::DoorFeed::lock(&plane, &cache, Duration::from_secs(1))
+        .err()
+        .expect("DoorFeed::lock must refuse after mark_stopping");
+    assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock, "{err}");
+    server.shutdown();
+}
+
+/// On a quiet engine with idle workspaces, `end_commits` finishes without
+/// waiting out any budget.
+#[test]
+fn quiet_stop_end_commits_returns_promptly() {
+    let tmp = TempDir::new().unwrap();
+    let server = RunningServer::start(test_config(&tmp)).unwrap();
+    for name in ["ws_q1", "ws_q2"] {
+        let ws = tmp.path().join(name);
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.md"), "# A\n").unwrap();
+        let ws = std::fs::canonicalize(&ws).unwrap();
+        server.registry().ring(&ws);
+        drop(fs::WriteLock::acquire(&fs::WorkspaceRoot(ws)).unwrap());
+    }
+    let t0 = Instant::now();
+    server.end_commits();
+    let elapsed = t0.elapsed();
+    server.shutdown();
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "quiet end_commits took {elapsed:?}"
+    );
+}
