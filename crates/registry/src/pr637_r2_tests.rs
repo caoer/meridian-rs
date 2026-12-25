@@ -46,6 +46,7 @@ fn resident_in(dir: &Path) -> (Arc<Succession>, Arc<Registry>) {
 /// committing `R1 -> R2` on a newly published cache must NEVER be rewound back
 /// to `R1` with a bogus `Unattested`/`Deleted` removal of the newly committed
 /// file.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 fn r2_p0_handover_detached_cache_concurrent_door_does_not_rewind_watch() {
     let tmp = tempfile::tempdir().unwrap();
@@ -96,58 +97,65 @@ fn r2_p0_handover_detached_cache_concurrent_door_does_not_rewind_watch() {
     let reg_bg = Arc::clone(&registry);
     let handle = std::thread::spawn(move || grant(&succ_bg, &reg_bg, &resident, &req, &|_| {}));
 
-    // Wait until handover's `domain_cache` retires the lost feed.
-    let wait_retire = Instant::now() + Duration::from_secs(5);
-    while registry
-        .live_feed(&canonical)
-        .is_some_and(|f| Arc::ptr_eq(&f, &lost))
-    {
+    // Wait until handover's `domain_cache` retires the lost feed, re-borrows
+    // a fresh published cache, and finishes observing `# A1\n` into it (parking
+    // on `write_lock` before reconcile).
+    let expected_a1 = fs::domain_snapshot(&ws_root).unwrap().1;
+    let wait_obs = Instant::now() + Duration::from_secs(5);
+    loop {
+        let retired = !registry
+            .live_feed(&canonical)
+            .is_some_and(|f| Arc::ptr_eq(&f, &lost));
+        let observed = retired
+            && registry
+                .existing_domain_cache(&canonical)
+                .and_then(|c| c.lock().ok()?.overlay_root().ok())
+                .as_ref()
+                == Some(&expected_a1);
+        if observed {
+            break;
+        }
         assert!(
-            Instant::now() < wait_retire,
-            "handover should call domain_cache and retire lost feed"
+            Instant::now() < wait_obs,
+            "handover must retire lost feed and observe A1 into fresh cache while parked on write_lock"
         );
         std::thread::sleep(Duration::from_millis(5));
     }
-    // Give the 1-file floor walk time to finish and park on `write_lock`.
-    std::thread::sleep(Duration::from_millis(80));
 
-    // Simulate a concurrent in-daemon write door: real RPC doors check
-    // `succession.enter()` first (succeeds only when handover is NOT quiesced).
-    let committed_r2 = if let Some(_door_guard) = succession.enter() {
-        std::fs::write(canonical.join("b.md"), "# B\n").unwrap();
-        let fresh_cache = registry.domain_cache(&canonical);
-        registry
-            .door_observation(&canonical, &fresh_cache, Duration::from_secs(2))
-            .unwrap();
-        let plane = DoorPlane::new(&registry, &ws_root, &ring, &fresh_cache);
-        let head = plane.chain_head().unwrap();
-        Some(head)
-    } else {
-        None
-    };
+    // Simulate a concurrent in-daemon write door: handover is parked on
+    // `write_lock` outside quiesce, so `succession.enter()` MUST succeed.
+    let _door_guard = succession
+        .enter()
+        .expect("handover parked on write_lock outside quiesce must allow concurrent door");
+    std::fs::write(canonical.join("b.md"), "# B\n").unwrap();
+    let fresh_cache = registry.domain_cache(&canonical);
+    registry
+        .door_observation(&canonical, &fresh_cache, Duration::from_secs(2))
+        .unwrap();
+    let plane = DoorPlane::new(&registry, &ws_root, &ring, &fresh_cache);
+    let r2 = plane.chain_head().unwrap();
+    drop(_door_guard);
 
     drop(write_lock);
     let _granted = handle.join().unwrap().unwrap();
     let _ = adoptee.join();
 
-    if let Some(r2) = committed_r2 {
-        let frames = ring.frames_after(seq0);
-        let bogus_remove = frames.iter().any(|f| {
-            f.delta.files.iter().any(|df| {
-                df.path.0.as_str() == "b.md"
-                    && matches!(df.change, FileChange::Deleted | FileChange::Unattested)
-            })
-        });
-        assert!(
-            !bogus_remove,
-            "detached cache must NOT emit bogus removal of committed b.md; frames={frames:?}"
-        );
-        assert_eq!(
-            ring.watch_root(),
-            Some(wire::Root(r2.0)),
-            "watch root must NOT rewind backwards from committed R2"
-        );
-    }
+    let frames = ring.frames_after(seq0);
+    let bogus_remove = frames.iter().any(|f| {
+        f.delta.files.iter().any(|df| {
+            df.path.0.as_str() == "b.md"
+                && matches!(df.change, FileChange::Deleted | FileChange::Unattested)
+        })
+    });
+    assert!(
+        !bogus_remove,
+        "detached cache must NOT emit bogus removal of committed b.md; frames={frames:?}"
+    );
+    assert_eq!(
+        ring.watch_root(),
+        Some(wire::Root(r2.0)),
+        "watch root must NOT rewind backwards from committed R2"
+    );
 }
 
 /// R2 P1 (`crates/registry/src/registry.rs:7092`):
@@ -172,6 +180,7 @@ fn r2_p1_skipped_io_drains_open_hole_from_unquiesced_gap_under_quiesce() {
     let canonical = workspace::canonicalize(&ws).unwrap();
     let (succession, registry) = resident_in(tmp.path());
 
+    let _ = registry.register(&canonical);
     registry.fail_next_watcher_start(&canonical, "injected watch limit");
     registry.warm_or_build(&canonical).unwrap();
     let _sub = registry.subscribe(&canonical);
@@ -248,8 +257,9 @@ fn r2_p1_skipped_io_drains_open_hole_from_unquiesced_gap_under_quiesce() {
 /// R2 P1 (`crates/registry/src/ring.rs:661`, `:771`):
 /// On `root_lost`, handover must re-establish a published observed memo outside
 /// quiesce rather than leaving `domain_caches` empty and triggering `enter_cold`
-/// + `baseline_at_memo` `IoError` (`may LOSS`) under quiesce, so an edit landing
-/// before quiesce is not silently lost.
+/// and `baseline_at_memo` `IoError` (`may LOSS`) under quiesce, so an edit
+/// landing before quiesce is not silently lost.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 fn r2_p1_root_lost_handover_does_not_lose_post_prep_edit_to_empty_cold_memo() {
     let tmp = tempfile::tempdir().unwrap();
@@ -343,6 +353,7 @@ fn r2_p1_unquiesced_prep_does_not_publish_pre_drain_staged_frame_over_open_hole(
     let canonical = workspace::canonicalize(&ws).unwrap();
     let (succession, registry) = resident_in(tmp.path());
 
+    let _ = registry.register(&canonical);
     registry.fail_next_watcher_start(&canonical, "injected watch limit");
     registry.warm_or_build(&canonical).unwrap();
     let _sub = registry.subscribe(&canonical);
@@ -434,6 +445,7 @@ fn r2_p1_unquiesced_prep_does_not_publish_pre_drain_staged_frame_over_open_hole(
 /// `flush_detect_prewalked` must never invoke `enter_cold` when the published
 /// memo is absent under quiesce — it refuses `WorkspaceBusy` immediately with
 /// no cold entry created.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 fn r2_p2_flush_detect_prewalked_refuses_busy_when_published_memo_absent() {
     let tmp = tempfile::tempdir().unwrap();
@@ -485,6 +497,7 @@ fn r2_p2_flush_detect_prewalked_refuses_busy_when_published_memo_absent() {
 /// `vouch_state` and `probe_vouch_status` must check `root_lost` before
 /// `cookie_timeout_at` so a replaced root retires via the unquiesced floor path
 /// immediately rather than blocking on a 60 s cookie holdoff.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 fn r2_p2_vouch_state_and_probe_prefer_root_lost_over_cookie_holdoff() {
     let tmp = tempfile::tempdir().unwrap();
@@ -528,4 +541,384 @@ fn r2_p2_vouch_state_and_probe_prefer_root_lost_over_cookie_holdoff() {
         crate::feed::VouchProbe::NeedsUnquiescedFloor,
         "root_lost must win over cookie_timeout_at in probe_vouch_status"
     );
+}
+
+/// PR #672 R1 P1 #2 (`crates/registry/src/registry.rs:3294`, `ring.rs:941`,
+/// `feed.rs:1598`): when a subscribed workspace has an unwatched subtree whose
+/// look exceeds `DOOR_COOKIE_TIMEOUT` (`BarrierAttempt::LookTimedOut`),
+/// handover must pre-walk it outside quiesce and settle via `prewalked` rather
+/// than classifying `LookTimedOut` as `TransientHoldoff` and refusing across
+/// all `BUSY_TRIES`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn r1_p1_2_look_timed_out_unwatched_subtree_does_not_block_handover() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws_look_timeout");
+    std::fs::create_dir_all(ws.join("a")).unwrap();
+    std::fs::write(ws.join("a/one.md"), "# A0\n").unwrap();
+    let canonical = workspace::canonicalize(&ws).unwrap();
+    let (succession, registry) = resident_in(tmp.path());
+
+    registry.warm_or_build(&canonical).unwrap();
+    let feed = registry
+        .live_feed(&canonical)
+        .expect("live feed on warmed workspace");
+
+    // Exhaust watches on newly created directories so `late/d0..d5` are
+    // tracked in `feed.unwatched`.
+    feed.set_fail_adds_max_watches(true);
+    std::fs::create_dir(canonical.join("late")).unwrap();
+    for i in 0..6 {
+        let sub = canonical.join(format!("late/d{i}"));
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("x.md"), format!("# X{i}\n\nv1\n")).unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while feed.incomplete_watch_count() == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "unwatched directory must be recorded on feed"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Absorb initial unwatched tree and prime ring.
+    let cache = registry.domain_cache(&canonical);
+    registry
+        .door_observation(&canonical, &cache, Duration::from_secs(5))
+        .unwrap();
+    let _sub = registry.subscribe(&canonical);
+    let ws_root = fs::WorkspaceRoot(canonical.clone());
+    let ring = registry.ring(&canonical);
+    ring.prime_beside(&ws_root, &registry).unwrap();
+
+    // Edit inside the unwatched subtree, then make `look_at_unwatched` exceed
+    // `DOOR_COOKIE_TIMEOUT` (2 s): 7 dirs * 400 ms = 2.8 s -> `LookTimedOut`.
+    std::fs::write(canonical.join("late/d0/x.md"), "# X0\n\nv2\n").unwrap();
+    feed.set_look_dir_delay(Some(Duration::from_millis(400)));
+
+    let (resident, successor) = UnixStream::pair().unwrap();
+    let adoptee = spawn_adopting_successor(successor);
+    let req = serde_json::json!({
+        "op": "handover",
+        "warm": [canonical.display().to_string()],
+        "primed": [canonical.display().to_string()],
+    })
+    .to_string();
+
+    let granted = grant(&succession, &registry, &resident, &req, &|_| {}).unwrap();
+    feed.set_look_dir_delay(None);
+    let _ = adoptee.join();
+
+    assert!(
+        matches!(granted, Granted::Handed),
+        "persistent LookTimedOut on large unwatched subtree must NOT block handover; got {granted:?}"
+    );
+    let expected = fs::domain_snapshot(&ws_root).unwrap().1;
+    assert_eq!(
+        ring.watch_root().map(|r| r.0),
+        Some(expected.0),
+        "pre-walked handover must observe edit inside slow unwatched subtree"
+    );
+}
+
+/// PR #672 R1 P1 #1 (`crates/registry/src/ring.rs:872`):
+/// `flush_detect_prewalked` must apply pending non-collapsing feed events
+/// within budget (not skip `apply_pending_and_lock` via `existing_domain_cache`),
+/// so a watched edit delivered in the unquiesced gap between prep and quiesce
+/// is never silently lost.
+#[test]
+fn r1_p1_1a_flush_detect_prewalked_applies_pending_watched_feed_events() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws_prewalked_pending");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("a.md"), "# A0\n").unwrap();
+    let canonical = workspace::canonicalize(&ws).unwrap();
+    let (succession, registry) = resident_in(tmp.path());
+
+    registry.warm_or_build(&canonical).unwrap();
+    let feed = registry
+        .live_feed(&canonical)
+        .expect("live feed on warmed workspace");
+    let _sub = registry.subscribe(&canonical);
+    let ws_root = fs::WorkspaceRoot(canonical.clone());
+    let ring = registry.ring(&canonical);
+    ring.prime_beside(&ws_root, &registry).unwrap();
+
+    // Make `.meridian/cookies` unwritable so the live ordered feed cannot
+    // vouch via cookie barrier and enters `prepared.prewalked`, while inotify
+    // still delivers watched-file events into `feed`.
+    let cookie_dir = canonical.join(".meridian/cookies");
+    std::fs::create_dir_all(&cookie_dir).unwrap();
+    std::fs::set_permissions(&cookie_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    let in_flight = succession.enter().expect("enter in-flight request");
+    let (resident, successor) = UnixStream::pair().unwrap();
+    let adoptee = spawn_adopting_successor(successor);
+    let req = serde_json::json!({
+        "op": "handover",
+        "warm": [canonical.display().to_string()],
+        "primed": [canonical.display().to_string()],
+    })
+    .to_string();
+
+    let succ_bg = Arc::clone(&succession);
+    let reg_bg = Arc::clone(&registry);
+    let handle = std::thread::spawn(move || grant(&succ_bg, &reg_bg, &resident, &req, &|_| {}));
+
+    let wait_quiesce = Instant::now() + Duration::from_secs(5);
+    while succession.enter().is_some() {
+        assert!(Instant::now() < wait_quiesce, "grant must enter quiesce");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // Write `b.md` in the unquiesced gap and wait for the live feed to enqueue
+    // its pending path event before releasing quiesce.
+    std::fs::write(canonical.join("b.md"), "# B\n").unwrap();
+    let wait_event = Instant::now() + Duration::from_secs(5);
+    while !feed.has_batch_pending(1) {
+        assert!(
+            Instant::now() < wait_event,
+            "live feed must enqueue pending event for b.md"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    drop(in_flight);
+
+    let granted = handle.join().unwrap().unwrap();
+    let _ = adoptee.join();
+    let _ = std::fs::set_permissions(&cookie_dir, std::fs::Permissions::from_mode(0o755));
+
+    assert!(matches!(granted, Granted::Handed), "handover must grant");
+    let expected = fs::domain_snapshot(&ws_root).unwrap().1;
+    assert_eq!(
+        ring.watch_root().map(|r| r.0),
+        Some(expected.0),
+        "flush_detect_prewalked must apply pending watched feed events instead of losing b.md"
+    );
+}
+
+/// PR #672 R1 P1 #1 (`crates/registry/src/ring.rs:872`):
+/// `flush_detect_prewalked` must refuse `WorkspaceBusy` if the published
+/// feed's root was lost (`feed.root_lost()`) before quiesced settle.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn r1_p1_1b_flush_detect_prewalked_refuses_busy_on_root_lost() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws_prewalked_root_lost");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("a.md"), "# A0\n").unwrap();
+    let canonical = workspace::canonicalize(&ws).unwrap();
+    let (_succession, registry) = resident_in(tmp.path());
+
+    registry.warm_or_build(&canonical).unwrap();
+    let feed = registry
+        .live_feed(&canonical)
+        .expect("live feed on warmed workspace");
+    let _sub = registry.subscribe(&canonical);
+    let ws_root = fs::WorkspaceRoot(canonical.clone());
+    let ring = registry.ring(&canonical);
+    ring.prime_beside(&ws_root, &registry).unwrap();
+
+    // Replace root so `feed.root_lost()` becomes true while `cache` is still
+    // published in `domain_caches` (no `domain_cache()` retire called yet).
+    std::fs::remove_dir_all(&canonical).unwrap();
+    std::fs::create_dir(&canonical).unwrap();
+    std::fs::write(canonical.join("a.md"), "# A1\n").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !feed.root_lost() {
+        assert!(
+            Instant::now() < deadline,
+            "root replacement must set root_lost"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let err = ring
+        .flush_detect_prewalked(&ws_root, &registry, Duration::from_secs(1))
+        .expect_err("flush_detect_prewalked must refuse WorkspaceBusy on root_lost");
+    assert_eq!(err.code, wire::ErrorCode::WorkspaceBusy, "{err:?}");
+}
+
+/// PR #672 R1 P1 #1 (`crates/registry/src/registry.rs:3303`):
+/// When `prepare_unvouchable_unquiesced` returns early because the ring is
+/// unprimed (`watch.root().is_none()`), `prepare_subscribed_rings_unquiesced`
+/// must NOT insert the workspace into `prepared.prewalked`.
+#[test]
+fn r1_p1_1c_unprimed_ring_not_inserted_into_prewalked() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws_unprimed");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("a.md"), "# A0\n").unwrap();
+    let canonical = workspace::canonicalize(&ws).unwrap();
+    let (_succession, registry) = resident_in(tmp.path());
+
+    let _ = registry.register(&canonical);
+    registry.fail_next_watcher_start(&canonical, "injected watch limit");
+    registry.warm_or_build(&canonical).unwrap();
+    let _sub = registry.subscribe(&canonical);
+    let ring = registry.ring(&canonical);
+    assert!(ring.watch_root().is_none(), "ring must start unprimed");
+
+    let prepared = registry.prepare_subscribed_rings_unquiesced().unwrap();
+    assert!(
+        !prepared.prewalked.contains(&canonical),
+        "unprimed ring that did not walk must NOT enter prepared.prewalked"
+    );
+}
+
+/// PR #672 R1 P1 #3 (platform-independent absent-memo coverage):
+/// `flush_detect_prewalked` must refuse `WorkspaceBusy` without invoking
+/// `enter_cold` when the published memo has been removed via `unregister`.
+#[test]
+fn r1_p1_3_flush_detect_prewalked_refuses_busy_when_memo_unregistered() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws_unreg_prewalked");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("a.md"), "# A0\n").unwrap();
+    let canonical = workspace::canonicalize(&ws).unwrap();
+    let (_succession, registry) = resident_in(tmp.path());
+
+    let _ = registry.register(&canonical);
+    registry.warm_or_build(&canonical).unwrap();
+    let _sub = registry.subscribe(&canonical);
+    let ws_root = fs::WorkspaceRoot(canonical.clone());
+    let ring = registry.ring(&canonical);
+    ring.prime_beside(&ws_root, &registry).unwrap();
+
+    assert!(registry.unregister(&canonical));
+    assert!(registry.existing_domain_cache(&canonical).is_none());
+
+    let err = ring
+        .flush_detect_prewalked(&ws_root, &registry, Duration::from_secs(1))
+        .expect_err("unregistered workspace must refuse WorkspaceBusy under quiesce");
+    assert_eq!(err.code, wire::ErrorCode::WorkspaceBusy, "{err:?}");
+    assert!(
+        registry.existing_domain_cache(&canonical).is_none(),
+        "flush_detect_prewalked must not invoke enter_cold"
+    );
+}
+
+/// PR #672 R1 P1 #4 (platform-independent mid-flight detach coverage):
+/// When `cache` is detached AFTER `prepare_unvouchable_unquiesced` borrows and
+/// observes it (while parked on `.meridian/write.lock`), the post-lock
+/// `is_published_prime_pair` guard (`ring.rs:768`) must refuse `WorkspaceBusy`
+/// rather than publishing frames from the detached cache.
+#[test]
+fn r1_p1_4_mid_flight_detach_after_borrow_refuses_busy_at_reconcile() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws_mid_detach");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("a.md"), "# A0\n").unwrap();
+    let canonical = workspace::canonicalize(&ws).unwrap();
+    let (_succession, registry) = resident_in(tmp.path());
+
+    let _ = registry.register(&canonical);
+    registry.fail_next_watcher_start(&canonical, "injected watch limit");
+    registry.warm_or_build(&canonical).unwrap();
+    let _sub = registry.subscribe(&canonical);
+    let ws_root = fs::WorkspaceRoot(canonical.clone());
+    let ring = registry.ring(&canonical);
+    ring.prime_beside(&ws_root, &registry).unwrap();
+    let cache0 = registry
+        .existing_domain_cache(&canonical)
+        .expect("published memo");
+    let seq0 = ring.seq();
+
+    // Mutate `a.md` so prep must proceed past observation to `write.lock`.
+    std::fs::write(canonical.join("a.md"), "# A1\n").unwrap();
+    let expected_a1 = fs::domain_snapshot(&ws_root).unwrap().1;
+    let write_lock = fs::WriteLock::acquire(&ws_root).expect("acquire write.lock");
+
+    let reg_bg = Arc::clone(&registry);
+    let ring_bg = Arc::clone(&ring);
+    let ws_bg = ws_root.clone();
+    let handle =
+        std::thread::spawn(move || ring_bg.prepare_unvouchable_unquiesced(&ws_bg, &reg_bg));
+
+    // Wait until prep has observed `# A1\n` into `cache0` and parked on `write_lock`.
+    let wait_obs = Instant::now() + Duration::from_secs(5);
+    while cache0.lock().unwrap().overlay_root().ok().as_ref() != Some(&expected_a1) {
+        assert!(
+            Instant::now() < wait_obs,
+            "prep must observe A1 into cache0 while write_lock is held"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // Detach `cache0` mid-flight via `unregister`, then release `write_lock`.
+    assert!(registry.unregister(&canonical));
+    drop(write_lock);
+
+    let err = handle
+        .join()
+        .unwrap()
+        .expect_err("mid-flight cache detach before reconcile must refuse WorkspaceBusy");
+    assert_eq!(err.code, wire::ErrorCode::WorkspaceBusy, "{err:?}");
+    assert!(
+        ring.frames_after(seq0).is_empty(),
+        "detached cache must not publish frames onto ring"
+    );
+}
+
+/// PR #672 R1 P1 #5 (`crates/registry/src/ring.rs:975-989`):
+/// Inside `flush_detect` under `.meridian/write.lock`, if `door_observation_vouched`
+/// returns `None` (`!vouched`), `flush_detect` must break and refuse
+/// `WorkspaceBusy` rather than reconciling, stamping `last_floor`, and
+/// returning `Ok(told)` from an unvouched memo.
+#[test]
+fn r1_p1_5_flush_detect_refuses_busy_when_locked_probe_is_unvouched() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws_flush_unvouched");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("a.md"), "# A0\n").unwrap();
+    let canonical = workspace::canonicalize(&ws).unwrap();
+    let (_succession, registry) = resident_in(tmp.path());
+
+    registry.warm_or_build(&canonical).unwrap();
+    let feed = registry
+        .live_feed(&canonical)
+        .expect("live feed on warmed workspace");
+    let cache = registry
+        .existing_domain_cache(&canonical)
+        .expect("published memo");
+    let _sub = registry.subscribe(&canonical);
+    let ws_root = fs::WorkspaceRoot(canonical.clone());
+    let ring = registry.ring(&canonical);
+    ring.prime_beside(&ws_root, &registry).unwrap();
+
+    // Edit `b.md` and hold `write.lock` so `flush_detect` passes its pre-flock
+    // vouched probe, observes `b.md` into `cache`, sees `baseline_at_memo == false`,
+    // and parks on `acquire_handover_write_lock`.
+    std::fs::write(canonical.join("b.md"), "# B\n").unwrap();
+    let expected_b = fs::domain_snapshot(&ws_root).unwrap().1;
+    let write_lock = fs::WriteLock::acquire(&ws_root).expect("acquire write.lock");
+
+    let reg_bg = Arc::clone(&registry);
+    let ring_bg = Arc::clone(&ring);
+    let ws_bg = ws_root.clone();
+    let handle = std::thread::spawn(move || {
+        ring_bg.flush_detect(&ws_bg, &reg_bg, Duration::from_secs(3))
+    });
+
+    // Wait until pre-flock `door_observation_vouched` has folded `b.md` into `cache`.
+    let wait_obs = Instant::now() + Duration::from_secs(5);
+    while cache.lock().unwrap().overlay_root().ok().as_ref() != Some(&expected_b) {
+        assert!(
+            Instant::now() < wait_obs,
+            "flush_detect pre-flock probe must fold b.md into cache"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // Put feed into cookie holdoff before releasing `write.lock` so the locked
+    // loop's `door_observation_vouched` returns `None` (`!vouched`).
+    feed.trigger_cookie_holdoff_for_test();
+    drop(write_lock);
+
+    let err = handle
+        .join()
+        .unwrap()
+        .expect_err("unvouched locked pass in flush_detect must refuse WorkspaceBusy");
+    assert_eq!(err.code, wire::ErrorCode::WorkspaceBusy, "{err:?}");
 }

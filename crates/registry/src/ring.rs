@@ -65,6 +65,15 @@ pub const PRIME_FLOCK_BUDGET: Duration = Duration::from_secs(3);
 /// successions (covers subscriber redial floor + retry backoff).
 pub(crate) const HANDOVER_REDIAL_GRACE: Duration = Duration::from_secs(60);
 
+/// Outcome of [`WorkspaceRing::prepare_unvouchable_unquiesced`]: distinguishes
+/// an unprimed ring (no floor walk ran; must not enter `prepared.prewalked`)
+/// from a primed ring that completed its unquiesced floor walk and reconcile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UnquiescedPrep {
+    Unprimed,
+    Prepared,
+}
+
 /// One workspace's delta plane: retained ring, watcher baseline, multi-thread bookkeeping.
 #[derive(Debug)]
 pub struct WorkspaceRing {
@@ -703,28 +712,22 @@ impl WorkspaceRing {
         Ok(Some((step, minted)))
     }
 
-    /// Pre-quiesce floor walk and reconcile for an unvouchable subscribed
-    /// workspace (`docs/wire-contract.md` §A.3): runs OUTSIDE `quiesce` so
-    /// callers keep serving across the full floor sweep, stages movers
-    /// unlocked before acquiring `.meridian/write.lock`, and verifies baseline
-    /// convergence so the subsequent quiesced [`Self::flush_detect_prewalked`]
-    /// settles in memory without walking disk again.
-    ///
-    /// # Errors
-    /// Observation, flock wait, non-convergence, or classification failure.
+    /// Outcome of [`WorkspaceRing::prepare_unvouchable_unquiesced`]: distinguishes
+    /// an unprimed ring (no walk ran; must not enter `prepared.prewalked`) from
+    /// a primed ring that ran its pre-quiesce floor walk and reconcile.
     pub(crate) fn prepare_unvouchable_unquiesced(
         &self,
         ws_root: &fs::WorkspaceRoot,
         registry: &crate::Registry,
-    ) -> Result<bool, Box<ErrorBody>> {
+    ) -> Result<UnquiescedPrep, Box<ErrorBody>> {
         let _flight = self
             .cycle_gate
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if self.state().watch.root().is_none() {
-            return Ok(false);
+            return Ok(UnquiescedPrep::Unprimed);
         }
-        let mut told = self.drain(ws_root, None, false);
+        let _ = self.drain(ws_root, None, false);
         let cache = self.borrow_published_unquiesced(ws_root, registry)?;
         registry
             .door_observation_as(
@@ -744,7 +747,7 @@ impl WorkspaceRing {
             let mut state = self.state();
             state.last_detect = Some(now);
             state.last_floor = Some(now);
-            return Ok(told);
+            return Ok(UnquiescedPrep::Prepared);
         }
         // Stage movers unlocked before acquiring `.meridian/write.lock` (matching
         // `WorkspaceRing::cycle`) only when no untold hole is open: staging
@@ -760,7 +763,7 @@ impl WorkspaceRing {
         // `drain` so it can reuse the minted bytes if the hole matches, and
         // never publish a pre-drain staged frame against post-drain WatchState.
         let staged = if self.has_untold() {
-            told |= self.drain(ws_root, staged.map(Box::new), true);
+            let _ = self.drain(ws_root, staged.map(Box::new), true);
             None
         } else {
             staged
@@ -785,7 +788,7 @@ impl WorkspaceRing {
             };
             drop(write_lock);
             drop(retired);
-            return Ok(true);
+            return Ok(UnquiescedPrep::Prepared);
         }
         if !self.has_untold() && self.baseline_at_memo(&cache)? {
             let now = Instant::now();
@@ -793,10 +796,10 @@ impl WorkspaceRing {
             state.last_detect = Some(now);
             state.last_floor = Some(now);
             drop(write_lock);
-            return Ok(told);
+            return Ok(UnquiescedPrep::Prepared);
         }
         let seen = memo_observation(&cache)?;
-        told |= self.reconcile_seen(ws_root, &seen)?;
+        let _ = self.reconcile_seen(ws_root, &seen)?;
         if !self.state().watch.stands_at(&seen.root.0, &seen.scope) {
             return Err(Self::busy_err(
                 "dirty workspace kept moving during pre-quiesce unvouchable reconcile",
@@ -807,7 +810,7 @@ impl WorkspaceRing {
         state.last_detect = Some(now);
         state.last_floor = Some(now);
         drop(write_lock);
-        Ok(told)
+        Ok(UnquiescedPrep::Prepared)
     }
 
     /// Quiesced hole-only drain for a subscribed workspace whose pre-quiesce
@@ -816,7 +819,8 @@ impl WorkspaceRing {
     /// `.meridian/write.lock` without walking disk or touching the memo.
     ///
     /// # Errors
-    /// `WorkspaceBusy` if `cycle_gate` or `write.lock` exceeds `budget`.
+    /// `WorkspaceBusy` if `cycle_gate`, `write.lock`, or hole draining exceeds
+    /// `budget`.
     pub(crate) fn flush_drain_only(
         &self,
         ws_root: &fs::WorkspaceRoot,
@@ -836,19 +840,22 @@ impl WorkspaceRing {
             "flock.hold.handover",
             "pre-handover hole drain",
         )?;
-        Ok(self.drain(ws_root, None, true))
+        self.drain_within(ws_root, None, true, deadline)
     }
 
     /// Quiesced settle for a subscribed workspace that already ran
     /// [`Self::prepare_unvouchable_unquiesced`] outside `quiesce`: drains any
-    /// door frames committed in the gap and reconciles from the already-updated
+    /// door frames committed in the gap, applies pending non-collapsing feed
+    /// events within `budget` (refusing `WorkspaceBusy` on absent/detached memo,
+    /// `root_lost`, or a collapsing `Pending::All`), and reconciles from the
     /// published memo without invoking `enter_cold` or walking disk under
     /// `quiesce`.
     ///
     /// # Errors
     /// `WorkspaceBusy` if `cycle_gate`, memo lock, or `write.lock` exceeds
-    /// `budget`, if the published memo is absent/detached/unfilled, if the
-    /// watch baseline cannot converge to the memo, or on a reconcile error.
+    /// `budget`, if the published memo is absent/detached/unfilled/`root_lost`,
+    /// if a collapsing feed event is pending, if the watch baseline cannot
+    /// converge to the memo, or on a reconcile error.
     pub(crate) fn flush_detect_prewalked(
         &self,
         ws_root: &fs::WorkspaceRoot,
@@ -860,7 +867,7 @@ impl WorkspaceRing {
         if self.state().watch.root().is_none() {
             return Ok(false);
         }
-        let mut told = self.drain(ws_root, None, false);
+        let mut told = self.drain_within(ws_root, None, false, deadline)?;
         let _watch = fs::caller::watch(move || {
             (Instant::now() >= deadline).then_some(fs::caller::Gone::Stopping)
         });
@@ -869,7 +876,9 @@ impl WorkspaceRing {
                 .saturating_duration_since(Instant::now())
                 .max(Duration::from_millis(1))
         };
-        let cache = self.require_published_cache(ws_root, registry, "pre-walked quiesced flush")?;
+        let cache = registry
+            .existing_patched_cache_within(&ws_root.0, self, rem())
+            .map_err(|e| Self::map_prep_obs_err(&e))?;
         if !self.has_untold() && self.baseline_at_memo_within(&cache, deadline)? {
             self.state().last_detect = Some(Instant::now());
             return Ok(told);
@@ -880,12 +889,10 @@ impl WorkspaceRing {
             "flock.hold.handover",
             "pre-handover flush",
         )?;
-        told |= self.drain(ws_root, None, true);
-        if !registry.is_published_prime_pair(&ws_root.0, self, &cache) {
-            return Err(Self::busy_err(
-                "pre-walked quiesced flush: workspace cache or ring detached",
-            ));
-        }
+        told |= self.drain_within(ws_root, None, true, deadline)?;
+        let cache = registry
+            .existing_patched_cache_within(&ws_root.0, self, rem())
+            .map_err(|e| Self::map_prep_obs_err(&e))?;
         if !self.has_untold() && self.baseline_at_memo_within(&cache, deadline)? {
             self.state().last_detect = Some(Instant::now());
             return Ok(told);
@@ -928,7 +935,7 @@ impl WorkspaceRing {
                 "subscribed workspace feed is in §6.7 cookie holdoff during pre-handover flush",
             ));
         }
-        let mut told = self.drain(ws_root, None, false);
+        let mut told = self.drain_within(ws_root, None, false, deadline)?;
         let _watch = fs::caller::watch(move || {
             (Instant::now() >= deadline).then_some(fs::caller::Gone::Stopping)
         });
@@ -960,7 +967,7 @@ impl WorkspaceRing {
             "pre-handover flush",
         )?;
         // A door may have numbered another change before this flock hold.
-        told |= self.drain(ws_root, None, true);
+        told |= self.drain_within(ws_root, None, true, deadline)?;
         if !registry.is_published_prime_pair(&ws_root.0, self, &cache) {
             return Err(Self::busy_err(
                 "pre-handover flush: workspace cache or ring detached",
@@ -973,8 +980,11 @@ impl WorkspaceRing {
                 break;
             }
             let vouched = registry
-                .door_observation_vouched(&ws_root.0, &cache, DETECT_CADENCE.min(rem()))
+                .door_observation_vouched(&ws_root.0, &cache, rem())
                 .is_some();
+            if !vouched || Instant::now() >= deadline {
+                break;
+            }
             let seen = memo_observation_within(&cache, deadline)?;
             told |= self.reconcile_seen(ws_root, &seen)?;
             if self.state().watch.stands_at(&seen.root.0, &seen.scope) {
@@ -986,9 +996,6 @@ impl WorkspaceRing {
                     break;
                 }
                 return Ok(told);
-            }
-            if !vouched || Instant::now() >= deadline {
-                break;
             }
         }
         Err(Self::busy_err(
@@ -1545,18 +1552,48 @@ impl WorkspaceRing {
     /// `ready` is a change this cycle staged before a door numbered the same
     /// one: its bytes were read before the door's commit.
     fn drain(&self, ws_root: &fs::WorkspaceRoot, ready: Option<Staged>, flocked: bool) -> bool {
-        self.drain_counted(ws_root, ready, flocked, None)
+        self.drain_inner(ws_root, ready, flocked, None, None)
+    }
+
+    fn drain_within(
+        &self,
+        ws_root: &fs::WorkspaceRoot,
+        ready: Option<Staged>,
+        flocked: bool,
+        deadline: Instant,
+    ) -> Result<bool, Box<ErrorBody>> {
+        let told = self.drain_inner(ws_root, ready, flocked, None, Some(deadline));
+        if Instant::now() >= deadline && self.has_untold() {
+            return Err(Self::busy_err(
+                "pre-handover hole drain exceeded deadline",
+            ));
+        }
+        Ok(told)
     }
 
     fn drain_counted(
         &self,
         ws_root: &fs::WorkspaceRoot,
+        ready: Option<Staged>,
+        flocked: bool,
+        waited: Option<&mut Option<u64>>,
+    ) -> bool {
+        self.drain_inner(ws_root, ready, flocked, waited, None)
+    }
+
+    fn drain_inner(
+        &self,
+        ws_root: &fs::WorkspaceRoot,
         mut ready: Option<Staged>,
         flocked: bool,
         mut waited: Option<&mut Option<u64>>,
+        deadline: Option<Instant>,
     ) -> bool {
         let mut told = false;
         loop {
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                break;
+            }
             let (seq, step, kept) = {
                 let mut state = self.state();
                 let Some(hole) = state.holes.front() else {
@@ -1581,8 +1618,13 @@ impl WorkspaceRing {
                 _ => {
                     let mut late = Late::read(ws_root, &step, &kept);
                     let still = if late.overtaken() && !flocked {
-                        let Ok(lock) = fs::WriteLock::acquire_within(ws_root, DETECT_CADENCE)
-                        else {
+                        let wait = deadline.map_or(DETECT_CADENCE, |d| {
+                            DETECT_CADENCE.min(d.saturating_duration_since(Instant::now()))
+                        });
+                        if wait.is_zero() {
+                            break;
+                        }
+                        let Ok(lock) = fs::WriteLock::acquire_within(ws_root, wait) else {
                             break;
                         };
                         Some(lock.timed("flock.hold.detect"))
@@ -1647,6 +1689,9 @@ impl WorkspaceRing {
         }
         // While a place is open its file's old body stays the lagging one: the
         // step that moves the file next takes the open change to the hooks.
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return told;
+        }
         let behind = {
             let state = self.state();
             let settled = state.holes.is_empty();
@@ -3405,7 +3450,10 @@ mod tests {
 
         // Unquiesced prep runs the single floor walk outside quiesce, and
         // quiesced `flush_detect_prewalked` settles with zero extra sweeps.
-        assert!(ring.prepare_unvouchable_unquiesced(&ws, &reg).unwrap());
+        assert_eq!(
+            ring.prepare_unvouchable_unquiesced(&ws, &reg).unwrap(),
+            UnquiescedPrep::Prepared
+        );
         assert_eq!(cache.lock().unwrap().sweeps(), before + 1);
         assert!(
             !ring

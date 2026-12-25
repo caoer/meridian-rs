@@ -1596,8 +1596,13 @@ impl WorkspaceFeed {
             BarrierAttempt::Seen => VouchProbe::Vouched,
             #[cfg(any(target_os = "linux", target_os = "android"))]
             BarrierAttempt::LookTimedOut => {
+                // The kernel cookie arrived; only the unwatched-directory look
+                // exceeded `timeout` (a persistent cost on large unwatched
+                // subtrees, distinct from a transient kernel cookie stall).
+                // Route through the unquiesced floor walk + `prewalked` settle
+                // rather than refusing every handover retry as transient.
                 self.unproven.fetch_add(1, Ordering::Relaxed);
-                VouchProbe::TransientHoldoff
+                VouchProbe::NeedsUnquiescedFloor
             }
             BarrierAttempt::TimedOut => {
                 self.unproven.fetch_add(1, Ordering::Relaxed);
