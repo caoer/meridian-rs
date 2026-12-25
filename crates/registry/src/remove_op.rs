@@ -147,7 +147,7 @@ fn serve_inner(
 }
 
 /// Flock-held currency observation for `Op::Remove`:
-/// - On an ordered live feed (`inotify` / FSEvents helper) on non-final
+/// - On an ordered live feed (`inotify` / `FSEvents` helper) on non-final
 ///   attempts, vouch via [`Registry::door_observation_vouched`] capped at
 ///   [`crate::ring::DETECT_CADENCE`] (cookie barrier + `apply_pending`, no
 ///   full-corpus floor walk under `.meridian/write.lock`). If the feed is in

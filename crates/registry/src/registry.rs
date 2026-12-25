@@ -4358,7 +4358,7 @@ impl Registry {
     }
 
     /// Whether `workspace` currently has a live event feed whose delivery
-    /// stream is ordered (`inotify` or FSEvents helper), so
+    /// stream is ordered (`inotify` or `FSEvents` helper), so
     /// [`Self::door_observation_vouched`] can vouch without a disk sweep.
     pub(crate) fn has_ordered_live_feed(&self, workspace: &Path) -> bool {
         let feed = {
