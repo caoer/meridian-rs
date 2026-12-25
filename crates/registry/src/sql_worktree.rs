@@ -513,11 +513,11 @@ mod tests {
             .expect_err("memory refusal must not come back as ok:true answers[].error");
         assert_eq!(err.code, wire::ErrorCode::IoError);
         assert!(
-            err.message
+            err.cause
                 .as_deref()
                 .is_some_and(|m| m.contains("ran out of memory")),
-            "unexpected message: {:?}",
-            err.message
+            "unexpected cause: {:?}",
+            err.cause
         );
     }
 }

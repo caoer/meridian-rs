@@ -195,12 +195,18 @@ impl DaemonSession {
             }
         };
         if let Err(error) = registry::wedge::bind(&stream) {
-            return CheckoutConnect::Fallback(checkout, resident_lost(&error).message);
+            return CheckoutConnect::Fallback(
+                checkout,
+                format!("cannot bind daemon socket timeouts: {error}"),
+            );
         }
         let writer = match stream.try_clone() {
             Ok(writer) => writer,
             Err(error) => {
-                return CheckoutConnect::Fallback(checkout, resident_lost(&error).message);
+                return CheckoutConnect::Fallback(
+                    checkout,
+                    format!("cannot clone daemon socket: {error}"),
+                );
             }
         };
         let reader = BufReader::new(stream);
@@ -224,7 +230,7 @@ impl DaemonSession {
             "workspace": workspace.to_string_lossy(),
         });
         let greeted = call(&mut writer, &mut reader, &socket, &hello)
-            .map_err(|e| resident_lost(&e).message)?;
+            .map_err(|e| format!("daemon greeting lost ({e})"))?;
         if greeted.get("ok").and_then(Value::as_bool) != Some(true) {
             let refusal = greeted
                 .get("error")

@@ -1171,11 +1171,12 @@ laid over it, and registers nothing. Retry-class refusals of `sql_worktree` (`co
 `workspace_busy`, `corpus_race`) are waited out within their bound
 (`corpus_warming` polls cheaply up to the wedge cap; busy refusals after the
 worktree read take few retries) rather than starting a whole-corpus build
-beside a warming or busy daemon. When neither serves (no held checkout, no
-daemon, a refused or build-skewed greeting or missing `sql_worktree` cap, a
-worktree that differs by more than the op's bound, or a non-retry refusal,
-spent retry bound, held-store memory refusal, or lost answer of `sql_worktree`,
-named in one stderr line), the check falls back to the in-process corpus build
+beside a warming or busy daemon. When neither serves — silently when there is no held checkout, no daemon, or
+the worktree differs by more than the op's bound, and otherwise named in one
+stderr line (a refused, build-skewed, or lost greeting, a missing
+`sql_worktree` cap, or a non-retry refusal, spent retry bound, held-store
+memory refusal, or lost answer of `sql_worktree`) — the check falls back to the
+in-process corpus build
 so corpus-wide rules never answer falsely from a partial tree and the held
 checkout's own fault never fails a worktree's check. A pin target that is not a served page at its
 exact path (in the worktree, or in the index under `--staged`) is resolved by
