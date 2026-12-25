@@ -641,11 +641,12 @@ fn a_change_the_run_bracket_could_not_settle_is_told_by_the_detector() {
     let flock = fs::WriteLock::acquire(&world.root).unwrap();
     let (announced, resume) = ring.pause_next_door_observation();
     let (opened, reader_saw) = std::thread::scope(|scope| {
-        let reader = scope.spawn(|| {
+        let (registry, root, cache, late) = (&world.registry, &world.root, &cache, &late);
+        let reader = scope.spawn(move || {
             announced.recv_timeout(Duration::from_secs(10)).unwrap();
-            std::fs::write(&late, LANDED).unwrap();
-            let saw = observe(&world.registry, &world.root, &cache);
-            std::fs::write(&late, "# Mid-rewrite\n").unwrap();
+            std::fs::write(late, LANDED).unwrap();
+            let saw = observe(registry, root, cache);
+            std::fs::write(late, "# Mid-rewrite\n").unwrap();
             resume.send(()).unwrap();
             saw
         });
