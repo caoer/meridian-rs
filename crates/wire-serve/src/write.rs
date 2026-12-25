@@ -4883,19 +4883,19 @@ fn decide_anchor(
     {
         return Ok((id, false));
     }
+    if let Some(id) = detached_anchor(target_doc, slot) {
+        return Err(bad_request(format!(
+            "\"{selector}\" in {file} has its ^{id} line after a blank line, so the id \
+             marks no heading and the pin cannot use it. Nothing was written. Fix: delete \
+             the blank line between the heading and ^{id}, then pin again.",
+            file = target.0
+        )));
+    }
     let slug = occurrence_slug(title, leaf_n)?;
     if !matches!(
         model::resolve(target_doc, &model::Ref::Anchor(slug.clone())),
         Err(model::ResolveError::NotFound)
     ) {
-        if detached_anchor(target_doc, slot).as_deref() == Some(slug.as_str()) {
-            return Err(bad_request(format!(
-                "\"{selector}\" in {file} has its ^{slug} line after a blank line, so the id \
-                 marks no heading and the pin cannot use it. Nothing was written. Fix: delete \
-                 the blank line between the heading and ^{slug}, then pin again.",
-                file = target.0
-            )));
-        }
         return Err(bad_request(format!(
             "the slug id ^{slug} this pin would mint for \"{selector}\" is already \
              taken by another node in {file}, so the mint cannot give this section \
