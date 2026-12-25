@@ -491,7 +491,9 @@ impl WorkspaceRing {
             .door_observation(&ws_root.0, &cache, rem())
             .map_err(|e| io_error_body(&e))?;
         if self.baseline_at_memo(&cache)? {
-            self.state().last_detect = Some(Instant::now());
+            let mut state = self.state();
+            state.last_detect = Some(Instant::now());
+            state.watch.clear_silent_credit();
             return Ok(false);
         }
         let _write_lock = fs::WriteLock::acquire_within(ws_root, rem())
@@ -763,6 +765,7 @@ impl WorkspaceRing {
             let mut state = self.state();
             state.last_detect = Some(Instant::now());
             state.watch.all_read(rescopes);
+            state.watch.clear_silent_credit();
             return Ok(false);
         }
         // Gate 2: the winner's cycle IS this cadence's detection; frames it
@@ -900,6 +903,7 @@ impl WorkspaceRing {
             let now = Instant::now();
             state.last_detect = Some(now);
             state.watch.all_read(rescopes);
+            state.watch.clear_silent_credit();
             if force_floor {
                 // A true floor pass found nothing — anchor the §6.6
                 // fallback clock.
@@ -961,6 +965,7 @@ impl WorkspaceRing {
                     let mut state = self.state();
                     let now = Instant::now();
                     state.last_detect = Some(now);
+                    state.watch.clear_silent_credit();
                     if force_floor {
                         state.last_floor = Some(floor_started);
                     }
@@ -1139,6 +1144,7 @@ impl WorkspaceRing {
                     }
                 }
             } else {
+                self.state().watch.clear_silent_credit();
                 drop_after_lock = Some(Box::new(staged));
             }
         }
@@ -1373,6 +1379,8 @@ impl WorkspaceRing {
                     timing::say!("registry: write-door reconcile: {e:?}");
                 }
             }
+        } else if baseline.as_ref().is_some_and(|(root, _)| root.0 == head.0) {
+            self.state().watch.clear_silent_credit();
         }
         Ok(head)
     }
@@ -2265,6 +2273,62 @@ mod tests {
             seq_after_third,
             "catchup across chained internal writes must emit zero duplicate frames"
         );
+    }
+
+    #[test]
+    fn external_revert_to_watch_root_clears_silent_credit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = workspace(tmp.path(), &[("a.md", "# A\n"), ("b.md", "# B v1\n")]);
+        let reg = registry_in(tmp.path());
+        let ring = WorkspaceRing::new(&ws);
+        let (_initial_root, _) = ring.prime(&ws, &reg).unwrap();
+        let cache = reg.domain_cache(&ws.0);
+
+        // External edit R0 -> ext_root; stage R0 -> ext_root unlocked.
+        write(&ws.0, "a.md", "# A external\n");
+        let ext_root = observe(&reg, &ws, &cache);
+        let seen_ext = memo_observation(&cache).unwrap();
+        let plan_ext = {
+            let state = ring.state();
+            wire_serve::watch::plan_reconcile_stage(&state.ring, &state.watch, &seen_ext).unwrap()
+        };
+        let staged_ext =
+            wire_serve::watch::stage_reconcile_unlocked(&ws, plan_ext, &seen_ext.leaves)
+                .unwrap()
+                .unwrap();
+
+        // Internal write ext_root -> int_root (`b.md` v1 -> v2) while staging ran unlocked.
+        write(&ws.0, "b.md", "# B v2\n");
+        let int_root = observe(&reg, &ws, &cache);
+        ring.advance(batch_frame(&ring, &ext_root, &int_root, &["b.md"]));
+
+        // Commit staged R0 -> ext_root: arms `silent_credit = Some((ext_root, int_root))`.
+        {
+            let mut state = ring.state();
+            let RingState { ring: r, watch, .. } = &mut *state;
+            let res = wire_serve::watch::commit_staged_reconcile(r, watch, staged_ext, &int_root);
+            assert!(matches!(
+                res,
+                wire_serve::watch::CommitStaged::Committed { frame: Some(_), .. }
+            ));
+        }
+
+        // External revert moves `b.md` back to v1 (`ext_root == watch.root`).
+        write(&ws.0, "b.md", "# B v1\n");
+        assert_eq!(observe(&reg, &ws, &cache), ext_root);
+        assert!(!ring.cycle(&ws, &reg, true).unwrap());
+
+        // Later genuine external edit moves `b.md` to v2 (`ext_root -> int_root`):
+        // MUST emit an external DeltaFrame (not swallowed by stale `silent_credit`).
+        let seq_before = ring.seq();
+        write(&ws.0, "b.md", "# B v2\n");
+        assert_eq!(observe(&reg, &ws, &cache), int_root);
+        assert!(
+            ring.cycle(&ws, &reg, true).unwrap(),
+            "external edit after revert to watch.root must emit a DeltaFrame"
+        );
+        assert_eq!(ring.seq(), seq_before + 1);
+        assert_eq!(ring.state().watch.root(), Some(&int_root));
     }
 }
 

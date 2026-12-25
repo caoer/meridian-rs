@@ -1041,7 +1041,10 @@ fn commit(
             None => true,
             Some(rel) => match std::fs::symlink_metadata(ws.join(rel)) {
                 Ok(meta) => !meta.is_file(),
-                Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+                Err(e) => {
+                    e.kind() != std::io::ErrorKind::NotFound
+                        || rel.extension().is_none_or(|ext| ext != "md")
+                }
             },
         });
     if needs_whole_tree_currency

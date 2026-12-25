@@ -175,13 +175,20 @@ impl WatchState {
     /// Advance or clear the silent-catchup credit when an internal write door
     /// commits a frame (`root_before -> root_after`) onto the ring.
     pub fn note_internal_commit(&mut self, root_before: &Root, root_after: &Root) {
-        if let Some((_, tip)) = &mut self.silent_credit {
-            if tip == root_before {
+        if let Some((from, tip)) = &mut self.silent_credit {
+            if tip == root_before && from != root_after {
                 *tip = root_after.clone();
             } else {
                 self.silent_credit = None;
             }
         }
+    }
+
+    /// Clear any pending silent-catchup credit (e.g., once the observed memo
+    /// matches `watch.root` again after an external revert, or diverges onto an
+    /// unchained external root).
+    pub fn clear_silent_credit(&mut self) {
+        self.silent_credit = None;
     }
 
     /// Does the baseline stand on `root` taken under `scope`? A config can
@@ -308,6 +315,7 @@ pub fn reconcile(
         Some(r) if *r == disk_root => {
             watch.scope = Some(scope);
             watch.unread = Vec::new();
+            watch.silent_credit = None;
             Ok(None)
         }
         // Internal commits moved the world — every step already emitted; sync
@@ -409,6 +417,7 @@ pub fn reconcile_delta(
     };
     if watch_root == seen.root {
         watch.take_scope(&seen.scope);
+        watch.silent_credit = None;
         return Ok(None);
     }
     let diff = watch
@@ -453,6 +462,7 @@ pub fn reconcile_moved(
     };
     if watch_root == *disk_root {
         watch.take_scope(scope);
+        watch.silent_credit = None;
         return Ok(None);
     }
     let diff = watch
@@ -510,7 +520,11 @@ pub fn reconcile_delta_bounded(
     };
     if watch_root == seen.root {
         watch.take_scope(&seen.scope);
+        watch.silent_credit = None;
         return Ok(BoundedReconcile::Applied(None));
+    }
+    if !watch.is_silent(ring, &watch_root, &seen.root) {
+        watch.silent_credit = None;
     }
     let diff = watch
         .watcher
@@ -1164,6 +1178,7 @@ pub fn sync_silent(
     };
     if *watch_root == seen.root {
         watch.take_scope(&seen.scope);
+        watch.silent_credit = None;
         return Ok(true);
     }
     let Some(diff) = watch.watcher.diff_leaves(&seen.leaves) else {
