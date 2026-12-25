@@ -1783,9 +1783,13 @@ whole-tree pass, producing a token byte-identical to `DomainCache::scope_token`;
 folder-scope and bare root mints stay on the whole-tree pass. A reader or
 file-scope minter of a matching record does not pay for or learn of an
 unrelated moved or unreadable file elsewhere in the tree; whole-tree requests
-(`root`, `diff`, `links`, `walk`, `pins`, `sql`, `check_write`, and folder-scope
-or bare `fingerprint`) run the full currency pass and surface Law A-3c corpus
-refusals.
+(`root`, `diff`, `links`, `walk`, `pins`, `sql`, and folder-scope or bare
+`fingerprint`) run the full currency pass and surface Law A-3c corpus refusals.
+
+**Standalone write pre-flight.** `check_write` mints no fingerprint. It loads
+the named file directly from disk as `splice` does and resolves the candidate's
+definitions from disk. It needs neither a resident generation nor a currency
+pass, even when the named file itself changed (wire § A.3).
 
 **The cookie holdoff (posture, both doors).** A `CookieTimeout` collapse is
 sticky doubt until the next take, which converts it to a full sweep and clears
@@ -1869,6 +1873,13 @@ member's bytes per external batch — measured ~1/s under foreign writes.
   a config that is no member can change the rules and no leaf. An edit of the
   config still on disk alone is claimed by no earlier frame, and the frame that
   tells it carries its `rescope` (`wire-contract.md` § A.9).
+- A commit that moves the scope is told with its `rescope` on its own frame: the
+  overlay journal keeps the scope at the mark and the members the new rules
+  dropped (`DomainCache::overlay_rescope`), and the door's sink stamps the frame
+  before it is recorded. The files the rules admit are unread then. The baseline
+  keeps each scope a step replaced, told or silent, until it has taken in a full
+  observation made after that step (a write door's step makes none); an added path one of those scopes excludes
+  is counted as `attested`, any other is a birth.
 - A mover whose re-read digest disagrees with the observed leaf is a mid-cycle
   race: the cycle emits nothing and holds its baseline; the racing write's event
   re-fires detection.

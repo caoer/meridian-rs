@@ -661,6 +661,13 @@ fn read_json_mints_the_scoped_token_when_the_hello_serves_scoped_guards() {
         "the mint names the read path as its scope: {:?}",
         mints[0]
     );
+    let ops: Vec<_> = log.iter().filter_map(|op| op["op"].as_str()).collect();
+    let at = |name| ops.iter().position(|op| *op == name);
+    assert!(
+        at("fingerprint") < at("read"),
+        "a write between the two must leave the token older than the text, \
+         never newer: {ops:?}"
+    );
 }
 
 /// The human face never mints — no capture consumer, no extra round trip.

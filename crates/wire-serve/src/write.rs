@@ -403,7 +403,19 @@ fn check_guards_precedence(
 /// As [`overlaid_root_within`] with no budget (an overlay needs an observed
 /// baseline).
 fn overlay_written(cache: &WriteCache, written: &[(&str, &str)]) -> Result<Root, Box<ErrorBody>> {
-    let mut cache = fs::lock_memo(cache);
+    overlay_written_within(cache, written, None)
+}
+
+/// [`overlay_written`] waiting at most `budget` for the memo.
+///
+/// # Errors
+/// As [`overlaid_root_within`].
+pub fn overlay_written_within(
+    cache: &WriteCache,
+    written: &[(&str, &str)],
+    budget: Option<std::time::Duration>,
+) -> Result<Root, Box<ErrorBody>> {
+    let mut cache = fs::lock_within(cache, budget).map_err(|e| door_memo_refusal(&e))?;
     let (configs, pages): (Vec<_>, Vec<_>) = written
         .iter()
         .map(|&(rel, text)| {

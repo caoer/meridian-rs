@@ -3636,18 +3636,21 @@ fn dispatch_read(
             };
             crate::remove_op::serve(registry, ws, &args)
         }
-        // I4 def-conformance — v3-only, warm-engine doc, read-only.
+        // I4 pre-flight mints no root. Use the same live pre-image loader
+        // as splice. The verdict discovers definition layers from target.
         Op::CheckWrite {
             path,
             target,
             actor,
             now,
             edits,
-        } if v3 => warm_engine_read(registry, ws, |engine| {
-            with_engine_document(engine, ws, &path, |doc| {
-                Ok(wire_serve::check_write::check_write(doc, &target, &actor, &now, &edits))
-            })
-        }),
+        } if v3 => {
+            let serving = timing::op::phase("read.serve");
+            let answer = wire_serve::load_doc(&fs::WorkspaceRoot(ws.to_path_buf()), &path)
+                .map(|doc| wire_serve::check_write::check_write(&doc, &target, &actor, &now, &edits));
+            serving.stop();
+            answer
+        }
         // § A.11 corpus SQL — v3-only; the resident engine owns the cache
         // file and this daemon is its one append actor.
         Op::Sql { query } if v3 => {
@@ -3896,8 +3899,8 @@ pub(crate) fn write_door_memo(
 /// `f` with no engine-map lock held. A missing snapshot after a successful warm
 /// means idle-reap won the race — client retries.
 ///
-/// Whole-tree read ops (`root`, `diff`, `check_write`) and named-read misses
-/// enter here so corpus-scoped refusals surface with Law A-3c's shape (scope
+/// Whole-tree reads (bare `fingerprint`, `diff`) and named misses share the
+/// same warm after the cold gate. Failures surface with Law A-3c's shape (scope
 /// named, member named; `registry/tests/corpus_refusal.rs`). What the leaf memo
 /// changed is the COST of the pass, never its scope (`docs/run-plane.md` § What
 /// an entry costs).
@@ -4040,17 +4043,52 @@ fn resolve_cold(
 /// out-of-domain file is unservable, the opposite of the law (dogfood
 /// 2026-08-09, s10).
 pub(crate) fn file_not_found(path: &wire::Path) -> Box<ErrorBody> {
+    file_not_found_naming(path, "")
+}
+
+/// [`file_not_found`] with what the corpus knows of the missing name set
+/// right after the miss, where a caller reads first.
+fn file_not_found_naming(path: &wire::Path, same_name: &str) -> Box<ErrorBody> {
     let mut e = ErrorBody::new(ErrorCode::FileNotFound);
     e.path = Some(path.clone());
     e.message = Some(format!(
-        "file_not_found: no file at {} under the workspace root. Nothing was read and no rev \
-         was minted. Fix: check the workspace-relative spelling (`results/f.md`, never \
+        "file_not_found: no file at {} under the workspace root.{same_name} Nothing was read and \
+         no rev was minted. Fix: check the workspace-relative spelling (`results/f.md`, never \
          absolute). Being outside the hash domain is NOT this refusal: an ignored path is \
          served by explicit path like any other (wire-contract §12.1); its bytes simply do \
          not move the fingerprint.",
         path.0
     ));
     Box::new(e)
+}
+
+/// How many same-name pages a miss spells out; past this the list is longer
+/// than it is useful (`README.md`) and only the count is told.
+const SAME_NAME_SHOWN: usize = 5;
+
+/// The sentence naming the corpus members that carry the missing path's file
+/// name, compared without case (§12.1). Empty when there is none.
+fn same_name_sentence<'a>(members: impl Iterator<Item = &'a PathBuf>, missing: &str) -> String {
+    let Some(name) = Path::new(missing).file_name().map(|n| n.to_string_lossy()) else {
+        return String::new();
+    };
+    let wanted = name.to_lowercase();
+    let found: Vec<String> = members
+        .filter(|member| {
+            member
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().to_lowercase() == wanted)
+        })
+        .map(|member| member.to_string_lossy().replace('\\', "/"))
+        .collect();
+    match found.as_slice() {
+        [] => String::new(),
+        [one] => format!(" The page of that name is at {one}."),
+        few if few.len() <= SAME_NAME_SHOWN => {
+            format!(" The pages of that name are at {}.", few.join(", "))
+        }
+        many => format!(" {} pages carry the name {name}.", many.len()),
+    }
 }
 
 /// Compute over `path` on this snapshot, or return the refusal the miss means.
@@ -4078,7 +4116,7 @@ fn with_engine_document<R>(
     )
     .map_err(|error| {
         if error.code == ErrorCode::FileNotFound {
-            file_not_found(path)
+            file_not_found_naming(path, &same_name_sentence(engine.leaves.keys(), &path.0))
         } else {
             error
         }
@@ -6951,6 +6989,63 @@ mod read_during_batch_apply_tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(server.registry().drain_cold_builds(Duration::from_secs(10)));
+        server.shutdown();
+    }
+
+    #[test]
+    fn check_write_uses_live_record_and_defs_without_warming_the_corpus() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = write_ws(
+            &tmp,
+            &[
+                ("card.md", "---\ntype: preflightprobe\n---\n# Answer\n"),
+                ("other.md", "# Other\n"),
+            ],
+        );
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let reg = server.registry();
+        reg.warm_or_build(&ws).unwrap();
+        reg.fail_feed(&ws);
+
+        let req = json!({
+            "id": 1, "op": "check_write", "path": "card.md",
+            "target": ws.join("card.md"), "actor": "agent:t", "now": "2026-10-07T00:00:00Z",
+            "edits": [{"op": "append", "at": [{"h": "Answer"}], "body": "done"}],
+        });
+        let check = || {
+            let ledger = timing::op::begin();
+            let (resp, us) = serve_wire(
+                reg,
+                Some(&ws),
+                &mut None,
+                req.as_object().unwrap(),
+                Rev::V3,
+                None,
+            );
+            let phases = ledger.render();
+            eprintln!("check_write {} us {phases}", us.unwrap());
+            assert!(
+                !phases.contains("warm.") && !phases.contains("currency."),
+                "pre-flight entered the corpus pass: {phases}"
+            );
+            assert!(resp.ok, "{resp:?}");
+            serde_json::to_value(resp).unwrap()["body"]["refuse"].clone()
+        };
+
+        std::fs::write(ws.join("other.md"), "# Moved\n").unwrap();
+        assert!(check().is_null());
+        // The resident heading would still accept the append.
+        std::fs::write(ws.join("card.md"), "# Renamed\n").unwrap();
+        assert_eq!(check()["class"], "rebuild");
+
+        std::fs::write(
+            ws.join("card.md"),
+            "---\ntype: preflightprobe\n---\n# Answer\n",
+        )
+        .unwrap();
+        std::fs::create_dir(ws.join("defs")).unwrap();
+        std::fs::write(ws.join("defs/preflightprobe.md"), "malformed definition").unwrap();
+        assert_eq!(check()["class"], "verdict");
         server.shutdown();
     }
 

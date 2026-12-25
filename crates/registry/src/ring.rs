@@ -631,6 +631,7 @@ impl WorkspaceRing {
         }
         let deadline = Instant::now() + budget;
         let rem = || deadline.saturating_duration_since(Instant::now());
+        let rescopes = self.state().watch.rescopes();
         let cache = registry.domain_cache(&ws_root.0);
         registry
             .door_observation(&ws_root.0, &cache, rem())
@@ -641,7 +642,13 @@ impl WorkspaceRing {
         }
         let synced = {
             let mut state = self.state();
-            wire_serve::watch::sync_silent(ws_root, &mut state.watch, &seen)?
+            let held = state.watch.rescopes() == rescopes;
+            let synced = wire_serve::watch::sync_silent(ws_root, &mut state.watch, &seen)?;
+            if synced && held {
+                let rescopes = state.watch.rescopes();
+                state.watch.all_read(rescopes);
+            }
+            synced
         };
         if !synced {
             return Ok(SyncOutcome::DiskMoved(seen.root));
@@ -712,7 +719,7 @@ impl WorkspaceRing {
         // §6.7 pre-check inputs, read and RELEASED before any registry
         // borrow: no path may hold this state lock while acquiring a memo
         // (the sanctioned order is memo → ring state, never the reverse).
-        let (floor_due, baseline) = {
+        let (floor_due, baseline, rescopes) = {
             let state = self.state();
             if state
                 .last_detect
@@ -735,6 +742,7 @@ impl WorkspaceRing {
                         .cloned()
                         .zip(state.watch.scope().cloned())
                 },
+                state.watch.rescopes(),
             )
         };
         // O(1) quiet check through the SHARED memo (§6.7): the feed vouches
@@ -744,7 +752,9 @@ impl WorkspaceRing {
         if let Some((root, scope)) = baseline
             && registry.vouched_quiet_under(&ws_root.0, &model::MerkleRoot(root.0), &scope)
         {
-            self.state().last_detect = Some(Instant::now());
+            let mut state = self.state();
+            state.last_detect = Some(Instant::now());
+            state.watch.all_read(rescopes);
             return Ok(false);
         }
         // Gate 2: the winner's cycle IS this cadence's detection; frames it
@@ -843,7 +853,10 @@ impl WorkspaceRing {
         registry: &crate::Registry,
         force_floor: bool,
     ) -> Result<bool, Box<ErrorBody>> {
-        let was_unprimed = self.state().watch.root().is_none();
+        let (was_unprimed, rescopes) = {
+            let state = self.state();
+            (state.watch.root().is_none(), state.watch.rescopes())
+        };
         let cache = registry.domain_cache(&ws_root.0);
         // Unlocked pre-observation — quiet cycles stay OFF the flock so
         // writers are never spuriously `workspace_busy` (the module's
@@ -865,6 +878,7 @@ impl WorkspaceRing {
             let mut state = self.state();
             let now = Instant::now();
             state.last_detect = Some(now);
+            state.watch.all_read(rescopes);
             if force_floor {
                 // A true floor pass found nothing — anchor the §6.6
                 // fallback clock.
@@ -1057,6 +1071,12 @@ impl WorkspaceRing {
         let now = Instant::now();
         let mut state = self.state();
         state.last_detect = Some(now);
+        // A step that raced a writer held the baseline short of `seen`. At
+        // `seen` it has read everything: the flock kept every door out.
+        if state.watch.stands_at(&seen.root.0, &seen.scope) {
+            let rescopes = state.watch.rescopes();
+            state.watch.all_read(rescopes);
+        }
         if full {
             state.last_floor = Some(now);
         }
@@ -1389,12 +1409,30 @@ impl wire_serve::seq::SeqSink for DoorPlane<'_> {
     /// memo, whose journal names it — no second observation. The journal
     /// restarts at this frame's `root_after`: a door that commits again under
     /// the same flock hold chains and follows from there.
+    ///
+    /// The one place every door's frame passes with the memo that holds its
+    /// overlay, so a commit that moved the scope gets its `rescope` here
+    /// (wire-contract § A.9). Only a write of a domain config moves the scope:
+    /// its frame waits for the memo however long it is held, every other one
+    /// waits no longer than the door's budget.
     fn committed(&self, frame: &DeltaFrame) {
+        let mut frame = frame.clone();
+        let writes_config = frame.delta.files.iter().any(|file| {
+            file.path.0 == fs::domain::DOMAIN_CONFIG_PATH
+                || file.path.0 == fs::domain::CONFIG_FILE_NAME
+        });
+        let budget = (!writes_config).then_some(wire_serve::write::DOOR_SETTLE_LOCK_BUDGET);
+        let moved = fs::lock_within(self.cache, budget)
+            .ok()
+            .and_then(|memo| memo.overlay_rescope());
+        if let Some(moved) = moved {
+            frame.rescope = wire_serve::watch::door_rescope(&moved, &mut frame.delta.files);
+        }
         self.ring.advance(frame.clone());
         self.ring.follow_and_advance(
             self.ws_root,
             self.cache,
-            frame,
+            &frame,
             Some(wire_serve::write::DOOR_SETTLE_LOCK_BUDGET),
         );
     }

@@ -986,3 +986,217 @@ fn a_change_the_run_bracket_could_not_settle_is_told_by_the_detector() {
     let disk = Root(fs::domain_snapshot(&world.root).unwrap().1.0);
     assert_eq!(last.delta.root_after, disk);
 }
+
+/// Each frame's `rescope` on `ring`: cause, `unattested`, `attested`.
+fn rescopes_on(ring: &WorkspaceRing) -> Vec<Option<(String, u64, u64)>> {
+    ring.frames_after(0)
+        .into_iter()
+        .map(|frame| {
+            let rescope = frame.rescope?;
+            Some((rescope.cause.0, rescope.unattested, rescope.attested))
+        })
+        .collect()
+}
+
+/// A door whose config drops members tells it: the commit's own frame carries
+/// the `rescope` with their count (wire-contract § A.9).
+#[test]
+fn a_door_that_narrows_the_domain_tells_its_rescope() {
+    let config = fs::domain::DOMAIN_CONFIG_PATH;
+    let mut world = World::new(false);
+    world.create(config, DOMAIN_CONFIG.to_owned()).unwrap();
+    world.ring.cycle_now(&world.root, &world.registry).unwrap();
+    assert_eq!(
+        told_on(&world.ring),
+        [(Some("alice".to_owned()), vec![config.to_owned()])]
+    );
+    assert_eq!(
+        rescopes_on(&world.ring),
+        [Some((config.to_owned(), 2, 0))],
+        "both drafts left"
+    );
+}
+
+/// A door whose config admits files it did not read: its frame says the scope
+/// moved, the frame that tells the files counts them as `attested`, and a real
+/// birth beside them or after them is still named.
+#[test]
+fn files_a_door_admits_are_told_as_attested_and_a_birth_by_name() {
+    let config = fs::domain::DOMAIN_CONFIG_PATH;
+    let mut world = World::new(false);
+    world.create(config, DOMAIN_CONFIG.to_owned()).unwrap();
+    drop_the_rules(&world);
+    std::fs::write(world.root.0.join("late.md"), "# Born behind the engine\n").unwrap();
+    world.ring.cycle_now(&world.root, &world.registry).unwrap();
+    std::fs::write(world.root.0.join("drafts/z.md"), "# Born later\n").unwrap();
+    world.ring.cycle_now(&world.root, &world.registry).unwrap();
+
+    let alice = Some("alice".to_owned());
+    assert_eq!(
+        told_on(&world.ring),
+        [
+            (alice.clone(), vec![config.to_owned()]),
+            (alice, vec![config.to_owned()]),
+            (None, vec!["late.md".to_owned()]),
+            (None, vec!["drafts/z.md".to_owned()]),
+        ]
+    );
+    assert_eq!(
+        rescopes_on(&world.ring),
+        [
+            Some((config.to_owned(), 2, 0)),
+            Some((config.to_owned(), 0, 0)),
+            Some((config.to_owned(), 0, 2)),
+            None,
+        ]
+    );
+}
+
+/// The memo can take in one admitted file before a full observation reads the
+/// rest, and a later door's settle step tells it. The rest stay admitted, not
+/// born.
+#[test]
+fn files_a_door_admits_are_attested_however_many_frames_tell_them() {
+    let config = fs::domain::DOMAIN_CONFIG_PATH;
+    let mut world = World::new(false);
+    world.create(config, DOMAIN_CONFIG.to_owned()).unwrap();
+    drop_the_rules(&world);
+    world.land_and_absorb(MidDoor {
+        rel: "drafts/x.md",
+        bytes: Some("# Edited behind the engine\n"),
+        absorb: Absorb::Feed,
+    });
+    world.put("a.md").unwrap();
+    world.ring.cycle_now(&world.root, &world.registry).unwrap();
+
+    let told = told_on(&world.ring);
+    assert!(
+        told.iter()
+            .all(|(_, paths)| paths.iter().all(|path| !path.starts_with("drafts/"))),
+        "{told:?}"
+    );
+    let attested: u64 = rescopes_on(&world.ring)
+        .into_iter()
+        .flatten()
+        .map(|(_, _, attested)| attested)
+        .sum();
+    assert_eq!(attested, 2, "{told:?}");
+}
+
+/// A run that commits the domain config folds it, and the receipt beside it,
+/// under the rules it wrote.
+#[test]
+fn a_run_that_commits_the_config_folds_under_its_rules() {
+    use run::executor::{CommitFacts, DeltaSink as _};
+    let config = fs::domain::DOMAIN_CONFIG_PATH;
+    let receipt = "drafts/receipt.md";
+    let mut world = World::new(false);
+    world.create(config, "# Domain\n".to_owned()).unwrap();
+    let ring = world.registry.ring(&world.root.0);
+    ring.prime(&world.root, &world.registry).unwrap();
+    let sink = crate::delta_sink::RingSink::new(&world.registry, &world.root.0);
+    let flock = fs::WriteLock::acquire(&world.root).unwrap();
+    let opened = sink.opening(&world.root).unwrap();
+    let before = fs::load(&world.root, Path::new(config)).unwrap();
+    std::fs::write(world.root.0.join(config), DOMAIN_CONFIG).unwrap();
+    std::fs::write(world.root.0.join(receipt), "# Receipt\n").unwrap();
+    let after = fs::load(&world.root, Path::new(config)).unwrap();
+    sink.committed(
+        &world.root,
+        &CommitFacts {
+            page: config,
+            before: &before,
+            after: &after,
+            receipt_path: Some(receipt),
+            receipt_before: None,
+            root_before: &opened,
+            actor: "run:t1",
+            now: None,
+            fields: &BTreeMap::default(),
+        },
+    );
+    drop(flock);
+
+    let frames = ring.frames_after(0);
+    assert_eq!(frames.len(), 1, "{frames:#?}");
+    let disk = fs::domain_snapshot(&world.root).unwrap().1;
+    assert_eq!(frames[0].delta.root_after.0, disk.0);
+    assert_eq!(rescopes_on(&ring), [Some((config.to_owned(), 2, 0))]);
+}
+
+/// A door whose settle step is held (a file mid-rewrite) widens the domain,
+/// and the next door's settle step tells the change with the new scope before
+/// anything read the admitted files. They are still admitted, not born.
+#[test]
+fn files_admitted_past_a_held_baseline_are_attested() {
+    const LANDED: &str = "# Edited behind the engine\n";
+    let config = fs::domain::DOMAIN_CONFIG_PATH;
+    let mut world = World::new(false);
+    world.create(config, DOMAIN_CONFIG.to_owned()).unwrap();
+    let rel = "notes/b.md";
+    world.land_and_absorb(MidDoor {
+        rel,
+        bytes: Some(LANDED),
+        absorb: Absorb::Feed,
+    });
+    std::fs::write(world.root.0.join(rel), "# Mid-rewrite\n").unwrap();
+    drop_the_rules(&world);
+    std::fs::write(world.root.0.join(rel), LANDED).unwrap();
+    world.put("a.md").unwrap();
+    world.ring.cycle_now(&world.root, &world.registry).unwrap();
+
+    let told = told_on(&world.ring);
+    assert!(
+        told.iter()
+            .all(|(_, paths)| paths.iter().all(|path| !path.starts_with("drafts/"))),
+        "{told:?}"
+    );
+    let rescopes = rescopes_on(&world.ring);
+    let attested: u64 = rescopes.iter().flatten().map(|rescope| rescope.2).sum();
+    assert_eq!(attested, 2, "{told:?} {rescopes:?}");
+}
+
+/// The config a door removes is the `cause` of the frame that counts the files
+/// its rules kept out: the scope in effect then has no config.
+#[test]
+fn files_admitted_by_a_removed_config_name_it_as_the_cause() {
+    let config = fs::domain::DOMAIN_CONFIG_PATH;
+    let mut world = World::new(false);
+    world.create(config, DOMAIN_CONFIG.to_owned()).unwrap();
+    world.remove(config).unwrap();
+    world.ring.cycle_now(&world.root, &world.registry).unwrap();
+    assert_eq!(
+        rescopes_on(&world.ring),
+        [
+            Some((config.to_owned(), 2, 0)),
+            Some((config.to_owned(), 0, 0)),
+            Some((config.to_owned(), 0, 2)),
+        ]
+    );
+    assert_eq!(told_on(&world.ring)[2], (None, vec![]));
+}
+
+/// A detect cycle that takes a scope no leaf moved with has read the disk: a
+/// path the old rules kept out is a birth right after it.
+#[test]
+fn a_birth_after_a_scope_that_moved_alone_is_told_by_name() {
+    let world = World::new(false);
+    std::fs::remove_dir_all(world.root.0.join("drafts")).unwrap();
+    let config = world.root.0.join(fs::domain::CONFIG_FILE_NAME);
+    std::fs::write(&config, "ignore:\n  - \"drafts/**\"\n").unwrap();
+    let cache = world.registry.domain_cache(&world.root.0);
+    cache.lock().unwrap().root(&world.root).unwrap();
+    world.ring.cycle_now(&world.root, &world.registry).unwrap();
+    std::fs::remove_file(&config).unwrap();
+    cache.lock().unwrap().root(&world.root).unwrap();
+    world.ring.cycle_now(&world.root, &world.registry).unwrap();
+    let seen = world.ring.frames_after(0).len();
+    std::fs::create_dir(world.root.0.join("drafts")).unwrap();
+    std::fs::write(world.root.0.join("drafts/new.md"), "# Born\n").unwrap();
+    world.ring.cycle_now(&world.root, &world.registry).unwrap();
+    assert_eq!(
+        told_on(&world.ring)[seen..],
+        [(None, vec!["drafts/new.md".to_owned()])]
+    );
+    assert_eq!(rescopes_on(&world.ring)[seen..], [None]);
+}

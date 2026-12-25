@@ -551,7 +551,7 @@ The shape mirrors the app's `resolvedLinks`/`unresolvedLinks`: per-edge counts, 
  "fingerprint":"b3:6e866e13b5e65ef9961c050f8a621cf1980b00ee293be650deef5f4dbc6823f0","seq":2}}
 ```
 
-**The scoped mint arm (`scoped-guards` cap, §5.4).** Under the cap `fingerprint` takes `scope` (a `Path`, §1) or `scope_bytes` (base64url over the raw path bytes, for names the UTF-8 `Path` noun cannot carry), exactly one. Both absent: the root mint above, byte-identical to v2. Both supplied: `bad_request`, a mint names one node (teaching text: §8.2's mint-pair text). The op mints the named node's token (root, folder, or file leaf), the one mint home for every premise the §5.4 guard family accepts. A lawful path with no node answers the reserved non-hex value `absent` (§5.6); an unlawful path refuses `scope_unresolved` (§5.6, §8). The response echoes the scope pair beside the token, `{fingerprint, seq, scope}` or `{fingerprint, seq, scope_bytes}`; `fingerprint: "absent"` is a legal body. No worked scoped hex is printed: the interior encoding moves under the width ruling (`node-rev-merkle-spec.md`).
+**The scoped mint arm (`scoped-guards` cap, §5.4).** Under the cap `fingerprint` takes `scope` (a `Path`, §1) or `scope_bytes` (base64url over the raw path bytes, for names the UTF-8 `Path` noun cannot carry), exactly one. Both absent: the root mint above, byte-identical to v2. Both supplied: `bad_request`, a mint names one node (teaching text: §8.2's mint-pair text). The op mints the named node's token (root, folder, or file leaf), the one mint home for every premise the §5.4 guard family accepts. A lawful path with no node answers the reserved non-hex value `absent` (§5.6); an unlawful path refuses `scope_unresolved` (§5.6, §8). The response echoes the scope pair beside the token, `{fingerprint, seq, scope}` or `{fingerprint, seq, scope_bytes}`; `fingerprint: "absent"` is a legal body. A client that pairs a page's text with its token over two exchanges mints first and reads second: a write between them then leaves a token older than the text, and the put it guards is refused, where the other order would let that put overwrite the write unseen. No worked scoped hex is printed: the interior encoding moves under the width ruling (`node-rev-merkle-spec.md`).
 
 `diff` is reserved at the integrity rung with its shape standing now:
 
@@ -1044,6 +1044,8 @@ Which files' bytes enter the workspace **fingerprint** (the merkle content hash)
 3. **Custom ignore** — optional rules on the **standing declaration page** `meridian/domain.md` (frontmatter: `version` + an `ignore` list; the body may explain). Patterns are gitignore-style: block list, last match wins, `!` re-includes. The **trailing-slash law**: a pattern ending in `/` names a directory, so it excludes files beneath a matching directory segment, never a bare file whose basename fits the pattern body. So `scratch*/` excludes `results/scratch-r4/venv.md`, not `tasks/scratch-cleanup.md`; `git check-ignore` rules the same pair.
 
 **Hash domain ⊂ addressable domain — one answer at every door.** The filter gates hashing, not load. An out-of-domain path — an ignored `.md`, a dot-segment path — is still served by `toc`/`cat`/`read`/`extract`/`check_write`/`splice`. The read door serves its spans and mints its `file_rev` as for a member; the write door commits, and its bytes do not move the fingerprint (`fingerprint_before == fingerprint_after`). A door that refuses one is a door defect, and its CAS token (`node_rev_before` / `file_rev`) is mintable at the read door like any other. `file_not_found` means one thing at every door — **no such file under the workspace root** — never domain exclusion.
+
+**A read's miss names the pages of that name.** When the hash domain holds pages with the missing path's file name (compared without case), the `file_not_found` message of `toc`/`cat`/`read`/`extract` names them right after the miss: all of them up to five, and past five only how many there are. The code, the recovery class and the echoed `path` do not change, and nothing is served in the missing page's place: the caller reads the address it picks.
 
 **The rule above binds a door family — every door the caller names a path at.** `links <PATH>`, `walk <PAGE>` and `repair <PAGE>` take a caller path as `cat` does. The same predicate bounds the rooted-ref lane: every door the caller names a page at resolves the agent-plane `[root:]path` spelling (§ A.12, `address-grammar.md` § 4.6).
 
@@ -1774,14 +1776,13 @@ guarded put):**
   `repairs` are `{key, value}` autofill property sets the host folds into the
   same atomic write; `forced` echoes overridden warn rule-ids. Both always
   serialize.
-- Read-only over the warm engine (`crates/registry/src/server.rs`); no file
-  under the workspace root → `file_not_found`. A real file outside the hash
-  domain is served from disk on the same snapshot (§12.1 addressability): corpus
-  residency is not the admission test. Mandatoriness stays host policy (§5.3) —
-  the engine computes the verdict, the host decides. `splice` re-runs the same
-  verdict inside its own flock (`crates/wire-serve/src/write.rs`), closing the
-  check→apply TOCTOU gap: this op is the host's pre-flight and error-rendering
-  surface, the splice-internal run is the law.
+- Read-only. The daemon loads `path` from disk, including paths outside the
+  hash domain (§12.1), and discovers definition layers from `target`. A missing
+  file gives `file_not_found`. The verdict needs no corpus snapshot, so it
+  neither starts nor waits for a workspace rebuild (§3.2). Mandatoriness stays
+  host policy (§5.3). Only `splice` authorizes a write. It independently runs
+  the verdict on its own pre-image and candidate and checks that pre-image
+  under the commit lock (`crates/wire-serve/src/write.rs`).
 
 **Law A-1 at the create door — `create.rev`:**
 
@@ -3277,7 +3278,7 @@ path is never claimed by the `renamed` pairing, and a frozen v2 session gets
 such a row demoted to `deleted`, keeping v2's birth vocabulary.
 
 **2. The `rescope` batch summary.** When the effective domain configuration
-changed between the detector's baselines — compared as parsed scope rules
+changed between the detector's baselines, or by a commit — compared as parsed scope rules
 (config identity + `Domain` semantics), so a prose-only edit to
 `meridian/domain.md` re-scopes nothing — the frame carries a root-level
 sibling of `delta`:
@@ -3296,6 +3297,14 @@ the file now in effect; on a removal, the departed one). Under a `rescope`:
 - disk-true and content rows still ride: the cause file's row **first in the
   batch** (law), genuine `deleted`, `modified` in full node grain, `renamed`
   pairs.
+- a commit that moves the scope carries the `rescope` on its own frame, with its
+  actor. `unattested` counts the members its rules dropped, taken from the
+  engine's own leaf set without a disk probe, except those the commit also wrote:
+  these have their row; `attested` is 0, because a commit
+  does not read what its rules admit. The next actor-absent frames count those
+  files in their own `rescope`, `cause` the config in effect, until a full
+  observation has told them all. A path the replaced rules already admitted is
+  a birth and keeps its row.
 - disposition is `resync` (§8): re-derive what you watch, then continue from
   the cursor. Replay ≡ live holds — the ring stores the collapsed frame,
   `diff` replays it byte-identical (§7.3).
