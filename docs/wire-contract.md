@@ -3471,7 +3471,9 @@ one borrow; per-row `rev` and `revs_read` carry falsifiability.
   Without that cap the CLI uses the entry path. The CLI rejects combining
   `--fresh` and `--snapshot`.
   This permits the daemon to skip warming and appending when another caller
-  is rebuilding the workspace or holds its store. The read takes the latest
+  is rebuilding the workspace or holds its store. Any rebuild of the
+  workspace counts, also one that started before the latest write. With no
+  rebuild running the caller may run it. The read takes the latest
   committed positive generation and its fingerprint together from `hist.pin`
   inside the transaction that supplies the rows. It still samples the ambient
   corpus after the query. That comparison covers only the ambient fingerprint,
