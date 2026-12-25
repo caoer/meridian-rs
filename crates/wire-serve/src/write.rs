@@ -5765,7 +5765,16 @@ fn locate_lock(doc: &model::Document) -> Result<Option<std::ops::Range<usize>>, 
 pub(crate) fn acquire_write_lock(
     root: &fs::WorkspaceRoot,
 ) -> Result<fs::WriteLock, Box<ErrorBody>> {
-    fs::WriteLock::acquire(root)
+    acquire_write_lock_within(root, std::time::Duration::ZERO)
+}
+
+/// [`acquire_write_lock`], waiting at most `budget` for the holder to finish:
+/// for the move door, whose plan costs a corpus read (`move.md` §8).
+pub(crate) fn acquire_write_lock_within(
+    root: &fs::WorkspaceRoot,
+    budget: std::time::Duration,
+) -> Result<fs::WriteLock, Box<ErrorBody>> {
+    fs::WriteLock::acquire_within(root, budget)
         .map(|lock| lock.timed("flock.hold.door"))
         .map_err(|e| {
             if e.kind() == ErrorKind::WouldBlock {
