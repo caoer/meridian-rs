@@ -3167,7 +3167,7 @@ here mint Deltas like every other daemon-side write:
   half-landed commit or an un-advanced ring.
 - The frame's roots come from the write doors' two steps, never a corpus
   read: `root_before` is the settled chain head (§7.1), taken after the
-  merkle-spec §6.1 door-entry observation through the workspace's resident memo, both made
+  `merkle §6.1` door-entry observation through the workspace's resident memo, both made
   under that flock before any byte lands (a refused observation refuses the
   apply with nothing written); `root_after` is that head with the page's and
   receipt's own leaves replaced (`DomainCache::chain_root`). A

@@ -985,6 +985,33 @@ pub struct Scope {
 }
 
 impl Scope {
+    /// The scope the text of a `meridian/domain.md` defines.
+    #[must_use]
+    pub fn markdown(text: &str) -> Scope {
+        Scope {
+            config: Some(DOMAIN_CONFIG_PATH),
+            domain: Domain::from_markdown(text),
+        }
+    }
+
+    /// The scope the text of a legacy `mdfs_config.yaml` defines.
+    #[must_use]
+    pub fn legacy(text: &str) -> Scope {
+        Scope {
+            config: Some(CONFIG_FILE_NAME),
+            domain: Domain::from_config(text),
+        }
+    }
+
+    /// The built-in scope: no config file.
+    #[must_use]
+    pub fn builtin() -> Scope {
+        Scope {
+            config: None,
+            domain: Domain::new(),
+        }
+    }
+
     /// The effective scope of `root` — [`Domain::load`]'s dispatch with the
     /// governing config file kept beside the rules.
     ///
@@ -1001,18 +1028,9 @@ impl Scope {
                      depend on a precedence rule no reader of either file can see. \
                      Remedy: keep {DOMAIN_CONFIG_PATH} and delete {CONFIG_FILE_NAME}."
             ))),
-            (Some(text), None) => Ok(Scope {
-                config: Some(DOMAIN_CONFIG_PATH),
-                domain: Domain::from_markdown(&text),
-            }),
-            (None, Some(text)) => Ok(Scope {
-                config: Some(CONFIG_FILE_NAME),
-                domain: Domain::from_config(&text),
-            }),
-            (None, None) => Ok(Scope {
-                config: None,
-                domain: Domain::new(),
-            }),
+            (Some(text), None) => Ok(Scope::markdown(&text)),
+            (None, Some(text)) => Ok(Scope::legacy(&text)),
+            (None, None) => Ok(Scope::builtin()),
         }
     }
 }
