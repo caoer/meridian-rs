@@ -72,7 +72,10 @@ fn r2_p0_handover_detached_cache_concurrent_door_does_not_rewind_watch() {
     std::fs::write(canonical.join("a.md"), "# A1\n").unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     while !lost.root_lost() {
-        assert!(Instant::now() < deadline, "root replacement must set root_lost");
+        assert!(
+            Instant::now() < deadline,
+            "root replacement must set root_lost"
+        );
         std::thread::sleep(Duration::from_millis(10));
     }
 
@@ -159,7 +162,11 @@ fn r2_p1_skipped_io_drains_open_hole_from_unquiesced_gap_under_quiesce() {
     let ws = tmp.path().join("ws_skipped_io");
     std::fs::create_dir_all(&ws).unwrap();
     for i in 0..20 {
-        std::fs::write(ws.join(format!("doc_{i:02}.md")), format!("# Doc {i}\n\nv1\n")).unwrap();
+        std::fs::write(
+            ws.join(format!("doc_{i:02}.md")),
+            format!("# Doc {i}\n\nv1\n"),
+        )
+        .unwrap();
     }
     std::fs::write(ws.join("blocked.md"), "# Blocked\n").unwrap();
     let canonical = workspace::canonicalize(&ws).unwrap();
@@ -227,7 +234,7 @@ fn r2_p1_skipped_io_drains_open_hole_from_unquiesced_gap_under_quiesce() {
     // Restore permissions before assertions so tempdir cleanup always succeeds.
     let _ = std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o644));
 
-    assert!(matches!(granted, Granted::Handed { .. }), "handover must grant");
+    assert!(matches!(granted, Granted::Handed), "handover must grant");
     assert!(
         !ring.has_untold(),
         "open untold hole from unquiesced gap must be drained before handover commits"
@@ -267,7 +274,10 @@ fn r2_p1_root_lost_handover_does_not_lose_post_prep_edit_to_empty_cold_memo() {
     std::fs::write(canonical.join("a.md"), "# A1\n").unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     while !lost.root_lost() {
-        assert!(Instant::now() < deadline, "root replacement must set root_lost");
+        assert!(
+            Instant::now() < deadline,
+            "root replacement must set root_lost"
+        );
         std::thread::sleep(Duration::from_millis(10));
     }
 
@@ -303,7 +313,7 @@ fn r2_p1_root_lost_handover_does_not_lose_post_prep_edit_to_empty_cold_memo() {
 
     let granted = handle.join().unwrap().unwrap();
     let _ = adoptee.join();
-    assert!(matches!(granted, Granted::Handed { .. }), "handover must grant");
+    assert!(matches!(granted, Granted::Handed), "handover must grant");
 
     // Verify `ring.watch_root()` matches disk (includes `b.md`).
     let expected = fs::domain_snapshot(&ws_root).unwrap().1;
@@ -324,7 +334,11 @@ fn r2_p1_unquiesced_prep_does_not_publish_pre_drain_staged_frame_over_open_hole(
     let ws = tmp.path().join("ws_hole_stage");
     std::fs::create_dir_all(&ws).unwrap();
     for i in 0..20 {
-        std::fs::write(ws.join(format!("doc_{i:02}.md")), format!("# Doc {i}\n\nv1\n")).unwrap();
+        std::fs::write(
+            ws.join(format!("doc_{i:02}.md")),
+            format!("# Doc {i}\n\nv1\n"),
+        )
+        .unwrap();
     }
     let canonical = workspace::canonicalize(&ws).unwrap();
     let (succession, registry) = resident_in(tmp.path());
@@ -374,8 +388,19 @@ fn r2_p1_unquiesced_prep_does_not_publish_pre_drain_staged_frame_over_open_hole(
     let reg_bg = Arc::clone(&registry);
     let handle = std::thread::spawn(move || grant(&succ_bg, &reg_bg, &resident, &req, &|_| {}));
 
-    // Wait for the 20-file floor walk + unlocked staging (if any) to park on write.lock.
-    std::thread::sleep(Duration::from_millis(120));
+    // Wait for the 20-file floor walk (`door_observation_as`) to observe v3
+    // into `cache` (past `drain(..., false)`'s 250 ms `DETECT_CADENCE` wait)
+    // and reach unlocked staging + park on `write_lock`.
+    let expected_v3 = fs::domain_snapshot(&ws_root).unwrap().1;
+    let wait_obs = Instant::now() + Duration::from_secs(5);
+    while cache.lock().unwrap().overlay_root().ok().as_ref() != Some(&expected_v3) {
+        assert!(
+            Instant::now() < wait_obs,
+            "prep must observe v3 into memo while write_lock is held"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(50));
 
     // Move doc_00.md back to v2 on disk before releasing write.lock:
     // - Without the bug (no unlocked stage while `has_untold()`), `drain(..., true)`
@@ -402,5 +427,105 @@ fn r2_p1_unquiesced_prep_does_not_publish_pre_drain_staged_frame_over_open_hole(
         ring.watch_root().map(|r| r.0),
         Some(expected_v2.0),
         "watch root must stand at post-drain v2, not at pre-drain staged v3"
+    );
+}
+
+/// R2 P1/P2 (`crates/registry/src/ring.rs:771`, `:774`):
+/// `flush_detect_prewalked` must never invoke `enter_cold` when the published
+/// memo is absent under quiesce — it refuses `WorkspaceBusy` immediately with
+/// no cold entry created.
+#[test]
+fn r2_p2_flush_detect_prewalked_refuses_busy_when_published_memo_absent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws_no_memo");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("a.md"), "# A\n").unwrap();
+    let canonical = workspace::canonicalize(&ws).unwrap();
+    let (_succession, registry) = resident_in(tmp.path());
+
+    registry.warm_or_build(&canonical).unwrap();
+    let _sub = registry.subscribe(&canonical);
+    let ws_root = fs::WorkspaceRoot(canonical.clone());
+    let ring = registry.ring(&canonical);
+    ring.prime_beside(&ws_root, &registry).unwrap();
+
+    // Trigger `root_lost` and retire the lost feed so `domain_caches` has no
+    // published entry for `canonical`.
+    let lost = registry
+        .live_feed(&canonical)
+        .expect("live feed on warmed workspace");
+    std::fs::remove_dir_all(&canonical).unwrap();
+    std::fs::create_dir(&canonical).unwrap();
+    std::fs::write(canonical.join("a.md"), "# A1\n").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !lost.root_lost() {
+        assert!(
+            Instant::now() < deadline,
+            "root replacement must set root_lost"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _detached = registry.domain_cache(&canonical);
+    assert!(
+        registry.existing_domain_cache(&canonical).is_none(),
+        "retire_lost_feed must leave domain_caches empty"
+    );
+
+    let err = ring
+        .flush_detect_prewalked(&ws_root, &registry, Duration::from_secs(1))
+        .expect_err("absent published memo under quiesce must refuse WorkspaceBusy");
+    assert_eq!(err.code, wire::ErrorCode::WorkspaceBusy, "{err:?}");
+    assert!(
+        registry.existing_domain_cache(&canonical).is_none(),
+        "flush_detect_prewalked must not invoke enter_cold under quiesce"
+    );
+}
+
+/// R2 P2 (`crates/registry/src/feed.rs:1483`, `:1508`):
+/// `vouch_state` and `probe_vouch_status` must check `root_lost` before
+/// `cookie_timeout_at` so a replaced root retires via the unquiesced floor path
+/// immediately rather than blocking on a 60 s cookie holdoff.
+#[test]
+fn r2_p2_vouch_state_and_probe_prefer_root_lost_over_cookie_holdoff() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws_holdoff_root_lost");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("a.md"), "# A0\n").unwrap();
+    let canonical = workspace::canonicalize(&ws).unwrap();
+    let (_succession, registry) = resident_in(tmp.path());
+
+    registry.warm_or_build(&canonical).unwrap();
+    let cache = registry.domain_cache(&canonical);
+    let feed = registry
+        .feed_of(&canonical, &cache)
+        .expect("live feed on warmed workspace");
+
+    feed.trigger_cookie_holdoff_for_test();
+    assert_eq!(
+        feed.vouch_state(),
+        crate::feed::VouchProbe::TransientHoldoff
+    );
+
+    std::fs::remove_dir_all(&canonical).unwrap();
+    std::fs::create_dir(&canonical).unwrap();
+    std::fs::write(canonical.join("a.md"), "# A1\n").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !feed.root_lost() {
+        assert!(
+            Instant::now() < deadline,
+            "root replacement must set root_lost"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    assert_eq!(
+        feed.vouch_state(),
+        crate::feed::VouchProbe::NeedsUnquiescedFloor,
+        "root_lost must win over cookie_timeout_at in vouch_state"
+    );
+    assert_eq!(
+        feed.probe_vouch_status(&canonical, Duration::from_millis(200)),
+        crate::feed::VouchProbe::NeedsUnquiescedFloor,
+        "root_lost must win over cookie_timeout_at in probe_vouch_status"
     );
 }

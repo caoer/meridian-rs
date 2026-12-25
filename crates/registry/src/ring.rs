@@ -584,21 +584,6 @@ impl WorkspaceRing {
         }
     }
 
-    fn map_flush_obs_err(deadline: Instant, e: &std::io::Error) -> Box<ErrorBody> {
-        if e.kind() == std::io::ErrorKind::ConnectionAborted
-            || e.kind() == std::io::ErrorKind::WouldBlock
-            || Instant::now() >= deadline
-        {
-            let mut busy = ErrorBody::new(ErrorCode::WorkspaceBusy);
-            busy.message = Some(format!(
-                "pre-handover flush observation exceeded deadline: {e}"
-            ));
-            Box::new(busy)
-        } else {
-            io_error_body(e)
-        }
-    }
-
     fn acquire_handover_write_lock(
         ws_root: &fs::WorkspaceRoot,
         budget: Duration,
@@ -635,6 +620,51 @@ impl WorkspaceRing {
         }
     }
 
+    fn busy_err(msg: impl Into<String>) -> Box<ErrorBody> {
+        let mut busy = ErrorBody::new(ErrorCode::WorkspaceBusy);
+        busy.message = Some(msg.into());
+        Box::new(busy)
+    }
+
+    fn require_published_cache(
+        &self,
+        ws_root: &fs::WorkspaceRoot,
+        registry: &crate::Registry,
+        what: &str,
+    ) -> Result<Arc<Mutex<fs::DomainCache>>, Box<ErrorBody>> {
+        let Some(cache) = registry.existing_domain_cache(&ws_root.0) else {
+            return Err(Self::busy_err(format!(
+                "{what}: workspace has no published memo under quiesce"
+            )));
+        };
+        if !registry.is_published_prime_pair(&ws_root.0, self, &cache) {
+            return Err(Self::busy_err(format!(
+                "{what}: workspace cache or ring detached"
+            )));
+        }
+        Ok(cache)
+    }
+
+    fn borrow_published_unquiesced(
+        &self,
+        ws_root: &fs::WorkspaceRoot,
+        registry: &crate::Registry,
+    ) -> Result<Arc<Mutex<fs::DomainCache>>, Box<ErrorBody>> {
+        let mut cache = registry.domain_cache(&ws_root.0);
+        if !registry.is_published_prime_pair(&ws_root.0, self, &cache) {
+            // `domain_cache` retires a `root_lost` feed and returns the
+            // detached cache; re-borrow once outside quiesce so `enter_cold`
+            // arms a fresh feed and publishes a cache we can populate.
+            cache = registry.domain_cache(&ws_root.0);
+            if !registry.is_published_prime_pair(&ws_root.0, self, &cache) {
+                return Err(Self::busy_err(
+                    "workspace cache or ring detached during pre-quiesce subscribe prep",
+                ));
+            }
+        }
+        Ok(cache)
+    }
+
     fn staged_matches_memo(
         &self,
         cache: &Arc<Mutex<fs::DomainCache>>,
@@ -651,6 +681,26 @@ impl WorkspaceRing {
         }
         let state = self.state();
         Ok(state.holes.is_empty() && step.starts_at(&state.watch))
+    }
+
+    fn stage_unquiesced_if_settled(
+        &self,
+        ws_root: &fs::WorkspaceRoot,
+        cache: &Arc<Mutex<fs::DomainCache>>,
+    ) -> Result<Option<(Step, Minted)>, Box<ErrorBody>> {
+        if self.has_untold() {
+            return Ok(None);
+        }
+        let seen = memo_observation(cache)?;
+        let Some(step) = self.state().watch.step(&seen) else {
+            return Ok(None);
+        };
+        let Some(minted) = wire_serve::watch::stage(ws_root, &step)? else {
+            return Err(Self::busy_err(
+                "dirty workspace moved while staging pre-quiesce subscribe prep",
+            ));
+        };
+        Ok(Some((step, minted)))
     }
 
     /// Pre-quiesce floor walk and reconcile for an unvouchable subscribed
@@ -675,7 +725,7 @@ impl WorkspaceRing {
             return Ok(false);
         }
         let mut told = self.drain(ws_root, None, false);
-        let cache = registry.domain_cache(&ws_root.0);
+        let cache = self.borrow_published_unquiesced(ws_root, registry)?;
         registry
             .door_observation_as(
                 &ws_root.0,
@@ -684,6 +734,11 @@ impl WorkspaceRing {
                 false,
             )
             .map_err(|e| Self::map_prep_obs_err(&e))?;
+        if !registry.is_published_prime_pair(&ws_root.0, self, &cache) {
+            return Err(Self::busy_err(
+                "workspace cache or ring detached during pre-quiesce subscribe observation",
+            ));
+        }
         if !self.has_untold() && self.baseline_at_memo(&cache)? {
             let now = Instant::now();
             let mut state = self.state();
@@ -692,29 +747,30 @@ impl WorkspaceRing {
             return Ok(told);
         }
         // Stage movers unlocked before acquiring `.meridian/write.lock` (matching
-        // `WorkspaceRing::cycle`) so concurrent writers are never held across
-        // disk reads, hashing, or armed-hook evaluation.
-        let seen = memo_observation(&cache)?;
-        let step = self.state().watch.step(&seen);
-        let staged = if let Some(step) = step {
-            let Some(minted) = wire_serve::watch::stage(ws_root, &step)? else {
-                let mut busy = ErrorBody::new(ErrorCode::WorkspaceBusy);
-                busy.message = Some(
-                    "dirty workspace moved while staging pre-quiesce subscribe prep".to_owned(),
-                );
-                return Err(Box::new(busy));
-            };
-            Some((step, minted))
-        } else {
-            None
-        };
+        // `WorkspaceRing::cycle`) only when no untold hole is open: staging
+        // while `state.holes` is non-empty would mint against pre-drain state.
+        let staged = self.stage_unquiesced_if_settled(ws_root, &cache)?;
         let write_lock = Self::acquire_handover_write_lock(
             ws_root,
             crate::registry::DOOR_COOKIE_TIMEOUT,
             "flock.hold.handover_prep",
             "pre-quiesce subscribe prep",
         )?;
-        told |= self.drain(ws_root, None, true);
+        // If a door opened a hole before we took `write_lock`, hand `staged` to
+        // `drain` so it can reuse the minted bytes if the hole matches, and
+        // never publish a pre-drain staged frame against post-drain WatchState.
+        let staged = if self.has_untold() {
+            told |= self.drain(ws_root, staged.map(Box::new), true);
+            None
+        } else {
+            staged
+        };
+        if !registry.is_published_prime_pair(&ws_root.0, self, &cache) {
+            drop(write_lock);
+            return Err(Self::busy_err(
+                "workspace cache or ring detached before pre-quiesce subscribe reconcile",
+            ));
+        }
         if let Some((step, minted)) = staged
             && self.staged_matches_memo(&cache, &step)?
         {
@@ -742,11 +798,9 @@ impl WorkspaceRing {
         let seen = memo_observation(&cache)?;
         told |= self.reconcile_seen(ws_root, &seen)?;
         if !self.state().watch.stands_at(&seen.root.0, &seen.scope) {
-            let mut busy = ErrorBody::new(ErrorCode::WorkspaceBusy);
-            busy.message = Some(
-                "dirty workspace kept moving during pre-quiesce unvouchable reconcile".to_owned(),
-            );
-            return Err(Box::new(busy));
+            return Err(Self::busy_err(
+                "dirty workspace kept moving during pre-quiesce unvouchable reconcile",
+            ));
         }
         let now = Instant::now();
         let mut state = self.state();
@@ -756,15 +810,45 @@ impl WorkspaceRing {
         Ok(told)
     }
 
+    /// Quiesced hole-only drain for a subscribed workspace whose pre-quiesce
+    /// floor walk hit a persistent environmental I/O error (`skipped_io`):
+    /// drains any untold door holes committed in the unquiesced gap under
+    /// `.meridian/write.lock` without walking disk or touching the memo.
+    ///
+    /// # Errors
+    /// `WorkspaceBusy` if `cycle_gate` or `write.lock` exceeds `budget`.
+    pub(crate) fn flush_drain_only(
+        &self,
+        ws_root: &fs::WorkspaceRoot,
+        budget: Duration,
+    ) -> Result<bool, Box<ErrorBody>> {
+        let deadline = Instant::now() + budget;
+        let _flight = self.acquire_flush_gate(deadline)?;
+        if self.state().watch.root().is_none() || !self.has_untold() {
+            return Ok(false);
+        }
+        let rem = deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(1));
+        let _write_lock = Self::acquire_handover_write_lock(
+            ws_root,
+            rem,
+            "flock.hold.handover",
+            "pre-handover hole drain",
+        )?;
+        Ok(self.drain(ws_root, None, true))
+    }
+
     /// Quiesced settle for a subscribed workspace that already ran
     /// [`Self::prepare_unvouchable_unquiesced`] outside `quiesce`: drains any
     /// door frames committed in the gap and reconciles from the already-updated
-    /// memo without running a floor walk under `quiesce`.
+    /// published memo without invoking `enter_cold` or walking disk under
+    /// `quiesce`.
     ///
     /// # Errors
     /// `WorkspaceBusy` if `cycle_gate`, memo lock, or `write.lock` exceeds
-    /// `budget`, if the watch baseline cannot converge to the memo, or on an
-    /// observation/reconcile I/O error.
+    /// `budget`, if the published memo is absent/detached/unfilled, if the
+    /// watch baseline cannot converge to the memo, or on a reconcile error.
     pub(crate) fn flush_detect_prewalked(
         &self,
         ws_root: &fs::WorkspaceRoot,
@@ -785,10 +869,8 @@ impl WorkspaceRing {
                 .saturating_duration_since(Instant::now())
                 .max(Duration::from_millis(1))
         };
-        let cache = registry
-            .domain_cache_within(&ws_root.0, rem())
-            .map_err(|e| Self::map_flush_obs_err(deadline, &e))?;
-        if !self.has_untold() && self.baseline_at_memo(&cache)? {
+        let cache = self.require_published_cache(ws_root, registry, "pre-walked quiesced flush")?;
+        if !self.has_untold() && self.baseline_at_memo_within(&cache, deadline)? {
             self.state().last_detect = Some(Instant::now());
             return Ok(told);
         }
@@ -799,19 +881,21 @@ impl WorkspaceRing {
             "pre-handover flush",
         )?;
         told |= self.drain(ws_root, None, true);
-        if !self.has_untold() && self.baseline_at_memo(&cache)? {
+        if !registry.is_published_prime_pair(&ws_root.0, self, &cache) {
+            return Err(Self::busy_err(
+                "pre-walked quiesced flush: workspace cache or ring detached",
+            ));
+        }
+        if !self.has_untold() && self.baseline_at_memo_within(&cache, deadline)? {
             self.state().last_detect = Some(Instant::now());
             return Ok(told);
         }
-        let seen = memo_observation(&cache)?;
+        let seen = memo_observation_within(&cache, deadline)?;
         told |= self.reconcile_seen(ws_root, &seen)?;
         if !self.state().watch.stands_at(&seen.root.0, &seen.scope) {
-            let mut busy = ErrorBody::new(ErrorCode::WorkspaceBusy);
-            busy.message = Some(
-                "dirty workspace kept moving while settling pre-walked pre-handover changes"
-                    .to_owned(),
-            );
-            return Err(Box::new(busy));
+            return Err(Self::busy_err(
+                "dirty workspace kept moving while settling pre-walked pre-handover changes",
+            ));
         }
         self.state().last_detect = Some(Instant::now());
         Ok(told)
@@ -820,11 +904,11 @@ impl WorkspaceRing {
     /// Force a synchronous detection pass before handover commit
     /// (`docs/wire-contract.md` §A.3).
     ///
-    /// Strictly bounded by `budget`: never runs an unbounded floor walk under
-    /// `quiesce`, immediately refuses `WorkspaceBusy` if the feed entered §6.7
-    /// cookie holdoff, and observes via `door_observation_as` with
-    /// `doubt_on_timeout: false` so a short remaining budget never triggers a
-    /// 60 s cookie holdoff on a resident that continues serving.
+    /// Strictly bounded by `budget`: never invokes `enter_cold` or
+    /// `door_floor_sweep` under `quiesce`, immediately refuses `WorkspaceBusy`
+    /// if the feed entered §6.7 cookie holdoff or cannot vouch in `budget`
+    /// (without starting a 60 s cookie holdoff on a resident that continues
+    /// serving).
     ///
     /// # Errors
     /// Observation, flock wait, or classification failure past `budget`.
@@ -840,12 +924,9 @@ impl WorkspaceRing {
             return Ok(false);
         }
         if registry.feed_in_cookie_holdoff(&ws_root.0) {
-            let mut busy = ErrorBody::new(ErrorCode::WorkspaceBusy);
-            busy.message = Some(
-                "subscribed workspace feed is in §6.7 cookie holdoff during pre-handover flush"
-                    .to_owned(),
-            );
-            return Err(Box::new(busy));
+            return Err(Self::busy_err(
+                "subscribed workspace feed is in §6.7 cookie holdoff during pre-handover flush",
+            ));
         }
         let mut told = self.drain(ws_root, None, false);
         let _watch = fs::caller::watch(move || {
@@ -856,18 +937,19 @@ impl WorkspaceRing {
                 .saturating_duration_since(Instant::now())
                 .max(Duration::from_millis(1))
         };
-        let cache = registry
-            .domain_cache_within(&ws_root.0, rem())
-            .map_err(|e| Self::map_flush_obs_err(deadline, &e))?;
-        registry
-            .door_observation_as(&ws_root.0, &cache, rem(), false)
-            .map_err(|e| Self::map_flush_obs_err(deadline, &e))?;
-        if Instant::now() >= deadline {
-            let mut busy = ErrorBody::new(ErrorCode::WorkspaceBusy);
-            busy.message = Some("pre-handover flush exceeded deadline".to_owned());
-            return Err(Box::new(busy));
+        let cache = self.require_published_cache(ws_root, registry, "pre-handover flush")?;
+        if registry
+            .door_observation_vouched(&ws_root.0, &cache, rem())
+            .is_none()
+        {
+            return Err(Self::busy_err(
+                "subscribed workspace feed could not vouch during quiesced pre-handover flush",
+            ));
         }
-        if !self.has_untold() && self.baseline_at_memo(&cache)? {
+        if Instant::now() >= deadline {
+            return Err(Self::busy_err("pre-handover flush exceeded deadline"));
+        }
+        if !self.has_untold() && self.baseline_at_memo_within(&cache, deadline)? {
             self.state().last_detect = Some(Instant::now());
             return Ok(told);
         }
@@ -879,9 +961,13 @@ impl WorkspaceRing {
         )?;
         // A door may have numbered another change before this flock hold.
         told |= self.drain(ws_root, None, true);
+        if !registry.is_published_prime_pair(&ws_root.0, self, &cache) {
+            return Err(Self::busy_err(
+                "pre-handover flush: workspace cache or ring detached",
+            ));
+        }
         // The observation above is the pass; under the flock only what a
-        // healthy feed delivered since is added. An unvouched probe leaves the
-        // memo at that pass and at the doors' own commits after it.
+        // healthy feed delivered since is added.
         for _ in 0..3 {
             if Instant::now() >= deadline {
                 break;
@@ -889,7 +975,7 @@ impl WorkspaceRing {
             let vouched = registry
                 .door_observation_vouched(&ws_root.0, &cache, DETECT_CADENCE.min(rem()))
                 .is_some();
-            let seen = memo_observation(&cache)?;
+            let seen = memo_observation_within(&cache, deadline)?;
             told |= self.reconcile_seen(ws_root, &seen)?;
             if self.state().watch.stands_at(&seen.root.0, &seen.scope) {
                 let now = Instant::now();
@@ -905,10 +991,9 @@ impl WorkspaceRing {
                 break;
             }
         }
-        let mut busy = ErrorBody::new(ErrorCode::WorkspaceBusy);
-        busy.message =
-            Some("dirty workspace kept moving while flushing pre-handover changes".to_owned());
-        Err(Box::new(busy))
+        Err(Self::busy_err(
+            "dirty workspace kept moving while flushing pre-handover changes",
+        ))
     }
 
     /// Pre-prime this ring beside a serving resident without taking
@@ -1582,6 +1667,28 @@ impl WorkspaceRing {
             let mut memo = cache.lock().unwrap_or_else(PoisonError::into_inner);
             let root = memo.overlay_root().map_err(|e| io_error_body(&e))?;
             let scope = memo.overlay_scope().map_err(|e| io_error_body(&e))?;
+            (root, scope.clone())
+        };
+        Ok(self.state().watch.stands_at(&root.0, &scope))
+    }
+
+    fn baseline_at_memo_within(
+        &self,
+        cache: &Mutex<fs::DomainCache>,
+        deadline: Instant,
+    ) -> Result<bool, Box<ErrorBody>> {
+        let (root, scope) = {
+            let mut memo = lock_memo_within(cache, deadline)?;
+            let root = memo.overlay_root().map_err(|e| {
+                Self::busy_err(format!(
+                    "published memo unfilled during quiesced flush: {e}"
+                ))
+            })?;
+            let scope = memo.overlay_scope().map_err(|e| {
+                Self::busy_err(format!(
+                    "published memo unfilled during quiesced flush: {e}"
+                ))
+            })?;
             (root, scope.clone())
         };
         Ok(self.state().watch.stands_at(&root.0, &scope))
@@ -2666,6 +2773,48 @@ fn memo_observation(cache: &Arc<Mutex<fs::DomainCache>>) -> Result<Observation, 
     Ok(into_observation(raw))
 }
 
+fn lock_memo_within(
+    cache: &Mutex<fs::DomainCache>,
+    deadline: Instant,
+) -> Result<MutexGuard<'_, fs::DomainCache>, Box<ErrorBody>> {
+    loop {
+        match cache.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(std::sync::TryLockError::Poisoned(e)) => return Ok(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if Instant::now() >= deadline {
+                    let mut busy = ErrorBody::new(ErrorCode::WorkspaceBusy);
+                    busy.message = Some("memo lock held past quiesced flush deadline".to_owned());
+                    return Err(Box::new(busy));
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+}
+
+fn memo_observation_within(
+    cache: &Arc<Mutex<fs::DomainCache>>,
+    deadline: Instant,
+) -> Result<Observation, Box<ErrorBody>> {
+    let raw = {
+        let mut memo = lock_memo_within(cache, deadline)?;
+        let root = memo.overlay_root().map_err(|e| {
+            WorkspaceRing::busy_err(format!(
+                "published memo unfilled during quiesced flush: {e}"
+            ))
+        })?;
+        #[cfg(test)]
+        park_pair(cache);
+        raw_observation_at(&memo, Root(root.0)).map_err(|e| {
+            WorkspaceRing::busy_err(format!(
+                "published memo unfilled during quiesced flush: {e}"
+            ))
+        })?
+    };
+    Ok(into_observation(raw))
+}
+
 fn raw_observation_at(memo: &fs::DomainCache, root: Root) -> std::io::Result<RawObservation> {
     Ok(RawObservation {
         root,
@@ -3246,8 +3395,21 @@ mod tests {
         let before = cache.lock().unwrap().sweeps();
         let seq = ring.seq();
 
+        // Quiesced `flush_detect` must never run a floor sweep under quiesce
+        // when the feed cannot vouch; it refuses `WorkspaceBusy` with 0 sweeps.
+        let busy = ring
+            .flush_detect(&ws, &reg, Duration::from_secs(10))
+            .expect_err("quiesced flush_detect must refuse when feed cannot vouch");
+        assert_eq!(busy.code, ErrorCode::WorkspaceBusy, "{busy:?}");
+        assert_eq!(cache.lock().unwrap().sweeps(), before);
+
+        // Unquiesced prep runs the single floor walk outside quiesce, and
+        // quiesced `flush_detect_prewalked` settles with zero extra sweeps.
+        assert!(ring.prepare_unvouchable_unquiesced(&ws, &reg).unwrap());
+        assert_eq!(cache.lock().unwrap().sweeps(), before + 1);
         assert!(
-            ring.flush_detect(&ws, &reg, Duration::from_secs(10))
+            !ring
+                .flush_detect_prewalked(&ws, &reg, Duration::from_secs(10))
                 .unwrap()
         );
         assert_eq!(cache.lock().unwrap().sweeps(), before + 1);

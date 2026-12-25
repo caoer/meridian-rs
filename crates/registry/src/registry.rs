@@ -3283,13 +3283,25 @@ impl Registry {
                         Ok(_) => {
                             // If the pre-walk restored a healthy vouchable feed and a
                             // trusted memo (e.g. absorbed a standing doubt collapse on
-                            // an otherwise healthy watcher whose cookie dir is writable),
-                            // let quiesced settle take the fast vouched `flush_detect`
-                            // path instead of skipping the cookie barrier.
-                            if self.probe_subscribed_vouch(&ws, DOOR_COOKIE_TIMEOUT)
-                                != feed::VouchProbe::Vouched
-                            {
-                                prepared.prewalked.insert(ws);
+                            // an otherwise healthy watcher whose cookie dir is writable,
+                            // or re-armed after `root_lost`), let quiesced settle take
+                            // the fast vouched `flush_detect` path instead of skipping
+                            // the cookie barrier. A post-walk transient holdoff or
+                            // probe timeout refuses before quiesce rather than folding
+                            // into `prewalked`.
+                            match self.probe_subscribed_vouch(&ws, DOOR_COOKIE_TIMEOUT) {
+                                feed::VouchProbe::Vouched => {}
+                                feed::VouchProbe::TransientHoldoff => {
+                                    return Err(format!(
+                                        "subscribed workspace {} feed entered transient cookie \
+                                         holdoff or probe timeout after pre-quiesce walk; \
+                                         refusing before quiesce",
+                                        ws.display()
+                                    ));
+                                }
+                                feed::VouchProbe::NeedsUnquiescedFloor => {
+                                    prepared.prewalked.insert(ws);
+                                }
                             }
                         }
                         Err(e) if e.code == wire::ErrorCode::WorkspaceBusy => {
@@ -4683,6 +4695,20 @@ impl Registry {
         budget: Duration,
     ) -> io::Result<Arc<Mutex<fs::DomainCache>>> {
         Ok(self.patched_cache_within(workspace, Some(budget))?.0)
+    }
+
+    /// Borrow an already-published [`fs::DomainCache`] without ever triggering
+    /// `enter_cold` (for quiesced handover flush paths where running cold entry
+    /// would hold every caller).
+    pub(crate) fn existing_domain_cache(
+        &self,
+        workspace: &Path,
+    ) -> Option<Arc<Mutex<fs::DomainCache>>> {
+        let caches = self
+            .domain_caches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        caches.get(workspace).cloned()
     }
 
     /// The write door's bounded memo borrow (C1 Option 1, SA R2714): enters
@@ -7457,15 +7483,19 @@ impl Registry {
                 .collect()
         };
         for (ws, ring) in live {
-            if prepared.skipped_io.contains(&ws) {
-                continue;
-            }
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
                 return Err("flushing subscribed workspace changes".to_owned());
             }
             let ws_root = fs::WorkspaceRoot(ws.clone());
-            let res = if prepared.prewalked.contains(&ws) {
+            let res = if prepared.skipped_io.contains(&ws) {
+                // Pre-quiesce floor walk hit a persistent I/O error (e.g. an
+                // unreadable member), so do not re-walk disk or observe the
+                // memo under quiesce — still drain any untold door holes
+                // opened during the unquiesced gap so committed changes are
+                // never silently lost.
+                ring.flush_drain_only(&ws_root, rem)
+            } else if prepared.prewalked.contains(&ws) {
                 ring.flush_detect_prewalked(&ws_root, self, rem)
             } else {
                 ring.flush_detect(&ws_root, self, rem)
