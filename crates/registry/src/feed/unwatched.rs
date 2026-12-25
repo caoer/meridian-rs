@@ -456,6 +456,11 @@ impl WorkspaceFeed {
         true
     }
 
+    /// Whether any unwatched-directory look is queued for [`Self::enter_unlisted`].
+    pub(crate) fn has_unwatched_looked(&self) -> bool {
+        !self.lock_state().unwatched.looked.is_empty()
+    }
+
     /// Compare the latest looks with `memo` and enter every member that
     /// differs: listed with other bytes, listed and not held, held and not
     /// listed. Each looked-at directory is noted as a concurrent prefix for a

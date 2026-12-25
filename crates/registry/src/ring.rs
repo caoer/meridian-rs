@@ -1730,9 +1730,14 @@ impl WorkspaceRing {
         #[cfg(not(test))]
         let force_whole = false;
         let (head, behind) = {
-            let mut memo = lock_current(ws_root, cache, feed, door_budget(deadline))?;
+            // Declare `cleanup` before `memo` so even on `?` early return or
+            // unwind, `memo` releases `Mutex<DomainCache>` before `cleanup` drops.
+            let cleanup;
+            let mut memo;
+            (memo, cleanup) = lock_current(ws_root, cache, feed, door_budget(deadline))?;
             // Seeding a memo that holds no observation walks and hashes the
-            // tree: [`DoorPlane::seed`] does it before the flock, never here.
+            // tree: [`DoorPlane::seed`] / `door_pair_within` does it before the
+            // flock, never here.
             let overlay = timing::op::phase("write.head.root");
             let overlay_root = memo.overlay_root();
             overlay.stop();
@@ -1740,6 +1745,8 @@ impl WorkspaceRing {
                 overlay_root.map_err(|e| std::io::Error::new(std::io::ErrorKind::WouldBlock, e))?;
             memo.mark_overlay_moves();
             let behind = settle_behind(&memo, &head, baseline, force_whole)?;
+            drop(memo);
+            drop(cleanup);
             (head, behind)
         };
         match behind {
@@ -1864,25 +1871,38 @@ enum Follow {
 }
 
 /// Lock the memo within `budget`, with the events `feed` has delivered
-/// applied. A loss needs a fresh pass outside the flock, so it refuses.
+/// applied off `Mutex<DomainCache>`. A loss needs a fresh pass outside the
+/// flock, so it refuses. Callers drop the returned [`crate::feed::ApplyCleanup`]
+/// after releasing the [`fs::MemoGuard`].
 fn lock_current<'c>(
     ws_root: &fs::WorkspaceRoot,
     cache: &'c Mutex<fs::DomainCache>,
     feed: Option<&crate::feed::WorkspaceFeed>,
     budget: Duration,
-) -> std::io::Result<fs::MemoGuard<'c, fs::DomainCache>> {
-    let mut memo = fs::lock_within(cache, Some(budget))?;
-    if let Some(feed) = feed {
-        if memo.pending_losses() == 0 {
-            let apply = timing::op::phase("write.head.feed");
-            crate::registry::apply_pending(&ws_root.0, &mut memo, feed);
-            apply.stop();
-        }
-        if memo.pending_losses() > 0 {
-            return Err(std::io::ErrorKind::WouldBlock.into());
-        }
+) -> std::io::Result<(
+    fs::MemoGuard<'c, fs::DomainCache>,
+    Option<crate::feed::ApplyCleanup>,
+)> {
+    let Some(feed) = feed else {
+        let memo = fs::lock_within(cache, Some(budget))?;
+        return Ok((memo, None));
+    };
+    let apply = timing::op::phase("write.head.feed");
+    let res = crate::registry::apply_pending_if_no_losses_and_lock_memo(
+        &ws_root.0,
+        cache,
+        feed,
+        Some(budget),
+    );
+    apply.stop();
+    let (memo, _applied, cleanup) = res?;
+    if memo.pending_losses() > 0 {
+        drop(memo);
+        drop(cleanup);
+        return Err(std::io::ErrorKind::WouldBlock.into());
     }
-    Ok(memo)
+    let deferred = (!cleanup.is_empty()).then_some(cleanup);
+    Ok((memo, deferred))
 }
 
 fn door_budget(deadline: Option<Instant>) -> Duration {
@@ -1906,6 +1926,7 @@ pub(crate) struct DoorPlane<'a> {
     ring: &'a WorkspaceRing,
     cache: &'a Arc<Mutex<fs::DomainCache>>,
     guard_feed: Mutex<Option<Arc<crate::feed::WorkspaceFeed>>>,
+    deferred_cleanup: Mutex<Vec<crate::feed::ApplyCleanup>>,
     deadline: Option<Instant>,
     verify_published: bool,
 }
@@ -1923,6 +1944,7 @@ impl<'a> DoorPlane<'a> {
             ring,
             cache,
             guard_feed: Mutex::new(None),
+            deferred_cleanup: Mutex::new(Vec::new()),
             deadline: None,
             verify_published: false,
         }
@@ -1945,6 +1967,7 @@ impl<'a> DoorPlane<'a> {
             ring,
             cache,
             guard_feed: Mutex::new(None),
+            deferred_cleanup: Mutex::new(Vec::new()),
             deadline: None,
             verify_published: true,
         }
@@ -2162,7 +2185,15 @@ impl wire_serve::write::DoorFeed for DoorPlane<'_> {
         budget: Duration,
     ) -> std::io::Result<fs::MemoGuard<'c, fs::DomainCache>> {
         self.require_published_pair()?;
-        lock_current(self.ws_root, cache, self.followed().as_deref(), budget)
+        let (memo, cleanup) =
+            lock_current(self.ws_root, cache, self.followed().as_deref(), budget)?;
+        if let Some(cleanup) = cleanup {
+            self.deferred_cleanup
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(cleanup);
+        }
+        Ok(memo)
     }
 }
 
@@ -2200,11 +2231,8 @@ impl wire_serve::seq::SeqSink for DoorPlane<'_> {
     }
 }
 
-/// A memo's leaves by String-spelled workspace-relative path.
-type LeafView = BTreeMap<String, [u8; 32]>;
-
-/// The overlay journal's movers by String-spelled path, the spelling a
-/// [`LeafView`] keeps: a non-UTF-8 name stays baseline-invisible.
+/// The overlay journal's movers by String-spelled path, the spelling an
+/// [`Observation`] keeps: a non-UTF-8 name stays baseline-invisible.
 fn string_spelled(
     moved: impl IntoIterator<Item = (std::path::PathBuf, Option<[u8; 32]>)>,
 ) -> BTreeMap<String, Option<[u8; 32]>> {
@@ -2292,14 +2320,14 @@ enum Locked {
 
 struct RawObservation {
     root: Root,
-    leaves: model::Leaves,
+    leaves: fs::LeafSnapshot,
     scope: fs::domain::Scope,
 }
 
-/// The memo's root, its leaf view and its scope, read under one lock hold so
-/// the root folds exactly those leaves under that scope (merkle-spec §6.7, the
-/// watch plane). The `PathBuf → String` conversion runs AFTER releasing the
-/// memo lock, reusing each `PathBuf`'s heap buffer without copying.
+/// The memo's root, its `O(1)` leaf snapshot and its scope, read under one
+/// lock hold so the root folds exactly those leaves under that scope
+/// (merkle-spec §6.7, the watch plane). Materializing the `String`-keyed
+/// leaf view runs AFTER releasing `Mutex<DomainCache>`.
 ///
 /// # Errors
 /// The memo holds no observation yet.
@@ -2317,20 +2345,15 @@ fn memo_observation(cache: &Arc<Mutex<fs::DomainCache>>) -> Result<Observation, 
 fn raw_observation_at(memo: &fs::DomainCache, root: Root) -> std::io::Result<RawObservation> {
     Ok(RawObservation {
         root,
-        leaves: memo.leaf_digests(),
+        leaves: memo.leaves_snapshot(),
         scope: memo.overlay_scope()?.clone(),
     })
 }
 
 fn into_observation(raw: RawObservation) -> Observation {
-    let leaves: LeafView = raw
-        .leaves
-        .into_iter()
-        .filter_map(|(rel, digest)| rel.into_os_string().into_string().ok().map(|s| (s, digest)))
-        .collect();
     Observation {
         root: raw.root,
-        leaves,
+        leaves: raw.leaves.to_string_leaves(),
         scope: raw.scope,
     }
 }

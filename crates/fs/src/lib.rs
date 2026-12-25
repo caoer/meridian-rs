@@ -57,16 +57,77 @@ pub use listing::{IgnoredListings, Listings};
 #[derive(Debug, Clone)]
 pub struct WorkspaceRoot(pub PathBuf);
 
+/// Read a regular file without ever waiting on a FIFO, socket, or device.
+///
+/// Follows symlinks (matching [`std::fs::read`]), so a symlink to a regular
+/// file is read normally, while a pipe (FIFO), socket, or device — whether
+/// named directly or reached through a symlink — is refused immediately with
+/// `ENXIO` instead of blocking in `open(2)`. Directories return `EISDIR`
+/// (matching [`std::fs::read`]).
+///
+/// # Errors
+/// I/O failure opening or reading the file, `EISDIR` on a directory, or
+/// `ENXIO` on any non-regular file (FIFO, socket, device).
+#[cfg(unix)]
+pub fn read_regular_nonblock(path: &Path) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)?;
+    let meta = file.metadata()?;
+    let kind = meta.file_type();
+    if kind.is_dir() {
+        return Err(io::Error::from_raw_os_error(libc::EISDIR));
+    }
+    if !kind.is_file() {
+        return Err(io::Error::from_raw_os_error(libc::ENXIO));
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Off unix there is no `O_NONBLOCK` FIFO open; read the path directly.
+///
+/// # Errors
+/// I/O failure opening or reading the file.
+#[cfg(not(unix))]
+pub fn read_regular_nonblock(path: &Path) -> io::Result<Vec<u8>> {
+    fs::read(path)
+}
+
+/// Whether `err` is the non-regular-file refusal (`ENXIO`) returned by
+/// [`read_regular_nonblock`] or [`open_nofollow`] for a pipe, socket, or
+/// device.
+#[must_use]
+pub fn is_non_regular_error(err: &io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        err.raw_os_error() == Some(libc::ENXIO)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = err;
+        false
+    }
+}
+
 /// Read one workspace file into a parsed document (via `syntax` + `model`).
 /// Non-UTF-8 files are refused, never lossy-decoded (wire-contract §8 row 1) —
 /// the refusal is `ErrorKind::InvalidData`, distinguishable from a missing
 /// file (`NotFound`) so the dispatch boundary can split `invalid_utf8` from
 /// `file_not_found`.
 ///
+/// Follows symlinks to regular files; a pipe, socket, or device is refused
+/// without waiting (`ENXIO`).
+///
 /// # Errors
 /// I/O failure reading the file, or non-UTF-8 content (refused).
 pub fn load(root: &WorkspaceRoot, rel_path: &Path) -> io::Result<model::Document> {
-    let bytes = fs::read(root.0.join(rel_path))?;
+    let bytes = read_regular_nonblock(&root.0.join(rel_path))?;
     let raw = String::from_utf8(bytes).map_err(|e| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1309,6 +1370,62 @@ impl LeafSnapshot {
     pub fn leaf_delta(&self, prior: &model::Leaves) -> Vec<LeafMove> {
         leaf_delta(prior, self.iter_digests())
     }
+
+    /// Look up one cached member's leaf digest in the snapshot without holding
+    /// `Mutex<DomainCache>`.
+    #[must_use]
+    pub fn digest_of(&self, rel: &Path) -> Option<[u8; 32]> {
+        self.leaves.get(rel).map(|entry| entry.digest)
+    }
+
+    /// Bounded prefix lookup over the snapshot's leaves: returns `None` as soon
+    /// as more than `limit` cached members match `prefix`.
+    #[must_use]
+    pub fn members_under_capped(&self, prefix: &Path, limit: usize) -> Option<Vec<PathBuf>> {
+        let mut out = Vec::new();
+        for (rel, _) in self
+            .leaves
+            .range_from(prefix)
+            .take_while(|(rel, _)| rel.starts_with(prefix))
+        {
+            if out.len() >= limit {
+                return None;
+            }
+            out.push(rel.clone());
+        }
+        Some(out)
+    }
+}
+
+/// Snapshot captured under `Mutex<DomainCache>` before dropping the mutex for
+/// an unlocked `feed::apply` disk-read phase. Reuses `active_sweeps` and
+/// `recent_overlay_paths` so concurrent write-door overlays are detected at
+/// commit and never regressed by older off-lock reads.
+#[derive(Debug)]
+pub struct UnlockedApplySnap {
+    instance_id: u64,
+    observe_seq: u64,
+    membership_seq: u64,
+    mut_seq: u64,
+    guard: SweepGuard,
+}
+
+/// What changed on [`DomainCache`] between [`DomainCache::begin_unlocked_apply`]
+/// and [`DomainCache::finish_unlocked_apply`].
+#[derive(Debug)]
+pub enum UnlockedApplyDiff {
+    /// No concurrent mutation touched the memo while unlocked.
+    Clean,
+    /// Only leaf overlays/removals landed while unlocked (no floor sweep,
+    /// membership change, or memo swap). Any path in this set must not be
+    /// overwritten with an older off-lock read.
+    ConcurrentPaths(std::collections::BTreeSet<PathBuf>),
+    /// A floor sweep (`observe_seq`), membership change (`membership_seq`),
+    /// memo swap (`instance_id`), or overlay-tracker overflow occurred.
+    Invalidated {
+        /// `true` when `membership_seq` advanced (e.g. concurrent `overlay_config`).
+        membership_changed: bool,
+    },
 }
 
 /// Result of [`DomainCache::root_moves_plan`]: either the exact `O(moved)`
@@ -1393,6 +1510,16 @@ impl Overlaid {
     }
 }
 
+/// Entry in [`DomainCache::root_to_leaf_seq`]: the monotonic `leaf_seq` at
+/// which a root folded, plus any paths already ahead in `self.leaves` when an
+/// overlapped [`DomainCache::chain_root`] folded without them.
+#[derive(Debug)]
+struct RootLeafPoint {
+    seq: u64,
+    ahead: Vec<PathBuf>,
+    ahead_bytes: usize,
+}
+
 #[derive(Debug)]
 pub struct DomainCache {
     instance_id: u64,
@@ -1424,8 +1551,9 @@ pub struct DomainCache {
     /// Incrementally tracked sum of `path.capacity()` across `leaf_log` for
     /// `O(1)` [`Self::heap_bytes`].
     leaf_log_path_bytes: usize,
-    /// Exact served `MerkleRoot` string → `leaf_seq` at the moment that root folded.
-    root_to_leaf_seq: std::collections::HashMap<String, u64>,
+    /// Exact folded `MerkleRoot` string (served or overlapped [`Self::chain_root`])
+    /// → `leaf_seq` and any paths already ahead in `self.leaves` when that root folded.
+    root_to_leaf_seq: std::collections::HashMap<String, RootLeafPoint>,
     /// FIFO eviction queue for `root_to_leaf_seq`.
     root_history_order: VecDeque<String>,
     /// The resident tree (merkle-spec §6.1): the interior folds, kept.
@@ -2057,11 +2185,28 @@ impl DomainCache {
                 )
                 .saturating_add(*leaf_log_path_bytes);
         }
+        bytes = bytes
+            .saturating_add(Self::root_history_heap_bytes(
+                root_to_leaf_seq,
+                root_history_order,
+            ))
+            .saturating_add(model::allocation::arc_bytes::<AtomicUsize>())
+            .saturating_add(recent_overlays.heap_bytes());
+        bytes.saturating_add(feed.heap_bytes())
+    }
+
+    fn root_history_heap_bytes(
+        root_to_leaf_seq: &std::collections::HashMap<String, RootLeafPoint>,
+        root_history_order: &VecDeque<String>,
+    ) -> usize {
+        let mut bytes = 0usize;
         if root_to_leaf_seq.capacity() > 0 {
-            let entry_size = size_of::<(String, u64)>();
+            let entry_size = size_of::<(String, RootLeafPoint)>();
             bytes = bytes.saturating_add(root_to_leaf_seq.capacity().saturating_mul(entry_size));
-            for root in root_to_leaf_seq.keys() {
-                bytes = bytes.saturating_add(root.capacity());
+            for (root, point) in root_to_leaf_seq {
+                bytes = bytes
+                    .saturating_add(root.capacity())
+                    .saturating_add(point.ahead_bytes);
             }
         }
         if root_history_order.capacity() > 0 {
@@ -2074,10 +2219,7 @@ impl DomainCache {
                 bytes = bytes.saturating_add(root.capacity());
             }
         }
-        bytes = bytes
-            .saturating_add(model::allocation::arc_bytes::<AtomicUsize>())
-            .saturating_add(recent_overlays.heap_bytes());
-        bytes.saturating_add(feed.heap_bytes())
+        bytes
     }
 
     /// An empty memo — the first [`root`](Self::root) reads every member.
@@ -2213,21 +2355,41 @@ impl DomainCache {
         self.leaf_log.shrink_to_fit();
         self.leaf_log_path_bytes = 0;
         self.leaf_log_floor = self.leaf_seq;
+        self.root_to_leaf_seq.clear();
+        self.root_history_order.clear();
     }
 
     fn record_served_root(&mut self, root: &model::MerkleRoot) {
-        let seq = self.leaf_seq;
-        if let Some(existing) = self.root_to_leaf_seq.get_mut(&root.0) {
-            *existing = seq;
+        self.record_root_point(root, Vec::new());
+    }
+
+    fn record_root_point(&mut self, root: &model::MerkleRoot, ahead: Vec<PathBuf>) {
+        if ahead.len() > LEAF_LOG_CAP {
+            self.root_to_leaf_seq.remove(&root.0);
             return;
         }
-        if self.root_to_leaf_seq.len() >= ROOT_HISTORY_CAP
-            && let Some(oldest) = self.root_history_order.pop_front()
-        {
+        let seq = self.leaf_seq;
+        let ahead_bytes = ahead
+            .capacity()
+            .saturating_mul(size_of::<PathBuf>())
+            .saturating_add(ahead.iter().map(PathBuf::capacity).sum());
+        let point = RootLeafPoint {
+            seq,
+            ahead,
+            ahead_bytes,
+        };
+        if let Some(existing) = self.root_to_leaf_seq.get_mut(&root.0) {
+            *existing = point;
+            return;
+        }
+        while self.root_to_leaf_seq.len() >= ROOT_HISTORY_CAP {
+            let Some(oldest) = self.root_history_order.pop_front() else {
+                break;
+            };
             self.root_to_leaf_seq.remove(&oldest);
         }
         self.root_history_order.push_back(root.0.clone());
-        self.root_to_leaf_seq.insert(root.0.clone(), seq);
+        self.root_to_leaf_seq.insert(root.0.clone(), point);
     }
 
     /// Snapshot this memo under its mutex in `O(1)` (zero disk I/O, zero
@@ -2274,6 +2436,76 @@ impl DomainCache {
         drop(guard);
         if self.active_sweeps.load(Ordering::Acquire) == 0 {
             self.clear_idle_overlay_tracking();
+        }
+    }
+
+    /// Arm concurrent-overlay tracking before dropping `Mutex<DomainCache>` for
+    /// an unlocked `feed::apply` disk-read phase. `O(1)`, zero disk I/O.
+    pub fn begin_unlocked_apply(&mut self) -> UnlockedApplySnap {
+        if self.active_sweeps.load(Ordering::Acquire) == 0 {
+            self.clear_idle_overlay_tracking();
+        }
+        self.active_sweeps.fetch_add(1, Ordering::AcqRel);
+        UnlockedApplySnap {
+            instance_id: self.instance_id,
+            observe_seq: self.observe_seq,
+            membership_seq: self.membership_seq,
+            mut_seq: self.mut_seq,
+            guard: SweepGuard(Arc::clone(&self.active_sweeps)),
+        }
+    }
+
+    /// Inspect what mutated on this memo since `snap` was captured and release
+    /// the unlocked-apply guard under `Mutex<DomainCache>`.
+    pub fn finish_unlocked_apply(&mut self, snap: UnlockedApplySnap) -> UnlockedApplyDiff {
+        if self.instance_id != snap.instance_id
+            || self.observe_seq != snap.observe_seq
+            || self.membership_seq != snap.membership_seq
+        {
+            let membership_changed = self.membership_seq != snap.membership_seq;
+            self.release_sweep_guard(snap.guard);
+            return UnlockedApplyDiff::Invalidated { membership_changed };
+        }
+        if self.mut_seq == snap.mut_seq {
+            self.release_sweep_guard(snap.guard);
+            return UnlockedApplyDiff::Clean;
+        }
+        let overlaid = self.recent_overlays_since(snap.mut_seq);
+        self.release_sweep_guard(snap.guard);
+        match overlaid {
+            Some(overlaid) if overlaid.prefixes.is_empty() => {
+                UnlockedApplyDiff::ConcurrentPaths(overlaid.paths)
+            }
+            _ => UnlockedApplyDiff::Invalidated {
+                membership_changed: false,
+            },
+        }
+    }
+
+    /// Whether any unlocked floor sweep or unlocked feed apply is still active
+    /// on this memo.
+    #[must_use]
+    pub fn has_active_unlocked_ops(&self) -> bool {
+        self.active_sweeps.load(Ordering::Acquire) > 0
+    }
+
+    /// Whether this memo's resident tree holds any §4.4 collision keys.
+    #[must_use]
+    pub fn has_collisions(&self) -> bool {
+        self.tree.has_collisions()
+    }
+
+    /// Preserve a leaf state overlaid concurrently by a write door onto a
+    /// freshly rebuilt `DomainCache` before swapping it in (and before
+    /// [`Self::adopt_overlay_journal`]), without mutating the overlay journal.
+    pub fn preserve_concurrent_leaf(&mut self, rel: &Path, digest: Option<[u8; 32]>) {
+        match digest {
+            Some(digest) => {
+                let _ = self.set_overlay_leaf(rel, digest);
+            }
+            None => {
+                let _ = self.remove_overlay_leaf(rel);
+            }
         }
     }
 
@@ -3054,13 +3286,12 @@ impl DomainCache {
         prior: &model::Leaves,
     ) -> LeafDeltaPlan {
         if let Some(root) = since_root
-            && let Some(&since_seq) = self.root_to_leaf_seq.get(&root.0)
-            && since_seq >= self.leaf_log_floor
+            && let Some(point) = self.root_to_leaf_seq.get(&root.0)
+            && point.seq >= self.leaf_log_floor
         {
-            let mut candidates: std::collections::BTreeSet<&PathBuf> =
-                std::collections::BTreeSet::new();
+            let mut candidates: std::collections::BTreeSet<&PathBuf> = point.ahead.iter().collect();
             for (seq, rel) in self.leaf_log.iter().rev() {
-                if *seq <= since_seq {
+                if *seq <= point.seq {
                     break;
                 }
                 candidates.insert(rel);
@@ -3097,13 +3328,12 @@ impl DomainCache {
     /// caller filters no-op moves against its own baseline.
     #[must_use]
     pub fn root_moves_plan(&self, since_root: &model::MerkleRoot) -> RootMovesPlan {
-        if let Some(&since_seq) = self.root_to_leaf_seq.get(&since_root.0)
-            && since_seq >= self.leaf_log_floor
+        if let Some(point) = self.root_to_leaf_seq.get(&since_root.0)
+            && point.seq >= self.leaf_log_floor
         {
-            let mut candidates: std::collections::BTreeSet<&PathBuf> =
-                std::collections::BTreeSet::new();
+            let mut candidates: std::collections::BTreeSet<&PathBuf> = point.ahead.iter().collect();
             for (seq, rel) in self.leaf_log.iter().rev() {
-                if *seq <= since_seq {
+                if *seq <= point.seq {
                     break;
                 }
                 candidates.insert(rel);
@@ -3534,7 +3764,9 @@ impl DomainCache {
             })
             .collect();
         if ahead.is_empty() {
-            return Ok(model::RootVersion::law2(version).token(self.tree.fingerprint()));
+            let folded = model::RootVersion::law2(version).token(self.tree.fingerprint());
+            self.record_root_point(&folded, Vec::new());
+            return Ok(folded);
         }
         self.replace_tree_leaves(ahead.iter().map(|(rel, chain, _)| (rel, *chain)));
         let folded = model::RootVersion::law2(version).token(self.tree.fingerprint());
@@ -3544,6 +3776,8 @@ impl DomainCache {
         for (rel, _, _) in &ahead {
             self.stamp_advance(rel);
         }
+        let ahead_paths = ahead.into_iter().map(|(rel, _, _)| rel).collect();
+        self.record_root_point(&folded, ahead_paths);
         Ok(folded)
     }
 
@@ -6558,7 +6792,7 @@ impl StagedReplace {
                 "staged replace already consumed",
             ));
         };
-        let live = match fs::read(&staged.dst) {
+        let live = match read_regular_nonblock(&staged.dst) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 let _ = fs::remove_file(&staged.tmp);
@@ -6863,7 +7097,7 @@ fn stage_receipt(
 /// Read a file's bytes, treating a missing file as empty — the receipt file may
 /// not exist before its first entry, and the append then creates it.
 fn read_or_empty(path: &Path) -> io::Result<Vec<u8>> {
-    match fs::read(path) {
+    match read_regular_nonblock(path) {
         Ok(bytes) => Ok(bytes),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(e) => Err(e),
@@ -7400,7 +7634,7 @@ impl StagedMember {
 
 /// Does the file at `path` hold exactly `bytes`? A missing file does not.
 fn holds(path: &Path, bytes: &[u8]) -> io::Result<bool> {
-    match fs::read(path) {
+    match read_regular_nonblock(path) {
         Ok(live) => Ok(live == bytes),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),
@@ -12508,6 +12742,78 @@ mod stable_trust_tests {
         assert_eq!(read.unwrap(), None);
     }
 
+    /// A pipe under a caller-named path holds no `fs::load` (merkle-spec §6.2),
+    /// while a symlink to a regular file still loads and a symlink to a pipe
+    /// is refused without waiting.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_holds_no_named_load() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().canonicalize().unwrap();
+        let pipe_path = ws.join("pipe.md");
+        let pipe = std::ffi::CString::new(pipe_path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `pipe` is a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o644) }, 0);
+
+        let ws_direct = ws.clone();
+        let (done, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(super::load(&WorkspaceRoot(ws_direct), Path::new("pipe.md")));
+        });
+        let res = rx.recv_timeout(std::time::Duration::from_secs(3));
+        if res.is_err() {
+            // Unblock a held blocking open so a red run finishes cleanly.
+            let _ = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&pipe_path);
+        }
+        let err = res
+            .expect("the pipe holds fs::load")
+            .expect_err("a pipe must not load as a record");
+        assert_eq!(
+            err.raw_os_error(),
+            Some(libc::ENXIO),
+            "unexpected error: {err}"
+        );
+
+        // Named loads keep following symlinks to regular files.
+        std::fs::write(ws.join("target.md"), "# Target\n\nbody\n").unwrap();
+        symlink(ws.join("target.md"), ws.join("link.md")).unwrap();
+        let doc = super::load(&WorkspaceRoot(ws.clone()), Path::new("link.md"))
+            .expect("symlink to regular file still loads");
+        assert!(doc.raw.contains("body"));
+
+        // A symlink pointing at a pipe still refuses without waiting.
+        symlink(&pipe_path, ws.join("pipe_link.md")).unwrap();
+        let ws_link = ws.clone();
+        let (done_link, rx_link) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done_link.send(super::load(
+                &WorkspaceRoot(ws_link),
+                Path::new("pipe_link.md"),
+            ));
+        });
+        let link_res = rx_link.recv_timeout(std::time::Duration::from_secs(3));
+        if link_res.is_err() {
+            let _ = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&pipe_path);
+        }
+        let link_err = link_res
+            .expect("a symlink to a pipe holds fs::load")
+            .expect_err("a symlink to a pipe must not load");
+        assert_eq!(
+            link_err.raw_os_error(),
+            Some(libc::ENXIO),
+            "unexpected error: {link_err}"
+        );
+    }
+
     #[test]
     #[ignore = "325k-entry DomainCache lock-hold measurement harness"]
     #[allow(clippy::print_stderr, clippy::too_many_lines)]
@@ -13100,6 +13406,74 @@ mod stable_trust_tests {
             "second sweep re-read retained files: second={second_reads}, kept={kept}"
         );
         assert_eq!(root_after, crate::domain_snapshot(&root).unwrap().1);
+    }
+
+    #[test]
+    fn chain_root_records_ahead_paths_for_root_moves_plan_and_leaf_delta_plan() {
+        use super::{LeafDeltaPlan, RootMovesPlan};
+        let (_tmp, root) = workspace(&[
+            ("a.md", b"# A v0\n"),
+            ("b.md", b"# B v0\n"),
+            ("c.md", b"# C v0\n"),
+            ("d.md", b"# D v0\n"),
+        ]);
+        let mut cache = DomainCache::new();
+        let _ = cache.root(&root).unwrap();
+        let leaves_at_mark = cache.leaf_digests();
+        cache.mark_overlay_moves();
+
+        // Outside edit (b.md), add (born.md), and remove (c.md) land while
+        // the overlay journal is open, then own write overlays a.md.
+        let b1 = model::leaf_digest(b"# B v1\n");
+        let born1 = model::leaf_digest(b"# Born\n");
+        let a1 = model::leaf_digest(b"# A v1\n");
+        cache.absorb_leaf(Path::new("b.md"), b1).unwrap();
+        cache.absorb_leaf(Path::new("born.md"), born1).unwrap();
+        cache.absorb_remove(Path::new("c.md")).unwrap();
+        cache.overlay_leaf(Path::new("a.md"), a1).unwrap();
+
+        let served = cache.overlay_root().unwrap();
+        let chain = cache.chain_root().unwrap();
+        assert_ne!(chain, served);
+
+        // Leaves that actually fold to `chain`: leaves_at_mark with only a.md = a1.
+        let mut leaves_at_chain = leaves_at_mark;
+        leaves_at_chain.insert(PathBuf::from("a.md"), a1);
+
+        // One more outside edit lands after chain_root() folded.
+        let d1 = model::leaf_digest(b"# D v1\n");
+        cache.absorb_leaf(Path::new("d.md"), d1).unwrap();
+
+        // Both root_moves_plan and leaf_delta_plan must stay Ready (not Fallback)
+        // and include all 3 ahead paths + the 1 later path.
+        match cache.root_moves_plan(&chain) {
+            RootMovesPlan::Ready(moves) => {
+                let moves: std::collections::BTreeMap<_, _> = moves.into_iter().collect();
+                assert_eq!(moves.get(Path::new("b.md")), Some(&Some(b1)));
+                assert_eq!(moves.get(Path::new("born.md")), Some(&Some(born1)));
+                assert_eq!(moves.get(Path::new("c.md")), Some(&None));
+                assert_eq!(moves.get(Path::new("d.md")), Some(&Some(d1)));
+                assert_eq!(moves.len(), 4);
+            }
+            RootMovesPlan::Fallback(_) => {
+                panic!("expected Ready after chain_root(), got Fallback");
+            }
+        }
+        match cache.leaf_delta_plan(Some(&chain), &leaves_at_chain) {
+            LeafDeltaPlan::Ready(moves) => {
+                assert_eq!(moves, cache.leaf_delta(&leaves_at_chain));
+            }
+            LeafDeltaPlan::Fallback(_) => {
+                panic!("expected Ready leaf_delta_plan after chain_root(), got Fallback");
+            }
+        }
+
+        // After a bulk reset, the recorded chain root must safely fall back.
+        cache.reset_leaf_log();
+        assert!(matches!(
+            cache.root_moves_plan(&chain),
+            RootMovesPlan::Fallback(_)
+        ));
     }
 
     /// Round 5 Row 2: a touch or equal rewrite of a retained leaf during the

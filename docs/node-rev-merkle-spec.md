@@ -476,7 +476,10 @@ in-place edit still refuses.
    no-follow walk is a directory-fd `openat(O_NOFOLLOW)` per component **from
    the workspace root down**: every component below the root refuses a symlink.
    The open never waits: a pipe, a socket or a device under a member's name is
-   no member, and is refused.
+   no member, and is refused — both on the no-follow walk (`open_nofollow`) and
+   on named, domain-config, and write-lock reads (`read_regular_nonblock`,
+   which keeps following symlinks to regular files while refusing any
+   non-regular target with `ENXIO`).
    The root — trust anchor, not member — opens as the caller named it, symlinks
    in its own prefix followed; production roots are canonical at bind
    (`workspace::canonicalize`).
@@ -817,6 +820,23 @@ engine-side.
   look (`enter_unlisted`) notes that directory as a concurrent prefix for any
   in-flight unlocked sweep, so a file read by that sweep and deleted before
   the look is never committed back as trusted.
+- **Take-and-apply lock grain.** Taking the feed's pending set and committing
+  its result into the resident memo stay atomic to every §6.7 voucher through
+  a per-feed apply gate (`WorkspaceFeed::apply_gate`), never by holding
+  `Mutex<DomainCache>` across disk I/O. Lock order is strictly
+  `(optional write flock) -> apply_gate -> Mutex<DomainCache> -> feed.state`,
+  and write-door callers bound both waits under one door budget. Between
+  prepare and commit, `Mutex<DomainCache>` stays free across member reads,
+  `lstat`s, leaf hashing, domain-config echo checks, and `Rung::Rebaseline`'s
+  `fresh.root` rebuild; any write door that lands concurrently updates the
+  memo without blocking on the apply gate. Before dropping `Mutex<DomainCache>`,
+  prepare arms the memo's concurrent-overlay tracker (`active_sweeps` /
+  `recent_overlay_paths`) and records the memo's identity and sequence numbers;
+  commit skips any path concurrently overlaid by a write door (preserving the
+  newer overlay and re-queuing the path for verification on the next pass),
+  retries on a concurrent floor sweep or membership change, and rolls any
+  uncommitted taken pending set back into the feed before releasing the apply
+  gate if a bounded commit lock expires.
 - **Idle re-check — suspicious-only, no timer.** Re-checks run only on a named
   doubt — a cause in the ladder above, a failed spot check (vouch failure), a
   cookie timeout, an outside edit of the domain config (§6.7) — and may ride a guard-path touch. Zero background
@@ -1995,8 +2015,9 @@ member's bytes per external batch — measured ~1/s under foreign writes.
   there (`WatchState::behind`), and its body is read later: bodies lag, leaves
   do not.
 - On a moved root or a moved scope the steady-state detect cycle mints the frame
-  UNLOCKED before taking the workspace flock: it reads the memo pair under one
-  lock hold, copies only the lightweight baseline entry handles for movers under
+  UNLOCKED before taking the workspace flock: it takes an `O(1)` `LeafSnapshot`
+  plus root and scope under one brief memo lock hold (`raw_observation_at`) and
+  materializes the `String`-keyed view after releasing `Mutex<DomainCache>`, copies only the lightweight baseline entry handles for movers under
   a brief ring-state lock, and runs verified disk reads, `RawStore` retention,
   wire classification, and batched armed reaction hook evaluation (`ArmedBatch`,
   parsing the armed artifact and each firing rule page at most once per batch)
@@ -2010,7 +2031,10 @@ member's bytes per external batch — measured ~1/s under foreign writes.
 - A write door's settle step (`WorkspaceRing::settle`) brings the watch root onto
   the memo before the commit's bytes land. It classifies movers in `O(moved)`
   via `DomainCache::root_moves_plan` (`WatchState::step_moved`) without cloning
-  the full leaf map under the memo lock, falling back to an `O(1)`
+  the full leaf map under the memo lock — including after an overlapped commit
+  whose `chain_root` differs from the memo's served root, because `chain_root`
+  records the folded root alongside its ahead paths in the root-history table —
+  falling back to an `O(1)`
   `LeafSnapshot` materialized off the memo lock only when the watch root is
   outside the leaf-change log or carries blind entries. An outside change of at
   most 16 movers
