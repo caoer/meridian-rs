@@ -284,9 +284,15 @@ pub(crate) struct WorkspaceFeed {
     /// first asks the kernel whether the root watch still covers the inode
     /// this path names (`InotifyRearmHandle::still_watched_timeout`): an
     /// inode number freed by `rm -rf` can name the next `mkdir`, a watch
-    /// descriptor cannot ([`FeedSync::root_lost`]).
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    /// descriptor cannot ([`FeedSync::root_lost`]). Also used on Unix to check
+    /// the watched directory's `(dev, ino)` identity against [`Self::root_id`].
+    #[cfg(unix)]
     root: PathBuf,
+    /// Unix `(dev, ino)` of the workspace root captured before arming the
+    /// watch, so a replaced root is detected immediately even before inotify
+    /// delivers `DELETE_SELF` (and on non-inotify Unix backends).
+    #[cfg(unix)]
+    root_id: Option<(u64, u64)>,
     sync: Arc<FeedSync>,
     /// What this feed last saw in the directories nobody watches
     /// ([`unwatched`]).
@@ -377,7 +383,7 @@ struct FeedSync {
     /// `Unproven` and never re-arms [`COOKIE_DIR`] inside it, and the
     /// registry retires the feed at the next borrow so a fresh one arms on
     /// the new root (merkle-spec §6.4, the cookie).
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(unix)]
     root_lost: AtomicBool,
     /// Test seam: drop the root's own events, as a queue overflow would.
     #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
@@ -616,7 +622,7 @@ impl FeedSync {
     /// The root watch is gone ([`Self::root_lost`]): collapse once as a
     /// missed-event and wake every parked barrier. Later calls are no-ops,
     /// so the rescan record names the loss once.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(unix)]
     fn lose_root(&self, s: &mut FeedState) {
         if !self.root_lost.swap(true, Ordering::AcqRel) {
             timing::say!("feed: missed-event (root-lost)");
@@ -1021,6 +1027,13 @@ pub(crate) struct FeedAgeMark {
     incomplete: bool,
 }
 
+impl FeedAgeMark {
+    #[must_use]
+    pub(crate) fn feed_id(self) -> u64 {
+        self.feed_id
+    }
+}
+
 /// Published feed counters (the card's "counter published" receipt, probe
 /// surface class): what arrived, what collapsed, what applied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1184,7 +1197,7 @@ impl WorkspaceFeed {
             cookie: Condvar::new(),
             #[cfg(any(target_os = "linux", target_os = "android"))]
             cookie_watch_lost: AtomicBool::new(false),
-            #[cfg(any(target_os = "linux", target_os = "android"))]
+            #[cfg(unix)]
             root_lost: AtomicBool::new(false),
             #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
             drop_root_self: AtomicBool::new(START_SEAM.with(|seam| seam.drop_root_self.get())),
@@ -1212,7 +1225,11 @@ impl WorkspaceFeed {
         // on a read-only root where `cookie_dir_ready` fails, barriers answer
         // `Unproven` and the caller keeps the extent-refresh floor.
         let cookie_dir = workspace.join(COOKIE_DIR);
-        let _ = cookie_dir_ready(&cookie_dir);
+        if workspace.is_dir() {
+            let _ = cookie_dir_ready(&cookie_dir);
+        }
+        #[cfg(unix)]
+        let root_id = dir_identity(workspace).ok();
         watcher.watch(workspace, RecursiveMode::Recursive)?;
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let (cookie_armed, rearm_handle) = {
@@ -1249,8 +1266,10 @@ impl WorkspaceFeed {
                 arm_gen: u64::from(cookie_armed.is_some()),
                 rearming: false,
             }),
-            #[cfg(any(target_os = "linux", target_os = "android"))]
+            #[cfg(unix)]
             root: workspace.to_path_buf(),
+            #[cfg(unix)]
+            root_id,
             #[cfg(any(target_os = "linux", target_os = "android"))]
             unwatched: unwatched::Looks::default(),
             sync,
@@ -1298,16 +1317,55 @@ impl WorkspaceFeed {
 
     /// Whether this feed lost its root ([`FeedSync::root_lost`]): the
     /// registry retires such a feed so the next borrow arms a fresh watch on
-    /// whatever root stands at the path now. Always `false` off inotify.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    /// whatever root stands at the path now. Always `false` off Unix.
+    #[cfg(unix)]
     pub(crate) fn root_lost(&self) -> bool {
         self.sync.root_lost.load(Ordering::Acquire)
     }
 
-    /// Off inotify a feed never loses its root this way.
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    /// Off Unix a feed never loses its root this way.
+    #[cfg(not(unix))]
     #[allow(clippy::unused_self)]
     pub(crate) const fn root_lost(&self) -> bool {
+        false
+    }
+
+    /// Whether this feed's workspace root was lost or replaced on disk
+    /// according to an already-fetched `metadata(workspace)`.
+    pub(crate) fn root_replaced_meta(&self, meta: &std::fs::Metadata) -> bool {
+        if self.root_lost() {
+            return true;
+        }
+        #[cfg(unix)]
+        if let Some(expected) = self.root_id {
+            return dir_identity_from_meta(meta) != expected;
+        }
+        #[cfg(not(unix))]
+        let _ = meta;
+        false
+    }
+
+    /// Check whether this feed's watched workspace root was lost or replaced
+    /// on disk. When the Unix `(dev, ino)` of [`Self::root`] moved before
+    /// inotify delivered `DELETE_SELF` or `MOVE_SELF`, collapses the feed via
+    /// `lose_root` immediately so callers retire it without racing the watcher
+    /// thread or spending a cookie timeout.
+    pub(crate) fn detect_root_lost(&self) -> bool {
+        if self.root_lost() {
+            return true;
+        }
+        #[cfg(unix)]
+        if let Some(expected) = self.root_id
+            && dir_identity(&self.root).ok() != Some(expected)
+        {
+            let mut s = self
+                .sync
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            self.sync.lose_root(&mut s);
+            return true;
+        }
         false
     }
 
@@ -1628,6 +1686,9 @@ impl WorkspaceFeed {
         if self.root_unwatched() {
             return None;
         }
+        if self.detect_root_lost() {
+            return None;
+        }
         // Read before the sentinel is written: a loss from here on may have
         // swallowed it.
         let s = self
@@ -1638,7 +1699,7 @@ impl WorkspaceFeed {
         if s.doubt.is_some() {
             return None;
         }
-        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[cfg(unix)]
         if self.sync.root_lost.load(Ordering::Acquire) {
             return None;
         }
@@ -1744,9 +1805,9 @@ impl WorkspaceFeed {
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[cfg(unix)]
         let root_lost = self.sync.root_lost.load(Ordering::Acquire);
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        #[cfg(not(unix))]
         let root_lost = false;
         if s.doubt.is_none() && !root_lost && s.losses == losses {
             if vouch_serial.is_some_and(|need| s.cookie_seen >= need) {
@@ -1808,6 +1869,9 @@ impl WorkspaceFeed {
             let outcome =
                 self.await_sighting(target, losses, attempt_deadline, collapse_on_timeout);
             waiting.stop();
+            if matches!(outcome, BarrierAttempt::Seen) && self.detect_root_lost() {
+                return BarrierAttempt::Unproven;
+            }
             return outcome;
         }
         let dir = workspace.join(dir);
@@ -1846,6 +1910,11 @@ impl WorkspaceFeed {
         let waiting = timing::op::phase("cookie.wait");
         let outcome = self.await_sighting(target, losses, attempt_deadline, collapse_on_timeout);
         waiting.stop();
+        let outcome = if matches!(outcome, BarrierAttempt::Seen) && self.detect_root_lost() {
+            BarrierAttempt::Unproven
+        } else {
+            outcome
+        };
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let outcome = match outcome {
             BarrierAttempt::Seen => {
@@ -1967,18 +2036,18 @@ impl WorkspaceFeed {
             if s.doubt.is_some() {
                 return BarrierAttempt::Unproven;
             }
-            #[cfg(any(target_os = "linux", target_os = "android"))]
+            #[cfg(unix)]
             if self.sync.root_lost.load(Ordering::Acquire) {
+                return BarrierAttempt::Unproven;
+            }
+            // Another caller took the doubt before this barrier got the lock.
+            if s.losses != losses {
                 return BarrierAttempt::Unproven;
             }
             if s.cookie_seen >= serial {
                 // The stream is live — a standing holdoff was transient.
                 s.cookie_timeout_at = None;
                 return BarrierAttempt::Seen;
-            }
-            // Another caller took the doubt before this barrier got the lock.
-            if s.losses != losses {
-                return BarrierAttempt::Unproven;
             }
             let Some(left) = deadline.checked_duration_since(Instant::now()) else {
                 if collapse_on_timeout {
@@ -3228,16 +3297,40 @@ fn sighting(name: &Path, prefix: &str, kind: EventKind) -> Option<u64> {
     name.to_str()?.strip_prefix(prefix)?.parse().ok()
 }
 
-/// Create the sentinels' directory `dir` and keep git out of it (§6.4): a
-/// `.gitignore` of `*`, written when absent. Without it `git add -A` lists a
-/// live sentinel, its barrier removes it, and git's stat of the listed entry
-/// fails the whole walk (`fatal: unable to stat`). The ignore file carries no
-/// token, so [`sighting`] reads an event on it as nothing; failing to write it
-/// costs git hygiene, never the barrier. Returns `true` when `dir` was absent
+/// Create a single directory level if absent without ever creating missing
+/// ancestor directories. Succeeds if `path` already exists as a directory;
+/// returns `NotFound` when its parent is absent so a deleted workspace root is
+/// never resurrected.
+fn create_dir_level(path: &Path) -> std::io::Result<()> {
+    match std::fs::create_dir(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && path.is_dir() => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+/// Create the sentinels' directory `dir` (`.meridian/cookies`) and keep git
+/// out of it (§6.4): a `.gitignore` of `*`, written when absent. Without it
+/// `git add -A` lists a live sentinel, its barrier removes it, and git's stat
+/// of the listed entry fails the whole walk (`fatal: unable to stat`). The
+/// ignore file carries no token, so [`sighting`] reads an event on it as
+/// nothing; failing to write it costs git hygiene, never the barrier.
+///
+/// Creates `.meridian` then `.meridian/cookies` one level at a time (never
+/// `create_dir_all`), so calling this from `WorkspaceFeed::start` or
+/// `barrier_attempt` against a deleted workspace returns `NotFound` and never
+/// resurrects the workspace directory. Returns `true` when `dir` was absent
 /// before this call.
 fn cookie_dir_ready(dir: &Path) -> std::io::Result<bool> {
     let existed = dir.is_dir();
-    std::fs::create_dir_all(dir)?;
+    let meridian_dir = dir.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "cookie directory has no .meridian parent",
+        )
+    })?;
+    create_dir_level(meridian_dir)?;
+    create_dir_level(dir)?;
     let ignore = dir.join(".gitignore");
     if !ignore.exists() {
         let _ = std::fs::write(ignore, "*\n");
@@ -3245,11 +3338,16 @@ fn cookie_dir_ready(dir: &Path) -> std::io::Result<bool> {
     Ok(!existed)
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn dir_identity(dir: &Path) -> std::io::Result<(u64, u64)> {
+#[cfg(unix)]
+pub(crate) fn dir_identity_from_meta(meta: &std::fs::Metadata) -> (u64, u64) {
     use std::os::unix::fs::MetadataExt as _;
+    (meta.dev(), meta.ino())
+}
+
+#[cfg(unix)]
+pub(crate) fn dir_identity(dir: &Path) -> std::io::Result<(u64, u64)> {
     let meta = std::fs::metadata(dir)?;
-    Ok((meta.dev(), meta.ino()))
+    Ok(dir_identity_from_meta(&meta))
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
