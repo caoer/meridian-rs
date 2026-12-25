@@ -1224,28 +1224,16 @@ fn lower_replace_section(
     let raw = doc.raw.as_bytes();
     let followed = e < raw.len();
     // The heading's own block id: own-line `^id` lines flush under the heading
-    // line are its address, not the body — kept byte-exact, and their echo at
-    // the head of the payload (a read serves them as content) stripped. A blank
-    // line composed above them would detach the id from the heading.
-    let mut kept = cs;
+    // line are its address, not the body — kept byte-exact, and their echo in
+    // the payload's leading run of anchor lines (a read serves them as content)
+    // dropped in any order or subset. A blank line composed above them would
+    // detach the id from the heading.
+    let (kept, ids) = model::heading_anchor::heading_anchor_run(&doc.raw, cs, e);
     let mut payload = normalize_payload(body);
-    let mut rest = payload.as_str();
-    let mut echoing = true;
-    while kept < e
-        && let Some(id) = crate::write::anchor_on_line(doc, kept)
-    {
-        kept = raw[kept..e]
-            .iter()
-            .position(|&b| b == b'\n')
-            .map_or(e, |p| kept + p + 1);
-        let (line, tail) = rest.split_once('\n').unwrap_or((rest, ""));
-        echoing = echoing && line.trim().strip_prefix('^') == Some(id.as_str());
-        if echoing {
-            rest = tail;
-        }
-    }
-    if rest.len() != payload.len() {
-        payload = normalize_payload(rest);
+    if !ids.is_empty() {
+        payload = normalize_payload(&model::heading_anchor::strip_heading_anchor_echo(
+            &payload, &ids,
+        ));
     }
     let mut text = String::with_capacity(kept - cs + payload.len() + 3);
     // A bare, unterminated heading line needs its own terminator first.

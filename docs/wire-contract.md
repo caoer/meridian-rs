@@ -2083,10 +2083,17 @@ guarded put):**
   target's heading (no blank line between; the id a pin reads as the heading's)
   belong to the heading's address, not to the payload. `replace_section` keeps
   them byte-exact directly under the heading and composes the payload after
-  them; a payload whose leading lines echo those same `^id` lines (a read
-  serves them as content) has the echo stripped. An `^id` a blank line already
-  separates from the heading is body content and is replaced like any other.
-  Removing the heading's id is a `replace`.
+  them. A read serves them as content, so a payload may echo them: over the
+  payload's leading run of own-line `^id` lines (blank lines among them
+  included), each line whose id the heading carries is dropped, in any order
+  and any subset; the run's other ids stay as body. A duplicate id deeper in
+  the payload is the writer's content, as in any write. An `^id` a blank line
+  already separates from the heading is body content and is replaced like any
+  other. Removing the heading's id is a `replace`. Those lines are the
+  heading's address, not its content: a section holding only them is empty to
+  the def check (`required-before-terminal`). The `check_write` candidate
+  applies the same rule, with the first-line heading echo, so the pre-flight
+  judges the bytes the splice commits.
 - **One refusal carries both facts:** the gate runs at plan lowering, before
   the §5.1 CAS comparison, against the same flocked pre-image CAS reads. A
   payload that escapes and a stale `rev` produce one refusal, carrying the

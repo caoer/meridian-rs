@@ -6650,7 +6650,7 @@ fn pin_target_missing(target: &Path, message: String) -> Box<ErrorBody> {
 /// carries one. The idempotence probe against the promotion slot: the slot
 /// either already bears a stable id (reuse it, promote nothing) or it does not
 /// (mint the slug).
-pub(crate) fn anchor_on_line(doc: &model::Document, line_start: usize) -> Option<String> {
+fn anchor_on_line(doc: &model::Document, line_start: usize) -> Option<String> {
     // A RAW-line probe since F-R4: the promoted marker's anchor NODE keys the
     // block it attaches to (the heading above the slot), so node spans no
     // longer witness the marker's own line — the line's bytes do.
@@ -6662,10 +6662,7 @@ pub(crate) fn anchor_on_line(doc: &model::Document, line_start: usize) -> Option
         .iter()
         .position(|&b| b == b'\n')
         .map_or(bytes.len(), |p| line_start + p);
-    let line = doc.raw[line_start..end].trim();
-    let rest = line.strip_prefix('^')?;
-    (!rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
-        .then(|| rest.to_string())
+    model::heading_anchor::own_line_anchor_id(&doc.raw[line_start..end]).map(str::to_string)
 }
 
 /// The id of an own-line anchor that blank lines separate from the heading above
