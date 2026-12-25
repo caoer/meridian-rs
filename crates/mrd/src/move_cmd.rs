@@ -82,9 +82,10 @@ pub(crate) fn dispatch(args: &[String]) -> Result<(), Fail> {
             ));
         }
         (None, None) => {
-            let names = root_names_of(&resolved.workspace);
+            let workspace = crate::ambient_workspace(&cwd)?;
+            let names = root_names_of(&workspace);
             (
-                resolved.workspace.clone(),
+                workspace,
                 parsed.old.clone(),
                 parsed.new.clone(),
                 names,
