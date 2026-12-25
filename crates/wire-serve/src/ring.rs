@@ -79,9 +79,20 @@ enum Entry {
     },
 }
 
+/// Heap size of `ArcInner<DeltaFrame>` (two atomic counts plus the frame,
+/// padded to the stricter alignment).
+const ARC_FRAME_HEAP: usize = {
+    let align = if align_of::<DeltaFrame>() > align_of::<usize>() {
+        align_of::<DeltaFrame>()
+    } else {
+        align_of::<usize>()
+    };
+    (size_of::<[usize; 2]>() + size_of::<DeltaFrame>()).next_multiple_of(align)
+};
+
 impl Entry {
     fn told(frame: DeltaFrame) -> Self {
-        let heap = frame_heap(&frame);
+        let heap = frame_heap(&frame).saturating_add(ARC_FRAME_HEAP);
         Entry::Told {
             frame: Arc::new(frame),
             heap,
@@ -644,8 +655,11 @@ impl RootRing {
                 .chain(self.entries.iter().map(Entry::root_after))
                 .collect(),
         };
+        if from == to {
+            return chain.contains(&from).then(Vec::new);
+        }
         let i = chain.iter().position(|r| *r == from)?;
-        let j = chain.iter().position(|r| *r == to)?;
+        let j = chain.iter().rposition(|r| *r == to)?;
         if i > j {
             return None; // backwards range: nothing was emitted from→to
         }

@@ -1340,3 +1340,421 @@ fn drain_does_not_absorb_indebted_path_when_new_hole_skips_debt_settlement() {
         "hook must fire once when debt settles after unrelated hole drains"
     );
 }
+
+/// PR #657 R2 P1 #1 (4/4): TOCTOU between `peek_record_debt` and
+/// `state_to_push()` in `WorkspaceRing::record` — if `drain` fills an open hole
+/// into `watch.debt` after `peek_record_debt`, `record` must re-check under
+/// `state_to_push()`, evaluate against `pre_commit`, attach effects, and clear
+/// debt before `follow_written` advances the baseline.
+#[test]
+fn r2_p1_1_record_rechecks_newly_surfaced_debt_under_state_lock() {
+    use wire_serve::seq::SeqSink as _;
+
+    let mut world = World::new(false);
+    let (root, seq) = numbered_review(&mut world);
+    let theirs = world.root.0.join(THEIRS);
+    // Overtake THEIRS with another outside edit (still `status: review`) so
+    // draining Hole 1 past LATE_WAITS records THEIRS in `watch.debt`.
+    let pre_door = format!("{}\nOvertaken outside.\n", card("review"));
+    std::fs::write(&theirs, &pre_door).unwrap();
+
+    // Door captures `pre_commit` while Hole 1 is still open and `has_debt` is false.
+    let cache = world.registry.domain_cache(&world.root.0);
+    let plane = DoorPlane::new(&world.registry, &world.root, &world.ring, &cache);
+    assert!(plane.needs_pre_commit());
+    plane.pre_commit(&[(THEIRS, pre_door.as_bytes())]);
+
+    // Door writes its own edit over THEIRS and prepares to commit.
+    let door_body = format!("{}\nDoor commit.\n", card("review"));
+    let before_root = world.ring.state().watch.root().unwrap().clone();
+    std::fs::write(&theirs, &door_body).unwrap();
+    let after_root = disk(&world);
+    let commit_seq = plane.allocate(&before_root, &after_root, &[]);
+    let frame = wire_serve::write::assemble_delta(
+        commit_seq,
+        before_root,
+        after_root,
+        Some(alice()),
+        None,
+        vec![wire::DeltaFile {
+            path: wire::Path(THEIRS.to_owned()),
+            change: wire::FileChange::Modified,
+            from_path: None,
+            file_rev_before: None,
+            file_rev_after: Some(wire::NodeRev(rev_on_disk(&world, THEIRS))),
+            nodes: Vec::new(),
+        }],
+    );
+
+    // Park `record()` AFTER `peek_record_debt` (while Hole 1 is still open so
+    // `peek_record_debt` saw zero debt) and BEFORE `state_to_push()`.
+    let (announce, announced) = std::sync::mpsc::channel();
+    let (resume, resumed) = std::sync::mpsc::channel();
+    *world.ring.pause_before_record_push.lock().unwrap() = Some((announce, resumed));
+
+    std::thread::scope(|scope| {
+        let door = scope.spawn(|| {
+            let mut memo = cache.lock().unwrap();
+            let _ = memo.root(&world.root).unwrap();
+            let publish = plane.prepare_commit_written(&mut memo, &[(THEIRS, &door_body)]);
+            drop(memo);
+            publish(&frame);
+        });
+        announced.recv_timeout(Duration::from_secs(10)).unwrap();
+        // While `record()` is parked, `drain` fills Hole 1 into `watch.debt`.
+        for _ in 0..=LATE_WAITS {
+            world.ring.drain(&world.root, None, false);
+        }
+        assert!(
+            world.ring.has_debt(),
+            "Hole 1 filled into watch.debt while record() was parked"
+        );
+        resume.send(()).unwrap();
+        door.join().unwrap();
+    });
+
+    assert!(
+        !world.ring.has_debt(),
+        "record() must settle and clear newly surfaced watch.debt before follow_written"
+    );
+    let frames = receive(&world, "R2 P1 #1 record re-check debt", &root, seq);
+    assert_eq!(
+        intents(&frames),
+        1,
+        "external armed hook for newly surfaced debt must fire once on record()"
+    );
+}
+
+/// PR #657 R2 P1 #2 (2/4): symmetric race in `drain_counted` / `watch::fill` —
+/// when `Late::mint` produces `unfed` while a concurrent door hands pre-commit
+/// bytes to `hole.handed` and commits over the path before `watch::fill`,
+/// `drain_counted` must re-check `hole.handed`/`hole.kept` under flock so the
+/// hook fires and no stale debt is stranded after `follow_written`.
+#[test]
+fn r2_p1_2_drain_unfed_rechecks_hole_handed_after_door_commits_mid_drain() {
+    let mut world = World::new(false);
+    let (root, seq) = numbered_review(&mut world);
+    let theirs = world.root.0.join(THEIRS);
+    let numbered = std::fs::read_to_string(&theirs).unwrap();
+
+    // Temporarily clear THEIRS on disk and advance `hole.waits` to `LATE_WAITS`
+    // so the next drain runs `Late::mint` with `unfed = {THEIRS}`.
+    std::fs::write(&theirs, "").unwrap();
+    for _ in 0..LATE_WAITS {
+        world.ring.drain(&world.root, None, false);
+    }
+    assert!(world.ring.has_untold(), "Hole 1 still open at LATE_WAITS");
+
+    let (announce, announced) = std::sync::mpsc::channel();
+    let (resume, resumed) = std::sync::mpsc::channel();
+    *world.ring.pause_before_hole_fill.lock().unwrap() = Some((announce, resumed));
+
+    let ring = Arc::clone(&world.ring);
+    let ws_root = world.root.clone();
+    std::thread::scope(|scope| {
+        let drainer = scope.spawn(move || ring.drain(&ws_root, None, false));
+        announced.recv_timeout(Duration::from_secs(10)).unwrap();
+        // Restore THEIRS's numbered bytes and run a real write door over THEIRS:
+        // it hands `numbered` to `hole.handed` and commits `owner: alice`.
+        std::fs::write(&theirs, &numbered).unwrap();
+        set_key(&world, THEIRS, "owner", "alice");
+        resume.send(()).unwrap();
+        drainer.join().unwrap();
+    });
+
+    assert!(
+        !world.ring.has_debt(),
+        "fill must not strand stale debt for a path already committed by a door"
+    );
+    let frames = receive(&world, "R2 P1 #2 drain unfed recheck handed", &root, seq);
+    assert_eq!(
+        intents(&frames),
+        1,
+        "drain must recover hole.handed pre-commit bytes under flock and fire the hook once"
+    );
+}
+
+/// PR #657 R2 P1 #3 (2/4): `StateGuard::drop` must publish `untold` and
+/// `has_debt` in one atomic `Release` store so lock-free readers
+/// (`needs_pre_commit` / `pre_commit`) never observe `(false, false)` across a
+/// hole-to-debt handoff.
+#[test]
+fn r2_p1_3_state_flags_never_observe_false_false_during_hole_to_debt_transition() {
+    use std::sync::atomic::AtomicBool;
+    use wire_serve::seq::SeqSink as _;
+
+    // World A has an open hole (untold=true, debt=false).
+    let mut world_hole = World::new(false);
+    let _ = numbered_review(&mut world_hole);
+    assert!(world_hole.ring.has_untold() && !world_hole.ring.has_debt());
+
+    // World B has pending debt (untold=false, debt=true).
+    let mut world_debt = World::new(false);
+    let _ = numbered_review(&mut world_debt);
+    std::fs::write(world_debt.root.0.join(THEIRS), "").unwrap();
+    for _ in 0..=LATE_WAITS {
+        world_debt.ring.drain(&world_debt.root, None, false);
+    }
+    assert!(!world_debt.ring.has_untold() && world_debt.ring.has_debt());
+
+    let mut debt_watch = {
+        let mut s = world_debt.ring.state();
+        std::mem::replace(&mut s.watch, WatchState::new(&world_debt.root))
+    };
+
+    let done = AtomicBool::new(false);
+    let saw_false_false = AtomicBool::new(false);
+    let cache = world_hole.registry.domain_cache(&world_hole.root.0);
+    let plane = DoorPlane::new(
+        &world_hole.registry,
+        &world_hole.root,
+        &world_hole.ring,
+        &cache,
+    );
+
+    std::thread::scope(|scope| {
+        let reader = scope.spawn(|| {
+            while !done.load(Ordering::Acquire) {
+                if !plane.needs_pre_commit() {
+                    saw_false_false.store(true, Ordering::Release);
+                    break;
+                }
+            }
+        });
+        let mut saved_hole;
+        for _ in 0..200_000 {
+            if saw_false_false.load(Ordering::Acquire) {
+                break;
+            }
+            // Transition (holes=1, debt=0) -> (holes=0, debt=1)
+            {
+                let mut state = world_hole.ring.state();
+                saved_hole = state.holes.pop_front();
+                std::mem::swap(&mut state.watch, &mut debt_watch);
+            }
+            // Transition (holes=0, debt=1) -> (holes=1, debt=0)
+            {
+                let mut state = world_hole.ring.state();
+                state.holes.push_back(saved_hole.take().unwrap());
+                std::mem::swap(&mut state.watch, &mut debt_watch);
+            }
+        }
+        done.store(true, Ordering::Release);
+        reader.join().unwrap();
+    });
+
+    assert!(
+        !saw_false_false.load(Ordering::Acquire),
+        "lock-free reader observed (untold=false, has_debt=false) during hole<->debt transition"
+    );
+}
+
+/// PR #657 R2 P1 #4 (1/4): pre-handover flushes (`flush_detect`,
+/// `flush_detect_prewalked`, `prepare_unvouchable_unquiesced`) must not
+/// early-return when `has_debt()` is true and `baseline_at_memo` is true.
+#[test]
+fn r2_p1_4_pre_handover_flushes_do_not_skip_pending_debt() {
+    for mode in [
+        "flush_detect",
+        "flush_detect_prewalked",
+        "prepare_unvouchable",
+    ] {
+        let mut world = World::new(false);
+        let (root, seq) = numbered_review(&mut world);
+        let theirs = world.root.0.join(THEIRS);
+        let numbered = std::fs::read_to_string(&theirs).unwrap();
+        std::fs::write(&theirs, "").unwrap();
+        for _ in 0..=LATE_WAITS {
+            world.ring.drain(&world.root, None, false);
+        }
+        assert!(world.ring.has_debt(), "{mode}: debt pending");
+        // Restore returning bytes so `baseline_at_memo` is true and debt can settle.
+        std::fs::write(&theirs, &numbered).unwrap();
+        read(&world);
+
+        // Hold `.meridian/write.lock` across the flush's initial unlocked
+        // `drain(..., false)` so it cannot emit the debt frame unlocked, then
+        // release the flock before `acquire_handover_write_lock` runs.
+        let (announce, announced) = std::sync::mpsc::channel();
+        let (resume, resumed) = std::sync::mpsc::channel();
+        *world.ring.pause_before_debt_absorb.lock().unwrap() = Some((announce, resumed));
+
+        let ws_root = world.root.clone();
+        let told = std::thread::scope(|scope| {
+            let blocker = scope.spawn(move || {
+                announced.recv_timeout(Duration::from_secs(10)).unwrap();
+                let flock = fs::WriteLock::acquire(&ws_root).unwrap();
+                resume.send(()).unwrap();
+                std::thread::sleep(DETECT_CADENCE + Duration::from_millis(100));
+                drop(flock);
+            });
+            let res = match mode {
+                "flush_detect" => world
+                    .ring
+                    .flush_detect(&world.root, &world.registry, Duration::from_secs(10))
+                    .unwrap(),
+                "flush_detect_prewalked" => world
+                    .ring
+                    .flush_detect_prewalked(&world.root, &world.registry, Duration::from_secs(10))
+                    .unwrap(),
+                "prepare_unvouchable" => world
+                    .ring
+                    .prepare_unvouchable_unquiesced(&world.root, &world.registry)
+                    .unwrap(),
+                _ => unreachable!(),
+            };
+            blocker.join().unwrap();
+            res
+        });
+
+        assert!(
+            told,
+            "{mode}: must settle pending debt under handover flock"
+        );
+        assert!(
+            !world.ring.has_debt(),
+            "{mode}: pending debt must be cleared before handover"
+        );
+        let frames = receive(&world, mode, &root, seq);
+        assert_eq!(
+            intents(&frames),
+            1,
+            "{mode}: debt hook must fire once before handover"
+        );
+    }
+}
+
+/// PR #657 R2 P1 #5a (3/4): `staged_matches_memo` must reject an off-lock
+/// staged `Step` if `watch.debt` or `watch.body_ver` changed (e.g., `drain`
+/// settled debt while `watch.root` stayed unchanged) so hooks never fire twice.
+#[test]
+fn r2_p1_5a_staged_matches_memo_rejects_stale_step_after_debt_settles() {
+    let mut world = World::new(false);
+    let _ = numbered_review(&mut world);
+    let theirs = world.root.0.join(THEIRS);
+    let numbered = std::fs::read_to_string(&theirs).unwrap();
+    std::fs::write(&theirs, "").unwrap();
+    for _ in 0..=LATE_WAITS {
+        world.ring.drain(&world.root, None, false);
+    }
+    assert!(world.ring.has_debt(), "THEIRS in watch.debt");
+
+    // Restore returning bytes and park `drain` right after `behind.read`
+    // (before it acquires flock and settles debt).
+    std::fs::write(&theirs, &numbered).unwrap();
+    let (announce, announced) = std::sync::mpsc::channel();
+    let (resume, resumed) = std::sync::mpsc::channel();
+    *world.ring.pause_before_debt_absorb.lock().unwrap() = Some((announce, resumed));
+
+    let ring = Arc::clone(&world.ring);
+    let ws_root = world.root.clone();
+    let cache = world.registry.domain_cache(&world.root.0);
+    std::thread::scope(|scope| {
+        let drainer = scope.spawn(move || ring.drain(&ws_root, None, false));
+        announced.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        // While `drain` is parked, another outside edit lands on THEIRS and is
+        // observed into `cache`. Build `step` against the STILL-indebted watch.
+        std::fs::write(&theirs, format!("{}\nLine 2.\n", card("review"))).unwrap();
+        read(&world);
+        let seen = memo_observation(&cache).unwrap();
+        let step = world.ring.state().watch.step(&seen).unwrap();
+        assert!(
+            world.ring.staged_matches_memo(&cache, &step).unwrap(),
+            "step matches before debt settles"
+        );
+
+        // Resume `drain`: it emits the debt frame (root -> root), clears
+        // `watch.debt[THEIRS]`, and absorbs `numbered` into `watcher` while
+        // `watch.root` stays unchanged.
+        resume.send(()).unwrap();
+        drainer.join().unwrap();
+
+        assert!(!world.ring.has_debt(), "drain settled debt");
+        assert!(
+            !world.ring.staged_matches_memo(&cache, &step).unwrap(),
+            "staged_matches_memo must reject stale step after watch.debt/body_ver changed"
+        );
+    });
+}
+
+/// PR #657 R2 P1 #5b (3/4): `settle_step` must not publish an off-lock staged
+/// frame when `watch.debt` / `watch.body_ver` changed during `stage`, or it
+/// drops/double-fires hooks relative to the updated baseline.
+#[test]
+fn r2_p1_5b_settle_step_does_not_publish_stale_staged_frame_after_debt_settles() {
+    let mut world = World::new(false);
+    arm_hook(&world);
+    // Start THEIRS at `status: review` (`v0`).
+    let theirs = world.root.0.join(THEIRS);
+    std::fs::write(&theirs, card("review")).unwrap();
+    world.fresh_ring();
+    let (root, seq) = world.ring.prime(&world.root, &world.registry).unwrap();
+
+    // Outside burst moves THEIRS `review (v0) -> todo (v1)` (0 intents).
+    let v1 = card("todo");
+    std::fs::write(&theirs, &v1).unwrap();
+    land_burst(&mut world);
+    world.put_at("notes/b.md", 0).unwrap();
+    // Clear THEIRS and drain past LATE_WAITS so `watch.debt[THEIRS] = v0 (review)`.
+    std::fs::write(&theirs, "").unwrap();
+    for _ in 0..=LATE_WAITS {
+        world.ring.drain(&world.root, None, false);
+    }
+    assert!(world.ring.has_debt(), "v0 (review) held in watch.debt");
+
+    // Restore `v1 (todo)` and park `drain` at `pause_before_debt_absorb`
+    // (evaluated `v0 review -> v1 todo` = 0 intents, so no flock needed).
+    std::fs::write(&theirs, &v1).unwrap();
+    let (d_announce, d_announced) = std::sync::mpsc::channel();
+    let (d_resume, d_resumed) = std::sync::mpsc::channel();
+    *world.ring.pause_before_debt_absorb.lock().unwrap() = Some((d_announce, d_resumed));
+
+    let ring = Arc::clone(&world.ring);
+    let ws_root = world.root.clone();
+    let cache = world.registry.domain_cache(&world.root.0);
+    std::thread::scope(|scope| {
+        let drainer = scope.spawn(move || ring.drain(&ws_root, None, false));
+        d_announced.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        // Outside edit moves THEIRS `todo (v1) -> review (v2)` (MUST fire 1 intent!).
+        let v2 = format!("{}\nBack to review.\n", card("review"));
+        std::fs::write(&theirs, &v2).unwrap();
+        read(&world);
+
+        // Start `settle` (holding `write.lock`) parked right after `stage`:
+        // `stage` saw `step.held = v0 (review) -> v2 (review)` => 0 intents!
+        let (s_announce, s_announced) = std::sync::mpsc::channel();
+        let (s_resume, s_resumed) = std::sync::mpsc::channel();
+        *world.ring.pause_after_settle_stage.lock().unwrap() = Some((s_announce, s_resumed));
+
+        let ring_s = Arc::clone(&world.ring);
+        let ws_s = world.root.clone();
+        let cache_s = Arc::clone(&cache);
+        let settler = scope.spawn(move || {
+            let _flock = fs::WriteLock::acquire(&ws_s).unwrap();
+            ring_s
+                .settle(&ws_s, &cache_s, None, None, &Bodies::new())
+                .unwrap()
+        });
+        s_announced.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        // Resume `drain` while `settle` holds `write.lock`: `drain` has 0
+        // effects (`needs_frame == false`), clears `watch.debt[THEIRS]`, and
+        // absorbs `v1 (todo)` into `watcher` (bumping `debt_epoch` & `body_ver`).
+        d_resume.send(()).unwrap();
+        drainer.join().unwrap();
+
+        s_resume.send(()).unwrap();
+        settler.join().unwrap();
+    });
+
+    // Drain any reserved hole so all frames land.
+    world.ring.cycle_now(&world.root, &world.registry).unwrap();
+    let frames = receive(&world, "R2 P1 #5b settle_step stale stage", &root, seq);
+    assert_eq!(
+        intents(&frames),
+        1,
+        "settle_step must reject stale staged frame (v0->v2 = 0 intents) and fire v1(todo)->v2(review)"
+    );
+}

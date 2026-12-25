@@ -100,6 +100,9 @@ pub struct WatchState {
     /// hooks (R1 rows 1 & 2): each holds the oldest unfed `before` body until
     /// settled by the next step, commit, or lagging read of that path.
     debt: BTreeMap<String, fs::PreparedBaseline>,
+    /// Monotonic counter bumped on every mutation to `debt` so off-lock staged
+    /// steps detect debt settlement/insertion even when `root` is unchanged.
+    debt_epoch: u64,
 }
 
 /// Superseded bodies a transition released. Drop it with no lock held: the
@@ -130,6 +133,8 @@ pub struct Step {
     held: fs::PreparedBaseline,
     /// The `WatchState` body version each moved path's `held` entry came from.
     held_ver: BTreeMap<String, u64>,
+    /// The `WatchState::debt_epoch` when this step was built/refreshed.
+    debt_epoch: u64,
     retention: Option<std::sync::Arc<dyn model::bytes::ByteRetention>>,
 }
 
@@ -177,6 +182,18 @@ impl Step {
         watch.root.as_ref() == Some(&self.root_before) && watch.rescopes == self.rescopes
     }
 
+    /// Does `watch` still stand where this step started with unchanged debt
+    /// and unchanged held body versions for every moved path (PR #657 R2 P1 #5)?
+    #[must_use]
+    pub fn still_matches(&self, watch: &WatchState) -> bool {
+        self.starts_at(watch)
+            && self.debt_epoch == watch.debt_epoch
+            && self
+                .held_ver
+                .iter()
+                .all(|(path, &ver)| watch.entry_ver(path) == ver)
+    }
+
     /// Is `other` the same change?
     #[must_use]
     pub fn is(&self, other: &Self) -> bool {
@@ -184,6 +201,8 @@ impl Step {
             && self.root_after == other.root_after
             && self.rescopes == other.rescopes
             && self.scope == other.scope
+            && self.debt_epoch == other.debt_epoch
+            && self.held_ver == other.held_ver
     }
 
     /// Does the step move at most `max_movers` files and `max_bytes` bytes,
@@ -312,6 +331,7 @@ impl WatchState {
             base_ver: _,
             body_ver,
             debt,
+            debt_epoch: _,
         } = self;
         let spine = unread
             .capacity()
@@ -359,6 +379,7 @@ impl WatchState {
             base_ver: 0,
             body_ver: BTreeMap::new(),
             debt: BTreeMap::new(),
+            debt_epoch: 0,
         }
     }
 
@@ -379,6 +400,7 @@ impl WatchState {
             base_ver: 0,
             body_ver: BTreeMap::new(),
             debt: BTreeMap::new(),
+            debt_epoch: 0,
         }
     }
 
@@ -512,14 +534,15 @@ impl WatchState {
             moved,
             held,
             held_ver,
+            debt_epoch: self.debt_epoch,
             retention: self.watcher.retention().cloned(),
         }
     }
 
-    /// Refresh a [`Step`]'s held bodies and versions from the current watch
-    /// state right before reserving it under `ring.state` (R9 row 11 / R1 row 4
-    /// fallback path, in case a concurrent drain rebased or absorbed while
-    /// `stage` ran off lock).
+    /// Refresh a [`Step`]'s held bodies, versions, and debt epoch from the
+    /// current watch state right before reserving it under `ring.state`
+    /// (R9 row 11 / R1 row 4 / R2 P1 #5 fallback path, in case a concurrent
+    /// drain rebased, settled debt, or absorbed while `stage` ran off lock).
     pub fn refresh_step(&self, step: &mut Step) {
         let before = step
             .moved
@@ -541,6 +564,7 @@ impl WatchState {
             .keys()
             .map(|path| (path.clone(), self.entry_ver(path)))
             .collect();
+        step.debt_epoch = self.debt_epoch;
     }
 
     /// Move the watch root over `step`. `after` are the bodies read for it;
@@ -674,6 +698,9 @@ impl WatchState {
             if let Some(body) = self.debt.remove(path) {
                 retired.push(body);
             }
+        }
+        if !retired.is_empty() {
+            self.debt_epoch = self.debt_epoch.wrapping_add(1);
         }
         Retired(retired)
     }
@@ -1037,6 +1064,14 @@ pub struct Minted {
     unfed: BTreeSet<String>,
 }
 
+impl Minted {
+    /// Modified paths whose `after` body was unseen and did not feed a hook.
+    #[must_use]
+    pub fn unfed(&self) -> &BTreeSet<String> {
+        &self.unfed
+    }
+}
+
 #[derive(Debug)]
 struct Payload {
     classified: Classified,
@@ -1054,6 +1089,14 @@ pub struct Since {
     /// Paths still at the step's own leaf as far as anyone told: whoever took
     /// the bytes off the disk is not told yet, or is about to put them back.
     standing: BTreeSet<String>,
+}
+
+impl Since {
+    /// Whether `since` holds a committed body for `path`.
+    #[must_use]
+    pub fn has_committed(&self, path: &str) -> bool {
+        self.committed.identity(path).is_some()
+    }
 }
 
 /// The sides of a step whose exact bytes are gone, and what stands in.
@@ -1251,7 +1294,8 @@ impl Late {
                     unseen.committed.insert(path.clone(), bytes);
                 }
                 None => {
-                    if step.moved[&path].before.is_some()
+                    if digest.is_none()
+                        && step.moved[&path].before.is_some()
                         && !cancelled
                         && step.held.identity(&path).is_some()
                     {
@@ -1393,8 +1437,11 @@ pub fn reserve(ring: &mut RootRing, watch: &mut WatchState, step: &Step) -> (u64
 /// the new `seq`.
 pub fn skip(ring: &mut RootRing, watch: &mut WatchState, step: &Step) -> (u64, Retired) {
     let mut retired = watch.take(step, fs::PreparedBaseline::default());
-    for (_, body) in std::mem::take(&mut watch.debt) {
-        retired.0.push(body);
+    if !watch.debt.is_empty() {
+        for (_, body) in std::mem::take(&mut watch.debt) {
+            retired.0.push(body);
+        }
+        watch.debt_epoch = watch.debt_epoch.wrapping_add(1);
     }
     let seq = ring.skip_unread();
     (seq, retired)
@@ -1431,11 +1478,14 @@ pub fn fill(
         for path in &unfed {
             if !later_steps.iter().any(|later| later.moves_path(path))
                 && !watch.debt.contains_key(path)
+                && watch.behind.contains_key(path)
+                && step.held_ver.get(path) == Some(&watch.entry_ver(path))
             {
                 let mut single = fs::PreparedBaseline::default();
                 single.share(&step.held, path);
                 if single.identity(path).is_some() {
                     watch.debt.insert(path.clone(), single);
+                    watch.debt_epoch = watch.debt_epoch.wrapping_add(1);
                 }
             }
         }
@@ -2097,6 +2147,80 @@ mod tests {
             Some(model::leaf_digest(v2)),
             "since must still surface Commit 1's body when Commit 2 lags"
         );
+    }
+
+    /// PR #657 R2 P1 #2 (2/4): `watch::fill` must not insert stale `watch.debt`
+    /// for a path whose body was already committed (`follow_written`) or
+    /// removed while the hole was minting off-lock.
+    #[test]
+    fn r2_p1_2_fill_does_not_record_stale_debt_after_commit_or_removal() {
+        for remove in [false, true] {
+            let (_dir, root) = scratch_root();
+            let a_path = root.0.join("a.md");
+            let v0 = b"# A\n\nv0\n";
+            let v1 = b"# A\n\nv1\n";
+            let v2 = b"# A\n\nv2\n";
+            std::fs::write(&a_path, v0).unwrap();
+
+            let mut ring = RootRing::new();
+            let mut watch = WatchState::new(&root);
+            reconcile(&root, &mut ring, &mut watch).unwrap();
+            let scope = watch.scope().unwrap().clone();
+
+            // Reserve Step 1 (`v0 -> v1`).
+            let seen1 = Observation {
+                root: Root("b3:1".into()),
+                leaves: BTreeMap::from([("a.md".into(), model::leaf_digest(v1))]),
+                scope: scope.clone(),
+            };
+            let step1 = watch.step(&seen1).unwrap();
+            let (seq, retired) = reserve(&mut ring, &mut watch, &step1);
+            drop(retired);
+
+            // Mint Step 1 while `a.md` is overtaken on disk and BEFORE the door
+            // commits/removes, producing `unfed = {"a.md"}`.
+            std::fs::write(&a_path, b"# A\n\novertaken\n").unwrap();
+            let late = Late::read(&root, &step1, &Bodies::new(), None);
+            let since_before_door = watch.since(&step1, &[], None);
+            let minted = late.mint(&root, &step1, &since_before_door);
+            assert!(
+                minted.unfed.contains("a.md"),
+                "precondition: minted marks a.md unfed"
+            );
+
+            // Before `fill` acquires `ring.state`, a door commits or removes `a.md`.
+            if remove {
+                let _ = std::fs::remove_file(&a_path);
+                let retired = watch.follow_written(
+                    &root,
+                    BTreeMap::from([("a.md".into(), None)]),
+                    fs::PreparedBaseline::default(),
+                    &scope,
+                    &Root("b3:2".into()),
+                );
+                drop(retired);
+            } else {
+                let prepared_v2 = prepare_bodies(&root, None, vec![("a.md".into(), v2.to_vec())]);
+                let retired = watch.follow_written(
+                    &root,
+                    BTreeMap::from([("a.md".into(), Some(model::leaf_digest(v2)))]),
+                    prepared_v2,
+                    &scope,
+                    &Root("b3:2".into()),
+                );
+                drop(retired);
+            }
+
+            let new_ver = watch.bump_ver();
+            let (told, retired) = fill(&mut ring, &mut watch, seq, &step1, minted, new_ver, &[]);
+            drop(retired);
+            assert!(told, "ring.fill succeeded");
+            assert!(
+                !watch.has_debt(),
+                "watch::fill must not record stale debt after door {} (remove={remove})",
+                if remove { "removal" } else { "commit" }
+            );
+        }
     }
 
     /// R1 row 3 & R9 row 5: a commit that restores the old digest `v0`,
