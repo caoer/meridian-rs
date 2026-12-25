@@ -1504,6 +1504,7 @@ pub(crate) fn apply_pending_if_no_losses_and_lock_memo<'a>(
 
 const MAX_UNLOCKED_APPLY_ATTEMPTS: usize = 4;
 
+#[allow(clippy::too_many_lines)]
 fn apply_pending_and_lock_inner<'a>(
     workspace: &Path,
     cache: &'a Mutex<fs::DomainCache>,

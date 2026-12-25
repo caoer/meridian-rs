@@ -897,9 +897,8 @@ fn r1_p1_5_flush_detect_refuses_busy_when_locked_probe_is_unvouched() {
     let reg_bg = Arc::clone(&registry);
     let ring_bg = Arc::clone(&ring);
     let ws_bg = ws_root.clone();
-    let handle = std::thread::spawn(move || {
-        ring_bg.flush_detect(&ws_bg, &reg_bg, Duration::from_secs(3))
-    });
+    let handle =
+        std::thread::spawn(move || ring_bg.flush_detect(&ws_bg, &reg_bg, Duration::from_secs(3)));
 
     // Wait until pre-flock `door_observation_vouched` has folded `b.md` into `cache`.
     let wait_obs = Instant::now() + Duration::from_secs(5);

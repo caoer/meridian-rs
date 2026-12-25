@@ -712,9 +712,18 @@ impl WorkspaceRing {
         Ok(Some((step, minted)))
     }
 
-    /// Outcome of [`WorkspaceRing::prepare_unvouchable_unquiesced`]: distinguishes
-    /// an unprimed ring (no walk ran; must not enter `prepared.prewalked`) from
-    /// a primed ring that ran its pre-quiesce floor walk and reconcile.
+    /// Pre-quiesce floor walk and reconcile for an unvouchable subscribed
+    /// workspace (`docs/wire-contract.md` §A.3): runs OUTSIDE `quiesce` so
+    /// callers keep serving across the full floor sweep, stages movers
+    /// unlocked before acquiring `.meridian/write.lock`, and verifies baseline
+    /// convergence so the subsequent quiesced [`Self::flush_detect_prewalked`]
+    /// settles in memory without walking disk again.
+    ///
+    /// Returns [`UnquiescedPrep::Unprimed`] when `watch.root().is_none()` (no
+    /// walk ran; caller must not add the workspace to `prepared.prewalked`).
+    ///
+    /// # Errors
+    /// Observation, flock wait, non-convergence, or classification failure.
     pub(crate) fn prepare_unvouchable_unquiesced(
         &self,
         ws_root: &fs::WorkspaceRoot,
@@ -1564,9 +1573,7 @@ impl WorkspaceRing {
     ) -> Result<bool, Box<ErrorBody>> {
         let told = self.drain_inner(ws_root, ready, flocked, None, Some(deadline));
         if Instant::now() >= deadline && self.has_untold() {
-            return Err(Self::busy_err(
-                "pre-handover hole drain exceeded deadline",
-            ));
+            return Err(Self::busy_err("pre-handover hole drain exceeded deadline"));
         }
         Ok(told)
     }
@@ -1581,6 +1588,7 @@ impl WorkspaceRing {
         self.drain_inner(ws_root, ready, flocked, waited, None)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn drain_inner(
         &self,
         ws_root: &fs::WorkspaceRoot,
