@@ -162,6 +162,8 @@ struct DocView<'a> {
     raw: &'a str,
     sections: Vec<SecX>,
     blocks: Vec<BlockX>,
+    /// the document's body as one section view (wire-contract §2.1, `[]`)
+    whole: SecX,
     fm: Vec<FmKeyX>,
     has_fm: bool,
     /// insertion offset for a new key: the closing "---" line start
@@ -229,10 +231,28 @@ impl<'a> DocView<'a> {
         let mut blocks = Vec::new();
         collect_blocks(&doc.root, raw, &mut blocks);
         let (fm_keys, has_fm, fm_end) = fm_index(raw);
+        let body_start = if has_fm {
+            raw[fm_end..]
+                .find('\n')
+                .map_or(raw.len(), |nl| fm_end + nl + 1)
+        } else {
+            0
+        };
+        let whole = SecX {
+            n: String::new(),
+            hpath: Vec::new(),
+            occ: Vec::new(),
+            title: Arc::from("the document"),
+            start: body_start,
+            end: raw.len(),
+            start_line: 1,
+            rev: rev8(raw.as_bytes()),
+        };
         DocView {
             raw,
             sections,
             blocks,
+            whole,
             fm: fm_keys,
             has_fm,
             fm_end,
@@ -257,6 +277,10 @@ impl<'a> DocView<'a> {
     /// bare-title shorthand carries no occurrence: a lone segment with `n` set
     /// matches only as a full depth-1 chain — anything else falls closed.
     fn resolve_section(&self, hpath: &[Seg]) -> Result<&SecX, BodyError> {
+        // Zero segments are the document: its body, past the frontmatter.
+        if hpath.is_empty() {
+            return Ok(&self.whole);
+        }
         let bare = match hpath {
             [only] if only.n.is_none() => Some(only.h.as_str()),
             _ => None,
@@ -1234,8 +1258,21 @@ fn plan_anchored(
             context: vec![("section".to_string(), section.to_string())],
         });
     }
-    let content = &view.raw.as_bytes()[sec.start..sec.end];
-    let starts = find_anchors(content, sec.start, &e.find, e.all, section)?;
+    let raw = view.raw.as_bytes();
+    let starts = find_anchors(&raw[sec.start..sec.end], sec.start, &e.find, e.all, section)
+        .or_else(|miss| {
+            // A find that takes in the section's own heading line renames it
+            // (wire-contract § A.3); only a section target has that line.
+            if miss.code != "E_NO_MATCH" || e.all || sec.hpath.is_empty() || sec.n.starts_with('^')
+            {
+                return Err(miss);
+            }
+            let heading = view.raw[..sec.start]
+                .trim_end_matches(['\n', '\r'])
+                .rfind('\n')
+                .map_or(0, |nl| nl + 1);
+            find_anchors(&raw[heading..sec.end], heading, &e.find, false, section).map_err(|_| miss)
+        })?;
 
     if e.rev.is_empty() {
         if e.all {

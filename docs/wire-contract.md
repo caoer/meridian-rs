@@ -1938,6 +1938,36 @@ guarded put):**
   (no-partial-load) — vanished-path reader behavior is priced on the run-plane
   lane, not changed here.
 
+**The document target and the heading line — `match`, `append`, `create`:**
+
+- **`match` with `hpath: []`** searches the document's body: every byte after the
+  frontmatter block, text above the first heading and the headings themselves
+  included. A document with no headings has no other target. One occurrence is
+  replaced; none, or more than one, refuses `bad_request`. Frontmatter is the
+  property edits' and is never searched. `rev` is the document's token
+  (`file_rev`). `all: true` refuses: a whole-document sweep has no section to
+  hold it.
+- **`append` with `hpath: []`** lands at the end of a document that has no
+  headings. Where headings exist it refuses: the end of the file belongs to the
+  last section, so the caller names that section or creates one.
+- **A `match` whose `old` takes in its own section's heading line** renames the
+  heading. The heading line is the parent's content, so the edit lowers onto the
+  parent (the document for a top-level heading) under the parent's rev, once the
+  caller's `rev` has matched the section's own; the armed fact names the parent.
+  It applies when `old` occurs nowhere in the section's content and once in the
+  section as a whole; text that is in the content once is replaced there.
+- **A rename keeps the sections below it.** A replace that touches a heading
+  line and leaves a heading of the same level in its place lowers to
+  `put{at:"content"}` on its target, so the sections whose address carries the
+  old name are inside the edited region and `containment_lost` does not judge
+  them. A replace that removes the heading or changes its level is judged as any
+  other edit.
+- **`create` drops a first body line that repeats the title** (a heading of any
+  level, same text): the caller repeating the address, as in `replace_section`.
+- **A table row appended to a trailing table joins it flush**, as a list item
+  joins a trailing list. A payload that opens a table of its own (its second
+  line is a delimiter row) keeps the blank line.
+
 **The `replace_section` containment law:**
 
 - **The invariant:** after `replace_section(target)`, every byte outside the
