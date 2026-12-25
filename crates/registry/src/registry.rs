@@ -243,53 +243,90 @@ struct SqlHandle {
 #[cfg(unix)]
 type MemoRootEntry = (Arc<Mutex<fs::DomainCache>>, Option<(u64, u64)>);
 
+/// Terminal outcome of an in-flight [`Registry::sql_store`] open.
+#[derive(Debug, Default)]
+enum FlightOutcome {
+    #[default]
+    Pending,
+    Succeeded,
+    Cancelled {
+        unregistered: bool,
+    },
+    Failed(String),
+}
+
 /// Per-workspace singleflight for [`Registry::sql_store`]: allows
 /// [`view::store::SqlStore::open_limited`] to run outside the global
 /// `sql_stores` mutex while coalescing concurrent callers on the same workspace
 /// and keeping handover close / unregister serialized with any open in flight.
 #[derive(Debug, Default)]
 struct SqlOpenFlight {
-    done: Mutex<bool>,
+    outcome: Mutex<FlightOutcome>,
     cv: Condvar,
     cancelled: AtomicBool,
+    unregistered: AtomicBool,
 }
 
 impl SqlOpenFlight {
     fn wait(&self) {
-        let mut done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
-        while !*done {
-            done = self.cv.wait(done).unwrap_or_else(PoisonError::into_inner);
+        let mut outcome = self.outcome.lock().unwrap_or_else(PoisonError::into_inner);
+        while matches!(*outcome, FlightOutcome::Pending) {
+            outcome = self
+                .cv
+                .wait(outcome)
+                .unwrap_or_else(PoisonError::into_inner);
         }
     }
 
+    fn wait_for_caller(&self) -> io::Result<FlightOutcome> {
+        let mut outcome = self.outcome.lock().unwrap_or_else(PoisonError::into_inner);
+        while matches!(*outcome, FlightOutcome::Pending) {
+            fs::caller::check()?;
+            let (guard, _) = self
+                .cv
+                .wait_timeout(outcome, Duration::from_millis(25))
+                .unwrap_or_else(PoisonError::into_inner);
+            outcome = guard;
+        }
+        Ok(match &*outcome {
+            FlightOutcome::Pending => unreachable!("loop exited while pending"),
+            FlightOutcome::Succeeded => FlightOutcome::Succeeded,
+            FlightOutcome::Cancelled { unregistered } => FlightOutcome::Cancelled {
+                unregistered: *unregistered,
+            },
+            FlightOutcome::Failed(msg) => FlightOutcome::Failed(msg.clone()),
+        })
+    }
+
     fn wait_until(&self, deadline: Instant) -> bool {
-        let mut done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
-        while !*done {
+        let mut outcome = self.outcome.lock().unwrap_or_else(PoisonError::into_inner);
+        while matches!(*outcome, FlightOutcome::Pending) {
             let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
                 return false;
             };
             let (guard, _) = self
                 .cv
-                .wait_timeout(done, rem)
+                .wait_timeout(outcome, rem)
                 .unwrap_or_else(PoisonError::into_inner);
-            done = guard;
+            outcome = guard;
         }
         true
     }
 
-    fn mark_done(&self) {
-        let mut done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
-        *done = true;
+    fn finish(&self, result: FlightOutcome) {
+        let mut outcome = self.outcome.lock().unwrap_or_else(PoisonError::into_inner);
+        *outcome = result;
         self.cv.notify_all();
     }
 }
 
 /// Drop guard that clears an in-flight `sql_opening` slot and wakes waiters if
-/// `SqlStore::open_limited` returns `Err` or unwinds.
+/// `SqlStore::open_limited` returns `Err`, cancels, or unwinds.
 struct FinishSqlOpen<'a> {
     sql_opening: &'a Mutex<HashMap<PathBuf, Arc<SqlOpenFlight>>>,
     workspace: PathBuf,
     flight: Arc<SqlOpenFlight>,
+    outcome: Option<FlightOutcome>,
     finished: bool,
 }
 
@@ -310,7 +347,11 @@ impl Drop for FinishSqlOpen<'_> {
                 opening.remove(&self.workspace);
             }
         }
-        self.flight.mark_done();
+        let outcome = self
+            .outcome
+            .take()
+            .unwrap_or_else(|| FlightOutcome::Failed("sql store open aborted".to_owned()));
+        self.flight.finish(outcome);
     }
 }
 
@@ -3337,7 +3378,7 @@ impl Registry {
                 all_clean = false;
                 continue;
             };
-            if (guard.is_clean_for_close() && guard.has_persisted_body_text_rg())
+            if (guard.is_clean_for_close() && !guard.needs_body_text_rg_persist())
                 || guard.checkpoint_failed()
             {
                 continue;
@@ -3362,7 +3403,9 @@ impl Registry {
                     continue;
                 }
             }
-            if guard.is_clean_for_close() || guard.checkpoint_failed() {
+            if (guard.is_clean_for_close() && !guard.needs_body_text_rg_persist())
+                || guard.checkpoint_failed()
+            {
                 continue;
             }
             let _pause = guard.pause_snapshot_reader();
@@ -4871,6 +4914,7 @@ impl Registry {
     ///
     /// # Errors
     /// The file cannot be opened or initialised ([`view::store::SqlStore::open`]).
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn sql_store(
         &self,
         workspace: &Path,
@@ -4906,9 +4950,28 @@ impl Registry {
                     drop(opening);
                     drop(stores);
                     let wait_span = timing::op::phase("sql.store.open_wait");
-                    wait_flight.wait();
+                    let wait_outcome =
+                        wait_flight.wait_for_caller().map_err(view::ViewError::Io)?;
                     wait_span.stop();
-                    continue;
+                    match wait_outcome {
+                        FlightOutcome::Succeeded => continue,
+                        FlightOutcome::Cancelled { unregistered: true } => {
+                            return Err(view::ViewError::Io(io::Error::new(
+                                io::ErrorKind::Interrupted,
+                                "sql store open cancelled: workspace unregistered",
+                            )));
+                        }
+                        FlightOutcome::Cancelled {
+                            unregistered: false,
+                        } => {
+                            fs::caller::check().map_err(view::ViewError::Io)?;
+                            continue;
+                        }
+                        FlightOutcome::Failed(msg) => {
+                            return Err(view::ViewError::Io(io::Error::other(msg)));
+                        }
+                        FlightOutcome::Pending => unreachable!("wait_for_caller returned pending"),
+                    }
                 }
                 if let Some(budget) = budget {
                     // Close LRU idle caches under `sql_stores` before spawning
@@ -4925,6 +4988,7 @@ impl Registry {
                 sql_opening: &self.sql_opening,
                 workspace: workspace.to_path_buf(),
                 flight: Arc::clone(&flight),
+                outcome: None,
                 finished: false,
             };
 
@@ -4933,19 +4997,29 @@ impl Registry {
 
             let open_span = timing::op::phase("sql.store.open");
             let drawer = cache::drawer_dir(&self.cache_root, workspace);
-            let mut store = view::store::SqlStore::open_limited(
-                &drawer.join(view::store::SQL_CACHE_FILENAME),
-                budget.map(|budget| budget.cache_limit),
-            )?;
-            let high_water = self.sql_synced_seq(workspace);
-            if high_water > 0 && store.pin().ok().flatten().is_some() {
-                store.record_synced_seq(high_water);
-            }
-            let snapshots = store.snapshot_reader()?;
+            let opened = (|| {
+                let mut store = view::store::SqlStore::open_limited(
+                    &drawer.join(view::store::SQL_CACHE_FILENAME),
+                    budget.map(|budget| budget.cache_limit),
+                )?;
+                let high_water = self.sql_synced_seq(workspace);
+                if high_water > 0 && store.pin().ok().flatten().is_some() {
+                    store.record_synced_seq(high_water);
+                }
+                let snapshots = store.snapshot_reader()?;
+                Ok::<_, view::ViewError>((store, snapshots))
+            })();
             open_span.stop();
+            let (store, snapshots) = match opened {
+                Ok(pair) => pair,
+                Err(err) => {
+                    finish_guard.outcome = Some(FlightOutcome::Failed(err.to_string()));
+                    return Err(err);
+                }
+            };
 
-            let store = Arc::new(Mutex::new(store));
-            {
+            let mut pending = Some((snapshots, Arc::new(Mutex::new(store))));
+            let published = {
                 let mut stores = self
                     .sql_stores
                     .lock()
@@ -4954,7 +5028,10 @@ impl Registry {
                     .sql_opening
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
-                if !flight.cancelled.load(Ordering::Acquire) {
+                if flight.cancelled.load(Ordering::Acquire) {
+                    None
+                } else {
+                    let (snapshots, store) = pending.take().expect("pending handle present");
                     stores.insert(
                         workspace.to_path_buf(),
                         SqlHandle {
@@ -4963,17 +5040,35 @@ impl Registry {
                             used: tick,
                         },
                     );
+                    if opening
+                        .get(workspace)
+                        .is_some_and(|cur| Arc::ptr_eq(cur, &flight))
+                    {
+                        opening.remove(workspace);
+                    }
+                    finish_guard.finished = true;
+                    Some(store)
                 }
-                if opening
-                    .get(workspace)
-                    .is_some_and(|cur| Arc::ptr_eq(cur, &flight))
-                {
-                    opening.remove(workspace);
-                }
-                finish_guard.finished = true;
+            };
+            if let Some(store) = published {
+                flight.finish(FlightOutcome::Succeeded);
+                return Ok(store);
             }
-            flight.mark_done();
-            return Ok(store);
+            // Cancelled while opening (evict/reap/unregister): drop DuckDB
+            // handles BEFORE removing `flight` from `sql_opening` and waking
+            // waiters / `unregister`, so no second in-process instance can
+            // ATTACH the file and `unregister` never races a live handle.
+            let unregistered = flight.unregistered.load(Ordering::Acquire);
+            drop(pending);
+            finish_guard.outcome = Some(FlightOutcome::Cancelled { unregistered });
+            drop(finish_guard);
+            if unregistered {
+                return Err(view::ViewError::Io(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "sql store open cancelled: workspace unregistered",
+                )));
+            }
+            fs::caller::check().map_err(view::ViewError::Io)?;
         }
     }
 
@@ -8313,6 +8408,7 @@ impl Registry {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             let flight = opening.get(&key).map(|f| {
+                f.unregistered.store(true, Ordering::Release);
                 f.cancelled.store(true, Ordering::Release);
                 Arc::clone(f)
             });
@@ -16123,6 +16219,166 @@ mod engine_tests {
         assert!(
             reg.snapshot_sample(&ws, "b3c:v1").is_none(),
             "evict must clear snapshot_samples for evicted workspaces"
+        );
+    }
+
+    /// PR #674 R1 P1 #1: when `unregister` cancels an in-flight `sql_store`
+    /// open, the leader must drop its `SqlStore` before waking `unregister`
+    /// and return `Err` without leaking an untracked live handle.
+    #[test]
+    fn cancelled_sql_store_open_on_unregister_drops_handle_and_errors_without_leak() {
+        let home = tempfile::tempdir().unwrap();
+        let cache = home.path().join("cache");
+        fs::create_dir_all(&cache).unwrap();
+        let ws_dir = tempfile::tempdir().unwrap();
+        fs::write(ws_dir.path().join("a.md"), "# A\n").unwrap();
+        let ws = workspace::canonicalize(ws_dir.path()).unwrap();
+
+        let reg = Arc::new(Registry::new(
+            crate::state::StateStore::new(home.path().join("state.json")),
+            cache,
+            Vec::new(),
+        ));
+        reg.register(&ws);
+
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *reg.pause_in_sql_open.lock().unwrap() = Some((ws.clone(), arrived_tx, release_rx));
+
+        let reg_open = Arc::clone(&reg);
+        let ws_open = ws.clone();
+        let opener = std::thread::spawn(move || reg_open.sql_store(&ws_open));
+
+        arrived_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("opener must park in sql_store");
+
+        let reg_unreg = Arc::clone(&reg);
+        let ws_unreg = ws.clone();
+        let unreg = std::thread::spawn(move || reg_unreg.unregister(&ws_unreg));
+
+        // Wait until `unregister` has marked the in-flight open cancelled.
+        let wait_cancel = Instant::now() + Duration::from_secs(5);
+        while !reg
+            .sql_opening
+            .lock()
+            .unwrap()
+            .get(&ws)
+            .is_some_and(|f| f.cancelled.load(Ordering::Acquire))
+        {
+            assert!(
+                Instant::now() < wait_cancel,
+                "unregister must cancel in-flight sql open"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        release_tx.send(()).unwrap();
+
+        let open_res = opener.join().unwrap();
+        assert!(
+            open_res.is_err(),
+            "cancelled unregister open must return Err, not leak an untracked store"
+        );
+        assert!(unreg.join().unwrap());
+        assert!(reg.open_sql_workspaces().is_empty());
+    }
+
+    /// PR #674 R1 P1 #5: a waiter parked on an in-flight `SqlOpenFlight` must
+    /// honor `fs::caller::watch` departure/deadline instead of hanging on an
+    /// unbounded `cv.wait()`.
+    #[test]
+    fn sql_store_waiter_honors_caller_departure_and_does_not_hang() {
+        let home = tempfile::tempdir().unwrap();
+        let cache = home.path().join("cache");
+        fs::create_dir_all(&cache).unwrap();
+        let ws_dir = tempfile::tempdir().unwrap();
+        fs::write(ws_dir.path().join("a.md"), "# A\n").unwrap();
+        let ws = workspace::canonicalize(ws_dir.path()).unwrap();
+
+        let reg = Arc::new(Registry::new(
+            crate::state::StateStore::new(home.path().join("state.json")),
+            cache,
+            Vec::new(),
+        ));
+        reg.register(&ws);
+
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *reg.pause_in_sql_open.lock().unwrap() = Some((ws.clone(), arrived_tx, release_rx));
+
+        let reg_leader = Arc::clone(&reg);
+        let ws_leader = ws.clone();
+        let leader = std::thread::spawn(move || reg_leader.sql_store(&ws_leader));
+
+        arrived_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("leader parked in sql_store");
+
+        let deadline = Instant::now() + Duration::from_millis(80);
+        let waiter_err = {
+            let _watch = ::fs::caller::watch(move || {
+                (Instant::now() >= deadline).then_some(::fs::caller::Gone::Left)
+            });
+            reg.sql_store(&ws)
+                .expect_err("waiter must return Err once caller departs")
+        };
+        assert!(
+            matches!(waiter_err, view::ViewError::Io(_)),
+            "expected Io departure error, got {waiter_err:?}"
+        );
+
+        release_tx.send(()).unwrap();
+        assert!(leader.join().unwrap().is_ok());
+    }
+
+    /// PR #674 R1 P1 #3: `checkpoint_dirty_sql_stores_unquiesced` must persist
+    /// `hist.body_text_rg` on a clean pre-upgrade v18 store (not skip it at
+    /// the post-recovery `is_clean_for_close()` check).
+    #[test]
+    fn checkpoint_dirty_sql_stores_unquiesced_persists_body_text_rg_on_clean_pre_upgrade_store() {
+        let home = tempfile::tempdir().unwrap();
+        let cache = home.path().join("cache");
+        fs::create_dir_all(&cache).unwrap();
+        let ws_dir = tempfile::tempdir().unwrap();
+        fs::write(ws_dir.path().join("a.md"), "# A\n").unwrap();
+        let ws = workspace::canonicalize(ws_dir.path()).unwrap();
+
+        let reg = Registry::new(
+            crate::state::StateStore::new(home.path().join("state.json")),
+            cache.clone(),
+            Vec::new(),
+        );
+        reg.register(&ws);
+
+        // Seed a clean v18 cache file, then drop `hist.body_text_rg` to
+        // simulate a pre-upgrade v18 file.
+        {
+            let store = reg.sql_store(&ws).unwrap();
+            let mut guard = store.lock().unwrap();
+            guard.checkpoint().unwrap();
+        }
+        assert!(reg.close_sql_stores());
+        let db_path = cache::drawer_dir(&cache, &ws).join(view::store::SQL_CACHE_FILENAME);
+        {
+            let raw = view::duckdb::Connection::open(&db_path).unwrap();
+            raw.execute_batch("DROP TABLE hist.body_text_rg; CHECKPOINT;")
+                .unwrap();
+        }
+
+        // Reopen: clean file, `needs_body_text_rg_persist() == true`.
+        let store = reg.sql_store(&ws).unwrap();
+        {
+            let guard = store.lock().unwrap();
+            assert!(guard.is_clean_for_close());
+            assert!(guard.needs_body_text_rg_persist());
+        }
+        drop(store);
+
+        assert!(reg.checkpoint_dirty_sql_stores_unquiesced(Duration::from_secs(5)));
+        let store = reg.sql_store(&ws).unwrap();
+        assert!(
+            !store.lock().unwrap().needs_body_text_rg_persist(),
+            "pre-handover checkpoint must persist hist.body_text_rg on clean pre-upgrade store"
         );
     }
 }
