@@ -268,12 +268,12 @@ fn guarded_files_are_read_before_the_hold_and_again_only_when_they_moved() {
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
         loop {
             let wm = fs::guarded_watermark(&root);
-            let mut memo = cache.lock().unwrap();
+            let memo = cache.lock().unwrap();
             let ready = ["area/second.md", "area/sibling.md"].iter().all(|rel| {
                 let p = std::path::Path::new(rel);
                 fs::read_guarded_leaf(&root, p, wm).is_ok_and(|read| {
                     std::fs::symlink_metadata(root.0.join(p))
-                        .is_ok_and(|meta| memo.trusts_guarded_read(&root, &read, &meta))
+                        .is_ok_and(|meta| memo.trusts_guarded_read(&read, &meta))
                 })
             });
             if ready || std::time::Instant::now() >= deadline {
