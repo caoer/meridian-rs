@@ -170,6 +170,18 @@ impl ApplyRequest<'_> {
 /// the plane stays free of the wire graph; the one production implementor is
 /// the registry's ring sink.
 pub trait DeltaSink: std::fmt::Debug {
+    /// Resolve and warm the host's ring/memo pair BEFORE acquiring
+    /// `.meridian/write.lock`, so [`Self::opening`] under the flock never
+    /// leads a cold entry or walks the corpus. Default is a no-op for sinks
+    /// that hold no resident memo.
+    ///
+    /// # Errors
+    /// [`io::ErrorKind::WouldBlock`] when the host's memo stayed held or its
+    /// cold entry was still running past the budget. Nothing has landed.
+    fn prepare(&self, _root: &fs::WorkspaceRoot) -> io::Result<()> {
+        Ok(())
+    }
+
     /// The workspace root a batch is about to advance from, observed under
     /// the caller's workspace flock before any byte lands — where the host
     /// also tells an external change still pending against its watcher, ahead
@@ -1396,6 +1408,11 @@ pub fn apply_under(
         }
     };
 
+    // 7a. Resolve and warm the sink's ring/memo pair BEFORE acquiring the
+    // workspace write flock so nothing under `write.lock` leads a cold entry
+    // or walks the corpus.
+    prepare_delta_sink(root, req)?;
+
     // 7b. The delta-mint bracket (§ A.8 run-delta ruling), only when the
     // host armed a sink: the commit and its frame mint hold the workspace
     // WRITE flock — the detector's and the wire choke-point's own
@@ -1522,6 +1539,23 @@ fn acquire_write_flock(root: &fs::WorkspaceRoot) -> Result<fs::WriteLock, ExecEr
             }
         }
     }
+}
+
+/// Resolve and warm the armed sink's ring/memo pair BEFORE acquiring
+/// `.meridian/write.lock`. A no-op when no sink is armed.
+fn prepare_delta_sink(root: &fs::WorkspaceRoot, req: &ApplyRequest<'_>) -> Result<(), ExecError> {
+    let Some(sink) = req.delta else {
+        return Ok(());
+    };
+    sink.prepare(root).map_err(|e| {
+        if e.kind() == io::ErrorKind::WouldBlock {
+            ExecError::WorkspaceBusy
+        } else {
+            ExecError::Io {
+                reason: format!("pre-commit sink prepare: {e}"),
+            }
+        }
+    })
 }
 
 /// The frame mint's pre-commit facts (step 7b): the receipt file's before

@@ -1008,6 +1008,10 @@ impl std::fmt::Debug for BeforeOverlay<'_> {
 }
 
 impl run::executor::DeltaSink for BeforeOverlay<'_> {
+    fn prepare(&self, root: &fs::WorkspaceRoot) -> std::io::Result<()> {
+        self.sink.prepare(root)
+    }
+
     fn opening(
         &self,
         root: &fs::WorkspaceRoot,
@@ -1423,7 +1427,7 @@ fn settle_after_single_outside_edit_does_not_enumerate_corpus() {
         // Write door calls WorkspaceRing::settle under flock.
         let before = ring.settle_leaves_touched.load(Ordering::SeqCst);
         let settled_root = ring
-            .settle(&root, &cache, None, None, &Bodies::new())
+            .settle(&root, &cache, None, None, &Bodies::new(), true)
             .unwrap();
         let touched = ring.settle_leaves_touched.load(Ordering::SeqCst) - before;
         let frames = ring.frames_after(0);
@@ -1489,7 +1493,7 @@ fn settle_moved_matches_full_diff_for_adds_edits_removes_echo_and_rescope() {
         }
         world
             .ring
-            .settle(&world.root, &cache, None, None, &Bodies::new())
+            .settle(&world.root, &cache, None, None, &Bodies::new(), true)
             .unwrap();
 
         // 2. Domain config narrowing (drops drafts/*) settled via door.
@@ -1508,7 +1512,7 @@ fn settle_moved_matches_full_diff_for_adds_edits_removes_echo_and_rescope() {
         }
         world
             .ring
-            .settle(&world.root, &cache, None, None, &Bodies::new())
+            .settle(&world.root, &cache, None, None, &Bodies::new(), true)
             .unwrap();
 
         // 3. Door commit after settle.

@@ -520,6 +520,9 @@ enum Undrained {
     Background,
     /// A query holds a sql cache open.
     SqlCache,
+    /// A sql cache became dirty (uncheckpointed writes / non-empty WAL) before
+    /// quiesced close and must be checkpointed outside `quiesce`.
+    SqlCacheDirty,
     /// A sql cache rebuild is running: its swap would replace a file the
     /// successor owns.
     SqlRebuild,
@@ -536,6 +539,7 @@ impl Undrained {
             | Undrained::Requests(_)
             | Undrained::Background
             | Undrained::SqlCache
+            | Undrained::SqlCacheDirty
             | Undrained::SqlRebuild
             | Undrained::SubscribeFlush => "busy",
         }
@@ -547,7 +551,7 @@ impl Undrained {
             Undrained::Warm | Undrained::Taken => None,
             Undrained::Requests(n) => Some(format!("{n} request(s) in flight")),
             Undrained::Background => Some("background work in a pass".to_owned()),
-            Undrained::SqlCache => Some("a sql cache in use".to_owned()),
+            Undrained::SqlCache | Undrained::SqlCacheDirty => Some("a sql cache in use".to_owned()),
             Undrained::SqlRebuild => Some("a sql cache rebuild running".to_owned()),
             Undrained::SubscribeFlush => Some("flushing subscribed workspace changes".to_owned()),
         }
@@ -609,11 +613,15 @@ fn resume_all(succession: &Succession, resume: &dyn Fn(Parked), why: &str) {
     }
 }
 
-/// Clears `granting` when a handover ends or unwinds.
+/// Clears `granting` (and any `background` poison from an unwinding
+/// preparation pass) when a handover ends or unwinds.
 struct GrantGuard<'a>(&'a Succession);
 
 impl Drop for GrantGuard<'_> {
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.background.clear_poison();
+        }
         self.0.granting.store(false, Ordering::SeqCst);
     }
 }
@@ -676,12 +684,11 @@ fn acquire_background(
 
 /// Prepare for handover OUTSIDE `quiesce` (while callers keep being served and
 /// the listener keeps accepting): take the background lock, wait out any
-/// `sql_compaction` look, close currently idle sql caches (so `DuckDB`'s
-/// implicit checkpoint and buffer-pool free run without parking callers;
-/// active stores are left for the quiesced drain so overlapping queries never
-/// livelock handover), and refresh subscribed observations unlocked (without
-/// taking `.meridian/write.lock`) so untrusted feeds finish any floor sweep
-/// before `quiesce`.
+/// `sql_compaction` look, refresh subscribed observations unlocked (without
+/// taking `.meridian/write.lock`), checkpoint any retired or dirty open sql
+/// caches outside `sql_stores` (so `DuckDB` checkpointing never holds callers
+/// or other workspaces' SQL queries), and close currently idle clean sql
+/// caches.
 fn prepare_unquiesced<'a>(
     succession: &'a Succession,
     registry: &Registry,
@@ -697,9 +704,13 @@ fn prepare_unquiesced<'a>(
         std::thread::sleep(Duration::from_millis(10));
     }
     registry.warm_subscribed_observations();
-    // Close currently idle sql caches LAST before `quiesce` so no sql call
-    // served during the observation warm can reopen them ahead of the drain.
-    let _ = registry.close_idle_sql_stores_locked();
+    // Checkpoint dirty open sql caches LAST before `quiesce` (and outside
+    // `sql_stores`), then close clean idle caches so no sql call served during
+    // the observation warm leaves an uncheckpointed WAL ahead of the drain.
+    if !registry.checkpoint_dirty_sql_stores_unquiesced(DRAIN_BOUND) {
+        return Err(Undrained::SqlCache);
+    }
+    let _ = registry.close_idle_clean_sql_stores_locked();
     if !covers(registry, claimed, primed) {
         return Err(Undrained::Warm);
     }
@@ -768,8 +779,11 @@ fn drain_quiesced<'a>(
         .saturating_duration_since(Instant::now())
         .min(Duration::from_millis(500));
     succession.wait_push_flushed(push_budget);
-    if !registry.close_sql_stores() {
-        return Err(Undrained::SqlCache);
+    if let Err(why) = registry.close_clean_sql_stores() {
+        return Err(match why {
+            crate::registry::SqlCloseRefused::InUse => Undrained::SqlCache,
+            crate::registry::SqlCloseRefused::Dirty => Undrained::SqlCacheDirty,
+        });
     }
     registry.flush();
     Ok(background)
@@ -864,7 +878,15 @@ pub(crate) fn grant(
     ) {
         Ok(background) => background,
         Err(why) => {
+            let needs_checkpoint = matches!(why, Undrained::SqlCacheDirty);
             resume_all(succession, resume, &why.to_string());
+            if needs_checkpoint {
+                timing::say!(
+                    "registry: sql cache became dirty before quiesced close; checkpointing outside quiesce for retry"
+                );
+                let _ = registry.checkpoint_dirty_sql_stores_unquiesced(DRAIN_BOUND);
+                let _ = registry.close_idle_clean_sql_stores_locked();
+            }
             return refuse(stream, registry, why);
         }
     };
@@ -1410,7 +1432,7 @@ mod tests {
     }
 
     #[test]
-    fn prep_closes_idle_sql_store_and_keeps_active_one_without_quiesce() {
+    fn prep_checkpoints_and_closes_idle_sql_store_and_keeps_active_one_without_quiesce() {
         let tmp = tempfile::tempdir().unwrap();
         let ws = tmp.path().join("ws");
         std::fs::create_dir_all(&ws).unwrap();
@@ -1419,17 +1441,130 @@ mod tests {
         let (succession, registry) = resident_in(tmp.path());
 
         let handle = registry.sql_store(&canonical).unwrap();
-        // While a query holds `handle` (`strong_count > 1`), pre-quiesce prep
-        // skips it without refusing so overlapping queries proceed to quiesce.
-        assert_eq!(registry.close_idle_sql_stores_locked(), 0);
+        // A freshly created store is dirty: idle clean close skips it until
+        // checkpointed, and an active handle (`strong_count > 1`) stays open.
+        assert_eq!(registry.close_idle_clean_sql_stores_locked(), 0);
         assert!(!succession.quiescing());
         assert_eq!(registry.open_sql_workspaces().len(), 1);
 
-        // Once the query releases its handle, pre-quiesce prep closes it.
+        // Once the query releases its handle, pre-quiesce prep checkpoints it
+        // outside quiesce and closes the clean idle store.
         drop(handle);
-        assert_eq!(registry.close_idle_sql_stores_locked(), 1);
+        assert!(registry.checkpoint_dirty_sql_stores_unquiesced(Duration::from_secs(2)));
+        assert_eq!(registry.close_idle_clean_sql_stores_locked(), 1);
         assert_eq!(registry.open_sql_workspaces(), Vec::<PathBuf>::new());
         assert!(!succession.quiescing());
+    }
+
+    #[test]
+    fn close_clean_sql_stores_refuses_dirty_store_and_closes_clean_store() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.md"), "# A\n").unwrap();
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        let (_succession, registry) = resident_in(tmp.path());
+
+        // Populate the SQL cache so it has uncheckpointed writes.
+        let resp = crate::sql_op::serve_warm(&registry, &canonical, "SELECT count(*) FROM doc")
+            .expect("initial sql serve");
+        assert!(matches!(resp, wire::ResponseBody::Sql { error: None, .. }));
+        assert_eq!(registry.open_sql_workspaces().len(), 1);
+
+        // Under quiesce, a dirty store must be refused without closing it.
+        assert_eq!(
+            registry.close_clean_sql_stores(),
+            Err(crate::registry::SqlCloseRefused::Dirty)
+        );
+        assert_eq!(
+            registry.open_sql_workspaces().len(),
+            1,
+            "dirty store must stay open on refusal"
+        );
+
+        // After unquiesced checkpoint, quiesced close succeeds cleanly.
+        assert!(registry.checkpoint_dirty_sql_stores_unquiesced(Duration::from_secs(2)));
+        assert_eq!(registry.close_clean_sql_stores(), Ok(()));
+        assert_eq!(registry.open_sql_workspaces(), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn drain_quiesced_refuses_dirty_sql_store_without_closing_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.md"), "# A\n").unwrap();
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        let (succession, registry) = resident_in(tmp.path());
+
+        let resp = crate::sql_op::serve_warm(&registry, &canonical, "SELECT count(*) FROM doc")
+            .expect("initial sql serve");
+        assert!(matches!(resp, wire::ResponseBody::Sql { error: None, .. }));
+
+        // Calling `drain` directly (skipping `prepare_unquiesced`, matching a
+        // write that raced between prep and quiesce) refuses `SqlCacheDirty`
+        // rather than running DuckDB's implicit checkpoint under quiesce.
+        assert!(matches!(
+            drain(
+                &succession,
+                &registry,
+                std::slice::from_ref(&canonical),
+                None
+            ),
+            Err(Undrained::SqlCacheDirty)
+        ));
+        assert_eq!(registry.open_sql_workspaces().len(), 1);
+    }
+
+    #[test]
+    fn checkpoint_unquiesced_drains_overlapping_sql_reads_without_livelock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.md"), "# A\n").unwrap();
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        let (succession, registry) = resident_in(tmp.path());
+        let registry = Arc::new(registry);
+
+        let resp = crate::sql_op::serve_warm(&registry, &canonical, "SELECT count(*) FROM doc")
+            .expect("initial sql serve");
+        assert!(matches!(resp, wire::ResponseBody::Sql { error: None, .. }));
+
+        // Keep two continuous overlapping read loops (regular + snapshot)
+        // hitting the dirty store while handover prep checkpoints it.
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut workers = Vec::new();
+        for snapshot in [false, true] {
+            let reg = Arc::clone(&registry);
+            let ws_path = canonical.clone();
+            let stop_flag = Arc::clone(&stop);
+            workers.push(std::thread::spawn(move || {
+                while !stop_flag.load(Ordering::Relaxed) {
+                    let _ = crate::sql_op::serve(
+                        &reg,
+                        &ws_path,
+                        "SELECT count(*) FROM doc",
+                        snapshot,
+                        &|| false,
+                        None,
+                    );
+                }
+            }));
+        }
+
+        // Wait briefly so readers are actively overlapping before checkpoint.
+        std::thread::sleep(Duration::from_millis(30));
+        let cleaned = registry.checkpoint_dirty_sql_stores_unquiesced(Duration::from_secs(3));
+        stop.store(true, Ordering::Relaxed);
+        for w in workers {
+            w.join().unwrap();
+        }
+        assert!(
+            cleaned,
+            "unquiesced checkpoint must drain overlapping reads without livelock"
+        );
+        assert!(!succession.quiescing());
+        assert_eq!(registry.close_clean_sql_stores(), Ok(()));
     }
 
     #[test]

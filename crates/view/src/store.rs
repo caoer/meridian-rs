@@ -1525,6 +1525,12 @@ pub struct SqlStore {
     /// The file's `doc(path, file_rev)` map as of its last append (module
     /// docs § Delta grain); `None` until a sync reads it.
     manifest: Option<Box<Manifest>>,
+    /// Whether this instance has committed writes since open (or replayed a
+    /// non-empty WAL at open) that have not yet been flushed by an explicit
+    /// [`SqlStore::checkpoint`]. Checked alongside the on-disk WAL by
+    /// [`SqlStore::is_clean_for_close`] so quiesced handover never triggers an
+    /// unbounded implicit `DuckDB` checkpoint on drop.
+    uncheckpointed: bool,
 }
 
 /// Running geometry of `hist.body_text`'s 2,048-row physical groups.
@@ -2511,6 +2517,46 @@ impl SnapshotReader {
     }
 }
 
+/// Scoped guard that temporarily pauses [`SnapshotReader::begin`] on a
+/// [`SqlStore`] so concurrent `snapshot: true` queries cannot open new read
+/// transactions while handover drains active reads and runs `CHECKPOINT`.
+/// Holds only a `Weak<InstancePolicy>` so it never inflates
+/// [`SqlStore::wait_for_reads`]'s reference count; restores the reader on drop
+/// whenever the instance is still live.
+pub struct SnapshotReaderPause {
+    snapshots: SnapshotReader,
+    policy: std::sync::Weak<InstancePolicy>,
+    saved: Option<ReadSource>,
+}
+
+impl Drop for SnapshotReaderPause {
+    fn drop(&mut self) {
+        if let Some(source) = self.saved.take()
+            && self
+                .policy
+                .upgrade()
+                .is_some_and(|policy| !policy.is_retired())
+        {
+            let mut slot = self
+                .snapshots
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if slot.is_none() {
+                *slot = Some(source);
+            }
+        }
+    }
+}
+
+impl fmt::Debug for SnapshotReaderPause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SnapshotReaderPause")
+            .field("paused", &self.saved.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 impl SqlStore {
     /// Enable concurrent snapshot reads for this store's owner.
     ///
@@ -2529,6 +2575,24 @@ impl SqlStore {
             });
         }
         Ok(self.snapshots.clone())
+    }
+
+    /// Temporarily pause [`SnapshotReader::begin`] so no new snapshot reads can
+    /// start while the caller drains active reads and checkpoints. Restores the
+    /// reader on drop while this instance remains live.
+    #[must_use]
+    pub fn pause_snapshot_reader(&self) -> SnapshotReaderPause {
+        let saved = self
+            .snapshots
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        SnapshotReaderPause {
+            snapshots: self.snapshots.clone(),
+            policy: Arc::downgrade(&self.policy),
+            saved,
+        }
     }
 
     // A reader upgrades the policy under this lock. Check for outstanding
@@ -2597,6 +2661,7 @@ impl SqlStore {
             std::fs::create_dir_all(parent).map_err(ViewError::Io)?;
         }
         let fresh = !file.exists();
+        let had_wal_at_open = wal_nonempty(file);
         let conn = match open_sql_cache(file) {
             Ok(conn) => conn,
             // Unopenable and absent-lock: a torn/corrupt file. The DuckDB
@@ -2609,9 +2674,10 @@ impl SqlStore {
                 return Self::recreate(file, memory_limit, max_threads);
             }
         };
-        let store = Self::adopt_base(conn, file, memory_limit, max_threads)?;
+        let mut store = Self::adopt_base(conn, file, memory_limit, max_threads, had_wal_at_open)?;
         if fresh {
             init_cache_schema(&store.conn)?;
+            store.uncheckpointed = true;
             return Self::finalize_open(store, BodyTextRg::default());
         }
         let open_schema = Self::classify_open_schema(&store)?;
@@ -2645,6 +2711,7 @@ impl SqlStore {
                             // sql_stores lock at threads=1); cold builds and
                             // background compaction cluster the live-only gen-1
                             // table off the hot open path.
+                            store.uncheckpointed = true;
                             return Self::finalize_open(store, body_text_rg);
                         }
                         Err(ViewError::Duckdb(ref e))
@@ -2698,7 +2765,7 @@ impl SqlStore {
         let _ = std::fs::remove_file(wal_path(file));
         let conn = open_sql_cache(file)?;
         init_cache_schema(&conn)?;
-        let store = Self::adopt_base(conn, file, memory_limit, max_threads)?;
+        let store = Self::adopt_base(conn, file, memory_limit, max_threads, true)?;
         Self::finalize_open(store, BodyTextRg::default())
     }
 
@@ -2710,6 +2777,7 @@ impl SqlStore {
         file: &Path,
         memory_limit: Option<u64>,
         max_threads: Option<u64>,
+        dirty: bool,
     ) -> Result<SqlStore, ViewError> {
         let store = SqlStore {
             conn,
@@ -2723,6 +2791,7 @@ impl SqlStore {
             body_text_rg: BodyTextRg::default(),
             rung: None,
             manifest: None,
+            uncheckpointed: dirty || wal_nonempty(file),
         };
         apply_spill_containment(&store.conn, &store.spill_dir())?;
         // One completed 2,048-row group is eligible for optimistic disk
@@ -3021,6 +3090,7 @@ impl SqlStore {
             manifest.ensure_body_keys(&self.conn)?;
         }
         let prev_max_rg_bytes = self.body_text_rg.max_rg_bytes;
+        self.uncheckpointed = true;
         let body_text_rg = self.append_batched(
             AppendPlan {
                 docs,
@@ -4066,15 +4136,25 @@ impl SqlStore {
     }
 
     /// Flush the WAL into the database file explicitly so a caller (such as
-    /// background compaction before closing its temporary file) can run
-    /// checkpoint compression under its own escalation policy instead of
-    /// relying on `Drop`'s unescalated implicit checkpoint.
+    /// background compaction before closing its temporary file, or pre-quiesce
+    /// handover preparation) can run checkpoint compression under its own
+    /// escalation policy instead of relying on `Drop`'s unescalated implicit
+    /// checkpoint.
     ///
     /// # Errors
     /// `DuckDB` checkpoint failure (including memory-limit refusals).
     pub fn checkpoint(&mut self) -> Result<(), ViewError> {
         self.conn.execute_batch("CHECKPOINT")?;
+        self.uncheckpointed = wal_nonempty(&self.file);
         Ok(())
+    }
+
+    /// Whether this store is live and has neither uncheckpointed writes nor a
+    /// non-empty WAL on disk, so dropping it will not trigger an unbounded
+    /// implicit `DuckDB` checkpoint.
+    #[must_use]
+    pub fn is_clean_for_close(&self) -> bool {
+        !self.is_retired() && !self.uncheckpointed && !wal_nonempty(&self.file)
     }
 
     /// The steady `threads` count currently enforced on this store.
@@ -4476,6 +4556,11 @@ fn wal_path(file: &Path) -> PathBuf {
     let mut os = file.as_os_str().to_owned();
     os.push(".wal");
     PathBuf::from(os)
+}
+
+/// Whether `<file>.wal` exists on disk with at least one byte.
+fn wal_nonempty(file: &Path) -> bool {
+    std::fs::metadata(wal_path(file)).is_ok_and(|wal| wal.len() > 0)
 }
 
 /// The fingerprint's domain-rule version prefix (`b3b:` → `b3b`). A missing
@@ -8437,6 +8522,98 @@ mod escalation_tests {
             assert!(is_memory_limit_error(&refusal(wording)), "{wording}");
         }
         assert!(!is_memory_limit_error(&refusal("Conflicting lock is held")));
+    }
+
+    #[test]
+    fn is_clean_for_close_tracks_writes_checkpoint_reopen_and_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sql.duckdb");
+        let mut store = SqlStore::open(&file).unwrap();
+        // Fresh schema init wrote DDL without an explicit checkpoint.
+        assert!(!store.is_clean_for_close(), "fresh store is dirty");
+        store.checkpoint().unwrap();
+        assert!(
+            store.is_clean_for_close(),
+            "explicit checkpoint clears dirty state and WAL"
+        );
+
+        let docs = fixture_v1();
+        let corpus = model::RootedCorpus::ambient(&docs);
+        store
+            .sync(&docs, &corpus, None, None, "b3b:g1", None)
+            .unwrap();
+        assert!(!store.is_clean_for_close(), "append marks store dirty");
+        store.checkpoint().unwrap();
+        assert!(
+            store.is_clean_for_close(),
+            "checkpoint after append marks store clean"
+        );
+
+        // No-op sync and read queries leave a clean store clean.
+        assert!(
+            store
+                .sync(&docs, &corpus, None, None, "b3b:g1", None)
+                .unwrap()
+                .is_none()
+        );
+        let _ = store.query("SELECT count(*) FROM doc").unwrap().unwrap();
+        assert!(store.is_clean_for_close(), "reads keep store clean");
+
+        // Reopening an already-checkpointed file with no WAL starts clean.
+        drop(store);
+        let reopened = SqlStore::open(&file).unwrap();
+        assert!(
+            reopened.is_clean_for_close(),
+            "reopened clean file starts clean"
+        );
+        drop(reopened);
+
+        // A non-empty WAL on disk marks the store dirty.
+        let store = SqlStore::open(&file).unwrap();
+        std::fs::write(wal_path(&file), b"nonempty").unwrap();
+        assert!(!store.is_clean_for_close(), "non-empty WAL is dirty");
+        let _ = std::fs::remove_file(wal_path(&file));
+    }
+
+    #[test]
+    fn pause_snapshot_reader_blocks_new_reads_without_inflating_wait_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sql.duckdb");
+        let docs = fixture_v1();
+        let corpus = model::RootedCorpus::ambient(&docs);
+        let mut store = SqlStore::open(&file).unwrap();
+        store
+            .sync(&docs, &corpus, None, None, "b3b:g1", None)
+            .unwrap();
+        let reader = store.snapshot_reader().unwrap();
+        let shared = Arc::new(Mutex::new(store));
+
+        // Before pause: snapshot reader opens a read cleanly.
+        let r1 = reader.begin(&shared, None).unwrap().expect("snapshot read");
+        drop(r1);
+
+        {
+            let mut guard = shared.lock().unwrap();
+            let pause = guard.pause_snapshot_reader();
+            assert!(
+                reader.begin(&shared, None).unwrap().is_none(),
+                "paused snapshot reader admits no new reads"
+            );
+            assert!(
+                guard.wait_for_reads(Duration::from_millis(10)),
+                "pause must not inflate active-read policy count"
+            );
+            guard.checkpoint().unwrap();
+            assert!(guard.is_clean_for_close());
+            drop(pause);
+        }
+
+        // After pause drops: snapshot reader works again.
+        let r2 = reader
+            .begin(&shared, None)
+            .unwrap()
+            .expect("restored snapshot read");
+        assert!(r2.run("SELECT count(*) FROM doc").unwrap().is_ok());
     }
 }
 

@@ -576,13 +576,19 @@ engine-side.
   memo; after an eviction the registration survives and it enters afresh,
   except a write door, which refuses rather than lead the arm it waited on.
   A sticky failed start arms nothing on a later entry.
-- **A memo from before an eviction.** A run, a door or a detect cycle that
-  borrowed the memo before an eviction keeps it privately, and the next cold
-  entry publishes another memo with a feed of its own. A feed hands its events
-  over once, so they go to the memo it reports to and to no other: an
-  observation on a private memo has no feed and walks the disk, and a guard on
-  the whole tree is refused `workspace_busy` there. A run takes the published
-  memo and its ring at its next commit (`RingSink::open`).
+- **A memo from before an eviction.** A reader or detect cycle that borrowed a
+  memo before an eviction keeps it privately, and the next cold entry publishes
+  another memo with a feed of its own. A feed hands its events over once, so
+  they go to the memo it reports to and to no other: a guard-grade
+  `door_observation` on a private memo has no feed and walks the disk, and a
+  guard on the whole tree is refused `workspace_busy` there. Every write door
+  and run resolves `(ring, memo)` as one published pair and fills a cold memo
+  before `.meridian/write.lock`, and checks once under the flock that the pair
+  is still published (`is_published_pair`), refusing `workspace_busy` with no
+  cold entry and no corpus walk under the flock if an eviction or idle reap
+  replaced either half meanwhile; `WorkspaceRing::prime` checks the same pair
+  under the flock so a subscribe overlapping an eviction never primes from a
+  dropped memo.
 - **The currency barrier (the cookie).** A guard-grade currency question writes
   its own sentinel, `.meridian/cookies/<token>-<serial>`, and waits for it to
   return through the ordered event stream. `Seen` — ordered delivery of all
@@ -802,7 +808,15 @@ engine-side.
   notes a fresh event loss under the memo lock so no sweep that started before
   the take can absorb it; the first full sweep started after the take observes
   every edit that arrived while the doubt was open and absorbs both losses in
-  one pass.
+  one pass. Likewise, when a cold memo (no observation baseline yet) takes
+  dirty paths, removed prefixes, or an unwatched look while its first unlocked
+  sweep is in flight, it notes a fresh event loss rather than forcing the cold
+  sweep to retry: the first sweep still commits and warms the memo, but guard
+  currency stays untrusted so the next pass runs one warm sweep and absorbs
+  every concurrent change. On a warm memo, comparing an unwatched directory
+  look (`enter_unlisted`) notes that directory as a concurrent prefix for any
+  in-flight unlocked sweep, so a file read by that sweep and deleted before
+  the look is never committed back as trusted.
 - **Idle re-check — suspicious-only, no timer.** Re-checks run only on a named
   doubt — a cause in the ladder above, a failed spot check (vouch failure), a
   cookie timeout, an outside edit of the domain config (§6.7) — and may ride a guard-path touch. Zero background
@@ -1941,11 +1955,15 @@ the named file directly from disk as `splice` does and resolves the candidate's
 definitions from disk. It needs neither a resident generation nor a currency
 pass, even when the named file itself changed (wire § A.3).
 
-**The cookie holdoff (posture, both doors).** A `CookieTimeout` collapse is
-sticky doubt until the next take, which converts it to a full sweep and clears
-it. Ruled posture: the barrier answers `Unproven` at once for `COOKIE_HOLDOFF`
-(60 s) and one probe per window re-tests the stream, so a dead watcher costs at
-most one timeout per window per workspace.
+**The cookie holdoff (posture, both doors).** Before declaring a
+`CookieTimeout`, a barrier (`doubt_on_timeout = true`) makes one retry within
+its `timeout` budget when the first attempt times out with no standing doubt,
+root loss, concurrent feed loss, or holdoff; the retry accepts sighting either
+the first or second sentinel once `losses` is unchanged. A `CookieTimeout`
+collapse is sticky doubt until the next take, which converts it to a full sweep
+and clears it. Ruled posture: the barrier answers `Unproven` at once for
+`COOKIE_HOLDOFF` (60 s) and one probe per window re-tests the stream, so a dead
+watcher costs at most one timeout per window per workspace.
 
 **Foreign domain-config edits collapse the vouch.** `meridian/domain.md`
 governs membership and version, and the overlay fold serves both from the last
