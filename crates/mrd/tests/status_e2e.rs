@@ -1407,4 +1407,37 @@ fn status_residency_renders_non_inotify_and_multiple_degraded_watchers() {
         ),
         "all-degraded line: {so}"
     );
+
+    // Post-start degraded live watcher: still holds watches while reporting degraded.
+    fake_daemon_answering(
+        &sb,
+        serde_json::json!({
+            "status": "residency",
+            "report": a_report(),
+            "sql_escalations": null,
+            "watchers": [
+                {
+                    "workspace": "/ws/live",
+                    "state": "degraded",
+                    "watches": 225_000,
+                    "cause": "1 unwatched directory (OS file watch limit reached.)"
+                }
+            ]
+        }),
+    );
+    let out = sb.run(&ws, &["status", "--residency"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let so = stdout(&out);
+    assert!(
+        so.contains(
+            "  watcher: DEGRADED (1 degraded, 225000 watches) · \
+             /ws/live: 1 unwatched directory (OS file watch limit reached.)\n"
+        ),
+        "post-start degraded line carries held watch count: {so}"
+    );
+    let doc: serde_json::Value =
+        serde_json::from_str(&stdout(&sb.run(&ws, &["status", "--residency", "--json"])))
+            .expect("json");
+    assert_eq!(doc["residency"]["watchers"]["state"], serde_json::json!("degraded"));
+    assert_eq!(doc["residency"]["watchers"]["watches"], serde_json::json!(225_000));
 }

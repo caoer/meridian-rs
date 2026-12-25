@@ -1310,18 +1310,24 @@ reads an answer without the key as `null`. `W` is the per-workspace kernel
 file watcher table (sorted by canonical `workspace` path; `[]` before any
 workspace has entered cold; a client reads an answer without the key as
 `null`): each entry carries `workspace` (canonical path), `state`
-(`"running"` when the workspace holds a live event feed, or `"degraded"`
-when watcher start failed and the workspace is serving on the no-feed floor
-with its memo dropped on idle reap), `watches` (live kernel watch descriptor
-count on Linux/Android inotify when `"running"`, read lock-free via an
-atomic counter; `null` off inotify or when `"degraded"`), and `cause` (the
-formatted start error when `"degraded"`, else `null`). A `"degraded"` slot
+(`"running"` when the workspace holds a live, complete event feed, or
+`"degraded"` when watcher start failed, when a live inotify watcher has
+unarmed/incomplete directories — e.g. post-start `ENOSPC` / `MaxFilesWatch`
+or `EACCES` — or when its workspace root was replaced under its watch),
+`watches` (live kernel watch descriptor count on Linux/Android inotify when
+a watcher instance is held, read lock-free via an atomic counter; `null` off
+inotify or when watcher start failed), and `cause` (the formatted start
+error, unwatched-directory count with the last watcher error, or replaced-root
+message when `"degraded"`, else `null`). A start-failed `"degraded"` slot
 is sticky until the workspace is unregistered, evicted by budget, or the
-daemon is replaced (`mrd daemon --successor` or restart). The request reads
-the controller, the escalation counters, and the feeds map (with no watcher
-IPC and never the registry map, engines, or domain caches), so it answers
-beside a build or a sweep. `mrd status --residency` prints `R`, `S` (with
-or without a report), and `W` (`docs/status.md`, the residency line).
+daemon is replaced (`mrd daemon --successor` or restart); a live watcher with
+incomplete directories clears `"degraded"` automatically if those directories
+are later re-armed or removed, and a replaced-root feed retires on the next
+borrow. The request reads the controller, the escalation counters, and the
+feeds map (with no watcher IPC and never the registry map, engines, or domain
+caches), so it answers beside a build or a sweep. `mrd status --residency`
+prints `R`, `S` (with or without a report), and `W` (`docs/status.md`, the
+residency line).
 
 The ledger retains a selected body's full charge throughout retirement,
 including the interval where the local slot already appears cold. Only after

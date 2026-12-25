@@ -16,6 +16,8 @@ use std::ops::Bound;
 use std::fs::metadata;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
+#[cfg(feature = "test-hooks")]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -66,6 +68,11 @@ struct EventLoop {
     // meridian-rs patch: tracks incomplete directory watches across permission
     // transitions so normal `IN_ATTRIB` on healthy directories need not collapse.
     incomplete_watches: BTreeSet<PathBuf>,
+    // meridian-rs patch: O(1) lock-free mirror of `incomplete_watches.len()`
+    // so daemon status/probes detect post-start watch failures (e.g. ENOSPC).
+    incomplete_watch_count: Arc<AtomicUsize>,
+    #[cfg(feature = "test-hooks")]
+    fail_adds_with_max_watches: Arc<AtomicBool>,
     rename_event: Option<Event>,
     follow_links: bool,
     // meridian-rs patch: skip dot-prefixed subdirectories during recursive
@@ -78,8 +85,12 @@ struct EventLoop {
 pub struct INotifyWatcher {
     channel: Sender<EventLoopMsg>,
     waker: Arc<mio::Waker>,
-    // meridian-rs patch: lock-free mirror of `EventLoop::watches.len()`.
+    // meridian-rs patch: lock-free mirrors of `EventLoop::watches.len()` and
+    // `EventLoop::incomplete_watches.len()`.
     watch_count: Arc<AtomicUsize>,
+    incomplete_watch_count: Arc<AtomicUsize>,
+    #[cfg(feature = "test-hooks")]
+    fail_adds_with_max_watches: Arc<AtomicBool>,
 }
 
 enum EventLoopMsg {
@@ -318,6 +329,9 @@ impl EventLoop {
             paths: HashMap::new(),
             watch_count: Arc::new(AtomicUsize::new(0)),
             incomplete_watches: BTreeSet::new(),
+            incomplete_watch_count: Arc::new(AtomicUsize::new(0)),
+            #[cfg(feature = "test-hooks")]
+            fail_adds_with_max_watches: Arc::new(AtomicBool::new(false)),
             rename_event: None,
             follow_links,
             skip_dot_dirs,
@@ -628,6 +642,7 @@ impl EventLoop {
                             {
                                 if !is_walkable_dir(&path) {
                                     self.incomplete_watches.insert(path.clone());
+                                    self.sync_incomplete_watch_count();
                                 } else if !add_watches.contains(&path) {
                                     let parent_recursive = path.parent().is_some_and(|p| {
                                         self.watches
@@ -719,6 +734,7 @@ impl EventLoop {
                     // locked parent re-arms the subtree.
                     if exists && (limit || !self.watches.contains_key(&path)) {
                         self.incomplete_watches.insert(path.clone());
+                        self.sync_incomplete_watch_count();
                     }
                     if exists {
                         self.mark_unwalkable_ancestors(&path);
@@ -735,6 +751,7 @@ impl EventLoop {
                             self.incomplete_watches.insert(rest);
                         }
                     }
+                    self.sync_incomplete_watch_count();
                     break;
                 }
             }
@@ -754,6 +771,7 @@ impl EventLoop {
             if self.watches.contains_key(anc) {
                 if !self.incomplete_watches.contains(anc) && !is_walkable_dir(anc) {
                     self.incomplete_watches.insert(anc.to_path_buf());
+                    self.sync_incomplete_watch_count();
                 }
             }
             cur = anc.parent();
@@ -768,11 +786,13 @@ impl EventLoop {
             if let Some(parent) = path.parent() {
                 if !is_walkable_dir(parent) {
                     self.incomplete_watches.insert(parent.to_path_buf());
+                    self.sync_incomplete_watch_count();
                     return;
                 }
             }
         }
         self.incomplete_watches.insert(path.to_path_buf());
+        self.sync_incomplete_watch_count();
     }
 
     fn add_watch_entries<F>(
@@ -790,6 +810,7 @@ impl EventLoop {
             Err(e) => {
                 if !is_vanished(&path) {
                     self.incomplete_watches.insert(path.clone());
+                    self.sync_incomplete_watch_count();
                     self.mark_unwalkable_ancestors(&path);
                 }
                 return Err(Error::io_watch(e));
@@ -868,6 +889,7 @@ impl EventLoop {
                     } else {
                         self.incomplete_watches.remove(&entry_path);
                     }
+                    self.sync_incomplete_watch_count();
                 }
                 Err(e)
                     if depth > 0
@@ -884,6 +906,7 @@ impl EventLoop {
                     self.mark_incomplete(&entry_path, depth);
                     if matches!(e.kind, ErrorKind::MaxFilesWatch) {
                         self.incomplete_watches.insert(root_path);
+                        self.sync_incomplete_watch_count();
                         return Err(e);
                     }
                     if depth == 0 {
@@ -963,6 +986,14 @@ impl EventLoop {
         self.watch_count.store(self.watches.len(), Ordering::Relaxed);
     }
 
+    // meridian-rs patch: mirror `incomplete_watches.len()` into the lock-free
+    // atomic read by `INotifyWatcher::incomplete_watch_count`.
+    #[inline]
+    fn sync_incomplete_watch_count(&self) {
+        self.incomplete_watch_count
+            .store(self.incomplete_watches.len(), Ordering::Relaxed);
+    }
+
     /// `inotify_add_watch` returns the existing `wd` exactly when `path`
     /// still names the inode that `wd` watches on this instance; any other
     /// inode gets a fresh `wd`, which is removed again at once. `MASK_ADD`
@@ -1002,6 +1033,11 @@ impl EventLoop {
         watch_self: bool,
         is_dir: bool,
     ) -> Result<()> {
+        #[cfg(feature = "test-hooks")]
+        if self.fail_adds_with_max_watches.load(Ordering::Relaxed) {
+            return Err(Error::new(ErrorKind::MaxFilesWatch).add_path(path));
+        }
+
         // meridian-rs patch: no WatchMask::OPEN, so a read queues no event
         // (workspace Cargo.toml, [patch.crates-io]).
         let mut watchmask = WatchMask::ATTRIB
@@ -1075,6 +1111,7 @@ impl EventLoop {
         for p in under {
             self.incomplete_watches.remove(&p);
         }
+        self.sync_incomplete_watch_count();
     }
 
     // meridian-rs patch: a removed directory's descendants are the range of
@@ -1088,6 +1125,7 @@ impl EventLoop {
             self.clear_incomplete_prefix(&path);
         } else {
             self.incomplete_watches.remove(&path);
+            self.sync_incomplete_watch_count();
         }
         match self.watches.remove(&path) {
             None => return Err(Error::watch_not_found().add_path(path)),
@@ -1173,6 +1211,7 @@ impl EventLoop {
             // meridian-rs patch: clear incomplete_watches alongside watches.
             self.incomplete_watches.clear();
             self.sync_watch_count();
+            self.sync_incomplete_watch_count();
         }
         Ok(())
     }
@@ -1184,6 +1223,23 @@ impl INotifyWatcher {
     #[must_use]
     pub fn watch_count(&self) -> usize {
         self.watch_count.load(Ordering::Relaxed)
+    }
+
+    /// Current number of directories whose watch could not be armed or
+    /// completely walked (e.g. post-start `ENOSPC` / `MaxFilesWatch` or `EACCES`).
+    // meridian-rs patch: O(1) lock-free incomplete-watch count for daemon status/probes.
+    #[must_use]
+    pub fn incomplete_watch_count(&self) -> usize {
+        self.incomplete_watch_count.load(Ordering::Relaxed)
+    }
+
+    /// Test seam: cause subsequent `add_single_watch` calls on this watcher's
+    /// event loop to fail with [`ErrorKind::MaxFilesWatch`].
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn set_fail_adds_max_watches(&self, fail: bool) {
+        self.fail_adds_with_max_watches
+            .store(fail, Ordering::Relaxed);
     }
 
     /// Return a clonable handle for bounded, non-panicking non-recursive watch
@@ -1233,11 +1289,17 @@ impl INotifyWatcher {
         let channel = event_loop.event_loop_tx.clone();
         let waker = event_loop.event_loop_waker.clone();
         let watch_count = Arc::clone(&event_loop.watch_count);
+        let incomplete_watch_count = Arc::clone(&event_loop.incomplete_watch_count);
+        #[cfg(feature = "test-hooks")]
+        let fail_adds_with_max_watches = Arc::clone(&event_loop.fail_adds_with_max_watches);
         event_loop.run();
         Ok(INotifyWatcher {
             channel,
             waker,
             watch_count,
+            incomplete_watch_count,
+            #[cfg(feature = "test-hooks")]
+            fail_adds_with_max_watches,
         })
     }
 

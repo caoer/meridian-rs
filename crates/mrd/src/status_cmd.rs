@@ -312,14 +312,12 @@ fn summarize_watchers(rows: &[WatcherStatus]) -> (&'static str, usize, usize, Op
     let mut any_watches = false;
     for row in rows {
         match row.state {
-            WatcherState::Running => {
-                running += 1;
-                if let Some(n) = row.watches {
-                    watches_sum += n;
-                    any_watches = true;
-                }
-            }
+            WatcherState::Running => running += 1,
             WatcherState::Degraded => degraded += 1,
+        }
+        if let Some(n) = row.watches {
+            watches_sum += n;
+            any_watches = true;
         }
     }
     let state = if degraded > 0 {
@@ -347,13 +345,13 @@ fn render_watchers(rows: &[WatcherStatus]) -> String {
             None => format!("running ({running} {})", ws_word(running)),
         },
         _ => {
+            use std::fmt::Write as _;
             let mut summary = format!("{degraded} degraded");
             if running > 0 {
-                use std::fmt::Write as _;
                 let _ = write!(summary, ", {running} running");
-                if let Some(total) = watches {
-                    let _ = write!(summary, ", {total} {}", watch_word(total));
-                }
+            }
+            if let Some(total) = watches {
+                let _ = write!(summary, ", {total} {}", watch_word(total));
             }
             let details: Vec<String> = rows
                 .iter()
