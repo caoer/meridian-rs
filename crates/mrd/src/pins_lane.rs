@@ -34,6 +34,20 @@ pub(crate) struct DaemonSession {
     next_id: u64,
 }
 
+/// Result of probing the running resident daemon for an already-registered
+/// workspace without registering a new one (used by `mrd check` so a one-shot
+/// check in a throwaway git worktree never adds a corpus, watcher, or SQL
+/// store to the shared daemon).
+pub(crate) enum HeldDaemon {
+    /// Connected and greeted on a workspace the daemon already holds.
+    Held(DaemonSession),
+    /// A daemon is running, but does not hold this workspace.
+    NotHeld,
+    /// No daemon is listening (or the daemon refused `hello` / lacks a
+    /// required cap); caller degrades in-process and voices the degrade note.
+    Unavailable,
+}
+
 impl DaemonSession {
     /// Dial the resident daemon (auto-spawning if down), send `hello` for
     /// `workspace`, verify the 0025 build identity, and confirm every required
@@ -56,8 +70,66 @@ impl DaemonSession {
         Ok(session)
     }
 
+    /// Connect to an already-running resident daemon ONLY when `list` reports
+    /// that the daemon already holds `workspace`. Never auto-spawns a daemon
+    /// and never calls `hello { workspace }` for an unregistered workspace.
+    pub(crate) fn connect_if_held(
+        workspace: &Path,
+        required_caps: &[&str],
+    ) -> Result<HeldDaemon, Fail> {
+        let dialing = timing::phase("daemon.dial");
+        let Ok(client) = Client::from_default() else {
+            return Ok(HeldDaemon::Unavailable);
+        };
+        let socket = client.socket_path().to_path_buf();
+        let stream = match UnixStream::connect(&socket) {
+            Ok(stream) => stream,
+            Err(error) => {
+                if error.kind() == std::io::ErrorKind::ConnectionRefused
+                    && let Some(pid) = crate::sql::running_daemon_pid(&socket.with_extension("pid"))
+                {
+                    return Err(Fail::tool(format!(
+                        "the resident daemon (pid {pid}) refused this call: its socket is closed \
+                         while the process still runs, most often finishing a stop that still \
+                         holds the corpus; the corpus is not built in-process beside it — retry"
+                    )));
+                }
+                return Ok(HeldDaemon::Unavailable);
+            }
+        };
+        registry::wedge::bind(&stream).map_err(|e| resident_lost(&e))?;
+        let mut writer = stream.try_clone().map_err(|e| resident_lost(&e))?;
+        let mut reader = BufReader::new(stream);
+
+        let listed = call(&mut writer, &mut reader, &socket, &json!({ "op": "list" }))
+            .map_err(|e| resident_lost(&e))?;
+        let held = listed.get("status").and_then(Value::as_str) == Some("listed")
+            && listed
+                .get("entries")
+                .and_then(Value::as_array)
+                .is_some_and(|entries| {
+                    entries.iter().any(|entry| {
+                        entry
+                            .get("workspace")
+                            .and_then(Value::as_str)
+                            .is_some_and(|path| Path::new(path) == workspace)
+                    })
+                });
+        if !held {
+            dialing.stop();
+            return Ok(HeldDaemon::NotHeld);
+        }
+
+        let session = Self::greet_parts(writer, reader, socket, workspace, required_caps)?;
+        dialing.stop();
+        Ok(match session {
+            Some(session) => HeldDaemon::Held(session),
+            None => HeldDaemon::Unavailable,
+        })
+    }
+
     /// Open a secondary connection to an already-verified daemon socket for
-    /// parallel read-only `sql` queries. Returns `Ok(None)` on any connect or
+    /// parallel read-only `sql` queries. Returns `None` on any connect or
     /// handshake miss so the primary connection can carry the work instead.
     pub(crate) fn connect_additional(
         socket: &Path,
@@ -77,8 +149,18 @@ impl DaemonSession {
         workspace: &Path,
         required_caps: &[&str],
     ) -> Result<Option<Self>, Fail> {
-        let mut writer = stream.try_clone().map_err(|e| resident_lost(&e))?;
-        let mut reader = BufReader::new(stream);
+        let writer = stream.try_clone().map_err(|e| resident_lost(&e))?;
+        let reader = BufReader::new(stream);
+        Self::greet_parts(writer, reader, socket, workspace, required_caps)
+    }
+
+    fn greet_parts(
+        mut writer: UnixStream,
+        mut reader: BufReader<UnixStream>,
+        socket: PathBuf,
+        workspace: &Path,
+        required_caps: &[&str],
+    ) -> Result<Option<Self>, Fail> {
         let hello = json!({
             "op": "hello",
             "proto": 1,
