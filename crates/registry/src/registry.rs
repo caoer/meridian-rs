@@ -3610,6 +3610,8 @@ impl Registry {
             // and a borrow taken before the pass can be that memo, unswept —
             // its leaves are the old root's, and a delta read from it builds
             // the old corpus under the new root's name.
+            #[cfg(unix)]
+            let root_id = feed::dir_identity(&canonical).ok();
             let cookie_timeout = deadline.map_or(DOOR_COOKIE_TIMEOUT, |end| {
                 DOOR_COOKIE_TIMEOUT.min(end.saturating_duration_since(Instant::now()))
             });
@@ -3631,6 +3633,16 @@ impl Registry {
                 let engines = self.engines.read().unwrap_or_else(PoisonError::into_inner);
                 if let Some(engine) = engines.get(&canonical)
                     && engine.at_fingerprint == fingerprint
+                    && {
+                        #[cfg(unix)]
+                        {
+                            engine.root_id_matches(root_id)
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            true
+                        }
+                    }
                 {
                     self.validate(&canonical, observation);
                     let outcome = match parsed {
@@ -3683,7 +3695,18 @@ impl Registry {
             let (witness, prior) = {
                 let engines = self.engines.read().unwrap_or_else(PoisonError::into_inner);
                 match engines.get(&canonical) {
-                    Some(engine) if engine.at_fingerprint == fingerprint => {
+                    Some(engine)
+                        if engine.at_fingerprint == fingerprint && {
+                            #[cfg(unix)]
+                            {
+                                engine.root_id_matches(root_id)
+                            }
+                            #[cfg(not(unix))]
+                            {
+                                true
+                            }
+                        } =>
+                    {
                         self.validate(&canonical, observation);
                         let outcome = match parsed {
                             None => WarmOutcome::Reused,
@@ -3774,11 +3797,23 @@ impl Registry {
                 }
             }
 
+            #[cfg(unix)]
+            let engine = engine.with_root_id(root_id);
             {
                 let mut engines = self.engines.write().unwrap_or_else(PoisonError::into_inner);
                 let resident = engines.get(&canonical).map(|e| e.at_fingerprint.clone());
                 if let Some(same) = engines.get(&canonical)
                     && same.at_fingerprint == engine.at_fingerprint
+                    && {
+                        #[cfg(unix)]
+                        {
+                            same.root_id_matches(engine.root_id())
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            true
+                        }
+                    }
                 {
                     // A concurrent rebuild already installed this exact corpus
                     // state — keeping it IS this build, delivered.
@@ -4056,6 +4091,29 @@ impl Registry {
         wire::Root(head.0)
     }
 
+    /// True iff `canonical` still names the same unreplaced workspace root
+    /// that `engine` and its published memo/feed were built against.
+    fn named_read_root_current(
+        &self,
+        canonical: &Path,
+        engine: &WorkspaceEngine,
+        root_meta: &std::fs::Metadata,
+    ) -> bool {
+        #[cfg(unix)]
+        if let Some(expected_root) = engine.root_id()
+            && feed::dir_identity_from_meta(root_meta) != expected_root
+        {
+            return false;
+        }
+        #[cfg(not(unix))]
+        let _ = engine;
+        match self.published_memo(canonical) {
+            None => false,
+            Some((_, Some(feed))) => !feed.root_replaced_meta(root_meta),
+            Some((_, None)) => true,
+        }
+    }
+
     /// Return the resident engine and the chain's current head root for a
     /// named-document read (`toc`, `cat`, `extract`, `read`) whenever the
     /// named document, `meridian/domain.md`, and (for `read`) any ambient pin
@@ -4073,6 +4131,10 @@ impl Registry {
     ) -> Option<(Arc<WorkspaceEngine>, wire::Root)> {
         let engine = self.engine_snapshot(canonical)?;
         let head_root = self.named_read_head_root(canonical, &engine);
+        let root_meta = std::fs::metadata(canonical).ok()?;
+        if !root_meta.is_dir() || !self.named_read_root_current(canonical, &engine, &root_meta) {
+            return None;
+        }
         if !named_doc_matches_engine(canonical, rel, &engine) {
             return None;
         }
@@ -4111,7 +4173,10 @@ impl Registry {
                 let _ = release.recv();
             }
         }
-        if !std::fs::metadata(canonical).is_ok_and(|m| m.is_dir()) {
+        let Ok(root_meta) = std::fs::metadata(canonical) else {
+            return NamedReadFastPath::FullPass;
+        };
+        if !root_meta.is_dir() || !self.named_read_root_current(canonical, &engine, &root_meta) {
             return NamedReadFastPath::FullPass;
         }
         if !domain_config_matches_engine(canonical, &engine) {
@@ -4695,29 +4760,38 @@ impl Registry {
         // budget would let the door wait twice over it.
         let started = Instant::now();
         let left = || budget.map(|b| b.saturating_sub(started.elapsed()));
-        let ((cache, feed), ring) = self.resolve_memo_and_ring(workspace, &left)?;
-        // Take-and-apply is ATOMIC to concurrent vouchers via `feed.apply_gate`
-        // while keeping `Mutex<DomainCache>` free across all off-lock disk I/O.
-        // Every map lock above is released first; lock order is strictly
-        // `(optional write flock) -> feed.apply_gate -> Mutex<DomainCache> -> feed.state`.
-        let (applied, cleanup) = if apply_feed && let Some(feed) = &feed {
-            let applying = timing::op::phase("memo.apply");
-            let (mut memo, applied, cleanup) =
-                self.apply_pending_and_lock(workspace, &cache, feed, left())?;
-            applying.stop();
-            Self::bind_memo_stamps(&mut memo, ring);
-            drop(memo);
-            (applied, cleanup)
-        } else {
-            let mut memo = fs::lock_within(&cache, left())?;
-            Self::bind_memo_stamps(&mut memo, ring);
-            (None, feed::ApplyCleanup::default())
-        };
-        drop(cleanup);
-        if let Some(feed) = feed.filter(|feed| feed.root_lost()) {
-            self.retire_lost_feed(workspace, &feed, &cache);
+        for attempt in 0..2 {
+            let ((cache, feed), ring) = self.resolve_memo_and_ring(workspace, &left)?;
+            if let Some(feed) = &feed {
+                let _ = feed.detect_root_lost();
+            }
+            // Take-and-apply is ATOMIC to concurrent vouchers via `feed.apply_gate`
+            // while keeping `Mutex<DomainCache>` free across all off-lock disk I/O.
+            // Every map lock above is released first; lock order is strictly
+            // `(optional write flock) -> feed.apply_gate -> Mutex<DomainCache> -> feed.state`.
+            let (applied, cleanup) = if apply_feed && let Some(feed) = &feed {
+                let applying = timing::op::phase("memo.apply");
+                let (mut memo, applied, cleanup) =
+                    self.apply_pending_and_lock(workspace, &cache, feed, left())?;
+                applying.stop();
+                Self::bind_memo_stamps(&mut memo, ring);
+                drop(memo);
+                (applied, cleanup)
+            } else {
+                let mut memo = fs::lock_within(&cache, left())?;
+                Self::bind_memo_stamps(&mut memo, ring);
+                (None, feed::ApplyCleanup::default())
+            };
+            drop(cleanup);
+            if let Some(feed) = feed.filter(|feed| feed.detect_root_lost()) {
+                self.retire_lost_feed(workspace, &feed, &cache);
+                if !apply_feed && attempt == 0 {
+                    continue;
+                }
+            }
+            return Ok((cache, applied));
         }
-        Ok((cache, applied))
+        unreachable!("loop returns on attempt 1")
     }
 
     /// Retire a feed whose root was replaced (`WorkspaceFeed::root_lost`,
@@ -4758,6 +4832,7 @@ impl Registry {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(workspace);
+        let stale_engine = self.engine_snapshot(workspace);
         let (slot, memo) = {
             let _entries = self
                 .cold_entries
@@ -4768,10 +4843,15 @@ impl Registry {
                 .domain_caches
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
+            let mut mirrors = self
+                .served_mirrors
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             if !held(feeds.get(workspace)) {
                 return;
             }
             let memo = if caches.get(workspace).is_some_and(|c| Arc::ptr_eq(c, cache)) {
+                mirrors.remove(workspace);
                 caches.remove(workspace)
             } else {
                 None
@@ -4788,6 +4868,20 @@ impl Registry {
         // map lock.
         drop(memo);
         drop(slot);
+        if let Some(stale) = stale_engine {
+            let removed = {
+                let mut engines = self.engines.write().unwrap_or_else(PoisonError::into_inner);
+                if engines
+                    .get(workspace)
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &stale))
+                {
+                    engines.remove(workspace)
+                } else {
+                    None
+                }
+            };
+            drop(removed);
+        }
         self.floor_flights.remove(workspace);
         self.base_unproven_flights.remove(workspace);
         self.exclusion_unproven_flights.remove(workspace);
@@ -5406,7 +5500,7 @@ impl Registry {
                     let observation = self.observations.fetch_add(1, Ordering::SeqCst) + 1;
                     drop(memo);
                     drop(cleanup);
-                    if let Some(feed) = cache_feed.filter(|feed| feed.root_lost()) {
+                    if let Some(feed) = cache_feed.filter(|feed| feed.detect_root_lost()) {
                         self.retire_lost_feed(workspace, &feed, &cache);
                     }
                     return Ok(CurrencyPass {
@@ -5424,7 +5518,7 @@ impl Registry {
                 }
             }
         };
-        if let Some(feed) = cache_feed.filter(|feed| feed.root_lost()) {
+        if let Some(feed) = cache_feed.filter(|feed| feed.detect_root_lost()) {
             self.retire_lost_feed(workspace, &feed, &cache);
         }
         if deadline.is_some_and(|end| Instant::now() >= end) {

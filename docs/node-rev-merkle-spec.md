@@ -1923,8 +1923,11 @@ already covers the document.
 **Named reads depend on the named record.** A request that names one record
 depends on that record's bytes (and, for `read`, the bytes of the records its
 lock block pins) rather than a whole-tree currency pass (ruling C1). When a
-warm workspace holds a resident generation, the workspace directory still
-exists on disk, and `meridian/domain.md` still matches `engine.leaves` (with
+warm workspace holds a resident generation and published memo, the workspace
+directory still exists on disk **without having been replaced** (the live feed
+has not lost its root via `root_lost`, and on Unix the directory's `(dev, ino)`
+identity still matches the resident generation and live feed), and
+`meridian/domain.md` still matches `engine.leaves` (with
 no legacy `mdfs_config.yaml` present on disk), a named-document read (`toc`,
 `cat`, `extract`, `read`) **first** samples the workspace chain's current head
 root (from the workspace memo via `try_lock`, else its lock-free mirror,
@@ -1966,9 +1969,13 @@ currency is not `Trusted`:
   target falls through to the full pass.
 
 A moved, added, or removed `meridian/domain.md`, a legacy `mdfs_config.yaml`,
-a cold or vanished workspace, or an unresolved/deleted/alias-changed ambient
-pin target on `read` falls through to `sight_named` and the full
-`warm_or_build` pass. A file-scope `fingerprint {scope}` mint
+a cold, vanished, or replaced workspace root (where the live feed lost its
+root, its Unix `(dev, ino)` root identity changed, or its published memo was
+retired), or an unresolved/deleted/alias-changed ambient pin target on `read`
+falls through to `sight_named` and the full `warm_or_build` pass; retiring a
+lost feed also clears the workspace's stale `served_mirrors` and `engines`
+entries so no subsequent named read stamps the replaced root's head. A
+file-scope `fingerprint {scope}` mint
 (`fs::file_scope_token`) likewise computes its token directly from that file's
 settled bytes and the domain config's version without acquiring the workspace
 memo lock or running a whole-tree pass, producing a token byte-identical to

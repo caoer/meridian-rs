@@ -267,9 +267,15 @@ pub(crate) struct WorkspaceFeed {
     /// first asks the kernel whether the root watch still covers the inode
     /// this path names (`InotifyRearmHandle::still_watched_timeout`): an
     /// inode number freed by `rm -rf` can name the next `mkdir`, a watch
-    /// descriptor cannot ([`FeedSync::root_lost`]).
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    /// descriptor cannot ([`FeedSync::root_lost`]). Also used on Unix to check
+    /// the watched directory's `(dev, ino)` identity against [`Self::root_id`].
+    #[cfg(unix)]
     root: PathBuf,
+    /// Unix `(dev, ino)` of the workspace root captured before arming the
+    /// watch, so a replaced root is detected immediately even before inotify
+    /// delivers `DELETE_SELF` (and on non-inotify Unix backends).
+    #[cfg(unix)]
+    root_id: Option<(u64, u64)>,
     sync: Arc<FeedSync>,
     /// What this feed last saw in the directories nobody watches
     /// ([`unwatched`]).
@@ -1157,6 +1163,8 @@ impl WorkspaceFeed {
         // `Unproven` and the caller keeps the extent-refresh floor.
         let cookie_dir = workspace.join(COOKIE_DIR);
         let _ = cookie_dir_ready(&cookie_dir);
+        #[cfg(unix)]
+        let root_id = dir_identity(workspace).ok();
         watcher.watch(workspace, RecursiveMode::Recursive)?;
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let (cookie_armed, rearm_handle) = {
@@ -1192,8 +1200,10 @@ impl WorkspaceFeed {
                 arm_gen: u64::from(cookie_armed.is_some()),
                 rearming: false,
             }),
-            #[cfg(any(target_os = "linux", target_os = "android"))]
+            #[cfg(unix)]
             root: workspace.to_path_buf(),
+            #[cfg(unix)]
+            root_id,
             #[cfg(any(target_os = "linux", target_os = "android"))]
             unwatched: unwatched::Looks::default(),
             sync,
@@ -1251,6 +1261,48 @@ impl WorkspaceFeed {
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     #[allow(clippy::unused_self)]
     pub(crate) const fn root_lost(&self) -> bool {
+        false
+    }
+
+    /// Whether this feed's workspace root was lost or replaced on disk
+    /// according to an already-fetched `metadata(workspace)`.
+    pub(crate) fn root_replaced_meta(&self, meta: &std::fs::Metadata) -> bool {
+        if self.root_lost() {
+            return true;
+        }
+        #[cfg(unix)]
+        if let Some(expected) = self.root_id {
+            return dir_identity_from_meta(meta) != expected;
+        }
+        #[cfg(not(unix))]
+        let _ = meta;
+        false
+    }
+
+    /// Check whether this feed's watched workspace root was lost or replaced
+    /// on disk. When the Unix `(dev, ino)` of [`Self::root`] moved before
+    /// inotify delivered `DELETE_SELF` or `MOVE_SELF`, collapses the feed via
+    /// `lose_root` immediately so callers retire it without racing the watcher
+    /// thread or spending a cookie timeout.
+    pub(crate) fn detect_root_lost(&self) -> bool {
+        if self.root_lost() {
+            return true;
+        }
+        #[cfg(unix)]
+        if let Some(expected) = self.root_id
+            && dir_identity(&self.root).ok() != Some(expected)
+        {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                let mut s = self
+                    .sync
+                    .state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                self.sync.lose_root(&mut s);
+            }
+            return true;
+        }
         false
     }
 
@@ -1458,6 +1510,9 @@ impl WorkspaceFeed {
         // and no sighting would vouch for that root anyway.
         #[cfg(any(target_os = "linux", target_os = "android"))]
         if self.root_unwatched() {
+            return None;
+        }
+        if self.detect_root_lost() {
             return None;
         }
         // Read before the sentinel is written: a loss from here on may have
@@ -2968,11 +3023,16 @@ fn cookie_dir_ready(dir: &Path) -> std::io::Result<bool> {
     Ok(!existed)
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn dir_identity(dir: &Path) -> std::io::Result<(u64, u64)> {
+#[cfg(unix)]
+pub(crate) fn dir_identity_from_meta(meta: &std::fs::Metadata) -> (u64, u64) {
     use std::os::unix::fs::MetadataExt as _;
+    (meta.dev(), meta.ino())
+}
+
+#[cfg(unix)]
+pub(crate) fn dir_identity(dir: &Path) -> std::io::Result<(u64, u64)> {
     let meta = std::fs::metadata(dir)?;
-    Ok((meta.dev(), meta.ino()))
+    Ok(dir_identity_from_meta(&meta))
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
