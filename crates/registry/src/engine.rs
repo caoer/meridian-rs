@@ -387,6 +387,11 @@ pub struct WorkspaceEngine {
     /// ensure a late caller never moves the shared `SqlStore` back to an older
     /// generation.
     generation_seq: u64,
+    /// Unix `(dev, ino)` of the workspace root sampled before this generation's
+    /// currency pass, so named reads detect a replaced root directory even
+    /// before inotify delivers `DELETE_SELF` or on non-inotify Unix backends.
+    #[cfg(unix)]
+    root_id: Option<(u64, u64)>,
     /// When the engine began observing the corpus for this generation
     /// (`sql.snapshot.age`): monotonic instant, Rust UTC epoch ms (immune to
     /// `DuckDB` `icu` / timezone shifts), and the live feed cursor at sample.
@@ -445,6 +450,8 @@ impl WorkspaceEngine {
             leaves,
             delta_chain: DeltaChain::default(),
             generation_seq: 0,
+            #[cfg(unix)]
+            root_id: None,
             sample: SampleStamp::now(None),
         }
     }
@@ -470,6 +477,8 @@ impl WorkspaceEngine {
             leaves: update.leaves,
             delta_chain,
             generation_seq: 0,
+            #[cfg(unix)]
+            root_id: None,
             sample: SampleStamp::now(None),
         }
     }
@@ -479,6 +488,31 @@ impl WorkspaceEngine {
     pub(crate) fn with_generation_seq(mut self, seq: u64) -> Self {
         self.generation_seq = seq;
         self
+    }
+
+    /// Stamp this generation with the workspace root's Unix `(dev, ino)`.
+    #[cfg(unix)]
+    #[must_use]
+    pub(crate) fn with_root_id(mut self, root_id: Option<(u64, u64)>) -> Self {
+        self.root_id = root_id;
+        self
+    }
+
+    /// Workspace root Unix `(dev, ino)` captured when this generation was built.
+    #[cfg(unix)]
+    #[must_use]
+    pub(crate) fn root_id(&self) -> Option<(u64, u64)> {
+        self.root_id
+    }
+
+    /// Whether this generation's recorded root identity matches `root_id`.
+    /// Fails closed when either side is `None` (e.g. a transient `ENOENT`
+    /// during an `rm -rf`/`mkdir` gap) so an unverified generation never
+    /// vouches for a later directory inode.
+    #[cfg(unix)]
+    #[must_use]
+    pub(crate) fn root_id_matches(&self, root_id: Option<(u64, u64)>) -> bool {
+        matches!((self.root_id, root_id), (Some(have), Some(want)) if have == want)
     }
 
     /// Monotonic publication sequence (`0` when not installed in a registry).
@@ -517,6 +551,8 @@ impl WorkspaceEngine {
             leaves,
             delta_chain,
             generation_seq: _,
+            #[cfg(unix)]
+                root_id: _,
             sample: _,
         } = self;
         let bodies = match bodies {
@@ -559,6 +595,8 @@ impl WorkspaceEngine {
             leaves: update.leaves,
             delta_chain: DeltaChain::default(),
             generation_seq: 0,
+            #[cfg(unix)]
+            root_id: None,
             sample: SampleStamp::now(None),
         }
     }
@@ -585,6 +623,8 @@ impl WorkspaceEngine {
             leaves: update.leaves,
             delta_chain,
             generation_seq: 0,
+            #[cfg(unix)]
+            root_id: None,
             sample: SampleStamp::now(None),
         }
     }

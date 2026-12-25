@@ -43,7 +43,7 @@ pub fn read_artifact(root: &fs::WorkspaceRoot) -> Option<String> {
 /// declaration the rev check never approved.
 pub struct DiskPages<'a> {
     root: &'a fs::WorkspaceRoot,
-    seen: RefCell<BTreeMap<String, String>>,
+    seen: RefCell<BTreeMap<String, Option<String>>>,
 }
 
 impl<'a> DiskPages<'a> {
@@ -62,13 +62,107 @@ impl PageSource for DiskPages<'_> {
     /// as relative, non-escaping workspace paths at intake.
     fn read(&self, page: &str) -> std::io::Result<String> {
         if let Some(held) = self.seen.borrow().get(page) {
-            return Ok(held.clone());
+            return match held {
+                Some(bytes) => Ok(bytes.clone()),
+                None => Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "pinned rule page was unreadable during armed-law resolution",
+                )),
+            };
         }
-        let bytes = fs::read_regular_nonblock_to_string(&self.root.0.join(page))?;
-        self.seen
-            .borrow_mut()
-            .insert(page.to_string(), bytes.clone());
-        Ok(bytes)
+        match fs::read_regular_nonblock_to_string(&self.root.0.join(page)) {
+            Ok(bytes) => {
+                self.seen
+                    .borrow_mut()
+                    .insert(page.to_string(), Some(bytes.clone()));
+                Ok(bytes)
+            }
+            Err(e) => {
+                self.seen.borrow_mut().insert(page.to_string(), None);
+                Err(e)
+            }
+        }
+    }
+}
+
+/// An armed-law resolution together with the exact disk inputs it consulted
+/// (once-armed marker, attested artifact bytes, and every pinned rule page
+/// read). Under `.meridian/write.lock`, [`Self::matches_disk`] verifies none
+/// of those inputs moved since pre-lock resolution (Round 3 row 6).
+pub struct ArmedLawSnapshot {
+    /// Resolved armed law from the captured disk inputs.
+    pub law: policy::ArmedLaw,
+    ever_armed: bool,
+    artifact: Option<String>,
+    pages: BTreeMap<String, Option<String>>,
+    moved: bool,
+}
+
+impl ArmedLawSnapshot {
+    /// Resolve the armed law governing `at_path` and capture its disk inputs.
+    #[must_use]
+    pub fn resolve_at(root: &fs::WorkspaceRoot, at_path: &str) -> Self {
+        let ever_armed = once_armed(root);
+        let artifact = read_artifact(root);
+        let pages = DiskPages::new(root);
+        let law = policy::resolve_armed_law(
+            artifact.as_deref(),
+            ever_armed,
+            at_path,
+            &pages,
+            policy::CheckLimits::default(),
+        );
+        Self {
+            law,
+            ever_armed,
+            artifact,
+            pages: pages.seen.into_inner(),
+            moved: false,
+        }
+    }
+
+    /// Fold another target's captured disk inputs into this snapshot so
+    /// secondary member/birth gates share the same commit-lock check.
+    pub fn absorb_inputs(&mut self, other: &Self) {
+        if other.moved || other.ever_armed != self.ever_armed || other.artifact != self.artifact {
+            self.moved = true;
+            return;
+        }
+        for (page, bytes) in &other.pages {
+            match self.pages.get(page) {
+                Some(prev) if prev != bytes => {
+                    self.moved = true;
+                    return;
+                }
+                Some(_) => {}
+                None => {
+                    self.pages.insert(page.clone(), bytes.clone());
+                }
+            }
+        }
+    }
+
+    /// Whether the workspace's armed-law disk inputs still match what was
+    /// observed before the write flock. Call under `.meridian/write.lock` so
+    /// no [`ArmSession`] can race the check.
+    #[must_use]
+    pub fn matches_disk(&self, root: &fs::WorkspaceRoot) -> bool {
+        if self.moved {
+            return false;
+        }
+        if once_armed(root) != self.ever_armed {
+            return false;
+        }
+        if read_artifact(root) != self.artifact {
+            return false;
+        }
+        for (page, expected) in &self.pages {
+            let live = fs::read_regular_nonblock_to_string(&root.0.join(page)).ok();
+            if live != *expected {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -76,14 +170,7 @@ impl PageSource for DiskPages<'_> {
 /// the artifact, and the pinned pages from disk. The one call the serve path makes.
 #[must_use]
 pub fn resolve_at(root: &fs::WorkspaceRoot, at_path: &str) -> policy::ArmedLaw {
-    let pages = DiskPages::new(root);
-    policy::resolve_armed_law(
-        read_artifact(root).as_deref(),
-        once_armed(root),
-        at_path,
-        &pages,
-        policy::CheckLimits::default(),
-    )
+    ArmedLawSnapshot::resolve_at(root, at_path).law
 }
 
 /// Shared disk-backed armed-law resolver for a multi-file batch (such as an
