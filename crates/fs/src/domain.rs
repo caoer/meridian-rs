@@ -812,6 +812,27 @@ impl Domain {
     /// hashed.
     #[must_use]
     pub fn exclusion(&self, rel: &Path) -> Option<ExclusionReason> {
+        self.exclusion_inner(rel, true)
+    }
+
+    /// [`Self::exclusion`] for a file inside a directory a walk has ALREADY
+    /// descended into after pruning dot-segments and [`Self::prunes_dir`] on
+    /// every ancestor: skips re-evaluating `prunes_dir` over every prefix of
+    /// `rel` on every file (avoids `depth × rules` work per member on large
+    /// corpora).
+    #[must_use]
+    pub(crate) fn exclusion_in_walked_dir(&self, rel: &Path) -> Option<ExclusionReason> {
+        self.exclusion_inner(rel, false)
+    }
+
+    /// [`Self::contains`] for a file inside a directory a walk has already
+    /// pruned with [`Self::prunes_dir`].
+    #[must_use]
+    pub(crate) fn contains_in_walked_dir(&self, rel: &Path) -> bool {
+        self.exclusion_in_walked_dir(rel).is_none()
+    }
+
+    fn exclusion_inner(&self, rel: &Path, check_ancestors: bool) -> Option<ExclusionReason> {
         // 1. md-only floor.
         if !is_markdown(rel) {
             return Some(ExclusionReason::NonMarkdown);
@@ -832,7 +853,7 @@ impl Domain {
         //    ancestor directory is pruned by the tree walk (`prunes_dir`), the
         //    walk never descends into it, so the file cannot enter the hash
         //    domain (e.g. a slash-less directory ignore like `"drafts"`).
-        if !self.rules.is_empty() && segments.len() > 1 {
+        if check_ancestors && !self.rules.is_empty() && segments.len() > 1 {
             for len in 1..segments.len() {
                 if self.prunes_dir_segments(&segments[..len]) {
                     return Some(ExclusionReason::CustomIgnore);
@@ -1603,6 +1624,31 @@ mod tests {
         assert!(d.prunes_dir(Path::new("results/scratch-r4")));
         assert!(d.prunes_dir(Path::new("results/scratch-r4/deep")));
         assert!(!d.prunes_dir(Path::new("results")));
+    }
+
+    /// `exclusion_in_walked_dir` skips the ancestor `prunes_dir` sweep (which
+    /// the walk already ran before descending) while still applying the md-only
+    /// floor, dot-segment rule, and file-level custom ignore rules.
+    #[test]
+    fn walked_dir_exclusion_skips_ancestor_prune_but_keeps_file_rules() {
+        let d = Domain::from_config("ignore:\n  - \"drafts\"\n  - \"notes/skip.md\"\n");
+        // Full check excludes files under the pruned directory; walked-dir
+        // skips the ancestor sweep because the walk never descends into drafts.
+        assert_eq!(
+            d.exclusion(Path::new("drafts/page.md")),
+            Some(ExclusionReason::CustomIgnore)
+        );
+        assert_eq!(d.exclusion_in_walked_dir(Path::new("drafts/page.md")), None);
+        // Inside unpruned directories, both agree on every rule.
+        for path in [
+            "notes/keep.md",
+            "notes/skip.md",
+            "notes/.hidden.md",
+            "notes/raw.txt",
+        ] {
+            let p = Path::new(path);
+            assert_eq!(d.exclusion_in_walked_dir(p), d.exclusion(p), "{path}");
+        }
     }
 
     #[test]
