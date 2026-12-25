@@ -86,6 +86,44 @@ pub fn resolve_at(root: &fs::WorkspaceRoot, at_path: &str) -> policy::ArmedLaw {
     )
 }
 
+/// Shared disk-backed armed-law resolver for a multi-file batch (such as an
+/// external reconcile batch in [`crate::watch`]): checks the once-armed marker,
+/// reads and parses the attested artifact once, and caches each pinned rule
+/// page read, verification, and rule load across every file in the batch.
+pub struct ArmedBatch<'a> {
+    pages: DiskPages<'a>,
+    batch: policy::armed_law::ArmedLawBatch,
+}
+
+impl<'a> ArmedBatch<'a> {
+    /// Prepare a batch resolver for `root`.
+    #[must_use]
+    pub fn new(root: &'a fs::WorkspaceRoot) -> Self {
+        let ever_armed = once_armed(root);
+        let artifact = ever_armed.then(|| read_artifact(root)).flatten();
+        Self {
+            pages: DiskPages::new(root),
+            batch: policy::armed_law::ArmedLawBatch::new(
+                artifact.as_deref(),
+                ever_armed,
+                policy::CheckLimits::default(),
+            ),
+        }
+    }
+
+    /// Whether the workspace has never been armed.
+    #[must_use]
+    pub fn never_armed(&self) -> bool {
+        self.batch.never_armed()
+    }
+
+    /// Resolve the armed law governing `at_path`, reusing the shared artifact,
+    /// page cache, and loaded rules.
+    pub fn resolve_at(&mut self, at_path: &str) -> policy::armed_law::ResolvedLaw<'_> {
+        self.batch.resolve_at(at_path, &self.pages)
+    }
+}
+
 // ── the write edge: the attest path ───────────────────────────────────────────
 
 /// The ARM act's disk session — the attest path the binding law's refusals

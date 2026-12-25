@@ -55,6 +55,10 @@ pub const INOTIFY_UNWATCHED_INFO: &str = "inotify-unwatched";
 //
 // -  events telling it that something has happened on one of the watched files.
 
+// meridian-rs patch: the type of `EventLoop::watches`, named for the checks
+// that run while the inotify handle is borrowed.
+type Watches = BTreeMap<PathBuf, (WatchDescriptor, WatchMask, bool, bool)>;
+
 struct EventLoop {
     running: bool,
     poll: mio::Poll,
@@ -491,8 +495,7 @@ impl EventLoop {
                             // directory without a watch and without a record,
                             // so no part of the tree counts as watched until
                             // it is walked again (`rearm_unwatched`).
-                            let root = self.watches.iter().find(|(_, w)| w.2);
-                            if let Some(root) = root.map(|(p, _)| p.clone()) {
+                            if let Some(root) = Self::watched_root(&self.watches).cloned() {
                                 self.incomplete_watches.insert(root);
                                 self.sync_incomplete_watch_count();
                             }
@@ -893,14 +896,12 @@ impl EventLoop {
     where
         F: FnMut(&Path, usize),
     {
-        // meridian-rs patch: a directory an event named can be a symlink by
-        // now. Its target is watched under its own path, and a second arm
-        // through the link would take that watch's descriptor and report its
-        // events under the link.
-        let through_links = watch_self || self.follow_links;
-        if !through_links
-            && std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink())
-        {
+        // meridian-rs patch: a directory an event named, or one above it, can
+        // be a symlink by now. Its target is watched under its own path, and a
+        // second arm through the link would take that watch's descriptor and
+        // report its events under the link.
+        let through_links = watch_self || self.follow_links || self.is_watched_root(&path);
+        if !through_links && Self::reached_through_link(&self.watches, &path) {
             return Ok(());
         }
         let root_is_dir = match metadata(&path) {
@@ -1146,6 +1147,28 @@ impl EventLoop {
         }
     }
 
+    // meridian-rs patch: the recursively watched root, the first recursive key
+    // in component order: every other lies in it.
+    fn watched_root(watches: &Watches) -> Option<&PathBuf> {
+        watches.iter().find(|(_, w)| w.2).map(|(p, _)| p)
+    }
+
+    // meridian-rs patch: the root is its caller's to spell, a link included. A
+    // walk that arms it again goes where that path leads, or it would report
+    // a tree it never walked as watched.
+    fn is_watched_root(&self, path: &Path) -> bool {
+        Self::watched_root(&self.watches).is_some_and(|root| root == path)
+    }
+
+    // meridian-rs patch: whether a component of `path` below the watched root
+    // is a symlink.
+    fn reached_through_link(watches: &Watches, path: &Path) -> bool {
+        let root = Self::watched_root(watches);
+        path.ancestors()
+            .take_while(|p| root.map_or(*p == path, |root| *p != root && p.starts_with(root)))
+            .any(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()))
+    }
+
     fn add_single_watch(
         &mut self,
         path: PathBuf,
@@ -1172,8 +1195,10 @@ impl EventLoop {
             | WatchMask::MOVED_TO;
 
         // meridian-rs patch: see `through_links` in `add_watch_entries`.
-        if !watch_self && !self.follow_links {
+        if !watch_self && !self.follow_links && !self.is_watched_root(&path) {
             watchmask.insert(WatchMask::DONT_FOLLOW);
+            // The inode can be watched under another path: add to that mask.
+            watchmask.insert(WatchMask::MASK_ADD);
         }
 
         if watch_self {
@@ -1203,6 +1228,16 @@ impl EventLoop {
                 }
                 Ok(w) => {
                     watchmask.remove(WatchMask::MASK_ADD);
+                    // meridian-rs patch: two paths name one directory only
+                    // through a link, unless a rename moved it. The path
+                    // without a link keeps the descriptor.
+                    if !watch_self
+                        && !self.follow_links
+                        && self.paths.get(&w).is_some_and(|owner| *owner != path)
+                        && Self::reached_through_link(&self.watches, &path)
+                    {
+                        return Ok(());
+                    }
                     // meridian-rs patch: reuse caller's `is_dir` instead of a
                     // second `metadata(&path)` syscall per directory.
                     let replaced = self

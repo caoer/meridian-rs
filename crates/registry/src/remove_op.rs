@@ -156,7 +156,9 @@ fn serve_inner(
 ///   `.meridian/write.lock` at once (`DriftRetry`) and re-warms outside it.
 /// - Without an ordered live feed — or on `final_attempt` so standing
 ///   unvouchable states (`COOKIE_HOLDOFF`, `Calibration::Unavailable`, blocked
-///   `.meridian/cookies`) never brick `Op::Remove` — run [`DoorPlane::observe`].
+///   `.meridian/cookies`) never brick `Op::Remove` — run [`Registry::door_observation`]
+///   and then [`DoorPlane::chain_head`] so unordered streams still catch external
+///   links before deletion.
 fn observe_for_remove(
     registry: &Registry,
     ws: &Path,
@@ -179,7 +181,8 @@ fn observe_for_remove(
         }
     } else {
         unvouched.set(false);
-        plane.observe()
+        registry.door_observation(ws, cache, DOOR_COOKIE_TIMEOUT)?;
+        plane.chain_head()
     }
 }
 

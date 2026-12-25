@@ -254,6 +254,7 @@ pub(crate) fn scan_tree<T: Send>(
         let shared = Mutex::new(walk);
         let idle = Condvar::new();
         let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 8));
+        let asker = crate::caller::asker();
         std::thread::scope(|scope| {
             for _ in 0..workers {
                 scope.spawn(|| {
@@ -274,6 +275,15 @@ pub(crate) fn scan_tree<T: Send>(
                                 s = idle.wait(s).unwrap_or_else(PoisonError::into_inner);
                             }
                         };
+                        // A lenient walk has no error to end with: to it an
+                        // unlisted directory is an absent one.
+                        if !lenient && let Err(gone) = asker.check() {
+                            let mut s = shared.lock().unwrap_or_else(PoisonError::into_inner);
+                            s.active -= 1;
+                            s.err.get_or_insert(gone);
+                            idle.notify_all();
+                            return;
+                        }
                         let (scan, took, subdirs) = scan_one(&rel);
                         let mut s = shared.lock().unwrap_or_else(PoisonError::into_inner);
                         s.active -= 1;

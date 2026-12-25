@@ -245,9 +245,10 @@ pulldown-cmark = { git = "https://github.com/caoer/pulldown-cmark", rev = "164b2
 #    the watch limit, walks on to record each topmost directory left without
 #    a watch instead of the walk's root (merkle-spec §6.4, the unwatched
 #    subtree).
-# 11. An arm that an event asked for does not follow a symlink at its path
-#    (`add_watch_entries`): the target has its own watch, and the second arm
-#    would take over its descriptor.
+# 11. An arm that an event asked for does not go through a symlink, at its
+#    path or above it up to the watched root (`reached_through_link`): the
+#    target has its own watch, and the second arm would take over its
+#    descriptor.
 # 12. Its FSEvents backend delivers a rescan reported on a directory above a
 #    watched path (`fsevent_filter::reaches`, called by `callback_impl`).
 #    Upstream drops it with every other event outside the watch, so a loss the
