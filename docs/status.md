@@ -1366,16 +1366,19 @@ Debt never enters the findings verdict and never refuses a write; zero renders
 **How "a commit reaches it" is asked** — the same answer for `vibe-debt` and
 `mrd check`'s anchoring plane, priced by what changed, never by the history:
 
-- **The anchoring refs are every ref except git-annex's.** `git rev-parse --all`
-  minus `refs/heads/git-annex`, `refs/heads/synced/git-annex`,
+- **The anchoring refs are every ref except git-annex's, plus every worktree's `HEAD`.**
+  `git rev-parse --all` minus `refs/heads/git-annex`, `refs/heads/synced/git-annex`,
   `refs/remotes/*/git-annex`, `refs/remotes/*/synced/git-annex` and
-  `refs/annex/*`. Those branches hold annex location logs, never a pinned
+  `refs/annex/*`, together with the `HEAD` commit of each worktree from
+  `git worktree list --porcelain -z` (so a detached worktree's history stays
+  anchored). Those annex branches hold location logs, never a pinned
   markdown file, and on a sessions root they carry about 40% of all objects.
 - **`HEAD:<path>` first (`mrd check` and `vibe-debt`).** A pin whose file at `HEAD` is the
   pinned blob is anchored; one `git ls-tree -r HEAD`, read against the pinned
   paths, answers every pin — a whole-tree listing costs less than a tree descent
   per pin.
-  Only the pins it does not settle reach the reachable set.
+  Only the pins it does not settle reach the reachable set (and `vibe-debt`
+  skips absent blobs too, since only a present blob can be `pending-anchor`).
 - **The base is asked first, and cached per repository.** The base is the
   branch `refs/remotes/origin/HEAD` names, else the one checked out.
   `<git common dir>/meridian/reach-v2.bin` holds one or more of its commits and
@@ -1383,7 +1386,8 @@ Debt never enters the findings verdict and never refuses a write; zero renders
   still reach those commits, whichever other branches come and go; otherwise, and
   where the base no longer reaches them (a rewritten base, another branch checked
   out), it is built anew. A blob it holds is answered from it, and no
-  history is walked.
+  history is walked. Shallow clones bypass the persistent cache so a later
+  `--unshallow` or `--deepen` is never poisoned by a truncated tip.
 - **The other refs are walked only for a blob the cache does not hold**, once
   for all such blobs of a check: `git rev-list --objects <refs> ^<cached
   commits>`, which also covers the base's newest commits. This part is never
@@ -1398,9 +1402,13 @@ Debt never enters the findings verdict and never refuses a write; zero renders
   walked first, oldest commits first, 250 commits a piece, four pieces beside
   each other. What is done is written at most every 10 s and at the end, so a
   process stopped part-way — a gate at its wall-clock bound — leaves its work
-  and the next one goes on from it. One process does this at a time (an
-  exclusive lock on `reach-v2.lock` beside the cache); the others wait, then
-  read its result. An unwritable cache costs speed, never the answer.
+  and the next one goes on from it. One process does this at a time under an
+  exclusive lock on `reach-v2.lock` beside the cache: under the lock it sweeps
+  any leftover `reach-v2.bin.*.tmp` from a killed writer, re-reads the anchoring
+  tips and base, and leaves a cache whose tips already reach the base untouched.
+  Other callers wait briefly for the lock (2 s) and otherwise answer read-only
+  from the on-disk cache plus the tail walk, never blocking behind a long build.
+  An unwritable cache costs speed, never the answer.
 - **Every walk passes `--use-bitmap-index`.** A repository that carries a
   reachability bitmap answers from it; one without (a partial clone cannot
   build one) walks as before.
