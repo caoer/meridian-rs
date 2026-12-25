@@ -707,7 +707,7 @@ fn a_subscribe_overlapping_eviction_never_primes_from_dropped_memo() {
     let sub = reg.subscribe(&ws);
     let (announced, resume) = sub.ring().pause_next_prime_snapshot();
 
-    let (primed_seq, disk) = std::thread::scope(|s| {
+    let (primed_root, primed_seq, disk) = std::thread::scope(|s| {
         let ring_ref = sub.ring();
         let (root_ref, reg_ref) = (&root, &reg);
         let priming = s.spawn(move || ring_ref.prime(root_ref, reg_ref));
@@ -722,17 +722,25 @@ fn a_subscribe_overlapping_eviction_never_primes_from_dropped_memo() {
         let disk = fs::domain_snapshot(&root).unwrap().1;
         resume.send(()).unwrap();
 
-        let (_, seq) = priming.join().unwrap().unwrap();
-        (seq, disk)
+        let (primed_root, seq) = priming.join().unwrap().unwrap();
+        (primed_root, seq, disk)
     });
 
+    assert_eq!(
+        primed_root.0, disk.0,
+        "prime must ack the post-eviction root, not the dropped memo's older root"
+    );
     sub.ring().cycle_now(&root, &reg).unwrap();
-    let frames = sub.ring().frames_after(primed_seq);
-    let actors: Vec<_> = frames.iter().map(|f| f.delta.actor.clone()).collect();
+    assert!(
+        sub.ring().frames_after(primed_seq).is_empty(),
+        "no duplicate actor-less frame after priming at the post-eviction root"
+    );
+    let all_frames = sub.ring().frames_after(0);
+    let actors: Vec<_> = all_frames.iter().map(|f| f.delta.actor.clone()).collect();
     assert_eq!(
         actors,
         [Some("run:t1".to_owned())],
         "no duplicate actor-less frame from priming on dropped memo"
     );
-    assert_eq!(frames[0].delta.root_after.0, disk.0);
+    assert_eq!(all_frames[0].delta.root_after.0, disk.0);
 }
