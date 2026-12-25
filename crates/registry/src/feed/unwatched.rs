@@ -1,7 +1,9 @@
 //! The directories nobody watches (merkle-spec §6.4, the unwatched subtree).
 //!
 //! inotify arms one watch per directory, and the kernel can refuse one: the
-//! user's watch limit is met, or the directory cannot be listed. A change
+//! user's watch limit is met, or the directory cannot be listed. An overflow of
+//! the event queue can lose a directory's create, and then nobody arms it: the
+//! whole root counts as unwatched until it is walked again. A change
 //! under such a directory raises no event, so a sighted cookie proves nothing
 //! about it. The watcher tells the set of these directories in the event
 //! stream itself, and every barrier that sights its cookie then looks at them:
@@ -168,6 +170,17 @@ impl WorkspaceFeed {
             return CookieOutcome::Unproven;
         }
         CookieOutcome::Seen
+    }
+
+    /// Whether the workspace root itself is unwatched: the watch on it was
+    /// refused, or the event queue overflowed and the tree has not been walked
+    /// since. Asks for that walk.
+    pub(super) fn root_unwatched(&self) -> bool {
+        let unwatched = self.lock_state().unwatched.now.contains(Path::new(""));
+        if unwatched {
+            self.ask_for_watches();
+        }
+        unwatched
     }
 
     /// Ask the watcher to arm the refused watches again, at most once per

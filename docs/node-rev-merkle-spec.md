@@ -637,10 +637,12 @@ engine-side.
     unwatched directories, per barrier, plus the bytes of what differs. It
     grows with the unwatched part of the tree, not with the workspace. A
     watch refused at the limit opens no doubt of its own, so it sends no
-    answer to the floor. Where the workspace root itself is in the set (its
-    watch was refused at a re-arm), a look would be the whole sweep: the
-    barrier answers unproven and the floor answers, until the root is armed
-    again, which is a missed-event once.
+    answer to the floor. Where the workspace root itself is in the set, a look
+    would be the whole sweep: the barrier answers unproven at once and the
+    floor answers, until the root is armed again, which is a missed-event
+    once. A kernel queue overflow puts the root there: the lost events can
+    hold a directory's create, which nobody then armed, so the tree is walked
+    and armed again before the feed vouches for any of it.
   - *The way back.* A barrier that finds the set non-empty asks the watcher to
     arm it again, at most once per 10 s. Where the limit still refuses, that
     costs one failed watch.
@@ -706,7 +708,7 @@ engine-side.
 
 | Cause | Response |
 |---|---|
-| kernel event overflow | mark-all-dirty; the next pass is the full stat sweep (160 ms warm, measured) |
+| kernel event overflow | mark-all-dirty; the next pass is the full stat sweep (160 ms warm, measured). On inotify the root is then unwatched until it is walked and armed again (the unwatched subtree, above) |
 | a new directory (or other hideable non-member) | a directory create is enumerated (capped): its member candidates enter the dirty set as hints, which also covers a tree that arrived whole (a clone) with no child events, and later children raise their own. The enumeration is complete only if every child lands either before it runs or after the watch covers the directory. FSEvents watches one path-prefix stream with no per-directory arm, so that holds by construction. inotify arms per directory, and upstream notify arms a new directory only after delivering the batch that carries its create, so a child landing between the enumeration and the arm would raise nothing; `vendor/notify` therefore arms a created, moved-in (`MOVED_TO\|ISDIR`), or permission-restored (`IN_ATTRIB\|ISDIR` on an unwatched or incomplete directory, tagged `INOTIFY_REARMED_INFO`) directory's whole subtree before it delivers that batch, continuing across healthy sibling subtrees on per-subdirectory errors and delivering any arm failure on a still-existing directory as a watcher error, which is a missed-event, except a watch refused at the limit: that directory is in the unwatched set (the unwatched subtree, above). On inotify, `MOVED_TO\|ISDIR` and re-armed `IN_ATTRIB\|ISDIR` enumerate the destination subtree up to the cap; a walkable `IN_ATTRIB\|ISDIR` on an already-watched directory passes without collapsing (an unwalkable `chmod 000` or `r--` still collapses and records the directory incomplete); and a directory removal (`Remove(Folder)`) or rename-away (`MOVED_FROM\|ISDIR`, tagged `INOTIFY_DIR_INFO`) records the departed prefix (`removed_prefixes`) so `feed::apply` drops cached members under `DomainCache::members_under(prefix)` without a full sweep (capped at `DIRTY_CAP`, checking `meridian/domain.md` and reading no symlinks). On FSEvents, a directory renamed into the tree still collapses (children carry no events), and a metadata change collapses only when the walk cannot pass through the directory (not listable or not searchable). Any create, rename-in, or re-arm that cannot be listed/searched, contains a hideable symlink, or exceeds the cap collapses too. Every other hideable path marks all dirty under missed-event, and the next pass is the full stat sweep |
 | a dirty path that cannot be read and is not absent | no digest can be derived; the memo keeps its baseline, so a write door that already took its chain head can still commit, and the next pass is the full stat sweep, which reads the path or refuses naming it |
 | watcher instance change | one labeled re-baseline (1.45 s cold / 160 ms warm, measured) |

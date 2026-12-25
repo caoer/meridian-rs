@@ -236,6 +236,51 @@ fn an_unwatched_directory_does_not_send_answers_to_the_floor() {
     b.server.shutdown();
 }
 
+/// A create lost to a full kernel queue: the directory was never armed and no
+/// error says so.
+#[test]
+fn a_directory_whose_create_overflowed_the_queue_serves_the_disk() {
+    let mut b = bench();
+    b.feed.set_fail_adds_max_watches(false);
+    b.feed.set_rearm_every(Duration::ZERO);
+    let slots: usize = std::fs::read_to_string("/proc/sys/fs/inotify/max_queued_events")
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let overflows = |b: &Bench| {
+        let marked = b.feed.rescan_record();
+        marked.contains(&crate::feed::RescanCause::Overflow)
+    };
+    // Hold the watcher on one sighting while the queue fills behind it.
+    let (sighted, resume) = b.feed.park_after_sightings();
+    let feed = Arc::clone(&b.feed);
+    let ws = b.ws.clone();
+    let parked = std::thread::spawn(move || feed.cookie_barrier(&ws, Duration::from_secs(60)));
+    sighted.recv().unwrap();
+    for n in 0..slots {
+        // Two files in turn, so the kernel merges no two events.
+        write(&b.ws, ["a/f.txt", "a/g.txt"][n % 2], "x");
+    }
+    std::fs::create_dir(b.ws.join("lost")).unwrap();
+    write(&b.ws, "lost/x.md", "# T\n\nversion one\n");
+    drop(resume);
+    drop(sighted);
+    parked.join().unwrap();
+    until("the overflow", || overflows(&b));
+    for body in ["version one", "version two", "version three"] {
+        write(&b.ws, "lost/x.md", &format!("# T\n\n{body}\n"));
+        assert!(b.conn.read("lost/x.md").contains(body), "{body}");
+    }
+    until("the tree to be armed again", || {
+        b.conn.world();
+        b.feed.incomplete_watch_count() == 0
+    });
+    write(&b.ws, "lost/x.md", "# T\n\nversion four\n");
+    assert!(b.conn.read("lost/x.md").contains("version four"));
+    b.server.shutdown();
+}
+
 /// The watch comes back on its own once the kernel admits one, and what
 /// changed up to that moment is not lost.
 #[test]

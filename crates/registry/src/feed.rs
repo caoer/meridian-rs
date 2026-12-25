@@ -1314,6 +1314,12 @@ impl WorkspaceFeed {
         if member_candidate(dir) || hideable_prefix(dir) {
             return CookieOutcome::Refused;
         }
+        // Ahead of the wait: arming a whole root holds the watcher's thread,
+        // and no sighting would vouch for that root anyway.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if self.root_unwatched() {
+            return CookieOutcome::Unproven;
+        }
         {
             let s = self
                 .sync

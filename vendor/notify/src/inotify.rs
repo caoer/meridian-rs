@@ -487,6 +487,15 @@ impl EventLoop {
                         if event.mask.contains(EventMask::Q_OVERFLOW) {
                             let ev = Ok(Event::new(EventKind::Other).set_flag(Flag::Rescan));
                             deliver.push(ev);
+                            // meridian-rs patch: a lost create left its
+                            // directory without a watch and without a record,
+                            // so no part of the tree counts as watched until
+                            // it is walked again (`rearm_unwatched`).
+                            let root = self.watches.iter().find(|(_, w)| w.2);
+                            if let Some(root) = root.map(|(p, _)| p.clone()) {
+                                self.incomplete_watches.insert(root);
+                                self.sync_incomplete_watch_count();
+                            }
                         }
 
                         let path = match event.name {
