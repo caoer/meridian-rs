@@ -8,9 +8,9 @@ use std::sync::{Arc, Mutex};
 use wire::{Edit, EditShape, ErrorCode, HpathSeg, Path, PutAt, Root, SecRef, SpliceFile};
 
 use super::{
-    CreateArgs, GUARDED_READS_IN_HOLD, LockWriteArgs, RemoveArgs, ResidentDoor, SpliceArgs,
-    SpliceSetArgs, WriteCache, before_guarded_fallback_read, before_memo_hold, create_with_cache,
-    lock_write_with_cache, remove_with_guard, splice, splice_set_with_cache,
+    CreateArgs, DoorFeed, GUARDED_READS_IN_HOLD, LockWriteArgs, RemoveArgs, ResidentDoor,
+    SpliceArgs, SpliceSetArgs, WriteCache, before_guarded_fallback_read, before_memo_hold,
+    create_with_cache, lock_write_with_cache, remove_with_guard, splice, splice_set_with_cache,
 };
 use crate::guard::{Origin, Premise, PremiseValue};
 
@@ -604,4 +604,124 @@ fn no_door_waits_past_its_budget_for_the_memo() {
             .count();
         assert_eq!(litter, 0, "{door}: a refused write leaves no temp");
     }
+}
+
+#[cfg(unix)]
+struct WideFeed;
+
+#[cfg(unix)]
+impl DoorFeed for WideFeed {
+    fn refresh(&self, _if_root: Option<&Root>, _premises: &[Premise]) -> std::io::Result<bool> {
+        Ok(true)
+    }
+    fn lock<'c>(
+        &self,
+        cache: &'c WriteCache,
+        budget: std::time::Duration,
+    ) -> std::io::Result<fs::MemoGuard<'c, fs::DomainCache>> {
+        fs::lock_within(cache, Some(budget))
+    }
+}
+
+#[cfg(unix)]
+struct RestoreDirMode(PathBuf);
+
+#[cfg(unix)]
+impl Drop for RestoreDirMode {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+    }
+}
+
+/// Round 6 P1 (`crates/wire-serve/src/write.rs` `resolve_live_scope_token`):
+/// a non-`NotFound` error from `symlink_metadata` on a guarded file premise
+/// (e.g. `EACCES` on an unreadable parent directory) must refuse `Io` whether
+/// `wide` is true or false — never swallow the error into `cached_token` when
+/// `wide == true` or misreport `"became a folder"` (`WorkspaceBusy`) when
+/// `wide == false`.
+#[cfg(unix)]
+#[test]
+fn a_guarded_file_under_unreadable_dir_refuses_io_even_with_wide_guard() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_dir, root, cache) = ws();
+    let sealed_dir = root.0.join("sealed");
+    std::fs::create_dir(&sealed_dir).expect("mkdir sealed");
+    std::fs::write(sealed_dir.join("guarded.md"), "# Guarded\n\nseed.\n").expect("seed guarded");
+
+    let (head, file_tok) = {
+        let mut memo = cache.lock().unwrap();
+        memo.root(&root).expect("re-baseline");
+        let head = memo.overlay_root().expect("head");
+        let fs::ScopeToken::Token(tok) = memo
+            .scope_token(std::path::Path::new("sealed/guarded.md"))
+            .expect("scope_token")
+        else {
+            panic!("expected token for sealed/guarded.md");
+        };
+        (head, tok)
+    };
+
+    let _restore = RestoreDirMode(sealed_dir.clone());
+    std::fs::set_permissions(&sealed_dir, std::fs::Permissions::from_mode(0o000))
+        .expect("chmod 000");
+    assert!(
+        std::fs::symlink_metadata(sealed_dir.join("guarded.md")).is_err(),
+        "PRECONDITION FAILED: sealed/guarded.md still stat-able at mode 000 (running as root?)"
+    );
+
+    let observe = || Ok(head.clone());
+    let wide_feed = WideFeed;
+    let premise = Premise {
+        scope: Some(PathBuf::from("sealed/guarded.md")),
+        value: PremiseValue::Token(file_tok.0),
+    };
+
+    // wide == true: must refuse IoError, never admit using stale cached_token.
+    let mut wide_args = args(premise.clone());
+    wide_args.if_root = Some(Root(head.0.clone()));
+    wide_args.force = true;
+    let err = splice(
+        &root,
+        None,
+        &wide_args,
+        &[],
+        Some(ResidentDoor {
+            cache: &cache,
+            observe: &observe,
+            sql_world: None,
+            feed: Some(&wide_feed),
+        }),
+    )
+    .expect_err("EACCES on guarded file must refuse even when wide == true");
+    assert_eq!(
+        err.code,
+        ErrorCode::IoError,
+        "wide == true must refuse IoError, got {err:?}"
+    );
+    assert_eq!(text(&root, "area/target.md"), READ);
+
+    // wide == false: must refuse IoError, never misreport WorkspaceBusy ("became a folder").
+    let mut narrow_args = args(premise);
+    narrow_args.force = true;
+    let err = splice(
+        &root,
+        None,
+        &narrow_args,
+        &[],
+        Some(ResidentDoor {
+            cache: &cache,
+            observe: &observe,
+            sql_world: None,
+            feed: None,
+        }),
+    )
+    .expect_err("EACCES on guarded file must refuse when wide == false");
+    assert_eq!(
+        err.code,
+        ErrorCode::IoError,
+        "wide == false must refuse IoError (not WorkspaceBusy), got {err:?}"
+    );
+    assert_eq!(text(&root, "area/target.md"), READ);
 }
