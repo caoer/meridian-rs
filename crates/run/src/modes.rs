@@ -1086,11 +1086,12 @@ fn result_word(kind: effects::EffectKind) -> &'static str {
 
 /// Whether this refusal happened BEFORE the birth lane ran.
 ///
-/// Only the workspace lock does: it is taken in `executor::apply` before any
-/// descriptor is looked at. Everything else — birth-target resolution, the
-/// birth lane, the page load, the splice — runs after, so a refusal from any
-/// of them leaves the birth lane's own progress on disk (and, when it is the
-/// birth lane, carries the index that says how much).
+/// Only the run-plane workspace lock does: it is taken in `executor::apply`
+/// before any descriptor is looked at. Everything else — birth-target
+/// resolution, the birth lane, the page load, `CommitBusy` (post-birth sink
+/// prepare, write flock, or sink opening), and the splice — runs after, so a
+/// refusal from any of them leaves the birth lane's own progress on disk (and,
+/// when it is the birth lane, carries the index that says how much).
 fn pre_birth(e: &ExecError) -> bool {
     matches!(e, ExecError::WorkspaceBusy)
 }
@@ -2004,7 +2005,9 @@ mod tests {
         fn committed(&self, _root: &fs::WorkspaceRoot, _facts: &executor::CommitFacts<'_>) {}
     }
 
-    fn run_post_birth_busy_case(sink: &BusySink) -> (tempfile::TempDir, Vec<Value>, Option<Refusal>) {
+    fn run_post_birth_busy_case(
+        sink: &BusySink,
+    ) -> (tempfile::TempDir, Vec<Value>, Option<Refusal>) {
         let dir = tempfile::tempdir().unwrap();
         let root = fs::WorkspaceRoot(dir.path().to_path_buf());
         std::fs::write(
@@ -2098,7 +2101,16 @@ mod tests {
         );
         assert_eq!(rows[0]["result"], "born", "{rows:#?}");
         assert_eq!(rows[1]["result"], "not_applied", "{rows:#?}");
-        assert!(matches!(refusal, Some(Refusal::Row { class: "runtime", .. })));
+        assert!(
+            matches!(
+                refusal,
+                Some(Refusal::Row {
+                    class: "runtime",
+                    ref reason,
+                }) if reason.contains("workspace memo evicted before commit")
+            ),
+            "{refusal:?}"
+        );
     }
 
     #[test]
@@ -2114,7 +2126,16 @@ mod tests {
         );
         assert_eq!(rows[0]["result"], "born", "{rows:#?}");
         assert_eq!(rows[1]["result"], "not_applied", "{rows:#?}");
-        assert!(matches!(refusal, Some(Refusal::Row { class: "runtime", .. })));
+        assert!(
+            matches!(
+                refusal,
+                Some(Refusal::Row {
+                    class: "runtime",
+                    ref reason,
+                }) if reason.contains("workspace memo unfilled under write.lock")
+            ),
+            "{refusal:?}"
+        );
     }
 
     /// A probe cache that counts what it was asked to keep.
