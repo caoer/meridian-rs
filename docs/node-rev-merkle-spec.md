@@ -2108,6 +2108,16 @@ document the call holds, entered into a copy of the generation's name index.
 A member the generation knows and cannot pin, or whose parsed revision
 disagrees with its descriptor, is an `io_error` naming that member (a mounted
 root's as `root:path`): never a grey or red row and never a missing edge.
+
+The `remove` door (§ A.3) uses the same resident generation outside
+`.meridian/write.lock` so a removal never reads or parses the full corpus while
+holding the workspace write flock. Each residency `Slot` carries an inline
+128-bit ambient link Bloom filter (`model::catalog::LinkBloom`, zero heap
+allocations) populated once at `Slot::publish` from every ambient body
+wikilink/embed and frontmatter wikilink's normalized key and basename; only
+slots matching the target's basename or aliases (plus `LockFacts::lock_holders`)
+are scan-pinned to compute exact inbound referrers, which are then verified
+against `root_before` under `.meridian/write.lock`.
 The eager lanes (`mrd walk`, `check`, `status`) run the same walk and the
 same colour computer over a document map, whose lends cannot fault.
 

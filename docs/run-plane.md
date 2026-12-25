@@ -2141,6 +2141,8 @@ registry: slow op run duration_us=10310944 started_unix_ms=1792405850330 on /ws 
 | `sql.store.wait` | `registry::sql_op` | waiting for the workspace's `SqlStore` mutex (`SQL_STORE_WAIT`); recorded as `sql.store.wait.timeout` when the wait expires |
 | `sql.sync` | `registry::sql_op` | the `SqlStore` mutex hold: retired-cache recovery, `sync_catalog` append, and `begin_held_read_for`; recorded as `sql.sync.err` on failure |
 | `sql.query` | `registry::sql_op` | executing the caller's SQL statement on its held read connection outside the `SqlStore` mutex; recorded as `sql.query.err` on cache error |
+| `remove.referrers` | `registry::remove_op` | unlocked resident-index inbound-referrer scan (`LinkBloom` candidate filtering + `lock_holders` scan pins) ahead of `.meridian/write.lock` |
+| `remove.verify` | `registry::remove_op` | flock-held verification that `root_before` matches the checked generation (or incremental verification of a small non-resolution-affecting drift) |
 
 A `run` charges `run.gate`, `run.sink`, `run.memo`, `run.world`, `run.modules`,
 `run.row` and `run.release` one after another, so these phases do not overlap.

@@ -1860,9 +1860,8 @@ guarded put):**
   world-grain `if_fingerprint` is honored when present (`fingerprint_mismatch`,
   resync), never demanded: the referential check is recomputed inside the
   critical section (scope-key law: node-grain wherever a node token exists).
-- **The referential guard — refuse while referenced.** Inside the unlink's own
-  write flock, after reading the chain's head (`root_before` / the world
-  guard): wikilinks and embeds through `query::backlinks` (link-plane
+- **The referential guard — refuse while referenced.** The guard checks three
+  planes: wikilinks and embeds through `query::backlinks` (link-plane
   resolution, walk stage 1), ambient `meridian-lock` pins through
   `query::lock_pin_referrers` (the walk plane's Down predicate at corpus
   grain), and wikilinks inside frontmatter values through
@@ -1870,11 +1869,19 @@ guarded put):**
   finds under a top-level key, the ones the move door rewrites and
   `frontmatter_link` lists (§ A.11), resolved by the same call with the
   writing page as the source; a `root:` head and a same-page anchor are not
-  referrers — never a new index, never a merkle fold. The door lists the hash
-  domain (`fs::hash_domain`) and reads member bytes for `fs::build_corpus`
-  only, never `domain_snapshot`: fingerprint and referential parse are
-  different reads. Any inbound edge → `remove_refused` (fix), unlink never
-  runs. Self-edges are excluded; a dangling inbound spelling does not block.
+  referrers — never a merkle fold. Under the resident daemon, the guard computes
+  inbound referrers from the warmed resident `WorkspaceEngine` (`DocumentCatalog`
+  with per-slot ambient link bloom filtering, `CorpusIndex`, and
+  `LockFacts::lock_holders`) **outside** `.meridian/write.lock`, then verifies
+  under the unlink's write flock that the observed chain head (`root_before`)
+  matches `engine.at_fingerprint` (or, for a small non-resolution-affecting
+  drift of at most 64 files between `engine.leaves` and the observed leaves,
+  incrementally verifies only the drifted members under the flock; otherwise it
+  releases the flock, re-warms outside the lock, and retries up to a bounded
+  limit before refusing `workspace_busy`). Standalone in-process callers with
+  no resident engine list the hash domain (`fs::hash_domain`) and parse member
+  bytes directly. Any inbound edge → `remove_refused` (fix), unlink never runs.
+  Self-edges are excluded; a dangling inbound spelling does not block.
 - **The refusal names the referrers:** `referrers:[{path, kind, key?, count}]`
   — each referring file, its edge kind (`wikilink` / `embed` / `pin` /
   `frontmatter`), its edge count, path-lex sorted then kind then key. `key` is
