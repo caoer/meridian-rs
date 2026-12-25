@@ -835,21 +835,9 @@ fn superseded_ledger_tracks_edits_tombstones_readds_bases_and_pinned_overlay() {
             .collect::<Result<Vec<_>, _>>()
             .expect("rows")
     };
-    let query_strings = |ov: &mut super::SqlOverlay, sql: &str| -> Vec<String> {
-        ov.query_with(sql, |conn, q| {
-            let mut stmt = conn.prepare(q).map_err(|e| e.to_string())?;
-            let rows = stmt
-                .query_map([], |r| r.get::<_, String>(0))
-                .map_err(|e| e.to_string())?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| e.to_string())?;
-            Ok(rows)
-        })
-        .expect("overlay")
-        .expect("sql ok")
-    };
 
-    // Gen 1: cold build with two docs and one base.
+    // Gen 1: cold build with three docs (including rich c.md with every child
+    // surface) and one .base with both views and formulas.
     let mut docs = model::Docs::new();
     docs.insert(
         "a.md".to_owned(),
@@ -859,9 +847,13 @@ fn superseded_ledger_tracks_edits_tombstones_readds_bases_and_pinned_overlay() {
         "b.md".to_owned(),
         doc("---\ntype: note\nstatus: Live\n---\n# B1\n"),
     );
+    docs.insert(
+        "c.md".to_owned(),
+        doc("---\ntype: task\nstatus: Active\nowner: \"[[a]]\"\ntags: [alpha]\n---\n# C1\nSee [[a]] #inline\n- [ ] task one\nBody v1\n"),
+    );
     let b1 = vec![base_member(
         "v.base",
-        "views:\n  - type: table\n    name: V1\n",
+        "formulas:\n  score: \"1 + 1\"\nviews:\n  - type: table\n    name: V1\n",
     )];
     let walk1 = BaseWalk {
         members: &b1,
@@ -872,15 +864,19 @@ fn superseded_ledger_tracks_edits_tombstones_readds_bases_and_pinned_overlay() {
     assert!(query_superseded(&store, "base_superseded").is_empty());
     assert_matches(&store, &docs, Some(&walk1));
 
-    // Gen 2: edit a.md, delete b.md (tombstone), edit v.base.
+    // Gen 2: edit a.md and c.md, delete b.md (tombstone), edit v.base (views + formulas).
     docs.insert(
         "a.md".to_owned(),
         doc("---\ntype: task\nstatus: Done\n---\n# A2\n"),
     );
+    docs.insert(
+        "c.md".to_owned(),
+        doc("---\ntype: task\nstatus: Review\nowner: \"[[a]]\"\ntags: [beta]\n---\n# C2\nSee [[a]] #inline2\n- [x] task two\nBody v2\n"),
+    );
     docs.remove("b.md");
     let b2 = vec![base_member(
         "v.base",
-        "views:\n  - type: table\n    name: V2\n",
+        "formulas:\n  score: \"2 + 2\"\nviews:\n  - type: table\n    name: V2\n",
     )];
     let walk2 = BaseWalk {
         members: &b2,
@@ -889,7 +885,11 @@ fn superseded_ledger_tracks_edits_tombstones_readds_bases_and_pinned_overlay() {
     sync(&mut store, &docs, "b3b:2", Some(&walk2));
     assert_eq!(
         query_superseded(&store, "doc_superseded"),
-        vec![("a.md".to_owned(), 1, 2), ("b.md".to_owned(), 1, 2)]
+        vec![
+            ("a.md".to_owned(), 1, 2),
+            ("b.md".to_owned(), 1, 2),
+            ("c.md".to_owned(), 1, 2),
+        ]
     );
     assert_eq!(
         query_superseded(&store, "base_superseded"),
@@ -897,7 +897,9 @@ fn superseded_ledger_tracks_edits_tombstones_readds_bases_and_pinned_overlay() {
     );
     assert_matches(&store, &docs, Some(&walk2));
 
-    // Pin a SqlOverlay at gen 2 (overlaying a.md) BEFORE gen 3 commits.
+    // Pin a SqlOverlay at gen 2 (overlaying a.md only; c.md is NOT overlaid so
+    // every doc child view's ANTI JOIN _ov_doc_superseded + gen <= pinned_gen is
+    // exercised against gen-3 mutations) BEFORE gen 3 commits.
     let read_g2 = store.begin_read().expect("begin_read g2");
     assert_eq!(read_g2.pinned_gen(), 2);
     let mut pending = BTreeMap::new();
@@ -912,11 +914,28 @@ fn superseded_ledger_tracks_edits_tombstones_readds_bases_and_pinned_overlay() {
     let mut overlay_g2 = read_g2
         .open_overlay(&pending, &ov_index, &ov_corpus, None, None)
         .expect("open_overlay");
+    let expected_overlay_digests = {
+        let mounts = addr::MountSet::default();
+        let fresh = crate::build_memory_rooted(
+            &index_docs,
+            &ov_corpus,
+            &mounts,
+            "b3b:ov",
+            None,
+            Some(&walk2),
+        )
+        .expect("fresh overlay");
+        tests::surface_digests(&fresh)
+    };
 
-    // Gen 3: re-add b.md (superseding its gen-2 tombstone!) and delete v.base.
+    // Gen 3: re-add b.md (superseding its gen-2 tombstone!), edit c.md again, and delete v.base.
     docs.insert(
         "b.md".to_owned(),
         doc("---\ntype: note\nstatus: Reborn\n---\n# B3\n"),
+    );
+    docs.insert(
+        "c.md".to_owned(),
+        doc("---\ntype: task\nstatus: Closed\ntags: [gamma]\n---\n# C3\nBody v3\n"),
     );
     let b3: Vec<BaseMember> = Vec::new();
     let walk3 = BaseWalk {
@@ -930,6 +949,8 @@ fn superseded_ledger_tracks_edits_tombstones_readds_bases_and_pinned_overlay() {
             ("a.md".to_owned(), 1, 2),
             ("b.md".to_owned(), 1, 2),
             ("b.md".to_owned(), 2, 3),
+            ("c.md".to_owned(), 1, 2),
+            ("c.md".to_owned(), 2, 3),
         ],
         "re-adding a tombstoned doc must supersede its tombstone row"
     );
@@ -939,26 +960,16 @@ fn superseded_ledger_tracks_edits_tombstones_readds_bases_and_pinned_overlay() {
     );
     assert_matches(&store, &docs, Some(&walk3));
 
-    // The gen-2 overlay must still observe gen-2 state despite gen-3 commits:
-    // a.md overlaid ("Pending"), b.md absent (tombstoned at gen 2), v.base at V2.
-    let a_rows = query_strings(
-        &mut overlay_g2,
-        "SELECT value FROM frontmatter WHERE path = 'a.md' AND key = 'status'",
-    );
-    assert_eq!(a_rows, vec!["Pending".to_owned()]);
-    let b_rows = query_strings(&mut overlay_g2, "SELECT path FROM doc WHERE path = 'b.md'");
-    assert!(
-        b_rows.is_empty(),
-        "gen-2 overlay must not see gen-3 reborn b.md: {b_rows:?}"
-    );
-    let v_rows = query_strings(
-        &mut overlay_g2,
-        "SELECT name FROM base_view WHERE path = 'v.base'",
-    );
+    // All 18 overlay views must match the pinned gen-2 + pending state despite
+    // gen-3 commits (a.md overlaid, b.md tombstoned, non-overlaid c.md at gen 2,
+    // v.base at V2 + score 2+2).
+    let actual_overlay_digests = overlay_g2
+        .query_with("SELECT 1", |conn, _| Ok(tests::surface_digests(conn)))
+        .expect("overlay")
+        .expect("digests ok");
     assert_eq!(
-        v_rows,
-        vec!["V2".to_owned()],
-        "gen-2 overlay must still see v.base V2 superseded at gen 3"
+        actual_overlay_digests, expected_overlay_digests,
+        "all 18 pinned gen-2 overlay views must match gen-2 + pending state after gen-3 commits"
     );
     drop(overlay_g2);
     drop(read_g2);
@@ -971,7 +982,7 @@ fn superseded_ledger_tracks_edits_tombstones_readds_bases_and_pinned_overlay() {
     docs.remove("b.md");
     let b4 = vec![base_member(
         "v.base",
-        "views:\n  - type: table\n    name: V4\n",
+        "formulas:\n  score: \"4 + 4\"\nviews:\n  - type: table\n    name: V4\n",
     )];
     let walk4 = BaseWalk {
         members: &b4,
@@ -985,6 +996,8 @@ fn superseded_ledger_tracks_edits_tombstones_readds_bases_and_pinned_overlay() {
             ("b.md".to_owned(), 1, 2),
             ("b.md".to_owned(), 2, 3),
             ("b.md".to_owned(), 3, 4),
+            ("c.md".to_owned(), 1, 2),
+            ("c.md".to_owned(), 2, 3),
         ]
     );
     assert_eq!(
@@ -1026,10 +1039,17 @@ fn in_place_v17_migration_backfills_superseded_and_replaces_views_idempotently()
     let mut docs = model::Docs::new();
     docs.insert("a.md".to_owned(), doc("---\ntype: task\n---\n# A1\n"));
     docs.insert("b.md".to_owned(), doc("---\ntype: note\n---\n# B1\n"));
-    let b1 = vec![base_member(
-        "v.base",
-        "views:\n  - type: table\n    name: V1\n",
-    )];
+    docs.insert("d.md".to_owned(), doc("---\ntype: note\n---\n# D1\n"));
+    let b1 = vec![
+        base_member(
+            "v.base",
+            "formulas:\n  f1: \"1\"\nviews:\n  - type: table\n    name: V1\n",
+        ),
+        base_member(
+            "gone.base",
+            "formulas:\n  g1: \"1\"\nviews:\n  - type: table\n    name: G1\n",
+        ),
+    ];
     let walk1 = BaseWalk {
         members: &b1,
         fold: "base:1",
@@ -1043,9 +1063,10 @@ fn in_place_v17_migration_backfills_superseded_and_replaces_views_idempotently()
             doc("---\ntype: task\nstatus: Done\n---\n# A2\n"),
         );
         docs.remove("b.md");
+        docs.remove("d.md");
         let b2 = vec![base_member(
             "v.base",
-            "views:\n  - type: table\n    name: V2\n",
+            "formulas:\n  f1: \"2\"\nviews:\n  - type: table\n    name: V2\n",
         )];
         let walk2 = BaseWalk {
             members: &b2,
@@ -1057,38 +1078,119 @@ fn in_place_v17_migration_backfills_superseded_and_replaces_views_idempotently()
             "b.md".to_owned(),
             doc("---\ntype: note\nstatus: Reborn\n---\n# B3\n"),
         );
+        // Leave d.md and gone.base tombstoned across the v17 -> v18 upgrade.
         sync(&mut store, &docs, "b3b:3", Some(&walk2));
     }
 
-    // Rewrite the v17 file back to the pre-superseded QUALIFY/SEMI-JOIN schema.
+    // Rewrite the cache back to the full pre-PR-494 v17 QUALIFY/SEMI-JOIN schema
+    // across all 15 latest views + main.record + v17 pin rows.
     {
         let raw = duckdb::Connection::open(&file).expect("raw open");
         raw.execute_batch(
             "CREATE OR REPLACE VIEW hist.doc_latest AS \
                  SELECT * FROM hist.doc \
                  QUALIFY row_number() OVER (PARTITION BY path ORDER BY gen DESC) = 1; \
+             CREATE OR REPLACE VIEW main.doc AS \
+                 SELECT path, file_rev, line_count, bytes FROM hist.doc_latest WHERE NOT tombstone; \
              CREATE OR REPLACE VIEW main.frontmatter AS \
                  SELECT f.path, f.ord, f.key, f.value, f.span_start, f.span_end, f.node_rev, f.prop_rev \
-                 FROM hist.frontmatter f \
-                 SEMI JOIN hist.doc_latest d ON f.path = d.path AND f.gen = d.gen; \
+                 FROM hist.frontmatter f SEMI JOIN hist.doc_latest d ON f.path = d.path AND f.gen = d.gen; \
+             CREATE OR REPLACE VIEW main.section AS \
+                 SELECT s.path, s.node_seq, s.hpath, s.n, s.heading, s.level, s.node_rev, s.span_start, s.span_end \
+                 FROM hist.section s SEMI JOIN hist.doc_latest d ON s.path = d.path AND s.gen = d.gen; \
+             CREATE OR REPLACE VIEW main.link AS \
+                 SELECT l.src_path, l.seq, l.kind, l.target_raw, l.heading, l.block, l.alias, \
+                        l.dest_path, l.dest_root, l.dest_root_path, l.exclusion, l.exclusion_path, \
+                        (l.dest_path IS NOT NULL OR l.dest_root IS NOT NULL) AS resolved, \
+                        l.span_start, l.span_end, l.node_rev, l.candidates \
+                 FROM hist.link l SEMI JOIN hist.doc_latest d ON l.src_path = d.path AND l.gen = d.gen; \
+             CREATE OR REPLACE VIEW main.frontmatter_link AS \
+                 SELECT f.src_path, f.seq, f.key, f.target_raw, f.dest_path, f.candidates \
+                 FROM hist.frontmatter_link f SEMI JOIN hist.doc_latest d ON f.src_path = d.path AND f.gen = d.gen; \
+             CREATE OR REPLACE VIEW main.lock AS \
+                 SELECT l.src_path, l.seq, l.object, l.dest_path, l.arm, l.selector, l.hpath, l.fingerprint, l.hash \
+                 FROM hist.lock l SEMI JOIN hist.doc_latest d ON l.src_path = d.path AND l.gen = d.gen; \
+             CREATE OR REPLACE VIEW main.tag AS \
+                 SELECT t.path, t.seq, t.tag, t.span_start, t.span_end, t.node_rev \
+                 FROM hist.tag t SEMI JOIN hist.doc_latest d ON t.path = d.path AND t.gen = d.gen; \
+             CREATE OR REPLACE VIEW main.frontmatter_tag AS \
+                 SELECT f.path, f.seq, f.tag, f.key, f.span_start, f.span_end, f.node_rev \
+                 FROM hist.frontmatter_tag f SEMI JOIN hist.doc_latest d ON f.path = d.path AND f.gen = d.gen; \
+             CREATE OR REPLACE VIEW main.frontmatter_fault AS \
+                 SELECT f.path, f.line, f.error \
+                 FROM hist.frontmatter_fault f SEMI JOIN hist.doc_latest d ON f.path = d.path AND f.gen = d.gen; \
+             CREATE OR REPLACE VIEW main.task AS \
+                 SELECT t.path, t.seq, t.checked, t.depth, t.section_seq, t.hpath, t.text, t.span_start, t.span_end, t.node_rev \
+                 FROM hist.task t SEMI JOIN hist.doc_latest d ON t.path = d.path AND t.gen = d.gen; \
+             CREATE OR REPLACE VIEW main.body AS \
+                 SELECT b.path, b.seq, b.section_seq, b.hpath, t.text, b.span_start, b.span_end, b.node_rev \
+                 FROM hist.body b SEMI JOIN hist.doc_latest d ON b.path = d.path AND b.gen = d.gen \
+                 JOIN hist.body_text t USING (body_key); \
              CREATE OR REPLACE VIEW hist.base_latest AS \
                  SELECT * FROM hist.base \
                  QUALIFY row_number() OVER (PARTITION BY path ORDER BY gen DESC) = 1; \
+             CREATE OR REPLACE VIEW main.base AS \
+                 SELECT path, file_rev, bytes, error, filters, properties, extra FROM hist.base_latest WHERE NOT tombstone; \
              CREATE OR REPLACE VIEW main.base_view AS \
                  SELECT v.path, v.ord, v.name, v.type, v.filters, v.config \
-                 FROM hist.base_view v \
-                 SEMI JOIN hist.base_latest b ON v.path = b.path AND v.gen = b.gen; \
+                 FROM hist.base_view v SEMI JOIN hist.base_latest b ON v.path = b.path AND v.gen = b.gen; \
+             CREATE OR REPLACE VIEW main.base_formula AS \
+                 SELECT f.path, f.ord, f.name, f.expr \
+                 FROM hist.base_formula f SEMI JOIN hist.base_latest b ON f.path = b.path AND f.gen = b.gen; \
+             CREATE OR REPLACE VIEW main.record AS \
+                 SELECT d.path, \
+                        max(fm.value) FILTER (fm.key = 'type') AS type, \
+                        max(fm.value) FILTER (fm.key = 'status') AS status, \
+                        max(fm.value) FILTER (fm.key = 'owner') AS owner, \
+                        max(fm.value) FILTER (fm.key = 'session') AS session \
+                 FROM main.doc d LEFT JOIN main.frontmatter fm USING (path) GROUP BY d.path; \
+             UPDATE hist.pin SET cache_schema_version = 17; \
              DROP TABLE hist.doc_superseded; \
              DROP TABLE hist.base_superseded;",
         )
         .expect("downgrade to pre-superseded v17");
     }
 
-    // Reopen: must migrate in place without rebuilding (pin stays at gen 3 / b3b:3).
+    // Reopen: must upgrade in place v17 -> v18 without rebuilding (fingerprint preserved,
+    // zero-delta migration pin stamped at gen 4 with cache_schema_version = 18).
     let mut store = SqlStore::open(&file).expect("migrated open");
     let pin = store.pin().expect("pin").expect("pin preserved");
-    assert_eq!(pin.generation, 3);
+    assert_eq!(pin.generation, 4);
     assert_eq!(pin.fingerprint, "b3b:3");
+    assert_eq!(pin.cache_schema_version, super::CACHE_SCHEMA_VERSION);
+
+    let legacy_views: Vec<String> = {
+        let mut stmt = store
+            .connection()
+            .prepare(
+                "SELECT schema_name || '.' || view_name FROM duckdb_views() \
+                 WHERE database_name = current_database() \
+                   AND view_name != '_meridian_view' \
+                   AND (lower(sql) LIKE '%qualify%' OR lower(sql) LIKE '%semi join%')",
+            )
+            .expect("prepare legacy check");
+        stmt.query_map([], |r| r.get(0))
+            .expect("query")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("rows")
+    };
+    assert!(
+        legacy_views.is_empty(),
+        "all views outside _meridian_view must be migrated off QUALIFY/SEMI JOIN: {legacy_views:?}"
+    );
+    let record_sql: String = store
+        .connection()
+        .query_row(
+            "SELECT lower(sql) FROM duckdb_views() \
+             WHERE database_name = current_database() AND schema_name = 'main' AND view_name = 'record'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("record view sql");
+    assert!(
+        record_sql.contains("'type'") && record_sql.contains("'session'"),
+        "migrated main.record must prune frontmatter keys: {record_sql}"
+    );
 
     let doc_sup: Vec<(String, i64, i64)> = {
         let mut stmt = store
@@ -1106,6 +1208,7 @@ fn in_place_v17_migration_backfills_superseded_and_replaces_views_idempotently()
             ("a.md".to_owned(), 1, 2),
             ("b.md".to_owned(), 1, 2),
             ("b.md".to_owned(), 2, 3),
+            ("d.md".to_owned(), 1, 2),
         ]
     );
     let base_sup: Vec<(String, i64, i64)> = {
@@ -1118,11 +1221,14 @@ fn in_place_v17_migration_backfills_superseded_and_replaces_views_idempotently()
             .collect::<Result<Vec<_>, _>>()
             .expect("rows")
     };
-    assert_eq!(base_sup, vec![("v.base".to_owned(), 1, 2)]);
+    assert_eq!(
+        base_sup,
+        vec![("gone.base".to_owned(), 1, 2), ("v.base".to_owned(), 1, 2)]
+    );
 
     let b2 = vec![base_member(
         "v.base",
-        "views:\n  - type: table\n    name: V2\n",
+        "formulas:\n  f1: \"2\"\nviews:\n  - type: table\n    name: V2\n",
     )];
     let walk2 = BaseWalk {
         members: &b2,
@@ -1133,20 +1239,42 @@ fn in_place_v17_migration_backfills_superseded_and_replaces_views_idempotently()
         fresh_digests(&docs, Some(&walk2))
     );
 
-    // Incremental append after in-place migration continues cleanly.
+    // Incremental append after upgrade: re-add the doc and .base that were
+    // tombstoned across the v17 -> v18 migration!
     docs.insert(
         "a.md".to_owned(),
         doc("---\ntype: task\nstatus: Closed\n---\n# A4\n"),
     );
-    sync(&mut store, &docs, "b3b:4", Some(&walk2));
-    let expected4 = fresh_digests(&docs, Some(&walk2));
-    assert_eq!(tests::surface_digests(store.connection()), expected4);
+    docs.insert(
+        "d.md".to_owned(),
+        doc("---\ntype: note\nstatus: Back\n---\n# D5\n"),
+    );
+    let b5 = vec![
+        base_member(
+            "v.base",
+            "formulas:\n  f1: \"2\"\nviews:\n  - type: table\n    name: V2\n",
+        ),
+        base_member(
+            "gone.base",
+            "formulas:\n  g1: \"5\"\nviews:\n  - type: table\n    name: G5\n",
+        ),
+    ];
+    let walk5 = BaseWalk {
+        members: &b5,
+        fold: "base:5",
+    };
+    sync(&mut store, &docs, "b3b:5", Some(&walk5));
+    let expected5 = fresh_digests(&docs, Some(&walk5));
+    assert_eq!(tests::surface_digests(store.connection()), expected5);
 
-    // Second reopen is idempotent.
+    // Second reopen sees cache_schema_version == 18 and is a pure no-op (no
+    // duplicate migration pin row).
     drop(store);
     let reopened = SqlStore::open(&file).expect("idempotent reopen");
-    assert_eq!(reopened.pin().expect("pin").expect("some").generation, 4);
-    assert_eq!(tests::surface_digests(reopened.connection()), expected4);
+    let pin5 = reopened.pin().expect("pin").expect("some");
+    assert_eq!(pin5.generation, 5);
+    assert_eq!(pin5.cache_schema_version, super::CACHE_SCHEMA_VERSION);
+    assert_eq!(tests::surface_digests(reopened.connection()), expected5);
 }
 
 #[test]
@@ -1156,10 +1284,12 @@ fn cold_build_clusters_hist_frontmatter_by_key_path_ord() {
     let mut store = SqlStore::open(&file).expect("open");
     let doc = |raw: &str| std::sync::Arc::new(model::build(raw.to_owned(), syntax::parse(raw)));
 
+    // 600 docs * 4 keys = 2,400 rows (> 2,048 SQL_ROW_GROUP_SIZE) so clustering
+    // spans multiple physical row groups.
     let mut docs = model::Docs::new();
-    for path in ["z.md", "a.md", "m.md"] {
+    for i in 0..600 {
         docs.insert(
-            path.to_owned(),
+            format!("doc-{i:04}.md"),
             doc("---\ntype: agent\nstatus: Active\nowner: zt\nabout: cluster test\n---\n# Body\n"),
         );
     }
@@ -1171,20 +1301,33 @@ fn cold_build_clusters_hist_frontmatter_by_key_path_ord() {
     let rows: Vec<(String, String, u64)> = {
         let mut stmt = store
             .connection()
-            .prepare("SELECT key, path, ord FROM hist.frontmatter")
+            .prepare("SELECT key, path, ord FROM hist.frontmatter ORDER BY rowid")
             .expect("prepare");
         stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .expect("query")
             .collect::<Result<Vec<_>, _>>()
             .expect("rows")
     };
-    assert_eq!(rows.len(), 12);
+    assert_eq!(rows.len(), 2400);
     let mut sorted = rows.clone();
     sorted.sort();
     assert_eq!(
         rows, sorted,
-        "cold-built hist.frontmatter must be stored clustered by (key, path, ord)"
+        "cold-built hist.frontmatter must be physically clustered by (key, path, ord)"
     );
+
+    // Close, reopen, and run a gen-2 incremental append to prove main.frontmatter
+    // and main.record view bindings survive DROP+RENAME across reopen.
+    drop(store);
+    let mut store = SqlStore::open(&file).expect("reopen after clustering");
+    docs.insert(
+        "doc-0000.md".to_owned(),
+        doc("---\ntype: agent\nstatus: Done\nowner: zt\nabout: updated\n---\n# Body2\n"),
+    );
+    let corpus2 = model::RootedCorpus::ambient(&docs);
+    store
+        .sync(&docs, &corpus2, None, None, "b3b:cluster-2", None)
+        .expect("gen-2 append after clustering");
 
     let fresh = crate::build_memory(&docs, "b3b:fresh").expect("fresh");
     assert_eq!(

@@ -809,8 +809,8 @@ L is a steady limit, not a bound on what an append needs. The append that
 brings a cache to the generation a call answers from runs before the
 caller's statement, and it reads the whole store: the manifest over every
 `doc`, the link union over every link, frontmatter-link and lock row, the
-aliases over all frontmatter and the base links, each latest view a window
-over all of `hist.doc`. Its appended rows stay in the same pool until
+aliases over all frontmatter and the base links, each latest view resolving
+current rows against `hist.doc_superseded` / `hist.base_superseded` via `ANTI JOIN` (and `main.record` pruning frontmatter keys to `type`, `status`, `owner`, `session`, with best-effort `(key, path, ord)` clustering of `hist.frontmatter` on cold builds and v17 → v18 upgrades). Its appended rows stay in the same pool until
 `DuckDB` checkpoints them. What one append holds at once therefore grows
 with the store and with `DuckDB`'s thread count, and not with the delta it
 carries; by the latest views' definition rather than by measurement, it

@@ -311,7 +311,10 @@ CREATE TEMP VIEW record AS
         max(fm.value) FILTER (fm.key = 'status')  AS status,
         max(fm.value) FILTER (fm.key = 'owner')   AS owner,
         max(fm.value) FILTER (fm.key = 'session') AS session
-    FROM temp.main.doc d LEFT JOIN temp.main.frontmatter fm USING (path) GROUP BY d.path;
+    FROM temp.main.doc d
+    LEFT JOIN temp.main.frontmatter fm
+        ON d.path = fm.path AND fm.key IN ('type', 'status', 'owner', 'session')
+    GROUP BY d.path;
 CREATE TEMP VIEW tag_all AS
     SELECT path, tag, 'inline'      AS source, span_start, span_end, node_rev FROM temp.main.tag
     UNION ALL

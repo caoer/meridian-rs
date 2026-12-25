@@ -636,6 +636,11 @@ fn rows_moved(
 }
 
 /// Core per-doc and per-base revision + alias state at the pinned generation.
+///
+/// `revs` and `base_revs` track live (non-tombstoned) paths only, whereas
+/// `latest_gen` and `base_latest_gen` intentionally retain tombstoned paths so
+/// that a subsequent re-add supersedes the tombstone generation in
+/// `hist.doc_superseded` / `hist.base_superseded`.
 #[derive(Default)]
 pub(crate) struct DocManifest {
     pub(crate) revs: HashMap<String, String>,
