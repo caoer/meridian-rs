@@ -891,17 +891,16 @@ impl Late {
         late
     }
 
-    /// Read once more what was not there at [`Self::read`]: a file saved again
-    /// in place is empty for a moment.
-    pub fn read_again(&mut self, ws_root: &fs::WorkspaceRoot, step: &Step) {
+    /// Read once more what was not there at [`Self::read`] and nobody told a
+    /// change of: a file saved again in place is empty for a moment.
+    pub fn read_again(&mut self, ws_root: &fs::WorkspaceRoot, step: &Step, since: &Since) {
         for path in std::mem::take(&mut self.unseen.after) {
-            match read_verified(ws_root, &path, step.moved[&path].after) {
-                Ok(Some(bytes)) => {
-                    self.after.insert(path, bytes);
-                }
-                _ => {
-                    self.unseen.after.insert(path);
-                }
+            if since.standing.contains(&path)
+                && let Ok(Some(bytes)) = read_verified(ws_root, &path, step.moved[&path].after)
+            {
+                self.after.insert(path, bytes);
+            } else {
+                self.unseen.after.insert(path);
             }
         }
     }

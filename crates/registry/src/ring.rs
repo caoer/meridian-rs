@@ -129,6 +129,8 @@ pub struct WorkspaceRing {
     /// before it reads the step's files. One-shot.
     #[cfg(test)]
     pause_before_late_read: Mutex<Option<PauseGate>>,
+    #[cfg(test)]
+    pause_before_read_again: Mutex<Option<PauseGate>>,
     /// Test-only pause gate for a write door: the next
     /// [`DoorPlane::observe`] announces itself after its observation and
     /// parks before the settle step. One-shot.
@@ -345,6 +347,8 @@ impl WorkspaceRing {
             pause_after_stage: Mutex::new(None),
             #[cfg(test)]
             pause_before_late_read: Mutex::new(None),
+            #[cfg(test)]
+            pause_before_read_again: Mutex::new(None),
             #[cfg(test)]
             pause_after_door_observation: Mutex::new(None),
             #[cfg(test)]
@@ -1045,7 +1049,8 @@ impl WorkspaceRing {
             (state.watch.root().is_none(), state.watch.rescopes())
         };
         // First what the write doors numbered: it needs no observation.
-        let mut told = !was_unprimed && self.drain(ws_root, None, false);
+        let mut waited = None;
+        let mut told = !was_unprimed && self.drain_counted(ws_root, None, false, Some(&mut waited));
         let cache = registry.domain_cache(&ws_root.0);
         // Unlocked pre-observation — quiet cycles stay OFF the flock so
         // writers are never spuriously `workspace_busy` (the module's
@@ -1162,10 +1167,12 @@ impl WorkspaceRing {
             match self.cycle_locked(ws_root, registry, &cache, force_floor, floor_started, work)? {
                 Locked::Done { told: now, left } => {
                     told |= now;
-                    told |= self.drain(ws_root, left, false);
+                    told |= self.drain_counted(ws_root, left, false, Some(&mut waited));
                     return Ok(told);
                 }
-                Locked::Raced(left) => told |= self.drain(ws_root, Some(left), false),
+                Locked::Raced(left) => {
+                    told |= self.drain_counted(ws_root, Some(left), false, Some(&mut waited));
+                }
             }
         }
         self.state().last_detect = Some(Instant::now());
@@ -1187,7 +1194,17 @@ impl WorkspaceRing {
     ///
     /// `ready` is a change this cycle staged before a door numbered the same
     /// one: its bytes were read before the door's commit.
-    fn drain(&self, ws_root: &fs::WorkspaceRoot, mut ready: Option<Staged>, flocked: bool) -> bool {
+    fn drain(&self, ws_root: &fs::WorkspaceRoot, ready: Option<Staged>, flocked: bool) -> bool {
+        self.drain_counted(ws_root, ready, flocked, None)
+    }
+
+    fn drain_counted(
+        &self,
+        ws_root: &fs::WorkspaceRoot,
+        mut ready: Option<Staged>,
+        flocked: bool,
+        mut waited: Option<&mut Option<u64>>,
+    ) -> bool {
         let mut told = false;
         loop {
             let (seq, step) = {
@@ -1221,22 +1238,35 @@ impl WorkspaceRing {
                     } else {
                         None
                     };
-                    if late.overtaken() {
-                        late.read_again(ws_root, &step);
-                    }
-                    let (since, wait) = {
-                        let mut state = self.state();
-                        let since = state.watch.since(&step, &state.steps_after(seq));
-                        let front = state.holes.front_mut().filter(|hole| hole.seq == seq);
-                        let wait = !flocked
-                            && late.premature(&since)
-                            && front.is_some_and(|hole| {
-                                hole.waits += 1;
-                                hole.waits <= LATE_WAITS
-                            });
-                        (since, wait)
+                    let since = {
+                        let state = self.state();
+                        state.watch.since(&step, &state.steps_after(seq))
                     };
                     drop(still);
+                    if !flocked && late.premature(&since) {
+                        #[cfg(test)]
+                        park(&self.pause_before_read_again);
+                        late.read_again(ws_root, &step, &since);
+                    }
+                    let wait = !flocked
+                        && late.premature(&since)
+                        && if waited.as_deref().copied().flatten() == Some(seq) {
+                            true
+                        } else {
+                            let mut state = self.state();
+                            let keep = state
+                                .holes
+                                .front_mut()
+                                .filter(|hole| hole.seq == seq)
+                                .is_some_and(|hole| {
+                                    hole.waits += 1;
+                                    hole.waits <= LATE_WAITS
+                                });
+                            if keep && let Some(slot) = waited.as_deref_mut() {
+                                *slot = Some(seq);
+                            }
+                            keep
+                        };
                     if wait {
                         break;
                     }
