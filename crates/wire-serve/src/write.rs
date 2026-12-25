@@ -6573,7 +6573,10 @@ fn read_guarded_files(
             continue;
         }
         let abs = root.0.join(scope);
-        let Some(meta) = std::fs::symlink_metadata(&abs).ok().filter(|m| m.is_file()) else {
+        let Some(meta) = std::fs::symlink_metadata(&abs)
+            .ok()
+            .filter(std::fs::Metadata::is_file)
+        else {
             continue;
         };
         let Ok(member) = cached_domain(root, &mut domain).map(|dom| dom.contains(scope)) else {
