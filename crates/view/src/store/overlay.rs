@@ -144,13 +144,21 @@ fn overlay_views_sql(pinned_gen: i64) -> String {
     let cat = SQL_CACHE_CATALOG;
     format!(
         r"
+CREATE TEMP VIEW _ov_doc_superseded AS
+    SELECT path, gen FROM {cat}.hist.doc_superseded
+    WHERE superseded_at <= {pinned_gen};
+CREATE TEMP VIEW _ov_base_superseded AS
+    SELECT path, gen FROM {cat}.hist.base_superseded
+    WHERE superseded_at <= {pinned_gen};
+
 CREATE TEMP VIEW _ov_doc_latest AS
-    SELECT * FROM {cat}.hist.doc
-    WHERE gen <= {pinned_gen}
-    QUALIFY row_number() OVER (PARTITION BY path ORDER BY gen DESC) = 1;
+    SELECT d.* FROM {cat}.hist.doc d
+    ANTI JOIN temp.main._ov_doc_superseded s ON d.path = s.path AND d.gen = s.gen
+    WHERE d.gen <= {pinned_gen};
 CREATE TEMP VIEW _ov_doc_kept AS
-    SELECT * FROM temp.main._ov_doc_latest
-    WHERE NOT tombstone AND path NOT IN (SELECT path FROM temp.main._ov_paths);
+    SELECT d.* FROM temp.main._ov_doc_latest d
+    ANTI JOIN temp.main._ov_paths o ON d.path = o.path
+    WHERE NOT d.tombstone;
 
 CREATE TEMP VIEW doc AS
     SELECT path, file_rev, line_count, bytes FROM temp.main._ov_doc_kept
@@ -160,7 +168,9 @@ CREATE TEMP VIEW doc AS
 CREATE TEMP VIEW frontmatter AS
     SELECT f.path, f.ord, f.key, f.value, f.span_start, f.span_end, f.node_rev, f.prop_rev
     FROM {cat}.hist.frontmatter f
-    SEMI JOIN temp.main._ov_doc_kept d ON f.path = d.path AND f.gen = d.gen
+    ANTI JOIN temp.main._ov_doc_superseded s ON f.path = s.path AND f.gen = s.gen
+    ANTI JOIN temp.main._ov_paths o ON f.path = o.path
+    WHERE f.gen <= {pinned_gen}
     UNION ALL
     SELECT path, ord, key, value, span_start, span_end, node_rev, prop_rev
     FROM temp.main._ov_frontmatter;
@@ -169,7 +179,9 @@ CREATE TEMP VIEW section AS
     SELECT s.path, s.node_seq, s.hpath, s.n, s.heading, s.level, s.node_rev,
            s.span_start, s.span_end
     FROM {cat}.hist.section s
-    SEMI JOIN temp.main._ov_doc_kept d ON s.path = d.path AND s.gen = d.gen
+    ANTI JOIN temp.main._ov_doc_superseded d ON s.path = d.path AND s.gen = d.gen
+    ANTI JOIN temp.main._ov_paths o ON s.path = o.path
+    WHERE s.gen <= {pinned_gen}
     UNION ALL
     SELECT path, node_seq, hpath, n, heading, level, node_rev, span_start, span_end
     FROM temp.main._ov_section;
@@ -181,7 +193,9 @@ CREATE TEMP VIEW link AS
            (l.dest_path IS NOT NULL OR l.dest_root IS NOT NULL) AS resolved,
            l.span_start, l.span_end, l.node_rev, l.candidates
     FROM {cat}.hist.link l
-    SEMI JOIN temp.main._ov_doc_kept d ON l.src_path = d.path AND l.gen = d.gen
+    ANTI JOIN temp.main._ov_doc_superseded d ON l.src_path = d.path AND l.gen = d.gen
+    ANTI JOIN temp.main._ov_paths o ON l.src_path = o.path
+    WHERE l.gen <= {pinned_gen}
     UNION ALL
     SELECT src_path, seq, kind, target_raw, heading, block,
            alias, dest_path, dest_root, dest_root_path, exclusion,
@@ -191,7 +205,9 @@ CREATE TEMP VIEW link AS
 CREATE TEMP VIEW frontmatter_link AS
     SELECT f.src_path, f.seq, f.key, f.target_raw, f.dest_path, f.candidates
     FROM {cat}.hist.frontmatter_link f
-    SEMI JOIN temp.main._ov_doc_kept d ON f.src_path = d.path AND f.gen = d.gen
+    ANTI JOIN temp.main._ov_doc_superseded d ON f.src_path = d.path AND f.gen = d.gen
+    ANTI JOIN temp.main._ov_paths o ON f.src_path = o.path
+    WHERE f.gen <= {pinned_gen}
     UNION ALL
     SELECT src_path, seq, key, target_raw, dest_path, candidates
     FROM temp.main._ov_frontmatter_link;
@@ -200,7 +216,9 @@ CREATE TEMP VIEW lock AS
     SELECT l.src_path, l.seq, l.object, l.dest_path, l.arm, l.selector, l.hpath,
            l.fingerprint, l.hash
     FROM {cat}.hist.lock l
-    SEMI JOIN temp.main._ov_doc_kept d ON l.src_path = d.path AND l.gen = d.gen
+    ANTI JOIN temp.main._ov_doc_superseded d ON l.src_path = d.path AND l.gen = d.gen
+    ANTI JOIN temp.main._ov_paths o ON l.src_path = o.path
+    WHERE l.gen <= {pinned_gen}
     UNION ALL
     SELECT src_path, seq, object, dest_path, arm, selector, hpath, fingerprint, hash
     FROM temp.main._ov_lock;
@@ -208,7 +226,9 @@ CREATE TEMP VIEW lock AS
 CREATE TEMP VIEW tag AS
     SELECT t.path, t.seq, t.tag, t.span_start, t.span_end, t.node_rev
     FROM {cat}.hist.tag t
-    SEMI JOIN temp.main._ov_doc_kept d ON t.path = d.path AND t.gen = d.gen
+    ANTI JOIN temp.main._ov_doc_superseded d ON t.path = d.path AND t.gen = d.gen
+    ANTI JOIN temp.main._ov_paths o ON t.path = o.path
+    WHERE t.gen <= {pinned_gen}
     UNION ALL
     SELECT path, seq, tag, span_start, span_end, node_rev
     FROM temp.main._ov_tag;
@@ -216,7 +236,9 @@ CREATE TEMP VIEW tag AS
 CREATE TEMP VIEW frontmatter_tag AS
     SELECT f.path, f.seq, f.tag, f.key, f.span_start, f.span_end, f.node_rev
     FROM {cat}.hist.frontmatter_tag f
-    SEMI JOIN temp.main._ov_doc_kept d ON f.path = d.path AND f.gen = d.gen
+    ANTI JOIN temp.main._ov_doc_superseded d ON f.path = d.path AND f.gen = d.gen
+    ANTI JOIN temp.main._ov_paths o ON f.path = o.path
+    WHERE f.gen <= {pinned_gen}
     UNION ALL
     SELECT path, seq, tag, key, span_start, span_end, node_rev
     FROM temp.main._ov_frontmatter_tag;
@@ -224,7 +246,9 @@ CREATE TEMP VIEW frontmatter_tag AS
 CREATE TEMP VIEW frontmatter_fault AS
     SELECT f.path, f.line, f.error
     FROM {cat}.hist.frontmatter_fault f
-    SEMI JOIN temp.main._ov_doc_kept d ON f.path = d.path AND f.gen = d.gen
+    ANTI JOIN temp.main._ov_doc_superseded d ON f.path = d.path AND f.gen = d.gen
+    ANTI JOIN temp.main._ov_paths o ON f.path = o.path
+    WHERE f.gen <= {pinned_gen}
     UNION ALL
     SELECT path, line, error
     FROM temp.main._ov_frontmatter_fault;
@@ -233,7 +257,9 @@ CREATE TEMP VIEW task AS
     SELECT t.path, t.seq, t.checked, t.depth, t.section_seq, t.hpath, t.text,
            t.span_start, t.span_end, t.node_rev
     FROM {cat}.hist.task t
-    SEMI JOIN temp.main._ov_doc_kept d ON t.path = d.path AND t.gen = d.gen
+    ANTI JOIN temp.main._ov_doc_superseded d ON t.path = d.path AND t.gen = d.gen
+    ANTI JOIN temp.main._ov_paths o ON t.path = o.path
+    WHERE t.gen <= {pinned_gen}
     UNION ALL
     SELECT path, seq, checked, depth, section_seq, hpath, text,
            span_start, span_end, node_rev
@@ -243,27 +269,31 @@ CREATE TEMP VIEW body AS
     SELECT b.path, b.seq, b.section_seq, b.hpath, t.text,
            b.span_start, b.span_end, b.node_rev
     FROM {cat}.hist.body b
-    SEMI JOIN temp.main._ov_doc_kept d ON b.path = d.path AND b.gen = d.gen
+    ANTI JOIN temp.main._ov_doc_superseded d ON b.path = d.path AND b.gen = d.gen
+    ANTI JOIN temp.main._ov_paths o ON b.path = o.path
     JOIN {cat}.hist.body_text t USING (body_key)
+    WHERE b.gen <= {pinned_gen}
     UNION ALL
     SELECT path, seq, section_seq, hpath, text, span_start, span_end, node_rev
     FROM temp.main._ov_body;
 
 CREATE TEMP VIEW _ov_base_latest AS
-    SELECT * FROM {cat}.hist.base
-    WHERE gen <= {pinned_gen}
-    QUALIFY row_number() OVER (PARTITION BY path ORDER BY gen DESC) = 1;
+    SELECT b.* FROM {cat}.hist.base b
+    ANTI JOIN temp.main._ov_base_superseded s ON b.path = s.path AND b.gen = s.gen
+    WHERE b.gen <= {pinned_gen};
 CREATE TEMP VIEW base AS
     SELECT path, file_rev, bytes, error, filters, properties, extra
     FROM temp.main._ov_base_latest WHERE NOT tombstone;
 CREATE TEMP VIEW base_view AS
     SELECT v.path, v.ord, v.name, v.type, v.filters, v.config
     FROM {cat}.hist.base_view v
-    SEMI JOIN temp.main._ov_base_latest b ON v.path = b.path AND v.gen = b.gen;
+    ANTI JOIN temp.main._ov_base_superseded b ON v.path = b.path AND v.gen = b.gen
+    WHERE v.gen <= {pinned_gen};
 CREATE TEMP VIEW base_formula AS
     SELECT f.path, f.ord, f.name, f.expr
     FROM {cat}.hist.base_formula f
-    SEMI JOIN temp.main._ov_base_latest b ON f.path = b.path AND f.gen = b.gen;
+    ANTI JOIN temp.main._ov_base_superseded b ON f.path = b.path AND f.gen = b.gen
+    WHERE f.gen <= {pinned_gen};
 
 CREATE TEMP VIEW backlink AS
     SELECT dest_path AS path, src_path, kind, alias, NULL::TEXT AS key FROM temp.main.link
@@ -276,12 +306,18 @@ CREATE TEMP VIEW dangling AS
     WHERE kind IN ('wikilink','embed') AND dest_path IS NULL AND dest_root IS NULL
       AND exclusion IS NULL;
 CREATE TEMP VIEW record AS
-    SELECT d.path,
-        max(fm.value) FILTER (fm.key = 'type')    AS type,
-        max(fm.value) FILTER (fm.key = 'status')  AS status,
-        max(fm.value) FILTER (fm.key = 'owner')   AS owner,
-        max(fm.value) FILTER (fm.key = 'session') AS session
-    FROM temp.main.doc d LEFT JOIN temp.main.frontmatter fm USING (path) GROUP BY d.path;
+    SELECT d.path, fm.type, fm.status, fm.owner, fm.session
+    FROM temp.main.doc d
+    LEFT JOIN (
+        SELECT path,
+            max(value) FILTER (key = 'type')    AS type,
+            max(value) FILTER (key = 'status')  AS status,
+            max(value) FILTER (key = 'owner')   AS owner,
+            max(value) FILTER (key = 'session') AS session
+        FROM temp.main.frontmatter
+        WHERE key IN ('type', 'status', 'owner', 'session')
+        GROUP BY path
+    ) fm USING (path);
 CREATE TEMP VIEW tag_all AS
     SELECT path, tag, 'inline'      AS source, span_start, span_end, node_rev FROM temp.main.tag
     UNION ALL
@@ -289,7 +325,7 @@ CREATE TEMP VIEW tag_all AS
 CREATE TEMP VIEW _meridian_view AS
     SELECT fingerprint AS as_of_fingerprint, gen, applied_at, cache_schema_version, base_fold
     FROM {cat}.hist.pin
-    WHERE gen <= {pinned_gen}
+    WHERE gen > 0 AND gen <= {pinned_gen}
     QUALIFY row_number() OVER (ORDER BY gen DESC) = 1;
 "
     )
