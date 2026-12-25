@@ -1458,8 +1458,16 @@ it is `mrd daemon`.
     one-byte continuation messages.
 - **The drain.** Before raising `quiesce` (while callers keep being served
   and the listener keeps accepting), the resident takes its background-pass
-  lock, waits out any `sql_compaction` look, refreshes subscribed observations
-  unlocked (without taking `.meridian/write.lock`), checkpoints every open sql
+  lock, waits out any `sql_compaction` look, prepares every subscribed or
+  un-redialed handover workspace using a non-collapsing cookie probe
+  (`cookie_probe` / `doubt_on_timeout: false`, never starting a new §6.7
+  holdoff) — refusing the try BEFORE `quiesce` (`busy: "flushing subscribed
+  workspace changes"`, zero callers held) if a live ordered feed is in
+  transient §6.7 cookie holdoff or its probe times out transiently, and running
+  the floor walk plus watch-ring reconcile OUTSIDE `quiesce` for any workspace
+  whose feed cannot vouch (absent or failed watcher, unordered stream, unwatched
+  or lost root, standing doubt without holdoff, or unwritable
+  `.meridian/cookies`) — checkpoints every open sql
   cache that is retired or has uncheckpointed writes or a non-empty WAL (one
   store at a time outside `sql_stores`, pausing snapshot reads on that store
   only while draining its active reads up to `DRAIN_BOUND` so overlapping SQL
@@ -1477,12 +1485,13 @@ it is `mrd daemon`.
   connection parks when its request in flight is answered. A caller in that
   span is held, never refused: a connect waits in the listener's queue and a
   request line waits in its socket buffer. Under `quiesce`, the 5 s bound
-  (`DRAIN_BOUND`) covers waiting for in-flight requests, the subscribed-ring
-  flush (bounded `cycle_gate` wait and, when a live ordered feed can vouch,
-  deadline-checked observation; a workspace whose feed cannot vouch — failed
-  watcher, unordered stream, or cookie holdoff — lets its single unavoidable
-  floor walk finish so handover still lands), and push flush; past 5 s the
-  resident abandons the try and serves on. Closing open sql caches under
+  (`DRAIN_BOUND`) strictly covers waiting for in-flight requests, the
+  subscribed-ring flush (bounded `cycle_gate` wait; pre-walked unvouchable
+  workspaces settle from their pre-quiesce memo and ring with no floor walk
+  under `quiesce`; vouched workspaces observe via `door_observation_as` with
+  `doubt_on_timeout: false`, never starting a §6.7 holdoff on a short remaining
+  deadline and never running an unbounded floor walk under `quiesce`), and push
+  flush; past 5 s the resident abandons the try and serves on. Closing open sql caches under
   `quiesce` (`close_clean_sql_stores`) runs only when every open cache is idle
   and either known clean (live, no uncheckpointed writes, empty or absent WAL)
   or marked checkpoint-failed (closed with `checkpoint_on_shutdown = false`),
