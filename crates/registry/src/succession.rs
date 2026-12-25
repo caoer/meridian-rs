@@ -1567,6 +1567,187 @@ mod tests {
         assert_eq!(registry.close_clean_sql_stores(), Ok(()));
     }
 
+    /// Populate a workspace with enough distinct text that `CHECKPOINT` exceeds
+    /// a tight 1 MiB `memory_limit`, seed its SQL cache drawer with an intact
+    /// uncheckpointed WAL, and return the canonical workspace path + cache path.
+    fn seed_uncheckpointed_sql_drawer(root: &Path, doc_count: u64) -> (PathBuf, PathBuf) {
+        use std::fmt::Write as _;
+
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        for i in 0..doc_count {
+            let mut body = format!("# Doc {i}\n\n");
+            for line in 0_u64..80 {
+                let _ = writeln!(
+                    body,
+                    "row-{i}-{line}-payload-{:016x}-{:016x}",
+                    i.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(line),
+                    line.wrapping_mul(0xBF58_476D_1CE4_E5B9) ^ i,
+                );
+            }
+            std::fs::write(ws.join(format!("d{i:03}.md")), body).unwrap();
+        }
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        let seeder = Registry::new(
+            crate::state::StateStore::new(root.join("seed-state.json")),
+            root.to_path_buf(),
+            Vec::new(),
+        );
+        let resp = crate::sql_op::serve_warm(&seeder, &canonical, "SELECT count(*) FROM doc")
+            .expect("seed sql cache");
+        assert!(matches!(resp, wire::ResponseBody::Sql { error: None, .. }));
+        // Close the seeder's store without checkpointing so the WAL remains
+        // intact on disk for the tight-limit registry to open.
+        let store = seeder.open_sql_store(&canonical).expect("open seeder store");
+        store.lock().unwrap().prepare_close_without_checkpoint();
+        drop(store);
+        drop(seeder);
+        let cache_file = cache::drawer_dir(root, &canonical).join(view::store::SQL_CACHE_FILENAME);
+        (canonical, cache_file)
+    }
+
+    #[test]
+    fn failed_pre_handover_checkpoint_reopens_cache_for_sql_and_allows_handover() {
+        let tmp = tempfile::tempdir().unwrap();
+        let doc_count = 160;
+        let (canonical, cache_file) = seed_uncheckpointed_sql_drawer(tmp.path(), doc_count);
+
+        let listener = UnixListener::bind(tmp.path().join("daemon.sock")).unwrap();
+        let lock = DrawerLock::try_acquire(tmp.path()).unwrap().unwrap();
+        let succession = Arc::new(Succession::new(listener, lock));
+        // Tight steady limit AND cap (1 MiB) so pre-handover CHECKPOINT fails
+        // with DuckDB OOM even after escalation, invalidating the ATTACHed DB.
+        let registry = Registry::new(
+            crate::state::StateStore::new(tmp.path().join("state.json")),
+            tmp.path().to_path_buf(),
+            Vec::new(),
+        )
+        .with_sql_budget(1 << 20, 1 << 20);
+
+        // Open the seeded cache on the tight-limit registry via a no-op sync
+        // read so it sits open and dirty in `sql_stores`.
+        let initial = crate::sql_op::serve_warm(&registry, &canonical, "SELECT count(*) FROM doc")
+            .expect("initial sql serve under tight limit");
+        assert!(matches!(
+            initial,
+            wire::ResponseBody::Sql { error: None, .. }
+        ));
+        assert_eq!(registry.open_sql_workspaces().len(), 1);
+
+        // Pre-handover checkpoint hits OOM on CHECKPOINT; it must reopen the
+        // invalidated attachment and NOT fail preparation.
+        assert!(
+            registry.checkpoint_dirty_sql_stores_unquiesced(Duration::from_secs(5)),
+            "failed pre-handover CHECKPOINT must not refuse handover preparation"
+        );
+
+        // Live daemon must keep serving both entry-fresh and snapshot SQL
+        // queries after the failed CHECKPOINT (red on c5354b52: DuckDB leaves
+        // the ATTACHed DB invalidated).
+        let after_entry =
+            crate::sql_op::serve_warm(&registry, &canonical, "SELECT count(*) FROM doc")
+                .expect("entry-fresh sql must still succeed after failed checkpoint");
+        match after_entry {
+            wire::ResponseBody::Sql {
+                error: None, rows, ..
+            } => assert_eq!(rows[0][0], serde_json::json!(doc_count)),
+            other => panic!("unexpected entry-fresh sql response: {other:?}"),
+        }
+        let after_snap = crate::sql_op::serve(
+            &registry,
+            &canonical,
+            "SELECT count(*) FROM doc",
+            true,
+            &|| false,
+            None,
+        )
+        .expect("snapshot sql must still succeed after failed checkpoint");
+        match after_snap {
+            wire::ResponseBody::Sql {
+                error: None, rows, ..
+            } => assert_eq!(rows[0][0], serde_json::json!(doc_count)),
+            other => panic!("unexpected snapshot sql response: {other:?}"),
+        }
+
+        // Full handover grant must succeed instead of refusing across all
+        // retries, closing the cache without running a blocking checkpoint.
+        let (resident, successor) = UnixStream::pair().unwrap();
+        let req = serde_json::json!({
+            "op": "handover",
+            "warm": [canonical.display().to_string()],
+        })
+        .to_string();
+        let granted = std::thread::scope(|scope| {
+            let adopt = scope.spawn(|| {
+                let mut fds = Vec::new();
+                let mut buf = [0u8; 4096];
+                let n = recv_with_fds(&successor, &mut buf, &mut fds).unwrap();
+                let line = std::str::from_utf8(&buf[..n]).unwrap();
+                assert!(
+                    line.contains("\"grant\":true"),
+                    "handover must be granted after failed checkpoint, got: {line}"
+                );
+                (&successor).write_all(b"{\"adopted\":true}\n").unwrap();
+                let mut released = String::new();
+                BufReader::new(&successor).read_line(&mut released).unwrap();
+                assert!(released.contains("\"released\":true"), "{released}");
+                drop(fds);
+            });
+            let res = grant(&succession, &registry, &resident, &req, &|_| {}).unwrap();
+            adopt.join().unwrap();
+            res
+        });
+        assert!(
+            matches!(granted, Granted::HandedOff),
+            "handover must succeed when pre-handover checkpoint fails"
+        );
+        assert_eq!(
+            registry.open_sql_workspaces(),
+            Vec::<PathBuf>::new(),
+            "all sql stores must be closed at grant"
+        );
+
+        // Successor opens the cache file and replays the intact WAL cleanly.
+        let successor_store = view::store::SqlStore::open(&cache_file)
+            .expect("successor must open cache cleanly without lock conflict");
+        let (_, rows) = successor_store
+            .query("SELECT count(*) FROM doc")
+            .unwrap()
+            .unwrap();
+        assert_eq!(rows[0][0], serde_json::json!(doc_count));
+    }
+
+    #[test]
+    fn escalated_checkpoint_reopens_invalidated_cache_and_succeeds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let doc_count = 160;
+        let (canonical, _cache_file) = seed_uncheckpointed_sql_drawer(tmp.path(), doc_count);
+
+        // Steady 1 MiB fails CHECKPOINT, while 64 MiB escalation cap suffices:
+        // run_capped must recover the invalidated attachment between rungs so
+        // the escalated CHECKPOINT succeeds and leaves the cache clean.
+        let registry = Registry::new(
+            crate::state::StateStore::new(tmp.path().join("state.json")),
+            tmp.path().to_path_buf(),
+            Vec::new(),
+        )
+        .with_sql_budget(1 << 20, 64 << 20);
+        let resp = crate::sql_op::serve_warm(&registry, &canonical, "SELECT count(*) FROM doc")
+            .expect("initial sql serve");
+        assert!(matches!(resp, wire::ResponseBody::Sql { error: None, .. }));
+
+        assert!(registry.checkpoint_dirty_sql_stores_unquiesced(Duration::from_secs(5)));
+        let store = registry
+            .open_sql_store(&canonical)
+            .expect("store still open");
+        let guard = store.lock().unwrap();
+        assert!(
+            guard.is_clean_for_close(),
+            "escalated CHECKPOINT must succeed after reopening invalidated attachment"
+        );
+        assert!(!guard.checkpoint_failed());
+    }
+
     #[test]
     fn flush_detect_aborts_at_deadline_when_cycle_gate_is_held() {
         let tmp = tempfile::tempdir().unwrap();

@@ -461,6 +461,19 @@ impl SqlEscalation {
                     error,
                 });
             }
+            // A failed attempt (such as `CHECKPOINT` invalidating an ATTACHed
+            // database in DuckDB) may have retired the instance; reopen it
+            // before reserving and raising `memory_limit` so the escalated
+            // retry runs on a live attachment rather than hitting
+            // `IsInvalidated` up to the cap.
+            if store.is_retired()
+                && let Err(recover_err) = store.recover_retired()
+            {
+                return Err(AppendFailure {
+                    limit: Some(limit),
+                    error: recover_err,
+                });
+            }
             let extra = next - steady;
             let reservation = match &self.controller {
                 Some(controller) => {
