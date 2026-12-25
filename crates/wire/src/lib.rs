@@ -2349,7 +2349,8 @@ pub struct DeltaFrame {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub effects: Vec<EffectEnvelope>,
     /// § A.9 re-scope summary: present exactly when the effective domain
-    /// configuration changed in this batch. v3-additive
+    /// configuration changed in this batch, or the batch tells files an
+    /// earlier change admitted. v3-additive
     /// (`V2_RESERVED_FIELDS`), skip-on-`None` so v2 bytes stay identical.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rescope: Option<Rescope>,

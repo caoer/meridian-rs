@@ -19,7 +19,10 @@
 //! effective domain config changed between baselines, membership-only
 //! changes collapse into the frame's `rescope` summary (cause + counts) and
 //! the cause row rides first; the enumeration is bounded at
-//! [`MAX_DELTA_FILES`] with an `overflow` count past it.
+//! [`MAX_DELTA_FILES`] with an `overflow` count past it. A write door's own
+//! frame carries its re-scope ([`door_rescope`]); the files its rules admit
+//! are told by a later frame, which counts them as `attested`
+//! ([`WatchState`]'s `unread`).
 //!
 //! **§52 per-file degradation** (node-rev-merkle-spec §3, line 52): a non-UTF-8
 //! member's bytes already moved the root (`domain_snapshot` folds raw bytes),
@@ -65,6 +68,13 @@ pub struct WatchState {
     watcher: fs::Watcher,
     root: Option<Root>,
     scope: Option<fs::domain::Scope>,
+    /// The scopes a step replaced since the last full observation the
+    /// baseline took in. A door's rules can admit files its commit did not
+    /// read: an added path one of these excludes entered the set, it was not
+    /// born (§ A.9).
+    unread: Vec<fs::domain::Scope>,
+    /// Re-scopes so far ([`WatchState::rescopes`]).
+    rescopes: u64,
 }
 
 impl WatchState {
@@ -77,9 +87,17 @@ impl WatchState {
             watcher,
             root,
             scope,
+            unread,
+            rescopes: _,
         } = self;
+        let spine = unread
+            .capacity()
+            .saturating_mul(size_of::<fs::domain::Scope>());
         watcher
             .heap_bytes()
+            .saturating_add(unread.iter().fold(spine, |bytes, scope| {
+                bytes.saturating_add(scope.domain.heap_bytes())
+            }))
             .saturating_add(root.as_ref().map_or(0, |root| root.0.capacity()))
             .saturating_add(scope.as_ref().map_or(0, |scope| {
                 let fs::domain::Scope { config: _, domain } = scope;
@@ -95,6 +113,8 @@ impl WatchState {
             watcher: fs::Watcher::new(root.clone()),
             root: None,
             scope: None,
+            unread: Vec::new(),
+            rescopes: 0,
         }
     }
 
@@ -108,6 +128,8 @@ impl WatchState {
             watcher: fs::Watcher::with_retention(root.clone(), retention),
             root: None,
             scope: None,
+            unread: Vec::new(),
+            rescopes: 0,
         }
     }
 
@@ -122,6 +144,50 @@ impl WatchState {
     #[must_use]
     pub fn scope(&self) -> Option<&fs::domain::Scope> {
         self.scope.as_ref()
+    }
+
+    /// How many steps moved the scope. Read before an observation made without
+    /// the write flock, it tells [`Self::all_read`] whether a door re-scoped
+    /// since.
+    #[must_use]
+    pub fn rescopes(&self) -> u64 {
+        self.rescopes
+    }
+
+    /// The baseline holds a full observation made after [`Self::rescopes`]
+    /// answered `at`: every file the doors' rules admitted is in it, so a path
+    /// added from here on is a birth. Without effect when a door re-scoped
+    /// since `at`.
+    pub fn all_read(&mut self, at: u64) {
+        if self.rescopes == at {
+            self.unread = Vec::new();
+        }
+    }
+
+    /// Take `scope` with the baseline. The step may stand on a memo that has not
+    /// read what `scope` admits, so the scope it replaces is kept.
+    fn take_scope(&mut self, scope: &fs::domain::Scope) {
+        if let Some(before) = self.scope.replace(scope.clone())
+            && before != *scope
+        {
+            self.rescopes += 1;
+            if !self.unread.contains(&before) {
+                self.unread.push(before);
+            }
+        }
+    }
+
+    /// The config behind added paths that an earlier re-scope admitted.
+    fn admitting_config(&self, now: &fs::domain::Scope) -> Option<&'static str> {
+        now.config
+            .or_else(|| self.unread.iter().rev().find_map(|scope| scope.config))
+    }
+
+    /// Does an earlier re-scope, not a birth, explain that `path` was added?
+    fn admitted(&self, path: &str) -> bool {
+        self.unread
+            .iter()
+            .any(|scope| !scope.domain.contains(std::path::Path::new(path)))
     }
 
     /// The baseline root this watcher last rebased on (`None`: unprimed).
@@ -200,8 +266,10 @@ pub fn reconcile(
             drop(retired);
             Ok(None)
         }
+        // A full snapshot: nothing a door admitted is left unread.
         Some(r) if *r == disk_root => {
             watch.scope = Some(scope);
+            watch.unread = Vec::new();
             Ok(None)
         }
         // Internal commits moved the world — every step already emitted; sync
@@ -216,6 +284,7 @@ pub fn reconcile(
             let retired = watch.watcher.replace(prepared);
             watch.root = Some(disk_root);
             watch.scope = Some(scope);
+            watch.unread = Vec::new();
             drop(retired);
             Ok(None)
         }
@@ -225,8 +294,7 @@ pub fn reconcile(
                 .classify(&files)
                 .map_err(|error| backing_error(&error))?
                 .expect("primed: watch.root is Some");
-            let cause = rescope_cause(watch.scope.as_ref(), &scope);
-            let classified = classify_to_wire(ws_root, &changes, cause.as_deref());
+            let classified = classify_to_wire(ws_root, &changes, watch, &scope);
             let prepared = watch
                 .watcher
                 .prepare_snapshot(files)
@@ -249,6 +317,7 @@ pub fn reconcile(
             let retired = watch.watcher.replace(prepared);
             watch.root = Some(disk_root);
             watch.scope = Some(scope);
+            watch.unread = Vec::new();
             ring.advance(frame.clone());
             drop(retired);
             Ok(Some(frame))
@@ -299,7 +368,7 @@ pub fn reconcile_delta(
         return reconcile(ws_root, ring, watch);
     };
     if watch_root == seen.root {
-        watch.scope = Some(seen.scope.clone());
+        watch.take_scope(&seen.scope);
         return Ok(None);
     }
     let diff = watch
@@ -343,7 +412,7 @@ pub fn reconcile_moved(
         return Ok(None);
     };
     if watch_root == *disk_root {
-        watch.scope = Some(scope.clone());
+        watch.take_scope(scope);
         return Ok(None);
     }
     let diff = watch
@@ -433,12 +502,11 @@ fn reconcile_diff(
     if silent {
         let retired = watch.watcher.advance(prepared, &diff.removed);
         watch.root = Some(disk_root.clone());
-        watch.scope = Some(scope.clone());
+        watch.take_scope(scope);
         drop(retired);
         return Ok(None);
     }
-    let cause = rescope_cause(watch.scope.as_ref(), scope);
-    let classified = classify_to_wire(ws_root, &changes, cause.as_deref());
+    let classified = classify_to_wire(ws_root, &changes, watch, scope);
     let mut frame = crate::write::assemble_delta(
         ring.allocate_seq(),
         watch_root,
@@ -452,7 +520,7 @@ fn reconcile_diff(
     frame.effects = external_effects(ws_root, &changes);
     let retired = watch.watcher.advance(prepared, &diff.removed);
     watch.root = Some(disk_root.clone());
-    watch.scope = Some(scope.clone());
+    watch.take_scope(scope);
     ring.advance(frame.clone());
     drop(retired);
     Ok(Some(frame))
@@ -662,7 +730,7 @@ pub fn sync_silent(
         return Ok(false);
     };
     if *watch_root == seen.root {
-        watch.scope = Some(seen.scope.clone());
+        watch.take_scope(&seen.scope);
         return Ok(true);
     }
     let Some(diff) = watch.watcher.diff_leaves(&seen.leaves) else {
@@ -681,7 +749,7 @@ pub fn sync_silent(
         .map_err(|error| backing_error(&error))?;
     let retired = watch.watcher.advance(prepared, &diff.removed);
     watch.root = Some(seen.root.clone());
-    watch.scope = Some(seen.scope.clone());
+    watch.take_scope(&seen.scope);
     drop(retired);
     Ok(true)
 }
@@ -729,6 +797,34 @@ fn rescope_cause(before: Option<&fs::domain::Scope>, now: &fs::domain::Scope) ->
         return now.config.map(str::to_string);
     }
     None
+}
+
+/// The `rescope` a write door's own frame carries (§ A.9): `moved` is what the
+/// commit's overlay did to the scope, `files` the rows the frame tells.
+/// `unattested` counts the members the rules dropped, less those with a row.
+/// `attested` is 0: a commit does not read what its rules admit, and the frame
+/// that tells those files counts them. The cause's row moves to the front.
+#[must_use]
+pub fn door_rescope(moved: &fs::OverlayRescope, files: &mut [DeltaFile]) -> Option<Rescope> {
+    let cause = rescope_cause(Some(&moved.before), &moved.now)?;
+    ride_first(files, &cause);
+    let told = |rel: &std::path::Path| {
+        files
+            .iter()
+            .any(|file| std::path::Path::new(&file.path.0) == rel)
+    };
+    Some(Rescope {
+        cause: Path(cause),
+        unattested: moved.left.iter().filter(|rel| !told(rel)).count() as u64,
+        attested: 0,
+    })
+}
+
+/// Config-change-rides-first is law, not sort-order luck (§ A.9).
+fn ride_first(files: &mut [DeltaFile], cause: &str) {
+    if let Some(at) = files.iter().position(|file| file.path.0 == cause) {
+        files[..=at].rotate_right(1);
+    }
 }
 
 /// One classification's wire outcome: the (bounded) file rows plus the § A.9
@@ -783,33 +879,53 @@ fn external_effects(
 /// (module header), the § A.9 honesty laws applied at the one mint point.
 /// Infallible: a non-UTF-8 member degrades to its rev-less entry (§52,
 /// module header) instead of refusing the frame.
+///
+/// `watch` is the baseline the changes are against, `scope` the one in effect
+/// now: a re-scope between them, or one a door told before the files it
+/// admitted were read, puts the entering paths into the count.
 fn classify_to_wire(
     ws_root: &fs::WorkspaceRoot,
     changes: &fs::WatchChanges,
-    cause: Option<&str>,
+    watch: &WatchState,
+    scope: &fs::domain::Scope,
 ) -> Classified {
+    /// Rows of one side of the change set, by reference.
+    type Rows<'a> = Vec<&'a (String, Vec<u8>)>;
+
+    let cause = rescope_cause(watch.scope.as_ref(), scope);
     // Disk truth splits the removed list (§ A.9): a path with anything still
     // at it on disk left the ATTESTED SET; only a path gone from disk was
     // deleted. Probed, never inferred — `symlink_metadata` so a symlink now
     // squatting the path (itself outside the domain) still counts as present.
-    type Removed<'a> = Vec<&'a (String, Vec<u8>)>;
-    let (gone, still): (Removed<'_>, Removed<'_>) = changes
+    let (gone, still): (Rows<'_>, Rows<'_>) = changes
         .removed
         .iter()
         .partition(|(path, _)| ws_root.0.join(path).symlink_metadata().is_err());
 
+    // Every added path but the cause file entered the set under a re-scope;
+    // otherwise those a door admitted earlier did.
+    let (entered, mut added): (Rows<'_>, Rows<'_>) =
+        changes.added.iter().partition(|(path, _)| match &cause {
+            Some(cause) => path != cause,
+            None => watch.admitted(path),
+        });
+    let told_cause = cause.clone().or_else(|| {
+        (!entered.is_empty())
+            .then(|| watch.admitting_config(scope).map(str::to_string))
+            .flatten()
+    });
+
     let mut files = Vec::new();
-    let mut rescope = cause.map(|c| Rescope {
-        cause: Path(c.to_string()),
+    let mut rescope = told_cause.map(|c| Rescope {
+        cause: Path(c),
         unattested: 0,
-        attested: 0,
+        attested: entered.len() as u64,
     });
 
     // Rename ruling, sharpened by § A.9: `renamed` asserts the origin LEFT
     // THE DISK, so only a disk-true removal may pair — and never under a
-    // re-scope, where an added path may have been on disk all along (entered
-    // the set) and "renamed from" would be a guess.
-    let mut added: Removed<'_> = changes.added.iter().collect();
+    // re-scope, nor with an entering path, which may have been on disk all
+    // along: "renamed from" would be a guess.
     let mut gone = gone;
     if cause.is_none() && gone.len() == 1 && added.len() == 1 && gone[0].1 == added[0].1 {
         let (from_path, bytes) = gone[0];
@@ -853,16 +969,9 @@ fn classify_to_wire(
         }
     }
 
-    // Additions: under a re-scope every added path ENTERED the set and
-    // collapses into the count — except the cause file's own row, which
-    // states a disk fact and rides (config-change-rides-first).
+    // Births, and under a re-scope the cause file's own row, which states a
+    // disk fact and rides; the entering paths are in the count.
     for (path, after) in added {
-        if let Some(summary) = &mut rescope
-            && path != &summary.cause.0
-        {
-            summary.attested += 1;
-            continue;
-        }
         files.push(match doc_of(after) {
             Some(doc) => {
                 let fd = model::delta::file_delta(None, Some(&doc)).expect("state changed");
@@ -874,11 +983,8 @@ fn classify_to_wire(
 
     files.extend(modified_entries(changes));
     files.sort_by(|a, b| a.path.0.cmp(&b.path.0));
-    // Config-change-rides-first is law, not sort-order luck (§ A.9).
-    if let Some(summary) = &rescope
-        && let Some(at) = files.iter().position(|f| f.path.0 == summary.cause.0)
-    {
-        files[..=at].rotate_right(1);
+    if let Some(summary) = &rescope {
+        ride_first(&mut files, &summary.cause.0);
     }
 
     // § A.9's bound: the feed limits its own enumeration before any
@@ -983,6 +1089,20 @@ mod tests {
         (dir, root)
     }
 
+    /// [`classify_to_wire`] against a baseline under the built-in scope, now
+    /// under the config `text` states.
+    fn classify(
+        root: &fs::WorkspaceRoot,
+        changes: &fs::WatchChanges,
+        text: Option<&str>,
+    ) -> Classified {
+        let builtin = fs::domain::Scope::builtin();
+        let mut watch = WatchState::new(root);
+        watch.scope = Some(builtin.clone());
+        let scope = text.map_or(builtin, fs::domain::Scope::markdown);
+        classify_to_wire(root, changes, &watch, &scope)
+    }
+
     /// §52 inside ONE change set: the poison member degrades to its rev-less,
     /// node-less entry while the healthy sibling in the SAME batch keeps full
     /// node grain — degradation never leaks past the file.
@@ -1001,7 +1121,7 @@ mod tests {
                 b"# Goals\n\nship by September\n".to_vec(),
             )],
         };
-        let files = classify_to_wire(&root, &changes, None).files;
+        let files = classify(&root, &changes, None).files;
         assert_eq!(files.len(), 2, "both members are named: {files:?}");
         let poison = files.iter().find(|f| f.path.0 == "poison.md").unwrap();
         assert_eq!(poison.change, FileChange::Created);
@@ -1034,7 +1154,7 @@ mod tests {
                 b"# Goals\n\xff\xfe\n".to_vec(),
             )],
         };
-        let files = classify_to_wire(&root, &changes, None).files;
+        let files = classify(&root, &changes, None).files;
         assert_eq!(files.len(), 1, "{files:?}");
         let entry = &files[0];
         assert_eq!(entry.change, FileChange::Modified);
@@ -1066,7 +1186,7 @@ mod tests {
             added: vec![],
             modified: vec![],
         };
-        let out = classify_to_wire(&root, &changes, None);
+        let out = classify(&root, &changes, None);
         assert_eq!(out.files.len(), 1, "{:?}", out.files);
         let entry = &out.files[0];
         assert_eq!(
@@ -1096,7 +1216,7 @@ mod tests {
             added: vec![],
             modified: vec![],
         };
-        let out = classify_to_wire(&root, &changes, None);
+        let out = classify(&root, &changes, None);
         assert_eq!(out.files.len(), 1, "{:?}", out.files);
         assert_eq!(out.files[0].change, FileChange::Deleted);
     }
@@ -1114,7 +1234,7 @@ mod tests {
             added: vec![("new.md".into(), b"# Same\n".to_vec())],
             modified: vec![],
         };
-        let out = classify_to_wire(&root, &changes, None);
+        let out = classify(&root, &changes, None);
         let kinds: Vec<_> = out
             .files
             .iter()
@@ -1163,7 +1283,11 @@ mod tests {
             ],
             modified: vec![("d.md".into(), b"# D\n".to_vec(), b"# D\nnew\n".to_vec())],
         };
-        let out = classify_to_wire(&root, &changes, Some("meridian/domain.md"));
+        let out = classify(
+            &root,
+            &changes,
+            Some("---\nignore:\n  - \"*.md\"\n---\n# Domain\n"),
+        );
         let rescope = out.rescope.expect("a config change mints the summary");
         assert_eq!(rescope.cause.0, "meridian/domain.md");
         assert_eq!(
@@ -1201,7 +1325,7 @@ mod tests {
             added: vec![],
             modified: vec![],
         };
-        let out = classify_to_wire(&root, &changes, None);
+        let out = classify(&root, &changes, None);
         assert_eq!(
             out.files.len(),
             MAX_DELTA_FILES,
