@@ -35,7 +35,7 @@
 //! 4. `FRESH_AT_SAMPLE` iff `as_of == live`, else `STALE`.
 //!
 //! # `--fresh`
-//! Ordinary daemon reads permit a committed snapshot under contention.
+//! Plain reads require entry currency. Only `--snapshot` permits earlier rows.
 //! `--fresh` requires a corpus fold inside this call on every lane.
 //! - **daemon route**: the daemon folds, appends the delta and answers in one
 //!   short call (`wire-contract.md` § A.11, entry currency). `--fresh` takes
@@ -70,10 +70,17 @@ const JSON_SCHEMA_VERSION: u32 = 2;
 // arguments
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Currency {
+    Entry,
+    Fresh,
+    Snapshot,
+}
+
 /// The parsed `mrd sql` invocation.
 struct SqlArgs {
     query: Option<String>,
-    fresh: bool,
+    currency: Currency,
     json: bool,
     rebuild: bool,
     cwd: Option<PathBuf>,
@@ -88,6 +95,7 @@ impl SqlArgs {
     fn parse(tail: &[String]) -> Result<Self, Fail> {
         let mut query: Option<String> = None;
         let mut fresh = false;
+        let mut snapshot = false;
         let mut json = false;
         let mut rebuild = false;
         let mut cwd: Option<PathBuf> = None;
@@ -116,6 +124,7 @@ impl SqlArgs {
             };
             match flag {
                 "--fresh" => fresh = true,
+                "--snapshot" if inline.is_none() => snapshot = true,
                 // `--verify` was the opt-in fold on the (dropped) published-view
                 // path; the ephemeral build always folds, so accept-and-ignore
                 // would lie. Refused as unknown below.
@@ -157,9 +166,19 @@ impl SqlArgs {
                     .to_owned(),
             ));
         }
+        let currency = match (fresh, snapshot) {
+            (true, true) => {
+                return Err(Fail::tool(
+                    "--fresh and --snapshot are mutually exclusive".to_owned(),
+                ));
+            }
+            (false, true) => Currency::Snapshot,
+            (true, false) => Currency::Fresh,
+            (false, false) => Currency::Entry,
+        };
         Ok(SqlArgs {
             query,
-            fresh,
+            currency,
             json,
             rebuild,
             cwd,
@@ -299,7 +318,7 @@ impl Frame {
 // entry point
 // ---------------------------------------------------------------------------
 
-/// Run `mrd sql <query> [--fresh] [--json] [--rebuild] [--cwd PATH]`.
+/// Run `mrd sql <query> [--fresh | --snapshot] [--json] [--rebuild] [--cwd PATH]`.
 ///
 /// # Errors
 /// The cwd/workspace cannot be resolved, the view cannot be built, or (in human
@@ -473,14 +492,14 @@ fn daemon_route_at(socket: &Path, workspace: &Path, args: &SqlArgs) -> Option<Fr
     }
 
     let mut ask = json!({"id": 1, "op": "sql", "query": query});
-    if !args.fresh && caps.iter().any(|c| c == "sql.snapshot") {
+    if args.currency == Currency::Snapshot && caps.iter().any(|c| c == "sql.snapshot") {
         ask["snapshot"] = Value::Bool(true);
     }
     let mut frame = match daemon_call(&mut writer, &mut reader, socket, &ask) {
         Ok(response) => daemon_sql_frame(&response)?,
         Err(cause) => return Some(daemon_lost(&cause)),
     };
-    if args.fresh && frame.state == QueryState::Stale {
+    if args.currency == Currency::Fresh && frame.state == QueryState::Stale {
         frame.state = QueryState::FreshAtEntry;
     }
     Some(frame)
@@ -961,7 +980,7 @@ fn query_frame(args: &SqlArgs, loaded: &Loaded, lane: &mut Lane) -> Result<Frame
 
     // A mid-build change: `--fresh` gets one bounded retry; the default
     // reports STALE at the F0 build.
-    if args.fresh {
+    if args.currency == Currency::Fresh {
         let reloaded = match load_corpus(&loaded.root.0) {
             Ok(l) => l,
             Err(msg) => return Ok(Frame::no_view(msg)),
@@ -1309,8 +1328,14 @@ mod tests {
     #[test]
     fn parse_defaults() {
         let args = SqlArgs::parse(&["SELECT 1".to_owned()]).expect("parse");
-        assert!(!args.fresh && !args.json && !args.rebuild);
+        assert!(args.currency == Currency::Entry && !args.json && !args.rebuild);
         assert_eq!(args.query.as_deref(), Some("SELECT 1"));
+    }
+
+    #[test]
+    fn snapshot_and_fresh_are_mutually_exclusive() {
+        let args = ["--snapshot", "--fresh", "SELECT 1"].map(str::to_owned);
+        assert!(SqlArgs::parse(&args).is_err());
     }
 
     #[test]

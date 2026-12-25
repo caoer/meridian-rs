@@ -440,29 +440,6 @@ mod tests {
         }
     }
 
-    // Hold the writer until middleware borrows the store to sync its
-    // generation. Only the registry map and this holder own it at rest.
-    fn hold_until_borrowed(
-        store: Arc<std::sync::Mutex<view::store::SqlStore>>,
-    ) -> std::thread::JoinHandle<()> {
-        let (ready, held) = std::sync::mpsc::channel();
-        let holder = std::thread::spawn(move || {
-            let _guard = store.lock().unwrap();
-            assert_eq!(Arc::strong_count(&store), 2);
-            ready.send(()).unwrap();
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-            while Arc::strong_count(&store) == 2 {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "middleware never borrowed the store"
-                );
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-        });
-        held.recv().unwrap();
-        holder
-    }
-
     /// Proof Test 3 (C1 Unit 6): middleware `ctx.sql` running through the
     /// resident daemon (`ResidentDoor` + `ResidentSql`) answers from the
     /// resident `view::store::SqlStore` shadowed by pending bytes in `temp.*`
@@ -570,7 +547,7 @@ def middleware(ctx):
         crate::sql_op::serve_warm(&registry, &canonical, "SELECT 1").unwrap();
         write_page("agents/a2.md", "---\nreports-to: old-leader\n---\n# a2\n");
         registry.warm_generation(&canonical).unwrap();
-        let holder = hold_until_borrowed(registry.sql_store(&canonical).unwrap());
+        let holder = registry.hold_sql_writer_until_borrowed(&canonical);
         let parses_before = wire_serve::middleware::disk_parse_count();
         let out = splice(
             &root,
@@ -652,7 +629,7 @@ def middleware(ctx):
         // newborn's pending bytes AND the warm corpus, with 0 disk parses.
         write_page("notes/new.md", "---\ntag: bg\n---\n# Extra\n");
         registry.warm_generation(&canonical).unwrap();
-        let holder = hold_until_borrowed(registry.sql_store(&canonical).unwrap());
+        let holder = registry.hold_sql_writer_until_borrowed(&canonical);
         let _created = create_with_cache(
             &root,
             Some(&plane),
