@@ -2794,7 +2794,7 @@ pub(crate) struct DoorPlane<'a> {
     /// ([`SeqSink::overwriting`](wire_serve::seq::SeqSink::overwriting)).
     replaced: Mutex<Bodies>,
     verify_published: bool,
-    pinned: std::sync::atomic::AtomicBool,
+    pinned: AtomicBool,
 }
 
 impl Drop for DoorPlane<'_> {
@@ -2823,7 +2823,7 @@ impl<'a> DoorPlane<'a> {
             deadline: None,
             replaced: Mutex::default(),
             verify_published: false,
-            pinned: std::sync::atomic::AtomicBool::new(false),
+            pinned: AtomicBool::new(false),
         }
     }
 
@@ -2849,7 +2849,7 @@ impl<'a> DoorPlane<'a> {
             deadline: None,
             replaced: Mutex::default(),
             verify_published: true,
-            pinned: std::sync::atomic::AtomicBool::new(false),
+            pinned: AtomicBool::new(false),
         }
     }
 
