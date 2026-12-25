@@ -3643,6 +3643,7 @@ fn serve_wire(
                     | Op::SpliceSet { .. }
                     | Op::Create { .. }
                     | Op::Remove { .. }
+                    | Op::Replicate { .. }
                     | Op::Sub { .. }
             )
             .then(fs::caller::hold);
@@ -3974,6 +3975,47 @@ fn dispatch_read(
             };
             crate::remove_op::serve(registry, ws, &args)
         }
+        // § A.14 a peer desk's committed bytes, v3-only; numbered on the same
+        // ring as `splice`.
+        Op::Replicate {
+            path,
+            body,
+            rev,
+            if_file_rev,
+            if_absent,
+            actor,
+            now,
+        } if v3 => {
+            let deadline = Instant::now() + SPLICE_ADMISSION;
+            let args = wire_serve::write::ReplicateArgs {
+                path: path.clone(),
+                body,
+                rev,
+                if_file_rev,
+                if_absent: if_absent.unwrap_or(false),
+                actor,
+                now,
+            };
+            let ws_root = fs::WorkspaceRoot(ws.to_path_buf());
+            let ring = registry.ring(ws);
+            let cache = write_door_memo(registry, ws, SPLICE_ENTRY_TIMEOUT)?;
+            let plane = crate::ring::DoorPlane::new(registry, &ws_root, &ring, &cache)
+                .until(Some(deadline));
+            let observe = || plane.chain_head();
+            let out = wire_serve::write::replicate(
+                &ws_root,
+                Some(&plane),
+                &args,
+                Some(wire_serve::write::ResidentDoor {
+                    cache: &cache,
+                    observe: &observe,
+                    sql_world: None,
+                    feed: Some(&plane),
+                }),
+                Some(deadline),
+            )?;
+            Ok(wire_serve::write::replicate_response(path, &out))
+        }
         // I4 pre-flight mints no root. Use the same live pre-image loader
         // as splice. The verdict discovers definition layers from target.
         Op::CheckWrite {
@@ -4116,6 +4158,7 @@ fn dispatch_read(
         | Op::CheckWrite { .. }
         | Op::Create { .. }
         | Op::Remove { .. }
+        | Op::Replicate { .. }
         | Op::SpliceSet { .. }
         | Op::Walk { .. }
         | Op::Pins

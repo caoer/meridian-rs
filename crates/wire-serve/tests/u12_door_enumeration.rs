@@ -53,6 +53,10 @@ enum Door {
     /// NOT covered by this unit, stated rather than absorbed: the door lives
     /// outside U12's named files (`write.rs` + `read.rs`).
     OutsideThisUnit,
+    /// The candidate is a peer desk's committed bytes, landed as they are
+    /// (wire-contract § A.14): the door that took the write translated and
+    /// guarded them, and a guard here would refuse or fork the record.
+    Verbatim,
     /// Not a door: the mint lands no bytes. The site mints a candidate to give
     /// a document its own PATH (the reaction feeder matches a HOOK's `paths:`
     /// scope against it), reads it, and drops it. A site entering this class
@@ -183,6 +187,14 @@ const DOORS: &[DoorPin] = &[
         guard_fn: Some("run_birth_middleware"),
         label: "create-door middleware transform (via run_birth_middleware)",
         class: Door::Guarded,
+    },
+    DoorPin {
+        file: "crates/wire-serve/src/write/replicate.rs",
+        door_fn: "replicate",
+        mint_fn: "replicate",
+        guard_fn: None,
+        label: "replicate (a peer desk's committed bytes)",
+        class: Door::Verbatim,
     },
     // ---- outside U12's named files ----
     // Retired doors are deleted, not tombstoned: every pin is verified to
@@ -578,6 +590,7 @@ fn the_arithmetic_closes_and_no_class_is_empty() {
         .filter(|d| d.class == Door::OutsideThisUnit)
         .count();
     let read_only = DOORS.iter().filter(|d| d.class == Door::ReadOnly).count();
+    let verbatim = DOORS.iter().filter(|d| d.class == Door::Verbatim).count();
 
     assert_eq!(translated, 2, "splice and create carry user-supplied bytes");
     assert_eq!(
@@ -622,7 +635,11 @@ fn the_arithmetic_closes_and_no_class_is_empty() {
          each lands nothing",
     );
     assert_eq!(
-        translated + guarded + outside + read_only,
+        verbatim, 1,
+        "one door lands bytes another desk's doors already judged (§ A.14)",
+    );
+    assert_eq!(
+        translated + guarded + outside + read_only + verbatim,
         DOORS.len(),
         "every door falls in exactly one class",
     );
@@ -866,6 +883,11 @@ fn each_class_claims_exactly_the_guard_its_position_entitles_it_to() {
                     door.label,
                 );
             }
+            Door::Verbatim => assert!(
+                door.guard_fn.is_none() && door.file != WRITE_RS,
+                "{}: a door that lands a peer's bytes as they are guards nothing here",
+                door.label,
+            ),
             Door::ReadOnly => assert!(
                 door.guard_fn.is_none(),
                 "{}: a site that lands no bytes names a stored-form guard — the guard exists \
