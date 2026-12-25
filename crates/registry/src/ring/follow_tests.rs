@@ -597,6 +597,77 @@ fn a_committed_config_that_moves_no_leaf_claims_no_later_frame() {
     late(&world, "later.md");
 }
 
+/// Rename the frontmatter key `from` of the domain config to `to` through a
+/// write door: `ignore` renamed drops every rule, renamed back it states them.
+fn rename_config_key(world: &World, from: &str, to: &str) {
+    let args = SpliceArgs {
+        premises: Vec::new(),
+        id: None,
+        path: wire::Path(fs::domain::DOMAIN_CONFIG_PATH.to_owned()),
+        origin: wire_serve::guard::Origin::Wire,
+        actor: Some("alice".to_owned()),
+        now: None,
+        receipt: None,
+        if_root: None,
+        dry: false,
+        force: true,
+        edits: vec![wire::Edit {
+            target: wire::SecRef::FmKey {
+                fm_key: from.to_owned(),
+            },
+            edit: wire::EditShape::Match {
+                old: format!("{from}:"),
+                new: format!("{to}:"),
+            },
+            if_node_rev: None,
+        }],
+        plan_edits: Vec::new(),
+        pin: None,
+        fields: BTreeMap::default(),
+    };
+    world
+        .door(|plane, supplied| {
+            wire_serve::write::splice(&world.root, Some(plane), &args, &[], Some(supplied))
+        })
+        .unwrap();
+}
+
+/// A door that drops an ignore rule admits files its commit did not read. No
+/// later read is vouched without them, subscriber or not.
+#[test]
+fn a_door_that_widens_the_domain_leaves_no_vouched_root_without_the_admitted() {
+    let mut world = World::new(false);
+    let config = fs::domain::DOMAIN_CONFIG_PATH;
+    let cache = world.registry.domain_cache(&world.root.0);
+    world.create(config, DOMAIN_CONFIG.to_owned()).unwrap();
+    observe(&world.registry, &world.root, &cache);
+    rename_config_key(&world, "ignore", "ignored");
+    let served = observe(&world.registry, &world.root, &cache);
+    assert_eq!(served.0, fs::domain_snapshot(&world.root).unwrap().1.0);
+}
+
+/// A config a door lands is folded under its own rules: one that stops
+/// ignoring itself is a member of its commit's `root_after`, and one that
+/// starts to is not.
+#[test]
+fn a_config_a_door_lands_is_folded_under_its_own_rules() {
+    let ignores_only_itself = "---\nignore:\n  - \"meridian/**\"\n---\n# Domain\n";
+    let mut world = World::new(false);
+    world
+        .create(
+            fs::domain::DOMAIN_CONFIG_PATH,
+            ignores_only_itself.to_owned(),
+        )
+        .unwrap();
+    for (from, to) in [("ignore", "ignored"), ("ignored", "ignore")] {
+        rename_config_key(&world, from, to);
+        let frames = world.ring.frames_after(0);
+        let after = &frames.last().unwrap().delta.root_after;
+        let disk = fs::domain_snapshot(&world.root).unwrap().1;
+        assert_eq!(after.0, disk.0, "{from} to {to}");
+    }
+}
+
 /// A legacy config is no member, so an outside birth of one can move the scope
 /// and no leaf. The feed does not name it; once a full observation has it, the
 /// next detect cycle takes the scope, and the next outside birth is told by
@@ -614,6 +685,59 @@ fn a_legacy_config_that_moves_no_leaf_claims_no_later_frame() {
     world.ring.cycle_now(&world.root, &world.registry).unwrap();
     assert_eq!(told_on(&world.ring), [(None, vec!["late.md".to_owned()])]);
     assert_eq!(world.ring.frames_after(0)[0].rescope, None);
+}
+
+/// A scope that moved and no leaf with it is no quiet corpus: an ordinary
+/// detect cycle, whose pre-check the feed vouches, moves the baseline's scope.
+/// So does a successor's silent sync that finds its root in place.
+#[test]
+fn a_scope_that_moved_alone_moves_the_baseline() {
+    type Step = fn(&World);
+    let steps: [(&str, Step); 2] = [
+        ("detect", |world| {
+            let root = world.ring.watch_root().unwrap();
+            let at = model::MerkleRoot(root.0);
+            assert!(world.registry.vouched_quiet(&world.root.0, &at), "vouched");
+            {
+                let mut state = world.ring.state();
+                state.last_detect = None;
+                state.last_floor = Some(Instant::now());
+            }
+            world.ring.detect(&world.root, &world.registry).unwrap();
+        }),
+        ("silent sync", |world| {
+            let root = world.ring.watch_root().unwrap();
+            let budget = Duration::from_secs(10);
+            world
+                .ring
+                .sync_baseline_silent(&world.root, &world.registry, Some(&root), budget)
+                .unwrap();
+        }),
+    ];
+    for (name, step) in steps {
+        let world = World::new(false);
+        let config = world.root.0.join(fs::domain::CONFIG_FILE_NAME);
+        std::fs::write(config, "ignore:\n  - \"nowhere/**\"\n").unwrap();
+        let cache = world.registry.domain_cache(&world.root.0);
+        cache.lock().unwrap().root(&world.root).unwrap();
+        observe(&world.registry, &world.root, &cache);
+        step(&world);
+        let on_disk = fs::domain::Scope::load(&world.root).unwrap();
+        assert_eq!(world.ring.state().watch.scope(), Some(&on_disk), "{name}");
+    }
+}
+
+/// The backstop compares the config file in effect with its rules: a legacy
+/// config that states the built-in rules is another scope.
+#[test]
+fn the_backstop_notices_a_config_with_the_rules_in_force() {
+    let world = World::new(false);
+    let config = world.root.0.join(fs::domain::CONFIG_FILE_NAME);
+    std::fs::write(config, "ignore: []\n").unwrap();
+    let on_disk = fs::domain::Scope::load(&world.root).unwrap();
+    assert_eq!(on_disk.domain, fs::domain::Scope::builtin().domain);
+    world.ring.cycle_now(&world.root, &world.registry).unwrap();
+    assert_eq!(world.ring.state().watch.scope(), Some(&on_disk));
 }
 
 /// A legacy config a reader observed and someone deleted before a door's

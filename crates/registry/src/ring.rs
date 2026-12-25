@@ -79,9 +79,8 @@ pub struct WorkspaceRing {
     /// skips instead of starting a duplicate (the incident shape: N
     /// subscriber threads × one full-tree re-digest each, continuously).
     /// `prime` blocks on it — a subscribe must observe a baseline, not skip.
-    /// The private fold memo that used to double as this token is DELETED
-    /// (§6.7): the SHARED registry memo is the one currency instrument on
-    /// the watch plane too (card run-observation-unification).
+    /// The SHARED registry memo is the one currency instrument on the watch
+    /// plane too (§6.7).
     cycle_gate: Mutex<()>,
     retention: Option<Arc<dyn model::bytes::ByteRetention>>,
     /// Live subscriptions — drives detection and reaper exemption.
@@ -473,19 +472,19 @@ impl WorkspaceRing {
             .cycle_gate
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let Some(baseline) = self.state().watch.root().cloned() else {
+        if self.state().watch.root().is_none() {
             return Ok(false);
-        };
+        }
         let cache = registry.domain_cache(&ws_root.0);
         let rem = || {
             deadline
                 .saturating_duration_since(Instant::now())
                 .max(Duration::from_millis(1))
         };
-        let pre = registry
+        registry
             .door_observation(&ws_root.0, &cache, rem())
             .map_err(|e| io_error_body(&e))?;
-        if Root(pre.0) == baseline {
+        if self.baseline_at_memo(&cache)? {
             self.state().last_detect = Some(Instant::now());
             return Ok(false);
         }
@@ -591,8 +590,8 @@ impl WorkspaceRing {
     /// §A.3).
     ///
     /// When `expected` is `Some(target)`:
-    /// - if the baseline already sits at `target`, returns immediately with zero
-    ///   syscalls;
+    /// - if the baseline already sits at `target`, takes the memo's scope when
+    ///   the memo sits there too, and returns with zero syscalls;
     /// - if disk currently folds to `target`, updates only the changed files in
     ///   `WatchState` and returns `SyncOutcome::Matched`;
     /// - if disk has already moved past `target` (an external edit landed after
@@ -608,11 +607,6 @@ impl WorkspaceRing {
         expected: Option<&Root>,
         budget: Duration,
     ) -> Result<SyncOutcome, Box<ErrorBody>> {
-        if let Some(exp) = expected
-            && self.state().watch.root() == Some(exp)
-        {
-            return Ok(SyncOutcome::Matched(exp.clone()));
-        }
         let _flight = self
             .cycle_gate
             .lock()
@@ -620,6 +614,14 @@ impl WorkspaceRing {
         if let Some(exp) = expected
             && self.state().watch.root() == Some(exp)
         {
+            // The root alone does not say the scope is current: this memo's
+            // is, when it stands on the same root.
+            if let Ok(seen) = memo_observation(&registry.domain_cache(&ws_root.0))
+                && seen.root == *exp
+            {
+                let mut state = self.state();
+                wire_serve::watch::sync_silent(ws_root, &mut state.watch, &seen)?;
+            }
             return Ok(SyncOutcome::Matched(exp.clone()));
         }
         if self.state().watch.root().is_none() {
@@ -725,7 +727,11 @@ impl WorkspaceRing {
                 if due {
                     None
                 } else {
-                    state.watch.root().cloned()
+                    state
+                        .watch
+                        .root()
+                        .cloned()
+                        .zip(state.watch.scope().cloned())
                 },
             )
         };
@@ -733,8 +739,8 @@ impl WorkspaceRing {
         // nothing moved past this epoch's baseline — no walk, no stat, no
         // fold. A stale skip is latency-only: the next cadence re-asks, and
         // the fallback clock floors regardless.
-        if let Some(baseline) = baseline
-            && registry.vouched_quiet(&ws_root.0, &model::MerkleRoot(baseline.0))
+        if let Some((root, scope)) = baseline
+            && registry.vouched_quiet_under(&ws_root.0, &model::MerkleRoot(root.0), &scope)
         {
             self.state().last_detect = Some(Instant::now());
             return Ok(false);
@@ -848,34 +854,21 @@ impl WorkspaceRing {
                 .backstop(&ws_root.0, &cache)
                 .map_err(|e| io_error_body(&e))?;
         }
-        let pre = registry
+        registry
             .door_observation(&ws_root.0, &cache, crate::registry::DOOR_COOKIE_TIMEOUT)
             .map_err(|e| io_error_body(&e))?;
-        // A config that is no member can move the scope and leave the root
-        // where it was: the quiet cycle takes the memo's scope too.
-        let quiet = if was_unprimed {
-            None
-        } else {
-            let mut memo = cache.lock().unwrap_or_else(PoisonError::into_inner);
-            let root = memo.overlay_root().map_err(|e| io_error_body(&e))?;
-            let scope = memo.overlay_scope().map_err(|e| io_error_body(&e))?;
-            (root == pre).then(|| scope.clone())
-        };
-        {
+        // Quiet is the memo's root and its scope at the baseline's. A scope
+        // that moved alone goes on to the flock: a door can hold a newer one.
+        if !was_unprimed && self.baseline_at_memo(&cache)? {
             let mut state = self.state();
-            if !was_unprimed && state.watch.root() == Some(&Root(pre.0.clone())) {
-                if let Some(scope) = quiet {
-                    state.watch.rescope(scope);
-                }
-                let now = Instant::now();
-                state.last_detect = Some(now);
-                if force_floor {
-                    // A true floor pass found nothing — anchor the §6.6
-                    // fallback clock.
-                    state.last_floor = Some(now);
-                }
-                return Ok(false);
+            let now = Instant::now();
+            state.last_detect = Some(now);
+            if force_floor {
+                // A true floor pass found nothing — anchor the §6.6
+                // fallback clock.
+                state.last_floor = Some(now);
             }
+            return Ok(false);
         }
         // Priming takes its members HERE, before the flock: their bytes seed
         // the baseline, and no root of theirs is written anywhere (merkle-spec
@@ -904,8 +897,20 @@ impl WorkspaceRing {
         self.cycle_locked(ws_root, registry, &cache, force_floor, snapshot)
     }
 
-    /// The flock-held half of [`Self::cycle`]: the root moved (or the watch
-    /// is priming), so take the write flock and RE-observe under it — the
+    /// Does the baseline stand on the memo's root and scope as they are now?
+    /// The memo is read and released before the state lock.
+    fn baseline_at_memo(&self, cache: &Mutex<fs::DomainCache>) -> Result<bool, Box<ErrorBody>> {
+        let (root, scope) = {
+            let mut memo = cache.lock().unwrap_or_else(PoisonError::into_inner);
+            let root = memo.overlay_root().map_err(|e| io_error_body(&e))?;
+            let scope = memo.overlay_scope().map_err(|e| io_error_body(&e))?;
+            (root, scope.clone())
+        };
+        Ok(self.state().watch.stands_at(&root.0, &scope))
+    }
+
+    /// The flock-held half of [`Self::cycle`]: the root or the scope moved (or
+    /// the watch is priming), so take the write flock and RE-observe under it — the
     /// flock-held observation is the one the frame folds.
     ///
     /// An ordinary cycle observes vouched-only
@@ -1123,7 +1128,14 @@ impl WorkspaceRing {
         ws_root: &fs::WorkspaceRoot,
         cache: &Arc<Mutex<fs::DomainCache>>,
     ) -> std::io::Result<model::MerkleRoot> {
-        let baseline = self.state().watch.root().cloned();
+        let baseline = {
+            let state = self.state();
+            state
+                .watch
+                .root()
+                .cloned()
+                .zip(state.watch.scope().cloned())
+        };
         let (head, behind) = {
             let mut memo = fs::lock_within(cache, Some(crate::registry::DOOR_COOKIE_TIMEOUT))?;
             let head = match memo.overlay_root() {
@@ -1132,7 +1144,9 @@ impl WorkspaceRing {
             };
             memo.mark_overlay_moves();
             let behind = baseline
-                .is_some_and(|baseline| baseline.0 != head.0)
+                .is_some_and(|(root, scope)| {
+                    root.0 != head.0 || memo.overlay_scope().is_ok_and(|seen| *seen != scope)
+                })
                 .then(|| observation_at(&memo, Root(head.0.clone())))
                 .transpose()?;
             (head, behind)

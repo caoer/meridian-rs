@@ -109,6 +109,19 @@ impl WatchState {
         }
     }
 
+    /// Does the baseline stand on `root` taken under `scope`? A config can
+    /// move the scope and no leaf, so a matching root alone does not say so.
+    #[must_use]
+    pub fn stands_at(&self, root: &str, scope: &fs::domain::Scope) -> bool {
+        self.root.as_ref().is_some_and(|at| at.0 == root) && self.scope.as_ref() == Some(scope)
+    }
+
+    /// The scope the baseline was taken under (`None`: unprimed).
+    #[must_use]
+    pub fn scope(&self) -> Option<&fs::domain::Scope> {
+        self.scope.as_ref()
+    }
+
     /// The baseline root this watcher last rebased on (`None`: unprimed).
     ///
     /// Lets a driver decide whether a reconcile has anything to do before
@@ -117,12 +130,6 @@ impl WatchState {
     #[must_use]
     pub fn root(&self) -> Option<&Root> {
         self.root.as_ref()
-    }
-
-    /// Take `scope` for the baseline as it stands: the driver observed the
-    /// baseline's own root under it.
-    pub fn rescope(&mut self, scope: fs::domain::Scope) {
-        self.scope = Some(scope);
     }
 }
 
@@ -557,7 +564,7 @@ fn capture_streamed(
         }
     });
     match (streamed, backing) {
-        (Ok((_, root, scope)), _) => Ok((members, Root(root.0), scope)),
+        (Ok((root, scope)), _) => Ok((members, Root(root.0), scope)),
         (Err(_), Some(error)) => Err(backing_error(&error)),
         (Err(error), None) => Err(snapshot_error(&error)),
     }
