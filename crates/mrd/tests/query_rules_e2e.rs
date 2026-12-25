@@ -634,7 +634,7 @@ fn a_worktree_check_over_the_held_checkout_answers_as_the_in_process_build() {
     let write = |rel: &str, body: &str| std::fs::write(wt.join(rel), body).expect("write");
     write("notes/born.md", "# born\n\n[[hub]] [[nowhere]]\n");
     write("notes/named.md", "---\naliases: [New Name]\n---\n\n# named\n");
-    write("other/named.md", "---\nbroken: [\n---\n\n# a second b's folder\n");
+    write("other/named.md", "---\nbroken: [\n---\n\n# another named\n");
     std::fs::copy(wt.join("other/b.md"), wt.join("notes/b.md")).expect("copy");
     std::fs::remove_file(wt.join("notes/gone.md")).expect("rm");
     std::fs::rename(wt.join("notes/moved.md"), wt.join("other/moved.md")).expect("mv");

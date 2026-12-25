@@ -533,7 +533,7 @@ impl SqlRead {
         let mut rows = Rows::default();
         let mut seen = [0usize; 14];
         let mut staged = 0usize;
-        let mut flush = |rows: &mut Rows| -> Result<(), ViewError> {
+        let flush = |rows: &mut Rows| -> Result<(), ViewError> {
             fill_exclusions(rows, Some(delta.exclusion));
             load_overlay_rows(&conn, rows)?;
             *rows = Rows::default();
