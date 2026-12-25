@@ -15,7 +15,7 @@ use super::{
     RemoveGuardOutcome, ResidentDoor, ResidentRemoveGuard, SpliceArgs, SpliceSetArgs, WriteCache,
     before_guarded_fallback_read, before_memo_hold, commit_batch, commit_set, create_with_cache,
     door_cache, lock_write_with_cache, mint_fingerprint, remove_with_guard, span_range, splice,
-    splice_set_with_cache,
+    splice_set_with_cache, splice_until,
 };
 use crate::guard::{Origin, Premise, PremiseValue};
 
@@ -925,25 +925,14 @@ fn single_file_doors_defer_dir_fsyncs_off_memo() {
     });
 }
 
-/// PR #678 R1 P1 (b): leading anchor-promotion G3 barriers in `commit_batch`
-/// (`splice` with pin) and `commit_set` (`prepend_replace`) must flush the
-/// promoted target directory OFF `Mutex<DomainCache>` while `.meridian/write.lock`
-/// stays held, and strictly BEFORE the pinning page's parent directory.
-#[test]
-fn leading_promotion_barrier_runs_off_memo_under_flock() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let root = fs::WorkspaceRoot(dir.path().to_path_buf());
-    std::fs::create_dir_all(dir.path().join("a_pin")).expect("mkdir a_pin");
-    std::fs::create_dir_all(dir.path().join("z_target")).expect("mkdir z_target");
-    std::fs::write(dir.path().join("a_pin/card.md"), "# Card\n\nbody.\n").expect("seed card");
-    std::fs::write(dir.path().join("z_target/spec.md"), "# Spec\n\nlaw.\n").expect("seed spec");
+fn init_git_repo(dir: &std::path::Path) {
     for git_args in [
         &["init", "-q"][..],
         &["add", "."][..],
         &["commit", "-q", "-m", "init"][..],
     ] {
         let out = std::process::Command::new("git")
-            .current_dir(dir.path())
+            .current_dir(dir)
             .env("GIT_AUTHOR_NAME", "test")
             .env("GIT_AUTHOR_EMAIL", "test@example.com")
             .env("GIT_COMMITTER_NAME", "test")
@@ -953,6 +942,21 @@ fn leading_promotion_barrier_runs_off_memo_under_flock() {
             .expect("git");
         assert!(out.status.success(), "git {git_args:?}: {out:?}");
     }
+}
+
+/// PR #678 R1 P1 (b): leading anchor-promotion G3 barrier in `commit_batch`
+/// (`splice` with pin) must flush the promoted target directory OFF
+/// `Mutex<DomainCache>` while `.meridian/write.lock` stays held, strictly
+/// before the pinning page's parent directory.
+#[test]
+fn commit_batch_leading_promotion_barrier_runs_off_memo_under_flock() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+    std::fs::create_dir_all(dir.path().join("a_pin")).expect("mkdir a_pin");
+    std::fs::create_dir_all(dir.path().join("z_target")).expect("mkdir z_target");
+    std::fs::write(dir.path().join("a_pin/card.md"), "# Card\n\nbody.\n").expect("seed card");
+    std::fs::write(dir.path().join("z_target/spec.md"), "# Spec\n\nlaw.\n").expect("seed spec");
+    init_git_repo(dir.path());
 
     let cache = Arc::new(Mutex::new(fs::DomainCache::default()));
     let head = {
@@ -961,21 +965,16 @@ fn leading_promotion_barrier_runs_off_memo_under_flock() {
         memo.overlay_root().expect("root")
     };
     let observe = || Ok(head.clone());
-    let resident = || {
-        Some(ResidentDoor {
-            cache: &cache,
-            observe: &observe,
-            sql_world: None,
-            feed: None,
-        })
-    };
+    let resident = Some(ResidentDoor {
+        cache: &cache,
+        observe: &observe,
+        sql_world: None,
+        feed: None,
+    });
 
-    // 1. `commit_batch` via `splice` with a pin promoting `z_target/spec.md`.
     let spec_doc = crate::load_doc(&root, &Path("z_target/spec.md".into())).expect("load spec");
-    let spec_facts = wire_map::facts::read_facts(
-        &wire_map::project_toc(&spec_doc),
-        spec_doc.raw.as_bytes(),
-    );
+    let spec_facts =
+        wire_map::facts::read_facts(&wire_map::project_toc(&spec_doc), spec_doc.raw.as_bytes());
     let spec_fact = &spec_facts[0];
     let proof = mint_fingerprint(
         &spec_doc,
@@ -1012,49 +1011,24 @@ fn leading_promotion_barrier_runs_off_memo_under_flock() {
         }),
         fields: BTreeMap::new(),
     };
-    let batch_dirs =
-        assert_dir_fsyncs_off_memo_under_flock("commit_batch_leading_promotion", &root, &cache, 2, || {
-            splice(&root, None, &pin_args, &[], resident()).expect("splice pin");
-        });
+    let batch_dirs = assert_dir_fsyncs_off_memo_under_flock(
+        "commit_batch_leading_promotion",
+        &root,
+        &cache,
+        2,
+        || {
+            splice(&root, None, &pin_args, &[], resident).expect("splice pin");
+        },
+    );
     assert_eq!(
         batch_dirs,
         vec![dir.path().join("z_target"), dir.path().join("a_pin")],
         "commit_batch must fsync promoted target dir z_target before pinning dir a_pin"
     );
+}
 
-    // 2. `commit_set` with a standalone `PendingPromotion` (`prepend_replace`).
-    std::fs::create_dir_all(dir.path().join("b_peer")).expect("mkdir b_peer");
-    std::fs::write(dir.path().join("z_target/spec2.md"), "# Spec2\n\nlaw.\n")
-        .expect("seed spec2");
-    std::fs::write(dir.path().join("b_peer/peer.md"), "# Peer\n\nold.\n").expect("seed peer");
-    let head2 = {
-        let mut memo = cache.lock().unwrap();
-        memo.root(&root).expect("reseed");
-        memo.overlay_root().expect("root2")
-    };
-    let observe2 = || Ok(head2.clone());
-    let door = door_cache(
-        &root,
-        Some(ResidentDoor {
-            cache: &cache,
-            observe: &observe2,
-            sql_world: None,
-            feed: None,
-        }),
-    );
-    let card_doc = crate::load_doc(&root, &Path("a_pin/card.md".into())).expect("load card");
-    let peer_doc = crate::load_doc(&root, &Path("b_peer/peer.md".into())).expect("load peer");
-    let spec2_doc = crate::load_doc(&root, &Path("z_target/spec2.md".into())).expect("load spec2");
-    let promo = PendingPromotion {
-        root: root.clone(),
-        target: Path("z_target/spec2.md".into()),
-        before: spec2_doc,
-        candidate: model::candidate_of_body(
-            "z_target/spec2.md",
-            "# Spec2\n^spec2\n\nlaw.\n".into(),
-        ),
-    };
-    let mk_batch = |doc: &model::Document, text: &str| model::SpliceRequest {
+fn append_engine_request(doc: &model::Document, text: &str) -> model::SpliceRequest {
+    model::SpliceRequest {
         if_root: None,
         edits: Vec::new(),
         engine: Some(model::EngineEdit {
@@ -1064,18 +1038,61 @@ fn leading_promotion_barrier_runs_off_memo_under_flock() {
             },
             text: text.into(),
         }),
+    }
+}
+
+/// PR #678 R1 P1 (a)+(b): standalone `PendingPromotion` in `commit_set`
+/// (`prepend_replace`) must fire the G3 barrier OFF `Mutex<DomainCache>` while
+/// `.meridian/write.lock` stays held, flushing the promoted target dir before
+/// member dirs.
+#[test]
+fn commit_set_leading_promotion_barrier_runs_off_memo_under_flock() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+    for sub in ["a_pin", "b_peer", "z_target"] {
+        std::fs::create_dir_all(dir.path().join(sub)).expect("mkdir");
+    }
+    std::fs::write(dir.path().join("a_pin/card.md"), "# Card\n\nbody.\n").expect("seed card");
+    std::fs::write(dir.path().join("b_peer/peer.md"), "# Peer\n\nold.\n").expect("seed peer");
+    std::fs::write(dir.path().join("z_target/spec.md"), "# Spec\n\nlaw.\n").expect("seed spec");
+
+    let cache = Arc::new(Mutex::new(fs::DomainCache::default()));
+    let head = {
+        let mut memo = cache.lock().unwrap();
+        memo.root(&root).expect("seed");
+        memo.overlay_root().expect("root")
+    };
+    let observe = || Ok(head.clone());
+    let door = door_cache(
+        &root,
+        Some(ResidentDoor {
+            cache: &cache,
+            observe: &observe,
+            sql_world: None,
+            feed: None,
+        }),
+    );
+    let card_doc = crate::load_doc(&root, &Path("a_pin/card.md".into())).expect("load card");
+    let peer_doc = crate::load_doc(&root, &Path("b_peer/peer.md".into())).expect("load peer");
+    let target_doc = crate::load_doc(&root, &Path("z_target/spec.md".into())).expect("load spec");
+    let promo = PendingPromotion {
+        root: root.clone(),
+        target: Path("z_target/spec.md".into()),
+        before: target_doc,
+        candidate: super::birth_candidate("z_target/spec.md", "# Spec\n^spec\n\nlaw.\n".into()),
+        armed_snapshot: crate::armed_disk::ArmedLawSnapshot::resolve_at(&root, "z_target/spec.md"),
     };
     let req = CommitSetRequest {
         entries: vec![
             CommitSetEntry::Edit {
                 content_path: "a_pin/card.md".into(),
                 planned: Box::new(card_doc.clone()),
-                batch: mk_batch(&card_doc, "\nmore.\n"),
+                batch: append_engine_request(&card_doc, "\nmore.\n"),
             },
             CommitSetEntry::Edit {
                 content_path: "b_peer/peer.md".into(),
                 planned: Box::new(peer_doc.clone()),
-                batch: mk_batch(&peer_doc, "\nmore.\n"),
+                batch: append_engine_request(&peer_doc, "\nmore.\n"),
             },
         ],
         receipt: None,
@@ -1085,9 +1102,13 @@ fn leading_promotion_barrier_runs_off_memo_under_flock() {
     };
     let card_path = Path("a_pin/card.md".into());
     let peer_path = Path("b_peer/peer.md".into());
-    let spec2_path = Path("z_target/spec2.md".into());
-    let set_dirs =
-        assert_dir_fsyncs_off_memo_under_flock("commit_set_leading_promotion", &root, &cache, 3, || {
+    let target_path = Path("z_target/spec.md".into());
+    let set_dirs = assert_dir_fsyncs_off_memo_under_flock(
+        "commit_set_leading_promotion",
+        &root,
+        &cache,
+        3,
+        || {
             let flock = fs::WriteLock::acquire(&root).expect("flock");
             let admission = Admission {
                 door: &door,
@@ -1095,18 +1116,19 @@ fn leading_promotion_barrier_runs_off_memo_under_flock() {
                     if_root: None,
                     premises: &[],
                 },
-                targets: vec![&card_path, &peer_path, &spec2_path],
+                targets: vec![&card_path, &peer_path, &target_path],
             };
             commit_set(
                 None,
                 &flock,
                 &req,
-                &Root(head2.0.clone()),
+                &Root(head.0.clone()),
                 admission,
                 Some(&promo),
             )
             .expect("commit_set with promotion");
-        });
+        },
+    );
     assert_eq!(
         set_dirs,
         vec![
@@ -1119,11 +1141,11 @@ fn leading_promotion_barrier_runs_off_memo_under_flock() {
 }
 
 /// PR #678 R1 P1 (b): cross-mount receipt barriers in `splice`
-/// (`splice_commit_only_lock`), `splice_set` (`commit_set`), and `commit_batch`
-/// must flush prerequisite content directories OFF `Mutex<DomainCache>` while
+/// (`splice_commit_only_lock`) and `splice_set` (`commit_set`) must flush
+/// prerequisite content directories OFF `Mutex<DomainCache>` while
 /// `.meridian/write.lock` stays held, strictly before the receipt directory.
 #[test]
-fn cross_mount_receipt_barrier_runs_off_memo_under_flock() {
+fn splice_and_set_cross_mount_receipt_barrier_runs_off_memo_under_flock() {
     let (_dir, root, cache) = ws();
     std::fs::create_dir_all(root.0.join("a_receipts")).expect("mkdir a_receipts");
     std::fs::write(root.0.join("a_receipts/log.md"), "# Receipts\n").expect("seed receipt");
@@ -1143,7 +1165,6 @@ fn cross_mount_receipt_barrier_runs_off_memo_under_flock() {
     };
 
     fs::with_force_cross_mount_receipt(|| {
-        // 1. `splice` (`splice_commit_only_lock`) with cross-mount receipt.
         let mut sp = args(Premise {
             scope: None,
             value: PremiseValue::Absent,
@@ -1169,7 +1190,6 @@ fn cross_mount_receipt_barrier_runs_off_memo_under_flock() {
             "splice cross-mount receipt must fsync content dir before receipt dir"
         );
 
-        // 2. `splice_set_with_cache` (`commit_set`) with cross-mount receipt.
         let forced = |rel: &str| SpliceFile {
             path: Path(rel.into()),
             edits: edits(),
@@ -1205,23 +1225,34 @@ fn cross_mount_receipt_barrier_runs_off_memo_under_flock() {
             vec![root.0.join("area"), root.0.join("a_receipts")],
             "commit_set cross-mount receipt must fsync content dir before receipt dir"
         );
+    });
+}
 
-        // 3. `commit_batch` with cross-mount receipt.
-        let head3 = {
-            let mut memo = cache.lock().unwrap();
-            memo.root(&root).expect("reseed");
-            memo.overlay_root().expect("root3")
-        };
-        let observe3 = || Ok(head3.clone());
-        let door = door_cache(
-            &root,
-            Some(ResidentDoor {
-                cache: &cache,
-                observe: &observe3,
-                sql_world: None,
-                feed: None,
-            }),
-        );
+/// PR #678 R1 P1 (b): cross-mount receipt barrier in `commit_batch` must flush
+/// prerequisite content directories OFF `Mutex<DomainCache>` while
+/// `.meridian/write.lock` stays held, strictly before the receipt directory.
+#[test]
+fn commit_batch_cross_mount_receipt_barrier_runs_off_memo_under_flock() {
+    let (_dir, root, cache) = ws();
+    std::fs::create_dir_all(root.0.join("a_receipts")).expect("mkdir a_receipts");
+    std::fs::write(root.0.join("a_receipts/log.md"), "# Receipts\n").expect("seed receipt");
+    let head = {
+        let mut memo = cache.lock().unwrap();
+        memo.root(&root).expect("seed");
+        memo.overlay_root().expect("root")
+    };
+    let observe = || Ok(head.clone());
+    let door = door_cache(
+        &root,
+        Some(ResidentDoor {
+            cache: &cache,
+            observe: &observe,
+            sql_world: None,
+            feed: None,
+        }),
+    );
+
+    fs::with_force_cross_mount_receipt(|| {
         let doc = crate::load_doc(&root, &Path("area/target.md".into())).expect("load target");
         let receipt_before =
             crate::load_doc(&root, &Path("a_receipts/log.md".into())).expect("load receipt");
@@ -1270,7 +1301,7 @@ fn cross_mount_receipt_barrier_runs_off_memo_under_flock() {
                     },
                     targets: vec![&target_path, &receipt_path],
                 };
-                commit_batch(None, &flock, &req, &Root(head3.0.clone()), admission, None)
+                commit_batch(None, &flock, &req, &Root(head.0.clone()), admission, None)
                     .expect("commit_batch with receipt");
             },
         );
@@ -1280,6 +1311,218 @@ fn cross_mount_receipt_barrier_runs_off_memo_under_flock() {
             "commit_batch cross-mount receipt must fsync content dir before receipt dir"
         );
     });
+}
+
+struct StoppingAfterFirstLockFeed {
+    locked_once: std::sync::atomic::AtomicBool,
+}
+
+impl DoorFeed for StoppingAfterFirstLockFeed {
+    fn refresh(&self, _if_root: Option<&Root>, _premises: &[Premise]) -> std::io::Result<bool> {
+        Ok(true)
+    }
+    fn lock<'c>(
+        &self,
+        cache: &'c WriteCache,
+        budget: std::time::Duration,
+    ) -> std::io::Result<fs::MemoGuard<'c, fs::DomainCache>> {
+        if self
+            .locked_once
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "daemon stopping",
+            ));
+        }
+        fs::lock_within(cache, Some(budget))
+    }
+}
+
+/// PR #686 R1 P1 #1: once the leading anchor promotion has renamed on disk,
+/// re-acquiring `Mutex<DomainCache>` after the durability barrier must never
+/// call `feed.lock()` or abort on deadline expiry / daemon stopping.
+#[test]
+fn leading_promotion_barrier_finishes_when_feed_stops_and_deadline_expires() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+    std::fs::create_dir_all(dir.path().join("a_pin")).expect("mkdir a_pin");
+    std::fs::create_dir_all(dir.path().join("z_target")).expect("mkdir z_target");
+    std::fs::write(dir.path().join("a_pin/card.md"), "# Card\n\nbody.\n").expect("seed card");
+    std::fs::write(dir.path().join("z_target/spec.md"), "# Spec\n\nlaw.\n").expect("seed spec");
+    init_git_repo(dir.path());
+
+    let cache = Arc::new(Mutex::new(fs::DomainCache::default()));
+    let head = {
+        let mut memo = cache.lock().unwrap();
+        memo.root(&root).expect("seed");
+        memo.overlay_root().expect("root")
+    };
+    let observe = || Ok(head.clone());
+    let feed = StoppingAfterFirstLockFeed {
+        locked_once: std::sync::atomic::AtomicBool::new(false),
+    };
+    let spec_doc = crate::load_doc(&root, &Path("z_target/spec.md".into())).expect("load spec");
+    let spec_facts =
+        wire_map::facts::read_facts(&wire_map::project_toc(&spec_doc), spec_doc.raw.as_bytes());
+    let proof = mint_fingerprint(
+        &spec_doc,
+        &span_range(spec_facts[0].span),
+        &Path("z_target/spec.md".into()),
+        "Spec",
+    )
+    .expect("mint proof");
+    let pin_args = SpliceArgs {
+        id: None,
+        origin: Origin::InProcess,
+        path: Path("a_pin/card.md".into()),
+        actor: Some("test-pin".into()),
+        now: Some("2026-12-25T22:00:00Z".into()),
+        receipt: None,
+        if_root: None,
+        premises: Vec::new(),
+        dry: false,
+        force: true,
+        edits: Vec::new(),
+        plan_edits: Vec::new(),
+        pin: Some(wire::PinSpec {
+            target: Path("z_target/spec.md".into()),
+            selector: wire::ReadSel::Hpath {
+                hpath: vec![HpathSeg {
+                    h: "Spec".into(),
+                    n: None,
+                }],
+            },
+            fingerprint: Some(proof),
+            sec_rev: None,
+            vibe: None,
+            retire: None,
+        }),
+        fields: BTreeMap::new(),
+    };
+    // Sleep past deadline during the G3 barrier fsync while the feed would
+    // refuse a second `feed.lock()` (simulating graceful shutdown + deadline).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(120);
+    let synced = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
+    let synced_h = Arc::clone(&synced);
+    let slept = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let slept_h = Arc::clone(&slept);
+    fs::with_on_fsync_dir(
+        move |p| {
+            synced_h.lock().unwrap().push(p.to_path_buf());
+            if !slept_h.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
+        },
+        || {
+            splice_until(
+                &root,
+                None,
+                &pin_args,
+                &[],
+                Some(ResidentDoor {
+                    cache: &cache,
+                    observe: &observe,
+                    sql_world: None,
+                    feed: Some(&feed),
+                }),
+                Some(deadline),
+            )
+            .expect("post-rename barrier must finish despite deadline and stopping feed");
+        },
+    );
+    assert_eq!(
+        *synced.lock().unwrap(),
+        vec![dir.path().join("z_target"), dir.path().join("a_pin")],
+        "both dirs must still fsync in G3 order"
+    );
+    assert!(
+        std::fs::read_to_string(dir.path().join("a_pin/card.md"))
+            .unwrap()
+            .contains("meridian-lock")
+    );
+}
+
+/// PR #686 R1 P1 #2: if a concurrent reader observes already-renamed files into
+/// `DomainCache` during a cross-mount receipt barrier and the subsequent
+/// receipt verify fails and rolls back, `DomainCache` must reconcile to the
+/// restored pre-image (never retaining the rolled-back digest) and rollback
+/// `fsync_dir` must run OFF `Mutex<DomainCache>`.
+#[test]
+fn cross_mount_receipt_rollback_reconciles_memo_off_lock() {
+    let (_dir, root, cache) = ws();
+    std::fs::create_dir_all(root.0.join("a_receipts")).expect("mkdir a_receipts");
+    std::fs::write(root.0.join("a_receipts/log.md"), "# Receipts\n").expect("seed receipt");
+    let head = {
+        let mut memo = cache.lock().unwrap();
+        memo.root(&root).expect("seed");
+        memo.overlay_root().expect("root")
+    };
+    let observe = || Ok(head.clone());
+    let resident = Some(ResidentDoor {
+        cache: &cache,
+        observe: &observe,
+        sql_world: None,
+        feed: None,
+    });
+    let mut sp = args(Premise {
+        scope: None,
+        value: PremiseValue::Absent,
+    });
+    sp.premises.clear();
+    sp.force = true;
+    sp.receipt = Some(ReceiptAddr {
+        path: Path("a_receipts/log.md".into()),
+        anchor: "r-000099".into(),
+    });
+
+    let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let memo_held = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fired_h = Arc::clone(&fired);
+    let memo_held_h = Arc::clone(&memo_held);
+    let cache_h = Arc::clone(&cache);
+    let root_h = root.clone();
+
+    let err = fs::with_force_cross_mount_receipt(|| {
+        fs::with_on_fsync_dir(
+            move |_dir| {
+                if cache_h.try_lock().is_err() {
+                    memo_held_h.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                if !fired_h.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    // Concurrent reader observes renamed `area/target.md` into
+                    // `DomainCache` during the barrier, and an outsider edits
+                    // the receipt so `verify_receipt` fails and rolls back.
+                    cache_h.lock().unwrap().root(&root_h).expect("reader root");
+                    std::fs::write(
+                        root_h.0.join("a_receipts/log.md"),
+                        "# Receipts\n- outsider\n",
+                    )
+                    .expect("outsider receipt edit");
+                }
+            },
+            || {
+                splice(&root, None, &sp, &[], resident)
+                    .expect_err("outsider receipt edit must conflict and roll back")
+            },
+        )
+    });
+    assert_eq!(err.code, ErrorCode::WriteConflict, "{err:?}");
+    assert!(
+        !memo_held.load(std::sync::atomic::Ordering::SeqCst),
+        "neither barrier nor rollback fsync_dir may run under Mutex<DomainCache>"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.0.join("area/target.md")).unwrap(),
+        READ,
+        "area/target.md must be restored to its pre-image"
+    );
+    let memo = cache.lock().unwrap();
+    assert_eq!(
+        memo.leaf_digest(std::path::Path::new("area/target.md")),
+        Some(model::leaf_digest(READ.as_bytes())),
+        "DomainCache must reconcile area/target.md back to its restored pre-image digest"
+    );
 }
 
 struct RefreshFeed {
