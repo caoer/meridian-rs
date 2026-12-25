@@ -140,6 +140,9 @@ mod macos {
     /// helper came late to the device or was held up by its own file.
     struct Losses {
         kernel: u64,
+        /// Events the kernel could not name in full, which a subscriber was
+        /// told as a loss.
+        unnamed: u64,
         backlog: u64,
         /// The longest time between two reads of the device, the second of
         /// which reported a kernel loss, and the part of it spent in
@@ -155,6 +158,7 @@ mod macos {
         fn new() -> Losses {
             Losses {
                 kernel: 0,
+                unnamed: 0,
                 backlog: 0,
                 worst: (Duration::ZERO, Duration::ZERO),
                 read_at: Instant::now(),
@@ -172,7 +176,7 @@ mod macos {
         /// Write the line when there is a loss to tell and the last line is
         /// old enough, and start counting again.
         fn log(&mut self) {
-            if self.kernel + self.backlog == 0
+            if self.kernel + self.unnamed + self.backlog == 0
                 || self.logged.is_some_and(|at| at.elapsed() < LOSS_LOG_EVERY)
             {
                 return;
@@ -180,13 +184,15 @@ mod macos {
             let (gap, raising) = self.worst;
             eprintln!(
                 "mrd-fsevents-helper: events lost: {} by the kernel (at most {} ms between two \
-                 reads, {} ms of it making a barrier file), {} by a subscriber that did not read",
+                 reads, {} ms of it making a barrier file), {} on an event the kernel could not \
+                 name in full, {} by a subscriber that did not read",
                 self.kernel,
                 gap.as_millis(),
                 raising.as_millis(),
+                self.unnamed,
                 self.backlog
             );
-            (self.kernel, self.backlog) = (0, 0);
+            (self.kernel, self.unnamed, self.backlog) = (0, 0, 0);
             self.worst = (Duration::ZERO, Duration::ZERO);
             self.logged = Some(Instant::now());
         }
@@ -346,10 +352,15 @@ mod macos {
                 if ev.kind == fse::DROPPED {
                     losses.kernel(gap, raising);
                 }
+                let mut told = false;
                 for c in conns.iter_mut() {
                     let Some(s) = &mut c.sub else { continue };
                     let behind = s.lost;
-                    c.dead |= !queue(s, |prefix, out| route::records_for(prefix, &ev, out));
+                    c.dead |= !queue(s, |prefix, out| {
+                        let outcome = route::records_for(prefix, &ev, out);
+                        told |= outcome == Outcome::Sent;
+                        outcome
+                    });
                     losses.backlog += u64::from(s.lost && !behind);
                     if let (Some(mark), Some((waits_for, serial))) = (mark, c.fence)
                         && mark >= waits_for
@@ -361,6 +372,7 @@ mod macos {
                         });
                     }
                 }
+                losses.unnamed += u64::from(told && ev.lost && ev.kind != fse::DROPPED);
             }
         }
         Ok(())

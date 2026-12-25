@@ -4157,6 +4157,29 @@ mod tests {
         );
     }
 
+    /// Merkle-spec §6.4 ladder, the `MustScanSubDirs` row, at the vendored
+    /// backend's own filter: a rescan reported above the root reaches it, and
+    /// no other event from outside the watch does.
+    #[test]
+    fn a_rescan_above_the_root_passes_the_stream_filter() {
+        let reaches = |path: &str, recursive: bool, rescan: bool| {
+            notify::fsevent_filter::reaches(Path::new("/a/b"), recursive, Path::new(path), rescan)
+        };
+        for (path, plain, rescan) in [
+            ("/", false, true),
+            ("/a", false, true),
+            ("/a/b", true, true),
+            ("/a/b/c/d", true, true),
+            ("/a/bc", false, false),
+            ("/x", false, false),
+        ] {
+            assert_eq!(reaches(path, true, false), plain, "{path}");
+            assert_eq!(reaches(path, true, true), rescan, "{path}, a rescan");
+        }
+        assert!(reaches("/a/b/c", false, false), "a direct child");
+        assert!(!reaches("/a/b/c/d", false, false), "deeper, not recursive");
+    }
+
     /// Merkle-spec §6.4 ladder: a rescan folded onto the cookie directory, or
     /// onto `.meridian`, may have swallowed a waiting barrier's sentinel: the
     /// barrier is answered by that rescan, never by its own deadline.
