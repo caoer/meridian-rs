@@ -91,6 +91,19 @@ use notify::{EventKind, RecursiveMode, Watcher as _};
 mod helper;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod unwatched;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) use unwatched::UnwatchedLooked;
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[derive(Debug, Default)]
+pub(crate) struct UnwatchedLooked;
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+impl UnwatchedLooked {
+    pub(crate) const fn is_empty(&self) -> bool {
+        true
+    }
+
+    pub(crate) fn note_prefixes(&self, _memo: &mut fs::DomainCache) {}
+}
 #[cfg(test)]
 pub(crate) use helper::fake;
 
@@ -98,7 +111,7 @@ pub(crate) use helper::fake;
 /// any plausible cold-gap edit burst (above the delta plane's bound for one
 /// frame, `wire_serve::watch::MAX_DELTA_FILES`) and well below corpus scale, so a runaway producer degrades to
 /// the correct full re-read instead of holding an unbounded set.
-const DIRTY_CAP: usize = 4096;
+pub(crate) const DIRTY_CAP: usize = 4096;
 
 /// [`DIRTY_CAP`] as an overflow's source in the log.
 const DIRTY_CAP_SOURCE: &str = "more dirty paths than the set holds";
@@ -2016,7 +2029,25 @@ impl WorkspaceFeed {
     /// Off inotify no directory is unwatched.
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     #[allow(clippy::unused_self)]
-    pub(crate) const fn enter_unlisted(&self, _memo: &mut fs::DomainCache) {}
+    pub(crate) const fn enter_unlisted(&self, _memo: &mut fs::DomainCache) -> UnwatchedLooked {
+        UnwatchedLooked
+    }
+
+    /// Off inotify no directory is unwatched.
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[allow(clippy::unused_self)]
+    pub(crate) const fn diff_looked_against_memo(
+        &self,
+        _memo: &mut fs::DomainCache,
+        _looked: &UnwatchedLooked,
+    ) -> Vec<PathBuf> {
+        Vec::new()
+    }
+
+    /// Off inotify no directory is unwatched.
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[allow(clippy::unused_self)]
+    pub(crate) fn restore_unwatched_looked(&self, _looked: UnwatchedLooked) {}
 
     /// Whether any unwatched-directory look is queued for [`Self::enter_unlisted`].
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
@@ -3806,6 +3837,7 @@ pub(crate) fn commit_paths_apply(
     out: OffLockPathsResult,
 ) -> CommitPathsOutcome {
     let config_rel = Path::new(fs::domain::DOMAIN_CONFIG_PATH);
+    let snap_order = out.snap.started_order();
     let diff = cache.finish_unlocked_apply(out.snap);
 
     if let Some(early) = verify_commit_config(
@@ -3908,8 +3940,11 @@ pub(crate) fn commit_paths_apply(
 
     // Only a take applied whole speaks for a directory: on every return above,
     // a sweep that runs now keeps what it read there.
-    for prefix in &out.original_prefixes {
-        cache.note_concurrent_prefix(prefix);
+    if !out.original_prefixes.is_empty() {
+        let finished_at = fs::ObservationOrder::now();
+        for prefix in &out.original_prefixes {
+            cache.note_concurrent_prefix_window(prefix, snap_order, finished_at);
+        }
     }
 
     CommitPathsOutcome::Done {

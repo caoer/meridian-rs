@@ -825,10 +825,36 @@ engine-side.
   sweep is in flight, it notes a fresh event loss rather than forcing the cold
   sweep to retry: the first sweep still commits and warms the memo, but guard
   currency stays untrusted so the next pass runs one warm sweep and absorbs
-  every concurrent change. On a warm memo, comparing an unwatched directory
-  look (`enter_unlisted`) notes that directory as a concurrent prefix for any
-  in-flight unlocked sweep, so a file read by that sweep and deleted before
-  the look is never committed back as trusted.
+  every concurrent change. On a warm memo, each unwatched directory look stamps
+  both its start (`started_at`, before listing disk) and its finish
+  (`finished_at`, after listing disk) in `ObservationOrder`, and unlocked
+  `removed_prefixes` applies likewise span `[snap_order, commit_order]`. When
+  unwatched looks are queued, `apply_pending_and_lock_inner` holds
+  `Mutex<DomainCache>` across `enter_unlisted`, `feed.take()`, and either
+  `Pending::Clean`'s prefix notes or attempt 0's `prepare_paths_apply`, closing
+  the unlocked TOCTOU gap. Across off-lock disk I/O in
+  `apply_paths_unlocked_inner`, the drained listings stay attached to the apply:
+  `PendingRollback` restores them into `unwatched.looked` (without overwriting
+  a newer look) on `WouldBlock`, caller departure, or `skip_on_pending_loss`,
+  and `CommitPathsOutcome::Retry` (when an older sweep committed while
+  off-lock) re-compares them against the post-sweep memo under the same lock
+  hold and merges any newly-differing paths into the retry batch (escalating to
+  `Overflow` past `DIRTY_CAP`), while open doubt, cap overflow, unreadable
+  member, or domain-config escalations still never note the prefix. Against an
+  in-flight unlocked sweep prepared at `S.started_order`: `S < L.started_at`
+  suppresses the prefix so the older sweep cannot resurrect deleted files or
+  revert edits; `S >= L.finished_at` ignores the prefix so the newer sweep
+  keeps every fresher read as `Trusted`; and an overlapping window
+  `L.started_at <= S < L.finished_at` keeps the sweep's reads while noting
+  `unwatched-look-overlapped-sweep` so guard currency stays `Untrusted`. Prefix
+  notes track their own sequence separate from path overlays, so a
+  scope-changing sweep (`scope_seen != out.scope`) with no concurrent path or
+  membership mutations never retries into `WouldBlock` on quiet or empty
+  unwatched looks: it commits the new scope whole on attempt 1, staying
+  `Trusted` when no noted prefix overlaps or follows `out.started_order` and
+  noting a fresh event loss (`scope-change-sweep-concurrent-prefix`) whenever
+  any noted prefix does (or prefix tracking evicted), so one same-scope warm
+  sweep settles any newly admitted files.
 - **Take-and-apply lock grain.** Taking the feed's pending set and committing
   its result into the resident memo stay atomic to every §6.7 voucher through
   a per-feed apply gate (`WorkspaceFeed::apply_gate`), never by holding

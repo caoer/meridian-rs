@@ -1385,14 +1385,18 @@ pub(crate) fn apply_pending(
         memo.feed_gen().note_loss("concurrent_apply_in_flight");
         return None;
     };
-    feed.enter_unlisted(memo);
+    let looked = feed.enter_unlisted(memo);
     let pending = feed.take();
     if pending == feed::Pending::Clean {
+        looked.note_prefixes(memo);
         return None;
     }
     let root = fs::WorkspaceRoot(workspace.to_path_buf());
     let was_pending_all = matches!(pending, feed::Pending::All(_));
     let outcome = feed::apply(&root, memo, pending);
+    if matches!(outcome, feed::Applied::Members(_)) {
+        looked.note_prefixes(memo);
+    }
     record_apply_outcome(workspace, feed, &outcome, was_pending_all);
     Some(outcome)
 }
@@ -1480,18 +1484,26 @@ fn apply_pending_and_lock_inner<'a>(
     // commit so no concurrent voucher sees `Pending::Clean` and vouches an
     // older root before this apply commits.
     let _apply_guard = feed.lock_apply(left())?;
-    if feed.has_unwatched_looked() {
+    let (mut held_memo, looked, pending) = if feed.has_unwatched_looked() {
         let mut memo = fs::lock_within(cache, left())?;
         if skip_on_pending_loss && memo.pending_losses() > 0 {
             return Ok((memo, None, feed::ApplyCleanup::default()));
         }
-        feed.enter_unlisted(&mut memo);
-    }
-    let pending = feed.take();
-    if pending == feed::Pending::Clean {
-        let memo = fs::lock_within(cache, left())?;
-        return Ok((memo, None, feed::ApplyCleanup::default()));
-    }
+        let looked = feed.enter_unlisted(&mut memo);
+        let pending = feed.take();
+        if pending == feed::Pending::Clean {
+            looked.note_prefixes(&mut memo);
+            return Ok((memo, None, feed::ApplyCleanup::default()));
+        }
+        (Some(memo), looked, pending)
+    } else {
+        let pending = feed.take();
+        if pending == feed::Pending::Clean {
+            let memo = fs::lock_within(cache, left())?;
+            return Ok((memo, None, feed::ApplyCleanup::default()));
+        }
+        (None, feed::UnwatchedLooked::default(), pending)
+    };
     let was_pending_all = matches!(pending, feed::Pending::All(_));
     let root = fs::WorkspaceRoot(workspace.to_path_buf());
     match pending {
@@ -1501,8 +1513,12 @@ fn apply_pending_and_lock_inner<'a>(
                 let mut rollback = PendingRollback {
                     feed,
                     pending: Some(feed::Pending::All(cause)),
+                    looked: feed::UnwatchedLooked::default(),
                 };
-                let memo = fs::lock_within(cache, left())?;
+                let memo = match held_memo.take() {
+                    Some(m) => m,
+                    None => fs::lock_within(cache, left())?,
+                };
                 if skip_on_pending_loss && memo.pending_losses() > 0 {
                     return Ok((memo, None, feed::ApplyCleanup::default()));
                 }
@@ -1516,6 +1532,7 @@ fn apply_pending_and_lock_inner<'a>(
                 workspace,
                 &root,
                 cache,
+                held_memo,
                 feed,
                 cause,
                 was_pending_all,
@@ -1529,9 +1546,11 @@ fn apply_pending_and_lock_inner<'a>(
             workspace,
             &root,
             cache,
+            held_memo,
             feed,
             paths,
             Vec::new(),
+            looked,
             was_pending_all,
             skip_on_pending_loss,
             &left,
@@ -1545,9 +1564,11 @@ fn apply_pending_and_lock_inner<'a>(
             workspace,
             &root,
             cache,
+            held_memo,
             feed,
             paths,
             feed::dedup_sorted_prefixes(removed_prefixes),
+            looked,
             was_pending_all,
             skip_on_pending_loss,
             &left,
@@ -1565,6 +1586,7 @@ fn apply_rebaseline_unlocked_inner<'a>(
     workspace: &Path,
     root: &fs::WorkspaceRoot,
     cache: &'a Mutex<fs::DomainCache>,
+    mut held_memo: Option<fs::MemoGuard<'a, fs::DomainCache>>,
     feed: &feed::WorkspaceFeed,
     cause: feed::RescanCause,
     was_pending_all: bool,
@@ -1579,9 +1601,13 @@ fn apply_rebaseline_unlocked_inner<'a>(
     let mut rollback = PendingRollback {
         feed,
         pending: Some(feed::Pending::All(cause)),
+        looked: feed::UnwatchedLooked::default(),
     };
     let prep = {
-        let mut memo = fs::lock_within(cache, left())?;
+        let mut memo = match held_memo.take() {
+            Some(m) => m,
+            None => fs::lock_within(cache, left())?,
+        };
         if skip_on_pending_loss && memo.pending_losses() > 0 {
             return Ok((memo, None, feed::ApplyCleanup::default()));
         }
@@ -1620,9 +1646,11 @@ fn apply_paths_unlocked_inner<'a>(
     workspace: &Path,
     root: &fs::WorkspaceRoot,
     cache: &'a Mutex<fs::DomainCache>,
+    mut held_memo: Option<fs::MemoGuard<'a, fs::DomainCache>>,
     feed: &feed::WorkspaceFeed,
     mut cur_paths: Vec<PathBuf>,
     mut cur_prefixes: Vec<PathBuf>,
+    mut looked: feed::UnwatchedLooked,
     was_pending_all: bool,
     skip_on_pending_loss: bool,
     left: &dyn Fn() -> Option<Duration>,
@@ -1639,9 +1667,13 @@ fn apply_paths_unlocked_inner<'a>(
                 paths: cur_paths.clone(),
                 removed_prefixes: cur_prefixes.clone(),
             }),
+            looked: std::mem::take(&mut looked),
         };
         let prep = {
-            let mut memo = fs::lock_within(cache, left())?;
+            let mut memo = match held_memo.take() {
+                Some(m) => m,
+                None => fs::lock_within(cache, left())?,
+            };
             if skip_on_pending_loss && memo.pending_losses() > 0 {
                 return Ok((memo, None, feed::ApplyCleanup::default()));
             }
@@ -1654,22 +1686,48 @@ fn apply_paths_unlocked_inner<'a>(
         }
         let mut memo = fs::lock_within(cache, left())?;
         rollback.pending = None;
+        looked = std::mem::take(&mut rollback.looked);
         match feed::commit_paths_apply(&mut memo, out) {
             feed::CommitPathsOutcome::Done {
                 applied,
                 requeue_dirty,
             } => {
+                if matches!(applied, feed::Applied::Members(_)) {
+                    looked.note_prefixes(&mut memo);
+                }
                 feed.requeue_dirty(requeue_dirty);
                 record_apply_outcome(workspace, feed, &applied, was_pending_all);
                 return Ok((memo, Some(applied), feed::ApplyCleanup::default()));
             }
             feed::CommitPathsOutcome::Retry {
-                paths,
+                mut paths,
                 kept_prefixes,
             } if attempt + 1 < MAX_UNLOCKED_APPLY_ATTEMPTS => {
+                if !looked.is_empty() {
+                    if memo.overlay_scope().is_err() {
+                        if memo.sweep_in_flight() {
+                            memo.feed_gen().note_loss("cold-sweep-unwatched-look");
+                        }
+                        looked = feed::UnwatchedLooked::default();
+                    } else {
+                        let extra = feed.diff_looked_against_memo(&mut memo, &looked);
+                        if !extra.is_empty() {
+                            let mut merged: BTreeSet<PathBuf> = paths.into_iter().collect();
+                            merged.extend(extra);
+                            if merged.len() > feed::DIRTY_CAP {
+                                memo.feed_gen()
+                                    .note_loss(feed::RescanCause::Overflow.name());
+                                let outcome = feed::Applied::Sweep(feed::RescanCause::Overflow);
+                                record_apply_outcome(workspace, feed, &outcome, was_pending_all);
+                                return Ok((memo, Some(outcome), feed::ApplyCleanup::default()));
+                            }
+                            paths = merged.into_iter().collect();
+                        }
+                    }
+                }
                 cur_paths = paths;
                 cur_prefixes = kept_prefixes;
-                drop(memo);
+                held_memo = Some(memo);
             }
             feed::CommitPathsOutcome::Retry {
                 paths,
@@ -1679,6 +1737,7 @@ fn apply_paths_unlocked_inner<'a>(
                     paths,
                     removed_prefixes: kept_prefixes,
                 });
+                feed.restore_unwatched_looked(looked);
                 memo.feed_gen()
                     .note_loss(feed::RescanCause::MissedEvent.name());
                 let outcome = feed::Applied::Sweep(feed::RescanCause::MissedEvent);
@@ -1730,17 +1789,24 @@ fn record_apply_outcome(
     }
 }
 
-/// Restores an uncommitted taken [`feed::Pending`] back into `feed` before
-/// `apply_gate` is dropped whenever a bounded lock wait expires or unwinds.
+/// Restores an uncommitted taken [`feed::Pending`] and drained
+/// [`feed::UnwatchedLooked`] back into `feed` before `apply_gate` is dropped
+/// whenever a bounded lock wait expires, `skip_on_pending_loss` returns early,
+/// or the thread unwinds.
 struct PendingRollback<'a> {
     feed: &'a feed::WorkspaceFeed,
     pending: Option<feed::Pending>,
+    looked: feed::UnwatchedLooked,
 }
 
 impl Drop for PendingRollback<'_> {
     fn drop(&mut self) {
         if let Some(pending) = self.pending.take() {
             self.feed.requeue_pending(pending);
+        }
+        if !self.looked.is_empty() {
+            self.feed
+                .restore_unwatched_looked(std::mem::take(&mut self.looked));
         }
     }
 }
