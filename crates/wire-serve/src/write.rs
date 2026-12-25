@@ -4748,8 +4748,8 @@ pub fn create_until(
         let overlay = timing::op::phase("write.overlay");
         overlay_reserved(&mut memo, &[(&args.path.0, after_doc.raw())])?;
         let (root_after, publish) = close_hold(memo, seq)?;
-        pending_syncs.flush();
         overlay.stop();
+        pending_syncs.flush();
 
         let commit = timing::op::phase("write.commit");
         let committed = birth_death_delta(
@@ -5071,13 +5071,15 @@ pub fn remove_with_guard_until(
         ));
     }
     pending_syncs = fs::remove_file_defer_dir_sync(root, fs_path).map_err(|e| io_to_wire(&e))?;
-    // Prune any move journal whose OLD was this unlinked file (`move.md` §9).
-    // O(1) stat no-op when `.meridian/move-journal` does not exist.
-    crate::relocate::prune_stale_move_journals(root);
     // Death lands through the overlay, never a second observe.
     overlay_unlinked(&mut memo, &args.path.0)?;
     let (root_after, publish) = close_hold(memo, seq)?;
     pending_syncs.flush();
+    // Prune any move journal whose OLD was this unlinked file (`move.md` §9).
+    // Runs after `pending_syncs.flush()` so journal deletion cannot persist
+    // ahead of OLD's dir fsync or hold `memo` during fsync.
+    // O(1) stat no-op when `.meridian/move-journal` does not exist.
+    crate::relocate::prune_stale_move_journals(root);
 
     let committed = birth_death_delta(
         seq,
