@@ -1837,7 +1837,12 @@ fn splice_commit_only_lock(
             .take()
             .expect("staged commit present")
             .commit_with(staged_members, births)
-            .map_err(|e| commit_io_to_wire(&e, &args.path))?;
+            .map_err(|e| {
+                let moved = fs::write_conflict_path(&e)
+                    .and_then(|p| p.strip_prefix(&root.0).ok())
+                    .map(|p| Path(p.to_string_lossy().into_owned()));
+                commit_io_to_wire(&e, moved.as_ref().unwrap_or(&args.path))
+            })?;
 
         // Overlay written leaf(s) and fold `root_after` (~21 µs), assembling
         // one ordered Delta frame matching `commit_set`'s exact order:
