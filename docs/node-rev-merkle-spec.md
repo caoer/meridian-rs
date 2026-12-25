@@ -1938,12 +1938,23 @@ member's bytes per external batch — measured ~1/s under foreign writes.
   it. So does one behind a place still open, and one with a file mid-write. The
   watch root is then at the door's head, and the next door compares two roots.
   The next cycle, prime or handover flush mints the open places in order with no
-  lock held (`WorkspaceRing::drain`); a mover whose bytes are gone from disk by
-  then is told without rev or nodes. When the cycle had staged the same change
+  lock held (`WorkspaceRing::drain`; one question below takes a brief flock). A
+  mover whose bytes are gone from disk by then is told without rev or nodes. When the cycle had staged the same change
   before the door numbered it, that frame, its bytes read before the commit,
   goes in. `RootRing::frames_after` serves nothing from an open place on, and
   `RootRing::batches_between` answers `root_unknown` across one. An open place
-  past the ring's 256 is dropped with its history.
+  a subscriber waits for stays past the ring's 256, with what is behind it, up to
+  `OPEN_BOUND`; with nobody waiting it goes with its history. A live subscription
+  behind an evicted place is closed (`WorkspaceRing::frames_for`), and the client
+  resyncs.
+- The armed hooks take each outside change once, also when its frame is minted
+  late. The step's own bytes come first. Where a commit took them, the hooks take
+  the body that commit left, which the watch holds or the next numbered step
+  does, never the disk. Where only an outside hand took them, the step that tells
+  the taking still holds the older body and compares with that. Which of the two
+  it was is asked after the read and under the workspace flock, so no commit is
+  between its rename and its record; that is the one thing the late mint asks
+  for under it, and only when a file was overtaken.
 - Every write door takes `root_before` from the settled chain head: the wire
   write doors (`splice`, `splice_set`, `create`, `remove`, `lock_write`) with no
   observation of their own (`DoorPlane::chain_head`), and the run plane's

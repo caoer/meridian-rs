@@ -217,6 +217,7 @@ pub mod kqueue;
 #[cfg(target_os = "windows")]
 pub mod windows;
 
+pub mod fsevent_filter;
 pub mod null;
 pub mod poll;
 
