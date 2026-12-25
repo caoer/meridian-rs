@@ -268,13 +268,9 @@ impl PendingQueries {
             for (idx, sql) in sql_jobs {
                 results[idx] = Some(run_daemon_sql(&mut session, workspace, format, &sql)?);
             }
-        } else if let Err(err) = run_daemon_queries_parallel(
-            session,
-            workspace,
-            format,
-            &sql_jobs,
-            &mut results,
-        ) {
+        } else if let Err(err) =
+            run_daemon_queries_parallel(session, workspace, format, &sql_jobs, &mut results)
+        {
             phase.stop();
             return Err(err);
         }
