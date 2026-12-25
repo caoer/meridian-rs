@@ -467,9 +467,10 @@ mrd status [--cwd PATH] [--json]
  the lock planes ride the resident daemon,
  wire-contract § A.13)
 mrd status --residency [--json]
- only a running daemon's residency controller report:
- one request, never a spawn, no workspace resolved or
- built (see § The residency line)
+ only a running daemon's residency controller report
+ and kernel file watcher state: one request, never a
+ spawn, no workspace resolved or built (see § The
+ residency line)
 mrd sql [--fresh] [--rebuild] [--cwd PATH | --root NAME] [--json] [--] <QUERY>
  **operator face** — SQL over an in-process projection
  of the corpus, served from the drawer's `sql.duckdb`
@@ -1377,8 +1378,8 @@ Bare `status` sends the resident daemon one request, `pins`
 serves the workspace; the git questions those planes ask stay in the CLI.
 Resolving an unanchored tree may also ask a running daemon for a registered
 ancestor (§ The resolution ladder), as every verb does. `mrd status --residency` is a separate reading: it resolves
-no workspace, builds no corpus and prints only one line, the running daemon's
-residency controller report (`node-rev-merkle-spec.md` §6.4, the report's
+no workspace, builds no corpus and prints the running daemon's residency
+controller report and kernel file watcher state (`node-rev-merkle-spec.md` §6.4, the report's
 door), in bytes. The report is machine-wide, and the summary's corpus build and
 object scan take minutes on a large root (a sessions root of 130k pages), which
 the reading would otherwise wait behind; `--cwd` with `--residency` is a bad
@@ -1392,6 +1393,7 @@ prints
 
 ```
   residency: floor 388972 / limit 2147483648 · bodies 1048576 / cap 268435456 · pinned 0 · reserved 0 · overage 0 · floor-overage 0 · peak-overruns 0 (shortfall 0) · sql-escalations 2 (largest 268435456, last 2026-10-08T05:12:03Z) · sql-refused 0
+  watcher: running (2 workspaces, 225000 watches)
 ```
 
 When `body_cap` is `0` (disabled, or omitted by an older daemon), `/ cap <bytes>` is omitted from the `bodies` segment. The last two fields are the SQL caches' append escalations
@@ -1407,6 +1409,14 @@ Both count since the daemon started, with a host or without one. A daemon
 that answers the request without them (a build before escalation, or one
 that cannot read the machine's memory) leaves both fields off the line.
 
+The `watcher:` line follows `residency:` whenever the daemon reports its
+watcher table (with a host or without one; omitted when no daemon answers or
+when an older daemon leaves `watchers` off the response):
+
+- Healthy with live watchers: `  watcher: running (<N> workspaces, <M> watches)` (singular `1 workspace`, `1 watch`; `, <M> watches` omitted on backends without per-directory watch counts, such as macOS FSEvents).
+- No workspaces warmed yet: `  watcher: idle (0 workspaces)`.
+- Any workspace whose watcher start failed: `  watcher: DEGRADED (<D> degraded[, <R> running[, <M> watches]]) · <workspace>: <cause>` (multiple degraded workspaces joined with `; `).
+
 It asks with one `residency` admin request under the liveness probe's cap —
 about two seconds once the daemon accepts the connection, up to four when it
 accepts and answers nothing; the connect itself has no cap, as for every
@@ -1415,10 +1425,11 @@ and never starts a daemon. When no daemon answers in time the line is
 `residency: no daemon answers`; when the daemon has no residency host
 (`MRD_RESIDENCY_HOST_BYTES=0`, or unset where physical memory cannot be read) it is `residency: the daemon has no
 residency host`, followed by the two escalation fields when the daemon
-answers them:
+answers them (and the `watcher:` line when reported):
 
 ```
   residency: the daemon has no residency host · sql-escalations 0 · sql-refused 0
+  watcher: running (1 workspace, 42 watches)
 ```
 
 When the daemon answers `unknown_op` (an older build, the
@@ -1426,10 +1437,16 @@ window after an upgrade while the old daemon still runs), the line is `residency
 daemon does not know the residency request (older build)`. Under `--json` the
 document is one key, `residency`: `{"state": "report" | "no-host" |
 "older-daemon" | "no-daemon", "report": <the report object> | null,
-"sql_escalations": {"steps", "largest", "last_unix_secs", "refused"} | null}`,
-`last_unix_secs` `null` before the first step and `sql_escalations` `null`
-where the line leaves the two fields off; bare `status --json` has no such key. The report is a
-reading: `status --residency` exits 0 whatever it reads.
+"sql_escalations": {"steps", "largest", "last_unix_secs", "refused"} | null,
+"watchers": {"state": "running" | "degraded" | "idle", "running": <n>,
+"degraded": <n>, "watches": <total | null>, "workspaces": [{"workspace",
+"state", "watches", "cause"}]} | null}`,
+`last_unix_secs` `null` before the first step, `sql_escalations` `null`
+where the line leaves the two fields off, and `watchers` `null` when no
+daemon answers or an older daemon omits the table; bare `status --json` has no such key. The report is a
+reading: `status --residency` exits 0 whatever it reads. A patrol runs
+`mrd status --residency` (or `mrd status --residency --json` checking
+`.residency.watchers.state`) without parsing the registry log.
 
 #### The exit reads the ARMED PLANE ONLY — every other axis is a reading (R12)
 

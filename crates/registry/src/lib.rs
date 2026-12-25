@@ -74,7 +74,9 @@ pub use client::{Client, Liveness};
 pub use engine::{WarmOutcome, WorkspaceEngine};
 pub use feed::{FeedStats, RescanCause};
 pub use pins_op::pin_row;
-pub use protocol::{DenyKind, Request, Response, TrimReport, WorkspaceEntry};
+pub use protocol::{
+    DenyKind, Request, Response, TrimReport, WatcherState, WatcherStatus, WorkspaceEntry,
+};
 pub use registry::{RegisterOutcome, Registry, ResolveOutcome};
 pub use server::{
     Config, DRAIN_COLD_BUILDS_ENV, IDLE_EXIT_ENV, MAX_RESIDENT_BYTES_ENV,

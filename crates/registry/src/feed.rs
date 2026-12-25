@@ -249,8 +249,10 @@ impl RescanCause {
 /// replacement), never at reap.
 pub(crate) struct WorkspaceFeed {
     /// Keeps the kernel stream alive; the handler thread owns `sync`'s
-    /// other [`Arc`]. Held, never spoken to after construction.
-    _watcher: notify::RecommendedWatcher,
+    /// other [`Arc`]. On Linux/Android inotify, `watch_count` also reads its
+    /// lock-free watch-count atomic.
+    #[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
+    watcher: notify::RecommendedWatcher,
     /// On Linux/Android, tracks the currently armed [`COOKIE_DIR`] inode and
     /// holds a bounded re-arm handle so [`Self::barrier`] can re-arm after
     /// deletion, rename, or late creation without holding a lock across IPC.
@@ -1029,7 +1031,7 @@ impl WorkspaceFeed {
             (armed, handle)
         };
         let feed = WorkspaceFeed {
-            _watcher: watcher,
+            watcher,
             #[cfg(any(target_os = "linux", target_os = "android"))]
             cookie_arm: Mutex::new(CookieArm {
                 handle: rearm_handle,
@@ -1093,6 +1095,23 @@ impl WorkspaceFeed {
     #[allow(clippy::unused_self)]
     pub(crate) const fn root_lost(&self) -> bool {
         false
+    }
+
+    /// Kernel watch descriptors currently held by this feed (`Some(n)` on
+    /// Linux/Android inotify, read lock-free via an atomic counter; `None` on
+    /// OS backends that watch one stream without per-directory descriptors,
+    /// such as macOS `FSEvents`).
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[allow(clippy::unnecessary_wraps)]
+    pub(crate) fn watch_count(&self) -> Option<usize> {
+        Some(self.watcher.watch_count())
+    }
+
+    /// Off inotify there are no per-directory kernel watch descriptors.
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[allow(clippy::unused_self)]
+    pub(crate) const fn watch_count(&self) -> Option<usize> {
+        None
     }
 
     /// Whether the helper is this feed's source: its sightings then prove

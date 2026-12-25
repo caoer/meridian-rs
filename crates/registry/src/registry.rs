@@ -496,6 +496,11 @@ pub struct Registry {
     /// platform's [`feed::STREAM_ORDERED`].
     #[cfg(test)]
     pub(crate) stream_ordered: AtomicBool,
+    /// Test-only: force the next cold-entry watcher start for a workspace to
+    /// fail with the given error string (exercising `FeedSlot::start_failed`
+    /// end-to-end without mutating host inotify sysctls).
+    #[cfg(any(test, feature = "test-support"))]
+    fail_feed_start: Mutex<HashMap<PathBuf, String>>,
 }
 
 /// A one-shot test gate that parks one named workspace only.
@@ -1060,14 +1065,15 @@ pub enum ColdGate {
     Failed(String),
 }
 
-/// One workspace's feed slot: live, or start-failed (sticky — recorded and
-/// logged once; the workspace then keeps the pre-feed reap semantics).
+/// One workspace's feed slot: live, or start-failed (sticky — recorded with
+/// its start error and logged once; the workspace then keeps the pre-feed
+/// reap semantics).
 /// [`Arc`] so a §6.4 cookie barrier parks on the FEED, never on the feeds
 /// map lock ([`Registry::currency_refresh`] clones the handle out first).
 #[derive(Debug)]
 enum FeedSlot {
     Live(Arc<feed::WorkspaceFeed>),
-    Failed,
+    Failed(String),
 }
 
 impl FeedSlot {
@@ -1075,15 +1081,17 @@ impl FeedSlot {
     fn start(workspace: &Path, feed: fs::stable::FeedGen) -> FeedSlot {
         match feed::WorkspaceFeed::start(workspace, feed) {
             Ok(feed) => FeedSlot::Live(Arc::new(feed)),
-            Err(e) => {
-                timing::say!(
-                    "feed: kernel watcher start failed for {} ({e}) — the resident memo \
-                     will not be retained across idle reaps for this workspace",
-                    workspace.display()
-                );
-                FeedSlot::Failed
-            }
+            Err(e) => Self::start_failed(workspace, e.to_string()),
         }
+    }
+
+    fn start_failed(workspace: &Path, cause: String) -> FeedSlot {
+        timing::say!(
+            "feed: kernel watcher start failed for {} ({cause}) — the resident memo \
+             will not be retained across idle reaps for this workspace",
+            workspace.display()
+        );
+        FeedSlot::Failed(cause)
     }
 }
 
@@ -1930,6 +1938,8 @@ impl Registry {
             pause_in_floor_sweep: Mutex::new(None),
             #[cfg(test)]
             stream_ordered: AtomicBool::new(feed::STREAM_ORDERED),
+            #[cfg(any(test, feature = "test-support"))]
+            fail_feed_start: Mutex::new(HashMap::new()),
         }
     }
 
@@ -2544,7 +2554,7 @@ impl Registry {
             map.values()
                 .filter_map(|slot| match slot {
                     FeedSlot::Live(feed) => Some(Arc::clone(feed)),
-                    FeedSlot::Failed => None,
+                    FeedSlot::Failed(_) => None,
                 })
                 .collect()
         };
@@ -3917,12 +3927,21 @@ impl Registry {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .get(workspace),
-            Some(FeedSlot::Failed)
+            Some(FeedSlot::Failed(_))
         );
         let cell = fs::stable::FeedGen::default();
         let mut slot = (!failed).then(|| {
             #[cfg(test)]
             park_at(&self.pause_in_feed_start, workspace);
+            #[cfg(any(test, feature = "test-support"))]
+            if let Some(cause) = self
+                .fail_feed_start
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(workspace)
+            {
+                return FeedSlot::start_failed(workspace, cause);
+            }
             FeedSlot::start(workspace, cell.clone())
         });
         // A restore that discards, or finds no file, yields the empty memo
@@ -4235,6 +4254,46 @@ impl Registry {
         }
     }
 
+    /// Snapshot of every workspace's kernel file watcher state, sorted by
+    /// canonical workspace path. Reads only `self.feeds` (O(workspaces) atomic
+    /// watch-count loads, never watcher IPC, registry map, engines, or domain
+    /// caches), so it answers beside a build or a sweep.
+    #[must_use]
+    pub fn watcher_statuses(&self) -> Vec<crate::protocol::WatcherStatus> {
+        let mut rows: Vec<crate::protocol::WatcherStatus> = {
+            let feeds = self.feeds.lock().unwrap_or_else(PoisonError::into_inner);
+            feeds
+                .iter()
+                .map(|(workspace, slot)| match slot {
+                    FeedSlot::Live(feed) => crate::protocol::WatcherStatus {
+                        workspace: workspace.clone(),
+                        state: crate::protocol::WatcherState::Running,
+                        watches: feed.watch_count(),
+                        cause: None,
+                    },
+                    FeedSlot::Failed(cause) => crate::protocol::WatcherStatus {
+                        workspace: workspace.clone(),
+                        state: crate::protocol::WatcherState::Degraded,
+                        watches: None,
+                        cause: Some(cause.clone()),
+                    },
+                })
+                .collect()
+        };
+        rows.sort_by(|a, b| a.workspace.cmp(&b.workspace));
+        rows
+    }
+
+    /// Test-only: force the next cold-entry watcher start for `workspace` to
+    /// fail with `cause`, exercising the real `FeedSlot::start_failed` path.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fail_next_watcher_start(&self, workspace: &Path, cause: impl Into<String>) {
+        self.fail_feed_start
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(workspace.to_path_buf(), cause.into());
+    }
+
     /// Test-only: this workspace's feed slot goes sticky `Failed`, as a
     /// watcher that never started leaves it.
     #[cfg(test)]
@@ -4242,7 +4301,10 @@ impl Registry {
         self.feeds
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(workspace.to_path_buf(), FeedSlot::Failed);
+            .insert(
+                workspace.to_path_buf(),
+                FeedSlot::Failed("test-injected failure".to_owned()),
+            );
     }
 
     /// This workspace's live feed, if it has one.
@@ -11093,10 +11155,10 @@ mod engine_tests {
             "the memo itself still claims trust — that is the hole"
         );
         // The watcher dies sticky; the memo never hears about it.
-        reg.feeds
-            .lock()
-            .unwrap()
-            .insert(canonical.clone(), FeedSlot::Failed);
+        reg.feeds.lock().unwrap().insert(
+            canonical.clone(),
+            FeedSlot::Failed("test-injected failure".to_owned()),
+        );
         rewrite(
             &canonical,
             "notes/other.md",

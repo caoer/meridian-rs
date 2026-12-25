@@ -16,6 +16,7 @@ use std::ops::Bound;
 use std::fs::metadata;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 use walkdir::WalkDir;
@@ -55,6 +56,9 @@ struct EventLoop {
     /// PathBuf -> (WatchDescriptor, WatchMask, is_recursive, is_dir)
     watches: BTreeMap<PathBuf, (WatchDescriptor, WatchMask, bool, bool)>,
     paths: HashMap<WatchDescriptor, PathBuf>,
+    // meridian-rs patch: O(1) lock-free watch count mirror of `watches.len()`
+    // so daemon status/probes never block on the event loop thread.
+    watch_count: Arc<AtomicUsize>,
     /// Watched or encountered directories whose subtree could not be fully
     /// walked or armed (e.g. `chmod 000` or `chmod 0444`, readable but not
     /// searchable). Re-armed when a later `IN_ATTRIB` observes the directory
@@ -74,6 +78,8 @@ struct EventLoop {
 pub struct INotifyWatcher {
     channel: Sender<EventLoopMsg>,
     waker: Arc<mio::Waker>,
+    // meridian-rs patch: lock-free mirror of `EventLoop::watches.len()`.
+    watch_count: Arc<AtomicUsize>,
 }
 
 enum EventLoopMsg {
@@ -310,6 +316,7 @@ impl EventLoop {
             event_handler,
             watches: BTreeMap::new(),
             paths: HashMap::new(),
+            watch_count: Arc::new(AtomicUsize::new(0)),
             incomplete_watches: BTreeSet::new(),
             rename_event: None,
             follow_links,
@@ -942,10 +949,18 @@ impl EventLoop {
                     self.watches
                         .insert(path.clone(), (new_wd.clone(), watchmask, false, is_dir));
                     self.paths.insert(new_wd, path);
+                    self.sync_watch_count();
                 }
             }
         }
         Ok(())
+    }
+
+    // meridian-rs patch: mirror `watches.len()` into the lock-free atomic read
+    // by `INotifyWatcher::watch_count`.
+    #[inline]
+    fn sync_watch_count(&self) {
+        self.watch_count.store(self.watches.len(), Ordering::Relaxed);
     }
 
     /// `inotify_add_watch` returns the existing `wd` exactly when `path`
@@ -1029,6 +1044,7 @@ impl EventLoop {
                     self.watches
                         .insert(path.clone(), (w.clone(), watchmask, is_recursive, is_dir));
                     self.paths.insert(w, path);
+                    self.sync_watch_count();
                     Ok(())
                 }
             }
@@ -1110,6 +1126,7 @@ impl EventLoop {
                         }
                     }
                 }
+                self.sync_watch_count();
             }
         }
         Ok(())
@@ -1155,12 +1172,20 @@ impl EventLoop {
             self.paths.clear();
             // meridian-rs patch: clear incomplete_watches alongside watches.
             self.incomplete_watches.clear();
+            self.sync_watch_count();
         }
         Ok(())
     }
 }
 
 impl INotifyWatcher {
+    /// Current number of active kernel inotify watches held by this watcher.
+    // meridian-rs patch: O(1) lock-free watch count for daemon status/probes.
+    #[must_use]
+    pub fn watch_count(&self) -> usize {
+        self.watch_count.load(Ordering::Relaxed)
+    }
+
     /// Return a clonable handle for bounded, non-panicking non-recursive watch
     /// re-arming on this watcher's event loop.
     // meridian-rs patch: used by `WorkspaceFeed::barrier` to re-arm
@@ -1207,8 +1232,13 @@ impl INotifyWatcher {
         let event_loop = EventLoop::new(inotify, event_handler, follow_links, skip_dot_dirs)?;
         let channel = event_loop.event_loop_tx.clone();
         let waker = event_loop.event_loop_waker.clone();
+        let watch_count = Arc::clone(&event_loop.watch_count);
         event_loop.run();
-        Ok(INotifyWatcher { channel, waker })
+        Ok(INotifyWatcher {
+            channel,
+            waker,
+            watch_count,
+        })
     }
 
     fn watch_inner(&mut self, path: &Path, recursive_mode: RecursiveMode) -> Result<()> {
