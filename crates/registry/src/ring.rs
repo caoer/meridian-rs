@@ -36,7 +36,7 @@ use std::time::{Duration, Instant};
 
 use wire::{DeltaFrame, ErrorBody, ErrorCode, Root};
 use wire_serve::ring::RootRing;
-use wire_serve::watch::{Late, Minted, Observation, PrimeSnapshot, Step, WatchState};
+use wire_serve::watch::{Bodies, Late, Minted, Observation, PrimeSnapshot, Step, WatchState};
 
 /// How often a subscribed workspace looks for external change.
 ///
@@ -176,6 +176,8 @@ struct RingState {
 struct Hole {
     seq: u64,
     step: Arc<Step>,
+    /// The bytes of its files that the door numbering it was about to replace.
+    kept: Arc<Bodies>,
 }
 
 impl RingState {
@@ -186,7 +188,12 @@ impl RingState {
     }
 
     fn heap_bytes(&self) -> usize {
-        let holes = self.holes.iter().map(|hole| hole.step.heap_bytes());
+        let holes = self.holes.iter().map(|hole| {
+            let kept = hole.kept.iter();
+            kept.fold(hole.step.heap_bytes(), |bytes, (path, body)| {
+                bytes.saturating_add(path.capacity() + body.capacity())
+            })
+        });
         holes
             .fold(
                 self.holes.capacity().saturating_mul(size_of::<Hole>()),
@@ -1068,12 +1075,13 @@ impl WorkspaceRing {
         let mut told = false;
         let mut carried = fs::PreparedBaseline::default();
         loop {
-            let (seq, step) = {
+            let (seq, step, kept) = {
                 let mut state = self.state();
                 let Some(hole) = state.holes.front() else {
                     break;
                 };
                 let (seq, step) = (hole.seq, Arc::clone(&hole.step));
+                let kept = Arc::clone(&hole.kept);
                 if !state.ring.is_open(seq) {
                     // Given up with nobody waiting, or past every bound: a
                     // subscriber that lacks it is told by `frames_for`.
@@ -1082,14 +1090,14 @@ impl WorkspaceRing {
                     drop(past);
                     continue;
                 }
-                (seq, step)
+                (seq, step, kept)
             };
             #[cfg(test)]
             park(&self.pause_before_late_read);
             let minted = match ready.take() {
                 Some(staged) if staged.0.is(&step) => staged.1,
                 _ => {
-                    let late = Late::read(ws_root, &step, &carried);
+                    let late = Late::read(ws_root, &step, &carried, &kept);
                     let still = if late.overtaken() && !flocked {
                         let Ok(lock) = fs::WriteLock::acquire_within(ws_root, DETECT_CADENCE)
                         else {
@@ -1294,7 +1302,7 @@ impl WorkspaceRing {
         let seen = memo_observation(cache)?;
         #[cfg(test)]
         park(&self.pause_after_memo_observation);
-        let (told, released) = self.settle_on(ws_root, &seen);
+        let (told, released) = self.settle_on(ws_root, &seen, &Bodies::new());
         converged(&mut self.state(), &seen.root, &seen.scope);
         drop(write_lock);
         drop(released);
@@ -1424,12 +1432,15 @@ impl WorkspaceRing {
     /// is numbered, and [`Self::drain`] tells it. Behind a change that is not
     /// told yet, every one is numbered.
     ///
+    /// `replaced` are the files the caller writes next, as they are on disk.
+    ///
     /// Answers whether a frame was told, and what to release once no lock is
     /// held.
     fn settle_on(
         &self,
         ws_root: &fs::WorkspaceRoot,
         seen: &Observation,
+        replaced: &Bodies,
     ) -> (bool, Option<wire_serve::watch::Retired>) {
         let (step, untold) = {
             let mut state = self.state();
@@ -1467,6 +1478,7 @@ impl WorkspaceRing {
         }
         holes.push_back(Hole {
             seq,
+            kept: Arc::new(step.own_bytes(replaced)),
             step: Arc::new(step),
         });
         (false, Some(retired))
@@ -1498,6 +1510,7 @@ impl WorkspaceRing {
         cache: &Arc<Mutex<fs::DomainCache>>,
         feed: Option<&crate::feed::WorkspaceFeed>,
         deadline: Option<Instant>,
+        replaced: &Bodies,
     ) -> std::io::Result<model::MerkleRoot> {
         let baseline = {
             let state = self.state();
@@ -1530,7 +1543,7 @@ impl WorkspaceRing {
             (head, behind_raw)
         };
         if let Some(raw) = behind_raw {
-            drop(self.settle_on(ws_root, &into_observation(raw)));
+            drop(self.settle_on(ws_root, &into_observation(raw), replaced));
         }
         Ok(head)
     }
@@ -1563,6 +1576,9 @@ pub(crate) struct DoorPlane<'a> {
     cache: &'a Arc<Mutex<fs::DomainCache>>,
     guard_feed: Option<Arc<crate::feed::WorkspaceFeed>>,
     deadline: Option<Instant>,
+    /// The files this door writes next, as they are on disk
+    /// ([`SeqSink::overwriting`](wire_serve::seq::SeqSink::overwriting)).
+    replaced: Mutex<Bodies>,
 }
 
 impl<'a> DoorPlane<'a> {
@@ -1579,6 +1595,7 @@ impl<'a> DoorPlane<'a> {
             cache,
             guard_feed: None,
             deadline: None,
+            replaced: Mutex::default(),
         }
     }
 
@@ -1653,6 +1670,7 @@ impl<'a> DoorPlane<'a> {
             self.cache,
             self.guard_feed.as_deref(),
             self.deadline,
+            &self.replaced(),
         )
     }
 
@@ -1679,13 +1697,24 @@ impl<'a> DoorPlane<'a> {
             self.cache,
             self.guard_feed.as_deref(),
             self.deadline,
+            &self.replaced(),
         )?;
         phase.stop();
         Ok(head)
     }
 }
 
+impl DoorPlane<'_> {
+    fn replaced(&self) -> MutexGuard<'_, Bodies> {
+        self.replaced.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 impl wire_serve::seq::SeqSink for DoorPlane<'_> {
+    fn overwriting(&self, files: Bodies) {
+        *self.replaced() = files;
+    }
+
     fn allocate(&self, before: &Root, after: &Root, files: &[wire::DeltaFile]) -> u64 {
         wire_serve::seq::SeqSink::allocate(self.ring, before, after, files)
     }

@@ -20,6 +20,7 @@
 //! next cycle reconciles the change as external (actor-absent), degraded but
 //! never wrong — matching the push loop's own log-and-retry posture.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
@@ -86,9 +87,26 @@ fn overlaid_root(
 }
 
 impl DeltaSink for RingSink<'_> {
-    fn opening(&self, root: &fs::WorkspaceRoot) -> std::io::Result<model::MerkleRoot> {
+    fn opening(&self, root: &fs::WorkspaceRoot, page: &str) -> std::io::Result<model::MerkleRoot> {
         let cache = self.cache(root)?;
-        DoorPlane::new(self.registry, root, &self.ring, cache).observe()
+        let bytes = match std::fs::read(root.0.join(page)) {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        let live = BTreeMap::from([(page.to_owned(), bytes)]);
+        {
+            let mut memo = fs::lock_within(cache, Some(crate::registry::DOOR_COOKIE_TIMEOUT))?;
+            wire_serve::write::take_in_live(root, &mut memo, &live)?;
+        }
+        let plane = DoorPlane::new(self.registry, root, &self.ring, cache);
+        let there = live.into_iter();
+        plane.overwriting(
+            there
+                .filter_map(|(rel, bytes)| Some((rel, bytes?)))
+                .collect(),
+        );
+        plane.observe()
     }
 
     fn committed(&self, root: &fs::WorkspaceRoot, facts: &CommitFacts<'_>) {

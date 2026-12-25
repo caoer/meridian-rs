@@ -174,13 +174,15 @@ pub trait DeltaSink: std::fmt::Debug {
     /// the caller's workspace flock before any byte lands — where the host
     /// also tells an external change still pending against its watcher, ahead
     /// of the batch's own frame. The host observes through its resident memo,
-    /// so the executor folds no corpus for the bracket.
+    /// so the executor folds no corpus for the bracket. `page` is the page the
+    /// batch writes: an outside edit of it that the memo lacks is taken in and
+    /// told before the batch replaces it.
     ///
     /// # Errors
     /// The observation's refusal — [`io::ErrorKind::WouldBlock`] when the
     /// host's memo stayed held for its whole budget. Nothing has landed, so
     /// the executor refuses the apply cleanly.
-    fn opening(&self, root: &fs::WorkspaceRoot) -> io::Result<MerkleRoot>;
+    fn opening(&self, root: &fs::WorkspaceRoot, page: &str) -> io::Result<MerkleRoot>;
 
     /// One committed batch's facts. Called after `fs::apply_batch` returned,
     /// with the caller's workspace flock still held. Infallible by contract:
@@ -1535,7 +1537,7 @@ fn delta_pre_facts(
         Some(addr) => load_receipt_before(root, &addr.path)?,
         None => None,
     };
-    let root_before = sink.opening(root).map_err(|e| {
+    let root_before = sink.opening(root, req.page).map_err(|e| {
         if e.kind() == io::ErrorKind::WouldBlock {
             ExecError::WorkspaceBusy
         } else {

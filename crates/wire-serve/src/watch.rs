@@ -129,6 +129,17 @@ impl Step {
         &self.scope
     }
 
+    /// Of `bytes`, those of files this step ended at.
+    #[must_use]
+    pub fn own_bytes(&self, bytes: &Bodies) -> Bodies {
+        let own = bytes.iter().filter(|(path, bytes)| {
+            let after = self.moved.get(*path).and_then(|moved| moved.after);
+            after.is_some_and(|leaf| leaf == model::leaf_digest(bytes))
+        });
+        own.map(|(path, bytes)| (path.clone(), bytes.clone()))
+            .collect()
+    }
+
     /// Does `watch` still stand where this step starts?
     #[must_use]
     pub fn starts_at(&self, watch: &WatchState) -> bool {
@@ -641,7 +652,7 @@ pub fn reconcile_delta(
 }
 
 /// Bytes by path.
-type Bodies = BTreeMap<String, Vec<u8>>;
+pub type Bodies = BTreeMap<String, Vec<u8>>;
 
 /// The members of a baseline whose bodies lag, with where theirs belong.
 #[derive(Debug)]
@@ -764,11 +775,17 @@ pub struct Late {
 }
 
 impl Late {
-    /// Read `step`. `carried` are the bodies its numbered predecessors ended
+    /// Read `step`. `kept` are the bytes of its files that the door numbering
+    /// it had in hand ([`Step::own_bytes`]). `carried` are the bodies its numbered predecessors ended
     /// at ([`Self::mint`]'s, by [`Minted::carry`]): the right side to compare
     /// with where the step itself holds an older one.
     #[must_use]
-    pub fn read(ws_root: &fs::WorkspaceRoot, step: &Step, carried: &fs::PreparedBaseline) -> Self {
+    pub fn read(
+        ws_root: &fs::WorkspaceRoot,
+        step: &Step,
+        carried: &fs::PreparedBaseline,
+        kept: &Bodies,
+    ) -> Self {
         let mut held = fs::PreparedBaseline::default();
         let mut late = Late {
             before: Bodies::new(),
@@ -791,6 +808,8 @@ impl Late {
                 } else {
                     late.overtaken = true;
                 }
+            } else if let Some(bytes) = kept.get(path) {
+                late.after.insert(path.clone(), bytes.clone());
             } else if let Ok(Some(bytes)) = read_verified(ws_root, path, moved.after) {
                 late.after.insert(path.clone(), bytes);
             } else {
