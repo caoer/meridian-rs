@@ -581,9 +581,13 @@ engine-side.
   event on it is no sighting. A non-member-candidate
   path that can hide members and is not enumerated (the new-directory row of
   the rescan ladder below) is a missed-event: `Seen` is then illegal, and the
-  barrier answers unproven at once, without spending the cookie timeout. An
-  enumerated directory create opens no doubt: its children are hints in the
-  dirty set, and the watch covered the directory before the enumeration ran.
+  barrier answers unproven at once, without spending the cookie timeout. So
+  does a barrier already waiting when the feed collapses, whichever caller
+  takes the doubt first: the feed counts its collapses, a take clears the
+  doubt and not the count, and a barrier compares the count it read before it
+  wrote its sentinel. An enumerated directory create opens no doubt: its
+  children are hints in the dirty set, and the watch covered the directory
+  before the enumeration ran.
   On inotify the recursive walk prunes dot-prefixed directories, so
   `.meridian/cookies/` carries its own direct watch, re-armed by the next
   barrier when that directory is removed, renamed or recreated, and after a

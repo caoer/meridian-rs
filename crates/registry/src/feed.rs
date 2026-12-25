@@ -904,6 +904,12 @@ struct FeedState {
     /// Doubt collapse under its named cause. Sticky until taken; a second
     /// cause landing on an open doubt keeps the higher rung.
     doubt: Option<RescanCause>,
+    /// Collapses over the feed's life, raised by [`Self::collapse_from`]
+    /// alone. A take clears [`Self::doubt`], never this: a barrier that
+    /// parked before a loss sees it here whoever took the doubt first. Not
+    /// [`Self::rescans_total`], which also counts apply-born rescans, and
+    /// those lose no sentinel.
+    losses: u64,
     /// The shared feed-generation cell: advanced per accepted event, loss
     /// noted per collapse — the watcher half of the §6.2 fence.
     feed: fs::stable::FeedGen,
@@ -1381,7 +1387,9 @@ impl WorkspaceFeed {
         if self.root_unwatched() {
             return CookieOutcome::Unproven;
         }
-        {
+        // Read before the sentinel is written: a loss from here on may have
+        // swallowed it.
+        let losses = {
             let s = self
                 .sync
                 .state
@@ -1402,7 +1410,8 @@ impl WorkspaceFeed {
             {
                 return CookieOutcome::Unproven;
             }
-        }
+            s.losses
+        };
         let deadline = Instant::now() + timeout;
         let serial = self.cookie_serial.fetch_add(1, Ordering::Relaxed) + 1;
         // On the helper source the barrier is the helper's fence, and no
@@ -1413,7 +1422,7 @@ impl WorkspaceFeed {
                 return CookieOutcome::Unproven;
             }
             let waiting = timing::op::phase("cookie.wait");
-            let outcome = self.await_sighting(serial, deadline, doubt_on_timeout);
+            let outcome = self.await_sighting(serial, losses, deadline, doubt_on_timeout);
             waiting.stop();
             return outcome;
         }
@@ -1453,7 +1462,7 @@ impl WorkspaceFeed {
         // the wait for the watcher to deliver the sentinel, the bounded one
         // a stalled stream spends in full.
         let waiting = timing::op::phase("cookie.wait");
-        let outcome = self.await_sighting(serial, deadline, doubt_on_timeout);
+        let outcome = self.await_sighting(serial, losses, deadline, doubt_on_timeout);
         waiting.stop();
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let outcome = match outcome {
@@ -1552,10 +1561,12 @@ impl WorkspaceFeed {
         res
     }
 
-    /// Wait (bounded) until a sighting vouches `serial` ([`Self::barrier`]).
+    /// Wait (bounded) until a sighting vouches `serial` ([`Self::barrier`]),
+    /// or a loss since the barrier read `losses` says none may come.
     fn await_sighting(
         &self,
         serial: u64,
+        losses: u64,
         deadline: Instant,
         doubt_on_timeout: bool,
     ) -> CookieOutcome {
@@ -1576,6 +1587,10 @@ impl WorkspaceFeed {
                 // The stream is live — a standing holdoff was transient.
                 s.cookie_timeout_at = None;
                 return CookieOutcome::Seen;
+            }
+            // Another caller took the doubt before this barrier got the lock.
+            if s.losses != losses {
+                return CookieOutcome::Unproven;
             }
             let Some(left) = deadline.checked_duration_since(Instant::now()) else {
                 if doubt_on_timeout {
@@ -2230,6 +2245,7 @@ impl FeedState {
         self.removed_prefixes.clear();
         self.base.mark_rescan();
         self.exclusion.mark_rescan();
+        self.losses += 1;
         self.overflows += 1;
         self.rescans_total += 1;
         if self.rescans.len() == RESCAN_RECORD_CAP {
@@ -4176,6 +4192,42 @@ mod tests {
                 "{folded}: the rescan answers the barrier, not a CookieTimeout"
             );
         }
+    }
+
+    /// Merkle-spec §6.4: a loss answers a waiting barrier even when another
+    /// caller takes the doubt before the woken barrier gets the lock. One
+    /// lock hold stands for that taker.
+    #[test]
+    fn a_loss_taken_by_another_caller_still_answers_a_waiting_barrier() {
+        let watched = tempfile::tempdir().unwrap();
+        let root = watched.path().canonicalize().unwrap();
+        // The sentinel lands outside the watched root, so its event never comes.
+        let elsewhere = tempfile::tempdir().unwrap();
+        let elsewhere = elsewhere.path().canonicalize().unwrap();
+        let feed = WorkspaceFeed::start(&root, fs::stable::FeedGen::default()).unwrap();
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| {
+                let asked = Instant::now();
+                let outcome = feed.cookie_barrier(&elsewhere, Duration::from_secs(10));
+                (outcome, asked.elapsed())
+            });
+            while feed.cookie_written() == 0 && !waiting.is_finished() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            {
+                let mut s = feed.sync.state.lock().unwrap();
+                feed.sync.overflowed(&mut s, "test");
+                assert_eq!(s.take(), Pending::All(RescanCause::Overflow));
+            }
+            let (outcome, waited) = waiting.join().unwrap();
+            eprintln!("loss taken by another caller: barrier waited {waited:?}");
+            assert_eq!(outcome, CookieOutcome::Unproven);
+        });
+        assert_eq!(
+            feed.rescan_record(),
+            vec![RescanCause::Overflow],
+            "the loss answers the barrier, not a CookieTimeout"
+        );
     }
 
     /// Merkle-spec §6.4 ladder: a rescan that names a directory re-verifies
