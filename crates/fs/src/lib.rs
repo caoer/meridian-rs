@@ -6061,6 +6061,9 @@ static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 pub struct WriteConflict {
     /// The workspace-relative (or staged destination) path that drifted.
     pub path: PathBuf,
+    /// What a set commit undid before it refused ([`StagedSet::commit`]);
+    /// `None` when nothing had landed.
+    undone: Option<String>,
 }
 
 impl std::fmt::Display for WriteConflict {
@@ -6070,18 +6073,24 @@ impl std::fmt::Display for WriteConflict {
             "write conflict: {} changed on disk between validate and commit — \
              refusing to splice validated spans into drifted bytes; re-read and retry",
             self.path.display()
-        )
+        )?;
+        match &self.undone {
+            Some(undone) => write!(f, ". {undone}"),
+            None => Ok(()),
+        }
     }
 }
 
 impl std::error::Error for WriteConflict {}
 
-/// Mint the write-conflict [`io::Error`] for `path` — the ONE constructor, so
+/// Mint the write-conflict [`io::Error`] for `path` — the constructor every
+/// door uses (a set that had begun adds what it undid, [`rollback_error`]), so
 /// the [`is_write_conflict`] split cannot drift from the mint.
 #[must_use]
 pub fn write_conflict(path: &Path) -> io::Error {
     io::Error::other(WriteConflict {
         path: path.to_path_buf(),
+        undone: None,
     })
 }
 
@@ -6975,6 +6984,59 @@ impl StagedCommit {
     }
 }
 
+/// Rename `from` to `to`, refusing with [`io::ErrorKind::AlreadyExists`] when
+/// anything is at `to`: the kernel answers both in one step, so a file put
+/// there a moment before is never replaced. On a filesystem without that
+/// rename the check is a `stat` immediately before a plain one.
+///
+/// # Errors
+/// [`io::ErrorKind::AlreadyExists`] as above; any other failure of the rename.
+pub fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    match rename_exclusive(from, to) {
+        Err(e)
+            if matches!(
+                e.raw_os_error(),
+                Some(libc::EINVAL | libc::ENOSYS | libc::ENOTSUP)
+            ) => {}
+        answered => return answered,
+    }
+    match fs::symlink_metadata(to) {
+        Ok(_) => Err(io::Error::from(io::ErrorKind::AlreadyExists)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => fs::rename(from, to),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn rename_exclusive(from: &Path, to: &Path) -> io::Result<()> {
+    let from = std::ffi::CString::new(from.as_os_str().as_bytes())?;
+    let to = std::ffi::CString::new(to.as_os_str().as_bytes())?;
+    // SAFETY: both paths are NUL-terminated and outlive the call.
+    #[cfg(target_os = "linux")]
+    let answer = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    // SAFETY: as above.
+    #[cfg(target_os = "macos")]
+    let answer = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
+    if answer == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn rename_exclusive(_from: &Path, _to: &Path) -> io::Result<()> {
+    Err(io::Error::from_raw_os_error(libc::ENOSYS))
+}
+
 /// Rename a staged temp onto its destination (a POSIX-atomic replace) and fsync
 /// the parent directory so the rename survives a crash.
 fn commit_rename(staged: &StagedFile) -> io::Result<()> {
@@ -7069,9 +7131,11 @@ pub enum SetPayload<'a> {
 /// refusal lands NOTHING (the §4.4 set law: validate-all-then-apply).
 ///
 /// # Rollback — in-memory pre-images, no journal (ruling 2026-08-14)
-/// A rename FAILURE mid-sequence (process alive) restores every member already
-/// renamed from its held pre-image bytes — the same tmp+fsync+rename
-/// discipline, run backwards — and the error names the member that failed.
+/// A rename FAILURE mid-sequence (process alive), or a member another writer
+/// saved after the whole-set verify, restores every member already renamed
+/// from its held pre-image bytes — the same tmp+fsync+rename discipline, run
+/// backwards — and the error names the member that failed. A renamed member
+/// another writer has saved since is left as that writer saved it.
 /// There is NO journal file: "effect-less script should be only in memory
 /// state, simple is better" (the ruling superseding the §6.5 set-journal
 /// draft). A CRASH mid-rename-sequence is therefore an accepted rare window —
@@ -7088,8 +7152,9 @@ pub enum SetPayload<'a> {
 ///
 /// # Errors
 /// Seam violations (`InvalidInput`), the typed [`write_conflict`] refusal
-/// (any live destination ≠ its pre-image — nothing landed), or I/O failure at
-/// a stage, fsync, or rename step (with the restore outcome named).
+/// (any live destination ≠ its pre-image — nothing of the set stays landed,
+/// save under another writer's later save), or I/O failure at a stage, fsync,
+/// or rename step (with the restore outcome named).
 pub fn apply_set(
     root: &WorkspaceRoot,
     members: &[SetMember<'_>],
@@ -7102,11 +7167,75 @@ pub fn apply_set(
 /// each carrying the pre-image its verify compares against. Separated from
 /// the renames so the rollback/crash tests can drive failure between staging
 /// and each rename deterministically (the [`StagedCommit`] precedent).
-struct StagedSet {
-    /// `(staged file, validated pre-image)` per member, in member order.
-    contents: Vec<(StagedFile, StagedPreImage)>,
+pub struct StagedSet {
+    /// The staged members, in member order.
+    contents: Vec<StagedMember>,
     /// The receipt temp and its stage-time pre-image (absent file ⇒ empty).
     receipt: Option<(StagedFile, Vec<u8>)>,
+}
+
+/// One staged member of a set.
+struct StagedMember {
+    file: StagedFile,
+    pre_image: StagedPreImage,
+    /// The bytes `file` lands: a rollback undoes the member only while its
+    /// destination still holds them.
+    new_bytes: Vec<u8>,
+}
+
+impl StagedMember {
+    /// Refuse [`write_conflict`] unless the destination still is the
+    /// pre-image: the same bytes for an edit (gone ⇒ conflict — read#2 saw a
+    /// real file), nothing at all for a birth (file, dir or symlink ⇒
+    /// conflict).
+    fn verify_pre_image(&self) -> io::Result<()> {
+        let dst = &self.file.dst;
+        let unmoved = match &self.pre_image {
+            StagedPreImage::Bytes(expected) => holds(dst, expected)?,
+            StagedPreImage::Absent => fs::symlink_metadata(dst).is_err(),
+        };
+        if unmoved {
+            Ok(())
+        } else {
+            Err(write_conflict(dst))
+        }
+    }
+
+    /// Put the pre-image back. `Ok(false)` leaves the destination alone: it no
+    /// longer holds this set's bytes, another writer has saved it since.
+    fn restore(&self) -> io::Result<bool> {
+        let dst = &self.file.dst;
+        match &self.pre_image {
+            StagedPreImage::Bytes(bytes) => {
+                // Staged first: the compare sits right before the rename.
+                let back = stage_file(dst, bytes)?;
+                let outcome = match holds(dst, &self.new_bytes) {
+                    Ok(true) => commit_rename(&back).map(|()| true),
+                    other => other,
+                };
+                if !matches!(outcome, Ok(true)) {
+                    let _ = fs::remove_file(&back.tmp);
+                }
+                outcome
+            }
+            // A birth's pre-image is absence — restore is removal.
+            StagedPreImage::Absent => {
+                if !holds(dst, &self.new_bytes)? {
+                    return Ok(false);
+                }
+                fs::remove_file(dst).map(|()| true)
+            }
+        }
+    }
+}
+
+/// Does the file at `path` hold exactly `bytes`? A missing file does not.
+fn holds(path: &Path, bytes: &[u8]) -> io::Result<bool> {
+    match fs::read(path) {
+        Ok(live) => Ok(live == bytes),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// One staged member's validated pre-image: the exact bytes an edit splices
@@ -7121,7 +7250,11 @@ enum StagedPreImage {
 /// spans to its pre-image and stage the result, then stage the receipt
 /// append. A failure anywhere discards every temp already staged — staging is
 /// entirely off to the side, so no destination is touched.
-fn stage_set(
+///
+/// # Errors
+/// A seam violation (`InvalidInput`), the typed [`write_conflict`] refusal of
+/// a moved receipt file, or an I/O failure staging a temp.
+pub fn stage_set(
     root: &WorkspaceRoot,
     members: &[SetMember<'_>],
     receipt: Option<(&Path, &model::ReceiptAppend)>,
@@ -7164,10 +7297,10 @@ fn stage_set(
         }
     }
 
-    let mut contents: Vec<(StagedFile, StagedPreImage)> = Vec::with_capacity(members.len());
-    let discard_staged = |contents: &[(StagedFile, StagedPreImage)]| {
-        for (staged, _) in contents {
-            let _ = fs::remove_file(&staged.tmp);
+    let mut contents: Vec<StagedMember> = Vec::with_capacity(members.len());
+    let discard_staged = |contents: &[StagedMember]| {
+        for member in contents {
+            let _ = fs::remove_file(&member.file.tmp);
         }
     };
     for m in members {
@@ -7206,7 +7339,11 @@ fn stage_set(
             }
         };
         match stage_file(&root.0.join(m.content_path), &new_bytes) {
-            Ok(staged) => contents.push((staged, pre_image)),
+            Ok(file) => contents.push(StagedMember {
+                file,
+                pre_image,
+                new_bytes,
+            }),
             Err(e) => {
                 discard_staged(&contents);
                 return Err(e);
@@ -7231,22 +7368,41 @@ fn stage_set(
 impl StagedSet {
     /// Commit the set: verify every live destination still equals its
     /// pre-image (refuse [`write_conflict`] with nothing landed), then rename
-    /// member order, receipt last. A rename failure restores every member
-    /// already renamed from its held pre-image (in-memory rollback — no
-    /// journal, ruling 2026-08-14); a crash mid-sequence is the stated set
+    /// member order, receipt last, each compared once more right before its
+    /// own rename — the renames before it fsync a directory each, time enough
+    /// for another writer's save. A conflict or a rename failure there
+    /// restores every member already renamed from its held pre-image
+    /// (in-memory rollback — no journal, ruling 2026-08-14), except one that
+    /// another writer has saved since; a crash mid-sequence is the stated set
     /// window (see [`apply_set`]).
-    fn commit(self) -> io::Result<()> {
+    ///
+    /// # Errors
+    /// [`write_conflict`] when a destination drifted, or the rename failure
+    /// with its restore outcome named.
+    pub fn commit(self) -> io::Result<()> {
+        self.commit_stepped(|_| {})
+    }
+
+    /// [`Self::commit`] with `before_step` called ahead of each step: step `i`
+    /// renames member `i`, the step after the last member renames the receipt.
+    /// The tests put another writer's save between two renames through it.
+    fn commit_stepped(self, mut before_step: impl FnMut(usize)) -> io::Result<()> {
         if let Err(conflict) = self.verify_pre_images() {
             self.discard();
             return Err(conflict);
         }
         for i in 0..self.contents.len() {
-            if let Err(e) = commit_rename(&self.contents[i].0) {
+            before_step(i);
+            let member = &self.contents[i];
+            if let Err(e) = member
+                .verify_pre_image()
+                .and_then(|()| commit_rename(&member.file))
+            {
                 let restore = self.restore_renamed(i);
                 self.discard();
                 return Err(rollback_error(
                     &e,
-                    &self.contents[i].0.dst,
+                    &member.file.dst,
                     "content rename",
                     &restore,
                 ));
@@ -7255,8 +7411,9 @@ impl StagedSet {
         // ┄┄ stated set window: a crash between here and the receipt rename
         // lands content-without-receipt for the whole set — §6.6 stays honest
         // (no resolvable anchor ⇒ the caller cannot mistake it for landed) ┄┄
+        before_step(self.contents.len());
         if let Some((staged, _)) = &self.receipt
-            && let Err(e) = commit_rename(staged)
+            && let Err(e) = self.verify_receipt().and_then(|()| commit_rename(staged))
         {
             let restore = self.restore_renamed(self.contents.len());
             self.discard();
@@ -7266,33 +7423,19 @@ impl StagedSet {
     }
 
     /// The pre-rename verify, whole set: every content destination must still
-    /// hold its validated pre-image (gone ⇒ conflict — read#2 saw a real
-    /// file), and the receipt destination its stage-time bytes. All checks run
-    /// BEFORE the first rename, so a refusal commits nothing.
+    /// hold its validated pre-image, and the receipt destination its
+    /// stage-time bytes. It runs BEFORE the first rename, so a refusal here
+    /// commits nothing.
     fn verify_pre_images(&self) -> io::Result<()> {
-        for (staged, expected) in &self.contents {
-            match expected {
-                StagedPreImage::Bytes(expected) => {
-                    let live = match fs::read(&staged.dst) {
-                        Ok(bytes) => bytes,
-                        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                            return Err(write_conflict(&staged.dst));
-                        }
-                        Err(e) => return Err(e),
-                    };
-                    if live != *expected {
-                        return Err(write_conflict(&staged.dst));
-                    }
-                }
-                // A birth's pre-image is absence: anything at the destination
-                // (file, dir, symlink) is a conflict — never a clobber.
-                StagedPreImage::Absent => {
-                    if fs::symlink_metadata(&staged.dst).is_ok() {
-                        return Err(write_conflict(&staged.dst));
-                    }
-                }
-            }
+        for member in &self.contents {
+            member.verify_pre_image()?;
         }
+        self.verify_receipt()
+    }
+
+    /// The receipt destination, when the set has one, still holds its
+    /// stage-time bytes (absent ⇒ empty).
+    fn verify_receipt(&self) -> io::Result<()> {
         if let Some((staged, expected)) = &self.receipt
             && read_or_empty(&staged.dst)? != *expected
         {
@@ -7303,32 +7446,26 @@ impl StagedSet {
 
     /// Restore the first `renamed` members to their held pre-images — stage
     /// the pre-image bytes and rename them back, the same atomic discipline.
-    /// Best-effort: a member whose restore itself fails is reported, never
-    /// silently left ambiguous.
+    /// Best-effort: a member whose restore itself fails, and one left to the
+    /// writer who saved it since, are reported, never silently ambiguous.
     fn restore_renamed(&self, renamed: usize) -> RestoreOutcome {
-        let mut restored = Vec::new();
-        let mut failed = Vec::new();
-        for (staged, pre_image) in self.contents.iter().take(renamed).rev() {
-            let outcome = match pre_image {
-                StagedPreImage::Bytes(bytes) => {
-                    stage_file(&staged.dst, bytes).and_then(|s| commit_rename(&s))
-                }
-                // A birth's pre-image is absence — restore is removal.
-                StagedPreImage::Absent => fs::remove_file(&staged.dst),
-            };
-            match outcome {
-                Ok(()) => restored.push(staged.dst.display().to_string()),
-                Err(e) => failed.push(format!("{} ({e})", staged.dst.display())),
+        let mut outcome = RestoreOutcome::default();
+        for member in self.contents[..renamed].iter().rev() {
+            let dst = member.file.dst.display().to_string();
+            match member.restore() {
+                Ok(true) => outcome.restored.push(dst),
+                Ok(false) => outcome.left.push(dst),
+                Err(e) => outcome.failed.push(format!("{dst} ({e})")),
             }
         }
-        RestoreOutcome { restored, failed }
+        outcome
     }
 
     /// Remove every staged temp still on disk (hygiene — no litter). Renamed
     /// temps are already gone; `remove_file` on them is a no-op error, ignored.
-    fn discard(&self) {
-        for (staged, _) in &self.contents {
-            let _ = fs::remove_file(&staged.tmp);
+    pub fn discard(&self) {
+        for member in &self.contents {
+            let _ = fs::remove_file(&member.file.tmp);
         }
         if let Some((staged, _)) = &self.receipt {
             let _ = fs::remove_file(&staged.tmp);
@@ -7337,46 +7474,64 @@ impl StagedSet {
 }
 
 /// What an in-memory rollback managed to undo, for the loud error.
+#[derive(Default)]
 struct RestoreOutcome {
     restored: Vec<String>,
+    /// Saved by another writer after this set renamed them, and left so.
+    left: Vec<String>,
     failed: Vec<String>,
 }
 
 /// The loud rollback error: names the rename that failed, what was restored,
-/// and — when a restore itself failed — exactly which files remain in their
-/// NEW state, so recovery is a statement, never a guess.
+/// what was left to another writer, and — when a restore itself failed —
+/// exactly which files remain in their NEW state, so recovery is a statement,
+/// never a guess. A [`write_conflict`] stays one ([`is_write_conflict`]) unless
+/// a restore failed: "re-read and retry" is not the way out of that.
 fn rollback_error(
     cause: &io::Error,
     dst: &Path,
     step: &str,
     restore: &RestoreOutcome,
 ) -> io::Error {
-    use std::fmt::Write as _;
-    let mut msg = format!(
-        "set commit failed at the {step} for `{}`: {cause}. ",
-        dst.display()
-    );
-    if restore.restored.is_empty() && restore.failed.is_empty() {
-        msg.push_str("No member had renamed yet — nothing landed.");
-    } else {
-        if !restore.restored.is_empty() {
-            let _ = write!(
-                msg,
-                "Rolled back to pre-images: {}. ",
-                restore.restored.join(", ")
-            );
-        }
-        if !restore.failed.is_empty() {
-            let _ = write!(
-                msg,
-                "ROLLBACK INCOMPLETE — these files hold the NEW bytes and their restore \
-                 failed: {}. Restore them from the receipt-less new state or re-run the \
-                 set once the cause clears.",
-                restore.failed.join(", ")
-            );
-        }
+    let mut undone = Vec::new();
+    if !restore.restored.is_empty() {
+        undone.push(format!(
+            "Rolled back to pre-images: {}.",
+            restore.restored.join(", ")
+        ));
     }
-    io::Error::new(cause.kind(), msg)
+    if !restore.left.is_empty() {
+        undone.push(format!(
+            "Left as another writer saved them after this set had renamed them, so they may \
+             hold this set's edit too: {}.",
+            restore.left.join(", ")
+        ));
+    }
+    if !restore.failed.is_empty() {
+        undone.push(format!(
+            "ROLLBACK INCOMPLETE — these files hold the NEW bytes and their restore \
+             failed: {}. Restore them from the receipt-less new state or re-run the \
+             set once the cause clears.",
+            restore.failed.join(", ")
+        ));
+    }
+    if undone.is_empty() {
+        undone.push("No member had renamed yet — nothing landed.".to_string());
+    }
+    let undone = undone.join(" ");
+    if is_write_conflict(cause) && restore.failed.is_empty() {
+        return io::Error::other(WriteConflict {
+            path: dst.to_path_buf(),
+            undone: Some(undone),
+        });
+    }
+    io::Error::new(
+        cause.kind(),
+        format!(
+            "set commit failed at the {step} for `{}`: {cause}. {undone}",
+            dst.display()
+        ),
+    )
 }
 
 /// Filesystem watcher: the DETECTION primitive — a §12
@@ -8231,6 +8386,181 @@ mod tests {
             fs::read(dir.path().join(receipt_rel())).unwrap(),
             RECEIPT_OLD.as_bytes(),
             "receipt file untouched"
+        );
+    }
+
+    const OUTSIDE: &str = "# Goals\n\nsaved by another writer\n";
+
+    /// Another writer saves a member after the set's first rename and before
+    /// that member's own: the save stands, the set refuses, and the member
+    /// already renamed is back at its pre-image.
+    #[test]
+    fn set_commit_keeps_a_save_made_between_its_renames() {
+        let (dir, root, rels) = set_workspace();
+        let owned = set_batches(&rels);
+        let members = set_members(&rels, &owned);
+        let second = dir.path().join(&rels[1]);
+
+        let result = stage_set(&root, &members, None)
+            .unwrap()
+            .commit_stepped(|step| {
+                if step == 1 {
+                    fs::write(&second, OUTSIDE).unwrap();
+                }
+            });
+
+        assert_eq!(
+            fs::read_to_string(&second).unwrap(),
+            OUTSIDE,
+            "the other writer's save stands"
+        );
+        let err = result.expect_err("a member that moved refuses the set");
+        assert!(is_write_conflict(&err), "typed write-conflict, got {err:?}");
+        for rel in [&rels[0], &rels[2]] {
+            assert_eq!(
+                fs::read_to_string(dir.path().join(rel)).unwrap(),
+                SET_S0,
+                "{} holds its pre-image",
+                rel.display()
+            );
+        }
+        for rel in &rels {
+            assert!(
+                !any_tmp_in(&dir.path().join(rel.parent().unwrap())),
+                "refusal leaves no staged litter"
+            );
+        }
+    }
+
+    /// Another writer creates a birth's path after the set's first rename: the
+    /// new file stands and the set refuses.
+    #[test]
+    fn set_commit_keeps_a_file_created_at_a_birth_between_its_renames() {
+        let (dir, root, rels) = set_workspace();
+        let owned = set_batches(&rels);
+        let mut members = set_members(&rels[..2], &owned[..2]);
+        let born = PathBuf::from("notes/d3/born.md");
+        members[1] = SetMember {
+            content_path: &born,
+            payload: SetPayload::Birth {
+                candidate: &owned[1].1,
+            },
+        };
+        let born_abs = dir.path().join(&born);
+
+        let result = stage_set(&root, &members, None)
+            .unwrap()
+            .commit_stepped(|step| {
+                if step == 1 {
+                    fs::write(&born_abs, OUTSIDE).unwrap();
+                }
+            });
+
+        assert_eq!(
+            fs::read_to_string(&born_abs).unwrap(),
+            OUTSIDE,
+            "the other writer's file stands"
+        );
+        let err = result.expect_err("an occupied birth refuses the set");
+        assert!(is_write_conflict(&err), "typed write-conflict, got {err:?}");
+        assert_eq!(
+            fs::read_to_string(dir.path().join(&rels[0])).unwrap(),
+            SET_S0,
+            "the edited member holds its pre-image"
+        );
+    }
+
+    /// Another writer appends to the receipt file while the members rename:
+    /// its line stands, the set refuses, every member is back.
+    #[test]
+    fn set_commit_keeps_a_receipt_line_appended_between_its_renames() {
+        let (dir, root, rels) = set_workspace();
+        let owned = set_batches(&rels);
+        let members = set_members(&rels, &owned);
+        let append = receipt_append();
+        let receipt = dir.path().join(receipt_rel());
+        let appended = format!("{RECEIPT_OLD}another writer's line\n");
+
+        let result = stage_set(&root, &members, Some((&receipt_rel(), &append)))
+            .unwrap()
+            .commit_stepped(|step| {
+                if step == rels.len() {
+                    fs::write(&receipt, &appended).unwrap();
+                }
+            });
+
+        assert_eq!(
+            fs::read_to_string(&receipt).unwrap(),
+            appended,
+            "the other writer's line stands"
+        );
+        let err = result.expect_err("a receipt file that moved refuses the set");
+        assert!(is_write_conflict(&err), "typed write-conflict, got {err:?}");
+        for rel in &rels {
+            assert_eq!(
+                fs::read_to_string(dir.path().join(rel)).unwrap(),
+                SET_S0,
+                "{} holds its pre-image",
+                rel.display()
+            );
+        }
+    }
+
+    /// Another writer saves two members the set has already renamed, an edit
+    /// and a birth, and a later rename then fails: the rollback writes over
+    /// neither save, restores the rest, and the error names both.
+    #[test]
+    fn set_rollback_keeps_a_save_made_on_a_renamed_member() {
+        let (dir, root, rels) = set_workspace();
+        let owned = set_batches(&rels);
+        let mut members = set_members(&rels, &owned);
+        let born = PathBuf::from("notes/d1/born.md");
+        members.insert(
+            0,
+            SetMember {
+                content_path: &born,
+                payload: SetPayload::Birth {
+                    candidate: &owned[0].1,
+                },
+            },
+        );
+        let staged = stage_set(&root, &members, None).unwrap();
+        let last_tmp = staged.contents[3].file.tmp.clone();
+        let saved = [dir.path().join(&born), dir.path().join(&rels[0])];
+
+        let err = staged
+            .commit_stepped(|step| {
+                if step == 3 {
+                    for path in &saved {
+                        fs::write(path, OUTSIDE).unwrap();
+                    }
+                    fs::remove_file(&last_tmp).unwrap();
+                }
+            })
+            .expect_err("the last rename has no temp to rename");
+
+        for path in &saved {
+            assert_eq!(
+                fs::read_to_string(path).ok().as_deref(),
+                Some(OUTSIDE),
+                "the save on {} stands",
+                path.display()
+            );
+        }
+        for rel in &rels[1..] {
+            assert_eq!(
+                fs::read_to_string(dir.path().join(rel)).unwrap(),
+                SET_S0,
+                "{} holds its pre-image",
+                rel.display()
+            );
+        }
+        let msg = err.to_string();
+        assert!(
+            msg.contains("Left as another writer saved them")
+                && msg.contains("born.md")
+                && msg.contains("f1.md"),
+            "the error names the files it left: {msg}"
         );
     }
 

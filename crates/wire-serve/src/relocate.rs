@@ -87,6 +87,10 @@ enum Step {
     Planned,
     /// Under the lock, the plan is current and nothing has landed.
     Landing,
+    /// Every rewrite has landed; OLD is about to be renamed.
+    Renaming,
+    /// OLD is at NEW; the read-back has not run.
+    Renamed,
 }
 
 /// [`relocate`], calling `at` at every [`Step`].
@@ -144,7 +148,8 @@ fn relocate_inner(
         let read_back = landed.read.census(
             &world.at,
             &plan,
-            &canvas_carriers(root, &world.cache.kept_listings().open(root))?,
+            &canvas_carriers(root, &world.cache.kept_listings().open(root))
+                .map_err(|e| ops.moved_but(&e))?,
         );
         census.stop();
         return Ok(RelocateOutcome {
@@ -248,16 +253,59 @@ impl Operands {
                 ),
             ));
         }
-        if std::fs::symlink_metadata(&self.new_abs).is_ok() {
-            return Err(bad_path(
+        match std::fs::symlink_metadata(&self.new_abs) {
+            Ok(_) => Err(bad_path(
                 &self.new,
                 format!(
                     "{} is occupied — the destination of a move must not exist. Nothing was moved.",
                     self.new
                 ),
-            ));
+            )),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => Err(bad_path(
+                &self.new,
+                format!(
+                    "{} lies below a file — only a directory can hold it. Nothing was moved.",
+                    self.new
+                ),
+            )),
+            Err(e) => Err(io_to_wire(&e)),
         }
-        Ok(())
+    }
+
+    /// NEW was free when the landing began and is not at the rename: a writer
+    /// outside the lock put something there, and it stays.
+    fn taken_while_landing(&self, rewritten: usize) -> Box<ErrorBody> {
+        bad_path(
+            &self.new,
+            if rewritten == 0 {
+                format!(
+                    "{} is occupied — it was taken while the move was landing. Nothing was moved.",
+                    self.new
+                )
+            } else {
+                format!(
+                    "{new} is occupied — it was taken while the move was landing. {old} is not \
+                     renamed, and {rewritten} file(s) that named it already name {new}. Move what \
+                     is at {new} away and run the same move again to finish it.",
+                    new = self.new,
+                    old = self.old
+                )
+            },
+        )
+    }
+
+    /// A failure after the rename: the move stands, and the caller must not run
+    /// it again.
+    fn moved_but(&self, e: &ErrorBody) -> Box<ErrorBody> {
+        let why = e.cause.as_deref().or(e.message.as_deref());
+        io_refusal(format!(
+            "{} was moved to {} and every reference is rewritten; only the check after the move \
+             failed ({}). Do not run the move again",
+            self.old,
+            self.new,
+            why.unwrap_or("no reason given")
+        ))
     }
 
     /// The path the corpus walk finds the moved file or directory at: NEW with
@@ -512,6 +560,11 @@ fn land(
         return Ok(None);
     }
     verify.stop();
+    // NEW's directory is made before the first page names NEW: a move that
+    // cannot have one has rewritten nothing.
+    if let Some(parent) = ops.new_abs.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| io_to_wire(&e))?;
+    }
     at(Step::Landing);
 
     let commit = timing::phase("move.commit");
@@ -534,20 +587,26 @@ fn land(
     }
 
     // The rename is the last act (`move.md` §9).
-    if let Some(parent) = ops.new_abs.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| io_to_wire(&e))?;
-    }
-    std::fs::rename(&ops.old_abs, &ops.new_abs).map_err(|e| io_to_wire(&e))?;
+    at(Step::Renaming);
+    fs::rename_new(&ops.old_abs, &ops.new_abs).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            ops.taken_while_landing(total)
+        } else {
+            io_to_wire(&e)
+        }
+    })?;
+    at(Step::Renamed);
     for dir in [ops.old_abs.parent(), ops.new_abs.parent()]
         .into_iter()
         .flatten()
     {
-        sync_dir(dir).map_err(|e| io_to_wire(&e))?;
+        sync_dir(dir).map_err(|e| ops.moved_but(&io_to_wire(&e)))?;
     }
     let landed = Landed {
         current,
-        read: ReadBack::take(root, ops, &world.at.docs, &rewritten)?,
-        on_disk: ops.count(&ops.new_abs)?,
+        read: ReadBack::take(root, ops, &world.at.docs, &rewritten)
+            .map_err(|e| ops.moved_but(&e))?,
+        on_disk: ops.count(&ops.new_abs).map_err(|e| ops.moved_but(&e))?,
     };
     commit.stop();
     Ok(Some(landed))
@@ -975,6 +1034,59 @@ mod tests {
         assert_eq!(read(&root, "b/two.md"), "[[c/old]] saved\n");
     }
 
+    /// A file an editor puts at NEW between the check and the rename is not
+    /// replaced; with it moved away, the same move finishes.
+    #[test]
+    fn a_file_put_at_new_under_the_landing_is_kept() {
+        for referrers in [0, 1] {
+            let (_tmp, root) = corpus(&[("a/old.md", "# Old\n"), ("b/other.md", "# Other\n")]);
+            if referrers == 1 {
+                write(&root, "b/ref.md", "[[a/old]]\n");
+            }
+            let err = relocate_inner(&root, &args("a/old.md", "c/old.md"), &mut |step| {
+                if step == Step::Renaming {
+                    std::fs::write(root.0.join("c/old.md"), "theirs\n").unwrap();
+                }
+            })
+            .unwrap_err();
+            assert_eq!(err.code, ErrorCode::BadPath);
+            let said = err.message.unwrap();
+            assert_eq!(said.contains("Nothing was moved"), referrers == 0, "{said}");
+            assert_eq!(read(&root, "c/old.md"), "theirs\n");
+            assert_eq!(read(&root, "a/old.md"), "# Old\n");
+
+            std::fs::rename(root.0.join("c/old.md"), root.0.join("theirs.md")).unwrap();
+            assert!(
+                relocate(&root, &args("a/old.md", "c/old.md"))
+                    .unwrap()
+                    .applied
+            );
+            assert_eq!(read(&root, "c/old.md"), "# Old\n");
+            if referrers == 1 {
+                assert_eq!(read(&root, "b/ref.md"), "[[c/old]]\n");
+            }
+        }
+    }
+
+    /// A failure after the rename says that OLD was moved, so nobody retries.
+    #[test]
+    fn a_failure_after_the_rename_says_old_was_moved() {
+        let (_tmp, root) = corpus(&[("a/old.md", "# Old\n"), ("b/ref.md", "[[a/old]]\n")]);
+        let err = relocate_inner(&root, &args("a/old.md", "c/old.md"), &mut |step| {
+            if step == Step::Renamed {
+                // Two domain configs refuse every read of the hash domain.
+                write(&root, "meridian/domain.md", "---\nversion: 2\n---\n");
+                write(&root, "mdfs_config.yaml", "version: 1\n");
+            }
+        })
+        .unwrap_err();
+        let said = err.cause.unwrap();
+        assert!(said.starts_with("a/old.md was moved to c/old.md"), "{said}");
+        assert!(said.contains("two domain configs"), "{said}");
+        assert_eq!(read(&root, "c/old.md"), "# Old\n");
+        assert_eq!(read(&root, "b/ref.md"), "[[c/old]]\n");
+    }
+
     /// A canvas that gains a link to OLD after the plan read the canvases, one
     /// already there or a new one, comes out of the move naming NEW.
     #[test]
@@ -1024,5 +1136,27 @@ mod tests {
         let (index, docs, _) = fs::build_corpus(referential_files(&root).unwrap());
         let canvases = canvas_carriers(&root, &fs::Listings::none()).unwrap();
         assert_eq!(census, planner::link_census(&index, &docs, &canvases));
+    }
+
+    /// NEW below a file, and NEW whose directory cannot be made: refused with
+    /// every referring page as it was.
+    #[test]
+    fn a_new_that_cannot_have_a_directory_rewrites_nothing() {
+        let (_tmp, root) = corpus(&[
+            ("a/old.md", "# Old\n"),
+            ("b/file.md", "# File\n"),
+            ("b/ref.md", "[[a/old]]\n"),
+        ]);
+        let err = relocate(&root, &args("a/old.md", "b/file.md/")).unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadPath);
+        assert!(err.message.unwrap().contains("lies below a file"));
+        assert_eq!(read(&root, "b/ref.md"), "[[a/old]]\n");
+
+        // A link to nothing: free by its `stat`, and no directory can be made
+        // through it.
+        std::os::unix::fs::symlink("nowhere", root.0.join("gone")).unwrap();
+        relocate(&root, &args("a/old.md", "gone/old.md")).unwrap_err();
+        assert_eq!(read(&root, "b/ref.md"), "[[a/old]]\n");
+        assert_eq!(read(&root, "a/old.md"), "# Old\n");
     }
 }

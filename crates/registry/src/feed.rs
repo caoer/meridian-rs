@@ -279,6 +279,8 @@ pub(crate) struct WorkspaceFeed {
     /// The next write carries `fetch_add + 1`; sightings max into
     /// [`FeedState::cookie_seen`].
     cookie_serial: AtomicU64,
+    /// [`FeedStats::unproven`].
+    unproven: AtomicU64,
     /// This feed's sentinel-name token ([`cookie_token`]): a sentinel whose
     /// name carries another token is no sighting of this feed.
     cookie_token: String,
@@ -418,10 +420,10 @@ impl FeedSync {
                             path.strip_prefix(root)
                                 .is_ok_and(|rel| s.rescan_directory(rel, path))
                         });
-                    if !folded {
+                    if folded {
+                        self.answer_parked(&s);
+                    } else {
                         self.overflowed(&mut s, event.info().unwrap_or("the watcher's stream"));
-                    } else if s.doubt.is_some() {
-                        self.cookie.notify_all();
                     }
                     return;
                 }
@@ -460,9 +462,7 @@ impl FeedSync {
                         hints,
                     );
                 }
-                if s.doubt.is_some() {
-                    self.cookie.notify_all();
-                }
+                self.answer_parked(&s);
             }
             Err(err) => {
                 // A watcher error is event loss until proven otherwise.
@@ -579,6 +579,14 @@ impl FeedSync {
         self.cookie_watch_lost.store(true, Ordering::Release);
         s.collapse_from(RescanCause::Overflow, source);
         self.cookie.notify_all();
+    }
+
+    /// Wake the parked barriers when the feed is in doubt: each then answers
+    /// `Unproven` instead of waiting for its own deadline.
+    fn answer_parked(&self, s: &FeedState) {
+        if s.doubt.is_some() {
+            self.cookie.notify_all();
+        }
     }
 
     /// The root watch is gone ([`Self::root_lost`]): collapse once as a
@@ -984,6 +992,9 @@ pub struct FeedStats {
     pub pending: usize,
     /// Whether the pending state is the all-dirty collapse.
     pub all_dirty: bool,
+    /// Barriers that answered [`CookieOutcome::Unproven`]: the caller took the
+    /// floor, or skipped its detect cycle.
+    pub unproven: u64,
     /// Full-tree `.base` walks paid (`base-projection.md` §7): each one a
     /// directory enumeration of the whole root.
     pub base_walks: u64,
@@ -1056,10 +1067,27 @@ pub(crate) enum CookieOutcome {
     Refused,
 }
 
+/// Verdict of [`WorkspaceFeed::cookie_probe`]: distinguishes a sighted cookie
+/// whose unwatched-directory look exceeded the caller's budget from an
+/// unproven stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProbeOutcome {
+    /// Cookie sighted and every unwatched directory looked at within budget.
+    Seen,
+    /// Cookie sighted (so watched-directory events ahead of it are delivered),
+    /// but the unwatched-directory look ran out of budget.
+    LookTimedOut,
+    /// Cookie was not sighted, doubt is open, or the workspace root is
+    /// unwatched.
+    Unproven,
+}
+
 /// Result of one [`WorkspaceFeed::barrier_attempt`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BarrierAttempt {
     Seen,
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    LookTimedOut,
     /// Waiting for the sighting (or Linux cookie re-arm IPC) exhausted this
     /// attempt's deadline without standing doubt, root loss, or another loss.
     TimedOut,
@@ -1163,6 +1191,7 @@ impl WorkspaceFeed {
             unwatched: unwatched::Looks::default(),
             sync,
             cookie_serial: AtomicU64::new(0),
+            unproven: AtomicU64::new(0),
             cookie_token: token,
             helper: std::sync::OnceLock::new(),
             take_mark: workspace.join(COOKIE_DIR).join(TAKE_MARK),
@@ -1365,8 +1394,22 @@ impl WorkspaceFeed {
     /// standing doubt or holdoff still answers `Unproven` at once. Collapsing
     /// here would send every write door to the floor for the holdoff's width
     /// whenever a probe's short budget lost a race with delivery.
+    #[cfg(test)]
     pub(crate) fn cookie_probe(&self, workspace: &Path, timeout: Duration) -> CookieOutcome {
-        self.barrier(workspace, Path::new(COOKIE_DIR), timeout, false)
+        self.counted(
+            self.barrier(workspace, Path::new(COOKIE_DIR), timeout, false)
+                .0,
+        )
+    }
+
+    /// Like [`Self::cookie_barrier`] without doubt on timeout, preserving
+    /// [`ProbeOutcome::LookTimedOut`] when the kernel cookie returned and only
+    /// the unwatched-directory look ran out of budget.
+    pub(crate) fn cookie_probe_outcome(&self, workspace: &Path, timeout: Duration) -> ProbeOutcome {
+        self.counted_probe(
+            self.barrier(workspace, Path::new(COOKIE_DIR), timeout, false)
+                .1,
+        )
     }
 
     /// The barrier with its sentinels under an explicit directory — the
@@ -1381,7 +1424,23 @@ impl WorkspaceFeed {
         dir: &Path,
         timeout: Duration,
     ) -> CookieOutcome {
-        self.barrier(workspace, dir, timeout, true)
+        self.counted(self.barrier(workspace, dir, timeout, true).0)
+    }
+
+    /// Count an `Unproven` answer ([`FeedStats::unproven`]).
+    fn counted(&self, outcome: CookieOutcome) -> CookieOutcome {
+        if outcome == CookieOutcome::Unproven {
+            self.unproven.fetch_add(1, Ordering::Relaxed);
+        }
+        outcome
+    }
+
+    /// Count an unproven or timed-out probe answer ([`FeedStats::unproven`]).
+    fn counted_probe(&self, outcome: ProbeOutcome) -> ProbeOutcome {
+        if matches!(outcome, ProbeOutcome::Unproven | ProbeOutcome::LookTimedOut) {
+            self.unproven.fetch_add(1, Ordering::Relaxed);
+        }
+        outcome
     }
 
     /// Pre-attempt gate shared by attempt 1 and the single retry: returns
@@ -1434,12 +1493,12 @@ impl WorkspaceFeed {
         dir: &Path,
         timeout: Duration,
         doubt_on_timeout: bool,
-    ) -> CookieOutcome {
+    ) -> (CookieOutcome, ProbeOutcome) {
         if member_candidate(dir) || hideable_prefix(dir) {
-            return CookieOutcome::Refused;
+            return (CookieOutcome::Refused, ProbeOutcome::Unproven);
         }
         let Some(losses) = self.barrier_entry_losses() else {
-            return CookieOutcome::Unproven;
+            return (CookieOutcome::Unproven, ProbeOutcome::Unproven);
         };
         let start = Instant::now();
         let deadline = start + timeout;
@@ -1449,7 +1508,15 @@ impl WorkspaceFeed {
         } else {
             deadline
         };
-        let outcome = match self.barrier_attempt(workspace, dir, losses, first_deadline) {
+        let mut vouch_serial = None;
+        let outcome = match self.barrier_attempt(
+            workspace,
+            dir,
+            losses,
+            (first_deadline, deadline),
+            &mut vouch_serial,
+            doubt_on_timeout && !retry_allowed,
+        ) {
             BarrierAttempt::TimedOut if retry_allowed => {
                 if self
                     .barrier_entry_losses()
@@ -1459,45 +1526,100 @@ impl WorkspaceFeed {
                 } else if Instant::now() >= deadline {
                     BarrierAttempt::TimedOut
                 } else {
-                    self.barrier_attempt(workspace, dir, losses, deadline)
+                    self.barrier_attempt(
+                        workspace,
+                        dir,
+                        losses,
+                        (deadline, deadline),
+                        &mut vouch_serial,
+                        doubt_on_timeout,
+                    )
                 }
             }
             other => other,
         };
         match outcome {
-            BarrierAttempt::Seen => CookieOutcome::Seen,
-            BarrierAttempt::Unproven => CookieOutcome::Unproven,
-            BarrierAttempt::TimedOut => {
-                if doubt_on_timeout {
-                    let mut s = self
-                        .sync
-                        .state
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    #[cfg(any(target_os = "linux", target_os = "android"))]
-                    let root_lost = self.sync.root_lost.load(Ordering::Acquire);
-                    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-                    let root_lost = false;
-                    if s.doubt.is_none() && !root_lost && s.losses == losses {
-                        s.collapse(RescanCause::CookieTimeout);
-                        s.cookie_timeout_at = Some(Instant::now());
-                    }
-                }
-                CookieOutcome::Unproven
+            BarrierAttempt::Seen => (CookieOutcome::Seen, ProbeOutcome::Seen),
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            BarrierAttempt::LookTimedOut => (CookieOutcome::Unproven, ProbeOutcome::LookTimedOut),
+            BarrierAttempt::Unproven => (CookieOutcome::Unproven, ProbeOutcome::Unproven),
+            BarrierAttempt::TimedOut if doubt_on_timeout => {
+                self.finish_barrier_timeout(workspace, dir, losses, vouch_serial, deadline)
             }
+            BarrierAttempt::TimedOut => (CookieOutcome::Unproven, ProbeOutcome::Unproven),
         }
     }
 
-    /// Execute one barrier attempt bounded by `deadline`, without collapsing
-    /// `CookieTimeout` on timeout (the caller decides whether to retry or
-    /// collapse).
+    /// Finalize a barrier timeout that exited outside `await_sighting` (e.g.
+    /// Linux cookie re-arm IPC `TimedOut`, or deadline elapsed between
+    /// attempts): re-check `cookie_seen` under the lock before collapsing and
+    /// waking parked barriers.
+    fn finish_barrier_timeout(
+        &self,
+        workspace: &Path,
+        dir: &Path,
+        losses: u64,
+        vouch_serial: Option<u64>,
+        deadline: Instant,
+    ) -> (CookieOutcome, ProbeOutcome) {
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let _ = (workspace, dir, deadline);
+        let mut s = self
+            .sync
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let root_lost = self.sync.root_lost.load(Ordering::Acquire);
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let root_lost = false;
+        if s.doubt.is_none() && !root_lost && s.losses == losses {
+            if vouch_serial.is_some_and(|need| s.cookie_seen >= need) {
+                s.cookie_timeout_at = None;
+                drop(s);
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                {
+                    let sentinel = workspace.join(dir);
+                    return match self.look_at_unwatched(workspace, &sentinel, deadline) {
+                        ProbeOutcome::Seen => (CookieOutcome::Seen, ProbeOutcome::Seen),
+                        ProbeOutcome::LookTimedOut => {
+                            (CookieOutcome::Unproven, ProbeOutcome::LookTimedOut)
+                        }
+                        ProbeOutcome::Unproven => (CookieOutcome::Unproven, ProbeOutcome::Unproven),
+                    };
+                }
+                #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                return (CookieOutcome::Seen, ProbeOutcome::Seen);
+            }
+            s.collapse(RescanCause::CookieTimeout);
+            s.cookie_timeout_at = Some(Instant::now());
+            self.sync.answer_parked(&s);
+        }
+        (CookieOutcome::Unproven, ProbeOutcome::Unproven)
+    }
+
+    /// Execute one barrier attempt bounded by `deadlines.0` (with `deadlines.1`
+    /// as the full barrier deadline for `look_at_unwatched`).
+    ///
+    /// `vouch_serial` holds the first sentinel/fence serial emitted by this
+    /// barrier: a retry accepts `cookie_seen >=` that first serial (both were
+    /// emitted after the barrier began and `losses` is unchanged, §6.7), so a
+    /// lagging watcher that delivers the first sentinel during attempt 2 still
+    /// answers `Seen`. When `collapse_on_timeout` is `true`, an expiry inside
+    /// `await_sighting` collapses `CookieTimeout`, sets holdoff, and wakes
+    /// parked barriers under the same `sync.state` lock hold.
     fn barrier_attempt(
         &self,
         workspace: &Path,
         dir: &Path,
         losses: u64,
-        deadline: Instant,
+        deadlines: (Instant, Instant),
+        vouch_serial: &mut Option<u64>,
+        collapse_on_timeout: bool,
     ) -> BarrierAttempt {
+        let (attempt_deadline, full_deadline) = deadlines;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let _ = full_deadline;
         let serial = self.cookie_serial.fetch_add(1, Ordering::Relaxed) + 1;
         // On the helper source the barrier is the helper's fence, and no
         // sentinel is written (`docs/fsevents-helper.md` §4). A source that
@@ -1506,8 +1628,10 @@ impl WorkspaceFeed {
             if !link.ask(serial) {
                 return BarrierAttempt::Unproven;
             }
+            let target = *vouch_serial.get_or_insert(serial);
             let waiting = timing::op::phase("cookie.wait");
-            let outcome = self.await_sighting(serial, losses, deadline);
+            let outcome =
+                self.await_sighting(target, losses, attempt_deadline, collapse_on_timeout);
             waiting.stop();
             return outcome;
         }
@@ -1522,7 +1646,8 @@ impl WorkspaceFeed {
         let written: Result<(), BarrierAttempt> = (|| {
             let created = cookie_dir_ready(&dir).map_err(|_| BarrierAttempt::Unproven)?;
             #[cfg(any(target_os = "linux", target_os = "android"))]
-            if let Err(err) = self.ensure_cookie_watch(&dir, created, gen_before, deadline) {
+            if let Err(err) = self.ensure_cookie_watch(&dir, created, gen_before, attempt_deadline)
+            {
                 return Err(if is_timeout_err(&err) {
                     BarrierAttempt::TimedOut
                 } else {
@@ -1537,20 +1662,24 @@ impl WorkspaceFeed {
             let _ = std::fs::remove_file(&sentinel);
             return stop;
         }
+        let target = *vouch_serial.get_or_insert(serial);
         #[cfg(test)]
         self.cookie_written.fetch_max(serial, Ordering::Relaxed);
         // The slow-op ledger's `cookie.wait` (run-plane § The slow-op line):
         // the wait for the watcher to deliver the sentinel, the bounded one
         // a stalled stream spends in full.
         let waiting = timing::op::phase("cookie.wait");
-        let outcome = self.await_sighting(serial, losses, deadline);
+        let outcome = self.await_sighting(target, losses, attempt_deadline, collapse_on_timeout);
         waiting.stop();
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let outcome = match outcome {
-            BarrierAttempt::Seen => match self.look_at_unwatched(workspace, &sentinel) {
-                CookieOutcome::Seen => BarrierAttempt::Seen,
-                CookieOutcome::Unproven | CookieOutcome::Refused => BarrierAttempt::Unproven,
-            },
+            BarrierAttempt::Seen => {
+                match self.look_at_unwatched(workspace, &sentinel, full_deadline) {
+                    ProbeOutcome::Seen => BarrierAttempt::Seen,
+                    ProbeOutcome::LookTimedOut => BarrierAttempt::LookTimedOut,
+                    ProbeOutcome::Unproven => BarrierAttempt::Unproven,
+                }
+            }
             other => other,
         };
         // The sighting reads the path, never the bytes, so removing the
@@ -1647,7 +1776,13 @@ impl WorkspaceFeed {
 
     /// Wait (bounded) until a sighting vouches `serial` ([`Self::barrier`]),
     /// or a loss since the barrier read `losses` says none may come.
-    fn await_sighting(&self, serial: u64, losses: u64, deadline: Instant) -> BarrierAttempt {
+    fn await_sighting(
+        &self,
+        serial: u64,
+        losses: u64,
+        deadline: Instant,
+        collapse_on_timeout: bool,
+    ) -> BarrierAttempt {
         let mut s = self
             .sync
             .state
@@ -1671,6 +1806,11 @@ impl WorkspaceFeed {
                 return BarrierAttempt::Unproven;
             }
             let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                if collapse_on_timeout {
+                    s.collapse(RescanCause::CookieTimeout);
+                    s.cookie_timeout_at = Some(Instant::now());
+                    self.sync.answer_parked(&s);
+                }
                 return BarrierAttempt::TimedOut;
             };
             s = self
@@ -1695,6 +1835,7 @@ impl WorkspaceFeed {
         for path in paths {
             s.insert(path);
         }
+        self.sync.answer_parked(&s);
     }
 
     /// The suspicious-only trigger door (pre-merge ruling 3): mark a rescan
@@ -1707,12 +1848,26 @@ impl WorkspaceFeed {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         s.collapse(cause);
+        self.sync.answer_parked(&s);
     }
 
     /// Off inotify no directory is unwatched.
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     #[allow(clippy::unused_self)]
     pub(crate) const fn enter_unlisted(&self, _memo: &mut fs::DomainCache) {}
+
+    /// Whether a background detect cycle should probe unwatched directories
+    /// instead of treating the workspace as quiet on `vouched_quiet_under`.
+    pub(crate) fn unwatched_probe_due(&self) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            self.unwatched_probe_due_inotify()
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            false
+        }
+    }
 
     /// Take whatever is pending, leaving the set clean.
     ///
@@ -1838,6 +1993,7 @@ impl WorkspaceFeed {
             applied: s.applied,
             pending: s.dirty.len() + s.removed_prefixes.len(),
             all_dirty: s.doubt.is_some(),
+            unproven: self.unproven.load(Ordering::Relaxed),
             base_walks: s.base.walks,
             base_patches: s.base.patches,
             exclusion_walks: s.exclusion.walks,
@@ -4556,6 +4712,43 @@ mod tests {
         }
     }
 
+    /// Merkle-spec §6.4: a collapse no event brought, here the backstop's and
+    /// another barrier's own timeout, answers a parked barrier at once.
+    #[test]
+    fn a_collapse_no_event_brought_answers_a_waiting_barrier() {
+        let watched = tempfile::tempdir().unwrap();
+        let root = watched.path().canonicalize().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let elsewhere = elsewhere.path().canonicalize().unwrap();
+        let collapses: [fn(&WorkspaceFeed, &Path); 2] = [
+            |feed, _| feed.rescan(RescanCause::VouchFailure),
+            |feed, elsewhere| {
+                let outcome = feed.cookie_barrier(elsewhere, Duration::from_millis(50));
+                assert_eq!(outcome, CookieOutcome::Unproven);
+            },
+        ];
+        for collapse in collapses {
+            let feed = WorkspaceFeed::start(&root, fs::stable::FeedGen::default()).unwrap();
+            std::thread::scope(|scope| {
+                // The sentinel lands outside the watched root: its event never comes.
+                let waiting = scope.spawn(|| {
+                    let asked = Instant::now();
+                    let outcome = feed.cookie_barrier(&elsewhere, Duration::from_secs(20));
+                    (outcome, asked.elapsed())
+                });
+                while feed.cookie_written() == 0 && !waiting.is_finished() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                // Parked by now, or not yet and then answered without a wake.
+                std::thread::sleep(Duration::from_millis(100));
+                collapse(&feed, &elsewhere);
+                let (outcome, waited) = waiting.join().unwrap();
+                assert_eq!(outcome, CookieOutcome::Unproven);
+                assert!(waited < Duration::from_secs(10), "waited {waited:?}");
+            });
+        }
+    }
+
     /// Merkle-spec §6.4: a loss answers a waiting barrier even when another
     /// caller takes the doubt before the woken barrier gets the lock. One
     /// lock hold stands for that taker.
@@ -5352,8 +5545,8 @@ mod tests {
             // Deliver ONLY sentinel 1; sentinel 2 is never delivered.
             let prefix = format!("{}-", feed.cookie_token);
             let sentinel_1 = root.join(COOKIE_DIR).join(format!("{prefix}1"));
-            let event = notify::Event::new(EventKind::Create(CreateKind::File))
-                .add_path(sentinel_1);
+            let event =
+                notify::Event::new(EventKind::Create(CreateKind::File)).add_path(sentinel_1);
             feed.sync.handle_notify_event(&root, &prefix, Ok(event));
             assert_eq!(
                 waiting.join().unwrap(),
@@ -6326,9 +6519,8 @@ mod tests {
         let ring = crate::ring::WorkspaceRing::new(&ws);
         let (guard, _) = ring.prime(&ws, &reg).unwrap();
         let cache = reg.domain_cache(&ws.0);
-        let plane = crate::ring::DoorPlane::new(&reg, &ws, &ring, &cache)
-            .prepare_guards(Some(&guard), &[], None)
-            .unwrap();
+        let plane = crate::ring::DoorPlane::new(&reg, &ws, &ring, &cache);
+        wire_serve::write::DoorFeed::refresh(&plane, Some(&guard), &[]).unwrap();
         let sweeps_before = cache.lock().unwrap().sweeps();
 
         // The collapse lands after a take, before a sweep snapshots losses.
@@ -6375,9 +6567,8 @@ mod tests {
         let ring = crate::ring::WorkspaceRing::new(&ws);
         let (guard, _) = ring.prime(&ws, &reg).unwrap();
         let cache = reg.domain_cache(&ws.0);
-        let plane = crate::ring::DoorPlane::new(&reg, &ws, &ring, &cache)
-            .prepare_guards(Some(&guard), &[], None)
-            .unwrap();
+        let plane = crate::ring::DoorPlane::new(&reg, &ws, &ring, &cache);
+        wire_serve::write::DoorFeed::refresh(&plane, Some(&guard), &[]).unwrap();
 
         reg.live_feed(&ws.0).unwrap().rescan(RescanCause::Overflow);
         cache.lock().unwrap().root(&ws).unwrap();
