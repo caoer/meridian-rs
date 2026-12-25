@@ -11,7 +11,7 @@
 use std::path::{Path, PathBuf};
 
 use std::collections::BTreeMap;
-use wire::{Edit, EditShape, ErrorBody, ErrorCode, HpathSeg, Path as WPath, SecRef};
+use wire::{Edit, EditShape, ErrorBody, ErrorCode, HpathSeg, Path as WPath, PlanEdit, SecRef};
 use wire_serve::guard::{Origin, Premise, PremiseValue};
 use wire_serve::write::{SpliceArgs, SpliceOutcome, scope_token, splice};
 
@@ -491,4 +491,69 @@ fn a_truncated_token_refuses_as_bad_input() {
         message.contains("\"b3c:7affb769\""),
         "the raw spelling is quoted: {message}"
     );
+}
+
+// ── A target outside the hash domain ────────────────────────────────────────
+
+/// A `replace_section` planned on an old read, with no rev of its own.
+fn stale_replace(path: &str, premises: Vec<Premise>) -> SpliceArgs {
+    SpliceArgs {
+        path: WPath(path.into()),
+        edits: Vec::new(),
+        plan_edits: vec![PlanEdit::ReplaceSection {
+            hpath: vec![seg("Target")],
+            body: "planned on the old read.\n".into(),
+            rev: None,
+        }],
+        ..args(premises)
+    }
+}
+
+/// No fold moves with a file outside the hash domain, so no tree premise
+/// notices a commit made since the read: only the section's own rev does.
+#[test]
+fn a_tree_premise_never_stands_in_for_the_rev_of_an_unhashed_file() {
+    for path in [".notes/page.md", "drafts/page.md"] {
+        let (_dir, root) = ws();
+        std::fs::create_dir_all(root.0.join("meridian")).expect("mkdir");
+        std::fs::write(
+            root.0.join("meridian/domain.md"),
+            "---\nversion: 1\nignore:\n  - \"drafts/\"\n---\n",
+        )
+        .expect("domain");
+        let file = root.0.join(path);
+        std::fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&file, DOC).expect("seed");
+
+        let world = scope_token(&root, None, None).expect("mint").expect("root");
+        let folder = Path::new(path).parent().expect("folder").to_path_buf();
+        // Another writer commits after the read.
+        let theirs = "# Target\n\nanother writer's line.\n";
+        std::fs::write(&file, theirs).expect("their commit");
+
+        for (scope, value) in [
+            (None, PremiseValue::Token(world)),
+            (Some(folder), PremiseValue::Absent),
+            (Some(PathBuf::from(path)), PremiseValue::Absent),
+        ] {
+            let premise = Premise { scope, value };
+            let result = run(&root, &stale_replace(path, vec![premise.clone()]));
+            assert_eq!(
+                std::fs::read_to_string(&file).expect("read back"),
+                theirs,
+                "{path} under {premise:?}: the other writer's commit survives"
+            );
+            let err = result.expect_err("no rev covers this target");
+            assert_eq!(err.code, ErrorCode::GuardRequired, "{path}: {err:?}");
+            let message = err.message.expect("teaching");
+            assert!(message.contains("outside the hash domain"), "{message}");
+        }
+
+        // `force` still reaches it, and names what it bypassed.
+        let forced = SpliceArgs {
+            force: true,
+            ..stale_replace(path, Vec::new())
+        };
+        assert!(run(&root, &forced).expect("forced").committed.is_some());
+    }
 }
