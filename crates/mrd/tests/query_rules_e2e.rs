@@ -297,7 +297,7 @@ fn beside_a_staged_interval_the_armed_plane_names_the_worktree() {
 }
 
 fn git(dir: &std::path::Path, args: &[&str]) {
-    let status = std::process::Command::new("git")
+    let status = Command::new("git")
         .arg("-C")
         .arg(dir)
         .args(args)

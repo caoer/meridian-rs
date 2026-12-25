@@ -703,7 +703,7 @@ fn a_staged_deletion_is_reported_as_a_removal_with_the_file_still_on_disk() {
 fn a_moved_nested_repository_does_not_refuse_the_divergence() {
     let dir = empty_repo();
     let nested = dir.path().join("nested");
-    std::fs::create_dir(&nested).expect("mkdir");
+    fs::create_dir(&nested).expect("mkdir");
     git_in(&nested, &["init", "-q"]);
     git_in(&nested, &["config", "user.name", "s5 fixture"]);
     git_in(&nested, &["config", "user.email", "s5@fixture.invalid"]);
