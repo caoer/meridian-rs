@@ -225,7 +225,8 @@ fn a_non_repository_root_degrades_honestly_and_mints_no_sha() {
 /// **Gate — the reachable set is computed ONCE per check, never per blob.**
 /// The handle runs a shim that logs every argv before exec'ing the real git, so
 /// this counts actual invocations: classifying three blobs spends exactly one
-/// `rev-list` and one `cat-file`.
+/// object walk (`rev-list --objects`) and one `cat-file`. A walk is preceded by
+/// one listing of its commits, which is where a long one is cut.
 ///
 /// The shim is the checked-in `tests/fixtures/git-shim.sh`, never a file this
 /// process writes: writing an executable and exec'ing it moments later races
@@ -271,7 +272,8 @@ fn one_rev_list_and_one_cat_file_per_check_not_per_blob() {
 
     let argv = fs::read_to_string(&log).expect("shim log");
     let count = |needle: &str| argv.lines().filter(|l| l.contains(needle)).count();
-    assert_eq!(count("rev-list"), 1, "ONE rev-list per check:\n{argv}");
+    assert_eq!(count("--objects"), 1, "ONE object walk per check:\n{argv}");
+    assert_eq!(count("rev-list"), 2, "and ONE commit listing:\n{argv}");
     assert_eq!(count("cat-file"), 1, "ONE cat-file per check:\n{argv}");
 
     // Unchanged refs: the next check reads the cached set and walks nothing.
@@ -279,7 +281,7 @@ fn one_rev_list_and_one_cat_file_per_check_not_per_blob() {
     let argv = fs::read_to_string(&log).expect("shim log");
     assert_eq!(
         argv.lines().filter(|l| l.contains("rev-list")).count(),
-        1,
+        2,
         "unchanged refs walk no history:\n{argv}"
     );
 }
