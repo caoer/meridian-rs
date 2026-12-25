@@ -12,7 +12,7 @@
 use std::io;
 
 use crate::domain::Domain;
-use crate::{DomainFiles, WorkspaceRoot};
+use crate::{DomainFiles, Listings, WorkspaceRoot};
 
 /// Every `.canvas` file of the workspace as `(workspace-relative path, raw
 /// bytes)`, path byte order — the shape the move door's planner consumes.
@@ -34,7 +34,20 @@ pub fn canvas_files(root: &WorkspaceRoot) -> io::Result<DomainFiles> {
 /// # Errors
 /// As [`canvas_files`].
 pub fn canvas_files_under(root: &WorkspaceRoot, domain: &Domain) -> io::Result<DomainFiles> {
-    let rels = crate::walk_extension(root, domain, "canvas", &crate::Listings::none()).rels;
+    canvas_files_from(root, domain, &Listings::none())
+}
+
+/// [`canvas_files_under`], listing only the directories that moved since
+/// `kept`. Every canvas is read either way.
+///
+/// # Errors
+/// As [`canvas_files`].
+pub fn canvas_files_from(
+    root: &WorkspaceRoot,
+    domain: &Domain,
+    kept: &Listings,
+) -> io::Result<DomainFiles> {
+    let rels = crate::walk_extension(root, domain, "canvas", kept).rels;
 
     let mut out = DomainFiles::with_capacity(rels.len());
     for rel in rels {

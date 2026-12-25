@@ -513,6 +513,36 @@ pub fn hash_domain(root: &WorkspaceRoot, domain: &domain::Domain) -> io::Result<
     Ok(out)
 }
 
+/// [`hash_domain`]'s answer for the one file or directory at `rel`: the
+/// members at or under it, sorted. Empty when nothing is there or the domain
+/// excludes it.
+///
+/// # Errors
+/// I/O failure probing `rel` or traversing it.
+pub fn hash_domain_under(
+    root: &WorkspaceRoot,
+    domain: &domain::Domain,
+    rel: &Path,
+) -> io::Result<Vec<PathBuf>> {
+    let abs = root.0.join(rel);
+    let kind = match fs::symlink_metadata(&abs) {
+        Ok(meta) => meta.file_type(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut out = Vec::new();
+    if kind.is_dir() {
+        walk_domain_dir(&abs, rel, domain, &mut out, None)?;
+        // The walk prunes from `rel` down; a rule on an ancestor is the
+        // member's own answer.
+        out.retain(|member| domain.contains(member));
+        out.sort();
+    } else if kind.is_file() && domain.contains(rel) {
+        out.push(rel.to_path_buf());
+    }
+    Ok(out)
+}
+
 /// [`DomainCache::backstop_snapshot`]'s answer: the observed scope, an `O(1)`
 /// persistent snapshot of every recorded leaf, and the calibration used by
 /// [`backstop_movers`] to evaluate trust unlocked.
