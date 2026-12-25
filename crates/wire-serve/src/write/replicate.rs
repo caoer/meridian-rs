@@ -226,6 +226,13 @@ pub fn replicate(
     no_symlink_in_path(root, &args.path)?;
     refuse_armed_page(root, &args.path)?;
     let root_before = settled_root(root, seq, &door, [&args.path])?;
+    if matches!(staged, Staged::Birth(_)) {
+        // Prune stale move journals under write.lock BEFORE door.hold and
+        // BEFORE fs::create_file (which creates parent dirs), so recreating an
+        // externally deleted OLD dir cannot inherit a stale journal and daemon
+        // readers are not held (`move.md` §9).
+        crate::relocate::prune_stale_move_journals(root);
+    }
     let guards = Guards {
         if_root: None,
         premises: &[],
@@ -406,6 +413,13 @@ pub fn replicate_batch(
     }
     refuse_armed_pages(root, &path_refs)?;
     let root_before = settled_root(root, seq, &door, path_refs.iter().copied())?;
+    if staged_slots.iter().any(|s| matches!(s, Staged::Birth(_))) {
+        // Prune stale move journals under write.lock BEFORE door.hold and
+        // BEFORE fs::stage_create (which runs create_dir_all(parent)), so
+        // recreating an externally deleted OLD dir cannot inherit a stale
+        // journal and daemon readers are not held (`move.md` §9).
+        crate::relocate::prune_stale_move_journals(root);
+    }
     let guards = Guards {
         if_root: None,
         premises: &[],

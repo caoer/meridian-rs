@@ -2040,6 +2040,12 @@ fn splice_commit_only_lock(
                         verdict_to_wire(&v, &effective_edits, &doc, &args.path)
                     }
                 })?;
+                if before_receipt.is_none() {
+                    // Prune stale move journals under write.lock BEFORE
+                    // attach_receipt_expected (which runs create_dir_all) and
+                    // BEFORE door.hold (`move.md` §9).
+                    crate::relocate::prune_stale_move_journals(root);
+                }
                 let expected_receipt = before_receipt
                     .as_ref()
                     .map_or(&[][..], |d| d.raw.as_bytes());
@@ -2054,6 +2060,14 @@ fn splice_commit_only_lock(
             })(),
             _ => Ok(None),
         };
+
+        if !args.dry && !mw.births.is_empty() {
+            // Prune stale move journals under write.lock BEFORE door.hold and
+            // BEFORE fs::stage_create (which runs create_dir_all(parent)) so
+            // recreating an externally deleted OLD dir cannot inherit a stale
+            // recovery journal and daemon readers are not held (`move.md` §9).
+            crate::relocate::prune_stale_move_journals(root);
+        }
 
         // Declare before `memo` so even on an early error after rename, `memo`
         // drops first (releasing `Mutex<DomainCache>`) and `pending_syncs`
@@ -3993,11 +4007,20 @@ fn receipt_set_input(
     };
     let line = receipt::render_set_line(&facts);
     let receipt_abs = root.0.join(&addr.path.0);
+    let mut receipt_absent = false;
     let receipt_len = match fs::read_regular_nonblock(&receipt_abs) {
         Ok(bytes) => bytes.len(),
-        Err(e) if e.kind() == ErrorKind::NotFound => 0,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            receipt_absent = true;
+            0
+        }
         Err(e) => return Err(io_err(e)),
     };
+    if receipt_absent {
+        // Prune stale move journals under write.lock BEFORE create_dir_all
+        // recreates any externally deleted OLD directory (`move.md` §9).
+        crate::relocate::prune_stale_move_journals(root);
+    }
     if let Some(parent) = receipt_abs.parent() {
         std::fs::create_dir_all(parent).map_err(io_err)?;
     }
@@ -4223,6 +4246,18 @@ fn commit_set<'s>(
     #[cfg(test)]
     if req.receipt.is_some() {
         run_before_stage_receipt();
+    }
+    if req
+        .entries
+        .iter()
+        .any(|e| matches!(e, CommitSetEntry::Birth { .. }))
+        || (req.receipt.is_some() && before_receipt.is_none())
+    {
+        // Prune stale move journals under write.lock BEFORE stage_set_expected
+        // (which runs create_dir_all(parent)) and BEFORE admission.hold so
+        // recreating an externally deleted OLD dir cannot inherit a stale
+        // recovery journal (`move.md` §9). O(1) stat no-op when absent.
+        crate::relocate::prune_stale_move_journals(root);
     }
     let expected_receipt = before_receipt
         .as_ref()
@@ -4775,6 +4810,13 @@ pub fn create_until(
         let flock = acquire_write_lock(root)?;
         let root_before = settled_root(root, seq, &door, [&args.path])?;
         world_guard(args.if_root.as_ref(), &root_before)?;
+        if !args.dry {
+            // Prune abandoned move journals under write.lock BEFORE door.hold
+            // and BEFORE fs::create_file (which creates parent dirs), so
+            // recreating an externally deleted OLD dir cannot inherit a stale
+            // recovery journal and daemon readers are not held (`move.md` §9).
+            crate::relocate::prune_stale_move_journals(root);
+        }
         let pending_syncs;
         let mut memo = door.hold(root, guards, &[&args.path])?;
 
@@ -4837,11 +4879,6 @@ pub fn create_until(
                 self_set,
             });
         }
-
-        // Prune abandoned move journals whose OLD vanished before this birth
-        // lands, so recreating an externally deleted OLD cannot inherit a stale
-        // recovery journal (`move.md` §9). O(1) stat no-op when absent.
-        crate::relocate::prune_stale_move_journals(root);
 
         // The if_absent CAS lives at the disk edge: an occupied path is
         // `AlreadyExists`, mapped to `cas_mismatch{expected:absent,
@@ -10352,14 +10389,28 @@ fn receipt_input_with_len(
     };
     let line = receipt::render_line(&facts);
     let receipt_abs = root.0.join(&addr.path.0);
+    let mut receipt_absent = false;
     let receipt_len = match receipt_len_override {
-        Some(len) => len,
+        Some(len) => {
+            if len == 0 && !receipt_abs.exists() {
+                receipt_absent = true;
+            }
+            len
+        }
         None => match fs::read_regular_nonblock(&receipt_abs) {
             Ok(bytes) => bytes.len(),
-            Err(e) if e.kind() == ErrorKind::NotFound => 0,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                receipt_absent = true;
+                0
+            }
             Err(e) => return Err(io_err(e)),
         },
     };
+    if receipt_absent {
+        // Prune stale move journals under write.lock BEFORE create_dir_all
+        // recreates any externally deleted OLD directory (`move.md` §9).
+        crate::relocate::prune_stale_move_journals(root);
+    }
     if let Some(parent) = receipt_abs.parent() {
         std::fs::create_dir_all(parent).map_err(io_err)?;
     }
@@ -10786,6 +10837,11 @@ fn commit_batch<'s>(
             None => None,
         }
     };
+    if req.receipt.is_some() && before_receipt.is_none() {
+        // Prune stale move journals under write.lock BEFORE staging receipt
+        // creation (create_dir_all) and BEFORE admission.hold (`move.md` §9).
+        crate::relocate::prune_stale_move_journals(root);
+    }
     // Read#2 of the content file above is CAS, not a corpus observation.
 
     // Validate (§5.1 order) — mints the sealed batch, the only path to fs.
