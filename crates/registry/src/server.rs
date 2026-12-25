@@ -4170,7 +4170,12 @@ pub(crate) fn write_door_memo(
     // What outside hands wrote before this call is told before its commit: one
     // cookie, no flock held, no floor. A miss costs its budget and nothing
     // else; the door still compares the files it writes itself.
-    let _ = registry.door_observation_vouched(ws, &cache, timeout.min(DOOR_PROBE_BUDGET));
+    // Beside directories the kernel does not watch the proof is a listing of
+    // them, without a bound: not a write's to pay.
+    let feed = registry.live_feed(ws);
+    if feed.is_some_and(|feed| feed.incomplete_watch_count() == 0) {
+        let _ = registry.door_observation_vouched(ws, &cache, timeout.min(DOOR_PROBE_BUDGET));
+    }
     Ok(cache)
 }
 

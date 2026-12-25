@@ -190,6 +190,9 @@ fn observed_root(
     result
 }
 
+/// How long a door that holds the write flock waits for the memo.
+const FLOCKED_MEMO_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// `root_before` of a door about to write `targets`, under its flock: an
 /// outside edit the memo has not taken in yet, on one of those very files, is
 /// taken in first, so the head's settle step tells it in its own frame ahead of
@@ -213,7 +216,14 @@ fn settled_root<'p>(
         .map(|path| Ok((path.0.clone(), read_live_bytes(root, path)?)))
         .collect::<Result<BTreeMap<_, _>, Box<ErrorBody>>>()?;
     {
-        let mut memo = door.reserve_memo()?;
+        // Under the flock: bounded also for a door without a deadline.
+        door.check_deadline()?;
+        let left = door
+            .deadline
+            .map(|end| end.saturating_duration_since(Instant::now()));
+        let bound = left.map_or(FLOCKED_MEMO_WAIT, |left| left.min(FLOCKED_MEMO_WAIT));
+        let mut memo =
+            fs::lock_within(&door.cache, Some(bound)).map_err(|e| door_memo_refusal(&e))?;
         take_in_live(root, &mut memo, &live).map_err(|e| io_to_wire(&e))?;
     }
     if let Some(sink) = seq {
@@ -655,8 +665,9 @@ pub fn splice_until(
 
     let mut doc = load_doc(root, &args.path)?;
     let receipt = args.receipt.as_ref().map(|addr| &addr.path);
-    let pinned = args.pin.as_ref().map(|spec| &spec.target);
-    let targets = std::iter::once(&args.path).chain(receipt).chain(pinned);
+    let pinned = minting.map(|spec| &spec.target);
+    let own = || std::iter::once(&args.path).chain(receipt).chain(pinned);
+    let targets = own();
     let root_before = settled_root(root, seq, &door, targets)?;
 
     // §5.1 order: the world guard first — so a stale plan refuses before any
@@ -849,6 +860,24 @@ pub fn splice_until(
         &mut before_facts,
         &door,
     )?;
+
+    // The pages the rules write are named only now, after the head was settled.
+    // An outside edit of one that the memo lacked is told here, ahead of any
+    // commit, and moves the head this batch was judged on: nothing has landed,
+    // and the next try starts from it.
+    if !mw.members.is_empty() || !mw.births.is_empty() {
+        let ruled = mw.members.iter().map(|file| &file.path);
+        let ruled = ruled.chain(mw.births.iter().map(|(path, _)| path));
+        if settled_root(root, seq, &door, own().chain(ruled))? != root_before {
+            let mut moved = ErrorBody::new(ErrorCode::WorkspaceBusy);
+            moved.message = Some(
+                "a page this write's rules edit was changed outside the engine; the change is \
+                 taken in and nothing was committed — retry"
+                    .to_owned(),
+            );
+            return Err(Box::new(moved));
+        }
+    }
 
     // The `@fp` strip runs over the candidate. It rewrites the batch's payloads
     // (so `commit_batch`'s re-validation lands the same bytes judged here) and
@@ -6316,7 +6345,8 @@ pub fn take_in_live(
             (Some(live), known) if known != Some(live) => {
                 memo.absorb_leaf(rel, live)?;
             }
-            (None, Some(_)) => {
+            // Gone, not merely out of a walk's reach behind a link.
+            (None, Some(_)) if root.0.join(rel).symlink_metadata().is_err() => {
                 memo.absorb_remove(rel)?;
             }
             _ => {}

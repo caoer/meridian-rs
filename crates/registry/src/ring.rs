@@ -1097,7 +1097,7 @@ impl WorkspaceRing {
             let minted = match ready.take() {
                 Some(staged) if staged.0.is(&step) => staged.1,
                 _ => {
-                    let late = Late::read(ws_root, &step, &carried, &kept);
+                    let mut late = Late::read(ws_root, &step, &carried, &kept);
                     let still = if late.overtaken() && !flocked {
                         let Ok(lock) = fs::WriteLock::acquire_within(ws_root, DETECT_CADENCE)
                         else {
@@ -1109,6 +1109,9 @@ impl WorkspaceRing {
                     };
                     let since = {
                         let state = self.state();
+                        if let Some(hole) = state.holes.iter().find(|hole| hole.seq == seq) {
+                            late.recover(&hole.kept);
+                        }
                         state.watch.since(&step, &state.steps_after(seq))
                     };
                     drop(still);
@@ -1484,6 +1487,20 @@ impl WorkspaceRing {
         (false, Some(retired))
     }
 
+    /// A door is about to replace `replaced`: every numbered change not told
+    /// yet that ended at one of those files' bytes keeps them.
+    fn keep_replaced(&self, replaced: &Bodies) {
+        if replaced.is_empty() {
+            return;
+        }
+        for hole in &mut self.state().holes {
+            let own = hole.step.own_bytes(replaced);
+            if !own.is_empty() {
+                Arc::make_mut(&mut hole.kept).extend(own);
+            }
+        }
+    }
+
     /// Baseline law, before bytes land: a write door holding the flock has
     /// just observed through `cache`. A memo past the watch root is an outside
     /// change no frame has told — it takes its place now, ahead of the
@@ -1542,6 +1559,7 @@ impl WorkspaceRing {
                 .transpose()?;
             (head, behind_raw)
         };
+        self.keep_replaced(replaced);
         if let Some(raw) = behind_raw {
             drop(self.settle_on(ws_root, &into_observation(raw), replaced));
         }
