@@ -4568,7 +4568,9 @@ impl Registry {
     /// guard currency is trusted, and the memo's cached served fold equals
     /// `at` — all O(1): no cookie, no walk, no stat, no fold. `true` licenses
     /// SKIPPING work that is pure latency (the G11 prewarm sweep; the §4.7
-    /// detect pre-check asks [`Self::vouched_quiet_under`]); it is never what a served answer is stamped with.
+    /// detect pre-check asks [`Self::vouched_quiet_under`]); alone it is never what a served answer is
+    /// stamped with. After a cookie barrier that answered `Seen` on the same
+    /// feed it is the vouched currency pass without the fold (`mw_sql`).
     /// `false` is not a fact about the corpus — it only means "do the real
     /// pass".
     pub(crate) fn vouched_quiet(&self, workspace: &Path, at: &model::MerkleRoot) -> bool {

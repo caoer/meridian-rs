@@ -51,7 +51,9 @@ impl<'a> ResidentSql<'a> {
 
     /// Reuse a pin only when all of `sync_catalog`'s witnesses are known.
     /// Linked destinations need the catalog's rooted index even when the
-    /// ambient head holds. A quiet feed can vouch for the base fold.
+    /// ambient head holds. A quiet feed can vouch for the base fold. The
+    /// barrier proves that the feed holds every earlier edit, not that the
+    /// memo has it, so the head counts only once the feed is applied.
     fn try_fast_snapshot(&self) -> Option<Box<dyn ResidentSqlSnapshot>> {
         let head = {
             let mirror = self.cache.try_lock().ok()?.served_mirror();
@@ -68,6 +70,16 @@ impl<'a> ResidentSql<'a> {
         let feed = self.registry.live_feed(self.ws)?;
         if feed.cookie_barrier(self.ws, crate::registry::DOOR_COOKIE_TIMEOUT)
             != crate::feed::CookieOutcome::Seen
+        {
+            return None;
+        }
+        // The second look at the feed: a `Seen` from a feed replaced since
+        // says nothing about the one that vouched here.
+        if !self.registry.vouched_quiet(self.ws, &engine.at_fingerprint)
+            || !self
+                .registry
+                .live_feed(self.ws)
+                .is_some_and(|live| Arc::ptr_eq(&live, &feed))
         {
             return None;
         }
