@@ -296,7 +296,9 @@ fn snapshot_drift_under_lock(
     if memo_root.0 != root_before.0 {
         return Ok(DriftSnapshot::Retry);
     }
-    Ok(DriftSnapshot::Moves(memo.leaf_delta(&engine.leaves)))
+    let plan = memo.leaf_delta_plan(&engine.at_fingerprint, &engine.leaves);
+    drop(memo);
+    Ok(DriftSnapshot::Moves(plan.into_moves(&engine.leaves)))
 }
 
 /// Flock-held verification against a vouched `root_before`.

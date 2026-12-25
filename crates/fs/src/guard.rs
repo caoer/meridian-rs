@@ -334,6 +334,40 @@ impl StepGuard {
         })
     }
 
+    /// [`StepGuard::open_cached`] on a shared `Mutex<DomainCache>` without
+    /// holding the mutex across the guarded filesystem walk, member `lstat`s,
+    /// mover reads, or `BTreeMap` copy (prepare/run/commit split).
+    ///
+    /// # Errors
+    /// Exactly [`StepGuard::open_cached`]'s.
+    pub fn open_cached_mutex(
+        root: &WorkspaceRoot,
+        cache: &std::sync::Mutex<crate::DomainCache>,
+    ) -> Result<StepGuard, GuardError> {
+        let config = read_config(root)?;
+        let scope = config.parse_scope()?;
+        let prep = {
+            let mut memo = crate::lock_memo(cache);
+            memo.prepare_root_sweep(root, scope.clone())
+        };
+        let (out, pre, links) = prep.run_guarded(root).map_err(observe_refusal)?;
+        let cleanup = {
+            let mut memo = crate::lock_memo(cache);
+            memo.try_commit_root_sweep_deferred(out)
+                .ok()
+                .map(|(_, cleanup)| cleanup)
+        };
+        drop(cleanup);
+        refuse_reserved_links(&links)?;
+        Ok(StepGuard {
+            root: root.clone(),
+            scope,
+            config,
+            pre,
+            pre_links: links.into_iter().collect(),
+        })
+    }
+
     /// The captured config state — the run layer pins step 1's state and
     /// checks every later guard against it via [`StepGuard::verify_config`].
     #[must_use]
@@ -420,6 +454,35 @@ impl StepGuard {
         let (actual, links) = cache
             .observe(&self.root, &self.scope, crate::ObserveLaw::Guarded)
             .map_err(observe_refusal)?;
+        self.verdict(edits, &actual, links)
+    }
+
+    /// [`StepGuard::close_cached`] on a shared `Mutex<DomainCache>` without
+    /// holding the mutex across the guarded filesystem walk, member `lstat`s,
+    /// mover reads, `BTreeMap` copy, or residual compare.
+    ///
+    /// # Errors
+    /// Exactly [`StepGuard::close_cached`]'s.
+    pub fn close_cached_mutex(
+        self,
+        edits: &[GovernedEdit],
+        cache: &std::sync::Mutex<crate::DomainCache>,
+    ) -> Result<model::MerkleRoot, GuardError> {
+        if read_config(&self.root)? != self.config {
+            return Err(GuardError::ConfigChanged);
+        }
+        let prep = {
+            let mut memo = crate::lock_memo(cache);
+            memo.prepare_root_sweep(&self.root, self.scope.clone())
+        };
+        let (out, actual, links) = prep.run_guarded(&self.root).map_err(observe_refusal)?;
+        let cleanup = {
+            let mut memo = crate::lock_memo(cache);
+            memo.try_commit_root_sweep_deferred(out)
+                .ok()
+                .map(|(_, cleanup)| cleanup)
+        };
+        drop(cleanup);
         self.verdict(edits, &actual, links)
     }
 

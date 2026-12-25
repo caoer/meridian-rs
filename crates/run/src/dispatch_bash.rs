@@ -483,7 +483,7 @@ impl<'a> Lane<'a> {
     fn domain_leaves(&mut self, root: &fs::WorkspaceRoot) -> io::Result<fs::DomainLeaves> {
         match self {
             Lane::Drawer(memo) => fs::domain_leaves_memoized(root, memo),
-            Lane::Resident(cache) => fs::lock_memo(cache).domain_leaves(root),
+            Lane::Resident(cache) => fs::domain_leaves_cached(root, cache),
         }
     }
 
@@ -494,7 +494,7 @@ impl<'a> Lane<'a> {
     ) -> Result<(ExecBracket, MerkleRoot), OpenRefusal> {
         match self {
             Lane::Drawer(memo) => ExecBracket::open_observing(root, memo),
-            Lane::Resident(cache) => ExecBracket::open_cached(root, &mut fs::lock_memo(cache)),
+            Lane::Resident(cache) => ExecBracket::open_cached_mutex(root, cache),
         }
     }
 
@@ -502,7 +502,7 @@ impl<'a> Lane<'a> {
     fn close_bracket(&mut self, bracket: ExecBracket) -> Detection {
         match self {
             Lane::Drawer(memo) => bracket.close_memoized(memo),
-            Lane::Resident(cache) => bracket.close_cached(&mut fs::lock_memo(cache)),
+            Lane::Resident(cache) => bracket.close_cached_mutex(cache),
         }
     }
 

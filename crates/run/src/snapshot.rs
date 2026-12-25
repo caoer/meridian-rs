@@ -196,6 +196,20 @@ impl ExecBracket {
         Ok((ExecBracket { guard }, observed))
     }
 
+    /// [`ExecBracket::open_cached`] on a shared `Mutex<fs::DomainCache>`: runs
+    /// the guarded walk, stat pass, mover reads, and `pre_root` fold off-lock.
+    ///
+    /// # Errors
+    /// Exactly [`ExecBracket::open_cached`]'s.
+    pub fn open_cached_mutex(
+        root: &fs::WorkspaceRoot,
+        cache: &std::sync::Mutex<fs::DomainCache>,
+    ) -> Result<(ExecBracket, MerkleRoot), OpenRefusal> {
+        let guard = StepGuard::open_cached_mutex(root, cache).map_err(OpenRefusal::Guard)?;
+        let observed = guard.pre_root();
+        Ok((ExecBracket { guard }, observed))
+    }
+
     /// Open the bracket AND pin it to the run-initial config state. #20 is
     /// "mid-RUN", not just mid-step: a config change landing BETWEEN two
     /// clean windows must refuse step N even though each window's own
@@ -249,6 +263,14 @@ impl ExecBracket {
     #[must_use]
     pub fn close_cached(self, cache: &mut fs::DomainCache) -> Detection {
         detection_of(self.guard.close_cached(&[], cache))
+    }
+
+    /// [`ExecBracket::close_cached`] on a shared `Mutex<fs::DomainCache>`:
+    /// runs the guarded walk, stat pass, mover reads, and residual verdict
+    /// off-lock.
+    #[must_use]
+    pub fn close_cached_mutex(self, cache: &std::sync::Mutex<fs::DomainCache>) -> Detection {
+        detection_of(self.guard.close_cached_mutex(&[], cache))
     }
 }
 

@@ -1053,6 +1053,16 @@ impl LeafSnapshot {
     pub fn leaf_delta(&self, prior: &model::Leaves) -> Vec<LeafMove> {
         leaf_delta(prior, self.iter_digests())
     }
+
+    /// Materialize the hash-name-keyed leaf map (`BTreeMap<Vec<u8>, [u8; 32]>`)
+    /// completely outside `Mutex<DomainCache>`.
+    #[must_use]
+    pub fn to_rows(&self) -> BTreeMap<Vec<u8>, [u8; 32]> {
+        self.leaves
+            .iter()
+            .map(|(rel, entry)| (hash_name(rel).to_vec(), entry.digest))
+            .collect()
+    }
 }
 
 /// Result of [`DomainCache::leaf_delta_plan`]: either the exact `O(moved)`
@@ -1459,27 +1469,49 @@ impl RootSweepPrep {
     /// # Errors
     /// I/O failure traversing `root`, statting a member, or reading a moved
     /// member.
-    pub fn run(mut self, root: &WorkspaceRoot) -> io::Result<RootSweepOutput> {
+    pub fn run(self, root: &WorkspaceRoot) -> io::Result<RootSweepOutput> {
+        self.run_with_law(root, ObserveLaw::Plain)
+            .map(|(out, _)| out)
+            .map_err(plain_refusal)
+    }
+
+    /// Run a guarded (`ObserveLaw::Guarded`) observation completely off
+    /// `Mutex<DomainCache>`, returning the committable sweep output, the
+    /// observed hash-name leaf map built off-lock from the same walk, and the
+    /// sorted symlink offender list.
+    ///
+    /// # Errors
+    /// Any [`ObserveRefusal`] the guarded walk raises, including
+    /// [`ObserveRefusal::ScopeMoved`] when the domain config changed mid-walk.
+    pub(crate) fn run_guarded(
+        self,
+        root: &WorkspaceRoot,
+    ) -> Result<(RootSweepOutput, BTreeMap<Vec<u8>, [u8; 32]>, Vec<String>), ObserveRefusal> {
+        let base_leaves = self.leaves.clone();
+        let (out, offenders) = self.run_with_law(root, ObserveLaw::Guarded)?;
+        if !out.scope_held {
+            return Err(ObserveRefusal::ScopeMoved);
+        }
+        let rows = rows_from_base_and_delta(&base_leaves, &out.vanished, &out.moved);
+        Ok((out, rows, offenders))
+    }
+
+    fn run_with_law(
+        mut self,
+        root: &WorkspaceRoot,
+        law: ObserveLaw,
+    ) -> Result<(RootSweepOutput, Vec<String>), ObserveRefusal> {
         let trust = trust_context_with(root, &mut self.calibration);
-        let (mut rels, _offenders, fresh_dirs, listings) = DomainCache::walk_tree(
-            &self.dirs,
-            &root.0,
-            &self.scope.domain,
-            ObserveLaw::Plain,
-            trust,
-        )?;
+        let (mut rels, mut offenders, fresh_dirs, listings) =
+            DomainCache::walk_tree(&self.dirs, &root.0, &self.scope.domain, law, trust)?;
+        offenders.sort();
         rels.sort();
         let identities = member_identities(&root.0, &rels, PARALLEL_STAT_FLOOR)?;
         let member_stats = identities.len() as u64;
         let (movers, vanished) = Self::diff_identities(&self.leaves, identities, trust);
 
-        let (reads_done, refusal) = read_movers(
-            root,
-            &movers,
-            ObserveLaw::Plain,
-            &self.feed,
-            PARALLEL_READ_FLOOR,
-        );
+        let (reads_done, refusal) =
+            read_movers(root, &movers, law, &self.feed, PARALLEL_READ_FLOOR);
         let attempted = reads_done.len() + usize::from(refusal.is_some());
         let mut reads = 0u64;
         let mut watermark_rereads = 0u64;
@@ -1514,10 +1546,10 @@ impl RootSweepPrep {
             ));
         }
         if let Some(refusal) = refusal {
-            return Err(plain_refusal(refusal));
+            return Err(refusal);
         }
         let scope_held = scope_on_disk(root, &self.scope);
-        Ok(RootSweepOutput {
+        let out = RootSweepOutput {
             instance_id: self.instance_id,
             sweep_start_seq: self.sweep_start_seq,
             observe_seq: self.observe_seq,
@@ -1537,8 +1569,75 @@ impl RootSweepPrep {
             moved,
             scope_held,
             guard: self.guard,
-        })
+        };
+        Ok((out, offenders))
     }
+}
+
+/// Build the hash-name-keyed leaf map off-lock from a snapshot's base leaves
+/// minus `vanished` plus `moved`.
+fn rows_from_base_and_delta(
+    base: &cow_map::CowMap<PathBuf, LeafSeen>,
+    vanished: &[PathBuf],
+    moved: &[(PathBuf, LeafSeen)],
+) -> BTreeMap<Vec<u8>, [u8; 32]> {
+    let vanished_set: std::collections::BTreeSet<&Path> =
+        vanished.iter().map(PathBuf::as_path).collect();
+    let moved_map: BTreeMap<&Path, [u8; 32]> = moved
+        .iter()
+        .map(|(rel, seen)| (rel.as_path(), seen.digest))
+        .collect();
+    let mut rows = BTreeMap::new();
+    for (rel, entry) in base.iter() {
+        let p = rel.as_path();
+        if vanished_set.contains(p) || moved_map.contains_key(p) {
+            continue;
+        }
+        rows.insert(hash_name(rel).to_vec(), entry.digest);
+    }
+    for (rel, digest) in moved_map {
+        rows.insert(hash_name(rel).to_vec(), digest);
+    }
+    rows
+}
+
+/// Observe [`DomainLeaves`] through a shared `Mutex<DomainCache>` without
+/// holding the mutex across the filesystem walk, member `lstat` pass, mover
+/// reads, or `BTreeMap` copy (prepare/run/commit split).
+///
+/// # Errors
+/// I/O failure loading the domain config, traversing `root`, statting a
+/// member, or reading a moved member.
+pub fn domain_leaves_cached(
+    root: &WorkspaceRoot,
+    cache: &std::sync::Mutex<DomainCache>,
+) -> io::Result<DomainLeaves> {
+    const MAX_ATTEMPTS: usize = 4;
+    for attempt in 0..MAX_ATTEMPTS {
+        let scope = domain::Scope::load(root)?;
+        let prep = {
+            let mut memo = lock_memo(cache);
+            memo.prepare_root_sweep(root, scope.clone())
+        };
+        let out = prep.run(root)?;
+        if !out.scope_held && attempt + 1 < MAX_ATTEMPTS {
+            continue;
+        }
+        let (snap, cleanup) = {
+            let mut memo = lock_memo(cache);
+            let (commit, cleanup) = memo.try_commit_root_sweep_deferred(out)?;
+            let snap = matches!(commit, SweepCommit::Committed(_)).then(|| memo.leaves_snapshot());
+            (snap, cleanup)
+        };
+        drop(cleanup);
+        if let Some(snap) = snap {
+            return Ok(DomainLeaves {
+                leaves: snap.to_rows(),
+                domain: scope.domain,
+            });
+        }
+    }
+    lock_memo(cache).domain_leaves(root)
 }
 
 impl Default for DomainCache {
@@ -11154,6 +11253,260 @@ mod stable_trust_tests {
         assert_eq!(
             plan_post.into_moves(&after_leaves),
             cache.leaf_delta(&after_leaves)
+        );
+    }
+
+    #[test]
+    fn bash_step_unlocked_observations_match_locked_across_edits_and_guards() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = WorkspaceRoot(dir.path().canonicalize().unwrap());
+        std::fs::create_dir_all(root.0.join(".meridian")).unwrap();
+        std::fs::write(root.0.join("a.md"), b"# A v1\n").unwrap();
+        std::fs::write(root.0.join("b.md"), b"# B v1\n").unwrap();
+
+        let locked_cache = std::sync::Mutex::new(DomainCache::new());
+        let unlocked_cache = std::sync::Mutex::new(DomainCache::new());
+
+        // Cold -> warm parity for domain_leaves + open/close bracket.
+        let dl_locked = locked_cache.lock().unwrap().domain_leaves(&root).unwrap();
+        let dl_unlocked = crate::domain_leaves_cached(&root, &unlocked_cache).unwrap();
+        assert_eq!(dl_unlocked.leaves, dl_locked.leaves);
+        assert_eq!(dl_unlocked.domain, dl_locked.domain);
+
+        let g_locked =
+            crate::guard::StepGuard::open_cached(&root, &mut locked_cache.lock().unwrap()).unwrap();
+        let g_unlocked =
+            crate::guard::StepGuard::open_cached_mutex(&root, &unlocked_cache).unwrap();
+        assert_eq!(g_unlocked.pre_root(), g_locked.pre_root());
+
+        let r_locked = g_locked
+            .close_cached(&[], &mut locked_cache.lock().unwrap())
+            .unwrap();
+        let r_unlocked = g_unlocked
+            .close_cached_mutex(&[], &unlocked_cache)
+            .unwrap();
+        assert_eq!(r_unlocked, r_locked);
+
+        // Edit + add + remove parity.
+        std::fs::write(root.0.join("a.md"), b"# A v2\n").unwrap();
+        std::fs::write(root.0.join("c.md"), b"# C v1\n").unwrap();
+        std::fs::remove_file(root.0.join("b.md")).unwrap();
+
+        let dl_locked2 = locked_cache.lock().unwrap().domain_leaves(&root).unwrap();
+        let dl_unlocked2 = crate::domain_leaves_cached(&root, &unlocked_cache).unwrap();
+        assert_eq!(dl_unlocked2.leaves, dl_locked2.leaves);
+
+        // Mid-window out-of-band edit detected identically.
+        let g_locked2 =
+            crate::guard::StepGuard::open_cached(&root, &mut locked_cache.lock().unwrap()).unwrap();
+        let g_unlocked2 =
+            crate::guard::StepGuard::open_cached_mutex(&root, &unlocked_cache).unwrap();
+        std::fs::write(root.0.join("c.md"), b"# C moved in window\n").unwrap();
+        let err_locked = g_locked2
+            .close_cached(&[], &mut locked_cache.lock().unwrap())
+            .unwrap_err();
+        let err_unlocked = g_unlocked2
+            .close_cached_mutex(&[], &unlocked_cache)
+            .unwrap_err();
+        assert!(matches!(err_locked, crate::guard::GuardError::OutOfBand(_)));
+        assert!(matches!(
+            err_unlocked,
+            crate::guard::GuardError::OutOfBand(_)
+        ));
+
+        // Mid-window symlink appearance refused identically under ObserveLaw::Guarded.
+        #[cfg(unix)]
+        {
+            let g_unlocked3 =
+                crate::guard::StepGuard::open_cached_mutex(&root, &unlocked_cache).unwrap();
+            let outside = dir.path().join("outside.md");
+            std::fs::write(&outside, b"# Outside\n").unwrap();
+            std::os::unix::fs::symlink(&outside, root.0.join("evil.md")).unwrap();
+            let sym_err = g_unlocked3
+                .close_cached_mutex(&[], &unlocked_cache)
+                .unwrap_err();
+            assert!(matches!(sym_err, crate::guard::GuardError::Symlink { .. }));
+            std::fs::remove_file(root.0.join("evil.md")).unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "391k-file bash-step DomainCache lock-hold before/after measurement"]
+    #[allow(clippy::too_many_lines, clippy::print_stdout)]
+    fn measure_bash_step_domaincache_holds() {
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        };
+        use std::time::{Duration, Instant};
+
+        const N_DIRS: usize = 19_550;
+        const FILES_PER_DIR: usize = 20;
+        const N_FILES: usize = N_DIRS * FILES_PER_DIR;
+        const THREADS: usize = 16;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = WorkspaceRoot(dir.path().canonicalize().unwrap());
+        std::fs::create_dir_all(root.0.join(".meridian")).unwrap();
+
+        let t_create = Instant::now();
+        std::thread::scope(|s| {
+            let chunk = N_DIRS.div_ceil(THREADS);
+            for t in 0..THREADS {
+                let start = t * chunk;
+                let end = ((t + 1) * chunk).min(N_DIRS);
+                let root_dir = &root.0;
+                s.spawn(move || {
+                    for d in start..end {
+                        let sub = root_dir.join(format!("b{:02}/d{:05}", d / 200, d));
+                        std::fs::create_dir_all(&sub).unwrap();
+                        for f in 0..FILES_PER_DIR {
+                            std::fs::write(sub.join(format!("c{f:02}.md")), b"# Card\n\nbody\n")
+                                .unwrap();
+                        }
+                    }
+                });
+            }
+        });
+        println!(
+            "setup: {N_FILES} files across {N_DIRS} dirs in {:?}",
+            t_create.elapsed()
+        );
+        std::thread::sleep(Duration::from_millis(1200));
+
+        let cache = Arc::new(Mutex::new(DomainCache::new()));
+        let cold_root = cache.lock().unwrap().root(&root).unwrap();
+        let _ = cache.lock().unwrap().root(&root).unwrap();
+        if let Ok(load) = std::fs::read_to_string("/proc/loadavg") {
+            println!("loadavg_before: {}", load.trim());
+        }
+
+        // BEFORE: locked domain_leaves + open_cached + close_cached (3 iterations)
+        let mut b_leaves = Vec::new();
+        let mut b_open = Vec::new();
+        let mut b_close = Vec::new();
+        let mut b_total = Vec::new();
+        for iter in 1..=3 {
+            let t0 = Instant::now();
+            let dl = cache.lock().unwrap().domain_leaves(&root).unwrap();
+            let d1 = t0.elapsed();
+            assert_eq!(dl.leaves.len(), N_FILES);
+
+            let t1 = Instant::now();
+            let g = crate::guard::StepGuard::open_cached(&root, &mut cache.lock().unwrap())
+                .unwrap();
+            let pre = g.pre_root();
+            let d2 = t1.elapsed();
+            assert_eq!(pre, cold_root);
+
+            let t2 = Instant::now();
+            let post = g.close_cached(&[], &mut cache.lock().unwrap()).unwrap();
+            let d3 = t2.elapsed();
+            assert_eq!(post, cold_root);
+
+            let tot = d1 + d2 + d3;
+            println!(
+                "BEFORE iter={iter} domain_leaves={d1:?} open_cached={d2:?} close_cached={d3:?} total_lock={tot:?}"
+            );
+            b_leaves.push(d1);
+            b_open.push(d2);
+            b_close.push(d3);
+            b_total.push(tot);
+        }
+        b_leaves.sort();
+        b_open.sort();
+        b_close.sort();
+        b_total.sort();
+        println!(
+            "BEFORE_MEDIAN: domain_leaves={:?} open_cached={:?} close_cached={:?} total_lock={:?}",
+            b_leaves[1], b_open[1], b_close[1], b_total[1]
+        );
+
+        // AFTER: unlocked domain_leaves_cached + open_cached_mutex + close_cached_mutex
+        if let Ok(load) = std::fs::read_to_string("/proc/loadavg") {
+            println!("loadavg_after: {}", load.trim());
+        }
+        let scope = crate::domain::Scope::load(&root).unwrap();
+        let mut a_leaves_lock = Vec::new();
+        let mut a_open_lock = Vec::new();
+        let mut a_close_lock = Vec::new();
+        let mut a_total_lock = Vec::new();
+        let mut a_max_stall = Vec::new();
+        for iter in 1..=3 {
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_bg = Arc::clone(&stop);
+            let cache_bg = Arc::clone(&cache);
+            let probe = std::thread::spawn(move || {
+                let mut max_wait = Duration::ZERO;
+                while !stop_bg.load(Ordering::Relaxed) {
+                    let s = Instant::now();
+                    let g = cache_bg.lock().unwrap();
+                    let w = s.elapsed();
+                    drop(g);
+                    if w > max_wait {
+                        max_wait = w;
+                    }
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+                max_wait
+            });
+
+            // 1. Measure real unlocked path end-to-end under probe
+            let tw0 = Instant::now();
+            let dl = crate::domain_leaves_cached(&root, &cache).unwrap();
+            assert_eq!(dl.leaves.len(), N_FILES);
+            let g = crate::guard::StepGuard::open_cached_mutex(&root, &cache).unwrap();
+            assert_eq!(g.pre_root(), cold_root);
+            let post = g.close_cached_mutex(&[], &cache).unwrap();
+            assert_eq!(post, cold_root);
+            let wall = tw0.elapsed();
+            stop.store(true, Ordering::Relaxed);
+            let max_stall = probe.join().unwrap();
+
+            // 2. Measure exact mutex hold of each prepare+commit pair
+            let mut measure_pair = |guarded: bool| -> Duration {
+                let tp = Instant::now();
+                let prep = cache.lock().unwrap().prepare_root_sweep(&root, scope.clone());
+                let d_prep = tp.elapsed();
+                let out = if guarded {
+                    prep.run_guarded(&root).unwrap().0
+                } else {
+                    prep.run(&root).unwrap()
+                };
+                let tc = Instant::now();
+                let cleanup = {
+                    let mut m = cache.lock().unwrap();
+                    let (_, c) = m.try_commit_root_sweep_deferred(out).unwrap();
+                    if !guarded {
+                        let _ = m.leaves_snapshot();
+                    }
+                    c
+                };
+                let d_commit = tc.elapsed();
+                drop(cleanup);
+                d_prep + d_commit
+            };
+            let l1 = measure_pair(false);
+            let l2 = measure_pair(true);
+            let l3 = measure_pair(true);
+            let ltot = l1 + l2 + l3;
+            println!(
+                "AFTER iter={iter} domain_leaves_lock={l1:?} open_lock={l2:?} close_lock={l3:?} total_lock={ltot:?} max_waiter_stall={max_stall:?} wall={wall:?}"
+            );
+            a_leaves_lock.push(l1);
+            a_open_lock.push(l2);
+            a_close_lock.push(l3);
+            a_total_lock.push(ltot);
+            a_max_stall.push(max_stall);
+        }
+        a_leaves_lock.sort();
+        a_open_lock.sort();
+        a_close_lock.sort();
+        a_total_lock.sort();
+        a_max_stall.sort();
+        println!(
+            "AFTER_MEDIAN: domain_leaves_lock={:?} open_lock={:?} close_lock={:?} total_lock={:?} max_waiter_stall={:?}",
+            a_leaves_lock[1], a_open_lock[1], a_close_lock[1], a_total_lock[1], a_max_stall[1]
         );
     }
 }
