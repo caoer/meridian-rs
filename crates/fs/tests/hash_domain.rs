@@ -375,3 +375,76 @@ fn the_snapshot_lists_the_excluded_markdown_its_walk_steps_over() {
     assert_eq!(declined, fs::declined_markdown(&root).unwrap());
     assert_eq!(declined, vec!["notes/drop.md", "scratch/a.md"]);
 }
+
+/// An ignore rule without a trailing slash (`"drafts"`, `"a/drafts"`) prunes
+/// the directory in the walk, so `Domain::contains` and `fs::tree_holds_file`
+/// agree with the walk and exclude files beneath it — while keeping a sibling
+/// file `drafts.md` and excluding symlinks.
+#[test]
+fn slashless_ignore_and_symlinks_agree_across_walk_contains_and_tree_holds_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root_path = tmp.path();
+    write(root_path, "notes/plan.md", "# Plan\n");
+    write(root_path, "drafts.md", "# File named drafts.md\n");
+    write(root_path, "drafts/page.md", "# Pruned dir\n");
+    write(root_path, "a/nested/page.md", "# Anchored pruned dir\n");
+    write(root_path, ".real/page.md", "# Behind symlink\n");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(".real", root_path.join("linked")).unwrap();
+        std::os::unix::fs::symlink("notes/plan.md", root_path.join("link.md")).unwrap();
+    }
+    write(
+        root_path,
+        "meridian/domain.md",
+        "---\nversion: 1\nignore:\n  - \"drafts\"\n  - \"a/nested\"\n---\n",
+    );
+
+    let root = WorkspaceRoot(root_path.to_path_buf());
+    let domain = Domain::load(&root).unwrap();
+
+    let expected: Vec<PathBuf> = {
+        let mut v: Vec<PathBuf> = walk(&root)
+            .unwrap()
+            .into_iter()
+            .filter(|rel| domain.contains(rel))
+            .collect();
+        v.sort();
+        v
+    };
+    let hashed = hash_domain(&root, &domain).unwrap();
+    assert_eq!(hashed, expected);
+
+    assert!(fs::tree_holds_file(
+        &root,
+        &domain,
+        Path::new("notes/plan.md")
+    ));
+    assert!(fs::tree_holds_file(&root, &domain, Path::new("drafts.md")));
+    assert!(!domain.contains(Path::new("drafts/page.md")));
+    assert!(!fs::tree_holds_file(
+        &root,
+        &domain,
+        Path::new("drafts/page.md")
+    ));
+    assert!(!domain.contains(Path::new("a/nested/page.md")));
+    assert!(!fs::tree_holds_file(
+        &root,
+        &domain,
+        Path::new("a/nested/page.md")
+    ));
+    assert!(!fs::tree_holds_file(
+        &root,
+        &domain,
+        Path::new(".real/page.md")
+    ));
+    #[cfg(unix)]
+    {
+        assert!(!fs::tree_holds_file(
+            &root,
+            &domain,
+            Path::new("linked/page.md")
+        ));
+        assert!(!fs::tree_holds_file(&root, &domain, Path::new("link.md")));
+    }
+}

@@ -156,7 +156,7 @@
 mod manifest;
 mod overlay;
 
-pub use self::overlay::SqlOverlay;
+pub use self::overlay::{PageReader, SqlOverlay, WorktreeDelta, name_keys};
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;

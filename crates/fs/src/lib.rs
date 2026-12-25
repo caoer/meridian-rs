@@ -1212,6 +1212,15 @@ impl LeafSnapshot {
             .collect()
     }
 
+    /// Materialize the UTF-8 `String`-keyed leaf map outside the memo lock.
+    #[must_use]
+    pub fn to_string_leaves(&self) -> BTreeMap<String, [u8; 32]> {
+        self.leaves
+            .iter()
+            .filter_map(|(rel, entry)| rel.to_str().map(|s| (s.to_owned(), entry.digest)))
+            .collect()
+    }
+
     /// Full ordered merge against `prior`, run completely off the memo lock.
     #[must_use]
     pub fn leaf_delta(&self, prior: &model::Leaves) -> Vec<LeafMove> {
@@ -1273,6 +1282,20 @@ pub enum UnlockedApplyDiff {
         /// `true` when `membership_seq` advanced (e.g. concurrent `overlay_config`).
         membership_changed: bool,
     },
+}
+
+/// Result of [`DomainCache::root_moves_plan`]: either the exact `O(moved)`
+/// paths whose leaf moved in the memo since `since_root` (each with its
+/// current digest, or `None` if removed), or an `O(1)` [`LeafSnapshot`]
+/// fallback for off-lock full diffing when `since_root` is outside the
+/// retained leaf-change log.
+#[derive(Debug)]
+pub enum RootMovesPlan {
+    /// Computed in `O(moved log corpus)` directly from the leaf-change log.
+    Ready(Vec<LeafMove>),
+    /// Prior root absent from the journal or log evicted past it: release the
+    /// mutex and resolve from the persistent snapshot off-lock.
+    Fallback(LeafSnapshot),
 }
 
 /// Result of [`DomainCache::leaf_delta_plan`]: either the exact `O(moved)`
@@ -2986,6 +3009,37 @@ impl DomainCache {
         LeafDeltaPlan::Fallback(self.leaves_snapshot())
     }
 
+    /// Derive every member path whose leaf moved in this memo after
+    /// `since_root` (each paired with its current digest, or `None` if
+    /// removed) in `O(moved log corpus)`, or return an `O(1)`
+    /// [`LeafSnapshot`] fallback when `since_root` is outside the retained
+    /// leaf-change log (merkle-spec §6.8).
+    ///
+    /// A path that moved and reverted back to its digest at `since_root` may
+    /// still appear in [`RootMovesPlan::Ready`] with its current digest; the
+    /// caller filters no-op moves against its own baseline.
+    #[must_use]
+    pub fn root_moves_plan(&self, since_root: &model::MerkleRoot) -> RootMovesPlan {
+        if let Some(&since_seq) = self.root_to_leaf_seq.get(&since_root.0)
+            && since_seq >= self.leaf_log_floor
+        {
+            let mut candidates: std::collections::BTreeSet<&PathBuf> =
+                std::collections::BTreeSet::new();
+            for (seq, rel) in self.leaf_log.iter().rev() {
+                if *seq <= since_seq {
+                    break;
+                }
+                candidates.insert(rel);
+            }
+            let moves = candidates
+                .into_iter()
+                .map(|rel| (rel.clone(), self.leaves.get(rel).map(|s| s.digest)))
+                .collect();
+            return RootMovesPlan::Ready(moves);
+        }
+        RootMovesPlan::Fallback(self.leaves_snapshot())
+    }
+
     /// The directory listings this memo keeps, for a walk of a plane beside it
     /// (`base-projection.md` §7). They are evidence, checked per directory by
     /// the walk that uses them, so they may be taken at any time and are never
@@ -4072,11 +4126,15 @@ fn read_movers(
 ///
 /// `rel` must be relative; an absolute or prefixed `rel` is `InvalidInput`.
 ///
+/// The open waits for nobody: a FIFO with no writer would hold the caller, and
+/// the lock it reads under, for good. A pipe, a socket or a device is refused
+/// with the `ENXIO` a socket's open answers.
+///
 /// # Errors
 /// Returns an `io::Error` if any path component contains NUL, `rel` is not
-/// relative, a component does not exist, or a symlink is encountered along
+/// relative, a component does not exist, a symlink is encountered along
 /// `rel` (`ENOTDIR` for an intermediate symlink on Linux, `ELOOP` for a leaf
-/// symlink or on Darwin).
+/// symlink or on Darwin), or `rel` is neither a file nor a directory (`ENXIO`).
 #[cfg(unix)]
 pub(crate) fn open_nofollow(root: &Path, rel: &Path) -> io::Result<File> {
     use std::ffi::CString;
@@ -4086,7 +4144,8 @@ pub(crate) fn open_nofollow(root: &Path, rel: &Path) -> io::Result<File> {
 
     const INTERMEDIATE: libc::c_int =
         libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-    const LEAF: libc::c_int = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    const LEAF: libc::c_int =
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
 
     fn openat_name(dirfd: libc::c_int, name: &[u8], flags: libc::c_int) -> io::Result<OwnedFd> {
         let cname = CString::new(name).map_err(|_| {
@@ -4135,7 +4194,12 @@ pub(crate) fn open_nofollow(root: &Path, rel: &Path) -> io::Result<File> {
         };
         current = openat_name(current.as_raw_fd(), name, flags)?;
     }
-    Ok(File::from(current))
+    let file = File::from(current);
+    let kind = file.metadata()?.file_type();
+    if !kind.is_file() && !kind.is_dir() {
+        return Err(io::Error::from_raw_os_error(libc::ENXIO));
+    }
+    Ok(file)
 }
 
 /// Off unix there is no `O_NOFOLLOW`; the guarded walk has already refused
@@ -4150,8 +4214,9 @@ pub(crate) fn open_nofollow(root: &Path, rel: &Path) -> io::Result<File> {
 
 /// Read a workspace member without following any symlink below `root`.
 ///
-/// Returns `Ok(None)` when the path is absent or hits a symlink along `rel`
-/// (`ELOOP` or `ENOTDIR` on Unix). Directories and unreadable files propagate
+/// Returns `Ok(None)` when the path is absent, hits a symlink along `rel`
+/// (`ELOOP` or `ENOTDIR` on Unix), or names a pipe, a socket or a device
+/// (`ENXIO`), which no walk lists as a member. Directories and unreadable files propagate
 /// their `io::Error` (e.g. `EISDIR`, `EACCES`) so callers distinguish I/O
 /// failures from absence.
 ///
@@ -4172,7 +4237,12 @@ pub fn read_member_keyed(root: &Path, rel: &Path) -> io::Result<Option<(StatKey,
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         #[cfg(unix)]
-        Err(e) if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => {
+        Err(e)
+            if matches!(
+                e.raw_os_error(),
+                Some(libc::ELOOP | libc::ENOTDIR | libc::ENXIO)
+            ) =>
+        {
             return Ok(None);
         }
         Err(e) => return Err(e),
@@ -4412,6 +4482,46 @@ fn try_served_root(leaves: &[(&[u8], [u8; 32])], domain: u32) -> io::Result<mode
     Ok(model::RootVersion::law2(domain).token(fp))
 }
 
+/// True iff `rel` walks strictly through regular directories under `canonical`
+/// to a regular file (no `..`, no leading root, no symlink component).
+#[must_use]
+pub fn regular_file_without_symlinks(canonical: &Path, rel: &Path) -> bool {
+    let mut cursor = canonical.to_path_buf();
+    let mut components = rel.components().peekable();
+    if components.peek().is_none() {
+        return false;
+    }
+    while let Some(comp) = components.next() {
+        let std::path::Component::Normal(seg) = comp else {
+            return false;
+        };
+        cursor.push(seg);
+        let Ok(meta) = fs::symlink_metadata(&cursor) else {
+            return false;
+        };
+        let is_last = components.peek().is_none();
+        if is_last {
+            if !meta.file_type().is_file() {
+                return false;
+            }
+        } else if !meta.file_type().is_dir() {
+            return false;
+        }
+    }
+    true
+}
+
+/// True iff the hash-domain tree holds a leaf at `rel` under `root`: `rel` is
+/// admitted by `domain` (md-only, no dot-segment, no pruned ancestor
+/// directory, not ignored) and walks strictly through real directories to a
+/// regular file (no symlink component).
+///
+/// The one owner for every door asking whether a path enters the merkle tree.
+#[must_use]
+pub fn tree_holds_file(root: &WorkspaceRoot, domain: &domain::Domain, rel: &Path) -> bool {
+    domain.contains(rel) && regular_file_without_symlinks(&root.0, rel)
+}
+
 /// Outcome of probing a normalized relative file scope on disk without
 /// following symlinks.
 enum DiskFileProbe {
@@ -4493,20 +4603,11 @@ pub fn file_scope_token(root: &WorkspaceRoot, scope: &Path) -> io::Result<Option
     };
 
     let domain = domain::Domain::load(root)?;
-    let interior = &segments[..segments.len() - 1];
-    let mut rel_dir = PathBuf::new();
-    let mut ancestor_excluded = false;
-    for seg in interior {
-        rel_dir.push(seg);
-        if domain::dot_segment(&seg.to_string_lossy()) || domain.prunes_dir(&rel_dir) {
-            ancestor_excluded = true;
-            break;
-        }
-    }
+    let in_domain = domain.contains(scope);
 
     match probe {
         DiskFileProbe::Missing => {
-            return Ok((!ancestor_excluded && domain.contains(scope)).then_some(ScopeToken::Absent));
+            return Ok(in_domain.then_some(ScopeToken::Absent));
         }
         DiskFileProbe::Regular => {
             #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -4524,7 +4625,7 @@ pub fn file_scope_token(root: &WorkspaceRoot, scope: &Path) -> io::Result<Option
         }
     }
 
-    if ancestor_excluded || !domain.contains(scope) {
+    if !in_domain {
         return Ok(Some(ScopeToken::Absent));
     }
 
@@ -4535,7 +4636,7 @@ pub fn file_scope_token(root: &WorkspaceRoot, scope: &Path) -> io::Result<Option
         Err(e)
             if matches!(
                 e.raw_os_error(),
-                Some(libc::ELOOP | libc::ENOTDIR | libc::EISDIR)
+                Some(libc::ELOOP | libc::ENOTDIR | libc::EISDIR | libc::ENXIO)
             ) =>
         {
             return Ok(None);
@@ -4711,6 +4812,65 @@ pub fn domain_snapshot_streamed(
     Ok((folded, scope))
 }
 
+/// What [`domain_snapshot_kept`] read.
+#[derive(Debug)]
+pub struct KeptSnapshot {
+    /// Every member's leaf digest.
+    pub leaves: BTreeMap<PathBuf, [u8; 32]>,
+    /// The bytes of the members the caller kept, in path order.
+    pub kept: Vec<(PathBuf, Vec<u8>)>,
+    /// The fold, as [`domain_snapshot`] returns it.
+    pub root: model::MerkleRoot,
+    /// The scope the member set and the fold were taken under.
+    pub scope: domain::Scope,
+}
+
+/// [`domain_snapshot`] that holds the bytes of the members `keep` answers
+/// `true` for (workspace-relative path, leaf digest, byte length) and drops
+/// every other member's as soon as its digest exists. A caller comparing a
+/// tree with leaves it already has reads the whole tree and keeps the
+/// difference. `keep` is asked from the sweep's worker threads.
+///
+/// # Errors
+/// As [`domain_snapshot`].
+pub fn domain_snapshot_kept(
+    root: &WorkspaceRoot,
+    keep: impl Fn(&Path, &[u8; 32], usize) -> bool + Sync,
+) -> io::Result<KeptSnapshot> {
+    FOLD_COUNT.fetch_add(1, Ordering::Relaxed);
+    let whole = timing::phase("snapshot");
+    let walk = timing::phase("snapshot.walk");
+    let scope = domain::Scope::load(root)?;
+    let rels = hash_domain(root, &scope.domain)?;
+    walk.stop();
+    let read = timing::phase("snapshot.read");
+    let members = sweep_members(&rels, PARALLEL_READ_FLOOR, |rel| {
+        let (bytes, digest) = read_and_digest_member(root, rel)?;
+        Ok((digest, keep(rel, &digest, bytes.len()).then_some(bytes)))
+    })?;
+    read.stop();
+    let fold = timing::phase("snapshot.fold");
+    let mut leaves = BTreeMap::new();
+    let mut kept = Vec::new();
+    for (rel, (digest, bytes)) in rels.into_iter().zip(members) {
+        if let Some(bytes) = bytes {
+            kept.push((rel.clone(), bytes));
+        }
+        leaves.insert(rel, digest);
+    }
+    let leaf_refs: Vec<(&[u8], [u8; 32])> =
+        leaves.iter().map(|(rel, d)| (hash_name(rel), *d)).collect();
+    let folded = served_root(&leaf_refs, scope.domain.version());
+    fold.stop();
+    whole.stop();
+    Ok(KeptSnapshot {
+        leaves,
+        kept,
+        root: folded,
+        scope,
+    })
+}
+
 /// One domain observation's leaves — `raw name bytes → §12.2 leaf digest` —
 /// foldable ([`DomainLeaves::root`]) and overlayable
 /// ([`DomainLeaves::overlay`]). The overlay is how a caller that KNOWS the
@@ -4812,42 +4972,7 @@ fn digest_members(
     rels: &[PathBuf],
     floor: usize,
 ) -> io::Result<Vec<[u8; 32]>> {
-    let asker = &caller::asker();
-    if rels.is_empty() || rels.len() < floor {
-        return rels
-            .iter()
-            .map(|rel| {
-                asker.check()?;
-                digest_member(root, rel)
-            })
-            .collect();
-    }
-    let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
-    let chunk = rels.len().div_ceil(workers);
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = rels
-            .chunks(chunk)
-            .map(|chunk| {
-                scope.spawn(move || {
-                    chunk
-                        .iter()
-                        .map(|rel| {
-                            asker.check()?;
-                            digest_member(root, rel)
-                        })
-                        .collect::<io::Result<Vec<_>>>()
-                })
-            })
-            .collect();
-        let mut rows = Vec::with_capacity(rels.len());
-        for handle in handles {
-            match handle.join() {
-                Ok(chunk_rows) => rows.extend(chunk_rows?),
-                Err(panic) => std::panic::resume_unwind(panic),
-            }
-        }
-        Ok(rows)
-    })
+    sweep_members(rels, floor, |rel| digest_member(root, rel))
 }
 
 /// The §12 hash-domain fold ALONE: the same walk, the same per-member leaf
@@ -4937,15 +5062,23 @@ fn read_and_digest_members(
     rels: &[PathBuf],
     floor: usize,
 ) -> io::Result<Vec<(Vec<u8>, [u8; 32])>> {
+    sweep_members(rels, floor, |rel| read_and_digest_member(root, rel))
+}
+
+/// The one member sweep behind [`read_and_digest_members`], [`digest_members`]
+/// and [`domain_snapshot_kept`]: `each` over `rels`, in order.
+fn sweep_members<T: Send>(
+    rels: &[PathBuf],
+    floor: usize,
+    each: impl Fn(&Path) -> io::Result<T> + Sync,
+) -> io::Result<Vec<T>> {
     let asker = &caller::asker();
+    let each = |rel: &PathBuf| {
+        asker.check()?;
+        each(rel)
+    };
     if rels.is_empty() || rels.len() < floor {
-        return rels
-            .iter()
-            .map(|rel| {
-                asker.check()?;
-                read_and_digest_member(root, rel)
-            })
-            .collect();
+        return rels.iter().map(each).collect();
     }
     // Clamped LOWER than the stat sweep's (2, 8): reads move bytes through
     // the kernel's per-file open/read path, which CONTENDS under wide
@@ -4955,19 +5088,12 @@ fn read_and_digest_members(
     // with reads without tipping into that contention.
     let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
     let chunk = rels.len().div_ceil(workers);
+    let each = &each;
     std::thread::scope(|scope| {
         let handles: Vec<_> = rels
             .chunks(chunk)
             .map(|chunk| {
-                scope.spawn(move || {
-                    chunk
-                        .iter()
-                        .map(|rel| {
-                            asker.check()?;
-                            read_and_digest_member(root, rel)
-                        })
-                        .collect::<io::Result<Vec<_>>>()
-                })
+                scope.spawn(move || chunk.iter().map(each).collect::<io::Result<Vec<_>>>())
             })
             .collect();
         let mut rows = Vec::with_capacity(rels.len());
@@ -7570,6 +7696,12 @@ impl Watcher {
             }
         }
         PreparedBaseline(cloned)
+    }
+
+    /// Whether a baseline has been primed into this watcher.
+    #[must_use]
+    pub fn is_primed(&self) -> bool {
+        self.baseline.is_some()
     }
 
     /// The digest of a baseline member's retained body, without reading it.
@@ -11294,6 +11426,28 @@ mod stable_trust_tests {
             None
         );
         assert!(super::read_member_nofollow(&ws, Path::new("dir_as_md.md")).is_err());
+    }
+
+    /// A pipe under a member's name is no member, and nobody waits for its
+    /// other end.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_under_a_member_name_holds_no_reader() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().canonicalize().unwrap();
+        let pipe = std::ffi::CString::new(ws.join("pipe.md").as_os_str().as_bytes()).unwrap();
+        // SAFETY: `pipe` is a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o644) }, 0);
+        let (done, read) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(super::read_member_nofollow(&ws, Path::new("pipe.md")));
+        });
+        let read = read
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the pipe holds its reader");
+        assert_eq!(read.unwrap(), None);
     }
 
     #[test]

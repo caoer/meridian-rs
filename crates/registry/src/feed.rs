@@ -1649,22 +1649,9 @@ impl WorkspaceFeed {
     pub(crate) const fn enter_unlisted(&self, _memo: &mut fs::DomainCache) {}
 
     /// Whether any unwatched-directory look is queued for [`Self::enter_unlisted`].
-    pub(crate) fn has_unwatched_looked(&self) -> bool {
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        {
-            !self
-                .sync
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .unwatched
-                .looked
-                .is_empty()
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        {
-            false
-        }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    pub(crate) const fn has_unwatched_looked(&self) -> bool {
+        false
     }
 
     /// Acquire this feed's take-and-apply gate, bounded by `budget` when set.
@@ -1681,13 +1668,6 @@ impl WorkspaceFeed {
         budget: Option<Duration>,
     ) -> std::io::Result<std::sync::MutexGuard<'_, ()>> {
         let deadline = budget.map(|b| Instant::now() + b);
-        let watched = fs::caller::watched();
-        if deadline.is_none() && !watched {
-            return Ok(self
-                .apply_gate
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner));
-        }
         loop {
             match self.apply_gate.try_lock() {
                 Ok(guard) => return Ok(guard),
@@ -1708,9 +1688,7 @@ impl WorkspaceFeed {
                         }
                         _ => Duration::from_millis(1),
                     };
-                    if watched {
-                        fs::caller::check()?;
-                    }
+                    fs::caller::check()?;
                     std::thread::sleep(step);
                 }
             }
@@ -1973,8 +1951,7 @@ impl WorkspaceFeed {
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .exclusion
-            .plan(domain)
+            .plan_exclusion(domain)
     }
 
     /// Record a full-tree exclusion fallback walk begun at `epoch` under
@@ -2062,6 +2039,22 @@ impl WorkspaceFeed {
 }
 
 impl FeedState {
+    /// The exclusion plane's plan, with the files the looks listed that the
+    /// index to patch does not hold.
+    fn plan_exclusion(
+        &mut self,
+        domain: &fs::domain::Domain,
+    ) -> PlanePlan<fs::domain::FallbackIndex> {
+        #[cfg_attr(
+            not(any(target_os = "linux", target_os = "android")),
+            expect(unused_mut, reason = "only a look adds to the plan")
+        )]
+        let mut plan = self.exclusion.plan(domain);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        self.add_listed(domain, &mut plan);
+        plan
+    }
+
     /// Take whatever is pending, leaving the set clean.
     fn take(&mut self) -> Pending {
         if let Some(cause) = self.doubt.take() {

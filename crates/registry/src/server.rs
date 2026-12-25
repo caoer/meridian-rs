@@ -3911,6 +3911,19 @@ fn dispatch_read(
                 peer.and_then(peer_pid),
             )
         }
+        // § A.11.1 the same SQL over another checkout of this workspace.
+        Op::SqlWorktree { worktree, queries } if v3 => {
+            // The asker is captured before the append hold, as for `sql`.
+            let asker = fs::caller::asker();
+            crate::sql_worktree::serve(
+                registry,
+                ws,
+                Path::new(&worktree),
+                &queries,
+                &|| asker.check().is_err(),
+                peer.and_then(peer_pid),
+            )
+        }
         // U20b §4.7 push channel. Arm here; convert after ack (`serve_conn`).
         // S2: stands behind the same bind + deny ceiling as composed reads.
         // No actor: delta stream is not actor-scoped (identities/revs/spans only).
@@ -4012,6 +4025,7 @@ fn dispatch_read(
         | Op::Walk { .. }
         | Op::Pins
         | Op::Sql { .. }
+        | Op::SqlWorktree { .. }
         | Op::Mounts => Err(Box::new(ErrorBody::new(ErrorCode::UnknownOp))),
     }
 }
@@ -4134,26 +4148,12 @@ fn page_decorations_for_disk_read(
         path,
         doc,
         || {
-            if !crate::registry::regular_file_without_symlinks(ws, rel) {
-                return Ok(false);
-            }
             if engine.leaves.contains_key(rel) {
-                return Ok(true);
+                return Ok(fs::regular_file_without_symlinks(ws, rel));
             }
             let ws_root = fs::WorkspaceRoot(ws.to_path_buf());
             let domain = fs::domain::Domain::load(&ws_root).map_err(|e| warm_err_to_wire(&e))?;
-            let comps: Vec<_> = rel.components().collect();
-            let mut rel_dir = PathBuf::new();
-            for comp in &comps[..comps.len().saturating_sub(1)] {
-                let std::path::Component::Normal(seg) = comp else {
-                    return Ok(false);
-                };
-                rel_dir.push(seg);
-                if fs::domain::dot_segment(&seg.to_string_lossy()) || domain.prunes_dir(&rel_dir) {
-                    return Ok(false);
-                }
-            }
-            Ok(domain.contains(rel))
+            Ok(fs::tree_holds_file(&ws_root, &domain, rel))
         },
         |target_path, classify| {
             let target_rel = Path::new(target_path);

@@ -91,15 +91,50 @@ pub enum PremiseValue {
 }
 
 impl Premise {
-    /// §5.5 coverage: is this premise's scope ancestor-or-self of `file`?
-    /// The root premise covers everything; comparison is component-wise,
-    /// never a string prefix (`a/b` must not cover `a/bc.md`).
+    /// Path ancestry check for §5.5 coverage: is this premise's scope
+    /// ancestor-or-self of `file`? The root premise matches every path in the
+    /// hash domain; comparison is component-wise, never a string prefix
+    /// (`a/b` must not match `a/bc.md`).
     #[must_use]
     pub fn covers(&self, file: &Path) -> bool {
         match &self.scope {
             None => true,
             Some(scope) => std::path::Path::new(&file.0).starts_with(scope),
         }
+    }
+}
+
+/// Outcome of asking whether a request's tree premises cover `path` under §5.5.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TreeCover {
+    /// The tree holds `path`, and a root or ancestor/self premise covers it.
+    Covered,
+    /// The tree holds `path`, and no supplied premise covers it.
+    Uncovered,
+    /// The tree holds no leaf at `path`, so no tree premise can see it change.
+    Unhashed,
+}
+
+/// Decide whether `root_premise` / `premises` cover `path` under §5.5.
+///
+/// One owner shared by [`coverage_gate`] and `retire_guard` so the two doors
+/// cannot drift on when a tree premise stands in for a file's own guard.
+///
+/// # Errors
+/// Propagates `hashed`'s own failure.
+pub fn tree_premise_covers(
+    path: &Path,
+    premises: &[Premise],
+    root_premise: bool,
+    hashed: impl FnOnce() -> Result<bool, Box<ErrorBody>>,
+) -> Result<TreeCover, Box<ErrorBody>> {
+    if !hashed()? {
+        return Ok(TreeCover::Unhashed);
+    }
+    if root_premise || premises.iter().any(|p| p.covers(path)) {
+        Ok(TreeCover::Covered)
+    } else {
+        Ok(TreeCover::Uncovered)
     }
 }
 
@@ -370,14 +405,15 @@ pub struct BatchDemands {
 
 /// Phase 1 — §5.5 coverage at ADMISSION, before any premise value is
 /// resolved and before any per-row token is compared. Refuses
-/// `guard_required` (A.1: no premise at all) or `scope_does_not_cover`
-/// (premises present, a target uncovered). Under `force` it only computes —
-/// requiredness is exactly what `force` bypasses — so the caller can still
-/// name every bypassed plane.
+/// `guard_required` (A.1: no premise that can cover the target) or
+/// `scope_does_not_cover` (in-domain target with premises present that do not
+/// cover it). Under `force` it only computes — requiredness is exactly what
+/// `force` bypasses — so the caller can still name every bypassed plane.
 ///
-/// `hashed` answers whether `path` is in the hash domain, asked only when a
-/// tree premise would waive a demand. No fold moves with a file outside it,
-/// so only its own rev covers it, or its own file token (§5.5).
+/// `hashed` answers whether the tree holds a leaf at `path`, asked only when
+/// an edit has a missing-rev demand and some premise rides with the request.
+/// No fold moves with a file outside the hash domain, so only its own rev (or
+/// `force`) covers it (§5.5).
 ///
 /// # Errors
 /// `guard_required` | `scope_does_not_cover`, or `hashed`'s own failure;
@@ -409,18 +445,21 @@ pub fn coverage_gate(
     }
 
     // §5.5 coverage: a batch premise at this file or an ancestor covers the
-    // missing-token demands (requiredness). Stale-token and occupied-birth
-    // demands are validity, not requiredness — never waived.
+    // missing-token demands (requiredness) when the tree holds the file.
+    // Stale-token and occupied-birth demands are validity, not requiredness —
+    // never waived.
     let no_guard = |d: &Demand| matches!(d.unmet, Unmet::NoGuard { .. });
-    let covered = root_premise || premises.iter().any(|p| p.covers(path));
-    // The door compares the target's own token with its live bytes.
-    let own_token = premises.iter().any(|p| {
-        p.scope.as_deref() == Some(std::path::Path::new(&path.0))
-            && matches!(p.value, PremiseValue::Token(_))
-    });
-    let unhashed = covered && !own_token && unmet.iter().any(no_guard) && !hashed()?;
-    if covered && !unhashed {
-        unmet.retain(|d| !no_guard(d));
+    let any_premise = root_premise
+        || !premises.is_empty()
+        || edits.iter().any(|e| e.if_node_rev.is_some())
+        || plan_rows_carry_a_rev(plan_edits);
+    let mut unhashed = false;
+    if any_premise && unmet.iter().any(no_guard) {
+        match tree_premise_covers(path, premises, root_premise, hashed)? {
+            TreeCover::Covered => unmet.retain(|d| !no_guard(d)),
+            TreeCover::Unhashed => unhashed = true,
+            TreeCover::Uncovered => {}
+        }
     }
 
     if !force && let Some(first) = unmet.iter().find(|d| no_guard(d)) {
@@ -428,12 +467,8 @@ pub fn coverage_gate(
             return Err(unhashed_refusal(path, first));
         }
         // A.1's split: NO premise at all → `guard_required` with its
-        // teaching (today's refusal, byte-identical); premises present
-        // but not covering → `scope_does_not_cover` naming the set.
-        let any_premise = root_premise
-            || !premises.is_empty()
-            || edits.iter().any(|e| e.if_node_rev.is_some())
-            || plan_rows_carry_a_rev(plan_edits);
+        // teaching; premises present on an in-domain target that do not cover
+        // → `scope_does_not_cover` naming the set.
         if any_premise {
             return Err(coverage_refusal(path, &unmet));
         }
