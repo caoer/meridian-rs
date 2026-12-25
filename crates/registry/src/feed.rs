@@ -1987,8 +1987,12 @@ impl FeedState {
         if dir_event {
             match new_directory_entries(rel, abs, kind, hints.rearmed) {
                 Ok(entries) => {
-                    // What left while nothing watched raised nothing.
-                    if hints.rearmed {
+                    // What left while nothing watched raised nothing. A new
+                    // directory had no watch either until this event was read:
+                    // a sweep or a write door can hold a file from it that was
+                    // removed since.
+                    if hints.rearmed || !matches!(kind, EventKind::Modify(ModifyKind::Metadata(_)))
+                    {
                         self.insert_removed_prefix(rel);
                         self.base.mark_removed_prefix(rel);
                         self.exclusion.mark_removed_prefix(rel);
@@ -3037,6 +3041,46 @@ mod tests {
             Arc::ptr_eq(&kept, &newer),
             "an older walk never displaces a newer one"
         );
+    }
+
+    /// A file a sweep read in a new directory, removed before the directory had
+    /// a watch: no event names the removal, so the directory's own arrival
+    /// checks what is held under it.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn an_arrived_directory_drops_what_left_before_its_watch() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let ws = fs::WorkspaceRoot(root.clone());
+        std::fs::write(root.join("seed.md"), "# Seed\n").unwrap();
+        for (kind, is_dir) in [
+            (EventKind::Create(CreateKind::Folder), false),
+            (EventKind::Modify(ModifyKind::Name(RenameMode::To)), true),
+        ] {
+            std::fs::create_dir(root.join("p")).unwrap();
+            std::fs::write(root.join("p/x.md"), "# X\n").unwrap();
+            let mut cache = fs::DomainCache::new();
+            cache.root(&ws).unwrap();
+            std::fs::remove_file(root.join("p/x.md")).unwrap();
+
+            let mut s = FeedState::default();
+            let hints = EventHints {
+                is_dir,
+                ..EventHints::default()
+            };
+            s.admit_with_hints(Path::new("p"), &root.join("p"), kind, hints);
+            assert!(s.doubt.is_none(), "{kind:?}: no sweep is owed");
+            for prefixes in [&s.base.removed_prefixes, &s.exclusion.removed_prefixes] {
+                assert!(prefixes.contains_key(Path::new("p")), "{kind:?}");
+            }
+            let _ = apply(&ws, &mut cache, s.take());
+            assert_eq!(
+                cache.overlay_root().unwrap(),
+                fs::DomainCache::new().root(&ws).unwrap(),
+                "{kind:?}: the removed file is held"
+            );
+            std::fs::remove_dir(root.join("p")).unwrap();
+        }
     }
 
     /// A hideable directory is named doubt, not a silent drop. A non-md
