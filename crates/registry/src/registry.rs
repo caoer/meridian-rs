@@ -144,10 +144,11 @@ pub(crate) fn file_matches_engine_leaf(
     let Some(expected_leaf) = engine.leaves.get(rel) else {
         return false;
     };
+    #[cfg(not(unix))]
     if !regular_file_without_symlinks(canonical, rel) {
         return false;
     }
-    let Ok(bytes) = std::fs::read(canonical.join(rel)) else {
+    let Ok(Some(bytes)) = fs::read_member_nofollow(canonical, rel) else {
         return false;
     };
     model::leaf_digest(&bytes) == *expected_leaf
@@ -171,9 +172,14 @@ fn domain_config_matches_engine(canonical: &Path, engine: &WorkspaceEngine) -> b
     ) {
         (None, Err(e)) if e.kind() == io::ErrorKind::NotFound => true,
         (Some(expected), Ok(meta)) if meta.file_type().is_file() => {
-            regular_file_without_symlinks(canonical, config_rel)
-                && std::fs::read(&config_abs)
-                    .is_ok_and(|bytes| model::leaf_digest(&bytes) == *expected)
+            #[cfg(not(unix))]
+            if !regular_file_without_symlinks(canonical, config_rel) {
+                return false;
+            }
+            matches!(
+                fs::read_member_nofollow(canonical, config_rel),
+                Ok(Some(bytes)) if model::leaf_digest(&bytes) == *expected
+            )
         }
         _ => false,
     }
