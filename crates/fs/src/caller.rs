@@ -122,8 +122,9 @@ pub fn watch(look: impl Fn() -> Option<Gone> + Send + Sync + 'static) -> Watch {
     watch_with_cadence(LOOK_EVERY, look)
 }
 
-#[cfg(test)]
-pub(crate) fn watch_every(
+/// Test helper: like [`watch`] with an explicit poll cadence.
+#[doc(hidden)]
+pub fn watch_every(
     look_every: Duration,
     look: impl Fn() -> Option<Gone> + Send + Sync + 'static,
 ) -> Watch {
