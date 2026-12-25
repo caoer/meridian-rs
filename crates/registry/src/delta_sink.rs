@@ -231,8 +231,9 @@ mod tests {
             elapsed < Duration::from_secs(2),
             "RingSink::committed stalled {elapsed:?} behind held memo"
         );
-        assert!(
-            sink.ring.frames_after(0).is_empty(),
+        assert_eq!(
+            sink.ring.frames_after(0).len(),
+            0,
             "post-commit overlay timeout skips minting and leaves frame to detector"
         );
     }

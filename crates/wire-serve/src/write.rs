@@ -11398,7 +11398,7 @@ mod c1_unit6_rule_before_lock_tests {
         let mut args = status_splice("notes/a.md", "done");
         args.premises = vec![crate::guard::Premise {
             scope: Some(PathBuf::from("notes")),
-            value: crate::guard::PremiseValue::Token(folder_token),
+            value: crate::guard::PremiseValue::Token(folder_token.0),
         }];
 
         let (res, elapsed) = std::thread::scope(|scope| {

@@ -11840,8 +11840,9 @@ mod engine_tests {
         );
         let _ = release_tx.send(());
         let victims = reaper.join().unwrap();
-        assert!(
-            victims.is_empty(),
+        assert_eq!(
+            victims,
+            Vec::<PathBuf>::new(),
             "no warm workspace evicted under ample budget"
         );
         assert_eq!(
@@ -11906,8 +11907,9 @@ mod engine_tests {
         assert_eq!(gen0.strong_count(), 0, "panicked batch gen0 was dropped");
         assert_eq!(gen1.strong_count(), 0, "queued gen1 was not stranded");
         assert_eq!(gen2.strong_count(), 0, "queued gen2 was not stranded");
-        assert!(
-            reg.release_queue.lock().unwrap().retiring.is_empty(),
+        assert_eq!(
+            reg.release_queue.lock().unwrap().retiring.len(),
+            0,
             "retiring pointer map cleared cleanly"
         );
     }
