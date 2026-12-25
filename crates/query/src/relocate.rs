@@ -382,6 +382,44 @@ fn answer_keys(
     keys
 }
 
+/// True when `path` (a markdown page in `docs` or a `.canvas` in `canvases`)
+/// still carries an ambient link that resolves in `index` to a page moved by
+/// `spec`. Used during interrupted-move recovery when an outside edit changed a
+/// journaled file's bytes away from both its pre-image and post-image digests:
+/// a file that still links to `OLD` never landed its rewrite and must not be
+/// treated as already resuming.
+#[must_use]
+pub fn file_has_ambient_link_to_old(
+    index: &CorpusIndex,
+    docs: &Docs,
+    canvases: &Canvases,
+    spec: &MoveSpec,
+    path: &str,
+) -> bool {
+    let links_to_moved = |target: &str| {
+        !addr::head_carries_root_separator(target)
+            && index
+                .resolve_linkpath(target, path)
+                .is_some_and(|pre| map_string_path(spec, &pre).is_some())
+    };
+    if let Some(doc) = docs.get(path) {
+        return occurrences(doc)
+            .into_iter()
+            .any(|occ| links_to_moved(&occ.target));
+    }
+    if let Some(bytes) = canvases.get(path)
+        && let Ok(raw) = std::str::from_utf8(bytes)
+        && let Some(slots) = canvas::slots(raw)
+    {
+        return slots
+            .texts
+            .iter()
+            .flat_map(|slot| scan_wikilinks(&slot.value))
+            .any(|link| links_to_moved(&link.target));
+    }
+    false
+}
+
 /// [`plan`], kept with what [`Prepared::refresh`] needs.
 #[must_use]
 #[allow(clippy::too_many_lines)]
