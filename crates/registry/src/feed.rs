@@ -3113,9 +3113,9 @@ pub(crate) fn prepare_paths_apply(
     let config_rel = Path::new(fs::domain::DOMAIN_CONFIG_PATH);
     let config_touched = paths.iter().any(|rel| rel == config_rel)
         || kept_prefixes.iter().any(|p| config_rel.starts_with(p));
-    let snap = cache.begin_unlocked_apply();
     let has_baseline = cache.overlay_scope().is_ok();
     let sweep_in_flight = cache.sweep_in_flight();
+    let snap = cache.begin_unlocked_apply();
     let (config_scope, config_fold) = if config_touched {
         let scope = cache.overlay_scope().ok().cloned();
         let fold = match cache.fold_at(config_rel) {
@@ -3451,6 +3451,22 @@ pub(crate) fn commit_paths_apply(
         };
     }
 
+    // `read_paths_off_lock` breaks at the first unreadable path, leaving
+    // trailing `expanded_paths` unread. If a concurrent write door overlaid
+    // that unreadable path (`skip` contains it), retry the whole batch before
+    // mutating the memo or noting `original_prefixes` so no trailing dirty
+    // path is silently dropped.
+    if out
+        .unreadable_path
+        .as_ref()
+        .is_some_and(|p| skip.as_ref().is_some_and(|s| s.contains(p)))
+    {
+        return CommitPathsOutcome::Retry {
+            paths: out.original_paths,
+            kept_prefixes: out.original_prefixes,
+        };
+    }
+
     let mut applied = 0u64;
     let mut requeue_dirty = Vec::new();
     if !apply_commit_entries(
@@ -3467,18 +3483,14 @@ pub(crate) fn commit_paths_apply(
         };
     }
 
-    if let Some(unreadable) = out.unreadable_path {
-        if skip.as_ref().is_some_and(|s| s.contains(&unreadable)) {
-            requeue_dirty.push(unreadable);
-        } else {
-            cache
-                .feed_gen()
-                .note_loss(RescanCause::UnreadableMember.name());
-            return CommitPathsOutcome::Done {
-                applied: Applied::Sweep(RescanCause::UnreadableMember),
-                requeue_dirty,
-            };
-        }
+    if out.unreadable_path.is_some() {
+        cache
+            .feed_gen()
+            .note_loss(RescanCause::UnreadableMember.name());
+        return CommitPathsOutcome::Done {
+            applied: Applied::Sweep(RescanCause::UnreadableMember),
+            requeue_dirty,
+        };
     }
 
     // Only a take applied whole speaks for a directory: on every return above,
@@ -7309,6 +7321,11 @@ mod tests {
         let _ = cache.root(&root).unwrap();
 
         // Case 1: directory removed while an unlocked floor sweep is in flight.
+        // Create `gone/unseen.md` AFTER `cache.root(&root)` so the memo never
+        // held it (and `absorb_remove` never records it in the overlay); only
+        // `note_concurrent_prefix("gone")` prevents the stale sweep from
+        // resurrecting it.
+        std::fs::write(root.0.join("gone/unseen.md"), "# Unseen\n").unwrap();
         let scope = fs::domain::Scope::load(&root).unwrap();
         let sweep_prep = cache.prepare_root_sweep(&root, scope);
         let sweep_out = sweep_prep.run(&root).unwrap();
@@ -7325,12 +7342,18 @@ mod tests {
             }
         ));
         assert!(cache.leaf_digest(Path::new("gone/old.md")).is_none());
+        assert!(cache.leaf_digest(Path::new("gone/unseen.md")).is_none());
 
-        // Committing the stale floor sweep must NOT resurrect gone/old.md.
+        // Committing the stale floor sweep must NOT resurrect gone/old.md or
+        // gone/unseen.md.
         let _ = cache.try_commit_root_sweep(sweep_out).unwrap();
         assert!(
             cache.leaf_digest(Path::new("gone/old.md")).is_none(),
             "stale floor sweep must not resurrect a directory removed under note_concurrent_prefix"
+        );
+        assert!(
+            cache.leaf_digest(Path::new("gone/unseen.md")).is_none(),
+            "stale floor sweep must not resurrect an unseen member under a directory removed with note_concurrent_prefix"
         );
 
         // Case 2: directory replaced/surviving while a floor sweep is in flight;
@@ -7394,5 +7417,162 @@ mod tests {
             cache.guard_currency(),
             fs::stable::GuardCurrency::Untrusted { .. }
         ));
+    }
+
+    /// Review R2 P1 regression guard (red on `5373f654`):
+    /// When `read_paths_off_lock` hits an unreadable path (`EISDIR` on a dir
+    /// occupying a member path) and breaks early, trailing paths in
+    /// `expanded_paths` remain unread. If a concurrent write door overlaid that
+    /// unreadable path (`skip` contains it), `commit_paths_apply` must return
+    /// `CommitPathsOutcome::Retry` with `original_paths` and `original_prefixes`
+    /// instead of returning `Applied::Members` and silently dropping trailing
+    /// dirty paths while `GuardCurrency::Trusted`.
+    #[test]
+    fn commit_paths_apply_retries_whole_batch_when_skipped_unreadable_truncates_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::WorkspaceRoot(dir.path().canonicalize().unwrap());
+        std::fs::write(root.0.join("a.md"), "# A v0\n").unwrap();
+        std::fs::write(root.0.join("b.md"), "# B v0\n").unwrap();
+
+        let mut cache = fs::DomainCache::new();
+        let _ = cache.root(&root).unwrap();
+
+        // Make `a.md` unreadable (`EISDIR`) so `read_paths_off_lock` breaks
+        // before reading `b.md`, while `b.md` has a real pending edit on disk.
+        std::fs::remove_file(root.0.join("a.md")).unwrap();
+        std::fs::create_dir(root.0.join("a.md")).unwrap();
+        let b_new = b"# B v1\n";
+        std::fs::write(root.0.join("b.md"), b_new).unwrap();
+
+        let prep = prepare_paths_apply(
+            &mut cache,
+            vec![PathBuf::from("a.md"), PathBuf::from("b.md")],
+            Vec::new(),
+        );
+        let out = read_paths_off_lock(&root, prep);
+        assert_eq!(out.unreadable_path.as_deref(), Some(Path::new("a.md")));
+        assert!(
+            out.reads.is_empty(),
+            "read_paths_off_lock should break at unreadable a.md before reading b.md"
+        );
+
+        // Concurrent write door overlays `a.md` while off-lock (and restores it
+        // on disk), putting `a.md` into `skip`.
+        std::fs::remove_dir(root.0.join("a.md")).unwrap();
+        let a_door = b"# A door\n";
+        std::fs::write(root.0.join("a.md"), a_door).unwrap();
+        cache
+            .overlay_leaf(Path::new("a.md"), model::leaf_digest(a_door))
+            .unwrap();
+
+        let commit = commit_paths_apply(&mut cache, out);
+        let (retry_paths, retry_prefixes) = match commit {
+            CommitPathsOutcome::Retry {
+                paths,
+                kept_prefixes,
+            } => (paths, kept_prefixes),
+            CommitPathsOutcome::Done {
+                applied,
+                requeue_dirty,
+            } => panic!(
+                "expected Retry so trailing b.md is not dropped when skipped unreadable a.md broke read loop, got Done {{ applied: {applied:?}, requeue_dirty: {requeue_dirty:?} }}"
+            ),
+        };
+        assert_eq!(
+            retry_paths,
+            vec![PathBuf::from("a.md"), PathBuf::from("b.md")]
+        );
+        assert!(retry_prefixes.is_empty());
+
+        // Retrying the returned batch reads and absorbs `b.md`.
+        let prep2 = prepare_paths_apply(&mut cache, retry_paths, retry_prefixes);
+        let out2 = read_paths_off_lock(&root, prep2);
+        let commit2 = commit_paths_apply(&mut cache, out2);
+        assert!(matches!(
+            commit2,
+            CommitPathsOutcome::Done {
+                applied: Applied::Members(_),
+                ..
+            }
+        ));
+        assert_eq!(
+            cache.leaf_digest(Path::new("b.md")),
+            Some(model::leaf_digest(b_new)),
+            "retry after skipped-unreadable abort must apply trailing dirty path b.md"
+        );
+    }
+
+    /// Review R2 P2 regression guard:
+    /// `prepare_paths_apply` must sample `cache.sweep_in_flight()` BEFORE
+    /// `cache.begin_unlocked_apply()` increments `active_sweeps`, so a
+    /// surviving removed prefix does not enumerate unnecessarily when no floor
+    /// sweep is active, and a floor sweep started between `prepare_paths_apply`
+    /// and `commit_paths_apply` triggers `CommitPathsOutcome::Retry` whose
+    /// retry enumerates the surviving directory.
+    #[test]
+    fn commit_paths_apply_retries_when_floor_sweep_starts_mid_apply() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::WorkspaceRoot(dir.path().canonicalize().unwrap());
+        std::fs::create_dir_all(root.0.join("sub")).unwrap();
+        std::fs::write(root.0.join("sub/a.md"), "# A\n").unwrap();
+
+        let mut cache = fs::DomainCache::new();
+        let _ = cache.root(&root).unwrap();
+        assert!(!cache.sweep_in_flight());
+
+        let new_bytes = b"# Born before mid-apply sweep\n";
+        std::fs::write(root.0.join("sub/new.md"), new_bytes).unwrap();
+
+        // Prepare with no floor sweep in flight: `sweep_in_flight` must stay
+        // false, so `read_paths_off_lock` does not enumerate surviving `sub/`.
+        let prep = prepare_paths_apply(&mut cache, Vec::new(), vec![PathBuf::from("sub")]);
+        assert!(
+            !prep.sweep_in_flight,
+            "prepare_paths_apply must sample sweep_in_flight before begin_unlocked_apply"
+        );
+        let out = read_paths_off_lock(&root, prep);
+        assert!(
+            !out.enumerated_surviving,
+            "surviving prefix should not enumerate when no floor sweep was in flight at prepare"
+        );
+
+        // Start a floor sweep between prepare and commit.
+        let scope = fs::domain::Scope::load(&root).unwrap();
+        let _sweep_prep = cache.prepare_root_sweep(&root, scope);
+        assert!(cache.sweep_in_flight());
+
+        let commit = commit_paths_apply(&mut cache, out);
+        let (retry_paths, retry_prefixes) = match commit {
+            CommitPathsOutcome::Retry {
+                paths,
+                kept_prefixes,
+            } => (paths, kept_prefixes),
+            CommitPathsOutcome::Done {
+                applied,
+                requeue_dirty,
+            } => panic!(
+                "expected Retry when floor sweep started mid-apply, got Done {{ applied: {applied:?}, requeue_dirty: {requeue_dirty:?} }}"
+            ),
+        };
+        assert!(retry_paths.is_empty());
+        assert_eq!(retry_prefixes, vec![PathBuf::from("sub")]);
+
+        // Retry sees `sweep_in_flight == true`, enumerates `sub/`, and absorbs `sub/new.md`.
+        let prep2 = prepare_paths_apply(&mut cache, retry_paths, retry_prefixes);
+        assert!(prep2.sweep_in_flight);
+        let out2 = read_paths_off_lock(&root, prep2);
+        assert!(out2.enumerated_surviving);
+        let commit2 = commit_paths_apply(&mut cache, out2);
+        assert!(matches!(
+            commit2,
+            CommitPathsOutcome::Done {
+                applied: Applied::Members(1),
+                ..
+            }
+        ));
+        assert_eq!(
+            cache.leaf_digest(Path::new("sub/new.md")),
+            Some(model::leaf_digest(new_bytes))
+        );
     }
 }
