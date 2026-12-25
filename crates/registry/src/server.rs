@@ -3994,9 +3994,8 @@ fn dispatch_read(
                 now,
             };
             let ws_root = fs::WorkspaceRoot(ws.to_path_buf());
-            let ring = registry.ring(ws);
-            let cache = write_door_memo(registry, ws, SPLICE_ENTRY_TIMEOUT)?;
-            let plane = crate::ring::DoorPlane::new(registry, &ws_root, &ring, &cache)
+            let (ring, cache) = write_door_pair(registry, ws, SPLICE_ENTRY_TIMEOUT)?;
+            let plane = crate::ring::DoorPlane::published(registry, &ws_root, &ring, &cache)
                 .until(Some(deadline));
             let observe = || plane.chain_head();
             let out = wire_serve::write::replicate(
