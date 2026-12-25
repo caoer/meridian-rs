@@ -702,6 +702,11 @@ fn error_body_key_set_is_frozen_plus_the_v3_ladder_extras() {
         }]),
         scope: Some("notes".into()),
         uncovered: Some(vec!["section \"Goals\"".into()]),
+        files: Some(vec![wire::CasMemberState {
+            path: path(),
+            expected: rev(),
+            actual: Some(rev()),
+        }]),
     };
     pin_keys(
         &err,
@@ -715,6 +720,7 @@ fn error_body_key_set_is_frozen_plus_the_v3_ladder_extras() {
             "diff",
             "expected",
             "family",
+            "files",
             "id_raw",
             "live_root",
             "lost",

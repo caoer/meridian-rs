@@ -8048,7 +8048,44 @@ pub fn stage_set(
     Ok(StagedSet { contents, receipt })
 }
 
+/// One pre-staged member for [`StagedSet::from_staged`], preserving the
+/// caller's request order across mixed edits and births.
+pub enum StagedEntry {
+    /// Replace an existing file (staged via [`stage_replace`]).
+    Replace(StagedReplace),
+    /// Birth a new file (staged via [`stage_create`] or
+    /// [`stage_create_if_parent_exists`]).
+    Create(StagedCreate),
+}
+
 impl StagedSet {
+    /// Assemble a [`StagedSet`] from caller-staged [`StagedEntry`] members in
+    /// request order, reusing [`Self::commit`]'s per-member pre-rename verify
+    /// and safe in-memory rollback. Unlike [`stage_set`], this admits any
+    /// non-empty batch (one or more members) and carries no receipt.
+    #[must_use]
+    pub fn from_staged(entries: Vec<StagedEntry>) -> Self {
+        let contents = entries
+            .into_iter()
+            .filter_map(|entry| match entry {
+                StagedEntry::Replace(mut replace) => Some(StagedMember {
+                    file: replace.file.take()?,
+                    pre_image: StagedPreImage::Bytes(std::mem::take(&mut replace.expected)),
+                    new_bytes: std::mem::take(&mut replace.new_bytes),
+                }),
+                StagedEntry::Create(mut create) => Some(StagedMember {
+                    file: create.file.take()?,
+                    pre_image: StagedPreImage::Absent,
+                    new_bytes: std::mem::take(&mut create.new_bytes),
+                }),
+            })
+            .collect();
+        Self {
+            contents,
+            receipt: None,
+        }
+    }
+
     /// Commit the set: verify every live destination still equals its
     /// pre-image (refuse [`write_conflict`] with nothing landed), then rename
     /// member order, receipt last, each compared once more right before its
@@ -8069,7 +8106,7 @@ impl StagedSet {
     /// [`Self::commit`] with `before_step` called ahead of each step: step `i`
     /// renames member `i`, the step after the last member renames the receipt.
     /// The tests put another writer's save between two renames through it.
-    fn commit_stepped(self, mut before_step: impl FnMut(usize)) -> io::Result<()> {
+    fn commit_stepped(mut self, mut before_step: impl FnMut(usize)) -> io::Result<()> {
         if let Err(conflict) = self.verify_pre_images() {
             self.discard();
             return Err(conflict);
@@ -8099,6 +8136,8 @@ impl StagedSet {
             self.discard();
             return Err(rollback_error(&e, &staged.dst, "receipt rename", &restore));
         }
+        self.contents.clear();
+        self.receipt = None;
         Ok(())
     }
 
@@ -8202,6 +8241,12 @@ impl StagedSet {
         if let Some((staged, _)) = &self.receipt {
             let _ = fs::remove_file(&staged.tmp);
         }
+    }
+}
+
+impl Drop for StagedSet {
+    fn drop(&mut self) {
+        self.discard();
     }
 }
 
@@ -9409,6 +9454,58 @@ mod tests {
                 assert!(!dir.path().join(rel).exists(), "{} is gone", rel.display());
             }
         }
+    }
+
+    #[test]
+    fn from_staged_rolls_back_on_mid_rename_outside_edit() {
+        use crate::{StagedEntry, StagedSet, write_conflict_path};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = WorkspaceRoot(tmp.path().to_path_buf());
+        fs::write(root.0.join("a.md"), b"# A\n\nbefore\n").unwrap();
+        fs::write(root.0.join("b.md"), b"# B\n\nbefore\n").unwrap();
+
+        let a_after = model::candidate_of_body("a.md", "# A\n\nafter\n".to_string());
+        let b_after = model::candidate_of_body("b.md", "# B\n\nafter\n".to_string());
+        let c_after = model::candidate_of_body("c.md", "# C\n\nborn\n".to_string());
+        let staged_a =
+            stage_replace(&root, Path::new("a.md"), b"# A\n\nbefore\n", &a_after).expect("stage a");
+        let staged_c = stage_create(&root, Path::new("c.md"), &c_after).expect("stage c");
+        let staged_b =
+            stage_replace(&root, Path::new("b.md"), b"# B\n\nbefore\n", &b_after).expect("stage b");
+
+        let set = StagedSet::from_staged(vec![
+            StagedEntry::Replace(staged_a),
+            StagedEntry::Create(staged_c),
+            StagedEntry::Replace(staged_b),
+        ]);
+        let b_path = root.0.join("b.md");
+        let err = set
+            .commit_stepped(|step| {
+                // After member 0 (a.md) and member 1 (c.md) have renamed, an
+                // outside writer saves b.md right before member 2 renames.
+                if step == 2 {
+                    fs::write(&b_path, "# B\n\noutside save\n").expect("outside");
+                }
+            })
+            .expect_err("mid-rename outside save must refuse write_conflict");
+
+        assert!(is_write_conflict(&err), "{err}");
+        assert_eq!(write_conflict_path(&err), Some(b_path.as_path()));
+        assert_eq!(
+            fs::read_to_string(root.0.join("a.md")).unwrap(),
+            "# A\n\nbefore\n",
+            "member 0 rolled back to its pre-image"
+        );
+        assert!(
+            !root.0.join("c.md").exists(),
+            "member 1 birth removed on rollback"
+        );
+        assert_eq!(
+            fs::read_to_string(&b_path).unwrap(),
+            "# B\n\noutside save\n",
+            "outside save on member 2 preserved"
+        );
     }
 
     /// Run `body` with `honest_sync_path` failing `fail` calls after letting

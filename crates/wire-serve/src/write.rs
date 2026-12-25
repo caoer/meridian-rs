@@ -45,7 +45,11 @@ use wire::{
 
 mod replicate;
 
-pub use replicate::{ReplicateArgs, ReplicateOutcome, replicate, replicate_response};
+pub use replicate::{
+    MAX_REPLICATE_BATCH_BYTES, MAX_REPLICATE_BATCH_FILES, ReplicateArgs, ReplicateBatchArgs,
+    ReplicateBatchOutcome, ReplicateFileArgs, ReplicateOutcome, replicate, replicate_batch,
+    replicate_batch_response, replicate_response,
+};
 
 use crate::read::{ambiguous, to_model_ref};
 use crate::{bad_request, load_doc};
@@ -6208,7 +6212,14 @@ fn machinery_contained(path: &Path) -> Result<(), Box<ErrorBody>> {
 fn is_domain_config(path: &str) -> bool {
     match path.strip_suffix(fs::domain::DOMAIN_CONFIG_PATH) {
         Some("") => true,
-        Some(prefix) => prefix.ends_with('/'),
+        Some(prefix) => {
+            prefix.ends_with('/')
+                && !prefix.split('/').any(|seg| {
+                    MACHINERY_DIRS
+                        .iter()
+                        .any(|dir| seg.eq_ignore_ascii_case(dir))
+                })
+        }
         None => false,
     }
 }
