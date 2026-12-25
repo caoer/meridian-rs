@@ -378,8 +378,12 @@ pub(crate) fn discard(cache_root: &Path, workspace: &Path) {
 /// enters it), so neither side is missed.
 ///
 /// A frame with a `rescope` or an `overflow` names less than moved
-/// (wire-contract § A.9): its files are no replay, and the take is a sweep.
+/// (wire-contract § A.9): its files are no replay, and the take is a sweep. So
+/// does a ring that holds a change it has not told.
 fn replay_paths(ring: &WorkspaceRing, seq: u64) -> feed::Pending {
+    if ring.has_untold() {
+        return feed::Pending::All(feed::RescanCause::MissedEvent);
+    }
     let mut paths: Vec<PathBuf> = Vec::new();
     for frame in ring.frames_after(seq) {
         if frame.rescope.is_some() || frame.overflow.is_some() {
