@@ -1518,6 +1518,34 @@ fn settle_moved_matches_full_diff_for_adds_edits_removes_echo_and_rescope() {
     assert_eq!(frames_moved, frames_whole);
 }
 
+fn splice_p000_args() -> SpliceArgs {
+    SpliceArgs {
+        premises: Vec::new(),
+        id: None,
+        path: wire::Path("p000.md".to_owned()),
+        origin: wire_serve::guard::Origin::Wire,
+        actor: Some("alice".to_owned()),
+        now: Some("2026-08-15T00:00:00Z".to_owned()),
+        receipt: None,
+        if_root: None,
+        dry: false,
+        force: true,
+        edits: vec![wire::Edit {
+            target: wire::SecRef::Anchor {
+                anchor: "t1".to_owned(),
+            },
+            edit: wire::EditShape::Match {
+                old: "v0".to_owned(),
+                new: "v1".to_owned(),
+            },
+            if_node_rev: None,
+        }],
+        plan_edits: Vec::new(),
+        pin: None,
+        fields: BTreeMap::default(),
+    }
+}
+
 /// Regression + cost-shape gate (Round 10 P2): when an outside edit overlaps a
 /// door commit, `chain_root()` folds a root the memo never stood on as its
 /// served root. Recording that chain root alongside its `ahead` paths keeps
@@ -1526,34 +1554,6 @@ fn settle_moved_matches_full_diff_for_adds_edits_removes_echo_and_rescope() {
 #[test]
 fn settle_after_overlapped_commit_chain_root_stays_o_moved_and_matches_full_diff() {
     const CORPUS_FILES: usize = 200;
-
-    fn splice_p000_args() -> SpliceArgs {
-        SpliceArgs {
-            premises: Vec::new(),
-            id: None,
-            path: wire::Path("p000.md".to_owned()),
-            origin: wire_serve::guard::Origin::Wire,
-            actor: Some("alice".to_owned()),
-            now: Some("2026-08-15T00:00:00Z".to_owned()),
-            receipt: None,
-            if_root: None,
-            dry: false,
-            force: true,
-            edits: vec![wire::Edit {
-                target: wire::SecRef::Anchor {
-                    anchor: "t1".to_owned(),
-                },
-                edit: wire::EditShape::Match {
-                    old: "v0".to_owned(),
-                    new: "v1".to_owned(),
-                },
-                if_node_rev: None,
-            }],
-            plan_edits: Vec::new(),
-            pin: None,
-            fields: BTreeMap::default(),
-        }
-    }
 
     fn run_case(force_whole: bool) -> (usize, Vec<DeltaFrame>, Option<Root>) {
         let dir = tempfile::tempdir().unwrap();
