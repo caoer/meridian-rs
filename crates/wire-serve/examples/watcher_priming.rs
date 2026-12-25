@@ -57,6 +57,21 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
+/// What a resident memo holds of the disk as it stands.
+fn observation(root: &fs::WorkspaceRoot) -> wire_serve::watch::Observation {
+    let mut memo = fs::DomainCache::new();
+    let folded = memo.root(root).unwrap();
+    wire_serve::watch::Observation {
+        root: wire::Root(folded.0),
+        leaves: memo
+            .leaf_digests()
+            .into_iter()
+            .map(|(path, digest)| (path.to_str().unwrap().to_owned(), digest))
+            .collect(),
+        scope: memo.overlay_scope().unwrap().clone(),
+    }
+}
+
 fn argument(args: &[String], index: usize, default: usize) -> usize {
     args.get(index).map_or(default, |value| {
         value.parse().expect("numeric probe argument")
@@ -102,13 +117,8 @@ fn main() {
         std::fs::write(root.0.join(format!("member-{i:08}.md")), &raw).unwrap();
     }
     drop(raw);
-    let (_, leaves, folded) = fs::domain_snapshot_with_leaves(&root).unwrap();
-    let mut leaves: std::collections::BTreeMap<String, [u8; 32]> = leaves
-        .into_iter()
-        .map(|(path, digest)| (path.to_str().unwrap().to_owned(), digest))
-        .collect();
-    assert_eq!(leaves.len(), members);
-    let mut observed = wire::Root(folded.0);
+    let mut seen = observation(&root);
+    assert_eq!(seen.leaves.len(), members);
     let mut failed = false;
     for round in 0..rounds {
         let start = Instant::now();
@@ -121,12 +131,7 @@ fn main() {
             for i in 0..movers {
                 std::fs::write(root.0.join(format!("member-{i:08}.md")), &replacement).unwrap();
             }
-            let (_, fresh, folded) = fs::domain_snapshot_with_leaves(&root).unwrap();
-            leaves = fresh
-                .into_iter()
-                .map(|(path, digest)| (path.to_str().unwrap().to_owned(), digest))
-                .collect();
-            observed = wire::Root(folded.0);
+            seen = observation(&root);
         }
         #[cfg(target_os = "linux")]
         await_quiescence();
@@ -138,13 +143,12 @@ fn main() {
         let live = LIVE.load(Ordering::Relaxed);
         PEAK.store(live, Ordering::Relaxed);
         let start = Instant::now();
-        let primed =
-            wire_serve::watch::prime(&root, &mut watch, snapshot, &leaves, &observed).unwrap();
+        let primed = wire_serve::watch::prime(&root, &mut watch, snapshot, &seen).unwrap();
         let prime_us = start.elapsed().as_micros();
         let prime_calls = CALLS.load(Ordering::Relaxed) - calls;
         let prime_requested = REQUESTED.load(Ordering::Relaxed) - requested;
         let peak_delta = PEAK.load(Ordering::Relaxed).saturating_sub(live);
-        assert!(primed && watch.root() == Some(&observed));
+        assert!(primed && watch.root() == Some(&seen.root));
         println!(
             "prime-cost round={round} members={members} bytes_per_member={bytes} movers={movers} snapshot_us={snapshot_us} prime_us={prime_us} prime_allocs={prime_calls} prime_requested_bytes={prime_requested} prime_peak_delta={peak_delta}"
         );

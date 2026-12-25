@@ -10,17 +10,16 @@
 //! the observed leaf view emits NOTHING and holds its baseline; the next
 //! cycle with a fresh view tells the whole truth once.
 
-use std::collections::BTreeMap;
 use std::path::Path;
 
 use wire::DeltaFrame;
 use wire_serve::ring::RootRing;
-use wire_serve::watch::{WatchState, reconcile, reconcile_delta};
+use wire_serve::watch::{Observation, WatchState, reconcile, reconcile_delta};
 
-/// The observed leaf view + fold a resident memo would serve: a fresh
+/// The observation a resident memo would serve: a fresh
 /// extent-refresh floor pass over the same tree — value-identical to the
 /// memo's, String-spelled exactly as the snapshot spells its files.
-fn leaf_view(root: &fs::WorkspaceRoot) -> (BTreeMap<String, [u8; 32]>, wire::Root) {
+fn observe(root: &fs::WorkspaceRoot) -> Observation {
     let mut memo = fs::DomainCache::new();
     let folded = memo.root(root).expect("floor pass");
     let leaves = memo
@@ -28,7 +27,11 @@ fn leaf_view(root: &fs::WorkspaceRoot) -> (BTreeMap<String, [u8; 32]>, wire::Roo
         .into_iter()
         .filter_map(|(rel, d)| rel.to_str().map(|s| (s.to_owned(), d)))
         .collect();
-    (leaves, wire::Root(folded.0))
+    Observation {
+        root: wire::Root(folded.0),
+        leaves,
+        scope: memo.overlay_scope().expect("observed").clone(),
+    }
 }
 
 /// Twin classifiers over one disk history: the snapshot form and the
@@ -55,15 +58,13 @@ impl Twins {
                 .is_none(),
             "priming emits nothing"
         );
-        let (leaves, disk_root) = leaf_view(ws_root);
+        let seen = observe(ws_root);
         assert!(
             reconcile_delta(
                 ws_root,
                 &mut twins.delta_ring,
                 &mut twins.delta_watch,
-                &leaves,
-                &fs::domain::Domain::load(ws_root).unwrap(),
-                &disk_root,
+                &seen,
             )
             .expect("delta prime (falls to the snapshot arm)")
             .is_none(),
@@ -76,16 +77,9 @@ impl Twins {
     fn step(&mut self, ws_root: &fs::WorkspaceRoot, label: &str) -> Option<DeltaFrame> {
         let snap = reconcile(ws_root, &mut self.snap_ring, &mut self.snap_watch)
             .expect("snapshot reconcile");
-        let (leaves, disk_root) = leaf_view(ws_root);
-        let delta = reconcile_delta(
-            ws_root,
-            &mut self.delta_ring,
-            &mut self.delta_watch,
-            &leaves,
-            &fs::domain::Domain::load(ws_root).unwrap(),
-            &disk_root,
-        )
-        .expect("delta reconcile");
+        let seen = observe(ws_root);
+        let delta = reconcile_delta(ws_root, &mut self.delta_ring, &mut self.delta_watch, &seen)
+            .expect("delta reconcile");
         assert_eq!(
             snap.as_ref().map(|f| serde_json::to_value(f).unwrap()),
             delta.as_ref().map(|f| serde_json::to_value(f).unwrap()),
@@ -194,19 +188,12 @@ fn a_mid_cycle_race_emits_nothing_and_the_next_cycle_tells_the_truth_once() {
     let mut twins = Twins::primed(&root);
 
     std::fs::write(root.0.join("plan.md"), "# Goals\n\nv2\n").unwrap();
-    let (stale_leaves, stale_root) = leaf_view(&root);
+    let stale = observe(&root);
     // The racing second write lands after the observation.
     std::fs::write(root.0.join("plan.md"), "# Goals\n\nv3\n").unwrap();
 
-    let raced = reconcile_delta(
-        &root,
-        &mut twins.delta_ring,
-        &mut twins.delta_watch,
-        &stale_leaves,
-        &fs::domain::Domain::load(&root).unwrap(),
-        &stale_root,
-    )
-    .expect("the race is not an error");
+    let raced = reconcile_delta(&root, &mut twins.delta_ring, &mut twins.delta_watch, &stale)
+        .expect("the race is not an error");
     assert!(raced.is_none(), "a raced cycle emits nothing");
     assert!(
         twins.delta_ring.frames_after(0).is_empty(),

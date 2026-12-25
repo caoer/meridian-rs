@@ -125,11 +125,9 @@ fn overlay_serves_the_flat_oracle_after_every_mutation_class() {
         "meridian/domain.md",
         b"---\nversion: 2\nignore:\n  - \"tasks/\"\n---\n\n# Domain\n",
     );
-    let domain = fs::domain::Domain::load(&root).expect("load config");
+    let scope = fs::domain::Scope::load(&root).expect("load config");
     assert!(
-        cache
-            .overlay_membership(domain)
-            .expect("overlay membership"),
+        cache.overlay_membership(scope).expect("overlay membership"),
         "membership imposition advances"
     );
     assert_eq!(

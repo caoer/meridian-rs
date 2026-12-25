@@ -118,6 +118,28 @@ impl WatchState {
     pub fn root(&self) -> Option<&Root> {
         self.root.as_ref()
     }
+
+    /// Take `scope` for the baseline as it stands: the driver observed the
+    /// baseline's own root under it.
+    pub fn rescope(&mut self, scope: fs::domain::Scope) {
+        self.scope = Some(scope);
+    }
+}
+
+/// One observation of the corpus: `root` folds `leaves` under `scope`, all
+/// three read together. A baseline takes the three as one, so no part of it
+/// can come from a later state of the disk (merkle-spec §6.7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Observation {
+    /// The served root.
+    pub root: Root,
+    /// Each member's leaf digest, UTF-8-spellable names only: the same floor
+    /// the byte snapshot has (`domain_snapshot` drops non-UTF-8 NAMES from its
+    /// `files` while their leaves keep folding; a `wire::Path` cannot spell
+    /// them).
+    pub leaves: std::collections::BTreeMap<String, [u8; 32]>,
+    /// The config file in effect and its rules.
+    pub scope: fs::domain::Scope,
 }
 
 /// One reconcile step. Returns the emitted external frame, if any — the caller
@@ -146,19 +168,19 @@ pub fn reconcile(
     // Priming under a retention provider streams the domain into it rather
     // than holding every member's bytes (merkle-spec §6.4).
     if watch.root.is_none() && !watch.watcher.uses_retention(None) {
-        let (prepared, disk_root) = capture_streamed(ws_root, &watch.watcher)?;
-        let scope = load_scope(ws_root)?;
+        let (prepared, disk_root, scope) = capture_streamed(ws_root, &watch.watcher)?;
         let retired = watch.watcher.replace(prepared);
         watch.root = Some(disk_root);
         watch.scope = Some(scope);
         drop(retired);
         return Ok(None);
     }
-    let (files, disk_root) = crate::domain_snapshot(ws_root)?;
+    let (files, folded, scope) =
+        fs::domain_snapshot_scoped(ws_root).map_err(|e| snapshot_error(&e))?;
+    let disk_root = Root(folded.0);
     match &watch.root {
         // Priming: the epoch's baseline is the first successful snapshot.
         None => {
-            let scope = load_scope(ws_root)?;
             let prepared = watch
                 .watcher
                 .prepare_snapshot(files)
@@ -169,13 +191,15 @@ pub fn reconcile(
             drop(retired);
             Ok(None)
         }
-        Some(r) if *r == disk_root => Ok(None),
+        Some(r) if *r == disk_root => {
+            watch.scope = Some(scope);
+            Ok(None)
+        }
         // Internal commits moved the world — every step already emitted; sync
         // silent. The scope refreshes with the baseline: a face write that
         // re-scoped the domain must not be re-claimed as a cause by the NEXT
         // external batch.
         Some(r) if ring.chains(r, &disk_root) => {
-            let scope = load_scope(ws_root)?;
             let prepared = watch
                 .watcher
                 .prepare_snapshot(files)
@@ -192,8 +216,7 @@ pub fn reconcile(
                 .classify(&files)
                 .map_err(|error| backing_error(&error))?
                 .expect("primed: watch.root is Some");
-            let scope_now = load_scope(ws_root)?;
-            let cause = rescope_cause(watch.scope.as_ref(), &scope_now);
+            let cause = rescope_cause(watch.scope.as_ref(), &scope);
             let classified = classify_to_wire(ws_root, &changes, cause.as_deref());
             let prepared = watch
                 .watcher
@@ -216,7 +239,7 @@ pub fn reconcile(
             frame.effects = external_effects(ws_root, &changes);
             let retired = watch.watcher.replace(prepared);
             watch.root = Some(disk_root);
-            watch.scope = Some(scope_now);
+            watch.scope = Some(scope);
             ring.advance(frame.clone());
             drop(retired);
             Ok(Some(frame))
@@ -226,7 +249,7 @@ pub fn reconcile(
 
 /// One reconcile step OFF THE RESIDENT MEMO (merkle-spec §6.7, the watch
 /// plane): the caller — the registry's detector, under the workspace write
-/// flock — supplies the current leaf view and its fold, taken from the
+/// flock — supplies the current observation `seen`, taken from the
 /// SHARED memo by a §6.1 door-grade observation. No corpus snapshot is
 /// taken: the diff is at digest grain and bytes are read for MOVERS only.
 /// Frames are the same mint (`classify_to_wire` over the same
@@ -242,18 +265,16 @@ pub fn reconcile(
 /// observed root over bytes it does not describe would stamp a frame no
 /// corpus state ever had.
 ///
-/// `domain` is the one `disk_root` folds under, read with `leaves`: the config
-/// on disk can be ahead of both, and the frame that tells its edit is a later
-/// one (§ A.9).
+/// The baseline takes the observation's scope with its leaves, also when the
+/// root did not move: a config whose own rules exclude it, or a legacy one,
+/// changes the scope and no leaf. The config on disk can be ahead of all
+/// three, and the frame that tells its edit is a later one (§ A.9).
 ///
-/// `leaves` carries only UTF-8-spellable members — the same floor the byte
-/// snapshot always had (`domain_snapshot` drops non-UTF-8 NAMES from its
-/// `files` while their leaves keep folding; a `wire::Path` cannot spell
-/// them). §52 non-UTF-8 CONTENT classifies normally.
+/// §52 non-UTF-8 CONTENT classifies normally.
 ///
 /// # Errors
-/// Reading a mover fails with anything but absence, or the scope cannot be
-/// loaded. Loop drivers log and retry next cycle.
+/// Reading a mover fails with anything but absence. Loop drivers log and
+/// retry next cycle.
 ///
 /// # Panics
 /// If the watcher's baseline is unset past the priming arm — unreachable by
@@ -263,19 +284,18 @@ pub fn reconcile_delta(
     ws_root: &fs::WorkspaceRoot,
     ring: &mut RootRing,
     watch: &mut WatchState,
-    leaves: &std::collections::BTreeMap<String, [u8; 32]>,
-    domain: &fs::domain::Domain,
-    disk_root: &Root,
+    seen: &Observation,
 ) -> Result<Option<DeltaFrame>, Box<ErrorBody>> {
     let Some(watch_root) = watch.root.clone() else {
         return reconcile(ws_root, ring, watch);
     };
-    if watch_root == *disk_root {
+    if watch_root == seen.root {
+        watch.scope = Some(seen.scope.clone());
         return Ok(None);
     }
     let diff = watch
         .watcher
-        .diff_leaves(leaves)
+        .diff_leaves(&seen.leaves)
         .expect("primed: watch.root is Some");
     reconcile_diff(
         ws_root,
@@ -283,9 +303,9 @@ pub fn reconcile_delta(
         watch,
         watch_root,
         &diff,
-        &|path| leaves.get(path).copied(),
-        domain,
-        disk_root,
+        &|path| seen.leaves.get(path).copied(),
+        &seen.scope,
+        &seen.root,
     )
 }
 
@@ -293,7 +313,7 @@ pub fn reconcile_delta(
 /// differ from the baseline (merkle-spec §6.1, the overlay journal): `moved`
 /// carries each with its leaf now, `None` for a path that is no longer a
 /// member, and `disk_root` folds the baseline's leaf set with those paths
-/// replaced, under `domain`. Same classification, same frames, same baseline; the cost
+/// replaced, under `scope`. Same classification, same frames, same baseline; the cost
 /// follows `moved`, not the corpus. An unprimed watch stays unprimed and
 /// tells nothing.
 ///
@@ -307,13 +327,14 @@ pub fn reconcile_moved(
     ring: &mut RootRing,
     watch: &mut WatchState,
     moved: &std::collections::BTreeMap<String, Option<[u8; 32]>>,
-    domain: &fs::domain::Domain,
+    scope: &fs::domain::Scope,
     disk_root: &Root,
 ) -> Result<Option<DeltaFrame>, Box<ErrorBody>> {
     let Some(watch_root) = watch.root.clone() else {
         return Ok(None);
     };
     if watch_root == *disk_root {
+        watch.scope = Some(scope.clone());
         return Ok(None);
     }
     let diff = watch
@@ -327,14 +348,14 @@ pub fn reconcile_moved(
         watch_root,
         &diff,
         &|path| moved.get(path).copied().flatten(),
-        domain,
+        scope,
         disk_root,
     )
 }
 
 /// The step [`reconcile_delta`] and [`reconcile_moved`] share once the movers
 /// are known: `diff` against the baseline at `watch_root`, `leaf` the
-/// observed leaf of a path now, `domain` the one the observed root folds under.
+/// observed leaf of a path now, `scope` the one the observed root folds under.
 #[allow(clippy::too_many_arguments)]
 fn reconcile_diff(
     ws_root: &fs::WorkspaceRoot,
@@ -343,7 +364,7 @@ fn reconcile_diff(
     watch_root: Root,
     diff: &fs::LeafDiff,
     leaf: &dyn Fn(&str) -> Option<[u8; 32]>,
-    domain: &fs::domain::Domain,
+    scope: &fs::domain::Scope,
     disk_root: &Root,
 ) -> Result<Option<DeltaFrame>, Box<ErrorBody>> {
     // An already-recorded commit needs only replacement bytes. Its before
@@ -394,21 +415,20 @@ fn reconcile_diff(
             changes.removed.push((path.clone(), before));
         }
     }
-    let scope_now = scope_of(ws_root, watch.scope.as_ref(), diff, domain)?;
     let prepared = watch
         .watcher
         .prepare_snapshot(upserts)
         .map_err(|error| backing_error(&error))?;
     // Internal commits moved the world — every step already emitted; sync
-    // silent. Scope refreshes with the baseline, exactly as the snapshot arm.
+    // silent. The scope moves with the baseline.
     if silent {
         let retired = watch.watcher.advance(prepared, &diff.removed);
         watch.root = Some(disk_root.clone());
-        watch.scope = Some(scope_now);
+        watch.scope = Some(scope.clone());
         drop(retired);
         return Ok(None);
     }
-    let cause = rescope_cause(watch.scope.as_ref(), &scope_now);
+    let cause = rescope_cause(watch.scope.as_ref(), scope);
     let classified = classify_to_wire(ws_root, &changes, cause.as_deref());
     let mut frame = crate::write::assemble_delta(
         ring.allocate_seq(),
@@ -423,7 +443,7 @@ fn reconcile_diff(
     frame.effects = external_effects(ws_root, &changes);
     let retired = watch.watcher.advance(prepared, &diff.removed);
     watch.root = Some(disk_root.clone());
-    watch.scope = Some(scope_now);
+    watch.scope = Some(scope.clone());
     ring.advance(frame.clone());
     drop(retired);
     Ok(Some(frame))
@@ -499,7 +519,7 @@ impl PrimeSnapshot {
             });
         };
         let preparer = fs::Watcher::with_retention(ws_root.clone(), retention.clone());
-        let (members, _) = capture_streamed(ws_root, &preparer)?;
+        let (members, ..) = capture_streamed(ws_root, &preparer)?;
         Ok(PrimeSnapshot {
             members,
             retention: Some(retention),
@@ -510,13 +530,13 @@ impl PrimeSnapshot {
 /// The hash domain prepared as `watcher`'s baseline one member at a time
 /// ([`fs::domain_snapshot_streamed`]): each member's bytes go to its
 /// retention provider before the next is read, so the capture never holds
-/// the corpus's raw bytes. Returns the prepared members and the snapshot's
-/// fold. Non-UTF-8 names fold but stay baseline-invisible, as in
+/// the corpus's raw bytes. Returns the prepared members, the snapshot's fold
+/// and its scope. Non-UTF-8 names fold but stay baseline-invisible, as in
 /// [`crate::domain_snapshot`].
 fn capture_streamed(
     ws_root: &fs::WorkspaceRoot,
     watcher: &fs::Watcher,
-) -> Result<(fs::PreparedBaseline, Root), Box<ErrorBody>> {
+) -> Result<(fs::PreparedBaseline, Root, fs::domain::Scope), Box<ErrorBody>> {
     let mut members = fs::PreparedBaseline::default();
     let mut backing = None;
     let streamed = fs::domain_snapshot_streamed(ws_root, |rel, bytes, digest| {
@@ -537,7 +557,7 @@ fn capture_streamed(
         }
     });
     match (streamed, backing) {
-        (Ok((_, root)), _) => Ok((members, Root(root.0))),
+        (Ok((_, root, scope)), _) => Ok((members, Root(root.0), scope)),
         (Err(_), Some(error)) => Err(backing_error(&error)),
         (Err(error), None) => Err(snapshot_error(&error)),
     }
@@ -550,14 +570,13 @@ fn snapshot_error(e: &std::io::Error) -> Box<ErrorBody> {
 }
 
 /// Priming off the resident memo (merkle-spec §6.7, the watch plane). The
-/// caller holds the workspace write flock and has just observed `observed`
-/// through the shared memo, whose leaf view (String-spelled, as
-/// [`reconcile_delta`] takes it) is `leaves`. The baseline is built from that
-/// view: matching prepared descriptors stay in their existing map, movers are
+/// caller holds the workspace write flock and has just taken `seen` from the
+/// shared memo. The baseline is built from its leaf view: matching prepared
+/// descriptors stay in their existing map, movers are
 /// re-read and verified against their leaves, and candidates absent from the
 /// memo are discarded. A snapshot captured for a different retention provider
-/// is rebound from its selected, verified bytes before publication. The baseline root is
-/// `observed`; nothing is emitted (the epoch's baseline, as in
+/// is rebound from its selected, verified bytes before publication. The baseline's root
+/// and scope are the observation's; nothing is emitted (the epoch's baseline, as in
 /// [`reconcile`]'s priming arm).
 ///
 /// `Ok(false)`, with nothing changed, when a re-read races its leaf (the
@@ -565,17 +584,17 @@ fn snapshot_error(e: &std::io::Error) -> Box<ErrorBody> {
 /// caller falls back to [`reconcile`], the full snapshot under the flock.
 ///
 /// # Errors
-/// A re-read fails with anything but absence, or the scope cannot be loaded.
+/// A re-read fails with anything but absence.
 pub fn prime(
     ws_root: &fs::WorkspaceRoot,
     watch: &mut WatchState,
     snapshot: PrimeSnapshot,
-    leaves: &std::collections::BTreeMap<String, [u8; 32]>,
-    observed: &Root,
+    seen: &Observation,
 ) -> Result<bool, Box<ErrorBody>> {
     if watch.root.is_some() {
         return Ok(false);
     }
+    let leaves = &seen.leaves;
     let PrimeSnapshot {
         mut members,
         retention,
@@ -607,57 +626,53 @@ pub fn prime(
         .prepare_snapshot(upserts)
         .map_err(|error| backing_error(&error))?;
     members.extend(replacements);
-    let scope = load_scope(ws_root)?;
-    let prepared = members;
-    let retired = watch.watcher.replace(prepared);
-    watch.root = Some(observed.clone());
-    watch.scope = Some(scope);
+    let retired = watch.watcher.replace(members);
+    watch.root = Some(seen.root.clone());
+    watch.scope = Some(seen.scope.clone());
     drop(retired);
     Ok(true)
 }
 
-/// Advance an already-primed watcher baseline silently to `(leaves, observed)`
+/// Advance an already-primed watcher baseline silently to `seen`
 /// without emitting a frame (wire-contract §A.3: a successor daemon whose
 /// warm-beside baseline lags the resident's final committed root catches up to
 /// that exact root before adopting). Reads bytes for movers only, each
 /// verified against its leaf.
 ///
-/// Returns `Ok(true)` when the baseline now sits at `observed`, or `Ok(false)`
+/// Returns `Ok(true)` when the baseline now sits at `seen`, or `Ok(false)`
 /// when the watch is unprimed or a mover raced its leaf on disk.
 ///
 /// # Errors
-/// A mover read fails with anything but absence, or the scope cannot be loaded.
+/// A mover read fails with anything but absence.
 pub fn sync_silent(
     ws_root: &fs::WorkspaceRoot,
     watch: &mut WatchState,
-    leaves: &std::collections::BTreeMap<String, [u8; 32]>,
-    domain: &fs::domain::Domain,
-    observed: &Root,
+    seen: &Observation,
 ) -> Result<bool, Box<ErrorBody>> {
     let Some(watch_root) = watch.root.as_ref() else {
         return Ok(false);
     };
-    if watch_root == observed {
+    if *watch_root == seen.root {
+        watch.scope = Some(seen.scope.clone());
         return Ok(true);
     }
-    let Some(diff) = watch.watcher.diff_leaves(leaves) else {
+    let Some(diff) = watch.watcher.diff_leaves(&seen.leaves) else {
         return Ok(false);
     };
     let mut upserts: Vec<(String, Vec<u8>)> = Vec::new();
     for path in diff.added.iter().chain(&diff.changed) {
-        let Some(bytes) = read_verified(ws_root, path, leaves.get(path).copied())? else {
+        let Some(bytes) = read_verified(ws_root, path, seen.leaves.get(path).copied())? else {
             return Ok(false);
         };
         upserts.push((path.clone(), bytes));
     }
-    let scope_now = scope_of(ws_root, watch.scope.as_ref(), &diff, domain)?;
     let prepared = watch
         .watcher
         .prepare_snapshot(upserts)
         .map_err(|error| backing_error(&error))?;
     let retired = watch.watcher.advance(prepared, &diff.removed);
-    watch.root = Some(observed.clone());
-    watch.scope = Some(scope_now);
+    watch.root = Some(seen.root.clone());
+    watch.scope = Some(seen.scope.clone());
     drop(retired);
     Ok(true)
 }
@@ -689,49 +704,6 @@ fn backing_error(error: &std::io::Error) -> Box<ErrorBody> {
     let mut error_body = ErrorBody::new(wire::ErrorCode::IoError);
     error_body.cause = Some(format!("cannot retain or read watcher baseline: {error}"));
     Box::new(error_body)
-}
-
-/// The effective scope as a wire-shaped result — `io_error{cause}`, the
-/// same envelope [`crate::domain_snapshot`] answers with (the snapshot this
-/// cycle already took proves the config was readable an instant ago, so a
-/// refusal here is the same transient class).
-fn load_scope(ws_root: &fs::WorkspaceRoot) -> Result<fs::domain::Scope, Box<ErrorBody>> {
-    fs::domain::Scope::load(ws_root).map_err(|e| {
-        let mut err = ErrorBody::new(wire::ErrorCode::IoError);
-        err.cause = Some(e.to_string());
-        Box::new(err)
-    })
-}
-
-/// The scope of an observed state: `domain`, as the state folds it, and the
-/// config file that defines it. `held` is the baseline's scope and `diff` what
-/// moved since. The disk names the file alone: its rules can be ahead of what
-/// was observed, and a scope taken from them would claim the edit on a frame
-/// that does not hold it.
-fn scope_of(
-    ws_root: &fs::WorkspaceRoot,
-    held: Option<&fs::domain::Scope>,
-    diff: &fs::LeafDiff,
-    domain: &fs::domain::Domain,
-) -> Result<fs::domain::Scope, Box<ErrorBody>> {
-    let config_moved = [&diff.added, &diff.changed, &diff.removed]
-        .into_iter()
-        .flatten()
-        .any(|path| path == fs::domain::DOMAIN_CONFIG_PATH);
-    if let Some(held) = held
-        && held.domain == *domain
-        && !config_moved
-    {
-        return Ok(held.clone());
-    }
-    let on_disk = load_scope(ws_root)?;
-    if on_disk.domain == *domain {
-        return Ok(on_disk);
-    }
-    Ok(fs::domain::Scope {
-        config: on_disk.config.or(held.and_then(|held| held.config)),
-        domain: domain.clone(),
-    })
 }
 
 /// § A.9 re-scope detection: did the effective domain configuration change
@@ -1297,15 +1269,17 @@ mod tests {
         );
     }
 
-    /// The memo-grain reconcile's inputs for the disk as it stands: the leaf
-    /// view and its fold.
-    fn observe(root: &fs::WorkspaceRoot) -> (std::collections::BTreeMap<String, [u8; 32]>, Root) {
-        let (files, disk_root) = crate::domain_snapshot(root).expect("snapshot");
-        let leaves = files
-            .iter()
-            .map(|(path, bytes)| (path.clone(), model::leaf_digest(bytes)))
-            .collect();
-        (leaves, disk_root)
+    /// The memo-grain reconcile's input for the disk as it stands.
+    fn observe(root: &fs::WorkspaceRoot) -> Observation {
+        let (files, folded, scope) = fs::domain_snapshot_scoped(root).expect("snapshot");
+        Observation {
+            root: Root(folded.0),
+            leaves: files
+                .iter()
+                .map(|(path, bytes)| (path.clone(), model::leaf_digest(bytes)))
+                .collect(),
+            scope,
+        }
     }
 
     /// The race arm: a tip at the disk root is not enough to sync silently.
@@ -1322,45 +1296,31 @@ mod tests {
         std::fs::write(root.0.join("other.md"), b"# Other\n\nseed\n").unwrap();
         let mut ring = RootRing::new();
         let mut watch = WatchState::new(&root);
-        let (leaves, disk_root) = observe(&root);
+        let seen = observe(&root);
         assert!(
-            reconcile_delta(
-                &root,
-                &mut ring,
-                &mut watch,
-                &leaves,
-                &fs::domain::Domain::new(),
-                &disk_root
-            )
-            .expect("prime")
-            .is_none(),
+            reconcile_delta(&root, &mut ring, &mut watch, &seen)
+                .expect("prime")
+                .is_none(),
             "priming emits nothing"
         );
 
         std::fs::write(root.0.join("other.md"), b"# Other\n\nexternal\n").unwrap();
-        let (_, edited) = observe(&root);
+        let edited = observe(&root).root;
         std::fs::write(root.0.join("plan.md"), b"# Plan\n\ncommitted\n").unwrap();
-        let (leaves, committed) = observe(&root);
+        let seen = observe(&root);
         let seq = ring.allocate_seq();
         ring.advance(crate::write::assemble_delta(
             seq,
             edited,
-            committed.clone(),
+            seen.root.clone(),
             Some("agent:writer".into()),
             None,
             vec![],
         ));
 
-        let frame = reconcile_delta(
-            &root,
-            &mut ring,
-            &mut watch,
-            &leaves,
-            &fs::domain::Domain::new(),
-            &committed,
-        )
-        .expect("reconcile")
-        .expect("the edit the commit's door missed is told");
+        let frame = reconcile_delta(&root, &mut ring, &mut watch, &seen)
+            .expect("reconcile")
+            .expect("the edit the commit's door missed is told");
         let paths: Vec<_> = frame
             .delta
             .files
@@ -1369,7 +1329,7 @@ mod tests {
             .collect();
         assert!(paths.contains(&"other.md"), "{paths:?}");
         assert!(frame.delta.actor.is_none(), "{frame:?}");
-        assert_eq!(frame.delta.root_after, committed);
+        assert_eq!(frame.delta.root_after, seen.root);
     }
 }
 

@@ -102,9 +102,15 @@ pub struct WorkspaceRing {
     pause_after_prime_snapshot: Mutex<Option<PauseGate>>,
     /// Test-only pause gate for the flock-held cycle: the next cycle
     /// announces itself after its observation and parks before it reads the
-    /// memo's pair — the window in which a reader can move the memo. One-shot.
+    /// memo's observation — the window in which a reader can move the memo. One-shot.
     #[cfg(test)]
     pause_after_detect_observation: Mutex<Option<PauseGate>>,
+    /// Test-only pause gate for the flock-held cycle: the next cycle
+    /// announces itself after it read the memo's observation and parks before
+    /// it primes or reconciles from it — the window in which the disk can
+    /// move past the observation. One-shot.
+    #[cfg(test)]
+    pause_after_memo_observation: Mutex<Option<PauseGate>>,
     /// Test-only pause gate for a write door: the next
     /// [`DoorPlane::observe`] announces itself after its observation and
     /// parks before the settle step. One-shot.
@@ -261,6 +267,8 @@ impl WorkspaceRing {
             pause_after_prime_snapshot: Mutex::new(None),
             #[cfg(test)]
             pause_after_detect_observation: Mutex::new(None),
+            #[cfg(test)]
+            pause_after_memo_observation: Mutex::new(None),
             #[cfg(test)]
             pause_after_door_observation: Mutex::new(None),
             #[cfg(test)]
@@ -498,16 +506,9 @@ impl WorkspaceRing {
             registry
                 .door_observation(&ws_root.0, &cache, rem())
                 .map_err(|e| io_error_body(&e))?;
-            let (observed, leaves, domain) = memo_pair(&cache)?;
-            if self.state().watch.root() == Some(&observed) {
-                let now = Instant::now();
-                let mut state = self.state();
-                state.last_detect = Some(now);
-                state.last_floor = Some(now);
-                return Ok(false);
-            }
-            let emitted = self.reconcile_pair(ws_root, &leaves, &domain, &observed)?;
-            if self.state().watch.root() == Some(&observed) {
+            let seen = memo_observation(&cache)?;
+            let emitted = self.reconcile_seen(ws_root, &seen)?;
+            if self.state().watch.root() == Some(&seen.root) {
                 let now = Instant::now();
                 let mut state = self.state();
                 state.last_detect = Some(now);
@@ -557,23 +558,25 @@ impl WorkspaceRing {
                     "warm engine vanished before prime_beside",
                 )));
             };
-            let observed = Root(engine.at_fingerprint.0.clone());
-            let leaves: LeafView = engine
-                .leaves
-                .iter()
-                .filter_map(|(rel, digest)| rel.to_str().map(|s| (s.to_owned(), *digest)))
-                .collect();
-            let snapshot =
-                wire_serve::watch::PrimeSnapshot::held(engine.baseline(), self.retention.clone());
-            let primed = {
-                let mut state = self.state();
-                wire_serve::watch::prime(ws_root, &mut state.watch, snapshot, &leaves, &observed)?
-            };
-            if primed {
-                self.state().last_detect = Some(Instant::now());
-                return Ok(observed);
+            // The generation lends its members' bytes; what the baseline stands
+            // on is the memo's observation, which holds the scope beside its
+            // leaves. A member the two differ on is re-read.
+            if let Ok(seen) = memo_observation(&registry.domain_cache(&ws_root.0)) {
+                let snapshot = wire_serve::watch::PrimeSnapshot::held(
+                    engine.baseline(),
+                    self.retention.clone(),
+                );
+                let primed = {
+                    let mut state = self.state();
+                    wire_serve::watch::prime(ws_root, &mut state.watch, snapshot, &seen)?
+                };
+                if primed {
+                    self.state().last_detect = Some(Instant::now());
+                    return Ok(seen.root);
+                }
             }
-            // Rare: an unserved non-UTF-8 member raced its leaf on disk; rebuild once.
+            // Rare: the memo holds no observation yet, or a re-read raced its
+            // leaf on disk; rebuild once.
             registry
                 .warm_or_build(&ws_root.0)
                 .map_err(|e| io_error_body(&e))?;
@@ -628,19 +631,19 @@ impl WorkspaceRing {
         registry
             .door_observation(&ws_root.0, &cache, budget)
             .map_err(|e| io_error_body(&e))?;
-        let (observed, leaves, domain) = memo_pair(&cache)?;
-        if expected.is_some_and(|exp| *exp != observed) {
-            return Ok(SyncOutcome::DiskMoved(observed));
+        let seen = memo_observation(&cache)?;
+        if expected.is_some_and(|exp| *exp != seen.root) {
+            return Ok(SyncOutcome::DiskMoved(seen.root));
         }
         let synced = {
             let mut state = self.state();
-            wire_serve::watch::sync_silent(ws_root, &mut state.watch, &leaves, &domain, &observed)?
+            wire_serve::watch::sync_silent(ws_root, &mut state.watch, &seen)?
         };
         if !synced {
-            return Ok(SyncOutcome::DiskMoved(observed));
+            return Ok(SyncOutcome::DiskMoved(seen.root));
         }
         self.state().last_detect = Some(Instant::now());
-        Ok(SyncOutcome::Matched(observed))
+        Ok(SyncOutcome::Matched(seen.root))
     }
 
     /// Frames the caller has not seen, in emission order.
@@ -848,9 +851,22 @@ impl WorkspaceRing {
         let pre = registry
             .door_observation(&ws_root.0, &cache, crate::registry::DOOR_COOKIE_TIMEOUT)
             .map_err(|e| io_error_body(&e))?;
+        // A config that is no member can move the scope and leave the root
+        // where it was: the quiet cycle takes the memo's scope too.
+        let quiet = if was_unprimed {
+            None
+        } else {
+            let mut memo = cache.lock().unwrap_or_else(PoisonError::into_inner);
+            let root = memo.overlay_root().map_err(|e| io_error_body(&e))?;
+            let scope = memo.overlay_scope().map_err(|e| io_error_body(&e))?;
+            (root == pre).then(|| scope.clone())
+        };
         {
             let mut state = self.state();
             if !was_unprimed && state.watch.root() == Some(&Root(pre.0.clone())) {
+                if let Some(scope) = quiet {
+                    state.watch.rescope(scope);
+                }
                 let now = Instant::now();
                 state.last_detect = Some(now);
                 if force_floor {
@@ -906,11 +922,11 @@ impl WorkspaceRing {
     /// non-blocking try — never block a subscriber thread on an unrelated
     /// writer in steady state.
     ///
-    /// Priming builds the baseline from the memo's leaf view, reusing each
+    /// Priming builds the baseline from the memo's observation, reusing each
     /// `snapshot` member whose digest matches its leaf
     /// (`wire_serve::watch::prime`); a re-read that races its leaf falls back
     /// to the full snapshot under the flock (`reconcile`, through
-    /// [`Self::reconcile_pair`] on the unprimed watch).
+    /// [`Self::reconcile_seen`] on the unprimed watch).
     fn cycle_locked(
         &self,
         ws_root: &fs::WorkspaceRoot,
@@ -959,24 +975,20 @@ impl WorkspaceRing {
         }
         #[cfg(test)]
         park(&self.pause_after_detect_observation);
-        // The classifier's root and leaves, from one memo hold: a reader's
-        // observation since this one moved both together.
-        let (observed, leaves, domain) = memo_pair(cache)?;
+        // The classifier's root, leaves and scope, from one memo hold: a
+        // reader's observation since this one moved the three together.
+        let seen = memo_observation(cache)?;
+        #[cfg(test)]
+        park(&self.pause_after_memo_observation);
         let emitted = match snapshot {
             Some(snapshot) => {
                 let primed = {
                     let mut state = self.state();
-                    wire_serve::watch::prime(
-                        ws_root,
-                        &mut state.watch,
-                        snapshot,
-                        &leaves,
-                        &observed,
-                    )?
+                    wire_serve::watch::prime(ws_root, &mut state.watch, snapshot, &seen)?
                 };
-                !primed && self.reconcile_pair(ws_root, &leaves, &domain, &observed)?
+                !primed && self.reconcile_seen(ws_root, &seen)?
             }
-            None => self.reconcile_pair(ws_root, &leaves, &domain, &observed)?,
+            None => self.reconcile_seen(ws_root, &seen)?,
         };
         let now = Instant::now();
         let mut state = self.state();
@@ -1029,7 +1041,7 @@ impl WorkspaceRing {
     /// its chain root is `expected` (merkle-spec §6.1): the commit's own
     /// leaves, O(what it wrote). Leaves a reader or the feed moved since stay
     /// ahead of the baseline, for the detector to tell. With no such journal
-    /// they are the memo's whole leaf view ([`Self::reconcile_pair`]), and a
+    /// they are the memo's whole leaf view ([`Self::reconcile_seen`]), and a
     /// memo moved past `expected` tells nothing and leaves the baseline to
     /// the detector, as a refused reconcile does: a commit's own files must
     /// not be told with bytes past its `root_after`.
@@ -1045,45 +1057,40 @@ impl WorkspaceRing {
             .unwrap_or_else(PoisonError::into_inner)
             .overlay_moves()
             .filter(|journal| journal.since.0 == since.0 && journal.root.0 == expected.0)
-            .map(|journal| (string_spelled(journal.moved), journal.domain));
+            .map(|journal| (string_spelled(journal.moved), journal.scope));
         #[cfg(test)]
         let journal = journal.filter(|_| !self.follow_whole.load(Ordering::SeqCst));
-        let Some((moved, domain)) = journal else {
-            let (root, leaves, domain) = memo_pair(cache)?;
-            if root != *expected {
+        let Some((moved, scope)) = journal else {
+            let seen = memo_observation(cache)?;
+            if seen.root != *expected {
                 return Ok(false);
             }
-            return self.reconcile_pair(ws_root, &leaves, &domain, &root);
+            return self.reconcile_seen(ws_root, &seen);
         };
         #[cfg(test)]
         self.journal_follows.fetch_add(1, Ordering::SeqCst);
         let mut state = self.state();
         let RingState { ring, watch, .. } = &mut *state;
         Ok(
-            wire_serve::watch::reconcile_moved(ws_root, ring, watch, &moved, &domain, expected)?
+            wire_serve::watch::reconcile_moved(ws_root, ring, watch, &moved, &scope, expected)?
                 .is_some(),
         )
     }
 
-    /// The flock-held step: classify the memo's leaf view `leaves`, whose
-    /// fold is `disk_root`, against the baseline, then tell the change or
+    /// The flock-held step: classify the memo's observation `seen` against the
+    /// baseline, then tell the change or
     /// sync silently (`wire_serve::watch::reconcile_delta` — bytes read for
     /// MOVERS only, each verified against its leaf). The detector and both
     /// write-door points run this one step; the caller holds the workspace
     /// write flock, so no batch is observed mid-landing.
-    fn reconcile_pair(
+    fn reconcile_seen(
         &self,
         ws_root: &fs::WorkspaceRoot,
-        leaves: &std::collections::BTreeMap<String, [u8; 32]>,
-        domain: &fs::domain::Domain,
-        disk_root: &Root,
+        seen: &wire_serve::watch::Observation,
     ) -> Result<bool, Box<ErrorBody>> {
         let mut state = self.state();
         let RingState { ring, watch, .. } = &mut *state;
-        Ok(
-            wire_serve::watch::reconcile_delta(ws_root, ring, watch, leaves, domain, disk_root)?
-                .is_some(),
-        )
+        Ok(wire_serve::watch::reconcile_delta(ws_root, ring, watch, seen)?.is_some())
     }
 
     /// Baseline law, before bytes land: a write door holding the flock has
@@ -1126,12 +1133,12 @@ impl WorkspaceRing {
             memo.mark_overlay_moves();
             let behind = baseline
                 .is_some_and(|baseline| baseline.0 != head.0)
-                .then(|| Ok::<_, std::io::Error>((leaf_view(&memo), memo.overlay_domain()?)))
+                .then(|| observation_at(&memo, Root(head.0.clone())))
                 .transpose()?;
             (head, behind)
         };
-        if let Some((leaves, domain)) = behind
-            && let Err(e) = self.reconcile_pair(ws_root, &leaves, &domain, &Root(head.0.clone()))
+        if let Some(seen) = behind
+            && let Err(e) = self.reconcile_seen(ws_root, &seen)
         {
             timing::say!("registry: write-door reconcile: {e:?}");
         }
@@ -1271,7 +1278,7 @@ fn string_spelled(
         .collect()
 }
 
-/// Test-only gate between [`memo_pair`]'s root read and its leaves read,
+/// Test-only gate between [`memo_observation`]'s root read and its leaves read,
 /// keyed by the memo's address so a parallel test cannot take it. One-shot.
 #[cfg(test)]
 static PAIR_GATE: Mutex<Option<(usize, PauseGate)>> = Mutex::new(None);
@@ -1315,23 +1322,34 @@ fn park(gate: &Mutex<Option<PauseGate>>) {
     }
 }
 
-/// The memo's root, its leaf view and its domain, read under one lock hold so
-/// the root folds exactly those leaves under that domain (merkle-spec §6.7, the watch plane). The view
-/// is String-spelled: non-UTF-8 NAMES stay baseline-invisible exactly as the
+/// The memo's root, its leaf view and its scope, read under one lock hold so
+/// the root folds exactly those leaves under that scope (merkle-spec §6.7, the
+/// watch plane). The view is String-spelled: non-UTF-8 NAMES stay baseline-invisible exactly as the
 /// snapshot kept them (their leaves still fold into the root; a `wire::Path`
 /// cannot spell them).
 ///
 /// # Errors
 /// The memo holds no observation yet.
-fn memo_pair(
+fn memo_observation(
     cache: &Arc<Mutex<fs::DomainCache>>,
-) -> Result<(Root, LeafView, fs::domain::Domain), Box<ErrorBody>> {
+) -> Result<wire_serve::watch::Observation, Box<ErrorBody>> {
     let mut memo = cache.lock().unwrap_or_else(PoisonError::into_inner);
     let root = memo.overlay_root().map_err(|e| io_error_body(&e))?;
     #[cfg(test)]
     park_pair(cache);
-    let domain = memo.overlay_domain().map_err(|e| io_error_body(&e))?;
-    Ok((Root(root.0), leaf_view(&memo), domain))
+    observation_at(&memo, Root(root.0)).map_err(|e| io_error_body(&e))
+}
+
+/// The observation `memo` holds, whose fold is `root`.
+fn observation_at(
+    memo: &fs::DomainCache,
+    root: Root,
+) -> std::io::Result<wire_serve::watch::Observation> {
+    Ok(wire_serve::watch::Observation {
+        root,
+        leaves: leaf_view(memo),
+        scope: memo.overlay_scope()?.clone(),
+    })
 }
 
 fn leaf_view(memo: &fs::DomainCache) -> LeafView {

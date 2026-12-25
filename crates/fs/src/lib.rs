@@ -1023,12 +1023,12 @@ pub struct DomainCache {
     /// interim invalidations so a concurrent reader observes the last
     /// published chain head without parking on the memo lock.
     served_mirror: Arc<std::sync::RwLock<Option<model::MerkleRoot>>>,
-    /// The domain as of the last observation or the last
-    /// [`overlay_membership`](Self::overlay_membership) — the overlay's
+    /// The scope (config file and rules) as of the last observation or the
+    /// last [`overlay_membership`](Self::overlay_membership) — the overlay's
     /// membership and version law. The overlay never composes against a
     /// fresher config read from disk; a config write applies the commit's
     /// own bytes through `overlay_membership`.
-    domain_seen: Option<domain::Domain>,
+    scope_seen: Option<domain::Scope>,
     /// The own-write overlay's journal (merkle-spec §6.1), from the last
     /// [`mark_overlay_moves`](Self::mark_overlay_moves). `None` when no mark
     /// was made.
@@ -1076,9 +1076,9 @@ pub struct DomainCache {
 struct OverlayJournal {
     /// The served root at the mark.
     since: model::MerkleRoot,
-    /// The domain the chain folds under: the memo's at the mark, or the one
+    /// The scope the chain folds under: the memo's at the mark, or the one
     /// the own-write overlay imposed since.
-    domain: domain::Domain,
+    scope: domain::Scope,
     moved: BTreeMap<PathBuf, JournalLeaf>,
 }
 
@@ -1096,13 +1096,13 @@ struct JournalLeaf {
 impl OverlayJournal {
     /// The leaf `rel` has on the chain, under the chain's domain.
     fn chain_leaf(&self, rel: &Path, leaf: &JournalLeaf) -> Option<[u8; 32]> {
-        leaf.chain.filter(|_| self.domain.contains(rel))
+        leaf.chain.filter(|_| self.scope.domain.contains(rel))
     }
 
     fn heap_bytes(&self) -> usize {
         let OverlayJournal {
             since,
-            domain,
+            scope: domain::Scope { config: _, domain },
             moved,
         } = self;
         let nodes = model::allocation::btree_bytes::<PathBuf, JournalLeaf>(moved.len());
@@ -1125,8 +1125,8 @@ pub struct OverlayMoves {
     /// Every path the overlay wrote since, with the leaf it wrote; `None` is
     /// a path that is no longer a member.
     pub moved: BTreeMap<PathBuf, Option<[u8; 32]>>,
-    /// The domain [`Self::root`] folds under.
-    pub domain: domain::Domain,
+    /// The scope [`Self::root`] folds under.
+    pub scope: domain::Scope,
 }
 
 /// A spelled §5.4 premise token at one scope: the minted `Root`-family token,
@@ -1230,7 +1230,7 @@ pub struct RootSweepPrep {
     membership_seq: u64,
     mut_seq: u64,
     losses_at_start: u64,
-    domain: domain::Domain,
+    scope: domain::Scope,
     trust: stable::TrustCtx,
     feed: stable::FeedGen,
     dirs: DirMemo,
@@ -1248,7 +1248,7 @@ pub struct RootSweepOutput {
     membership_seq: u64,
     mut_seq: u64,
     losses_at_start: u64,
-    domain: domain::Domain,
+    scope: domain::Scope,
     fresh_dirs: DirMemo,
     listings: u64,
     member_stats: u64,
@@ -1308,7 +1308,7 @@ impl RootSweepPrep {
         let (mut rels, _offenders, fresh_dirs, listings) = DomainCache::walk_tree(
             &self.dirs,
             &root.0,
-            &self.domain,
+            &self.scope.domain,
             ObserveLaw::Plain,
             self.trust,
         )?;
@@ -1367,7 +1367,7 @@ impl RootSweepPrep {
             membership_seq: self.membership_seq,
             mut_seq: self.mut_seq,
             losses_at_start: self.losses_at_start,
-            domain: self.domain,
+            scope: self.scope,
             fresh_dirs,
             listings,
             member_stats,
@@ -1400,7 +1400,7 @@ impl Default for DomainCache {
             stamps: None,
             served: None,
             served_mirror: Arc::new(std::sync::RwLock::new(None)),
-            domain_seen: None,
+            scope_seen: None,
             overlay_journal: None,
             calibration: None,
             feed: stable::FeedGen::default(),
@@ -1457,7 +1457,7 @@ impl DomainCache {
             stamps,
             served,
             served_mirror,
-            domain_seen,
+            scope_seen,
             overlay_journal,
             calibration,
             feed,
@@ -1522,7 +1522,7 @@ impl DomainCache {
         {
             bytes = bytes.saturating_add(root.0.capacity());
         }
-        if let Some(domain) = domain_seen {
+        if let Some(domain::Scope { config: _, domain }) = scope_seen {
             bytes = bytes.saturating_add(domain.heap_bytes());
         }
         if let Some(journal) = overlay_journal {
@@ -1590,12 +1590,12 @@ impl DomainCache {
     /// I/O failure loading the domain config, traversing the root, `stat`ing a
     /// member, or reading a member whose identity moved.
     pub fn root(&mut self, root: &WorkspaceRoot) -> io::Result<model::MerkleRoot> {
-        let domain = domain::Domain::load(root)?;
+        let scope = domain::Scope::load(root)?;
         // The root is the tree's fold; the observation's name-keyed rows are
         // not built for it.
-        self.observe_in_place(root, &domain, ObserveLaw::Plain, PARALLEL_READ_FLOOR)
+        self.observe_in_place(root, &scope, ObserveLaw::Plain, PARALLEL_READ_FLOOR)
             .map_err(plain_refusal)?;
-        Ok(self.served_fold(domain.version()))
+        Ok(self.served_fold(scope.domain.version()))
     }
 
     /// Snapshot this memo under its mutex so the filesystem walk, member
@@ -1607,7 +1607,7 @@ impl DomainCache {
     pub fn prepare_root_sweep(
         &mut self,
         root: &WorkspaceRoot,
-        domain: domain::Domain,
+        scope: domain::Scope,
     ) -> RootSweepPrep {
         self.sweeps += 1;
         self.next_sweep_start_seq += 1;
@@ -1635,7 +1635,7 @@ impl DomainCache {
             membership_seq: self.membership_seq,
             mut_seq: self.mut_seq,
             losses_at_start,
-            domain,
+            scope,
             trust,
             feed: self.feed.clone(),
             dirs,
@@ -1679,7 +1679,7 @@ impl DomainCache {
         if (self.instance_id == out.instance_id
             && self.committed_sweep_start_seq > out.sweep_start_seq
             || self.instance_id != out.instance_id && !self.restored_unobserved)
-            && self.domain_seen.is_some()
+            && self.scope_seen.is_some()
         {
             self.release_sweep_guard(out.guard);
             return self.overlay_root().map(SweepCommit::Committed);
@@ -1698,7 +1698,7 @@ impl DomainCache {
 
         let skip: Option<std::collections::BTreeSet<PathBuf>> = if self.mut_seq == out.mut_seq {
             None
-        } else if self.domain_seen.as_ref() == Some(&out.domain) {
+        } else if self.scope_seen.as_ref() == Some(&out.scope) {
             if let Some(paths) = self.recent_overlays_since(out.mut_seq) {
                 Some(paths)
             } else {
@@ -1744,8 +1744,8 @@ impl DomainCache {
             self.served = None;
         }
         self.dirs = out.fresh_dirs;
-        let version = out.domain.version();
-        self.domain_seen = Some(out.domain);
+        let version = out.scope.domain.version();
+        self.scope_seen = Some(out.scope);
         self.acked_losses = self.acked_losses.max(out.losses_at_start);
         self.restored_unobserved = false;
         self.committed_sweep_start_seq = self.committed_sweep_start_seq.max(out.sweep_start_seq);
@@ -1882,11 +1882,14 @@ impl DomainCache {
     /// I/O failure loading the domain config, traversing the root, `stat`ing
     /// a member, or reading a member whose identity moved.
     pub fn domain_leaves(&mut self, root: &WorkspaceRoot) -> io::Result<DomainLeaves> {
-        let domain = domain::Domain::load(root)?;
+        let scope = domain::Scope::load(root)?;
         let (leaves, _links) = self
-            .observe(root, &domain, ObserveLaw::Plain)
+            .observe(root, &scope, ObserveLaw::Plain)
             .map_err(plain_refusal)?;
-        Ok(DomainLeaves { leaves, domain })
+        Ok(DomainLeaves {
+            leaves,
+            domain: scope.domain,
+        })
     }
 
     /// One observation of the domain through the resident memos — the shared
@@ -1912,10 +1915,10 @@ impl DomainCache {
     pub(crate) fn observe(
         &mut self,
         root: &WorkspaceRoot,
-        domain: &domain::Domain,
+        scope: &domain::Scope,
         law: ObserveLaw,
     ) -> Result<ObservedDomain, ObserveRefusal> {
-        self.observe_with(root, domain, law, PARALLEL_READ_FLOOR)
+        self.observe_with(root, scope, law, PARALLEL_READ_FLOOR)
     }
 
     /// [`observe`](Self::observe) with the mover-read fan-out floor named:
@@ -1924,11 +1927,11 @@ impl DomainCache {
     fn observe_with(
         &mut self,
         root: &WorkspaceRoot,
-        domain: &domain::Domain,
+        scope: &domain::Scope,
         law: ObserveLaw,
         read_floor: usize,
     ) -> Result<ObservedDomain, ObserveRefusal> {
-        let offenders = self.observe_in_place(root, domain, law, read_floor)?;
+        let offenders = self.observe_in_place(root, scope, law, read_floor)?;
         Ok((self.rows(), offenders))
     }
 
@@ -1940,7 +1943,7 @@ impl DomainCache {
     fn observe_in_place(
         &mut self,
         root: &WorkspaceRoot,
-        domain: &domain::Domain,
+        scope: &domain::Scope,
         law: ObserveLaw,
         read_floor: usize,
     ) -> Result<Vec<String>, ObserveRefusal> {
@@ -1954,7 +1957,7 @@ impl DomainCache {
         let losses_at_start = self.feed.losses();
         let trust = self.trust_context(root);
         let (mut rels, mut offenders, fresh_dirs, listings) =
-            Self::walk_tree(&self.dirs, &root.0, domain, law, trust)?;
+            Self::walk_tree(&self.dirs, &root.0, &scope.domain, law, trust)?;
         // The listings are facts about the tree either way — recorded even
         // when the guarded law refuses below, exactly as a fresh walk's
         // enumeration cost is paid before its verdict.
@@ -2035,7 +2038,7 @@ impl DomainCache {
         if advanced {
             self.served = None;
         }
-        self.domain_seen = Some(domain.clone());
+        self.scope_seen = Some(scope.clone());
         self.acked_losses = self.acked_losses.max(losses_at_start);
         // This pass re-verified every member's identity against disk, so
         // restored rows are no longer taking anything on a previous process's
@@ -2338,7 +2341,7 @@ impl DomainCache {
     /// racy-window record). Taken under the memo lock, O(members) memory and
     /// one watermark write, no walk. `None` before any observation has landed.
     pub fn backstop_snapshot(&mut self, root: &WorkspaceRoot) -> Option<BackstopSnapshot> {
-        let domain = self.domain_seen.clone()?;
+        let domain = self.scope_seen.as_ref()?.domain.clone();
         let trust = self.trust_context(root);
         let rows = self
             .leaves
@@ -2407,14 +2410,14 @@ impl DomainCache {
     /// # Errors
     /// As [`Self::overlay_leaf`].
     pub fn absorb_leaf(&mut self, rel: &Path, digest: [u8; 32]) -> io::Result<bool> {
-        if self.overlay_domain()?.contains(rel) {
+        if self.overlay_scope()?.domain.contains(rel) {
             self.journal_foreign_move(rel, Some(digest));
         }
         self.set_overlay_leaf(rel, digest)
     }
 
     fn set_overlay_leaf(&mut self, rel: &Path, digest: [u8; 32]) -> io::Result<bool> {
-        let domain = self.overlay_domain()?;
+        let domain = &self.overlay_scope()?.domain;
         if !domain.contains(rel) {
             return Ok(false);
         }
@@ -2460,7 +2463,7 @@ impl DomainCache {
     }
 
     fn remove_overlay_leaf(&mut self, rel: &Path) -> io::Result<bool> {
-        let domain = self.overlay_domain()?;
+        let domain = &self.overlay_scope()?.domain;
         if !domain.contains(rel) {
             return Ok(false);
         }
@@ -2524,8 +2527,9 @@ impl DomainCache {
     ///
     /// # Errors
     /// No observation has landed yet (as [`Self::overlay_leaf`]).
-    pub fn overlay_membership(&mut self, domain: domain::Domain) -> io::Result<bool> {
-        let _ = self.overlay_domain()?;
+    pub fn overlay_membership(&mut self, scope: domain::Scope) -> io::Result<bool> {
+        let _ = self.overlay_scope()?;
+        let domain = &scope.domain;
         let departed: Vec<PathBuf> = self
             .leaves
             .keys()
@@ -2549,10 +2553,10 @@ impl DomainCache {
                     };
                 }
             }
-            journal.domain = domain.clone();
+            journal.scope = scope.clone();
         }
-        let changed = self.domain_seen.as_ref() != Some(&domain) || !departed.is_empty();
-        self.domain_seen = Some(domain);
+        let changed = self.scope_seen.as_ref() != Some(&scope) || !departed.is_empty();
+        self.scope_seen = Some(scope);
         if changed {
             self.served = None;
             self.membership_seq += 1;
@@ -2571,10 +2575,10 @@ impl DomainCache {
         self.overlay_journal =
             self.overlay_root()
                 .ok()
-                .zip(self.domain_seen.clone())
-                .map(|(since, domain)| OverlayJournal {
+                .zip(self.scope_seen.clone())
+                .map(|(since, scope)| OverlayJournal {
                     since,
-                    domain,
+                    scope,
                     moved: BTreeMap::new(),
                 });
     }
@@ -2620,7 +2624,7 @@ impl DomainCache {
                 .filter(|(_, leaf)| leaf.own)
                 .map(|(rel, leaf)| (rel.clone(), journal.chain_leaf(rel, leaf)))
                 .collect(),
-            domain: journal.domain.clone(),
+            scope: journal.scope.clone(),
         })
     }
 
@@ -2637,7 +2641,7 @@ impl DomainCache {
         let Some(journal) = &self.overlay_journal else {
             return Ok(served);
         };
-        let version = journal.domain.version();
+        let version = journal.scope.domain.version();
         // Path, leaf on the chain, leaf in the memo.
         let ahead: Vec<_> = journal
             .moved
@@ -2687,12 +2691,15 @@ impl DomainCache {
         // Either domain: a path only the memo's admits (an outside config
         // edit widened it since the mark) enters the tree, and must be folded
         // back out of the chain.
-        let in_memo = self.domain_seen.as_ref().is_some_and(|d| d.contains(rel));
+        let in_memo = self
+            .scope_seen
+            .as_ref()
+            .is_some_and(|scope| scope.domain.contains(rel));
         let Some(journal) = &mut self.overlay_journal else {
             return;
         };
         if journal.moved.contains_key(rel)
-            || memo != own && (in_memo || journal.domain.contains(rel))
+            || memo != own && (in_memo || journal.scope.domain.contains(rel))
         {
             journal.moved.insert(
                 rel.to_path_buf(),
@@ -2750,7 +2757,7 @@ impl DomainCache {
     /// # Errors
     /// No observation has landed yet (as [`Self::overlay_leaf`]).
     pub fn overlay_root(&mut self) -> io::Result<model::MerkleRoot> {
-        let version = self.overlay_domain()?.version();
+        let version = self.overlay_scope()?.domain.version();
         Ok(self.served_fold(version))
     }
 
@@ -2795,8 +2802,9 @@ impl DomainCache {
     /// same caller-order defect [`Self::overlay_leaf`] refuses.
     pub fn scope_token(&mut self, scope: &Path) -> Result<ScopeToken, ScopeTokenError> {
         let version = self
-            .overlay_domain()
+            .overlay_scope()
             .map_err(|_| ScopeTokenError::NoBaseline)?
+            .domain
             .version();
         match self
             .tree
@@ -2935,7 +2943,7 @@ impl DomainCache {
     /// unavailability never heals within the workspace open.
     #[must_use]
     pub fn guard_currency(&self) -> stable::GuardCurrency {
-        if self.domain_seen.is_none() {
+        if self.scope_seen.is_none() {
             return stable::GuardCurrency::Untrusted {
                 reason: "no observation has landed".to_owned(),
             };
@@ -3003,14 +3011,14 @@ impl DomainCache {
         self.member_stats
     }
 
-    /// The overlay's domain: the OBSERVED generation, refused when none has
+    /// The overlay's scope: the OBSERVED generation, refused when none has
     /// landed (composing an overlay against a fresher config read than the
     /// tree's own generation would mix two worlds).
     ///
     /// # Errors
     /// No observation has landed yet.
-    pub fn overlay_domain(&self) -> io::Result<domain::Domain> {
-        self.domain_seen.clone().ok_or_else(|| {
+    pub fn overlay_scope(&self) -> io::Result<&domain::Scope> {
+        self.scope_seen.as_ref().ok_or_else(|| {
             io::Error::other("overlay before any observation: the resident tree has no baseline")
         })
     }
@@ -3818,7 +3826,20 @@ pub fn file_scope_token(root: &WorkspaceRoot, scope: &Path) -> io::Result<Option
 pub fn domain_snapshot_with_leaves(
     root: &WorkspaceRoot,
 ) -> io::Result<(DomainFiles, BTreeMap<PathBuf, [u8; 32]>, model::MerkleRoot)> {
-    snapshot_listing(root, None)
+    let listed = snapshot_listing(root, None)?;
+    Ok((listed.files, listed.leaves, listed.root))
+}
+
+/// [`domain_snapshot`] with the scope it was taken under: the one its member
+/// set and its root come from, never a second read of the config.
+///
+/// # Errors
+/// As [`domain_snapshot`].
+pub fn domain_snapshot_scoped(
+    root: &WorkspaceRoot,
+) -> io::Result<(DomainFiles, model::MerkleRoot, domain::Scope)> {
+    let listed = snapshot_listing(root, None)?;
+    Ok((listed.files, listed.root, listed.scope))
 }
 
 /// [`domain_snapshot`] plus every markdown file under the root the domain does
@@ -3834,7 +3855,11 @@ pub fn domain_snapshot_with_excluded(
     root: &WorkspaceRoot,
 ) -> io::Result<(DomainFiles, model::MerkleRoot, Vec<ExcludedMarkdown>)> {
     let mut excluded = Vec::new();
-    let (files, _leaves, folded) = snapshot_listing(root, Some(&mut excluded))?;
+    let ListedSnapshot {
+        files,
+        root: folded,
+        ..
+    } = snapshot_listing(root, Some(&mut excluded))?;
     excluded.sort();
     Ok((files, folded, excluded))
 }
@@ -3859,19 +3884,28 @@ pub fn excluded_markdown(root: &WorkspaceRoot) -> io::Result<Vec<ExcludedMarkdow
     Ok(excluded)
 }
 
+/// What [`snapshot_listing`] read: the members' bytes and leaves, the root they
+/// fold to, and the scope that made them the members.
+struct ListedSnapshot {
+    files: DomainFiles,
+    leaves: BTreeMap<PathBuf, [u8; 32]>,
+    root: model::MerkleRoot,
+    scope: domain::Scope,
+}
+
 fn snapshot_listing(
     root: &WorkspaceRoot,
     excluded: Option<&mut Vec<ExcludedMarkdown>>,
-) -> io::Result<(DomainFiles, BTreeMap<PathBuf, [u8; 32]>, model::MerkleRoot)> {
+) -> io::Result<ListedSnapshot> {
     FOLD_COUNT.fetch_add(1, Ordering::Relaxed);
     // The three phases a timing reader acts on (`run-plane.md` § Timing
     // phases). They are emitted HERE, not at a door, because every caller of
     // this function pays them — the corpus fold does not care who asked.
     let whole = timing::phase("snapshot");
     let walk = timing::phase("snapshot.walk");
-    let domain = domain::Domain::load(root)?;
+    let scope = domain::Scope::load(root)?;
     let mut rels = Vec::new();
-    walk_domain_dir(&root.0, &PathBuf::new(), &domain, &mut rels, excluded)?;
+    walk_domain_dir(&root.0, &PathBuf::new(), &scope.domain, &mut rels, excluded)?;
     rels.sort();
     walk.stop();
     let read = timing::phase("snapshot.read");
@@ -3888,16 +3922,22 @@ fn snapshot_listing(
     }
     let leaf_refs: Vec<(&[u8], [u8; 32])> =
         leaves.iter().map(|(rel, d)| (hash_name(rel), *d)).collect();
-    let folded = served_root(&leaf_refs, domain.version());
+    let folded = served_root(&leaf_refs, scope.domain.version());
     fold.stop();
     whole.stop();
-    Ok((files, leaves, folded))
+    Ok(ListedSnapshot {
+        files,
+        leaves,
+        root: folded,
+        scope,
+    })
 }
 
 /// [`domain_snapshot_with_leaves`] that holds one member's bytes at a time:
 /// each member is read and digested in walk order and handed to `each`
 /// (workspace-relative path, bytes, leaf digest) before the next is read. The
-/// leaves and the fold are the snapshot's own. A host that retains bytes
+/// leaves and the fold are the snapshot's own, and the scope is the one they
+/// were taken under. A host that retains bytes
 /// elsewhere (merkle-spec §6.4, watcher priming under a retention provider)
 /// takes this instead of the parallel read, which holds every member at once.
 ///
@@ -3907,12 +3947,16 @@ fn snapshot_listing(
 pub fn domain_snapshot_streamed(
     root: &WorkspaceRoot,
     mut each: impl FnMut(&Path, Vec<u8>, [u8; 32]) -> io::Result<()>,
-) -> io::Result<(BTreeMap<PathBuf, [u8; 32]>, model::MerkleRoot)> {
+) -> io::Result<(
+    BTreeMap<PathBuf, [u8; 32]>,
+    model::MerkleRoot,
+    domain::Scope,
+)> {
     FOLD_COUNT.fetch_add(1, Ordering::Relaxed);
     let whole = timing::phase("snapshot");
     let walk = timing::phase("snapshot.walk");
-    let domain = domain::Domain::load(root)?;
-    let rels = hash_domain(root, &domain)?;
+    let scope = domain::Scope::load(root)?;
+    let rels = hash_domain(root, &scope.domain)?;
     walk.stop();
     let read = timing::phase("snapshot.read");
     let mut leaves: BTreeMap<PathBuf, [u8; 32]> = BTreeMap::new();
@@ -3925,10 +3969,10 @@ pub fn domain_snapshot_streamed(
     let fold = timing::phase("snapshot.fold");
     let leaf_refs: Vec<(&[u8], [u8; 32])> =
         leaves.iter().map(|(rel, d)| (hash_name(rel), *d)).collect();
-    let folded = served_root(&leaf_refs, domain.version());
+    let folded = served_root(&leaf_refs, scope.domain.version());
     fold.stop();
     whole.stop();
-    Ok((leaves, folded))
+    Ok((leaves, folded, scope))
 }
 
 /// One domain observation's leaves — `raw name bytes → §12.2 leaf digest` —
@@ -8406,7 +8450,7 @@ mod domain_cache_tests {
         );
         assert!(
             cache
-                .overlay_membership(super::domain::Domain::from_markdown(config))
+                .overlay_membership(super::domain::Scope::markdown(config))
                 .unwrap()
         );
         assert_eq!(
@@ -8498,7 +8542,7 @@ mod domain_cache_tests {
             )
             .unwrap();
         cache
-            .overlay_membership(super::domain::Domain::from_markdown(config))
+            .overlay_membership(super::domain::Scope::markdown(config))
             .unwrap();
         // An overlay that changes nothing names nothing.
         assert!(
@@ -8562,7 +8606,7 @@ mod domain_cache_tests {
             )
             .unwrap();
         cache
-            .overlay_membership(super::domain::Domain::from_markdown(config))
+            .overlay_membership(super::domain::Scope::markdown(config))
             .unwrap();
         let moves = cache.overlay_moves().unwrap();
         assert_eq!(moves.root, cache.overlay_root().unwrap());
@@ -8695,7 +8739,7 @@ mod domain_cache_tests {
         // Reading the chain leaves the memo and its fold as they were.
         assert_eq!(cache.leaf_digests(), leaves);
         assert_eq!(
-            model::RootVersion::law2(cache.domain_seen.as_ref().unwrap().version())
+            model::RootVersion::law2(cache.scope_seen.as_ref().unwrap().domain.version())
                 .token(cache.law2_fingerprint()),
             memo
         );
@@ -8715,7 +8759,7 @@ mod domain_cache_tests {
             .overlay_leaf(Path::new("meridian/domain.md"), leaf(config))
             .unwrap();
         cache
-            .overlay_membership(super::domain::Domain::from_markdown(
+            .overlay_membership(super::domain::Scope::markdown(
                 std::str::from_utf8(config).unwrap(),
             ))
             .unwrap();
@@ -9079,7 +9123,7 @@ mod observe_parallel_read_tests {
         // Settle the stamps past a ms-class quantum: no row is racily clean.
         std::thread::sleep(std::time::Duration::from_millis(30));
 
-        let domain = domain::Domain::load(&root).unwrap();
+        let domain = domain::Scope::load(&root).unwrap();
         let oracle = serial
             .observe_with(&root, &domain, law, SERIAL)
             .ok()
@@ -10066,7 +10110,7 @@ mod stable_trust_tests {
 
         // External write to a.md before the unlocked sweep starts.
         std::fs::write(root.0.join("a.md"), "# A v2\n").unwrap();
-        let domain = crate::domain::Domain::load(&root).unwrap();
+        let domain = crate::domain::Scope::load(&root).unwrap();
         let prep = cache.prepare_root_sweep(&root, domain);
         let output = prep.run(&root).unwrap();
 
@@ -10092,7 +10136,7 @@ mod stable_trust_tests {
 
         // An older unlocked sweep finishing AFTER a newer full observation must
         // yield to the newer observation instead of regressing the memo.
-        let domain2 = crate::domain::Domain::load(&root).unwrap();
+        let domain2 = crate::domain::Scope::load(&root).unwrap();
         let stale_prep = cache.prepare_root_sweep(&root, domain2);
         let stale_out = stale_prep.run(&root).unwrap();
 
@@ -10121,7 +10165,7 @@ mod stable_trust_tests {
         let r1 = cache.root(&root).unwrap();
 
         // Sweep A starts at v1 before the foreign write and feed loss.
-        let domain = crate::domain::Domain::load(&root).unwrap();
+        let domain = crate::domain::Scope::load(&root).unwrap();
         let prep_a = cache.prepare_root_sweep(&root, domain.clone());
         let out_a = prep_a.run(&root).unwrap();
 
@@ -10164,7 +10208,7 @@ mod stable_trust_tests {
         let _ = cache.root(&root).unwrap();
 
         std::fs::write(root.0.join("a.md"), "# A v2\n").unwrap();
-        let domain = crate::domain::Domain::load(&root).unwrap();
+        let domain = crate::domain::Scope::load(&root).unwrap();
         let prep = cache.prepare_root_sweep(&root, domain);
         let output = prep.run(&root).unwrap();
 

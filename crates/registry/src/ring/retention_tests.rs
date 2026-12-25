@@ -530,13 +530,13 @@ fn a_detect_cycle_classifies_the_memo_a_reader_moved_after_its_observation() {
     );
 }
 
-/// `memo_pair` holds the memo across its root read and its leaves read, so
+/// `memo_observation` holds the memo across its root read and its leaves read, so
 /// no reader can move the memo between them: parked between the two reads,
 /// the memo is still locked. A reader observes the write first, so the
 /// cycle finds the memo past its baseline
-/// and reaches `memo_pair` whatever its own barrier vouches.
+/// and reaches `memo_observation` whatever its own barrier vouches.
 #[test]
-fn memo_pair_holds_the_memo_across_both_reads() {
+fn memo_observation_holds_the_memo_across_both_reads() {
     let (_dir, root, registry) = setup();
     let ring = WorkspaceRing::new(&root);
     let (baseline, _) = ring.prime(&root, &registry).unwrap();
@@ -561,6 +561,6 @@ fn memo_pair_holds_the_memo_across_both_reads() {
     });
     assert!(
         !free,
-        "the memo was free between memo_pair's root read and its leaves read"
+        "the memo was free between memo_observation's root read and its leaves read"
     );
 }

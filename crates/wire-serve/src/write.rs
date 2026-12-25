@@ -398,32 +398,32 @@ fn touches_domain_config(rel: &str) -> bool {
     rel == fs::domain::DOMAIN_CONFIG_PATH || rel == fs::domain::CONFIG_FILE_NAME
 }
 
-/// Parse the Domain the commit just wrote. `None` when `rel` is not a
+/// The scope the commit just wrote. `None` when `rel` is not a
 /// domain-config surface.
-fn domain_from_own_bytes(rel: &str, bytes: &str) -> Option<fs::domain::Domain> {
+fn scope_from_own_bytes(rel: &str, bytes: &str) -> Option<fs::domain::Scope> {
     if rel == fs::domain::DOMAIN_CONFIG_PATH {
-        Some(fs::domain::Domain::from_markdown(bytes))
+        Some(fs::domain::Scope::markdown(bytes))
     } else if rel == fs::domain::CONFIG_FILE_NAME {
-        Some(fs::domain::Domain::from_config(bytes))
+        Some(fs::domain::Scope::legacy(bytes))
     } else {
         None
     }
 }
 
 /// Apply the commit's own domain-config bytes as a membership overlay
-/// ([`fs::DomainCache::overlay_membership`]): new Domain from those bytes,
+/// ([`fs::DomainCache::overlay_membership`]): new scope from those bytes,
 /// imposed on the overlay's current leaves. Never a second observation.
 fn overlay_membership_from(
     cache: &WriteCache,
     rel: &str,
     bytes: &str,
 ) -> Result<bool, Box<ErrorBody>> {
-    let Some(domain) = domain_from_own_bytes(rel, bytes) else {
+    let Some(scope) = scope_from_own_bytes(rel, bytes) else {
         return Ok(false);
     };
     let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
     cache
-        .overlay_membership(domain)
+        .overlay_membership(scope)
         .map_err(|e| io_refusal(e.to_string()))
 }
 
@@ -3674,7 +3674,7 @@ pub fn remove_with_cache(
     if touches_domain_config(&args.path.0) {
         let mut cache = door.cache.lock().unwrap_or_else(PoisonError::into_inner);
         cache
-            .overlay_membership(fs::domain::Domain::new())
+            .overlay_membership(fs::domain::Scope::builtin())
             .map_err(|e| io_refusal(e.to_string()))?;
     }
     overlay_unlinked(&door.cache, &args.path.0)?;

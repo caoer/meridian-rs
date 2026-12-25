@@ -4020,8 +4020,8 @@ impl Registry {
         for _ in 0..Self::MAX_UNLOCKED_SWEEP_ATTEMPTS {
             let prep = {
                 let mut memo = fs::lock_memo(cache);
-                let domain = fs::domain::Domain::load(ws_root)?;
-                memo.prepare_root_sweep(ws_root, domain)
+                let scope = fs::domain::Scope::load(ws_root)?;
+                memo.prepare_root_sweep(ws_root, scope)
             };
             let output = prep.run(ws_root)?;
             #[cfg(test)]
@@ -4489,15 +4489,15 @@ impl Registry {
         let ws_root = fs::WorkspaceRoot(workspace.to_path_buf());
         let mut remaining = commit_budget;
         for _ in 0..Self::MAX_UNLOCKED_SWEEP_ATTEMPTS {
-            let domain = match fs::domain::Domain::load(&ws_root) {
-                Ok(domain) => domain,
+            let scope = match fs::domain::Scope::load(&ws_root) {
+                Ok(scope) => scope,
                 Err(e) => {
                     drop(memo);
                     floor_span.stop_as(refused);
                     return Err(e);
                 }
             };
-            let prep = memo.prepare_root_sweep(&ws_root, domain);
+            let prep = memo.prepare_root_sweep(&ws_root, scope);
             drop(memo);
             let output = match prep.run(&ws_root) {
                 Ok(output) => output,
