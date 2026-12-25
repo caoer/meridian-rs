@@ -580,6 +580,9 @@ fn a_pin_keeps_an_edit_saved_after_it_loaded_the_page() {
     }
 }
 
+#[cfg(test)]
+type PauseSlot = Arc<std::sync::Mutex<Option<crate::feed::EventDeliveryPause>>>;
+
 /// Review row 3 (`ring.rs`): a sibling edited after `DoorFeed::refresh` whose
 /// ordered-feed event has not been delivered yet is waited on via a bounded
 /// vouched probe under the write lock, so a wide guard (`if_root` or a folder
@@ -615,8 +618,7 @@ fn a_wide_guard_waits_for_a_sibling_edit_whose_event_is_still_in_flight() {
             request["if_root"] = json!(start.0);
         }
 
-        let pause_slot: Arc<std::sync::Mutex<Option<crate::feed::EventDeliveryPause>>> =
-            Arc::new(std::sync::Mutex::new(None));
+        let pause_slot: PauseSlot = Arc::new(std::sync::Mutex::new(None));
         let target_cookie = Arc::new(AtomicU64::new(u64::MAX));
         let done = Arc::new(AtomicBool::new(false));
 
@@ -692,8 +694,7 @@ fn a_wide_guard_vouch_miss_drops_flock_and_refreshes_outside() {
     request["force"] = json!(true);
     request["if_root"] = json!(start.0);
 
-    let pause_slot: Arc<std::sync::Mutex<Option<crate::feed::EventDeliveryPause>>> =
-        Arc::new(std::sync::Mutex::new(None));
+    let pause_slot: PauseSlot = Arc::new(std::sync::Mutex::new(None));
     let hook_pause = Arc::clone(&pause_slot);
     let hook_feed = Arc::clone(&feed);
     let ws = root.0.clone();

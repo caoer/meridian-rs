@@ -442,11 +442,16 @@ cached 32-byte fold, a dirty bit, a `last_seq` stamp (§6.3).
   hold before that first write and stages the rest inside it. A root or folder
   premise also requires a fresh observation, made after preparation and right
   before the flock (`DoorFeed::refresh`). The feed barrier and any floor run
-  outside the flock. An edit whose event has not reached the daemon by the
-  hold (no live feed, a directory the watcher does not cover, or a live feed
-  that has not delivered it yet) is seen up to that observation: one made after
-  the observation passed it and before the rename is outside the guard, unless
-  it is to a target of the write. A file-only write checks live record bytes
+  outside the flock. Under the flock, on an ordered live feed, the door runs
+  one bounded vouched probe (`DoorFeed::vouch_wide`, capped at `DETECT_CADENCE`)
+  so events emitted after `refresh` have landed in the memo before the hold;
+  on a miss the door drops the flock and refreshes once more outside it. An
+  edit to another file when no ordered live feed can vouch for it (no live
+  feed, an unordered stream such as macOS without the helper, a directory the
+  watcher does not cover, or a feed that stays unvouchable across the bounded
+  retry) is seen up to that observation: one made after the observation passed
+  it and before the rename is outside the guard, unless it is to a target of
+  the write. A file-only write checks live record bytes
   without that extra observation. The run plane's delta-mint bracket
   keeps `Registry::door_observation` so bash steps between targets remain
   separated from run frames. In-process callers with no registry fall back to a
