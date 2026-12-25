@@ -67,9 +67,13 @@ impl Sandbox {
     }
 
     fn run_with(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
+        self.run_in(&self.ws, args, env)
+    }
+
+    fn run_in(&self, cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
         let mut child = common::mrd_command(&self.home, &self.cache_home)
             .args(args)
-            .current_dir(&self.ws)
+            .current_dir(cwd)
             .env_remove("MERIDIAN_CONFIG")
             .env_remove("MERIDIAN_WORKSPACE")
             .env("MERIDIAN_DAEMON_BIN", mrd_bin())
@@ -1346,6 +1350,9 @@ fn scoped_check_reports_an_unreadable_mounted_page_like_the_whole_check() {
     commit_all(&ext, "seed");
     let pin = s.run(&["pin", "notes/a.md", "ext:source.md#Source/Rule"]);
     assert_eq!(pin.status.code(), Some(0), "pin: {}", text(&pin));
+    // `mrd pin` writes the target anchor into `ext/source.md`; commit that
+    // anchored blob in `ext` before moving `ext`'s live file past it.
+    commit_all(&ext, "anchor");
     commit_all(&s.ws, "pin");
     common::reap_daemon(&s.home, &s.cache_home);
 
@@ -1363,4 +1370,246 @@ fn scoped_check_reports_an_unreadable_mounted_page_like_the_whole_check() {
     assert_eq!(whole.status.code(), Some(1), "whole: {}", text(&whole));
     assert_eq!(scoped.status.code(), Some(1), "scoped: {}", text(&scoped));
     assert_eq!(pins(&whole), pins(&scoped));
+}
+
+#[test]
+fn commit_gate_with_inherited_git_dir_checks_mounted_root_in_its_own_repo() {
+    let s = Sandbox::new();
+    let ext = s.tmp.path().join("ext");
+    std::fs::create_dir_all(&ext).expect("ext");
+    std::fs::write(
+        ext.join("MERIDIAN.md"),
+        "---\ntype: meridian-root\nversion: 1\nname: ext\n---\n\n# Ext\n",
+    )
+    .expect("ext anchor");
+    std::fs::write(
+        ext.join("source.md"),
+        "# Source\n\n## Rule\n\nv1\n\n## Other\n\nx\n",
+    )
+    .expect("source");
+    std::fs::write(
+        s.home.join("MERIDIAN.md"),
+        format!(
+            "---\ntype: meridian-config\nversion: 1\n---\n# mounts\n\n```meridian-mount\n\
+             name: ext\npath: {}\n```\n",
+            ext.display()
+        ),
+    )
+    .expect("home anchor");
+
+    git(&s.ws, &["init", "-q"]);
+    git(&ext, &["init", "-q"]);
+    commit_all(&ext, "seed");
+    let pin = s.run(&["pin", "notes/a.md", "ext:source.md#Source/Rule"]);
+    assert_eq!(pin.status.code(), Some(0), "pin: {}", text(&pin));
+    // `mrd pin` writes the target anchor into `ext/source.md`; commit that
+    // anchored blob in `ext` before moving `ext`'s live file past it.
+    commit_all(&ext, "anchor");
+    commit_all(&s.ws, "pin");
+    // Move ext's live file past the pinned blob without drifting the pinned section,
+    // so ext's object store (not its live hash) must answer that the blob is anchored.
+    let updated = format!(
+        "{}y\n",
+        std::fs::read_to_string(ext.join("source.md")).expect("read source")
+    );
+    std::fs::write(ext.join("source.md"), updated).expect("write source");
+    commit_all(&ext, "other section");
+
+    let wt = s.tmp.path().join("wt");
+    git(
+        &s.ws,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "wt-check",
+            wt.to_str().expect("utf-8"),
+        ],
+    );
+    common::reap_daemon(&s.home, &s.cache_home);
+
+    let main_gd = s.ws.join(".git");
+    let wt_gd = s.ws.join(".git/worktrees/wt");
+    let wt_idx = wt_gd.join("index");
+
+    for args in [
+        &["check", "--commit-gate"][..],
+        &["check", "--commit-gate", "--", "notes/a.md"],
+    ] {
+        let plain = s.run(args);
+        assert_eq!(plain.status.code(), Some(0), "plain: {}", text(&plain));
+
+        let with_gd = s.run_with(args, &[("GIT_DIR", main_gd.to_str().expect("utf-8"))]);
+        assert_eq!(
+            with_gd.status.code(),
+            Some(0),
+            "with GIT_DIR ({args:?}): {}",
+            text(&with_gd)
+        );
+
+        let from_wt = s.run_in(
+            &wt,
+            args,
+            &[
+                ("GIT_DIR", wt_gd.to_str().expect("utf-8")),
+                ("GIT_INDEX_FILE", wt_idx.to_str().expect("utf-8")),
+            ],
+        );
+        assert_eq!(
+            from_wt.status.code(),
+            Some(0),
+            "linked worktree ({args:?}): {}",
+            text(&from_wt)
+        );
+    }
+}
+
+#[test]
+fn commit_gate_in_linked_worktree_reads_partial_commit_index() {
+    let s = Sandbox::new();
+    git(&s.ws, &["init", "-q"]);
+    s.write("local.md", "# Local\n\n## Rule\n\nv1\n");
+    commit_all(&s.ws, "seed");
+    let wt = s.tmp.path().join("wt");
+    git(
+        &s.ws,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "wt-partial",
+            wt.to_str().expect("utf-8"),
+        ],
+    );
+    let local_pin = s.run_in(&wt, &["pin", "notes/a.md", "local.md#Local/Rule"], &[]);
+    assert_eq!(local_pin.status.code(), Some(0), "{}", text(&local_pin));
+    commit_all(&wt, "pin local");
+
+    let wt_gd = s.ws.join(".git/worktrees/wt");
+    let wt_idx = wt_gd.join("index");
+    let tmp_idx = wt_gd.join("next-index-test.lock");
+    std::fs::copy(&wt_idx, &tmp_idx).expect("copy index");
+    std::fs::write(wt.join("local.md"), "# Local\n\n## Rule\n\nv2\n").expect("drift local");
+    let stage_tmp = Command::new("git")
+        .arg("-C")
+        .arg(&wt)
+        .args(["add", "local.md"])
+        .env("GIT_INDEX_FILE", &tmp_idx)
+        .status()
+        .expect("git add into tmp index");
+    assert!(stage_tmp.success());
+    std::fs::write(wt.join("local.md"), "# Local\n\n## Rule\n\nv1\n").expect("restore local");
+    common::reap_daemon(&s.home, &s.cache_home);
+
+    for args in [
+        &["check", "--commit-gate"][..],
+        &["check", "--commit-gate", "--", "notes/a.md"],
+    ] {
+        let clean = s.run_in(&wt, args, &[]);
+        assert_eq!(clean.status.code(), Some(0), "clean wt: {}", text(&clean));
+
+        let partial = s.run_in(
+            &wt,
+            args,
+            &[
+                ("GIT_DIR", wt_gd.to_str().expect("utf-8")),
+                ("GIT_INDEX_FILE", tmp_idx.to_str().expect("utf-8")),
+            ],
+        );
+        assert_eq!(
+            partial.status.code(),
+            Some(1),
+            "partial commit temp index must be read ({args:?}): {}",
+            text(&partial)
+        );
+    }
+}
+
+#[test]
+fn commit_gate_reads_the_index_under_literal_pathspecs() {
+    let s = Sandbox::new();
+    git(&s.ws, &["init", "-q"]);
+    s.write("zz-target.md", "# Target\n\n## Rule\n\nv1\n");
+    commit_all(&s.ws, "seed");
+    let pin = s.run(&["pin", "notes/a.md", "zz-target.md#Target/Rule"]);
+    assert_eq!(pin.status.code(), Some(0), "{}", text(&pin));
+    s.write("zz-target.md", "# Target\n\n## Rule\n\nv2\n");
+    commit_all(&s.ws, "drift");
+    let holder = std::fs::read_to_string(s.ws.join("notes/a.md")).expect("read holder");
+    s.write("notes/a.md", &format!("{holder}\nunstaged\n"));
+    common::reap_daemon(&s.home, &s.cache_home);
+
+    for verb in [
+        &["check", "--commit-gate"][..],
+        &["check", "--commit-gate", "--", "notes/a.md"],
+    ] {
+        assert_eq!(s.run(verb).status.code(), Some(1));
+        let literal = s.run_with(verb, &[("GIT_LITERAL_PATHSPECS", "1")]);
+        assert_eq!(
+            literal.status.code(),
+            Some(1),
+            "literal pathspecs ({verb:?}): {}",
+            text(&literal)
+        );
+    }
+}
+
+#[test]
+fn commit_gate_in_nested_workspace_handles_inherited_git_dir() {
+    let s = Sandbox::new();
+    let repo = s.tmp.path().join("nested-repo");
+    let ws = repo.join("ws");
+    std::fs::create_dir_all(ws.join("notes")).expect("mkdir");
+    std::fs::write(
+        ws.join("MERIDIAN.md"),
+        "---\ntype: meridian-root\nversion: 1\nname: nested-ws\n---\n\n# Nested\n",
+    )
+    .expect("anchor");
+    std::fs::write(ws.join("notes/a.md"), "---\ntags: [note]\n---\n\n# a\n").expect("a");
+    std::fs::write(ws.join("zz-target.md"), "# Target\n\n## Rule\n\nv1\n").expect("target");
+    git(&repo, &["init", "-q"]);
+    commit_all(&repo, "seed");
+
+    let ws_str = ws.to_str().expect("utf-8");
+    let pin = s.run_in(
+        &ws,
+        &["pin", "notes/a.md", "zz-target.md#Target/Rule"],
+        &[("MERIDIAN_WORKSPACE", ws_str)],
+    );
+    assert_eq!(pin.status.code(), Some(0), "{}", text(&pin));
+    std::fs::write(ws.join("zz-target.md"), "# Target\n\n## Rule\n\nv2\n").expect("drift");
+    commit_all(&repo, "drift");
+    let holder = std::fs::read_to_string(ws.join("notes/a.md")).expect("read holder");
+    std::fs::write(ws.join("notes/a.md"), format!("{holder}\nunstaged\n")).expect("unstaged");
+    common::reap_daemon(&s.home, &s.cache_home);
+
+    let gd = repo.join(".git");
+    for verb in [
+        &["check", "--commit-gate"][..],
+        &["check", "--commit-gate", "--", "notes/a.md"],
+    ] {
+        let plain = s.run_in(&ws, verb, &[("MERIDIAN_WORKSPACE", ws_str)]);
+        assert_eq!(
+            plain.status.code(),
+            Some(1),
+            "nested plain ({verb:?}): {}",
+            text(&plain)
+        );
+        let with_gd = s.run_in(
+            &ws,
+            verb,
+            &[
+                ("MERIDIAN_WORKSPACE", ws_str),
+                ("GIT_DIR", gd.to_str().expect("utf-8")),
+            ],
+        );
+        assert_eq!(
+            with_gd.status.code(),
+            Some(1),
+            "nested with GIT_DIR ({verb:?}): {}",
+            text(&with_gd)
+        );
+    }
 }

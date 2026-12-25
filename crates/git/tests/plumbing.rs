@@ -1084,3 +1084,209 @@ fn blob_oid_keeps_annex_filter_when_config_overrides_largefiles() {
     ));
     assert!(repo.blob_oids(&[Path::new("note.md")])[0].is_err());
 }
+
+#[test]
+fn a_root_below_the_top_level_reads_its_staged_bytes() {
+    let dir = empty_repo();
+    fs::create_dir_all(dir.path().join("ws/notes")).expect("mkdir");
+    write(dir.path(), "ws/notes/a.md", "v1\n");
+    commit(dir.path(), "seed");
+    write(dir.path(), "ws/notes/a.md", "staged\n");
+    git_in(dir.path(), &["add", "ws/notes/a.md"]);
+    write(dir.path(), "ws/notes/a.md", "edited\n");
+
+    let repo = Repo::at(dir.path().join("ws"));
+    let want = vec![("notes/a.md".to_owned(), Some(b"staged\n".to_vec()))];
+    assert_eq!(repo.staged_divergence().expect("ask git"), want);
+    assert_eq!(
+        repo.index_bytes(&["notes/a.md".to_owned()])
+            .expect("ask git"),
+        want
+    );
+}
+
+#[test]
+fn staged_divergence_ignores_inherited_literal_pathspecs() {
+    if let Ok(root) = std::env::var("MRD_TEST_ROW_B_ROOT") {
+        let repo = Repo::at(root);
+        let want = vec![("notes/a.md".to_owned(), Some(b"staged\n".to_vec()))];
+        assert_eq!(repo.staged_divergence().expect("ask git"), want);
+        assert_eq!(
+            repo.index_bytes(&["notes/a.md".to_owned()])
+                .expect("ask git"),
+            want
+        );
+        return;
+    }
+
+    let dir = empty_repo();
+    fs::create_dir_all(dir.path().join("notes")).expect("mkdir");
+    write(dir.path(), "notes/a.md", "v1\n");
+    commit(dir.path(), "seed");
+    write(dir.path(), "notes/a.md", "staged\n");
+    git_in(dir.path(), &["add", "notes/a.md"]);
+    write(dir.path(), "notes/a.md", "edited\n");
+
+    let exe = std::env::current_exe().expect("current_exe");
+    let out = Command::new(exe)
+        .args([
+            "--exact",
+            "staged_divergence_ignores_inherited_literal_pathspecs",
+            "--nocapture",
+        ])
+        .env("MRD_TEST_ROW_B_ROOT", dir.path())
+        .env("GIT_LITERAL_PATHSPECS", "1")
+        .output()
+        .expect("spawn child test");
+    assert!(
+        out.status.success(),
+        "child failed under GIT_LITERAL_PATHSPECS=1:\n{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn run_row_c_child(mode: &str) {
+    if mode == "worktree" {
+        let ext = std::env::var("MRD_TEST_ROW_C_EXT").expect("ext");
+        let ext_oid = std::env::var("MRD_TEST_ROW_C_EXT_OID").expect("ext_oid");
+        let wt = std::env::var("MRD_TEST_ROW_C_WT").expect("wt");
+
+        let ext_repo = Repo::at(&ext);
+        assert!(
+            ext_repo.object_exists(&ext_oid).expect("ext object_exists"),
+            "mounted repo must see its own historical blob despite inherited GIT_DIR"
+        );
+        assert_eq!(
+            ext_repo
+                .reached(&[(ext_oid.as_str(), Path::new("source.md"))])
+                .expect("ext reached"),
+            vec![true],
+            "mounted repo must reach its own historical blob despite inherited GIT_DIR"
+        );
+        assert!(
+            ext_repo
+                .staged_divergence()
+                .expect("ext staged_divergence")
+                .is_empty(),
+            "mounted repo must not read the committing worktree's GIT_INDEX_FILE"
+        );
+
+        let wt_repo = Repo::at(&wt);
+        assert_eq!(
+            wt_repo.staged_divergence().expect("wt staged_divergence"),
+            vec![("a.md".to_owned(), Some(b"tmp-staged\n".to_vec()))],
+            "committing worktree must keep its temporary GIT_INDEX_FILE"
+        );
+        return;
+    }
+    assert_eq!(mode, "nested");
+    let nested = std::env::var("MRD_TEST_ROW_C_NESTED").expect("nested");
+    let repo = Repo::at(&nested);
+    assert_eq!(
+        repo.staged_divergence().expect("nested staged_divergence"),
+        vec![("notes/a.md".to_owned(), Some(b"staged\n".to_vec()))],
+        "nested root must keep its prefix and resolve relative GIT_INDEX_FILE"
+    );
+}
+
+#[test]
+fn inherited_git_dir_isolates_foreign_repo_and_keeps_committing_index() {
+    if let Ok(mode) = std::env::var("MRD_TEST_ROW_C_MODE") {
+        run_row_c_child(&mode);
+        return;
+    }
+
+    let main_dir = empty_repo();
+    write(main_dir.path(), "a.md", "v1\n");
+    fs::create_dir_all(main_dir.path().join("ws/notes")).expect("mkdir");
+    write(main_dir.path(), "ws/notes/a.md", "v1\n");
+    commit(main_dir.path(), "seed");
+
+    let wt_parent = tempfile::tempdir().expect("wt parent");
+    let wt = wt_parent.path().join("wt");
+    git_in(
+        main_dir.path(),
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "wt-branch",
+            wt.to_str().expect("utf-8"),
+        ],
+    );
+
+    let wt_gd = main_dir.path().join(".git/worktrees/wt");
+    let tmp_idx = wt_gd.join("next-index-test.lock");
+    fs::copy(wt_gd.join("index"), &tmp_idx).expect("copy wt index");
+    write(&wt, "a.md", "tmp-staged\n");
+    let add_tmp = Command::new("git")
+        .arg("-C")
+        .arg(&wt)
+        .args(["add", "a.md"])
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("GIT_INDEX_FILE", &tmp_idx)
+        .status()
+        .expect("git add tmp index");
+    assert!(add_tmp.success());
+    write(&wt, "a.md", "v1\n");
+
+    let ext_dir = empty_repo();
+    write(ext_dir.path(), "source.md", "ext-only-v1\n");
+    commit(ext_dir.path(), "ext v1");
+    let ext_oid = Repo::at(ext_dir.path())
+        .blob_oid(Path::new("source.md"))
+        .expect("ext v1 oid");
+    write(ext_dir.path(), "source.md", "ext-only-v2\n");
+    commit(ext_dir.path(), "ext v2");
+
+    let exe = std::env::current_exe().expect("current_exe");
+    let out = Command::new(&exe)
+        .args([
+            "--exact",
+            "inherited_git_dir_isolates_foreign_repo_and_keeps_committing_index",
+            "--nocapture",
+        ])
+        .current_dir(&wt)
+        .env("MRD_TEST_ROW_C_MODE", "worktree")
+        .env("MRD_TEST_ROW_C_EXT", ext_dir.path())
+        .env("MRD_TEST_ROW_C_EXT_OID", &ext_oid)
+        .env("MRD_TEST_ROW_C_WT", &wt)
+        .env("GIT_DIR", &wt_gd)
+        .env("GIT_INDEX_FILE", &tmp_idx)
+        .output()
+        .expect("spawn worktree child");
+    assert!(
+        out.status.success(),
+        "worktree child failed:\n{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Second effect of C: nested root with inherited GIT_DIR and relative GIT_INDEX_FILE=.git/index.
+    write(main_dir.path(), "ws/notes/a.md", "staged\n");
+    git_in(main_dir.path(), &["add", "ws/notes/a.md"]);
+    write(main_dir.path(), "ws/notes/a.md", "edited\n");
+
+    let out = Command::new(&exe)
+        .args([
+            "--exact",
+            "inherited_git_dir_isolates_foreign_repo_and_keeps_committing_index",
+            "--nocapture",
+        ])
+        .current_dir(main_dir.path())
+        .env("MRD_TEST_ROW_C_MODE", "nested")
+        .env("MRD_TEST_ROW_C_NESTED", main_dir.path().join("ws"))
+        .env("GIT_DIR", main_dir.path().join(".git"))
+        .env("GIT_INDEX_FILE", ".git/index")
+        .output()
+        .expect("spawn nested child");
+    assert!(
+        out.status.success(),
+        "nested child failed:\n{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
