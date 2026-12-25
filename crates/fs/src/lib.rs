@@ -516,7 +516,8 @@ pub fn hash_domain(root: &WorkspaceRoot, domain: &domain::Domain) -> io::Result<
 
 /// [`hash_domain`]'s answer for the one file or directory at `rel`: the
 /// members at or under it, sorted. Empty when nothing is there or the domain
-/// excludes it.
+/// excludes it. `rel` names no symlinked directory above it: the domain walk
+/// follows none, so a member has no such name.
 ///
 /// # Errors
 /// I/O failure probing `rel` or traversing it.
@@ -733,7 +734,7 @@ pub(crate) fn walk_extension(
     ext: &str,
     kept: &Listings,
 ) -> listing::Found {
-    let scan = listing::scan_tree(&kept.prior(), &root.0, true, |rel_dir, entries| {
+    let scan = listing::scan_tree(&kept.prior(), &root.0, listing::Posture::Lenient, |rel_dir, entries| {
         let mut members = Vec::new();
         let mut subdirs = Vec::new();
         for entry in entries {
@@ -747,10 +748,7 @@ pub(crate) fn walk_extension(
                 if !domain::dot_segment(name) && !domain.prunes_dir(&rel) {
                     subdirs.push(rel);
                 }
-            } else if entry.is_file
-                && Path::new(name).extension().is_some_and(|e| e == ext)
-                && in_extension_domain(domain, &rel)
-            {
+            } else if extension_member(entry, &rel, domain, ext) {
                 members.push(rel);
             }
         }
@@ -763,6 +761,13 @@ pub(crate) fn walk_extension(
         complete: scan.err.is_none(),
         enumerated: scan.enumerated,
     }
+}
+
+/// Whether [`walk_extension`] takes this entry of a directory it walks.
+fn extension_member(entry: &DirEntryKind, rel: &Path, domain: &domain::Domain, ext: &str) -> bool {
+    entry.is_file
+        && rel.extension().is_some_and(|e| e == ext)
+        && in_extension_domain(domain, rel)
 }
 
 /// The membership predicate for a FILE whose name already carries the walked
@@ -1562,6 +1567,8 @@ impl RootSweepPrep {
         let mut fenced_reads = 0u64;
         let mut moved = Vec::with_capacity(reads_done.len());
         for (mover, read) in movers.into_iter().zip(reads_done) {
+            // `None` is the moving law's alone; this sweep runs the plain one.
+            let Some(read) = read else { continue };
             if !read.settled {
                 suspect_reads += 1;
             }
@@ -1837,7 +1844,19 @@ impl DomainCache {
     pub fn root(&mut self, root: &WorkspaceRoot) -> io::Result<model::MerkleRoot> {
         // The root is the tree's fold; the observation's name-keyed rows are
         // not built for it.
-        let scope = self.observe_current(root)?;
+        let scope = self.observe_current(root, ObserveLaw::Plain)?;
+        Ok(self.served_fold(scope.domain.version()))
+    }
+
+    /// [`root`](Self::root) over a tree other writers keep landing in: a
+    /// member that vanishes between the walk and its read is a member that
+    /// left, and the pass keeps everything else it read. For a caller that
+    /// looks again before it acts on the answer.
+    ///
+    /// # Errors
+    /// As [`root`](Self::root), but for a directory or member that is gone.
+    pub fn moving_root(&mut self, root: &WorkspaceRoot) -> io::Result<model::MerkleRoot> {
+        let scope = self.observe_current(root, ObserveLaw::Moving)?;
         Ok(self.served_fold(scope.domain.version()))
     }
 
@@ -1845,10 +1864,14 @@ impl DomainCache {
     /// scope is loaded before the members are read, so a config edit between
     /// the two would leave the new config's leaf under the old rules: the pass
     /// runs again until the scope on disk is the one it ran under.
-    fn observe_current(&mut self, root: &WorkspaceRoot) -> io::Result<domain::Scope> {
+    fn observe_current(
+        &mut self,
+        root: &WorkspaceRoot,
+        law: ObserveLaw,
+    ) -> io::Result<domain::Scope> {
         for _ in 0..SCOPE_ATTEMPTS {
             let scope = domain::Scope::load(root)?;
-            match self.observe_in_place(root, &scope, ObserveLaw::Plain, PARALLEL_READ_FLOOR) {
+            match self.observe_in_place(root, &scope, law, PARALLEL_READ_FLOOR) {
                 Ok(_) => return Ok(scope),
                 Err(ObserveRefusal::ScopeMoved) => {}
                 Err(refusal) => return Err(plain_refusal(refusal)),
@@ -2266,7 +2289,7 @@ impl DomainCache {
     /// I/O failure loading the domain config, traversing the root, `stat`ing
     /// a member, or reading a member whose identity moved.
     pub fn domain_leaves(&mut self, root: &WorkspaceRoot) -> io::Result<DomainLeaves> {
-        let scope = self.observe_current(root)?;
+        let scope = self.observe_current(root, ObserveLaw::Plain)?;
         Ok(DomainLeaves {
             leaves: self.rows(),
             domain: scope.domain,
@@ -2351,7 +2374,15 @@ impl DomainCache {
         // appeared — this cache only observes.
         offenders.sort();
         rels.sort();
-        let identities = member_identities(&root.0, &rels, PARALLEL_STAT_FLOOR)?;
+        #[cfg(test)]
+        pass_moment::reached(pass_moment::Moment::Walked);
+        let identities = if law == ObserveLaw::Moving {
+            present_identities(&root.0, &rels, PARALLEL_STAT_FLOOR)?
+        } else {
+            member_identities(&root.0, &rels, PARALLEL_STAT_FLOOR)?
+        };
+        #[cfg(test)]
+        pass_moment::reached(pass_moment::Moment::Identified);
         self.member_stats += identities.len() as u64;
         // One ordered merge of the observed members against the leaf memo.
         // A member whose record the trust decision clears is left exactly as
@@ -2390,7 +2421,8 @@ impl DomainCache {
         }
         // Movers are read in parallel across members (on a cold memo every
         // member is one). A refusal leaves the leaf memo as it was.
-        let moved = self.read_moved(root, movers, law, trust, read_floor)?;
+        let (moved, gone) = self.read_moved(root, movers, law, trust, read_floor)?;
+        vanished.extend(gone);
         // The memo takes nothing of a pass whose rules the disk has left: the
         // members were chosen by the old ones and the config read by the new.
         if !scope_on_disk(root, scope) {
@@ -2459,7 +2491,9 @@ impl DomainCache {
 
     /// Read and hash every mover ([`read_movers`]) and keep the pass's
     /// counters exactly as the serial loop kept them: every mover up to and
-    /// including the first refusal in sorted order counts as attempted.
+    /// including the first refusal in sorted order counts as attempted. The
+    /// movers that were gone at their read ([`ObserveLaw::Moving`]) come
+    /// second.
     fn read_moved(
         &mut self,
         root: &WorkspaceRoot,
@@ -2467,7 +2501,7 @@ impl DomainCache {
         law: ObserveLaw,
         trust: stable::TrustCtx,
         read_floor: usize,
-    ) -> Result<Vec<(PathBuf, LeafSeen)>, ObserveRefusal> {
+    ) -> Result<(Vec<(PathBuf, LeafSeen)>, Vec<PathBuf>), ObserveRefusal> {
         let (reads, refusal) = read_movers(root, &movers, law, &self.feed, read_floor);
         let attempted = reads.len() + usize::from(refusal.is_some());
         for mover in &movers[..attempted] {
@@ -2478,7 +2512,12 @@ impl DomainCache {
             }
         }
         let mut moved = Vec::with_capacity(reads.len());
+        let mut gone = Vec::new();
         for (mover, read) in movers.into_iter().zip(reads) {
+            let Some(read) = read else {
+                gone.push(mover.rel);
+                continue;
+            };
             if !read.settled {
                 // A still-open in-place writer (§6.2 row 5): the leaf is
                 // SUSPECT — served this pass, never trusted.
@@ -2505,7 +2544,7 @@ impl DomainCache {
         }
         match refusal {
             Some(refusal) => Err(refusal),
-            None => Ok(moved),
+            None => Ok((moved, gone)),
         }
     }
 
@@ -2550,7 +2589,12 @@ impl DomainCache {
         trust: stable::TrustCtx,
     ) -> io::Result<(Vec<PathBuf>, Vec<String>, DirMemo, u64)> {
         let prior = listing::Prior::of(prior, trust);
-        let scan = listing::scan_tree(&prior, root, false, |rel, entries| {
+        let posture = if law == ObserveLaw::Moving {
+            listing::Posture::Moving
+        } else {
+            listing::Posture::Strict
+        };
+        let scan = listing::scan_tree(&prior, root, posture, |rel, entries| {
             let (files, subdirs, offenders) = classify(entries, rel, domain, law);
             ((files, offenders), subdirs)
         });
@@ -2666,6 +2710,29 @@ impl DomainCache {
     /// stale to it. One watermark write, no walk.
     pub fn kept_listings(&mut self, root: &WorkspaceRoot) -> Listings {
         Listings::new(self.dirs.clone(), self.trust_context(root))
+    }
+
+    /// [`walk_extension`]'s answer for the tree as the last observation saw
+    /// it, sorted, out of the listings that observation kept: no walk, no
+    /// stat. Empty before any observation.
+    pub(crate) fn listed_extension(&self, ext: &str) -> Vec<PathBuf> {
+        let Some(scope) = &self.scope_seen else {
+            return Vec::new();
+        };
+        let mut rels: Vec<PathBuf> = self
+            .dirs
+            .iter()
+            .flat_map(|(dir, seen)| {
+                seen.entries
+                    .iter()
+                    .filter(|entry| entry.name.to_str().is_some())
+                    .map(move |entry| (dir.join(&entry.name), entry))
+            })
+            .filter(|(rel, entry)| extension_member(entry, rel, &scope.domain, ext))
+            .map(|(rel, _)| rel)
+            .collect();
+        rels.sort();
+        rels
     }
 
     /// What the push plane's backstop (merkle-spec §6.7, detect row) compares
@@ -3471,15 +3538,19 @@ impl DomainCache {
 
 /// Which walk law a cached observation runs under ([`DomainCache::observe`]).
 ///
-/// The two laws share the listing memo and the leaf memo; they differ only in
-/// what a symlink means and how a moved member's bytes are read — exactly the
+/// The laws share the listing memo and the leaf memo; they differ only in what
+/// a symlink means, how a moved member's bytes are read — exactly the
 /// difference between [`hash_domain`]'s plain walk and the guarded walk of
-/// [`guard::StepGuard`].
+/// [`guard::StepGuard`] — and what a member that vanishes mid-pass means.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ObserveLaw {
     /// The plain domain walk: symlinks are silently outside the domain, byte
     /// reads follow the ordinary read path ([`hash_domain`] semantics).
     Plain,
+    /// [`Plain`](Self::Plain) over a tree other writers keep landing in: a
+    /// directory or member that is gone when the pass comes to it is not part
+    /// of the observation, exactly as a walk begun a moment later would find.
+    Moving,
     /// The guarded walk: symlinks on non-dot, non-ignored paths are
     /// COLLECTED and handed back sorted for [`guard::StepGuard`] to judge —
     /// open records them as the world's shape, close refuses what appeared
@@ -3597,11 +3668,13 @@ fn read_member(
     match stable::read_settled(&root.0, rel) {
         Ok(read) => Ok(read),
         Err(e) => match law {
-            ObserveLaw::Plain => Err(ObserveRefusal::Io(corpus_member_refusal(
-                e.kind(),
-                &display_name(hash_name(rel)),
-                format!("cannot be read ({e})"),
-            ))),
+            ObserveLaw::Plain | ObserveLaw::Moving => {
+                Err(ObserveRefusal::Io(corpus_member_refusal(
+                    e.kind(),
+                    &display_name(hash_name(rel)),
+                    format!("cannot be read ({e})"),
+                )))
+            }
             ObserveLaw::Guarded => {
                 if fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_symlink()) {
                     // The walk→read race mints for the ONE path it caught.
@@ -3668,14 +3741,15 @@ fn read_mover(
 /// the merge stops at the earliest chunk's, so both match the serial loop
 /// exactly. The stable-read law is per member and unchanged — every worker
 /// brackets each read with the shared feed generation, as the serial loop
-/// did. A worker panic resumes on the caller.
+/// did. A worker panic resumes on the caller. Under [`ObserveLaw::Moving`] a
+/// mover that is gone reads as `None` and refuses nothing.
 fn read_movers(
     root: &WorkspaceRoot,
     movers: &[Mover],
     law: ObserveLaw,
     feed: &stable::FeedGen,
     floor: usize,
-) -> (Vec<MoverRead>, Option<ObserveRefusal>) {
+) -> (Vec<Option<MoverRead>>, Option<ObserveRefusal>) {
     let asker = &caller::asker();
     let read_chunk = |chunk: &[Mover]| {
         let mut reads = Vec::with_capacity(chunk.len());
@@ -3684,7 +3758,12 @@ fn read_movers(
                 return (reads, Some(ObserveRefusal::Io(gone)));
             }
             match read_mover(root, &mover.rel, law, feed) {
-                Ok(read) => reads.push(read),
+                Ok(read) => reads.push(Some(read)),
+                Err(ObserveRefusal::Io(e))
+                    if law == ObserveLaw::Moving && e.kind() == io::ErrorKind::NotFound =>
+                {
+                    reads.push(None);
+                }
                 Err(refusal) => return (reads, Some(refusal)),
             }
         }
@@ -3935,29 +4014,49 @@ fn member_identities(
     rels: &[PathBuf],
     floor: usize,
 ) -> io::Result<Vec<(PathBuf, StatKey)>> {
+    identities(root, rels, floor, false)
+}
+
+/// [`member_identities`] of the members still there: a vanished one is left
+/// out ([`ObserveLaw::Moving`]).
+fn present_identities(
+    root: &Path,
+    rels: &[PathBuf],
+    floor: usize,
+) -> io::Result<Vec<(PathBuf, StatKey)>> {
+    identities(root, rels, floor, true)
+}
+
+fn identities(
+    root: &Path,
+    rels: &[PathBuf],
+    floor: usize,
+    skip_gone: bool,
+) -> io::Result<Vec<(PathBuf, StatKey)>> {
     let asker = caller::asker();
     let identities_of = |chunk: &[PathBuf]| -> io::Result<Vec<(PathBuf, StatKey)>> {
         let mut source = IdentitySource::new(root);
         chunk
             .iter()
-            .map(|rel| {
-                asker.check()?;
-                let key = source
-                    .key(rel)
+            .filter_map(|rel| {
+                if let Err(gone) = asker.check() {
+                    return Some(Err(gone));
+                }
+                match source.key(rel) {
+                    Ok(Some(key)) => Some(Ok((rel.clone(), key))),
+                    Ok(None) if skip_gone => None,
+                    // Walked a moment ago and gone now: a corpus-scoped refusal
+                    // names its member, like every other one here.
+                    Ok(None) => Some(Err(corpus_member_refusal(
+                        io::ErrorKind::NotFound,
+                        &display_name(hash_name(rel)),
+                        "vanished between the domain walk and its stat".to_owned(),
+                    ))),
                     // A stat that FAILS names its member for the same reason the
-                    // vanished arm below does: the sweep runs over the whole domain,
+                    // vanished arm above does: the sweep runs over the whole domain,
                     // so an unnamed errno here indicts every file at once.
-                    .map_err(|e| corpus_listing_refusal(&e, rel, "cannot be identified"))?
-                    .ok_or_else(|| {
-                        // Walked a moment ago and gone now: a corpus-scoped refusal
-                        // names its member, like every other one here.
-                        corpus_member_refusal(
-                            io::ErrorKind::NotFound,
-                            &display_name(hash_name(rel)),
-                            "vanished between the domain walk and its stat".to_owned(),
-                        )
-                    })?;
-                Ok((rel.clone(), key))
+                    Err(e) => Some(Err(corpus_listing_refusal(&e, rel, "cannot be identified"))),
+                }
             })
             .collect()
     };
@@ -5874,15 +5973,6 @@ pub fn stage_replace_bytes(
 }
 
 impl StagedReplace {
-    /// Whether the destination still holds the pre-image. [`Self::commit`] asks
-    /// again; a caller landing several files asks for all of them first.
-    #[must_use]
-    pub fn is_current(&self) -> bool {
-        self.file
-            .as_ref()
-            .is_some_and(|staged| fs::read(&staged.dst).is_ok_and(|live| live == self.expected))
-    }
-
     /// Verify the live destination still holds the pre-image loaded before the
     /// commit lock, then atomically rename and fsync the parent directory.
     ///
@@ -9585,6 +9675,133 @@ mod domain_cache_parallel_tests {
                 !msg.contains("m40.md"),
                 "the later vanished member is never named (floor {floor}): {msg}"
             );
+        }
+    }
+}
+
+/// The moments inside one observation another writer can land in, which the
+/// tests stand at.
+#[cfg(test)]
+mod pass_moment {
+    use std::cell::RefCell;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Moment {
+        /// The walk named the members; none is statted yet.
+        Walked,
+        /// Every member is statted; no mover is read yet.
+        Identified,
+    }
+
+    type Hook = Box<dyn FnMut(Moment)>;
+    thread_local! {
+        static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn reached(moment: Moment) {
+        HOOK.with_borrow_mut(|hook| {
+            if let Some(hook) = hook {
+                hook(moment);
+            }
+        });
+    }
+
+    /// Run `body` with `hook` standing at every moment on this thread.
+    pub(super) fn with<T>(hook: impl FnMut(Moment) + 'static, body: impl FnOnce() -> T) -> T {
+        HOOK.set(Some(Box::new(hook)));
+        let out = body();
+        HOOK.set(None);
+        out
+    }
+}
+
+#[cfg(test)]
+mod observe_moving_tests {
+    //! [`super::ObserveLaw::Moving`]: a page another writer removes or moves
+    //! while a pass is reading the corpus is a page that left.
+
+    use super::pass_moment::{self, Moment};
+    use super::{DirMemo, DomainCache, WorkspaceRoot, listing, stable};
+    use std::path::{Path, PathBuf};
+
+    fn corpus() -> (tempfile::TempDir, WorkspaceRoot) {
+        let tmp = tempfile::tempdir().unwrap();
+        for rel in ["a.md", "b/gone.md", "b/kept.md", "c/moves.md"] {
+            let abs = tmp.path().join(rel);
+            std::fs::create_dir_all(abs.parent().unwrap()).unwrap();
+            std::fs::write(abs, format!("# {rel}\n")).unwrap();
+        }
+        let root = WorkspaceRoot(std::fs::canonicalize(tmp.path()).unwrap());
+        (tmp, root)
+    }
+
+    /// Remove `b/gone.md` and rename `c` away at `when`, once.
+    fn leave_at(root: &WorkspaceRoot, when: Moment) -> impl FnMut(Moment) + 'static {
+        let root = root.0.clone();
+        let mut done = false;
+        move |moment| {
+            if moment == when && !std::mem::replace(&mut done, true) {
+                std::fs::remove_file(root.join("b/gone.md")).unwrap();
+                std::fs::rename(root.join("c"), root.join("d")).unwrap();
+            }
+        }
+    }
+
+    fn members(cache: &DomainCache) -> Vec<PathBuf> {
+        cache.leaf_digests().keys().cloned().collect()
+    }
+
+    #[test]
+    fn a_member_that_leaves_during_the_pass_is_one_that_left() {
+        for warm in [false, true] {
+            for when in [Moment::Walked, Moment::Identified] {
+                let (_tmp, root) = corpus();
+                let mut cache = DomainCache::new();
+                if warm {
+                    cache.root(&root).unwrap();
+                    std::fs::write(root.0.join("b/gone.md"), "# edited\n").unwrap();
+                    std::fs::write(root.0.join("c/moves.md"), "# edited\n").unwrap();
+                }
+                pass_moment::with(leave_at(&root, when), || cache.moving_root(&root)).unwrap();
+                let kept = [PathBuf::from("a.md"), PathBuf::from("b/kept.md")];
+                assert_eq!(members(&cache), kept, "warm {warm}, {when:?}");
+
+                // The next pass finds what moved, and folds what a cold one does.
+                let next = cache.moving_root(&root).unwrap();
+                assert_eq!(next, DomainCache::new().root(&root).unwrap());
+            }
+        }
+    }
+
+    /// The other passes keep their refusal, naming the member.
+    #[test]
+    fn a_plain_pass_still_refuses_a_vanished_member() {
+        for when in [Moment::Walked, Moment::Identified] {
+            let (_tmp, root) = corpus();
+            let err = pass_moment::with(leave_at(&root, when), || DomainCache::new().root(&root))
+                .unwrap_err();
+            assert!(err.to_string().contains("b/gone.md"), "{err}");
+        }
+    }
+
+    /// A directory gone between its parent's listing and its own scan.
+    #[test]
+    fn a_directory_that_leaves_during_the_walk_is_one_that_left() {
+        for posture in [listing::Posture::Strict, listing::Posture::Moving] {
+            let (_tmp, root) = corpus();
+            let none = DirMemo::new();
+            let prior = listing::Prior::of(&none, stable::TrustCtx::untrusted());
+            let scan = listing::scan_tree(&prior, &root.0, posture, |rel, entries| {
+                if rel == Path::new("") {
+                    std::fs::remove_dir_all(root.0.join("b")).unwrap();
+                }
+                let dirs = entries.iter().filter(|e| e.is_dir);
+                ((), dirs.map(|e| rel.join(&e.name)).collect())
+            });
+            let strict = posture == listing::Posture::Strict;
+            assert_eq!(scan.err.is_some(), strict);
+            assert!(scan.dirs.get(Path::new("b")).is_none());
+            assert!(strict || scan.dirs.get(Path::new("c")).is_some());
         }
     }
 }

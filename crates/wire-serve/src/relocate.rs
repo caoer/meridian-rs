@@ -120,7 +120,7 @@ fn relocate_inner(
     let mut world = World::new();
     for _ in 0..MAX_MOVE_ATTEMPTS {
         world.settle(root)?;
-        let canvases = canvas_carriers(root, &world.cache.kept_listings(root))?;
+        let canvases = world.canvases(root)?;
         let planning = timing::phase("move.plan");
         let mut prepared = planner::prepare(&world.at.index, &world.at.docs, &canvases, &spec);
         if !prepared.plan.ambiguous.is_empty() {
@@ -132,7 +132,8 @@ fn relocate_inner(
 
         let flock = acquire_write_lock_within(root, LOCK_WAIT)?;
         ops.check()?;
-        let landed = land(root, &ops, &spec, &mut world, &mut prepared, staged, at)?;
+        let plan = (&mut prepared, &canvases);
+        let landed = land(root, &ops, &spec, &mut world, plan, staged, at)?;
         drop(flock);
         let Some(landed) = landed else { continue };
 
@@ -252,16 +253,24 @@ impl Operands {
                 ),
             ));
         }
-        if std::fs::symlink_metadata(&self.new_abs).is_ok() {
-            return Err(bad_path(
+        match std::fs::symlink_metadata(&self.new_abs) {
+            Ok(_) => Err(bad_path(
                 &self.new,
                 format!(
                     "{} is occupied — the destination of a move must not exist. Nothing was moved.",
                     self.new
                 ),
-            ));
+            )),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => Err(bad_path(
+                &self.new,
+                format!(
+                    "{} lies below a file — only a directory can hold it. Nothing was moved.",
+                    self.new
+                ),
+            )),
+            Err(e) => Err(io_to_wire(&e)),
         }
-        Ok(())
     }
 
     /// NEW was free when the landing began and is not at the rename: a writer
@@ -297,6 +306,22 @@ impl Operands {
             self.new,
             why.unwrap_or("no reason given")
         ))
+    }
+
+    /// The path the corpus walk finds the moved file or directory at: NEW with
+    /// every symlinked directory above it resolved. The walk follows none, so
+    /// behind one this is not NEW, and a link that names NEW dangles. `None`
+    /// when the walk has no name for it.
+    fn landed_at(&self, root: &fs::WorkspaceRoot) -> std::io::Result<Option<String>> {
+        let (Some(parent), Some(name)) = (self.new_abs.parent(), self.new_abs.file_name()) else {
+            return Ok(None);
+        };
+        let real = parent.canonicalize()?.join(name);
+        Ok(real
+            .strip_prefix(root.0.canonicalize()?)
+            .ok()
+            .and_then(|rel| rel.to_str())
+            .map(str::to_owned))
     }
 
     /// The outcome that wrote nothing: a dry run, or a refused plan.
@@ -349,20 +374,30 @@ impl World {
     }
 
     /// The members that moved since this corpus was current, and the fold they
-    /// lead to. One stat sweep.
+    /// lead to. One stat sweep; a member another writer takes away under it is
+    /// one that moved.
     fn moves(
         &mut self,
         root: &fs::WorkspaceRoot,
     ) -> Result<(model::MerkleRoot, Vec<fs::LeafMove>), Box<ErrorBody>> {
         let fold = self
             .cache
-            .root(root)
+            .moving_root(root)
             .map_err(|e| io_refusal(e.to_string()))?;
         let moves = self
             .cache
             .leaf_delta_plan(Some(&self.at.root), &self.at.leaves)
             .into_moves(&self.at.leaves);
         Ok((fold, moves))
+    }
+
+    /// The canvas carriers of the tree the last [`Self::moves`] walked, read
+    /// now.
+    fn canvases(&self, root: &fs::WorkspaceRoot) -> Result<planner::Canvases, Box<ErrorBody>> {
+        Ok(fs::canvas::canvas_files_at(root, &self.cache)
+            .map_err(|e| io_refusal(e.to_string()))?
+            .into_iter()
+            .collect())
     }
 
     /// Read `moves` in; answers the corpus as it was before them.
@@ -492,7 +527,7 @@ fn land(
     ops: &Operands,
     spec: &MoveSpec,
     world: &mut World,
-    prepared: &mut planner::Prepared,
+    (prepared, canvases): (&mut planner::Prepared, &planner::Canvases),
     mut staged: Staged,
     at: &mut dyn FnMut(Step),
 ) -> Result<Option<Landed>, Box<ErrorBody>> {
@@ -519,11 +554,17 @@ fn land(
         }
         staged.pages.sort_by(|a, b| a.0.cmp(&b.0));
     }
-    // The sweep above saw the pages; it does not see a canvas.
-    if !staged.canvases.iter().all(|(_, file)| file.is_current()) {
+    // The sweep above compared the pages. A canvas is no corpus member: one
+    // written, added or removed since the plan is a carrier it did not see.
+    if world.canvases(root)? != *canvases {
         return Ok(None);
     }
     verify.stop();
+    // NEW's directory is made before the first page names NEW: a move that
+    // cannot have one has rewritten nothing.
+    if let Some(parent) = ops.new_abs.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| io_to_wire(&e))?;
+    }
     at(Step::Landing);
 
     let commit = timing::phase("move.commit");
@@ -546,9 +587,6 @@ fn land(
     }
 
     // The rename is the last act (`move.md` §9).
-    if let Some(parent) = ops.new_abs.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| io_to_wire(&e))?;
-    }
     at(Step::Renaming);
     fs::rename_new(&ops.old_abs, &ops.new_abs).map_err(|e| {
         if e.kind() == std::io::ErrorKind::AlreadyExists {
@@ -593,12 +631,17 @@ impl ReadBack {
             fs::read_member_nofollow(&root.0, FsPath::new(path)).map_err(|e| io_to_wire(&e))
         };
         let domain = fs::domain::Domain::load(root).map_err(|e| io_refusal(e.to_string()))?;
-        let members = fs::hash_domain_under(root, &domain, FsPath::new(&ops.new))
-            .map_err(|e| io_refusal(e.to_string()))?;
+        let new = ops.landed_at(root).map_err(|e| io_to_wire(&e))?;
+        let members = match &new {
+            Some(new) => fs::hash_domain_under(root, &domain, FsPath::new(new))
+                .map_err(|e| io_refusal(e.to_string()))?,
+            None => Vec::new(),
+        };
+        let new = new.as_deref().unwrap_or(&ops.new);
         let mut pages = Vec::with_capacity(members.len() + rewritten.len());
         for member in members {
             let Some(now) = member.to_str() else { continue };
-            let before = format!("{}{}", ops.old, &now[ops.new.len()..]);
+            let before = format!("{}{}", ops.old, &now[new.len()..]);
             let carried = docs.contains_key(&before) && rewritten.binary_search(&before).is_err();
             let bytes = if carried {
                 None
@@ -1042,5 +1085,78 @@ mod tests {
         assert!(said.contains("two domain configs"), "{said}");
         assert_eq!(read(&root, "c/old.md"), "# Old\n");
         assert_eq!(read(&root, "b/ref.md"), "[[c/old]]\n");
+    }
+
+    /// A canvas that gains a link to OLD after the plan read the canvases, one
+    /// already there or a new one, comes out of the move naming NEW.
+    #[test]
+    fn a_canvas_link_landed_during_the_plan_is_rewritten() {
+        let canvas = |target: &str| {
+            format!(
+                "{{\"nodes\":[{{\"id\":\"n\",\"type\":\"file\",\"file\":\"{target}\",\
+                 \"x\":0,\"y\":0,\"width\":1,\"height\":1}}],\"edges\":[]}}"
+            )
+        };
+        for late in ["b/there.canvas", "b/new.canvas"] {
+            let (_tmp, root) = corpus(&[
+                ("a/old.md", "# Old\n"),
+                ("b/other.md", "# Other\n"),
+                ("b/there.canvas", &canvas("b/other.md")),
+            ]);
+            let mut written = false;
+            let out = relocate_inner(&root, &args("a/old.md", "c/old.md"), &mut |step| {
+                if step == Step::Planned && !std::mem::replace(&mut written, true) {
+                    write(&root, late, &canvas("a/old.md"));
+                }
+            })
+            .unwrap();
+            assert!(out.applied);
+            assert_eq!(read(&root, late), canvas("c/old.md"), "{late}");
+            assert_eq!(out.read_back, Some(out.plan.after), "{late}");
+        }
+    }
+
+    /// The corpus walk follows no symlink: behind one the file is found at its
+    /// real path, a link that names NEW dangles, and the census read back says
+    /// so, exactly as a read of the whole tree does.
+    #[test]
+    fn a_move_behind_a_symlink_reads_back_as_dangling() {
+        let (_tmp, root) = corpus(&[
+            ("a/old.md", "# Old\n\n[[other]]\n"),
+            ("b/ref.md", "[[a/old]] [[old]]\n"),
+            ("real/other.md", "# Other\n"),
+        ]);
+        std::os::unix::fs::symlink(root.0.join("real"), root.0.join("link")).unwrap();
+        let out = relocate(&root, &args("a/old.md", "link/old.md")).unwrap();
+        assert!(out.applied);
+        assert_eq!(read(&root, "real/old.md"), "# Old\n\n[[other]]\n");
+        let census = out.read_back.unwrap();
+        assert_ne!(census, out.plan.after);
+
+        let (index, docs, _) = fs::build_corpus(referential_files(&root).unwrap());
+        let canvases = canvas_carriers(&root, &fs::Listings::none()).unwrap();
+        assert_eq!(census, planner::link_census(&index, &docs, &canvases));
+    }
+
+    /// NEW below a file, and NEW whose directory cannot be made: refused with
+    /// every referring page as it was.
+    #[test]
+    fn a_new_that_cannot_have_a_directory_rewrites_nothing() {
+        let (_tmp, root) = corpus(&[
+            ("a/old.md", "# Old\n"),
+            ("b/file.md", "# File\n"),
+            ("b/ref.md", "[[a/old]]\n"),
+        ]);
+        let err = relocate(&root, &args("a/old.md", "b/file.md/")).unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadPath);
+        assert!(err.message.unwrap().contains("lies below a file"));
+        assert_eq!(read(&root, "b/ref.md"), "[[a/old]]\n");
+
+        // A link to nothing: free by its `stat`, and no directory can be made
+        // through it.
+        std::os::unix::fs::symlink("nowhere", root.0.join("gone")).unwrap();
+        relocate(&root, &args("a/old.md", "gone/old.md")).unwrap_err();
+        assert_eq!(read(&root, "b/ref.md"), "[[a/old]]\n");
+        assert_eq!(read(&root, "a/old.md"), "# Old\n");
     }
 }

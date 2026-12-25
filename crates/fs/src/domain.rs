@@ -23,7 +23,7 @@ use std::ops::Bound;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use crate::listing::scan_tree;
+use crate::listing::{Posture, scan_tree};
 use crate::{IgnoredListings, Listings, WorkspaceRoot};
 
 /// The legacy custom-ignore config file. Not markdown ⇒ never in its own
@@ -465,7 +465,7 @@ pub fn build_fallback_index_from(
     kept: &Listings,
 ) -> (FallbackIndex, IgnoredListings, u64) {
     let phase = timing::op::phase("exclusion.walk");
-    let scan = scan_tree(&kept.prior(), &root.0, true, |rel_dir, entries| {
+    let scan = scan_tree(&kept.prior(), &root.0, Posture::Lenient, |rel_dir, entries| {
         let mut files: Vec<Arc<str>> = Vec::new();
         let mut subdirs = Vec::new();
         for entry in entries {
