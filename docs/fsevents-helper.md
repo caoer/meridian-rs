@@ -58,8 +58,9 @@ the empty files of §3, and depends on `libc` alone. It is one thread around one
   list declares it `Interactive`, which exempts it from the CPU and I/O limits
   launchd puts on a daemon. It uses under one percent of a core.
 - **It says why it lost.** On a loss the helper writes one line to its log, at
-  most one every 10 s: how many losses came from the kernel, how many from a
-  subscriber's own backlog, and the longest it went between two reads of the
+  most one every 10 s: how many losses came from the kernel, how many
+  were single events it could not name in full and a subscriber was told (§3),
+  how many came from a subscriber's own backlog, and the longest it went between two reads of the
   device before a kernel loss, with the part of that spent creating the
   barrier's file (§3).
 - **A read that returns.** The kernel's read skips the events it withholds
