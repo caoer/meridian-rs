@@ -1013,7 +1013,11 @@ mod tests {
             assert_eq!(read(&root, "a/old.md"), "# Old\n");
 
             std::fs::rename(root.0.join("c/old.md"), root.0.join("theirs.md")).unwrap();
-            assert!(relocate(&root, &args("a/old.md", "c/old.md")).unwrap().applied);
+            assert!(
+                relocate(&root, &args("a/old.md", "c/old.md"))
+                    .unwrap()
+                    .applied
+            );
             assert_eq!(read(&root, "c/old.md"), "# Old\n");
             if referrers == 1 {
                 assert_eq!(read(&root, "b/ref.md"), "[[c/old]]\n");
