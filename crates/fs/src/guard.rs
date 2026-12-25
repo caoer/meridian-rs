@@ -350,7 +350,11 @@ impl StepGuard {
             let mut memo = crate::lock_memo(cache);
             memo.prepare_root_sweep(root, scope.clone())
         };
-        let (out, pre, links) = prep.run_guarded(root).map_err(observe_refusal)?;
+        let crate::GuardedSweepResult {
+            out,
+            rows: pre,
+            offenders: links,
+        } = prep.run_guarded(root).map_err(observe_refusal)?;
         let cleanup = {
             let mut memo = crate::lock_memo(cache);
             memo.try_commit_root_sweep_deferred(out)
@@ -475,7 +479,11 @@ impl StepGuard {
             let mut memo = crate::lock_memo(cache);
             memo.prepare_root_sweep(&self.root, self.scope.clone())
         };
-        let (out, actual, links) = prep.run_guarded(&self.root).map_err(observe_refusal)?;
+        let crate::GuardedSweepResult {
+            out,
+            rows: actual,
+            offenders: links,
+        } = prep.run_guarded(&self.root).map_err(observe_refusal)?;
         let cleanup = {
             let mut memo = crate::lock_memo(cache);
             memo.try_commit_root_sweep_deferred(out)

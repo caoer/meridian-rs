@@ -1426,6 +1426,13 @@ pub struct RootSweepOutput {
     guard: SweepGuard,
 }
 
+/// Output of an unlocked guarded observation ([`RootSweepPrep::run_guarded`]).
+pub(crate) struct GuardedSweepResult {
+    pub(crate) out: RootSweepOutput,
+    pub(crate) rows: BTreeMap<Vec<u8>, [u8; 32]>,
+    pub(crate) offenders: Vec<String>,
+}
+
 impl RootSweepPrep {
     fn diff_identities(
         leaves: &cow_map::CowMap<PathBuf, LeafSeen>,
@@ -1486,14 +1493,18 @@ impl RootSweepPrep {
     pub(crate) fn run_guarded(
         self,
         root: &WorkspaceRoot,
-    ) -> Result<(RootSweepOutput, BTreeMap<Vec<u8>, [u8; 32]>, Vec<String>), ObserveRefusal> {
+    ) -> Result<GuardedSweepResult, ObserveRefusal> {
         let base_leaves = self.leaves.clone();
         let (out, offenders) = self.run_with_law(root, ObserveLaw::Guarded)?;
         if !out.scope_held {
             return Err(ObserveRefusal::ScopeMoved);
         }
         let rows = rows_from_base_and_delta(&base_leaves, &out.vanished, &out.moved);
-        Ok((out, rows, offenders))
+        Ok(GuardedSweepResult {
+            out,
+            rows,
+            offenders,
+        })
     }
 
     fn run_with_law(
@@ -11282,9 +11293,7 @@ mod stable_trust_tests {
         let r_locked = g_locked
             .close_cached(&[], &mut locked_cache.lock().unwrap())
             .unwrap();
-        let r_unlocked = g_unlocked
-            .close_cached_mutex(&[], &unlocked_cache)
-            .unwrap();
+        let r_unlocked = g_unlocked.close_cached_mutex(&[], &unlocked_cache).unwrap();
         assert_eq!(r_unlocked, r_locked);
 
         // Edit + add + remove parity.
@@ -11393,8 +11402,8 @@ mod stable_trust_tests {
             assert_eq!(dl.leaves.len(), N_FILES);
 
             let t1 = Instant::now();
-            let g = crate::guard::StepGuard::open_cached(&root, &mut cache.lock().unwrap())
-                .unwrap();
+            let g =
+                crate::guard::StepGuard::open_cached(&root, &mut cache.lock().unwrap()).unwrap();
             let pre = g.pre_root();
             let d2 = t1.elapsed();
             assert_eq!(pre, cold_root);
@@ -11466,10 +11475,13 @@ mod stable_trust_tests {
             // 2. Measure exact mutex hold of each prepare+commit pair
             let mut measure_pair = |guarded: bool| -> Duration {
                 let tp = Instant::now();
-                let prep = cache.lock().unwrap().prepare_root_sweep(&root, scope.clone());
+                let prep = cache
+                    .lock()
+                    .unwrap()
+                    .prepare_root_sweep(&root, scope.clone());
                 let d_prep = tp.elapsed();
                 let out = if guarded {
-                    prep.run_guarded(&root).unwrap().0
+                    prep.run_guarded(&root).ok().unwrap().out
                 } else {
                     prep.run(&root).unwrap()
                 };
