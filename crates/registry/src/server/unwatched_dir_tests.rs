@@ -941,3 +941,55 @@ fn a_subscriber_hears_an_unwatched_edit_without_waiting_for_the_backstop() {
     );
     b.server.shutdown();
 }
+
+/// When an unwatched-directory look takes longer than `DETECT_CADENCE` (250 ms),
+/// edits in watched directories still reach subscribers promptly (without
+/// waiting for the 30 s backstop) while the flock-held probe keeps its 250 ms
+/// bound.
+#[test]
+fn a_subscriber_hears_a_watched_edit_when_unwatched_look_exceeds_detect_cadence() {
+    let b = bench();
+    for i in 0..12 {
+        std::fs::create_dir(b.ws.join(format!("late/d{i}"))).unwrap();
+        write(&b.ws, &format!("late/d{i}/x.md"), &format!("# T\n\n{i}\n"));
+    }
+    let stream = UnixStream::connect(b.server.socket_path()).unwrap();
+    let mut sub = Conn {
+        writer: stream.try_clone().unwrap(),
+        reader: BufReader::new(stream),
+    };
+    let hello = sub.call(&json!({
+        "op": "hello", "proto": 1, "contract": "v3", "workspace": b.ws.to_str().unwrap(),
+    }));
+    assert_eq!(hello["ok"], true, "{hello}");
+    let ack = sub.call(&json!({"op": "sub"}));
+    assert_eq!(ack["ok"], true, "sub ack: {ack}");
+    sub.reader
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+
+    // 13 dirs * 50ms = ~650ms (> 250ms DETECT_CADENCE, < 2s unlocked budget).
+    b.feed.set_look_dir_delay(Some(Duration::from_millis(50)));
+    std::thread::sleep(Duration::from_millis(350));
+    let edited_at = Instant::now();
+    write(&b.ws, "a/one.md", "# T\n\nwatched edit under slow look\n");
+
+    let mut line = String::new();
+    let n = sub.reader.read_line(&mut line).unwrap_or(0);
+    let delay = edited_at.elapsed();
+    assert!(
+        n > 0,
+        "subscriber heard nothing in {delay:?} for watched edit under 650ms unwatched look"
+    );
+    assert!(
+        line.contains("a/one.md"),
+        "pushed frame after {delay:?} did not name a/one.md: {line}"
+    );
+    assert!(
+        delay < Duration::from_secs(5),
+        "subscriber waited too long for watched edit: {delay:?}"
+    );
+    b.feed.set_look_dir_delay(None);
+    b.server.shutdown();
+}

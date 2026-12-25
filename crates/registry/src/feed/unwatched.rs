@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use super::{CookieOutcome, FeedState, RescanCause, WorkspaceFeed, hideable_prefix};
+use super::{FeedState, ProbeOutcome, RescanCause, WorkspaceFeed, hideable_prefix};
 
 /// How long a barrier leaves between two requests to arm the refused watches
 /// again. A request the limit still refuses costs one failed watch.
@@ -113,7 +113,13 @@ impl Set {
 #[derive(Debug, Default)]
 struct LookGate {
     in_flight: bool,
+    /// Complete listings from the last finished look, compared by
+    /// [`FeedState::enter_look`] to decide whether planes are quiet.
     last: BTreeMap<PathBuf, Arc<Listing>>,
+    /// Settled file digests accumulated by timed-out looks so a cold look
+    /// longer than the barrier timeout warms incrementally instead of
+    /// re-reading the same first files forever. Never passed to `enter_look`.
+    warm_files: BTreeMap<PathBuf, File>,
     /// Looks finished. They run one at a time, so two more than a barrier
     /// found at its entry means one that began after it.
     finished: u64,
@@ -134,6 +140,32 @@ pub(super) struct Looks {
     rearm_every: Mutex<Option<Duration>>,
     #[cfg(test)]
     dir_delay: Mutex<Option<Duration>>,
+}
+
+impl LookGate {
+    fn save_warm(
+        &mut self,
+        seen: &BTreeMap<PathBuf, Arc<Listing>>,
+        partial: Option<Listing>,
+        cost: Duration,
+    ) {
+        for listing in seen.values() {
+            for (path, file) in &listing.files {
+                if file.settled {
+                    self.warm_files.insert(path.clone(), file.clone());
+                }
+            }
+        }
+        if let Some(partial) = partial {
+            for (path, file) in partial.files {
+                if file.settled {
+                    self.warm_files.insert(path, file);
+                }
+            }
+        }
+        self.last_cost = cost;
+        self.last_ended = Some(Instant::now());
+    }
 }
 
 /// Releases [`LookGate::in_flight`] if a look returns early or unwinds.
@@ -178,8 +210,12 @@ impl Drop for InFlightGuard<'_> {
 }
 
 enum LookSlot {
-    /// This barrier owns the in-flight slot and holds the previous look's map.
-    Run(BTreeMap<PathBuf, Arc<Listing>>),
+    /// This barrier owns the in-flight slot and holds the previous look's map
+    /// plus any settled digests saved by earlier timed-out looks.
+    Run {
+        prev: BTreeMap<PathBuf, Arc<Listing>>,
+        warm: BTreeMap<PathBuf, File>,
+    },
     /// A look that began after this barrier entered has already finished.
     Covered,
     /// `deadline` elapsed while waiting for an in-flight look to finish.
@@ -212,7 +248,10 @@ impl Looks {
             return LookSlot::Covered;
         }
         g.in_flight = true;
-        LookSlot::Run(g.last.clone())
+        LookSlot::Run {
+            prev: g.last.clone(),
+            warm: g.warm_files.clone(),
+        }
     }
 }
 
@@ -224,7 +263,7 @@ struct Listing {
     shut: BTreeSet<PathBuf>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct File {
     key: fs::StatKey,
     /// An equal key at the next look proves equal bytes: the file is old
@@ -253,84 +292,20 @@ impl WorkspaceFeed {
     /// for an in-flight look and walking the unwatched directories.
     ///
     /// The cost is one listing per directory and one stat per file there. When
-    /// the root itself is one of them, or `deadline` expires before the look
-    /// finishes, the barrier answers `Unproven` without opening a doubt.
-    pub(super) fn look_at_unwatched(
+    /// the root itself is one of them, the barrier answers `Unproven`. When
+    /// `deadline` expires before the look finishes, settled digests already
+    /// read are kept for the next look (without moving `last` or entering the
+    /// planes) and the barrier answers [`super::ProbeOutcome::LookTimedOut`]
+    /// without opening a doubt.
+    /// Record a completed look in the feed state and update the look gate.
+    fn finish_look(
         &self,
-        workspace: &Path,
-        sentinel: &Path,
-        deadline: Instant,
-    ) -> CookieOutcome {
-        let entered = self
-            .unwatched
-            .gate
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .finished;
-        if self.lock_state().unwatched.owed().0.is_empty() {
-            return CookieOutcome::Seen;
-        }
-        let looking = timing::op::phase("feed.unwatched");
-        let prev = match self.unwatched.acquire(entered, deadline) {
-            LookSlot::Run(prev) => prev,
-            LookSlot::Covered => {
-                looking.stop();
-                self.ask_for_watches();
-                return if self.lock_state().doubt.is_some() {
-                    CookieOutcome::Unproven
-                } else {
-                    CookieOutcome::Seen
-                };
-            }
-            LookSlot::TimedOut => {
-                looking.stop();
-                self.ask_for_watches();
-                return CookieOutcome::Unproven;
-            }
-        };
-        let flight = InFlightGuard::new(&self.unwatched);
-        let started = Instant::now();
-        let (owed, departures) = self.lock_state().unwatched.owed();
-        if owed.first().is_some_and(|rel| rel.as_os_str().is_empty()) {
-            drop(flight);
-            looking.stop();
-            self.ask_for_watches();
-            return CookieOutcome::Unproven;
-        }
-        let now = std::fs::symlink_metadata(sentinel).ok().map(|m| newest(&m));
-        #[cfg(test)]
-        let dir_delay = *self
-            .unwatched
-            .dir_delay
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let mut seen: BTreeMap<PathBuf, Arc<Listing>> = BTreeMap::new();
-        for rel in owed {
-            if Instant::now() >= deadline {
-                flight.finish(|g| {
-                    g.last_cost = started.elapsed();
-                    g.last_ended = Some(Instant::now());
-                });
-                looking.stop();
-                self.ask_for_watches();
-                return CookieOutcome::Unproven;
-            }
-            let before = prev.get(&rel).map(Arc::as_ref);
-            #[cfg(test)]
-            let listing = Listing::of(workspace, &rel, now, before, Some(deadline), dir_delay);
-            #[cfg(not(test))]
-            let listing = Listing::of(workspace, &rel, now, before, Some(deadline));
-            let Some(listing) = listing else {
-                flight.finish(|g| {
-                    g.last_cost = started.elapsed();
-                    g.last_ended = Some(Instant::now());
-                });
-                looking.stop();
-                self.ask_for_watches();
-                return CookieOutcome::Unproven;
-            };
-            seen.insert(rel, Arc::new(listing));
-        }
+        flight: InFlightGuard<'_>,
+        prev: &BTreeMap<PathBuf, Arc<Listing>>,
+        mut seen: BTreeMap<PathBuf, Arc<Listing>>,
+        departures: &BTreeMap<PathBuf, u64>,
+        cost: Duration,
+    ) {
         let keep_keys: BTreeSet<PathBuf> = {
             let mut s = self.lock_state();
             for (rel, listing) in &seen {
@@ -350,16 +325,102 @@ impl WorkspaceFeed {
         seen.retain(|rel, _| keep_keys.contains(rel));
         flight.finish(|g| {
             g.last = seen;
+            g.warm_files.clear();
             g.finished += 1;
-            g.last_cost = started.elapsed();
+            g.last_cost = cost;
             g.last_ended = Some(Instant::now());
         });
+    }
+
+    pub(super) fn look_at_unwatched(
+        &self,
+        workspace: &Path,
+        sentinel: &Path,
+        deadline: Instant,
+    ) -> ProbeOutcome {
+        let entered = self
+            .unwatched
+            .gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .finished;
+        if self.lock_state().unwatched.owed().0.is_empty() {
+            return ProbeOutcome::Seen;
+        }
+        let looking = timing::op::phase("feed.unwatched");
+        let (prev, warm) = match self.unwatched.acquire(entered, deadline) {
+            LookSlot::Run { prev, warm } => (prev, warm),
+            LookSlot::Covered => {
+                looking.stop();
+                self.ask_for_watches();
+                return if self.lock_state().doubt.is_some() {
+                    ProbeOutcome::Unproven
+                } else {
+                    ProbeOutcome::Seen
+                };
+            }
+            LookSlot::TimedOut => {
+                looking.stop();
+                self.ask_for_watches();
+                return ProbeOutcome::LookTimedOut;
+            }
+        };
+        let flight = InFlightGuard::new(&self.unwatched);
+        let started = Instant::now();
+        let (owed, departures) = self.lock_state().unwatched.owed();
+        if owed.first().is_some_and(|rel| rel.as_os_str().is_empty()) {
+            drop(flight);
+            looking.stop();
+            self.ask_for_watches();
+            return ProbeOutcome::Unproven;
+        }
+        let now = std::fs::symlink_metadata(sentinel).ok().map(|m| newest(&m));
+        #[cfg(test)]
+        let dir_delay = *self
+            .unwatched
+            .dir_delay
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut seen: BTreeMap<PathBuf, Arc<Listing>> = BTreeMap::new();
+        for rel in owed {
+            if Instant::now() >= deadline {
+                flight.finish(|g| g.save_warm(&seen, None, started.elapsed()));
+                looking.stop();
+                self.ask_for_watches();
+                return ProbeOutcome::LookTimedOut;
+            }
+            let before = prev.get(&rel).map(Arc::as_ref);
+            #[cfg(test)]
+            let res = Listing::of(
+                workspace,
+                &rel,
+                now,
+                before,
+                &warm,
+                Some(deadline),
+                dir_delay,
+            );
+            #[cfg(not(test))]
+            let res = Listing::of(workspace, &rel, now, before, &warm, Some(deadline));
+            match res {
+                Ok(listing) => {
+                    seen.insert(rel, Arc::new(listing));
+                }
+                Err(partial) => {
+                    flight.finish(|g| g.save_warm(&seen, Some(partial), started.elapsed()));
+                    looking.stop();
+                    self.ask_for_watches();
+                    return ProbeOutcome::LookTimedOut;
+                }
+            }
+        }
+        self.finish_look(flight, &prev, seen, &departures, started.elapsed());
         looking.stop();
         self.ask_for_watches();
         if self.lock_state().doubt.is_some() {
-            return CookieOutcome::Unproven;
+            return ProbeOutcome::Unproven;
         }
-        CookieOutcome::Seen
+        ProbeOutcome::Seen
     }
 
     /// Whether a background detect cycle should probe unwatched directories now
@@ -601,28 +662,30 @@ impl FeedState {
 
 impl Listing {
     /// Everything under `rel` that could matter to a plane, symlinks not
-    /// followed. A path that is gone holds nothing. Returns `None` if
-    /// `deadline` elapses before the walk finishes.
+    /// followed. A path that is gone holds nothing. Returns `Err(partial)` if
+    /// `deadline` elapses before the walk finishes so the caller can keep the
+    /// settled digests already read for the next look.
     #[allow(clippy::too_many_arguments)]
     fn of(
         workspace: &Path,
         rel: &Path,
         now: Option<i128>,
         before: Option<&Listing>,
+        warm: &BTreeMap<PathBuf, File>,
         deadline: Option<Instant>,
         #[cfg(test)] dir_delay: Option<Duration>,
-    ) -> Option<Listing> {
+    ) -> Result<Listing, Listing> {
         let mut listing = Listing::default();
         let mut stack = vec![rel.to_path_buf()];
         while let Some(dir) = stack.pop() {
             if deadline.is_some_and(|d| Instant::now() >= d) {
-                return None;
+                return Err(listing);
             }
             #[cfg(test)]
             if let Some(delay) = dir_delay {
                 std::thread::sleep(delay);
                 if deadline.is_some_and(|d| Instant::now() >= d) {
-                    return None;
+                    return Err(listing);
                 }
             }
             let entries = match std::fs::read_dir(workspace.join(&dir)) {
@@ -635,7 +698,7 @@ impl Listing {
             };
             for (idx, entry) in entries.enumerate() {
                 if idx.trailing_zeros() >= 5 && deadline.is_some_and(|d| Instant::now() >= d) {
-                    return None;
+                    return Err(listing);
                 }
                 let Ok(entry) = entry else {
                     listing.shut.insert(dir.clone());
@@ -652,6 +715,7 @@ impl Listing {
                         let key = fs::StatKey::of(&meta);
                         let known = before
                             .and_then(|before| before.files.get(&child))
+                            .or_else(|| warm.get(&child))
                             .filter(|old| old.settled && old.key == key);
                         let (leaf, of_key) = match known {
                             Some(old) => (old.leaf, true),
@@ -672,7 +736,7 @@ impl Listing {
                 }
             }
         }
-        Some(listing)
+        Ok(listing)
     }
 
     /// Whether two looks show the planes beside the memo the same directory:
@@ -830,8 +894,18 @@ mod tests {
             };
             HOOK.set(Some(Box::new(hook)));
             // Every stamp counts as old.
+            let empty = BTreeMap::new();
             let look = |before: Option<&Listing>| {
-                Listing::of(&ws, Path::new("late"), Some(i128::MAX), before, None, None).unwrap()
+                Listing::of(
+                    &ws,
+                    Path::new("late"),
+                    Some(i128::MAX),
+                    before,
+                    &empty,
+                    None,
+                    None,
+                )
+                .unwrap()
             };
             let first = look(None);
             HOOK.set(None);
@@ -865,9 +939,10 @@ mod tests {
             let write = || std::fs::write(tmp.path().join(&file), "f").unwrap();
             std::fs::create_dir(tmp.path().join(late)).unwrap();
             write();
+            let empty = BTreeMap::new();
             let look = |before: Option<&Arc<Listing>>| {
                 let before = before.map(Arc::as_ref);
-                Arc::new(Listing::of(tmp.path(), late, None, before, None, None).unwrap())
+                Arc::new(Listing::of(tmp.path(), late, None, before, &empty, None, None).unwrap())
             };
             let mut s = FeedState::default();
             let index = Arc::new(fs::domain::build_fallback_index(&root, &old));
@@ -900,5 +975,87 @@ mod tests {
             };
             assert!(dirty.contains(&file), "{name} is on disk: {dirty:?}");
         }
+    }
+
+    /// A timed-out cold look keeps the settled digests it already read in
+    /// `warm_files`, so the next look does not re-read those files while
+    /// `last` stays untouched until a look finishes whole.
+    #[test]
+    fn a_timed_out_cold_look_keeps_settled_digests_for_the_next_look() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        for name in ["a", "b", "c", "d"] {
+            std::fs::create_dir_all(ws.join("late").join(name)).unwrap();
+            std::fs::write(
+                ws.join("late").join(name).join("x.md"),
+                format!("# {name}\n"),
+            )
+            .unwrap();
+        }
+
+        let reads = Arc::new(AtomicUsize::new(0));
+        let reads_hook = Arc::clone(&reads);
+        let deadline = Instant::now() + Duration::from_millis(80);
+        HOOK.set(Some(Box::new(move |_: &Path| {
+            let n = reads_hook.fetch_add(1, Ordering::Relaxed) + 1;
+            // Deterministic timeout after two files are read: sleep past
+            // `deadline` on the second read so the next directory pops after
+            // deadline with exactly two settled files already in `partial`.
+            if n == 2
+                && let Some(rem) = deadline.checked_duration_since(Instant::now())
+            {
+                std::thread::sleep(rem + Duration::from_millis(20));
+            }
+        })));
+
+        let empty = BTreeMap::new();
+        let partial = Listing::of(
+            &ws,
+            Path::new("late"),
+            Some(i128::MAX),
+            None,
+            &empty,
+            Some(deadline),
+            None,
+        )
+        .expect_err("first look must time out after two files");
+        let saved = partial.files.len();
+        assert!(
+            (1..4).contains(&saved),
+            "partial look should read 1..=3 subdirs before timeout, got {saved}: {:?}",
+            partial.files.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(reads.load(Ordering::Relaxed), saved);
+
+        let mut warm = BTreeMap::new();
+        for (path, file) in partial.files {
+            if file.settled {
+                warm.insert(path, file);
+            }
+        }
+        assert_eq!(warm.len(), saved);
+
+        // Next look starts with `before = None` (no finished `last` yet) and
+        // `warm` holding the saved settled digests: only the remaining unread
+        // files are read from disk (total reads = 4, not 4 + saved).
+        let complete = Listing::of(
+            &ws,
+            Path::new("late"),
+            Some(i128::MAX),
+            None,
+            &warm,
+            None,
+            None,
+        )
+        .expect("second look finishes whole");
+        HOOK.set(None);
+        assert_eq!(complete.files.len(), 4);
+        assert_eq!(
+            reads.load(Ordering::Relaxed),
+            4,
+            "already-read settled files must come from warm_files without re-reading"
+        );
     }
 }
