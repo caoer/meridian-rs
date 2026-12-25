@@ -2,6 +2,8 @@
 //! Allocator bookkeeping and native memory are outside this census.
 
 use std::alloc::Layout;
+use std::any::Any;
+use std::collections::HashMap;
 use std::mem::size_of;
 
 use std::sync::Arc;
@@ -203,6 +205,35 @@ fn kind_heap(kind: &NodeKind) -> usize {
         | NodeKind::Table
         | NodeKind::InlineCode
         | NodeKind::Comment => 0,
+    }
+}
+
+/// The shared allocations a census has already counted, by address. It holds
+/// a clone of each until the census ends: an allocation freed mid-census
+/// would free its address for a new one, which an address key would then
+/// skip. So a census may walk owners one at a time — upgrade, count, drop —
+/// and every allocation it met stays put until the `Seen` drops.
+#[derive(Default)]
+pub struct Seen(HashMap<usize, Arc<dyn Any>>);
+
+impl std::fmt::Debug for Seen {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Seen").field(&self.0.len()).finish()
+    }
+}
+
+impl Seen {
+    /// `true` the first time `shared`'s allocation is offered; the census
+    /// then holds it until this `Seen` drops.
+    pub fn first<T: Any>(&mut self, shared: &Arc<T>) -> bool {
+        let address = Arc::as_ptr(shared).cast::<()>() as usize;
+        match self.0.entry(address) {
+            std::collections::hash_map::Entry::Occupied(_) => false,
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(Arc::clone(shared) as Arc<dyn Any>);
+                true
+            }
+        }
     }
 }
 

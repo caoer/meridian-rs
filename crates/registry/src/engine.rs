@@ -364,7 +364,7 @@ pub struct WorkspaceEngine {
     /// build time. The incremental pass's delta baseline
     /// ([`fs::update_corpus`]): the next rebuild re-parses exactly the
     /// members whose leaf moved against this record.
-    pub leaves: BTreeMap<PathBuf, [u8; 32]>,
+    pub leaves: model::Leaves,
     /// Bounded chain of recent incremental generation deltas leading to
     /// `at_fingerprint`, so downstream consumers (such as `SqlStore::sync_catalog`)
     /// can diff in O(changed) without scanning every member.
@@ -380,7 +380,7 @@ impl WorkspaceEngine {
         docs: model::Docs,
         unserved: BTreeMap<String, String>,
         at_fingerprint: model::MerkleRoot,
-        leaves: BTreeMap<PathBuf, [u8; 32]>,
+        leaves: model::Leaves,
     ) -> Self {
         let roots = count_roots(&docs);
         Self {
@@ -434,11 +434,7 @@ impl WorkspaceEngine {
         } = self;
         let bodies = match bodies {
             Bodies::Eager(docs, roots) => docs
-                .keys()
-                .fold(
-                    model::allocation::btree_bytes::<String, Arc<model::Document>>(docs.len()),
-                    |bytes, path| bytes.saturating_add(path.capacity()),
-                )
+                .heap_bytes(seen, String::capacity, |_, _| 0)
                 .saturating_add(root_counts_bytes(roots)),
             Bodies::Resident(catalog, roots) => catalog
                 .heap_bytes(seen)
@@ -452,10 +448,7 @@ impl WorkspaceEngine {
                     .saturating_add(condition.capacity())
             },
         );
-        let leaves = leaves.keys().fold(
-            model::allocation::btree_bytes::<PathBuf, [u8; 32]>(leaves.len()),
-            |bytes, path| bytes.saturating_add(path.capacity()),
-        );
+        let leaves = leaves.heap_bytes(seen, PathBuf::capacity, |_, _| 0);
         let delta_bytes = delta_chain.heap_bytes();
         crate::residency::census::index_bytes(index, seen)
             .saturating_add(bodies)

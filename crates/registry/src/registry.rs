@@ -1796,7 +1796,7 @@ fn resident_update(
 ) -> io::Result<fs::CorpusUpdate<crate::residency::catalog::Slots>> {
     let slots = crate::residency::catalog::Slots::default();
     let unserved = std::collections::BTreeMap::new();
-    let leaves = std::collections::BTreeMap::new();
+    let leaves = model::Leaves::new();
     let index = Arc::new(model::CorpusIndex::new());
     let previous = prior
         .and_then(WorkspaceEngine::resident_prior)
@@ -2715,9 +2715,9 @@ impl Registry {
     /// ([`fs::update_corpus`]): one ordered merge of the engine's recorded
     /// leaf set against the memo's names the members whose §12.2 leaf digest
     /// moved, and the pass re-reads, re-parses and re-indexes exactly those —
-    /// O(delta) in bytes, parses and index rows; the structural copy of the
-    /// docs and leaf maps is its one O(corpus) term (merkle-spec §6.8). Cold (no resident
-    /// engine) builds from scratch ([`fs::domain_snapshot_with_leaves`] +
+    /// O(delta) in bytes, parses and index rows. The maps share unchanged
+    /// pages across generations (merkle-spec §6.8). A cold engine builds
+    /// from scratch ([`fs::domain_snapshot_with_leaves`] +
     /// [`fs::build_corpus`]) — the only whole-corpus parse site.
     ///
     /// **Stamp law (amended with the incremental arm).** A built engine's
@@ -2896,8 +2896,8 @@ impl Registry {
 
             // Content changed → incremental pass against the resident build
             // (movers only — see the stamp law above); cold → the one
-            // whole-corpus parse site. Leaf-set clones happen on this rebuild
-            // path only, never per currency pass.
+            // whole-corpus parse site. Each incremental pass starts with
+            // the prior generation’s shared map roots.
             let building = timing::op::phase("warm.build");
             let cold = prior.is_none();
             let restored = if cold && self.residency.is_none() {

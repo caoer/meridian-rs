@@ -1,7 +1,5 @@
 //! DDL-enforced design validation gates (binding design §Validation).
 
-use std::collections::BTreeMap;
-
 use duckdb::Connection;
 use view::create_schema;
 
@@ -67,7 +65,7 @@ Body with an #inlinetag here.
 
 - [ ] b task
 ";
-    let mut docs = BTreeMap::new();
+    let mut docs = model::Docs::new();
     docs.insert("b.md".to_string(), doc(b));
     docs.insert("a.md".to_string(), doc(a));
     docs
@@ -302,7 +300,7 @@ fn gate8_domain_prefix_guard() {
 #[test]
 fn gate17_frontmatter_scalar_to_tag_rows() {
     // inline-list scalar -> 2 rows
-    let mut docs = BTreeMap::new();
+    let mut docs = model::Docs::new();
     docs.insert(
         "inline.md".to_string(),
         doc("---\ntags: [type/agent, type/task]\n---\n# H\n"),
@@ -318,7 +316,7 @@ fn gate17_frontmatter_scalar_to_tag_rows() {
     );
 
     // both `tag` and `tags` keys coexist without a PK collision (separate seq spaces)
-    let mut docs = BTreeMap::new();
+    let mut docs = model::Docs::new();
     docs.insert(
         "both.md".to_string(),
         doc("---\ntag: solo\ntags: [one, two]\n---\n# H\n"),
@@ -347,7 +345,7 @@ fn gate17_block_form_frontmatter_projects_its_items() {
     // RIGHT rather than absent, and the premise of the old assertion is gone
     // (card `tag-all-block-form-blindness`: 98 fleet pages, zero rows each,
     // while `mrd rules` read the same frontmatter and saw the tags).
-    let mut docs = BTreeMap::new();
+    let mut docs = model::Docs::new();
     docs.insert(
         "block.md".to_string(),
         doc("---\ntags:\n  - type/agent\n  - type/task\n---\n# H\n"),
@@ -368,7 +366,7 @@ fn gate17_block_form_frontmatter_projects_its_items() {
 
     // Fail-closed still governs the shape the parser cannot read: an indented
     // non-item stops the walk, serving what it read and never a guess.
-    let mut nested = BTreeMap::new();
+    let mut nested = model::Docs::new();
     nested.insert(
         "nested.md".to_string(),
         doc("---\ntags:\n  - type/agent\n  nested:\n    - type/task\n---\n# H\n"),
@@ -475,7 +473,7 @@ fn gate18_end_to_end_fixture() {
 /// the two could be confused.
 #[test]
 fn gate19_section_n_is_the_occurrence_never_the_ordinal() {
-    let mut docs = BTreeMap::new();
+    let mut docs = model::Docs::new();
     docs.insert(
         "n.md".to_string(),
         // Intro, then two sibling 'Steps' sections with a unique one between

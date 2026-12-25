@@ -2003,9 +2003,26 @@ second.
 > work are O(movers). The name index is the prior build's own, shared by
 > reference, until a mover adds, removes or re-aliases a document; then that
 > mover's rows move to the positions a from-scratch build over the final docs
-> map gives them. The one O(corpus) term left is the structural copy of the
-> docs and leaf maps — pointer and key copies, no comparison, no parse. A
-> prior with no index (the §6.9 restore) builds it from the final docs.
+> map gives them. A prior with no index (the §6.9 restore) builds it from
+> the final docs.
+
+The eager document map, resident slots, leaf digests and both name tables
+are ordered, copy-on-write trees. A generation shares the root until its
+first edit. Each edit copies only shared pages on the search path and
+neighbours touched by rebalancing. A page holds at most 64 rows or child
+references. A single candidate lives in its row. A multi-path list stays
+shared until that bucket changes. When a document changes aliases, only
+its added and removed alias keys need edits. Readers keep the prior root,
+including its key order and old candidate lists.
+Releasing a superseded generation frees only pages and members with no
+remaining owner. The host census (§6.4) visits each shared page once,
+including the capacity of its row or child vector and the owned keys.
+
+The one-member measurement (`fs/tests/warm_generation.rs`) starts with
+325,609 members and a prepared mover and root. It measures the incremental
+pass and release separately, for a content edit and a change of alias.
+The memo's search for movers and the host's heap census are outside this
+measurement.
 
 **Readers that miss at one fold share one pass.** Each reader takes its own
 currency fold. Of the readers of one workspace that took the same fold and

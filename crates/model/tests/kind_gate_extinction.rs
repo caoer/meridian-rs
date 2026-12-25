@@ -10,14 +10,13 @@
 
 use addr::{MountName, MountSet};
 use model::{CorpusIndex, RefResolution, RootedCorpus};
-use std::collections::BTreeMap;
 
 fn name(n: &str) -> MountName {
     MountName::parse(n).expect("a canonical root name")
 }
 
 fn corpus_with(paths: &[&str]) -> model::Docs {
-    let mut docs = BTreeMap::new();
+    let mut docs = model::Docs::new();
     for p in paths {
         docs.insert(
             (*p).to_owned(),

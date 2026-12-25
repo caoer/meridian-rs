@@ -5,8 +5,6 @@
 //! R4); tests move it deliberately so disclosure is proven, not decorative.
 //! Two doors to NULL leave identical SQL evidence; cause-side lives in Rust.
 
-use std::collections::BTreeMap;
-
 use duckdb::Connection;
 use view::read_face::{LockItem, open_board};
 
@@ -33,7 +31,7 @@ fn pinned_page(object: &str) -> String {
 
 /// Two pinned pages bracketing a mid-fixture synthetic residue row.
 fn fixture() -> model::Docs {
-    let mut docs = BTreeMap::new();
+    let mut docs = model::Docs::new();
     docs.insert("subject.md".to_string(), doc("# Subject\n\nbody. ^claim\n"));
     docs.insert("effect_a.md".to_string(), doc(&pinned_page("subject")));
     docs.insert("effect_z.md".to_string(), doc(&pinned_page("subject")));

@@ -41,7 +41,7 @@ fn build_doc(raw: &str) -> Document {
 /// Borrowed corpus for `plan_rename`.
 fn corpus(root: &fs::WorkspaceRoot, files: &[&str]) -> (CorpusIndex, model::Docs) {
     let mut index = CorpusIndex::new();
-    let mut docs = BTreeMap::new();
+    let mut docs = model::Docs::new();
     for path in files {
         let doc = build_doc(&read(root, path));
         index.insert(path, &doc);
