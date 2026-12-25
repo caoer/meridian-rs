@@ -1084,10 +1084,10 @@ impl WorkspaceRing {
     /// external change no frame has told — told now, in its own actor-absent
     /// frame. The step classifies the memo's own pair, as the detector does:
     /// a reader that moved the memo past the door's observation saw a later
-    /// state of the tree the commit lands on. A splice or a set takes its
-    /// `root_before` from the same memo, so its frame chains onto this one;
-    /// a door whose frame starts at its own observation breaks the chain
-    /// when a reader moved the memo first (wire-contract §7.1 degrade).
+    /// state of the tree the commit lands on. Every door takes its
+    /// `root_before` from the root this returns, so its frame chains onto
+    /// this one, and a change this step could not tell leaves a gap the
+    /// detector tells (wire-contract §7.1).
     /// An unprimed watcher is left alone: priming is a full snapshot, a
     /// subscriber's cost, never a writer's.
     ///
@@ -1188,21 +1188,22 @@ impl<'a> DoorPlane<'a> {
     }
 
     /// The door-entry observation (`Registry::door_observation`), with the
-    /// baseline settled onto it before any byte lands. Used by the run plane's
-    /// delta-mint bracket where bash steps may have written outside the door.
+    /// baseline settled onto it before any byte lands. Returns the settled
+    /// head, where the overlay journal starts: a reader may have moved the memo
+    /// past the observation. Used by the run plane's delta-mint bracket, where
+    /// bash steps may have written outside the door, and by the script doors.
     ///
     /// # Errors
     /// The observation's own refusal, or [`WorkspaceRing::settle`]'s.
     pub(crate) fn observe(&self) -> std::io::Result<model::MerkleRoot> {
-        let observed = self.registry.door_observation(
+        self.registry.door_observation(
             &self.ws_root.0,
             self.cache,
             crate::registry::DOOR_COOKIE_TIMEOUT,
         )?;
         #[cfg(test)]
         park(&self.ring.pause_after_door_observation);
-        self.ring.settle(self.ws_root, self.cache)?;
-        Ok(observed)
+        self.ring.settle(self.ws_root, self.cache)
     }
 
     /// The write door's commit-instant chain head (C1 Option 1, SA R2714):

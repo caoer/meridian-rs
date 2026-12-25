@@ -381,7 +381,7 @@ cached 32-byte fold, a dirty bit, a `last_seq` stamp (§6.3).
   transition fields.
 - **The overlay names what it moved.** From a mark
   (`DomainCache::mark_overlay_moves`) the memo journals every path whose leaf
-  moves, with its leaf at the mark, and for the paths the own-write overlay
+  differs from the mark's, with its leaf at the mark, and for the paths the own-write overlay
   wrote — a leaf set, a remove, each member a membership overlay drops — the
   leaf it wrote (`DomainCache::overlay_moves`). A write door marks at its
   settled entry root, and after each frame it records the journal restarts at
@@ -397,7 +397,10 @@ cached 32-byte fold, a dirty bit, a `last_seq` stamp (§6.3).
   fold that included them would put a root on the ring that no frame's files
   explain, and the detector, finding disk at the ring's tip, would never tell
   them. The journal survives a memo the feed replaces (§6.4: a re-baseline, an
-  I/O reset): what the two memos differ in is what the swap absorbed. The
+  I/O reset): what the two memos differ in is what the swap absorbed. A memo an
+  I/O reset emptied has no baseline until the next observation: a door that
+  reaches its overlay before that answers `io_error` though its bytes landed,
+  and the detector tells them as external. The
   cost is O(foreign movers since the mark), zero when there are none.
 - **Write doors ride the same `DomainCache` the feed patches.** The daemon
   passes the workspace memo (`Registry::write_door_cache_within`) into each wire
@@ -1689,7 +1692,7 @@ Two grades, bound to their consumers:
 | `wire-contract.md` § A.11 post-result `live` | did the corpus move past the rows? | current-as-of-the-question | same call, same vouch |
 | `wire-contract.md` §4.7 scoped mint (`fingerprint {scope}`) | the scope's token now? | current-as-of-the-question | **file scope:** computed directly from that record's settled bytes (`model::leaf_digest`) and `Domain::load`'s version (`fs::file_scope_token`), without acquiring the workspace memo lock or running a whole-tree currency pass — byte-identical to `DomainCache::scope_token`. **folder scope** (and bare root mint): same call, same vouch; the scope folds from the memo under its lock (`Registry::currency_refresh_with`). A mint is a premise a write door re-checks at door grade, so it needs no grade above the read family's |
 | wire write door `root_before` (`splice`, `splice_set`, `create`, `remove`) | §6.1 commit-instant chain head | chain head + record bytes | `DoorPlane::chain_head` reads the resident memo's folded head at the commit instant without a cookie barrier or whole-tree walk (seeding once on a cold memo); `if_root` compares against that chain head, file-scoped premises check the file's live bytes on disk, and premise-less writes re-verify their pre-lock loaded bytes under the commit lock (refusing `write_conflict` on drift). `root_after` is the commit's own overlay |
-| `script` commit leg and run plane delta-mint bracket `root_before` | §6.1 door-entry observation | guard | `Registry::door_observation`: barrier, take-and-apply, vouch, floor on a named miss. On a feed whose source does not prove order (the FSEvents stream; §6.4) it asks no barrier and takes the floor (`door.floor.stream_unordered`). The bracket's `root_after` is the commit's own overlay |
+| `script` commit leg and run plane delta-mint bracket `root_before` | the settled chain head after the §6.1 door-entry observation | guard | `Registry::door_observation`: barrier, take-and-apply, vouch, floor on a named miss. On a feed whose source does not prove order (the FSEvents stream; §6.4) it asks no barrier and takes the floor (`door.floor.stream_unordered`). The bracket's `root_after` is the commit's own overlay |
 | prewarm quiet check | may this sweep be skipped? | latency-only | O(1), no cookie: nothing pending after take-and-apply, memo `Trusted`, cached served fold == the engine's stamp. `domain_stat_signature` walk survives only with no live feed (`FeedSlot::Failed`), under the quiet backoff |
 | `wire-contract.md` §4.7 detect pre-check (`WorkspaceRing::detect`) | root moved since baseline? | latency-only + fallback clock | the same O(1) quiet check through the shared memo; the private fold memo serves `prime` and the miss path only. §6.6's poll survives: even under a quiet vouch the backstop runs once per `DETECT_FLOOR_CADENCE` (30 s) — the push plane's guard against silent capture loss. The backstop is a stat pass that holds no memo lock across its I/O: it snapshots the memo's member keys under the lock (`DomainCache::backstop_snapshot`), walks and stats the domain unlocked, reads bytes only for members the floor would not trust on a key match (`fs::backstop_movers`), and hands every disagreement to the feed as a dirty hint (§6.4 additional-feed door). It re-reads the domain config unlocked first; a config the memo has not observed (including a non-member legacy config, which raises no member event) marks `vouch-failure`, and the observation becomes the full sweep. The cycle's vouched observation then applies the hints at O(dirty). A hint only adds work and never grants trust. Without a live feed there is nothing to hint into, and the backstop is the true floor, as before. A floor held under the shared memo on a 63k-member root parks every reader for the whole sweep |
 
@@ -1761,12 +1764,13 @@ member's bytes per external batch — measured ~1/s under foreign writes.
   mid-landing, so the cycle classifies against the pair it read. A write
   door's settle step does the same before any byte lands: it classifies the
   memo's own pair, so a change a reader observed before the commit instant is
-  told in the settle frame. Wire write doors (`splice`, `splice_set`, `create`,
-  `remove`, `lock_write`) take `root_before` from the settled chain head
-  (`DoorPlane::chain_head`), so their frame chains onto the settle frame. The
-  run plane's delta-mint bracket starts its frame at its door observation; when
-  a reader moved the memo before the settle step, its frame breaks the chain and
-  the detector re-names its file (`wire-contract.md` §7.1 degrade). The door's follow step
+  told in the settle frame. Every write door takes `root_before` from the
+  settled chain head, so its frame chains onto the settle frame: the wire write
+  doors (`splice`, `splice_set`, `create`, `remove`, `lock_write`) with no
+  observation of their own (`DoorPlane::chain_head`), the run plane's delta-mint
+  bracket and the script doors after theirs (`DoorPlane::observe`). A settle step
+  that refuses leaves the baseline behind that head, and the detector tells the
+  gap. The door's follow step
   moves the baseline to the commit's `root_after`. It classifies the commit's
   own leaves, as the overlay journal names them (§6.1), when the journal
   starts at the frame's `root_before`, the root the baseline is at; leaves
@@ -1796,7 +1800,10 @@ member's bytes per external batch — measured ~1/s under foreign writes.
 - A transition already chained by the ring is a silent internal-commit sync.
   It reads and retains only the new mover bytes, never the unused before
   bodies. Required replacement backing must still succeed before the baseline
-  advances; a fault in unused old backing cannot refuse the silent sync.
+  advances; a fault in unused old backing cannot refuse the silent sync. The
+  baseline's scope moves only when the synced leaves include the domain config:
+  a config edit made behind the engine keeps the scope it moved from, so the
+  frame that tells it carries its `rescope` (`wire-contract.md` § A.9).
 - A mover whose re-read digest disagrees with the observed leaf is a mid-cycle
   race: the cycle emits nothing and holds its baseline; the racing write's event
   re-fires detection.

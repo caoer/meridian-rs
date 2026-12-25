@@ -473,25 +473,53 @@ fn a_change_absorbed_inside_a_door_is_told_after_the_commit() {
     }
 }
 
-/// The run plane's bracket ([`crate::delta_sink::RingSink`]) under the same
-/// law: a change absorbed between its opening and its commit is not in the
-/// run frame's `root_after`.
+/// The actor and the paths of every frame on `ring`.
+fn told_on(ring: &WorkspaceRing) -> Vec<(Option<String>, Vec<String>)> {
+    ring.frames_after(0)
+        .into_iter()
+        .map(|frame| {
+            let files = frame.delta.files.into_iter().map(|file| file.path.0);
+            (frame.delta.actor, files.collect())
+        })
+        .collect()
+}
+
+/// A domain config edited behind the engine inside a door, absorbed by a
+/// reader or only on disk: the commit's follow step leaves the baseline's
+/// scope where it was, so the detector's frame carries the `rescope`
+/// (wire-contract § A.9).
 #[test]
-fn a_change_absorbed_inside_a_run_bracket_is_told_after_the_commit() {
+fn a_config_edit_inside_a_door_is_told_with_its_rescope() {
+    for absorb in [Absorb::Observation, Absorb::Feed] {
+        let mut world = World::new(false);
+        std::fs::create_dir_all(world.root.0.join("meridian")).unwrap();
+        world.mid_door.set(Some(MidDoor {
+            rel: fs::domain::DOMAIN_CONFIG_PATH,
+            bytes: Some(DOMAIN_CONFIG),
+            absorb,
+        }));
+        world.put("a.md").unwrap();
+        world.ring.cycle_now(&world.root, &world.registry).unwrap();
+
+        let frames = world.ring.frames_after(0);
+        assert_eq!(frames.len(), 2, "{absorb:?}: {frames:#?}");
+        assert_eq!(frames[0].rescope, None, "{absorb:?}");
+        let rescope = frames[1].rescope.as_ref();
+        let rescope = rescope.unwrap_or_else(|| panic!("{absorb:?}: {:#?}", frames[1]));
+        assert_eq!(rescope.cause.0, fs::domain::DOMAIN_CONFIG_PATH);
+        assert_eq!(rescope.unattested, 2, "{absorb:?}: both drafts left");
+        assert_eq!(
+            frames[1].delta.files[0].path.0,
+            fs::domain::DOMAIN_CONFIG_PATH,
+            "{absorb:?}: the cause rides first"
+        );
+    }
+}
+
+/// Commit `a.md` through an opened run bracket.
+fn commit_run(world: &World, sink: &crate::delta_sink::RingSink<'_>, opened: &model::MerkleRoot) {
     use run::executor::{CommitFacts, DeltaSink as _};
-    let world = World::new(false);
-    let ring = world.registry.ring(&world.root.0);
-    let (start, _) = ring.prime(&world.root, &world.registry).unwrap();
-    let sink = crate::delta_sink::RingSink::new(&world.registry, &world.root.0);
     let before = fs::load(&world.root, Path::new("a.md")).unwrap();
-    let flock = fs::WriteLock::acquire(&world.root).unwrap();
-    let opened = sink.opening(&world.root).unwrap();
-    assert_eq!(opened.0, start.0);
-    world.land_and_absorb(MidDoor {
-        rel: "notes/b.md",
-        bytes: Some("# Edited behind the engine\n"),
-        absorb: Absorb::Feed,
-    });
     std::fs::write(world.root.0.join("a.md"), body("a.md", 1)).unwrap();
     let after = fs::load(&world.root, Path::new("a.md")).unwrap();
     sink.committed(
@@ -502,28 +530,96 @@ fn a_change_absorbed_inside_a_run_bracket_is_told_after_the_commit() {
             after: &after,
             receipt_path: None,
             receipt_before: None,
-            root_before: &opened,
+            root_before: opened,
             actor: "run:t1",
             now: None,
             fields: &BTreeMap::default(),
         },
     );
+}
+
+/// The run plane's bracket ([`crate::delta_sink::RingSink`]) under the same
+/// law: a change absorbed between its opening and its commit is not in the
+/// run frame's `root_after`.
+#[test]
+fn a_change_absorbed_inside_a_run_bracket_is_told_after_the_commit() {
+    use run::executor::DeltaSink as _;
+    let world = World::new(false);
+    let ring = world.registry.ring(&world.root.0);
+    let (start, _) = ring.prime(&world.root, &world.registry).unwrap();
+    let sink = crate::delta_sink::RingSink::new(&world.registry, &world.root.0);
+    let flock = fs::WriteLock::acquire(&world.root).unwrap();
+    let opened = sink.opening(&world.root).unwrap();
+    assert_eq!(opened.0, start.0);
+    world.land_and_absorb(MidDoor {
+        rel: "notes/b.md",
+        bytes: Some("# Edited behind the engine\n"),
+        absorb: Absorb::Feed,
+    });
+    commit_run(&world, &sink, &opened);
     drop(flock);
     ring.cycle_now(&world.root, &world.registry).unwrap();
-
-    let told: Vec<(Option<String>, Vec<String>)> = ring
-        .frames_after(0)
-        .into_iter()
-        .map(|frame| {
-            let files = frame.delta.files.into_iter().map(|file| file.path.0);
-            (frame.delta.actor, files.collect())
-        })
-        .collect();
     assert_eq!(
-        told,
+        told_on(&ring),
         [
             (Some("run:t1".to_owned()), vec!["a.md".to_owned()]),
             (None, vec!["notes/b.md".to_owned()]),
         ]
     );
+}
+
+/// A reader moves the memo between the bracket's observation and its settle
+/// step, and the step cannot tell the change: the file is mid-rewrite. The
+/// run frame starts at the settled head, so it does not chain from the
+/// baseline, and the detector tells the change.
+#[test]
+fn a_change_the_run_bracket_could_not_settle_is_told_by_the_detector() {
+    use run::executor::DeltaSink as _;
+    const LANDED: &str = "# Edited behind the engine\n";
+    let world = World::new(false);
+    let ring = world.registry.ring(&world.root.0);
+    let (start, _) = ring.prime(&world.root, &world.registry).unwrap();
+    let cache = world.registry.domain_cache(&world.root.0);
+    let sink = crate::delta_sink::RingSink::new(&world.registry, &world.root.0);
+    let late = world.root.0.join("notes/b.md");
+    let flock = fs::WriteLock::acquire(&world.root).unwrap();
+    let (announced, resume) = ring.pause_next_door_observation();
+    let (opened, reader_saw) = std::thread::scope(|scope| {
+        let reader = scope.spawn(|| {
+            announced.recv_timeout(Duration::from_secs(10)).unwrap();
+            std::fs::write(&late, LANDED).unwrap();
+            let saw = observe(&world.registry, &world.root, &cache);
+            std::fs::write(&late, "# Mid-rewrite\n").unwrap();
+            resume.send(()).unwrap();
+            saw
+        });
+        let opened = sink.opening(&world.root).unwrap();
+        (opened, reader.join().unwrap())
+    });
+    assert_eq!(
+        opened.0, reader_saw.0,
+        "the bracket starts at the settled head"
+    );
+    assert!(told_on(&ring).is_empty(), "the settle step held");
+    std::fs::write(&late, LANDED).unwrap();
+    commit_run(&world, &sink, &opened);
+    drop(flock);
+    ring.cycle_now(&world.root, &world.registry).unwrap();
+
+    let told = told_on(&ring);
+    assert_eq!(
+        told[0],
+        (Some("run:t1".to_owned()), vec!["a.md".to_owned()])
+    );
+    assert!(
+        told[1..]
+            .iter()
+            .any(|(actor, paths)| actor.is_none() && paths.iter().any(|p| p == "notes/b.md")),
+        "the change was lost: {told:?}"
+    );
+    let frames = ring.frames_after(0);
+    let last = frames.last().unwrap();
+    assert_eq!(last.delta.root_before, start);
+    let disk = Root(fs::domain_snapshot(&world.root).unwrap().1.0);
+    assert_eq!(last.delta.root_after, disk);
 }

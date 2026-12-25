@@ -384,20 +384,36 @@ fn reconcile_diff(
             changes.removed.push((path.clone(), before));
         }
     }
+    // Internal commits moved the world — every step already emitted; sync
+    // silent. The scope moves with the baseline's leaves: only a commit that
+    // wrote the domain config moves it. A config edit made behind the engine
+    // is on disk before the detector tells it, and its frame needs the scope
+    // it moved from (§ A.9).
+    if silent {
+        let config = fs::domain::DOMAIN_CONFIG_PATH;
+        let config_moved = [&diff.added, &diff.changed, &diff.removed]
+            .into_iter()
+            .any(|paths| paths.iter().any(|path| path == config));
+        let scope = if config_moved {
+            Some(load_scope(ws_root)?)
+        } else {
+            watch.scope.clone()
+        };
+        let prepared = watch
+            .watcher
+            .prepare_snapshot(upserts)
+            .map_err(|error| backing_error(&error))?;
+        let retired = watch.watcher.advance(prepared, &diff.removed);
+        watch.root = Some(disk_root.clone());
+        watch.scope = scope;
+        drop(retired);
+        return Ok(None);
+    }
     let scope_now = load_scope(ws_root)?;
     let prepared = watch
         .watcher
         .prepare_snapshot(upserts)
         .map_err(|error| backing_error(&error))?;
-    // Internal commits moved the world — every step already emitted; sync
-    // silent. Scope refreshes with the baseline, exactly as the snapshot arm.
-    if silent {
-        let retired = watch.watcher.advance(prepared, &diff.removed);
-        watch.root = Some(disk_root.clone());
-        watch.scope = Some(scope_now);
-        drop(retired);
-        return Ok(None);
-    }
     let cause = rescope_cause(watch.scope.as_ref(), &scope_now);
     let classified = classify_to_wire(ws_root, &changes, cause.as_deref());
     let mut frame = crate::write::assemble_delta(
