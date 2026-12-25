@@ -1932,8 +1932,8 @@ Under `MRD_TIMING` (the switch, sink, line grammar and the two lanes:
 | `move.world` | `total` | same | the move door bringing its corpus current before the lock (`move.md` §8): the first covers the whole read and parse, later ones a sweep and the members that moved |
 | `move.plan` | `total` | same | one plan and the staging of its rewrites, before the lock |
 | `move.verify` | `flock.hold.door` | same | the operands' second check, the watcher cookie barrier (or bounded stat-sweep fallback when unvouched), and the changed pages planned and staged again |
-| `move.commit` | `flock.hold.door` | same | the page replaces, the rename, and the read-back of what they touched |
-| `move.census` | `total` | same | the canvas read-back and the link census, after the lock |
+| `move.commit` | `flock.hold.door` | same | the page and canvas replaces, deduplicated parent-directory fsyncs, the rename, and the read-back of what they touched (rewritten canvases included) |
+| `move.census` | `total` | same | the link census from the locked corpus and canvas read-back, after the lock |
 | `pin.blob` | — (`cmd=daemon`, or the CLI's `cmd=` for a CLI-lane door) | `wire_serve::write` | git's answer for one pin's blob oid: `git hash-object` through the target path's clean filter (disabling `filter.annex.*` when `filter=annex`, `annex.largefiles=nothing` with no config/`git-annex:config.log` override, and neither the bytes nor the index entry is an annex pointer), the one child process a write door starts. Asked before the write flock (`wire-contract.md` § A.3), so never inside `flock.hold.door`; one line per pin mint that reached git |
 | `flock.hold.detect` | — (`cmd=daemon`) | `fs::WriteLock` (timed by `registry::ring`) | the same hold for an ordinary detect cycle of a subscribed workspace: one taken because the root moved past the watcher's baseline |
 | `flock.hold.backstop` | — (`cmd=daemon`) | same | the same hold for the detect cycle that runs once per `DETECT_FLOOR_CADENCE` (30 s), the push plane's backstop |

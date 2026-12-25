@@ -2743,6 +2743,7 @@ impl DomainCache {
     /// ordered compare, and changes nothing. A pass whose `scope` the disk has
     /// left by the end of its reads refuses, and the leaves and the tree stay
     /// as they were.
+    #[allow(clippy::too_many_lines)]
     fn observe_in_place(
         &mut self,
         root: &WorkspaceRoot,
@@ -6582,6 +6583,133 @@ pub fn stage_replace_bytes(
     })
 }
 
+/// Stage an existing file's replacement bytes into `staging_dir` when
+/// `staging_dir` shares a filesystem with the destination's parent (falling
+/// back beside the destination across mount boundaries). Keeping staged temps
+/// in one directory under `.meridian/` prevents a concurrent rename of a
+/// referring directory from carrying a temp file away and lets a later run
+/// sweep leftovers of a dead process.
+///
+/// # Errors
+/// [`io::ErrorKind::NotFound`] when the destination's parent directory no
+/// longer exists; any I/O failure at tmp-write or fsync.
+pub fn stage_replace_in(
+    root: &WorkspaceRoot,
+    staging_dir: &Path,
+    rel_path: &Path,
+    expected: &[u8],
+    candidate: &model::CandidateDocument,
+) -> io::Result<StagedReplace> {
+    stage_replace_bytes_in(
+        root,
+        staging_dir,
+        rel_path,
+        expected,
+        candidate.raw().as_bytes(),
+    )
+}
+
+/// [`stage_replace_in`] for a reference carrier that is not a corpus member (a
+/// `.canvas`).
+///
+/// # Errors
+/// As [`stage_replace_in`].
+pub fn stage_replace_bytes_in(
+    root: &WorkspaceRoot,
+    staging_dir: &Path,
+    rel_path: &Path,
+    expected: &[u8],
+    bytes: &[u8],
+) -> io::Result<StagedReplace> {
+    let dst = root.0.join(rel_path);
+    let dst_dir = dst.parent().unwrap_or_else(|| Path::new("."));
+    let dst_meta = fs::metadata(dst_dir)?;
+    let tmp = if same_filesystem(&dst_meta, staging_dir) {
+        temp_path_in(staging_dir, &dst)
+    } else {
+        temp_path_for(&dst)
+    };
+    if let Err(e) = write_fsync(&tmp, bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(StagedReplace {
+        file: Some(StagedFile { tmp, dst }),
+        expected: expected.to_vec(),
+        new_bytes: bytes.to_vec(),
+    })
+}
+
+/// Remove leftover `.<name>.<pid>.<nanos>.<seq>.tmp` files in `staging_dir`
+/// whose owning process is no longer alive. Best-effort; ignores missing
+/// directories and live processes.
+pub fn sweep_dead_staged_temps(staging_dir: &Path) {
+    let Ok(entries) = fs::read_dir(staging_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(pid) = staged_temp_pid(name) else {
+            continue;
+        };
+        if !pid_alive(pid) {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+fn staged_temp_pid(name: &str) -> Option<u32> {
+    let stem = name.strip_prefix('.')?.strip_suffix(".tmp")?;
+    let mut parts = stem.rsplitn(4, '.');
+    let _seq: u64 = parts.next()?.parse().ok()?;
+    let _nanos: u128 = parts.next()?.parse().ok()?;
+    let pid: u32 = parts.next()?.parse().ok()?;
+    let _base = parts.next()?;
+    (pid > 0).then_some(pid)
+}
+
+#[cfg(unix)]
+fn pid_alive(pid: u32) -> bool {
+    let Ok(raw) = libc::pid_t::try_from(pid) else {
+        return true;
+    };
+    // SAFETY: `kill(pid, 0)` sends no signal; it only checks process existence.
+    let rc = unsafe { libc::kill(raw, 0) };
+    if rc == 0 {
+        return true;
+    }
+    io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+#[cfg(not(unix))]
+fn pid_alive(_pid: u32) -> bool {
+    true
+}
+
+#[cfg(unix)]
+fn same_filesystem(dst_dir_meta: &fs::Metadata, staging_dir: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    fs::metadata(staging_dir).is_ok_and(|m| m.dev() == dst_dir_meta.dev())
+}
+
+#[cfg(not(unix))]
+fn same_filesystem(_dst_dir_meta: &fs::Metadata, _staging_dir: &Path) -> bool {
+    false
+}
+
+fn temp_path_in(dir: &Path, dst: &Path) -> PathBuf {
+    let name = dst.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    dir.join(format!(".{name}.{pid}.{nanos}.{seq}.tmp"))
+}
+
 impl StagedReplace {
     /// Verify the live destination still holds the pre-image loaded before the
     /// commit lock, then atomically rename and fsync the parent directory.
@@ -6616,6 +6744,47 @@ impl StagedReplace {
             return Err(e);
         }
         Ok(())
+    }
+
+    /// Verify the live destination still holds the pre-image loaded before the
+    /// commit lock, then atomically rename without fsyncing the parent
+    /// directory. Returns the destination's parent directory so a multi-file
+    /// caller can deduplicate parent directory fsyncs across a batch.
+    ///
+    /// # Errors
+    /// [`write_conflict`] when the destination moved or vanished; any I/O
+    /// failure reading the destination or renaming.
+    pub fn commit_unsynced(mut self) -> io::Result<PathBuf> {
+        let Some(staged) = self.file.take() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "staged replace already consumed",
+            ));
+        };
+        let live = match fs::read(&staged.dst) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let _ = fs::remove_file(&staged.tmp);
+                return Err(write_conflict(&staged.dst));
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&staged.tmp);
+                return Err(e);
+            }
+        };
+        if live != self.expected {
+            let _ = fs::remove_file(&staged.tmp);
+            return Err(write_conflict(&staged.dst));
+        }
+        caller::landed();
+        if let Err(e) = fs::rename(&staged.tmp, &staged.dst) {
+            let _ = fs::remove_file(&staged.tmp);
+            return Err(e);
+        }
+        Ok(staged
+            .dst
+            .parent()
+            .map_or_else(|| PathBuf::from("."), Path::to_path_buf))
     }
 }
 

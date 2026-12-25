@@ -276,21 +276,9 @@ mod ordered {
     impl MoveWatch {
         /// Arm an in-process watcher off `write.lock` without creating any
         /// file or directory in the workspace (so an early or ambiguity
-        /// refusal writes nothing). Returns `None` if the stream is unordered
-        /// or the OS refuses to arm the watch, in which case the move door
-        /// uses the stat-sweep fallback.
+        /// refusal writes nothing). Returns `None` if the OS refuses to arm
+        /// the watch, in which case the move door uses the stat-sweep fallback.
         pub(crate) fn start(root: &fs::WorkspaceRoot, max_drift: usize) -> Option<Self> {
-            Self::start_if_ordered(root, max_drift, true)
-        }
-
-        fn start_if_ordered(
-            root: &fs::WorkspaceRoot,
-            max_drift: usize,
-            stream_ordered: bool,
-        ) -> Option<Self> {
-            if !stream_ordered {
-                return None;
-            }
             let sync = Arc::new(WatchSync {
                 state: Mutex::new(WatchState::default()),
                 cookie: Condvar::new(),
@@ -616,13 +604,6 @@ mod ordered {
                 start.elapsed() < BARRIER_TIMEOUT,
                 "re-arming replaced cookie dir should not stall for BARRIER_TIMEOUT"
             );
-        }
-
-        #[test]
-        fn unordered_stream_refuses_to_arm_move_watch() {
-            let tmp = tempfile::tempdir().unwrap();
-            let root = fs::WorkspaceRoot(tmp.path().to_path_buf());
-            assert!(MoveWatch::start_if_ordered(&root, 64, false).is_none());
         }
 
         #[test]

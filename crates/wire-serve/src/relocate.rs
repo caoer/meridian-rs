@@ -8,6 +8,7 @@
 //! rewritten first, the rename of OLD is the last act, so a crash anywhere
 //! leaves a tree the same command converges from.
 
+use std::collections::BTreeSet;
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,10 +17,17 @@ use query::relocate::{self as planner, FileRewrite, LinkCensus, MovePlan, MoveSp
 use wire::{ErrorBody, ErrorCode, Path};
 
 use crate::relocate_watch::{MoveWatch, VerifySignal};
+#[cfg(test)]
+use crate::write::referential_files;
 use crate::write::{
-    acquire_write_lock_within, io_refusal, io_to_wire, path_confined, referential_files,
-    stored_form_guard_lazy,
+    acquire_write_lock_within, io_refusal, io_to_wire, path_confined, stored_form_guard_lazy,
 };
+
+/// Staging directory under `.meridian/` for move rewrites (`move.md` §8):
+/// keeping staged temps out of referring folders prevents a concurrent rename
+/// of a referring directory from carrying a temp away, and lets a later run
+/// sweep leftovers of a dead process.
+const STAGING_DIR: &str = ".meridian/staging";
 
 /// The caller's request, already through the CLI's own admission (`[root:]path`
 /// peeled, the §1 path law at exit 2).
@@ -84,6 +92,8 @@ pub fn relocate(
 /// The moments another writer can land in, which the tests stand at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Step {
+    /// A plan is made off the lock, immediately before rewrites are staged.
+    BeforeStage,
     /// A plan is made and staged; the write lock is not taken yet.
     Planned,
     /// Under the lock, the plan is current and nothing has landed.
@@ -92,6 +102,8 @@ enum Step {
     Renaming,
     /// OLD is at NEW; the read-back has not run.
     Renamed,
+    /// The write lock has been released; the census has not run yet.
+    Released,
 }
 
 /// [`relocate`], calling `at` at every [`Step`].
@@ -110,6 +122,7 @@ struct VerifyObservation {
     member_stats_under_lock: u64,
 }
 
+#[allow(clippy::too_many_lines)]
 fn relocate_inner_observed(
     root: &fs::WorkspaceRoot,
     args: &RelocateArgs,
@@ -129,9 +142,21 @@ fn relocate_inner_observed(
         root_names: args.root_names.clone(),
     };
     if args.dry {
-        let (index, docs, _unserved) = fs::build_corpus(referential_files(root)?);
-        let canvases = canvas_carriers(root, &fs::Listings::none())?;
-        return ops.unapplied(planner::plan(&index, &docs, &canvases, &spec), true);
+        let mut world = World::new();
+        let (fold, moves) = world.moves(root)?;
+        if !moves.is_empty() {
+            world.absorb(root, &fold, &moves)?;
+        }
+        let canvases = world.canvases(root)?;
+        return ops.unapplied(
+            planner::plan(&world.at.index, &world.at.docs, &canvases, &spec),
+            true,
+        );
+    }
+
+    let staging_dir = root.0.join(STAGING_DIR);
+    if staging_dir.is_dir() {
+        fs::sweep_dead_staged_temps(&staging_dir);
     }
 
     let watch_phase = timing::phase("move.watch");
@@ -139,6 +164,7 @@ fn relocate_inner_observed(
     watch_phase.stop();
 
     let mut world = World::new();
+    let mut last_discard: Option<String> = None;
     for attempt in 0..MAX_MOVE_ATTEMPTS {
         world.settle(root, watch.as_mut())?;
         let canvases = world.canvases(root)?;
@@ -147,7 +173,33 @@ fn relocate_inner_observed(
         if !prepared.plan.ambiguous.is_empty() {
             return ops.unapplied(prepared.plan, false);
         }
-        let staged = Staged::of(root, &prepared.plan, &world.at.docs, &canvases)?;
+        at(Step::BeforeStage);
+        let staged = match Staged::of(
+            root,
+            &staging_dir,
+            &prepared.plan,
+            &world.at.docs,
+            &canvases,
+        ) {
+            Ok(staged) => staged,
+            Err(StageError::Vanished(path)) => {
+                planning.stop();
+                // If OLD itself vanished, report OLD's FileNotFound; otherwise
+                // a referring page or directory moved off-lock — replan.
+                if std::fs::symlink_metadata(&ops.old_abs).is_err() {
+                    return Err(metadata_of(&ops.old, &ops.old_abs).unwrap_err());
+                }
+                let reason = format!("referrer {path} moved or vanished during staging");
+                timing::say!(
+                    "move: replan attempt {}/{} ({reason})",
+                    attempt + 1,
+                    MAX_MOVE_ATTEMPTS
+                );
+                last_discard = Some(reason);
+                continue;
+            }
+            Err(StageError::Wire(err)) => return Err(err),
+        };
         planning.stop();
         at(Step::Planned);
 
@@ -157,8 +209,9 @@ fn relocate_inner_observed(
         let case_only = ops.check(root)?;
         let plan = (&mut prepared, &canvases);
         let is_last_attempt = attempt + 1 == MAX_MOVE_ATTEMPTS;
-        let landed = land(
+        let outcome = land(
             root,
+            &staging_dir,
             &ops,
             &spec,
             &mut world,
@@ -174,7 +227,19 @@ fn relocate_inner_observed(
             o.member_stats_under_lock += world.cache.member_stats().saturating_sub(stats_before);
         }
         drop(flock);
-        let Some(landed) = landed else { continue };
+        let landed = match outcome {
+            LandOutcome::Landed(landed) => landed,
+            LandOutcome::Replan(reason) => {
+                timing::say!(
+                    "move: replan attempt {}/{} ({reason})",
+                    attempt + 1,
+                    MAX_MOVE_ATTEMPTS
+                );
+                last_discard = Some(reason);
+                continue;
+            }
+        };
+        at(Step::Released);
 
         let census = timing::phase("move.census");
         // A plan the lock found current is the receipt; one it brought current
@@ -184,13 +249,7 @@ fn relocate_inner_observed(
         } else {
             planner::plan(&world.at.index, &world.at.docs, &canvases, &spec)
         };
-        let read_back = landed.read.census(
-            &world.at,
-            &ops,
-            &plan,
-            &canvas_carriers(root, &world.cache.kept_listings().open(root))
-                .map_err(|e| ops.moved_but(&e))?,
-        );
+        let read_back = landed.read.census(&world.at, &ops, &plan);
         census.stop();
         return Ok(RelocateOutcome {
             old: ops.old,
@@ -205,9 +264,10 @@ fn relocate_inner_observed(
     }
 
     let mut busy = ErrorBody::new(ErrorCode::WorkspaceBusy);
+    let detail = last_discard.map_or_else(String::new, |r| format!(" ({r})"));
     busy.message = Some(format!(
-        "the corpus kept moving across {MAX_MOVE_ATTEMPTS} plans of this move — transient, retry. \
-         Nothing was moved."
+        "the corpus kept moving across {MAX_MOVE_ATTEMPTS} plans of this move{detail} — \
+         transient, retry. Nothing was moved."
     ));
     Err(Box::new(busy))
 }
@@ -705,16 +765,47 @@ struct Staged {
     canvases: Vec<StagedItem>,
 }
 
+/// Failure while staging a rewrite off `write.lock`.
+enum StageError {
+    /// The referring file or its parent directory vanished or moved away
+    /// between `settle` and `Staged::of`: the caller replans.
+    Vanished(String),
+    /// A real refusal (stored-form guard, permission denied, ENOSPC, …).
+    Wire(Box<ErrorBody>),
+}
+
+fn staging_io_error(path: &str, err: &std::io::Error) -> StageError {
+    if err.kind() == std::io::ErrorKind::NotFound {
+        return StageError::Vanished(path.to_owned());
+    }
+    let mut wire = io_to_wire(err);
+    wire.path = Some(Path(path.to_owned()));
+    let base = wire.message.unwrap_or_else(|| err.to_string());
+    wire.message = Some(format!("{base}. Nothing was moved."));
+    StageError::Wire(wire)
+}
+
+fn ensure_staging_dir(staging_dir: &FsPath) -> Result<(), Box<ErrorBody>> {
+    if !staging_dir.is_dir() {
+        std::fs::create_dir_all(staging_dir).map_err(|e| io_to_wire(&e))?;
+    }
+    Ok(())
+}
+
 impl Staged {
     fn of(
         root: &fs::WorkspaceRoot,
+        staging_dir: &FsPath,
         plan: &MovePlan,
         docs: &model::Docs,
         canvases: &planner::Canvases,
-    ) -> Result<Self, Box<ErrorBody>> {
+    ) -> Result<Self, StageError> {
+        if !plan.rewrites.is_empty() || !plan.canvases.is_empty() {
+            ensure_staging_dir(staging_dir).map_err(StageError::Wire)?;
+        }
         let mut pages = Vec::with_capacity(plan.rewrites.len());
         for file in &plan.rewrites {
-            pages.push(stage_page(root, file, docs)?);
+            pages.push(stage_page(root, staging_dir, file, docs)?);
         }
         let mut raw = Vec::with_capacity(plan.canvases.len());
         for file in &plan.canvases {
@@ -722,19 +813,21 @@ impl Staged {
                 .get(&file.path)
                 .and_then(|bytes| std::str::from_utf8(bytes).ok())
                 .ok_or_else(|| {
-                    io_refusal(format!(
-                        "{} stopped reading as a canvas while the plan was being composed",
+                    StageError::Wire(io_refusal(format!(
+                        "{} stopped reading as a canvas while the plan was being composed. \
+                         Nothing was moved.",
                         file.path
-                    ))
+                    )))
                 })?;
             let rewritten = file.apply(planned);
-            let staged = fs::stage_replace_bytes(
+            let staged = fs::stage_replace_bytes_in(
                 root,
+                staging_dir,
                 FsPath::new(&file.path),
                 planned.as_bytes(),
                 rewritten.as_bytes(),
             )
-            .map_err(|e| io_to_wire(&e))?;
+            .map_err(|e| staging_io_error(&file.path, &e))?;
             raw.push(StagedItem {
                 path: file.path.clone(),
                 staged,
@@ -753,24 +846,24 @@ impl Staged {
 /// the bytes its spans index.
 fn stage_page(
     root: &fs::WorkspaceRoot,
+    staging_dir: &FsPath,
     file: &FileRewrite,
     docs: &model::Docs,
-) -> Result<StagedItem, Box<ErrorBody>> {
+) -> Result<StagedItem, StageError> {
     let Some(doc) = docs.get(&file.path) else {
-        return Err(io_refusal(format!(
-            "{} left the corpus while the plan was being composed",
-            file.path
-        )));
+        return Err(StageError::Vanished(file.path.clone()));
     };
     let candidate = model::candidate_of_body(&file.path, file.apply(&doc.raw));
-    stored_form_guard_lazy(Some(doc), &candidate, &Path(file.path.clone()))?;
-    let staged = fs::stage_replace(
+    stored_form_guard_lazy(Some(doc), &candidate, &Path(file.path.clone()))
+        .map_err(StageError::Wire)?;
+    let staged = fs::stage_replace_in(
         root,
+        staging_dir,
         FsPath::new(&file.path),
         doc.raw.as_bytes(),
         &candidate,
     )
-    .map_err(|e| io_to_wire(&e))?;
+    .map_err(|e| staging_io_error(&file.path, &e))?;
     Ok(StagedItem {
         path: file.path.clone(),
         staged,
@@ -779,38 +872,69 @@ fn stage_page(
     })
 }
 
+enum RefreshOutcome {
+    Current,
+    Updated,
+    Replan(String),
+}
+
 /// Absorb `moves` into `world`, refresh the prepared plan, and re-stage only
-/// the pages whose rewrites changed. Returns `Ok(None)` if the move must
-/// replan off the lock; `Ok(Some(current))` otherwise (`true` when `moves` was
-/// empty).
+/// the pages whose rewrites changed.
+#[allow(clippy::too_many_arguments)]
 fn refresh_staged(
     root: &fs::WorkspaceRoot,
+    staging_dir: &FsPath,
     spec: &MoveSpec,
     world: &mut World,
     prepared: &mut planner::Prepared,
     staged: &mut Staged,
     fold: &model::MerkleRoot,
     moves: &[fs::LeafMove],
-) -> Result<Option<bool>, Box<ErrorBody>> {
+) -> Result<RefreshOutcome, Box<ErrorBody>> {
     if moves.len() > MAX_DRIFT_FILES {
-        return Ok(None);
+        return Ok(RefreshOutcome::Replan(format!(
+            "{} members changed (limit {MAX_DRIFT_FILES})",
+            moves.len()
+        )));
     }
     if moves.is_empty() {
-        return Ok(Some(true));
+        return Ok(RefreshOutcome::Current);
     }
     let was = world.absorb(root, fold, moves)?;
     let now = &world.at;
     let Some(pages) = prepared.refresh(spec, &was.docs, &now.index, &now.docs, &now.touched) else {
-        return Ok(None);
+        let example = now
+            .touched
+            .first()
+            .map_or_else(String::new, |p| format!(", e.g. {p}"));
+        return Ok(RefreshOutcome::Replan(format!(
+            "concurrent change affected OLD or plan resolution keys{example}"
+        )));
     };
+    if pages.iter().any(|(_, r)| r.is_some()) {
+        ensure_staging_dir(staging_dir)?;
+    }
     for (path, rewrite) in pages {
         staged.pages.retain(|item| item.path != path);
         if let Some(file) = rewrite {
-            staged.pages.push(stage_page(root, &file, &now.docs)?);
+            match stage_page(root, staging_dir, &file, &now.docs) {
+                Ok(item) => staged.pages.push(item),
+                Err(StageError::Vanished(p)) => {
+                    return Ok(RefreshOutcome::Replan(format!(
+                        "referrer {p} moved or vanished during re-staging"
+                    )));
+                }
+                Err(StageError::Wire(e)) => return Err(e),
+            }
         }
     }
     staged.pages.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(Some(false))
+    Ok(RefreshOutcome::Updated)
+}
+
+enum LandOutcome {
+    Landed(Landed),
+    Replan(String),
 }
 
 /// What the lock's hold leaves for the receipt.
@@ -823,11 +947,12 @@ struct Landed {
 }
 
 /// The landing, under the write lock: bring the plan current, land every
-/// referring page, rename OLD last (`move.md` §9), read back what was touched.
-/// `None` lands nothing: the plan has to be made again.
+/// referring page, fsync each distinct parent directory once, rename OLD last
+/// (`move.md` §9), and read back what was touched (rewritten canvases included).
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn land(
     root: &fs::WorkspaceRoot,
+    staging_dir: &FsPath,
     ops: &Operands,
     spec: &MoveSpec,
     world: &mut World,
@@ -837,7 +962,7 @@ fn land(
     mut staged: Staged,
     case_only: bool,
     at: &mut dyn FnMut(Step),
-) -> Result<Option<Landed>, Box<ErrorBody>> {
+) -> Result<LandOutcome, Box<ErrorBody>> {
     let verify = timing::phase("move.verify");
     let signal = match watch {
         Some(w) => w.verify_under_lock(),
@@ -846,46 +971,73 @@ fn land(
     let verify_sweep = |world: &mut World,
                         prepared: &mut planner::Prepared,
                         staged: &mut Staged|
-     -> Result<Option<bool>, Box<ErrorBody>> {
+     -> Result<RefreshOutcome, Box<ErrorBody>> {
         let (fold, moves) = if is_last_attempt {
             world.moves(root)?
         } else {
             let Some(found) = world.moves_bounded(root, MAX_DRIFT_FILES)? else {
-                return Ok(None);
+                return Ok(RefreshOutcome::Replan(format!(
+                    "more than {MAX_DRIFT_FILES} members changed under write.lock"
+                )));
             };
             found
         };
-        refresh_staged(root, spec, world, prepared, staged, &fold, &moves)
+        refresh_staged(
+            root,
+            staging_dir,
+            spec,
+            world,
+            prepared,
+            staged,
+            &fold,
+            &moves,
+        )
     };
     let (current, canvases_verified) = match signal {
         VerifySignal::Clean if world.scope_unchanged(root) => (true, true),
-        VerifySignal::Replan => return Ok(None),
+        VerifySignal::Replan if !is_last_attempt => {
+            return Ok(LandOutcome::Replan(format!(
+                "more than {MAX_DRIFT_FILES} pages or a .canvas changed during planning"
+            )));
+        }
         VerifySignal::DirtyMd(dirty) => {
             if let Some((fold, moves)) = world.apply_dirty_md(root, &dirty) {
-                let Some(current) =
-                    refresh_staged(root, spec, world, prepared, &mut staged, &fold, &moves)?
-                else {
-                    return Ok(None);
-                };
-                (current, true)
+                match refresh_staged(
+                    root,
+                    staging_dir,
+                    spec,
+                    world,
+                    prepared,
+                    &mut staged,
+                    &fold,
+                    &moves,
+                )? {
+                    RefreshOutcome::Current => (true, true),
+                    RefreshOutcome::Updated => (false, true),
+                    RefreshOutcome::Replan(r) => return Ok(LandOutcome::Replan(r)),
+                }
             } else {
-                let Some(current) = verify_sweep(world, prepared, &mut staged)? else {
-                    return Ok(None);
-                };
-                (current, false)
+                match verify_sweep(world, prepared, &mut staged)? {
+                    RefreshOutcome::Current => (true, false),
+                    RefreshOutcome::Updated => (false, false),
+                    RefreshOutcome::Replan(r) => return Ok(LandOutcome::Replan(r)),
+                }
             }
         }
-        VerifySignal::Clean | VerifySignal::Fallback => {
-            let Some(current) = verify_sweep(world, prepared, &mut staged)? else {
-                return Ok(None);
-            };
-            (current, false)
+        VerifySignal::Clean | VerifySignal::Replan | VerifySignal::Fallback => {
+            match verify_sweep(world, prepared, &mut staged)? {
+                RefreshOutcome::Current => (true, false),
+                RefreshOutcome::Updated => (false, false),
+                RefreshOutcome::Replan(r) => return Ok(LandOutcome::Replan(r)),
+            }
         }
     };
-    // When verification used the bounded stat sweep, compare canvases too: a
-    // canvas is no corpus member, so the sweep did not read its bytes.
+    // When verification used the stat sweep, compare canvases too: a canvas is
+    // no corpus member, so the sweep did not read its bytes.
     if !canvases_verified && world.canvases(root)? != *canvases {
-        return Ok(None);
+        return Ok(LandOutcome::Replan(
+            "a .canvas file changed during planning".to_owned(),
+        ));
     }
     verify.stop();
     // NEW's directory is made before the first page names NEW: a move that
@@ -905,34 +1057,61 @@ fn land(
 
     let commit = timing::phase("move.commit");
     let rewritten: Vec<String> = staged.pages.iter().map(|item| item.path.clone()).collect();
+    let mut rewritten_canvases: Vec<String> = staged
+        .canvases
+        .iter()
+        .map(|item| item.path.clone())
+        .collect();
+    rewritten_canvases.sort();
     let mut committed: Vec<(String, Vec<u8>, Vec<u8>)> = Vec::with_capacity(total);
+    let mut dirs_to_sync: BTreeSet<PathBuf> = BTreeSet::new();
     for item in staged.pages.into_iter().chain(staged.canvases) {
-        let Err(e) = item.staged.commit() else {
-            committed.push((item.path, item.pre_image, item.post_image));
-            continue;
-        };
-        if !fs::is_write_conflict(&e) {
-            committed.push((item.path.clone(), item.pre_image, item.post_image));
-            let kept = rollback_committed(root, &committed);
-            if kept == 0 {
-                return Err(io_to_wire(&e));
+        match item.staged.commit_unsynced() {
+            Ok(parent) => {
+                if !parent.as_os_str().is_empty() {
+                    dirs_to_sync.insert(parent);
+                }
+                committed.push((item.path, item.pre_image, item.post_image));
             }
-            return Err(io_refusal(format!(
-                "failed writing {} ({e}): {kept} of {total} file(s) already name {} and {} is not \
-                 renamed",
-                item.path, ops.new, ops.old
-            )));
+            Err(e) => {
+                if !fs::is_write_conflict(&e) {
+                    committed.push((item.path.clone(), item.pre_image, item.post_image));
+                    let kept = rollback_committed(root, &committed);
+                    if kept == 0 {
+                        return Err(io_to_wire(&e));
+                    }
+                    return Err(io_refusal(format!(
+                        "failed writing {} ({e}): {kept} of {total} file(s) already name {} and \
+                         {} is not renamed",
+                        item.path, ops.new, ops.old
+                    )));
+                }
+                let landed = committed.len();
+                if landed == 0 {
+                    return Ok(LandOutcome::Replan(format!(
+                        "{} changed outside .meridian/write.lock before landing",
+                        item.path
+                    )));
+                }
+                return Err(io_refusal(format!(
+                    "{} was changed by a writer outside .meridian/write.lock while the move was \
+                     landing: {landed} of {total} files are rewritten and {} is not renamed. Run \
+                     the same move again to finish it",
+                    item.path, ops.old
+                )));
+            }
         }
-        let landed = committed.len();
-        if landed == 0 {
-            return Ok(None);
+    }
+    // Fsync each distinct parent directory once before renaming OLD so every
+    // rewritten referrer is durable in §9 crash order without O(referrers)
+    // redundant directory fsyncs.
+    for dir in dirs_to_sync {
+        if let Err(e) = fs::honest_sync_path(&dir) {
+            timing::say!(
+                "move: dir sync failed after commit on {}: {e}",
+                dir.display()
+            );
         }
-        return Err(io_refusal(format!(
-            "{} was changed by a writer outside .meridian/write.lock while the move was landing: \
-             {landed} of {total} files are rewritten and {} is not renamed. Run the same move \
-             again to finish it",
-            item.path, ops.old
-        )));
     }
 
     // The rename is the last act (`move.md` §9).
@@ -986,16 +1165,23 @@ fn land(
         .into_iter()
         .flatten()
     {
-        sync_dir(dir).map_err(|e| ops.moved_but(&io_to_wire(&e)))?;
+        fs::honest_sync_path(dir).map_err(|e| ops.moved_but(&io_to_wire(&e)))?;
     }
     let landed = Landed {
         current,
-        read: ReadBack::take(root, ops, &world.at.docs, &rewritten)
-            .map_err(|e| ops.moved_but(&e))?,
+        read: ReadBack::take(
+            root,
+            ops,
+            &world.at.docs,
+            &rewritten,
+            canvases,
+            &rewritten_canvases,
+        )
+        .map_err(|e| ops.moved_but(&e))?,
         on_disk: ops.count(&ops.new_abs).map_err(|e| ops.moved_but(&e))?,
     };
     commit.stop();
-    Ok(Some(landed))
+    Ok(LandOutcome::Landed(landed))
 }
 
 /// What the disk held, under the lock, at every path the move touched.
@@ -1004,6 +1190,10 @@ struct ReadBack {
     /// every rewritten page. `bytes` is `None` for a page the rename carried
     /// unchanged, whose document is the corpus's own.
     pages: Vec<(String, String, Option<Vec<u8>>)>,
+    /// The workspace's `.canvas` carriers at the generation the lock saw:
+    /// rewritten canvases re-read from disk under the lock, untouched canvases
+    /// carried from the locked snapshot (with moved canvases re-keyed to NEW).
+    canvases: planner::Canvases,
 }
 
 impl ReadBack {
@@ -1012,6 +1202,8 @@ impl ReadBack {
         ops: &Operands,
         docs: &model::Docs,
         rewritten: &[String],
+        locked_canvases: &planner::Canvases,
+        rewritten_canvases: &[String],
     ) -> Result<Self, Box<ErrorBody>> {
         let read = |path: &str| {
             fs::read_member_nofollow(&root.0, FsPath::new(path)).map_err(|e| io_to_wire(&e))
@@ -1045,19 +1237,36 @@ impl ReadBack {
                 pages.push((path.clone(), path.clone(), Some(bytes)));
             }
         }
-        Ok(ReadBack { pages })
+        let old_prefix = format!("{}/", ops.old);
+        let mut canvases = planner::Canvases::new();
+        for (path, bytes) in locked_canvases {
+            let now_path = if ops.is_dir {
+                path.strip_prefix(&old_prefix)
+                    .map_or_else(|| path.clone(), |rest| format!("{}/{rest}", ops.new))
+            } else if path == &ops.old {
+                ops.new.clone()
+            } else {
+                path.clone()
+            };
+            if rewritten_canvases.binary_search(path).is_ok() {
+                match std::fs::read(root.0.join(&now_path)) {
+                    Ok(fresh) => {
+                        canvases.insert(now_path, fresh);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(io_to_wire(&e)),
+                }
+            } else {
+                canvases.insert(now_path, bytes.clone());
+            }
+        }
+        Ok(ReadBack { pages, canvases })
     }
 
     /// The census of the corpus `at`, the one the lock saw, with every page
     /// `plan` moved or rewrote (and every member at or under `ops.old`)
     /// replaced by what was read back.
-    fn census(
-        self,
-        at: &fs::CorpusUpdate,
-        ops: &Operands,
-        plan: &MovePlan,
-        canvases: &planner::Canvases,
-    ) -> LinkCensus {
+    fn census(self, at: &fs::CorpusUpdate, ops: &Operands, plan: &MovePlan) -> LinkCensus {
         let mut docs = at.docs.clone();
         let mut index = model::CorpusIndex::clone(&at.index);
         let mut under_old: Vec<&String> = Vec::new();
@@ -1096,7 +1305,7 @@ impl ReadBack {
                 docs.insert(now, doc);
             }
         }
-        planner::link_census(&index, &docs, canvases)
+        planner::link_census(&index, &docs, &self.canvases)
     }
 }
 
@@ -1131,6 +1340,7 @@ pub fn ambiguity_refusal(plan: &MovePlan) -> Box<ErrorBody> {
 /// A carrier the walk found but could not read fails the whole move: the door
 /// is about to rewrite references, and it promises nothing it did not read.
 /// `kept` spares the listing of a directory that has not moved.
+#[cfg(test)]
 fn canvas_carriers(
     root: &fs::WorkspaceRoot,
     kept: &fs::Listings,
@@ -1635,10 +1845,6 @@ fn count_files(dir: &FsPath) -> std::io::Result<usize> {
     Ok(count)
 }
 
-fn sync_dir(dir: &FsPath) -> std::io::Result<()> {
-    std::fs::File::open(dir)?.sync_all()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1813,13 +2019,20 @@ mod tests {
     fn a_corpus_that_never_settles_is_workspace_busy() {
         let (_tmp, root) = corpus(&[("a/one.md", "# One\n"), ("b/ref.md", "[[a/one]]\n")]);
         let mut plans = 0;
-        let err = relocate_inner(&root, &args("a", "c"), &mut |_| {
-            plans += 1;
-            write(&root, &format!("a/more{plans}.md"), "# More\n");
+        let err = relocate_inner(&root, &args("a", "c"), &mut |step| {
+            if step == Step::Planned {
+                plans += 1;
+                write(&root, &format!("a/more{plans}.md"), "# More\n");
+            }
         })
         .unwrap_err();
         assert_eq!(plans, MAX_MOVE_ATTEMPTS);
         assert_eq!(err.code, ErrorCode::WorkspaceBusy);
+        let msg = err.message.as_deref().unwrap_or("");
+        assert!(
+            msg.contains("a/more4.md"),
+            "expected workspace_busy to name last discard example path, got: {msg}"
+        );
         assert!(root.0.join("a/one.md").exists());
         assert_eq!(read(&root, "b/ref.md"), "[[a/one]]\n");
         assert_eq!(staged_temps(&root), 0);
@@ -2633,5 +2846,157 @@ mod tests {
         assert!(out.applied);
         assert_eq!(read(&root, "b/ref.md"), "[[d/new]]\n");
         assert_eq!(out.read_back, Some(out.plan.after));
+    }
+
+    /// Card Row 5: another writer touching a canvas (or completing a second
+    /// move) right after `drop(flock)` must not taint this move's read-back
+    /// census, because canvases are captured under `write.lock`.
+    #[test]
+    fn canvas_edit_after_lock_release_does_not_fail_census() {
+        const CANVAS: &str = "{\"nodes\":[{\"type\":\"file\",\"file\":\"p.md\"}]}";
+        let (_tmp, root) = corpus(&[
+            ("a/old.md", "# Old\n"),
+            ("p.md", "# P\n"),
+            ("b/ref.md", "[[a/old]]\n"),
+            ("map.canvas", CANVAS),
+        ]);
+        let out = relocate_inner(&root, &args("a/old.md", "c/new.md"), &mut |step| {
+            if step == Step::Released {
+                std::fs::rename(root.0.join("p.md"), root.0.join("q.md")).unwrap();
+                write(
+                    &root,
+                    "map.canvas",
+                    "{\"nodes\":[{\"type\":\"file\",\"file\":\"q.md\"}]}",
+                );
+            }
+        })
+        .unwrap();
+        assert!(out.applied);
+        assert_eq!(out.read_back, Some(out.plan.after));
+        assert_eq!(out.plan.after.dangling, 0);
+    }
+
+    /// Card Row 6 + P3 staged temps: if another writer renames a referrer's
+    /// directory before `Staged::of` (or after staging, before landing), the
+    /// door replans cleanly instead of returning a bare `file_not_found` and
+    /// leaves zero orphan `.tmp` files anywhere in the tree.
+    #[test]
+    fn referrer_directory_moved_during_staging_or_plan_replans_and_leaves_no_temps() {
+        // Case 1: directory moved right before `Staged::of`.
+        let (_tmp, root) = corpus(&[("a/old.md", "# Old\n"), ("b/ref.md", "[[a/old]]\n")]);
+        let mut moved = false;
+        let out = relocate_inner(&root, &args("a/old.md", "c/new.md"), &mut |step| {
+            if step == Step::BeforeStage && !moved {
+                moved = true;
+                std::fs::rename(root.0.join("b"), root.0.join("d")).unwrap();
+            }
+        })
+        .unwrap();
+        assert!(out.applied);
+        assert_eq!(read(&root, "d/ref.md"), "[[c/new]]\n");
+        assert_eq!(staged_temps(&root), 0);
+
+        // Case 2: directory moved right after `Staged::of` (temp lives in
+        // `.meridian/staging/`, so moving `b -> d` never carries a temp away).
+        let (_tmp2, root2) = corpus(&[("a/old.md", "# Old\n"), ("b/ref.md", "[[a/old]]\n")]);
+        let mut moved2 = false;
+        let out2 = relocate_inner(&root2, &args("a/old.md", "c/new.md"), &mut |step| {
+            if step == Step::Planned && !moved2 {
+                moved2 = true;
+                std::fs::rename(root2.0.join("b"), root2.0.join("d")).unwrap();
+            }
+        })
+        .unwrap();
+        assert!(out2.applied);
+        assert_eq!(read(&root2, "d/ref.md"), "[[c/new]]\n");
+        assert_eq!(staged_temps(&root2), 0);
+    }
+
+    /// PR #619 R2 advisory P2: on Linux with `MoveWatch` active (no directory
+    /// doubt), repeatedly touching >`MAX_DRIFT_FILES` pages with identical
+    /// bytes on every attempt still succeeds on `is_last_attempt` rather than
+    /// returning `WorkspaceBusy`.
+    #[test]
+    fn ordered_replan_with_over_drift_touched_unchanged_files_succeeds() {
+        let mut files: Vec<(String, String)> = vec![
+            ("a/old.md".into(), "# Old\n".into()),
+            ("b/ref.md".into(), "[[a/old]]\n".into()),
+        ];
+        for i in 0..=(MAX_DRIFT_FILES + 2) {
+            files.push((format!("noise/n{i}.md"), format!("# N{i}\n")));
+        }
+        let pairs: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(p, c)| (p.as_str(), c.as_str()))
+            .collect();
+        let (_tmp, root) = corpus(&pairs);
+        let out = relocate_inner(&root, &args("a/old.md", "d/new.md"), &mut |step| {
+            if step == Step::Planned {
+                for i in 0..=(MAX_DRIFT_FILES + 1) {
+                    write(&root, &format!("noise/n{i}.md"), &format!("# N{i}\n"));
+                }
+            }
+        })
+        .unwrap();
+        assert!(out.applied);
+        assert_eq!(read(&root, "b/ref.md"), "[[d/new]]\n");
+        assert_eq!(out.read_back, Some(out.plan.after));
+    }
+
+    /// Card Row 12 door test: a page born at `Step::Planned` carrying a
+    /// `meridian-lock` pin to OLD has its `object:` repointed under lock.
+    #[test]
+    fn a_pin_on_old_born_during_the_plan_is_repointed() {
+        let (_tmp, root) = corpus(&[("a/old.md", "# Old\n"), ("b/ref.md", "[[a/old]]\n")]);
+        let mut fired = false;
+        let out = relocate_inner(&root, &args("a/old.md", "c/new.md"), &mut |step| {
+            if step == Step::Planned && !fired {
+                fired = true;
+                let mut l = lock::Lock::new();
+                l.upsert_pin(lock::PinEntry::new(
+                    "a/old",
+                    "9ae3f1deadbeef",
+                    lock::Selector::Path(vec!["Old".to_owned()]),
+                    "fp1.span2.b3.a8222f5a",
+                ));
+                write(
+                    &root,
+                    "pinner/pin.md",
+                    &format!("# Pin\n\n{}\n", lock::render(&l)),
+                );
+            }
+        })
+        .unwrap();
+        assert!(out.applied);
+        assert!(
+            read(&root, "pinner/pin.md").contains("object: \"[[c/new]]\""),
+            "late pinner must be repointed: {}",
+            read(&root, "pinner/pin.md")
+        );
+        assert_eq!(out.read_back, Some(out.plan.after));
+    }
+
+    /// Card Row 8 (`--dry` via `moving_root`) + dead-PID temp sweep.
+    #[test]
+    fn dry_run_and_dead_pid_staging_sweep_work() {
+        let (_tmp, root) = corpus(&[("a/old.md", "# Old\n"), ("b/ref.md", "[[a/old]]\n")]);
+        let mut dry_args = args("a/old.md", "c/new.md");
+        dry_args.dry = true;
+        let dry_out = relocate(&root, &dry_args).unwrap();
+        assert!(dry_out.dry);
+        assert!(!dry_out.applied);
+        assert_eq!(dry_out.plan.rewrites.len(), 1);
+        assert_eq!(dry_out.plan.after.dangling, 0);
+
+        // Plant a dead-PID temp in `.meridian/staging/` and verify a real move
+        // sweeps it while leaving zero temps behind.
+        let staging = root.0.join(STAGING_DIR);
+        std::fs::create_dir_all(&staging).unwrap();
+        let dead = staging.join(".orphan.md.999999999.1700000000000.0.tmp");
+        std::fs::write(&dead, "stale").unwrap();
+        let out = relocate(&root, &args("a/old.md", "c/new.md")).unwrap();
+        assert!(out.applied);
+        assert!(!dead.exists(), "dead-PID staged temp should be swept");
+        assert_eq!(staged_temps(&root), 0);
     }
 }
