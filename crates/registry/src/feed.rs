@@ -2387,15 +2387,19 @@ impl WorkspaceFeed {
         s.doubt.is_none() && (s.dirty.len() + s.removed_prefixes.len()) >= min_paths
     }
 
-    /// Whether the feed has an unabsorbed doubt collapse pending.
-    #[cfg(test)]
-    pub(crate) fn in_doubt(&self) -> bool {
+    /// The queued rescan cause without draining it, if the feed is in doubt.
+    pub(crate) fn pending_doubt(&self) -> Option<RescanCause> {
         self.sync
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .doubt
-            .is_some()
+    }
+
+    /// Whether the feed has an unabsorbed doubt collapse pending.
+    #[cfg(test)]
+    pub(crate) fn in_doubt(&self) -> bool {
+        self.pending_doubt().is_some()
     }
 
     /// The published counters.

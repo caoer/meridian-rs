@@ -1618,8 +1618,24 @@ fn apply_pending_and_lock_inner<'a>(
                 return Ok((memo, None, feed::ApplyCleanup::default()));
             }
         }
+        // Refuse an already-queued collapsing event before `enter_unlisted` so
+        // `NonCollapsing` does not drain `unwatched.looked` on a fast refusal.
+        if refuse_collapse && let Some(cause) = feed.pending_doubt() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!(
+                    "refusing collapsing feed event ({}) under quiesce",
+                    cause.name()
+                ),
+            ));
+        }
+        // `enter_unlisted` diffs unwatched directories against `memo` and
+        // injects differing paths into `feed` (or overflows `doubt`), so it
+        // MUST run before `feed.take()`.
+        let looked = feed.enter_unlisted(&mut memo);
         let pending = feed.take();
         if refuse_collapse && let feed::Pending::All(cause) = pending {
+            feed.restore_unwatched_looked(looked);
             feed.requeue_pending(feed::Pending::All(cause));
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -1629,7 +1645,6 @@ fn apply_pending_and_lock_inner<'a>(
                 ),
             ));
         }
-        let looked = feed.enter_unlisted(&mut memo);
         if pending == feed::Pending::Clean {
             looked.note_prefixes(&mut memo);
             return Ok((memo, None, feed::ApplyCleanup::default()));

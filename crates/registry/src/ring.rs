@@ -30,9 +30,7 @@
 //! cycles off the flock so writers are not spuriously `workspace_busy`.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-#[cfg(test)]
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -817,7 +815,7 @@ impl WorkspaceRing {
         ws_root: &fs::WorkspaceRoot,
         cache: &Arc<Mutex<fs::DomainCache>>,
     ) -> Result<Option<(Step, Minted)>, Box<ErrorBody>> {
-        if self.has_untold() {
+        if self.has_untold_or_debt() {
             return Ok(None);
         }
         let seen = memo_observation(cache)?;
@@ -888,10 +886,10 @@ impl WorkspaceRing {
             "flock.hold.handover_prep",
             "pre-quiesce subscribe prep",
         )?;
-        // If a door opened a hole before we took `write_lock`, hand `staged` to
-        // `drain` so it can reuse the minted bytes if the hole matches, and
-        // never publish a pre-drain staged frame against post-drain WatchState.
-        let staged = if self.has_untold() {
+        // If a door opened a hole or hook debt is pending before we took
+        // `write_lock`, hand `staged` to `drain` so it settles holes/debt
+        // under the flock and never publishes a pre-drain staged frame.
+        let staged = if self.has_untold_or_debt() {
             let _ = self.drain(ws_root, staged.map(Box::new), true);
             None
         } else {
@@ -963,7 +961,7 @@ impl WorkspaceRing {
     ) -> Result<bool, Box<ErrorBody>> {
         let deadline = Instant::now() + budget;
         let _flight = self.acquire_flush_gate(deadline)?;
-        if self.state().watch.root().is_none() || !self.has_untold() {
+        if self.state().watch.root().is_none() || !self.has_untold_or_debt() {
             return Ok(false);
         }
         let rem = deadline
@@ -1795,7 +1793,7 @@ impl WorkspaceRing {
         deadline: Instant,
     ) -> Result<bool, Box<ErrorBody>> {
         let told = self.drain_inner(ws_root, ready, flocked, None, Some(deadline));
-        if Instant::now() >= deadline && self.has_untold() {
+        if Instant::now() >= deadline && self.has_untold_or_debt() {
             return Err(Self::busy_err("pre-handover hole drain exceeded deadline"));
         }
         Ok(told)
@@ -2954,7 +2952,7 @@ pub(crate) struct DoorPlane<'a> {
     /// ([`SeqSink::overwriting`](wire_serve::seq::SeqSink::overwriting)).
     replaced: Mutex<Bodies>,
     verify_published: bool,
-    pinned: std::sync::atomic::AtomicBool,
+    pinned: AtomicBool,
 }
 
 impl Drop for DoorPlane<'_> {
@@ -2983,7 +2981,7 @@ impl<'a> DoorPlane<'a> {
             deadline: None,
             replaced: Mutex::default(),
             verify_published: false,
-            pinned: std::sync::atomic::AtomicBool::new(false),
+            pinned: AtomicBool::new(false),
         }
     }
 
@@ -3009,7 +3007,7 @@ impl<'a> DoorPlane<'a> {
             deadline: None,
             replaced: Mutex::default(),
             verify_published: true,
-            pinned: std::sync::atomic::AtomicBool::new(false),
+            pinned: AtomicBool::new(false),
         }
     }
 
