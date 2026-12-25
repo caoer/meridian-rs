@@ -1,6 +1,7 @@
 use super::*;
 use model::bytes::{ByteIdentity, ByteLease, ByteRetention, RetainedBytes, SharedBytes};
 use std::io;
+use std::path::Path;
 use std::sync::atomic::AtomicUsize;
 
 #[derive(Debug, Default)]
@@ -650,7 +651,7 @@ fn committed_bounds_wait_when_memo_is_held_by_a_sweep() {
         .unwrap();
         Root(memo.chain_root().unwrap().0)
     };
-    let frame = batch_frame(&ring, &baseline, &after, &["a.md"]);
+    let frame = tests::batch_frame(&ring, &baseline, &after, &["a.md"]);
 
     let elapsed = std::thread::scope(|scope| {
         let _held = cache.lock().unwrap();

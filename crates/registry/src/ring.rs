@@ -1622,7 +1622,12 @@ mod tests {
     }
 
     /// A batch's frame, as a write door records it under the flock.
-    fn batch_frame(ring: &WorkspaceRing, before: &Root, after: &Root, rels: &[&str]) -> DeltaFrame {
+    pub(super) fn batch_frame(
+        ring: &WorkspaceRing,
+        before: &Root,
+        after: &Root,
+        rels: &[&str],
+    ) -> DeltaFrame {
         DeltaFrame {
             delta: wire::Delta {
                 seq: ring.state().ring.allocate_seq(),
