@@ -315,6 +315,7 @@ impl WorkspaceFeed {
             s.unwatched
                 .left
                 .retain(|rel, serial| departures.get(rel) != Some(serial));
+            self.sync.answer_parked(&s);
             s.unwatched
                 .now
                 .iter()
@@ -501,6 +502,7 @@ impl WorkspaceFeed {
             for path in &differ {
                 s.insert(path);
             }
+            self.sync.answer_parked(&s);
         }
     }
 

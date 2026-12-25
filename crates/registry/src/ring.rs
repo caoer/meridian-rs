@@ -1675,15 +1675,24 @@ impl WorkspaceRing {
             // delivered during prep. Loss needs a fresh pass outside the flock.
             if let Some(feed) = feed {
                 if memo.pending_losses() == 0 {
+                    let apply = timing::op::phase("write.head.feed");
                     crate::registry::apply_pending(&ws_root.0, &mut memo, feed);
+                    apply.stop();
                 }
                 if memo.pending_losses() > 0 {
                     return Err(std::io::ErrorKind::WouldBlock.into());
                 }
             }
-            let head = match memo.overlay_root() {
-                Ok(root) => root,
-                Err(_) => memo.root(ws_root)?,
+            let overlay = timing::op::phase("write.head.root");
+            let overlay_root = memo.overlay_root();
+            overlay.stop();
+            let head = if let Ok(root) = overlay_root {
+                root
+            } else {
+                let cold = timing::op::phase("write.head.cold");
+                let root = memo.root(ws_root)?;
+                cold.stop();
+                root
             };
             memo.mark_overlay_moves();
             let behind = settle_behind(&memo, &head, baseline, force_whole)?;
@@ -1701,7 +1710,14 @@ impl WorkspaceRing {
                 #[cfg(test)]
                 self.settle_leaves_touched
                     .fetch_add(moves.len(), Ordering::SeqCst);
-                drop(self.settle_on_moved(ws_root, &root, &scope, &moves));
+                let rec = timing::op::phase("write.head.reconcile");
+                let (minted, retired) = self.settle_on_moved(ws_root, &root, &scope, &moves);
+                if !minted && retired.is_some() {
+                    rec.stop_as("write.head.reconcile.deferred");
+                } else {
+                    rec.stop();
+                }
+                drop(retired);
             }
             Some(SettleBehind::Snapshot {
                 root,
@@ -1711,12 +1727,21 @@ impl WorkspaceRing {
                 #[cfg(test)]
                 self.settle_leaves_touched
                     .fetch_add(snapshot.len(), Ordering::SeqCst);
+                let snap = timing::op::phase("write.head.snapshot");
                 let seen = Observation {
                     root,
                     leaves: snapshot.to_string_leaves(),
                     scope,
                 };
-                drop(self.settle_on(ws_root, &seen));
+                snap.stop();
+                let rec = timing::op::phase("write.head.reconcile");
+                let (minted, retired) = self.settle_on(ws_root, &seen);
+                if !minted && retired.is_some() {
+                    rec.stop_as("write.head.reconcile.deferred");
+                } else {
+                    rec.stop();
+                }
+                drop(retired);
             }
         }
         Ok(head)
@@ -1762,23 +1787,30 @@ fn settle_behind(
     let scope = memo.overlay_scope()?.clone();
     let root = Root(head.0.clone());
     if force_whole || has_blind {
+        let snap = timing::op::phase("write.head.snapshot");
+        let snapshot = memo.leaves_snapshot();
+        snap.stop();
         return Ok(Some(SettleBehind::Snapshot {
             root,
             scope,
-            snapshot: memo.leaves_snapshot(),
+            snapshot,
         }));
     }
+    let plan = timing::op::phase("write.head.snapshot");
     match memo.root_moves_plan(&model::MerkleRoot(base_root.0)) {
-        fs::RootMovesPlan::Ready(moves) => Ok(Some(SettleBehind::Moved {
-            root,
-            scope,
-            moves: string_spelled(moves),
-        })),
-        fs::RootMovesPlan::Fallback(snapshot) => Ok(Some(SettleBehind::Snapshot {
-            root,
-            scope,
-            snapshot,
-        })),
+        fs::RootMovesPlan::Ready(moves) => {
+            let moves = string_spelled(moves);
+            plan.stop_as("write.head.moves");
+            Ok(Some(SettleBehind::Moved { root, scope, moves }))
+        }
+        fs::RootMovesPlan::Fallback(snapshot) => {
+            plan.stop();
+            Ok(Some(SettleBehind::Snapshot {
+                root,
+                scope,
+                snapshot,
+            }))
+        }
     }
 }
 
@@ -1905,12 +1937,15 @@ impl<'a> DoorPlane<'a> {
         }
         #[cfg(test)]
         park(&self.ring.pause_after_door_observation);
-        self.ring.settle(
+        let head = timing::op::phase("write.head");
+        let settled = self.ring.settle(
             self.ws_root,
             self.cache,
             self.guard_feed.as_deref(),
             self.deadline,
-        )
+        )?;
+        head.stop();
+        Ok(settled)
     }
 
     /// The write door's commit-instant chain head (C1 Option 1, SA R2714):
@@ -1962,7 +1997,7 @@ impl wire_serve::seq::SeqSink for DoorPlane<'_> {
     /// overlay, so a commit that moved the scope gets its `rescope` here
     /// (wire-contract § A.9).
     fn committed(&self, frame: &DeltaFrame) {
-        let mut memo = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut memo = fs::lock_memo(self.cache);
         let publish = self.prepare_commit(&mut memo);
         drop(memo);
         publish(frame);
