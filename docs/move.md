@@ -146,10 +146,10 @@ inline code (not a link, by the parse's own law).
 
 | the author wrote | the door writes |
 |---|---|
-| the full path (case-insensitively, with or without `.md`) | the new full path |
-| a partial path (carries `/`, not the full path) | the shortest suffix of the new path of at least two segments that resolves uniquely — never a longer path than needed |
+| the full path (case-insensitively, with or without `.md`) | the new full path (or §5 when a sibling of the referring page wins) |
+| a partial path (carries `/`, not the full path) | the shortest suffix of the new path of at least two segments that resolves uniquely — never a longer path than needed (or §5 when even the full path loses to a sibling) |
 | a bare name whose basename the move changed | the new basename, when unique after the move; otherwise §5 |
-| a bare name whose basename did not change | never rewritten — an answer that flipped is §5, not a retarget |
+| a bare name whose basename did not change, or a frontmatter alias | never rewritten — an answer that flipped is §5, not a retarget |
 
 *Uniquely* means the resolver's candidate set for that spelling, read off the
 post-move index, is exactly the moved file — no source-relative tie-break
@@ -162,14 +162,20 @@ the full-path row.
 Two files of one basename make a bare link a coin the resolver decides by rule
 (`pick_source_relative`: the source's own directory, then the shortest path).
 This door never lets the move flip that coin silently. It refuses — exit 1,
-nothing written — when after the move a bare spelling's candidate set would
-hold more than one file AND the move changed that set or that spelling's
-answer: a page renamed onto a basename another page carries, a page moved so
-that a bare link now lands elsewhere, a bare link whose source moved out of the
-directory that decided the pick. Every pair is named — `(source, linkpath,
-candidates[])` — under `ambiguous_ref`, in the `--json` frame beside the error
-and on the human face. A collision the move neither creates nor moves into is
-the corpus's standing state, not this door's finding.
+nothing written — when after the move:
+
+- a bare spelling's candidate set would hold more than one file AND the move
+  changed that set or that spelling's answer: a page renamed onto a basename
+  another page carries, a page moved so that a bare link or frontmatter alias
+  now lands elsewhere, a bare link whose source moved out of the directory that
+  decided the pick; or
+- a path-bearing rewrite's minted full path would resolve to a sibling of the
+  referring page (`x/<NEW>`) instead of the moved file (`<NEW>`).
+
+Every pair is named — `(source, linkpath, candidates[])` — under
+`ambiguous_ref`, in the `--json` frame beside the error and on the human face.
+A collision the move neither creates nor moves into is the corpus's standing
+state, not this door's finding.
 
 ## §6 `--immutable PREFIX` (repeatable)
 
@@ -304,9 +310,12 @@ OLD is the last act. A crash before the last act leaves rewritten links naming
 a NEW that does not exist yet: visible as dangling, repaired by running the
 same command again, whose plan finds nothing left to rewrite and performs the
 rename. A crash mid-rewrite leaves some pages rewritten; the re-run rewrites
-the rest. Multi-file atomicity is absent, as `wire §6.5` says of every
-multi-file write, and a rename-first order would have left the origin gone with
-no command that converges.
+the rest. On that retry, a path-bearing link whose spelling is already the full
+NEW path of a page this move carries (and resolves to that page after the move)
+is kept untouched — even when another page whose path ends in NEW's (`x/<NEW>`)
+currently matches it by suffix before NEW exists. Multi-file atomicity is
+absent, as `wire §6.5` says of every multi-file write, and a rename-first order
+would have left the origin gone with no command that converges.
 
 Each rewritten page and canvas is compared with the bytes its plan indexed
 immediately before it is replaced. A file some writer outside the lock changed in that
