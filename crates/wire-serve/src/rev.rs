@@ -132,6 +132,8 @@ pub fn project_response(frame: &mut Value) {
                 // Death op at op grain (§ A.3 remove door; no dotted
                 // remove.<field>, and no force field exists on the op).
                 caps.push(Value::String("remove".to_string()));
+                // A peer desk's committed bytes at op grain (§ A.14).
+                caps.push(Value::String("replicate".to_string()));
                 // Mount-table discovery at op grain (§ A.5, the create
                 // precedent); the frozen v2 caps stay byte-identical.
                 caps.push(Value::String("mounts".to_string()));
@@ -460,6 +462,7 @@ mod tests {
                 "splice.create_rev",
                 "create",
                 "remove",
+                "replicate",
                 "mounts",
                 "mounts.primary",
                 "mounts.alias",
@@ -685,6 +688,12 @@ pub const V2_RESERVED_FIELDS: &[ReservedField] = &[
         author: "§ A.9 re-scope honesty",
         why: "the assembly-bound overflow marker; no frozen v2 frame bounded \
               its own enumeration",
+    },
+    ReservedField {
+        key: "replicated",
+        position: Position::NotificationRoot,
+        author: "§ A.14 replication door",
+        why: "the mark on a peer desk's bytes; no frozen v2 door replicated",
     },
     // The scoped-guard family's two error extras (§5.5/§5.7, amended
     // 2026-08-15). `scope` is v3-only-reachable (premises are cap-gated);

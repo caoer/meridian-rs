@@ -604,6 +604,7 @@ fn delta_frame_file_and_node_key_sets_are_frozen() {
         effects: vec![],
         rescope: None,
         overflow: None,
+        replicated: false,
     };
     pin_keys(&frame, &["delta"], "DeltaFrame (no reaction output)");
     let mut v = serde_json::to_value(&frame).expect("serializes");

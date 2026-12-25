@@ -211,6 +211,7 @@ fn frame(seq: u64, files: usize) -> wire::DeltaFrame {
             attested: 2,
         }),
         overflow: None,
+        replicated: false,
     }
 }
 
