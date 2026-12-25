@@ -2382,6 +2382,12 @@ impl DomainCache {
         self.listings
     }
 
+    /// The memo's recorded §12.2 leaf digest for one member, if present.
+    #[must_use]
+    pub fn leaf_digest(&self, rel: &Path) -> Option<[u8; 32]> {
+        self.leaves.get(rel).map(|entry| entry.digest)
+    }
+
     /// The memo's current leaf set — member → §12.2 leaf digest, as of the
     /// last [`root`](Self::root) pass. The incremental rebuild arm's delta
     /// input ([`update_corpus`]): each digest was byte-derived when its

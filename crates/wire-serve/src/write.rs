@@ -1457,13 +1457,15 @@ fn splice_commit_only_lock(
 
         // ── Commit instant (tree flock held only from here to return/retry) ──
         let flock = acquire_write_lock(root)?;
+        // Re-read live bytes of the target record under the commit lock.
+        let live_bytes = read_live_bytes(root, &args.path)?;
+        if has_world_guard(args.if_root.as_ref(), &args.premises) {
+            absorb_world_guard_targets(root, door, &[(&args.path, live_bytes.as_deref())])?;
+        }
         let root_before = observed_root(root, door)?;
 
         // §5.1 world guard against the commit-instant chain head.
         world_guard(args.if_root.as_ref(), &root_before)?;
-
-        // Re-read live bytes of the target record under the commit lock.
-        let live_bytes = read_live_bytes(root, &args.path)?;
 
         // Re-check all supplied premises (file scopes against live bytes,
         // folder scopes against the resident tree, root premises against head).
@@ -2498,6 +2500,16 @@ pub fn splice_set_with_cache(
     // validation, and the commit's read#2 → verify → renames (§3 one bracket).
     let flock = acquire_write_lock(root)?;
     let door = door_cache(root, supplied);
+
+    if has_world_guard(args.if_root.as_ref(), &args.premises) {
+        let mut live_owned: Vec<(&Path, Option<Vec<u8>>)> = Vec::with_capacity(args.files.len());
+        for file in &args.files {
+            live_owned.push((&file.path, read_live_bytes(root, &file.path)?));
+        }
+        let live_refs: Vec<(&Path, Option<&[u8]>)> =
+            live_owned.iter().map(|(p, b)| (*p, b.as_deref())).collect();
+        absorb_world_guard_targets(root, &door, &live_refs)?;
+    }
 
     let root_before = observed_root(root, &door)?;
     // §5.1 order: the world guard first, once — world-grain covers every
@@ -3733,6 +3745,11 @@ pub fn remove_with_guard(
     let flock = acquire_write_lock(root)?;
     let door = door_cache(root, supplied);
 
+    if args.if_root.is_some() {
+        let live_bytes = read_live_bytes(root, &args.path)?;
+        absorb_world_guard_targets(root, &door, &[(&args.path, live_bytes.as_deref())])?;
+    }
+
     // Door-entry observation seeds the cache and answers root_before / the
     // world guard. The referential check is a different read (query
     // instruments over hash-domain bytes), never a second fold.
@@ -4086,6 +4103,10 @@ pub fn lock_write_with_cache(
     // Commit instant: acquire the tree flock, read chain head, verify world
     // guard and pre-image, atomic rename, overlay + fold, emit Delta.
     let flock = acquire_write_lock(root)?;
+    if args.if_root.is_some() {
+        let live_bytes = read_live_bytes(root, &args.path)?;
+        absorb_world_guard_targets(root, &door, &[(&args.path, live_bytes.as_deref())])?;
+    }
     let root_before = observed_root(root, &door)?;
     world_guard(args.if_root.as_ref(), &root_before)?;
 
@@ -6161,6 +6182,80 @@ pub fn relative_respelling(root: &fs::WorkspaceRoot, path: &str) -> Option<Strin
         return None;
     }
     fs::workspace_relative(root, path)
+}
+
+/// True iff the write request carries a world-grain fingerprint premise
+/// (`if_root` or a root-scoped entry in `guards[]`).
+fn has_world_guard(if_root: Option<&Root>, premises: &[crate::guard::Premise]) -> bool {
+    if_root.is_some() || premises.iter().any(|p| p.scope.is_none())
+}
+
+/// True iff `rel` walks strictly through regular directories under `canonical`
+/// to a regular file (no `..`, no leading root, no symlink component).
+fn regular_file_without_symlinks(canonical: &FsPath, rel: &FsPath) -> bool {
+    let mut cursor = canonical.to_path_buf();
+    let mut components = rel.components().peekable();
+    if components.peek().is_none() {
+        return false;
+    }
+    while let Some(comp) = components.next() {
+        let std::path::Component::Normal(seg) = comp else {
+            return false;
+        };
+        cursor.push(seg);
+        let Ok(meta) = std::fs::symlink_metadata(&cursor) else {
+            return false;
+        };
+        let is_last = components.peek().is_none();
+        if is_last {
+            if !meta.file_type().is_file() {
+                return false;
+            }
+        } else if !meta.file_type().is_dir() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Before checking a world-grain fingerprint guard under the write lock,
+/// compare each target's live on-disk leaf digest against the resident memo
+/// and absorb any unabsorbed outside edit or removal on that target.
+///
+/// Prevents a world-only `if_root` write from overwriting an outside edit on
+/// its own target that the feed has not absorbed yet (for example after a
+/// disk-served named read left the memo head unchanged).
+fn absorb_world_guard_targets(
+    root: &fs::WorkspaceRoot,
+    door: &WriteCacheHandle<'_>,
+    targets: &[(&Path, Option<&[u8]>)],
+) -> Result<(), Box<ErrorBody>> {
+    let mut cache = door.cache.lock().unwrap_or_else(PoisonError::into_inner);
+    if cache.overlay_scope().is_err() {
+        return Ok(());
+    }
+    for (path, live_bytes) in targets {
+        let rel = FsPath::new(&path.0);
+        let live_digest = match live_bytes {
+            Some(bytes) if regular_file_without_symlinks(&root.0, rel) => {
+                Some(model::leaf_digest(bytes))
+            }
+            _ => None,
+        };
+        let recorded = cache.leaf_digest(rel);
+        if live_digest != recorded {
+            match live_digest {
+                Some(digest) => {
+                    let _ = cache.absorb_leaf(rel, digest).map_err(|e| io_to_wire(&e))?;
+                }
+                None if recorded.is_some() => {
+                    let _ = cache.absorb_remove(rel).map_err(|e| io_to_wire(&e))?;
+                }
+                None => {}
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The §5.1 world guard, shared by `create`/`remove`: refuse `root_mismatch` if

@@ -2036,13 +2036,6 @@ containment law):**
   and a native caller owns its separators. Hygiene is plan-door composition law
   only.
 
-**Frontmatter-properties plane on the composed `read`:**
-
-- The composed-read reply gains a `props` plane: the document's top-level
-  frontmatter key facts, at the same document read as the rest of the body —
-  one row per key, document order, first occurrence wins (the model's flat
-  parse is the keys authority; the v2 toc `keys` echo serves the same order).
-
 **Named-document read freshness and fingerprint law (`read`, `toc`, `cat`, `extract`):**
 
 - `file_rev`, `node_rev`, `sec_rev`, `prop_rev`, and section `fp1.…` tokens
@@ -2053,21 +2046,36 @@ containment law):**
   (from the workspace memo or its lock-free mirror, falling back to the
   resident generation's fold). Sampling the head before reading the bytes
   forbids serving an older body under a newer root, so a world-guarded
-  `splice` carrying that token can never overwrite a concurrent write.
+  `splice` carrying that token cannot overwrite a concurrent door write.
+- At commit under the write lock, a world-guarded write (`if_fingerprint` /
+  `if_root` or a root-scoped `guards[]` entry) also compares each target
+  record's live on-disk leaf digest against the resident memo and absorbs any
+  unabsorbed outside edit on that target before checking the world guard, so
+  an unabsorbed outside edit on the target record refuses
+  `fingerprint_mismatch` instead of being overwritten. Unabsorbed outside
+  edits on unrelated records stay outside the world guard until the feed
+  absorbs them (§7.1).
 - After a write-door commit (`splice`, `create`, `remove`), the chain head
   already reflects the commit, so `fingerprint` equals `fingerprint_after` and
   a subsequent world-guarded `splice` commits. After an outside edit on disk
   that the daemon has not yet absorbed into its memo, the chain head may
   predate the served bytes: node-level guards (`if_node_rev`) and file-scoped
   guards (`scope` + `fingerprint {scope}`) match the served bytes, while a
-  world-level `if_fingerprint` may refuse `fingerprint_mismatch` once the
-  daemon absorbs the outside edit (cured by re-reading).
+  world-level `if_fingerprint` refuses `fingerprint_mismatch` on that target
+  (absorbing the edit so a re-read stamps the new head).
 - Claim-link decorations on `read` evaluate the served document's own
   `meridian-lock` pins (including self-pins and newly created hash-domain
   pages) against live target bytes on disk, falling through to the full
   currency pass only when `meridian/domain.md` changed, legacy
   `mdfs_config.yaml` is present, the workspace is cold/vanished, or an ambient
   pin target is unresolved, removed, non-UTF-8, symlinked, or changed aliases.
+
+**Frontmatter-properties plane on the composed `read`:**
+
+- The composed-read reply gains a `props` plane: the document's top-level
+  frontmatter key facts, at the same document read as the rest of the body —
+  one row per key, document order, first occurrence wins (the model's flat
+  parse is the keys authority; the v2 toc `keys` echo serves the same order).
 - Row shape `{key, value, span, prop_rev}`:
   - `key` — the top-level key, the string the §2.1 `fm_key` form addresses;
     the read→set loop closes off this row.
