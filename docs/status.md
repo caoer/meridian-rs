@@ -1196,11 +1196,10 @@ reason on stderr (`MRD_CHECK_TIMEOUT_SECS=0` disables the bound when
 requested). The unscoped commit fence (`mrd check --commit-gate` with no `--
 PATH…`) stays whole-commit and is not bounded by this fast path.
 On the anchoring plane, `HEAD:<path>` (`git ls-tree -r -z HEAD -- <paths>` when
-small), the path's own history across anchoring refs (`git log --all` minus
-annex refs, `--raw --no-abbrev -z -- <paths>`), and live-file blob hashing
-(`git hash-object` / unchanged index oids) settle committed and
-staged-at-live-file blobs before a whole-repository `rev-list --objects` is
-ever asked.
+small) and live-file blob hashing (`git hash-object` / unchanged index oids)
+settle committed and staged-at-live-file blobs before any history is asked. A
+blob its live file still hashes to is `pending-anchor`, not `anchored`, also
+where an older commit holds it: neither is a finding, and nothing was asked.
 
 **One-at-a-time slot and session-lifetime guard.** `mrd check` takes a
 non-blocking exclusive `flock` before doing corpus or git work, so two checks
@@ -1381,13 +1380,19 @@ Debt never enters the findings verdict and never refuses a write; zero renders
   branch `refs/remotes/origin/HEAD` names, else the one checked out.
   `<git common dir>/meridian/reach-v2.bin` holds one or more of its commits and
   the sorted ids of every object they reach. It is good while the anchoring refs
-  still reach those commits, whichever other branches come and go; otherwise (a
-  rewritten base) it is built anew. A blob it holds is answered from it, and no
+  still reach those commits, whichever other branches come and go; otherwise, and
+  where the base no longer reaches them (a rewritten base, another branch checked
+  out), it is built anew. A blob it holds is answered from it, and no
   history is walked.
 - **The other refs are walked only for a blob the cache does not hold**, once
   for all such blobs of a check: `git rev-list --objects <refs> ^<cached
   commits>`, which also covers the base's newest commits. This part is never
   written.
+- **Before a cache that has to be built, or to move by more than 1,000 commits,
+  the asked pages' own history**: one
+  `git log --all --raw -- <pages>` over the anchoring refs, stopped after 5 s.
+  A blob it names is reached; what it names before the stop counts. Above 64
+  pages it is not asked.
 - **The cache moves forward in pieces.** Such a question finds the base 250
   commits or more past the cache, or no cache: the base's history from there is
   walked first, oldest commits first, 250 commits a piece, four pieces beside
