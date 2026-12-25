@@ -4,14 +4,17 @@
 //! The anchoring tips are every ref except git-annex's. The set they reach is
 //! cached per repository at `<git common dir>/meridian/reach-v1.bin`: same tips
 //! → read as is; every old tip still reached → extend with the objects the new
-//! tips add; otherwise → rebuild. One process updates at a time under an
-//! exclusive lock beside the cache; an unusable cache costs speed, never the
-//! answer.
+//! tips add; otherwise → rebuild. A long walk goes in pieces, oldest commits
+//! first, and leaves the cache at the last piece written: a process stopped
+//! part-way costs the next one only what was not written yet. One process
+//! updates at a time under an exclusive lock beside the cache; an unusable
+//! cache costs speed, never the answer.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::{Duration, Instant};
 
 use crate::{GitFail, ReachableSet, Repo, is_oid};
 
@@ -27,6 +30,19 @@ pub(crate) const ANNEX_REFS: [&str; 5] = [
 
 /// The cache file's first line; a file that does not start with it is absent.
 const MAGIC: &str = "meridian-reach v1";
+
+/// How a long walk is cut: the commits in one piece, and the least time between
+/// two writes of the cache.
+#[derive(Clone, Copy)]
+struct Pieces {
+    commits: usize,
+    write_every: Duration,
+}
+
+const PIECES: Pieces = Pieces {
+    commits: 5000,
+    write_every: Duration::from_secs(10),
+};
 
 /// One object id as raw bytes: SHA-1 left-aligned and zero-padded, so SHA-1 and
 /// SHA-256 repositories share one fixed-size, sortable type.
@@ -64,6 +80,10 @@ impl Repo {
     /// The reachable set from the anchoring tips, through the per-repository
     /// cache. See the module docs.
     pub(crate) fn reachable_cached(&self) -> Result<ReachableSet, GitFail> {
+        self.reachable_in(PIECES)
+    }
+
+    fn reachable_in(&self, pieces: Pieces) -> Result<ReachableSet, GitFail> {
         let tips = self.anchoring_tips()?;
         if tips.is_empty() {
             return Ok(ReachableSet::default());
@@ -82,19 +102,57 @@ impl Repo {
             .filter(|f| f.lock().is_ok());
         let path = dir.join("reach-v1.bin");
         let cached = read_cache(&path).ok().flatten();
-        let oids = match cached {
+        let (mut done, mut oids) = match cached {
             Some(c) if c.tips == tips => return Ok(ReachableSet { oids: c.oids }),
-            Some(c) if self.covers(&tips, &c.tips) => {
-                let mut oids = c.oids;
-                oids.extend(self.walk_all(&tips, &c.tips)?);
-                oids
-            }
-            _ => self.walk_all(&tips, &[])?,
+            Some(c) if self.covers(&tips, &c.tips) => (c.tips, c.oids),
+            _ => (Vec::new(), Vec::new()),
         };
+        // `oids` is what `done` reaches, so the cache is whole after any piece
+        // and the next caller extends it. A failed write leaves the old file or
+        // none; the answer stands either way.
+        let mut written = Instant::now();
+        for stop in self.stops(&tips, &done, pieces.commits)? {
+            oids.extend(self.walk_all(std::slice::from_ref(&stop), &done)?);
+            done.push(stop);
+            if written.elapsed() >= pieces.write_every {
+                oids = ReachableSet::from_unsorted(oids).oids;
+                let _ = write_cache(&dir, &path, &done, &oids);
+                written = Instant::now();
+            }
+        }
+        oids.extend(self.walk_all(&tips, &done)?);
         let set = ReachableSet::from_unsorted(oids);
-        // A failed write leaves the old file or none; the answer stands either way.
         let _ = write_cache(&dir, &path, &tips, &set.oids);
         Ok(set)
+    }
+
+    /// The commits a walk from `done` to `tips` is cut at, oldest first: one in
+    /// every `commits` of those `done` does not reach. None for a short walk.
+    fn stops(
+        &self,
+        tips: &[String],
+        done: &[String],
+        commits: usize,
+    ) -> Result<Vec<String>, GitFail> {
+        const WHAT: &str = "rev-list --reverse";
+        let mut cmd = self.command();
+        cmd.args(["rev-list", "--topo-order", "--reverse", "--stdin"]);
+        let stdout = self.run_with_stdin(cmd, WHAT, revs(tips, done).into_bytes())?;
+        String::from_utf8_lossy(&stdout)
+            .lines()
+            .skip(commits - 1)
+            .step_by(commits)
+            .map(|line| {
+                if is_oid(line) {
+                    Ok(line.to_ascii_lowercase())
+                } else {
+                    Err(GitFail::Unexpected {
+                        what: WHAT.to_owned(),
+                        detail: format!("line is not an object id: {line:?}"),
+                    })
+                }
+            })
+            .collect()
     }
 
     /// The anchoring tips: `git rev-parse --all` minus [`ANNEX_REFS`], sorted
@@ -193,16 +251,7 @@ impl Repo {
                 program: self.program.clone(),
                 source,
             })?;
-        let mut revs = String::new();
-        for tip in include {
-            revs.push_str(tip);
-            revs.push('\n');
-        }
-        for tip in exclude {
-            revs.push('^');
-            revs.push_str(tip);
-            revs.push('\n');
-        }
+        let revs = revs(include, exclude);
         let mut pipe = child
             .stdin
             .take()
@@ -265,6 +314,21 @@ impl Repo {
         }
         Ok(empty)
     }
+}
+
+/// The `--stdin` lines that ask git for `include` without what `exclude` reaches.
+fn revs(include: &[String], exclude: &[String]) -> String {
+    let mut lines = String::new();
+    for tip in include {
+        lines.push_str(tip);
+        lines.push('\n');
+    }
+    for tip in exclude {
+        lines.push('^');
+        lines.push_str(tip);
+        lines.push('\n');
+    }
+    lines
 }
 
 /// How a [`read_oids`] pass ended.
@@ -380,4 +444,113 @@ fn write_cache(dir: &Path, path: &Path, tips: &[String], oids: &[Oid]) -> io::Re
         let _ = fs::remove_file(&tmp);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+
+    use super::*;
+
+    const EACH_COMMIT: Pieces = Pieces {
+        commits: 1,
+        write_every: Duration::ZERO,
+    };
+
+    fn git(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .output()
+            .expect("git");
+        assert!(out.status.success(), "{args:?}: {out:?}");
+    }
+
+    /// Seven commits: two merged branches, and a commit on a branch of its own.
+    fn history() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let at = dir.path();
+        git(at, &["init", "-q", "-b", "main"]);
+        let commit = |name: &str| {
+            fs::write(at.join(name), name).expect("write");
+            git(at, &["add", "-A"]);
+            git(at, &["commit", "-q", "-m", name]);
+        };
+        commit("a");
+        commit("b");
+        git(at, &["switch", "-q", "-c", "side"]);
+        commit("c");
+        git(at, &["switch", "-q", "main"]);
+        commit("d");
+        git(at, &["merge", "-q", "-m", "merge", "side"]);
+        commit("e");
+        git(at, &["switch", "-q", "-c", "alone", "HEAD~2"]);
+        commit("f");
+        dir
+    }
+
+    #[test]
+    fn a_walk_in_pieces_reaches_what_one_walk_reaches() {
+        let dir = history();
+        let repo = Repo::at(dir.path());
+        let tips = repo.anchoring_tips().expect("tips");
+        let whole = ReachableSet::from_unsorted(repo.walk_all(&tips, &[]).expect("walk"));
+
+        assert_eq!(repo.reachable_in(EACH_COMMIT).expect("set"), whole);
+        let cache = read_cache(&dir.path().join(".git/meridian/reach-v1.bin"))
+            .expect("read")
+            .expect("a cache");
+        assert_eq!((cache.tips, cache.oids), (tips, whole.oids));
+    }
+
+    /// A process stopped in the middle of the first build leaves the pieces it
+    /// wrote, and the next one asks git for the rest alone.
+    #[cfg(unix)]
+    #[test]
+    fn a_stopped_build_is_continued_not_started_over() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = history();
+        let tools = tempfile::tempdir().expect("tempdir");
+        let log = tools.path().join("asked");
+        // A git that fails from its fourth object walk on, while `stop` exists.
+        let stop = tools.path().join("stop");
+        let fake = tools.path().join("git");
+        fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\ncase \"$*\" in *--objects*) ;; *) exec git \"$@\";; esac\n\
+                 echo walk >> '{log}'\n\
+                 [ -e '{stop}' ] && [ $(wc -l < '{log}') -ge 4 ] && exit 1\n\
+                 exec git \"$@\"\n",
+                log = log.display(),
+                stop = stop.display(),
+            ),
+        )
+        .expect("fake git");
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).expect("chmod");
+        fs::write(&stop, "").expect("stop");
+
+        let repo = Repo::at_with_program(dir.path(), &fake);
+        repo.reachable_in(EACH_COMMIT).expect_err("stopped");
+        let path = dir.path().join(".git/meridian/reach-v1.bin");
+        let left = read_cache(&path).expect("read").expect("a cache");
+        assert_eq!(left.tips.len(), 3, "the three pieces it finished");
+
+        fs::remove_file(&stop).expect("rm stop");
+        fs::remove_file(&log).expect("rm log");
+        let set = repo.reachable_in(EACH_COMMIT).expect("set");
+        // One walk to see that the cache still holds, four commits, the tips.
+        let walks = fs::read_to_string(&log).expect("log").lines().count();
+        assert_eq!(walks, 6, "the three written pieces are not walked again");
+        let tips = repo.anchoring_tips().expect("tips");
+        assert_eq!(
+            set,
+            ReachableSet::from_unsorted(repo.walk_all(&tips, &[]).expect("walk"))
+        );
+    }
 }
