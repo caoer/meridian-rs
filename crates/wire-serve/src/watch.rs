@@ -75,6 +75,12 @@ pub struct WatchState {
     unread: Vec<fs::domain::Scope>,
     /// Re-scopes so far ([`WatchState::rescopes`]).
     rescopes: u64,
+    /// Validated silent-catchup credit `(from, to)` recorded when an
+    /// out-of-order staged prefix committed behind chained internal writes
+    /// (`from -> ... -> to` already emitted onto the ring before the staged
+    /// external frame was appended). Extended in place by subsequent chained
+    /// internal commits and cleared on any baseline advance or unchained commit.
+    silent_credit: Option<(Root, Root)>,
 }
 
 impl WatchState {
@@ -89,6 +95,7 @@ impl WatchState {
             scope,
             unread,
             rescopes: _,
+            silent_credit,
         } = self;
         let spine = unread
             .capacity()
@@ -103,6 +110,9 @@ impl WatchState {
                 let fs::domain::Scope { config: _, domain } = scope;
                 domain.heap_bytes()
             }))
+            .saturating_add(silent_credit.as_ref().map_or(0, |(from, to)| {
+                from.0.capacity().saturating_add(to.0.capacity())
+            }))
     }
 
     /// An unprimed watcher for `root`: the first reconcile adopts the world as
@@ -115,6 +125,7 @@ impl WatchState {
             scope: None,
             unread: Vec::new(),
             rescopes: 0,
+            silent_credit: None,
         }
     }
 
@@ -130,7 +141,54 @@ impl WatchState {
             scope: None,
             unread: Vec::new(),
             rescopes: 0,
+            silent_credit: None,
         }
+    }
+
+    /// Is the transition `from -> to` already told by internal frames — either
+    /// directly chained to the current ring tip, or covered by a validated
+    /// silent-catchup credit?
+    #[must_use]
+    fn is_silent(&self, ring: &RootRing, from: &Root, to: &Root) -> bool {
+        ring.chains(from, to)
+            || self
+                .silent_credit
+                .as_ref()
+                .is_some_and(|(c_from, c_to)| c_from == from && c_to == to)
+    }
+
+    /// Is `from -> mid` silent given the ring currently stands at `memo_root`
+    /// (either `mid == memo_root`, or internal writes chained
+    /// `mid -> ... -> memo_root` while staging ran unlocked)?
+    #[must_use]
+    fn is_silent_prefix(&self, ring: &RootRing, from: &Root, mid: &Root, memo_root: &Root) -> bool {
+        if mid == memo_root {
+            return self.is_silent(ring, from, mid);
+        }
+        ring.chains_through(from, mid, memo_root)
+            || self.silent_credit.as_ref().is_some_and(|(c_from, c_to)| {
+                c_from == from
+                    && (c_to == mid || (c_to == memo_root && ring.chains(mid, memo_root)))
+            })
+    }
+
+    /// Advance or clear the silent-catchup credit when an internal write door
+    /// commits a frame (`root_before -> root_after`) onto the ring.
+    pub fn note_internal_commit(&mut self, root_before: &Root, root_after: &Root) {
+        if let Some((from, tip)) = &mut self.silent_credit {
+            if tip == root_before && from != root_after {
+                *tip = root_after.clone();
+            } else {
+                self.silent_credit = None;
+            }
+        }
+    }
+
+    /// Clear any pending silent-catchup credit (e.g., once the observed memo
+    /// matches `watch.root` again after an external revert, or diverges onto an
+    /// unchained external root).
+    pub fn clear_silent_credit(&mut self) {
+        self.silent_credit = None;
     }
 
     /// Does the baseline stand on `root` taken under `scope`? A config can
@@ -175,19 +233,6 @@ impl WatchState {
                 self.unread.push(before);
             }
         }
-    }
-
-    /// The config behind added paths that an earlier re-scope admitted.
-    fn admitting_config(&self, now: &fs::domain::Scope) -> Option<&'static str> {
-        now.config
-            .or_else(|| self.unread.iter().rev().find_map(|scope| scope.config))
-    }
-
-    /// Does an earlier re-scope, not a birth, explain that `path` was added?
-    fn admitted(&self, path: &str) -> bool {
-        self.unread
-            .iter()
-            .any(|scope| !scope.domain.contains(std::path::Path::new(path)))
     }
 
     /// The baseline root this watcher last rebased on (`None`: unprimed).
@@ -270,13 +315,14 @@ pub fn reconcile(
         Some(r) if *r == disk_root => {
             watch.scope = Some(scope);
             watch.unread = Vec::new();
+            watch.silent_credit = None;
             Ok(None)
         }
         // Internal commits moved the world — every step already emitted; sync
         // silent. The scope refreshes with the baseline: a face write that
         // re-scoped the domain must not be re-claimed as a cause by the NEXT
         // external batch.
-        Some(r) if ring.chains(r, &disk_root) => {
+        Some(r) if watch.is_silent(ring, r, &disk_root) => {
             let prepared = watch
                 .watcher
                 .prepare_snapshot(files)
@@ -285,6 +331,7 @@ pub fn reconcile(
             watch.root = Some(disk_root);
             watch.scope = Some(scope);
             watch.unread = Vec::new();
+            watch.silent_credit = None;
             drop(retired);
             Ok(None)
         }
@@ -318,6 +365,7 @@ pub fn reconcile(
             watch.root = Some(disk_root);
             watch.scope = Some(scope);
             watch.unread = Vec::new();
+            watch.silent_credit = None;
             ring.advance(frame.clone());
             drop(retired);
             Ok(Some(frame))
@@ -369,6 +417,7 @@ pub fn reconcile_delta(
     };
     if watch_root == seen.root {
         watch.take_scope(&seen.scope);
+        watch.silent_credit = None;
         return Ok(None);
     }
     let diff = watch
@@ -413,6 +462,7 @@ pub fn reconcile_moved(
     };
     if watch_root == *disk_root {
         watch.take_scope(scope);
+        watch.silent_credit = None;
         return Ok(None);
     }
     let diff = watch
@@ -431,6 +481,339 @@ pub fn reconcile_moved(
     )
 }
 
+/// Outcome of [`reconcile_delta_bounded`]: either the reconcile completed
+/// within the caller's mover and byte budget (emitting `Some(frame)` or syncing
+/// silently), or it exceeded the budget and was deferred so the caller can
+/// release `.meridian/write.lock` immediately and let the detector handle the
+/// bulk change off the write lock.
+#[derive(Debug)]
+pub enum BoundedReconcile {
+    Applied(Option<Box<DeltaFrame>>),
+    Deferred,
+}
+
+/// [`reconcile_delta`] bounded by `max_movers` and `max_bytes`: intended for
+/// write-door settle (`WorkspaceRing::settle`) and small inline race fallbacks
+/// under `.meridian/write.lock`.
+///
+/// If the diff contains more than `max_movers` paths, or the verified disk
+/// bytes read for added/changed movers exceed `max_bytes`, returns
+/// `Ok(BoundedReconcile::Deferred)` without touching `RawStore`, classification,
+/// or reaction hooks, leaving the baseline intact for the detector.
+///
+/// # Errors
+/// As [`reconcile_delta`].
+///
+/// # Panics
+/// As [`reconcile_delta`].
+pub fn reconcile_delta_bounded(
+    ws_root: &fs::WorkspaceRoot,
+    ring: &mut RootRing,
+    watch: &mut WatchState,
+    seen: &Observation,
+    max_movers: usize,
+    max_bytes: usize,
+) -> Result<BoundedReconcile, Box<ErrorBody>> {
+    let Some(watch_root) = watch.root.clone() else {
+        return reconcile(ws_root, ring, watch)
+            .map(|frame| BoundedReconcile::Applied(frame.map(Box::new)));
+    };
+    if watch_root == seen.root {
+        watch.take_scope(&seen.scope);
+        watch.silent_credit = None;
+        return Ok(BoundedReconcile::Applied(None));
+    }
+    if !watch.is_silent(ring, &watch_root, &seen.root) {
+        watch.silent_credit = None;
+    }
+    let diff = watch
+        .watcher
+        .diff_leaves(&seen.leaves)
+        .expect("primed: watch.root is Some");
+    let movers = diff.added.len() + diff.changed.len() + diff.removed.len();
+    if movers > max_movers {
+        return Ok(BoundedReconcile::Deferred);
+    }
+    reconcile_diff_inner(
+        ws_root,
+        ring,
+        watch,
+        watch_root,
+        &diff,
+        &|path| seen.leaves.get(path).copied(),
+        &seen.scope,
+        &seen.root,
+        Some(max_bytes),
+    )
+}
+
+/// Snapshot taken under a brief `ring.state` lock (zero disk I/O) for
+/// [`stage_reconcile_unlocked`].
+#[derive(Debug)]
+pub struct StagePlan {
+    watch_root: Root,
+    watch_scope: Option<fs::domain::Scope>,
+    watch_unread: Vec<fs::domain::Scope>,
+    watch_rescopes: u64,
+    silent: bool,
+    diff: fs::LeafDiff,
+    baseline_handles: fs::PreparedBaseline,
+    retention: Option<std::sync::Arc<dyn model::bytes::ByteRetention>>,
+    disk_root: Root,
+    scope: fs::domain::Scope,
+}
+
+/// Pre-classified external frame payload prepared unlocked in
+/// [`stage_reconcile_unlocked`], awaiting only `seq` allocation under the write
+/// flock in [`commit_staged_reconcile`].
+#[derive(Debug)]
+struct StagedPayload {
+    files: Vec<DeltaFile>,
+    rescope: Option<Rescope>,
+    overflow: Option<Overflow>,
+    effects: Vec<wire::EffectEnvelope>,
+}
+
+/// Complete reconcile work staged completely OFF `.meridian/write.lock` and
+/// `ring.state`: verified disk reads, `RawStore` retention writes, wire
+/// classification, and reaction hook evaluation are all finished. Committing
+/// under the flock is an O(movers) in-memory map update.
+#[derive(Debug)]
+pub struct StagedReconcile {
+    watch_root: Root,
+    watch_scope: Option<fs::domain::Scope>,
+    watch_unread: Vec<fs::domain::Scope>,
+    watch_rescopes: u64,
+    disk_root: Root,
+    scope: fs::domain::Scope,
+    silent: bool,
+    removed: Vec<String>,
+    prepared: fs::PreparedBaseline,
+    payload: Option<StagedPayload>,
+}
+
+impl StagedReconcile {
+    /// The observation root this staged reconcile advances to.
+    #[must_use]
+    pub fn disk_root(&self) -> &Root {
+        &self.disk_root
+    }
+
+    /// The observation scope this staged reconcile advances to.
+    #[must_use]
+    pub fn scope(&self) -> &fs::domain::Scope {
+        &self.scope
+    }
+}
+
+/// Result of [`commit_staged_reconcile`] under `.meridian/write.lock` + `ring.state`.
+#[derive(Debug)]
+pub enum CommitStaged {
+    /// Watch state matched the staged baseline; committed in O(movers).
+    /// Drop `retired` AFTER releasing `ring.state` and `.meridian/write.lock`.
+    Committed {
+        frame: Option<Box<DeltaFrame>>,
+        retired: fs::PreparedBaseline,
+    },
+    /// Watch state or ring chain moved while staging unlocked; nothing committed.
+    /// Returned so the caller drops `StagedReconcile` (and any retained
+    /// `RawStore` handles) AFTER releasing `ring.state` and `.meridian/write.lock`.
+    Raced(Box<StagedReconcile>),
+}
+
+/// Step 1 of unlocked reconcile staging (under a brief `ring.state` lock, zero
+/// disk I/O): diff the baseline against `seen` and clone only the lightweight
+/// baseline entry handles needed for changed/removed members. Returns `None` if
+/// unprimed or already at `seen.root`.
+#[must_use]
+pub fn plan_reconcile_stage(
+    ring: &RootRing,
+    watch: &WatchState,
+    seen: &Observation,
+) -> Option<StagePlan> {
+    let watch_root = watch.root.clone()?;
+    if watch_root == seen.root {
+        return None;
+    }
+    let diff = watch.watcher.diff_leaves(&seen.leaves)?;
+    let silent = watch.is_silent(ring, &watch_root, &seen.root);
+    let baseline_handles = if silent {
+        fs::PreparedBaseline::default()
+    } else {
+        watch.watcher.clone_entries(
+            diff.changed
+                .iter()
+                .chain(diff.removed.iter())
+                .map(String::as_str),
+        )
+    };
+    Some(StagePlan {
+        watch_root,
+        watch_scope: watch.scope.clone(),
+        watch_unread: watch.unread.clone(),
+        watch_rescopes: watch.rescopes,
+        silent,
+        diff,
+        baseline_handles,
+        retention: watch.watcher.retention().cloned(),
+        disk_root: seen.root.clone(),
+        scope: seen.scope.clone(),
+    })
+}
+
+/// Step 2 of unlocked reconcile staging (NO `.meridian/write.lock`, NO
+/// `ring.state`, NO `DomainCache` lock): perform all verified disk reads,
+/// baseline byte pins, `RawStore` retention writes, wire classification, and
+/// batched armed reaction hook evaluation.
+///
+/// Returns `Ok(None)` on a mid-cycle disk race (a mover's re-read disagreed
+/// with its leaf digest or vanished).
+///
+/// # Errors
+/// A mover read, baseline pin, or retention write fails.
+///
+/// # Panics
+/// If a changed or removed path from `plan.diff` is absent from
+/// `plan.baseline_handles` — unreachable by construction when `plan` came from
+/// [`plan_reconcile_stage`].
+pub fn stage_reconcile_unlocked(
+    ws_root: &fs::WorkspaceRoot,
+    plan: StagePlan,
+    leaves: &std::collections::BTreeMap<String, [u8; 32]>,
+) -> Result<Option<StagedReconcile>, Box<ErrorBody>> {
+    let mut changes = fs::WatchChanges::default();
+    let mut upserts: Vec<(String, Vec<u8>)> =
+        Vec::with_capacity(plan.diff.added.len() + plan.diff.changed.len());
+    for path in &plan.diff.added {
+        let Some(bytes) = read_verified(ws_root, path, leaves.get(path).copied())? else {
+            return Ok(None);
+        };
+        if !plan.silent {
+            changes.added.push((path.clone(), bytes.clone()));
+        }
+        upserts.push((path.clone(), bytes));
+    }
+    for path in &plan.diff.changed {
+        let before = if plan.silent {
+            None
+        } else {
+            Some(
+                plan.baseline_handles
+                    .pin_bytes(path)
+                    .map_err(|error| backing_error(&error))?
+                    .expect("a changed path is a baseline entry")
+                    .bytes()
+                    .to_vec(),
+            )
+        };
+        let Some(after) = read_verified(ws_root, path, leaves.get(path).copied())? else {
+            return Ok(None);
+        };
+        if let Some(before) = before {
+            changes.modified.push((path.clone(), before, after.clone()));
+        }
+        upserts.push((path.clone(), after));
+    }
+    if !plan.silent {
+        for path in &plan.diff.removed {
+            let before = plan
+                .baseline_handles
+                .pin_bytes(path)
+                .map_err(|error| backing_error(&error))?
+                .expect("a removed path is a baseline entry")
+                .bytes()
+                .to_vec();
+            changes.removed.push((path.clone(), before));
+        }
+    }
+    let staging_watcher = plan.retention.map_or_else(
+        || fs::Watcher::new(ws_root.clone()),
+        |ret| fs::Watcher::with_retention(ws_root.clone(), ret),
+    );
+    let prepared = staging_watcher
+        .prepare_snapshot(upserts)
+        .map_err(|error| backing_error(&error))?;
+    let payload = if plan.silent {
+        None
+    } else {
+        let classified = classify_to_wire_scopes(
+            ws_root,
+            &changes,
+            plan.watch_scope.as_ref(),
+            &plan.watch_unread,
+            &plan.scope,
+        );
+        let effects = external_effects(ws_root, &changes);
+        Some(StagedPayload {
+            files: classified.files,
+            rescope: classified.rescope,
+            overflow: classified.overflow,
+            effects,
+        })
+    };
+    Ok(Some(StagedReconcile {
+        watch_root: plan.watch_root,
+        watch_scope: plan.watch_scope,
+        watch_unread: plan.watch_unread,
+        watch_rescopes: plan.watch_rescopes,
+        disk_root: plan.disk_root,
+        scope: plan.scope,
+        silent: plan.silent,
+        removed: plan.diff.removed,
+        prepared,
+        payload,
+    }))
+}
+
+/// Step 3 of unlocked reconcile staging (under `.meridian/write.lock` and
+/// `ring.state`): verify the watch baseline did not move since
+/// [`plan_reconcile_stage`], then commit in O(movers) with zero disk I/O.
+#[must_use]
+pub fn commit_staged_reconcile(
+    ring: &mut RootRing,
+    watch: &mut WatchState,
+    staged: StagedReconcile,
+    memo_root: &Root,
+) -> CommitStaged {
+    let chained_tail = staged.disk_root != *memo_root && ring.chains(&staged.disk_root, memo_root);
+    if watch.root.as_ref() != Some(&staged.watch_root)
+        || watch.scope != staged.watch_scope
+        || watch.unread != staged.watch_unread
+        || watch.rescopes != staged.watch_rescopes
+        || (staged.disk_root != *memo_root && !chained_tail)
+        || watch.is_silent_prefix(ring, &staged.watch_root, &staged.disk_root, memo_root)
+            != staged.silent
+    {
+        return CommitStaged::Raced(Box::new(staged));
+    }
+    let frame = staged.payload.map(|payload| {
+        let mut frame = crate::write::assemble_delta(
+            ring.allocate_seq(),
+            staged.watch_root,
+            staged.disk_root.clone(),
+            None, // §7.1: actor ABSENT — never invented
+            None, // §7.1: now ABSENT — never invented
+            payload.files,
+        );
+        frame.rescope = payload.rescope;
+        frame.overflow = payload.overflow;
+        frame.effects = payload.effects;
+        frame
+    });
+    let retired = watch.watcher.advance(staged.prepared, &staged.removed);
+    let next_credit = chained_tail.then(|| (staged.disk_root.clone(), memo_root.clone()));
+    watch.root = Some(staged.disk_root);
+    watch.take_scope(&staged.scope);
+    watch.silent_credit = next_credit;
+    if let Some(frame) = &frame {
+        ring.advance(frame.clone());
+    }
+    CommitStaged::Committed {
+        frame: frame.map(Box::new),
+        retired,
+    }
+}
+
 /// The step [`reconcile_delta`] and [`reconcile_moved`] share once the movers
 /// are known: `diff` against the baseline at `watch_root`, `leaf` the
 /// observed leaf of a path now, `scope` the one the observed root folds under.
@@ -445,15 +828,65 @@ fn reconcile_diff(
     scope: &fs::domain::Scope,
     disk_root: &Root,
 ) -> Result<Option<DeltaFrame>, Box<ErrorBody>> {
+    match reconcile_diff_inner(
+        ws_root, ring, watch, watch_root, diff, leaf, scope, disk_root, None,
+    )? {
+        BoundedReconcile::Applied(frame) => Ok(frame.map(|f| *f)),
+        BoundedReconcile::Deferred => unreachable!("unbounded reconcile never defers"),
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn reconcile_diff_inner(
+    ws_root: &fs::WorkspaceRoot,
+    ring: &mut RootRing,
+    watch: &mut WatchState,
+    watch_root: Root,
+    diff: &fs::LeafDiff,
+    leaf: &dyn Fn(&str) -> Option<[u8; 32]>,
+    scope: &fs::domain::Scope,
+    disk_root: &Root,
+    max_bytes: Option<usize>,
+) -> Result<BoundedReconcile, Box<ErrorBody>> {
     // An already-recorded commit needs only replacement bytes. Its before
     // bodies cannot affect the silent transition and need no admission or I/O.
-    let silent = ring.chains(&watch_root, disk_root);
+    let silent = watch.is_silent(ring, &watch_root, disk_root);
     let mut changes = fs::WatchChanges::default();
     let mut upserts: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut bytes_read: usize = 0;
+    // Pre-check byte budget against disk metadata and baseline entry lengths
+    // before reading any disk file or RawStore segment under `.meridian/write.lock`.
+    if let Some(cap) = max_bytes {
+        let mut planned_bytes: usize = 0;
+        for path in diff.added.iter().chain(diff.changed.iter()) {
+            if let Ok(meta) = std::fs::metadata(ws_root.0.join(path)) {
+                planned_bytes =
+                    planned_bytes.saturating_add(usize::try_from(meta.len()).unwrap_or(usize::MAX));
+                if planned_bytes > cap {
+                    return Ok(BoundedReconcile::Deferred);
+                }
+            }
+        }
+        if !silent {
+            for path in diff.changed.iter().chain(diff.removed.iter()) {
+                if let Some(len) = watch.watcher.entry_len(path) {
+                    planned_bytes =
+                        planned_bytes.saturating_add(usize::try_from(len).unwrap_or(usize::MAX));
+                    if planned_bytes > cap {
+                        return Ok(BoundedReconcile::Deferred);
+                    }
+                }
+            }
+        }
+    }
     for path in &diff.added {
         let Some(bytes) = read_verified(ws_root, path, leaf(path))? else {
-            return Ok(None);
+            return Ok(BoundedReconcile::Applied(None));
         };
+        bytes_read = bytes_read.saturating_add(bytes.len());
+        if max_bytes.is_some_and(|cap| bytes_read > cap) {
+            return Ok(BoundedReconcile::Deferred);
+        }
         if !silent {
             changes.added.push((path.clone(), bytes.clone()));
         }
@@ -463,19 +896,26 @@ fn reconcile_diff(
         let before = if silent {
             None
         } else {
-            Some(
-                watch
-                    .watcher
-                    .baseline_bytes(path)
-                    .map_err(|error| backing_error(&error))?
-                    .expect("a changed path is a baseline entry")
-                    .bytes()
-                    .to_vec(),
-            )
+            let bytes = watch
+                .watcher
+                .baseline_bytes(path)
+                .map_err(|error| backing_error(&error))?
+                .expect("a changed path is a baseline entry")
+                .bytes()
+                .to_vec();
+            bytes_read = bytes_read.saturating_add(bytes.len());
+            if max_bytes.is_some_and(|cap| bytes_read > cap) {
+                return Ok(BoundedReconcile::Deferred);
+            }
+            Some(bytes)
         };
         let Some(after) = read_verified(ws_root, path, leaf(path))? else {
-            return Ok(None);
+            return Ok(BoundedReconcile::Applied(None));
         };
+        bytes_read = bytes_read.saturating_add(after.len());
+        if max_bytes.is_some_and(|cap| bytes_read > cap) {
+            return Ok(BoundedReconcile::Deferred);
+        }
         if let Some(before) = before {
             changes.modified.push((path.clone(), before, after.clone()));
         }
@@ -490,6 +930,10 @@ fn reconcile_diff(
                 .expect("a removed path is a baseline entry")
                 .bytes()
                 .to_vec();
+            bytes_read = bytes_read.saturating_add(before.len());
+            if max_bytes.is_some_and(|cap| bytes_read > cap) {
+                return Ok(BoundedReconcile::Deferred);
+            }
             changes.removed.push((path.clone(), before));
         }
     }
@@ -503,8 +947,9 @@ fn reconcile_diff(
         let retired = watch.watcher.advance(prepared, &diff.removed);
         watch.root = Some(disk_root.clone());
         watch.take_scope(scope);
+        watch.silent_credit = None;
         drop(retired);
-        return Ok(None);
+        return Ok(BoundedReconcile::Applied(None));
     }
     let classified = classify_to_wire(ws_root, &changes, watch, scope);
     let mut frame = crate::write::assemble_delta(
@@ -521,9 +966,10 @@ fn reconcile_diff(
     let retired = watch.watcher.advance(prepared, &diff.removed);
     watch.root = Some(disk_root.clone());
     watch.take_scope(scope);
+    watch.silent_credit = None;
     ring.advance(frame.clone());
     drop(retired);
-    Ok(Some(frame))
+    Ok(BoundedReconcile::Applied(Some(Box::new(frame))))
 }
 
 /// Priming's unlocked half (merkle-spec §6.7, the watch plane): every
@@ -706,6 +1152,7 @@ pub fn prime(
     let retired = watch.watcher.replace(members);
     watch.root = Some(seen.root.clone());
     watch.scope = Some(seen.scope.clone());
+    watch.silent_credit = None;
     drop(retired);
     Ok(true)
 }
@@ -731,6 +1178,7 @@ pub fn sync_silent(
     };
     if *watch_root == seen.root {
         watch.take_scope(&seen.scope);
+        watch.silent_credit = None;
         return Ok(true);
     }
     let Some(diff) = watch.watcher.diff_leaves(&seen.leaves) else {
@@ -750,6 +1198,7 @@ pub fn sync_silent(
     let retired = watch.watcher.advance(prepared, &diff.removed);
     watch.root = Some(seen.root.clone());
     watch.take_scope(&seen.scope);
+    watch.silent_credit = None;
     drop(retired);
     Ok(true)
 }
@@ -852,21 +1301,23 @@ fn external_effects(
     ws_root: &fs::WorkspaceRoot,
     changes: &fs::WatchChanges,
 ) -> Vec<wire::EffectEnvelope> {
+    if changes.modified.is_empty() {
+        return Vec::new();
+    }
+    let mut batch = crate::armed_disk::ArmedBatch::new(ws_root);
+    if batch.never_armed() {
+        return Vec::new();
+    }
     let mut effects = Vec::new();
     for (path, before, after) in &changes.modified {
-        // `candidate_of_body`, not `doc_of`: a hook matches `paths:` globs
-        // against the document's path, which only this mint carries.
-        let (Some(b), Some(a)) = (doc_at(path, before), doc_at(path, after)) else {
-            continue;
-        };
-        // A reaction never fails the world: the edit already landed and the
-        // Delta must still be emitted. Faults ride the frame as `ArmedFault`
-        // findings.
-        effects.extend(crate::reaction::feed_landed_change(
-            ws_root,
-            b.document(),
-            a.document(),
-            &[],
+        // Resolve the armed law for `path` BEFORE parsing markdown so workspaces
+        // with no `Mode::Armed` hooks governing `path` skip all document parsing.
+        // A reaction never fails the world: faults ride the frame as `ArmedFault`.
+        effects.extend(crate::reaction::feed_landed_change_with_batch_bytes(
+            &mut batch,
+            path,
+            before,
+            after,
             policy::ChangeOp::Splice,
             None, // §7.1: no caller made this write — never invent one
         ));
@@ -889,10 +1340,20 @@ fn classify_to_wire(
     watch: &WatchState,
     scope: &fs::domain::Scope,
 ) -> Classified {
+    classify_to_wire_scopes(ws_root, changes, watch.scope.as_ref(), &watch.unread, scope)
+}
+
+fn classify_to_wire_scopes(
+    ws_root: &fs::WorkspaceRoot,
+    changes: &fs::WatchChanges,
+    watch_scope: Option<&fs::domain::Scope>,
+    watch_unread: &[fs::domain::Scope],
+    scope: &fs::domain::Scope,
+) -> Classified {
     /// Rows of one side of the change set, by reference.
     type Rows<'a> = Vec<&'a (String, Vec<u8>)>;
 
-    let cause = rescope_cause(watch.scope.as_ref(), scope);
+    let cause = rescope_cause(watch_scope, scope);
     // Disk truth splits the removed list (§ A.9): a path with anything still
     // at it on disk left the ATTESTED SET; only a path gone from disk was
     // deleted. Probed, never inferred — `symlink_metadata` so a symlink now
@@ -907,11 +1368,18 @@ fn classify_to_wire(
     let (entered, mut added): (Rows<'_>, Rows<'_>) =
         changes.added.iter().partition(|(path, _)| match &cause {
             Some(cause) => path != cause,
-            None => watch.admitted(path),
+            None => watch_unread
+                .iter()
+                .any(|prior| !prior.domain.contains(std::path::Path::new(path))),
         });
     let told_cause = cause.clone().or_else(|| {
         (!entered.is_empty())
-            .then(|| watch.admitting_config(scope).map(str::to_string))
+            .then(|| {
+                scope
+                    .config
+                    .or_else(|| watch_unread.iter().rev().find_map(|prior| prior.config))
+                    .map(str::to_string)
+            })
             .flatten()
     });
 
@@ -1056,17 +1524,6 @@ fn degraded_entry(path: &str, change: FileChange) -> DeltaFile {
         file_rev_after: None,
         nodes: vec![],
     }
-}
-
-/// Parse one domain file's bytes AT its path, through the production mint, or
-/// `None` for a non-UTF-8 member (§52: never lossy-decoded, never parsed).
-///
-/// The twin of [`doc_of`] for consumers that need the document's own path — a
-/// HOOK's `paths:` scope is matched against it, so a path-less document silently
-/// matches no rule at all.
-fn doc_at(path: &str, bytes: &[u8]) -> Option<model::CandidateDocument> {
-    let text = std::str::from_utf8(bytes).ok()?;
-    Some(model::candidate_of_body(path, text.to_string()))
 }
 
 /// Parse one domain file's bytes, or `None` for a non-UTF-8 member (§52:

@@ -973,4 +973,40 @@ mod tests {
             "no member that did not move was read — not the cold fill"
         );
     }
+
+    /// A caller that leaves while its request restores the checkpoint costs
+    /// nobody the checkpoint.
+    #[test]
+    fn a_caller_that_leaves_during_the_restore_leaves_the_checkpoint() {
+        let home = tempfile::tempdir().unwrap();
+        let (ws, cache_root) = workspace(home.path());
+        let ws = std::fs::canonicalize(&ws).unwrap();
+        let state = || StateStore::new(home.path().join("state.json"));
+        let reg = Registry::new(state(), cache_root.clone(), Vec::new());
+        reg.register(&ws);
+        reg.domain_cache(&ws)
+            .lock()
+            .unwrap()
+            .root(&fs::WorkspaceRoot(ws.clone()))
+            .unwrap();
+        reg.save_checkpoints();
+        drop(reg);
+        assert!(path(&cache_root, &ws).exists());
+
+        let restarted = Registry::new(state(), cache_root.clone(), Vec::new());
+        restarted.register(&ws);
+        {
+            let _watch = fs::caller::watch(|| Some(fs::caller::Gone::Left));
+            let _ = restarted.domain_cache_for_caller(&ws);
+        }
+        assert!(
+            path(&cache_root, &ws).exists(),
+            "a departure is no evidence against the rows"
+        );
+        let _ = restarted.domain_cache(&ws); // the next caller
+        assert!(
+            restarted.checkpoint_receipt(&ws).is_some(),
+            "the next caller still starts warm"
+        );
+    }
 }

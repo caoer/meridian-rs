@@ -740,6 +740,25 @@ impl<T> PlaneCache<T> {
         self.removed_prefixes.clear();
     }
 
+    /// Whether a snapshot is kept at the latest count and `same` holds for it.
+    /// The count then moves forward with the snapshot: a walk begun before
+    /// this answer may have read an older state, and can neither replace the
+    /// snapshot nor be joined.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn confirm(&mut self, same: impl FnOnce(&fs::domain::Domain, &T) -> bool) -> bool {
+        let Some(kept) = &mut self.kept else {
+            return false;
+        };
+        let stands = kept.epoch == self.epoch
+            && self.rescan_epoch <= kept.epoch
+            && same(&kept.domain, &kept.value);
+        if stands {
+            self.epoch += 1;
+            kept.epoch = self.epoch;
+        }
+        stands
+    }
+
     #[cfg(test)]
     fn kept_exact(&self, domain: &fs::domain::Domain) -> Option<Arc<T>> {
         self.kept
@@ -1599,7 +1618,7 @@ impl WorkspaceFeed {
     /// Off inotify no directory is unwatched.
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     #[allow(clippy::unused_self)]
-    pub(crate) const fn enter_unlisted(&self, _memo: &fs::DomainCache) {}
+    pub(crate) const fn enter_unlisted(&self, _memo: &mut fs::DomainCache) {}
 
     /// Whether any unwatched-directory look is queued for [`Self::enter_unlisted`].
     pub(crate) fn has_unwatched_looked(&self) -> bool {
@@ -1634,10 +1653,7 @@ impl WorkspaceFeed {
         budget: Option<Duration>,
     ) -> std::io::Result<std::sync::MutexGuard<'_, ()>> {
         let Some(budget) = budget else {
-            return Ok(self
-                .apply_gate
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner));
+            return fs::lock_memo_for_caller(&self.apply_gate);
         };
         let deadline = Instant::now() + budget;
         loop {
@@ -1652,9 +1668,22 @@ impl WorkspaceFeed {
                             format!("feed apply gate stayed held for the whole {budget:?} budget"),
                         ));
                     }
+                    fs::caller::check()?;
                     std::thread::sleep(Duration::from_millis(1).min(left));
                 }
             }
+        }
+    }
+
+    /// Non-blocking attempt to acquire `apply_gate`. Used by callers that
+    /// already hold `Mutex<DomainCache>` (such as `apply_pending`) so they
+    /// never invert the `apply_gate -> Mutex<DomainCache>` lock order and
+    /// never call `take()` while an unlocked apply holds uncommitted events.
+    pub(crate) fn try_lock_apply(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
+        match self.apply_gate.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
         }
     }
 
@@ -2137,7 +2166,10 @@ impl FeedState {
     /// departed prefix's are, and its entries enumerated as a new
     /// directory's. `false`: that does not cover it, and the caller collapses.
     fn rescan_directory(&mut self, rel: &Path, abs: &Path) -> bool {
-        if rel.as_os_str().is_empty() {
+        // The root, or a directory that holds the sentinels: the event a
+        // barrier waits for may be among the folded, and only a collapse
+        // answers that barrier before its deadline.
+        if Path::new(COOKIE_DIR).starts_with(rel) {
             return false;
         }
         if !hideable_prefix(rel) {
@@ -4615,6 +4647,43 @@ mod tests {
         );
     }
 
+    /// Merkle-spec §6.4 ladder: a rescan folded onto the cookie directory, or
+    /// onto `.meridian`, may have swallowed a waiting barrier's sentinel: the
+    /// barrier is answered by that rescan, never by its own deadline.
+    #[test]
+    fn a_rescan_folded_onto_the_cookie_directory_answers_a_waiting_barrier() {
+        for folded in [COOKIE_DIR, ".meridian"] {
+            let watched = tempfile::tempdir().unwrap();
+            let root = watched.path().canonicalize().unwrap();
+            // The sentinel lands outside the watched root, so its event never comes.
+            let elsewhere = tempfile::tempdir().unwrap();
+            let elsewhere = elsewhere.path().canonicalize().unwrap();
+            let feed = WorkspaceFeed::start(&root, fs::stable::FeedGen::default()).unwrap();
+            std::thread::scope(|scope| {
+                let waiting = scope.spawn(|| {
+                    let asked = Instant::now();
+                    let outcome = feed.cookie_barrier(&elsewhere, Duration::from_secs(10));
+                    (outcome, asked.elapsed())
+                });
+                while feed.cookie_written() == 0 && !waiting.is_finished() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let rescan = notify::Event::new(EventKind::Other)
+                    .set_flag(notify::event::Flag::Rescan)
+                    .add_path(root.join(folded));
+                feed.sync.handle_notify_event(&root, "none-", Ok(rescan));
+                let (outcome, waited) = waiting.join().unwrap();
+                eprintln!("rescan on {folded}: barrier waited {waited:?}");
+                assert_eq!(outcome, CookieOutcome::Unproven);
+            });
+            assert_eq!(
+                feed.rescan_record(),
+                vec![RescanCause::Overflow],
+                "{folded}: the rescan answers the barrier, not a CookieTimeout"
+            );
+        }
+    }
+
     /// Merkle-spec §6.4 ladder: a rescan that names a directory re-verifies
     /// that directory's members on every plane and leaves the rest trusted; a
     /// rescan of the root, one above it, and one whose events were dropped
@@ -5825,6 +5894,58 @@ mod tests {
                 ws.join("unwatched"),
                 std::fs::Permissions::from_mode(0o755),
             );
+        }
+    }
+
+    /// A watched directory renamed into one the watcher has not armed yet: the
+    /// arm of the new parent finds the same inode and takes its descriptor
+    /// over, and the rename's old name, read after it, must not drop it.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn inotify_directory_renamed_into_a_new_one_keeps_its_watch() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().canonicalize().unwrap().join("ws");
+        std::fs::create_dir_all(ws.join("a")).unwrap();
+        std::fs::write(ws.join("a/x.md"), "# X\n").unwrap();
+        let feed =
+            Arc::new(WorkspaceFeed::start(&ws, fs::stable::FeedGen::default()).expect("watcher"));
+
+        // Hold the watcher on a sighting while both changes happen.
+        let (sighted, resume) = feed.park_after_sightings();
+        let parked = {
+            let (feed, ws) = (Arc::clone(&feed), ws.clone());
+            std::thread::spawn(move || feed.cookie_barrier(&ws, Duration::from_secs(20)))
+        };
+        sighted.recv().unwrap();
+        std::fs::create_dir(ws.join("p")).unwrap();
+        // The create and the rename must come in separate reads (1,024 bytes
+        // each): the arm of `p` then finds `a` in it before the old name is
+        // read. In one read the old name goes first.
+        for n in 0..200 {
+            std::fs::write(ws.join(["f.txt", "g.txt"][n % 2]), "x").unwrap();
+        }
+        std::fs::rename(ws.join("a"), ws.join("p/a")).unwrap();
+        drop(resume);
+        drop(sighted);
+        parked.join().unwrap();
+        while feed.cookie_barrier(&ws, Duration::from_secs(5)) != CookieOutcome::Seen {
+            let _ = feed.take();
+        }
+        let _ = feed.take();
+
+        std::fs::write(ws.join("p/a/x.md"), "# X\n\nedited\n").unwrap();
+        assert_eq!(
+            feed.cookie_barrier(&ws, Duration::from_secs(5)),
+            CookieOutcome::Seen
+        );
+        match feed.take() {
+            Pending::Paths(paths) | Pending::Updates { paths, .. } => {
+                assert!(
+                    paths.iter().any(|p| p == Path::new("p/a/x.md")),
+                    "{paths:?}"
+                );
+            }
+            other => panic!("the edit under the renamed directory raised nothing: {other:?}"),
         }
     }
 

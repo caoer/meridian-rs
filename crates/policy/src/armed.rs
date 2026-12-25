@@ -1117,6 +1117,44 @@ impl ArmedArtifact {
 /// under [`ArmedArtifact::select_at`]), but a retired rule that later drifts or
 /// vanishes must not redden every caller's `mrd rules` exit — flip-off-and-forget
 /// is the retirement path (card off-ledger-row-not-inert, 2026-08-22).
+/// Per-row outcome of [`verify_row`]: `Off` (row does not fire), `Firing`, or `Red`.
+pub(crate) enum RowVerdict {
+    Off,
+    Firing,
+    Red(Box<RedRow>),
+}
+
+/// Verify a single attested row against `pages` (pinned rev and kind-admitted mode).
+pub(crate) fn verify_row(row: &ArmedRow, pages: &dyn PageSource) -> RowVerdict {
+    if !row.mode.fires() {
+        return RowVerdict::Off;
+    }
+    match pages.read(&row.page) {
+        Err(e) => RowVerdict::Red(Box::new(RedRow {
+            row: row.clone(),
+            why: Redness::Missing {
+                detail: e.to_string(),
+            },
+        })),
+        Ok(bytes) => {
+            let report_rev = page_rev(&bytes);
+            if report_rev != row.rev {
+                RowVerdict::Red(Box::new(RedRow {
+                    row: row.clone(),
+                    why: Redness::Drifted { report_rev },
+                }))
+            } else if let Some(why) = mode_outside_its_kind(row, &bytes) {
+                RowVerdict::Red(Box::new(RedRow {
+                    row: row.clone(),
+                    why,
+                }))
+            } else {
+                RowVerdict::Firing
+            }
+        }
+    }
+}
+
 fn verify_rows<'a>(
     rows: impl Iterator<Item = &'a ArmedRow>,
     pages: &dyn PageSource,
@@ -1124,32 +1162,10 @@ fn verify_rows<'a>(
     let mut firing = Vec::new();
     let mut red = Vec::new();
     for row in rows {
-        if !row.mode.fires() {
-            continue;
-        }
-        match pages.read(&row.page) {
-            Err(e) => red.push(RedRow {
-                row: row.clone(),
-                why: Redness::Missing {
-                    detail: e.to_string(),
-                },
-            }),
-            Ok(bytes) => {
-                let report_rev = page_rev(&bytes);
-                if report_rev != row.rev {
-                    red.push(RedRow {
-                        row: row.clone(),
-                        why: Redness::Drifted { report_rev },
-                    });
-                } else if let Some(why) = mode_outside_its_kind(row, &bytes) {
-                    red.push(RedRow {
-                        row: row.clone(),
-                        why,
-                    });
-                } else if row.mode.fires() {
-                    firing.push(row.clone());
-                }
-            }
+        match verify_row(row, pages) {
+            RowVerdict::Off => {}
+            RowVerdict::Firing => firing.push(row.clone()),
+            RowVerdict::Red(red_row) => red.push(*red_row),
         }
     }
     ArmedVerdict { firing, red }

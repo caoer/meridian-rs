@@ -6,7 +6,12 @@
 //! has ever been armed fails CLOSED rather than reading as "nothing armed".
 //! Output is the [`ArmedLaw`] the gate consumes at the write's own path.
 
-use crate::armed::{ARMED_RULES_PATH, ArmedRow, Mode, PageSource, RedRow, Redness, parse_artifact};
+use std::collections::BTreeMap;
+
+use crate::armed::{
+    ARMED_RULES_PATH, ArmRoot, ArmedArtifact, ArmedRow, Mode, PageSource, RedRow, Redness,
+    RowVerdict, parse_artifact, verify_row,
+};
 use crate::check_eval::CheckLimits;
 use crate::registration::{PageRef, RuleId, ScopeLayer, register_page};
 use crate::rule::{Rule, RuleLoadError, load_rule};
@@ -312,6 +317,191 @@ pub fn resolve_armed_law(
     }
 }
 
+/// Borrowed view of the armed law governing one path from an [`ArmedLawBatch`].
+///
+/// Carries the exact same rules and fault order as [`resolve_armed_law`]
+/// (whole-artifact fault, else red rows before unloadable rows) without cloning
+/// compiled [`Rule`]s per file.
+#[derive(Debug)]
+pub struct ResolvedLaw<'a> {
+    ever_armed: bool,
+    rules: Vec<&'a ArmedRule>,
+    faults: Vec<&'a ArmedFault>,
+}
+
+impl<'a> ResolvedLaw<'a> {
+    /// Whether the workspace has never been armed.
+    #[must_use]
+    pub fn never_armed(&self) -> bool {
+        !self.ever_armed
+    }
+
+    /// The loaded, drift-verified rules governing this path.
+    #[must_use]
+    pub fn rules(&self) -> &[&'a ArmedRule] {
+        &self.rules
+    }
+
+    /// Every fault, in the order [`resolve_armed_law`] produces: whole-artifact
+    /// first, then red rows, then unloadable rows.
+    #[must_use]
+    pub fn faults(&self) -> &[&'a ArmedFault] {
+        &self.faults
+    }
+}
+
+enum CachedRow {
+    Off,
+    Rule(Box<ArmedRule>),
+    Red(Box<ArmedFault>),
+    Unloadable(Box<ArmedFault>),
+}
+
+struct ArtifactBatch {
+    artifact: ArmedArtifact,
+    limits: CheckLimits,
+    /// Per-row verification + load cache keyed by `(id, arm_root)`.
+    /// Populated lazily only for rows selected by an actual `at_path` so
+    /// sibling scopes are never verified and red inner rows still shadow.
+    cache: BTreeMap<(RuleId, ArmRoot), CachedRow>,
+}
+
+enum BatchState {
+    NeverArmed,
+    WholeFault(Box<ArmedFault>),
+    Artifact(Box<ArtifactBatch>),
+}
+
+/// Batch resolver for [`resolve_armed_law`]: parses the attested artifact once
+/// and verifies + loads each selected armed row at most once across a multi-file
+/// batch (such as a bulk external merge reconciled by the watcher).
+///
+/// Semantically identical to calling [`resolve_armed_law`] per path with the
+/// same `artifact`, `ever_armed`, `pages`, and `limits`: selection always runs
+/// before verification (`select_at` first, then lazy per-row verify+load).
+pub struct ArmedLawBatch {
+    state: BatchState,
+}
+
+impl ArmedLawBatch {
+    /// Prepare a batch resolver from the workspace's once-armed marker and
+    /// attested artifact bytes.
+    #[must_use]
+    pub fn new(artifact: Option<&str>, ever_armed: bool, limits: CheckLimits) -> Self {
+        if !ever_armed {
+            return Self {
+                state: BatchState::NeverArmed,
+            };
+        }
+        let path = ARMED_RULES_PATH.to_string();
+        let Some(page) = artifact else {
+            return Self {
+                state: BatchState::WholeFault(Box::new(ArmedFault::Missing { path })),
+            };
+        };
+        let parsed = match parse_artifact(page) {
+            Ok(parsed) => parsed,
+            Err(corrupt) => {
+                return Self {
+                    state: BatchState::WholeFault(Box::new(ArmedFault::Corrupt {
+                        path,
+                        detail: corrupt.detail,
+                    })),
+                };
+            }
+        };
+        if parsed.rows().is_empty() {
+            return Self {
+                state: BatchState::WholeFault(Box::new(ArmedFault::Disarmed { path })),
+            };
+        }
+        Self {
+            state: BatchState::Artifact(Box::new(ArtifactBatch {
+                artifact: parsed,
+                limits,
+                cache: BTreeMap::new(),
+            })),
+        }
+    }
+
+    /// Whether the workspace has never been armed.
+    #[must_use]
+    pub fn never_armed(&self) -> bool {
+        matches!(self.state, BatchState::NeverArmed)
+    }
+
+    /// Resolve what governs `at_path`, reusing any row already verified and
+    /// loaded for an earlier path in this batch.
+    pub fn resolve_at(&mut self, at_path: &str, pages: &dyn PageSource) -> ResolvedLaw<'_> {
+        match &mut self.state {
+            BatchState::NeverArmed => ResolvedLaw {
+                ever_armed: false,
+                rules: Vec::new(),
+                faults: Vec::new(),
+            },
+            BatchState::WholeFault(fault) => ResolvedLaw {
+                ever_armed: true,
+                rules: Vec::new(),
+                faults: vec![&**fault],
+            },
+            BatchState::Artifact(batch) => {
+                let ArtifactBatch {
+                    artifact,
+                    limits,
+                    cache,
+                } = batch.as_mut();
+                // Select FIRST (fail-closed shadowing; sibling scopes untouched).
+                let selected_keys: Vec<(RuleId, ArmRoot)> = {
+                    let selected = artifact.select_at(at_path);
+                    let mut keys = Vec::with_capacity(selected.len());
+                    for row in selected {
+                        let key = (row.id().clone(), row.scope().clone());
+                        if !cache.contains_key(&key) {
+                            let outcome = match verify_row(row, pages) {
+                                RowVerdict::Off => CachedRow::Off,
+                                RowVerdict::Red(red) => {
+                                    CachedRow::Red(Box::new(ArmedFault::Red(*red)))
+                                }
+                                RowVerdict::Firing => match load_row(row, pages, *limits) {
+                                    Ok(rule) => CachedRow::Rule(Box::new(ArmedRule {
+                                        row: row.clone(),
+                                        rule,
+                                    })),
+                                    Err(fault) if matches!(*fault, ArmedFault::Red(_)) => {
+                                        CachedRow::Red(fault)
+                                    }
+                                    Err(fault) => CachedRow::Unloadable(fault),
+                                },
+                            };
+                            cache.insert(key.clone(), outcome);
+                        }
+                        keys.push(key);
+                    }
+                    keys
+                };
+
+                let mut rules = Vec::with_capacity(selected_keys.len());
+                let mut red_faults = Vec::new();
+                let mut load_faults = Vec::new();
+                for key in &selected_keys {
+                    match &cache[key] {
+                        CachedRow::Off => {}
+                        CachedRow::Rule(armed) => rules.push(&**armed),
+                        CachedRow::Red(fault) => red_faults.push(&**fault),
+                        CachedRow::Unloadable(fault) => load_faults.push(&**fault),
+                    }
+                }
+                red_faults.extend(load_faults);
+                ResolvedLaw {
+                    ever_armed: true,
+                    rules,
+                    faults: red_faults,
+                }
+            }
+        }
+    }
+}
+
 /// Load one firing row's pinned page into a [`Rule`], or say why it could not be.
 ///
 /// Loads through [`load_rule`] — the one enforcement point for the kind seam.
@@ -605,5 +795,89 @@ mod tests {
             "and the rule's own scope excludes it"
         );
         assert_eq!(law.faults(), []);
+    }
+
+    #[test]
+    fn armed_law_batch_matches_resolve_armed_law_and_reads_each_page_once() {
+        use std::cell::RefCell;
+
+        struct CountingPages {
+            inner: MemPages,
+            reads: RefCell<BTreeMap<String, usize>>,
+        }
+
+        impl PageSource for CountingPages {
+            fn read(&self, page: &str) -> std::io::Result<String> {
+                *self.reads.borrow_mut().entry(page.to_string()).or_insert(0) += 1;
+                self.inner.read(page)
+            }
+        }
+
+        let hook = hook_page("a.hook");
+        let check = check_page("b.check");
+        let (artifact, mut mem) = armed(&[
+            ("hook.md", hook, "a.hook", Mode::Armed),
+            ("check.md", check.clone(), "b.check", Mode::Block),
+        ]);
+        // Drift b.check so the batch exercises both firing rules and red faults.
+        mem.0
+            .insert("check.md".to_string(), format!("{check}\n<!-- drift -->\n"));
+
+        let pages = CountingPages {
+            inner: mem,
+            reads: RefCell::new(BTreeMap::new()),
+        };
+        let mut batch = ArmedLawBatch::new(Some(&artifact), true, CheckLimits::default());
+        let paths = [
+            "tasks/1.md",
+            "tasks/2.md",
+            "tasks/3.md",
+            "notes/a.md",
+            "notes/b.md",
+        ];
+        let mut first_reads = None;
+        for path in paths {
+            let direct = resolve_armed_law(
+                Some(&artifact),
+                true,
+                path,
+                &pages.inner,
+                CheckLimits::default(),
+            );
+            let cached = batch.resolve_at(path, &pages);
+            assert_eq!(cached.never_armed(), direct.never_armed());
+            let direct_ids: Vec<&str> = direct.rules().iter().map(|r| r.id().as_str()).collect();
+            let cached_ids: Vec<&str> = cached.rules().iter().map(|r| r.id().as_str()).collect();
+            assert_eq!(cached_ids, direct_ids, "path={path}");
+            let direct_faults: Vec<&ArmedFault> = direct.faults().iter().collect();
+            assert_eq!(cached.faults(), direct_faults.as_slice(), "path={path}");
+            if first_reads.is_none() {
+                first_reads = Some(pages.reads.borrow().clone());
+            }
+        }
+        let reads = pages.reads.borrow();
+        let after_first = first_reads.unwrap();
+        assert_eq!(
+            *reads, after_first,
+            "subsequent paths must not re-read cached pages: {reads:?}"
+        );
+        assert!(reads.get("hook.md").copied().unwrap_or(0) <= 2, "{reads:?}");
+        assert_eq!(reads.get("check.md").copied(), Some(1), "{reads:?}");
+
+        // Whole-artifact states match resolve_armed_law.
+        for (art, ever) in [(None, false), (None, true), (Some("not an artifact"), true)] {
+            let direct = resolve_armed_law(
+                art,
+                ever,
+                "tasks/1.md",
+                &pages.inner,
+                CheckLimits::default(),
+            );
+            let mut b = ArmedLawBatch::new(art, ever, CheckLimits::default());
+            let cached = b.resolve_at("tasks/1.md", &pages);
+            assert_eq!(cached.never_armed(), direct.never_armed());
+            let direct_faults: Vec<&ArmedFault> = direct.faults().iter().collect();
+            assert_eq!(cached.faults(), direct_faults.as_slice());
+        }
     }
 }

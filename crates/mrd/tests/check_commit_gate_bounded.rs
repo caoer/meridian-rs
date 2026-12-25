@@ -786,7 +786,7 @@ fn scoped_and_in_process_lanes_agree_across_edge_cases() {
     assert_eq!(
         out.status.code(),
         Some(0),
-        "short/alias target must resolve green via fallback: {}",
+        "short/alias target must resolve green: {}",
         said(&out)
     );
     assert_eq!(j["commit_gate"]["permits"], true);
@@ -1344,7 +1344,7 @@ fn unscoped_gate_catches_external_orphan_while_scoped_checks_path_holders_only()
 /// R2-2: a card pinning a deleted path-qualified target must stay inside the
 /// bounded scoped lane and refuse RED (`target-missing`) without walking the
 /// rest of the corpus, and a subdir-qualified / case-folded target must also
-/// resolve inside the bounded lane via `git ls-files`.
+/// resolve inside the bounded lane, by the corpus names.
 #[test]
 #[allow(clippy::too_many_lines)] // covers both deleted path-qualified and subdir-tail targets
 fn deleted_and_subdir_qualified_targets_stay_bounded_without_full_corpus_walk() {
@@ -1466,7 +1466,7 @@ fn deleted_and_subdir_qualified_targets_stay_bounded_without_full_corpus_walk() 
     );
     assert!(
         !tail_text.contains("unrelated-bad-utf8.md"),
-        "subdir-qualified target must resolve via git index without full walk: {tail_text}"
+        "subdir-qualified target must resolve without a corpus build: {tail_text}"
     );
     assert!(
         !tail_text.contains("fell back to full lane"),
@@ -1474,8 +1474,7 @@ fn deleted_and_subdir_qualified_targets_stay_bounded_without_full_corpus_walk() 
     );
 }
 
-/// R2-2: when `assess_scoped` genuinely falls back (unresolved bare alias or
-/// `>64` holders), `mrd check` MUST keep the scoped wall-clock bound armed
+/// R2-2: when `assess_scoped` genuinely falls back (`>64` holders), `mrd check` MUST keep the scoped wall-clock bound armed
 /// (never relaxing to unbounded `None`), voice the fallback and active bound on
 /// stderr, and abort cleanly on timeout.
 #[test]
@@ -1487,7 +1486,7 @@ fn fallback_keeps_scoped_wall_clock_bound_and_reports_reason() {
         cache_home: cache.clone(),
     };
 
-    // Case 1: bare alias fallback (`short-target` -> `sub/aliased.md`)
+    // Case 1: a bare alias (`short-target` -> `sub/aliased.md`) resolves in scope
     write(
         &ws,
         "sub/aliased.md",
@@ -1535,13 +1534,12 @@ fn fallback_keeps_scoped_wall_clock_bound_and_reports_reason() {
     assert_eq!(
         alias_out.status.code(),
         Some(0),
-        "alias fallback must still pass green: {}",
+        "alias target must pass green: {}",
         said(&alias_out)
     );
     assert!(
-        alias_err.contains("scoped commit-gate fell back to full lane")
-            && alias_err.contains("keeping 60s wall-clock bound"),
-        "fallback must report reason and keep the 60s bound: {alias_err}"
+        !alias_err.contains("fell back to full lane"),
+        "alias target must stay in the scoped lane: {alias_err}"
     );
 
     // Case 2: >64 holders fallback keeps the 60s bound and aborts on timeout

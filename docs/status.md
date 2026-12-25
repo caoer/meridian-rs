@@ -1147,35 +1147,41 @@ builds the corpus in its own process.
 When `check` names one or more non-root workspace paths (`-- PATH…`), the pin
 plane never reads, parses, or walks the whole corpus or mounted corpora, and
 never enters the `.build` gate — whether a daemon is warm, warming, or absent.
-It reads only the holder markdown file(s) under `PATH…` (descending into
-nested directories including nested git checkouts, and refusing exit 2 if any
-named file or directory cannot be read), checks staged divergence only when
-`--staged` (or `--commit-gate`) is asked and only for those holders and their
-direct pin targets, parses only those holders and the direct target pages they
-pin (ambient and bound mounted roots), voices the enumerator-clause note for
-any declined out-of-domain holders under `PATH…`, and scopes both the pin
-findings and the git blob-anchoring questions to holders under `PATH…`
-(matching how `-- PATH…` scopes pin rows across every lane). Without
-`--commit-gate`, any firing armed queries run through the resident daemon's
-`sql` door (§ A.11, entry-current) when the daemon already holds the workspace
-so whole-corpus rules and controls are judged truthfully without building a
-corpus in the CLI process; when the workspace is not held by the daemon, no
-daemon serves, or the daemon lacks `sql`, the check falls back to the
-in-process corpus build so corpus-wide rules never answer falsely from a
-partial tree and unregistered worktrees never register in the shared daemon. When a holder's pin target is not at its exact workspace or mount
-path, `assess_scoped` checks `<rel>.md` and queries the git index
-(`git ls-files -z` case-insensitive exact / whole-segment suffix) before
-falling back: subdir-qualified tails and case-folded targets load directly in
-bounded scope, and deleted path-qualified targets stay in the bounded lane and
-refuse `red target-missing` without walking the corpus. Only an unresolved bare
-spelling (which may name a frontmatter `aliases:` entry), an ambiguous match
-(>16 candidates), a non-git root, or `PATH…` expanding to more than 64 holders
-falls back to the standard daemon-or-in-process lane — and under
-`--commit-gate -- PATH…` that fallback keeps the 60 s scoped wall-clock bound
-armed (never relaxing to unbounded) and names the fallback reason on stderr
-(`MRD_CHECK_TIMEOUT_SECS=0` disables the bound when requested). The unscoped
-commit fence (`mrd check --commit-gate` with no `-- PATH…`) stays whole-commit
-and is not bounded by this fast path.
+It reads only the holder markdown file(s) under `PATH…` (descending into nested
+directories including nested git checkouts, and refusing exit 2 if any named
+file or directory cannot be read — except outside the hash domain, where an
+unreadable page or directory is skipped as the whole check skips it; a named
+path that is gone, or whose directory is now a file, is a deleted page), checks
+staged divergence only when `--staged` (or `--commit-gate`) is asked and only
+for those holders and their direct pin targets, parses only those holders and
+the direct target pages they pin (ambient and bound mounted roots; a target
+reached through a symlink below its root is absent, as the corpus walk leaves
+it out), voices the enumerator-clause note for any declined out-of-domain
+holders under `PATH…`, and scopes both the pin findings and the git
+blob-anchoring questions to holders under `PATH…` (matching how `-- PATH…`
+scopes pin rows across every lane). Without `--commit-gate`, any firing armed
+queries run through the resident daemon's `sql` door (§ A.11, entry-current)
+when the daemon already holds the workspace so whole-corpus rules and controls
+are judged truthfully without building a corpus in the CLI process; when the
+workspace is not held by the daemon, no daemon serves, or the daemon lacks
+`sql`, the check falls back to the in-process corpus build so corpus-wide rules
+never answer falsely from a partial tree and unregistered worktrees never
+register in the shared daemon. A pin target that is not a served page at its
+exact path (in the worktree, or in the index under `--staged`) is resolved by
+the resolver's own rules — path tail, basename, then frontmatter alias — over
+every page name of its root: the hash-domain walk lists the names, tracked or
+not, the index's divergence adds and removes its own, and only the pages that
+can answer the spelling are parsed. When no path answers, the lookup reads each
+page's frontmatter for the alias; no page body is read. So a moved, untracked,
+case-folded or aliased target takes the verdict the whole check gives it, and a
+deleted one refuses `red target-missing`. Only a spelling more than 16 pages
+answer, a mounted root whose hash domain cannot be read, or `PATH…` expanding
+to more than 64 holders falls back to the standard daemon-or-in-process lane —
+and under `--commit-gate -- PATH…` that fallback keeps the 60 s scoped
+wall-clock bound armed (never relaxing to unbounded) and names the fallback
+reason on stderr (`MRD_CHECK_TIMEOUT_SECS=0` disables the bound when
+requested). The unscoped commit fence (`mrd check --commit-gate` with no `--
+PATH…`) stays whole-commit and is not bounded by this fast path.
 On the anchoring plane, `HEAD:<path>` (`git ls-tree -r -z HEAD -- <paths>` when
 small), the path's own history across anchoring refs (`git log --all` minus
 annex refs, `--raw --no-abbrev -z -- <paths>`), and live-file blob hashing
@@ -1941,6 +1947,7 @@ read `cmd=` first). A warm daemon-served `links` emits neither on the
 | `snapshot` / `snapshot.*` | `total` OR `links.read` | `fs::domain_snapshot_with_leaves` | hash-domain walk + digest + fold. Once per mounted root on the in-process lanes (`mount_corpus::build_in_process`); a daemon without a residency host folds a mounted root once, when its resident engine is first warmed; under a host that cold build emits no `snapshot`, and a watch primed with no resident generation still does |
 | `corpus.build` | `total` OR `links.read` | `fs::build_corpus`; under a residency host `registry::resident_update` with no resident prior | UTF-8 + `syntax::parse` of every member (under a host, the cold generation: every member the merkle §6.9 snapshot does not carry; restoring that snapshot is outside the phase). Once per mounted root on the in-process lanes: the workspace build in `total`, each mount build in `links.read`. Also `sql` / `check` / `walk` / `repair` / `retire` / daemon under their own `cmd=` — a daemon-served `walk`, `sql` or `links` parses a mounted root once, on the engine's cold warm, never per call |
 | `check.excluded` | `total` | `mrd::check_cmd` | reading and parsing the out-of-domain pin holders the snapshot walk listed |
+| `check.resolve` | `total` | `mrd::check_cmd` | a path-scoped check looking up, over one root's page names and frontmatter aliases, the pages a pin's inexact target can name |
 | `check.pins` | `total` | `mrd::check_cmd::assess` | colouring every pin in the interval |
 | `check.core` | `total` | `mrd::check_cmd::assess` | the layer-0 core over the coloured pins, the anchoring questions to git included |
 | `links.read` | `total` | `mrd::engine::in_process_links` | everything from the mount narrow to the v3 re-key |

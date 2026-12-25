@@ -3356,7 +3356,8 @@ impl RefResolution {
 /// (`…/{qualified_lc}`), compared case-insensitively. `qualified_lc` is the
 /// caller's key and is already lowercase. An ASCII path compares in place; any
 /// other path is lowercased first.
-fn matches_qualified_path(path: &str, qualified_lc: &str) -> bool {
+#[must_use]
+pub fn matches_qualified_path(path: &str, qualified_lc: &str) -> bool {
     fn ends_at_segment(path: &[u8], tail: &[u8], eq: impl Fn(&[u8], &[u8]) -> bool) -> bool {
         match path.len().checked_sub(tail.len()) {
             None => false,

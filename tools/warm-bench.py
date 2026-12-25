@@ -41,6 +41,7 @@ import fcntl
 import json
 import os
 import queue
+import random
 import re
 import secrets
 import shutil
@@ -67,7 +68,11 @@ SLOW_OP_RE = re.compile(
 )
 PHASE_PAIR_RE = re.compile(r"([A-Za-z0-9_.-]+)=(\d+)(?:x(\d+))?")
 TIMING_LINE_RE = re.compile(
-    r"^mrd-timing cmd=\S+ who=\S+ phase=(?P<phase>\S+) us=(?P<us>\d+)$"
+    r"^mrd-timing cmd=(?P<cmd>\S+) who=\S+ phase=(?P<phase>\S+) us=(?P<us>\d+)$"
+)
+# wire-serve `acquire_write_lock`: "... (held 1.2 s so far by this process's detect)".
+BUSY_HOLDER_RE = re.compile(
+    r"held (?P<held>[\d.]+) s so far by this process's (?P<holder>[^)]+)\)"
 )
 
 
@@ -107,6 +112,63 @@ def stats_ms(us_values: list[int]) -> dict[str, float | int | None]:
         "max_ms": round(max(ms), 2),
         "mean_ms": round(statistics.fmean(ms), 2),
     }
+
+
+def render_lock_section(pb: dict) -> list[str]:
+    """The load's shape, who held write.lock at each refused put, every
+    `flock.hold.*` by op, `sql` by phase, and the seat-style hold if run."""
+    sched = pb.get("scheduled_counts", {})
+    window = pb.get("window_s") or 0
+    out = [
+        "",
+        "### Write door: load shape, holders, holds (Phase B)",
+        "",
+        f"- Puts: open-loop, {sched.get('splice', 0)} scheduled over {window:.0f} s "
+        f"({sched.get('splice', 0) / max(window, 1):.1f}/s, fixed arrival times), "
+        f"{pb.get('put_workers', '?')} put workers (a put waits for a free worker, never for the one before it), "
+        f"`force: true` frontmatter upsert on {NUM_BENCH_CARDS} cards round-robin, 90 s socket timeout; "
+        + (
+            f"busy hold {pb['put_busy_hold_s']:.0f} s per put (ccc-statusd PR 2500 retry)."
+            if pb.get("put_busy_hold_s")
+            else "no retry: a `workspace_busy` answer is counted refused."
+        ),
+    ]
+    holders = pb.get("busy_holders") or {}
+    if holders:
+        held = pb.get("busy_holder_held_s") or []
+        parts = ", ".join(f"`{k}` {v}" for k, v in sorted(holders.items(), key=lambda kv: -kv[1]))
+        held_note = (
+            f"; hold age at refusal p50={pctl(held, 0.5):.2f} s, p95={pctl(held, 0.95):.2f} s, max={max(held):.2f} s (n={len(held)})"
+            if held
+            else ""
+        )
+        out.append(f"- Holder named by each refused put attempt: {parts}{held_note}")
+    else:
+        out.append("- Holder named by each refused put attempt: none refused")
+    if pb.get("put_busy_hold_s"):
+        oc = pb.get("put_hold_outcomes") or {}
+        out.append(
+            f"- Puts that met a busy door: carried {oc.get('carried', 0)}, still refused to the caller {oc.get('refused', 0)}; "
+            f"wait {fmt_ms(pb.get('put_hold_waited_us') or [])}; refused attempts per such put "
+            f"p50={pctl(pb.get('put_hold_attempts') or [0], 0.5):.0f}, max={max(pb.get('put_hold_attempts') or [0])}"
+        )
+    holds = (pb.get("timing") or {}).get("flock_holds_us") or {}
+    if holds:
+        out.extend(["", "| write.lock hold (`cmd:phase`) | n | p50 | p95 | max | sum |", "|---|---|---|---|---|---|"])
+        for key, vals in sorted(holds.items(), key=lambda kv: -sum(kv[1])):
+            st = stats_ms(vals)
+            out.append(
+                f"| `{key}` | {st['n']} | {st['p50_ms']:.1f} ms | {st['p95_ms']:.1f} ms | {st['max_ms']:.1f} ms | {sum(vals) / 1e6:.2f} s |"
+            )
+    sqlp = (pb.get("timing") or {}).get("sql_phase_us") or {}
+    if sqlp:
+        out.extend(["", "| `sql` phase | n | p50 | p95 | max | sum |", "|---|---|---|---|---|---|"])
+        for key, vals in sorted(sqlp.items(), key=lambda kv: -sum(kv[1]))[:12]:
+            st = stats_ms(vals)
+            out.append(
+                f"| `{key}` | {st['n']} | {st['p50_ms']:.1f} ms | {st['p95_ms']:.1f} ms | {st['max_ms']:.1f} ms | {sum(vals) / 1e6:.2f} s |"
+            )
+    return out
 
 
 def repo_root() -> Path:
@@ -296,8 +358,9 @@ def prepare_corpus_copy(
     cache_dir: Path,
     work_ws: Path,
     refresh: bool,
+    reuse_copy: bool = False,
 ) -> dict[str, object]:
-    """Create a fresh isolated copy of the sessions corpus at `work_ws`."""
+    """Create a fresh isolated copy of the sessions corpus at `work_ws` (or reuse cached copy in place)."""
     t0 = time.monotonic()
     if source_corpus is not None:
         ensure_not_live_sessions(source_corpus)
@@ -367,41 +430,47 @@ def prepare_corpus_copy(
                 log(f"reusing cached shallow clone at {base_dir}")
         corpus_origin = repo_url
 
-    log(f"copying corpus into isolated workspace {work_ws}...")
     t_cp = time.monotonic()
-    # Hardlink copy when on the same filesystem (we only ever mutate newly
-    # created files under agents/warm-bench/ and never touch existing files;
-    # .meridian/ is unlinked/copied fresh and .git is a fresh empty anchor).
-    cp_ok = False
-    try:
-        subprocess.run(["cp", "-al", str(base_dir), str(work_ws)], check=True, stderr=subprocess.PIPE)
-        cp_ok = True
-    except subprocess.CalledProcessError:
-        if work_ws.exists():
-            shutil.rmtree(work_ws, ignore_errors=True)
-    if not cp_ok:
-        subprocess.run(
-            ["cp", "-a", "--reflink=auto", str(base_dir), str(work_ws)],
-            check=True,
-        )
-    # Replace .git and .meridian with clean per-run directories so locks/probes never alias base_dir.
-    for dot_dir in (".git", ".meridian"):
-        dp = work_ws / dot_dir
-        if dp.exists():
-            shutil.rmtree(dp)
-    (work_ws / ".git").mkdir(exist_ok=True)
-    ready_copy = work_ws / ".warm-bench-ready"
-    if ready_copy.exists():
-        ready_copy.unlink()
-    log(f"corpus copy ready in {time.monotonic() - t_cp:.1f}s (hardlink={cp_ok})")
+    if reuse_copy:
+        ensure_not_live_sessions(base_dir)
+        active_ws = base_dir
+        for stale in (active_ws / BENCH_DIR_REL, active_ws / ".meridian"):
+            if stale.exists():
+                shutil.rmtree(stale)
+        (active_ws / ".git").mkdir(exist_ok=True)
+        log(f"reusing isolated cached copy in place at {active_ws} (0s copy)")
+    else:
+        active_ws = work_ws
+        log(f"copying corpus into isolated workspace {active_ws}...")
+        cp_ok = False
+        try:
+            subprocess.run(["cp", "-al", str(base_dir), str(active_ws)], check=True, stderr=subprocess.PIPE)
+            cp_ok = True
+        except subprocess.CalledProcessError:
+            if active_ws.exists():
+                shutil.rmtree(active_ws, ignore_errors=True)
+        if not cp_ok:
+            subprocess.run(
+                ["cp", "-a", "--reflink=auto", str(base_dir), str(active_ws)],
+                check=True,
+            )
+        for dot_dir in (".git", ".meridian"):
+            dp = active_ws / dot_dir
+            if dp.exists():
+                shutil.rmtree(dp)
+        (active_ws / ".git").mkdir(exist_ok=True)
+        ready_copy = active_ws / ".warm-bench-ready"
+        if ready_copy.exists():
+            ready_copy.unlink()
+        log(f"corpus copy ready in {time.monotonic() - t_cp:.1f}s (hardlink={cp_ok})")
 
     # Seed dedicated bench cards inside the hash domain.
-    bench_dir = work_ws / BENCH_DIR_REL
+    bench_dir = active_ws / BENCH_DIR_REL
     bench_dir.mkdir(parents=True, exist_ok=True)
     bench_cards: list[str] = []
     for i in range(NUM_BENCH_CARDS):
         rel = f"{BENCH_DIR_REL}/card-{i:02d}.md"
-        (work_ws / rel).write_text(
+        (active_ws / rel).write_text(
             "---\n"
             "type: agent\n"
             "tags: [type/agent]\n"
@@ -415,37 +484,31 @@ def prepare_corpus_copy(
         )
         bench_cards.append(rel)
     ext_touch = f"{BENCH_DIR_REL}/ext-touch.md"
-    (work_ws / ext_touch).write_text(
+    (active_ws / ext_touch).write_text(
         "---\ntype: agent\ntags: [type/agent]\n---\n## Notes\n\next-0\n"
     )
 
     # Pick steady existing cards (never mutated during the bench) as read controls.
+    # Use os.scandir and stop immediately at 32 hits instead of sorting 100k+ agent dirs.
     steady_cards: list[str] = []
-    agents_dir = work_ws / "agents"
+    agents_dir = active_ws / "agents"
     if agents_dir.is_dir():
-        for entry in sorted(agents_dir.iterdir()):
-            if not entry.is_dir() or entry.name == "warm-bench":
-                continue
-            cand = entry / f"{entry.name}.md"
-            if cand.is_file():
-                steady_cards.append(str(cand.relative_to(work_ws)))
-                if len(steady_cards) >= 32:
-                    break
+        with os.scandir(agents_dir) as it:
+            for entry in it:
+                if entry.name == "warm-bench" or not entry.is_dir(follow_symlinks=False):
+                    continue
+                cand = Path(entry.path) / f"{entry.name}.md"
+                if cand.is_file():
+                    steady_cards.append(str(cand.relative_to(active_ws)))
+                    if len(steady_cards) >= 32:
+                        break
     if not steady_cards:
         steady_cards = list(bench_cards)
 
-    # Count .md files quickly for reporting.
-    md_count = 0
-    for _, dirs, files in os.walk(work_ws):
-        if ".git" in dirs:
-            dirs.remove(".git")
-        for fn in files:
-            if fn.endswith(".md"):
-                md_count += 1
-
     return {
+        "ws": active_ws,
         "origin": corpus_origin,
-        "md_files": md_count,
+        "md_files": None,
         "bench_cards": bench_cards,
         "steady_cards": steady_cards,
         "ext_touch": ext_touch,
@@ -604,6 +667,10 @@ def parse_timing_log_slice(timing_path: Path, start_offset: int) -> dict[str, ob
     currency_floor_us: list[int] = []
     currency_vouched = 0
     door_vouched = 0
+    # Every write.lock hold (`flock.hold.*`) by the op that held it, and every
+    # phase of `sql`, so a refused put and a slow sql can be read against them.
+    flock_holds_us: dict[str, list[int]] = {}
+    sql_phase_us: dict[str, list[int]] = {}
 
     if timing_path.is_file():
         with open(timing_path, "rb") as f:
@@ -615,6 +682,11 @@ def parse_timing_log_slice(timing_path: Path, start_offset: int) -> dict[str, ob
                 continue
             phase = m.group("phase")
             us = int(m.group("us"))
+            cmd = m.group("cmd")
+            if phase.startswith("flock.hold."):
+                flock_holds_us.setdefault(f"{cmd}:{phase}", []).append(us)
+            if cmd == "sql":
+                sql_phase_us.setdefault(phase, []).append(us)
             if phase.startswith("currency.floor."):
                 currency_floor_by_trigger[phase[len("currency.floor.") :]] += 1
                 currency_floor_us.append(us)
@@ -633,6 +705,8 @@ def parse_timing_log_slice(timing_path: Path, start_offset: int) -> dict[str, ob
         "door_floor_total": sum(door_floor_by_trigger.values()),
         "door_floor_by_trigger": dict(door_floor_by_trigger),
         "door_vouched": door_vouched,
+        "flock_holds_us": flock_holds_us,
+        "sql_phase_us": sql_phase_us,
     }
 
 
@@ -675,11 +749,25 @@ def start_daemon(
     ws: Path,
     residency_host_bytes: str,
     enable_timing: bool = True,
+    xdg_override: Path | None = None,
 ) -> tuple[subprocess.Popen, Path, Path, Path]:
     home = run_dir / "home"
-    xdg = run_dir / "xdg"
+    xdg = xdg_override if xdg_override is not None else (run_dir / "xdg")
     (home / ".config").mkdir(parents=True, exist_ok=True)
     xdg.mkdir(parents=True, exist_ok=True)
+    if xdg_override is not None:
+        # Clean per-build parsed cache and registry state while keeping checkpoint-v2 + sql.duckdb.
+        reg_dir = xdg / "meridian" / "registry"
+        for sub in ("backing", "state.json", "socket"):
+            p = reg_dir / sub
+            if p.is_dir():
+                shutil.rmtree(p, ignore_errors=True)
+            elif p.exists():
+                p.unlink(missing_ok=True)
+        mer_dir = xdg / "meridian"
+        if mer_dir.is_dir():
+            for p in mer_dir.glob("*/parsed-v1"):
+                shutil.rmtree(p, ignore_errors=True)
     runtime_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(runtime_dir, 0o700)
 
@@ -822,7 +910,6 @@ def run_phase_a_warm_build(
         raise RuntimeError(f"pre-Phase-A walk failed: {resp}")
 
     cpu_before = read_cpu_ticks()
-    daemon_cpu_before = proc_cpu_seconds(daemon_pid)
     log_offset = log_path.stat().st_size
     timing_offset = timing_path.stat().st_size if timing_path.is_file() else 0
     walk_daemon_us: list[int] = []
@@ -980,8 +1067,15 @@ def run_phase_b_fleet_load(
     read_after_write_ms: int,
     step1_only: bool,
     supports_sql_snapshot: bool = False,
+    put_busy_hold_s: float = 0.0,
 ) -> dict[str, object]:
-    """Concurrent fleet-rate load (~44 req/s) matching devstation-ag-2 mix."""
+    """Concurrent fleet-rate load (~44 req/s) matching devstation-ag-2 mix.
+
+    put_busy_hold_s > 0 sends each put the way a seat's put goes since
+    ccc-statusd PR 2500 (registryclient busyRetry + BusyHold): the same frame
+    again on `workspace_busy` only, after a jittered backoff from 2 ms doubling
+    to 128 ms (500 ms once 2 s are spent), until the hold is spent.
+    """
     scale = target_rps / 44.0
     put_rps = max(1.0, 4.0 * scale)
     steady_read_rps = max(1.0, 8.0 * scale)
@@ -1031,7 +1125,25 @@ def run_phase_b_fleet_load(
     sql_snapshot_lock_timeouts = [0]
     sql_snapshot_states: Counter[str] = Counter()
     splice_workspace_busy = [0]
+    # Who held write.lock at each refused put attempt, as the refusal names it.
+    busy_holders: Counter[str] = Counter()
+    busy_holder_held_s: list[float] = []
+    # Per put under put_busy_hold_s: refusals before its outcome, time spent.
+    put_hold_outcomes: Counter[str] = Counter()
+    put_hold_waited_us: list[int] = []
+    put_hold_attempts: list[int] = []
     total_ok = [0]
+
+    def note_busy(message: str) -> None:
+        m = BUSY_HOLDER_RE.search(message or "")
+        with lock:
+            if m:
+                busy_holders[m.group("holder")] += 1
+                busy_holder_held_s.append(float(m.group("held")))
+            elif "holder unknown" in (message or ""):
+                busy_holders["unknown-to-this-process"] += 1
+            else:
+                busy_holders["unparsed"] += 1
 
     def next_seq() -> int:
         with lock:
@@ -1091,7 +1203,31 @@ def run_phase_b_fleet_load(
                 inc_sent("splice")
                 seq = next_seq()
                 try:
-                    resp, wall_us = conn.call(make_splice_req(card, seq))
+                    req = make_splice_req(card, seq)
+                    t_first = time.monotonic()
+                    resp, wall_us = conn.call(req)
+                    refusals = 0
+                    backoff = 0.002
+                    while (
+                        not resp.get("ok")
+                        and resp.get("error", {}).get("code") == "workspace_busy"
+                    ):
+                        note_busy(str(resp.get("error", {}).get("message", "")))
+                        refusals += 1
+                        if put_busy_hold_s <= 0:
+                            break
+                        spent = time.monotonic() - t_first
+                        wait = backoff / 2 + random.uniform(0, backoff / 2)
+                        if spent + wait > put_busy_hold_s:
+                            break
+                        time.sleep(wait)
+                        backoff = min(backoff * 2, 0.5 if spent > 2.0 else 0.128)
+                        resp, wall_us = conn.call(req)
+                    if put_busy_hold_s > 0 and refusals:
+                        with lock:
+                            put_hold_outcomes["carried" if resp.get("ok") else "refused"] += 1
+                            put_hold_waited_us.append(int((time.monotonic() - t_first) * 1_000_000))
+                            put_hold_attempts.append(refusals)
                     done_ts = time.monotonic()
                     if resp.get("ok"):
                         d_us = int(resp.get("meta", {}).get("duration_us", int(wall_us)))
@@ -1385,6 +1521,13 @@ def run_phase_b_fleet_load(
         "sql_snapshot_states": dict(sql_snapshot_states),
         "supports_sql_snapshot": supports_sql_snapshot,
         "splice_workspace_busy": splice_workspace_busy[0],
+        "busy_holders": dict(busy_holders),
+        "busy_holder_held_s": busy_holder_held_s,
+        "put_busy_hold_s": put_busy_hold_s,
+        "put_hold_outcomes": dict(put_hold_outcomes),
+        "put_hold_waited_us": put_hold_waited_us,
+        "put_hold_attempts": put_hold_attempts,
+        "put_workers": n_puts,
         "host_load": load_snap,
         "metrics_us": metrics,
         "log": log_stats,
@@ -1395,7 +1538,7 @@ def run_phase_b_fleet_load(
 def wait_until_warm(
     conn: V3Conn,
     card_rel: str,
-    timeout_s: float = 600.0,
+    timeout_s: float = 1200.0,
     log_path: Path | None = None,
     allow_no_watcher: bool = True,
 ) -> float:
@@ -1751,6 +1894,11 @@ def render_markdown(report: dict[str, object]) -> str:
     else:
         cpu_cell = "n/a"
 
+    corpus_size_str = (
+        f"{meta['corpus_md_files']:,} in-domain records"
+        if meta.get("corpus_md_files")
+        else "sessions corpus copy"
+    )
     lines = [
         f"## `warm-bench` @ `{meta['sha']}` ({meta['timestamp_utc']})",
         "",
@@ -1759,7 +1907,7 @@ def render_markdown(report: dict[str, object]) -> str:
         f"- **Daemon CPU (Phase B):** {cpu_cell}",
         f"- **Kernel watcher:** {watcher_line}",
         f"- **Binary:** `{meta['mrd_version']}` (`MRD_RESIDENCY_HOST_BYTES={meta['residency_host_bytes']}`)",
-        f"- **Corpus:** {meta['corpus_md_files']:,} `.md` files (isolated copy of `{meta['corpus_origin']}`, copied in {meta['copy_s']}s)",
+        f"- **Corpus:** {corpus_size_str} (isolated copy of `{meta['corpus_origin']}`, copied in {meta['copy_s']}s)",
         f"- **Cold warm-up:** initial walk={meta['cold_walk_s']:.1f}s"
         + ("" if meta["step1_only"] else f", initial sql={meta['cold_sql_s']:.1f}s")
         + f"; daemon RSS after warm={meta['rss_after_warm_mib']} MiB, peak HWM={meta['hwm_end_mib']} MiB",
@@ -1791,6 +1939,7 @@ def render_markdown(report: dict[str, object]) -> str:
         f"- `warm.release` (slow ops): {fmt_ms(wr_phase_us)}",
         f"- `sql.store.wait` (slow ops): {fmt_ms(sql_wait_us)}; `sql.sync`: {fmt_ms(sql_sync_us)}",
     ]
+    lines.extend(render_lock_section(pb))
     if pc and (pc["read_diffs"] or pc["sql_diffs"]):
         lines.extend(["", "### Content equality diffs (first 10)", "", "```text"])
         lines.extend(pc["read_diffs"])
@@ -1818,6 +1967,16 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="Host cache dir for reusable shallow clone",
     )
     ap.add_argument("--refresh-corpus", action="store_true", help="Re-clone cached shallow copy")
+    ap.add_argument(
+        "--reuse-copy",
+        action="store_true",
+        help="Run directly in the cached sessions-shallow bench copy (0s copy; cleans agents/warm-bench and .meridian before/after; single-runner only)",
+    )
+    ap.add_argument(
+        "--shared-xdg",
+        action="store_true",
+        help="Reuse <cache-dir>/xdg-shared for checkpoint-v2 and sql.duckdb across SHAs (cleans parsed-v1 and registry backing per run; single-runner only)",
+    )
     ap.add_argument("--duration", type=float, default=45.0, help="Fleet load duration in seconds (default: 45)")
     ap.add_argument("--warm-iters", type=int, default=5, help="Phase A 1-file-edit iterations (default: 5)")
     ap.add_argument("--rate", type=float, default=44.0, help="Target total req/s in Phase B (default: 44)")
@@ -1838,6 +1997,13 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     ap.add_argument("--json", type=Path, default=None, help="Write JSON report to path")
     ap.add_argument("--markdown", type=Path, default=None, help="Write Markdown report to path")
     ap.add_argument("--keep-tmp", action="store_true", help="Keep temporary bench dir on exit")
+    ap.add_argument(
+        "--put-busy-hold",
+        type=float,
+        default=0.0,
+        help="Send each Phase B put the way a seat does since ccc-statusd PR 2500: "
+        "resend on workspace_busy within this many seconds (14 is the seat's budget; 0 = no retry)",
+    )
     return ap.parse_args(argv)
 
 
@@ -1873,6 +2039,7 @@ def main(argv: list[str] | None = None) -> int:
         short_rt_created = True
 
     proc: subprocess.Popen | None = None
+    active_ws: Path | None = None
     try:
         ws = run_dir / "ws"
         corpus_info = prepare_corpus_copy(
@@ -1881,8 +2048,12 @@ def main(argv: list[str] | None = None) -> int:
             cache_dir=args.cache_dir,
             work_ws=ws,
             refresh=args.refresh_corpus,
+            reuse_copy=args.reuse_copy,
         )
+        ws = corpus_info["ws"]  # type: ignore[assignment]
+        active_ws = ws
 
+        xdg_override = (args.cache_dir / "xdg-shared") if args.shared_xdg else None
         proc, sock_path, log_path, timing_path = start_daemon(
             mrd_cmd=mrd_cmd,
             run_dir=run_dir,
@@ -1890,6 +2061,7 @@ def main(argv: list[str] | None = None) -> int:
             ws=ws,
             residency_host_bytes=args.residency_host_bytes,
             enable_timing=True,
+            xdg_override=xdg_override,
         )
 
         bench_cards: list[str] = corpus_info["bench_cards"]  # type: ignore[assignment]
@@ -1897,11 +2069,11 @@ def main(argv: list[str] | None = None) -> int:
         ext_touch: str = corpus_info["ext_touch"]  # type: ignore[assignment]
 
         log("cold warm-up: building initial warm generation...")
-        warm_conn = V3Conn(sock_path, ws, timeout=600.0)
+        warm_conn = V3Conn(sock_path, ws, timeout=1200.0)
         cold_walk_s = wait_until_warm(
             warm_conn,
             bench_cards[0],
-            timeout_s=600.0,
+            timeout_s=1200.0,
             log_path=log_path,
             allow_no_watcher=args.allow_no_watcher,
         )
@@ -1936,7 +2108,13 @@ def main(argv: list[str] | None = None) -> int:
             if not s_resp.get("ok"):
                 raise RuntimeError(f"cold sql warm-up failed: {s_resp}")
             cold_sql_s = time.monotonic() - t_cs
-            log(f"initial sql.duckdb ready in {cold_sql_s:.1f}s (rows={s_resp.get('body', {}).get('rows')})")
+            rows_val = s_resp.get("body", {}).get("rows")
+            if isinstance(rows_val, list) and rows_val and isinstance(rows_val[0], list) and rows_val[0]:
+                try:
+                    corpus_info["md_files"] = int(rows_val[0][0])
+                except (TypeError, ValueError):
+                    pass
+            log(f"initial sql.duckdb ready in {cold_sql_s:.1f}s (rows={rows_val})")
             snap_probe, _ = warm_conn.call({"op": "sql", "query": "SELECT 1", "snapshot": True})
             supports_sql_snapshot = bool(snap_probe.get("ok"))
             log(f"sql snapshot:true probe -> supported={supports_sql_snapshot}")
@@ -1982,6 +2160,7 @@ def main(argv: list[str] | None = None) -> int:
                 read_after_write_ms=args.read_after_write_ms,
                 step1_only=args.step1_only,
                 supports_sql_snapshot=supports_sql_snapshot,
+                put_busy_hold_s=args.put_busy_hold,
             )
         finally:
             if sub_watcher is not None:
@@ -2072,6 +2251,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     finally:
         stop_daemon(proc)
+        if args.reuse_copy and active_ws is not None:
+            for stale in (active_ws / BENCH_DIR_REL, active_ws / ".meridian"):
+                if stale.exists():
+                    shutil.rmtree(stale, ignore_errors=True)
         if not args.keep_tmp:
             shutil.rmtree(run_dir, ignore_errors=True)
             if short_rt_created:
