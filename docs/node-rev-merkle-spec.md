@@ -412,8 +412,17 @@ cached 32-byte fold, a dirty bit, a `last_seq` stamp (§6.3).
   the memo, re-checks `if_root` against the chain head, re-checks scoped
   premises and the target file's pre-lock loaded bytes (refusing `write_conflict`
   if the file moved, even with no token), atomically renames the pre-staged temp
-  file, overlays its written leaves onto the memo, folds `root_after` (~21 µs),
-  allocates `seq`, and emits the Delta and receipt. Because `root_before` is the
+  file, overlays its written leaves and folds `root_after` under one memo hold
+  (~21 µs), allocates `seq`, and emits the Delta and receipt. Pre-rename memo
+  acquisitions under the flock (`WorkspaceRing::settle` in `DoorPlane::chain_head`
+  and `DoorPlane::observe`, and daemon `resolve_live_scope_token`) bound their
+  mutex wait to `DOOR_SETTLE_LOCK_BUDGET` (250 ms) and refuse `workspace_busy`
+  before any byte lands if a sweep holds the memo; `DoorPlane::committed`
+  combines its follow read and `advance_overlay_mark` into one bounded
+  (`DOOR_SETTLE_LOCK_BUDGET`) hold and leaves baseline follow to the detector on
+  timeout. The run plane's `RingSink::committed` likewise bounds its post-commit
+  overlay to `DOOR_SETTLE_LOCK_BUDGET`, logging and leaving the frame to the
+  detector on timeout. Because `root_before` is the
   chain's head rather than a fresh disk walk, a world-guarded put compares
   against the chain head and commits even while the feed is untrusted; unabsorbed
   outside edits are picked up by the detector. The run plane's delta-mint bracket
@@ -993,7 +1002,24 @@ holds (recorded as a weak handle at publish, pruned at census), each with its
 watch state, each with its `Arc`; and `RawStore::heap_bytes`. The census runs
 after a generation is published, after an eviction that removed state (idle
 reap, budget sweep, `unregister`), and at each reaper tick
-(`Registry::charge_floor`). Memo and ring growth, and a subscription's
+(`Registry::charge_floor`). Each immutable `WorkspaceEngine` caches its
+standalone metadata heap size (`OnceLock<usize>`); when a workspace has only one
+live generation, a census reads that cached size in O(1) instead of re-walking
+every member, falling back to `Seen` deduplication whenever two or more live
+generations exist for the same workspace. On a cold first publish of a workspace
+(`replaced.is_none()`), `charge_floor()` runs synchronously so callers observe
+the initial floor immediately; on incremental publishes (`replaced.is_some()`) in
+daemon mode, dropping the replaced generation and running a coalesced
+`charge_floor()` are offloaded to a single-flight `warm-release` background
+worker (tracked by `Registry::cold_builds_idle` and drained by
+`Registry::drain_cold_builds` before shutdown or warm handover). The worker
+drains every queued replaced generation before running its coalesced census, and
+generations held solely by `ReleaseQueue` for teardown are excluded from
+`Host::live_generations()` so concurrent censuses never steal multi-second drops
+onto foreground threads or inflate the floor with already-replaced generations.
+`Registry::reap_to_floor` and `Registry::trim_memory` drain pending
+`ReleaseQueue` drops before checking `floor_overage` or trimming the allocator.
+Memo and ring growth, and a subscription's
 priming of a ring with its watch state and store records, reach the floor at
 the first census point that finds the owner free, at the latest a reaper
 tick that does; a tick runs `reap_interval` after the previous sweep
@@ -1755,7 +1781,10 @@ member's bytes per external batch — measured ~1/s under foreign writes.
 
 - On a moved root the cycle takes the workspace flock, observes through the
   shared memo again, and hands the classifier that leaf set and root, read
-  from the memo under one lock hold: a reader's observation landing between
+  from the memo under one lock hold (directly via `DomainCache::iter_leaf_digests`,
+  avoiding an intermediate `PathBuf` map copy, and bounded under the flock by
+  `DOOR_SETTLE_LOCK_BUDGET` in `cycle_locked` and the remaining handover budget
+  in `flush_detect`): a reader's observation landing between
   two separate reads would pair a root with leaves it does not fold. Under the
   flock any later memo motion is another observation, of a state no door is
   mid-landing, so the cycle classifies against the pair it read. A write
