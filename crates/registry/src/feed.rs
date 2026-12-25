@@ -977,9 +977,26 @@ struct FeedState {
     /// `MaxFilesWatch` when arming a new directory); surfaced as part of
     /// [`WorkspaceFeed::degraded_cause`] while `incomplete_watch_count() > 0`.
     last_watcher_error: Option<String>,
+    /// Monotonic timestamps of the most recent admitted filesystem changes
+    /// (`(events, Instant)`), used by `sql.snapshot.age` to bound how long the
+    /// workspace has diverged from a pinned generation without understating.
+    change_times: std::collections::VecDeque<(u64, Instant)>,
     /// The directories no watch covers, as the watcher last told them.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     unwatched: unwatched::Set,
+}
+
+/// Bounded history of admitted change timestamps kept per feed.
+const CHANGE_TIME_CAP: usize = 128;
+
+/// Point-in-time feed cursor captured right before a corpus observation so a
+/// later stale snapshot can ask when the engine first observed a change after
+/// that sample (`sql.snapshot.age`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FeedAgeMark {
+    events: u64,
+    losses: u64,
+    incomplete: bool,
 }
 
 /// Published feed counters (the card's "counter published" receipt, probe
@@ -1277,6 +1294,50 @@ impl WorkspaceFeed {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(crate) fn incomplete_watch_count(&self) -> usize {
         self.watcher.incomplete_watch_count()
+    }
+
+    /// Capture the feed's event/trust cursor right before a corpus observation.
+    #[must_use]
+    pub(crate) fn age_mark(&self) -> FeedAgeMark {
+        let incomplete = self.root_lost() || self.incomplete_watch_count() > 0;
+        let s = self
+            .sync
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        FeedAgeMark {
+            events: s.events,
+            losses: s.losses,
+            incomplete: incomplete || s.doubt.is_some(),
+        }
+    }
+
+    /// Return the monotonic instant of the first filesystem change observed
+    /// after `mark` when the feed remained complete and trusted throughout and
+    /// that event has not been evicted from the bounded ring; `None` otherwise
+    /// (the caller then falls back to its sample instant so age never
+    /// understates).
+    #[must_use]
+    pub(crate) fn first_change_since(&self, mark: FeedAgeMark) -> Option<Instant> {
+        if mark.incomplete || self.root_lost() || self.incomplete_watch_count() > 0 {
+            return None;
+        }
+        let s = self
+            .sync
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if s.doubt.is_some() || s.losses != mark.losses || s.events <= mark.events {
+            return None;
+        }
+        let oldest = s.change_times.front()?;
+        if oldest.0 > mark.events.saturating_add(1) {
+            return None;
+        }
+        s.change_times
+            .iter()
+            .find(|(seq, _)| *seq > mark.events)
+            .map(|(_, at)| *at)
     }
 
     /// Off inotify there is no per-directory incomplete-watch set.
@@ -2558,12 +2619,20 @@ impl FeedState {
     /// Admit one rel path through the structural filter; collapse at the cap.
     /// Every accepted event advances the shared generation cell — the §6.2
     /// fence's watcher half (an event landing inside a read bracket spoils
+    fn record_change_time(&mut self) {
+        if self.change_times.len() >= CHANGE_TIME_CAP {
+            self.change_times.pop_front();
+        }
+        self.change_times.push_back((self.events, Instant::now()));
+    }
+
     /// that read's record).
     fn insert(&mut self, rel: &Path) {
         if !member_candidate(rel) {
             return;
         }
         self.events += 1;
+        self.record_change_time();
         self.feed.advance();
         if self.doubt.is_some() {
             return;
@@ -2581,6 +2650,7 @@ impl FeedState {
             return;
         }
         self.events += 1;
+        self.record_change_time();
         self.feed.advance();
         if self.doubt.is_some() {
             return;

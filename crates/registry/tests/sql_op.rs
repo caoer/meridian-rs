@@ -109,6 +109,10 @@ fn sql_lifecycle_over_the_wire() {
         "v3 hello advertises sql.snapshot.settled: {caps:?}"
     );
     assert!(
+        caps.contains(&"sql.snapshot.age"),
+        "v3 hello advertises sql.snapshot.age: {caps:?}"
+    );
+    assert!(
         !caps.contains(&"sql.snapshot"),
         "v3 hello omits sql.snapshot: {caps:?}"
     );
@@ -121,6 +125,7 @@ fn sql_lifecycle_over_the_wire() {
         body["state"], "FRESH_AT_SAMPLE",
         "warm pin is fresh: {body}"
     );
+    assert_eq!(body["behind_ms"], 0, "fresh answer reports behind_ms: 0");
     assert_eq!(body["rows"], json!([["a.md"], ["b.md"]]));
     assert_eq!(body["base_complete"], true);
     let snapshot = conn.call(&json!({"id": 10, "op":"sql", "query":"SELECT 1", "snapshot": true}));

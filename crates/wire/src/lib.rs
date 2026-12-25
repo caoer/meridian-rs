@@ -1826,6 +1826,12 @@ pub enum ResponseBody {
         #[serde(skip_serializing_if = "Option::is_none")]
         live: Option<String>,
         state: String,
+        /// Upper bound in milliseconds on how far behind the live workspace
+        /// the answered rows are (`sql.snapshot.age`): `0` on
+        /// `FRESH_AT_SAMPLE`, omitted on `UNVERIFIED`, and omitted on `STALE`
+        /// whenever the engine cannot bound the age.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        behind_ms: Option<u64>,
         columns: Vec<SqlCol>,
         rows: Vec<Vec<serde_json::Value>>,
         row_count: u64,

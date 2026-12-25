@@ -357,6 +357,10 @@ CREATE TABLE hist.pin (
     -- append was handed no base walk.
     base_fold VARCHAR
 );
+CREATE TABLE IF NOT EXISTS hist.pin_meta (
+    gen BIGINT PRIMARY KEY,
+    sampled_utc_ms BIGINT NOT NULL
+);
 ";
 
 /// Append-only superseded ledgers shared verbatim between fresh v18 creation
@@ -739,6 +743,7 @@ struct AppendPlan<'a> {
     counts: AppendCounts,
     fingerprint: &'a str,
     base_fold: Option<&'a str>,
+    sampled_utc_ms: Option<i64>,
 }
 
 /// Membership is decided before BEGIN; a load fault never removes a row.
@@ -2832,6 +2837,22 @@ impl SqlStore {
     /// the bloated-cache read gate, and capture the open-time GLOBAL restore
     /// baseline before publishing the store (see [`SqlStore::baseline`]).
     fn finalize_open(mut store: SqlStore, body_text_rg: BodyTextRg) -> Result<SqlStore, ViewError> {
+        let has_pin_meta: i64 = store
+            .conn
+            .query_row(
+                "SELECT count(*) FROM information_schema.tables \
+                 WHERE table_schema = 'hist' AND table_name = 'pin_meta'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        if has_pin_meta == 0 {
+            store.conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS hist.pin_meta \
+                 (gen BIGINT PRIMARY KEY, sampled_utc_ms BIGINT NOT NULL);",
+            )?;
+            store.uncheckpointed = true;
+        }
         warn_if_headroom_exceeds_limit(&store.file, store.memory_limit, body_text_rg.max_rg_bytes);
         let threads = store.target_threads(body_text_rg.max_rg_bytes);
         store.conn.execute_batch(&format!(
@@ -3013,6 +3034,30 @@ impl SqlStore {
         fingerprint: &str,
         base: Option<&BaseWalk<'_>>,
     ) -> Result<Option<AppendCounts>, ViewError> {
+        self.sync_catalog_at(docs, corpus, mounts, exclusion, fingerprint, base, None)
+    }
+
+    /// [`Self::sync_catalog`] carrying the UTC epoch milliseconds at which the
+    /// engine sampled the corpus for this generation (persisted outside
+    /// `DuckDB`'s naive `TIMESTAMP` so `sql.snapshot.age` survives cold reopen
+    /// and loaded `icu` without timezone shift).
+    ///
+    /// # Errors
+    /// As [`Self::sync_catalog`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "projection inputs plus optional sample epoch carried from the engine"
+    )]
+    pub fn sync_catalog_at(
+        &mut self,
+        docs: &dyn model::catalog::DocumentCatalog,
+        corpus: &dyn model::catalog::NameCorpus,
+        mounts: Option<&addr::MountSet>,
+        exclusion: Option<ExclusionProbe<'_>>,
+        fingerprint: &str,
+        base: Option<&BaseWalk<'_>>,
+        sampled_utc_ms: Option<i64>,
+    ) -> Result<Option<AppendCounts>, ViewError> {
         self.recover_retired()?;
         let base_fold = base.map(|b| b.fold);
         let mut pin = self.pin()?;
@@ -3111,6 +3156,7 @@ impl SqlStore {
                 counts,
                 fingerprint,
                 base_fold,
+                sampled_utc_ms,
             },
             &mut manifest,
         )?;
@@ -3793,6 +3839,12 @@ impl SqlStore {
                 .iter(),
             ),
         )?;
+        if let Some(sampled_utc_ms) = plan.sampled_utc_ms {
+            self.conn.execute(
+                "INSERT OR REPLACE INTO hist.pin_meta (gen, sampled_utc_ms) VALUES (?, ?)",
+                duckdb::params![plan.counts.generation, sampled_utc_ms],
+            )?;
+        }
         Ok(())
     }
 
@@ -3957,6 +4009,16 @@ impl SqlStore {
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
+        let sampled_utc_ms = if pinned_gen > 0 {
+            conn.query_row(
+                "SELECT sampled_utc_ms FROM hist.pin_meta WHERE gen = ?",
+                [pinned_gen],
+                |row| row.get::<_, i64>(0),
+            )
+            .ok()
+        } else {
+            None
+        };
         let interrupt = conn.interrupt_handle();
         let read_id = policy.register_read(&interrupt, peer_pid);
         let read = SqlRead {
@@ -3964,6 +4026,7 @@ impl SqlStore {
             read_id,
             pinned_gen,
             fingerprint,
+            sampled_utc_ms,
             policy: Arc::clone(policy),
             hold: None,
         };
@@ -4306,6 +4369,7 @@ pub struct SqlRead {
     read_id: u64,
     pinned_gen: i64,
     fingerprint: String,
+    sampled_utc_ms: Option<i64>,
     policy: Arc<InstancePolicy>,
     /// The shared store this read was opened on
     /// ([`SqlStore::begin_held_read`]); declared after `conn`, so the read's
@@ -4334,6 +4398,13 @@ impl SqlRead {
     #[must_use]
     pub fn fingerprint(&self) -> &str {
         &self.fingerprint
+    }
+
+    /// UTC epoch milliseconds at which the engine sampled the corpus for this
+    /// pinned generation, when persisted in `hist.pin_meta`.
+    #[must_use]
+    pub fn sampled_utc_ms(&self) -> Option<i64> {
+        self.sampled_utc_ms
     }
 
     /// Finish the rollback lane: `statement → collect → ROLLBACK → restore
@@ -8764,6 +8835,47 @@ mod column_miss_tests {
                 .expect_err("the probe refuses");
             assert_eq!(got, taught_alone(&store, query), "{query}");
         }
+    }
+
+    /// `sql.snapshot.age`: `hist.pin_meta.sampled_utc_ms` is stored as a UTC
+    /// epoch `BIGINT` independent of `hist.pin.applied_at` (naive `TIMESTAMP`),
+    /// so shifting `applied_at` by +8 h (as a loaded `icu` timezone flip does)
+    /// and reopening the store leaves `SqlRead::sampled_utc_ms()` untouched.
+    #[test]
+    fn pin_meta_sampled_utc_ms_survives_reopen_and_applied_at_skew() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let path = tmp_store(&dir);
+        let expected_utc_ms: i64 = 1_766_680_000_123;
+        {
+            let mut store = SqlStore::open(&path).expect("open");
+            let docs = fixture_v1();
+            let catalog = model::catalog::EagerCatalog::new(&docs);
+            let corpus = model::RootedCorpus::ambient(&docs);
+            store
+                .sync_catalog_at(
+                    &catalog,
+                    &corpus,
+                    None,
+                    None,
+                    "b3b:v1",
+                    None,
+                    Some(expected_utc_ms),
+                )
+                .expect("sync");
+            // Simulate a +8h timezone flip on naive `hist.pin.applied_at` and
+            // load `icu` if installed in this environment.
+            store
+                .conn
+                .execute_batch("UPDATE hist.pin SET applied_at = applied_at + INTERVAL 8 HOUR;")
+                .expect("skew applied_at");
+            let _ = store
+                .conn
+                .execute_batch("LOAD icu; SET TimeZone = 'Asia/Shanghai';");
+            store.checkpoint().expect("checkpoint");
+        }
+        let store = SqlStore::open(&path).expect("reopen");
+        let read = store.begin_read().expect("begin_read");
+        assert_eq!(read.sampled_utc_ms(), Some(expected_utc_ms));
     }
 }
 
