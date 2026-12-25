@@ -845,6 +845,7 @@ impl WorkspaceRing {
     /// hints what the stream lost, and the flock-held observation may floor,
     /// so neither a silent capture loss nor a feed that cannot vouch delays a
     /// frame past that cadence.
+    #[allow(clippy::too_many_lines)]
     fn cycle(
         &self,
         ws_root: &fs::WorkspaceRoot,
@@ -888,27 +889,76 @@ impl WorkspaceRing {
         // the baseline, and no root of theirs is written anywhere (merkle-spec
         // §6.7). The resident generation's members when there is one, read by
         // nobody; the byte snapshot of the corpus otherwise.
-        let snapshot = if was_unprimed {
-            Some(
-                match registry.priming_candidates(&ws_root.0, self.retention.as_ref()) {
-                    Some(held) => held,
-                    None => self.retention.as_ref().map_or_else(
-                        || wire_serve::watch::PrimeSnapshot::take(ws_root),
-                        |retention| {
-                            wire_serve::watch::PrimeSnapshot::take_with_retention(
-                                ws_root,
-                                retention.clone(),
-                            )
-                        },
-                    )?,
-                },
-            )
-        } else {
-            None
-        };
-        #[cfg(test)]
-        self.park_after_prime_snapshot(snapshot.is_some());
-        self.cycle_locked(ws_root, registry, &cache, force_floor, snapshot)
+        if was_unprimed {
+            let snapshot = match registry.priming_candidates(&ws_root.0, self.retention.as_ref()) {
+                Some(held) => held,
+                None => self.retention.as_ref().map_or_else(
+                    || wire_serve::watch::PrimeSnapshot::take(ws_root),
+                    |retention| {
+                        wire_serve::watch::PrimeSnapshot::take_with_retention(
+                            ws_root,
+                            retention.clone(),
+                        )
+                    },
+                )?,
+            };
+            #[cfg(test)]
+            self.park_after_prime_snapshot(true);
+            return match self.cycle_locked(
+                ws_root,
+                registry,
+                &cache,
+                force_floor,
+                Some(snapshot),
+                None,
+            )? {
+                CycleLockedOutcome::Done(emitted) => Ok(emitted),
+                CycleLockedOutcome::RacedLarge => Ok(false),
+            };
+        }
+
+        // Steady-state primed cycle: stage the reconcile COMPLETELY UNLOCKED
+        // (disk reads, RawStore retention, wire classification, armed reaction
+        // hooks) BEFORE taking `.meridian/write.lock` so bulk external merges
+        // hold the write flock only for the O(movers) commit swap.
+        for attempt in 0..2 {
+            if attempt > 0 {
+                registry
+                    .door_observation(&ws_root.0, &cache, crate::registry::DOOR_COOKIE_TIMEOUT)
+                    .map_err(|e| io_error_body(&e))?;
+                if self.baseline_at_memo(&cache)? {
+                    let mut state = self.state();
+                    let now = Instant::now();
+                    state.last_detect = Some(now);
+                    if force_floor {
+                        state.last_floor = Some(now);
+                    }
+                    return Ok(false);
+                }
+            }
+            let pre_seen = memo_observation(&cache)?;
+            let plan = {
+                let state = self.state();
+                wire_serve::watch::plan_reconcile_stage(&state.ring, &state.watch, &pre_seen)
+            };
+            let staged = if let Some(plan) = plan {
+                wire_serve::watch::stage_reconcile_unlocked(
+                    ws_root,
+                    plan,
+                    &pre_seen.leaves,
+                    self.retention.clone(),
+                )?
+            } else {
+                None
+            };
+            #[cfg(test)]
+            self.park_after_prime_snapshot(false);
+            match self.cycle_locked(ws_root, registry, &cache, force_floor, None, staged)? {
+                CycleLockedOutcome::Done(emitted) => return Ok(emitted),
+                CycleLockedOutcome::RacedLarge => {}
+            }
+        }
+        Ok(false)
     }
 
     /// Does the baseline stand on the memo's root and scope as they are now?
@@ -946,6 +996,7 @@ impl WorkspaceRing {
     /// (`wire_serve::watch::prime`); a re-read that races its leaf falls back
     /// to the full snapshot under the flock (`reconcile`, through
     /// [`Self::reconcile_seen`] on the unprimed watch).
+    #[allow(clippy::too_many_lines)]
     fn cycle_locked(
         &self,
         ws_root: &fs::WorkspaceRoot,
@@ -953,7 +1004,8 @@ impl WorkspaceRing {
         cache: &Arc<Mutex<fs::DomainCache>>,
         force_floor: bool,
         snapshot: Option<wire_serve::watch::PrimeSnapshot>,
-    ) -> Result<bool, Box<ErrorBody>> {
+        staged: Option<wire_serve::watch::StagedReconcile>,
+    ) -> Result<CycleLockedOutcome, Box<ErrorBody>> {
         let full = force_floor || snapshot.is_some();
         let holder = if snapshot.is_some() {
             "flock.hold.prime"
@@ -971,7 +1023,7 @@ impl WorkspaceRing {
         } else {
             fs::WriteLock::acquire(ws_root)
         };
-        let Ok(_write_lock) = acquired.map(|lock| lock.timed(holder)) else {
+        let Ok(write_lock) = acquired.map(|lock| lock.timed(holder)) else {
             // A write is in flight; its change keeps. A full cycle that lost
             // the flock leaves the fallback clock unanchored and retries one
             // cadence later, not on every tick: its unlocked passes are the
@@ -979,23 +1031,77 @@ impl WorkspaceRing {
             if full {
                 self.state().last_detect = Some(Instant::now());
             }
-            return Ok(false);
+            return Ok(CycleLockedOutcome::Done(false));
         };
-        if full {
+        if snapshot.is_some() {
             registry
                 .door_observation(&ws_root.0, cache, crate::registry::DOOR_COOKIE_TIMEOUT)
                 .map_err(|e| io_error_body(&e))?;
+        } else if full {
+            // Unlocked `cycle(force_floor = true)` already ran `backstop` +
+            // `door_observation` (floor sweep included) before acquiring
+            // `.meridian/write.lock`. Under the flock, only try the bounded
+            // vouched probe — never run a full-corpus `door_floor_sweep` while
+            // holding `.meridian/write.lock`.
+            let _ = registry.door_observation_vouched(&ws_root.0, cache, DETECT_CADENCE);
         } else if registry
             .door_observation_vouched(&ws_root.0, cache, DETECT_CADENCE)
             .is_none()
         {
             self.state().last_detect = Some(Instant::now());
-            return Ok(false);
+            return Ok(CycleLockedOutcome::Done(false));
         }
         #[cfg(test)]
         park(&self.pause_after_detect_observation);
-        // The classifier's root, leaves and scope, from one memo hold: a
-        // reader's observation since this one moved the three together.
+
+        // Fast path: if unlocked staging matches the flock-held memo root &
+        // scope, commit in O(movers) without cloning the corpus leaf view or
+        // doing any disk/RawStore/hook I/O under `.meridian/write.lock`.
+        if snapshot.is_none()
+            && let Some(staged) = staged
+        {
+            let memo_matches = {
+                let mut memo = cache.lock().unwrap_or_else(PoisonError::into_inner);
+                let root = memo.overlay_root().map_err(|e| io_error_body(&e))?;
+                let scope = memo.overlay_scope().map_err(|e| io_error_body(&e))?;
+                root.0 == staged.disk_root().0 && scope == staged.scope()
+            };
+            if memo_matches {
+                #[cfg(test)]
+                park(&self.pause_after_memo_observation);
+                let target_root = staged.disk_root().clone();
+                let target_scope = staged.scope().clone();
+                let commit_result = {
+                    let mut state = self.state();
+                    let RingState { ring, watch, .. } = &mut *state;
+                    match wire_serve::watch::commit_staged_reconcile(ring, watch, staged) {
+                        wire_serve::watch::CommitStaged::Committed { frame, retired } => {
+                            let now = Instant::now();
+                            state.last_detect = Some(now);
+                            if state.watch.stands_at(&target_root.0, &target_scope) {
+                                let rescopes = state.watch.rescopes();
+                                state.watch.all_read(rescopes);
+                            }
+                            if full {
+                                state.last_floor = Some(now);
+                            }
+                            Some((frame.is_some(), retired))
+                        }
+                        wire_serve::watch::CommitStaged::Raced => None,
+                    }
+                };
+                if let Some((emitted, retired)) = commit_result {
+                    drop(write_lock);
+                    drop(retired);
+                    return Ok(CycleLockedOutcome::Done(emitted));
+                }
+            }
+        }
+
+        // Priming, scope-only update, or raced pre-stage: read the flock-held
+        // memo pair and reconcile inline only when priming or within the small
+        // write-lock budget; a raced bulk burst releases `.meridian/write.lock`
+        // immediately so `cycle` re-stages it unlocked.
         let seen = memo_observation(cache)?;
         #[cfg(test)]
         park(&self.pause_after_memo_observation);
@@ -1007,7 +1113,19 @@ impl WorkspaceRing {
                 };
                 !primed && self.reconcile_seen(ws_root, &seen)?
             }
-            None => self.reconcile_seen(ws_root, &seen)?,
+            None => match self.reconcile_seen_bounded(
+                ws_root,
+                &seen,
+                SETTLE_MAX_MOVERS,
+                SETTLE_MAX_BYTES,
+            )? {
+                wire_serve::watch::BoundedReconcile::Applied(frame) => frame.is_some(),
+                wire_serve::watch::BoundedReconcile::Deferred => {
+                    self.state().last_detect = Some(Instant::now());
+                    drop(write_lock);
+                    return Ok(CycleLockedOutcome::RacedLarge);
+                }
+            },
         };
         let now = Instant::now();
         let mut state = self.state();
@@ -1021,7 +1139,9 @@ impl WorkspaceRing {
         if full {
             state.last_floor = Some(now);
         }
-        Ok(emitted)
+        drop(state);
+        drop(write_lock);
+        Ok(CycleLockedOutcome::Done(emitted))
     }
 
     /// Test seam: arm the one-shot pause after the next write door's
@@ -1118,6 +1238,20 @@ impl WorkspaceRing {
         Ok(wire_serve::watch::reconcile_delta(ws_root, ring, watch, seen)?.is_some())
     }
 
+    fn reconcile_seen_bounded(
+        &self,
+        ws_root: &fs::WorkspaceRoot,
+        seen: &wire_serve::watch::Observation,
+        max_movers: usize,
+        max_bytes: usize,
+    ) -> Result<wire_serve::watch::BoundedReconcile, Box<ErrorBody>> {
+        let mut state = self.state();
+        let RingState { ring, watch, .. } = &mut *state;
+        wire_serve::watch::reconcile_delta_bounded(
+            ws_root, ring, watch, seen, max_movers, max_bytes,
+        )
+    }
+
     /// Baseline law, before bytes land: a write door holding the flock has
     /// just observed through `cache`. A primed baseline behind the memo is an
     /// external change no frame has told — told now, in its own actor-absent
@@ -1156,25 +1290,28 @@ impl WorkspaceRing {
                 .cloned()
                 .zip(state.watch.scope().cloned())
         };
-        let (head, behind) = {
+        let (head, behind_raw) = {
             let mut memo = fs::lock_within(cache, Some(crate::registry::DOOR_COOKIE_TIMEOUT))?;
             let head = match memo.overlay_root() {
                 Ok(root) => root,
                 Err(_) => memo.root(ws_root)?,
             };
             memo.mark_overlay_moves();
-            let behind = baseline
+            let behind_raw = baseline
                 .is_some_and(|(root, scope)| {
                     root.0 != head.0 || memo.overlay_scope().is_ok_and(|seen| *seen != scope)
                 })
-                .then(|| observation_at(&memo, Root(head.0.clone())))
+                .then(|| raw_observation_at(&memo, Root(head.0.clone())))
                 .transpose()?;
-            (head, behind)
+            (head, behind_raw)
         };
-        if let Some(seen) = behind
-            && let Err(e) = self.reconcile_seen(ws_root, &seen)
-        {
-            timing::say!("registry: write-door reconcile: {e:?}");
+        if let Some(raw) = behind_raw {
+            let seen = into_observation(raw);
+            if let Err(e) =
+                self.reconcile_seen_bounded(ws_root, &seen, SETTLE_MAX_MOVERS, SETTLE_MAX_BYTES)
+            {
+                timing::say!("registry: write-door reconcile: {e:?}");
+            }
         }
         Ok(head)
     }
@@ -1236,20 +1373,20 @@ impl<'a> DoorPlane<'a> {
         }
     }
 
-    /// The door-entry observation (`Registry::door_observation`), with the
-    /// baseline settled onto it before any byte lands. Returns the settled
-    /// head, where the overlay journal starts: a reader may have moved the memo
-    /// past the observation. Used by the run plane's delta-mint bracket, where
-    /// bash steps may have written outside the door, and by the script doors.
+    /// The run plane's delta-mint bracket opening (`delta_sink`): tries a
+    /// bounded vouched probe ([`Registry::door_observation_vouched`]) so any
+    /// bash-step edit is folded into the memo in milliseconds when the feed is
+    /// healthy, and NEVER falls back to a full-corpus `door_floor_sweep` under
+    /// `.meridian/write.lock` when the cookie is unproven or the feed is in
+    /// doubt (preventing multi-minute `door.floor.cookie_unproven` write-lock
+    /// holds). Settles small deltas onto the memo head via [`WorkspaceRing::settle`].
     ///
     /// # Errors
-    /// The observation's own refusal, or [`WorkspaceRing::settle`]'s.
+    /// [`WorkspaceRing::settle`]'s refusal.
     pub(crate) fn observe(&self) -> std::io::Result<model::MerkleRoot> {
-        self.registry.door_observation(
-            &self.ws_root.0,
-            self.cache,
-            crate::registry::DOOR_COOKIE_TIMEOUT,
-        )?;
+        let _ = self
+            .registry
+            .door_observation_vouched(&self.ws_root.0, self.cache, DETECT_CADENCE);
         #[cfg(test)]
         park(&self.ring.pause_after_door_observation);
         self.ring.settle(self.ws_root, self.cache)
@@ -1369,41 +1506,65 @@ fn park(gate: &Mutex<Option<PauseGate>>) {
     }
 }
 
+/// Inline write-door settle cap ([`WorkspaceRing::settle`]) and small-race
+/// fallback cap ([`WorkspaceRing::cycle_locked`]): small external deltas settle
+/// inline under `.meridian/write.lock` so their frame chains directly ahead of
+/// a write door's commit; bulk bursts (e.g. a multi-thousand-file `git merge`)
+/// defer so `.meridian/write.lock` releases immediately and the detector stages
+/// the reconcile off the lock.
+const SETTLE_MAX_MOVERS: usize = 16;
+const SETTLE_MAX_BYTES: usize = 512 * 1024;
+
+enum CycleLockedOutcome {
+    Done(bool),
+    RacedLarge,
+}
+
+struct RawObservation {
+    root: Root,
+    leaves: std::collections::BTreeMap<std::path::PathBuf, [u8; 32]>,
+    scope: fs::domain::Scope,
+}
+
 /// The memo's root, its leaf view and its scope, read under one lock hold so
 /// the root folds exactly those leaves under that scope (merkle-spec §6.7, the
-/// watch plane). The view is String-spelled: non-UTF-8 NAMES stay baseline-invisible exactly as the
-/// snapshot kept them (their leaves still fold into the root; a `wire::Path`
-/// cannot spell them).
+/// watch plane). The `PathBuf → String` conversion runs AFTER releasing the
+/// memo lock, reusing each `PathBuf`'s heap buffer without copying.
 ///
 /// # Errors
 /// The memo holds no observation yet.
 fn memo_observation(
     cache: &Arc<Mutex<fs::DomainCache>>,
 ) -> Result<wire_serve::watch::Observation, Box<ErrorBody>> {
-    let mut memo = cache.lock().unwrap_or_else(PoisonError::into_inner);
-    let root = memo.overlay_root().map_err(|e| io_error_body(&e))?;
-    #[cfg(test)]
-    park_pair(cache);
-    observation_at(&memo, Root(root.0)).map_err(|e| io_error_body(&e))
+    let raw = {
+        let mut memo = cache.lock().unwrap_or_else(PoisonError::into_inner);
+        let root = memo.overlay_root().map_err(|e| io_error_body(&e))?;
+        #[cfg(test)]
+        park_pair(cache);
+        raw_observation_at(&memo, Root(root.0)).map_err(|e| io_error_body(&e))?
+    };
+    Ok(into_observation(raw))
 }
 
-/// The observation `memo` holds, whose fold is `root`.
-fn observation_at(
-    memo: &fs::DomainCache,
-    root: Root,
-) -> std::io::Result<wire_serve::watch::Observation> {
-    Ok(wire_serve::watch::Observation {
+fn raw_observation_at(memo: &fs::DomainCache, root: Root) -> std::io::Result<RawObservation> {
+    Ok(RawObservation {
         root,
-        leaves: leaf_view(memo),
+        leaves: memo.leaf_digests(),
         scope: memo.overlay_scope()?.clone(),
     })
 }
 
-fn leaf_view(memo: &fs::DomainCache) -> LeafView {
-    memo.leaf_digests()
+fn into_observation(raw: RawObservation) -> wire_serve::watch::Observation {
+    let leaves: LeafView = raw
+        .leaves
         .into_iter()
-        .filter_map(|(rel, digest)| rel.to_str().map(|s| (s.to_owned(), digest)))
-        .collect()
+        .filter_map(|(rel, digest)| rel.into_os_string().into_string().ok().map(|s| (s, digest)))
+        .collect();
+    wire_serve::watch::Observation {
+        root: raw.root,
+        leaves,
+        scope: raw.scope,
+    }
 }
 
 /// Map a memo-pass `io::Error` into a wire error: `WouldBlock` becomes
@@ -1849,6 +2010,83 @@ mod tests {
             wait_us >= 15_000,
             "ring.state.wait={wait_us} us did not capture the 30 ms hold: {rendered}"
         );
+    }
+
+    #[test]
+    fn write_door_settle_defers_bulk_burst_and_detector_reconciles_off_write_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let initial: Vec<(String, String)> = (0..20)
+            .map(|i| (format!("doc_{i:02}.md"), format!("# Doc {i}\n\nv1\n")))
+            .collect();
+        let refs: Vec<(&str, &str)> = initial
+            .iter()
+            .map(|(p, b)| (p.as_str(), b.as_str()))
+            .collect();
+        let ws = workspace(tmp.path(), &refs);
+        let reg = registry_in(tmp.path());
+        let ring = WorkspaceRing::new(&ws);
+        let (baseline, seq0) = ring.prime(&ws, &reg).unwrap();
+
+        // Externally modify 20 files (> SETTLE_MAX_MOVERS = 16).
+        for i in 0..20 {
+            write(
+                &ws.0,
+                &format!("doc_{i:02}.md"),
+                &format!("# Doc {i}\n\nv2\n"),
+            );
+        }
+        let cache = reg.domain_cache(&ws.0);
+        let observed = observe(&reg, &ws, &cache);
+        assert_ne!(observed, baseline);
+
+        // Write-door settle under `.meridian/write.lock` must defer the 20-file
+        // burst rather than reconciling inline under the write lock.
+        let plane = DoorPlane::new(&reg, &ws, &ring, &cache);
+        let head = plane.chain_head().unwrap();
+        assert_eq!(head.0, observed.0);
+        assert_eq!(
+            ring.state().watch.root(),
+            Some(&baseline),
+            "bulk burst (> SETTLE_MAX_MOVERS) must defer inline settle"
+        );
+        assert_eq!(ring.seq(), seq0, "deferred settle emitted no frame");
+
+        // Detector cycle stages the 20-file reconcile unlocked and commits it.
+        assert!(ring.cycle(&ws, &reg, true).unwrap());
+        assert_eq!(ring.state().watch.root(), Some(&observed));
+        let frames = ring.frames_after(seq0);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].delta.root_before, baseline);
+        assert_eq!(frames[0].delta.root_after, observed);
+        assert_eq!(frames[0].delta.files.len(), 20);
+    }
+
+    #[test]
+    fn door_plane_observe_never_floors_under_write_lock_when_cookie_unproven() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = workspace(tmp.path(), &[("a.md", "# A\n"), ("b.md", "# B\n")]);
+        let reg = registry_in(tmp.path());
+        let ring = WorkspaceRing::new(&ws);
+        let (baseline, _) = ring.prime(&ws, &reg).unwrap();
+
+        // Force `CookieUnproven` by blocking the cookie directory with a regular file.
+        let blocker = ws.0.join(crate::feed::COOKIE_DIR);
+        std::fs::create_dir_all(blocker.parent().unwrap()).unwrap();
+        std::fs::write(blocker, "").unwrap();
+
+        write(&ws.0, "a.md", "# A edited while cookie unproven\n");
+        let cache = reg.domain_cache(&ws.0);
+        let sweeps_before = cache.lock().unwrap().sweeps();
+
+        let plane = DoorPlane::new(&reg, &ws, &ring, &cache);
+        let head = plane.observe().unwrap();
+        let sweeps_after = cache.lock().unwrap().sweeps();
+
+        assert_eq!(
+            sweeps_after, sweeps_before,
+            "DoorPlane::observe must never run a full-corpus floor sweep under .meridian/write.lock when cookie is unproven"
+        );
+        assert_eq!(head.0, baseline.0);
     }
 }
 

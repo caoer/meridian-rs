@@ -681,7 +681,7 @@ impl ScriptHost for LiveHost<'_> {
         let ring = self.registry.ring(&self.ws_path);
         let cache = self.registry.domain_cache(&self.ws_path);
         let plane = crate::ring::DoorPlane::new(self.registry, &self.ws, &ring, &cache);
-        let observe = || plane.observe();
+        let observe = || plane.chain_head();
         let sql_world = crate::mw_sql::ResidentSql::new(self.registry, &self.ws_path, &cache);
         let outcome = wire_serve::write::splice(
             &self.ws,
@@ -1037,7 +1037,7 @@ fn commit(
         ));
     };
     let plane = crate::ring::DoorPlane::new(registry, &ws_root, &ring, &cache);
-    let observe = || plane.observe();
+    let observe = || plane.chain_head();
     let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if let [path] = paths.as_slice() {
             let args = wire_serve::write::SpliceArgs {

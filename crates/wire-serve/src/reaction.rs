@@ -47,15 +47,64 @@ pub fn feed_landed_change(
     );
 
     let law = armed_disk::resolve_at(root, &change.doc.path);
+    evaluate_change(
+        before,
+        after,
+        &change,
+        law.rules().iter(),
+        law.faults().iter(),
+    )
+}
 
+/// Evaluate armed in-scope hooks for one landed change using a shared
+/// [`armed_disk::ArmedBatch`], avoiding repeated artifact/page disk reads and
+/// rule parses across a multi-file external batch.
+#[must_use]
+pub fn feed_landed_change_with_batch(
+    batch: &mut armed_disk::ArmedBatch<'_>,
+    before: &Document,
+    after: &Document,
+    edits: &[Edit],
+    op: policy::ChangeOp,
+    actor: Option<&str>,
+) -> Vec<wire::EffectEnvelope> {
+    if batch.never_armed() {
+        return Vec::new();
+    }
+    let change = policy::derive_change(
+        before,
+        after,
+        edits,
+        policy::Invocation {
+            op,
+            actor,
+            force: false,
+        },
+        &[],
+        &|_| None,
+    );
+    let law = batch.resolve_at(&change.doc.path);
+    evaluate_change(
+        before,
+        after,
+        &change,
+        law.rules().iter().copied(),
+        law.faults().iter().copied(),
+    )
+}
+
+fn evaluate_change<'a>(
+    before: &Document,
+    after: &Document,
+    change: &policy::Change,
+    rules: impl Iterator<Item = &'a policy::armed_law::ArmedRule>,
+    faults: impl Iterator<Item = &'a ArmedFault>,
+) -> Vec<wire::EffectEnvelope> {
     // Every fault reaches the operator (door is not on this path).
-    let mut envelopes: Vec<wire::EffectEnvelope> =
-        law.faults().iter().map(fault_envelope).collect();
+    let mut envelopes: Vec<wire::EffectEnvelope> = faults.map(fault_envelope).collect();
 
     // `mode == armed` is hook vocabulary — no kind test of our own.
-    let hooks: Vec<(String, &policy::Hook)> = law
-        .rules()
-        .iter()
+    let hooks: Vec<(String, &policy::Hook)> = rules
         .filter(|armed| armed.mode() == Mode::Armed)
         .filter_map(|armed| {
             armed
@@ -68,7 +117,7 @@ pub fn feed_landed_change(
         return envelopes;
     }
 
-    let event = policy::derive_event(&change, &before.root.node_rev.0, &after.root.node_rev.0, 0);
+    let event = policy::derive_event(change, &before.root.node_rev.0, &after.root.node_rev.0, 0);
     match policy::evaluate_loaded_hooks(hooks.iter().map(|(id, hook)| (id.as_str(), *hook)), &event)
     {
         Ok(mut outcomes) => {
