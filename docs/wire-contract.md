@@ -1774,14 +1774,13 @@ guarded put):**
   `repairs` are `{key, value}` autofill property sets the host folds into the
   same atomic write; `forced` echoes overridden warn rule-ids. Both always
   serialize.
-- Read-only over the warm engine (`crates/registry/src/server.rs`); no file
-  under the workspace root → `file_not_found`. A real file outside the hash
-  domain is served from disk on the same snapshot (§12.1 addressability): corpus
-  residency is not the admission test. Mandatoriness stays host policy (§5.3) —
-  the engine computes the verdict, the host decides. `splice` re-runs the same
-  verdict inside its own flock (`crates/wire-serve/src/write.rs`), closing the
-  check→apply TOCTOU gap: this op is the host's pre-flight and error-rendering
-  surface, the splice-internal run is the law.
+- Read-only. The daemon loads `path` from disk, including paths outside the
+  hash domain (§12.1), and discovers definition layers from `target`. A missing
+  file gives `file_not_found`. The verdict needs no corpus snapshot, so it
+  neither starts nor waits for a workspace rebuild (§3.2). Mandatoriness stays
+  host policy (§5.3). Only `splice` authorizes a write. It independently runs
+  the verdict on its own pre-image and candidate and checks that pre-image
+  under the commit lock (`crates/wire-serve/src/write.rs`).
 
 **Law A-1 at the create door — `create.rev`:**
 

@@ -1754,9 +1754,13 @@ whole-tree pass, producing a token byte-identical to `DomainCache::scope_token`;
 folder-scope and bare root mints stay on the whole-tree pass. A reader or
 file-scope minter of a matching record does not pay for or learn of an
 unrelated moved or unreadable file elsewhere in the tree; whole-tree requests
-(`root`, `diff`, `links`, `walk`, `pins`, `sql`, `check_write`, and folder-scope
-or bare `fingerprint`) run the full currency pass and surface Law A-3c corpus
-refusals.
+(`root`, `diff`, `links`, `walk`, `pins`, `sql`, and folder-scope or bare
+`fingerprint`) run the full currency pass and surface Law A-3c corpus refusals.
+
+**Standalone write pre-flight.** `check_write` mints no fingerprint. It loads
+the named file directly from disk as `splice` does and resolves the candidate's
+definitions from disk. It needs neither a resident generation nor a currency
+pass, even when the named file itself changed (wire § A.3).
 
 **The cookie holdoff (posture, both doors).** A `CookieTimeout` collapse is
 sticky doubt until the next take, which converts it to a full sweep and clears
