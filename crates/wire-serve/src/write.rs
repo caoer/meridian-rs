@@ -3041,12 +3041,38 @@ fn splice_pin_commit_only_lock(
         let flock = acquire_write_lock(root)?;
         door.check_deadline()?;
 
-        let live_bytes = read_live_bytes(root, &args.path)?;
-        let root_before = observed_root(root, door)?;
+        let promo_target_in_root: Option<Path> = pin
+            .as_ref()
+            .and_then(|m| m.promotion.as_ref())
+            .filter(|p| promotion_under(root, p))
+            .and_then(|p| promotion_frame_path(root, p))
+            .map(Path);
+        let mut targets: Vec<&Path> = Vec::with_capacity(
+            1 + mw_entries.len()
+                + mw.births.len()
+                + usize::from(args.receipt.is_some())
+                + usize::from(promo_target_in_root.is_some()),
+        );
+        targets.push(&args.path);
+        for entry in &mw_entries {
+            targets.push(&entry.path);
+        }
+        for (birth_path, _) in &mw.births {
+            targets.push(birth_path);
+        }
+        if let Some(addr) = &args.receipt {
+            targets.push(&addr.path);
+        }
+        if let Some(promo_path) = &promo_target_in_root {
+            targets.push(promo_path);
+        }
+
+        let root_before = settled_root(root, seq, door, targets.iter().copied())?;
         world_guard(args.if_root.as_ref(), &root_before)?;
         if !guards.is_empty() {
-            drop(door.hold(root, guards, &[&args.path])?);
+            drop(door.hold(root, guards, &targets)?);
         }
+        let live_bytes = read_live_bytes(root, &args.path)?;
         if live_bytes.as_deref() != Some(disk_doc_bytes.as_slice()) {
             return Err(commit_io_to_wire(
                 &fs::write_conflict(FsPath::new(&args.path.0)),
@@ -3171,11 +3197,6 @@ fn splice_pin_commit_only_lock(
         let promo_error_root = pending_promotion
             .as_ref()
             .map(|p| (p.root.clone(), p.target.clone()));
-        let promo_target_in_root: Option<Path> = pending_promotion
-            .as_ref()
-            .filter(|p| promotion_under(root, p))
-            .and_then(|p| promotion_frame_path(root, p))
-            .map(Path);
 
         let receipt_input = match &args.receipt {
             Some(addr) => {
@@ -3196,26 +3217,6 @@ fn splice_pin_commit_only_lock(
             }
             None => None,
         };
-
-        let mut targets: Vec<&Path> = Vec::with_capacity(
-            1 + mw_entries.len()
-                + mw.births.len()
-                + usize::from(args.receipt.is_some())
-                + usize::from(promo_target_in_root.is_some()),
-        );
-        targets.push(&args.path);
-        for entry in &mw_entries {
-            targets.push(&entry.path);
-        }
-        for (birth_path, _) in &mw.births {
-            targets.push(birth_path);
-        }
-        if let Some(addr) = &args.receipt {
-            targets.push(&addr.path);
-        }
-        if let Some(promo_path) = &promo_target_in_root {
-            targets.push(promo_path);
-        }
 
         let map_commit_io = |err: std::io::Error| -> Box<ErrorBody> {
             if fs::is_write_conflict(&err)
