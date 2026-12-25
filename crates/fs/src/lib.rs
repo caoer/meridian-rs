@@ -4274,6 +4274,46 @@ fn try_served_root(leaves: &[(&[u8], [u8; 32])], domain: u32) -> io::Result<mode
     Ok(model::RootVersion::law2(domain).token(fp))
 }
 
+/// True iff `rel` walks strictly through regular directories under `canonical`
+/// to a regular file (no `..`, no leading root, no symlink component).
+#[must_use]
+pub fn regular_file_without_symlinks(canonical: &Path, rel: &Path) -> bool {
+    let mut cursor = canonical.to_path_buf();
+    let mut components = rel.components().peekable();
+    if components.peek().is_none() {
+        return false;
+    }
+    while let Some(comp) = components.next() {
+        let std::path::Component::Normal(seg) = comp else {
+            return false;
+        };
+        cursor.push(seg);
+        let Ok(meta) = fs::symlink_metadata(&cursor) else {
+            return false;
+        };
+        let is_last = components.peek().is_none();
+        if is_last {
+            if !meta.file_type().is_file() {
+                return false;
+            }
+        } else if !meta.file_type().is_dir() {
+            return false;
+        }
+    }
+    true
+}
+
+/// True iff the hash-domain tree holds a leaf at `rel` under `root`: `rel` is
+/// admitted by `domain` (md-only, no dot-segment, no pruned ancestor
+/// directory, not ignored) and walks strictly through real directories to a
+/// regular file (no symlink component).
+///
+/// The one owner for every door asking whether a path enters the merkle tree.
+#[must_use]
+pub fn tree_holds_file(root: &WorkspaceRoot, domain: &domain::Domain, rel: &Path) -> bool {
+    domain.contains(rel) && regular_file_without_symlinks(&root.0, rel)
+}
+
 /// Outcome of probing a normalized relative file scope on disk without
 /// following symlinks.
 enum DiskFileProbe {
@@ -4355,20 +4395,11 @@ pub fn file_scope_token(root: &WorkspaceRoot, scope: &Path) -> io::Result<Option
     };
 
     let domain = domain::Domain::load(root)?;
-    let interior = &segments[..segments.len() - 1];
-    let mut rel_dir = PathBuf::new();
-    let mut ancestor_excluded = false;
-    for seg in interior {
-        rel_dir.push(seg);
-        if domain::dot_segment(&seg.to_string_lossy()) || domain.prunes_dir(&rel_dir) {
-            ancestor_excluded = true;
-            break;
-        }
-    }
+    let in_domain = domain.contains(scope);
 
     match probe {
         DiskFileProbe::Missing => {
-            return Ok((!ancestor_excluded && domain.contains(scope)).then_some(ScopeToken::Absent));
+            return Ok(in_domain.then_some(ScopeToken::Absent));
         }
         DiskFileProbe::Regular => {
             #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -4386,7 +4417,7 @@ pub fn file_scope_token(root: &WorkspaceRoot, scope: &Path) -> io::Result<Option
         }
     }
 
-    if ancestor_excluded || !domain.contains(scope) {
+    if !in_domain {
         return Ok(Some(ScopeToken::Absent));
     }
 
