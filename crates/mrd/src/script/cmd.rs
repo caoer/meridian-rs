@@ -170,12 +170,6 @@ pub(crate) fn dispatch(args: &[String]) -> Result<(), Fail> {
     let mut parsed = Script::parse(args)?;
     let source = read_stdin_source()?;
     let cwd = current_dir()?;
-    let resolved = crate::resolve::resolve_runtime(workspace::Base::Cwd(&cwd)).map_err(|e| {
-        Fail::tool(format!(
-            "cannot resolve workspace for {}: {e}",
-            cwd.display()
-        ))
-    })?;
     // The rooted lane on `--files` (§4.1 colon law, rooted-refs-everywhere),
     // under the MCP face's one-root law — its script tool, verbatim: "Every
     // files[] entry resolves through one root; that root is the workspace;
@@ -185,15 +179,15 @@ pub(crate) fn dispatch(args: &[String]) -> Result<(), Fail> {
     // wire — a rooted glob member expands engine-side in that workspace,
     // exactly as a bare glob does in the ambient one. Members landing in two
     // trees refuse loud: one program is one guarded write to one workspace.
-    let workspace = match rooted_files_workspace(&mut parsed.files, &resolved.workspace) {
+    let workspace = match rooted_files_workspace(&mut parsed.files, &crate::ambient_or(&cwd)) {
         Ok(Some(ws)) => ws,
-        Ok(None) => resolved.workspace.clone(),
+        Ok(None) => crate::ambient_workspace(&cwd)?,
         // The refusal frames with the workspace the caller stands in — no
         // one target workspace exists to name.
         Err(error) => {
             return Err(engine::json_refusal(
                 parsed.output_format(),
-                &resolved.workspace,
+                &crate::ambient_or(&cwd),
                 &error,
             ));
         }

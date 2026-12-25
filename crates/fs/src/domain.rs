@@ -700,8 +700,8 @@ impl Domain {
     /// ```
     ///
     /// Comments (`#`, honoured outside quotes) and blank lines are ignored;
-    /// unknown keys are tolerated. Flow sequences (`ignore: [a, b]`) are not
-    /// parsed — block form only.
+    /// unknown keys are tolerated. The list may also stand in flow form on the
+    /// key's own line: `ignore: ["drafts/**", "bin/"]`.
     #[must_use]
     pub fn from_config(yaml: &str) -> Self {
         let cfg = parse_config(yaml);
@@ -1250,10 +1250,12 @@ fn parse_config(yaml: &str) -> ParsedConfig {
             } else if trimmed == "ignore:" {
                 in_ignore = true;
             } else if let Some(rest) = trimmed.strip_prefix("ignore:") {
-                // Block form only; a same-line value (e.g. `ignore: []`) opens
-                // no block and contributes no rules.
-                if rest.trim().is_empty() {
+                let rest = rest.trim();
+                if rest.is_empty() {
                     in_ignore = true;
+                } else if let Some(items) = rest.strip_prefix('[').and_then(|r| r.strip_suffix(']'))
+                {
+                    ignore.extend(flow_items(items));
                 }
             }
             continue;
@@ -1266,6 +1268,24 @@ fn parse_config(yaml: &str) -> ParsedConfig {
         }
     }
     ParsedConfig { version, ignore }
+}
+
+/// The items of a one-line flow sequence, its brackets already off: split at
+/// the commas outside quotes, unquoted, empty ones dropped.
+fn flow_items(items: &str) -> Vec<String> {
+    let mut quote = None;
+    items
+        .split(|c: char| {
+            match quote {
+                Some(q) if c == q => quote = None,
+                None if c == '"' || c == '\'' => quote = Some(c),
+                _ => {}
+            }
+            c == ',' && quote.is_none()
+        })
+        .map(unquote)
+        .filter(|item| !item.is_empty())
+        .collect()
 }
 
 /// Return the slice of `line` before an unquoted `#`.
@@ -1455,6 +1475,23 @@ mod tests {
         assert!(!d.contains(Path::new("drafts/tmp.md")));
         assert!(!d.contains(Path::new("drafts/deep/nested.md")));
         assert!(d.contains(Path::new("notes/plan.md")));
+    }
+
+    /// The two spellings of one list are one domain.
+    #[test]
+    fn a_flow_list_ignores_what_the_block_list_does() {
+        let flow = Domain::from_config("ignore: [\"skip/\", 'a,b/**', bare/]  # why\n");
+        let block = Domain::from_config("ignore:\n  - \"skip/\"\n  - \"a,b/**\"\n  - bare/\n");
+        for (path, member) in [
+            ("skip/x.md", false),
+            ("a,b/x.md", false),
+            ("bare/x.md", false),
+            ("notes/x.md", true),
+        ] {
+            assert_eq!(flow.contains(Path::new(path)), member, "flow: {path}");
+            assert_eq!(block.contains(Path::new(path)), member, "block: {path}");
+        }
+        assert!(Domain::from_config("ignore: []\n").contains(Path::new("skip/x.md")));
     }
 
     #[test]

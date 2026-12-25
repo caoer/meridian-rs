@@ -89,13 +89,10 @@ pub(crate) fn dispatch(args: &[String]) -> Result<(), Fail> {
     // The stdin Value is what rides the wire — re-serializing the decoded
     // Vec<Edit> is a second shape. Decode already proved the §4.4 wall.
     let cwd = current_dir()?;
-    let resolved = crate::resolve::resolve_runtime(workspace::Base::Cwd(&cwd)).map_err(|e| {
-        Fail::tool(format!(
-            "cannot resolve workspace for {}: {e}",
-            cwd.display()
-        ))
-    })?;
-    let workspace = rooted_write_target(&mut parsed, resolved.workspace)?;
+    let workspace = write_target(&mut parsed, &cwd)?;
+    for note in quoted_values(&edits) {
+        eprintln!("mrd: note: {note}");
+    }
     admit_scope(&mut parsed, &workspace)?;
     let mut request = json!({
         "op": "splice",
@@ -193,6 +190,30 @@ pub(crate) fn dispatch(args: &[String]) -> Result<(), Fail> {
     Ok(())
 }
 
+/// One note per `upsert` whose value came with its own quotes. The value is
+/// taken as bytes and quoted where YAML needs it, so those quotes become part of
+/// what the key holds.
+fn quoted_values(edits: &Value) -> Vec<String> {
+    let mut notes = Vec::new();
+    for edit in edits.as_array().into_iter().flatten() {
+        let (Some(key), Some("upsert"), Some(text)) = (
+            edit.pointer("/target/fm_key").and_then(Value::as_str),
+            edit.pointer("/edit/put/at").and_then(Value::as_str),
+            edit.pointer("/edit/put/text").and_then(Value::as_str),
+        ) else {
+            continue;
+        };
+        if text.len() >= 2 && text.starts_with('"') && text.ends_with('"') {
+            notes.push(format!(
+                "`{key}` gets a value with quote marks inside it: {text}. `upsert` takes the \
+                 bare value and adds the quotes YAML needs; give {} for the usual meaning.",
+                &text[1..text.len() - 1]
+            ));
+        }
+    }
+    notes
+}
+
 /// Emit the formatted put receipt and, for real writes, warn on stderr if the target's writing
 /// desk is another host.
 fn emit_put_output(parsed: &Put, workspace: &std::path::Path, body: &Value) {
@@ -273,13 +294,11 @@ const PUT_CONSEQUENCE: &str = "Nothing was sent and nothing was written.";
 /// first (this door's own `--scope` stance): a write binds a file, and
 /// silently stripping the fragment would write the whole file while the
 /// caller named a section. An ambient spelling answers the ambient workspace
-/// unchanged. (Extracted from [`dispatch`] per the parse headroom law.)
-fn rooted_write_target(
-    parsed: &mut Put,
-    ambient: std::path::PathBuf,
-) -> Result<std::path::PathBuf, Fail> {
+/// unchanged. The named root answers wherever the caller stands: `cwd` has to
+/// lie in a workspace only for an ambient spelling, as on the read door.
+fn write_target(parsed: &mut Put, cwd: &std::path::Path) -> Result<std::path::PathBuf, Fail> {
     if !crate::rooted::is_rooted(&parsed.path) {
-        return Ok(ambient);
+        return crate::ambient_workspace(cwd);
     }
     if parsed.path.contains('#') {
         let mut error = ErrorBody::new(wire::ErrorCode::BadPath);
@@ -290,7 +309,11 @@ fn rooted_write_target(
              not the path. {PUT_CONSEQUENCE}",
             parsed.path
         ));
-        return Err(engine::json_refusal(parsed.format, &ambient, &error));
+        return Err(engine::json_refusal(
+            parsed.format,
+            &crate::ambient_or(cwd),
+            &error,
+        ));
     }
     match crate::rooted::resolve(&parsed.path, "put", PUT_CONSEQUENCE) {
         Ok((rel, rooted)) => {
@@ -305,7 +328,11 @@ fn rooted_write_target(
         }
         // The refusal frames with the workspace the caller stands in — no
         // target workspace exists to name.
-        Err(error) => Err(engine::json_refusal(parsed.format, &ambient, &error)),
+        Err(error) => Err(engine::json_refusal(
+            parsed.format,
+            &crate::ambient_or(cwd),
+            &error,
+        )),
     }
 }
 
@@ -413,6 +440,11 @@ fn print_human(parsed: &Put, body: &Value) {
         .unwrap_or("?");
     println!("committed {} ({edits} edit(s))", parsed.display());
     println!("  fingerprint: {after}");
+    println!(
+        "    (the whole root's: the next --if-fingerprint takes it without --scope; for this \
+         file's own token run `mrd fingerprint {}`)",
+        parsed.display()
+    );
     if let Some(receipt) = body
         .get("receipt")
         .and_then(|r| r.get("anchor"))

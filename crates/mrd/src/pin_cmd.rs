@@ -101,12 +101,6 @@ fn pinning_workspace(
     format: Format,
 ) -> Result<PathBuf, Fail> {
     let cwd = current_dir()?;
-    let resolved = crate::resolve::resolve_runtime(workspace::Base::Cwd(&cwd)).map_err(|e| {
-        Fail::tool(format!(
-            "cannot resolve workspace for {}: {e}",
-            cwd.display()
-        ))
-    })?;
     match crate::rooted::enter(page, "pin", "Nothing was written.") {
         Ok(Some((rel, rooted))) => {
             // The CANONICAL spelling, not the caller's bytes (§ 4.6a). The
@@ -117,10 +111,14 @@ fn pinning_workspace(
             *page = rel;
             Ok(rooted.workspace)
         }
-        Ok(None) => Ok(resolved.workspace),
+        Ok(None) => crate::ambient_workspace(&cwd),
         // The refusal frames with the workspace the caller stands in — no
         // target workspace exists to name.
-        Err(error) => Err(engine::json_refusal(format, &resolved.workspace, &error)),
+        Err(error) => Err(engine::json_refusal(
+            format,
+            &crate::ambient_or(&cwd),
+            &error,
+        )),
     }
 }
 

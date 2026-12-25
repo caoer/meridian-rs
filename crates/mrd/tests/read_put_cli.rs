@@ -1947,3 +1947,35 @@ fn read_absolute_outside_spelling_refuses_without_serving() {
         "proposes no respelling for a path outside the root: {m}"
     );
 }
+
+/// A key's content is its whole line: a bare value refuses with the text that
+/// works, and that text works.
+#[test]
+fn a_bare_value_for_a_keys_content_is_told_the_whole_line() {
+    let sb = sandbox();
+    let ws = sb.workspace_with("---\nstatus: Todo\n---\n# T\n");
+    let put = |at: &str, text: &str| {
+        let edits = format!(
+            r#"[{{"target":{{"fm_key":"status"}},"edit":{{"put":{{"at":"{at}","text":{text}}}}}}}]"#
+        );
+        sb.run_stdin(&ws, &["put", "doc.md", "--force"], &edits)
+    };
+    let bare = put("content", r#""Done""#);
+    let told = stderr(&bare);
+    assert_eq!(code(&bare), 1, "{told}");
+    assert!(
+        told.contains("`status: <value>`")
+            && told.contains(r#"`at:"upsert"` takes the value alone"#),
+        "{told}"
+    );
+    let line = put("content", r#""status: Done""#);
+    assert_eq!(code(&line), 0, "{}", stderr(&line));
+
+    let quoted = put("upsert", r#""\"[[a]]\"""#);
+    assert_eq!(code(&quoted), 0, "{}", stderr(&quoted));
+    assert!(
+        stderr(&quoted).contains("quote marks inside it") && stderr(&quoted).contains("give [[a]]"),
+        "{}",
+        stderr(&quoted)
+    );
+}

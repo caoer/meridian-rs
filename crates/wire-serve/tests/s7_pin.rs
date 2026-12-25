@@ -1169,6 +1169,33 @@ fn a_taken_slug_refuses_rather_than_minting_a_duplicate_id() {
     );
 }
 
+/// An id line a blank line below its heading marks nothing: the refusal names the
+/// blank line, not a second id.
+#[test]
+fn an_id_line_after_a_blank_line_refuses_naming_the_blank_line() {
+    let (_dir, root) = workspace();
+    std::fs::write(
+        root.0.join("guide.md"),
+        "# Guide\n\n## Leader's Guideline\n\n^leaders-guideline\n\nbody.\n",
+    )
+    .expect("detached id");
+    let args = pin_args("Guide/Leader's Guideline");
+    let err = splice(&root, None, &args, &[], None).expect_err("the id marks no heading");
+    assert_eq!(err.code, ErrorCode::BadRequest);
+    let message = err.message.unwrap_or_default();
+    assert!(
+        message.contains("delete the blank line between the heading and ^leaders-guideline"),
+        "{message}"
+    );
+
+    std::fs::write(
+        root.0.join("guide.md"),
+        "# Guide\n\n## Leader's Guideline\n^leaders-guideline\n\nbody.\n",
+    )
+    .expect("the taught fix");
+    splice(&root, None, &args, &[], None).expect("the fix the refusal names works");
+}
+
 /// Trailing-whitespace heading still promotes rev-neutrally (marker is own line).
 #[test]
 fn a_trailing_whitespace_heading_promotes_rev_neutrally() {
