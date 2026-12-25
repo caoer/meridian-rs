@@ -196,6 +196,28 @@ fn a_file_no_look_ever_listed_leaves_with_the_disk() {
     b.server.shutdown();
 }
 
+/// A domain config that ignores itself is no member, and its edit still moves
+/// what the domain holds.
+#[test]
+fn an_unwatched_config_that_ignores_itself_is_still_obeyed() {
+    let mut b = bench();
+    let config =
+        |ignored: &str| format!("---\nignore:\n  - \"meridian/**\"\n{ignored}---\n# Domain\n");
+    std::fs::create_dir(b.ws.join("meridian")).unwrap();
+    write(&b.ws, "meridian/domain.md", &config(""));
+    assert_eq!(b.conn.docs(), json!([["a/one.md"], ["late/x.md"]]));
+    write(&b.ws, "meridian/domain.md", &config("  - \"a/**\"\n"));
+    assert_eq!(b.conn.docs(), json!([["late/x.md"]]));
+    let sweeps = b.feed.stats().rescans;
+    assert_eq!(b.conn.docs(), json!([["late/x.md"]]));
+    assert_eq!(
+        b.feed.stats().rescans,
+        sweeps,
+        "obeyed once, not swept again"
+    );
+    b.server.shutdown();
+}
+
 /// Two looks list the same file, and between them a sweep read another one in
 /// its place: the look answers to what the memo holds, not to the look before.
 #[test]
@@ -231,6 +253,44 @@ fn a_kept_plane_drops_a_file_no_look_ever_listed() {
         assert_eq!(seen, crate::feed::CookieOutcome::Seen);
     };
     look();
+    let keep = || {
+        let bases = fs::base::base_snapshot_under(&root, &domain).unwrap();
+        let index = fs::domain::build_fallback_index(&root, &domain);
+        let (at, listings) = (b.feed.exclusion_epoch(), fs::IgnoredListings::default());
+        b.feed
+            .commit_base_full(b.feed.base_epoch(), domain.clone(), Arc::new(bases), 0);
+        b.feed
+            .commit_exclusion_full(at, domain.clone(), Arc::new(index), listings, 0);
+    };
+    // A quiet directory leaves both planes as they stand.
+    write(&b.ws, "late/w.base", "views: []\n");
+    write(&b.ws, "late/m.txt", "m\n");
+    look();
+    let older_walk = (
+        b.feed.base_epoch(),
+        fs::base::base_snapshot_under(&root, &domain).unwrap(),
+    );
+    keep();
+    look();
+    // A walk begun before that look no longer replaces what it confirmed.
+    let kept = |b: &Bench| match b.feed.plan_base_walk(&domain) {
+        PlanePlan::Reuse { value, .. } => value,
+        _ => panic!("the quiet plane is reused"),
+    };
+    let confirmed = kept(&b);
+    let (began, snapshot) = older_walk;
+    b.feed
+        .commit_base_full(began, domain.clone(), Arc::new(snapshot), 0);
+    assert!(Arc::ptr_eq(&kept(&b), &confirmed));
+    assert!(
+        matches!(b.feed.plan_base_walk(&domain), PlanePlan::Reuse { .. })
+            && matches!(
+                b.feed.plan_exclusion_index(&domain),
+                PlanePlan::Reuse { .. }
+            ),
+        "nothing changed, nothing is patched"
+    );
+
     write(&b.ws, "late/v.base", "views: []\n");
     write(&b.ws, "late/n.txt", "n\n");
     let bases = fs::base::base_snapshot_under(&root, &domain).unwrap();
@@ -439,20 +499,36 @@ fn a_replaced_directory_hears_nothing_from_the_old_one() {
 /// the link must not take that directory's watch.
 #[test]
 fn a_link_in_place_of_a_new_directory_takes_no_watch() {
+    real_sub_is_heard_after(|ws| {
+        std::fs::create_dir(ws.join("d")).unwrap();
+        std::fs::remove_dir(ws.join("d")).unwrap();
+        std::os::unix::fs::symlink("real", ws.join("d")).unwrap();
+    });
+}
+
+/// The same with the link above the new directory.
+#[test]
+fn a_link_above_a_new_directory_takes_no_watch() {
+    real_sub_is_heard_after(|ws| {
+        std::fs::create_dir(ws.join("z/sub")).unwrap();
+        std::fs::rename(ws.join("z"), ws.join(".trash/z")).unwrap();
+        std::os::unix::fs::symlink("real", ws.join("z")).unwrap();
+    });
+}
+
+fn real_sub_is_heard_after(unread: impl FnOnce(&Path)) {
     let mut b = bench();
+    std::fs::create_dir(b.ws.join(".trash")).unwrap();
     b.feed.set_fail_adds_max_watches(false);
     b.feed.set_rearm_every(Duration::ZERO);
     std::fs::create_dir_all(b.ws.join("real/sub")).unwrap();
+    std::fs::create_dir(b.ws.join("z")).unwrap();
     write(&b.ws, "real/sub/x.md", "# T\n\nversion one\n");
     until("every directory to be watched", || {
         b.conn.world();
         b.feed.incomplete_watch_count() == 0
     });
-    while_the_watcher_waits(&b, |ws| {
-        std::fs::create_dir(ws.join("d")).unwrap();
-        std::fs::remove_dir(ws.join("d")).unwrap();
-        std::os::unix::fs::symlink("real", ws.join("d")).unwrap();
-    });
+    while_the_watcher_waits(&b, unread);
     b.conn.world();
     for body in ["version two", "version three"] {
         let before = b.conn.world();
