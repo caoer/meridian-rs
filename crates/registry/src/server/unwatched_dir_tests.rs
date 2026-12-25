@@ -1343,3 +1343,601 @@ fn remove_without_if_root_sees_watched_referrer_on_look_timeout_and_contention()
     );
     b.server.shutdown();
 }
+
+/// An unwatched look that began before a running unlocked floor sweep was
+/// prepared must not suppress that sweep's prefix on commit: edits and newly
+/// created files under `late/` observed by the newer sweep must land in the
+/// sweep's committed root.
+#[test]
+fn an_older_unwatched_look_does_not_suppress_a_newer_sweep() {
+    let mut b = bench();
+    let stale_root = b.conn.world();
+
+    // Start a look on `late/` (sees only `late/x.md` v1) and park it after the
+    // directory listing finishes, before `finish_look`.
+    let (look_arrived_tx, look_arrived) = std::sync::mpsc::channel();
+    let (look_release, look_release_rx) = std::sync::mpsc::channel();
+    b.feed
+        .set_pause_after_listing(look_arrived_tx, look_release_rx);
+    let feed = Arc::clone(&b.feed);
+    let ws = b.ws.clone();
+    let look =
+        std::thread::spawn(move || feed.cookie_barrier(&ws, crate::registry::DOOR_COOKIE_TIMEOUT));
+    look_arrived
+        .recv_timeout(Duration::from_secs(5))
+        .expect("look parked after listing late/");
+
+    // Edit `late/x.md` and create `late/new.md` after the look listed `late/`,
+    // open a doubt, and start a floor sweep (prepared strictly after the look
+    // started). The sweep reads both writes and parks before commit.
+    write(&b.ws, "late/x.md", "# T\n\nversion two\n");
+    write(&b.ws, "late/new.md", "# T\n\nnew\n");
+    b.feed.rescan(crate::feed::RescanCause::MissedEvent);
+
+    let (sweep_arrived_tx, sweep_arrived) = std::sync::mpsc::channel();
+    let (sweep_release, sweep_release_rx) = std::sync::mpsc::channel();
+    *b.server.registry.pause_in_floor_sweep.lock().unwrap() =
+        Some((b.ws.clone(), sweep_arrived_tx, sweep_release_rx));
+    let reg = Arc::clone(&b.server.registry);
+    let ws = b.ws.clone();
+    let sweep = std::thread::spawn(move || {
+        reg.currency_refresh(&ws, crate::registry::DOOR_COOKIE_TIMEOUT)
+            .unwrap()
+    });
+    sweep_arrived
+        .recv_timeout(Duration::from_secs(5))
+        .expect("sweep parked before commit");
+
+    // Let the older look finish and enter the memo while the newer sweep is
+    // still parked in flight.
+    look_release.send(()).unwrap();
+    let _ = look.join().unwrap();
+    drop(b.server.registry.domain_cache(&b.ws));
+
+    // Commit the newer sweep: it must keep both `late/x.md` v2 and `late/new.md`.
+    sweep_release.send(()).unwrap();
+    let (root, _) = sweep.join().unwrap();
+
+    let disk = fs::domain_snapshot(&fs::WorkspaceRoot(b.ws.clone()))
+        .unwrap()
+        .1;
+    assert_eq!(
+        root, disk,
+        "an older look must not cause a newer sweep to drop edits or files created after the look started"
+    );
+    assert_ne!(root.0, stale_root);
+    assert!(b.conn.read("late/x.md").contains("version two"));
+    assert_eq!(
+        b.conn.docs(),
+        json!([["a/one.md"], ["late/new.md"], ["late/x.md"]])
+    );
+    b.server.shutdown();
+}
+
+/// When `enter_unlisted` runs under an open doubt (or `feed::apply` aborts on
+/// doubt/overflow/unreadable), `differ` is not absorbed into `memo`, so the
+/// unwatched directory must NOT be noted as a concurrent prefix that strips an
+/// in-flight sweep's fresher reads.
+#[test]
+fn an_aborted_apply_after_unwatched_look_must_not_strip_running_sweep() {
+    let mut b = bench();
+    write(&b.ws, "late/x.md", "# T\n\nversion two\n");
+    b.feed.rescan(crate::feed::RescanCause::MissedEvent);
+
+    let (arrived_tx, arrived) = std::sync::mpsc::channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    *b.server.registry.pause_in_floor_sweep.lock().unwrap() =
+        Some((b.ws.clone(), arrived_tx, release_rx));
+    let reg = Arc::clone(&b.server.registry);
+    let ws = b.ws.clone();
+    let sweep = std::thread::spawn(move || {
+        reg.currency_refresh(&ws, crate::registry::DOOR_COOKIE_TIMEOUT)
+            .unwrap()
+    });
+    arrived.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    // Populate `unwatched.looked` with `late/x.md = version two`, then open a
+    // doubt before `apply_pending` runs so `differ` is dropped and apply
+    // escalates to `Applied::Sweep`.
+    assert_eq!(
+        b.feed
+            .cookie_barrier(&b.ws, crate::registry::DOOR_COOKIE_TIMEOUT),
+        crate::feed::CookieOutcome::Seen
+    );
+    b.feed.rescan(crate::feed::RescanCause::Overflow);
+    drop(b.server.registry.domain_cache(&b.ws));
+
+    release.send(()).unwrap();
+    let (root, _) = sweep.join().unwrap();
+    let disk = fs::domain_snapshot(&fs::WorkspaceRoot(b.ws.clone()))
+        .unwrap()
+        .1;
+    assert_eq!(
+        root, disk,
+        "dropped enter_unlisted diff under open doubt must not strip running sweep"
+    );
+    assert!(b.conn.read("late/x.md").contains("version two"));
+    b.server.shutdown();
+}
+
+/// Quiet looks on an empty unwatched directory must not bump `mut_seq` and
+/// force a domain-config-changing floor sweep into `Retry` loops until
+/// `WouldBlock`.
+#[test]
+fn quiet_unwatched_dir_look_must_not_livelock_domain_config_sweep() {
+    let mut b = bench();
+    std::fs::remove_file(b.ws.join("late/x.md")).unwrap();
+    assert_eq!(b.conn.docs(), json!([["a/one.md"]]));
+
+    // Edit domain config so `scope_seen != out.scope` on the next floor sweep.
+    std::fs::create_dir_all(b.ws.join("meridian")).unwrap();
+    write(
+        &b.ws,
+        "meridian/domain.md",
+        "---\nignore:\n  - \"tmp/**\"\n---\n",
+    );
+    assert_eq!(
+        b.feed.cookie_barrier(&b.ws, Duration::from_secs(5)),
+        crate::feed::CookieOutcome::Seen
+    );
+    drop(b.server.registry.domain_cache(&b.ws));
+
+    let (first_arrived_tx, mut arrived_rx) = std::sync::mpsc::channel();
+    let (mut release_tx, first_release_rx) = std::sync::mpsc::channel();
+    *b.server.registry.pause_in_floor_sweep.lock().unwrap() =
+        Some((b.ws.clone(), first_arrived_tx, first_release_rx));
+    let reg_bg = Arc::clone(&b.server.registry);
+    let feed_bg = Arc::clone(&b.feed);
+    let ws_bg = b.ws.clone();
+    let rounds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let rounds_bg = Arc::clone(&rounds);
+    let driver = std::thread::spawn(move || {
+        for round in 0..8 {
+            if arrived_rx.recv_timeout(Duration::from_secs(5)).is_err() {
+                break;
+            }
+            rounds_bg.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(
+                feed_bg.cookie_barrier(&ws_bg, Duration::from_secs(5)),
+                crate::feed::CookieOutcome::Seen
+            );
+            drop(reg_bg.domain_cache(&ws_bg));
+            if round < 7 {
+                let (ntx, nrx) = std::sync::mpsc::channel();
+                let (rtx, rrx) = std::sync::mpsc::channel();
+                *reg_bg.pause_in_floor_sweep.lock().unwrap() = Some((ws_bg.clone(), ntx, rrx));
+                let _ = release_tx.send(());
+                arrived_rx = nrx;
+                release_tx = rtx;
+            } else {
+                let _ = release_tx.send(());
+            }
+        }
+    });
+
+    let res = b
+        .server
+        .registry
+        .currency_refresh(&b.ws, crate::registry::DOOR_COOKIE_TIMEOUT);
+    let _ = b
+        .server
+        .registry
+        .pause_in_floor_sweep
+        .lock()
+        .unwrap()
+        .take();
+    let _ = driver.join();
+    let (root, _) = res.expect("domain config sweep must not livelock under quiet unwatched look");
+    assert_eq!(
+        rounds.load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "quiet unwatched look must commit on attempt 1 with zero retries"
+    );
+    let disk = fs::domain_snapshot(&fs::WorkspaceRoot(b.ws.clone()))
+        .unwrap()
+        .1;
+    assert_eq!(root, disk);
+    b.server.shutdown();
+}
+
+/// Row 1 (P0): an older in-flight floor sweep that read a deleted file under
+/// `late/` and commits during `apply_paths_unlocked_inner`'s off-lock disk I/O
+/// window (after `late/` was re-armed and its one departure look ran) must NOT
+/// leave the deleted file vouched as Trusted.
+#[test]
+fn row1_sweep_committing_during_feed_apply_does_not_resurrect_rearmed_unwatched_file() {
+    let mut b = bench();
+    write(&b.ws, "late/ghost.md", "# T\n\nghost\n");
+    b.feed.rescan(crate::feed::RescanCause::MissedEvent);
+
+    let (sweep_arrived_tx, sweep_arrived) = std::sync::mpsc::channel();
+    let (sweep_release, sweep_release_rx) = std::sync::mpsc::channel();
+    *b.server.registry.pause_in_floor_sweep.lock().unwrap() =
+        Some((b.ws.clone(), sweep_arrived_tx, sweep_release_rx));
+    let reg = Arc::clone(&b.server.registry);
+    let ws = b.ws.clone();
+    let sweep = std::thread::spawn(move || {
+        reg.currency_refresh(&ws, crate::registry::DOOR_COOKIE_TIMEOUT)
+            .unwrap()
+    });
+    sweep_arrived
+        .recv_timeout(Duration::from_secs(5))
+        .expect("sweep parked after reading late/ghost.md");
+
+    // Delete `late/ghost.md` and re-arm `late/` so only its one departure look
+    // sees the deletion.
+    std::fs::remove_file(b.ws.join("late/ghost.md")).unwrap();
+    b.feed.set_fail_adds_max_watches(false);
+    b.feed.set_rearm_every(Duration::ZERO);
+    until("late/ watch re-armed", || {
+        let _ = b
+            .feed
+            .cookie_barrier(&b.ws, crate::registry::DOOR_COOKIE_TIMEOUT);
+        b.feed.incomplete_watch_count() == 0
+    });
+
+    // Make watched `a/one.md` dirty so `apply_pending_and_lock_inner` takes
+    // `Pending::Paths`, and run the final departure look + cookie barrier.
+    write(&b.ws, "a/one.md", "# T\n\none updated\n");
+    assert_eq!(
+        b.feed
+            .cookie_barrier(&b.ws, crate::registry::DOOR_COOKIE_TIMEOUT),
+        crate::feed::CookieOutcome::Seen
+    );
+
+    // Park the barrier inside `apply_paths_unlocked_inner` right after
+    // `enter_unlisted` drained `unwatched.looked` and dropped `memo`.
+    let (apply_arrived_tx, apply_arrived) = std::sync::mpsc::channel();
+    let (apply_release, apply_release_rx) = std::sync::mpsc::channel();
+    *b.server.registry.pause_in_feed_apply.lock().unwrap() =
+        Some((b.ws.clone(), apply_arrived_tx, apply_release_rx));
+    let reg = Arc::clone(&b.server.registry);
+    let ws = b.ws.clone();
+    let apply_thread = std::thread::spawn(move || {
+        let _memo = reg.domain_cache(&ws);
+    });
+    apply_arrived
+        .recv_timeout(Duration::from_secs(5))
+        .expect("apply parked off-lock");
+
+    // Release the older sweep so it commits `late/ghost.md` while apply is
+    // off-lock, then release the apply thread.
+    sweep_release.send(()).unwrap();
+    let _ = sweep.join().unwrap();
+    apply_release.send(()).unwrap();
+    apply_thread.join().unwrap();
+
+    let disk = fs::domain_snapshot(&fs::WorkspaceRoot(b.ws.clone()))
+        .unwrap()
+        .1;
+    assert_eq!(
+        b.conn.world(),
+        disk.0,
+        "older sweep committing during feed apply must not leave deleted late/ghost.md vouched"
+    );
+    assert_eq!(b.conn.docs(), json!([["a/one.md"], ["late/x.md"]]));
+    // Second barrier must stay clean too.
+    assert_eq!(b.conn.world(), disk.0);
+    b.server.shutdown();
+}
+
+/// Row 1 (P0, third wrong-tree case): an older floor sweep walks while live
+/// `late/x.md` is briefly deleted, then `late/x.md` returns with identical
+/// bytes (so `enter_unlisted` sees agreement with pre-sweep memo). If the
+/// sweep commits during `apply_paths_unlocked_inner`, `late/x.md` must NOT
+/// vanish from the Trusted memo or SQL rows.
+#[test]
+fn row1_sweep_committing_during_feed_apply_does_not_drop_recreated_live_file() {
+    let mut b = bench();
+    std::fs::remove_file(b.ws.join("late/x.md")).unwrap();
+    b.feed.rescan(crate::feed::RescanCause::MissedEvent);
+
+    let (sweep_arrived_tx, sweep_arrived) = std::sync::mpsc::channel();
+    let (sweep_release, sweep_release_rx) = std::sync::mpsc::channel();
+    *b.server.registry.pause_in_floor_sweep.lock().unwrap() =
+        Some((b.ws.clone(), sweep_arrived_tx, sweep_release_rx));
+    let reg = Arc::clone(&b.server.registry);
+    let ws = b.ws.clone();
+    let sweep = std::thread::spawn(move || {
+        reg.currency_refresh(&ws, crate::registry::DOOR_COOKIE_TIMEOUT)
+            .unwrap()
+    });
+    sweep_arrived
+        .recv_timeout(Duration::from_secs(5))
+        .expect("sweep parked after seeing late/x.md vanished");
+
+    // Recreate `late/x.md` with the exact original bytes and re-arm `late/`.
+    write(&b.ws, "late/x.md", "# T\n\nversion one\n");
+    b.feed.set_fail_adds_max_watches(false);
+    b.feed.set_rearm_every(Duration::ZERO);
+    until("late/ watch re-armed", || {
+        let _ = b
+            .feed
+            .cookie_barrier(&b.ws, crate::registry::DOOR_COOKIE_TIMEOUT);
+        b.feed.incomplete_watch_count() == 0
+    });
+
+    write(&b.ws, "a/one.md", "# T\n\none updated\n");
+    assert_eq!(
+        b.feed
+            .cookie_barrier(&b.ws, crate::registry::DOOR_COOKIE_TIMEOUT),
+        crate::feed::CookieOutcome::Seen
+    );
+
+    let (apply_arrived_tx, apply_arrived) = std::sync::mpsc::channel();
+    let (apply_release, apply_release_rx) = std::sync::mpsc::channel();
+    *b.server.registry.pause_in_feed_apply.lock().unwrap() =
+        Some((b.ws.clone(), apply_arrived_tx, apply_release_rx));
+    let reg = Arc::clone(&b.server.registry);
+    let ws = b.ws.clone();
+    let apply_thread = std::thread::spawn(move || {
+        let _memo = reg.domain_cache(&ws);
+    });
+    apply_arrived
+        .recv_timeout(Duration::from_secs(5))
+        .expect("apply parked off-lock");
+
+    sweep_release.send(()).unwrap();
+    let _ = sweep.join().unwrap();
+    apply_release.send(()).unwrap();
+    apply_thread.join().unwrap();
+
+    let disk = fs::domain_snapshot(&fs::WorkspaceRoot(b.ws.clone()))
+        .unwrap()
+        .1;
+    assert_eq!(
+        b.conn.world(),
+        disk.0,
+        "live late/x.md recreated with identical bytes must not vanish after older sweep commits during apply"
+    );
+    assert_eq!(b.conn.docs(), json!([["a/one.md"], ["late/x.md"]]));
+    b.server.shutdown();
+}
+
+/// Row 1 (P0, `PendingRollback` on `WouldBlock`): when a bounded apply
+/// (`door_observation_probe` / `apply_pending_and_lock_memo`) expires with
+/// `WouldBlock` after `enter_unlisted` drained `unwatched.looked`, rollback
+/// must restore `unwatched.looked` so the next barrier reconciles any older
+/// sweep that committed in the meantime.
+#[test]
+fn row1_wouldblock_rollback_preserves_unwatched_looked_for_next_barrier() {
+    let mut b = bench();
+    let cache_arc = b.server.registry.domain_cache(&b.ws);
+    write(&b.ws, "late/ghost.md", "# T\n\nghost\n");
+    b.feed.rescan(crate::feed::RescanCause::MissedEvent);
+
+    let (sweep_arrived_tx, sweep_arrived) = std::sync::mpsc::channel();
+    let (sweep_release, sweep_release_rx) = std::sync::mpsc::channel();
+    *b.server.registry.pause_in_floor_sweep.lock().unwrap() =
+        Some((b.ws.clone(), sweep_arrived_tx, sweep_release_rx));
+    let reg = Arc::clone(&b.server.registry);
+    let ws = b.ws.clone();
+    let sweep = std::thread::spawn(move || {
+        reg.currency_refresh(&ws, crate::registry::DOOR_COOKIE_TIMEOUT)
+            .unwrap()
+    });
+    sweep_arrived
+        .recv_timeout(Duration::from_secs(5))
+        .expect("sweep parked after reading late/ghost.md");
+
+    std::fs::remove_file(b.ws.join("late/ghost.md")).unwrap();
+    b.feed.set_fail_adds_max_watches(false);
+    b.feed.set_rearm_every(Duration::ZERO);
+    until("late/ watch re-armed", || {
+        let _ = b
+            .feed
+            .cookie_barrier(&b.ws, crate::registry::DOOR_COOKIE_TIMEOUT);
+        b.feed.incomplete_watch_count() == 0
+    });
+
+    write(&b.ws, "a/one.md", "# T\n\none updated\n");
+    assert_eq!(
+        b.feed
+            .cookie_barrier(&b.ws, crate::registry::DOOR_COOKIE_TIMEOUT),
+        crate::feed::CookieOutcome::Seen
+    );
+
+    // Park a bounded apply off-lock, hold the cache mutex so its re-lock times
+    // out with `WouldBlock`, then release the older sweep.
+    let (apply_arrived_tx, apply_arrived) = std::sync::mpsc::channel();
+    let (apply_release, apply_release_rx) = std::sync::mpsc::channel();
+    *b.server.registry.pause_in_feed_apply.lock().unwrap() =
+        Some((b.ws.clone(), apply_arrived_tx, apply_release_rx));
+    let reg = Arc::clone(&b.server.registry);
+    let ws = b.ws.clone();
+    let probe_cache = Arc::clone(&cache_arc);
+    let probe_thread = std::thread::spawn(move || {
+        reg.door_observation_probe(&ws, &probe_cache, Duration::from_millis(80))
+    });
+    apply_arrived
+        .recv_timeout(Duration::from_secs(5))
+        .expect("bounded probe parked off-lock");
+
+    // Hold the cache mutex long enough for the bounded re-lock to hit WouldBlock.
+    let guard = cache_arc.lock().unwrap();
+    apply_release.send(()).unwrap();
+    let probe = probe_thread.join().unwrap();
+    assert_eq!(probe, crate::registry::VouchedProbe::Unproven);
+    drop(guard);
+
+    // Now the older sweep commits `late/ghost.md` as Trusted.
+    sweep_release.send(()).unwrap();
+    let _ = sweep.join().unwrap();
+
+    // The next barrier MUST see the restored `unwatched.looked` and remove
+    // `late/ghost.md` even though `late/` was already re-armed.
+    let disk = fs::domain_snapshot(&fs::WorkspaceRoot(b.ws.clone()))
+        .unwrap()
+        .1;
+    assert_eq!(
+        b.conn.world(),
+        disk.0,
+        "WouldBlock rollback must restore unwatched.looked so next barrier removes late/ghost.md"
+    );
+    assert_eq!(b.conn.docs(), json!([["a/one.md"], ["late/x.md"]]));
+    b.server.shutdown();
+}
+
+/// Row 2 (P0): a scope-widening floor sweep that walks an empty unwatched
+/// directory `late/` before `late/new.md` arrives and a concurrent unwatched
+/// look runs (filtered out under `old_scope`, leaving `mut_seq` unchanged)
+/// must NOT commit the widened scope as `Trusted` without `late/new.md`.
+#[test]
+fn row2_scope_widening_sweep_with_concurrent_unwatched_prefix_does_not_drop_new_file() {
+    let mut b = bench_on(|ws| {
+        std::fs::create_dir_all(ws.join("meridian")).unwrap();
+        std::fs::write(
+            ws.join("meridian/domain.md"),
+            "---\nignore:\n  - \"late/**\"\n---\n",
+        )
+        .unwrap();
+    });
+    std::fs::remove_file(b.ws.join("late/x.md")).unwrap();
+    assert_eq!(b.conn.docs(), json!([["a/one.md"], ["meridian/domain.md"]]));
+
+    // Widen scope to admit `late/**`, flush the config change into a pending
+    // DomainConfig loss, and start the scope-changing sweep while `late/` is
+    // empty.
+    write(&b.ws, "meridian/domain.md", "---\nignore: []\n---\n");
+    assert_eq!(
+        b.feed
+            .cookie_barrier(&b.ws, crate::registry::DOOR_COOKIE_TIMEOUT),
+        crate::feed::CookieOutcome::Seen
+    );
+    drop(b.server.registry.domain_cache(&b.ws));
+
+    let (sweep_arrived_tx, sweep_arrived) = std::sync::mpsc::channel();
+    let (sweep_release, sweep_release_rx) = std::sync::mpsc::channel();
+    *b.server.registry.pause_in_floor_sweep.lock().unwrap() =
+        Some((b.ws.clone(), sweep_arrived_tx, sweep_release_rx));
+    let reg = Arc::clone(&b.server.registry);
+    let ws = b.ws.clone();
+    let sweep = std::thread::spawn(move || {
+        reg.currency_refresh(&ws, crate::registry::DOOR_COOKIE_TIMEOUT)
+            .unwrap()
+    });
+    sweep_arrived
+        .recv_timeout(Duration::from_secs(5))
+        .expect("scope-widening sweep parked after walking empty late/");
+
+    // `late/new.md` arrives and `late/` is re-armed; its one departure look
+    // runs while `memo.overlay_scope()` is still `old_scope`, so `late/new.md`
+    // is filtered out and only the prefix note on `late` runs.
+    write(&b.ws, "late/new.md", "# T\n\nnew\n");
+    b.feed.set_fail_adds_max_watches(false);
+    b.feed.set_rearm_every(Duration::ZERO);
+    until("late/ watch re-armed", || {
+        let _ = b
+            .feed
+            .cookie_barrier(&b.ws, crate::registry::DOOR_COOKIE_TIMEOUT);
+        b.feed.incomplete_watch_count() == 0
+    });
+    assert_eq!(
+        b.feed
+            .cookie_barrier(&b.ws, crate::registry::DOOR_COOKIE_TIMEOUT),
+        crate::feed::CookieOutcome::Seen
+    );
+    drop(b.server.registry.domain_cache(&b.ws));
+
+    sweep_release.send(()).unwrap();
+    let _ = sweep.join().unwrap();
+
+    let disk = fs::domain_snapshot(&fs::WorkspaceRoot(b.ws.clone()))
+        .unwrap()
+        .1;
+    assert_eq!(
+        b.conn.world(),
+        disk.0,
+        "scope-widening sweep that met a noted prefix must stay Untrusted so the next observation sees late/new.md"
+    );
+    assert_eq!(
+        b.conn.docs(),
+        json!([["a/one.md"], ["late/new.md"], ["meridian/domain.md"]])
+    );
+    b.server.shutdown();
+}
+
+/// Row 3 (P1): when an unwatched-directory look `L` and an unlocked floor sweep
+/// `S` overlap (`L.started_at <= S.started_order < L.finished_at`), `S` may
+/// read a transient deleted file that `L` then observes absent. `S` must keep
+/// any newer writes `L` missed AND leave `guard_currency` `Untrusted`
+/// (`pending_losses() > 0`) rather than committing the phantom file as Trusted.
+#[test]
+fn row3_overlapping_unwatched_look_and_sweep_does_not_commit_phantom_file_as_trusted() {
+    let mut b = bench();
+
+    // Park a look on `late/` right after `started_at` is stamped and before
+    // `read_dir` runs.
+    let (look_arrived_tx, look_arrived) = std::sync::mpsc::channel();
+    let (look_release, look_release_rx) = std::sync::mpsc::channel();
+    b.feed
+        .set_pause_before_read_dir(look_arrived_tx, look_release_rx);
+    let feed = Arc::clone(&b.feed);
+    let ws = b.ws.clone();
+    let look =
+        std::thread::spawn(move || feed.cookie_barrier(&ws, crate::registry::DOOR_COOKIE_TIMEOUT));
+    look_arrived
+        .recv_timeout(Duration::from_secs(5))
+        .expect("look parked after started_at and before read_dir");
+
+    // While the look is mid-flight, create `late/ghost.md` and `late/keep.md`,
+    // open a doubt, and run a floor sweep (`S.started_order > L.started_at`)
+    // that reads both and parks before commit.
+    write(&b.ws, "late/ghost.md", "# T\n\nghost\n");
+    write(&b.ws, "late/keep.md", "# T\n\nkeep\n");
+    b.feed.rescan(crate::feed::RescanCause::MissedEvent);
+
+    let (sweep_arrived_tx, sweep_arrived) = std::sync::mpsc::channel();
+    let (sweep_release, sweep_release_rx) = std::sync::mpsc::channel();
+    *b.server.registry.pause_in_floor_sweep.lock().unwrap() =
+        Some((b.ws.clone(), sweep_arrived_tx, sweep_release_rx));
+    let reg = Arc::clone(&b.server.registry);
+    let ws = b.ws.clone();
+    let sweep = std::thread::spawn(move || {
+        reg.currency_refresh(&ws, crate::registry::DOOR_COOKIE_TIMEOUT)
+            .unwrap()
+    });
+    sweep_arrived
+        .recv_timeout(Duration::from_secs(5))
+        .expect("sweep parked after reading late/ghost.md and late/keep.md");
+
+    // Delete `late/ghost.md` before the look executes `read_dir`.
+    std::fs::remove_file(b.ws.join("late/ghost.md")).unwrap();
+
+    // Release the look: it reads `late/` (seeing `late/keep.md` and NO
+    // `late/ghost.md`), finishes (`L.finished_at > S.started_order`), and
+    // applies into `memo`.
+    look_release.send(()).unwrap();
+    assert_eq!(look.join().unwrap(), crate::feed::CookieOutcome::Seen);
+    drop(b.server.registry.domain_cache(&b.ws));
+
+    // Release the sweep: it commits while overlapping `L`.
+    sweep_release.send(()).unwrap();
+    let _ = sweep.join().unwrap();
+
+    // `guard_currency` must stay `Untrusted` (`pending_losses() > 0`) so no
+    // caller vouches phantom `late/ghost.md` as Trusted, AND `late/keep.md`
+    // must be retained in the memo.
+    let cache = b.server.registry.domain_cache(&b.ws);
+    let mut memo = cache.lock().unwrap();
+    assert!(
+        memo.pending_losses() > 0,
+        "overlapping look [started_at, finished_at] and sweep must leave memo Untrusted, not Trusted with phantom late/ghost.md"
+    );
+    assert!(
+        memo.fold_at(Path::new("late/keep.md")).is_ok(),
+        "overlapping sweep must keep newer live reads like late/keep.md"
+    );
+    drop(memo);
+
+    // A subsequent observation settles to disk truth (no ghost, keeps keep.md).
+    let disk = fs::domain_snapshot(&fs::WorkspaceRoot(b.ws.clone()))
+        .unwrap()
+        .1;
+    assert_eq!(b.conn.world(), disk.0);
+    assert_eq!(
+        b.conn.docs(),
+        json!([["a/one.md"], ["late/keep.md"], ["late/x.md"]])
+    );
+    b.server.shutdown();
+}

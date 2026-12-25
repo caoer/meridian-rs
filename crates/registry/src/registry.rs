@@ -238,6 +238,11 @@ struct SqlHandle {
     used: u64,
 }
 
+/// Published memo `Arc` paired with the workspace root's Unix `(dev, ino)`
+/// captured at cold entry, stored in [`Registry::memo_root_ids`].
+#[cfg(unix)]
+type MemoRootEntry = (Arc<Mutex<fs::DomainCache>>, Option<(u64, u64)>);
+
 /// Daemon workspace registry: guarded map, state store, drawer cache root.
 ///
 /// `engines` is resident query state (U1): warm `WorkspaceEngine` per workspace,
@@ -291,6 +296,14 @@ pub struct Registry {
     /// and dropped alongside [`Self::domain_caches`] so a named read can stamp
     /// the chain's current head without waiting on the memo mutex.
     served_mirrors: Mutex<HashMap<PathBuf, Arc<RwLock<Option<model::MerkleRoot>>>>>,
+    /// Unix `(dev, ino)` of the workspace root captured when the published
+    /// [`Self::domain_caches`] memo was created, paired with the published
+    /// memo's `Arc` and updated/removed in lockstep with [`Self::served_mirrors`]
+    /// so replaced workspace roots are detected and retired even when `feeds`
+    /// holds `FeedSlot::Failed` and a concurrent caller holding a retired memo
+    /// cannot mistake a newer memo's `root_id` for its own.
+    #[cfg(unix)]
+    memo_root_ids: Mutex<HashMap<PathBuf, MemoRootEntry>>,
     /// The §6.4 event feed per workspace (kernel watcher + registry-held
     /// dirty set). Registration-lifetime (kimi D1), bounded by the resident
     /// budget: created with the workspace's first resident state, kept
@@ -1187,12 +1200,30 @@ enum FeedSlot {
     Failed(String),
 }
 
+enum ColdFeedStart {
+    Slot(FeedSlot),
+    AlreadyFailed,
+    NotFound,
+}
+
 impl FeedSlot {
+    fn is_not_found(err: &notify::Error) -> bool {
+        matches!(&err.kind, notify::ErrorKind::PathNotFound)
+            || matches!(
+                &err.kind,
+                notify::ErrorKind::Io(io_err) if io_err.kind() == io::ErrorKind::NotFound
+            )
+    }
+
     /// Start the workspace's kernel watcher; loud on failure, once.
-    fn start(workspace: &Path, feed: fs::stable::FeedGen) -> FeedSlot {
+    /// Returns `None` when the workspace path does not exist (`PathNotFound` /
+    /// `NotFound`), so a cold entry racing an outside `rm -rf`/`mkdir` gap
+    /// never persists a sticky `FeedSlot::Failed`.
+    fn start(workspace: &Path, feed: fs::stable::FeedGen) -> Option<FeedSlot> {
         match feed::WorkspaceFeed::start(workspace, feed) {
-            Ok(feed) => FeedSlot::Live(Arc::new(feed)),
-            Err(e) => Self::start_failed(workspace, e.to_string()),
+            Ok(feed) => Some(FeedSlot::Live(Arc::new(feed))),
+            Err(e) if Self::is_not_found(&e) => None,
+            Err(e) => Some(Self::start_failed(workspace, e.to_string())),
         }
     }
 
@@ -1385,14 +1416,18 @@ pub(crate) fn apply_pending(
         memo.feed_gen().note_loss("concurrent_apply_in_flight");
         return None;
     };
-    feed.enter_unlisted(memo);
+    let looked = feed.enter_unlisted(memo);
     let pending = feed.take();
     if pending == feed::Pending::Clean {
+        looked.note_prefixes(memo);
         return None;
     }
     let root = fs::WorkspaceRoot(workspace.to_path_buf());
     let was_pending_all = matches!(pending, feed::Pending::All(_));
     let outcome = feed::apply(&root, memo, pending);
+    if matches!(outcome, feed::Applied::Members(_)) {
+        looked.note_prefixes(memo);
+    }
     record_apply_outcome(workspace, feed, &outcome, was_pending_all);
     Some(outcome)
 }
@@ -1480,18 +1515,26 @@ fn apply_pending_and_lock_inner<'a>(
     // commit so no concurrent voucher sees `Pending::Clean` and vouches an
     // older root before this apply commits.
     let _apply_guard = feed.lock_apply(left())?;
-    if feed.has_unwatched_looked() {
+    let (mut held_memo, looked, pending) = if feed.has_unwatched_looked() {
         let mut memo = fs::lock_within(cache, left())?;
         if skip_on_pending_loss && memo.pending_losses() > 0 {
             return Ok((memo, None, feed::ApplyCleanup::default()));
         }
-        feed.enter_unlisted(&mut memo);
-    }
-    let pending = feed.take();
-    if pending == feed::Pending::Clean {
-        let memo = fs::lock_within(cache, left())?;
-        return Ok((memo, None, feed::ApplyCleanup::default()));
-    }
+        let looked = feed.enter_unlisted(&mut memo);
+        let pending = feed.take();
+        if pending == feed::Pending::Clean {
+            looked.note_prefixes(&mut memo);
+            return Ok((memo, None, feed::ApplyCleanup::default()));
+        }
+        (Some(memo), looked, pending)
+    } else {
+        let pending = feed.take();
+        if pending == feed::Pending::Clean {
+            let memo = fs::lock_within(cache, left())?;
+            return Ok((memo, None, feed::ApplyCleanup::default()));
+        }
+        (None, feed::UnwatchedLooked::default(), pending)
+    };
     let was_pending_all = matches!(pending, feed::Pending::All(_));
     let root = fs::WorkspaceRoot(workspace.to_path_buf());
     match pending {
@@ -1501,8 +1544,12 @@ fn apply_pending_and_lock_inner<'a>(
                 let mut rollback = PendingRollback {
                     feed,
                     pending: Some(feed::Pending::All(cause)),
+                    looked: feed::UnwatchedLooked::default(),
                 };
-                let memo = fs::lock_within(cache, left())?;
+                let memo = match held_memo.take() {
+                    Some(m) => m,
+                    None => fs::lock_within(cache, left())?,
+                };
                 if skip_on_pending_loss && memo.pending_losses() > 0 {
                     return Ok((memo, None, feed::ApplyCleanup::default()));
                 }
@@ -1516,6 +1563,7 @@ fn apply_pending_and_lock_inner<'a>(
                 workspace,
                 &root,
                 cache,
+                held_memo,
                 feed,
                 cause,
                 was_pending_all,
@@ -1529,9 +1577,11 @@ fn apply_pending_and_lock_inner<'a>(
             workspace,
             &root,
             cache,
+            held_memo,
             feed,
             paths,
             Vec::new(),
+            looked,
             was_pending_all,
             skip_on_pending_loss,
             &left,
@@ -1545,9 +1595,11 @@ fn apply_pending_and_lock_inner<'a>(
             workspace,
             &root,
             cache,
+            held_memo,
             feed,
             paths,
             feed::dedup_sorted_prefixes(removed_prefixes),
+            looked,
             was_pending_all,
             skip_on_pending_loss,
             &left,
@@ -1565,6 +1617,7 @@ fn apply_rebaseline_unlocked_inner<'a>(
     workspace: &Path,
     root: &fs::WorkspaceRoot,
     cache: &'a Mutex<fs::DomainCache>,
+    mut held_memo: Option<fs::MemoGuard<'a, fs::DomainCache>>,
     feed: &feed::WorkspaceFeed,
     cause: feed::RescanCause,
     was_pending_all: bool,
@@ -1579,9 +1632,13 @@ fn apply_rebaseline_unlocked_inner<'a>(
     let mut rollback = PendingRollback {
         feed,
         pending: Some(feed::Pending::All(cause)),
+        looked: feed::UnwatchedLooked::default(),
     };
     let prep = {
-        let mut memo = fs::lock_within(cache, left())?;
+        let mut memo = match held_memo.take() {
+            Some(m) => m,
+            None => fs::lock_within(cache, left())?,
+        };
         if skip_on_pending_loss && memo.pending_losses() > 0 {
             return Ok((memo, None, feed::ApplyCleanup::default()));
         }
@@ -1620,9 +1677,11 @@ fn apply_paths_unlocked_inner<'a>(
     workspace: &Path,
     root: &fs::WorkspaceRoot,
     cache: &'a Mutex<fs::DomainCache>,
+    mut held_memo: Option<fs::MemoGuard<'a, fs::DomainCache>>,
     feed: &feed::WorkspaceFeed,
     mut cur_paths: Vec<PathBuf>,
     mut cur_prefixes: Vec<PathBuf>,
+    mut looked: feed::UnwatchedLooked,
     was_pending_all: bool,
     skip_on_pending_loss: bool,
     left: &dyn Fn() -> Option<Duration>,
@@ -1639,9 +1698,13 @@ fn apply_paths_unlocked_inner<'a>(
                 paths: cur_paths.clone(),
                 removed_prefixes: cur_prefixes.clone(),
             }),
+            looked: std::mem::take(&mut looked),
         };
         let prep = {
-            let mut memo = fs::lock_within(cache, left())?;
+            let mut memo = match held_memo.take() {
+                Some(m) => m,
+                None => fs::lock_within(cache, left())?,
+            };
             if skip_on_pending_loss && memo.pending_losses() > 0 {
                 return Ok((memo, None, feed::ApplyCleanup::default()));
             }
@@ -1654,22 +1717,48 @@ fn apply_paths_unlocked_inner<'a>(
         }
         let mut memo = fs::lock_within(cache, left())?;
         rollback.pending = None;
+        looked = std::mem::take(&mut rollback.looked);
         match feed::commit_paths_apply(&mut memo, out) {
             feed::CommitPathsOutcome::Done {
                 applied,
                 requeue_dirty,
             } => {
+                if matches!(applied, feed::Applied::Members(_)) {
+                    looked.note_prefixes(&mut memo);
+                }
                 feed.requeue_dirty(requeue_dirty);
                 record_apply_outcome(workspace, feed, &applied, was_pending_all);
                 return Ok((memo, Some(applied), feed::ApplyCleanup::default()));
             }
             feed::CommitPathsOutcome::Retry {
-                paths,
+                mut paths,
                 kept_prefixes,
             } if attempt + 1 < MAX_UNLOCKED_APPLY_ATTEMPTS => {
+                if !looked.is_empty() {
+                    if memo.overlay_scope().is_err() {
+                        if memo.sweep_in_flight() {
+                            memo.feed_gen().note_loss("cold-sweep-unwatched-look");
+                        }
+                        looked = feed::UnwatchedLooked::default();
+                    } else {
+                        let extra = feed.diff_looked_against_memo(&mut memo, &looked);
+                        if !extra.is_empty() {
+                            let mut merged: BTreeSet<PathBuf> = paths.into_iter().collect();
+                            merged.extend(extra);
+                            if merged.len() > feed::DIRTY_CAP {
+                                memo.feed_gen()
+                                    .note_loss(feed::RescanCause::Overflow.name());
+                                let outcome = feed::Applied::Sweep(feed::RescanCause::Overflow);
+                                record_apply_outcome(workspace, feed, &outcome, was_pending_all);
+                                return Ok((memo, Some(outcome), feed::ApplyCleanup::default()));
+                            }
+                            paths = merged.into_iter().collect();
+                        }
+                    }
+                }
                 cur_paths = paths;
                 cur_prefixes = kept_prefixes;
-                drop(memo);
+                held_memo = Some(memo);
             }
             feed::CommitPathsOutcome::Retry {
                 paths,
@@ -1679,6 +1768,7 @@ fn apply_paths_unlocked_inner<'a>(
                     paths,
                     removed_prefixes: kept_prefixes,
                 });
+                feed.restore_unwatched_looked(looked);
                 memo.feed_gen()
                     .note_loss(feed::RescanCause::MissedEvent.name());
                 let outcome = feed::Applied::Sweep(feed::RescanCause::MissedEvent);
@@ -1730,17 +1820,24 @@ fn record_apply_outcome(
     }
 }
 
-/// Restores an uncommitted taken [`feed::Pending`] back into `feed` before
-/// `apply_gate` is dropped whenever a bounded lock wait expires or unwinds.
+/// Restores an uncommitted taken [`feed::Pending`] and drained
+/// [`feed::UnwatchedLooked`] back into `feed` before `apply_gate` is dropped
+/// whenever a bounded lock wait expires, `skip_on_pending_loss` returns early,
+/// or the thread unwinds.
 struct PendingRollback<'a> {
     feed: &'a feed::WorkspaceFeed,
     pending: Option<feed::Pending>,
+    looked: feed::UnwatchedLooked,
 }
 
 impl Drop for PendingRollback<'_> {
     fn drop(&mut self) {
         if let Some(pending) = self.pending.take() {
             self.feed.requeue_pending(pending);
+        }
+        if !self.looked.is_empty() {
+            self.feed
+                .restore_unwatched_looked(std::mem::take(&mut self.looked));
         }
     }
 }
@@ -2382,6 +2479,8 @@ impl Registry {
             // Cold: no memo; the first currency pass reads every member once.
             domain_caches: Mutex::new(HashMap::new()),
             served_mirrors: Mutex::new(HashMap::new()),
+            #[cfg(unix)]
+            memo_root_ids: Mutex::new(HashMap::new()),
             // Cold: feeds start with the first resident state per workspace.
             feeds: Mutex::new(HashMap::new()),
             cold_entries: Mutex::new(HashMap::new()),
@@ -3686,7 +3785,7 @@ impl Registry {
             // its leaves are the old root's, and a delta read from it builds
             // the old corpus under the new root's name.
             let sample_mark = self.live_feed(&canonical).map(|f| f.age_mark());
-            let sample_stamp = crate::engine::SampleStamp::now(sample_mark);
+            let mut sample_stamp = crate::engine::SampleStamp::now(sample_mark);
             let cookie_timeout = deadline.map_or(DOOR_COOKIE_TIMEOUT, |end| {
                 DOOR_COOKIE_TIMEOUT.min(end.saturating_duration_since(Instant::now()))
             });
@@ -3696,6 +3795,13 @@ impl Registry {
                 observation,
                 ..
             } = self.currency_pass_until(&canonical, cookie_timeout, deadline, |_| ())?;
+            #[cfg(unix)]
+            let root_id = self.memo_root_id_of(&canonical, &cache);
+            if let Some(after_mark) = self.live_feed(&canonical).map(|f| f.age_mark())
+                && sample_mark.is_none_or(|before| before.feed_id() != after_mark.feed_id())
+            {
+                sample_stamp = crate::engine::SampleStamp::now(Some(after_mark));
+            }
 
             // Warm + unchanged → done. Nothing is copied out of the memo on
             // this path: it is the hot one, and a 20k-entry clone per currency
@@ -3708,6 +3814,16 @@ impl Registry {
                 let engines = self.engines.read().unwrap_or_else(PoisonError::into_inner);
                 if let Some(engine) = engines.get(&canonical)
                     && engine.at_fingerprint == fingerprint
+                    && {
+                        #[cfg(unix)]
+                        {
+                            engine.root_id_matches(root_id)
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            true
+                        }
+                    }
                 {
                     self.validate(&canonical, observation);
                     let outcome = match parsed {
@@ -3730,6 +3846,8 @@ impl Registry {
                 match self.enter_warm_flight_until(
                     &canonical,
                     &fingerprint,
+                    #[cfg(unix)]
+                    root_id,
                     allow_snapshot,
                     deadline,
                 ) {
@@ -3760,7 +3878,18 @@ impl Registry {
             let (witness, prior) = {
                 let engines = self.engines.read().unwrap_or_else(PoisonError::into_inner);
                 match engines.get(&canonical) {
-                    Some(engine) if engine.at_fingerprint == fingerprint => {
+                    Some(engine)
+                        if engine.at_fingerprint == fingerprint && {
+                            #[cfg(unix)]
+                            {
+                                engine.root_id_matches(root_id)
+                            }
+                            #[cfg(not(unix))]
+                            {
+                                true
+                            }
+                        } =>
+                    {
                         self.validate(&canonical, observation);
                         let outcome = match parsed {
                             None => WarmOutcome::Reused,
@@ -3852,11 +3981,23 @@ impl Registry {
                 }
             }
 
+            #[cfg(unix)]
+            let engine = engine.with_root_id(root_id);
             {
                 let mut engines = self.engines.write().unwrap_or_else(PoisonError::into_inner);
                 let resident = engines.get(&canonical).map(|e| e.at_fingerprint.clone());
                 if let Some(same) = engines.get(&canonical)
                     && same.at_fingerprint == engine.at_fingerprint
+                    && {
+                        #[cfg(unix)]
+                        {
+                            same.root_id_matches(engine.root_id())
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            true
+                        }
+                    }
                 {
                     // A concurrent rebuild already installed this exact corpus
                     // state — keeping it IS this build, delivered.
@@ -4144,6 +4285,7 @@ impl Registry {
         &self,
         canonical: &Path,
         fingerprint: &model::MerkleRoot,
+        #[cfg(unix)] root_id: Option<(u64, u64)>,
         allow_snapshot: bool,
         deadline: Option<Instant>,
     ) -> WarmFlight<'_> {
@@ -4204,7 +4346,18 @@ impl Registry {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .get(canonical)
-            .filter(|engine| engine.at_fingerprint == *fingerprint)
+            .filter(|engine| {
+                engine.at_fingerprint == *fingerprint && {
+                    #[cfg(unix)]
+                    {
+                        engine.root_id_matches(root_id)
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        true
+                    }
+                }
+            })
             .map(Arc::clone);
         match (resident, lead) {
             (Some(engine), _) => WarmFlight::Adopted(engine),
@@ -4283,6 +4436,115 @@ impl Registry {
         wire::Root(head.0)
     }
 
+    /// True iff `canonical` still names the same unreplaced workspace root
+    /// that `engine` and its published memo/feed were built against.
+    fn named_read_root_current(
+        &self,
+        canonical: &Path,
+        engine: &WorkspaceEngine,
+        root_meta: &std::fs::Metadata,
+    ) -> bool {
+        #[cfg(unix)]
+        if !engine.root_id_matches(Some(feed::dir_identity_from_meta(root_meta))) {
+            return false;
+        }
+        #[cfg(not(unix))]
+        let _ = engine;
+        match self.published_memo(canonical) {
+            None => false,
+            Some((_, Some(feed))) => !feed.root_replaced_meta(root_meta),
+            Some((cache, None)) => {
+                #[cfg(unix)]
+                {
+                    self.memo_root_matches(canonical, &cache, root_meta)
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = cache;
+                    true
+                }
+            }
+        }
+    }
+
+    /// True iff `cache` is still the published memo for `workspace` and its
+    /// recorded Unix `(dev, ino)` matches `meta` (fails closed when the
+    /// recorded identity is `None` or belongs to a different memo `Arc`).
+    #[cfg(unix)]
+    fn memo_root_matches(
+        &self,
+        workspace: &Path,
+        cache: &Arc<Mutex<fs::DomainCache>>,
+        meta: &std::fs::Metadata,
+    ) -> bool {
+        let root_ids = self
+            .memo_root_ids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        root_ids
+            .get(workspace)
+            .is_some_and(|(published, recorded)| {
+                Arc::ptr_eq(published, cache)
+                    && *recorded == Some(feed::dir_identity_from_meta(meta))
+            })
+    }
+
+    /// Unix `(dev, ino)` recorded for `cache` when it is still the workspace's
+    /// published memo (`Arc::ptr_eq` in `memo_root_ids`), or `None` otherwise.
+    #[cfg(unix)]
+    fn memo_root_id_of(
+        &self,
+        workspace: &Path,
+        cache: &Arc<Mutex<fs::DomainCache>>,
+    ) -> Option<(u64, u64)> {
+        let root_ids = self
+            .memo_root_ids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match root_ids.get(workspace) {
+            Some((published, id)) if Arc::ptr_eq(published, cache) => *id,
+            _ => None,
+        }
+    }
+
+    /// True iff `cache` is STILL the workspace's published memo (`Arc::ptr_eq`
+    /// in `memo_root_ids`) AND its recorded Unix `(dev, ino)` no longer matches
+    /// `workspace` on disk (failing closed when either side is `None`).
+    ///
+    /// Returns `false` when `cache` is an evicted/private memo (another `Arc`
+    /// is now published, or none is published): callers holding an evicted
+    /// handle never retire the newly published memo and `door_observation_as`
+    /// walks live disk on the private handle.
+    fn published_memo_root_replaced(
+        &self,
+        workspace: &Path,
+        cache: &Arc<Mutex<fs::DomainCache>>,
+    ) -> bool {
+        #[cfg(unix)]
+        {
+            let recorded = {
+                let root_ids = self
+                    .memo_root_ids
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                match root_ids.get(workspace) {
+                    Some((published, id)) if Arc::ptr_eq(published, cache) => *id,
+                    _ => return false,
+                }
+            };
+            let current = feed::dir_identity(workspace).ok();
+            match (recorded, current) {
+                (Some(expected), Some(now)) => expected != now,
+                _ => true,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (workspace, cache);
+            false
+        }
+    }
+
     /// Return the resident engine and the chain's current head root for a
     /// named-document read (`toc`, `cat`, `extract`, `read`) whenever the
     /// named document, `meridian/domain.md`, and (for `read`) any ambient pin
@@ -4300,6 +4562,10 @@ impl Registry {
     ) -> Option<(Arc<WorkspaceEngine>, wire::Root)> {
         let engine = self.engine_snapshot(canonical)?;
         let head_root = self.named_read_head_root(canonical, &engine);
+        let root_meta = std::fs::metadata(canonical).ok()?;
+        if !root_meta.is_dir() || !self.named_read_root_current(canonical, &engine, &root_meta) {
+            return None;
+        }
         if !named_doc_matches_engine(canonical, rel, &engine) {
             return None;
         }
@@ -4338,7 +4604,10 @@ impl Registry {
                 let _ = release.recv();
             }
         }
-        if !std::fs::metadata(canonical).is_ok_and(|m| m.is_dir()) {
+        let Ok(root_meta) = std::fs::metadata(canonical) else {
+            return NamedReadFastPath::FullPass;
+        };
+        if !root_meta.is_dir() || !self.named_read_root_current(canonical, &engine, &root_meta) {
             return NamedReadFastPath::FullPass;
         }
         if !domain_config_matches_engine(canonical, &engine) {
@@ -4922,29 +5191,55 @@ impl Registry {
         // budget would let the door wait twice over it.
         let started = Instant::now();
         let left = || budget.map(|b| b.saturating_sub(started.elapsed()));
-        let ((cache, feed), ring) = self.resolve_memo_and_ring(workspace, &left)?;
-        // Take-and-apply is ATOMIC to concurrent vouchers via `feed.apply_gate`
-        // while keeping `Mutex<DomainCache>` free across all off-lock disk I/O.
-        // Every map lock above is released first; lock order is strictly
-        // `(optional write flock) -> feed.apply_gate -> Mutex<DomainCache> -> feed.state`.
-        let (applied, cleanup) = if apply_feed && let Some(feed) = &feed {
-            let applying = timing::op::phase("memo.apply");
-            let (mut memo, applied, cleanup) =
-                self.apply_pending_and_lock(workspace, &cache, feed, left())?;
-            applying.stop();
-            Self::bind_memo_stamps(&mut memo, ring);
-            drop(memo);
-            (applied, cleanup)
-        } else {
-            let mut memo = fs::lock_within(&cache, left())?;
-            Self::bind_memo_stamps(&mut memo, ring);
-            (None, feed::ApplyCleanup::default())
-        };
-        drop(cleanup);
-        if let Some(feed) = feed.filter(|feed| feed.root_lost()) {
-            self.retire_lost_feed(workspace, &feed, &cache);
+        for attempt in 0..2 {
+            let ((cache, feed), ring) = self.resolve_memo_and_ring(workspace, &left)?;
+            if !apply_feed {
+                if let Some(feed) = feed.as_ref().filter(|feed| feed.detect_root_lost()) {
+                    self.retire_lost_feed(workspace, feed, &cache);
+                    if attempt == 0 && workspace.is_dir() {
+                        continue;
+                    }
+                } else if feed.is_none() && self.published_memo_root_replaced(workspace, &cache) {
+                    self.retire_replaced_memo(workspace, &cache);
+                    if attempt == 0 && workspace.is_dir() {
+                        continue;
+                    }
+                }
+            } else if let Some(feed) = &feed {
+                let _ = feed.detect_root_lost();
+            }
+            // Take-and-apply is ATOMIC to concurrent vouchers via `feed.apply_gate`
+            // while keeping `Mutex<DomainCache>` free across all off-lock disk I/O.
+            // Every map lock above is released first; lock order is strictly
+            // `(optional write flock) -> feed.apply_gate -> Mutex<DomainCache> -> feed.state`.
+            let (applied, cleanup) = if apply_feed && let Some(feed) = &feed {
+                let applying = timing::op::phase("memo.apply");
+                let (mut memo, applied, cleanup) =
+                    self.apply_pending_and_lock(workspace, &cache, feed, left())?;
+                applying.stop();
+                Self::bind_memo_stamps(&mut memo, ring);
+                drop(memo);
+                (applied, cleanup)
+            } else {
+                let mut memo = fs::lock_within(&cache, left())?;
+                Self::bind_memo_stamps(&mut memo, ring);
+                (None, feed::ApplyCleanup::default())
+            };
+            drop(cleanup);
+            if let Some(feed) = feed.as_ref().filter(|feed| feed.detect_root_lost()) {
+                self.retire_lost_feed(workspace, feed, &cache);
+                if !apply_feed && attempt == 0 && workspace.is_dir() {
+                    continue;
+                }
+            } else if feed.is_none() && self.published_memo_root_replaced(workspace, &cache) {
+                self.retire_replaced_memo(workspace, &cache);
+                if attempt == 0 && workspace.is_dir() {
+                    continue;
+                }
+            }
+            return Ok((cache, applied));
         }
-        Ok((cache, applied))
+        unreachable!("loop returns on attempt 1")
     }
 
     /// Retire a feed whose root was replaced (`WorkspaceFeed::root_lost`,
@@ -4985,6 +5280,7 @@ impl Registry {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(workspace);
+        let stale_engine = self.engine_snapshot(workspace);
         let (slot, memo) = {
             let _entries = self
                 .cold_entries
@@ -4995,10 +5291,22 @@ impl Registry {
                 .domain_caches
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
+            let mut mirrors = self
+                .served_mirrors
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            #[cfg(unix)]
+            let mut root_ids = self
+                .memo_root_ids
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             if !held(feeds.get(workspace)) {
                 return;
             }
             let memo = if caches.get(workspace).is_some_and(|c| Arc::ptr_eq(c, cache)) {
+                mirrors.remove(workspace);
+                #[cfg(unix)]
+                root_ids.remove(workspace);
                 caches.remove(workspace)
             } else {
                 None
@@ -5020,6 +5328,113 @@ impl Registry {
         // map lock.
         drop(memo);
         drop(slot);
+        if let Some(stale) = stale_engine {
+            let removed = {
+                let mut engines = self.engines.write().unwrap_or_else(PoisonError::into_inner);
+                if engines
+                    .get(workspace)
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &stale))
+                {
+                    engines.remove(workspace)
+                } else {
+                    None
+                }
+            };
+            drop(removed);
+        }
+        self.floor_flights.remove(workspace);
+        self.base_unproven_flights.remove(workspace);
+        self.exclusion_unproven_flights.remove(workspace);
+        self.snapshot_samples
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(workspace);
+    }
+
+    /// Retire an unwatched (`FeedSlot::Failed`) published memo whose workspace
+    /// root `(dev, ino)` was replaced on disk. Keeps `FeedSlot::Failed` sticky
+    /// while dropping the stale memo, mirror, root identity, checkpoint, and
+    /// resident engine so subsequent reads and direct writes rebuild cleanly on
+    /// the new root without folding onto ghost leaves from the deleted root.
+    fn retire_replaced_memo(&self, workspace: &Path, cache: &Arc<Mutex<fs::DomainCache>>) {
+        let still_unwatched_cache =
+            |feeds: &HashMap<PathBuf, FeedSlot>,
+             caches: &HashMap<PathBuf, Arc<Mutex<fs::DomainCache>>>| {
+                !matches!(feeds.get(workspace), Some(FeedSlot::Live(_)))
+                    && caches.get(workspace).is_some_and(|c| Arc::ptr_eq(c, cache))
+            };
+        let save = self
+            .persistence_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        {
+            let feeds = self.feeds.lock().unwrap_or_else(PoisonError::into_inner);
+            let caches = self
+                .domain_caches
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !still_unwatched_cache(&feeds, &caches) {
+                return;
+            }
+        }
+        self.checkpoints
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(workspace);
+        crate::checkpoint::discard(&self.cache_root, workspace);
+        self.saved_observation
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(workspace);
+        let stale_engine = self.engine_snapshot(workspace);
+        let memo = {
+            let _entries = self
+                .cold_entries
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let feeds = self.feeds.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut caches = self
+                .domain_caches
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let mut mirrors = self
+                .served_mirrors
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            #[cfg(unix)]
+            let mut root_ids = self
+                .memo_root_ids
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !still_unwatched_cache(&feeds, &caches) {
+                return;
+            }
+            mirrors.remove(workspace);
+            #[cfg(unix)]
+            root_ids.remove(workspace);
+            caches.remove(workspace)
+        };
+        drop(save);
+        timing::say!(
+            "memo: workspace root {} was replaced without a live feed — memo retired; \
+             the next borrow enters cold on the new root",
+            workspace.display()
+        );
+        drop(memo);
+        if let Some(stale) = stale_engine {
+            let removed = {
+                let mut engines = self.engines.write().unwrap_or_else(PoisonError::into_inner);
+                if engines
+                    .get(workspace)
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &stale))
+                {
+                    engines.remove(workspace)
+                } else {
+                    None
+                }
+            };
+            drop(removed);
+        }
         self.floor_flights.remove(workspace);
         self.base_unproven_flights.remove(workspace);
         self.exclusion_unproven_flights.remove(workspace);
@@ -5301,8 +5716,19 @@ impl Registry {
     /// published back. The borrower then keeps a private memo with no feed,
     /// which dies with it (the in-flight holder of [`Self::domain_cache`]),
     /// and the watcher is released outside every lock.
-    fn enter_cold(&self, leading: Leading<'_>) -> Resident {
-        let workspace = leading.workspace;
+    fn path_not_found(path: &Path) -> bool {
+        matches!(
+            std::fs::metadata(path),
+            Err(e) if e.kind() == io::ErrorKind::NotFound
+        )
+    }
+
+    /// Arm the workspace's watcher during [`Self::enter_cold`] unless it
+    /// already carries a sticky `FeedSlot::Failed`. Returns
+    /// [`ColdFeedStart::NotFound`] when `FeedSlot::start` hit
+    /// `PathNotFound`/`NotFound` so `enter_cold` neither persists a sticky
+    /// failure nor publishes an empty memo.
+    fn start_cold_feed(&self, workspace: &Path, cell: &fs::stable::FeedGen) -> ColdFeedStart {
         let failed = matches!(
             self.feeds
                 .lock()
@@ -5310,21 +5736,49 @@ impl Registry {
                 .get(workspace),
             Some(FeedSlot::Failed(_))
         );
+        if failed {
+            return ColdFeedStart::AlreadyFailed;
+        }
+        #[cfg(test)]
+        park_at(&self.pause_in_feed_start, workspace);
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(cause) = self
+            .fail_feed_start
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(workspace)
+        {
+            return ColdFeedStart::Slot(FeedSlot::start_failed(workspace, cause));
+        }
+        match FeedSlot::start(workspace, cell.clone()) {
+            Some(slot) => ColdFeedStart::Slot(slot),
+            None => ColdFeedStart::NotFound,
+        }
+    }
+
+    fn enter_cold(&self, leading: Leading<'_>) -> Resident {
+        let workspace = leading.workspace;
         let cell = fs::stable::FeedGen::default();
-        let mut slot = (!failed).then(|| {
-            #[cfg(test)]
-            park_at(&self.pause_in_feed_start, workspace);
-            #[cfg(any(test, feature = "test-support"))]
-            if let Some(cause) = self
-                .fail_feed_start
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(workspace)
-            {
-                return FeedSlot::start_failed(workspace, cause);
+        // Pre-check before `FeedSlot::start`: if the workspace directory is
+        // absent (`NotFound`, e.g. mid `rm -rf`/`mkdir` gap), skip arming the
+        // watcher (so `cookie_dir_ready` never resurrects it) and publish
+        // nothing. Genuine non-`NotFound` OS errors (`ENOTDIR`, `EACCES`)
+        // proceed to `FeedSlot::start` so sticky `FeedSlot::Failed` surfaces
+        // on the residency door.
+        if Self::path_not_found(workspace) {
+            let cache = Arc::new(Mutex::new(fs::DomainCache::with_feed(cell)));
+            drop(leading);
+            return (cache, None);
+        }
+        let mut slot = match self.start_cold_feed(workspace, &cell) {
+            ColdFeedStart::Slot(slot) => Some(slot),
+            ColdFeedStart::AlreadyFailed => None,
+            ColdFeedStart::NotFound => {
+                let cache = Arc::new(Mutex::new(fs::DomainCache::with_feed(cell)));
+                drop(leading);
+                return (cache, None);
             }
-            FeedSlot::start(workspace, cell.clone())
-        });
+        };
         // A restore that discards, or finds no file, yields the empty memo
         // the cold path always started from.
         //
@@ -5332,12 +5786,20 @@ impl Registry {
         // restore takes a sweep that fails for rows that contradict the disk
         // and deletes the checkpoint, which a caller that left is no sign of.
         let _finish = fs::caller::hold();
+        #[cfg(unix)]
+        let root_id = feed::dir_identity(workspace).ok();
         let (memo, receipt) = match self.restore_checkpoint(workspace, cell.clone()) {
             Some((memo, receipt)) => (memo, Some(receipt)),
             None => (fs::DomainCache::with_feed(cell), None),
         };
         let mirror = memo.served_mirror();
         let cache = Arc::new(Mutex::new(memo));
+        // Publish genuine `FeedSlot::Failed` errors (e.g. ENOTDIR, EACCES,
+        // watch limit, injected failure) so residency surfaces the cause;
+        // otherwise skip publish if the workspace vanished (`NotFound`) during
+        // restore so we never publish a dead watcher or `root_id = None` memo.
+        let skip_publish_missing =
+            !matches!(slot, Some(FeedSlot::Failed(_))) && Self::path_not_found(workspace);
         let mut feed = None;
         let mut replaced = None;
         {
@@ -5345,7 +5807,7 @@ impl Registry {
                 .cold_entries
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            if !leading.entry.cancelled() {
+            if !leading.entry.cancelled() && !skip_publish_missing {
                 let mut feeds = self.feeds.lock().unwrap_or_else(PoisonError::into_inner);
                 let mut caches = self
                     .domain_caches
@@ -5353,6 +5815,11 @@ impl Registry {
                     .unwrap_or_else(PoisonError::into_inner);
                 let mut mirrors = self
                     .served_mirrors
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                #[cfg(unix)]
+                let mut root_ids = self
+                    .memo_root_ids
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
                 if let Some(slot) = slot.take() {
@@ -5363,6 +5830,10 @@ impl Registry {
                 }
                 caches.insert(workspace.to_path_buf(), Arc::clone(&cache));
                 mirrors.insert(workspace.to_path_buf(), mirror);
+                #[cfg(unix)]
+                root_ids.insert(workspace.to_path_buf(), (Arc::clone(&cache), root_id));
+                #[cfg(unix)]
+                drop(root_ids);
                 drop(mirrors);
                 drop(caches);
                 drop(feeds);
@@ -5551,6 +6022,44 @@ impl Registry {
         ))
     }
 
+    /// If the workspace root was replaced (live feed lost its root or an
+    /// unwatched published memo's Unix `(dev, ino)` moved), retire the stale
+    /// entry and, when the replacement directory already exists on disk,
+    /// re-borrow a fresh published memo so the fallback sweep populates it
+    /// instead of dropping its work into the retired private cache.
+    fn retire_and_reborrow_if_replaced(
+        &self,
+        workspace: &Path,
+        cache: Arc<Mutex<fs::DomainCache>>,
+        cache_feed: Option<&Arc<feed::WorkspaceFeed>>,
+        deadline: Option<Instant>,
+    ) -> io::Result<Arc<Mutex<fs::DomainCache>>> {
+        let retired = if let Some(feed) = cache_feed.filter(|feed| feed.detect_root_lost()) {
+            self.retire_lost_feed(workspace, feed, &cache);
+            true
+        } else if cache_feed.is_none() && self.published_memo_root_replaced(workspace, &cache) {
+            self.retire_replaced_memo(workspace, &cache);
+            true
+        } else {
+            false
+        };
+        if deadline.is_some_and(|end| Instant::now() >= end) {
+            return Err(deadline_would_block());
+        }
+        if retired && workspace.is_dir() {
+            let left = || deadline.map(|end| end.saturating_duration_since(Instant::now()));
+            let ((fresh_cache, _), fresh_ring) = self.resolve_memo_and_ring(workspace, &left)?;
+            let mut memo = match remaining_budget(deadline)? {
+                Some(rem) => fs::lock_within(&fresh_cache, Some(rem))?,
+                None => fs::lock_memo_for_caller(&fresh_cache)?,
+            };
+            Self::bind_memo_stamps(&mut memo, fresh_ring);
+            drop(memo);
+            return Ok(fresh_cache);
+        }
+        Ok(cache)
+    }
+
     fn currency_pass<R>(
         &self,
         workspace: &Path,
@@ -5630,17 +6139,21 @@ impl Registry {
                 (memo, None, feed::ApplyCleanup::default())
             };
             Self::bind_memo_stamps(&mut memo, ring);
+            let root_lost = cache_feed
+                .as_ref()
+                .is_some_and(|feed| feed.detect_root_lost());
             let collapse = applied.as_ref().is_some_and(feed::Applied::collapses_doubt);
-            match vouch(cookie, collapse, &mut memo) {
+            match if root_lost {
+                Err(FloorTrigger::Collapse)
+            } else {
+                vouch(cookie, collapse, &mut memo)
+            } {
                 Ok(root) => {
                     vouched_span.stop();
                     let answer = then(&mut memo);
                     let observation = self.observations.fetch_add(1, Ordering::SeqCst) + 1;
                     drop(memo);
                     drop(cleanup);
-                    if let Some(feed) = cache_feed.filter(|feed| feed.root_lost()) {
-                        self.retire_lost_feed(workspace, &feed, &cache);
-                    }
                     return Ok(CurrencyPass {
                         root,
                         vouched: true,
@@ -5656,12 +6169,8 @@ impl Registry {
                 }
             }
         };
-        if let Some(feed) = cache_feed.filter(|feed| feed.root_lost()) {
-            self.retire_lost_feed(workspace, &feed, &cache);
-        }
-        if deadline.is_some_and(|end| Instant::now() >= end) {
-            return Err(deadline_would_block());
-        }
+        let cache =
+            self.retire_and_reborrow_if_replaced(workspace, cache, cache_feed.as_ref(), deadline)?;
         // The FALLBACK. Coalesced through strictly-linearizable wave
         // singleflight and run with `Mutex<DomainCache>` released across the
         // filesystem walk, stat pass, and mover reads so concurrent readers,
@@ -6222,6 +6731,37 @@ impl Registry {
     ///
     /// # Errors
     /// As [`Self::door_observation`].
+    /// If `workspace`'s root was replaced under a live feed or an unwatched
+    /// published memo, retire it and return `WouldBlock` (or `NotFound` when
+    /// absent) so a write door retries immediately on a fresh published pair
+    /// without paying a wasted full-corpus sweep on the retired handle.
+    fn retire_replaced_door_cache(
+        &self,
+        workspace: &Path,
+        cache: &Arc<Mutex<fs::DomainCache>>,
+        feed: Option<&Arc<feed::WorkspaceFeed>>,
+    ) -> Option<io::Error> {
+        let retired = if let Some(feed) = feed.filter(|feed| feed.detect_root_lost()) {
+            self.retire_lost_feed(workspace, feed, cache);
+            true
+        } else if feed.is_none() && self.published_memo_root_replaced(workspace, cache) {
+            self.retire_replaced_memo(workspace, cache);
+            true
+        } else {
+            false
+        };
+        retired.then(|| {
+            if workspace.is_dir() {
+                io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "workspace root replaced; retry door observation on fresh memo",
+                )
+            } else {
+                io::Error::new(io::ErrorKind::NotFound, "workspace root removed")
+            }
+        })
+    }
+
     pub(crate) fn door_observation_as(
         &self,
         workspace: &Path,
@@ -6306,8 +6846,11 @@ impl Registry {
             }
         };
         let lock_wait_elapsed = lock_wait_started.elapsed();
+        let root_lost = feed.as_ref().is_some_and(|feed| feed.detect_root_lost());
         let collapse = applied.as_ref().is_some_and(feed::Applied::collapses_doubt);
-        let trigger = if feed.is_some() && !ordered {
+        let trigger = if root_lost {
+            FloorTrigger::Collapse
+        } else if feed.is_some() && !ordered {
             FloorTrigger::StreamUnordered
         } else {
             match vouch(cookie, collapse, &mut memo) {
@@ -6322,6 +6865,11 @@ impl Registry {
         };
         drop(memo);
         drop(cleanup);
+        if let Some(err) = self.retire_replaced_door_cache(workspace, cache, feed.as_ref()) {
+            let (_, refused) = trigger.door();
+            floor_span.stop_as(refused);
+            return Err(err);
+        }
         // The FALLBACK, on the write plane. Prepare under a brief memo lock,
         // release the mutex across the filesystem walk, stat pass, and mover
         // reads, then re-acquire within the remaining single lock budget to
@@ -7795,6 +8343,11 @@ impl Registry {
                     .served_mirrors
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
+                #[cfg(unix)]
+                let mut root_ids = self
+                    .memo_root_ids
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
                 let mut stale = Vec::new();
                 for key in &candidates {
                     if matches!(feeds.get(key), Some(FeedSlot::Live(_))) {
@@ -7803,6 +8356,8 @@ impl Registry {
                     }
                     if let Some(cache) = caches.remove(key) {
                         mirrors.remove(key);
+                        #[cfg(unix)]
+                        root_ids.remove(key);
                         demoted.insert(key.clone());
                         stale.push(cache);
                     }
@@ -8109,8 +8664,15 @@ impl Registry {
             .served_mirrors
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        #[cfg(unix)]
+        let mut root_ids = self
+            .memo_root_ids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         for key in workspaces {
             mirrors.remove(key);
+            #[cfg(unix)]
+            root_ids.remove(key);
         }
         (
             workspaces
