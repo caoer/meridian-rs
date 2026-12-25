@@ -465,13 +465,13 @@ fn historical_pin_is_anchored_via_path_history() {
     assert_eq!(json["pins"]["anchoring"]["pending_anchor"], 0);
     assert_eq!(json["pins"]["anchoring"]["never_anchored"], 0);
     assert!(
-        !ws.join(".git/meridian/reach-v1.bin").exists(),
-        "path-scoped git log should settle the historical pin without building reach-v1.bin"
+        !ws.join(".git/meridian/reach-v2.bin").exists(),
+        "path-scoped git log should settle the historical pin without building reach-v2.bin"
     );
 }
 
 /// P1-2: target is edited, re-pinned, and `git add`ed (uncommitted). The scoped
-/// gate must pass (exit 0) WITHOUT building or reading `reach-v1.bin`
+/// gate must pass (exit 0) WITHOUT building or reading `reach-v2.bin`
 /// (repo-wide `rev-list --objects --all`).
 #[test]
 fn staged_repin_avoids_rev_list_and_passes_gate() {
@@ -498,8 +498,8 @@ fn staged_repin_avoids_rev_list_and_passes_gate() {
     assert_eq!(repin.status.code(), Some(0), "repin: {}", said(&repin));
     git(&ws, &["add", "source.md", "agents/card-a/card-a.md"]);
     assert!(
-        !ws.join(".git/meridian/reach-v1.bin").exists(),
-        "precondition: reach-v1.bin absent before check"
+        !ws.join(".git/meridian/reach-v2.bin").exists(),
+        "precondition: reach-v2.bin absent before check"
     );
 
     let out = common::mrd_command(&home, &cache)
@@ -527,8 +527,8 @@ fn staged_repin_avoids_rev_list_and_passes_gate() {
     assert_eq!(json["pins"]["anchoring"]["pending_anchor"], 1);
     assert_eq!(json["pins"]["anchoring"]["orphaned"], serde_json::json!([]));
     assert!(
-        !ws.join(".git/meridian/reach-v1.bin").exists(),
-        "staged re-pin must NOT invoke repo-wide rev-list / build reach-v1.bin"
+        !ws.join(".git/meridian/reach-v2.bin").exists(),
+        "staged re-pin must NOT invoke repo-wide rev-list / build reach-v2.bin"
     );
 }
 

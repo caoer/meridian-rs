@@ -83,22 +83,22 @@ fn three_anchor_states_against_a_fixture_repo() {
     assert_ne!(anchored_oid, pending_oid);
     assert_ne!(pending_oid, never_oid);
 
-    // ONE reachable set for the whole check, ONE batched presence query.
-    let reachable = repo.reachable_objects().expect("reachable set");
+    // ONE reachability question for the whole check, ONE batched presence query.
     let oids = [
         anchored_oid.as_str(),
         pending_oid.as_str(),
         never_oid.as_str(),
     ];
+    let reached_now = repo.reached(&oids).expect("reached");
     let info = repo.object_info(&oids).expect("batched presence");
 
-    let states: Vec<ObjectAnchor> = oids
+    let states: Vec<ObjectAnchor> = reached_now
         .iter()
         .zip(&info)
-        .map(|(oid, present)| {
+        .map(|(reached, present)| {
             ObjectAnchor::classify(&ObjectAnchorFacts {
                 object_present: present.is_some(),
-                reachable_from_commit: reachable.contains(oid),
+                reachable_from_commit: *reached,
             })
         })
         .collect();
@@ -114,9 +114,7 @@ fn three_anchor_states_against_a_fixture_repo() {
     );
 
     // The states are distinguishable by their own facts, not just by order.
-    assert!(reachable.contains(&anchored_oid));
-    assert!(!reachable.contains(&pending_oid));
-    assert!(!reachable.contains(&never_oid));
+    assert_eq!(reached_now, [true, false, false]);
     assert!(info[0].is_some() && info[1].is_some() && info[2].is_none());
     assert_eq!(info[1].as_ref().expect("pending info").kind, "blob");
     assert_eq!(
@@ -128,11 +126,10 @@ fn three_anchor_states_against_a_fixture_repo() {
     // Committing the pending blob anchors it — the state is a fact about the
     // world, not a label stored anywhere.
     commit(root, "anchor the vibe blob");
-    let reachable = repo.reachable_objects().expect("reachable set");
     assert_eq!(
         ObjectAnchor::classify(&ObjectAnchorFacts {
             object_present: true,
-            reachable_from_commit: reachable.contains(&pending_oid),
+            reachable_from_commit: reached(&repo, &pending_oid),
         }),
         ObjectAnchor::Anchored
     );
@@ -184,7 +181,7 @@ fn absent_git_degrades_honestly_and_mints_no_sha() {
     let fails: Vec<GitFail> = vec![
         repo.blob_oid(Path::new("note.md")).unwrap_err(),
         repo.write_blob(Path::new("note.md")).unwrap_err(),
-        repo.reachable_objects().expect_err("no reachable set"),
+        repo.reached(&[oid.as_str()]).expect_err("no answer"),
         repo.object_exists(&oid).unwrap_err(),
         repo.object_info(&[oid.as_str()]).expect_err("no info"),
     ];
@@ -211,7 +208,7 @@ fn a_non_repository_root_degrades_honestly_and_mints_no_sha() {
     let fails: Vec<GitFail> = vec![
         repo.blob_oid(Path::new("note.md")).unwrap_err(),
         repo.write_blob(Path::new("note.md")).unwrap_err(),
-        repo.reachable_objects().expect_err("no reachable set"),
+        repo.reached(&[oid.as_str()]).expect_err("no answer"),
         repo.object_exists(&oid).unwrap_err(),
     ];
     for fail in &fails {
@@ -222,10 +219,10 @@ fn a_non_repository_root_degrades_honestly_and_mints_no_sha() {
     }
 }
 
-/// **Gate — the reachable set is computed ONCE per check, never per blob.**
-/// The handle runs a shim that logs every argv before exec'ing the real git, so
-/// this counts actual invocations: classifying three blobs spends exactly one
-/// `rev-list` and one `cat-file`.
+/// **Gate — history is walked ONCE per check, never per blob.** The handle runs
+/// a shim that logs every argv before exec'ing the real git, so this counts
+/// actual invocations: classifying three blobs spends exactly one object walk
+/// (`rev-list --objects`) and one `cat-file`.
 ///
 /// The shim is the checked-in `tests/fixtures/git-shim.sh`, never a file this
 /// process writes: writing an executable and exec'ing it moments later races
@@ -234,7 +231,7 @@ fn a_non_repository_root_degrades_honestly_and_mints_no_sha() {
 /// repository the handle points at, since every call is `git -C <root>`.
 #[cfg(unix)]
 #[test]
-fn one_rev_list_and_one_cat_file_per_check_not_per_blob() {
+fn one_object_walk_and_one_cat_file_per_check_not_per_blob() {
     let repo_dir = empty_repo();
     let root = repo_dir.path();
     write(root, "a.md", "a\n");
@@ -254,16 +251,16 @@ fn one_rev_list_and_one_cat_file_per_check_not_per_blob() {
         .map(|f| repo.blob_oid(Path::new(f)).expect("blob oid"))
         .collect();
 
-    // The check itself: one reachable set, one batched presence query, three
-    // classifications.
-    let reachable = repo.reachable_objects().expect("reachable set");
+    // The check itself: one reachability question, one batched presence query,
+    // three classifications.
     let refs: Vec<&str> = oids.iter().map(String::as_str).collect();
+    let reached = repo.reached(&refs).expect("reached");
     let info = repo.object_info(&refs).expect("batched presence");
-    for (oid, present) in oids.iter().zip(&info) {
+    for (reached, present) in reached.into_iter().zip(&info) {
         assert_eq!(
             ObjectAnchor::classify(&ObjectAnchorFacts {
                 object_present: present.is_some(),
-                reachable_from_commit: reachable.contains(oid),
+                reachable_from_commit: reached,
             }),
             ObjectAnchor::Anchored
         );
@@ -271,53 +268,56 @@ fn one_rev_list_and_one_cat_file_per_check_not_per_blob() {
 
     let argv = fs::read_to_string(&log).expect("shim log");
     let count = |needle: &str| argv.lines().filter(|l| l.contains(needle)).count();
-    assert_eq!(count("rev-list"), 1, "ONE rev-list per check:\n{argv}");
+    assert_eq!(count("--objects"), 1, "ONE object walk per check:\n{argv}");
     assert_eq!(count("cat-file"), 1, "ONE cat-file per check:\n{argv}");
 
-    // Unchanged refs: the next check reads the cached set and walks nothing.
-    repo.reachable_objects().expect("cached reachable set");
+    // Unchanged refs: the next check reads the cache and walks nothing.
+    repo.reached(&refs).expect("reached from the cache");
     let argv = fs::read_to_string(&log).expect("shim log");
     assert_eq!(
-        argv.lines().filter(|l| l.contains("rev-list")).count(),
+        argv.lines().filter(|l| l.contains("--objects")).count(),
         1,
         "unchanged refs walk no history:\n{argv}"
     );
 }
 
-/// The cached reachable set follows the refs (`docs/status.md` § How "a commit
-/// reaches it" is asked): a new commit extends it, a deleted unmerged branch
+/// Whether a commit reaches one blob.
+fn reached(repo: &Repo, oid: &str) -> bool {
+    repo.reached(&[oid]).expect("reached")[0]
+}
+
+/// The answer follows the refs (`docs/status.md` § How "a commit
+/// reaches it" is asked): a new commit adds to it, a deleted unmerged branch
 /// takes its objects out, and git-annex's branch never anchors.
 #[test]
-fn the_cached_reachable_set_follows_the_refs() {
+fn what_a_commit_reaches_follows_the_refs() {
     let repo_dir = empty_repo();
     let root = repo_dir.path();
     let repo = Repo::at(root);
     write(root, "a.md", "a\n");
     commit(root, "a");
     let a = repo.blob_oid(Path::new("a.md")).expect("oid");
-    assert!(repo.reachable_objects().expect("set").contains(&a));
+    assert!(reached(&repo, &a));
 
-    // Extend: a new commit on main.
+    // A new commit on main.
     write(root, "b.md", "b\n");
     commit(root, "b");
     let b = repo.blob_oid(Path::new("b.md")).expect("oid");
-    let set = repo.reachable_objects().expect("set");
-    assert!(set.contains(&a) && set.contains(&b));
+    assert!(reached(&repo, &a) && reached(&repo, &b));
 
-    // Rebuild: a side branch's blob leaves with the branch.
+    // A side branch's blob leaves with the branch.
     git_in(root, &["checkout", "-q", "-b", "side"]);
     write(root, "side.md", "side\n");
     commit(root, "side");
     let side = repo.blob_oid(Path::new("side.md")).expect("oid");
-    assert!(repo.reachable_objects().expect("set").contains(&side));
+    assert!(reached(&repo, &side));
     git_in(root, &["checkout", "-q", "main"]);
     git_in(root, &["branch", "-q", "-D", "side"]);
-    let set = repo.reachable_objects().expect("set");
     assert!(
-        !set.contains(&side),
+        !reached(&repo, &side),
         "a deleted unmerged branch anchors nothing"
     );
-    assert!(set.contains(&a) && set.contains(&b));
+    assert!(reached(&repo, &a) && reached(&repo, &b));
 
     // git-annex's branch is not an anchoring ref.
     git_in(root, &["checkout", "-q", "--orphan", "git-annex"]);
@@ -326,9 +326,8 @@ fn the_cached_reachable_set_follows_the_refs() {
     commit(root, "annex");
     let log = repo.blob_oid(Path::new("uuid.log")).expect("oid");
     git_in(root, &["checkout", "-q", "main"]);
-    let set = repo.reachable_objects().expect("set");
-    assert!(!set.contains(&log), "git-annex's branch never anchors");
-    assert!(set.contains(&a) && set.contains(&b));
+    assert!(!reached(&repo, &log), "git-annex's branch never anchors");
+    assert!(reached(&repo, &a) && reached(&repo, &b));
 }
 
 /// `HEAD:<path>` settles the pins whose file at HEAD is the pinned blob, in
@@ -486,9 +485,8 @@ fn object_info_in_a_partial_clone_answers_from_the_local_store_alone() {
         .expect("run git");
     assert!(!still_absent.status.success(), "nothing was fetched");
 
-    // The reachable set holds the absent blob, and building it fetches nothing.
-    let reachable = repo.reachable_objects().expect("reachable set");
-    assert!(reachable.contains(&oid), "the filtered blob is in history");
+    // The absent blob is reached, and finding that out fetches nothing.
+    assert!(reached(&repo, &oid), "the filtered blob is in history");
     let still_absent = Command::new("git")
         .arg("-C")
         .arg(&clone)
@@ -500,15 +498,17 @@ fn object_info_in_a_partial_clone_answers_from_the_local_store_alone() {
 }
 
 /// The batched presence query answers in input order, and a repository with no
-/// commits has an empty reachable set (not a failure).
+/// commits reaches nothing (not a failure).
 #[test]
 fn object_info_answers_in_input_order_and_an_empty_repo_reaches_nothing() {
     let repo_dir = empty_repo();
     let root = repo_dir.path();
 
-    let empty = Repo::at(root).reachable_objects().expect("empty set");
-    assert!(empty.is_empty(), "a repo with no commits reaches nothing");
-    assert_eq!(empty.len(), 0);
+    let any = "0".repeat(40);
+    assert!(
+        !reached(&Repo::at(root), &any),
+        "a repo with no commits reaches nothing"
+    );
 
     write(root, "one.txt", "one\n");
     write(root, "two.txt", "two two\n");
@@ -584,11 +584,10 @@ fn one_oid_three_stores_three_anchor_states() {
     // One law, applied three times against three handles. Both facts of each
     // pair come from the handle they were gathered with.
     let classify = |repo: &Repo| {
-        let reachable = repo.reachable_objects().expect("reachable set");
         let present = repo.object_exists(&oid).expect("presence");
         ObjectAnchor::classify(&ObjectAnchorFacts {
             object_present: present,
-            reachable_from_commit: reachable.contains(&oid),
+            reachable_from_commit: reached(repo, &oid),
         })
     };
     assert_eq!(classify(&anchored), ObjectAnchor::Anchored);

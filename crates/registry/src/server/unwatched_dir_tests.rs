@@ -727,8 +727,14 @@ fn a_removal_older_than_the_walk_after_an_overflow_drops_no_watch() {
     let second = barrier();
     until("the second sentinel", || b.feed.cookie_written() > serial);
     events(slots + 1);
-    resume.send(()).unwrap();
-    sighted.recv().unwrap();
+    // One sentinel is sighted several times. Stop at the second one: only there
+    // has a part of the queue been read.
+    loop {
+        resume.send(()).unwrap();
+        if sighted.recv().unwrap() != serial {
+            break;
+        }
+    }
     let mode = std::fs::metadata(&b.ws).unwrap().permissions();
     std::fs::set_permissions(&b.ws, mode).unwrap();
     events(40); // the removal comes in a later read than the change above
