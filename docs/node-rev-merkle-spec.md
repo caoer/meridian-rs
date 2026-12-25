@@ -475,6 +475,8 @@ in-place edit still refuses.
    and after the byte read; identity moved mid-read ⇒ discard and re-read. The
    no-follow walk is a directory-fd `openat(O_NOFOLLOW)` per component **from
    the workspace root down**: every component below the root refuses a symlink.
+   The open never waits: a pipe, a socket or a device under a member's name is
+   no member, and is refused.
    The root — trust anchor, not member — opens as the caller named it, symlinks
    in its own prefix followed; production roots are canonical at bind
    (`workspace::canonicalize`).

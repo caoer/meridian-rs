@@ -1121,10 +1121,9 @@ lies?".
 
 **Where the pin and armed planes are read.** Before attaching a workspace,
 `mrd check` checks the running daemon's workspace list (`list`) and rides the
-daemon only when the daemon already holds that workspace — so a one-shot check
-in an unregistered workspace (such as a throwaway git worktree) stays
-in-process and never registers a second corpus, file watcher, or SQL store in
-the shared daemon. On a held workspace, an unscoped `check` whose staged
+daemon only when the daemon already holds that workspace, so a one-shot check
+never registers a second corpus, file watcher, or SQL store in the shared
+daemon. On a held workspace, an unscoped `check` whose staged
 interval does not diverge from the worktree — `--commit-gate` and armed query
 checks included — takes its pin rows from the resident daemon's `pins` door
 (`wire-contract.md` § A.13) and runs any firing armed queries through the
@@ -1164,11 +1163,14 @@ blob-anchoring questions to holders under `PATH…` (matching how `-- PATH…`
 scopes pin rows across every lane). Without `--commit-gate`, any firing armed
 queries run through the resident daemon's `sql` door (§ A.11, entry-current)
 when the daemon already holds the workspace so whole-corpus rules and controls
-are judged truthfully without building a corpus in the CLI process; when the
-workspace is not held by the daemon, no daemon serves, or the daemon lacks
-`sql`, the check falls back to the in-process corpus build so corpus-wide rules
-never answer falsely from a partial tree and unregistered worktrees never
-register in the shared daemon. A pin target that is not a served page at its
+are judged truthfully without building a corpus in the CLI process. In a git
+worktree the daemon does not hold, they run through the daemon's held checkout
+of the same repository (`sql_worktree`, `wire-contract.md` § A.11.1), which
+reads the worktree, answers from its own projection with the differing pages
+laid over it, and registers nothing. When neither serves (no held checkout, no
+daemon, a daemon without the cap, or a worktree that differs by more than the
+op's bound), the check falls back to the in-process corpus build so corpus-wide
+rules never answer falsely from a partial tree. A pin target that is not a served page at its
 exact path (in the worktree, or in the index under `--staged`) is resolved by
 the resolver's own rules — path tail, basename, then frontmatter alias — over
 every page name of its root, tracked or not, and only the pages that can answer
