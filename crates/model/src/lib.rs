@@ -4,8 +4,9 @@
 //! # Charter
 //! **Owns:** derived world model from `syntax`'s dialect stream — governed tree
 //! (policy-schema §2), `node_rev` / Merkle roots, `#hpath`/`#^anchor` resolve,
-//! CAS splice validation, node-level diff. Corpus name index (derived,
-//! disposable; `query`/`policy` borrow). Frozen Go-text heading predicate
+//! CAS splice validation, node-level diff. Ordered generation maps, shared
+//! allocation tracking ([`allocation::Seen`]) and the derived corpus name
+//! index borrowed by `query` and `policy`. Frozen Go-text heading predicate
 //! ([`gotext`]) shared by `wire-map` and `policy` so they cannot drift.
 //!
 //! **Never:** file I/O (`fs`), persistence (law 2: cold rebuild), protocol types
@@ -2953,7 +2954,7 @@ impl CorpusIndex {
         if addr::head_carries_root_separator(linkpath) {
             return Cow::Borrowed(NONE);
         }
-        let key = linkpath.trim().trim_end_matches(".md").to_lowercase();
+        let key = link_key(linkpath);
         let base = key.rsplit('/').next().unwrap_or(key.as_str());
         // A bare linkpath names every file with that basename, else an alias.
         //
@@ -3371,8 +3372,18 @@ fn matches_qualified_path(path: &str, qualified_lc: &str) -> bool {
     }
 }
 
+/// Normalize a linkpath to its stage-1 lookup key: trimmed, trailing `.md`
+/// stripped, lowercased. Shared by [`CorpusIndex::candidates`] and
+/// [`catalog::ambient_link_bloom`] so bloom filtering cannot diverge from
+/// link resolution.
+#[must_use]
+pub fn link_key(linkpath: &str) -> String {
+    linkpath.trim().trim_end_matches(".md").to_lowercase()
+}
+
 /// Lowercased file basename without its `.md` suffix — the stage-1 index key.
-fn basename_lc(path: &str) -> String {
+#[must_use]
+pub fn basename_lc(path: &str) -> String {
     path.rsplit('/')
         .next()
         .unwrap_or(path)

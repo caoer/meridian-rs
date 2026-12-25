@@ -59,11 +59,22 @@ const S1_RULES: &[effects::Rule] = &[];
 /// Routed from `handle_line` BEFORE the generic `serve_wire` path because the
 /// success body embeds the run plane's own report objects verbatim — not a
 /// `ResponseBody` variant.
+#[cfg(test)]
 pub(crate) fn serve_line(
     registry: &Registry,
     attached: Option<&Path>,
     obj: &Map<String, Value>,
     rev: Rev,
+) -> String {
+    serve_line_with_peer(registry, attached, obj, rev, None)
+}
+
+pub(crate) fn serve_line_with_peer(
+    registry: &Registry,
+    attached: Option<&Path>,
+    obj: &Map<String, Value>,
+    rev: Rev,
+    peer_pid: Option<u32>,
 ) -> String {
     let id = obj.get("id").and_then(Value::as_u64);
     // The slow-op ledger (`docs/run-plane.md` § The slow-op line), opened
@@ -125,7 +136,17 @@ pub(crate) fn serve_line(
     }
     let rows = serve(registry, ws, &request);
     let elapsed = started.elapsed();
-    crate::server::log_slow_op("run", elapsed, Some(ws), &ledger);
+    crate::server::log_slow_op_with_meta(
+        "run",
+        elapsed,
+        Some(ws),
+        &ledger,
+        crate::server::SlowOpMeta {
+            peer_pid,
+            query_hash: None,
+            actor: request.actor.as_deref().filter(|s| !s.is_empty()),
+        },
+    );
     let mut frame = json!({"id": id, "ok": true, "body": {"targets": rows}});
     let duration_us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
     wire_serve::rev::attach_meta(&mut frame, duration_us);

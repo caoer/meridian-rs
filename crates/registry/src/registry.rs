@@ -134,7 +134,7 @@ pub(crate) const BATCH_APPLY_THRESHOLD: usize = 32;
 
 /// True iff `rel` walks strictly through regular directories under `canonical`
 /// to a regular file (no `..`, no leading root, no symlink component).
-fn regular_file_without_symlinks(canonical: &Path, rel: &Path) -> bool {
+pub(crate) fn regular_file_without_symlinks(canonical: &Path, rel: &Path) -> bool {
     let mut cursor = canonical.to_path_buf();
     let mut components = rel.components().peekable();
     if components.peek().is_none() {
@@ -162,7 +162,11 @@ fn regular_file_without_symlinks(canonical: &Path, rel: &Path) -> bool {
 
 /// True iff `rel` is a member of `engine` and its current regular-file bytes
 /// on disk match `engine.leaves[rel]` byte-for-byte.
-fn file_matches_engine_leaf(canonical: &Path, rel: &Path, engine: &WorkspaceEngine) -> bool {
+pub(crate) fn file_matches_engine_leaf(
+    canonical: &Path,
+    rel: &Path,
+    engine: &WorkspaceEngine,
+) -> bool {
     let Some(expected_leaf) = engine.leaves.get(rel) else {
         return false;
     };
@@ -175,13 +179,9 @@ fn file_matches_engine_leaf(canonical: &Path, rel: &Path, engine: &WorkspaceEngi
     model::leaf_digest(&bytes) == *expected_leaf
 }
 
-/// True iff `rel` is a member of `engine`, its current regular-file bytes on
-/// disk match `engine.leaves[rel]` byte-for-byte, and the workspace's domain
-/// config has not changed relative to `engine.leaves`.
-fn named_doc_matches_engine(canonical: &Path, rel: &Path, engine: &WorkspaceEngine) -> bool {
-    if !file_matches_engine_leaf(canonical, rel, engine) {
-        return false;
-    }
+/// True iff the workspace's domain config (`meridian/domain.md` and absence of
+/// legacy `mdfs_config.yaml`) matches `engine.leaves` byte-for-byte on disk.
+fn domain_config_matches_engine(canonical: &Path, engine: &WorkspaceEngine) -> bool {
     if canonical
         .join(fs::domain::CONFIG_FILE_NAME)
         .symlink_metadata()
@@ -203,6 +203,40 @@ fn named_doc_matches_engine(canonical: &Path, rel: &Path, engine: &WorkspaceEngi
         }
         _ => false,
     }
+}
+
+/// True iff `rel` is a member of `engine`, its current regular-file bytes on
+/// disk match `engine.leaves[rel]` byte-for-byte, and the workspace's domain
+/// config has not changed relative to `engine.leaves`.
+#[cfg(test)]
+fn named_doc_matches_engine(canonical: &Path, rel: &Path, engine: &WorkspaceEngine) -> bool {
+    file_matches_engine_leaf(canonical, rel, engine)
+        && domain_config_matches_engine(canonical, engine)
+}
+
+/// Which path a named-document read (`toc`, `cat`, `extract`, `read`) takes on
+/// a warm workspace.
+pub(crate) enum NamedReadFastPath {
+    /// `rel` (and for `read`, its ambient pin targets) match `engine.leaves`
+    /// on disk and `meridian/domain.md` is unchanged: serve from `engine` with
+    /// zero disk parse (`read.last_vouched`). `head_root` was sampled before
+    /// reading disk bytes.
+    Engine {
+        engine: Arc<WorkspaceEngine>,
+        head_root: wire::Root,
+    },
+    /// `meridian/domain.md` is unchanged and the workspace directory exists on
+    /// disk, but `rel` (or an ambient pin target) moved, appeared, or vanished
+    /// relative to `engine.leaves`: serve directly from that one file on disk
+    /// (`read.named_disk`) without entering `warm_or_build`. `head_root` was
+    /// sampled before reading disk bytes.
+    Disk {
+        engine: Arc<WorkspaceEngine>,
+        head_root: wire::Root,
+    },
+    /// No resident engine, vanished workspace, or `meridian/domain.md` /
+    /// `mdfs_config.yaml` changed: run the full currency + warm pass.
+    FullPass,
 }
 
 /// Whether a named-document read colours claim-link pins from other records.
@@ -428,6 +462,14 @@ pub struct Registry {
     #[cfg(test)]
     pub(crate) pause_before_borrow:
         Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+    /// Test-only pause gate for the named-read head→disk window: when armed,
+    /// `resolve_named_read_fast_path` announces itself after sampling the
+    /// workspace chain head and parks before reading disk bytes, proving that
+    /// a concurrent write cannot cause stale bytes to be stamped with a newer
+    /// root. One-shot, same seam class as `pause_before_insert`.
+    #[cfg(test)]
+    pub(crate) pause_after_named_read_head:
+        Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
     /// Test-only pause gate for the reap's exemption window: when armed, the
     /// reap pass announces itself on the first channel, then parks on the
     /// second — before its decide-and-remove critical section, where the
@@ -496,6 +538,11 @@ pub struct Registry {
     /// platform's [`feed::STREAM_ORDERED`].
     #[cfg(test)]
     pub(crate) stream_ordered: AtomicBool,
+    /// Test-only: force the next cold-entry watcher start for a workspace to
+    /// fail with the given error string (exercising `FeedSlot::start_failed`
+    /// end-to-end without mutating host inotify sysctls).
+    #[cfg(any(test, feature = "test-support"))]
+    fail_feed_start: Mutex<HashMap<PathBuf, String>>,
 }
 
 /// A one-shot test gate that parks one named workspace only.
@@ -1060,14 +1107,15 @@ pub enum ColdGate {
     Failed(String),
 }
 
-/// One workspace's feed slot: live, or start-failed (sticky — recorded and
-/// logged once; the workspace then keeps the pre-feed reap semantics).
+/// One workspace's feed slot: live, or start-failed (sticky — recorded with
+/// its start error and logged once; the workspace then keeps the pre-feed
+/// reap semantics).
 /// [`Arc`] so a §6.4 cookie barrier parks on the FEED, never on the feeds
 /// map lock ([`Registry::currency_refresh`] clones the handle out first).
 #[derive(Debug)]
 enum FeedSlot {
     Live(Arc<feed::WorkspaceFeed>),
-    Failed,
+    Failed(String),
 }
 
 impl FeedSlot {
@@ -1075,15 +1123,17 @@ impl FeedSlot {
     fn start(workspace: &Path, feed: fs::stable::FeedGen) -> FeedSlot {
         match feed::WorkspaceFeed::start(workspace, feed) {
             Ok(feed) => FeedSlot::Live(Arc::new(feed)),
-            Err(e) => {
-                timing::say!(
-                    "feed: kernel watcher start failed for {} ({e}) — the resident memo \
-                     will not be retained across idle reaps for this workspace",
-                    workspace.display()
-                );
-                FeedSlot::Failed
-            }
+            Err(e) => Self::start_failed(workspace, e.to_string()),
         }
+    }
+
+    fn start_failed(workspace: &Path, cause: String) -> FeedSlot {
+        timing::say!(
+            "feed: kernel watcher start failed for {} ({cause}) — the resident memo \
+             will not be retained across idle reaps for this workspace",
+            workspace.display()
+        );
+        FeedSlot::Failed(cause)
     }
 }
 
@@ -1909,6 +1959,8 @@ impl Registry {
             #[cfg(test)]
             pause_before_borrow: Mutex::new(None),
             #[cfg(test)]
+            pause_after_named_read_head: Mutex::new(None),
+            #[cfg(test)]
             pause_in_reap_window: Mutex::new(None),
             #[cfg(test)]
             warm_flight_waits: AtomicU64::new(0),
@@ -1930,6 +1982,8 @@ impl Registry {
             pause_in_floor_sweep: Mutex::new(None),
             #[cfg(test)]
             stream_ordered: AtomicBool::new(feed::STREAM_ORDERED),
+            #[cfg(any(test, feature = "test-support"))]
+            fail_feed_start: Mutex::new(HashMap::new()),
         }
     }
 
@@ -2544,7 +2598,7 @@ impl Registry {
             map.values()
                 .filter_map(|slot| match slot {
                     FeedSlot::Live(feed) => Some(Arc::clone(feed)),
-                    FeedSlot::Failed => None,
+                    FeedSlot::Failed(_) => None,
                 })
                 .collect()
         };
@@ -3134,47 +3188,15 @@ impl Registry {
         engines.get(canonical).cloned()
     }
 
-    /// Return the resident engine and the chain's current head root for a
-    /// named-document read (`toc`, `cat`, `extract`, `read`) whenever the
-    /// named document, `meridian/domain.md`, and (for `read`) any ambient pin
-    /// targets match `engine.leaves` byte-for-byte on disk — regardless of
-    /// feed doubt, guard currency, or whether a batch apply is active.
+    /// Sample the workspace chain's current head root without blocking on the
+    /// memo mutex (memo `try_lock`, else lock-free mirror, else
+    /// `engine.at_fingerprint`). When a large batch (`>= BATCH_APPLY_THRESHOLD`)
+    /// is pending on the live feed and no apply or rebuild is running, kicks a
+    /// single-flight background warm off this read's thread.
     ///
-    /// Returns `None` whenever the read must run the full currency pass:
-    /// - no resident engine (cold or reaped workspace)
-    /// - the named document is absent from `engine.leaves`, is no longer a
-    ///   regular file with no symlink ancestors, or its on-disk bytes differ
-    ///   from `engine.leaves[rel]`
-    /// - `meridian/domain.md` changed/appeared/vanished relative to
-    ///   `engine.leaves`, or a legacy `mdfs_config.yaml` is present on disk
-    /// - `pins` is [`NamedReadPins::CheckTargets`] and any ambient pin target
-    ///   of `rel` is unresolved in `engine.index` or differs from
-    ///   `engine.leaves` on disk
-    ///
-    /// The returned [`wire::Root`] is the workspace chain's current head
-    /// (from the memo when free, else its lock-free-to-the-memo mirror,
-    /// falling back to `engine.at_fingerprint`), so a reply served from memory
-    /// after an acknowledged write elsewhere stamps the head the write door
-    /// compares.
-    ///
-    /// When a large batch (`>= BATCH_APPLY_THRESHOLD`) is pending on the live
-    /// feed and no apply or rebuild is running, kicks a single-flight
-    /// background warm off this read's thread.
-    pub(crate) fn vouched_engine_for_named_read(
-        &self,
-        canonical: &Path,
-        rel: &Path,
-        pins: NamedReadPins,
-    ) -> Option<(Arc<WorkspaceEngine>, wire::Root)> {
-        let engine = self.engine_snapshot(canonical)?;
-        if !named_doc_matches_engine(canonical, rel, &engine) {
-            return None;
-        }
-        if matches!(pins, NamedReadPins::CheckTargets)
-            && !self.pin_targets_match_engine(canonical, rel, &engine)
-        {
-            return None;
-        }
+    /// Callers MUST sample this head BEFORE reading file bytes from disk so
+    /// an older body can never be paired with a newer root.
+    fn named_read_head_root(&self, canonical: &Path, engine: &WorkspaceEngine) -> wire::Root {
         let (memo_busy, batch_pending, head_root) = match self.published_memo(canonical) {
             Some((cache, feed)) => {
                 let (busy, memo_head) = match cache.try_lock() {
@@ -3206,7 +3228,77 @@ impl Registry {
             }
         }
         let head = head_root.unwrap_or_else(|| engine.at_fingerprint.clone());
-        Some((engine, wire::Root(head.0)))
+        wire::Root(head.0)
+    }
+
+    /// Return the resident engine and the chain's current head root for a
+    /// named-document read (`toc`, `cat`, `extract`, `read`) whenever the
+    /// named document, `meridian/domain.md`, and (for `read`) any ambient pin
+    /// targets match `engine.leaves` byte-for-byte on disk — regardless of
+    /// feed doubt, guard currency, or whether a batch apply is active.
+    ///
+    /// The head root is sampled BEFORE reading any file bytes from disk so a
+    /// concurrent write can never pair an older body with a newer root.
+    #[cfg(test)]
+    pub(crate) fn vouched_engine_for_named_read(
+        &self,
+        canonical: &Path,
+        rel: &Path,
+        pins: NamedReadPins,
+    ) -> Option<(Arc<WorkspaceEngine>, wire::Root)> {
+        let engine = self.engine_snapshot(canonical)?;
+        let head_root = self.named_read_head_root(canonical, &engine);
+        if !named_doc_matches_engine(canonical, rel, &engine) {
+            return None;
+        }
+        if matches!(pins, NamedReadPins::CheckTargets)
+            && !self.pin_targets_match_engine(canonical, rel, &engine)
+        {
+            return None;
+        }
+        Some((engine, head_root))
+    }
+
+    /// Decide the fast path for a named-document read (`toc`, `cat`,
+    /// `extract`, `read`) on a warm workspace (`node-rev-merkle-spec.md` §6.7).
+    ///
+    /// Samples the workspace chain head BEFORE reading any file bytes from
+    /// disk so an older body can never be stamped with a newer root.
+    pub(crate) fn resolve_named_read_fast_path(
+        &self,
+        canonical: &Path,
+        rel: &Path,
+        pins: NamedReadPins,
+    ) -> NamedReadFastPath {
+        let Some(engine) = self.engine_snapshot(canonical) else {
+            return NamedReadFastPath::FullPass;
+        };
+        let head_root = self.named_read_head_root(canonical, &engine);
+        #[cfg(test)]
+        {
+            let gate = self
+                .pause_after_named_read_head
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some((arrived, release)) = gate {
+                let _ = arrived.send(());
+                let _ = release.recv();
+            }
+        }
+        if !std::fs::metadata(canonical).is_ok_and(|m| m.is_dir()) {
+            return NamedReadFastPath::FullPass;
+        }
+        if !domain_config_matches_engine(canonical, &engine) {
+            return NamedReadFastPath::FullPass;
+        }
+        if file_matches_engine_leaf(canonical, rel, &engine)
+            && (matches!(pins, NamedReadPins::Skip)
+                || self.pin_targets_match_engine(canonical, rel, &engine))
+        {
+            return NamedReadFastPath::Engine { engine, head_root };
+        }
+        NamedReadFastPath::Disk { engine, head_root }
     }
 
     /// Latest folded root mirrored off the workspace memo, read without
@@ -3240,11 +3332,14 @@ impl Registry {
         if model::catalog::DocumentCatalog::revision(engine, rel_str).is_none() {
             return true;
         }
+        // A resident member whose retained backing cannot be leased must stay
+        // on the Engine path so `with_engine_document` surfaces its retained
+        // member fault instead of reading the workspace file off disk.
         let Ok(Some(lease)) = model::catalog::DocumentCatalog::pin_read(engine, rel_str) else {
-            return false;
+            return true;
         };
         let Ok(doc) = lease.document() else {
-            return false;
+            return true;
         };
         let Some(targets) =
             wire_serve::read::ambient_pin_targets(&engine.index, engine, rel_str, doc)
@@ -3917,12 +4012,21 @@ impl Registry {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .get(workspace),
-            Some(FeedSlot::Failed)
+            Some(FeedSlot::Failed(_))
         );
         let cell = fs::stable::FeedGen::default();
         let mut slot = (!failed).then(|| {
             #[cfg(test)]
             park_at(&self.pause_in_feed_start, workspace);
+            #[cfg(any(test, feature = "test-support"))]
+            if let Some(cause) = self
+                .fail_feed_start
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(workspace)
+            {
+                return FeedSlot::start_failed(workspace, cause);
+            }
             FeedSlot::start(workspace, cell.clone())
         });
         // A restore that discards, or finds no file, yields the empty memo
@@ -4235,6 +4339,57 @@ impl Registry {
         }
     }
 
+    /// Snapshot of every workspace's kernel file watcher state, sorted by
+    /// canonical workspace path. Reads only `self.feeds` (O(workspaces) atomic
+    /// watch-count loads, never watcher IPC, registry map, engines, or domain
+    /// caches), so it answers beside a build or a sweep.
+    #[must_use]
+    pub fn watcher_statuses(&self) -> Vec<crate::protocol::WatcherStatus> {
+        let mut rows: Vec<crate::protocol::WatcherStatus> = {
+            let feeds = self.feeds.lock().unwrap_or_else(PoisonError::into_inner);
+            feeds
+                .iter()
+                .map(|(workspace, slot)| match slot {
+                    FeedSlot::Live(feed) => {
+                        if let Some(cause) = feed.degraded_cause() {
+                            crate::protocol::WatcherStatus {
+                                workspace: workspace.clone(),
+                                state: crate::protocol::WatcherState::Degraded,
+                                watches: feed.watch_count(),
+                                cause: Some(cause),
+                            }
+                        } else {
+                            crate::protocol::WatcherStatus {
+                                workspace: workspace.clone(),
+                                state: crate::protocol::WatcherState::Running,
+                                watches: feed.watch_count(),
+                                cause: None,
+                            }
+                        }
+                    }
+                    FeedSlot::Failed(cause) => crate::protocol::WatcherStatus {
+                        workspace: workspace.clone(),
+                        state: crate::protocol::WatcherState::Degraded,
+                        watches: None,
+                        cause: Some(cause.clone()),
+                    },
+                })
+                .collect()
+        };
+        rows.sort_by(|a, b| a.workspace.cmp(&b.workspace));
+        rows
+    }
+
+    /// Test-only: force the next cold-entry watcher start for `workspace` to
+    /// fail with `cause`, exercising the real `FeedSlot::start_failed` path.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fail_next_watcher_start(&self, workspace: &Path, cause: impl Into<String>) {
+        self.fail_feed_start
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(workspace.to_path_buf(), cause.into());
+    }
+
     /// Test-only: this workspace's feed slot goes sticky `Failed`, as a
     /// watcher that never started leaves it.
     #[cfg(test)]
@@ -4242,7 +4397,10 @@ impl Registry {
         self.feeds
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(workspace.to_path_buf(), FeedSlot::Failed);
+            .insert(
+                workspace.to_path_buf(),
+                FeedSlot::Failed("test-injected failure".to_owned()),
+            );
     }
 
     /// This workspace's live feed, if it has one.
@@ -4397,6 +4555,20 @@ impl Registry {
         #[cfg(not(test))]
         let platform = feed::STREAM_ORDERED;
         platform || feed.is_some_and(feed::WorkspaceFeed::on_helper)
+    }
+
+    /// Whether `workspace` currently has a live event feed whose delivery
+    /// stream is ordered (`inotify` or `FSEvents` helper), so
+    /// [`Self::door_observation_vouched`] can vouch without a disk sweep.
+    pub(crate) fn has_ordered_live_feed(&self, workspace: &Path) -> bool {
+        let feed = {
+            let feeds = self.feeds.lock().unwrap_or_else(PoisonError::into_inner);
+            match feeds.get(workspace) {
+                Some(FeedSlot::Live(feed)) => Some(Arc::clone(feed)),
+                _ => None,
+            }
+        };
+        feed.is_some() && self.stream_ordered(feed.as_deref())
     }
 
     /// The write door's §6.1 door-entry observation, made inside the door's
@@ -11096,10 +11268,10 @@ mod engine_tests {
             "the memo itself still claims trust — that is the hole"
         );
         // The watcher dies sticky; the memo never hears about it.
-        reg.feeds
-            .lock()
-            .unwrap()
-            .insert(canonical.clone(), FeedSlot::Failed);
+        reg.feeds.lock().unwrap().insert(
+            canonical.clone(),
+            FeedSlot::Failed("test-injected failure".to_owned()),
+        );
         rewrite(
             &canonical,
             "notes/other.md",

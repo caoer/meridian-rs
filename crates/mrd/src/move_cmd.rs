@@ -28,19 +28,13 @@ const CONSEQUENCE: &str = "Nothing was moved.";
 pub(crate) fn dispatch(args: &[String]) -> Result<(), Fail> {
     let parsed = Move::parse(args)?;
     let cwd = current_dir()?;
-    let resolved = crate::resolve::resolve_runtime(workspace::Base::Cwd(&cwd)).map_err(|e| {
-        Fail::tool(format!(
-            "cannot resolve workspace for {}: {e}",
-            cwd.display()
-        ))
-    })?;
 
     // The rooted lane on BOTH operands (address-grammar §4.6): OLD decides the
     // root; NEW may be ambient (inside that root) or name the same root.
     let old_lane = crate::rooted::enter(&parsed.old, "move", CONSEQUENCE)
-        .map_err(|e| engine::json_refusal(parsed.format, &resolved.workspace, &e))?;
+        .map_err(|e| engine::json_refusal(parsed.format, &crate::ambient_or(&cwd), &e))?;
     let new_lane = crate::rooted::enter(parsed.new.trim_end_matches('/'), "move", CONSEQUENCE)
-        .map_err(|e| engine::json_refusal(parsed.format, &resolved.workspace, &e))?;
+        .map_err(|e| engine::json_refusal(parsed.format, &crate::ambient_or(&cwd), &e))?;
     let (workspace, old, new, root_names, display_root) = match (old_lane, new_lane) {
         (Some((old_rel, r_old)), Some((new_rel, r_new))) => {
             if r_old.name != r_new.name {
@@ -81,12 +75,17 @@ pub(crate) fn dispatch(args: &[String]) -> Result<(), Fail> {
                  stand in — spell the root on both operands or on neither. {CONSEQUENCE}",
                 parsed.new, r_new.name, parsed.old
             ));
-            return Err(engine::json_refusal(parsed.format, &resolved.workspace, &e));
+            return Err(engine::json_refusal(
+                parsed.format,
+                &crate::ambient_or(&cwd),
+                &e,
+            ));
         }
         (None, None) => {
-            let names = root_names_of(&resolved.workspace);
+            let workspace = crate::ambient_workspace(&cwd)?;
+            let names = root_names_of(&workspace);
             (
-                resolved.workspace.clone(),
+                workspace,
                 parsed.old.clone(),
                 parsed.new.clone(),
                 names,

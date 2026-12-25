@@ -57,8 +57,8 @@ use wire_serve::rev::Rev;
 use crate::engine::WorkspaceEngine;
 use crate::protocol::{Request, Response};
 use crate::registry::{
-    ColdGate, DOOR_COOKIE_TIMEOUT, NamedReadPins, PinOutcome, RegisterOutcome, Registry,
-    ResolveOutcome,
+    ColdGate, DOOR_COOKIE_TIMEOUT, NamedReadFastPath, NamedReadPins, PinOutcome, RegisterOutcome,
+    Registry, ResolveOutcome,
 };
 use crate::ring::{SubGuard, SyncOutcome};
 use crate::state::StateStore;
@@ -120,15 +120,7 @@ pub(crate) const SLOW_OP_LOG: Duration = Duration::from_secs(5);
 pub(crate) struct SlowOpMeta<'a> {
     pub(crate) peer_pid: Option<u32>,
     pub(crate) query_hash: Option<&'a str>,
-}
-
-pub(crate) fn log_slow_op(
-    op: &str,
-    elapsed: Duration,
-    attached: Option<&Path>,
-    ledger: &timing::op::Ledger,
-) {
-    log_slow_op_with_meta(op, elapsed, attached, ledger, SlowOpMeta::default());
+    pub(crate) actor: Option<&'a str>,
 }
 
 pub(crate) fn log_slow_op_with_meta(
@@ -195,6 +187,16 @@ fn slow_op_line(
     }
     if let Some(hash) = meta.query_hash {
         let _ = write!(attrs, " query_hash={hash}");
+    }
+    if let Some(actor) = meta.actor {
+        attrs.push_str(" actor=");
+        for c in actor.chars() {
+            if c.is_ascii_graphic() {
+                attrs.push(c);
+            } else {
+                let _ = write!(attrs, "\\u{{{:x}}}", c as u32);
+            }
+        }
     }
     Some(format!(
         "registry: slow op {op} duration_us={duration_us} started_unix_ms={started_unix_ms} \
@@ -382,7 +384,7 @@ impl Config {
         if let Some(raw) = std::env::var_os(IDLE_EXIT_ENV) {
             config.idle_exit = cap_idle_exit(
                 parse_idle_exit(&raw)?,
-                is_default_cache_root(&config.cache_root),
+                cache::is_live_root(&config.cache_root),
             );
         }
         if let Some(raw) = std::env::var_os(MAX_RESIDENT_BYTES_ENV) {
@@ -506,9 +508,9 @@ fn parse_drain_cold_builds(raw: &std::ffi::OsStr) -> io::Result<Duration> {
 /// exit-and-respawn cycle costs far more than the residency it reclaims.
 /// Such a manager raises the horizon and owns the daemon's death itself.
 ///
-/// The raised horizon belongs to the DEFAULT cache root alone
-/// (`$HOME/.cache/meridian`) — the managed fleet daemon's. Under any other
-/// cache root (a test lane's or a fixture's private `XDG_CACHE_HOME`) nobody
+/// The raised horizon belongs to the account's live cache root alone
+/// ([`cache::is_live_root`]) — the managed fleet daemon's. Under any other
+/// cache root (a private `XDG_CACHE_HOME`, a moved `HOME`) nobody
 /// manages the daemon, and an inherited long horizon kept such daemons on a
 /// host for days at GiB RSS; there a value above [`DEFAULT_IDLE_EXIT`], `0`
 /// included, is capped at the default, and a shorter one still wins
@@ -526,19 +528,6 @@ fn cap_idle_exit(parsed: Option<Duration>, default_root: bool) -> Option<Duratio
         Some(horizon) if horizon <= DEFAULT_IDLE_EXIT => Some(horizon),
         _ => Some(DEFAULT_IDLE_EXIT),
     }
-}
-
-/// Whether `cache_root` is the default cache root, `$HOME/.cache/meridian`
-/// ([`cache::cache_root`] with `XDG_CACHE_HOME` unset), compared by canonical
-/// path so a symlinked home or an explicit `XDG_CACHE_HOME=$HOME/.cache`
-/// reads as the default. No `HOME` means no default root.
-fn is_default_cache_root(cache_root: &Path) -> bool {
-    let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) else {
-        return false;
-    };
-    let default = PathBuf::from(home).join(".cache").join("meridian");
-    let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    canonical(cache_root) == canonical(&default)
 }
 
 /// Parse [`IDLE_EXIT_ENV`]'s value as whole seconds; `0` is the documented
@@ -604,16 +593,19 @@ fn parse_sql_compaction(raw: &std::ffi::OsStr) -> io::Result<Option<u64>> {
 /// no host, whatever [`MAX_RESIDENT_BYTES_ENV`] says.
 pub const RESIDENCY_HOST_BYTES_ENV: &str = "MRD_RESIDENCY_HOST_BYTES";
 
+/// The ceiling of [`default_residency_host_bytes`] (merkle-spec §6.4).
+const DEFAULT_RESIDENCY_HOST_MAX: u64 = 16 << 30;
+
 /// The residency host budget of a daemon whose [`RESIDENCY_HOST_BYTES_ENV`]
-/// is unset (merkle-spec §6.4): the machine's physical memory, the same B the
-/// SQL policy takes without a host, so the default body cap bounds cached
-/// bodies instead of the eager engine keeping every member's parse resident.
+/// is unset (merkle-spec §6.4): the machine's physical memory, at most
+/// 16 GiB. The default body cap and the SQL pool are
+/// fractions of it, so the ceiling bounds both on a large machine.
 /// `0` (no host) where physical memory cannot be read.
 #[must_use]
 pub fn default_residency_host_bytes() -> u64 {
     crate::residency::physical_memory()
         .and_then(|bytes| u64::try_from(bytes).ok())
-        .unwrap_or(0)
+        .map_or(0, |bytes| bytes.min(DEFAULT_RESIDENCY_HOST_MAX))
 }
 
 /// The environment variable that overrides [`Config::residency_body_cap_bytes`]:
@@ -670,7 +662,7 @@ fn parse_residency_host_bytes(raw: &std::ffi::OsStr) -> io::Result<u64> {
                 io::ErrorKind::InvalidInput,
                 format!(
                     "{RESIDENCY_HOST_BYTES_ENV} must be a whole number of allocated bytes \
-                     (0 installs no residency host; unset sizes it to physical memory), \
+                     (0 installs no residency host; unset sizes it to physical memory, at most 16 GiB), \
                      got {raw:?}"
                 ),
             )
@@ -1783,6 +1775,13 @@ impl RunningServer {
             drain_cold_builds: config.drain_cold_builds,
             succession,
         })
+    }
+
+    /// Test-only: force the next cold-entry watcher start for `workspace` to
+    /// fail with `cause`.
+    #[cfg(feature = "test-support")]
+    pub fn fail_next_watcher_start(&self, workspace: &Path, cause: impl Into<String>) {
+        self.registry.fail_next_watcher_start(workspace, cause);
     }
 
     /// The bound socket path.
@@ -2998,7 +2997,13 @@ fn handle_line(
             if *rev == Rev::V3 {
                 wire_serve::rev::rename_request(&mut obj);
             }
-            crate::script_op::serve_line(registry, attached.as_deref(), &obj, *rev)
+            crate::script_op::serve_line_with_peer(
+                registry,
+                attached.as_deref(),
+                &obj,
+                *rev,
+                peer.and_then(peer_pid),
+            )
         }
         // § A.8 page-task execution: routed here for the same reason as
         // `script` — its SUCCESS body embeds the run plane's own report
@@ -3007,7 +3012,13 @@ fn handle_line(
             if *rev == Rev::V3 {
                 wire_serve::rev::rename_request(&mut obj);
             }
-            crate::run_op::serve_line(registry, attached.as_deref(), &obj, *rev)
+            crate::run_op::serve_line_with_peer(
+                registry,
+                attached.as_deref(),
+                &obj,
+                *rev,
+                peer.and_then(peer_pid),
+            )
         }
         _ => {
             // v3: re-key to v2 form for the strict decoder. v2 spelling / v2
@@ -3097,6 +3108,7 @@ fn dispatch_admin(registry: &Registry, request: Request) -> Response {
             sql_escalations: registry
                 .sql_escalation()
                 .map(crate::residency::SqlEscalation::counters),
+            watchers: Some(registry.watcher_statuses()),
         },
         Request::Trim => Response::Trimmed {
             report: registry.trim_memory(),
@@ -3291,6 +3303,10 @@ fn serve_wire(
                 _ => None,
             };
             let client_pid = peer.and_then(peer_pid);
+            let actor = obj
+                .get("actor")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
             let ledger = timing::op::begin();
             let started = Instant::now();
             let body = dispatch_read(registry, attached, armed, id, op, rev == Rev::V3, peer);
@@ -3304,6 +3320,7 @@ fn serve_wire(
                 SlowOpMeta {
                     peer_pid: client_pid,
                     query_hash: sql_hash.as_deref(),
+                    actor,
                 },
             );
             (body, Some(duration_us))
@@ -3359,25 +3376,15 @@ fn dispatch_read(
         ));
     };
     match op {
-        Op::Toc { path } => {
-            warm_engine_read_named(registry, ws, &path, NamedReadPins::Skip, |engine, root| {
-                with_engine_document(engine, ws, &path, |doc| {
-                    Ok(wire_serve::read::toc(doc, &path, root))
-                })
-            })
-        }
-        Op::Cat { path, sec } => {
-            warm_engine_read_named(registry, ws, &path, NamedReadPins::Skip, |engine, _| {
-                with_engine_document(engine, ws, &path, |doc| wire_serve::read::cat(doc, sec))
-            })
-        }
-        Op::Extract { path, kinds } => {
-            warm_engine_read_named(registry, ws, &path, NamedReadPins::Skip, |engine, _| {
-                with_engine_document(engine, ws, &path, |doc| {
-                    Ok(wire_serve::read::extract(doc, &path, kinds, v3))
-                })
-            })
-        }
+        Op::Toc { path } => warm_engine_read_named(registry, ws, &path, |doc, root| {
+            Ok(wire_serve::read::toc(doc, &path, root))
+        }),
+        Op::Cat { path, sec } => warm_engine_read_named(registry, ws, &path, |doc, _| {
+            wire_serve::read::cat(doc, sec)
+        }),
+        Op::Extract { path, kinds } => warm_engine_read_named(registry, ws, &path, |doc, _| {
+            Ok(wire_serve::read::extract(doc, &path, kinds, v3))
+        }),
         // Composed read — v3-only (§3.2); one warm-engine snapshot (D6).
         Op::Read {
             path,
@@ -3487,7 +3494,12 @@ fn dispatch_read(
             // observation or cookie barrier (C1 Option 1, SA R2714). Bounded:
             // a write door owes its own verdict before the caller's deadline
             // (`write_door_memo`).
-            let cache = write_door_memo(registry, ws)?;
+            let entry_timeout = if args.pin.is_none() {
+                SPLICE_ENTRY_TIMEOUT
+            } else {
+                DOOR_COOKIE_TIMEOUT
+            };
+            let cache = write_door_memo(registry, ws, entry_timeout)?;
             let plane = crate::ring::DoorPlane::new(registry, &ws_root, &ring, &cache);
             let observe = || plane.chain_head();
             let sql_world = crate::mw_sql::ResidentSql::new(registry, ws, &cache);
@@ -3534,7 +3546,7 @@ fn dispatch_read(
             };
             // Sink records inside the flock (`SeqSink::committed`) — see `Op::Splice`.
             let ring = registry.ring(ws);
-            let cache = write_door_memo(registry, ws)?;
+            let cache = write_door_memo(registry, ws, DOOR_COOKIE_TIMEOUT)?;
             let plane = crate::ring::DoorPlane::new(registry, &ws_root, &ring, &cache);
             let observe = || plane.chain_head();
             let out = wire_serve::write::splice_set_with_cache(
@@ -3578,7 +3590,7 @@ fn dispatch_read(
             // Birth is a root advance — owes the chain a seq. Sink records
             // inside the flock (`SeqSink::committed`) — see `Op::Splice`.
             let ring = registry.ring(ws);
-            let cache = write_door_memo(registry, ws)?;
+            let cache = write_door_memo(registry, ws, DOOR_COOKIE_TIMEOUT)?;
             let plane = crate::ring::DoorPlane::new(registry, &ws_root, &ring, &cache);
             let observe = || plane.chain_head();
             let sql_world = crate::mw_sql::ResidentSql::new(registry, ws, &cache);
@@ -3606,7 +3618,6 @@ fn dispatch_read(
             if_root,
             dry,
         } if v3 => {
-            let ws_root = fs::WorkspaceRoot(ws.to_path_buf());
             let args = wire_serve::write::RemoveArgs {
                 id,
                 path: path.clone(),
@@ -3616,24 +3627,7 @@ fn dispatch_read(
                 if_root,
                 dry: dry.unwrap_or(false),
             };
-            // Death is a root advance — owes the chain a seq. Sink records
-            // inside the flock (`SeqSink::committed`) — see `Op::Splice`.
-            let ring = registry.ring(ws);
-            let cache = write_door_memo(registry, ws)?;
-            let plane = crate::ring::DoorPlane::new(registry, &ws_root, &ring, &cache);
-            let observe = || plane.chain_head();
-            let out = wire_serve::write::remove_with_cache(
-                &ws_root,
-                Some(&plane),
-                &args,
-                &[],
-                Some(wire_serve::write::ResidentDoor {
-                    cache: &cache,
-                    observe: &observe,
-                    sql_world: None,
-                }),
-            )?;
-            Ok(wire_serve::write::remove_response(path, &out))
+            crate::remove_op::serve(registry, ws, &args)
         }
         // I4 pre-flight mints no root. Use the same live pre-image loader
         // as splice. The verdict discovers definition layers from target.
@@ -3835,47 +3829,196 @@ fn mint_fingerprint(
 /// and claim-link decorations (pin targets verified against disk on the memory
 /// door), while the header stamps the chain's current head root. Reads mint
 /// nothing and take no identity (§ A.3 proof law).
+/// Load one named document directly from disk with the same per-file refusal
+/// mapping as [`with_engine_document`] (`file_not_found` naming same-name
+/// corpus pages except the missing path itself, `invalid_utf8`, folder
+/// `io_error`).
+fn load_named_disk_document(
+    ws: &Path,
+    engine: &WorkspaceEngine,
+    path: &wire::Path,
+) -> Result<model::Document, Box<ErrorBody>> {
+    wire_serve::load_doc(&fs::WorkspaceRoot(ws.to_path_buf()), path).map_err(|error| {
+        if error.code == ErrorCode::FileNotFound {
+            let missing = Path::new(&path.0);
+            file_not_found_naming(
+                path,
+                &same_name_sentence(
+                    engine.leaves.keys().filter(|k| k.as_path() != missing),
+                    &path.0,
+                ),
+            )
+        } else {
+            error
+        }
+    })
+}
+
+/// Claim-link decorations for a disk-served `read`, using `engine` for
+/// unchanged targets and single-file disk loads for modified targets (falling
+/// back to the full currency pass on unresolved, removed, non-UTF-8, symlinked,
+/// or alias-changed ambient pin targets).
+fn page_decorations_for_disk_read(
+    registry: &Registry,
+    ws: &Path,
+    rel: &Path,
+    path: &wire::Path,
+    engine: &WorkspaceEngine,
+    doc: &model::Document,
+) -> Result<wire_serve::read::DiskDecorations, Box<ErrorBody>> {
+    wire_serve::read::page_decorations_on_disk(
+        &engine.index,
+        engine,
+        path,
+        doc,
+        || {
+            if !crate::registry::regular_file_without_symlinks(ws, rel) {
+                return Ok(false);
+            }
+            if engine.leaves.contains_key(rel) {
+                return Ok(true);
+            }
+            let ws_root = fs::WorkspaceRoot(ws.to_path_buf());
+            let domain = fs::domain::Domain::load(&ws_root).map_err(|e| warm_err_to_wire(&e))?;
+            let comps: Vec<_> = rel.components().collect();
+            let mut rel_dir = PathBuf::new();
+            for comp in &comps[..comps.len().saturating_sub(1)] {
+                let std::path::Component::Normal(seg) = comp else {
+                    return Ok(false);
+                };
+                rel_dir.push(seg);
+                if fs::domain::dot_segment(&seg.to_string_lossy()) || domain.prunes_dir(&rel_dir) {
+                    return Ok(false);
+                }
+            }
+            Ok(domain.contains(rel))
+        },
+        |target_path, classify| {
+            let target_rel = Path::new(target_path);
+            if crate::registry::file_matches_engine_leaf(ws, target_rel, engine) {
+                return match model::catalog::scan(engine, target_path, |found| {
+                    classify(Some(found));
+                }) {
+                    Ok(Some(())) => Ok(true),
+                    Ok(None) => Ok(false),
+                    Err(fault) => Err(wire_serve::read::member_fault(fault)),
+                };
+            }
+            if !crate::registry::regular_file_without_symlinks(ws, target_rel) {
+                registry.sight_named(ws, target_rel);
+                return Ok(false);
+            }
+            let Ok(target_doc) = fs::load(&fs::WorkspaceRoot(ws.to_path_buf()), target_rel) else {
+                registry.sight_named(ws, target_rel);
+                return Ok(false);
+            };
+            let mut old_aliases = None;
+            match model::catalog::scan(engine, target_path, |found| {
+                old_aliases = Some(model::doc_aliases(found));
+            }) {
+                Ok(Some(())) => {}
+                Ok(None) => {
+                    registry.sight_named(ws, target_rel);
+                    return Ok(false);
+                }
+                Err(fault) => return Err(wire_serve::read::member_fault(fault)),
+            }
+            if old_aliases.as_deref() != Some(model::doc_aliases(&target_doc).as_slice()) {
+                registry.sight_named(ws, target_rel);
+                return Ok(false);
+            }
+            classify(Some(&target_doc));
+            Ok(true)
+        },
+    )
+}
+
 fn composed_read_warm(
     registry: &Registry,
     ws: &Path,
     path: &wire::Path,
     params: &wire_serve::read::ReadParams,
 ) -> Result<ResponseBody, Box<ErrorBody>> {
-    warm_engine_read_named(
-        registry,
-        ws,
-        path,
-        NamedReadPins::CheckTargets,
-        |engine, root| {
-            with_engine_document(engine, ws, path, |doc| {
+    cold_gate_wire(registry, ws)?;
+    let rel = Path::new(&path.0);
+    match registry.resolve_named_read_fast_path(ws, rel, NamedReadPins::CheckTargets) {
+        NamedReadFastPath::Engine { engine, head_root } => {
+            let bypass = timing::op::phase("read.last_vouched");
+            let serving = timing::op::phase("read.serve");
+            let answer = with_engine_document(&engine, ws, path, |doc| {
                 // S10: claim-link colors from the same generation (D6).
                 let decorations =
-                    wire_serve::read::page_decorations_in(&engine.index, engine, path, doc)?;
-                wire_serve::read::composed_read(doc, path, root, params, &decorations)
-            })
-        },
-    )
+                    wire_serve::read::page_decorations_in(&engine.index, &*engine, path, doc)?;
+                wire_serve::read::composed_read(doc, path, &head_root, params, &decorations)
+            });
+            serving.stop();
+            bypass.stop();
+            return answer;
+        }
+        NamedReadFastPath::Disk { engine, head_root } => {
+            let bypass = timing::op::phase("read.named_disk");
+            let serving = timing::op::phase("read.serve");
+            let doc = match load_named_disk_document(ws, &engine, path) {
+                Ok(doc) => doc,
+                Err(err) => {
+                    serving.stop();
+                    bypass.stop();
+                    return Err(err);
+                }
+            };
+            match page_decorations_for_disk_read(registry, ws, rel, path, &engine, &doc) {
+                Ok(wire_serve::read::DiskDecorations::Ready(decorations)) => {
+                    let answer = wire_serve::read::composed_read(
+                        &doc,
+                        path,
+                        &head_root,
+                        params,
+                        &decorations,
+                    );
+                    serving.stop();
+                    bypass.stop();
+                    return answer;
+                }
+                Err(err) => {
+                    serving.stop();
+                    bypass.stop();
+                    return Err(err);
+                }
+                Ok(wire_serve::read::DiskDecorations::Fallback) => {
+                    serving.stop();
+                    bypass.stop();
+                }
+            }
+        }
+        NamedReadFastPath::FullPass => {}
+    }
+    // The document a read names is checked against disk before its currency
+    // pass (merkle-spec §6.7, the named document).
+    registry.sight_named(ws, rel);
+    warm_engine_read_after_gate(registry, ws, |engine| {
+        let root = engine_root(engine);
+        with_engine_document(engine, ws, path, |doc| {
+            let decorations =
+                wire_serve::read::page_decorations_in(&engine.index, engine, path, doc)?;
+            wire_serve::read::composed_read(doc, path, &root, params, &decorations)
+        })
+    })
 }
 
-/// The write door's bounded entry on this workspace's shared memo (card
-/// `engine-splice-timeout-hits-rotation-seals`).
-///
-/// Borrowing the memo applies the feed's pending set under its lock, so the
-/// borrow parks behind any other holder — and whole-tree reads hold this same
-/// memo from outside the write flock (`Registry::currency_refresh` spans
-/// `DomainCache::root`, the full stat sweep). Unbounded, that park outlives
-/// the caller's per-op deadline, and a caller whose own deadline ended the
-/// call cannot tell a lost write from a landed one. Bounded, the engine owes
-/// the verdict, and here it is exact: no byte has moved yet.
-///
-/// Reads keep the unbounded borrow. A read that parks costs latency only —
-/// nothing was committed either way, so there is no ambiguity to remove.
-fn write_door_memo(
+/// A put can reach splice while a reader still holds the memo because
+/// `check_write` reads the file directly. Wait before taking the write lock.
+/// With a 10 s client deadline this leaves 2 s for settle and 2 s for work.
+const SPLICE_ENTRY_TIMEOUT: Duration = Duration::from_secs(6);
+
+/// Bind the memo to the workspace ring before the write lock. A timeout here
+/// can report a definite refusal because the door has moved no bytes.
+pub(crate) fn write_door_memo(
     registry: &Registry,
     ws: &Path,
+    timeout: Duration,
 ) -> Result<Arc<std::sync::Mutex<fs::DomainCache>>, Box<ErrorBody>> {
     registry
-        .write_door_cache_within(ws, DOOR_COOKIE_TIMEOUT)
+        .write_door_cache_within(ws, timeout)
         .map_err(|e| wire_serve::write::door_memo_refusal(&e))
 }
 
@@ -3930,36 +4073,46 @@ fn warm_engine_read_after_gate<R>(
     answer
 }
 
-/// Named-document read door (`toc`, `cat`, `extract`, `read`): serve from the
-/// resident engine whenever the named document, `meridian/domain.md`, and (for
-/// `read`) any ambient pin targets still match `engine.leaves` on disk
-/// (merkle-spec, named reads depend on the named record), stamping the chain's
-/// current head root. Otherwise run the named-document sight check and full
-/// [`warm_engine_read_after_gate`].
+/// Named-document read door (`toc`, `cat`, `extract`): when `meridian/domain.md`
+/// still matches `engine.leaves` on disk, serve from the resident engine when
+/// the named file matches (`read.last_vouched`), or directly from that one file
+/// on disk when it moved, appeared, or vanished (`read.named_disk`), stamping
+/// the chain head sampled before disk bytes were read. Only a cold/vanished
+/// workspace or a moved domain config runs [`warm_engine_read_after_gate`].
 fn warm_engine_read_named<R>(
     registry: &Registry,
     canonical: &Path,
     path: &wire::Path,
-    pins: NamedReadPins,
-    f: impl FnOnce(&WorkspaceEngine, &Root) -> Result<R, Box<ErrorBody>>,
+    f: impl FnOnce(&model::Document, &Root) -> Result<R, Box<ErrorBody>>,
 ) -> Result<R, Box<ErrorBody>> {
     cold_gate_wire(registry, canonical)?;
     let rel = Path::new(&path.0);
-    let bypass = timing::op::phase("read.last_vouched");
-    if let Some((engine, head_root)) = registry.vouched_engine_for_named_read(canonical, rel, pins)
-    {
-        let serving = timing::op::phase("read.serve");
-        let answer = f(&engine, &head_root);
-        serving.stop();
-        bypass.stop();
-        return answer;
+    match registry.resolve_named_read_fast_path(canonical, rel, NamedReadPins::Skip) {
+        NamedReadFastPath::Engine { engine, head_root } => {
+            let bypass = timing::op::phase("read.last_vouched");
+            let serving = timing::op::phase("read.serve");
+            let answer = with_engine_document(&engine, canonical, path, |doc| f(doc, &head_root));
+            serving.stop();
+            bypass.stop();
+            return answer;
+        }
+        NamedReadFastPath::Disk { engine, head_root } => {
+            let bypass = timing::op::phase("read.named_disk");
+            let serving = timing::op::phase("read.serve");
+            let answer = load_named_disk_document(canonical, &engine, path)
+                .and_then(|doc| f(&doc, &head_root));
+            serving.stop();
+            bypass.stop();
+            return answer;
+        }
+        NamedReadFastPath::FullPass => {}
     }
-    bypass.stop();
     // The document a read names is checked against disk before its currency
     // pass (merkle-spec §6.7, the named document).
     registry.sight_named(canonical, rel);
     warm_engine_read_after_gate(registry, canonical, |engine| {
-        f(engine, &engine_root(engine))
+        let root = engine_root(engine);
+        with_engine_document(engine, canonical, path, |doc| f(doc, &root))
     })
 }
 
@@ -5446,23 +5599,6 @@ mod socket_placement_tests {
         assert_eq!(cap_idle_exit(shorter, false), shorter);
     }
 
-    /// The default cache root is `$HOME/.cache/meridian` by canonical path; a
-    /// private `XDG_CACHE_HOME` root is not.
-    #[test]
-    fn the_default_cache_root_is_home_cache_meridian() {
-        use super::is_default_cache_root;
-
-        let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) else {
-            return;
-        };
-        let default = std::path::PathBuf::from(home)
-            .join(".cache")
-            .join("meridian");
-        assert!(is_default_cache_root(&default));
-        let private = tempfile::tempdir().unwrap();
-        assert!(!is_default_cache_root(&private.path().join("meridian")));
-    }
-
     /// The resident-budget knob: `0` is the documented unbounded spelling,
     /// a whole number of estimated resident bytes is the budget, and
     /// anything else REFUSES — never falls back to the default it was set
@@ -5889,8 +6025,7 @@ mod residency_activation_tests {
         cfg.residency_host_bytes = 32 << 30;
         let server = RunningServer::start(cfg).unwrap();
         let client = crate::Client::new(server.socket_path().to_path_buf());
-        let (report, _) = client.residency().unwrap();
-        let report = report.expect("host report");
+        let report = client.residency().unwrap().report.expect("host report");
         assert_eq!(report.limit, 32 << 30);
         assert_eq!(report.body_cap, 2 << 30);
         server.shutdown();
@@ -5902,8 +6037,7 @@ mod residency_activation_tests {
         cfg.residency_body_cap_bytes = Some(512 << 20);
         let server = RunningServer::start(cfg).unwrap();
         let client = crate::Client::new(server.socket_path().to_path_buf());
-        let (report, _) = client.residency().unwrap();
-        let report = report.expect("host report");
+        let report = client.residency().unwrap().report.expect("host report");
         assert_eq!(report.limit, 32 << 30);
         assert_eq!(report.body_cap, 512 << 20);
         server.shutdown();
@@ -5915,8 +6049,7 @@ mod residency_activation_tests {
         cfg.residency_body_cap_bytes = Some(0);
         let server = RunningServer::start(cfg).unwrap();
         let client = crate::Client::new(server.socket_path().to_path_buf());
-        let (report, _) = client.residency().unwrap();
-        let report = report.expect("host report");
+        let report = client.residency().unwrap().report.expect("host report");
         assert_eq!(report.limit, 32 << 30);
         assert_eq!(report.body_cap, 0);
         server.shutdown();
@@ -5964,15 +6097,15 @@ mod residency_activation_tests {
         let member = controller.retain(Arc::new(store.retain(raw.as_bytes()).unwrap()));
         drop(member.pin(Access::Read, 1).unwrap());
 
-        let (report, escalations) = client.residency().unwrap();
-        let report = report.expect("a host's report");
+        let reading = client.residency().unwrap();
+        let report = reading.report.expect("a host's report");
         assert_eq!(
             report.peak_overruns, 1,
             "the door answers the host's report: {report:?}"
         );
         assert_eq!(report, controller.report());
         assert_eq!(
-            escalations, None,
+            reading.sql_escalations, None,
             "a host that enforces no limit escalates nothing"
         );
         server.shutdown();
@@ -5995,10 +6128,10 @@ mod residency_activation_tests {
         )));
         let server = RunningServer::start(config).unwrap();
         let client = crate::Client::new(server.socket_path().to_path_buf());
-        let (report, escalations) = client.residency().unwrap();
-        assert!(report.is_some(), "a host's report");
+        let reading = client.residency().unwrap();
+        assert!(reading.report.is_some(), "a host's report");
         assert_eq!(
-            escalations,
+            reading.sql_escalations,
             Some(SqlEscalations::default()),
             "the counters of a host with a limit, none taken yet"
         );
@@ -6010,24 +6143,276 @@ mod residency_activation_tests {
     /// memory (merkle-spec §6.4, rv-m380).
     #[test]
     fn the_residency_door_answers_the_escalation_counters_without_a_host() {
-        use crate::residency::SqlEscalations;
+        use crate::residency::{Reading, SqlEscalations};
 
         let tmp = TempDir::new().unwrap();
         let server = RunningServer::start(config(&tmp)).unwrap();
         let client = crate::Client::new(server.socket_path().to_path_buf());
         assert_eq!(
             client.residency().unwrap(),
-            (None, Some(SqlEscalations::default()))
+            Reading {
+                report: None,
+                sql_escalations: Some(SqlEscalations::default()),
+                watchers: Some(Vec::new()),
+            }
         );
         let line = serde_json::to_string(&crate::Response::Residency {
             report: None,
             sql_escalations: None,
+            watchers: None,
         })
         .unwrap();
         assert_eq!(
             line,
-            r#"{"status":"residency","report":null,"sql_escalations":null}"#
+            r#"{"status":"residency","report":null,"sql_escalations":null,"watchers":null}"#
         );
+        server.shutdown();
+    }
+
+    /// The `residency` admin door reports every warmed workspace's kernel
+    /// watcher state: `running` with its live watch count on Linux/Android
+    /// inotify, and `degraded` with its formatted start error when watcher
+    /// start fails.
+    #[test]
+    fn the_residency_door_reports_running_and_degraded_watchers() {
+        use crate::protocol::{WatcherState, WatcherStatus};
+
+        let tmp = TempDir::new().unwrap();
+        let healthy = tmp.path().join("healthy");
+        std::fs::create_dir_all(healthy.join("notes/sub")).unwrap();
+        std::fs::write(healthy.join("notes/sub/a.md"), "# A\n\nhello\n").unwrap();
+        let healthy = workspace::canonicalize(&healthy).unwrap();
+
+        let degraded = tmp.path().join("degraded");
+        std::fs::create_dir_all(&degraded).unwrap();
+        std::fs::write(degraded.join("b.md"), "# B\n\nworld\n").unwrap();
+        let degraded = workspace::canonicalize(&degraded).unwrap();
+
+        let server = RunningServer::start(config(&tmp)).unwrap();
+        let client = crate::Client::new(server.socket_path().to_path_buf());
+
+        // Before any workspace enters cold, watchers is an empty list.
+        assert_eq!(client.residency().unwrap().watchers, Some(Vec::new()));
+
+        // Warm the healthy workspace: watcher runs and reports its watch count.
+        client.register(&healthy).unwrap();
+        server.registry.warm_or_build(&healthy).unwrap();
+
+        // Force watcher start to fail on the second workspace (inotify limit shape).
+        client.register(&degraded).unwrap();
+        server
+            .registry
+            .fail_next_watcher_start(&degraded, "OS file watch limit reached.");
+        server.registry.warm_or_build(&degraded).unwrap();
+
+        let watchers = client
+            .residency()
+            .unwrap()
+            .watchers
+            .expect("daemon reports watcher table");
+        assert_eq!(watchers.len(), 2, "both workspaces reported: {watchers:?}");
+
+        let deg = watchers
+            .iter()
+            .find(|w| w.workspace == degraded)
+            .expect("degraded workspace row");
+        assert_eq!(
+            *deg,
+            WatcherStatus {
+                workspace: degraded.clone(),
+                state: WatcherState::Degraded,
+                watches: None,
+                cause: Some("OS file watch limit reached.".to_owned()),
+            }
+        );
+
+        let ok = watchers
+            .iter()
+            .find(|w| w.workspace == healthy)
+            .expect("healthy workspace row");
+        assert_eq!(ok.state, WatcherState::Running);
+        assert_eq!(ok.cause, None);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        assert!(
+            ok.watches.is_some_and(|n| n >= 3),
+            "inotify watches root + notes + notes/sub (+ cookies): {ok:?}"
+        );
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        assert_eq!(ok.watches, None);
+
+        // Unregistering the degraded workspace drops its sticky Failed slot so
+        // it leaves the table (and a later re-register can arm afresh).
+        assert!(client.unregister(&degraded).unwrap());
+        let after = client.residency().unwrap().watchers.unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].workspace, healthy);
+
+        server.shutdown();
+    }
+
+    /// A genuine OS-level `WorkspaceFeed::start` failure (a path whose parent
+    /// is a regular file, so neither `cookie_dir_ready` nor `notify::Watcher`
+    /// can create or watch it) lands in `FeedSlot::Failed(cause)` and surfaces
+    /// through the `residency` admin door without any test seam.
+    #[test]
+    fn real_watcher_start_failure_surfaces_cause_on_residency_door() {
+        use crate::protocol::WatcherState;
+
+        let tmp = TempDir::new().unwrap();
+        let blocker = tmp.path().join("not-a-dir");
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        let unwatchable = blocker.join("ws");
+
+        let server = RunningServer::start(config(&tmp)).unwrap();
+        let client = crate::Client::new(server.socket_path().to_path_buf());
+        let _ = server.registry.domain_cache(&unwatchable);
+
+        let watchers = client
+            .residency()
+            .unwrap()
+            .watchers
+            .expect("daemon reports watcher table");
+        assert_eq!(watchers.len(), 1, "{watchers:?}");
+        assert_eq!(watchers[0].workspace, unwatchable);
+        assert_eq!(watchers[0].state, WatcherState::Degraded);
+        assert_eq!(watchers[0].watches, None);
+        assert!(
+            watchers[0].cause.as_deref().is_some_and(|c| !c.is_empty()),
+            "real start error cause must be populated: {:?}",
+            watchers[0]
+        );
+        server.shutdown();
+    }
+
+    /// Post-start inotify limit hit: a live feed that once started hits
+    /// `MaxFilesWatch` when arming a newly created subdirectory. `rewatch`
+    /// records the directory in `incomplete_watches` and delivers the error;
+    /// the `residency` door must surface `Degraded` (with the unwatched count
+    /// and cause) rather than `Running`, and return to `Running` once the
+    /// unwatched directory is removed.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn post_start_max_files_watch_surfaces_degraded_on_residency_door() {
+        use crate::protocol::WatcherState;
+        use std::time::{Duration, Instant};
+
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("live-limit");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.md"), "# A\n\nhi\n").unwrap();
+        let ws = workspace::canonicalize(&ws).unwrap();
+
+        let server = RunningServer::start(config(&tmp)).unwrap();
+        let client = crate::Client::new(server.socket_path().to_path_buf());
+        client.register(&ws).unwrap();
+        server.registry.warm_or_build(&ws).unwrap();
+
+        let initial = client.residency().unwrap().watchers.unwrap();
+        assert_eq!(initial.len(), 1);
+        assert_eq!(initial[0].state, WatcherState::Running);
+        assert_eq!(initial[0].cause, None);
+        assert!(initial[0].watches.is_some_and(|n| n >= 2));
+
+        // Flip dynamic adds to fail with MaxFilesWatch and create a new dir.
+        let feed = server.registry.live_feed(&ws).expect("live feed");
+        feed.set_fail_adds_max_watches(true);
+        let unwatched = ws.join("new-sub");
+        std::fs::create_dir(&unwatched).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let degraded = loop {
+            let rows = client.residency().unwrap().watchers.unwrap();
+            if rows[0].state == WatcherState::Degraded
+                && rows[0]
+                    .cause
+                    .as_deref()
+                    .is_some_and(|c| c.contains("OS file watch limit reached"))
+            {
+                break rows.into_iter().next().unwrap();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "post-start MaxFilesWatch must turn the residency row degraded: {rows:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(degraded.state, WatcherState::Degraded);
+        assert!(
+            degraded.watches.is_some_and(|n| n >= 2),
+            "existing watches remain reported: {degraded:?}"
+        );
+        let cause = degraded.cause.as_deref().unwrap_or("");
+        assert!(
+            cause.contains("1 unwatched directory")
+                && cause.contains("OS file watch limit reached"),
+            "degraded cause names unwatched count and error: {cause:?}"
+        );
+
+        // Removing the unwatched directory clears incomplete_watches -> Running.
+        feed.set_fail_adds_max_watches(false);
+        std::fs::remove_dir(&unwatched).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let rows = client.residency().unwrap().watchers.unwrap();
+            if rows[0].state == WatcherState::Running && rows[0].cause.is_none() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "removing the unwatched directory must restore Running: {rows:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        server.shutdown();
+    }
+
+    /// A workspace root replaced under its live inotify watch (`root_lost`)
+    /// must surface `Degraded` on the `residency` door immediately, before the
+    /// next borrow retires the feed.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn replaced_root_surfaces_degraded_before_next_borrow_on_residency_door() {
+        use crate::protocol::WatcherState;
+        use std::time::{Duration, Instant};
+
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("replaced-root");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.md"), "# A\n\nhi\n").unwrap();
+        let ws = workspace::canonicalize(&ws).unwrap();
+
+        let server = RunningServer::start(config(&tmp)).unwrap();
+        let client = crate::Client::new(server.socket_path().to_path_buf());
+        client.register(&ws).unwrap();
+        server.registry.warm_or_build(&ws).unwrap();
+
+        assert_eq!(
+            client.residency().unwrap().watchers.unwrap()[0].state,
+            WatcherState::Running
+        );
+
+        let moved = tmp.path().join("moved-aside");
+        std::fs::rename(&ws, &moved).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let degraded = loop {
+            let rows = client.residency().unwrap().watchers.unwrap();
+            if rows[0].state == WatcherState::Degraded {
+                break rows.into_iter().next().unwrap();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "replaced root must turn the residency row degraded before next borrow: {rows:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(
+            degraded.cause.as_deref(),
+            Some("workspace root was replaced under its watch")
+        );
+
         server.shutdown();
     }
 
@@ -6065,7 +6450,7 @@ mod residency_activation_tests {
         // Open an idle SQL store handle and release our local Arc.
         drop(server.registry.sql_store(&ws).unwrap());
         assert_eq!(server.registry.open_sql_workspaces().len(), 1);
-        let (before, _) = client.residency().unwrap();
+        let before = client.residency().unwrap().report;
         assert!(before.unwrap().bodies > 0, "body should be hot before trim");
 
         let report = client.trim().unwrap();
@@ -6075,7 +6460,7 @@ mod residency_activation_tests {
             server.registry.open_sql_workspaces().is_empty(),
             "idle sql store should no longer be open"
         );
-        let (after, _) = client.residency().unwrap();
+        let after = client.residency().unwrap().report;
         assert_eq!(after.unwrap().bodies, 0, "bodies must drop to 0 after trim");
 
         // Second trim is a no-op on bodies and SQL stores; registration remains.
@@ -6332,9 +6717,10 @@ mod read_during_batch_apply_tests {
 
     /// While another caller holds the workspace memo lock (standing in for a
     /// long batch `memo.apply`), `cat` and `read` for an untouched document
-    /// serve immediately from the last vouched generation; a read for a
-    /// document modified on disk falls through and observes the new bytes once
-    /// the memo lock releases.
+    /// serve immediately from the last vouched generation, and a read for a
+    /// document modified on disk also serves immediately from that one file on
+    /// disk (never serving stale bytes and never parking on the memo hold).
+    /// A `meridian/domain.md` change still falls through to the full pass.
     #[test]
     fn named_reads_serve_last_vouched_during_memo_hold_and_wait_for_modified_doc() {
         let tmp = tempfile::tempdir().unwrap();
@@ -6383,38 +6769,24 @@ mod read_during_batch_apply_tests {
         assert_eq!(read["body"]["fingerprint"], json!(vouched_root));
 
         // Modify `changed.md` on disk while memo is still held: a read of
-        // `changed.md` must NOT serve the stale generation.
+        // `changed.md` serves the fresh bytes directly from disk without
+        // blocking on the memo lock or returning stale bytes.
         std::fs::write(ws.join("changed.md"), "# Changed\n\nnew body\n").unwrap();
-        let (ans_tx, ans_rx) = mpsc::channel();
-        let sock2 = sock.clone();
-        let ws2 = ws.clone();
-        let waiter = std::thread::spawn(move || {
-            let resp = call(&sock2, &ws2, &json!({"op":"cat","path":"changed.md"}));
-            let _ = ans_tx.send(resp);
-        });
-        assert!(
-            ans_rx.recv_timeout(Duration::from_millis(120)).is_err(),
-            "a read of a modified document must wait for the apply rather than serve stale bytes"
-        );
-
-        // Release memo hold: the waiting read observes the new bytes.
-        drop(release_tx);
-        holder.join().unwrap();
-        let resp = ans_rx
-            .recv_timeout(Duration::from_secs(10))
-            .expect("modified read finishes once memo releases");
-        waiter.join().unwrap();
+        let t1 = Instant::now();
+        let resp = call(&sock, &ws, &json!({"op":"cat","path":"changed.md"}));
+        let modified_elapsed = t1.elapsed();
         assert_eq!(resp["ok"], json!(true), "{resp}");
+        assert!(
+            modified_elapsed < Duration::from_secs(2),
+            "modified named read must serve from disk without parking on memo hold: {modified_elapsed:?}"
+        );
         assert!(
             resp.to_string().contains("new body"),
             "must observe updated bytes: {resp}"
         );
 
-        // Domain config change must also fall through instead of serving stale.
-        let cache = server.registry().domain_cache(&ws);
-        let hold = cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Domain config change while memo is still held MUST fall through and
+        // wait for the full currency pass.
         std::fs::create_dir_all(ws.join("meridian")).unwrap();
         std::fs::write(ws.join("meridian/domain.md"), "# Domain\n\nignore: []\n").unwrap();
         assert!(
@@ -6424,7 +6796,25 @@ mod read_during_batch_apply_tests {
                 .is_none(),
             "domain config change must fall through to the full currency pass"
         );
-        drop(hold);
+        let (ans_tx, ans_rx) = mpsc::channel();
+        let sock2 = sock.clone();
+        let ws2 = ws.clone();
+        let waiter = std::thread::spawn(move || {
+            let resp = call(&sock2, &ws2, &json!({"op":"cat","path":"hooks.md"}));
+            let _ = ans_tx.send(resp);
+        });
+        assert!(
+            ans_rx.recv_timeout(Duration::from_millis(120)).is_err(),
+            "a read after meridian/domain.md moved must wait for the full pass"
+        );
+
+        drop(release_tx);
+        holder.join().unwrap();
+        let domain_resp = ans_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("domain-config read finishes once memo releases");
+        waiter.join().unwrap();
+        assert_eq!(domain_resp["ok"], json!(true), "{domain_resp}");
         server.shutdown();
     }
 
@@ -7045,8 +7435,10 @@ mod read_during_batch_apply_tests {
         reg.warm_or_build(&ws).unwrap();
         let _ = reg.ring(&ws);
 
-        // Move one member so the next `cat` runs an incremental rebuild.
-        std::fs::write(ws.join("hooks.md"), "# Hooks\n\nv2\n").unwrap();
+        // Move `meridian/domain.md` so the next `cat` falls through and runs an
+        // incremental rebuild (a moved content file alone serves from disk).
+        std::fs::create_dir_all(ws.join("meridian")).unwrap();
+        std::fs::write(ws.join("meridian/domain.md"), "# Domain\n\nignore: []\n").unwrap();
 
         slow_op_test::THRESHOLD.with(|t| t.set(Some(Duration::ZERO)));
         slow_op_test::LINES.with(|l| l.borrow_mut().clear());
@@ -7599,6 +7991,669 @@ mod read_during_batch_apply_tests {
         assert!(
             line.contains("currency."),
             "folder-scope mint must still run the whole-tree currency pass: {line}"
+        );
+        server.shutdown();
+    }
+
+    #[test]
+    fn slow_op_line_includes_actor_and_escapes_non_graphic_chars() {
+        use super::{SLOW_OP_LOG, SlowOpMeta, slow_op_line};
+        use std::time::UNIX_EPOCH;
+
+        let ledger = timing::op::begin();
+        let line_with_actor = slow_op_line(
+            "remove",
+            SLOW_OP_LOG,
+            Some(Path::new("/ws")),
+            &ledger,
+            SlowOpMeta {
+                peer_pid: Some(42),
+                query_hash: None,
+                actor: Some("agent:76b25662"),
+            },
+            UNIX_EPOCH + Duration::from_secs(100),
+        )
+        .expect("at threshold prints slow-op line");
+        assert!(
+            line_with_actor.contains(" peer_pid=42 actor=agent:76b25662 phases_us["),
+            "expected actor attribution in slow-op line: {line_with_actor}"
+        );
+
+        let line_without_actor = slow_op_line(
+            "read",
+            SLOW_OP_LOG,
+            Some(Path::new("/ws")),
+            &ledger,
+            SlowOpMeta::default(),
+            UNIX_EPOCH + Duration::from_secs(100),
+        )
+        .expect("at threshold prints slow-op line");
+        assert!(
+            !line_without_actor.contains(" actor="),
+            "absent actor must omit actor= field: {line_without_actor}"
+        );
+
+        let line_escaped = slow_op_line(
+            "splice",
+            SLOW_OP_LOG,
+            Some(Path::new("/ws")),
+            &ledger,
+            SlowOpMeta {
+                peer_pid: None,
+                query_hash: None,
+                actor: Some("a b\nc"),
+            },
+            UNIX_EPOCH + Duration::from_secs(100),
+        )
+        .expect("at threshold prints slow-op line");
+        assert!(
+            line_escaped.contains(" actor=a\\u{20}b\\u{a}c phases_us[")
+                && !line_escaped.contains('\n'),
+            "non-graphic actor chars must be escaped onto one line: {line_escaped}"
+        );
+    }
+
+    /// Regression (U1 `warm-named-read`): after a file is written (via `splice`
+    /// or directly on disk), named reads (`read`, `toc`, `cat`, `extract`) of
+    /// that file must serve its fresh bytes directly from that one file with
+    /// no `warm.build`, no `warm.flight.wait`, and no `currency.*` phase, even
+    /// while another rebuild is parked inside `WarmFlight::Build`.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn named_read_of_just_written_file_serves_without_warm_build_or_flight() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = write_ws(
+            &tmp,
+            &[
+                ("card.md", "# Card\n\nstatus: Todo\n"),
+                ("other.md", "# Other\n\nsteady\n"),
+            ],
+        );
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let reg = server.registry();
+        let sock = server.socket_path().to_path_buf();
+        reg.warm_or_build(&ws).unwrap();
+
+        // Write `card.md` through the write door (the hottest fleet path).
+        let put = call(
+            &sock,
+            &ws,
+            &json!({
+                "op": "splice",
+                "path": "card.md",
+                "force": true,
+                "edits": [{
+                    "target": {"hpath": [{"h": "Card"}]},
+                    "edit": {"match": {"old": "status: Todo", "new": "status: In Progress"}},
+                }],
+            }),
+        );
+        assert_eq!(put["ok"], json!(true), "splice must succeed: {put}");
+        let fp_after = put["body"]["fingerprint_after"].clone();
+
+        // Every named read of the just-written file must observe the new bytes,
+        // stamp the post-write chain head, and never enter `warm.build` or
+        // `warm.flight.wait`.
+        for req in [
+            json!({"id": 1, "op": "read", "path": "card.md", "sections": [wire::ReadSel::parse("Card")]}),
+            json!({"id": 2, "op": "toc", "path": "card.md"}),
+            json!({"id": 3, "op": "cat", "path": "card.md"}),
+            json!({"id": 4, "op": "extract", "path": "card.md"}),
+        ] {
+            slow_op_test::THRESHOLD.with(|t| t.set(Some(Duration::ZERO)));
+            slow_op_test::LINES.with(|l| l.borrow_mut().clear());
+            let mut armed = None;
+            let obj: Map<String, Value> = serde_json::from_value(req.clone()).unwrap();
+            let (resp, _) = serve_wire(reg, Some(&ws), &mut armed, &obj, Rev::V3, None);
+            slow_op_test::THRESHOLD.with(|t| t.set(None));
+            let lines = slow_op_test::LINES.with(|l| l.borrow().clone());
+            assert!(
+                resp.ok,
+                "named read of just-written file must succeed: {resp:?}"
+            );
+            let val = serde_json::to_value(&resp).unwrap();
+            let op_name = req["op"].as_str().unwrap();
+            if op_name == "read" || op_name == "cat" {
+                assert!(
+                    val.to_string().contains("status: In Progress"),
+                    "{op_name} must observe fresh bytes: {val}"
+                );
+            }
+            if op_name == "read" || op_name == "toc" {
+                assert_eq!(
+                    val["body"]["root"], fp_after,
+                    "{op_name} must stamp the post-write chain head: {val}"
+                );
+            }
+            let line = lines
+                .iter()
+                .find(|l| l.contains(&format!("slow op {op_name}")))
+                .unwrap_or_else(|| panic!("expected slow op {op_name} line: {lines:?}"));
+            assert!(
+                !line.contains("warm.build=")
+                    && !line.contains("warm.flight.wait=")
+                    && !line.contains("currency."),
+                "{op_name} of just-written file must not enter warm_or_build or flight: {line}"
+            );
+        }
+
+        // Also verify a modified read does not park in `warm.flight.wait` while
+        // another warm rebuild is parked mid-flight.
+        std::fs::write(ws.join("other.md"), "# Other\n\nmoved\n").unwrap();
+        let (arrived_tx, arrived_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        *reg.pause_before_insert.lock().unwrap() = Some((arrived_tx, release_rx));
+        let waits_before = reg
+            .warm_flight_waits
+            .load(std::sync::atomic::Ordering::SeqCst);
+        std::thread::scope(|scope| {
+            let builder = scope.spawn(|| reg.warm_or_build(&ws));
+            arrived_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("builder parked inside WarmFlight::Build");
+
+            std::fs::write(ws.join("card.md"), "# Card\n\nstatus: Done\n").unwrap();
+            let read = call(
+                &sock,
+                &ws,
+                &json!({"op": "read", "path": "card.md", "sections": [wire::ReadSel::parse("Card")]}),
+            );
+            assert_eq!(read["ok"], json!(true), "{read}");
+            assert!(
+                read.to_string().contains("status: Done"),
+                "read during parked warm build must serve fresh on-disk bytes: {read}"
+            );
+
+            release_tx.send(()).unwrap();
+            builder.join().unwrap().unwrap();
+        });
+        assert_eq!(
+            reg.warm_flight_waits
+                .load(std::sync::atomic::Ordering::SeqCst),
+            waits_before,
+            "named read of a modified file must not enter warm.flight.wait"
+        );
+        server.shutdown();
+    }
+
+    /// U1 `warm-named-read`: newly created, out-of-domain, removed, and
+    /// non-UTF-8 files are answered directly from disk (`read.named_disk`, no
+    /// `warm.build`), while a moved `meridian/domain.md` still takes the full
+    /// `warm.build` path.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn named_read_handles_new_removed_out_of_domain_invalid_utf8_and_domain_change() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = write_ws(&tmp, &[("base.md", "# Base\n\nsteady\n")]);
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let reg = server.registry();
+        let sock = server.socket_path().to_path_buf();
+        reg.warm_or_build(&ws).unwrap();
+
+        let run_traced = |req: Value| -> (wire::Response, String) {
+            slow_op_test::THRESHOLD.with(|t| t.set(Some(Duration::ZERO)));
+            slow_op_test::LINES.with(|l| l.borrow_mut().clear());
+            let mut armed = None;
+            let obj: Map<String, Value> = serde_json::from_value(req).unwrap();
+            let (resp, _) = serve_wire(reg, Some(&ws), &mut armed, &obj, Rev::V3, None);
+            slow_op_test::THRESHOLD.with(|t| t.set(None));
+            let lines = slow_op_test::LINES.with(|l| l.borrow().clone());
+            let line = lines
+                .into_iter()
+                .find(|l| l.contains("slow op "))
+                .unwrap_or_default();
+            (resp, line)
+        };
+
+        // 1. Newly created file via `create` door.
+        let created = call(
+            &sock,
+            &ws,
+            &json!({"op": "create", "path": "born.md", "body": "# Born\n\nfresh\n"}),
+        );
+        assert_eq!(created["ok"], json!(true), "{created}");
+        let (resp, line) = run_traced(json!({
+            "id": 1, "op": "read", "path": "born.md",
+            "sections": [wire::ReadSel::parse("Born")],
+        }));
+        assert!(resp.ok, "new born file must read: {resp:?}");
+        assert!(
+            serde_json::to_value(&resp)
+                .unwrap()
+                .to_string()
+                .contains("fresh"),
+            "{resp:?}"
+        );
+        assert!(
+            line.contains("read.named_disk=") && !line.contains("warm.build="),
+            "new file must serve via read.named_disk without warm.build: {line}"
+        );
+
+        // 2. Out-of-domain `.md` file (`.hidden/note.md`).
+        std::fs::create_dir_all(ws.join(".hidden")).unwrap();
+        std::fs::write(ws.join(".hidden/note.md"), "# Hidden\n\noutside domain\n").unwrap();
+        let (resp, line) = run_traced(json!({"id": 2, "op": "cat", "path": ".hidden/note.md"}));
+        assert!(resp.ok, "out-of-domain file must read: {resp:?}");
+        assert!(
+            serde_json::to_value(&resp)
+                .unwrap()
+                .to_string()
+                .contains("outside domain"),
+            "{resp:?}"
+        );
+        assert!(
+            line.contains("read.named_disk=") && !line.contains("warm.build="),
+            "out-of-domain file must serve via read.named_disk without warm.build: {line}"
+        );
+
+        // 3. Removed file returns exact `file_not_found` without `warm.build`.
+        std::fs::remove_file(ws.join("born.md")).unwrap();
+        let (resp, line) = run_traced(json!({"id": 3, "op": "read", "path": "born.md"}));
+        assert!(!resp.ok, "removed file must refuse: {resp:?}");
+        let val = serde_json::to_value(&resp).unwrap();
+        assert_eq!(val["error"]["code"], json!("file_not_found"), "{val}");
+        assert!(
+            line.contains("read.named_disk=") && !line.contains("warm.build="),
+            "removed file must refuse via read.named_disk without warm.build: {line}"
+        );
+
+        // 4. File rewritten to non-UTF-8 returns per-file `invalid_utf8` without `warm.build`.
+        std::fs::write(ws.join("base.md"), b"# Base\n\n\xff\xfe bad bytes\n").unwrap();
+        let (resp, line) = run_traced(json!({"id": 4, "op": "toc", "path": "base.md"}));
+        assert!(!resp.ok, "non-UTF-8 file must refuse: {resp:?}");
+        let val = serde_json::to_value(&resp).unwrap();
+        assert_eq!(val["error"]["code"], json!("invalid_utf8"), "{val}");
+        assert_eq!(val["error"]["path"], json!("base.md"), "{val}");
+        assert!(
+            line.contains("read.named_disk=") && !line.contains("warm.build="),
+            "non-UTF-8 file must refuse via read.named_disk without warm.build: {line}"
+        );
+
+        // Restore valid UTF-8 on base.md, then move `meridian/domain.md`: MUST take full path.
+        std::fs::write(ws.join("base.md"), "# Base\n\nrestored\n").unwrap();
+        std::fs::create_dir_all(ws.join("meridian")).unwrap();
+        std::fs::write(ws.join("meridian/domain.md"), "# Domain\n\nignore: []\n").unwrap();
+        let (resp, line) = run_traced(json!({"id": 5, "op": "toc", "path": "base.md"}));
+        assert!(
+            resp.ok,
+            "read after domain.md change must succeed: {resp:?}"
+        );
+        assert!(
+            line.contains("warm.build="),
+            "moved meridian/domain.md must still enter warm.build: {line}"
+        );
+        server.shutdown();
+    }
+
+    /// Plan-review S4 + Design Finding 7: sampling the workspace chain head
+    /// BEFORE reading disk bytes prevents pairing stale bytes (`B1`) with a
+    /// newer root (`R2`), so a concurrent `splice` can never be overwritten by
+    /// a put carrying the read's `if_root`. Also verifies outside-edit -> read
+    /// -> guarded-put semantics.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn named_read_samples_head_before_bytes_and_handles_outside_edit_guards() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = write_ws(
+            &tmp,
+            &[
+                ("x.md", "# X\n\nB1 body\n"),
+                ("other.md", "# Other\n\nsteady\n"),
+            ],
+        );
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let reg = server.registry();
+        let sock = server.socket_path().to_path_buf();
+        reg.warm_or_build(&ws).unwrap();
+        let root1 = reg.engine_snapshot(&ws).unwrap().at_fingerprint.0.clone();
+
+        // Park the reader after sampling the chain head (`root1`) and before
+        // reading `x.md`'s bytes from disk.
+        let (arrived_tx, arrived_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        *reg.pause_after_named_read_head.lock().unwrap() = Some((arrived_tx, release_rx));
+
+        let (read_tx, read_rx) = mpsc::channel();
+        let (sock_r, ws_r) = (sock.clone(), ws.clone());
+        let reader = std::thread::spawn(move || {
+            let resp = call(
+                &sock_r,
+                &ws_r,
+                &json!({"op": "read", "path": "x.md", "sections": [wire::ReadSel::parse("X")]}),
+            );
+            let _ = read_tx.send(resp);
+        });
+        arrived_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("reader parked after head sample");
+
+        // Concurrent writer splices `x.md` from B1 -> B2, advancing head R1 -> R2.
+        let put_b = call(
+            &sock,
+            &ws,
+            &json!({
+                "op": "splice", "path": "x.md", "force": true,
+                "edits": [{
+                    "target": {"hpath": [{"h": "X"}]},
+                    "edit": {"match": {"old": "B1 body", "new": "B2 body"}},
+                }],
+            }),
+        );
+        assert_eq!(put_b["ok"], json!(true), "{put_b}");
+        let root2 = put_b["body"]["fingerprint_after"].clone();
+        assert_ne!(root2, json!(root1));
+
+        // Release reader: it sampled `root1` before the splice, then reads disk (`B2`).
+        release_tx.send(()).unwrap();
+        let read_resp = read_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        reader.join().unwrap();
+        assert_eq!(read_resp["ok"], json!(true), "{read_resp}");
+        assert!(
+            read_resp.to_string().contains("B2 body"),
+            "reader sees B2 (never stale B1 under R2): {read_resp}"
+        );
+        assert_eq!(
+            read_resp["body"]["fingerprint"],
+            json!(root1),
+            "head was sampled before disk read"
+        );
+
+        // A world-guarded overwrite carrying the read's returned `if_root` MUST
+        // refuse `fingerprint_mismatch` and never overwrite B2.
+        let overwrite = call(
+            &sock,
+            &ws,
+            &json!({
+                "op": "splice",
+                "path": "x.md",
+                "if_root": read_resp["body"]["fingerprint"],
+                "edits": [{
+                    "target": {"hpath": [{"h": "X"}]},
+                    "edit": {"put": {"at": "content", "text": "\nclobbered\n"}},
+                }],
+            }),
+        );
+        assert_eq!(overwrite["ok"], json!(false), "{overwrite}");
+        assert_eq!(
+            overwrite["error"]["code"],
+            json!("fingerprint_mismatch"),
+            "stale pre-sampled head must refuse rather than clobber B2: {overwrite}"
+        );
+        assert!(
+            std::fs::read_to_string(ws.join("x.md"))
+                .unwrap()
+                .contains("B2 body"),
+            "B2 must remain intact"
+        );
+
+        // Outside edit -> read -> guarded put (Design Finding 7):
+        // External write moves x.md to B3; read returns B3 with live `sec_rev`
+        // and the chain head `root2`; node-guarded and file-scoped puts work,
+        // and once the daemon absorbs B3, a stale `root2` world guard refuses.
+        std::fs::write(ws.join("x.md"), "# X\n\nB3 outside\n").unwrap();
+        let read_b3 = call(
+            &sock,
+            &ws,
+            &json!({"op": "read", "path": "x.md", "sections": [wire::ReadSel::parse("X")]}),
+        );
+        assert_eq!(read_b3["ok"], json!(true), "{read_b3}");
+        assert!(read_b3.to_string().contains("B3 outside"), "{read_b3}");
+        let sec_rev_b3 = read_b3["body"]["sections"][0]["sec_rev"].clone();
+        let scope_tok = call(&sock, &ws, &json!({"op": "fingerprint", "scope": "x.md"}));
+        assert_eq!(scope_tok["ok"], json!(true), "{scope_tok}");
+
+        // Scoped guard + live sec_rev commits cleanly on top of the outside edit.
+        let scoped_put = call(
+            &sock,
+            &ws,
+            &json!({
+                "op": "splice",
+                "path": "x.md",
+                "scope": "x.md",
+                "if_root": scope_tok["body"]["fingerprint"],
+                "edits": [{
+                    "target": {"hpath": [{"h": "X"}]},
+                    "if_node_rev": sec_rev_b3,
+                    "edit": {"match": {"old": "B3 outside", "new": "B4 guarded"}},
+                }],
+            }),
+        );
+        assert_eq!(scoped_put["ok"], json!(true), "{scoped_put}");
+        assert!(
+            std::fs::read_to_string(ws.join("x.md"))
+                .unwrap()
+                .contains("B4 guarded")
+        );
+        server.shutdown();
+    }
+
+    /// Plan-review S9 + Step 2 (pins & cross-root): compare disk-served `read`
+    /// byte-for-byte with a full-pass `read` for (a) a newly created in-domain
+    /// file pinning an existing file, (b) a modified file pinning its own
+    /// section, (c) an out-of-domain file with a lock block, (d) an existing
+    /// file whose pin target moved on disk, and (e) a modified file with a
+    /// cross-root pin.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn named_read_pin_colours_new_file_self_pin_moved_target_and_cross_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = write_ws(
+            &tmp,
+            &[
+                ("guide.md", "# Guide\n\nguide v1\n"),
+                (
+                    "own.md",
+                    "# Own\n\nSee [[#^sec]] and [[own#^sec]].\n\n## Sec\n\nsec v1\n",
+                ),
+                ("holder.md", "# Holder\n\nSee [[guide#^guide]].\n"),
+            ],
+        );
+        init_git_worktree(&ws);
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let reg = server.registry();
+        let sock = server.socket_path().to_path_buf();
+        reg.warm_or_build(&ws).unwrap();
+
+        let run_read_traced = |path: &str, sel: &str| -> (Value, String) {
+            slow_op_test::THRESHOLD.with(|t| t.set(Some(Duration::ZERO)));
+            slow_op_test::LINES.with(|l| l.borrow_mut().clear());
+            let mut armed = None;
+            let obj: Map<String, Value> = serde_json::from_value(json!({
+                "id": 1,
+                "op": "read",
+                "path": path,
+                "sections": [wire::ReadSel::parse(sel)],
+            }))
+            .unwrap();
+            let (resp, _) = serve_wire(reg, Some(&ws), &mut armed, &obj, Rev::V3, None);
+            slow_op_test::THRESHOLD.with(|t| t.set(None));
+            let lines = slow_op_test::LINES.with(|l| l.borrow().clone());
+            let line = lines
+                .into_iter()
+                .find(|l| l.contains("slow op read"))
+                .unwrap_or_default();
+            assert!(resp.ok, "read {path} failed: {resp:?}");
+            (serde_json::to_value(&resp).unwrap(), line)
+        };
+
+        // Pin `guide.md#Guide` from `holder.md`, and pin `own.md#Own/Sec` from `own.md`.
+        let guide_sec = call(
+            &sock,
+            &ws,
+            &json!({"op": "read", "path": "guide.md", "sections": [wire::ReadSel::parse("Guide")]}),
+        );
+        let guide_fp = guide_sec["body"]["sections"][0]["fingerprint"].clone();
+        assert_eq!(
+            call(
+                &sock,
+                &ws,
+                &json!({
+                    "op": "splice", "path": "holder.md",
+                    "actor": "u1", "now": "2026-12-25T05:00:00Z",
+                    "pin": {
+                        "target": "guide.md",
+                        "selector": {"hpath": [{"h": "Guide"}]},
+                        "fingerprint": guide_fp,
+                    },
+                }),
+            )["ok"],
+            json!(true)
+        );
+        let own_sec = call(
+            &sock,
+            &ws,
+            &json!({"op": "read", "path": "own.md", "sections": [wire::ReadSel::parse("Own/Sec")]}),
+        );
+        let own_fp = own_sec["body"]["sections"][0]["fingerprint"].clone();
+        assert_eq!(
+            call(
+                &sock,
+                &ws,
+                &json!({
+                    "op": "splice", "path": "own.md",
+                    "actor": "u1", "now": "2026-12-25T05:00:00Z",
+                    "pin": {
+                        "target": "own.md",
+                        "selector": {"hpath": [{"h": "Own"}, {"h": "Sec"}]},
+                        "fingerprint": own_fp,
+                    },
+                }),
+            )["ok"],
+            json!(true)
+        );
+        reg.warm_or_build(&ws).unwrap();
+
+        // Extract the valid meridian-lock block from `holder.md` to reuse on new & hidden files.
+        let holder_bytes = std::fs::read_to_string(ws.join("holder.md")).unwrap();
+
+        // (a) New in-domain file with a pin to existing `guide.md` (currently green, then red).
+        std::fs::write(ws.join("new_plan.md"), &holder_bytes).unwrap();
+        let (disk_new, line_new) = run_read_traced("new_plan.md", "Holder");
+        assert!(
+            line_new.contains("read.named_disk=") && !line_new.contains("warm.build="),
+            "new file with ambient pin must serve via read.named_disk: {line_new}"
+        );
+        assert!(
+            disk_new["body"]["rendered_text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("@green."),
+            "new in-domain file must colour its pin green: {disk_new}"
+        );
+
+        // (b) Self-pin on a modified file (`own.md`): edit `Sec` body so self-pin turns red.
+        let own_bytes = std::fs::read_to_string(ws.join("own.md")).unwrap();
+        let own_moved = own_bytes.replace("sec v1", "sec v2 drifted");
+        std::fs::write(ws.join("own.md"), &own_moved).unwrap();
+        let (disk_own, line_own) = run_read_traced("own.md", "Own");
+        assert!(
+            line_own.contains("read.named_disk=") && !line_own.contains("warm.build="),
+            "modified self-pinned file must serve via read.named_disk: {line_own}"
+        );
+        let own_rendered = disk_own["body"]["rendered_text"].as_str().unwrap_or("");
+        assert!(
+            own_rendered.contains("@red.") && !own_rendered.contains("@green."),
+            "modified self-pinned section must colour @red. (never stale @green.): {own_rendered}"
+        );
+
+        // (c) Out-of-domain file carrying a lock block stays undecorated.
+        std::fs::create_dir_all(ws.join(".hidden")).unwrap();
+        std::fs::write(ws.join(".hidden/plan.md"), &holder_bytes).unwrap();
+        let (disk_hidden, line_hidden) = run_read_traced(".hidden/plan.md", "Holder");
+        assert!(
+            line_hidden.contains("read.named_disk=") && !line_hidden.contains("warm.build="),
+            "out-of-domain file must serve via read.named_disk: {line_hidden}"
+        );
+        let hidden_rendered = disk_hidden["body"]["rendered_text"].as_str().unwrap_or("");
+        assert!(
+            !hidden_rendered.contains("@green.") && !hidden_rendered.contains("@red."),
+            "out-of-domain file must stay undecorated: {hidden_rendered}"
+        );
+
+        // (d) Pin target `guide.md` moves on disk: reading `holder.md` AND
+        // `new_plan.md` both colour `@red.` via `read.named_disk` without `warm.build`.
+        std::fs::write(ws.join("guide.md"), "# Guide\n\nguide v2 moved\n").unwrap();
+        let (disk_holder_red, line_holder_red) = run_read_traced("holder.md", "Holder");
+        assert!(
+            line_holder_red.contains("read.named_disk=")
+                && !line_holder_red.contains("warm.build="),
+            "read with moved pin target must serve via read.named_disk: {line_holder_red}"
+        );
+        assert!(
+            disk_holder_red["body"]["rendered_text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("@red."),
+            "moved pin target must colour @red.: {disk_holder_red}"
+        );
+        let (disk_new_red, line_new_red) = run_read_traced("new_plan.md", "Holder");
+        assert!(
+            line_new_red.contains("read.named_disk=") && !line_new_red.contains("warm.build="),
+            "new file with moved pin target must serve via read.named_disk: {line_new_red}"
+        );
+        assert!(
+            disk_new_red["body"]["rendered_text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("@red."),
+            "new file with moved pin target must colour @red.: {disk_new_red}"
+        );
+
+        // (e) Compare every disk-served read byte-for-byte (rendered_text minus
+        // corpus_fingerprint header, plus sections and file_rev) against a full
+        // rebuild of the exact same disk state!
+        reg.warm_or_build(&ws).unwrap();
+        let strip_fp = |v: &Value| -> String {
+            v["body"]["rendered_text"]
+                .as_str()
+                .unwrap()
+                .lines()
+                .filter(|line| !line.starts_with("fp: "))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        for (path, sel, disk_ans) in [
+            ("own.md", "Own", &disk_own),
+            ("new_plan.md", "Holder", &disk_new_red),
+            ("holder.md", "Holder", &disk_holder_red),
+            (".hidden/plan.md", "Holder", &disk_hidden),
+        ] {
+            let (full_ans, _) = run_read_traced(path, sel);
+            assert_eq!(
+                disk_ans["body"]["file_rev"], full_ans["body"]["file_rev"],
+                "{path} file_rev mismatch vs full pass"
+            );
+            assert_eq!(
+                disk_ans["body"]["sections"], full_ans["body"]["sections"],
+                "{path} sections mismatch vs full pass"
+            );
+            assert_eq!(
+                strip_fp(disk_ans),
+                strip_fp(&full_ans),
+                "{path} rendered decorations/body mismatch vs full pass"
+            );
+        }
+
+        // (f) Modified file with a cross-root pin stays on `read.named_disk`
+        // without forcing a warm rebuild.
+        let cross_root_doc =
+            holder_bytes.replace("object: \"[[guide]]\"", "object: \"[[other-root:guide]]\"");
+        assert_ne!(
+            cross_root_doc, holder_bytes,
+            "lock block must have rewritten object to cross-root form: {holder_bytes}"
+        );
+        std::fs::write(ws.join("holder.md"), &cross_root_doc).unwrap();
+        let (disk_cross, line_cross) = run_read_traced("holder.md", "Holder");
+        assert!(
+            line_cross.contains("read.named_disk=") && !line_cross.contains("warm.build="),
+            "modified file with cross-root pin must serve via read.named_disk: {line_cross}"
+        );
+        assert!(
+            !disk_cross["body"]["rendered_text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("@green."),
+            "cross-root pin stays undecorated on ambient read: {disk_cross}"
         );
         server.shutdown();
     }

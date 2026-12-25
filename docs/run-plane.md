@@ -2096,6 +2096,11 @@ registry: slow op run duration_us=10310944 started_unix_ms=1792405850330 on /ws 
 
 - `started_unix_ms` is when dispatch began (wall clock at print, minus the
   duration): it is how the line is matched to the caller's own log.
+- Optional attribution fields sit between `on <workspace>` and `phases_us[…]`
+  when known: `peer_pid=<pid>` (Unix socket peer credentials), `query_hash=<h>`
+  (`sql` ops), and `actor=<actor>` (non-empty `actor` string from the wire
+  request, with non-ASCII-graphic characters `\u{…}`-escaped so the log stays
+  one line).
 - `phases_us[…]` is the op's **ledger**: every phase that completed on the
   serving thread while the op was in dispatch, in the order each name first
   completed, its microseconds summed; `xN` follows when the name completed N > 1
@@ -2120,7 +2125,8 @@ registry: slow op run duration_us=10310944 started_unix_ms=1792405850330 on /ws 
 | `warm.flight.wait` | `Registry::enter_warm_flight` | waiting for another caller's rebuild of the same `(workspace, fingerprint)` (the prewarm sweep's, after a batch moved the root) instead of running a second one |
 | `warm.build` | `Registry::warm_generation` | rebuilding the resident engine generation for a moved fingerprint (`resident_pass`, `fs::update_corpus`, or cold `fs::build_corpus`) |
 | `warm.release` | `Registry::warm_generation` | releasing the replaced engine generation and charging the residency host floor after publishing the new generation |
-| `read.last_vouched` | `server::warm_engine_read_named` | serving an untouched named-document read (`toc`, `cat`, `extract`, `read`) from the last vouched resident engine while a batch apply or corpus rebuild is active |
+| `read.last_vouched` | `server::warm_engine_read_named` | serving an untouched named-document read (`toc`, `cat`, `extract`, `read`) from the last vouched resident engine without entering `warm_or_build` or `warm.flight.wait` |
+| `read.named_disk` | `server::warm_engine_read_named` | serving a moved, newly created, out-of-domain, or removed named-document read (`toc`, `cat`, `extract`, `read`), or a `read` whose resolved ambient pin target moved, directly from disk without entering `warm_or_build` or `warm.flight.wait` |
 | `read.serve` | `server::warm_engine_read`, `server::warm_engine_read_named` | hydrating and projecting the response from the selected engine generation |
 | `run.gate` | `registry::run_op` | a mode-bearing `run`'s § 3.2 cold gate: the workspace path's canonicalization and the engines-map read that finds the resident engine |
 | `run.sink` | `registry::run_op` | the workspace ring's lookup in the ring map, for the submission's frame mint |
@@ -2141,6 +2147,8 @@ registry: slow op run duration_us=10310944 started_unix_ms=1792405850330 on /ws 
 | `sql.store.wait` | `registry::sql_op` | waiting for the workspace's `SqlStore` mutex (`SQL_STORE_WAIT`); recorded as `sql.store.wait.timeout` when the wait expires |
 | `sql.sync` | `registry::sql_op` | the `SqlStore` mutex hold: retired-cache recovery, `sync_catalog` append, and `begin_held_read_for`; recorded as `sql.sync.err` on failure |
 | `sql.query` | `registry::sql_op` | executing the caller's SQL statement on its held read connection outside the `SqlStore` mutex; recorded as `sql.query.err` on cache error |
+| `remove.referrers` | `registry::remove_op` | unlocked resident-index inbound-referrer scan (`LinkBloom` candidate filtering across wikilinks/embeds, keyed frontmatter wikilinks, and ambient `meridian-lock` pins) ahead of `.meridian/write.lock` |
+| `remove.verify` | `registry::remove_op` | flock-held verification that domain config and `root_before` match the checked generation (or bounded incremental verification of a small non-resolution-affecting drift) |
 
 A `run` charges `run.gate`, `run.sink`, `run.memo`, `run.world`, `run.modules`,
 `run.row` and `run.release` one after another, so these phases do not overlap.

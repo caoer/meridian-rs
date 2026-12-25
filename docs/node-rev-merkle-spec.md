@@ -701,14 +701,17 @@ shared across roots. A positive value installs one host, one controller
 with that limit and one raw store, and every engine generation and watcher
 baseline is built through it; the budget sweep then runs on the floor and
 does not read `MRD_MAX_RESIDENT_BYTES`. Unset installs the same host with B
-set to the machine's physical memory (`sysconf(_SC_PHYS_PAGES)` pages, the
-SQL policy's no-host B below), so a daemon nobody configured still bounds
-its cached bodies by the default body cap: the eager engine keeps every
-parsed tree and body of every member resident, 6.1 GiB live on a
-384,000-page sessions root, where a 32 GiB host's floor read 0.96 GiB.
-With B this large the floor sweep evicts nothing short of the machine's
-memory, and `MRD_MAX_RESIDENT_BYTES` bounds nothing; an operator who wants a
-floor bound sets B. `0`, or an
+set to min(physical memory, 16 GiB) (`sysconf(_SC_PHYS_PAGES)` pages), so a
+daemon nobody configured still bounds its cached bodies by the default body
+cap: the eager engine keeps every parsed tree and body of every member
+resident, 6.1 GiB live on a 384,000-page sessions root, where a 32 GiB
+host's floor read 0.96 GiB. The 16 GiB ceiling is there because the body cap
+and the SQL pool below are fractions of B and both fill: a host whose B was
+its 185 GiB of physical memory (a 4 GiB body cap and a 2 GiB pool) held
+7.9 GiB of anonymous memory with 2.8 GiB of bodies, 78 minutes after its
+start. At 16 GiB they are 1 GiB and 512 MiB. The floor sweep then runs
+against 16 GiB, and `MRD_MAX_RESIDENT_BYTES` bounds nothing; an operator who
+wants another bound sets B. `0`, or an
 unset value where physical memory cannot be read, installs no host: the
 daemon keeps the eager engine, and `MRD_MAX_RESIDENT_BYTES` keeps its own
 meaning there, the estimated budget of whole-workspace eviction. A value
@@ -1296,7 +1299,7 @@ learns again.
 **The report's door.** The controller's report leaves the process through
 the daemon's `residency` admin request, beside `ping` and `list` on the same
 socket: `{"op":"residency"}` answers
-`{"status":"residency","report":R,"sql_escalations":S}`. `R`
+`{"status":"residency","report":R,"sql_escalations":S,"watchers":W}`. `R`
 is `null` for a daemon with no host, else the report's fields as whole
 numbers of bytes or counts — `limit`, `body_cap` (`0` when disabled; omitted
 by older daemons, read as `0`), `floor`, `raw`, `bodies`, `reserved`,
@@ -1306,10 +1309,28 @@ boolean `transient`. `S` is the SQL appends' escalation counters since
 the daemon started (the SQL memory policy above), with a host or without
 one, `null` where the policy does not apply: `steps`, `largest` (bytes),
 `last_unix_secs` (`null` before the first step) and `refused`; a client
-reads an answer without the key as `null`. It reads the controller and
-those counters alone, never the registry map, so it answers beside a build
-or a sweep. `mrd status --residency` prints it, `S` with or without a
-report (`docs/status.md`, the residency line).
+reads an answer without the key as `null`. `W` is the per-workspace kernel
+file watcher table (sorted by canonical `workspace` path; `[]` before any
+workspace has entered cold; a client reads an answer without the key as
+`null`): each entry carries `workspace` (canonical path), `state`
+(`"running"` when the workspace holds a live, complete event feed, or
+`"degraded"` when watcher start failed, when a live inotify watcher has
+unarmed/incomplete directories — e.g. post-start `ENOSPC` / `MaxFilesWatch`
+or `EACCES` — or when its workspace root was replaced under its watch),
+`watches` (live kernel watch descriptor count on Linux/Android inotify when
+a watcher instance is held, read lock-free via an atomic counter; `null` off
+inotify or when watcher start failed), and `cause` (the formatted start
+error, unwatched-directory count with the last watcher error, or replaced-root
+message when `"degraded"`, else `null`). A start-failed `"degraded"` slot
+is sticky until the workspace is unregistered, evicted by budget, or the
+daemon is replaced (`mrd daemon --successor` or restart); a live watcher with
+incomplete directories clears `"degraded"` automatically if those directories
+are later re-armed or removed, and a replaced-root feed retires on the next
+borrow. The request reads the controller, the escalation counters, and the
+feeds map (with no watcher IPC and never the registry map, engines, or domain
+caches), so it answers beside a build or a sweep. `mrd status --residency`
+prints `R`, `S` (with or without a report), and `W` (`docs/status.md`, the
+residency line).
 
 The ledger retains a selected body's full charge throughout retirement,
 including the interval where the local slot already appears cold. Only after
@@ -1732,30 +1753,56 @@ already covers the document.
 **Named reads depend on the named record.** A request that names one record
 depends on that record's bytes (and, for `read`, the bytes of the records its
 lock block pins) rather than a whole-tree currency pass (ruling C1). When a
-warm workspace holds a resident generation, a named-document read (`toc`,
-`cat`, `extract`, `read`) checks the named document and `meridian/domain.md`
-directly against `engine.leaves` on disk (falling through whenever a legacy
-`mdfs_config.yaml` is present on disk) without waiting on the memo, a warm
-flight, or the whole-tree currency pass — even when the feed is in doubt or
-guard currency is not `Trusted`. `cat`, `extract`, and `toc` colour no pins
-and never inspect other records; `read` also checks every ambient pin target in
-the record's lock block against `engine.leaves` on disk (falling through if any
-target moved, was renamed or deleted, or is unresolved in `engine.index`). When
-the checks match byte-for-byte (regular files with no symlink ancestors), the
-read serves immediately from the resident generation (kicking a single-flight
-background warm if a large batch is pending on the live feed) and stamps the
-workspace chain's current head root (from the workspace memo or its lock-free
-mirror, falling back to `engine.at_fingerprint`), so a guarded `put` after a
-`read` following an acknowledged write elsewhere commits and re-reading cures a
-conflict. A file-scope `fingerprint {scope}` mint (`fs::file_scope_token`)
-likewise computes its token directly from that file's settled bytes and the
-domain config's version without acquiring the workspace memo lock or running a
-whole-tree pass, producing a token byte-identical to `DomainCache::scope_token`;
-folder-scope and bare root mints stay on the whole-tree pass. A reader or
-file-scope minter of a matching record does not pay for or learn of an
-unrelated moved or unreadable file elsewhere in the tree; whole-tree requests
-(`root`, `diff`, `links`, `walk`, `pins`, `sql`, and folder-scope or bare
-`fingerprint`) run the full currency pass and surface Law A-3c corpus refusals.
+warm workspace holds a resident generation, the workspace directory still
+exists on disk, and `meridian/domain.md` still matches `engine.leaves` (with
+no legacy `mdfs_config.yaml` present on disk), a named-document read (`toc`,
+`cat`, `extract`, `read`) **first** samples the workspace chain's current head
+root (from the workspace memo via `try_lock`, else its lock-free mirror,
+falling back to `engine.at_fingerprint`; kicking a single-flight background
+warm when a large batch is pending on the live feed and no rebuild is active)
+**before** reading any file bytes from disk. Sampling the head before the
+bytes forbids serving an older body under a newer root, so a guarded `put`
+carrying that root can never overwrite a concurrent write. The read then takes
+one of two zero-rebuild paths without waiting on the memo, a warm flight, or
+the whole-tree currency pass — even when the feed is in doubt or guard
+currency is not `Trusted`:
+
+- **Resident hit (`read.last_vouched`):** when the named document is a regular
+  file with no symlink ancestors matching `engine.leaves[rel]` byte-for-byte
+  and — for `read` (`NamedReadPins::CheckTargets`) — every ambient pin target
+  in its lock block also matches `engine.leaves` on disk, the read serves
+  immediately from the resident generation with zero disk parse.
+- **Single-file disk serve (`read.named_disk`):** when the named document
+  moved, appeared (new in-domain or out-of-domain file), or was removed on
+  disk relative to `engine.leaves` — or when a resolved ambient pin target for
+  `read` moved on disk — the read loads and parses that one file directly from
+  disk (returning the exact per-file `file_not_found`, `invalid_utf8`, or
+  folder `io_error` frame on miss/fault), computing `file_rev`, `node_rev`,
+  `sec_rev`, `prop_rev`, and section `fp1.…` tokens from the live bytes and
+  stamping the pre-sampled chain head root (`wire-contract.md` § A.3). For
+  `read`, if the parsed document carries both a `meridian-lock` block and
+  `[[target#^block]]` links, it checks hash-domain membership for paths absent
+  from `engine.leaves` (so newly created in-domain pages colour their pins and
+  out-of-domain pages stay undecorated), classifies self-pins against the live
+  parsed document, and classifies resolved ambient pin targets against the
+  resident generation when unchanged or against that target's live on-disk
+  document when modified (provided its frontmatter aliases did not change); an
+  unresolved, deleted, non-UTF-8, symlinked, or alias-changed ambient pin
+  target falls through to the full pass.
+
+A moved, added, or removed `meridian/domain.md`, a legacy `mdfs_config.yaml`,
+a cold or vanished workspace, or an unresolved/deleted/alias-changed ambient
+pin target on `read` falls through to `sight_named` and the full
+`warm_or_build` pass. A file-scope `fingerprint {scope}` mint
+(`fs::file_scope_token`) likewise computes its token directly from that file's
+settled bytes and the domain config's version without acquiring the workspace
+memo lock or running a whole-tree pass, producing a token byte-identical to
+`DomainCache::scope_token`; folder-scope and bare root mints stay on the
+whole-tree pass. A reader or file-scope minter of a named record does not pay
+for or learn of an unrelated moved or unreadable file elsewhere in the tree;
+whole-tree requests (`root`, `diff`, `links`, `walk`, `pins`, `sql`, and
+folder-scope or bare `fingerprint`) run the full currency pass and surface Law
+A-3c corpus refusals.
 
 **Standalone write pre-flight.** `check_write` mints no fingerprint. It loads
 the named file directly from disk as `splice` does and resolves the candidate's
@@ -1858,8 +1905,9 @@ member's bytes per external batch — measured ~1/s under foreign writes.
   overlay journal keeps the scope at the mark and the members the new rules
   dropped (`DomainCache::overlay_rescope`), and the door's sink stamps the frame
   before it is recorded. The files the rules admit are unread then. The baseline
-  keeps each scope a step replaced, told or silent, until it has taken in a full
-  observation made after that step (a write door's step makes none); an added path one of those scopes excludes
+  keeps each scope a step replaced, told or silent, until the detector or a silent
+  baseline sync has taken in a full observation made after that step (a door's
+  settle step does not end it); an added path one of those scopes excludes
   is counted as `attested`, any other is a birth.
 - A mover whose re-read digest disagrees with the observed leaf is a mid-cycle
   race: the cycle emits nothing and holds its baseline; the racing write's event
@@ -2030,8 +2078,16 @@ including its key order and old candidate lists.
 Releasing a superseded generation frees only pages and members with no
 remaining owner. The host census (§6.4) visits each shared page once,
 including the capacity of its row or child vector and the owned keys.
+The separate map of unserved members (non-UTF-8 contents) is copied in
+full when the pass starts.
 
-The one-member measurement (`fs/tests/warm_generation.rs`) starts with
+Collecting a sorted stream of digests builds leaf pages in order, then
+packs their parents from the bottom up. Each level distributes its final
+short page across the last two siblings so future edits see the same
+occupancy bounds as incremental builds. Collection takes linear work on
+the memo's ordered input. Equal keys retain the first key and last value.
+
+The one-member measurement (`crates/fs/tests/warm_generation.rs`) starts with
 325,609 members and a prepared mover and root. It measures the incremental
 pass and release separately, for a content edit and a change of alias.
 The memo's search for movers and the host's heap census are outside this
@@ -2107,8 +2163,8 @@ at a time (§6.9, Restore under a host and Saving under a host).
 bytes: its bodies are the controller's, which sheds them to its own limit as
 their pins release, and its metadata is in the host floor, which the sweep
 evicts whole workspaces to meet (§6.4, the reaper under a host). `mrd daemon`
-installs a host of `MRD_RESIDENCY_HOST_BYTES`, of physical memory when the
-variable is unset, and none under `0` or unset where physical memory cannot
+installs a host of `MRD_RESIDENCY_HOST_BYTES`, of min(physical memory,
+16 GiB) when the variable is unset, and none under `0` or unset where physical memory cannot
 be read (§6.4).
 
 **Cold access and consumers.** `Document` remains immutable and pure;
@@ -2178,6 +2234,17 @@ document the call holds, entered into a copy of the generation's name index.
 A member the generation knows and cannot pin, or whose parsed revision
 disagrees with its descriptor, is an `io_error` naming that member (a mounted
 root's as `root:path`): never a grey or red row and never a missing edge.
+
+The `remove` door (wire § A.3) uses the same resident generation outside
+`.meridian/write.lock` so a removal never reads or parses the full corpus while
+holding the workspace write flock. Each residency `Slot` carries an inline
+128-bit ambient referrer Bloom filter (`model::catalog::LinkBloom`, zero heap
+allocations) populated once at `Slot::publish` via `query::ambient_referrer_bloom`
+from every ambient body wikilink/embed, keyed frontmatter wikilink, and ambient
+`meridian-lock` pin target's normalized key and basename; only slots matching
+the target's basename or aliases are scan-pinned to compute exact inbound
+referrers, which are then verified against a vouched `root_before` under
+`.meridian/write.lock`.
 The eager lanes (`mrd walk`, `check`, `status`) run the same walk and the
 same colour computer over a document map, whose lends cannot fault.
 

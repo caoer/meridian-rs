@@ -226,7 +226,7 @@ Field-only amendments are dotted `op.field` strings: `mounts.primary`/`mounts.al
 - Drawer lands inside the wait: serves on first contact; an ordinary workspace never changes shape.
 - Still rebuilding when the wait expires: `corpus_warming` (§8, retry); further corpus reads during the rebuild refuse the same in milliseconds; the first read after it lands serves.
 - Rebuild fails: `io_error{cause}` (env) to the read that started it if the failure lands inside the wait, else to the next corpus read; a later read starts a fresh rebuild, so warming never masks a broken corpus.
-- Warm workspace: the currency pass stays inline at every read, at the vouched grade — O(dirty) via the event feed's cookie proof, with an extent-refresh floor of O(domain) `stat`s and O(delta) parses on a named miss (`node-rev-merkle-spec.md` §6.7; `run-plane.md` § What an entry costs). Only the cold whole-corpus build leaves the read door.
+- Warm workspace: whole-tree reads (`links`, `walk`, `sql`, `diff`, `root`, folder-scope/bare `fingerprint`) run the currency pass inline at the vouched grade — O(dirty) via the event feed's cookie proof, with an extent-refresh floor of O(domain) `stat`s and O(delta) parses on a named miss (`node-rev-merkle-spec.md` §6.7; `run-plane.md` § What an entry costs). Named-document reads (`toc`, `cat`, `extract`, `read`) depend on the named record: while `meridian/domain.md` still matches the resident generation (and no legacy `mdfs_config.yaml` is present), they serve from the resident generation when the record matches on disk, or directly from that one file on disk when it moved, appeared, or vanished — never entering `warm_or_build` or waiting in `warm.flight.wait`. Only the cold whole-corpus build leaves the read door.
 - In-process registries (CLI direct lane, test fixtures): inline build; no daemon, no deadline, blocking is honest.
 
 **Rev-presence law:** `node_rev` is MUST on every `toc`/`cat`/`extract` node whenever `splice ∈ caps`.
@@ -786,7 +786,7 @@ Rule 1 alone cannot do this: it excludes `[` and `]` (so the punctuation must be
 
 ### §7.1 Shape
 
-One Delta = one batch = one fingerprint advance. A §4.4 set commit mints one Delta whose `files[]` carries every content file plus the receipt — cardinality is data; never assume ≤2 files. E3's delta, every value computed:
+One Delta = one batch = one fingerprint advance; the one exception is a commit that moves the domain scope and no leaf, whose Delta has two equal fingerprints and carries the `rescope` (§ A.9). A §4.4 set commit mints one Delta whose `files[]` carries every content file plus the receipt — cardinality is data; never assume ≤2 files. E3's delta, every value computed:
 
 ```json
 {"delta":{
@@ -855,7 +855,7 @@ Every error frame carries `code` + `recovery` from the closed six-class enum. Ea
 | `fix` | your request is wrong; change it | `bad_request`, `unknown_op`, `bad_path`, `no_match`, `not_unique`, `would_corrupt{family,lost?,cause?,target?}`, `ambiguous_ref{candidates}`, `remove_refused{referrers}` (§ A.3 — unlink the named referrers, then resend), `scope_does_not_cover{uncovered}` (§5.5 — the extra names the uncovered target set; §5.7's arm mints it with `scope` alone), `scope_unresolved` (§5.6) |
 | `env` | the world outside the workspace is wrong | `file_not_found`, `io_error{cause}`, `invalid_utf8{path,message}`, `daemon_only`, `mount_table_invalid{path,message}` |
 | `refresh` | your picture of a node is stale; re-read one thing | `cas_mismatch{expected,actual}`, `ref_not_found{stage,dest?}` |
-| `retry` | transient; same request may succeed | `lock_timeout`, `workspace_busy`, `stale_view{required,as_of_fingerprint,live_fingerprint}`, `corpus_warming` (§3.2 — the drawer is rebuilding after a cold start) |
+| `retry` | transient; same request may succeed | `lock_timeout`, `workspace_busy`, `stale_view{required,as_of_fingerprint,live_fingerprint}`, `corpus_warming` (§3.2 — the drawer is rebuilding after a cold start), `corpus_race` (corpus moved during warm) |
 | `resync` | your picture of the world is stale; re-plan | `fingerprint_mismatch{expected,actual,scope?}`, `fingerprint_unknown`, `fingerprint_version_retired` (§5.7, §12.3 — re-mint at the same scope), `fingerprint_version_unsupported` (§5.7 — the family is newer than the serving law) |
 | `respawn` | the channel itself is broken | `bad_frame`, `unsupported_proto`, `internal` |
 
@@ -1041,7 +1041,7 @@ Which files' bytes enter the workspace **fingerprint** (the merkle content hash)
 
 1. **md-only floor** — only `*.md` files hash; non-md paths never enter.
 2. **Default ignore (one rule)** — any path with a **dot-prefixed segment** is ignored (`.github/…`, `.obsidian/…`, `.trash/…`). Custom re-includes cannot lift this floor for non-md paths, nor the dot rule's intent on editor noise.
-3. **Custom ignore** — optional rules on the **standing declaration page** `meridian/domain.md` (frontmatter: `version` + an `ignore` list; the body may explain). Patterns are gitignore-style: block list, last match wins, `!` re-includes. The **trailing-slash law**: a pattern ending in `/` names a directory, so it excludes files beneath a matching directory segment, never a bare file whose basename fits the pattern body. So `scratch*/` excludes `results/scratch-r4/venv.md`, not `tasks/scratch-cleanup.md`; `git check-ignore` rules the same pair.
+3. **Custom ignore** — optional rules on the **standing declaration page** `meridian/domain.md` (frontmatter: `version` + an `ignore` list; the body may explain). The list stands in block form or, on the key's own line, in flow form (`ignore: ["a/", "b/"]`). Patterns are gitignore-style: last match wins, `!` re-includes. The **trailing-slash law**: a pattern ending in `/` names a directory, so it excludes files beneath a matching directory segment, never a bare file whose basename fits the pattern body. So `scratch*/` excludes `results/scratch-r4/venv.md`, not `tasks/scratch-cleanup.md`; `git check-ignore` rules the same pair.
 
 **Hash domain ⊂ addressable domain — one answer at every door.** The filter gates hashing, not load. An out-of-domain path — an ignored `.md`, a dot-segment path — is still served by `toc`/`cat`/`read`/`extract`/`check_write`/`splice`. The read door serves its spans and mints its `file_rev` as for a member; the write door commits, and its bytes do not move the fingerprint (`fingerprint_before == fingerprint_after`). A door that refuses one is a door defect, and its CAS token (`node_rev_before` / `file_rev`) is mintable at the read door like any other. `file_not_found` means one thing at every door — **no such file under the workspace root** — never domain exclusion.
 
@@ -1352,7 +1352,7 @@ the wire shape is ruled here.)*
 
 | Surface | Role |
 |---|---|
-| `read` | Addressing, content, render and frontmatter props at one snapshot; section selectors are §2.1 segments (or anchor / dewey), never a joined string. |
+| `read` | Addressing, content, render and frontmatter props from one document read; section selectors are §2.1 segments (or anchor / dewey), never a joined string. |
 | `check_write` | Write pre-flight: the splice verdict without writing. Read-only. |
 | `mounts` | Mount-table discovery: the live root registry, machine-scoped. Read-only (§ A.5). |
 | `splice.plan_edits` | Plan-level batch shapes; addresses are **segment arrays** — a heading path, or a `^id` block ref as the single segment. The lane resolves the read face's own anchor plane: a toc-listed anchor is writeable by its id, a host-excluded or absent id misses at both doors. That plane covers every body host Obsidian addresses (paragraph, list item, task, callout, table, fence, heading); the frontmatter caret is the one host-excluded miss. `match` edits block-leaf bytes; `replace_section` replaces block content, keeping the `^id` marker; `append` refuses toward the containing section. |
@@ -1783,6 +1783,10 @@ guarded put):**
   host policy (§5.3). Only `splice` authorizes a write. It independently runs
   the verdict on its own pre-image and candidate and checks that pre-image
   under the commit lock (`crates/wire-serve/src/write.rs`).
+- A single-file `splice` without a pin can wait for a reader holding the
+  workspace memo before taking the write lock. This entry wait has a longer
+  budget than the wait inside the lock. If entry times out, the daemon returns
+  `workspace_busy` and commits nothing.
 
 **Law A-1 at the create door — `create.rev`:**
 
@@ -1859,11 +1863,10 @@ guarded put):**
   `guard_required` (fix) after decode, teaching the slot and the read that
   mints the token; stale → `cas_mismatch{expected,actual}` (refresh). The
   world-grain `if_fingerprint` is honored when present (`fingerprint_mismatch`,
-  resync), never demanded: the referential check is recomputed inside the
+  resync), never demanded: the referential check is verified inside the
   critical section (scope-key law: node-grain wherever a node token exists).
-- **The referential guard — refuse while referenced.** Inside the unlink's own
-  write flock, after reading the chain's head (`root_before` / the world
-  guard): wikilinks and embeds through `query::backlinks` (link-plane
+- **The referential guard — refuse while referenced.** The guard checks three
+  planes: wikilinks and embeds through `query::backlinks` (link-plane
   resolution, walk stage 1), ambient `meridian-lock` pins through
   `query::lock_pin_referrers` (the walk plane's Down predicate at corpus
   grain), and wikilinks inside frontmatter values through
@@ -1871,11 +1874,24 @@ guarded put):**
   finds under a top-level key, the ones the move door rewrites and
   `frontmatter_link` lists (§ A.11), resolved by the same call with the
   writing page as the source; a `root:` head and a same-page anchor are not
-  referrers — never a new index, never a merkle fold. The door lists the hash
-  domain (`fs::hash_domain`) and reads member bytes for `fs::build_corpus`
-  only, never `domain_snapshot`: fingerprint and referential parse are
-  different reads. Any inbound edge → `remove_refused` (fix), unlink never
-  runs. Self-edges are excluded; a dangling inbound spelling does not block.
+  referrers — never a merkle fold. Under the resident daemon, the guard runs
+  through the §3.2 cold gate and computes inbound referrers from the warmed
+  resident `WorkspaceEngine` (`DocumentCatalog` with per-slot ambient referrer
+  Bloom filtering covering wikilinks, embeds, keyed frontmatter links, and
+  ambient `meridian-lock` pins, plus `CorpusIndex`) **outside**
+  `.meridian/write.lock`. Inside `.meridian/write.lock`, it vouches live disk
+  currency via the feed's cookie barrier (`door_observation_vouched` on ordered
+  feeds — releasing the lock and re-warming outside it if the feed is in doubt
+  or timed out — or `door_observation` when no ordered feed is present), and
+  verifies that the observed `root_before` matches `engine.at_fingerprint` (or,
+  for a small non-resolution-affecting and non-domain-config drift of at most
+  64 files between `engine.leaves` and the observed leaves, incrementally
+  verifies only the drifted members under the flock; otherwise it releases the
+  flock, re-warms outside the lock, and retries up to a bounded limit before
+  refusing `workspace_busy`). Standalone in-process callers with
+  no resident engine list the hash domain (`fs::hash_domain`) and parse member
+  bytes directly. Any inbound edge → `remove_refused` (fix), unlink never runs.
+  Self-edges are excluded; a dangling inbound spelling does not block.
 - **The refusal names the referrers:** `referrers:[{path, kind, key?, count}]`
   — each referring file, its edge kind (`wikilink` / `embed` / `pin` /
   `frontmatter`), its edge count, path-lex sorted then kind then key. `key` is
@@ -1883,11 +1899,11 @@ guarded put):**
   the links, one row per key. Then the teaching register: these records still
   reference this one and removing it would strand them dangling, so unlink or
   retarget each named edge, then resend.
-- **Check and unlink are one critical section:** check, `if_file_rev` CAS and
-  unlink all run under the workspace write flock, so no cooperating writer
-  lands a link in a TOCTOU window. Editors that never take the flock (a
-  human's editor, raw `rm`) stay outside every write door's serialization — the
-  residual every door carries.
+- **Verification and unlink are one critical section:** referential verification,
+  `if_file_rev` CAS and unlink all run under the workspace write flock, so no
+  cooperating writer lands a link in a TOCTOU window. Editors that never take
+  the flock (a human's editor, raw `rm`) stay outside every write door's
+  serialization — the residual every door carries.
 - **No `force`, by ruling.** No `force` field; strict decode refuses a frame
   carrying one. Deletion is the one irreversible op, so the one door with no
   escape hatch — the forced-birth precedent applied to death. A stale rev →
@@ -1910,7 +1926,12 @@ guarded put):**
   `cas_mismatch{expected,actual}` (refresh — drifted from the read rev) ·
   `remove_refused{referrers}` (fix — inbound references exist) ·
   `fingerprint_mismatch{expected,actual}` (resync — stale world guard) ·
-  `file_not_found` (env) · `bad_path` (fix — escapes the workspace). The
+  `file_not_found` (env) · `bad_path` (fix — escapes the workspace) ·
+  `corpus_warming` (retry — §3.2 cold gate) · `workspace_busy` (retry —
+  contention or bounded resident drift retries exhausted) · `corpus_race`
+  (retry — corpus moved during warm) · `invalid_utf8{path,message}` (env —
+  non-UTF-8 target or domain config) · `io_error{cause}` (env — retained-member
+  or filesystem I/O fault). The
   armed-plane gate runs over the death's before-state (`ChangeOp::Remove`) as
   at every door; the index-integrity floor (the armed index and once-armed
   marker refuse removal) is unchanged and predates this door.
@@ -2018,9 +2039,35 @@ containment law):**
 **Frontmatter-properties plane on the composed `read`:**
 
 - The composed-read reply gains a `props` plane: the document's top-level
-  frontmatter key facts, at the same engine snapshot as the rest of the body —
+  frontmatter key facts, at the same document read as the rest of the body —
   one row per key, document order, first occurrence wins (the model's flat
   parse is the keys authority; the v2 toc `keys` echo serves the same order).
+
+**Named-document read freshness and fingerprint law (`read`, `toc`, `cat`, `extract`):**
+
+- `file_rev`, `node_rev`, `sec_rev`, `prop_rev`, and section `fp1.…` tokens
+  always describe the exact bytes served in the reply, whether the record was
+  served from the resident generation or parsed directly from disk.
+- The header `fingerprint` (`root` in v2) on `read` and `toc` is the
+  workspace chain's current head, sampled **before** the file's bytes are read
+  (from the workspace memo or its lock-free mirror, falling back to the
+  resident generation's fold). Sampling the head before reading the bytes
+  forbids serving an older body under a newer root, so a world-guarded
+  `splice` carrying that token can never overwrite a concurrent write.
+- After a write-door commit (`splice`, `create`, `remove`), the chain head
+  already reflects the commit, so `fingerprint` equals `fingerprint_after` and
+  a subsequent world-guarded `splice` commits. After an outside edit on disk
+  that the daemon has not yet absorbed into its memo, the chain head may
+  predate the served bytes: node-level guards (`if_node_rev`) and file-scoped
+  guards (`scope` + `fingerprint {scope}`) match the served bytes, while a
+  world-level `if_fingerprint` may refuse `fingerprint_mismatch` once the
+  daemon absorbs the outside edit (cured by re-reading).
+- Claim-link decorations on `read` evaluate the served document's own
+  `meridian-lock` pins (including self-pins and newly created hash-domain
+  pages) against live target bytes on disk, falling through to the full
+  currency pass only when `meridian/domain.md` changed, legacy
+  `mdfs_config.yaml` is present, the workspace is cold/vanished, or an ambient
+  pin target is unresolved, removed, non-UTF-8, symlinked, or changed aliases.
 - Row shape `{key, value, span, prop_rev}`:
   - `key` — the top-level key, the string the §2.1 `fm_key` form addresses;
     the read→set loop closes off this row.
@@ -3205,11 +3252,12 @@ here mint Deltas like every other daemon-side write:
   apply with nothing written); `root_after` is that head with the page's and
   receipt's own leaves replaced (`DomainCache::chain_root`). A
   receipt outside the hash domain leaves the overlay unchanged.
-- A committed batch that advances the fingerprint mints one Delta (§7.1), the
+- A committed batch that advances the fingerprint or moves the domain scope
+  (§ A.9) mints one Delta (§7.1), the
   content page and the receipt file as two entries of one frame's `files`. A
   batch that commits only its receipt — both of a bash task's batches, and any
   run that applies no `md.*` effect — writes only the run ledger, which lies
-  outside the hash domain (§6.1): no fingerprint advance, so no Delta.
+  outside the hash domain (§6.1): neither moves, so no Delta.
 - Identity is §9's: a supplied `actor` threads verbatim; absent, the frame
   carries the plane's own `run:<task>` self-label, so `actor`-absent still
   means exactly "edited outside the face". `now` is the caller's or absent,
@@ -3285,8 +3333,8 @@ the file now in effect; on a removal, the departed one). Under a `rescope`:
   engine's own leaf set without a disk probe, except those the commit also wrote:
   these have their row; `attested` is 0, because a commit
   does not read what its rules admit. The next actor-absent frames count those
-  files in their own `rescope`, `cause` the config in effect, until a full
-  observation has told them all. A path the replaced rules already admitted is
+  files in their own `rescope`, `cause` as above, until the
+  detector has told them all from a full observation (merkle-spec § 6.7). A path the replaced rules already admitted is
   a birth and keeps its row.
 - disposition is `resync` (§8): re-derive what you watch, then continue from
   the cursor. Replay ≡ live holds — the ring stores the collapsed frame,
@@ -3412,7 +3460,11 @@ one borrow; per-row `rev` and `revs_read` carry falsifiability.
   spill-bounded, nothing locked or disabled.
 - **Caps**: workspace-bound; v3-only at dispatch, cap `sql` at op grain; v2 →
   `unknown_op`, frozen caps byte-identical.
-- **Committed snapshot**. Ordinary `mrd sql` sends `snapshot:true` when advertised.
+- **Committed snapshot**. Plain `mrd sql` and `mrd sql --fresh` omit the
+  snapshot field and require entry currency. Only `mrd sql --snapshot` sends
+  `snapshot:true`, and only when the daemon advertises `sql.snapshot`.
+  Without that cap the CLI uses the entry path. The CLI rejects combining
+  `--fresh` and `--snapshot`.
   This permits the daemon to skip warming and appending when another caller
   is rebuilding the workspace or holds its store. The read takes the latest
   committed positive generation and its fingerprint together from `hist.pin`
@@ -3421,8 +3473,8 @@ one borrow; per-row `rev` and `revs_read` carry falsifiability.
   so changes to mounts and the base plane can lag even when fingerprints agree.
   A first caller builds an empty projection inline. A competing snapshot caller
   with no committed generation gets retryable `workspace_busy`.
-  `--fresh`, requests omitting the field or sending false, and middleware
-  reads require entry currency. Middleware overlays its own pending changes.
+  Requests omitting the field or sending false and all middleware reads
+  require entry currency. Middleware overlays its own pending changes.
 - **Entry path**: warm engine snapshot (the mounted roots its
   wikilinks name: their resident engines, § A.10) → the `.base` walk, reused
   while the event feed vouches that the base plane did not move
@@ -3732,16 +3784,31 @@ second copy of a corpus the daemon already holds. Workspace-bound, as § A.10
   a pinned target landing in the same timestamp quantum as the daemon's last
   observation turns its row red on the next `pins` call, on either arm.
 - **The CLI rides this door.** `mrd status` (its lock planes) and `mrd check`
-  — every reading but the two below, `--commit-gate` included — dial the
-  resident daemon and follow the § A.10 ladder: the in-process build serves a workspace no daemon serves
-  and is voiced on stderr; a daemon that accepted the connection is waited on
-  or refuses, and no corpus is built beside it. Two readings stay in-process,
-  because the resident corpus cannot answer them: a staged interval whose
-  index bytes diverge from the worktree (the daemon holds worktree bytes), and
-  a `check` in which an armed query fires. Both are decided before any corpus
-  is read: the first from git, the second from the armed artifact and its
-  pages. `mrd status` reads the rows of the holders the hash domain carries;
-  `mrd check` colours every row and asks git about those same holders' blobs.
+  — every reading but the ones below, `--commit-gate` and armed query checks
+  included — dial the resident daemon and follow the § A.10 ladder: the
+  in-process build serves a workspace no daemon serves and is voiced on stderr;
+  a daemon that accepted the connection is waited on or refuses, and no corpus
+  is built beside it. Before attaching a workspace, `mrd check` queries the
+  daemon's registered workspace list (`list`) and rides the daemon only when
+  the daemon already holds that workspace; an unregistered workspace (such as
+  a throwaway git worktree) stays in-process so a one-shot check never
+  registers a second corpus, watcher, or SQL store in the shared daemon. When
+  armed queries fire on a held workspace, `mrd check` runs them through the
+  resident daemon's § A.11 `sql` door on its default entry-current lane
+  (refusing any non-entry-current state word, a missing `_meridian_view.base_fold`
+  witness, or an explicit `base_complete: false` reading) when the daemon
+  advertises `sql`. Path-scoped `mrd check [--staged] [--commit-gate] -- PATH…`
+  assesses the named paths' pins in bounded scope without requesting the whole
+  corpus's pin plane, and rides the § A.11 `sql` door for any firing armed
+  queries when the daemon already holds the workspace. Readings that stay
+  in-process: an unscoped staged interval whose index bytes diverge from the
+  worktree (the daemon holds worktree bytes), any check on a workspace not
+  already held by the running daemon, and any check when no daemon serves (or
+  whose daemon lacks the `sql` cap when armed queries fire). Both are decided
+  before any corpus is read: the first from git, the second from the armed
+  artifact and its pages. `mrd status` reads the rows of the holders the hash
+  domain carries; `mrd check` colours every row and asks git about those same
+  holders' blobs.
 
 ```json
 {"id":14,"op":"pins"}

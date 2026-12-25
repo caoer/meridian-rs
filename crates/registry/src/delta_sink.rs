@@ -69,12 +69,12 @@ impl<'a> RingSink<'a> {
 /// `root_after` from the commit's own overlay, the write doors' own
 /// ([`wire_serve::write::overlay_written`]): the page's committed bytes and
 /// the receipt's, a domain config first with the rules it states. No walk, no
-/// stat, no corpus read.
+/// stat, no corpus read. With it, whether the commit moved the domain scope.
 fn overlaid_root(
     cache: &Arc<Mutex<fs::DomainCache>>,
     facts: &CommitFacts<'_>,
     receipt_after: Option<&model::Document>,
-) -> Result<Root, String> {
+) -> Result<(Root, bool), String> {
     let mut written = vec![(facts.page, facts.after.raw.as_str())];
     if let (Some(rp), Some(doc)) = (facts.receipt_path, receipt_after) {
         written.push((rp, doc.raw.as_str()));
@@ -82,7 +82,7 @@ fn overlaid_root(
     wire_serve::write::overlay_written(cache, &written).map_err(|e| format!("{e:?}"))?;
     let mut memo = cache.lock().unwrap_or_else(PoisonError::into_inner);
     let root = memo.chain_root().map_err(|e| e.to_string())?;
-    Ok(Root(root.0))
+    Ok((Root(root.0), memo.overlay_rescope().is_some()))
 }
 
 impl DeltaSink for RingSink<'_> {
@@ -109,7 +109,7 @@ impl DeltaSink for RingSink<'_> {
             },
             None => None,
         };
-        let root_after = match overlaid_root(cache, facts, receipt_after.as_ref()) {
+        let (root_after, rescoped) = match overlaid_root(cache, facts, receipt_after.as_ref()) {
             Ok(r) => r,
             Err(e) => {
                 timing::say!("registry: run delta mint (commit overlay): {e}");
@@ -117,8 +117,10 @@ impl DeltaSink for RingSink<'_> {
             }
         };
         let root_before = Root(facts.root_before.0.clone());
-        if root_before == root_after {
-            return; // no root advance, no Delta (§7.1)
+        // No root advance, no Delta (§7.1), unless the rules moved and no leaf
+        // with them: the frame tells that (§ A.9).
+        if root_before == root_after && !rescoped {
+            return;
         }
         let files = wire_serve::write::commit_delta_files(
             facts.page,

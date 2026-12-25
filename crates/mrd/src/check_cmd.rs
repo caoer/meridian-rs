@@ -107,38 +107,95 @@ pub(crate) fn dispatch(args: &[String]) -> Result<(), Fail> {
     // another unrelated check holds the slot, and die with the caller or
     // wall-clock bound.
     let _slot = crate::check_guard::acquire_slot(parsed.format, &canonical)?;
+    let scoped_paths = is_scoped_paths(&paths);
     let scoped_gate = is_scoped_gate(parsed.commit_gate, &paths);
+    let bound = crate::check_guard::wall_clock_bound(scoped_gate);
+    let _watchdog = crate::check_guard::Watchdog::arm(bound);
 
-    let (_watchdog, scoped_built) = if scoped_gate {
-        let bound = crate::check_guard::wall_clock_bound(true);
-        let scoped_wd = crate::check_guard::Watchdog::arm(bound);
-        match assess_scoped(&root, &domain, &paths)? {
-            ScopedOutcome::Built(built) => (scoped_wd, Some(*built)),
+    // Prepare the armed plane from disk once (only when not `--commit-gate`).
+    let prepared_armed = (!parsed.commit_gate).then(|| crate::check_armed::prepare(&root));
+
+    let scoped_built = if scoped_paths {
+        match assess_scoped(&root, &domain, &paths, parsed.staged)? {
+            ScopedOutcome::Built(built) => Some(*built),
             ScopedOutcome::Fallback(reason) => {
-                // Keep the scoped wall-clock bound armed across the fallback
-                // so a single-card `--commit-gate -- PATH…` never falls back
-                // into an unbounded whole-corpus build. Callers that want no
-                // bound can pass `MRD_CHECK_TIMEOUT_SECS=0`.
-                let bound_note = match bound {
-                    Some(d) => format!("keeping {}s wall-clock bound", d.as_secs()),
-                    None => "wall-clock bound disabled (MRD_CHECK_TIMEOUT_SECS=0)".to_owned(),
-                };
-                eprintln!(
-                    "mrd check: scoped commit-gate fell back to full lane ({reason}); \
-                     {bound_note} (override with MRD_CHECK_TIMEOUT_SECS)"
-                );
-                (scoped_wd, None)
+                if parsed.commit_gate {
+                    // Keep the scoped wall-clock bound armed across the fallback
+                    // so a single-card `--commit-gate -- PATH…` never falls back
+                    // into an unbounded whole-corpus build. Callers that want no
+                    // bound can pass `MRD_CHECK_TIMEOUT_SECS=0`.
+                    let bound_note = match bound {
+                        Some(d) => format!("keeping {}s wall-clock bound", d.as_secs()),
+                        None => "wall-clock bound disabled (MRD_CHECK_TIMEOUT_SECS=0)".to_owned(),
+                    };
+                    eprintln!(
+                        "mrd check: scoped commit-gate fell back to full lane ({reason}); \
+                         {bound_note} (override with MRD_CHECK_TIMEOUT_SECS)"
+                    );
+                }
+                None
             }
         }
     } else {
-        (
-            crate::check_guard::Watchdog::arm(crate::check_guard::wall_clock_bound(false)),
-            None,
-        )
+        None
     };
 
-    let (interval, mut worktree, staged, armed) = if let Some(built) = scoped_built {
-        (built.interval, built.worktree, built.staged, None)
+    let (interval, mut worktree, staged, armed) = if let Some(pin_built) = scoped_built {
+        match prepared_armed {
+            None => (
+                pin_built.interval,
+                pin_built.worktree,
+                pin_built.staged,
+                None,
+            ),
+            Some(crate::check_armed::Prepared::Settled(armed)) => (
+                pin_built.interval,
+                pin_built.worktree,
+                pin_built.staged,
+                Some(armed),
+            ),
+            Some(crate::check_armed::Prepared::NeedsQueries(pending)) => {
+                match pending.eval_via_daemon(&canonical, parsed.format)? {
+                    crate::check_armed::DaemonEval::Served(armed) => (
+                        pin_built.interval,
+                        pin_built.worktree,
+                        pin_built.staged,
+                        Some(armed),
+                    ),
+                    crate::check_armed::DaemonEval::NotHeld(pending) => {
+                        let probe = if parsed.staged {
+                            probe_staged(&root, &domain)
+                        } else {
+                            StagedProbe::Settled(Interval::NotAsked)
+                        };
+                        let built = assess_in_process(
+                            &root,
+                            &domain,
+                            probe,
+                            &paths,
+                            Some(crate::check_armed::Prepared::NeedsQueries(pending)),
+                        )?;
+                        (built.interval, built.worktree, built.staged, built.armed)
+                    }
+                    crate::check_armed::DaemonEval::Unavailable(pending) => {
+                        crate::engine::voice_degrade(&crate::engine::EngineSource::Ephemeral);
+                        let probe = if parsed.staged {
+                            probe_staged(&root, &domain)
+                        } else {
+                            StagedProbe::Settled(Interval::NotAsked)
+                        };
+                        let built = assess_in_process(
+                            &root,
+                            &domain,
+                            probe,
+                            &paths,
+                            Some(crate::check_armed::Prepared::NeedsQueries(pending)),
+                        )?;
+                        (built.interval, built.worktree, built.staged, built.armed)
+                    }
+                }
+            }
+        }
     } else {
         // The second interval, only when asked for: absent divergence the two intervals
         // coincide and one pass answers both.
@@ -147,41 +204,107 @@ pub(crate) fn dispatch(args: &[String]) -> Result<(), Fail> {
         } else {
             StagedProbe::Settled(Interval::NotAsked)
         };
-        // The armed plane — red rows and armed queries. The commit gate stays the pin
-        // plane alone, so it runs no query.
-        let settled_armed = if parsed.commit_gate {
-            Some(None)
-        } else {
-            crate::check_armed::settled_without_corpus(&root).map(Some)
-        };
 
-        // Two readings need this process to hold the corpus: a staged interval whose
-        // index bytes diverge from the worktree, and an armed query. Every other check
-        // takes its pin rows from the resident daemon (`wire-contract.md` § A.13).
-        let served = match (&probe, &settled_armed) {
-            (StagedProbe::Settled(_), Some(_)) => {
-                let served = crate::pins_lane::from_daemon(&canonical, parsed.format)?;
-                if served.is_none() {
-                    crate::engine::voice_degrade(&crate::engine::EngineSource::Ephemeral);
+        // Whenever the staged interval does not diverge from the worktree, ask the
+        // resident daemon ONLY when it already holds this workspace (`list`), for the
+        // pin plane (§ A.13) and — when armed queries fire — for the armed queries on
+        // the default entry-current `sql` door (§ A.11).
+        match (probe, prepared_armed) {
+            (StagedProbe::Settled(interval), None) => {
+                match crate::pins_lane::DaemonSession::connect_if_held(&canonical, &[])? {
+                    crate::pins_lane::HeldDaemon::Held(mut session) => {
+                        let plane = session.pins(&canonical, parsed.format)?;
+                        crate::voice_excluded_note(&plane.excluded);
+                        let worktree = assess_rows(
+                            &root,
+                            &domain,
+                            &plane.rows,
+                            &mounted_stores(&plane.rows),
+                            &paths,
+                        )?;
+                        (interval, worktree, None, None)
+                    }
+                    held @ (crate::pins_lane::HeldDaemon::NotHeld
+                    | crate::pins_lane::HeldDaemon::Unavailable) => {
+                        if matches!(held, crate::pins_lane::HeldDaemon::Unavailable) {
+                            crate::engine::voice_degrade(&crate::engine::EngineSource::Ephemeral);
+                        }
+                        let built = assess_in_process(
+                            &root,
+                            &domain,
+                            StagedProbe::Settled(interval),
+                            &paths,
+                            None,
+                        )?;
+                        (built.interval, built.worktree, built.staged, built.armed)
+                    }
                 }
-                served
             }
-            _ => None,
-        };
-        match (served, probe, settled_armed) {
-            (Some(plane), StagedProbe::Settled(interval), Some(armed)) => {
-                crate::voice_excluded_note(&plane.excluded);
-                let worktree = assess_rows(
-                    &root,
-                    &domain,
-                    &plane.rows,
-                    &mounted_stores(&plane.rows),
-                    &paths,
-                )?;
-                (interval, worktree, None, armed)
-            }
-            (_, probe, _) => {
-                let built = assess_in_process(&root, &domain, probe, &paths, parsed.commit_gate)?;
+            (
+                StagedProbe::Settled(interval),
+                Some(crate::check_armed::Prepared::Settled(armed)),
+            ) => match crate::pins_lane::DaemonSession::connect_if_held(&canonical, &[])? {
+                crate::pins_lane::HeldDaemon::Held(mut session) => {
+                    let plane = session.pins(&canonical, parsed.format)?;
+                    crate::voice_excluded_note(&plane.excluded);
+                    let worktree = assess_rows(
+                        &root,
+                        &domain,
+                        &plane.rows,
+                        &mounted_stores(&plane.rows),
+                        &paths,
+                    )?;
+                    (interval, worktree, None, Some(armed))
+                }
+                held @ (crate::pins_lane::HeldDaemon::NotHeld
+                | crate::pins_lane::HeldDaemon::Unavailable) => {
+                    if matches!(held, crate::pins_lane::HeldDaemon::Unavailable) {
+                        crate::engine::voice_degrade(&crate::engine::EngineSource::Ephemeral);
+                    }
+                    let built = assess_in_process(
+                        &root,
+                        &domain,
+                        StagedProbe::Settled(interval),
+                        &paths,
+                        Some(crate::check_armed::Prepared::Settled(armed)),
+                    )?;
+                    (built.interval, built.worktree, built.staged, built.armed)
+                }
+            },
+            (
+                StagedProbe::Settled(interval),
+                Some(crate::check_armed::Prepared::NeedsQueries(pending)),
+            ) => match crate::pins_lane::DaemonSession::connect_if_held(&canonical, &["sql"])? {
+                crate::pins_lane::HeldDaemon::Held(mut session) => {
+                    let plane = session.pins(&canonical, parsed.format)?;
+                    let armed = pending.eval_via_session(session, &canonical, parsed.format)?;
+                    crate::voice_excluded_note(&plane.excluded);
+                    let worktree = assess_rows(
+                        &root,
+                        &domain,
+                        &plane.rows,
+                        &mounted_stores(&plane.rows),
+                        &paths,
+                    )?;
+                    (interval, worktree, None, Some(armed))
+                }
+                held @ (crate::pins_lane::HeldDaemon::NotHeld
+                | crate::pins_lane::HeldDaemon::Unavailable) => {
+                    if matches!(held, crate::pins_lane::HeldDaemon::Unavailable) {
+                        crate::engine::voice_degrade(&crate::engine::EngineSource::Ephemeral);
+                    }
+                    let built = assess_in_process(
+                        &root,
+                        &domain,
+                        StagedProbe::Settled(interval),
+                        &paths,
+                        Some(crate::check_armed::Prepared::NeedsQueries(pending)),
+                    )?;
+                    (built.interval, built.worktree, built.staged, built.armed)
+                }
+            },
+            (probe, prepared_armed) => {
+                let built = assess_in_process(&root, &domain, probe, &paths, prepared_armed)?;
                 (built.interval, built.worktree, built.staged, built.armed)
             }
         }
@@ -241,10 +364,16 @@ pub(crate) fn dispatch(args: &[String]) -> Result<(), Fail> {
     worst_of_exit(&worktree.report, staged.as_ref(), &armed_findings)
 }
 
+/// Whether this invocation names bounded non-root workspace paths (`-- PATH…`)
+/// so the pin plane can be assessed without walking the whole corpus.
+fn is_scoped_paths(paths: &[String]) -> bool {
+    !paths.is_empty() && !paths.iter().any(String::is_empty)
+}
+
 /// Whether this invocation qualifies for the bounded path-scoped `--commit-gate`
-/// fast path (non-empty `paths`, none naming the workspace root `""`).
+/// wall-clock bound (non-empty `paths`, none naming the workspace root `""`).
 fn is_scoped_gate(commit_gate: bool, paths: &[String]) -> bool {
-    commit_gate && !paths.is_empty() && !paths.iter().any(String::is_empty)
+    commit_gate && is_scoped_paths(paths)
 }
 
 /// The `-- PATH…` operands as workspace-relative paths. Absolute or relative to
@@ -763,15 +892,18 @@ enum ScopedOutcome {
     Fallback(String),
 }
 
-/// Bounded path-scoped `--commit-gate -- PATH…`: reads only the markdown
-/// holders under `paths` and the direct targets their `meridian-lock` blocks
-/// pin (ambient and bound mounted roots), without scanning or parsing the whole
-/// corpus or entering the `.build` gate.
+/// Bounded path-scoped pin assessment (`-- PATH…`, with or without
+/// `--staged`/`--commit-gate`): reads only the markdown holders under `paths`
+/// and the direct targets their `meridian-lock` blocks pin (ambient and bound
+/// mounted roots), without scanning or parsing the whole corpus or entering
+/// the `.build` gate. Only queries git for staged divergence when `staged` is
+/// true.
 #[allow(clippy::too_many_lines)] // linear staged+worktree assembly over bounded paths
 fn assess_scoped(
     root: &fs::WorkspaceRoot,
     domain: &fs::domain::Domain,
     paths: &[String],
+    staged: bool,
 ) -> Result<ScopedOutcome, Fail> {
     const MAX_SCOPED_HOLDERS: usize = 64;
     const MAX_INDEX_MATCHES_PER_TARGET: usize = 16;
@@ -779,7 +911,7 @@ fn assess_scoped(
     let scoped_phase = timing::phase("check.scoped");
     let mut worktree_holder_paths = BTreeSet::new();
     for rel in paths {
-        collect_md_under(&root.0, rel, &mut worktree_holder_paths);
+        collect_md_under(&root.0, rel, &mut worktree_holder_paths)?;
         if worktree_holder_paths.len() > MAX_SCOPED_HOLDERS {
             scoped_phase.stop();
             return Ok(ScopedOutcome::Fallback(format!(
@@ -791,14 +923,16 @@ fn assess_scoped(
     let repo = git::Repo::at(&root.0);
     let mut div_map: BTreeMap<String, Option<Vec<u8>>> = BTreeMap::new();
     let mut git_status: Option<Interval> = None;
-    match repo.staged_divergence_paths(paths) {
-        Ok(entries) => {
-            for (rel, bytes) in entries {
-                div_map.insert(rel, bytes);
+    if staged {
+        match repo.staged_divergence_paths(paths) {
+            Ok(entries) => {
+                for (rel, bytes) in entries {
+                    div_map.insert(rel, bytes);
+                }
             }
+            Err(git::GitFail::NotARepo { .. }) => git_status = Some(Interval::NoRepository),
+            Err(other) => git_status = Some(Interval::CannotAsk(other.to_string())),
         }
-        Err(git::GitFail::NotARepo { .. }) => git_status = Some(Interval::NoRepository),
-        Err(other) => git_status = Some(Interval::CannotAsk(other.to_string())),
     }
 
     let mut unserved: BTreeMap<String, String> = BTreeMap::new();
@@ -806,8 +940,13 @@ fn assess_scoped(
     let mut excluded_holders = model::Docs::new();
     let mut declined_holders: Vec<String> = Vec::new();
     for rel in &worktree_holder_paths {
-        let Ok(bytes) = std::fs::read(root.0.join(rel)) else {
-            continue;
+        let bytes = match std::fs::read(root.0.join(rel)) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                scoped_phase.stop();
+                return Err(Fail::tool(format!("cannot read `{rel}`: {e}")));
+            }
         };
         if domain.contains(Path::new(rel)) {
             parse_scoped_doc(rel, bytes, &mut worktree_in_domain, &mut unserved);
@@ -822,25 +961,31 @@ fn assess_scoped(
         }
     }
 
-    let mut staged_in_domain: model::Docs = worktree_in_domain.clone();
-    for (rel, opt_bytes) in &div_map {
-        if !is_md_path(rel) || !domain.contains(Path::new(rel)) {
-            continue;
-        }
-        match opt_bytes {
-            Some(bytes) => {
-                parse_scoped_doc(rel, bytes.clone(), &mut staged_in_domain, &mut unserved);
+    let mut staged_in_domain: model::Docs = if staged {
+        worktree_in_domain.clone()
+    } else {
+        model::Docs::new()
+    };
+    if staged {
+        for (rel, opt_bytes) in &div_map {
+            if !is_md_path(rel) || !domain.contains(Path::new(rel)) {
+                continue;
             }
-            None => {
-                staged_in_domain.remove(rel);
+            match opt_bytes {
+                Some(bytes) => {
+                    parse_scoped_doc(rel, bytes.clone(), &mut staged_in_domain, &mut unserved);
+                }
+                None => {
+                    staged_in_domain.remove(rel);
+                }
             }
         }
-    }
-    if staged_in_domain.len() > MAX_SCOPED_HOLDERS {
-        scoped_phase.stop();
-        return Ok(ScopedOutcome::Fallback(format!(
-            "more than {MAX_SCOPED_HOLDERS} staged holders under PATH"
-        )));
+        if staged_in_domain.len() > MAX_SCOPED_HOLDERS {
+            scoped_phase.stop();
+            return Ok(ScopedOutcome::Fallback(format!(
+                "more than {MAX_SCOPED_HOLDERS} staged holders under PATH"
+            )));
+        }
     }
 
     let (mount_set, bound_roots) = bind_mount_table_headers();
@@ -874,7 +1019,7 @@ fn assess_scoped(
         }
     }
 
-    if git_status.is_none() && !ambient_targets.is_empty() {
+    if staged && git_status.is_none() && !ambient_targets.is_empty() {
         let target_list: Vec<String> = ambient_targets.iter().cloned().collect();
         match repo.staged_divergence_paths(&target_list) {
             Ok(entries) => {
@@ -918,7 +1063,7 @@ fn assess_scoped(
         }
     }
     if !missing_ambient.is_empty() {
-        if git_status.is_some() {
+        if staged && git_status.is_some() {
             scoped_phase.stop();
             return Ok(ScopedOutcome::Fallback(format!(
                 "unresolved target `{}` without git index",
@@ -963,7 +1108,7 @@ fn assess_scoped(
     }
     if !extra_ambient.is_empty() {
         let extra_list: Vec<String> = extra_ambient.iter().cloned().collect();
-        if git_status.is_none() {
+        if staged && git_status.is_none() {
             match repo.staged_divergence_paths(&extra_list) {
                 Ok(entries) => {
                     for (rel, bytes) in entries {
@@ -1045,13 +1190,17 @@ fn assess_scoped(
         .filter(|rel| domain.contains(Path::new(rel)))
         .cloned()
         .collect();
-    let interval = match git_status {
-        Some(settled) => settled,
-        None if diverged_paths.is_empty() => Interval::Coincides,
-        None => Interval::Diverges(StagedBytes {
-            paths: diverged_paths.clone(),
-            files: fs::DomainFiles::default(),
-        }),
+    let interval = if staged {
+        match git_status {
+            Some(settled) => settled,
+            None if diverged_paths.is_empty() => Interval::Coincides,
+            None => Interval::Diverges(StagedBytes {
+                paths: diverged_paths.clone(),
+                files: fs::DomainFiles::default(),
+            }),
+        }
+    } else {
+        Interval::NotAsked
     };
 
     let mut worktree_docs = worktree_in_domain.clone();
@@ -1060,10 +1209,15 @@ fn assess_scoped(
             continue;
         }
         let full = root.0.join(rel);
-        if full.is_file()
-            && let Ok(bytes) = std::fs::read(&full)
-        {
-            parse_scoped_doc(rel, bytes, &mut worktree_docs, &mut unserved);
+        if full.is_file() {
+            match std::fs::read(&full) {
+                Ok(bytes) => parse_scoped_doc(rel, bytes, &mut worktree_docs, &mut unserved),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    scoped_phase.stop();
+                    return Err(Fail::tool(format!("cannot read `{rel}`: {e}")));
+                }
+            }
         }
     }
     crate::voice_excluded_note(&declined_holders);
@@ -1110,10 +1264,15 @@ fn assess_scoped(
                 continue;
             }
             let full = mount_root.join(rel);
-            if full.is_file()
-                && let Ok(bytes) = std::fs::read(&full)
-            {
-                parse_scoped_doc(rel, bytes, &mut docs, &mut mount_unserved);
+            if full.is_file() {
+                match std::fs::read(&full) {
+                    Ok(bytes) => parse_scoped_doc(rel, bytes, &mut docs, &mut mount_unserved),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        scoped_phase.stop();
+                        return Err(Fail::tool(format!("cannot read `{name}:{rel}`: {e}")));
+                    }
+                }
             }
         }
         crate::voice_unserved(&mount_unserved);
@@ -1192,32 +1351,38 @@ fn matches_icase_tail(candidate: &str, rel: &str) -> bool {
         && candidate[split..].eq_ignore_ascii_case(rel)
 }
 
-fn collect_md_under(root: &Path, rel: &str, out: &mut BTreeSet<String>) {
+fn collect_md_under(root: &Path, rel: &str, out: &mut BTreeSet<String>) -> Result<(), Fail> {
     let full = root.join(rel);
-    let Ok(meta) = std::fs::symlink_metadata(&full) else {
-        return;
+    let meta = match std::fs::symlink_metadata(&full) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(Fail::tool(format!("cannot inspect `{rel}`: {e}")));
+        }
     };
     if meta.file_type().is_symlink() {
-        return;
+        return Ok(());
     }
     if meta.is_file() {
         if is_md_path(rel) {
             out.insert(rel.to_owned());
         }
-        return;
+        return Ok(());
     }
     if !meta.is_dir() {
-        return;
+        return Ok(());
     }
     let mut stack = vec![full];
     while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
+        let entries = std::fs::read_dir(&dir)
+            .map_err(|e| Fail::tool(format!("cannot read directory {}: {e}", dir.display())))?;
+        for entry in entries {
+            let entry = entry
+                .map_err(|e| Fail::tool(format!("cannot read directory {}: {e}", dir.display())))?;
+            let path = entry.path();
+            let ft = entry
+                .file_type()
+                .map_err(|e| Fail::tool(format!("cannot inspect {}: {e}", path.display())))?;
             if ft.is_symlink() {
                 continue;
             }
@@ -1225,12 +1390,7 @@ fn collect_md_under(root: &Path, rel: &str, out: &mut BTreeSet<String>) {
             if name == ".git" {
                 continue;
             }
-            let path = entry.path();
             if ft.is_dir() {
-                // Skip nested git checkouts / submodules under a directory PATH.
-                if path.join(".git").exists() {
-                    continue;
-                }
                 stack.push(path);
             } else if ft.is_file()
                 && let Ok(stripped) = path.strip_prefix(root)
@@ -1241,6 +1401,7 @@ fn collect_md_under(root: &Path, rel: &str, out: &mut BTreeSet<String>) {
             }
         }
     }
+    Ok(())
 }
 
 fn parse_scoped_doc(
@@ -1305,7 +1466,7 @@ fn assess_in_process(
     domain: &fs::domain::Domain,
     probe: StagedProbe,
     paths: &[String],
-    commit_gate: bool,
+    prepared_armed: Option<crate::check_armed::Prepared>,
 ) -> Result<Built, Fail> {
     crate::build_gate::enter();
     // The same walk lists the markdown the domain does NOT carry: the note
@@ -1374,8 +1535,12 @@ fn assess_in_process(
         _ => None,
     };
     // The armed plane over the worktree snapshot.
-    let armed = (!commit_gate)
-        .then(|| crate::check_armed::assess(root, &worktree_docs, domain, &worktree_fold.0));
+    let armed = prepared_armed.map(|prepared| match prepared {
+        crate::check_armed::Prepared::Settled(plane) => plane,
+        crate::check_armed::Prepared::NeedsQueries(pending) => {
+            pending.eval_in_process(root, &worktree_docs, domain, &worktree_fold.0)
+        }
+    });
     Ok(Built {
         interval,
         worktree,

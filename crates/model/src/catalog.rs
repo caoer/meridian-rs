@@ -207,6 +207,122 @@ pub fn link_roots(doc: &Document) -> BTreeSet<MountName> {
     roots
 }
 
+/// Inline 128-bit Bloom filter over a document's ambient referrer keys (body
+/// wikilinks/embeds, keyed frontmatter wikilinks, and — when populated through
+/// `query::ambient_referrer_bloom` — ambient `meridian-lock` pin targets). Zero
+/// heap allocations; 0% false negatives against
+/// [`crate::CorpusIndex::resolve_linkpath`], used by the `remove` door to prune
+/// non-referring slots without hydrating cold bodies.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LinkBloom(u128);
+
+impl LinkBloom {
+    /// Three-bit probe mask for one normalized stage-1 key (lowercased stem or
+    /// alias).
+    #[must_use]
+    pub fn mask_for_key(key: &str) -> u128 {
+        // FNV-1a 64-bit mixed through splitmix64 to derive three independent
+        // 7-bit positions across 128 bits.
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in key.as_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        let mix = |mut x: u64| -> u32 {
+            x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            u32::try_from((x ^ (x >> 31)) & 0x7f).unwrap_or(0)
+        };
+        let b1 = mix(h);
+        let b2 = mix(h.wrapping_add(0x9e37_79b9_7f4a_7c15));
+        let b3 = mix(h.wrapping_add(0x3c6e_f372_fe94_f82a));
+        (1u128 << b1) | (1u128 << b2) | (1u128 << b3)
+    }
+
+    /// Record one normalized stage-1 key in this filter.
+    pub fn insert_key(&mut self, key: &str) {
+        self.0 |= Self::mask_for_key(key);
+    }
+
+    /// Record one ambient linkpath target (skipping empty and rooted `root:`
+    /// spellings): inserts both the normalized full key (`link_key`) and, when
+    /// distinct, its trailing basename (`base`).
+    pub fn insert_linkpath(&mut self, target: &str) {
+        if target.is_empty() || addr::head_carries_root_separator(target) {
+            return;
+        }
+        let key = crate::link_key(target);
+        let base = key.rsplit('/').next().unwrap_or(key.as_str());
+        self.insert_key(&key);
+        if base != key {
+            self.insert_key(base);
+        }
+    }
+
+    /// Whether any probe mask in `masks` may be present in this filter.
+    #[must_use]
+    pub fn might_contain_any(self, masks: &[u128]) -> bool {
+        if self.0 == 0 {
+            return false;
+        }
+        for &m in masks {
+            if (self.0 & m) == m {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Deduplicated probe masks for a set of already-normalized stage-1 keys.
+    #[must_use]
+    pub fn masks_for_keys<'a>(keys: impl IntoIterator<Item = &'a str>) -> Vec<u128> {
+        let mut masks = Vec::new();
+        for key in keys {
+            let mask = Self::mask_for_key(key);
+            if !masks.contains(&mask) {
+                masks.push(mask);
+            }
+        }
+        masks
+    }
+}
+
+/// Whether workspace-relative `rel_path` matches a slash-bearing normalized
+/// link key `key` under [`CorpusIndex::candidates`]'s whole-segment qualified
+/// path rule (e.g., `area/page.md` or `sub/area/page.md` matches `area/page`).
+#[must_use]
+pub fn path_matches_qualified_key(rel_path: &str, key: &str) -> bool {
+    if !key.contains('/') {
+        return false;
+    }
+    let qualified = format!("{key}.md");
+    crate::matches_qualified_path(rel_path, &qualified)
+}
+
+/// Build the inline [`LinkBloom`] for one parsed document's link and
+/// frontmatter planes (body wikilinks/embeds and keyed frontmatter wikilinks).
+/// Callers needing full referrer coverage including `meridian-lock` pins use
+/// `query::ambient_referrer_bloom`.
+#[must_use]
+pub fn ambient_link_bloom(doc: &Document) -> LinkBloom {
+    fn collect(node: &Node, bloom: &mut LinkBloom) {
+        if let NodeKind::Wikilink { target, .. } | NodeKind::Embed { target, .. } = &node.kind {
+            bloom.insert_linkpath(target);
+        }
+        for child in &node.children {
+            collect(child, bloom);
+        }
+    }
+    let mut bloom = LinkBloom::default();
+    collect(&doc.root, &mut bloom);
+    for link in crate::frontmatter_wikilinks(doc) {
+        if link.key.is_some() {
+            bloom.insert_linkpath(&link.target);
+        }
+    }
+    bloom
+}
+
 /// An eager corpus, borrowed or owned, with a lazily built name index. Merely
 /// testing the SQL pin does not walk/clone the corpus or build its index.
 #[derive(Debug)]
@@ -386,5 +502,42 @@ impl NameCorpus for RootedCatalog<'_> {
     }
     fn root_fingerprint(&self, root: &MountName) -> Option<&str> {
         self.mounted.get(root).and_then(|c| c.fingerprint())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn link_bloom_covers_bare_qualified_md_case_aliases_and_skips_rooted() {
+        let mut bloom = LinkBloom::default();
+        assert!(!bloom.might_contain_any(&[LinkBloom::mask_for_key("target")]));
+
+        bloom.insert_linkpath("Sub/Target.md");
+        bloom.insert_linkpath("area/page");
+        bloom.insert_linkpath("sessions:ignored/target");
+        bloom.insert_linkpath("");
+
+        // Qualified link matches both full key and basename; case/.md stripped.
+        assert!(bloom.might_contain_any(&LinkBloom::masks_for_keys(["sub/target"])));
+        assert!(bloom.might_contain_any(&LinkBloom::masks_for_keys(["target"])));
+        assert!(bloom.might_contain_any(&LinkBloom::masks_for_keys(["area/page"])));
+        assert!(bloom.might_contain_any(&LinkBloom::masks_for_keys(["page"])));
+
+        // Rooted-only link leaves bloom empty.
+        let mut rooted_only = LinkBloom::default();
+        rooted_only.insert_linkpath("sessions:foo/bar");
+        assert_eq!(rooted_only, LinkBloom::default());
+    }
+
+    #[test]
+    fn path_matches_qualified_key_enforces_whole_segment_suffix() {
+        assert!(path_matches_qualified_key("area/page.md", "area/page"));
+        assert!(path_matches_qualified_key("sub/area/page.md", "area/page"));
+        assert!(path_matches_qualified_key("Sub/Area/Page.MD", "area/page"));
+        assert!(!path_matches_qualified_key("xarea/page.md", "area/page"));
+        assert!(!path_matches_qualified_key("other/page.md", "area/page"));
+        assert!(!path_matches_qualified_key("page.md", "page"));
     }
 }

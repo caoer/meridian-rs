@@ -67,6 +67,36 @@ pub enum Request {
     Trim,
 }
 
+/// State of one workspace's kernel file watcher in the resident daemon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WatcherState {
+    /// Kernel file watcher is running and covering the workspace completely.
+    Running,
+    /// Kernel file watcher failed to start, has unwatched/incomplete
+    /// directories (e.g. post-start watch limit reached), or lost its root.
+    Degraded,
+}
+
+/// One workspace's kernel file watcher status, reported by the daemon on
+/// [`Response::Residency`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatcherStatus {
+    /// Canonical workspace path.
+    pub workspace: PathBuf,
+    /// Whether the watcher is running or degraded.
+    pub state: WatcherState,
+    /// Kernel watch descriptors currently held for this workspace (`Some(n)`
+    /// on Linux/Android inotify when a watcher instance is live; `None` off
+    /// inotify or when watcher start failed).
+    #[serde(default)]
+    pub watches: Option<usize>,
+    /// Why the watcher is degraded (`Some(cause)` when
+    /// [`WatcherState::Degraded`]; `None` when [`WatcherState::Running`]).
+    #[serde(default)]
+    pub cause: Option<String>,
+}
+
 /// Summary of what one [`Request::Trim`] reclaimed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrimReport {
@@ -123,6 +153,10 @@ pub enum Response {
         /// with no host, and from a daemon that predates them.
         #[serde(default)]
         sql_escalations: Option<crate::residency::SqlEscalations>,
+        /// Per-workspace kernel file watcher status (merkle-spec §6.4); `None`
+        /// from a daemon that predates it.
+        #[serde(default)]
+        watchers: Option<Vec<WatcherStatus>>,
     },
     /// Answer to [`Request::Trim`].
     Trimmed {

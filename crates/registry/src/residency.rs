@@ -330,9 +330,15 @@ pub struct SqlEscalations {
 }
 
 /// A daemon's residency answer (`Client::residency`): the controller's
-/// report when the daemon has a host, and the SQL appends' escalation
-/// counters when the daemon reports them, with a host or without one.
-pub type Reading = (Option<controller::Report>, Option<SqlEscalations>);
+/// report when the daemon has a host, the SQL appends' escalation counters
+/// when the daemon reports them, and per-workspace kernel file watcher status
+/// when the daemon reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reading {
+    pub report: Option<controller::Report>,
+    pub sql_escalations: Option<SqlEscalations>,
+    pub watchers: Option<Vec<crate::protocol::WatcherStatus>>,
+}
 
 /// Why an escalated append failed, and the limit it last ran under.
 #[derive(Debug)]

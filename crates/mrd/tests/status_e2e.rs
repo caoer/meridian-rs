@@ -895,7 +895,12 @@ fn status_residency_prints_a_running_daemons_controller_report() {
     assert!(so.contains("  residency: no daemon answers\n"), "{so}");
     assert_eq!(
         json(&sb),
-        serde_json::json!({"state": "no-daemon", "report": null, "sql_escalations": null})
+        serde_json::json!({
+            "state": "no-daemon",
+            "report": null,
+            "sql_escalations": null,
+            "watchers": null
+        })
     );
 
     fake_daemon(&sb, serde_json::Value::Null);
@@ -906,7 +911,12 @@ fn status_residency_prints_a_running_daemons_controller_report() {
     );
     assert_eq!(
         json(&sb),
-        serde_json::json!({"state": "no-host", "report": null, "sql_escalations": null})
+        serde_json::json!({
+            "state": "no-host",
+            "report": null,
+            "sql_escalations": null,
+            "watchers": null
+        })
     );
 
     fake_daemon(&sb, a_report());
@@ -1062,7 +1072,12 @@ fn status_residency_prints_the_sql_escalation_counters_without_a_host() {
     let doc: serde_json::Value = serde_json::from_str(&stdout(&out)).expect("status json");
     assert_eq!(
         doc["residency"],
-        serde_json::json!({"state": "no-host", "report": null, "sql_escalations": taken})
+        serde_json::json!({
+            "state": "no-host",
+            "report": null,
+            "sql_escalations": taken,
+            "watchers": null
+        })
     );
 }
 
@@ -1092,7 +1107,12 @@ fn status_residency_names_an_older_daemon_apart_from_no_daemon() {
     let doc: serde_json::Value = serde_json::from_str(&stdout(&out)).expect("status json");
     assert_eq!(
         doc["residency"],
-        serde_json::json!({"state": "older-daemon", "report": null, "sql_escalations": null})
+        serde_json::json!({
+            "state": "older-daemon",
+            "report": null,
+            "sql_escalations": null,
+            "watchers": null
+        })
     );
 }
 
@@ -1118,6 +1138,312 @@ fn status_residency_reads_no_other_refusal_as_an_older_daemon() {
     let doc: serde_json::Value = serde_json::from_str(&stdout(&out)).expect("status json");
     assert_eq!(
         doc["residency"],
-        serde_json::json!({"state": "no-daemon", "report": null, "sql_escalations": null})
+        serde_json::json!({
+            "state": "no-daemon",
+            "report": null,
+            "sql_escalations": null,
+            "watchers": null
+        })
+    );
+}
+
+/// A real resident daemon inside a [`registry::TestServer`] (server stops
+/// before its temporary tree drops) with matching sandbox `home` / `cache_home`
+/// so `mrd status --residency` talks to the real `RunningServer` end-to-end.
+struct DaemonSandbox {
+    daemon: registry::TestServer,
+    home: PathBuf,
+    cache_home: PathBuf,
+}
+
+impl DaemonSandbox {
+    fn start() -> Self {
+        let daemon = registry::TestServer::start(|root| {
+            let home = root.join("home");
+            let cache_home = root.join("xdg-cache");
+            std::fs::create_dir_all(&home).expect("home");
+            let mut cfg = registry::Config::for_cache_root(cache_home.join("meridian"));
+            cfg.socket_path = common::child_socket_path(&home, &cache_home);
+            cfg.build_sha = Some(env!("MRD_BUILD_SHA").to_owned());
+            cfg.drain_cold_builds = std::time::Duration::from_secs(30);
+            cfg
+        })
+        .expect("start real daemon");
+        let home = daemon.path().join("home");
+        let cache_home = daemon.path().join("xdg-cache");
+        Self {
+            daemon,
+            home,
+            cache_home,
+        }
+    }
+
+    fn workspace(&self, name: &str) -> PathBuf {
+        let ws = self.daemon.path().join(name);
+        std::fs::create_dir_all(ws.join(".git")).expect("git anchor");
+        ws
+    }
+
+    fn run(&self, cwd: &Path, args: &[&str]) -> Output {
+        common::mrd_command(&self.home, &self.cache_home)
+            .args(args)
+            .current_dir(cwd)
+            .env_remove("MERIDIAN_WORKSPACE")
+            .output()
+            .expect("spawn mrd")
+    }
+}
+
+/// On a freshly started daemon with no warmed workspaces yet, `status
+/// --residency` reports `watcher: idle (0 workspaces)` on stdout and
+/// `residency.watchers.state == "idle"` under `--json`.
+#[test]
+fn status_residency_reports_idle_watcher_before_any_workspace_warms() {
+    let sb = DaemonSandbox::start();
+    let ws = sb.workspace("idle-ws");
+
+    let out = sb.run(&ws, &["status", "--residency"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let so = stdout(&out);
+    assert!(
+        so.contains("  watcher: idle (0 workspaces)\n"),
+        "idle watcher line: {so}"
+    );
+
+    let out = sb.run(&ws, &["status", "--residency", "--json"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let doc: serde_json::Value = serde_json::from_str(&stdout(&out)).expect("status json");
+    assert_eq!(
+        doc["residency"]["watchers"],
+        serde_json::json!({
+            "state": "idle",
+            "running": 0,
+            "degraded": 0,
+            "watches": null,
+            "workspaces": [],
+        })
+    );
+}
+
+/// On a healthy daemon with a warmed workspace, `status --residency` reports
+/// the running watcher and (on Linux/Android inotify) its live watch count.
+#[test]
+fn status_residency_reports_healthy_watcher_and_watch_count() {
+    let sb = DaemonSandbox::start();
+    let ws = sb.workspace("healthy-ws");
+    std::fs::create_dir_all(ws.join("alpha/beta")).expect("subdirs");
+    std::fs::write(ws.join("alpha/beta/doc.md"), "# Doc\n\nhi\n").expect("doc");
+    let canonical = workspace::canonicalize(&ws).expect("canonical");
+
+    // Warm the workspace through the real daemon (`mrd read`).
+    let read = common::retry_while_warming(common::WARMING_BUDGET, || {
+        sb.run(&ws, &["read", "alpha/beta/doc.md"])
+    });
+    assert_eq!(code(&read), 0, "{}", stderr(&read));
+
+    let out = sb.run(&ws, &["status", "--residency"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let so = stdout(&out);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    assert!(
+        so.contains("  watcher: running (1 workspace, ") && so.contains(" watches)\n"),
+        "healthy watcher line with count: {so}"
+    );
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    assert!(
+        so.contains("  watcher: running (1 workspace)\n"),
+        "healthy watcher line off inotify: {so}"
+    );
+
+    let out = sb.run(&ws, &["status", "--residency", "--json"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let doc: serde_json::Value = serde_json::from_str(&stdout(&out)).expect("status json");
+    let watchers = &doc["residency"]["watchers"];
+    assert_eq!(watchers["state"], serde_json::json!("running"));
+    assert_eq!(watchers["running"], serde_json::json!(1));
+    assert_eq!(watchers["degraded"], serde_json::json!(0));
+    let rows = watchers["workspaces"].as_array().expect("workspaces array");
+    assert_eq!(rows.len(), 1, "{watchers}");
+    assert_eq!(rows[0]["workspace"], serde_json::json!(canonical));
+    assert_eq!(rows[0]["state"], serde_json::json!("running"));
+    assert_eq!(rows[0]["cause"], serde_json::Value::Null);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let total = watchers["watches"].as_u64().expect("inotify watch count");
+        assert!(
+            total >= 3,
+            "root + alpha + alpha/beta (+ cookies): {watchers}"
+        );
+        assert_eq!(rows[0]["watches"], serde_json::json!(total));
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        assert_eq!(watchers["watches"], serde_json::Value::Null);
+        assert_eq!(rows[0]["watches"], serde_json::Value::Null);
+    }
+}
+
+/// When the daemon's kernel watcher fails to start (e.g. inotify watch limit
+/// reached), `mrd status --residency` loudly prints `watcher: DEGRADED ...`
+/// with the workspace path and cause, and `--json` reports `state: "degraded"`
+/// and the cause so a patrol can read it without parsing the registry log.
+#[test]
+fn status_residency_reports_degraded_watcher_loudly_with_cause() {
+    let sb = DaemonSandbox::start();
+    let healthy = sb.workspace("ok-ws");
+    std::fs::create_dir_all(healthy.join("dir")).expect("dir");
+    std::fs::write(healthy.join("dir/ok.md"), "# OK\n\nhi\n").expect("ok");
+    let healthy_canon = workspace::canonicalize(&healthy).expect("canonical");
+
+    let degraded = sb.workspace("fail-ws");
+    std::fs::write(degraded.join("slow.md"), "# Slow\n\nhi\n").expect("slow");
+    let degraded_canon = workspace::canonicalize(&degraded).expect("canonical");
+
+    let cause = "OS file watch limit reached.";
+    sb.daemon
+        .with(|server| server.fail_next_watcher_start(&degraded_canon, cause));
+
+    // Both workspaces warm and serve, one with a watcher and one without.
+    let ok_read = common::retry_while_warming(common::WARMING_BUDGET, || {
+        sb.run(&healthy, &["read", "dir/ok.md"])
+    });
+    assert_eq!(code(&ok_read), 0, "{}", stderr(&ok_read));
+    let deg_read = common::retry_while_warming(common::WARMING_BUDGET, || {
+        sb.run(&degraded, &["read", "slow.md"])
+    });
+    assert_eq!(code(&deg_read), 0, "{}", stderr(&deg_read));
+
+    let out = sb.run(&degraded, &["status", "--residency"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let so = stdout(&out);
+    assert!(
+        so.contains("  watcher: DEGRADED (1 degraded, 1 running"),
+        "degraded watcher probe line: {so}"
+    );
+    assert!(
+        so.contains(&format!("· {}: {cause}\n", degraded_canon.display())),
+        "degraded line names workspace and cause: {so}"
+    );
+
+    let out = sb.run(&degraded, &["status", "--residency", "--json"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let doc: serde_json::Value = serde_json::from_str(&stdout(&out)).expect("status json");
+    let watchers = &doc["residency"]["watchers"];
+    assert_eq!(watchers["state"], serde_json::json!("degraded"));
+    assert_eq!(watchers["running"], serde_json::json!(1));
+    assert_eq!(watchers["degraded"], serde_json::json!(1));
+    let rows = watchers["workspaces"].as_array().expect("workspaces array");
+    assert_eq!(rows.len(), 2, "{watchers}");
+    let deg_row = rows
+        .iter()
+        .find(|r| r["workspace"] == serde_json::json!(degraded_canon))
+        .expect("degraded row");
+    assert_eq!(deg_row["state"], serde_json::json!("degraded"));
+    assert_eq!(deg_row["watches"], serde_json::Value::Null);
+    assert_eq!(deg_row["cause"], serde_json::json!(cause));
+    let ok_row = rows
+        .iter()
+        .find(|r| r["workspace"] == serde_json::json!(healthy_canon))
+        .expect("healthy row");
+    assert_eq!(ok_row["state"], serde_json::json!("running"));
+    assert_eq!(ok_row["cause"], serde_json::Value::Null);
+}
+
+/// Non-inotify running watchers report `watches: null` (never a fabricated 0),
+/// and multiple degraded workspaces render together on the `watcher:` line.
+#[test]
+fn status_residency_renders_non_inotify_and_multiple_degraded_watchers() {
+    let sb = sandbox();
+    let ws = anchored(&sb, "shapes");
+
+    // Non-inotify (macOS FSEvents shape): running with `watches: null`.
+    fake_daemon_answering(
+        &sb,
+        serde_json::json!({
+            "status": "residency",
+            "report": a_report(),
+            "sql_escalations": null,
+            "watchers": [
+                {"workspace": "/ws/a", "state": "running", "watches": null, "cause": null},
+                {"workspace": "/ws/b", "state": "running", "watches": null, "cause": null}
+            ]
+        }),
+    );
+    let out = sb.run(&ws, &["status", "--residency"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let so = stdout(&out);
+    assert!(
+        so.contains("  watcher: running (2 workspaces)\n"),
+        "off-inotify omits watch count instead of printing 0: {so}"
+    );
+    let doc: serde_json::Value =
+        serde_json::from_str(&stdout(&sb.run(&ws, &["status", "--residency", "--json"])))
+            .expect("json");
+    assert_eq!(
+        doc["residency"]["watchers"]["watches"],
+        serde_json::Value::Null
+    );
+
+    // All-degraded (multiple workspaces).
+    fake_daemon_answering(
+        &sb,
+        serde_json::json!({
+            "status": "residency",
+            "report": null,
+            "sql_escalations": null,
+            "watchers": [
+                {"workspace": "/ws/a", "state": "degraded", "watches": null, "cause": "OS file watch limit reached."},
+                {"workspace": "/ws/b", "state": "degraded", "watches": null, "cause": "Too many open files"}
+            ]
+        }),
+    );
+    let out = sb.run(&ws, &["status", "--residency"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let so = stdout(&out);
+    assert!(
+        so.contains(
+            "  watcher: DEGRADED (2 degraded) · /ws/a: OS file watch limit reached.; \
+             /ws/b: Too many open files\n"
+        ),
+        "all-degraded line: {so}"
+    );
+
+    // Post-start degraded live watcher: still holds watches while reporting degraded.
+    fake_daemon_answering(
+        &sb,
+        serde_json::json!({
+            "status": "residency",
+            "report": a_report(),
+            "sql_escalations": null,
+            "watchers": [
+                {
+                    "workspace": "/ws/live",
+                    "state": "degraded",
+                    "watches": 225_000,
+                    "cause": "1 unwatched directory (OS file watch limit reached.)"
+                }
+            ]
+        }),
+    );
+    let out = sb.run(&ws, &["status", "--residency"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let so = stdout(&out);
+    assert!(
+        so.contains(
+            "  watcher: DEGRADED (1 degraded, 225000 watches) · \
+             /ws/live: 1 unwatched directory (OS file watch limit reached.)\n"
+        ),
+        "post-start degraded line carries held watch count: {so}"
+    );
+    let doc: serde_json::Value =
+        serde_json::from_str(&stdout(&sb.run(&ws, &["status", "--residency", "--json"])))
+            .expect("json");
+    assert_eq!(
+        doc["residency"]["watchers"]["state"],
+        serde_json::json!("degraded")
+    );
+    assert_eq!(
+        doc["residency"]["watchers"]["watches"],
+        serde_json::json!(225_000)
     );
 }

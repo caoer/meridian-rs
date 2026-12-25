@@ -249,8 +249,10 @@ impl RescanCause {
 /// replacement), never at reap.
 pub(crate) struct WorkspaceFeed {
     /// Keeps the kernel stream alive; the handler thread owns `sync`'s
-    /// other [`Arc`]. Held, never spoken to after construction.
-    _watcher: notify::RecommendedWatcher,
+    /// other [`Arc`]. On Linux/Android inotify, `watch_count` also reads its
+    /// lock-free watch-count atomic.
+    #[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
+    watcher: notify::RecommendedWatcher,
     /// On Linux/Android, tracks the currently armed [`COOKIE_DIR`] inode and
     /// holds a bounded re-arm handle so [`Self::barrier`] can re-arm after
     /// deletion, rename, or late creation without holding a lock across IPC.
@@ -431,10 +433,12 @@ impl FeedSync {
             }
             Err(err) => {
                 // A watcher error is event loss until proven otherwise.
+                let message = err.to_string();
                 timing::say!(
-                    "feed: missed-event (watcher-error: {err}) for {}",
+                    "feed: missed-event (watcher-error: {message}) for {}",
                     root.display()
                 );
+                s.last_watcher_error = Some(message);
                 s.collapse(RescanCause::MissedEvent);
                 self.cookie.notify_all();
             }
@@ -860,6 +864,10 @@ struct FeedState {
     /// records are admitted and the kernel watcher's events are discarded.
     /// `false`: the reverse.
     helper: bool,
+    /// Last error delivered by the kernel watcher (e.g. post-start
+    /// `MaxFilesWatch` when arming a new directory); surfaced as part of
+    /// [`WorkspaceFeed::degraded_cause`] while `incomplete_watch_count() > 0`.
+    last_watcher_error: Option<String>,
 }
 
 /// Published feed counters (the card's "counter published" receipt, probe
@@ -1029,7 +1037,7 @@ impl WorkspaceFeed {
             (armed, handle)
         };
         let feed = WorkspaceFeed {
-            _watcher: watcher,
+            watcher,
             #[cfg(any(target_os = "linux", target_os = "android"))]
             cookie_arm: Mutex::new(CookieArm {
                 handle: rearm_handle,
@@ -1093,6 +1101,75 @@ impl WorkspaceFeed {
     #[allow(clippy::unused_self)]
     pub(crate) const fn root_lost(&self) -> bool {
         false
+    }
+
+    /// Kernel watch descriptors currently held by this feed (`Some(n)` on
+    /// Linux/Android inotify, read lock-free via an atomic counter; `None` on
+    /// OS backends that watch one stream without per-directory descriptors,
+    /// such as macOS `FSEvents`).
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[allow(clippy::unnecessary_wraps)]
+    pub(crate) fn watch_count(&self) -> Option<usize> {
+        Some(self.watcher.watch_count())
+    }
+
+    /// Off inotify there are no per-directory kernel watch descriptors.
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[allow(clippy::unused_self)]
+    pub(crate) const fn watch_count(&self) -> Option<usize> {
+        None
+    }
+
+    /// Number of directories whose watch could not be armed or completely
+    /// walked (e.g. post-start `ENOSPC` / `MaxFilesWatch` or `EACCES`). Always
+    /// `0` off inotify.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(crate) fn incomplete_watch_count(&self) -> usize {
+        self.watcher.incomplete_watch_count()
+    }
+
+    /// Off inotify there is no per-directory incomplete-watch set.
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[allow(clippy::unused_self)]
+    pub(crate) const fn incomplete_watch_count(&self) -> usize {
+        0
+    }
+
+    /// Why this live feed is currently degraded, or `None` when healthy:
+    /// - `root_lost()`: the workspace root was replaced under its watch;
+    /// - `incomplete_watch_count() > 0`: one or more directories are unwatched
+    ///   (carrying the last watcher error when one was recorded).
+    pub(crate) fn degraded_cause(&self) -> Option<String> {
+        if self.root_lost() {
+            return Some("workspace root was replaced under its watch".to_owned());
+        }
+        let incomplete = self.incomplete_watch_count();
+        if incomplete > 0 {
+            let unit = if incomplete == 1 {
+                "directory"
+            } else {
+                "directories"
+            };
+            let last_err = self
+                .sync
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .last_watcher_error
+                .clone();
+            return Some(match last_err {
+                Some(err) => format!("{incomplete} unwatched {unit} ({err})"),
+                None => format!("{incomplete} unwatched {unit}"),
+            });
+        }
+        None
+    }
+
+    /// Test seam: cause subsequent dynamic inotify watch additions on this
+    /// live feed to fail with `MaxFilesWatch`.
+    #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+    pub(crate) fn set_fail_adds_max_watches(&self, fail: bool) {
+        self.watcher.set_fail_adds_max_watches(fail);
     }
 
     /// Whether the helper is this feed's source: its sightings then prove
@@ -1804,6 +1881,10 @@ impl FeedState {
                         self.exclusion.mark_dirty(child);
                     }
                     for child in &entries.other_files {
+                        if child == Path::new(fs::domain::CONFIG_FILE_NAME) {
+                            self.collapse(RescanCause::DomainConfig);
+                            return;
+                        }
                         if is_base_candidate(child) {
                             self.base.mark_dirty(child);
                         }
@@ -1823,6 +1904,10 @@ impl FeedState {
         }
 
         self.admit_non_dir_planes(rel, kind, disk);
+        if rel == Path::new(fs::domain::CONFIG_FILE_NAME) {
+            self.collapse(RescanCause::DomainConfig);
+            return;
+        }
         if member_candidate(rel) {
             self.insert(rel);
         } else if matches!(disk, DiskState::Unreadable) && !matches!(kind, EventKind::Remove(_)) {

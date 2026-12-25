@@ -42,7 +42,7 @@ use serde_json::{Value, json};
 use wire::{ErrorBody, Path as WirePath};
 
 use crate::engine::{self, EngineSource};
-use crate::{Fail, Format, current_dir};
+use crate::{Fail, Format, ambient_or, ambient_workspace, current_dir};
 
 /// Run `mrd read <PATH>[FRAG] [--section SEL] [--json]`. Errors [`Fail`] — exit 2 on a bad
 /// invocation (the CLI's own refusals, before any engine contact); exit 1 on any engine
@@ -69,8 +69,11 @@ pub(crate) fn dispatch(args: &[String]) -> Result<(), Fail> {
         // The refusal frames with the workspace the caller stands in —
         // no target workspace exists to name.
         Err(error) => {
-            let ambient = ambient_workspace(&cwd)?;
-            return Err(engine::json_refusal(parsed.format, &ambient, &error));
+            return Err(engine::json_refusal(
+                parsed.format,
+                &ambient_or(&cwd),
+                &error,
+            ));
         }
     };
     let (source, mut body, mint) = answer_read(&workspace, &cwd, &parsed)?;
@@ -148,18 +151,6 @@ impl Read {
     fn display(&self) -> &str {
         self.display.as_deref().unwrap_or(&self.path)
     }
-}
-
-/// The ambient workspace for `cwd`, per the settled resolution ladder — the
-/// lane every read took before the rooted lane existed.
-fn ambient_workspace(cwd: &Path) -> Result<std::path::PathBuf, Fail> {
-    let resolved = crate::resolve::resolve_runtime(workspace::Base::Cwd(cwd)).map_err(|e| {
-        Fail::tool(format!(
-            "cannot resolve workspace for {}: {e}",
-            cwd.display()
-        ))
-    })?;
-    Ok(resolved.workspace)
 }
 
 impl Read {

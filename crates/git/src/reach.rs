@@ -147,6 +147,23 @@ impl Repo {
         Ok(oids)
     }
 
+    /// Whether this is a partial clone whose filters leave out blobs and nothing
+    /// else, so the walk still has every commit and tree it descends through.
+    fn leaves_blobs_out(&self) -> bool {
+        let mut cmd = self.command();
+        cmd.args([
+            "config",
+            "--get-regexp",
+            r"^remote\..*\.partialclonefilter$",
+        ]);
+        let Ok(stdout) = self.run(cmd, "config partialclonefilter") else {
+            return false;
+        };
+        let text = String::from_utf8_lossy(&stdout);
+        let mut filters = text.lines().filter_map(|l| l.split_once(' ')).peekable();
+        filters.peek().is_some() && filters.all(|(_, filter)| filter.starts_with("blob:"))
+    }
+
     /// Stream `git rev-list --objects --stdin` over `include` and `^exclude`
     /// into `on_oid`, never holding git's whole output. `on_oid` answering
     /// `false` stops the walk: the result is then `Ok(false)`, and `Ok(true)`
@@ -162,6 +179,11 @@ impl Repo {
         // A repository carrying a reachability bitmap answers from it; one
         // without walks as it would unasked.
         cmd.args(["rev-list", "--use-bitmap-index", "--objects", "--stdin"]);
+        if self.leaves_blobs_out() {
+            // git looks for every blob it lists and fetches each absent one by
+            // itself, a round trip apiece. The id is all this walk wants.
+            cmd.arg("--missing=print");
+        }
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -269,6 +291,8 @@ fn read_oids(stdout: impl Read, on_oid: &mut impl FnMut(Oid) -> bool) -> io::Res
             .split(|b| *b == b' ' || *b == b'\n')
             .next()
             .unwrap_or_default();
+        // `--missing=print` marks an object that is not here with a `?`.
+        let token = token.strip_prefix(b"?").unwrap_or(token);
         if token.is_empty() {
             continue;
         }

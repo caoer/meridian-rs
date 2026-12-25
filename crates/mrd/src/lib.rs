@@ -587,7 +587,7 @@ usage:
   mrd cache ls             list registered drawers.
 ! mrd cache clean [--all]  reap stale / orphaned / retired drawers (--all:
                            every drawer).
-  mrd sql [--fresh] [--json] [--rebuild] [--cwd PATH | --root NAME] [--] <query>
+  mrd sql [--fresh | --snapshot] [--json] [--rebuild] [--cwd PATH | --root NAME] [--] <query>
                            -- ends the flags: the next argument is the
                            query even when it opens with a -- comment.
                            SQL over the corpus projection (honest-tense
@@ -610,8 +610,9 @@ usage:
                            vibe-debt). O(armed), fetch-less. Exits: 0 clean /
                            1 finding / 2 bad invocation.
                            --residency instead prints only a running
-                           daemon's residency controller report (one request,
-                           never a spawn; no workspace, no --cwd; exit 0).
+                           daemon's residency controller report and kernel file
+                           watcher state (one request, never a spawn; no
+                           workspace, no --cwd; exit 0).
 ! mrd daemon               run the registry daemon in the foreground.
   mrd test --corpus <SPEC> tier-2 corpus runner: drive CHECK/HOOK rules over
                            SYNTHETIC changes; report fire-where-expected, zero
@@ -769,10 +770,11 @@ options:
   --spec PAGE              (test --history) workspace-relative SPEC page whose
                            ```golden fence declares exceptions; its rule: must
                            resolve to --rule's PAGE. Omitted: nothing declared.
-  --fresh                  (sql) require rows current at entry. Without this
-                           flag, a busy daemon can serve an earlier snapshot.
-                           With a resident daemon: its one answer, and
-                           a STALE one reports FRESH_AT_ENTRY (the rows are the
+  --snapshot               (sql) allow a busy daemon to serve an earlier
+                           committed snapshot. Plain sql requires rows current
+                           at entry. Mutually exclusive with --fresh.
+  --fresh                  (sql) with a resident daemon, report a STALE
+                           answer as FRESH_AT_ENTRY (the rows are the
                            corpus as folded when the daemon accepted the call).
                            With no daemon: one bounded retry of a STALE build,
                            and RACED when the corpus moved under the retry too.
@@ -867,6 +869,25 @@ pub(crate) fn names_the_whole_corpus(path: &str) -> bool {
 pub(crate) fn current_dir() -> Result<PathBuf, Fail> {
     std::env::current_dir()
         .map_err(|e| Fail::tool(format!("cannot read the current directory: {e}")))
+}
+
+/// The workspace `cwd` lies in, per the settled resolution ladder: what a door
+/// serves when the caller names no root.
+pub(crate) fn ambient_workspace(cwd: &std::path::Path) -> Result<PathBuf, Fail> {
+    resolve::resolve_runtime(workspace::Base::Cwd(cwd))
+        .map(|resolved| resolved.workspace)
+        .map_err(|e| {
+            Fail::tool(format!(
+                "cannot resolve workspace for {}: {e}",
+                cwd.display()
+            ))
+        })
+}
+
+/// The workspace a refused rooted ref is framed with: the one the caller stands
+/// in, or the bare `cwd` when that is in none.
+pub(crate) fn ambient_or(cwd: &std::path::Path) -> PathBuf {
+    ambient_workspace(cwd).unwrap_or_else(|_| cwd.to_path_buf())
 }
 
 /// The whole help text: the header and its legend, a blank line, then the listing.
