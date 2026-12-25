@@ -465,8 +465,7 @@ fn a_world_guard_sees_an_unreported_edit_of_its_target_beside_a_retire() {
         let op = wire_serve::decode::decode(request.as_object().unwrap(), Rev::V3).unwrap();
         dispatch_read(&registry, Some(&root.0), &mut None, Some(1), op, true, None)
     };
-    send(json!({"op": "splice", "path": "plan.md", "edits": [], "pin": pin.clone()}))
-        .expect("the pin lands");
+    send(json!({"op": "splice", "path": "plan.md", "pin": pin.clone()})).expect("the pin lands");
     let (start, _) = registry.ring(&root.0).prime(&root, &registry).unwrap();
     registry.fail_feed(&root.0);
     let target = root.0.join("plan.md");
@@ -478,7 +477,7 @@ fn a_world_guard_sees_an_unreported_edit_of_its_target_beside_a_retire() {
     let mut retire = pin;
     retire["retire"] = json!(true);
     let refusal = send(json!({
-        "op": "splice", "path": "plan.md", "if_root": start.0, "edits": [], "pin": retire,
+        "op": "splice", "path": "plan.md", "if_root": start.0, "pin": retire,
     }))
     .expect_err("the guard is stale");
     assert_eq!(refusal.code, ErrorCode::RootMismatch, "{refusal:?}");

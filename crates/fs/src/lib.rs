@@ -6498,6 +6498,10 @@ enum StagedPreImage {
 /// spans to its pre-image and stage the result, then stage the receipt
 /// append. A failure anywhere discards every temp already staged — staging is
 /// entirely off to the side, so no destination is touched.
+///
+/// # Errors
+/// A seam violation (`InvalidInput`), the typed [`write_conflict`] refusal of
+/// a moved receipt file, or an I/O failure staging a temp.
 pub fn stage_set(
     root: &WorkspaceRoot,
     members: &[SetMember<'_>],
@@ -6612,6 +6616,10 @@ impl StagedSet {
     /// already renamed from its held pre-image (in-memory rollback — no
     /// journal, ruling 2026-08-14); a crash mid-sequence is the stated set
     /// window (see [`apply_set`]).
+    ///
+    /// # Errors
+    /// [`write_conflict`] when a destination drifted, or the rename failure
+    /// with its restore outcome named.
     pub fn commit(self) -> io::Result<()> {
         if let Err(conflict) = self.verify_pre_images() {
             self.discard();
