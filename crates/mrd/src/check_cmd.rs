@@ -1294,47 +1294,76 @@ fn assess_scoped(
                         walked: None,
                     };
                     let declaring = names.declaring_aliases()?;
-                    let aliased: Vec<String> =
+                    let mut aliased: BTreeSet<String> =
                         pages_with_alias(&root.0, &declaring, &alias_fallback_keys)
-                            .map_err(|e| Fail::tool(format!("cannot read the corpus: {e}")))?;
-                    let to_check: Vec<String> = aliased
-                        .iter()
-                        .filter(|rel| !index_checked.contains_key(rel.as_str()))
-                        .cloned()
-                        .collect();
-                    if !to_check.is_empty() {
-                        let refs: Vec<&Path> = to_check.iter().map(Path::new).collect();
+                            .map_err(|e| Fail::tool(format!("cannot read the corpus: {e}")))?
+                            .into_iter()
+                            .collect();
+                    // Also scan diverged staged blobs so aliases declared only
+                    // in the git index (or deleted unstaged on disk) are found.
+                    let mut staged_alias_side = IndexSide::of(&repo, domain);
+                    let all_index_names: Vec<String> =
+                        staged_alias_side.names.iter().cloned().collect();
+                    staged_alias_side.load(&all_index_names);
+                    if let Some(fail) = staged_alias_side.failed {
+                        git_status = Some(Interval::CannotAsk(fail.to_string()));
+                    } else {
+                        for (rel, bytes) in &staged_alias_side.read {
+                            if let Some(bytes) = bytes
+                                && declares_alias(bytes.as_slice(), &alias_fallback_keys)
+                                    .unwrap_or(false)
+                            {
+                                aliased.insert(rel.clone());
+                                div_map.entry(rel.clone()).or_insert(Some(bytes.clone()));
+                            }
+                        }
+                    }
+                    if git_status.is_none() && !aliased.is_empty() {
+                        let aliased_list: Vec<String> = aliased.into_iter().collect();
+                        let refs: Vec<&Path> = aliased_list.iter().map(Path::new).collect();
                         match repo.index_blob_oids(&refs) {
                             Ok(oids) => {
-                                for (rel, oid) in to_check.into_iter().zip(oids) {
-                                    index_checked.insert(rel, oid.is_some());
+                                let mut indexed_list: Vec<String> = Vec::new();
+                                let mut indexed_oids: Vec<String> = Vec::new();
+                                for (rel, oid) in aliased_list.into_iter().zip(oids) {
+                                    index_checked.insert(rel.clone(), oid.is_some());
+                                    if let Some(oid) = oid
+                                        && domain.contains(Path::new(&rel))
+                                    {
+                                        indexed_list.push(rel);
+                                        indexed_oids.push(oid);
+                                    }
+                                }
+                                if !indexed_list.is_empty() {
+                                    let oid_refs: Vec<&str> =
+                                        indexed_oids.iter().map(String::as_str).collect();
+                                    match repo.blobs_at(&oid_refs) {
+                                        Ok(blobs) => {
+                                            for (rel, blob) in indexed_list.into_iter().zip(blobs) {
+                                                let Some(bytes) = blob else {
+                                                    git_status = Some(Interval::CannotAsk(
+                                                        format!(
+                                                            "staged alias target `{rel}` blob is absent from the object store"
+                                                        ),
+                                                    ));
+                                                    break;
+                                                };
+                                                parse_scoped_doc(
+                                                    &rel,
+                                                    bytes,
+                                                    &mut staged_docs,
+                                                    &mut unserved,
+                                                );
+                                            }
+                                        }
+                                        Err(other) => {
+                                            git_status =
+                                                Some(Interval::CannotAsk(other.to_string()));
+                                        }
+                                    }
                                 }
                             }
                             Err(other) => git_status = Some(Interval::CannotAsk(other.to_string())),
-                        }
-                    }
-                    if git_status.is_none() {
-                        let indexed_aliased: BTreeSet<String> = aliased
-                            .into_iter()
-                            .filter(|rel| index_checked.get(rel).copied().unwrap_or(false))
-                            .collect();
-                        if !indexed_aliased.is_empty() {
-                            let mut alias_worktree = model::Docs::new();
-                            load_targets(
-                                root,
-                                domain,
-                                "",
-                                &indexed_aliased,
-                                &mut alias_worktree,
-                                &mut unserved,
-                            )?;
-                            overlay_targets(
-                                domain,
-                                &indexed_aliased,
-                                &div_map,
-                                &alias_worktree,
-                                &mut staged_docs,
-                            );
                         }
                     }
                 }
@@ -2314,6 +2343,57 @@ fn orphan_key(o: &check::OrphanedBlob) -> (&str, &str, &str) {
     (o.src_path.as_str(), o.key.as_str(), o.blob_sha.as_str())
 }
 
+/// Load in-domain indexed pages directly from their stage-0 git blob OIDs in
+/// `index_map`, failing closed on missing OIDs, missing blobs, git errors, or
+/// non-UTF-8 content.
+fn load_indexed_docs_from_blobs(
+    domain: &fs::domain::Domain,
+    repo: &git::Repo,
+    targets: &BTreeSet<String>,
+    index_map: &BTreeMap<String, Option<String>>,
+    docs: &mut model::Docs,
+) -> Result<(), String> {
+    let mut to_load: Vec<(&str, &str)> = Vec::new();
+    for rel in targets {
+        if docs.contains_key(rel.as_str())
+            || !is_corpus_spelling(rel)
+            || !domain.contains(Path::new(rel))
+        {
+            continue;
+        }
+        let Some(oid) = index_map.get(rel).and_then(Option::as_deref) else {
+            return Err(format!(
+                "indexed target `{rel}` has no stage-0 blob oid while re-colouring staged pins"
+            ));
+        };
+        to_load.push((rel.as_str(), oid));
+    }
+    if to_load.is_empty() {
+        return Ok(());
+    }
+    let oids: Vec<&str> = to_load.iter().map(|(_, oid)| *oid).collect();
+    let blobs = repo
+        .blobs_at(&oids)
+        .map_err(|fail| format!("the object store could not read staged target blobs: {fail}"))?;
+    for ((rel, _), blob) in to_load.into_iter().zip(blobs) {
+        let Some(bytes) = blob else {
+            return Err(format!(
+                "staged target `{rel}` blob is absent from the object store"
+            ));
+        };
+        let Ok(text) = String::from_utf8(bytes) else {
+            return Err(format!(
+                "staged target `{rel}` is not valid UTF-8 in the git index"
+            ));
+        };
+        docs.insert(
+            rel.to_owned(),
+            std::sync::Arc::new(model::build(text.clone(), syntax::parse(&text))),
+        );
+    }
+    Ok(())
+}
+
 /// Re-resolve and re-colour the ambient pins of `holders` against ONLY the
 /// indexed target pages (excluding every path absent from the active
 /// `GIT_INDEX_FILE`), so untracked decoys neither mask drifted tracked targets
@@ -2352,7 +2432,6 @@ fn recolor_indexed_holders_ambient(
             )));
         }
     };
-    let mut unserved = BTreeMap::new();
     let mut holder_in_domain = model::Docs::new();
     let mut holder_excluded = model::Docs::new();
     for (rel, blob) in holder_list.into_iter().zip(blobs) {
@@ -2388,10 +2467,11 @@ fn recolor_indexed_holders_ambient(
         }
     }
 
-    // Load exact indexed ambient targets, then resolve any remaining spellings
-    // (including unindexed exact targets that might have a tracked fallback, or
-    // case-mismatched paths on APFS) against disk candidates and keep ONLY the
-    // indexed ones.
+    // Load exact indexed ambient targets directly from their stage-0 git blobs,
+    // then resolve any remaining spellings (including unindexed exact targets
+    // that might have a tracked fallback, or case-mismatched paths on APFS)
+    // against disk candidates and keep ONLY the indexed ones (also read from
+    // their stage-0 git blobs).
     let mut target_docs = holder_in_domain.clone();
     let exact_indexed: BTreeSet<String> = ambient_targets
         .iter()
@@ -2403,14 +2483,11 @@ fn recolor_indexed_holders_ambient(
         })
         .cloned()
         .collect();
-    load_targets(
-        root,
-        domain,
-        "",
-        &exact_indexed,
-        &mut target_docs,
-        &mut unserved,
-    )?;
+    if let Err(detail) =
+        load_indexed_docs_from_blobs(domain, repo, &exact_indexed, index_map, &mut target_docs)
+    {
+        return Ok(Err(detail));
+    }
 
     let need_resolve: Vec<String> = ambient_targets
         .iter()
@@ -2506,14 +2583,15 @@ fn recolor_indexed_holders_ambient(
                 }
             }
         }
-        load_targets(
-            root,
+        if let Err(detail) = load_indexed_docs_from_blobs(
             domain,
-            "",
+            repo,
             &indexed_candidates,
+            index_map,
             &mut target_docs,
-            &mut unserved,
-        )?;
+        ) {
+            return Ok(Err(detail));
+        }
     }
 
     let (mount_set, _bound_roots) = bind_mount_table_headers();
