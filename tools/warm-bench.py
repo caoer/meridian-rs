@@ -296,8 +296,9 @@ def prepare_corpus_copy(
     cache_dir: Path,
     work_ws: Path,
     refresh: bool,
+    reuse_copy: bool = False,
 ) -> dict[str, object]:
-    """Create a fresh isolated copy of the sessions corpus at `work_ws`."""
+    """Create a fresh isolated copy of the sessions corpus at `work_ws` (or reuse cached copy in place)."""
     t0 = time.monotonic()
     if source_corpus is not None:
         ensure_not_live_sessions(source_corpus)
@@ -367,41 +368,47 @@ def prepare_corpus_copy(
                 log(f"reusing cached shallow clone at {base_dir}")
         corpus_origin = repo_url
 
-    log(f"copying corpus into isolated workspace {work_ws}...")
     t_cp = time.monotonic()
-    # Hardlink copy when on the same filesystem (we only ever mutate newly
-    # created files under agents/warm-bench/ and never touch existing files;
-    # .meridian/ is unlinked/copied fresh and .git is a fresh empty anchor).
-    cp_ok = False
-    try:
-        subprocess.run(["cp", "-al", str(base_dir), str(work_ws)], check=True, stderr=subprocess.PIPE)
-        cp_ok = True
-    except subprocess.CalledProcessError:
-        if work_ws.exists():
-            shutil.rmtree(work_ws, ignore_errors=True)
-    if not cp_ok:
-        subprocess.run(
-            ["cp", "-a", "--reflink=auto", str(base_dir), str(work_ws)],
-            check=True,
-        )
-    # Replace .git and .meridian with clean per-run directories so locks/probes never alias base_dir.
-    for dot_dir in (".git", ".meridian"):
-        dp = work_ws / dot_dir
-        if dp.exists():
-            shutil.rmtree(dp)
-    (work_ws / ".git").mkdir(exist_ok=True)
-    ready_copy = work_ws / ".warm-bench-ready"
-    if ready_copy.exists():
-        ready_copy.unlink()
-    log(f"corpus copy ready in {time.monotonic() - t_cp:.1f}s (hardlink={cp_ok})")
+    if reuse_copy:
+        ensure_not_live_sessions(base_dir)
+        active_ws = base_dir
+        for stale in (active_ws / BENCH_DIR_REL, active_ws / ".meridian"):
+            if stale.exists():
+                shutil.rmtree(stale)
+        (active_ws / ".git").mkdir(exist_ok=True)
+        log(f"reusing isolated cached copy in place at {active_ws} (0s copy)")
+    else:
+        active_ws = work_ws
+        log(f"copying corpus into isolated workspace {active_ws}...")
+        cp_ok = False
+        try:
+            subprocess.run(["cp", "-al", str(base_dir), str(active_ws)], check=True, stderr=subprocess.PIPE)
+            cp_ok = True
+        except subprocess.CalledProcessError:
+            if active_ws.exists():
+                shutil.rmtree(active_ws, ignore_errors=True)
+        if not cp_ok:
+            subprocess.run(
+                ["cp", "-a", "--reflink=auto", str(base_dir), str(active_ws)],
+                check=True,
+            )
+        for dot_dir in (".git", ".meridian"):
+            dp = active_ws / dot_dir
+            if dp.exists():
+                shutil.rmtree(dp)
+        (active_ws / ".git").mkdir(exist_ok=True)
+        ready_copy = active_ws / ".warm-bench-ready"
+        if ready_copy.exists():
+            ready_copy.unlink()
+        log(f"corpus copy ready in {time.monotonic() - t_cp:.1f}s (hardlink={cp_ok})")
 
     # Seed dedicated bench cards inside the hash domain.
-    bench_dir = work_ws / BENCH_DIR_REL
+    bench_dir = active_ws / BENCH_DIR_REL
     bench_dir.mkdir(parents=True, exist_ok=True)
     bench_cards: list[str] = []
     for i in range(NUM_BENCH_CARDS):
         rel = f"{BENCH_DIR_REL}/card-{i:02d}.md"
-        (work_ws / rel).write_text(
+        (active_ws / rel).write_text(
             "---\n"
             "type: agent\n"
             "tags: [type/agent]\n"
@@ -415,37 +422,31 @@ def prepare_corpus_copy(
         )
         bench_cards.append(rel)
     ext_touch = f"{BENCH_DIR_REL}/ext-touch.md"
-    (work_ws / ext_touch).write_text(
+    (active_ws / ext_touch).write_text(
         "---\ntype: agent\ntags: [type/agent]\n---\n## Notes\n\next-0\n"
     )
 
     # Pick steady existing cards (never mutated during the bench) as read controls.
+    # Use os.scandir and stop immediately at 32 hits instead of sorting 100k+ agent dirs.
     steady_cards: list[str] = []
-    agents_dir = work_ws / "agents"
+    agents_dir = active_ws / "agents"
     if agents_dir.is_dir():
-        for entry in sorted(agents_dir.iterdir()):
-            if not entry.is_dir() or entry.name == "warm-bench":
-                continue
-            cand = entry / f"{entry.name}.md"
-            if cand.is_file():
-                steady_cards.append(str(cand.relative_to(work_ws)))
-                if len(steady_cards) >= 32:
-                    break
+        with os.scandir(agents_dir) as it:
+            for entry in it:
+                if entry.name == "warm-bench" or not entry.is_dir(follow_symlinks=False):
+                    continue
+                cand = Path(entry.path) / f"{entry.name}.md"
+                if cand.is_file():
+                    steady_cards.append(str(cand.relative_to(active_ws)))
+                    if len(steady_cards) >= 32:
+                        break
     if not steady_cards:
         steady_cards = list(bench_cards)
 
-    # Count .md files quickly for reporting.
-    md_count = 0
-    for _, dirs, files in os.walk(work_ws):
-        if ".git" in dirs:
-            dirs.remove(".git")
-        for fn in files:
-            if fn.endswith(".md"):
-                md_count += 1
-
     return {
+        "ws": active_ws,
         "origin": corpus_origin,
-        "md_files": md_count,
+        "md_files": None,
         "bench_cards": bench_cards,
         "steady_cards": steady_cards,
         "ext_touch": ext_touch,
@@ -675,11 +676,25 @@ def start_daemon(
     ws: Path,
     residency_host_bytes: str,
     enable_timing: bool = True,
+    xdg_override: Path | None = None,
 ) -> tuple[subprocess.Popen, Path, Path, Path]:
     home = run_dir / "home"
-    xdg = run_dir / "xdg"
+    xdg = xdg_override if xdg_override is not None else (run_dir / "xdg")
     (home / ".config").mkdir(parents=True, exist_ok=True)
     xdg.mkdir(parents=True, exist_ok=True)
+    if xdg_override is not None:
+        # Clean per-build parsed cache and registry state while keeping checkpoint-v2 + sql.duckdb.
+        reg_dir = xdg / "meridian" / "registry"
+        for sub in ("backing", "state.json", "socket"):
+            p = reg_dir / sub
+            if p.is_dir():
+                shutil.rmtree(p, ignore_errors=True)
+            elif p.exists():
+                p.unlink(missing_ok=True)
+        mer_dir = xdg / "meridian"
+        if mer_dir.is_dir():
+            for p in mer_dir.glob("*/parsed-v1"):
+                shutil.rmtree(p, ignore_errors=True)
     runtime_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(runtime_dir, 0o700)
 
@@ -822,7 +837,6 @@ def run_phase_a_warm_build(
         raise RuntimeError(f"pre-Phase-A walk failed: {resp}")
 
     cpu_before = read_cpu_ticks()
-    daemon_cpu_before = proc_cpu_seconds(daemon_pid)
     log_offset = log_path.stat().st_size
     timing_offset = timing_path.stat().st_size if timing_path.is_file() else 0
     walk_daemon_us: list[int] = []
@@ -1395,7 +1409,7 @@ def run_phase_b_fleet_load(
 def wait_until_warm(
     conn: V3Conn,
     card_rel: str,
-    timeout_s: float = 600.0,
+    timeout_s: float = 1200.0,
     log_path: Path | None = None,
     allow_no_watcher: bool = True,
 ) -> float:
@@ -1751,6 +1765,11 @@ def render_markdown(report: dict[str, object]) -> str:
     else:
         cpu_cell = "n/a"
 
+    corpus_size_str = (
+        f"{meta['corpus_md_files']:,} in-domain records"
+        if meta.get("corpus_md_files")
+        else "sessions corpus copy"
+    )
     lines = [
         f"## `warm-bench` @ `{meta['sha']}` ({meta['timestamp_utc']})",
         "",
@@ -1759,7 +1778,7 @@ def render_markdown(report: dict[str, object]) -> str:
         f"- **Daemon CPU (Phase B):** {cpu_cell}",
         f"- **Kernel watcher:** {watcher_line}",
         f"- **Binary:** `{meta['mrd_version']}` (`MRD_RESIDENCY_HOST_BYTES={meta['residency_host_bytes']}`)",
-        f"- **Corpus:** {meta['corpus_md_files']:,} `.md` files (isolated copy of `{meta['corpus_origin']}`, copied in {meta['copy_s']}s)",
+        f"- **Corpus:** {corpus_size_str} (isolated copy of `{meta['corpus_origin']}`, copied in {meta['copy_s']}s)",
         f"- **Cold warm-up:** initial walk={meta['cold_walk_s']:.1f}s"
         + ("" if meta["step1_only"] else f", initial sql={meta['cold_sql_s']:.1f}s")
         + f"; daemon RSS after warm={meta['rss_after_warm_mib']} MiB, peak HWM={meta['hwm_end_mib']} MiB",
@@ -1818,6 +1837,16 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="Host cache dir for reusable shallow clone",
     )
     ap.add_argument("--refresh-corpus", action="store_true", help="Re-clone cached shallow copy")
+    ap.add_argument(
+        "--reuse-copy",
+        action="store_true",
+        help="Run directly in the cached sessions-shallow bench copy (0s copy; cleans agents/warm-bench and .meridian before/after; single-runner only)",
+    )
+    ap.add_argument(
+        "--shared-xdg",
+        action="store_true",
+        help="Reuse <cache-dir>/xdg-shared for checkpoint-v2 and sql.duckdb across SHAs (cleans parsed-v1 and registry backing per run; single-runner only)",
+    )
     ap.add_argument("--duration", type=float, default=45.0, help="Fleet load duration in seconds (default: 45)")
     ap.add_argument("--warm-iters", type=int, default=5, help="Phase A 1-file-edit iterations (default: 5)")
     ap.add_argument("--rate", type=float, default=44.0, help="Target total req/s in Phase B (default: 44)")
@@ -1873,6 +1902,7 @@ def main(argv: list[str] | None = None) -> int:
         short_rt_created = True
 
     proc: subprocess.Popen | None = None
+    active_ws: Path | None = None
     try:
         ws = run_dir / "ws"
         corpus_info = prepare_corpus_copy(
@@ -1881,8 +1911,12 @@ def main(argv: list[str] | None = None) -> int:
             cache_dir=args.cache_dir,
             work_ws=ws,
             refresh=args.refresh_corpus,
+            reuse_copy=args.reuse_copy,
         )
+        ws = corpus_info["ws"]  # type: ignore[assignment]
+        active_ws = ws
 
+        xdg_override = (args.cache_dir / "xdg-shared") if args.shared_xdg else None
         proc, sock_path, log_path, timing_path = start_daemon(
             mrd_cmd=mrd_cmd,
             run_dir=run_dir,
@@ -1890,6 +1924,7 @@ def main(argv: list[str] | None = None) -> int:
             ws=ws,
             residency_host_bytes=args.residency_host_bytes,
             enable_timing=True,
+            xdg_override=xdg_override,
         )
 
         bench_cards: list[str] = corpus_info["bench_cards"]  # type: ignore[assignment]
@@ -1897,11 +1932,11 @@ def main(argv: list[str] | None = None) -> int:
         ext_touch: str = corpus_info["ext_touch"]  # type: ignore[assignment]
 
         log("cold warm-up: building initial warm generation...")
-        warm_conn = V3Conn(sock_path, ws, timeout=600.0)
+        warm_conn = V3Conn(sock_path, ws, timeout=1200.0)
         cold_walk_s = wait_until_warm(
             warm_conn,
             bench_cards[0],
-            timeout_s=600.0,
+            timeout_s=1200.0,
             log_path=log_path,
             allow_no_watcher=args.allow_no_watcher,
         )
@@ -1936,7 +1971,13 @@ def main(argv: list[str] | None = None) -> int:
             if not s_resp.get("ok"):
                 raise RuntimeError(f"cold sql warm-up failed: {s_resp}")
             cold_sql_s = time.monotonic() - t_cs
-            log(f"initial sql.duckdb ready in {cold_sql_s:.1f}s (rows={s_resp.get('body', {}).get('rows')})")
+            rows_val = s_resp.get("body", {}).get("rows")
+            if isinstance(rows_val, list) and rows_val and isinstance(rows_val[0], list) and rows_val[0]:
+                try:
+                    corpus_info["md_files"] = int(rows_val[0][0])
+                except (TypeError, ValueError):
+                    pass
+            log(f"initial sql.duckdb ready in {cold_sql_s:.1f}s (rows={rows_val})")
             snap_probe, _ = warm_conn.call({"op": "sql", "query": "SELECT 1", "snapshot": True})
             supports_sql_snapshot = bool(snap_probe.get("ok"))
             log(f"sql snapshot:true probe -> supported={supports_sql_snapshot}")
@@ -2072,6 +2113,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     finally:
         stop_daemon(proc)
+        if args.reuse_copy and active_ws is not None:
+            for stale in (active_ws / BENCH_DIR_REL, active_ws / ".meridian"):
+                if stale.exists():
+                    shutil.rmtree(stale, ignore_errors=True)
         if not args.keep_tmp:
             shutil.rmtree(run_dir, ignore_errors=True)
             if short_rt_created:

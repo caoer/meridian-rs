@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Unit tests for tools/warm-bench.py log parsers and report rendering."""
 
+import ast
 import importlib.util
 import tempfile
 import unittest
@@ -224,6 +225,17 @@ class WarmBenchTest(unittest.TestCase):
             "PASS",
         ):
             self.assertIn(needle, md)
+
+    def test_no_stray_daemon_pid_in_phase_a(self) -> None:
+        tree = ast.parse(MOD_PATH.read_text())
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef) and node.name == "run_phase_a_warm_build":
+                loaded = {
+                    n.id
+                    for n in ast.walk(node)
+                    if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)
+                }
+                self.assertNotIn("daemon_pid", loaded)
 
 
 if __name__ == "__main__":
