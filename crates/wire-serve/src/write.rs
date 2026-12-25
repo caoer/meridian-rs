@@ -185,16 +185,30 @@ impl WriteCacheHandle<'_> {
 
     /// [`DoorFeed::refresh`], called right before the write flock.
     fn refresh(&self, guards: Guards<'_>) -> Result<(), Box<ErrorBody>> {
+        self.refresh_with_sql(guards, false)
+    }
+
+    /// [`Self::refresh`], forcing a wide feed refresh when middleware ran
+    /// `ctx.sql` (`used_sql == true`), even if the caller passed
+    /// `if_root: None` and empty or file-only premises. This arms
+    /// `DoorPlane::guard_feed` so `door.hold` drains queued `WorkspaceFeed`
+    /// events and checks `pending_losses` before `sql_head` is compared
+    /// against `memo.overlay_root()`, while keeping `door.hold` on the
+    /// caller's `guards` so drift retries instead of refusing `RootMismatch`.
+    fn refresh_with_sql(&self, guards: Guards<'_>, used_sql: bool) -> Result<(), Box<ErrorBody>> {
         self.check_deadline()?;
-        if let Some(feed) = self.feed
-            && !guards.is_empty()
-        {
-            self.check_deadline()?;
-            self.wide.set(
-                feed.refresh(guards.if_root, guards.premises)
-                    .map_err(|e| door_memo_refusal(&e))?,
-            );
-            self.check_deadline()?;
+        if let Some(feed) = self.feed {
+            if !guards.is_empty() || used_sql {
+                self.check_deadline()?;
+                let sql_wide_root = used_sql.then(|| Root(String::new()));
+                self.wide.set(
+                    feed.refresh(guards.if_root.or(sql_wide_root.as_ref()), guards.premises)
+                        .map_err(|e| door_memo_refusal(&e))?,
+                );
+                self.check_deadline()?;
+            } else {
+                self.wide.set(false);
+            }
         }
         Ok(())
     }
@@ -1799,7 +1813,7 @@ fn splice_commit_only_lock(
         #[cfg(test)]
         run_before_commit_lock();
 
-        door.refresh(guards)?;
+        door.refresh_with_sql(guards, mw.used_sql)?;
         // ── Commit instant (tree flock held only from here to return/retry) ──
         let flock = acquire_write_lock(root)?;
         let root_before = observed_root(root, door)?;
@@ -1871,8 +1885,12 @@ fn splice_commit_only_lock(
         // the lock up to `MAX_MW_RETRIES` times.
         let mut drift_path: Option<Path> = None;
         if mw.used_sql {
-            let live_head = memo.overlay_root().ok().map(|r| Root(r.0));
-            if mw.sql_head != live_head {
+            let live_head = Root(
+                memo.overlay_root()
+                    .map_err(|e| io_refusal(e.to_string()))?
+                    .0,
+            );
+            if mw.sql_head.as_ref() != Some(&live_head) {
                 drift_path = Some(args.path.clone());
             }
         }
@@ -4528,7 +4546,7 @@ pub fn create_until(
                 .map_err(|e| io_to_wire(&e))?
         };
 
-        door.refresh(guards)?;
+        door.refresh_with_sql(guards, birth_mw.used_sql)?;
         // ── Commit instant (tree flock held only from here to return/retry) ──
         let flock = acquire_write_lock(root)?;
         let root_before = observed_root(root, &door)?;
@@ -4537,8 +4555,12 @@ pub fn create_until(
 
         let mut drift_path: Option<Path> = None;
         if birth_mw.used_sql {
-            let live_head = memo.overlay_root().ok().map(|r| Root(r.0));
-            if birth_mw.sql_head != live_head {
+            let live_head = Root(
+                memo.overlay_root()
+                    .map_err(|e| io_refusal(e.to_string()))?
+                    .0,
+            );
+            if birth_mw.sql_head.as_ref() != Some(&live_head) {
                 drift_path = Some(args.path.clone());
             }
         }
@@ -13597,7 +13619,7 @@ mod c1_unit6_rule_before_lock_tests {
     /// `WorkspaceFeed` events into the memo ONLY when `guard_feed` was armed.
     struct GuardFeedGatedFeed {
         root: fs::WorkspaceRoot,
-        guard_feed_armed: std::sync::atomic::AtomicBool,
+        guard_feed_armed: AtomicBool,
         queued_change: Mutex<Option<(std::path::PathBuf, [u8; 32])>>,
     }
 
@@ -13628,7 +13650,7 @@ mod c1_unit6_rule_before_lock_tests {
 
         fn lock<'c>(
             &self,
-            cache: &'c super::WriteCache,
+            cache: &'c WriteCache,
             budget: std::time::Duration,
         ) -> std::io::Result<fs::MemoGuard<'c, fs::DomainCache>> {
             let mut memo = fs::lock_within(cache, Some(budget))?;
@@ -13684,7 +13706,7 @@ mod c1_unit6_rule_before_lock_tests {
             std::fs::write(root.0.join("tasks/b.md"), moved).expect("write moved b");
             let feed = GuardFeedGatedFeed {
                 root: root.clone(),
-                guard_feed_armed: std::sync::atomic::AtomicBool::new(false),
+                guard_feed_armed: AtomicBool::new(false),
                 queued_change: Mutex::new(Some((
                     std::path::PathBuf::from("tasks/b.md"),
                     model::leaf_digest(moved.as_bytes()),
@@ -13761,7 +13783,7 @@ mod c1_unit6_rule_before_lock_tests {
         std::fs::write(root.0.join("tasks/b.md"), moved).expect("write moved b");
         let feed = GuardFeedGatedFeed {
             root: root.clone(),
-            guard_feed_armed: std::sync::atomic::AtomicBool::new(false),
+            guard_feed_armed: AtomicBool::new(false),
             queued_change: Mutex::new(Some((
                 std::path::PathBuf::from("tasks/b.md"),
                 model::leaf_digest(moved.as_bytes()),
