@@ -29,7 +29,7 @@
 //! torn mid-batch state. Pre-check (unlocked fold vs baseline) keeps quiet
 //! cycles off the flock so writers are not spuriously `workspace_busy`.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -91,6 +91,10 @@ pub struct WorkspaceRing {
     retention: Option<Arc<dyn model::bytes::ByteRetention>>,
     /// Live subscriptions — drives detection and reaper exemption.
     subscribers: AtomicUsize,
+    /// Per live subscription, the `seq` its stream was served through: 0 until
+    /// its push loop starts. What the slowest was not served stays on the ring.
+    served: Mutex<BTreeMap<u64, u64>>,
+    next_sub: AtomicU64,
     /// Highest frame `seq` flushed to a live subscriber (or covered by an
     /// initial unprimed subscribe baseline) on this ring epoch.
     max_delivered_seq: AtomicU64,
@@ -138,6 +142,10 @@ pub struct WorkspaceRing {
     /// Test-only: how many follow steps classified the journal's movers.
     #[cfg(test)]
     journal_follows: AtomicUsize,
+    /// Test-only: total leaves touched by `WorkspaceRing::settle` (moves on the
+    /// O(moved) path; full snapshot count on the fallback/whole-view path).
+    #[cfg(test)]
+    settle_leaves_touched: AtomicUsize,
 }
 
 /// A test seam's announce and resume channels.
@@ -242,6 +250,7 @@ pub(crate) enum SyncOutcome {
 #[derive(Debug)]
 pub struct SubGuard {
     ring: Arc<WorkspaceRing>,
+    id: u64,
 }
 
 impl SubGuard {
@@ -250,10 +259,24 @@ impl SubGuard {
     pub fn ring(&self) -> &Arc<WorkspaceRing> {
         &self.ring
     }
+
+    /// This subscription consumed every frame up to `seq`.
+    pub(crate) fn served(&self, seq: u64) {
+        let served = self.ring.served.lock();
+        let mut served = served.unwrap_or_else(PoisonError::into_inner);
+        served.insert(self.id, seq);
+    }
 }
 
 impl Drop for SubGuard {
     fn drop(&mut self) {
+        let mut served = self
+            .ring
+            .served
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        served.remove(&self.id);
+        drop(served);
         if self.ring.subscribers.fetch_sub(1, Ordering::SeqCst) == 1 {
             self.ring
                 .handover
@@ -306,6 +329,8 @@ impl WorkspaceRing {
             cycle_gate: Mutex::new(()),
             retention,
             subscribers: AtomicUsize::new(0),
+            served: Mutex::new(BTreeMap::new()),
+            next_sub: AtomicU64::new(0),
             max_delivered_seq: AtomicU64::new(0),
             prime_budget: PRIME_FLOCK_BUDGET,
             #[cfg(test)]
@@ -324,6 +349,8 @@ impl WorkspaceRing {
             follow_whole: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             journal_follows: AtomicUsize::new(0),
+            #[cfg(test)]
+            settle_leaves_touched: AtomicUsize::new(0),
         }
     }
 
@@ -409,9 +436,12 @@ impl WorkspaceRing {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .handover_pending_since = None;
-        SubGuard {
+        let guard = SubGuard {
             ring: Arc::clone(self),
-        }
+            id: self.next_sub.fetch_add(1, Ordering::Relaxed),
+        };
+        guard.served(0);
+        guard
     }
 
     /// Anyone watching? Reaper and detector both ask this.
@@ -446,6 +476,26 @@ impl WorkspaceRing {
         self.has_subscribers() || self.awaited() && self.state().watch.root().is_some()
     }
 
+    /// [`Self::state`] for a caller that puts a place on the ring, which then
+    /// keeps what its readers were not served as of now.
+    fn state_to_push(&self) -> StateGuard<'_> {
+        let read = self.read_through();
+        let mut state = self.state();
+        state.ring.keep_after(read);
+        state
+    }
+
+    /// The `seq` up to which every reader of this ring was served, a reader
+    /// about to come back included. `None`: nobody reads.
+    fn read_through(&self) -> Option<u64> {
+        if self.has_subscribers() {
+            let served = self.served.lock().unwrap_or_else(PoisonError::into_inner);
+            return Some(served.values().copied().min().unwrap_or(0));
+        }
+        let back = || self.max_delivered_seq.load(Ordering::SeqCst);
+        self.awaited().then(back)
+    }
+
     /// Does anyone read this ring's frames, or is about to come back for them?
     fn awaited(&self) -> bool {
         if self.has_subscribers() {
@@ -476,7 +526,7 @@ impl WorkspaceRing {
         if frames.is_empty() {
             return;
         }
-        let mut state = self.state();
+        let mut state = self.state_to_push();
         for frame in frames {
             let mut seeded = frame.clone();
             seeded.delta.seq = state.ring.allocate_seq();
@@ -488,6 +538,13 @@ impl WorkspaceRing {
     #[must_use]
     pub(crate) fn watch_root(&self) -> Option<Root> {
         self.state().watch.root().cloned()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lock_cycle_gate_for_test(&self) -> MutexGuard<'_, ()> {
+        self.cycle_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Force a synchronous detection pass before handover commit
@@ -510,14 +567,52 @@ impl WorkspaceRing {
         budget: Duration,
     ) -> Result<bool, Box<ErrorBody>> {
         let deadline = Instant::now() + budget;
-        let _flight = self
-            .cycle_gate
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let _flight = loop {
+            match self.cycle_gate.try_lock() {
+                Ok(guard) => break guard,
+                Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if Instant::now() >= deadline {
+                        let mut busy = ErrorBody::new(ErrorCode::WorkspaceBusy);
+                        busy.message = Some(
+                            "watch detect cycle stayed in flight past pre-handover flush deadline"
+                                .to_owned(),
+                        );
+                        return Err(Box::new(busy));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        };
         if self.state().watch.root().is_none() {
             return Ok(false);
         }
         let mut told = self.drain(ws_root, None, false);
+        // When a live ordered feed can vouch (the normal case), bound any
+        // unexpected floor sweep inside `door_observation` to `deadline` so a
+        // handover flush cannot outrun `DRAIN_BOUND` while callers are held.
+        // When the feed cannot vouch (failed watcher, unordered stream, or
+        // cookie holdoff), a floor walk is unavoidable: cutting it at 5 s
+        // would make every retry fail, so let that single walk finish.
+        let strict_deadline = registry.feed_can_vouch_now(&ws_root.0);
+        let _watch = strict_deadline.then(|| {
+            fs::caller::watch(move || {
+                (Instant::now() >= deadline).then_some(fs::caller::Gone::Stopping)
+            })
+        });
+        let map_obs_err = |e: std::io::Error| {
+            if strict_deadline
+                && (e.kind() == std::io::ErrorKind::ConnectionAborted || Instant::now() >= deadline)
+            {
+                let mut busy = ErrorBody::new(ErrorCode::WorkspaceBusy);
+                busy.message = Some(format!(
+                    "pre-handover flush observation exceeded deadline: {e}"
+                ));
+                Box::new(busy)
+            } else {
+                io_error_body(&e)
+            }
+        };
         let cache = registry.domain_cache(&ws_root.0);
         let rem = || {
             deadline
@@ -526,7 +621,12 @@ impl WorkspaceRing {
         };
         registry
             .door_observation(&ws_root.0, &cache, rem())
-            .map_err(|e| io_error_body(&e))?;
+            .map_err(map_obs_err)?;
+        if strict_deadline && Instant::now() >= deadline {
+            let mut busy = ErrorBody::new(ErrorCode::WorkspaceBusy);
+            busy.message = Some("pre-handover flush exceeded deadline".to_owned());
+            return Err(Box::new(busy));
+        }
         if !self.has_untold() && self.baseline_at_memo(&cache)? {
             self.state().last_detect = Some(Instant::now());
             return Ok(told);
@@ -547,9 +647,12 @@ impl WorkspaceRing {
         // A door may have numbered another change before this flock hold.
         told |= self.drain(ws_root, None, true);
         for _ in 0..3 {
+            if strict_deadline && Instant::now() >= deadline {
+                break;
+            }
             registry
                 .door_observation(&ws_root.0, &cache, rem())
-                .map_err(|e| io_error_body(&e))?;
+                .map_err(map_obs_err)?;
             let seen = memo_observation(&cache)?;
             told |= self.reconcile_seen(ws_root, &seen)?;
             if self.state().watch.root() == Some(&seen.root) {
@@ -557,6 +660,9 @@ impl WorkspaceRing {
                 let mut state = self.state();
                 state.last_detect = Some(now);
                 state.last_floor = Some(now);
+                if strict_deadline && now >= deadline {
+                    break;
+                }
                 return Ok(told);
             }
             if Instant::now() >= deadline {
@@ -725,10 +831,8 @@ impl WorkspaceRing {
     /// The caller names no leaves, so the watch root follows the frame with
     /// its files unread ([`WatchState::follow_blind`]).
     pub fn advance(&self, frame: DeltaFrame) {
-        let awaited = self.awaited();
         let retired = {
-            let mut state = self.state();
-            state.ring.keep_open(awaited);
+            let mut state = self.state_to_push();
             let at_before = state.watch.root() == Some(&frame.delta.root_before);
             let retired = at_before.then(|| {
                 state
@@ -1066,7 +1170,6 @@ impl WorkspaceRing {
     /// one: its bytes were read before the door's commit.
     fn drain(&self, ws_root: &fs::WorkspaceRoot, mut ready: Option<Staged>, flocked: bool) -> bool {
         let mut told = false;
-        let mut carried = fs::PreparedBaseline::default();
         loop {
             let (seq, step) = {
                 let mut state = self.state();
@@ -1089,7 +1192,7 @@ impl WorkspaceRing {
             let minted = match ready.take() {
                 Some(staged) if staged.0.is(&step) => staged.1,
                 _ => {
-                    let late = Late::read(ws_root, &step, &carried);
+                    let late = Late::read(ws_root, &step);
                     let still = if late.overtaken() && !flocked {
                         let Ok(lock) = fs::WriteLock::acquire_within(ws_root, DETECT_CADENCE)
                         else {
@@ -1109,11 +1212,15 @@ impl WorkspaceRing {
             };
             let released = {
                 let mut state = self.state();
-                minted.carry(&mut carried, &state.steps_after(seq));
                 let RingState {
                     ring, watch, holes, ..
                 } = &mut *state;
-                let (filled, retired) = wire_serve::watch::fill(ring, watch, seq, &step, minted);
+                let mut settled = BTreeSet::new();
+                for hole in holes.iter_mut().filter(|hole| hole.seq > seq) {
+                    Arc::make_mut(&mut hole.step).rebase(&step, &minted, &mut settled);
+                }
+                let (filled, retired) =
+                    wire_serve::watch::fill(ring, watch, seq, &step, minted, &settled);
                 told |= filled;
                 let ours = holes.front().is_some_and(|hole| hole.seq == seq);
                 let hole = if ours { holes.pop_front() } else { None };
@@ -1121,7 +1228,13 @@ impl WorkspaceRing {
             };
             drop(released);
         }
-        let behind = self.state().watch.behind();
+        // While a place is open its file's old body stays the lagging one: the
+        // step that moves the file next takes the open change to the hooks.
+        let behind = {
+            let state = self.state();
+            let settled = state.holes.is_empty();
+            settled.then(|| state.watch.behind()).flatten()
+        };
         if let Some(behind) = behind {
             let bodies = behind.read(ws_root);
             let retired = self.state().watch.absorb(bodies);
@@ -1267,7 +1380,7 @@ impl WorkspaceRing {
                 #[cfg(test)]
                 park(&self.pause_after_memo_observation);
                 let retired = {
-                    let mut state = self.state();
+                    let mut state = self.state_to_push();
                     let RingState { ring, watch, .. } = &mut *state;
                     let (step, minted) = *staged;
                     let (_, retired) = wire_serve::watch::publish(ring, watch, &step, minted);
@@ -1387,10 +1500,8 @@ impl WorkspaceRing {
             }
             Follow::Journal(_) | Follow::Whole(_) => None,
         };
-        let awaited = self.awaited();
         let retired = {
-            let mut state = self.state();
-            state.ring.keep_open(awaited);
+            let mut state = self.state_to_push();
             let at_before = state.watch.root() == Some(since);
             state.ring.advance(frame.clone());
             at_before.then(|| match evidence {
@@ -1414,7 +1525,7 @@ impl WorkspaceRing {
         ws_root: &fs::WorkspaceRoot,
         seen: &Observation,
     ) -> Result<bool, Box<ErrorBody>> {
-        let mut state = self.state();
+        let mut state = self.state_to_push();
         let RingState { ring, watch, .. } = &mut *state;
         Ok(wire_serve::watch::reconcile_delta(ws_root, ring, watch, seen)?.is_some())
     }
@@ -1441,6 +1552,37 @@ impl WorkspaceRing {
             };
             (step, !state.holes.is_empty())
         };
+        self.settle_step(ws_root, step, untold)
+    }
+
+    /// `O(moved)` counterpart of [`Self::settle_on`]: builds `Step` from the
+    /// memo's journal movers without cloning or diffing the full corpus map.
+    fn settle_on_moved(
+        &self,
+        ws_root: &fs::WorkspaceRoot,
+        root_after: &Root,
+        scope: &fs::domain::Scope,
+        moves: &BTreeMap<String, Option<[u8; 32]>>,
+    ) -> (bool, Option<wire_serve::watch::Retired>) {
+        let (step, untold) = {
+            let mut state = self.state();
+            let Some(step) = state.watch.step_moved(root_after, scope, moves) else {
+                if state.watch.root() == Some(root_after) {
+                    state.watch.take_scope(scope);
+                }
+                return (false, None);
+            };
+            (step, !state.holes.is_empty())
+        };
+        self.settle_step(ws_root, step, untold)
+    }
+
+    fn settle_step(
+        &self,
+        ws_root: &fs::WorkspaceRoot,
+        step: Step,
+        untold: bool,
+    ) -> (bool, Option<wire_serve::watch::Retired>) {
         // The watch root moves under the flock alone, so `step` still starts
         // at it below.
         let minted = if !untold && step.within(ws_root, SETTLE_MAX_MOVERS, SETTLE_MAX_BYTES) {
@@ -1451,9 +1593,7 @@ impl WorkspaceRing {
         } else {
             None
         };
-        let awaited = self.awaited();
-        let mut state = self.state();
-        state.ring.keep_open(awaited);
+        let mut state = self.state_to_push();
         let RingState {
             ring, watch, holes, ..
         } = &mut *state;
@@ -1502,9 +1642,15 @@ impl WorkspaceRing {
         let baseline = {
             let state = self.state();
             let root = state.watch.root().cloned();
+            let blind = state.watch.has_blind_leaves();
             root.zip(state.watch.scope().cloned())
+                .map(|(r, s)| (r, s, blind))
         };
-        let (head, behind_raw) = {
+        #[cfg(test)]
+        let force_whole = self.follow_whole.load(Ordering::SeqCst);
+        #[cfg(not(test))]
+        let force_whole = false;
+        let (head, behind) = {
             let mut memo = fs::lock_within(cache, Some(door_budget(deadline)))?;
             // A wider premise was refreshed before preparation. Include events
             // delivered during prep. Loss needs a fresh pass outside the flock.
@@ -1521,18 +1667,99 @@ impl WorkspaceRing {
                 Err(_) => memo.root(ws_root)?,
             };
             memo.mark_overlay_moves();
-            let behind_raw = baseline.is_some_and(|(root, scope)| {
-                root.0 != head.0 || memo.overlay_scope().is_ok_and(|seen| *seen != scope)
-            });
-            let behind_raw = behind_raw
-                .then(|| raw_observation_at(&memo, Root(head.0.clone())))
-                .transpose()?;
-            (head, behind_raw)
+            let behind = settle_behind(&memo, &head, baseline, force_whole)?;
+            (head, behind)
         };
-        if let Some(raw) = behind_raw {
-            drop(self.settle_on(ws_root, &into_observation(raw)));
+        match behind {
+            None => {}
+            Some(SettleBehind::ScopeOnly { root, scope }) => {
+                let mut state = self.state();
+                if state.watch.root() == Some(&root) {
+                    state.watch.take_scope(&scope);
+                }
+            }
+            Some(SettleBehind::Moved { root, scope, moves }) => {
+                #[cfg(test)]
+                self.settle_leaves_touched
+                    .fetch_add(moves.len(), Ordering::SeqCst);
+                drop(self.settle_on_moved(ws_root, &root, &scope, &moves));
+            }
+            Some(SettleBehind::Snapshot {
+                root,
+                scope,
+                snapshot,
+            }) => {
+                #[cfg(test)]
+                self.settle_leaves_touched
+                    .fetch_add(snapshot.len(), Ordering::SeqCst);
+                let seen = Observation {
+                    root,
+                    leaves: snapshot.to_string_leaves(),
+                    scope,
+                };
+                drop(self.settle_on(ws_root, &seen));
+            }
         }
         Ok(head)
+    }
+}
+
+enum SettleBehind {
+    ScopeOnly {
+        root: Root,
+        scope: fs::domain::Scope,
+    },
+    Moved {
+        root: Root,
+        scope: fs::domain::Scope,
+        moves: BTreeMap<String, Option<[u8; 32]>>,
+    },
+    Snapshot {
+        root: Root,
+        scope: fs::domain::Scope,
+        snapshot: fs::LeafSnapshot,
+    },
+}
+
+fn settle_behind(
+    memo: &fs::DomainCache,
+    head: &model::MerkleRoot,
+    baseline: Option<(Root, fs::domain::Scope, bool)>,
+    force_whole: bool,
+) -> std::io::Result<Option<SettleBehind>> {
+    let Some((base_root, base_scope, has_blind)) = baseline else {
+        return Ok(None);
+    };
+    if base_root.0 == head.0 {
+        return if memo.overlay_scope().is_ok_and(|seen| *seen != base_scope) {
+            Ok(Some(SettleBehind::ScopeOnly {
+                root: Root(head.0.clone()),
+                scope: memo.overlay_scope()?.clone(),
+            }))
+        } else {
+            Ok(None)
+        };
+    }
+    let scope = memo.overlay_scope()?.clone();
+    let root = Root(head.0.clone());
+    if force_whole || has_blind {
+        return Ok(Some(SettleBehind::Snapshot {
+            root,
+            scope,
+            snapshot: memo.leaves_snapshot(),
+        }));
+    }
+    match memo.root_moves_plan(&model::MerkleRoot(base_root.0)) {
+        fs::RootMovesPlan::Ready(moves) => Ok(Some(SettleBehind::Moved {
+            root,
+            scope,
+            moves: string_spelled(moves),
+        })),
+        fs::RootMovesPlan::Fallback(snapshot) => Ok(Some(SettleBehind::Snapshot {
+            root,
+            scope,
+            snapshot,
+        })),
     }
 }
 
@@ -1617,7 +1844,12 @@ impl<'a> DoorPlane<'a> {
             });
             self.registry
                 .door_observation(&self.ws_root.0, self.cache, timeout)?;
-            self.guard_feed = self.registry.live_feed(&self.ws_root.0);
+            // A memo that is not the published one hears of no later change,
+            // so a guard on the whole tree would hold against an old world.
+            self.guard_feed = match self.registry.published_memo(&self.ws_root.0) {
+                Some((published, feed)) if Arc::ptr_eq(&published, self.cache) => feed,
+                _ => return Err(std::io::ErrorKind::WouldBlock.into()),
+            };
         }
         Ok(self)
     }
@@ -1636,6 +1868,12 @@ impl<'a> DoorPlane<'a> {
     /// # Errors
     /// [`WorkspaceRing::settle`]'s refusal.
     pub(crate) fn observe(&self) -> std::io::Result<model::MerkleRoot> {
+        if self.registry.is_stopping() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "registry daemon is stopping",
+            ));
+        }
         let probe = timing::op::phase("door.vouched");
         if self
             .registry
@@ -1671,6 +1909,12 @@ impl<'a> DoorPlane<'a> {
     /// `WouldBlock` when the memo lock stayed held for the door's budget, or
     /// an I/O failure seeding a cold baseline.
     pub(crate) fn chain_head(&self) -> std::io::Result<model::MerkleRoot> {
+        if self.registry.is_stopping() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "registry daemon is stopping",
+            ));
+        }
         let phase = timing::op::phase("write.head");
         #[cfg(test)]
         park(&self.ring.pause_after_door_observation);
@@ -1720,13 +1964,13 @@ impl wire_serve::seq::SeqSink for DoorPlane<'_> {
 }
 
 /// A memo's leaves by String-spelled workspace-relative path.
-type LeafView = std::collections::BTreeMap<String, [u8; 32]>;
+type LeafView = BTreeMap<String, [u8; 32]>;
 
 /// The overlay journal's movers by String-spelled path, the spelling a
 /// [`LeafView`] keeps: a non-UTF-8 name stays baseline-invisible.
 fn string_spelled(
-    moved: std::collections::BTreeMap<std::path::PathBuf, Option<[u8; 32]>>,
-) -> std::collections::BTreeMap<String, Option<[u8; 32]>> {
+    moved: impl IntoIterator<Item = (std::path::PathBuf, Option<[u8; 32]>)>,
+) -> BTreeMap<String, Option<[u8; 32]>> {
     moved
         .into_iter()
         .filter_map(|(rel, leaf)| rel.to_str().map(|s| (s.to_owned(), leaf)))
@@ -2423,8 +2667,8 @@ mod tests {
             now: None,
             if_root: Some(Root(head.0)),
             dry: false,
-            fields: std::collections::BTreeMap::new(),
-            props: std::collections::BTreeMap::new(),
+            fields: BTreeMap::new(),
+            props: BTreeMap::new(),
         };
         let result = std::thread::scope(|scope| {
             let door = scope.spawn(|| sink.create(&ws, &args));

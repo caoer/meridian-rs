@@ -142,6 +142,13 @@ fn a_sql_whose_caller_hangs_up_stops_and_releases_the_cache() {
         "the statement still holds the cache {:?} after its caller hung up",
         left.elapsed()
     );
+    assert!(
+        until(STOP_BOUND, || dropped(&ws)
+            .iter()
+            .any(|line| line.contains("dropped sql on "))),
+        "dropped sql line missing: {:?}",
+        dropped(&ws)
+    );
     eprintln!(
         "caller-leave gate: read released {:?} after the hangup",
         left.elapsed()
@@ -434,6 +441,126 @@ fn a_stop_ends_parked_requests_and_waits_out_a_commit() {
     });
 }
 
+/// A fire sent behind another request on the same connection still runs after
+/// the caller closes its socket (both after `EPIPE` on a finished fire and
+/// after `ConnectionAborted` on a dropped read).
+#[test]
+fn a_fire_sent_behind_another_on_one_connection_still_runs() {
+    let tmp = TempDir::new().unwrap();
+    let ws = workspace(&tmp);
+    let hook = |body: &str| {
+        format!(
+            "---\ncaps: [md.create]\n---\n\n# Hooks\n\n```starlark\ndeclare(on = \"Join\")\n\n\
+             def run(event):\n    {body}\n```\n^hook\n"
+        )
+    };
+    std::fs::write(
+        ws.join("first.md"),
+        hook("bash(cmd = \"touch started; until [ -e go ]; do sleep 0.05; done\")"),
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("second.md"),
+        hook("create(path = \"born.md\", body = \"# Born\\n\")"),
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("third.md"),
+        hook("create(path = \"born-after-drop.md\", body = \"# Born2\\n\")"),
+    )
+    .unwrap();
+    let server = RunningServer::start(test_config(&tmp)).unwrap();
+    let (mut c, c_in) = bound(server.socket_path(), &ws);
+    let run = |id: u64, page: &str| {
+        json!({"id": id, "op": "run", "invocation": format!("i{id}"),
+               "targets": [{"page": page, "block": "hook", "mode": "fire", "input": {}}]})
+    };
+    send(&mut c, &run(2, "first.md"));
+    send(&mut c, &run(3, "second.md"));
+    assert!(until(Duration::from_secs(30), || ws
+        .join("started")
+        .exists()));
+    drop((c, c_in));
+    std::fs::write(ws.join("go"), "").unwrap();
+    assert!(
+        until(Duration::from_secs(30), || ws.join("born.md").exists()),
+        "the pipelined fire behind a finished fire was never read"
+    );
+
+    // Same behind a droppable read parked on the memo (ConnectionAborted path).
+    let (mut client, reader) = bound(server.socket_path(), &ws);
+    let memo = memo(&server, &ws);
+    let held = memo.lock().unwrap();
+    send(&mut client, &json!({"id": 4, "op": "walk", "path": "a.md"}));
+    send(&mut client, &run(5, "third.md"));
+    std::thread::sleep(Duration::from_millis(300));
+    drop((client, reader));
+    assert!(
+        until(STOP_BOUND, || dropped(&ws)
+            .iter()
+            .any(|line| line.contains("dropped walk on "))),
+        "walk never dropped"
+    );
+    drop(held);
+    assert!(
+        until(Duration::from_secs(30), || ws
+            .join("born-after-drop.md")
+            .exists()),
+        "the pipelined fire behind a dropped read was never read"
+    );
+}
+
+/// A pipelined `hello` rebinding the connection to workspace B before a fire
+/// must run in the drain so the fire lands on workspace B, not workspace A.
+#[test]
+fn a_pipelined_hello_rebinds_workspace_for_a_fire_behind_it() {
+    let tmp = TempDir::new().unwrap();
+    let ws = workspace(&tmp);
+    let ws_b = tmp.path().join("ws_b");
+    std::fs::create_dir_all(&ws_b).unwrap();
+    std::fs::write(ws_b.join("b.md"), "# B\n").unwrap();
+    let hook = "---\ncaps: [md.create]\n---\n\n# Hooks\n\n```starlark\ndeclare(on = \"Join\")\n\n\
+                def run(event):\n    create(path = \"born-on-b.md\", body = \"# Born B\\n\")\n```\n^hook\n";
+    std::fs::write(ws_b.join("rebound.md"), hook).unwrap();
+    let server = RunningServer::start(test_config(&tmp)).unwrap();
+    let _warm_b = bound(server.socket_path(), &ws_b);
+
+    let (mut rebind_stream, rebind_in) = bound(server.socket_path(), &ws);
+    let memo = memo(&server, &ws);
+    let held_a = memo.lock().unwrap();
+    send(
+        &mut rebind_stream,
+        &json!({"id": 6, "op": "walk", "path": "a.md"}),
+    );
+    send(
+        &mut rebind_stream,
+        &json!({
+            "op": "hello",
+            "proto": 1,
+            "contract": "v3",
+            "workspace": ws_b.to_str().unwrap()
+        }),
+    );
+    send(
+        &mut rebind_stream,
+        &json!({"id": 7, "op": "run", "invocation": "i7",
+                "targets": [{"page": "rebound.md", "block": "hook", "mode": "fire", "input": {}}]}),
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    drop((rebind_stream, rebind_in));
+    assert!(
+        until(Duration::from_secs(30), || ws_b
+            .join("born-on-b.md")
+            .exists()),
+        "the pipelined fire behind a pipelined hello never landed on workspace B"
+    );
+    assert!(
+        !ws.join("born-on-b.md").exists(),
+        "the pipelined fire landed on workspace A instead of workspace B"
+    );
+    drop(held_a);
+}
+
 /// A hook that ran a child lands what it asked for after it, though its caller
 /// left while the child ran and another writer holds the lock.
 #[test]
@@ -527,4 +654,336 @@ fn a_stop_starts_no_further_fire() {
         "{lines:?}"
     );
     assert!(!ws.join("born.md").exists());
+}
+
+/// A stop interrupts an in-flight `sql` statement whose caller is still
+/// connected, releasing the projection cache instead of hanging until exit.
+#[test]
+fn a_stop_interrupts_an_in_flight_sql_statement() {
+    let tmp = TempDir::new().unwrap();
+    let ws = workspace(&tmp);
+    let server = RunningServer::start(test_config(&tmp)).unwrap();
+    let (mut stream, mut reader) = bound(server.socket_path(), &ws);
+    let store = server
+        .registry()
+        .sql_store(&std::fs::canonicalize(&ws).unwrap())
+        .unwrap();
+    let reads_open = || {
+        !store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .wait_for_reads(Duration::ZERO)
+    };
+    send(
+        &mut stream,
+        &json!({"id": 2, "op": "sql", "query": ENDLESS_SQL}),
+    );
+    assert!(
+        until(Duration::from_secs(30), reads_open),
+        "the statement never opened a read on the workspace's cache"
+    );
+    std::thread::scope(|scope| {
+        let stopped = scope.spawn(|| server.shutdown());
+        assert!(
+            until(STOP_BOUND, || !reads_open()),
+            "stopping daemon did not interrupt in-flight sql"
+        );
+        let mut answer = String::new();
+        assert_eq!(reader.read_line(&mut answer).unwrap(), 0, "{answer}");
+        stopped.join().unwrap();
+    });
+    assert!(
+        dropped(&ws)
+            .iter()
+            .any(|line| line.contains("dropped sql on ") && line.contains("the engine is stopping")),
+        "{:?}",
+        dropped(&ws)
+    );
+}
+
+/// On an unordered stream, a named read (`cat`) that must sight its document
+/// before the currency pass still drops when its caller leaves while the memo
+/// is held (`sight_named` must not park unconditionally).
+#[test]
+fn a_named_read_on_an_unordered_stream_ends_when_its_caller_leaves_with_memo_held() {
+    let tmp = TempDir::new().unwrap();
+    let ws = workspace(&tmp);
+    let server = RunningServer::start(test_config(&tmp)).unwrap();
+    let (mut reader, reader_in) = bound(server.socket_path(), &ws);
+    server
+        .registry()
+        .stream_ordered
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    // Force `resolve_named_read_fast_path` into `FullPass` so `warm_engine_read_named`
+    // enters `sight_named` before its currency pass.
+    std::fs::create_dir_all(ws.join("meridian")).unwrap();
+    std::fs::write(ws.join("meridian/domain.md"), "# All\n").unwrap();
+
+    let memo = memo(&server, &ws);
+    let held = memo.lock().unwrap();
+    send(&mut reader, &json!({"id": 2, "op": "cat", "path": "a.md"}));
+    std::thread::sleep(Duration::from_millis(300));
+    drop((reader, reader_in));
+    assert!(
+        until(STOP_BOUND, || dropped(&ws)
+            .iter()
+            .any(|line| line.contains("dropped cat on "))),
+        "named read stayed parked in sight_named: {:?}",
+        dropped(&ws)
+    );
+    drop(held);
+}
+
+/// `vouched_quiet` (reached by `ctx.sql`'s fast snapshot and `prewarm`) returns
+/// `false` when its caller leaves while the memo is held instead of parking.
+#[test]
+fn vouched_quiet_returns_false_when_caller_leaves_with_memo_held() {
+    let tmp = TempDir::new().unwrap();
+    let ws = workspace(&tmp);
+    let server = RunningServer::start(test_config(&tmp)).unwrap();
+    let _ = bound(server.socket_path(), &ws);
+    let canonical = std::fs::canonicalize(&ws).unwrap();
+    let (root, _) = server
+        .registry()
+        .currency_refresh(&canonical, Duration::from_secs(2))
+        .unwrap();
+    let memo = memo(&server, &ws);
+    let held = memo.lock().unwrap();
+    let _watch = fs::caller::watch(|| Some(fs::caller::Gone::Left));
+    assert!(!server.registry().vouched_quiet(&canonical, &root));
+    drop(held);
+}
+
+/// A `create` put runs to its verdict though its caller closed the connection
+/// while it waited on the memo (`server.rs` hold).
+#[test]
+fn a_put_whose_caller_leaves_runs_to_its_verdict() {
+    let tmp = TempDir::new().unwrap();
+    let ws = workspace(&tmp);
+    let server = RunningServer::start(test_config(&tmp)).unwrap();
+    let (mut putter, putter_in) = bound(server.socket_path(), &ws);
+    let memo = memo(&server, &ws);
+    let held = memo.lock().unwrap();
+    send(
+        &mut putter,
+        &json!({"id": 2, "op": "create", "path": "new.md", "body": "# New\n"}),
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    drop((putter, putter_in));
+    std::thread::sleep(Duration::from_millis(300));
+    drop(held);
+    assert!(
+        until(STOP_BOUND, || ws.join("new.md").exists()),
+        "the put was dropped: {:?}",
+        dropped(&ws)
+    );
+    assert_eq!(dropped(&ws), Vec::<String>::new());
+}
+
+/// A `script` runs to its verdict though its caller closed the connection
+/// while it waited on the memo (`server.rs` hold).
+#[test]
+fn a_script_whose_caller_leaves_runs_to_its_verdict() {
+    let tmp = TempDir::new().unwrap();
+    let ws = workspace(&tmp);
+    let server = RunningServer::start(test_config(&tmp)).unwrap();
+    let (mut client, client_in) = bound(server.socket_path(), &ws);
+    let memo = memo(&server, &ws);
+    let held = memo.lock().unwrap();
+    send(
+        &mut client,
+        &json!({
+            "id": 2,
+            "op": "script",
+            "source": "put(\"a.md\", props={\"status\": \"done\"})\n"
+        }),
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    drop((client, client_in));
+    std::thread::sleep(Duration::from_millis(300));
+    drop(held);
+    assert!(
+        until(STOP_BOUND, || std::fs::read_to_string(ws.join("a.md"))
+            .is_ok_and(|body| body.contains("status: done"))),
+        "the script was dropped: {:?}",
+        dropped(&ws)
+    );
+    assert_eq!(dropped(&ws), Vec::<String>::new());
+}
+
+/// A `run` target dropped inside the target loop (waiting for `write.lock`)
+/// leaves nothing and counts 0 targets answered, both for a single target
+/// (`last_dropped`) and for multiple targets (`unfinished`).
+#[test]
+fn a_run_dropped_while_waiting_for_write_lock_counts_zero_targets() {
+    for (label, targets, expected) in [
+        (
+            "one",
+            json!([{"page": "tasks.md", "task": "touch"}]),
+            "0 of 1 targets answered",
+        ),
+        (
+            "two",
+            json!([
+                {"page": "tasks.md", "task": "touch"},
+                {"page": "tasks.md", "task": "second"}
+            ]),
+            "0 of 2 targets answered",
+        ),
+    ] {
+        let tmp = TempDir::new().unwrap();
+        let ws = workspace(&tmp);
+        std::fs::write(
+            ws.join("tasks.md"),
+            "---\ntask.touch: \"[[#^touch]]\"\ntask.second: \"[[#^second]]\"\n---\n# Tasks\n\n\
+             ```bash\ntouch ran\n```\n^touch\n\n\
+             ```bash\ntouch second\n```\n^second\n",
+        )
+        .unwrap();
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let (mut runner, runner_in) = bound(server.socket_path(), &ws);
+        let root = fs::WorkspaceRoot(std::fs::canonicalize(&ws).unwrap());
+        let lock = fs::WriteLock::acquire(&root).unwrap();
+        send(
+            &mut runner,
+            &json!({"id": 2, "op": "run", "invocation": label, "targets": targets}),
+        );
+        std::thread::sleep(Duration::from_millis(400));
+        drop((runner, runner_in));
+        assert!(
+            until(STOP_BOUND, || !dropped(&ws).is_empty()),
+            "{label}: run waiting on write.lock never dropped"
+        );
+        let lines = dropped(&ws);
+        assert!(
+            lines[0].contains(expected),
+            "{label}: expected `{expected}`, got {lines:?}"
+        );
+        drop(lock);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!ws.join("ran").exists(), "{label}: step ran after drop");
+        assert!(
+            !ws.join(".meridian/receipts/run.md").exists(),
+            "{label}: receipt written after drop"
+        );
+    }
+}
+
+/// Under `docs/wire-contract.md` §8.1.1, a daemon stop may cut a running bash
+/// step that outlasts its stop bound, leaving the pre-exec `p-` receipt on
+/// disk without a matching `r-` completion receipt.
+#[test]
+fn a_stop_may_cut_a_running_bash_step_leaving_pre_receipt_without_completion() {
+    let tmp = TempDir::new().unwrap();
+    let ws = workspace(&tmp);
+    std::fs::write(
+        ws.join("tasks.md"),
+        "---\ntask.long: \"[[#^long]]\"\n---\n# Tasks\n\n\
+         ```bash\ntouch started\nuntil [ -e go ]; do sleep 0.05; done\n```\n^long\n",
+    )
+    .unwrap();
+    let server = RunningServer::start(test_config(&tmp)).unwrap();
+    let (mut runner, _runner_in) = bound(server.socket_path(), &ws);
+    send(
+        &mut runner,
+        &json!({"id": 2, "op": "run", "invocation": "cut",
+            "targets": [{"page": "tasks.md", "task": "long"}]}),
+    );
+    assert!(
+        until(Duration::from_secs(30), || ws.join("started").exists()),
+        "the bash step never started"
+    );
+    server.shutdown();
+    let ledger = std::fs::read_to_string(ws.join(".meridian/receipts/run.md")).unwrap();
+    assert!(
+        ledger.contains("^p-cut-t0"),
+        "pre-exec receipt missing: {ledger}"
+    );
+    assert!(
+        !ledger.contains("^r-cut-t0"),
+        "completion receipt landed before step finished: {ledger}"
+    );
+    // Let the orphaned child exit cleanly before `tmp` drops.
+    std::fs::write(ws.join("go"), "").unwrap();
+    std::thread::sleep(Duration::from_millis(150));
+}
+
+/// Once `end_commits` has marked the registry stopping, a late wire `splice`
+/// that enters `DoorPlane::chain_head` under `write.lock` must refuse with
+/// `workspace_busy` instead of mutating disk while the process exits.
+#[test]
+fn a_wire_splice_after_stop_commit_drain_refuses_without_mutating_disk() {
+    let tmp = TempDir::new().unwrap();
+    let ws = workspace(&tmp);
+    let before = std::fs::read_to_string(ws.join("a.md")).unwrap();
+    let server = RunningServer::start(test_config(&tmp)).unwrap();
+    let (mut stream, mut reader) = bound(server.socket_path(), &ws);
+
+    server.registry().mark_stopping();
+    send(
+        &mut stream,
+        &json!({
+            "id": 2,
+            "op": "splice",
+            "path": "a.md",
+            "force": true,
+            "actor": "agent:late",
+            "now": "2026-12-25T12:00:00Z",
+            "edits": [{
+                "target": {"hpath": [{"h": "A"}]},
+                "edit": {"put": {"at": "end", "text": "late line\n"}}
+            }]
+        }),
+    );
+    let answer = receive(&mut reader);
+    assert_eq!(answer["ok"], false, "{answer}");
+    assert_eq!(
+        answer["error"]["code"], "workspace_busy",
+        "late splice after mark_stopping must refuse busy: {answer}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(ws.join("a.md")).unwrap(),
+        before,
+        "disk bytes must remain untouched"
+    );
+    server.shutdown();
+}
+
+/// `save_checkpoints_bounded` persists the small observation checkpoint
+/// (`checkpoint.v2`) unconditionally, and skips/aborts `corpus.v1` once the
+/// parsed-snapshot budget has expired instead of rewriting a multi-gigabyte
+/// snapshot from byte 0 while holding the singleton lock.
+#[test]
+fn save_checkpoints_bounded_with_zero_budget_saves_observation_and_skips_parsed() {
+    let tmp = TempDir::new().unwrap();
+    let ws = workspace(&tmp);
+    let canonical = std::fs::canonicalize(&ws).unwrap();
+    let cfg = test_config(&tmp);
+    let cache_root = cfg.cache_root.clone();
+    let server = RunningServer::start(cfg).unwrap();
+    let (mut stream, mut reader) = bound(server.socket_path(), &ws);
+    send(&mut stream, &json!({"id": 2, "op": "toc", "path": "a.md"}));
+    let _ = receive(&mut reader);
+    drop((stream, reader));
+
+    let parsed_path = crate::parsed_cache::path(&cache_root, &canonical);
+    let obs_path = crate::checkpoint::path(&cache_root, &canonical);
+    assert!(
+        until(Duration::from_secs(10), || parsed_path.is_file()),
+        "background saver never wrote initial parsed snapshot"
+    );
+    let _ = std::fs::remove_file(&parsed_path);
+    let _ = std::fs::remove_file(&obs_path);
+
+    server.registry().save_checkpoints_bounded(Duration::ZERO);
+
+    assert!(
+        obs_path.is_file(),
+        "bounded shutdown save must still persist the compact observation checkpoint"
+    );
+    assert!(
+        !parsed_path.is_file(),
+        "expired parsed-snapshot budget must not rewrite corpus.v1 from byte 0"
+    );
+    server.shutdown();
 }

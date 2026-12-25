@@ -64,8 +64,9 @@ pub(crate) enum DaemonEval {
     /// The daemon already held the workspace and served every query on the
     /// entry-current `sql` door.
     Served(ArmedPlane),
-    /// A daemon is running, but does not hold this workspace (e.g. a throwaway
-    /// git worktree): stay in-process without registering it in the daemon.
+    /// A daemon is running, but neither holds this workspace nor answers for
+    /// it through another checkout of its repository: stay in-process without
+    /// registering it in the daemon.
     NotHeld(PendingQueries),
     /// No daemon serves this workspace, or the daemon lacks the `sql` cap;
     /// caller falls back to the in-process `:memory:` projection and voices
@@ -233,8 +234,8 @@ impl PendingQueries {
     /// Returns [`DaemonEval::NotHeld`] when a running daemon does not hold
     /// `workspace` (never registering a throwaway worktree),
     /// [`DaemonEval::Unavailable`] when no daemon runs or it lacks the `sql`
-    /// cap, and `Err` when a daemon accepted the connection and then refused
-    /// or failed the exchange (CLI ladder § A.10).
+    /// cap, and `Err` when a daemon that holds `workspace` accepted the
+    /// connection and then refused or failed the exchange (CLI ladder § A.10).
     pub(crate) fn eval_via_daemon(
         self,
         workspace: &Path,
@@ -244,9 +245,110 @@ impl PendingQueries {
             HeldDaemon::Held(session) => self
                 .eval_via_session(session, workspace, format)
                 .map(DaemonEval::Served),
-            HeldDaemon::NotHeld => Ok(DaemonEval::NotHeld(self)),
+            HeldDaemon::NotHeld(held) => {
+                match DaemonSession::connect_to_checkout_of(workspace, &held, &["sql_worktree"]) {
+                    Some((session, checkout)) => {
+                        Ok(self.eval_over_checkout(session, &checkout, workspace))
+                    }
+                    None => Ok(DaemonEval::NotHeld(self)),
+                }
+            }
             HeldDaemon::Unavailable => Ok(DaemonEval::Unavailable(self)),
         }
+    }
+
+    /// Evaluate every firing query over `worktree` through `checkout`, a held
+    /// checkout of the same repository (`wire-contract.md` § A.11.1). A worktree
+    /// past that op's bound, a refusal and a lost exchange are all
+    /// [`DaemonEval::NotHeld`]: they may be the held checkout's own fault, and
+    /// the in-process build answers for the worktree alone.
+    fn eval_over_checkout(
+        mut self,
+        session: DaemonSession,
+        checkout: &Path,
+        worktree: &Path,
+    ) -> DaemonEval {
+        let phase = timing::phase("check.armed.daemon_sql_worktree");
+        let answers = self.checkout_answers(session, worktree);
+        phase.stop();
+        let mut answers = match answers {
+            Ok(Some(answers)) => answers.into_iter(),
+            Ok(None) => return DaemonEval::NotHeld(self),
+            Err(reason) => {
+                eprintln!(
+                    "mrd: the daemon did not answer for this worktree through {}; its corpus is \
+                     built in this process: {}",
+                    checkout.display(),
+                    reason.lines().collect::<Vec<_>>().join(" ")
+                );
+                return DaemonEval::NotHeld(self);
+            }
+        };
+        for pending in self.queries {
+            let row = &self.artifact.rows()[pending.row_index];
+            let rule = match pending.leg {
+                Err(error) => error_rule(row, error),
+                Ok(leg) => {
+                    let result = match answers.next().expect("one answer per loaded query") {
+                        DaemonSqlBody::QueryError(error) => Err(error),
+                        DaemonSqlBody::Rows { columns, rows } => {
+                            let refs: Vec<&str> = columns.iter().map(String::as_str).collect();
+                            extract_findings(&refs, rows)
+                        }
+                    };
+                    apply_query_result(&self.artifact, row, &leg, result)
+                }
+            };
+            self.plane.rules.push(rule);
+        }
+        DaemonEval::Served(self.plane)
+    }
+
+    /// One `sql_worktree` exchange: an answer per loaded query, in order, or
+    /// `None` past the op's bound.
+    fn checkout_answers(
+        &self,
+        mut session: DaemonSession,
+        worktree: &Path,
+    ) -> Result<Option<Vec<DaemonSqlBody>>, String> {
+        let queries: Vec<&str> = self
+            .queries
+            .iter()
+            .filter_map(|query| Some(query.leg.as_ref().ok()?.sql()))
+            .collect();
+        if queries.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        let response = session
+            .call_once(json!({
+                "op": "sql_worktree",
+                "worktree": worktree,
+                "queries": queries,
+            }))
+            .map_err(|error| error.to_string())?;
+        if response.get("ok").and_then(Value::as_bool) != Some(true) {
+            let refusal = response
+                .get("error")
+                .and_then(|e| serde_json::from_value::<wire::ErrorBody>(e.clone()).ok());
+            return Err(refusal.map_or_else(
+                || format!("a refusal this build cannot read: {response}"),
+                |error| crate::engine::refusal_text(&error),
+            ));
+        }
+        let body = response.get("body");
+        let field = |key: &str| body.and_then(|body| body.get(key));
+        if field("over_limit").and_then(Value::as_bool) == Some(true) {
+            return Ok(None);
+        }
+        let answers = field("answers")
+            .and_then(Value::as_array)
+            .filter(|answers| answers.len() == queries.len())
+            .ok_or("not one answer per query")?;
+        answers
+            .iter()
+            .map(|answer| parse_sql_rows(answer).map_err(|fail| fail.message))
+            .collect::<Result<_, _>>()
+            .map(Some)
     }
 
     /// Evaluate every firing query over an already-greeted [`DaemonSession`]
@@ -429,13 +531,8 @@ fn apply_query_result(
     rule
 }
 
-/// Parse a daemon § A.11 `sql` response body, enforcing entry-current state
-/// and optional `base_complete` honesty.
-fn parse_daemon_sql_body(
-    response: &Value,
-    workspace: &Path,
-    format: Format,
-) -> Result<DaemonSqlBody, Fail> {
+/// The `body` of a daemon answer, or the refusal it carries.
+fn daemon_body(response: &Value, workspace: &Path, format: Format) -> Result<Value, Fail> {
     if response.get("ok").and_then(Value::as_bool) != Some(true) {
         let Some(error) = response
             .get("error")
@@ -449,11 +546,21 @@ fn parse_daemon_sql_body(
         crate::engine::json_error_frame(format, workspace, &error);
         return Err(Fail::tool(crate::engine::refusal_text(&error)));
     }
-    let Some(body) = response.get("body") else {
-        return Err(Fail::tool(format!(
+    response.get("body").cloned().ok_or_else(|| {
+        Fail::tool(format!(
             "the resident daemon answered `sql` with no body: {response}"
-        )));
-    };
+        ))
+    })
+}
+
+/// Parse a daemon § A.11 `sql` response body, enforcing entry-current state
+/// and optional `base_complete` honesty.
+fn parse_daemon_sql_body(
+    response: &Value,
+    workspace: &Path,
+    format: Format,
+) -> Result<DaemonSqlBody, Fail> {
+    let body = daemon_body(response, workspace, format)?;
     if let Some(error) = body.get("error").and_then(Value::as_str) {
         return Ok(DaemonSqlBody::QueryError(error.to_owned()));
     }
@@ -473,9 +580,17 @@ fn parse_daemon_sql_body(
                 .to_owned(),
         ));
     }
+    parse_sql_rows(&body)
+}
+
+/// One statement's columns and rows, or the SQL error it answered with.
+fn parse_sql_rows(body: &Value) -> Result<DaemonSqlBody, Fail> {
+    if let Some(error) = body.get("error").and_then(Value::as_str) {
+        return Ok(DaemonSqlBody::QueryError(error.to_owned()));
+    }
     let Some(col_arr) = body.get("columns").and_then(Value::as_array) else {
         return Err(Fail::tool(format!(
-            "the resident daemon answered `sql` without columns: {response}"
+            "the resident daemon answered `sql` without columns: {body}"
         )));
     };
     let mut columns = Vec::with_capacity(col_arr.len());
@@ -489,7 +604,7 @@ fn parse_daemon_sql_body(
     }
     let Some(row_arr) = body.get("rows").and_then(Value::as_array) else {
         return Err(Fail::tool(format!(
-            "the resident daemon answered `sql` without rows: {response}"
+            "the resident daemon answered `sql` without rows: {body}"
         )));
     };
     let mut rows = Vec::with_capacity(row_arr.len());

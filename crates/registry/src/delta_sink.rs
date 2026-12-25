@@ -13,21 +13,23 @@
 //! `root_before` is the settled head after the door-entry observation
 //! through the workspace's resident memo; `root_after` is
 //! the commit's own overlay of the page and receipt bytes onto that memo,
-//! and the baseline follows the frame. No corpus is read under the flock.
+//! and the baseline follows the frame. No corpus is read under the flock; the
+//! page is read once more, for a write another process made since the rename.
 //!
 //! Degradation posture: the mint never fails a landed commit. A post-commit
 //! overlay or receipt read failure logs and skips the frame — the detector's
 //! next cycle reconciles the change as external (actor-absent), degraded but
 //! never wrong — matching the push loop's own log-and-retry posture.
 
-use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use run::executor::{CommitFacts, DeltaSink};
 use wire::Root;
 use wire_serve::seq::SeqSink as _;
 
 use crate::Registry;
+use crate::feed;
 use crate::ring::{DoorPlane, WorkspaceRing};
 
 /// The registry's sink: one per served run/script call, bound to the bound
@@ -36,41 +38,77 @@ use crate::ring::{DoorPlane, WorkspaceRing};
 #[derive(Debug)]
 pub(crate) struct RingSink<'a> {
     registry: &'a Registry,
+    held: Mutex<Held>,
+}
+
+/// The ring and the memo a run's commits go through.
+#[derive(Debug, Clone)]
+struct Held {
     ring: Arc<WorkspaceRing>,
     /// The workspace memo, borrowed at the first [`DeltaSink::opening`] —
     /// never before: a call that commits nothing never touches the memo.
-    /// Later commits reuse the handle; re-borrowing would apply the feed's
-    /// pending set between a commit's observation and its overlay.
-    cache: OnceLock<Arc<Mutex<fs::DomainCache>>>,
+    /// A commit's overlay goes to the memo its opening observed; re-borrowing
+    /// between the two would apply the feed's pending set there.
+    cache: Option<Arc<Mutex<fs::DomainCache>>>,
 }
 
 impl<'a> RingSink<'a> {
     pub(crate) fn new(registry: &'a Registry, ws: &Path) -> Self {
         RingSink {
             registry,
-            ring: registry.ring(ws),
-            cache: OnceLock::new(),
+            held: Mutex::new(Held {
+                ring: registry.ring(ws),
+                cache: None,
+            }),
         }
     }
 
-    /// The memo the bracket observes and overlays, borrowed bounded as a
-    /// write door borrows it (`server::write_door_memo`).
-    fn cache(&self, root: &fs::WorkspaceRoot) -> std::io::Result<&Arc<Mutex<fs::DomainCache>>> {
-        if let Some(cache) = self.cache.get() {
-            return Ok(cache);
+    fn held(&self) -> Held {
+        self.held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The ring and the memo the next commit goes through, the memo borrowed
+    /// bounded as a write door borrows it (`server::write_door_memo`).
+    ///
+    /// A run can outlive an eviction of its workspace. Once another memo is
+    /// published, the run takes that one and its ring. Until then it keeps its
+    /// own: an entry would be led under the executor's flock.
+    fn open(
+        &self,
+        root: &fs::WorkspaceRoot,
+    ) -> std::io::Result<(Arc<WorkspaceRing>, Arc<Mutex<fs::DomainCache>>)> {
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(cache) = &held.cache {
+            if !self.registry.replaced(&root.0, cache) {
+                return Ok((Arc::clone(&held.ring), Arc::clone(cache)));
+            }
+            held.ring = self.registry.ring(&root.0);
         }
         let cache = self
             .registry
             .domain_cache_within(&root.0, crate::registry::DOOR_COOKIE_TIMEOUT)?;
-        Ok(self.cache.get_or_init(|| cache))
+        held.cache = Some(Arc::clone(&cache));
+        Ok((Arc::clone(&held.ring), cache))
     }
 }
 
 /// `root_after` from the commit's own overlay, the write doors' own
-/// ([`wire_serve::write::overlay_written`]): the page's committed bytes and
+/// ([`wire_serve::write::overlay_reserved`]): the page's committed bytes and
 /// the receipt's, a domain config first with the rules it states. No walk, no
-/// stat, no corpus read. With it, whether the commit moved the domain scope.
+/// corpus read. With it, whether the commit moved the domain scope.
+///
+/// The bytes landed before this hold began, so another process may have
+/// written the same file since, and a borrower may have absorbed that newer
+/// leaf and consumed its event: the overlay then puts the commit's older leaf
+/// over it. Each member written is therefore read again in the same hold
+/// ([`feed::apply`]), after the commit's root is folded: the root and
+/// the journal keep the commit's leaf, and the memo ends on the file's.
 fn overlaid_root(
+    registry: &Registry,
+    root: &fs::WorkspaceRoot,
     cache: &Arc<Mutex<fs::DomainCache>>,
     facts: &CommitFacts<'_>,
     receipt_after: Option<&model::Document>,
@@ -79,20 +117,37 @@ fn overlaid_root(
     if let (Some(rp), Some(doc)) = (facts.receipt_path, receipt_after) {
         written.push((rp, doc.raw.as_str()));
     }
-    wire_serve::write::overlay_written(cache, &written).map_err(|e| format!("{e:?}"))?;
+    let members = written
+        .iter()
+        .map(|(rel, _)| PathBuf::from(rel))
+        .filter(|rel| feed::member_candidate(rel))
+        .collect();
     let mut memo = cache.lock().unwrap_or_else(PoisonError::into_inner);
-    let root = memo.chain_root().map_err(|e| e.to_string())?;
-    Ok((Root(root.0), memo.overlay_rescope().is_some()))
+    wire_serve::write::overlay_reserved(&mut memo, &written).map_err(|e| format!("{e:?}"))?;
+    let folded = memo.chain_root().map_err(|e| e.to_string());
+    let rescoped = memo.overlay_rescope().is_some();
+    let reread = feed::apply(root, &mut memo, feed::Pending::Paths(members));
+    drop(memo);
+    if let feed::Applied::Sweep(cause) = reread
+        && let Some(feed) = registry.feed_of(&root.0, cache)
+    {
+        feed.note_rescan(cause);
+    }
+    Ok((Root(folded?.0), rescoped))
 }
 
 impl DeltaSink for RingSink<'_> {
     fn opening(&self, root: &fs::WorkspaceRoot) -> std::io::Result<model::MerkleRoot> {
-        let cache = self.cache(root)?;
-        DoorPlane::new(self.registry, root, &self.ring, cache).observe()
+        let (ring, cache) = self.open(root)?;
+        DoorPlane::new(self.registry, root, &ring, &cache).observe()
     }
 
     fn committed(&self, root: &fs::WorkspaceRoot, facts: &CommitFacts<'_>) {
-        let Some(cache) = self.cache.get() else {
+        let Held {
+            ring,
+            cache: Some(cache),
+        } = &self.held()
+        else {
             // `opening` borrowed the memo before any byte landed; a commit
             // without it is an executor ordering defect, never minted around.
             timing::say!("registry: run delta mint: commit offered without an opening");
@@ -109,13 +164,14 @@ impl DeltaSink for RingSink<'_> {
             },
             None => None,
         };
-        let (root_after, rescoped) = match overlaid_root(cache, facts, receipt_after.as_ref()) {
-            Ok(r) => r,
-            Err(e) => {
-                timing::say!("registry: run delta mint (commit overlay): {e}");
-                return;
-            }
-        };
+        let (root_after, rescoped) =
+            match overlaid_root(self.registry, root, cache, facts, receipt_after.as_ref()) {
+                Ok(r) => r,
+                Err(e) => {
+                    timing::say!("registry: run delta mint (commit overlay): {e}");
+                    return;
+                }
+            };
         let root_before = Root(facts.root_before.0.clone());
         // No root advance, no Delta (§7.1), unless the rules moved and no leaf
         // with them: the frame tells that (§ A.9).
@@ -135,7 +191,7 @@ impl DeltaSink for RingSink<'_> {
         // no allocation gap exists on this producer. The plane records the
         // frame and moves the baseline onto its `root_after` — no second
         // observation.
-        let plane = DoorPlane::new(self.registry, root, &self.ring, cache);
+        let plane = DoorPlane::new(self.registry, root, ring, cache);
         let seq = plane.allocate(&root_before, &root_after, &files);
         let frame = wire_serve::write::assemble_delta(
             seq,
@@ -155,11 +211,12 @@ impl run::executor::BirthDoor for RingSink<'_> {
         root: &fs::WorkspaceRoot,
         args: &wire_serve::write::CreateArgs,
     ) -> Result<wire_serve::write::CreateOutcome, Box<wire::ErrorBody>> {
+        let ring = self.registry.ring(&root.0);
         let cache = self
             .registry
             .domain_cache_within(&root.0, crate::registry::DOOR_COOKIE_TIMEOUT)
             .map_err(|e| wire_serve::write::door_memo_refusal(&e))?;
-        let plane = DoorPlane::new(self.registry, root, &self.ring, &cache)
+        let plane = DoorPlane::new(self.registry, root, &ring, &cache)
             .prepare_guards(args.if_root.as_ref(), &[], None)
             .map_err(|e| wire_serve::write::door_memo_refusal(&e))?;
         let observe = || plane.observe();

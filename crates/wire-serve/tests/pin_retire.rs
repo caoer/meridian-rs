@@ -257,3 +257,35 @@ fn anchor_and_slash_heading_rows_retire_and_a_dry_retire_writes_nothing() {
     splice(&root, None, &args("plan.md", "^blk", true), &[], None).expect("the anchor row retires");
     assert_eq!(rows(&root, "plan.md"), [] as [String; 0]);
 }
+
+#[test]
+fn a_tree_premise_never_admits_a_retire_on_an_unhashed_page() {
+    let (_dir, root) = workspace();
+    std::fs::create_dir(root.0.join(".notes")).expect("mkdir");
+    std::fs::write(root.0.join(".notes/plan.md"), PLAN).expect("seed");
+    pin(&root, ".notes/plan.md", "Guide/Source");
+    let world = scope_token(&root, None, None).expect("mint").expect("root");
+    // another writer commits to the page after the caller's read
+    let theirs =
+        read(&root, ".notes/plan.md").replace("draws from the guide.", "another writer's line.");
+    std::fs::write(root.0.join(".notes/plan.md"), &theirs).expect("their commit");
+    let mut a = args(".notes/plan.md", "Guide/Source", true);
+    a.origin = Origin::Wire;
+    a.actor = Some("agent:retire".into());
+    a.premises = vec![Premise {
+        scope: None,
+        value: PremiseValue::Token(world),
+    }];
+    let e = splice(&root, None, &a, &[], None).expect_err("no fold saw their commit");
+    assert_eq!(e.code, ErrorCode::GuardRequired);
+    assert_eq!(read(&root, ".notes/plan.md"), theirs);
+    let message = e.message.expect("teaching");
+    assert!(message.contains("outside the hash domain"), "{message}");
+    assert!(message.contains("force"), "{message}");
+    assert!(message.contains("mrd pin --retire"), "{message}");
+
+    // `force` still retires the row on an unhashed page.
+    a.force = true;
+    splice(&root, None, &a, &[], None).expect("forced retire lands");
+    assert_eq!(rows(&root, ".notes/plan.md"), [] as [String; 0]);
+}

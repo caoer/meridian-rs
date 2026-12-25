@@ -7,8 +7,13 @@
 //! `SqlStore` never conflict with an open overlay, and every `ctx.sql` call
 //! runs inside `BEGIN → query → ROLLBACK` with [`InstancePolicy::restore_read`]
 //! restoring any `SET GLOBAL` mutation.
+//!
+//! [`SqlRead::open_worktree_overlay`] lays a second checkout of the same corpus
+//! over the generation (`docs/wire-contract.md` § A.11.1): the pages that
+//! differ, the unchanged pages those move, the checkout's own `.base` plane and
+//! its own answer to `link.exclusion`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
@@ -16,9 +21,16 @@ use duckdb::Connection;
 use duckdb::types::Value;
 
 use super::{
-    InstancePolicy, ReadGateAbort, SQL_CACHE_CATALOG, SqlRead, SqlStore, policy_error, query_hash,
+    ColMeta, InstancePolicy, Json, ReadGateAbort, SQL_CACHE_CATALOG, SqlRead, SqlStore,
+    manifest::push_resolution_keys, newly_staged_bytes, policy_error, query_hash, run_query_until,
 };
-use crate::{ExclusionProbe, Rows, ViewError, collect_doc, fill_exclusions};
+use crate::{
+    BaseWalk, ExclusionProbe, Rows, ViewError, collect_base, collect_doc, fill_exclusions,
+};
+
+/// Staged payload a worktree overlay loads at a time, so a page's rows are
+/// freed before many more pages are parsed.
+const WORKTREE_BATCH_BYTES: usize = 8 * 1024 * 1024;
 
 /// Connection-private `temp.main._ov_*` staging tables matching `main.*`
 /// column shapes. No PK/FK/CHECK constraints needed on these tiny 1..N row
@@ -137,18 +149,71 @@ CREATE TEMP TABLE _ov_body (
 );
 ";
 
+/// The further staging tables of a worktree overlay: the checkout's whole
+/// `.base` plane, and its answer for each dangling target whose stored
+/// `exclusion` it does not share.
+const WORKTREE_TABLES_SQL: &str = r"
+CREATE TEMP TABLE _ov_exclusion (
+    target_raw     TEXT,
+    exclusion      TEXT,
+    exclusion_path TEXT
+);
+CREATE TEMP TABLE _ov_base (
+    path       TEXT,
+    file_rev   TEXT,
+    bytes      UBIGINT,
+    error      TEXT,
+    filters    TEXT,
+    properties TEXT,
+    extra      TEXT
+);
+CREATE TEMP TABLE _ov_base_view (
+    path    TEXT,
+    ord     UBIGINT,
+    name    TEXT,
+    type    TEXT,
+    filters TEXT,
+    config  TEXT
+);
+CREATE TEMP TABLE _ov_base_formula (
+    path TEXT,
+    ord  UBIGINT,
+    name TEXT,
+    expr TEXT
+);
+";
+
+/// The two witnesses a worktree overlay answers in `_meridian_view`.
+struct WorktreeStamp<'a> {
+    fingerprint: &'a str,
+    base_fold: &'a str,
+}
+
 /// Build `TEMP VIEW` definitions that shadow `sql.main.*` with the pinned
 /// generation (`gen <= pinned_gen`) overlaid by `temp.main._ov_*`.
 #[allow(clippy::too_many_lines)]
-fn overlay_views_sql(pinned_gen: i64) -> String {
+fn overlay_views_sql(pinned_gen: i64, worktree: Option<&WorktreeStamp<'_>>) -> String {
     let cat = SQL_CACHE_CATALOG;
+    let (exclusion, exclusion_join) = if worktree.is_some() {
+        let asked = "x.target_raw IS NOT NULL AND l.dest_path IS NULL AND l.dest_root IS NULL";
+        (
+            format!(
+                "CASE WHEN {asked} THEN x.exclusion ELSE l.exclusion END AS exclusion,
+           CASE WHEN {asked} THEN x.exclusion_path ELSE l.exclusion_path END AS exclusion_path"
+            ),
+            "LEFT JOIN temp.main._ov_exclusion x ON l.target_raw = x.target_raw",
+        )
+    } else {
+        ("l.exclusion, l.exclusion_path".to_owned(), "")
+    };
+    let base_and_stamp = worktree.map_or_else(
+        || pinned_base_views_sql(pinned_gen),
+        |stamp| worktree_base_views_sql(pinned_gen, stamp),
+    );
     format!(
         r"
 CREATE TEMP VIEW _ov_doc_superseded AS
     SELECT path, gen FROM {cat}.hist.doc_superseded
-    WHERE superseded_at <= {pinned_gen};
-CREATE TEMP VIEW _ov_base_superseded AS
-    SELECT path, gen FROM {cat}.hist.base_superseded
     WHERE superseded_at <= {pinned_gen};
 
 CREATE TEMP VIEW _ov_doc_latest AS
@@ -188,13 +253,14 @@ CREATE TEMP VIEW section AS
 
 CREATE TEMP VIEW link AS
     SELECT l.src_path, l.seq, l.kind, l.target_raw, l.heading, l.block,
-           l.alias, l.dest_path, l.dest_root, l.dest_root_path, l.exclusion,
-           l.exclusion_path,
+           l.alias, l.dest_path, l.dest_root, l.dest_root_path,
+           {exclusion},
            (l.dest_path IS NOT NULL OR l.dest_root IS NOT NULL) AS resolved,
            l.span_start, l.span_end, l.node_rev, l.candidates
     FROM {cat}.hist.link l
     ANTI JOIN temp.main._ov_doc_superseded d ON l.src_path = d.path AND l.gen = d.gen
     ANTI JOIN temp.main._ov_paths o ON l.src_path = o.path
+    {exclusion_join}
     WHERE l.gen <= {pinned_gen}
     UNION ALL
     SELECT src_path, seq, kind, target_raw, heading, block,
@@ -277,24 +343,6 @@ CREATE TEMP VIEW body AS
     SELECT path, seq, section_seq, hpath, text, span_start, span_end, node_rev
     FROM temp.main._ov_body;
 
-CREATE TEMP VIEW _ov_base_latest AS
-    SELECT b.* FROM {cat}.hist.base b
-    ANTI JOIN temp.main._ov_base_superseded s ON b.path = s.path AND b.gen = s.gen
-    WHERE b.gen <= {pinned_gen};
-CREATE TEMP VIEW base AS
-    SELECT path, file_rev, bytes, error, filters, properties, extra
-    FROM temp.main._ov_base_latest WHERE NOT tombstone;
-CREATE TEMP VIEW base_view AS
-    SELECT v.path, v.ord, v.name, v.type, v.filters, v.config
-    FROM {cat}.hist.base_view v
-    ANTI JOIN temp.main._ov_base_superseded b ON v.path = b.path AND v.gen = b.gen
-    WHERE v.gen <= {pinned_gen};
-CREATE TEMP VIEW base_formula AS
-    SELECT f.path, f.ord, f.name, f.expr
-    FROM {cat}.hist.base_formula f
-    ANTI JOIN temp.main._ov_base_superseded b ON f.path = b.path AND f.gen = b.gen
-    WHERE f.gen <= {pinned_gen};
-
 CREATE TEMP VIEW backlink AS
     SELECT dest_path AS path, src_path, kind, alias, NULL::TEXT AS key FROM temp.main.link
     WHERE dest_path IS NOT NULL
@@ -322,8 +370,59 @@ CREATE TEMP VIEW tag_all AS
     SELECT path, tag, 'inline'      AS source, span_start, span_end, node_rev FROM temp.main.tag
     UNION ALL
     SELECT path, tag, 'frontmatter' AS source, span_start, span_end, node_rev FROM temp.main.frontmatter_tag;
+{base_and_stamp}
+"
+    )
+}
+
+/// The generation's own `.base` relations and stamp.
+fn pinned_base_views_sql(pinned_gen: i64) -> String {
+    let cat = SQL_CACHE_CATALOG;
+    format!(
+        r"
+CREATE TEMP VIEW _ov_base_superseded AS
+    SELECT path, gen FROM {cat}.hist.base_superseded
+    WHERE superseded_at <= {pinned_gen};
+CREATE TEMP VIEW _ov_base_latest AS
+    SELECT b.* FROM {cat}.hist.base b
+    ANTI JOIN temp.main._ov_base_superseded s ON b.path = s.path AND b.gen = s.gen
+    WHERE b.gen <= {pinned_gen};
+CREATE TEMP VIEW base AS
+    SELECT path, file_rev, bytes, error, filters, properties, extra
+    FROM temp.main._ov_base_latest WHERE NOT tombstone;
+CREATE TEMP VIEW base_view AS
+    SELECT v.path, v.ord, v.name, v.type, v.filters, v.config
+    FROM {cat}.hist.base_view v
+    ANTI JOIN temp.main._ov_base_superseded b ON v.path = b.path AND v.gen = b.gen
+    WHERE v.gen <= {pinned_gen};
+CREATE TEMP VIEW base_formula AS
+    SELECT f.path, f.ord, f.name, f.expr
+    FROM {cat}.hist.base_formula f
+    ANTI JOIN temp.main._ov_base_superseded b ON f.path = b.path AND f.gen = b.gen
+    WHERE f.gen <= {pinned_gen};
+
 CREATE TEMP VIEW _meridian_view AS
     SELECT fingerprint AS as_of_fingerprint, gen, applied_at, cache_schema_version, base_fold
+    FROM {cat}.hist.pin
+    WHERE gen > 0 AND gen <= {pinned_gen}
+    QUALIFY row_number() OVER (ORDER BY gen DESC) = 1;
+"
+    )
+}
+
+/// The worktree's `.base` relations, whole, and the worktree's stamp.
+fn worktree_base_views_sql(pinned_gen: i64, stamp: &WorktreeStamp<'_>) -> String {
+    let cat = SQL_CACHE_CATALOG;
+    let fingerprint = stamp.fingerprint.replace('\'', "''");
+    let base_fold = stamp.base_fold.replace('\'', "''");
+    format!(
+        r"
+CREATE TEMP VIEW base AS SELECT * FROM temp.main._ov_base;
+CREATE TEMP VIEW base_view AS SELECT * FROM temp.main._ov_base_view;
+CREATE TEMP VIEW base_formula AS SELECT * FROM temp.main._ov_base_formula;
+CREATE TEMP VIEW _meridian_view AS
+    SELECT '{fingerprint}' AS as_of_fingerprint, gen, applied_at, cache_schema_version,
+           '{base_fold}' AS base_fold
     FROM {cat}.hist.pin
     WHERE gen > 0 AND gen <= {pinned_gen}
     QUALIFY row_number() OVER (ORDER BY gen DESC) = 1;
@@ -359,7 +458,110 @@ impl fmt::Debug for SqlOverlay {
     }
 }
 
+/// Another checkout of the pinned generation's corpus, as its difference.
+pub struct WorktreeDelta<'a> {
+    /// Pages the checkout carries with other bytes, or that the generation
+    /// lacks.
+    pub changed: &'a BTreeSet<String>,
+    /// Pages of the generation the checkout does not carry.
+    pub removed: &'a BTreeSet<String>,
+    /// The names the difference adds or takes away: [`name_keys`] of every
+    /// page that came or went, and every alias that did.
+    pub names: &'a BTreeSet<String>,
+    /// Hands the reader the checkout's document at a path: a `changed` page, or
+    /// an unchanged one a name in `names` moves.
+    pub document: &'a PageReader<'a>,
+    /// The checkout's name index and membership.
+    pub index: &'a model::CorpusIndex,
+    pub corpus: &'a dyn model::catalog::NameCorpus,
+    pub mounts: Option<&'a addr::MountSet>,
+    /// Answers from the checkout's own files.
+    pub exclusion: ExclusionProbe<'a>,
+    /// The checkout's whole `.base` plane.
+    pub base: &'a BaseWalk<'a>,
+    /// The checkout's own fold.
+    pub fingerprint: &'a str,
+}
+
+/// Calls its second argument with the document at a path.
+pub type PageReader<'a> =
+    dyn Fn(&str, &mut dyn FnMut(&model::Document)) -> Result<(), ViewError> + 'a;
+
+/// The name keys a page at `path` resolves under, its aliases apart: the key
+/// law of [`pages_naming`] and the append lane's affected set.
+#[must_use]
+pub fn name_keys(path: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    push_resolution_keys(path, &mut keys);
+    keys
+}
+
 impl SqlRead {
+    /// Open a [`SqlOverlay`] that answers for another checkout of this read's
+    /// corpus (`docs/wire-contract.md` § A.11.1). Pages are read through
+    /// `delta.document` one at a time and their rows loaded in batches, so the
+    /// memory in use follows one batch and not the difference.
+    ///
+    /// # Errors
+    /// Propagates any `DuckDB` error, retired-policy refusal, or failure to
+    /// read a page.
+    pub fn open_worktree_overlay(
+        &self,
+        delta: &WorktreeDelta<'_>,
+    ) -> Result<SqlOverlay, ViewError> {
+        let conn = self.overlay_connection()?;
+        conn.execute_batch(OVERLAY_TABLES_SQL)?;
+        conn.execute_batch(WORKTREE_TABLES_SQL)?;
+        conn.execute_batch(&overlay_views_sql(
+            self.pinned_gen,
+            Some(&WorktreeStamp {
+                fingerprint: delta.fingerprint,
+                base_fold: delta.base.fold,
+            }),
+        ))?;
+        shadow_paths(&conn, delta.changed.iter().chain(delta.removed))?;
+        // The staging tables are still empty, so the views now show exactly
+        // the unchanged pages.
+        let moved = pages_naming(&conn, delta.names)?;
+        shadow_paths(&conn, moved.iter())?;
+        stage_exclusions(&conn, delta.exclusion)?;
+
+        let mut rows = Rows::default();
+        collect_base(delta.base.members, &mut rows);
+        append_temp_rows(&conn, "_ov_base", &rows.base)?;
+        append_temp_rows(&conn, "_ov_base_view", &rows.base_view)?;
+        append_temp_rows(&conn, "_ov_base_formula", &rows.base_formula)?;
+
+        let mut rows = Rows::default();
+        let mut seen = [0usize; 14];
+        let mut staged = 0usize;
+        let flush = |rows: &mut Rows| -> Result<(), ViewError> {
+            fill_exclusions(rows, Some(delta.exclusion));
+            load_overlay_rows(&conn, rows)?;
+            *rows = Rows::default();
+            Ok(())
+        };
+        for path in delta.changed.iter().chain(&moved) {
+            (delta.document)(path, &mut |doc| {
+                collect_doc(
+                    path,
+                    doc,
+                    delta.index,
+                    &mut rows,
+                    delta.corpus,
+                    delta.mounts,
+                );
+            })?;
+            staged += newly_staged_bytes(&rows, &mut seen);
+            if staged >= WORKTREE_BATCH_BYTES {
+                flush(&mut rows)?;
+                (seen, staged) = ([0; 14], 0);
+            }
+        }
+        flush(&mut rows)?;
+        self.overlay_over(conn)
+    }
+
     /// The `hist.pin` generation pinned when this read opened.
     #[must_use]
     pub fn pinned_gen(&self) -> i64 {
@@ -380,12 +582,7 @@ impl SqlRead {
         mounts: Option<&addr::MountSet>,
         exclusion: Option<ExclusionProbe<'_>>,
     ) -> Result<SqlOverlay, ViewError> {
-        self.policy.check()?;
-        let Some(base_conn) = self.conn.as_ref() else {
-            return Err(policy_error("sql read connection already closed"));
-        };
-        let conn = base_conn.try_clone()?;
-        conn.execute_batch(&format!("USE {SQL_CACHE_CATALOG}"))?;
+        let conn = self.overlay_connection()?;
 
         let mut rows = Rows::default();
         for (path, doc) in pending {
@@ -394,9 +591,25 @@ impl SqlRead {
         fill_exclusions(&mut rows, exclusion);
 
         conn.execute_batch(OVERLAY_TABLES_SQL)?;
-        load_overlay_rows(&conn, pending, &rows)?;
-        conn.execute_batch(&overlay_views_sql(self.pinned_gen))?;
+        shadow_paths(&conn, pending.keys())?;
+        load_overlay_rows(&conn, &rows)?;
+        conn.execute_batch(&overlay_views_sql(self.pinned_gen, None))?;
+        self.overlay_over(conn)
+    }
 
+    /// A further connection to this read's instance, for an overlay to live on.
+    fn overlay_connection(&self) -> Result<Connection, ViewError> {
+        self.policy.check()?;
+        let Some(base_conn) = self.conn.as_ref() else {
+            return Err(policy_error("sql read connection already closed"));
+        };
+        let conn = base_conn.try_clone()?;
+        conn.execute_batch(&format!("USE {SQL_CACHE_CATALOG}"))?;
+        Ok(conn)
+    }
+
+    /// The overlay whose tables and views are staged on `conn`.
+    fn overlay_over(&self, conn: Connection) -> Result<SqlOverlay, ViewError> {
         let settings = settings_snapshot(&conn)?;
         let interrupt = conn.interrupt_handle();
         let read_id = self.policy.register_read(&interrupt, None);
@@ -433,9 +646,35 @@ impl SqlOverlay {
         sql: &str,
         run: impl FnOnce(&Connection, &str) -> Result<T, String>,
     ) -> Result<Result<T, String>, ViewError> {
+        self.query_until(sql, &|| false, run)
+    }
+
+    /// Run one caller statement as [`SqlRead::run_until`] runs it: the same
+    /// rows, cells and error words, interrupted once `gone` answers `true`.
+    ///
+    /// # Errors
+    /// As [`Self::query_with`].
+    #[allow(clippy::type_complexity)]
+    pub fn run_until(
+        &mut self,
+        sql: &str,
+        gone: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Result<(Vec<ColMeta>, Vec<Vec<Json>>), String>, ViewError> {
+        let policy = Arc::clone(&self.policy);
+        self.query_until(sql, gone, |conn, sql| {
+            run_query_until(conn, sql, &|| policy.is_retired() || gone())
+        })
+    }
+
+    fn query_until<T>(
+        &mut self,
+        sql: &str,
+        gone: &(dyn Fn() -> bool + Sync),
+        run: impl FnOnce(&Connection, &str) -> Result<T, String>,
+    ) -> Result<Result<T, String>, ViewError> {
         self.policy.check()?;
         self.policy.set_read_query(self.read_id, query_hash(sql));
-        let stop = || self.policy.is_retired();
+        let stop = || self.policy.is_retired() || gone();
         let permit = match InstancePolicy::acquire_read_permit(&self.policy, &stop) {
             Ok(permit) => permit,
             Err(ReadGateAbort::Retired) => {
@@ -480,18 +719,86 @@ impl SqlOverlay {
     }
 }
 
-fn load_overlay_rows(
+/// Take `paths` out of the pinned generation's arm of every view.
+fn shadow_paths<'a>(
     conn: &Connection,
-    pending: &BTreeMap<String, Arc<model::Document>>,
-    rows: &Rows,
+    paths: impl Iterator<Item = &'a String>,
 ) -> duckdb::Result<()> {
-    if !pending.is_empty() {
-        let mut app = conn.appender_to_catalog_and_db("_ov_paths", "temp", "main")?;
-        for path in pending.keys() {
-            app.append_row([path.as_str()])?;
-        }
-        app.flush()?;
+    let mut app = conn.appender_to_catalog_and_db("_ov_paths", "temp", "main")?;
+    for path in paths {
+        app.append_row([path.as_str()])?;
     }
+    app.flush()
+}
+
+/// The pages of the views on `conn` with a link, frontmatter link or pin whose
+/// target spells one of `names` ([`name_keys`]).
+fn pages_naming(conn: &Connection, names: &BTreeSet<String>) -> duckdb::Result<BTreeSet<String>> {
+    const TARGETS: &str = "SELECT src_path, target_raw FROM temp.main.link \
+         UNION ALL SELECT src_path, target_raw FROM temp.main.frontmatter_link \
+         UNION ALL SELECT src_path, object FROM temp.main.lock";
+    if names.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    // The key law is the resolver's lowercase, so it is applied here and never
+    // re-spelled in SQL; each distinct target crosses once.
+    let mut spelled: Vec<Vec<Value>> = Vec::new();
+    {
+        let mut stmt = conn.prepare(&format!("SELECT DISTINCT target_raw FROM ({TARGETS})"))?;
+        let mut rows = stmt.query([])?;
+        let mut keys = Vec::new();
+        while let Some(row) = rows.next()? {
+            let target: String = row.get(0)?;
+            keys.clear();
+            push_resolution_keys(&target, &mut keys);
+            if keys.iter().any(|key| names.contains(key)) {
+                spelled.push(vec![Value::Text(target)]);
+            }
+        }
+    }
+    if spelled.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    conn.execute_batch("CREATE TEMP TABLE _ov_moved_target (target TEXT)")?;
+    append_temp_rows(conn, "_ov_moved_target", &spelled)?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT DISTINCT src_path FROM ({TARGETS}) \
+         WHERE target_raw IN (SELECT target FROM temp.main._ov_moved_target)"
+    ))?;
+    stmt.query_map([], |row| row.get(0))?.collect()
+}
+
+/// Ask `exclusion` again for every dangling target of the views on `conn`, and
+/// stage the ones it answers differently from any stored row: pages projected
+/// before and after a file came or went hold different answers for one target.
+fn stage_exclusions(conn: &Connection, exclusion: ExclusionProbe<'_>) -> duckdb::Result<()> {
+    let mut moved: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT target_raw, exclusion, exclusion_path \
+             FROM temp.main.link WHERE dest_path IS NULL AND dest_root IS NULL",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let target: String = row.get(0)?;
+            let stored: (Option<String>, Option<String>) = (row.get(1)?, row.get(2)?);
+            let live =
+                exclusion(&target).map_or((None, None), |(path, why)| (Some(why), Some(path)));
+            if live != stored {
+                let row = vec![
+                    Value::Text(target.clone()),
+                    crate::opt_text(live.0.as_deref()),
+                    crate::opt_text(live.1.as_deref()),
+                ];
+                moved.insert(target, row);
+            }
+        }
+    }
+    let moved: Vec<Vec<Value>> = moved.into_values().collect();
+    append_temp_rows(conn, "_ov_exclusion", &moved)
+}
+
+fn load_overlay_rows(conn: &Connection, rows: &Rows) -> duckdb::Result<()> {
     append_temp_rows(conn, "_ov_doc", &rows.doc)?;
     append_temp_rows(conn, "_ov_frontmatter", &rows.frontmatter)?;
     append_temp_rendered(conn, "_ov_section", rows.section.len(), |i| {

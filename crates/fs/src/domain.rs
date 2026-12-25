@@ -23,7 +23,7 @@ use std::ops::Bound;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use crate::listing::scan_tree;
+use crate::listing::{Posture, scan_tree};
 use crate::{IgnoredListings, Listings, WorkspaceRoot};
 
 /// The legacy custom-ignore config file. Not markdown ⇒ never in its own
@@ -465,28 +465,33 @@ pub fn build_fallback_index_from(
     kept: &Listings,
 ) -> (FallbackIndex, IgnoredListings, u64) {
     let phase = timing::op::phase("exclusion.walk");
-    let scan = scan_tree(&kept.prior(), &root.0, true, |rel_dir, entries| {
-        let mut files: Vec<Arc<str>> = Vec::new();
-        let mut subdirs = Vec::new();
-        for entry in entries {
-            // A non-UTF-8 name can never match a UTF-8 target.
-            let Some(name) = entry.name.to_str().filter(|name| !dot_segment(name)) else {
-                continue;
-            };
-            let rel = rel_dir.join(name);
-            if entry.is_dir {
-                // No pruning of custom-ignored directories: their files are
-                // exactly what this index exists to find.
-                subdirs.push(rel);
-            } else if entry.is_file
-                && domain.exclusion(&rel).is_some()
-                && let Some(rel) = rel.to_str()
-            {
-                files.push(Arc::from(rel));
+    let scan = scan_tree(
+        &kept.prior(),
+        &root.0,
+        Posture::Lenient,
+        |rel_dir, entries| {
+            let mut files: Vec<Arc<str>> = Vec::new();
+            let mut subdirs = Vec::new();
+            for entry in entries {
+                // A non-UTF-8 name can never match a UTF-8 target.
+                let Some(name) = entry.name.to_str().filter(|name| !dot_segment(name)) else {
+                    continue;
+                };
+                let rel = rel_dir.join(name);
+                if entry.is_dir {
+                    // No pruning of custom-ignored directories: their files are
+                    // exactly what this index exists to find.
+                    subdirs.push(rel);
+                } else if entry.is_file
+                    && domain.exclusion(&rel).is_some()
+                    && let Some(rel) = rel.to_str()
+                {
+                    files.push(Arc::from(rel));
+                }
             }
-        }
-        (files, subdirs)
-    });
+            (files, subdirs)
+        },
+    );
     let mut by_name: BTreeMap<Arc<str>, Vec<Arc<str>>> = BTreeMap::new();
     let mut paths = BTreeSet::new();
     for path in scan.found.into_iter().flat_map(|(_, files)| files) {
@@ -509,7 +514,7 @@ pub fn build_fallback_index_from(
         paths,
         complete: scan.err.is_none(),
     };
-    (index, kept.beyond_memo(&scan.dirs), scan.enumerated)
+    (index, kept.beyond_memo(scan.dirs), scan.enumerated)
 }
 
 fn normalized_non_dot_rel(rel: &Path) -> Option<String> {
@@ -812,6 +817,27 @@ impl Domain {
     /// hashed.
     #[must_use]
     pub fn exclusion(&self, rel: &Path) -> Option<ExclusionReason> {
+        self.exclusion_inner(rel, true)
+    }
+
+    /// [`Self::exclusion`] for a file inside a directory a walk has ALREADY
+    /// descended into after pruning dot-segments and [`Self::prunes_dir`] on
+    /// every ancestor: skips re-evaluating `prunes_dir` over every prefix of
+    /// `rel` on every file (avoids `depth × rules` work per member on large
+    /// corpora).
+    #[must_use]
+    pub(crate) fn exclusion_in_walked_dir(&self, rel: &Path) -> Option<ExclusionReason> {
+        self.exclusion_inner(rel, false)
+    }
+
+    /// [`Self::contains`] for a file inside a directory a walk has already
+    /// pruned with [`Self::prunes_dir`].
+    #[must_use]
+    pub(crate) fn contains_in_walked_dir(&self, rel: &Path) -> bool {
+        self.exclusion_in_walked_dir(rel).is_none()
+    }
+
+    fn exclusion_inner(&self, rel: &Path, check_ancestors: bool) -> Option<ExclusionReason> {
         // 1. md-only floor.
         if !is_markdown(rel) {
             return Some(ExclusionReason::NonMarkdown);
@@ -828,10 +854,20 @@ impl Domain {
         if segments.iter().any(|s| dot_segment(s)) {
             return Some(ExclusionReason::DotSegment);
         }
-        // 3. custom ignore — gitignore last-match-wins. `rel` names a FILE
-        //    here (the hash domain is a set of files), so dir-only rules match
-        //    through `matches_file`; dir-context callers (`prunes_dir`) keep
-        //    the raw form.
+        // 3. custom ignore — gitignore last-match-wins. First, if any proper
+        //    ancestor directory is pruned by the tree walk (`prunes_dir`), the
+        //    walk never descends into it, so the file cannot enter the hash
+        //    domain (e.g. a slash-less directory ignore like `"drafts"`).
+        if check_ancestors && !self.rules.is_empty() && segments.len() > 1 {
+            for len in 1..segments.len() {
+                if self.prunes_dir_segments(&segments[..len]) {
+                    return Some(ExclusionReason::CustomIgnore);
+                }
+            }
+        }
+        //    `rel` names a FILE here (the hash domain is a set of files), so
+        //    dir-only rules match through `matches_file`; dir-context callers
+        //    (`prunes_dir`) keep the raw form.
         let mut ignored = false;
         for rule in &self.rules {
             if rule.matches_file(&segments) {
@@ -881,6 +917,9 @@ impl Domain {
     /// what the ignore list says about the directory holding them.
     #[must_use]
     pub fn prunes_dir(&self, rel_dir: &Path) -> bool {
+        if self.rules.is_empty() {
+            return false;
+        }
         let segments: Vec<&str> = rel_dir
             .components()
             .filter_map(|c| match c {
@@ -888,20 +927,24 @@ impl Domain {
                 _ => None,
             })
             .collect();
+        self.prunes_dir_segments(&segments)
+    }
+
+    fn prunes_dir_segments(&self, segments: &[&str]) -> bool {
         // Never prune the workspace root itself.
-        if segments.is_empty() {
+        if segments.is_empty() || self.rules.is_empty() {
             return false;
         }
         // Never prune a directory on the way to a reserved path.
         if RESERVED_PATHS
             .iter()
-            .any(|reserved| is_prefix_of_reserved(&segments, reserved))
+            .any(|reserved| is_prefix_of_reserved(segments, reserved))
         {
             return false;
         }
         let mut ignored = false;
         for rule in &self.rules {
-            if rule.matches(&segments) {
+            if rule.matches(segments) {
                 ignored = !rule.negate;
             }
         }
@@ -911,7 +954,7 @@ impl Domain {
         !self
             .rules
             .iter()
-            .any(|rule| rule.negate && rule.could_reinclude_under(&segments))
+            .any(|rule| rule.negate && rule.could_reinclude_under(segments))
     }
 }
 
@@ -1586,6 +1629,31 @@ mod tests {
         assert!(d.prunes_dir(Path::new("results/scratch-r4")));
         assert!(d.prunes_dir(Path::new("results/scratch-r4/deep")));
         assert!(!d.prunes_dir(Path::new("results")));
+    }
+
+    /// `exclusion_in_walked_dir` skips the ancestor `prunes_dir` sweep (which
+    /// the walk already ran before descending) while still applying the md-only
+    /// floor, dot-segment rule, and file-level custom ignore rules.
+    #[test]
+    fn walked_dir_exclusion_skips_ancestor_prune_but_keeps_file_rules() {
+        let d = Domain::from_config("ignore:\n  - \"drafts\"\n  - \"notes/skip.md\"\n");
+        // Full check excludes files under the pruned directory; walked-dir
+        // skips the ancestor sweep because the walk never descends into drafts.
+        assert_eq!(
+            d.exclusion(Path::new("drafts/page.md")),
+            Some(ExclusionReason::CustomIgnore)
+        );
+        assert_eq!(d.exclusion_in_walked_dir(Path::new("drafts/page.md")), None);
+        // Inside unpruned directories, both agree on every rule.
+        for path in [
+            "notes/keep.md",
+            "notes/skip.md",
+            "notes/.hidden.md",
+            "notes/raw.txt",
+        ] {
+            let p = Path::new(path);
+            assert_eq!(d.exclusion_in_walked_dir(p), d.exclusion(p), "{path}");
+        }
     }
 
     #[test]
