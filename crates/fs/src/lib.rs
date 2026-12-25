@@ -4030,28 +4030,21 @@ impl DomainCache {
     /// `StatKey` equality, a settled pre-hold read with a captured watermark,
     /// a calibrated granule (`Calibration::Measured`), and
     /// `!stable::racy(&read.key, seen, granule_ns)`. Under
+    /// `calibration: None` (e.g. after `checkpoint::restore`),
     /// `Calibration::Unavailable`, an unsettled read, or a racy stamp, returns
-    /// `false` so the caller re-reads live bytes (never silent trust).
-    pub fn trusts_guarded_read(
-        &mut self,
-        root: &WorkspaceRoot,
-        read: &GuardedLeafRead,
-        live_meta: &fs::Metadata,
-    ) -> bool {
+    /// `false` so the caller re-reads live bytes. O(1): no I/O, no probe, no
+    /// sleeping under `Mutex<DomainCache>` (matching [`Self::records_member`]).
+    #[must_use]
+    pub fn trusts_guarded_read(&self, read: &GuardedLeafRead, live_meta: &fs::Metadata) -> bool {
         if read.key != StatKey::of(live_meta) {
             return false;
         }
-        let Some(seen) = read.seen else {
-            return false;
-        };
-        let dir = stable::meridian_dir(root);
-        let cal = self
-            .calibration
-            .get_or_insert_with(|| stable::calibrate(&dir));
-        let stable::Calibration::Measured { granule_ns } = *cal else {
-            return false;
-        };
-        !stable::racy(&read.key, seen, granule_ns)
+        match (&self.calibration, read.seen) {
+            (Some(stable::Calibration::Measured { granule_ns }), Some(seen)) => {
+                !stable::racy(&read.key, seen, *granule_ns)
+            }
+            _ => false,
+        }
     }
 
     /// The SPELLED §5.4 premise token at `scope` — [`Self::fold_at`]'s raw
@@ -12614,7 +12607,7 @@ mod stable_trust_tests {
             seen: Some((newest_sec, mtime.1.max(ctime.1))),
         };
         assert!(
-            !cache.trusts_guarded_read(&root, &racy_read, &meta),
+            !cache.trusts_guarded_read(&racy_read, &meta),
             "same-tick guarded read must not be trusted from StatKey alone"
         );
 
@@ -12624,7 +12617,7 @@ mod stable_trust_tests {
             seen: None,
         };
         assert!(
-            !cache.trusts_guarded_read(&root, &unsettled, &meta),
+            !cache.trusts_guarded_read(&unsettled, &meta),
             "unsettled/spoiled guarded read must not be trusted"
         );
 
@@ -12634,7 +12627,7 @@ mod stable_trust_tests {
             seen: Some((newest_sec + 10, 0)),
         };
         assert!(
-            cache.trusts_guarded_read(&root, &aged_read, &meta),
+            cache.trusts_guarded_read(&aged_read, &meta),
             "guarded read aged clear of granule must be trusted when StatKey matches"
         );
 
@@ -12642,8 +12635,44 @@ mod stable_trust_tests {
             reason: "injected unavailable".into(),
         });
         assert!(
-            !cache.trusts_guarded_read(&root, &aged_read, &meta),
+            !cache.trusts_guarded_read(&aged_read, &meta),
             "Calibration::Unavailable must never trust StatKey"
+        );
+    }
+
+    /// PR #620 review P2 (`crates/fs/src/lib.rs`): `trusts_guarded_read` must
+    /// stay O(1) with zero I/O or calibration sleep under `Mutex<DomainCache>`.
+    /// When `calibration` is `None` (e.g. after `checkpoint::restore`), it must
+    /// return `false` without calibrating or touching `.meridian/`.
+    #[test]
+    fn trusts_guarded_read_with_no_calibration_returns_false_without_io() {
+        let (_tmp, root) = workspace(&[("notes/a.md", b"# A\n")]);
+        let abs = root.0.join("notes/a.md");
+        let meta = std::fs::symlink_metadata(&abs).expect("stat");
+        let key = StatKey::of(&meta);
+        let (_, _, _, mtime, ctime) = key.raw_parts();
+        let newest_sec = mtime.0.max(ctime.0);
+
+        let cache = DomainCache::new();
+        assert!(cache.calibration.is_none());
+        assert!(!root.0.join(".meridian").exists());
+
+        let aged_read = super::GuardedLeafRead {
+            key,
+            digest: model::leaf_digest(b"# A\n"),
+            seen: Some((newest_sec + 10, 0)),
+        };
+        assert!(
+            !cache.trusts_guarded_read(&aged_read, &meta),
+            "uncalibrated cache must not trust StatKey"
+        );
+        assert!(
+            cache.calibration.is_none(),
+            "trusts_guarded_read must not calibrate under Mutex<DomainCache>"
+        );
+        assert!(
+            !root.0.join(".meridian").exists(),
+            "trusts_guarded_read must not touch .meridian/ under Mutex<DomainCache>"
         );
     }
 
