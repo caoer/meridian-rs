@@ -83,27 +83,28 @@ static JOURNAL_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Pre-image and post-image BLAKE3 hex digests plus minted ambient
 /// `(link_key -> post-move dest path)` pairs recorded for one journaled file.
-/// `minted == None` represents a legacy pre-upgrade journal entry written
-/// before per-entry `minted` maps were recorded.
+/// `legacy_full_path` stays orthogonally true when merging on top of a
+/// pre-upgrade journal entry that predated per-entry `minted` maps, so Run 1's
+/// full-path links remain protected even when Run 2 records newly minted keys.
+/// `retired` holds link keys replaced during an upgrade (e.g. suffix -> full
+/// path) so merging prunes the superseded key instead of leaving it behind.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct JournalEntry {
     pre: String,
     post: String,
-    minted: Option<BTreeMap<String, String>>,
+    minted: BTreeMap<String, String>,
+    legacy_full_path: bool,
+    retired: BTreeSet<String>,
 }
 
 fn merge_journal_entry(existing: &mut JournalEntry, incoming: &JournalEntry) {
     existing.post.clone_from(&incoming.post);
-    match (&mut existing.minted, &incoming.minted) {
-        (Some(cur), Some(add)) => {
-            for (k, v) in add {
-                cur.insert(k.clone(), v.clone());
-            }
-        }
-        (None, Some(add)) => {
-            existing.minted = Some(add.clone());
-        }
-        (_, None) => existing.minted = None,
+    existing.legacy_full_path |= incoming.legacy_full_path;
+    for old_key in &incoming.retired {
+        existing.minted.remove(old_key);
+    }
+    for (k, v) in &incoming.minted {
+        existing.minted.insert(k.clone(), v.clone());
     }
 }
 
@@ -217,8 +218,8 @@ fn read_move_journal(
         ) else {
             continue;
         };
-        let minted = match obj.get("minted") {
-            None => None,
+        let (minted, legacy_full_path) = match obj.get("minted") {
+            None => (BTreeMap::new(), true),
             Some(serde_json::Value::Object(map)) => {
                 let mut parsed = BTreeMap::new();
                 for (k, v) in map {
@@ -226,7 +227,11 @@ fn read_move_journal(
                         parsed.insert(k.clone(), dest.to_owned());
                     }
                 }
-                Some(parsed)
+                let legacy = obj
+                    .get("legacy_full_path")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                (parsed, legacy)
             }
             Some(_) => continue,
         };
@@ -244,6 +249,8 @@ fn read_move_journal(
             pre: pre_hex.to_owned(),
             post: post_hex.to_owned(),
             minted,
+            legacy_full_path,
+            retired: BTreeSet::new(),
         };
         if live_hex == post_hex {
             journal.confirmed.insert(path.clone());
@@ -265,27 +272,26 @@ fn resolve_resuming_minted(
     docs: &model::Docs,
     canvases: &planner::Canvases,
     spec: &MoveSpec,
-) -> BTreeMap<String, Option<BTreeMap<String, String>>> {
+) -> BTreeMap<String, planner::ResumingMinted> {
+    let to_resuming = |e: &JournalEntry| planner::ResumingMinted {
+        minted: e.minted.clone(),
+        legacy_full_path: e.legacy_full_path,
+    };
     let mut resuming = BTreeMap::new();
     for path in &journal.confirmed {
         if let Some(entry) = journal.entries.get(path) {
-            resuming.insert(path.clone(), entry.minted.clone());
+            resuming.insert(path.clone(), to_resuming(entry));
         }
     }
     if !journal.edited.is_empty() {
-        let edited_minted: BTreeMap<String, Option<BTreeMap<String, String>>> = journal
+        let edited_minted: BTreeMap<String, planner::ResumingMinted> = journal
             .edited
             .keys()
-            .filter_map(|p| {
-                journal
-                    .entries
-                    .get(p)
-                    .map(|e| (p.clone(), e.minted.clone()))
-            })
+            .filter_map(|p| journal.entries.get(p).map(|e| (p.clone(), to_resuming(e))))
             .collect();
         for path in planner::resolve_edited_resuming(index, docs, canvases, spec, &edited_minted) {
             if let Some(entry) = journal.entries.get(&path) {
-                resuming.insert(path, entry.minted.clone());
+                resuming.insert(path, to_resuming(entry));
             }
         }
     }
@@ -341,12 +347,16 @@ fn write_move_journal(
             let mut rec = serde_json::Map::new();
             rec.insert("pre".to_owned(), serde_json::Value::String(v.pre.clone()));
             rec.insert("post".to_owned(), serde_json::Value::String(v.post.clone()));
-            if let Some(minted) = &v.minted {
-                let m: serde_json::Map<String, serde_json::Value> = minted
+            if !v.legacy_full_path || !v.minted.is_empty() {
+                let m: serde_json::Map<String, serde_json::Value> = v
+                    .minted
                     .iter()
                     .map(|(mk, mv)| (mk.clone(), serde_json::Value::String(mv.clone())))
                     .collect();
                 rec.insert("minted".to_owned(), serde_json::Value::Object(m));
+            }
+            if v.legacy_full_path {
+                rec.insert("legacy_full_path".to_owned(), serde_json::Value::Bool(true));
             }
             (k.clone(), serde_json::Value::Object(rec))
         })
@@ -515,20 +525,28 @@ fn sync_journal_after_failure(
 }
 
 /// Every ambient `(model::link_key(&r.new) -> post-move dest path)` pair this
-/// file's plan mints for a moved page (`r.ambient && r.minted_dest.is_some()`,
-/// covering full paths, shortest unique suffixes, and bare-name renames, while
-/// excluding disambiguation rewrites to unmoved twins, rooted spellings, lock
-/// rows, and `.canvas` `file` nodes).
-fn file_minted_links(file: &FileRewrite) -> BTreeMap<String, String> {
+/// file's plan mints for a moved page (`r.ambient && r.minted_dest.is_some()`),
+/// plus the set of `model::link_key(&r.old)` keys superseded by those rewrites
+/// (so merging a suffix->full-path upgrade removes the retired suffix key).
+fn file_minted_links(file: &FileRewrite) -> (BTreeMap<String, String>, BTreeSet<String>) {
     let mut out = BTreeMap::new();
+    let mut retired = BTreeSet::new();
     for r in &file.links {
         if r.ambient
             && let Some(dest) = &r.minted_dest
         {
-            out.insert(model::link_key(&r.new), dest.clone());
+            let new_key = model::link_key(&r.new);
+            let old_key = model::link_key(&r.old);
+            if old_key != new_key {
+                retired.insert(old_key);
+            }
+            out.insert(new_key, dest.clone());
         }
     }
-    out
+    for k in out.keys() {
+        retired.remove(k);
+    }
+    (out, retired)
 }
 
 /// Move OLD to NEW and rewrite every reference the plan names.
@@ -1325,6 +1343,8 @@ struct StagedItem {
     /// Ambient `(link_key -> post_dest)` pairs this rewrite mints for moved
     /// pages (non-empty means this item enters `new_items` and the move journal).
     minted: BTreeMap<String, String>,
+    /// Superseded `link_key(&r.old)` keys replaced by this rewrite.
+    retired: BTreeSet<String>,
 }
 
 /// Every rewrite of a plan, composed, guarded and staged beside its
@@ -1400,12 +1420,14 @@ impl Staged {
                 rewritten.as_bytes(),
             )
             .map_err(|e| staging_io_error(&file.path, &e))?;
+            let (minted, retired) = file_minted_links(file);
             raw.push(StagedItem {
                 path: file.path.clone(),
                 staged,
                 pre_image: planned.as_bytes().to_vec(),
                 post_image: rewritten.into_bytes(),
-                minted: file_minted_links(file),
+                minted,
+                retired,
             });
         }
         Ok(Staged {
@@ -1437,12 +1459,14 @@ fn stage_page(
         &candidate,
     )
     .map_err(|e| staging_io_error(&file.path, &e))?;
+    let (minted, retired) = file_minted_links(file);
     Ok(StagedItem {
         path: file.path.clone(),
         staged,
         pre_image: doc.raw.as_bytes().to_vec(),
         post_image: candidate.raw().as_bytes().to_vec(),
-        minted: file_minted_links(file),
+        minted,
+        retired,
     })
 }
 
@@ -1631,6 +1655,12 @@ fn land(
     // mkdir outside the root, into machinery, or into an --immutable prefix.
     let old_meta = metadata_of(&ops.old, &ops.old_abs)?;
     ops.check_rename_target(root, &old_meta)?;
+    // Prune stale move journals under write.lock BEFORE create_dir_all_tracked
+    // creates any missing parent directory of NEW (so an unrelated move cannot
+    // recreate an externally deleted OLD dir and inherit its stale journal).
+    // `metadata_of(&ops.old, &ops.old_abs)` just proved this move's own OLD
+    // exists, so this move's own journal is never pruned here.
+    prune_stale_move_journals(root);
     let mut created_dirs = match ops.new_abs.parent() {
         Some(parent) => create_dir_all_tracked(parent).map_err(|e| io_to_wire(&e))?,
         None => CreatedDirs::default(),
@@ -1676,7 +1706,9 @@ fn land(
             let incoming = JournalEntry {
                 pre: leaf_digest_hex(&item.pre_image),
                 post: leaf_digest_hex(&item.post_image),
-                minted: Some(item.minted.clone()),
+                minted: item.minted.clone(),
+                legacy_full_path: false,
+                retired: item.retired.clone(),
             };
             planned_entries
                 .entry(item.path.clone())
@@ -1701,6 +1733,7 @@ fn land(
                     pre_image: item.pre_image,
                     post_image: item.post_image,
                     minted: item.minted,
+                    retired: item.retired,
                 });
             }
             Err(e) => {
@@ -1733,7 +1766,9 @@ fn land(
                             JournalEntry {
                                 pre: leaf_digest_hex(&c.pre_image),
                                 post: leaf_digest_hex(&c.post_image),
-                                minted: Some(c.minted.clone()),
+                                minted: c.minted.clone(),
+                                legacy_full_path: false,
+                                retired: c.retired.clone(),
                             },
                         )
                     })
@@ -2257,6 +2292,7 @@ struct CommittedItem {
     pre_image: Vec<u8>,
     post_image: Vec<u8>,
     minted: BTreeMap<String, String>,
+    retired: BTreeSet<String>,
 }
 
 /// Restore every committed file whose live bytes still match what this move
@@ -2288,7 +2324,9 @@ fn rollback_committed_tracked(
                     JournalEntry {
                         pre: leaf_digest_hex(&item.pre_image),
                         post: leaf_digest_hex(&item.post_image),
-                        minted: Some(item.minted.clone()),
+                        minted: item.minted.clone(),
+                        legacy_full_path: false,
+                        retired: item.retired.clone(),
                     },
                 );
             }
@@ -2306,6 +2344,7 @@ fn rollback_committed(root: &fs::WorkspaceRoot, committed: &[(String, Vec<u8>, V
             pre_image: pre.clone(),
             post_image: post.clone(),
             minted: BTreeMap::new(),
+            retired: BTreeSet::new(),
         })
         .collect();
     rollback_committed_tracked(root, &tracked).0
@@ -4717,10 +4756,9 @@ mod tests {
             JournalEntry {
                 pre: leaf_digest_hex(b"[[a/Old]]\n"),
                 post: leaf_digest_hex(b"[[a/old]]\n"),
-                minted: Some(BTreeMap::from([(
-                    "a/old".to_owned(),
-                    "a/old.md".to_owned(),
-                )])),
+                minted: BTreeMap::from([("a/old".to_owned(), "a/old.md".to_owned())]),
+                legacy_full_path: false,
+                retired: BTreeSet::new(),
             },
         );
         write_move_journal(&root, "a/Old.md", "a/old.md", &entries, Some(stranded_rel)).unwrap();
@@ -5039,10 +5077,9 @@ mod tests {
             JournalEntry {
                 pre: leaf_digest_hex(b"[[a/old]] and [[c/old]]\n"),
                 post: leaf_digest_hex(b"[[c/old]] and [[x/c/old]]\n"),
-                minted: Some(BTreeMap::from([(
-                    "c/old".to_owned(),
-                    "c/old.md".to_owned(),
-                )])),
+                minted: BTreeMap::from([("c/old".to_owned(), "c/old.md".to_owned())]),
+                legacy_full_path: false,
+                retired: BTreeSet::new(),
             },
         );
         write_move_journal(&root, "a/old.md", "c/old.md", &entries, None).unwrap();
@@ -5535,9 +5572,9 @@ mod tests {
             root_names: vec!["wiki".to_owned()],
             resuming_minted: BTreeMap::new(),
         };
-        let mut edited: BTreeMap<String, Option<BTreeMap<String, String>>> = BTreeMap::new();
+        let mut edited: BTreeMap<String, planner::ResumingMinted> = BTreeMap::new();
         for p in ["b/rooted.md", "b/fm.md", "b/locked.md"] {
-            edited.insert(p.to_owned(), Some(BTreeMap::new()));
+            edited.insert(p.to_owned(), planner::ResumingMinted::default());
         }
         let admitted = planner::resolve_edited_resuming(
             &world.at.index,
@@ -5552,24 +5589,105 @@ mod tests {
         );
     }
 
-    /// PR #665 R1 P3 (`relocate.rs:97`): `merge_journal_entry` must preserve
-    /// incoming `Some(minted)` when merging into a legacy `None` entry.
+    /// PR #665 R2 P1 #1 + P2 #1 (`relocate.rs:95-105`): `merge_journal_entry`
+    /// preserves `legacy_full_path` orthogonally when merging incoming `minted`
+    /// onto a legacy entry, and prunes `retired` suffix keys after an upgrade.
     #[test]
-    fn merge_journal_entry_upgrades_legacy_none_with_incoming_minted() {
+    fn merge_journal_entry_preserves_legacy_fallback_and_prunes_retired_keys() {
         let mut existing = JournalEntry {
             pre: "pre".to_owned(),
             post: "post1".to_owned(),
-            minted: None,
+            minted: BTreeMap::from([("x/old".to_owned(), "d/x/old.md".to_owned())]),
+            legacy_full_path: true,
+            retired: BTreeSet::new(),
         };
-        let mut add = BTreeMap::new();
-        add.insert("c/old".to_owned(), "c/old.md".to_owned());
         let incoming = JournalEntry {
             pre: "pre".to_owned(),
             post: "post2".to_owned(),
-            minted: Some(add.clone()),
+            minted: BTreeMap::from([("d/x/old".to_owned(), "d/x/old.md".to_owned())]),
+            legacy_full_path: false,
+            retired: BTreeSet::from(["x/old".to_owned()]),
         };
         merge_journal_entry(&mut existing, &incoming);
         assert_eq!(existing.post, "post2");
-        assert_eq!(existing.minted, Some(add));
+        assert!(
+            existing.legacy_full_path,
+            "merging new minted keys must never drop legacy_full_path fallback"
+        );
+        assert!(
+            !existing.minted.contains_key("x/old"),
+            "retired suffix key must be pruned on upgrade"
+        );
+        assert_eq!(
+            existing.minted.get("d/x/old").map(String::as_str),
+            Some("d/x/old.md")
+        );
+    }
+
+    /// PR #665 R2 P1 #3 (`query/src/relocate.rs:489`): an outside-edited
+    /// committed file (`journal.edited`) whose minted suffix link is later
+    /// shadowed by a competing twin must still be admitted into
+    /// `resuming_minted` so `decide_resuming_minted` upgrades it instead of
+    /// hijacking it onto the twin.
+    #[test]
+    fn outside_edited_committed_file_with_competing_twin_upgrades_minted_suffix() {
+        let (_tmp, root) = corpus(&[
+            ("a/p/old.md", "# Old\n"),
+            ("b/one.md", "[[p/old]]\n"),
+            ("b/two.md", "[[p/old]]\n"),
+            ("z/old.md", "# Twin\n"),
+        ]);
+        let err = relocate_inner(&root, &args("a/p/old.md", "d/x/old.md"), &mut |step| {
+            if step == Step::Landing {
+                write(&root, "b/two.md", "[[p/old]]\n\n# Conflict\n");
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::IoError);
+        assert_eq!(read(&root, "b/one.md"), "[[x/old]]\n");
+
+        // Outside edit puts b/one.md into `journal.edited`, AND intruder creates
+        // competing twin `x/old.md` before retry.
+        write(&root, "b/one.md", "[[x/old]]\n# note\n");
+        write(&root, "x/old.md", "# Intruder\n");
+
+        let retry = relocate(&root, &args("a/p/old.md", "d/x/old.md")).unwrap();
+        assert!(retry.applied);
+        assert_eq!(
+            read(&root, "b/one.md"),
+            "[[d/x/old]]\n# note\n",
+            "outside-edited committed file must upgrade [[x/old]] -> [[d/x/old]], not hijack onto x/old.md"
+        );
+    }
+
+    /// PR #665 R2 P1 #4 (`relocate.rs:1635`): an unrelated move whose NEW
+    /// parent recreates an externally deleted OLD directory must prune the
+    /// stale move journal under `write.lock` BEFORE `create_dir_all_tracked`.
+    #[test]
+    fn unrelated_move_recreating_deleted_old_dir_prunes_stale_journal_before_mkdir() {
+        let (_tmp, root) = corpus(&[
+            ("dir/old.md", "# Old\n"),
+            ("b/one.md", "[[dir/old]]\n"),
+            ("b/two.md", "[[dir/old]]\n"),
+            ("x/dest/old.md", "# Twin\n"),
+            ("other/src.md", "# Other\n"),
+        ]);
+        let err = relocate_inner(&root, &args("dir", "dest"), &mut |step| {
+            if step == Step::Landing {
+                write(&root, "b/two.md", "[[dir/old]]\n\n# Conflict\n");
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::IoError);
+        let jpath = root.0.join(move_journal_rel("dir", "dest"));
+        assert!(jpath.exists());
+
+        std::fs::remove_dir_all(root.0.join("dir")).unwrap();
+        let unrelated = relocate(&root, &args("other/src.md", "dir/src.md")).unwrap();
+        assert!(unrelated.applied);
+        assert!(
+            !jpath.exists(),
+            "unrelated move recreating deleted OLD dir must prune stale journal before create_dir_all_tracked"
+        );
     }
 }

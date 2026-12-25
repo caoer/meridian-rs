@@ -3886,11 +3886,20 @@ fn receipt_set_input(
     };
     let line = receipt::render_set_line(&facts);
     let receipt_abs = root.0.join(&addr.path.0);
+    let mut receipt_absent = false;
     let receipt_len = match fs::read_regular_nonblock(&receipt_abs) {
         Ok(bytes) => bytes.len(),
-        Err(e) if e.kind() == ErrorKind::NotFound => 0,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            receipt_absent = true;
+            0
+        }
         Err(e) => return Err(io_err(e)),
     };
+    if receipt_absent {
+        // Prune stale move journals under write.lock BEFORE create_dir_all
+        // recreates any externally deleted OLD directory (`move.md` §9).
+        crate::relocate::prune_stale_move_journals(root);
+    }
     if let Some(parent) = receipt_abs.parent() {
         std::fs::create_dir_all(parent).map_err(io_err)?;
     }
@@ -9546,14 +9555,28 @@ fn receipt_input_with_len(
     };
     let line = receipt::render_line(&facts);
     let receipt_abs = root.0.join(&addr.path.0);
+    let mut receipt_absent = false;
     let receipt_len = match receipt_len_override {
-        Some(len) => len,
+        Some(len) => {
+            if len == 0 && !receipt_abs.exists() {
+                receipt_absent = true;
+            }
+            len
+        }
         None => match fs::read_regular_nonblock(&receipt_abs) {
             Ok(bytes) => bytes.len(),
-            Err(e) if e.kind() == ErrorKind::NotFound => 0,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                receipt_absent = true;
+                0
+            }
             Err(e) => return Err(io_err(e)),
         },
     };
+    if receipt_absent {
+        // Prune stale move journals under write.lock BEFORE create_dir_all
+        // recreates any externally deleted OLD directory (`move.md` §9).
+        crate::relocate::prune_stale_move_journals(root);
+    }
     if let Some(parent) = receipt_abs.parent() {
         std::fs::create_dir_all(parent).map_err(io_err)?;
     }

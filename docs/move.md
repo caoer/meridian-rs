@@ -370,11 +370,14 @@ recorded path is treated as resuming when its live bytes match its recorded
 post-image digest (or, after an outside edit away from both pre-image and
 post-image, when it carries no remaining unrewritten ambient link — excluding
 links matching its recorded minted pairs and intentionally kept `Decision::Keep`
-links — and no unrewritten `.canvas` `file` node targeting a moved page); in
+links — and no unrewritten rooted wikilink, `frontmatter_rooted` string,
+`meridian-lock` row, or `.canvas` `file` node targeting a moved page); in
 those paths, an ambient link matching a recorded minted `(link_key -> dest)`
-pair that resolves to `dest` under the post-move index (via `resolve_linkpath`
-for path-bearing spellings and unique `linkpath_candidates` for bare names) is
-kept untouched — even when another page or alias currently matches it before NEW
+pair is kept untouched iff it still resolves cleanly to `dest` under the
+post-move index (via `resolve_linkpath` for path-bearing spellings and unique
+`linkpath_candidates` for bare names) and otherwise upgrades to a longer unique
+suffix / full path (or refuses `AmbiguousRef` if bare) without falling back to
+the pre-move index — even when another page or alias currently matches it before NEW
 exists — while uncommitted files (including outside-edited uncommitted mixed
 files), unrecorded files, and fresh moves still protect legitimate links under
 §4–§5. Multi-file atomicity is absent, as `wire §6.5` says of
